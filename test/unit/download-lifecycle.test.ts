@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { advanceDownloadProgress, downloadComplete, downloadPollDecision, downloadRemainingBytes } from "../../src/media/download-lifecycle";
+import { advanceDownloadProgress, downloadComplete, downloadRemainingBytes } from "../../src/media/download-lifecycle";
 import type { TorrentSnapshot } from "../../src/media/torrent-client";
 
 const snapshot = (patch: Partial<TorrentSnapshot> = {}): TorrentSnapshot => ({
@@ -11,11 +11,11 @@ test("client completion is not publication readiness while a check is active", (
   expect(downloadComplete(snapshot({ complete: true, state: "checking" }))).toBe(false);
   expect(downloadComplete(snapshot({ complete: true, state: "seeding" }))).toBe(true);
 });
-test("polling uses neutral byte/rate evidence and never infers missing telemetry as zero", () => {
+test("missing byte counts stay unknown and excess progress never produces a negative remainder", () => {
   expect(downloadRemainingBytes(snapshot({ bytesDone: null }))).toBeNull();
-  expect(downloadPollDecision(snapshot(), 5000)).toMatchObject({ pollMs: 2000, etaSeconds: 90 });
-  expect(downloadPollDecision(snapshot({ bytesDone: 99 }), 5000).pollMs).toBe(500);
-  expect(downloadPollDecision(snapshot({ downloadBytesPerSecond: null }), 5000).pollMs).toBe(5000);
+  expect(downloadRemainingBytes(snapshot({ sizeBytes:null }))).toBeNull();
+  expect(downloadRemainingBytes(snapshot())).toBe(90);
+  expect(downloadRemainingBytes(snapshot({ bytesDone:101 }))).toBe(0);
 });
 test("the progress clock protects active transfers, rechecking and unknown telemetry from false stalls", () => {
   const previous = { lastBytes: 10, startedAt: 1, progressedAt: 2 };

@@ -148,7 +148,7 @@ test("staged movie reuse resumes the original publisher and version after a sibl
     };
     const decision = JSON.parse(repo.movies.acquisition(publisher.id)!.decision_json!);
     repo.movies.decision(publisher.id, {...decision,reusedVersionId:better});
-    await expect(acquireMovie(ctx,repo.getJob(publisher.job_id!)!,fresh.services)).rejects.toThrow("saved import");
+    await expect(acquireMovie(ctx,repo.getJob(publisher.job_id!)!,fresh.services)).rejects.toThrow("Pending movie publication changed identity");
     expect(verified).toEqual([]);
     expect(repo.movies.publications()).toMatchObject([{target_id:targetId,version_id:original}]);
     expect(repo.movies.target(targetId)?.active_version_id).toBeNull();
@@ -233,6 +233,9 @@ test.each(["manual", "feed"] as const)("SIGKILL during Plex verification resumes
       }
     } finally { child.kill("SIGKILL"); await child.exited; }
     expect(child.signalCode).toBe("SIGKILL");
+    // The operating system cannot release the killed worker's SQLite lease.
+    expect(db.run("UPDATE operations SET due_ms=0 WHERE id=? AND status='running'",
+      [repo.getJobExecution(upgrade.job_id!)!.run_id]).changes).toBe(1);
     expect(await Bun.file(marker).json()).toMatchObject({ searches: 0, snatches: 1 });
     expect(repo.movies.target(targetId)!.active_version_id).toBe(original);
     const version = repo.movies.importedVersion(upgrade.id);
@@ -423,7 +426,7 @@ for (const lostOrigin of [false,true]) test(lostOrigin
     const repo = new BooksRepo(db);
     const settings = repo.getSettings();
     repo.updateSettings({ ...settings, movies: { ...settings.movies, plexViewPath: "/other" } });
-    await expect(run(repo, jobId)).rejects.toThrow("saved import");
+    await expect(run(repo, jobId)).rejects.toThrow("Pending movie publication changed identity");
     repo.updateSettings(settings);
     const version = repo.movies.importedVersion(acquisitionId)!;
     if (lostOrigin) {
@@ -436,10 +439,14 @@ for (const lostOrigin of [false,true]) test(lostOrigin
       return;
     }
     const file = path.join(root, "objects", repo.movies.version(version)!.files[0]!.relativePath);
-    await fs.rename(file, file + ".missing");
-    await expect(run(repo, jobId)).rejects.toThrow();
+    // Simulate an unavailable directory without mutating the sealed file's ctime.
+    const directory = path.dirname(file);
+    await fs.rename(directory, directory + ".missing");
+    await expect(run(repo, jobId)).rejects.toThrow("Publication content no longer matches");
     expect(repo.movies.target(targetId)!.active_version_id).toBeNull();
-    await fs.rename(file + ".missing", file);
+    await fs.rename(directory + ".missing", directory);
+    expect(repo.getJobStatus(jobId)).toBe("failed");
+    repo.retryJob(jobId);
     await run(repo, jobId);
     expect(repo.movies.target(targetId)!.active_version_id).toBe(version);
     expect(repo.movies.acquisition(acquisitionId)!.finished_at).not.toBeNull();

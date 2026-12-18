@@ -3,11 +3,11 @@ import { readCanonicalDownload, sealCanonicalDownload } from "../media/canonical
 import { TorrentNotFoundError, type TorrentClient } from "../media/torrent-client";
 import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "../media/torrent-client";
 import { observeTransfers, type DownloadProgress, type SavedProgress, type Replacement } from "@podible/engine/observation";
-import { assertDownloadIdentity, downloadPollDecision } from "../media/download-lifecycle";
+import { assertDownloadIdentity } from "../media/download-lifecycle";
 import { assertWorkerActive, type WorkerContext } from "./context";
 import { assertVideoStorage } from "../media/video-storage";
 import { currentEffects } from "../runtime/execution-effects";
-import { recoverCommitted, verificationCheck, verificationWindow, type PublicationBatch } from "@podible/engine/activation";
+import { recoverCommitted, verificationWindow, type PublicationBatch } from "@podible/engine/activation";
 import { fingerprint } from "../media/ranking";
 import { physicalFileProof } from "../media/file-inventory";
 import { withPublicationLock } from "../media/publication";
@@ -83,7 +83,6 @@ type DownloadWatch = {
   resume?: () => Promise<unknown>;
   resumeWhenStable?: () => Promise<unknown>;
   stallMs?: number;
-  pollMs?: number;
   initialProgress?: (seen: TorrentSnapshot) => DownloadProgress | undefined;
 };
 
@@ -91,15 +90,13 @@ export async function waitForTorrentCompletion(ctx: Partial<Pick<WorkerContext,
   "transferWait" | "downloadNetworkAvailable" | "assertOperationActive" | "getSettings">>,
   name: string, watch: DownloadWatch) {
   const {transferWait} = ctx;
+  if (!transferWait) throw Error("Transfer observation requires a worker claim");
   const next = await observeTransfers({
     ...watch, parts:[watch],
     assertActive:() => assertWorkerActive(ctx), online:ctx.downloadNetworkAvailable,
-    wait:transferWait ? {
+    wait:{
       subscribe:() => [transferWait.begin(name,watch.ref,watch.location)],
       park:(saved,delay) => transferWait.park(saved[0]!,delay),
-    } : {
-      interval:seen => watch.pollMs ?? downloadPollDecision(seen,ctx.getSettings?.().polling.rtorrentMs ?? 5000).pollMs,
-      sleep:ms => Bun.sleep(ms),
     },
     read:async () => [await watch.observe()],
     validate:(part,seen) => assertDownloadIdentity(seen,part.ref,part.location),
@@ -152,46 +149,30 @@ export async function videoPublicationInventory(ctx: Pick<WorkerContext,"publica
 }
 
 export async function publishWhenVerified(ctx: Pick<WorkerContext, "onPlexChange" | "publicationWait" | "connectPublisher">, input: {
-  identity?: z.infer<typeof projection>;
-  inventory?: PublicationBatch["inventory"];
+  identity: z.infer<typeof projection>;
+  inventory: NonNullable<PublicationBatch["inventory"]>;
   section: string; timing?: { plexAttempts?: number; plexRetryMs?: number };
   attempt(scan: boolean, pendingIsExpected: boolean): Promise<boolean>;
   assertActive(): void;
   isStaged(): boolean;
   failure: string;
 }) {
-  let window = verificationWindow(Date.now(), input.timing?.plexAttempts, input.timing?.plexRetryMs);
+  const wait = ctx.publicationWait;
+  if (!wait) throw Error("Publication requires a worker claim");
   const signal = currentEffects()?.signal;
-  for (;;) {
+  input.assertActive();
+  signal?.throwIfAborted();
+  const window = verificationWindow(Date.now(), input.timing?.plexAttempts, input.timing?.plexRetryMs);
+  const check = wait.begin("plex:" + input.section, projection.parse(input.identity), input.inventory.seal, window);
+  ctx.connectPublisher?.();
+  const unsubscribe = ctx.onPlexChange?.(input.section, check.wake);
+  try {
+    if (await input.attempt(check.scan, true)) return;
     input.assertActive();
     signal?.throwIfAborted();
-    // Subscribe before checking. A notification only invalidates the last
-    // observation; neither it nor a successful scan proves the exact path.
-    if (ctx.publicationWait && !input.inventory) throw new Error("Missing publication inventory");
-    const durable = ctx.publicationWait?.begin("plex:" + input.section, projection.parse(input.identity), input.inventory!.seal, window);
-    const check = durable ?? verificationCheck(window, Date.now());
-    ctx.connectPublisher?.();
-    const wake = Promise.withResolvers<void>();
-    const notify = () => wake.resolve();
-    const unsubscribe = ctx.onPlexChange?.(input.section, durable?.wake ?? notify);
-    signal?.addEventListener("abort", notify, { once: true });
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      if (await input.attempt(check.scan, true)) return;
-      input.assertActive();
-      signal?.throwIfAborted();
-      const scanned = check.scan && input.isStaged();
-      if ("pending" in check) return check.pending(input.failure, scanned);
-      if (scanned) window = check.afterScan;
-      if (check.final) throw new Error(input.failure);
-      const due = check.nextRead(Date.now());
-      timer = setTimeout(notify, Math.max(0, due - Date.now()));
-      await wake.promise;
-    } finally {
-      clearTimeout(timer);
-      unsubscribe?.();
-      signal?.removeEventListener("abort", notify);
-    }
+    return check.pending(input.failure, check.scan && input.isStaged());
+  } finally {
+    unsubscribe?.();
   }
 }
 
@@ -252,7 +233,6 @@ export async function finishAttachedDownload(
     contentRoot: string;
     sourceRoot: string;
     stallMs?: number;
-    pollMs?: number;
     shared?: boolean;
     observation?: Pick<DownloadWatch,"isComplete" | "canWait" | "canReplace">;
     guardedResume?: () => Promise<unknown>;
@@ -264,7 +244,7 @@ export async function finishAttachedDownload(
   return completeAttachment(ctx, prefix, {
     assertCurrent: assertActive,
     ...input.observation,
-    ref, location, stallMs: input.stallMs, pollMs: input.pollMs,
+    ref, location, stallMs: input.stallMs,
     observe: async () => {
       assertActive();
       try { return await client.inspect(ref); }

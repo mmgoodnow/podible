@@ -93,7 +93,7 @@ export function tvTransfer(run: TvRun, packs: Packs) {
           eligible: () => packs.livePacks().some(row => row.id === downloadId && row.evidence === evidence &&
             row.jobs.some(id => jobs.includes(id))),
           linked: () => repo.downloads(target.id).filter(row => row.offer_key === offerKey),
-          checkpoint: () => inspections?.bind({ ...checkpoint(run, plan.attempt), source,
+          checkpoint: () => inspections.bind({ ...checkpoint(run, plan.attempt), source,
             downloadId, reason, shared: true, coverageVerified: true }),
         },
         joined: link => ({ ...release, ...link, metadata, offer: { key: offerKey, title, provider } }),
@@ -155,7 +155,7 @@ function videoTransfer<R, A, S>(run: MovieRun | TvRun, input: {
           return;
         }
         const { pin } = policy;
-        if (pin) ctx.repo.transaction(() => {
+        ctx.repo.transaction(() => {
           const cache = registrationReference(ctx.repo, release.offer, metainfo, infoHash);
           if (!cache) throw new Error("Cannot pin registration metadata");
           pin(location, cache);
@@ -183,7 +183,7 @@ function videoTransfer<R, A, S>(run: MovieRun | TvRun, input: {
     if (recover && !shared) await recoverMissingTorrentSource({ ctx, client, claim, sourceRoot, metadata, prefix });
     emit(`${attempt}:downloading`, "downloading", `Downloading ${offer.title}`);
     const complete = await finishAttachedDownload(ctx, finishPackWait ? `${prefix}:shared-pack` : prefix, {
-      ...options, client, claim, contentRoot, sourceRoot, shared, pollMs: services.timing?.pollMs,
+      ...options, client, claim, contentRoot, sourceRoot, shared,
     });
     finishPackWait?.();
     if (!complete) {
@@ -266,7 +266,7 @@ async function packWatch(run: TvRun, packs: Packs, source: PackDownload | Retain
       const covered = await packs.coverPack(pack);
       if (covered.length !== episodes.length) return reject("coverage");
       active();
-      inspections?.bind({ ...checkpoint(run, attempt), downloadId: control.downloadId,
+      inspections.bind({ ...checkpoint(run, attempt), downloadId: control.downloadId,
         source: pack, shared: true, reason, coverageVerified: true });
       verified = true;
     }
@@ -299,7 +299,7 @@ function missingTorrent(error: unknown) {
 
 type Checkpoint = {
   requireReuse?: Registration["requireReuse"];
-  pin?(location: DownloadLocation, cache: NonNullable<ReturnType<typeof registrationReference>>): void;
+  pin(location: DownloadLocation, cache: NonNullable<ReturnType<typeof registrationReference>>): void;
   bind(ref: TorrentRef, location: DownloadLocation, id: number, shared: boolean): void;
 };
 
@@ -360,16 +360,16 @@ async function packRegistration(run: TvRun, release: Extract<PackRelease, { kind
         return new Map(files);
       },
     } : undefined,
-    pin: inspections ? (location, cache) => {
+    pin(location, cache) {
       if (location.rootId !== "tv") throw new Error("Invalid TV registration root");
       inspections.beforeAdd({ ...base, clientId: services.client.id, location: { ...location, rootId: "tv" }, offer, cache });
-    } : undefined,
+    },
     bind(ref, location, downloadId, shared) {
       const proof = tvSourceSchema.safeParse(packProof(offer, ref, location, metadata));
       if (proof.success) {
         repo.recordPackEvidence(downloadId, proof.data);
-        inspections?.bind({ ...base, downloadId, source: proof.data, shared });
-      } else if (inspections) throw new Error("Invalid TV transfer evidence");
+        inspections.bind({ ...base, downloadId, source: proof.data, shared });
+      } else throw new Error("Invalid TV transfer evidence");
     },
   };
 }
@@ -390,7 +390,7 @@ async function promotionResume(run: TvRun, source: PackDownload, inspect: () => 
     },
     wait: async () => { await Bun.sleep(interval); active(); },
   });
-  if (verified && priorBytes === undefined) inspections?.verifiedPrefill(downloadId, verified);
+  if (verified && priorBytes === undefined) inspections.verifiedPrefill(downloadId, verified);
   if (!promotionScope()) return stopPromotion("TV season pack is no longer in scope; existing episodes retained");
   if (!verified) {
     emit(`${prefix}:prefill-rejected`, "retained", "Transmission could not verify at least half of this season pack locally; download not started");

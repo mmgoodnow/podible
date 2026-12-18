@@ -4,11 +4,10 @@ import os from "node:os";
 import path from "node:path";
 import { openDatabase } from "../../src/db";
 import { TorrentNotFoundError } from "../../src/media/torrent-client";
-import { acquireMovie } from "../fixtures/acquisition-plans";
+import { acquireMovie, acquireTv } from "../fixtures/acquisition-plans";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { BooksRepo } from "../../src/repo";
-import { acquireTv } from "../fixtures/acquisition-plans";
-import { tvRegistration, type TvInspectionStore } from "../../src/tv/inspection";
+import { tvRegistration } from "../../src/tv/inspection";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 import { createPackJob, packServices } from "../fixtures/parallel-pilot/pack";
 
@@ -41,8 +40,12 @@ test.each(["before", "during"])("movie replaces a release blocked %s reconciliat
   const { acquisition } = queueMovieAcquisition(repo, targetId, "initial");
   const { services, stats, addOffer, downloads } = createFixtureMovieServices(f.root);
   const bad = addOffer("damaged", 1280);
-  const run = () =>
-    acquireMovie({ ...ctx, movieServices: services }, repo.getJob(acquisition.job_id!)!, services);
+  const job = repo.getJob(acquisition.job_id!)!;
+  const run = () => acquireMovie(ctx, job, services);
+  const retryNow = () => {
+    const id = repo.getJobExecution(job.id)!.run_id;
+    expect(f.db.run("UPDATE operations SET due_ms=0 WHERE id=? AND status='ready' AND failures>0", [id]).changes).toBe(1);
+  };
   const { client } = services;
   const ensure = client.ensureAdded;
   client.ensureAdded = async input => {
@@ -50,12 +53,14 @@ test.each(["before", "during"])("movie replaces a release blocked %s reconciliat
     throw new Error("Lost reply");
   };
   await expect(run()).rejects.toThrow("Lost reply");
+  retryNow();
   const block = () => f.block(acquisition.id, bad.key, bad.infoHash!);
   if (timing === "before") {
     block();
     const inspect = client.inspect;
     client.inspect = async () => { throw new Error("No authoritative reply"); };
     await expect(run()).rejects.toThrow("No authoritative reply");
+    retryNow();
     client.inspect = inspect;
     expect(repo.movies.torrent(client.id, bad.infoHash!)).toBeNull();
   } else {
@@ -82,50 +87,64 @@ test.each(["before", "during"])("movie replaces a release blocked %s reconciliat
   expect(repo.movies.target(targetId)!.active_version_id).not.toBeNull();
 });
 
+function pendingPack(repo: BooksRepo, jobId: number) {
+  const operation = repo.operations.get(repo.getJobExecution(jobId)!.run_id)!;
+  expect(operation.stage).toBe("adding");
+  return tvRegistration.parse(JSON.parse(operation.state_json!));
+}
+
 test("TV binds a blocked pack after a lost add before resuming selection", async () => {
   await using f = await fixture("tv");
   const job = createPackJob(f.repo);
   const calls: string[] = [];
   const services = packServices({ root: f.root, fault: "adding", trace: event => calls.push(event),
     async checkpoint() { throw new Error("Lost reply"); } });
-  const store: TvInspectionStore = {
-    beforeAdd(value) { this.adding = tvRegistration.parse(value); },
-    bind(value) { calls.push("bound"); this.attachment = value; },
-    verifiedPrefill() { throw new Error("Unexpected prefill"); },
-    save() { throw new Error("Unexpected inspection"); },
-  };
-  const run = () => acquireTv(f.ctx, job, services, store);
+  const run = () => acquireTv(f.ctx, job, services);
   await expect(run()).rejects.toThrow("Lost reply");
-  const { acquisitionId, offer, cache } = store.adding!;
+  const { acquisitionId, offer, cache } = pendingPack(f.repo, job.id);
   f.block(acquisitionId, offer.key, cache.infoHash);
+  expect(f.repo.tv.torrent(services.client.id, cache.infoHash)).toBeNull();
+  const search = services.search;
+  services.search = async (...args) => {
+    expect(f.repo.tv.acquisitionDownloads(acquisitionId)).toContainEqual(
+      expect.objectContaining({ client_id: services.client.id, native_id: cache.infoHash }),
+    );
+    return search(...args);
+  };
   calls.length = 0;
+  f.repo.retryJob(job.id);
   await run();
-  expect(calls).toEqual(["bound", "search", "select"]);
-  expect(store.attachment?.source.ref.nativeId).toBe(cache.infoHash);
+  expect(calls).toEqual(["search", "select"]);
   expect(f.repo.tv.torrent(services.client.id, cache.infoHash)).not.toBeNull();
 });
 
-test("an unbatched TV add can reconcile absence again after interrupted replacement", async () => {
+test("an unbatched TV add retries interrupted settlement only until absence is committed", async () => {
   await using f = await fixture("tv");
   const job = createPackJob(f.repo);
   const services = packServices({root:f.root,fault:"adding",trace() {},async checkpoint() {}});
   let adds = 0, checks = 0;
   services.client.ensureAdded = async () => { adds++; throw new Error("Lost reply"); };
   services.client.inspect = async () => { checks++; throw new TorrentNotFoundError(); };
-  const store: TvInspectionStore = {
-    beforeAdd(value) { this.adding = tvRegistration.parse(value); },
-    bind() { throw new Error("No torrent to bind"); },
-    verifiedPrefill() { throw new Error("Unexpected prefill"); },
-    save() { throw new Error("Unexpected inspection"); },
-  };
-  const run = () => acquireTv(f.ctx,job,services,store);
+  const run = () => acquireTv(f.ctx, job, services);
   await expect(run()).rejects.toThrow("Lost reply");
-  const { acquisitionId, offer, cache, episodeIds } = store.adding!;
+  const { acquisitionId, offer, cache, episodeIds } = pendingPack(f.repo, job.id);
   f.block(acquisitionId,offer.key,cache.infoHash);
+  f.db.run(`CREATE TEMP TRIGGER interrupt_settlement BEFORE UPDATE OF stage ON operations
+    WHEN OLD.stage='adding' AND NEW.stage='acquire'
+    BEGIN SELECT RAISE(ABORT, 'Interrupted settlement'); END`);
+  f.repo.retryJob(job.id);
+  await expect(run()).rejects.toThrow("Interrupted settlement");
+  f.db.run("DROP TRIGGER interrupt_settlement");
+  expect(checks).toBe(1);
+  expect(pendingPack(f.repo, job.id).cache).toEqual(cache);
+  expect(f.db.query("SELECT count(*) FROM lifecycle_events WHERE event='candidate-rejected'").values()).toEqual([[0]]);
   const search = services.search;
   services.search = async () => { throw new Error("Lost replacement search"); };
+  f.repo.retryJob(job.id);
   await expect(run()).rejects.toThrow("Lost replacement search");
+  expect(checks).toBe(2);
   services.search = search;
+  f.repo.retryJob(job.id);
   await run();
   expect(adds).toBe(1);
   expect(checks).toBe(2);

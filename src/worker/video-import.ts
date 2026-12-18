@@ -114,13 +114,13 @@ async function claimVideo<M, F, C, V>(run: MovieRun | TvRun, inspection: { sourc
   return { ...version.publication, ref, versionId };
 }
 
-export function movieImport(run: MovieRun, inspections?: InspectionProgress<MovieInspection>) {
+export function movieImport(run: MovieRun, inspections: InspectionProgress<MovieInspection>) {
   const { ctx, services, job, acquisition, repo, target, configuration, manual, emit, movie, policy } = run;
   const managedRoot = run.settings.movies.managedRoot;
   const binding = () => readMovieIntake(repo.acquisition(acquisition.id)!.decision_json)?.transfer ?? null;
   async function inspect({ attempt, prefix, offer, metadata, ref, control, sourceRoot, selection }: MovieDownload) {
     emit(`${attempt}:verify`, "verifying", "Probing completed media and checking the selected movie");
-    const receipt = binding(), prior = inspections?.resume;
+    const receipt = binding(), prior = inspections.resume;
     if (!receipt || receipt.downloadId !== control.downloadId || receipt.metadata.infoHash !== ref.nativeId ||
         receipt.offer.key !== offer.key || receipt.metadata.files.length !== metadata.files.length ||
         receipt.metadata.files.some((file,i) => file.path !== metadata.files[i]?.path || file.size !== metadata.files[i]?.size) ||
@@ -134,7 +134,7 @@ export function movieImport(run: MovieRun, inspections?: InspectionProgress<Movi
     const result = await inspectVideo(run, {
       attempt, prefix, offerKey: offer.key, ref, managedRoot, sourceRoot, manifest, files,
       check() { if (fingerprint(binding()) !== state.binding) throw new Error("Movie inspection binding changed"); },
-      save: () => inspections?.save(state),
+      save: () => inspections.save(state),
     }, state, {
       decide: (files, single) => services.decider.inspect({ movie, policy, offer, files, selection,
         allowDecisions: single && !run.current && !manual.manualOffer && !run.replacingNukedCurrent() }),
@@ -170,7 +170,7 @@ export function movieImport(run: MovieRun, inspections?: InspectionProgress<Movi
         const decision = repo.acquisition(acquisition.id)!.decision_json;
         repo.decision(acquisition.id, { ...JSON.parse(decision ?? "{}"), transfer:undefined, publication });
         ctx.repo.releaseHealth.bindMovieVersionSource(versionId, downloadId, offerKey);
-        inspections?.clear("acquire");
+        inspections.clear("acquire");
       },
     });
   }
@@ -208,13 +208,13 @@ export function tvImport(run: TvRun) {
       v:1, revision:run.target.revision, configuration:run.expected, source, episodeIds:snapshot.episodeIds,
       attempt, prefix, reusable, skipFileIndexes, probes:{}, fileIds:{},
     };
-    const check = () => { if (inspections) checkBinding(state); };
+    const check = () => checkBinding(state);
     check();
-    if (!prior) inspections?.save(state);
+    if (!prior) inspections.save(state);
     emit(`${attempt}:verifying`, "verifying", "Checking playable streams and exact episode coverage");
     const result = await inspectVideo<TvImportPlan, TvImportPlan["files"][number]>(run, {
       attempt, prefix, ref, offerKey, managedRoot, sourceRoot, files, manifest:source.manifest.files,
-      skip:skipFileIndexes, check, save: () => inspections?.save(state), afterBatch: inspections?.afterBatch,
+      skip:skipFileIndexes, check, save: () => inspections.save(state), afterBatch: inspections.afterBatch,
     }, state, {
       decide: (files, single) => services.decider(entry).inspect({ entry, episodes, policy, offer, files,
         allowDecisions: single && !promotion && !reusable }),

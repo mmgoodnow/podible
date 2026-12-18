@@ -79,14 +79,14 @@ function videoPlan<A,R,D,S,I,V>(run: MovieRun | TvRun, ports:MediaAdapter<A,R,D,
 }
 
 
-export async function movieInputs(ctx:WorkerContext, job:JobRow, services:MovieServices, inspections?:InspectionProgress<MovieInspection>) {
+export async function movieInputs(ctx:WorkerContext, job:JobRow, services:MovieServices, inspections:InspectionProgress<MovieInspection>) {
   const run = await prepareMovie(ctx,job,services);
   if (!run) return null;
   const {repo,acquisition,target,configuration,active,pinned,current,emit} = run;
   const {select,canReplace,discovery,exhausted} = movieSelection(run);
   const {layout,attach,download} = movieTransfer(run,canReplace);
   const {adding,transfer:pending} = pinned;
-  if (inspections?.resume && (!pending || fingerprint(pending) !== inspections.resume.binding))
+  if (inspections.resume && (!pending || fingerprint(pending) !== inspections.resume.binding))
     throw Error("Movie inspection binding changed");
   function restore(attachment:Attachment) {
     if (!pending || pending.configuration !== configuration || pending.revision !== target.revision ||
@@ -110,13 +110,13 @@ export async function movieInputs(ctx:WorkerContext, job:JobRow, services:MovieS
     pending:pending && {...pending,key:pending.offer.key,infoHash:pending.metadata.infoHash,
       linked:() => repo.downloads(target.id,acquisition.id)},
     restore:(_,attachment) => restore(attachment),
-    resumeInspection: inspections?.resume ? restore : undefined,
+    resumeInspection: inspections.resume ? restore : undefined,
     clear() {
       if (!adding || repo.acquisition(acquisition.id)?.decision_json !== acquisition.decision_json)
         throw Error("Movie registration changed during reconciliation");
       repo.decision(acquisition.id,{...run.manual,attempt:adding.attempt,selection:adding.selection});
     },
-    rejected:() => inspections?.clear("acquire"),
+    rejected:() => inspections.clear("acquire"),
     stop() {
       emit("manual-rejected",current ? "retained" : "blocked",
         "The selected release couldn't be used. Choose another release to try again.");
@@ -126,7 +126,7 @@ export async function movieInputs(ctx:WorkerContext, job:JobRow, services:MovieS
 }
 
 export async function tvInputs(ctx: WorkerContext, job: JobRow, services: TvServices = ctx.tvServices ?? configuredTvServices(ctx.getSettings(), ctx.modelProvider, ctx.repo),
-  inspections?: TvInspectionStore) {
+  inspections: TvInspectionStore) {
   const run = await prepareTv(ctx, job, services, inspections);
   if (!run) return null;
   if (run.snapshot.consumedSources) run.emit("sources-consumed", "retained", `Skipped ${run.snapshot.consumedSources} verified source(s): no unused playable members for missing requested episodes`);
@@ -179,9 +179,8 @@ export async function tvInputs(ctx: WorkerContext, job: JobRow, services: TvServ
       },
     },
     clear() {
-      if (!adding || inspections?.adding !== adding) throw Error("TV registration changed during reconciliation");
-      if (inspections.clearRegistration) inspections.clearRegistration("acquire");
-      else if (ctx.assertOperationActive) throw Error("Missing TV registration checkpoint writer");
+      if (!adding || inspections.adding !== adding) throw Error("TV registration changed during reconciliation");
+      inspections.clearRegistration("acquire");
     },
   });
 }

@@ -116,10 +116,9 @@ export type ObservationWait = {
 };
 
 // Notifications invalidate a snapshot; they never stand in for a client read.
-// Only an in-process caller without a durable subscription polls in this turn.
 export async function observeTransfers<P,T extends Observed,F = never>(input:ObservationPolicy<T> & {
   parts:readonly P[];
-  wait:ObservationWait | {interval(row:T):number; sleep(ms:number):Promise<void>};
+  wait:ObservationWait;
   read():Promise<readonly (T|null)[]>;
   validate(part:P,row:T):void;
   blocked?():F|undefined;
@@ -127,26 +126,19 @@ export async function observeTransfers<P,T extends Observed,F = never>(input:Obs
 }) {
   const {parts,wait,assertActive} = input;
   assertActive();
-  let saved = "subscribe" in wait ? wait.subscribe() : parts.map(() => undefined);
+  const saved = wait.subscribe();
   if (!parts.length || parts.length !== saved.length) throw new Error("Incomplete observation group");
-  for (;;) {
-    assertActive();
-    const snapshot = await readPartSnapshot(parts,input.read,input.validate);
-    assertActive();
-    const failure = input.blocked?.();
-    if (failure !== undefined) return failure;
-    snapshot.forEach((row,index) => { if (row) input.record?.(row,index); });
-    const next = await scheduleObservation(snapshot,saved,input);
-    assertActive();
-    if (next.kind === "complete") return next;
-    if (next.kind !== "wait")
-      return {kind:next.kind,part:parts[next.index]!,seen:snapshot[next.index] ?? null} as const;
-    if ("park" in wait) return wait.park(next.saved,next.delay);
-    saved = next.saved;
-    const delay = saved.some(s => s?.offline || s?.storageBlocked) ? next.remaining
-      : Math.min(next.remaining,...next.rows.map(row => wait.interval(row)));
-    await wait.sleep(delay);
-  }
+  const snapshot = await readPartSnapshot(parts,input.read,input.validate);
+  assertActive();
+  const failure = input.blocked?.();
+  if (failure !== undefined) return failure;
+  snapshot.forEach((row,index) => { if (row) input.record?.(row,index); });
+  const next = await scheduleObservation(snapshot,saved,input);
+  assertActive();
+  if (next.kind === "complete") return next;
+  if (next.kind !== "wait")
+    return {kind:next.kind,part:parts[next.index]!,seen:snapshot[next.index] ?? null} as const;
+  return wait.park(next.saved,next.delay);
 }
 
 export async function scheduleObservation<T extends Observed>(

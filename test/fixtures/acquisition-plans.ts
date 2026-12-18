@@ -1,14 +1,38 @@
-import { movieInputs, tvInputs } from "../../src/worker/video-plan";
-import { drive, fulfill } from "@podible/engine/acquisition";
+import type { movieInputs, tvInputs } from "../../src/worker/video-plan";
 import { mediaOperations } from "../../src/worker/media-adapters";
 import { spyOn } from "bun:test";
 import { OperationStore } from "../../src/db/operations";
 import type { WorkerContext } from "../../src/worker/context";
 import type { JobRow } from "../../src/app-types";
 
-// Direct adapter tests omit the worker lease, not the production engine.
-export const acquireMovie = (...args: Parameters<typeof movieInputs>) => drive(fulfill(() => movieInputs(...args)));
-export const acquireTv = (...args: Parameters<typeof tvInputs>) => drive(fulfill(() => tvInputs(...args)));
+export function acquireMovie(ctx: WorkerContext, job: JobRow, movieServices: Parameters<typeof movieInputs>[2]) {
+  return runScreen({ ...ctx, movieServices }, job, "movie_acquire");
+}
+export function acquireTv(ctx: WorkerContext, job: JobRow, tvServices: Parameters<typeof tvInputs>[2]) {
+  return runScreen({ ...ctx, tvServices }, job, "tv_acquire");
+}
+
+// Simulate prompt daemon notifications, not an alternative worker implementation.
+async function runScreen(ctx: WorkerContext, job: JobRow, kind: "movie_acquire" | "tv_acquire") {
+  const ops = ctx.repo.operations;
+  const id = ctx.repo.getJobExecution(job.id)!.run_id;
+  const run = mediaOperations(ctx)[kind];
+  for (let turn = 0; turn < 50; turn++) {
+    const row = ops.get(id)!;
+    if (row.status === "waiting") ops.wake(id);
+    if (row.status === "ready" && row.due_ms > Date.now())
+      ctx.repo["db"].run("UPDATE operations SET due_ms=0 WHERE id=? AND status='ready'", [id]);
+    const claim = ops.claim(kind,{id,concurrency:4,leaseMs:90_000});
+    if (!claim) throw Error("Cannot claim " + kind + ": " + row.status + " at " + row.stage);
+    await run(claim);
+    const state = ops.get(id)!;
+    if (state.status === "done") return "done" as const;
+    if (state.status === "waiting" && state.stage === "verify-publication")
+      await Bun.sleep(1);
+  }
+  throw new Error("Acquisition never completed at " + ops.get(id)!.stage);
+}
+
 export async function processAcquireJob(ctx: WorkerContext, job: JobRow, interrupt?: "before-completion") {
   return runWriter(ctx,job,"acquire",interrupt);
 }

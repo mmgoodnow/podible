@@ -11,6 +11,7 @@ import { prepareTv } from "../../src/tv/acquisition-input";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { createAdminWebRouter } from "../../src/rpc/admin-web-router";
 import { openDatabase } from "../../src/db";
+import { OperationStore } from "../../src/db/operations";
 import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { convertApplication } from "../fixtures/cutover/application";
 import { LostLease } from "../../src/runtime/lease";
@@ -667,7 +668,10 @@ test("saved alternatives cannot widen a feed after an unsupported release", asyn
     const scope = {media:"tv" as const,targetId:s.request.targetId};
     s.repo.tv.decision(a.id,{feedOffers:[first]});
     const job = s.repo.getJob(a.job_id!)!;
-    const run = (await prepareTv(s.context,job,s.fixture.services))!;
+    const unexpected = () => { throw Error("Reading search inputs should not change the acquisition"); };
+    const run = (await prepareTv(s.context,job,s.fixture.services,{
+      beforeAdd:unexpected, clearRegistration:unexpected, bind:unexpected, verifiedPrefill:unexpected, save:unexpected,
+    }))!;
     const rules = [s.repo.jobExecutionGeneration(job.id),run.expected,run.snapshot.episodeIds,run.policy,undefined,[first.key]];
     const review = {reason:"Review"};
     // Even a saved ranking is subordinate to the request's feed scope.
@@ -807,6 +811,7 @@ test("TV completion retains researched copies and queues them before publication
     expect(s.fixture.stats.snatches).toBe(1);
     s.reopen();
     s.fixture.setPlexVerified(true);
+    s.repo.retryJob(job.id);
     await acquireTv(s.context, s.repo.getJob(job.id)!, s.fixture.services);
     expect(s.repo.crossSeed.receipts()).toHaveLength(1);
     expect(s.fixture.stats.snatches).toBe(1);
@@ -1481,7 +1486,7 @@ for (const variant of ["default-off", "malformed-pilot", "revoked-before-snatch"
   }, 60_000);
 }
 
-test("ordinary TV acquisition resumes the pre-pilot persisted configuration digest", async () => {
+test("ordinary TV acquisition refuses a checkpoint without a request and policy binding", async () => {
   const s = await setup(["tvdb:201"]);
   try {
     const settings = s.repo.getSettings();
@@ -1509,8 +1514,8 @@ test("ordinary TV acquisition resumes the pre-pilot persisted configuration dige
     s.db.run("UPDATE operations SET state_json=json_set(state_json,'$.configuration',?) WHERE id=?", [legacyHash,id]);
     s.reopen();
     s.repo.retryJob(job);
-    await finishTvJob(s,job);
-    expect(s.repo.tv.missingEpisodes(s.request.requestId)).toEqual([]);
+    await expect(operationDispatcher(s.context)()).rejects.toThrow("TV configuration or request changed");
+    expect(s.repo.tv.missingEpisodes(s.request.requestId)).toHaveLength(1);
   } finally { await s.close(); }
 });
 
@@ -2084,7 +2089,8 @@ test("a client outage reading a retained pack is not evidence to download anothe
     await expect(acquireTv(s.context, job, s.fixture.services)).rejects.toThrow("temporary client outage");
     expect(s.fixture.sourceAdds).toBe(1);
     client.files = files;
-    await acquireTv(s.context, job, s.fixture.services);
+    s.repo.retryJob(job.id);
+    await acquireTv(s.context, s.repo.getJob(job.id)!, s.fixture.services);
     expect(s.fixture.sourceAdds).toBe(1);
     expect(s.repo.tv.missingEpisodes(s.request.requestId)).toEqual([]);
   } finally { await s.close(); }
@@ -2779,7 +2785,19 @@ test("exhausted stalled packs hand off once to smaller missing-only searches", a
         (keys.length === 1 && offer.key === (keys[0] === "tvdb:202" ? second.key : third.key))) };
     };
     const parentJob = s.repo.getJob(parent.job_id!)!;
-    await acquireTv(s.context, parentJob, s.fixture.services);
+    const run = s.repo.getJobExecution(parentJob.id)!.run_id;
+    {
+      const advance = OperationStore.prototype.advance;
+      using interrupt = spyOn(OperationStore.prototype, "advance").mockImplementation(function(this: OperationStore, owner, apply) {
+        if (owner.id === run && s.repo.tv.acquisition(parent.id)?.finished_at)
+          throw new LostLease("Interrupted after TV handoff");
+        return advance.call(this, owner, apply);
+      });
+      await expect(acquireTv(s.context, parentJob, s.fixture.services)).rejects.toThrow("Interrupted after TV handoff");
+    }
+    s.reopen();
+    expect(s.repo.operations.get(run)?.status).toBe("running");
+    s.db.run("UPDATE operations SET due_ms=0 WHERE id=?", [run]);
     const children = s.repo.tv.acquisitions(s.request.targetId).filter(row => !row.finished_at);
     expect(children).toHaveLength(2);
     expect(children.every(row => JSON.parse(row.decision_json!).batchEpisodeIds.length === 1)).toBe(true);
@@ -2789,6 +2807,7 @@ test("exhausted stalled packs hand off once to smaller missing-only searches", a
     expect(s.repo.activityReads.decisionCounts(Date.now())?.filter(d => d.reason === "stalled"))
       .toEqual([{outcome:"next",reason:"stalled",count:1}]);
     await acquireTv(s.context, parentJob, s.fixture.services);
+    expect(s.repo.operations.get(run)?.status).toBe("done");
     expect(s.repo.tv.acquisitions(s.request.targetId).filter(row => !row.finished_at)).toEqual(children);
     const step = operationDispatcher({...s.context,downloadNetworkAvailable:async()=>true});
     for (let i=0;i<10;i++) {

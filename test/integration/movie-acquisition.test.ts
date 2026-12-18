@@ -9,6 +9,7 @@ import { movieLibrary as setup } from "../fixtures/movie-library";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { BooksRepo } from "../../src/repo";
 import { LostLease } from "../../src/runtime/lease";
+import { OperationStore } from "../../src/db/operations";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
 import { acquireMovie } from "../fixtures/acquisition-plans";
 import { movieRoots, prepareMovie } from "../../src/movies/acquisition-input";
@@ -760,7 +761,17 @@ test("a finished manual rejection is terminal before operation acknowledgement",
     s.repo.updateSettings(settings);
     const row = s.enqueue();
     s.repo.movies.decision(row.id,{manualOffer});
-    await acquireMovie(s.context,s.repo.getJob(row.job_id!)!,services);
+    const runId = s.repo.getJobExecution(row.job_id!)!.run_id;
+    {
+      const advance = OperationStore.prototype.advance;
+      using ack = spyOn(OperationStore.prototype, "advance").mockImplementation(function (this: OperationStore, claim, apply) {
+        if (claim.id === runId && s.repo.movies.acquisition(row.id)?.finished_at)
+          throw new LostLease("Interrupted before rejection acknowledgement");
+        return advance.call(this, claim, apply);
+      });
+      await expect(acquireMovie(s.context, s.repo.getJob(row.job_id!)!, services)).rejects.toThrow(LostLease);
+    }
+    expect(s.db.run("UPDATE operations SET due_ms=0 WHERE id=? AND status='running'", [runId]).changes).toBe(1);
     expect(s.repo.movies.acquisition(row.id)?.finished_at).toBeTruthy();
     expect(stats.snatches).toBe(0);
     const repo = new BooksRepo(s.db);

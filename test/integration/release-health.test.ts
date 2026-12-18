@@ -1,4 +1,6 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import { OperationStore } from "../../src/db/operations";
+import { LostLease } from "../../src/runtime/lease";
 import { promises as fs } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -307,6 +309,22 @@ test("a nuke after promotion queues a follow-up instead of attaching repair to t
   } finally { await s.close(); }
 });
 
+async function interruptAfterSelection(s: Awaited<ReturnType<typeof setup>>, acquisitionId: number, jobId: number) {
+  const runId = s.repo.getJobExecution(jobId)!.run_id;
+  const get = OperationStore.prototype.get;
+  // Expire the lease on the first ownership check after the selection commits.
+  using check = spyOn(OperationStore.prototype, "get").mockImplementation(function (this: OperationStore, id) {
+    if (id === runId && !s.db.inTransaction) {
+      const decision = s.repo.movies.acquisition(acquisitionId)?.decision_json;
+      if (decision && JSON.parse(decision).selection)
+        s.db.run("UPDATE operations SET due_ms=0 WHERE id=? AND status='running'", [id]);
+    }
+    return get.call(this, id);
+  });
+  await expect(s.run(jobId)).rejects.toThrow(LostLease);
+  expect(s.repo.movies.acquisition(acquisitionId)?.finished_at).toBeNull();
+}
+
 test("cached selection of a newly nuked hash alias is skipped on replay instead of consuming the recovery", async () => {
   const s = await setup();
   try {
@@ -319,12 +337,7 @@ test("cached selection of a newly nuked hash alias is skipped on replay instead 
     const acquisition = s.repo.movies.startAcquisition(s.request.targetId, "upgrade", (id) =>
       s.repo.createJob({ type: "movie_acquire", payload: { acquisitionId: id } }).id).acquisition;
     const job = s.repo.getJob(acquisition.job_id!)!;
-    const context = { ...s.context, assertOperationActive() {
-      const decision = s.repo.movies.acquisition(acquisition.id)?.decision_json;
-      if (decision && JSON.parse(decision).selection)
-        throw new Error("Process died after selection checkpoint");
-    } };
-    await expect(acquireMovie(context, job, s.fixture.services)).rejects.toThrow("Process died");
+    await interruptAfterSelection(s, acquisition.id, job.id);
     expect(JSON.parse(s.repo.movies.acquisition(acquisition.id)!.decision_json!).selection.offerKey).toBe("new-provider-alias");
     s.report(bad.id, "Stalled candidate now confirmed defective");
     await s.run(job.id);
@@ -344,12 +357,8 @@ test("a trusted report invalidates a cached no-upgrade decision in a shared in-f
     const acquisition = s.repo.movies.startAcquisition(s.request.targetId, "upgrade", (id) =>
       s.repo.createJob({ type: "movie_acquire", payload: { acquisitionId: id } }).id).acquisition;
     const job = s.repo.getJob(acquisition.job_id!)!;
-    const context = { ...s.context, assertOperationActive() {
-      const decision = s.repo.movies.acquisition(acquisition.id)?.decision_json;
-      if (decision && JSON.parse(decision).selection?.offerKey === null)
-        throw new Error("Process died after no-upgrade decision");
-    } };
-    await expect(acquireMovie(context, job, s.fixture.services)).rejects.toThrow("Process died");
+    await interruptAfterSelection(s, acquisition.id, job.id);
+    expect(JSON.parse(s.repo.movies.acquisition(acquisition.id)!.decision_json!).selection.offerKey).toBeNull();
     const report = s.report(old.source.id);
     expect(report.replacements[0]).toMatchObject({ acquisitionId: acquisition.id, shared: true });
     await s.run(job.id);

@@ -15,7 +15,6 @@ import { defaultSettings } from "../../src/settings";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 import { registerBookDownload } from "../../src/media/book-torrents";
 import { runWorker } from "../../src/worker";
-import { downloadPollDecision } from "../../src/media/download-lifecycle";
 import { processAcquireJob } from "../fixtures/acquisition-plans";
 import { processDownloadJob } from "../fixtures/acquisition-plans";
 import { processImportJob } from "../fixtures/acquisition-plans";
@@ -694,79 +693,5 @@ describe("worker stalled torrent recovery", () => {
       globalThis.fetch = originalFetch;
       db.close();
     }
-  });
-});
-
-describe("download ETA polling", () => {
-  test("uses fast poll near completion", () => {
-    const { pollMs } = downloadPollDecision(
-      {
-        ref: { clientId: "fixture", nativeId: "a".repeat(40) },
-        location: { rootId: "books", relativePath: "a".repeat(40) },
-        observedAt: "2026-11-06T00:00:00.000Z",
-        state: "downloading",
-        complete: false,
-        bytesDone: 90,
-        sizeBytes: 100,
-        downloadBytesPerSecond: 1,
-        message: null
-      },
-      5000
-    );
-    expect(pollMs).toBe(500);
-  });
-
-  test("uses medium poll for mid ETA window", () => {
-    const { pollMs } = downloadPollDecision(
-      {
-        ref: { clientId: "fixture", nativeId: "a".repeat(40) },
-        location: { rootId: "books", relativePath: "a".repeat(40) },
-        observedAt: "2026-11-06T00:00:00.000Z",
-        state: "downloading",
-        complete: false,
-        bytesDone: 0,
-        sizeBytes: 500,
-        downloadBytesPerSecond: 5,
-        message: null
-      },
-      5000
-    );
-    expect(pollMs).toBe(2000);
-  });
-
-  test("falls back to configured poll when rate is unavailable", () => {
-    const { pollMs } = downloadPollDecision(
-      {
-        ref: { clientId: "fixture", nativeId: "a".repeat(40) },
-        location: { rootId: "books", relativePath: "a".repeat(40) },
-        observedAt: "2026-11-06T00:00:00.000Z",
-        state: "downloading",
-        complete: false,
-        bytesDone: 50,
-        sizeBytes: 100,
-        downloadBytesPerSecond: 0,
-        message: null
-      },
-      5000
-    );
-    expect(pollMs).toBe(5000);
-  });
-
-  test("derives left bytes when not provided", () => {
-    const { pollMs } = downloadPollDecision(
-      {
-        ref: { clientId: "fixture", nativeId: "a".repeat(40) },
-        location: { rootId: "books", relativePath: "a".repeat(40) },
-        observedAt: "2026-11-06T00:00:00.000Z",
-        state: "downloading",
-        complete: false,
-        bytesDone: 960,
-        sizeBytes: 1000,
-        downloadBytesPerSecond: 2,
-        message: null
-      },
-      5000
-    );
-    expect(pollMs).toBe(500);
   });
 });

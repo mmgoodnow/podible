@@ -59,19 +59,19 @@ export function recoveryProbes<T>(episodes: T[]) {
 }
 
 function registrationIdentity(ctx: Pick<WorkerContext,"repo"|"getSettings">, services: TvServices, requestId: number,
-  target: { id: number; entry_id: number }, promotion: { fingerprint: string } | null, checkpointed: boolean) {
+  target: { id: number; entry_id: number }, promotion: { fingerprint: string } | null) {
   const configuration = () => {
     const current = ctx.getSettings();
     return createHash("sha256").update(JSON.stringify([
       current.tv, current.movies.plexUrl, services.client.id,
       ...(promotion ? [current.movies.plexToken, current.movies.tmdbAccessToken] : []),
-      ...(checkpointed && promotion ? [promotion.fingerprint] : []),
+      ...(promotion ? [promotion.fingerprint] : []),
     ])).digest("hex");
   };
   const scope = () => createHash("sha256").update(JSON.stringify([
     configuration(), requestId, target.entry_id, ctx.repo.tv.target(target.id)?.policy_json,
   ])).digest("hex");
-  return { configuration, scope };
+  return scope;
 }
 
 export function assertTvRegistration(ctx: Pick<WorkerContext,"repo"|"getSettings">, services: TvServices,
@@ -81,13 +81,13 @@ export function assertTvRegistration(ctx: Pick<WorkerContext,"repo"|"getSettings
   if (!acquisition?.request_id || !target) throw new Error("Missing TV registration");
   const intake = tvIntakeSchema.parse(JSON.parse(acquisition.decision_json ?? "{}"));
   const promotion = intake.seasonPromotion === undefined ? null : tvSeasonPromotionSchema.parse(intake.seasonPromotion);
-  const { configuration, scope } = registrationIdentity(ctx,services,acquisition.request_id,target,promotion,true);
-  if (pin.configuration !== scope() && pin.configuration !== configuration())
+  const scope = registrationIdentity(ctx,services,acquisition.request_id,target,promotion);
+  if (pin.configuration !== scope())
     throw new Error("TV configuration changed during registration");
 }
 
 export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvServices,
-  inspections?: TvInspectionStore) {
+  inspections: TvInspectionStore) {
   const repo = ctx.repo.tv;
   const settings = ctx.getSettings();
   const configuredRoots = () => tvRoots(settings.tv.managedRoot, settings.tv.plexViewPath);
@@ -128,17 +128,16 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
       JSON.stringify(intake.batchEpisodeIds) !== JSON.stringify(promotion.episodeIds)))
     throw new Error("Invalid feed season promotion intent");
   const roots = configuredRoots();
-  const { configuration, scope } = registrationIdentity(ctx,services,requestId,target,promotion,!!inspections);
+  const scope = registrationIdentity(ctx,services,requestId,target,promotion);
 
-  const resumeInspection = inspections?.resume;
-  const pending = inspections?.attachment;
-  const adding = inspections?.adding;
+  const resumeInspection = inspections.resume;
+  const pending = inspections.attachment;
+  const adding = inspections.adding;
   const resumed = resumeInspection ?? pending ?? adding;
   const verifying = pendingProjection(ctx);
   // A sibling batch increments the series revision when it publishes. Pin
   // policy and request identity, then recheck the exact episodes below.
-  const legacy = (resumed?.configuration ?? verifying?.promotion ?? verifying?.configuration) === configuration();
-  const expected = verifying?.promotion ?? (legacy ? configuration() : scope());
+  const expected = verifying?.promotion ?? scope();
   // A changed approval must reach the promotion guard to undo staged links,
   // but only on the original filesystem and server. Never pin credentials.
   const destination = promotion ? createHash("sha256").update(JSON.stringify([
@@ -150,13 +149,13 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
       verifying.versionId !== recordedVersion))
     throw new Error("Pending TV publication changed identity");
   if (resumed && (resumed.acquisitionId !== acquisition.id || resumed.configuration !== expected ||
-      ((legacy || promotion) && resumed.revision !== target.revision)))
+      (promotion && resumed.revision !== target.revision)))
     throw new Error("TV configuration or request changed while inspecting");
   const active = () => {
     ctx.assertOperationActive?.();
     // Promotion checks intent separately. Scope changes must not prevent view rollback on the original roots.
     if (promotion) return;
-    if ((legacy ? configuration() : scope()) !== expected) throw new Error("TV configuration changed during acquisition");
+    if (scope() !== expected) throw new Error("TV configuration changed during acquisition");
     const retention = ctx.repo.retention.get({ namespace: "tv-target", id: String(target.id) });
     if (retention?.desiredPresence === "evicted") throw new Error("TV target is intentionally evicted");
     const batch = repo.batchDemand(acquisition);
@@ -169,7 +168,7 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
   };
   const promotionAllowed = () => tvSeasonPackPromotionTargets(ctx.repo).has(target.id);
   const promotionScope = () => {
-    if (!promotion || !promotionAllowed() || (legacy ? configuration() : scope()) !== expected) return null;
+    if (!promotion || !promotionAllowed() || scope() !== expected) return null;
     const current = readTvSeasonPromotion(ctx.repo, target.id, requestId, promotion.season);
     return current?.intent.fingerprint === promotion.fingerprint ? current : null;
   };

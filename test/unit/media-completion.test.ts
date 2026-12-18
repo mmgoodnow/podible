@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, setSystemTime, test } from "bun:test";
 import type { TorrentSnapshot } from "../../src/media/torrent-client";
 import { completeAttachment, publishWhenVerified, waitForTorrentCompletion } from "../../src/worker/media-completion";
 import { defaultSettings } from "../../src/settings";
@@ -42,6 +42,10 @@ test("losing the lease while sealing prevents the inspection handoff", async () 
   let active = true;
   await expect(completeAttachment({
     getSettings: defaultSettings,
+    transferWait: {
+      begin: () => undefined,
+      park() { throw new Error("Completed download should not park"); },
+    },
     assertOperationActive() { if (!active) throw new Error("Lost lease"); },
   }, "fixture", {
     ref: base.ref, location: base.location, assertCurrent() {},
@@ -91,7 +95,7 @@ for (const mode of ["poll", "shared"] as const) {
       if (!network.length) throw new Error("Unexpected network probe");
       return network.shift()!;
     } }, {
-      ref: base.ref, location: base.location, stallMs: 10_000, pollMs: 10_000,
+      ref: base.ref, location: base.location, stallMs: 10_000,
       readyForInspection: mode === "shared" ? async () => true : undefined,
       observe: async () => {
         if (!samples.length) throw new Error("Unexpected observation");
@@ -136,7 +140,7 @@ test.each(["stuck", "progress", "offline", "shared", "limit", "offline limit", "
     const result = observeTurns({
       downloadNetworkAvailable: async () => online,
     }, {
-      ref: base.ref, location: base.location, pollMs: 5 * minute,
+      ref: base.ref, location: base.location,
       initialProgress: () => ({ startedAt, progressedAt: startedAt, lastBytes: 0 }),
       observe: async () => ({ ...base, state: "inactive", observedAt: new Date(now).toISOString(),
         bytesDone: scenario === "progress" && starts.length ? 10 : 0 }),
@@ -175,18 +179,56 @@ test("concurrent recovery checks share anonymous requests; either host respondin
   expect(await available()).toBe(false);
 });
 
-test("timer-only Plex checks retry a missing path but never swallow a provider failure", async () => {
-  const input = {section:"1",timing:{plexAttempts:1},failure:"not yet",
+async function plexTurns(ctx: Pick<Parameters<typeof publishWhenVerified>[0], "onPlexChange">,
+  input: Omit<Parameters<typeof publishWhenVerified>[1], "identity" | "inventory">, expectedDelay?: number) {
+  using db = new Database(":memory:");
+  initializeApplication(db);
+  const repo = new BooksRepo(db);
+  const job = repo.createJob({ type: "tv_acquire", payload: { acquisitionId: 1 } });
+  const id = repo.getJobExecution(job.id)!.run_id;
+  const ops = new OperationStore(db, () => {}, () => Date.now());
+  const identity = { acquisitionId: 1, versionId: 2, configuration: "a".repeat(64), items: [3] };
+  const seal = "b".repeat(64);
+  const start = Date.now();
+  async function runTurn() {
+    const claim = ops.claim(job.type, { id, concurrency: 1, leaseMs: 30_000 })!;
+    const turn = await acquisitionTurn(ops, claim, ({publicationWait}) =>
+      publishWhenVerified({ ...ctx, publicationWait }, { ...input, identity, inventory: { seal, read: () => seal } }));
+    ops.advance(claim, () => turn.parked ? turn.next : {to:"done"});
+    return turn.parked;
+  }
+  setSystemTime(start);
+  try {
+    expect(await runTurn()).toBe(expectedDelay !== undefined);
+    if (expectedDelay === undefined) return;
+    const row = ops.get(id)!;
+    expect(row).toMatchObject({ status: "waiting", stage: verificationStage });
+    expect(row.due_ms - start).toBe(expectedDelay);
+    expect(publicationCursor.parse(JSON.parse(row.state_json!))).toMatchObject({
+      v: 2, source: "plex:" + input.section, identity, seal,
+      window: { deadline: start + input.timing!.plexRetryMs! },
+    });
+    setSystemTime(row.due_ms);
+    expect(await runTurn()).toBe(false);
+  } finally {
+    setSystemTime();
+  }
+}
+
+test("durable Plex checks retry a missing path but never swallow a provider failure", async () => {
+  const input = {section:"1",timing:{plexAttempts:2, plexRetryMs:5000},failure:"not yet",
     assertActive() {},isStaged:() => true};
-  await expect(publishWhenVerified({}, {...input,attempt:async () => false})).rejects.toThrow("not yet");
-  await expect(publishWhenVerified({}, {...input,attempt:async () => { throw new Error("offline"); }})).rejects.toThrow("offline");
-  await publishWhenVerified({}, {...input,attempt:async () => true});
+  let reads = 0;
+  await expect(plexTurns({}, {...input,attempt:async () => { reads++; return false; }}, 5000)).rejects.toThrow("not yet");
+  expect(reads).toBe(2);
+  await expect(plexTurns({}, {...input,attempt:async () => { throw new Error("offline"); }})).rejects.toThrow("offline");
+  await plexTurns({}, {...input,attempt:async () => true});
 });
 
 for (const event of [true, false]) test("native publication rechecks the exact path via " + (event ? "early notification" : "timer"), async () => {
   const scans: boolean[] = [];
   let listener: (() => void) | undefined;
-  await publishWhenVerified({ onPlexChange(section, wake) {
+  await plexTurns({ onPlexChange(section, wake) {
     expect(section).toBe("15");
     expect(listener).toBeUndefined();
     listener = wake;
@@ -200,14 +242,14 @@ for (const event of [true, false]) test("native publication rechecks the exact p
       if (event) listener!();
       return scans.length === 2;
     },
-  });
+  }, event ? 0 : 5);
   expect(scans).toEqual([true, false]);
   expect(listener).toBeUndefined();
 });
 
 test("a Plex notification is not a successful verification at the deadline", async () => {
   let removed = false;
-  await expect(publishWhenVerified({ onPlexChange(_section, wake) {
+  await expect(plexTurns({ onPlexChange(_section, wake) {
     wake();
     return () => { removed = true; };
   } }, {
