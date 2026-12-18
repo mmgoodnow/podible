@@ -184,11 +184,22 @@ export class BookAssets {
     return row && edition(row);
   }
 
-  publishPerformance(id:number, policy:string, publisher:EditionPublisher | null) {
+  private notifyEdition(bookId:number, version:string, item:string, label:string) {
+    const book = typedGet(this.db, dbSql.selectFrom("books").select("title").where("id","=",bookId));
+    if (!book) throw new Error("Missing published book");
+    const title = book.title + " (" + label + ")";
+    // The same recording may also be the first ordinary audiobook. Use
+    // one event per version, even if both items were fulfilled together.
+    new NotificationOutbox(this.db,this.beforeWrite).fulfilled(version,
+      { title:"Book available in Podible",message:title },[{item,title}],"Podible");
+  }
+
+  publishPerformance(id:number, policy:string, publisher:EditionPublisher | null, label:string) {
     this.writeManifestation(versions => {
       const edition = this.getManifestation(id);
       if (!edition || !publisher) throw new Error("Missing verified audiobook performance");
-      versions.publishPerformance(edition,policy,publisher);
+      const item = versions.publishPerformance(edition,policy,publisher);
+      if (item) this.notifyEdition(edition.book_id,publisher.version,item,label);
     });
   }
 
@@ -207,11 +218,7 @@ export class BookAssets {
       if (score >= 0 || publication.previous === manifestationId) versions.publish(manifestation,publisher);
       const selected = publication.verify();
       if (publication.previous === undefined && selected === manifestationId && publisher) {
-        const book = typedGet(this.db, dbSql.selectFrom("books").select("title").where("id","=",manifestation.book_id));
-        if (!book) throw new Error("Missing published book");
-        const title = book.title + (manifestation.kind === "audio" ? " (audiobook)" : " (ebook)");
-        new NotificationOutbox(this.db,this.beforeWrite).fulfilled(publisher.version,
-          { title:"Book available in Podible",message:title },[{item:publisher.item,title}],"Podible");
+        this.notifyEdition(manifestation.book_id,publisher.version,publisher.item,manifestation.kind === "audio" ? "audiobook" : "ebook");
       }
     });
   }

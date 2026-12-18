@@ -171,7 +171,10 @@ export async function finalizeAudioEdition(repo: BooksRepo, jobId: number, manif
       const incumbent = repo.assets.editions(selected.request.bookId).audio;
       repo.assets.setManifestationPreference(manifestationId, incumbent ? -1 : 0, incumbent ? null : selected.publisher);
       const {spec,edition} = selected.request;
-      if (spec) repo.assets.publishPerformance(manifestationId,policy(edition,spec),selected.publisher);
+      if (spec) {
+        const label = [audioEditionLabels[edition],spec.language,spec.narrator].filter(Boolean).join(", ");
+        repo.assets.publishPerformance(manifestationId,policy(edition,spec),selected.publisher,label);
+      }
       selected.candidate.ready = true;
       repo.setJsonState(requestKey(jobId), selected.request);
     },

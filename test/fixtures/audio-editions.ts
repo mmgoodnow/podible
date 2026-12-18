@@ -101,6 +101,6 @@ export async function fixture(reply: (prompt: string) => unknown, options: { sta
   const status = async (edition: AudioEdition) => (await caller.book.audioEditionRequests(params)).requests.find((entry) => entry.edition === edition)!;
   const queue = (edition: AudioEdition) => caller.book.requestAudioEdition({ ...params, edition });
   const playback = async () => (await caller.library.get(params)).book.playback;
-  return { db, repo, book, caller, anonymous, params, status, queue, playback, complete, until, prompts, torrentClient, torrents,
+  return { db, repo, reader, book, caller, anonymous, params, status, queue, playback, complete, until, prompts, torrentClient, torrents,
     async close() { await runtime.stop(); torznab.stop(); db.close(); await rm(root, { recursive: true, force: true }); } };
 }

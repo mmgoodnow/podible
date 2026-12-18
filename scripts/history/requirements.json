@@ -465,7 +465,8 @@
       "integration/notifications.test.ts#TV notices match exact episode membership, keep remaining watches, and never enqueue work"
     ],
     "proof": [
-      "acceptance/fulfillment.test.ts#first availability and a separate 4K request notify once, upgrades and dry runs stay silent"
+      "acceptance/fulfillment.test.ts#first availability and a separate 4K request notify once, upgrades and dry runs stay silent",
+      "acceptance/performances.test.ts#two languages and performances stay independently playable without substituting the narrator"
     ]
   },
   {

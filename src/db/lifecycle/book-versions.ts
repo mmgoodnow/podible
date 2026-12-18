@@ -77,7 +77,9 @@ export class BookVersions {
       SELECT DISTINCT acquisition_id AS id FROM lifecycle_file_sources WHERE version_id=? AND item_id=?
     `).all(version,from)) attempts.cover(id,[to],"evidence");
     this.store.share(version,from,to);
+    const previous = this.db.query("SELECT 1 FROM lifecycle_publications WHERE item_id=? AND status='active'").get(to);
     this.store.publish(to,version,publisher.acquisition);
+    return previous ? null : to;
   }
 
   sourceChanged(item: Item, releaseId: number, failed: boolean) {
