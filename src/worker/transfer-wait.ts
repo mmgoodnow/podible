@@ -89,17 +89,16 @@ export type InspectionProgress<I> = {
 };
 
 export function inspectionProgress<I>(ops: OperationStore, claim: Claim, schema: z.ZodType<I>): InspectionProgress<I> {
-  let inspecting = claim.stage === "inspect";
-  let resume = inspecting ? schema.parse(JSON.parse(claim.state_json ?? "null")) : undefined;
+  let resume = claim.stage === "inspect" ? schema.parse(JSON.parse(claim.state_json ?? "null")) : undefined;
   return {
     get resume() { return resume; },
     save(value) {
       ops.checkpoint(claim, z.json().parse(schema.parse(value)), "inspect");
-      inspecting = true;
     },
     clear(nextStage) {
-      if (inspecting) ops.checkpoint(claim, null, nextStage);
-      inspecting = false;
+      const current = ops.get(claim.id)?.stage;
+      if (current === "inspect" || current === "attached" || current === stage)
+        ops.checkpoint(claim, null, nextStage);
       resume = undefined;
     },
   };
@@ -113,10 +112,17 @@ export function acquisitionProgress<R, A, I>(ops: OperationStore, claim: Claim, 
   let attachment = claim.stage === "attached" ? schemas.attachment.parse(saved)
     : claim.stage === stage ? schemas.attachment.parse(transferAttachment(claim)) : undefined;
   if (attachment !== undefined) waits.carry(z.json().parse(attachment));
+  const inspection = inspectionProgress(ops,claim,schemas.inspection);
   return {
     adding: claim.stage === "adding" ? schemas.registration.parse(saved) : undefined,
     get attachment() { return attachment; },
-    ...inspectionProgress(ops, claim, schemas.inspection),
+    get resume() { return inspection.resume; },
+    save:inspection.save,
+    clear(nextStage:string) {
+      inspection.clear(nextStage);
+      attachment = undefined;
+      waits.carry(null);
+    },
     beforeAdd(value: R) {
       ops.checkpoint(claim, z.json().parse(schemas.registration.parse(value)), "adding");
     },

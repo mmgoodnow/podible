@@ -21,6 +21,7 @@ import { torrentSql } from "../../../src/db/lifecycle/transfers";
 import { bookReleaseRows } from "../../../src/db/lifecycle/book-attempts";
 import { dbSql } from "../../../src/db/typed";
 import { markInstalled } from "../../../src/db/lifecycle/installation";
+import { migrateMovieCheckpoints } from "../../../src/db/operations";
 import { importSourcePairs, importDestinations, separateMovieRequests, mergeEvictions } from "../../../scripts/prepare-multipart";
 import { videoHistory } from "../../../src/db/lifecycle/video-attempts";
 import { bookEdges, sharedVideoTransfers } from "../../../src/db/lifecycle/transfer-links";
@@ -165,5 +166,6 @@ export function convertApplication(db: Database) {
     stagePendingSingles(db);
     bindActivePublishers(db);
     importDestinations(db);
+    migrateMovieCheckpoints(db);
   });
 }

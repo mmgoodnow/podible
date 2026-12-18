@@ -30,7 +30,7 @@ export const movieImportPlan = z.object({
 });
 
 export const movieInspection = z.strictObject({
-  v: z.literal(1), binding: z.string().length(64), identities: videoFileIdentity.array().min(1),
+  v: z.literal(1), binding: z.string().length(64), transfer:transferIntent, identities: videoFileIdentity.array().min(1),
   probes: z.record(z.string(), videoProbeSchema.nullable()), plan: movieImportPlan.optional(),
 });
 export type MovieInspection = z.infer<typeof movieInspection>;
@@ -57,9 +57,8 @@ const intake = z.object({
   feedOffers: z.array(releaseOfferSchema).optional(),
   publication: publicationIntent.optional(),
   reusedVersionId: id.optional(),
-  transfer: transferIntent.optional(),
-  adding: addIntent.optional(),
-}).refine(row => [row.adding, row.transfer, row.publication, row.reusedVersionId].filter(Boolean).length <= 1)
+
+}).refine(row => [row.publication, row.reusedVersionId].filter(Boolean).length <= 1)
   .refine(row => !row.reusedVersionId || !(row.manualOffer || row.feedOffers))
   .refine(row => !(row.manualOffer && row.feedOffers));
 const outcome = z.object({

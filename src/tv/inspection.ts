@@ -38,6 +38,7 @@ export type TvInspectionStore = {
   adding?: TvRegistration;
   beforeAdd(value: TvRegistration): void;
   clearRegistration(nextStage: string): void;
+  clear(nextStage: string): void;
   bind(value: TvAttachment): void;
   prefill(downloadId: number, state: {localBytes:number} | {prefillDeadline:number}): void;
   save(value: TvInspection): void;

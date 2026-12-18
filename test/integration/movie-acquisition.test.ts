@@ -180,7 +180,8 @@ for (const store of ["converted", "fresh"] as const) {
         } else {
           expect(registration().users).toHaveLength(1);
           expect(repo.movies.downloads(targetId)).toHaveLength(0);
-          expect(JSON.parse(repo.movies.acquisition(original.id)!.decision_json!).adding).toMatchObject({
+          expect(repo.operations.get(run)?.stage).toBe("adding");
+          expect(JSON.parse(repo.operations.get(run)!.state_json!)).toMatchObject({
             jobId: job, acquisitionId: original.id, cache: { infoHash: offer.infoHash },
           });
         }
@@ -560,8 +561,10 @@ test("a movie restart rejects conflicting transfer keys before recording a rejec
     const job = acquisition.job_id!;
     expect(await operationDispatcher(s.context)()).toBe(true);
     const decision = JSON.parse(s.repo.movies.acquisition(acquisition.id)!.decision_json!);
-    expect(decision.transfer.offer.key).toBe(healthy.key);
-    expect(decision.transfer.selection.offerKey).toBe(healthy.key);
+    const operation = s.repo.operations.get(s.repo.getJobExecution(job)!.run_id!)!;
+    const subscription = JSON.parse(operation.state_json!);
+    expect(subscription.attachment.offer.key).toBe(healthy.key);
+    expect(subscription.attachment.selection.offerKey).toBe(healthy.key);
     const [bound] = s.repo.movies.downloads(s.request.targetId, acquisition.id);
     expect(healthy.infoHash).toBe(bound!.native_id);
     expect(decision.transfer.downloadId).toBe(bound!.id);
@@ -576,8 +579,8 @@ test("a movie restart rejects conflicting transfer keys before recording a rejec
     s.repo.releaseHealth.recordConfirmedNuke({ reportId: crypto.randomUUID(), sourceTorrentId: other.id, reason: "Bad release" }, admin.id);
     expect(s.repo.releaseHealth.isOfferBlocked(healthy)).toBe(false);
     expect(s.repo.releaseHealth.isOfferBlocked({key:unrelated.key,infoHash:healthy.infoHash})).toBe(true);
-    decision.transfer.offer.key = decision.transfer.selection.offerKey = unrelated.key;
-    s.repo.movies.decision(acquisition.id, decision);
+    subscription.attachment.offer.key = subscription.attachment.selection.offerKey = unrelated.key;
+    s.db.run("UPDATE operations SET state_json=? WHERE id=?",[JSON.stringify(subscription),operation.id]);
     s.fixture.addOffer("replacement", 1280);
     expect(s.repo.operations.signalTransfers("torrent:" + healthy.infoHash)).toBe(1);
 
@@ -601,7 +604,10 @@ test("movie restart consumes an absent add rejected for capacity before searchin
     const { client, search } = services;
     const { ensureAdded, inspect } = client;
     const acquisition = s.enqueue(), job = acquisition.job_id!;
-    const pin = () => JSON.parse(s.repo.movies.acquisition(acquisition.id)!.decision_json!).adding;
+    const pin = () => {
+      const operation = s.repo.operations.get(s.repo.getJobExecution(job)!.run_id)!;
+      return operation.stage === "adding" ? JSON.parse(operation.state_json!) : undefined;
+    };
     client.ensureAdded = async () => { throw new Error("Unknown movie add outcome"); };
     await expect(operationDispatcher(s.context)()).rejects.toThrow("Unknown movie add outcome");
     expect(pin().cache.infoHash).toBe(first.infoHash);
@@ -612,8 +618,8 @@ test("movie restart consumes an absent add rejected for capacity before searchin
     const disk = await fs.statfs(s.root, { bigint: true });
     const space = spyOn(fs, "statfs").mockResolvedValue({ ...disk, blocks:1n, bavail: 0n });
     try {
-      s.db.exec(`CREATE TEMP TRIGGER fail_clear BEFORE UPDATE OF decision_json ON lifecycle_acquisitions
-        WHEN OLD.decision_json -> '$.adding' IS NOT NULL AND NEW.decision_json -> '$.adding' IS NULL
+      s.db.exec(`CREATE TEMP TRIGGER fail_clear BEFORE UPDATE OF stage ON operations
+        WHEN OLD.stage='adding' AND NEW.stage!='adding'
         BEGIN SELECT RAISE(ABORT, 'Cannot clear movie pin'); END`);
       s.repo.retryJob(job);
       await expect(operationDispatcher(s.context)()).rejects.toThrow("Cannot clear movie pin");
@@ -882,6 +888,30 @@ test("a new automatic search excludes prior movie transfers even under another l
     await acquireMovie(s.context,s.repo.getJob(s.enqueue().job_id!)!,services);
     expect(stats.snatches).toBe(2);
     expect(stats.quiesces).toBe(0);
+    expect(s.repo.movies.target(s.request.targetId)!.active_version_id).not.toBeNull();
+  } finally { await s.close(); }
+});
+
+test("a restart during replacement search never re-enters the rejected download", async () => {
+  const s = await setup();
+  try {
+    s.fixture.addOffer("stalled",1920,true);
+    s.fixture.addOffer("working",1280);
+    const {services} = s.fixture;
+    const job = s.enqueue().job_id!;
+    const operation = s.repo.getJobExecution(job)!.run_id;
+    s.db.exec(`CREATE TEMP TRIGGER interrupt_replacement BEFORE INSERT ON lifecycle_events
+      WHEN NEW.event='candidate-selected' AND EXISTS (SELECT 1 FROM lifecycle_events WHERE event='candidate-rejected')
+      BEGIN SELECT RAISE(ABORT, 'Stopped during replacement search'); END`);
+    await expect(acquireMovie(s.context,s.repo.getJob(job)!,services)).rejects.toThrow("Stopped during replacement search");
+    const failed = s.repo.operations.get(operation)!;
+    expect(failed.stage).toBe("acquire");
+    expect(JSON.parse(failed.state_json ?? "null")).toBeNull();
+    s.db.exec("DROP TRIGGER interrupt_replacement");
+    s.repo.retryJob(job);
+    await acquireMovie(s.context,s.repo.getJob(job)!,services);
+    expect(s.fixture.stats.snatches).toBe(2);
+    expect(s.fixture.stats.quiesces).toBe(1);
     expect(s.repo.movies.target(s.request.targetId)!.active_version_id).not.toBeNull();
   } finally { await s.close(); }
 });

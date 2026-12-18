@@ -1,17 +1,15 @@
 import { movieSelection, tvSelection } from "./video-selection";
-import { movieTransfer, tvTransfer } from "./video-transfer";
+import { movieTransfer, tvTransfer, type MovieProgress } from "./video-transfer";
 import { movieImport, tvImport } from "./video-import";
 import { moviePublication, tvPublication } from "./publish-versions";
 import { prepared, type Checkpoints, type Evidence, type MediaAdapter } from "@podible/engine/acquisition";
 import { restoreDownload } from "./attach-download";
 import { admission } from "./selection";
 import { type WorkerContext } from "./context";
-import type { InspectionProgress } from "./transfer-wait";
 import type { JobRow } from "../app-types";
 import { fingerprint } from "../media/ranking";
 import { prepareMovie, type MovieRun } from "../movies/acquisition-input";
 import type { MovieServices } from "../movies/operations";
-import type { MovieInspection } from "../movies/acquisition-state";
 import { prepareTv, type TvRun } from "../tv/acquisition-input";
 import type { TvInspectionStore } from "../tv/inspection";
 import { configuredTvServices, type TvServices } from "../tv/runtime";
@@ -36,7 +34,7 @@ function videoPlan<A,R,D,S,I,V>(run: MovieRun | TvRun, ports:MediaAdapter<A,R,D,
   inspection?:Checkpoints<A,R,D,S>["inspection"];
   resumeInspection?(attachment:Attachment):S;
   clear():void;
-  rejected?():void;
+  progress: Pick<MovieProgress,"clear" | "clearRegistration">;
   fixed?:boolean;
   stop?():void;
 }) {
@@ -68,9 +66,12 @@ function videoPlan<A,R,D,S,I,V>(run: MovieRun | TvRun, ports:MediaAdapter<A,R,D,
   return prepared({...ports,checkpoints,recovery:{
     transaction: decide => ctx.repo.transaction(decide),
     substitution: state.fixed ? "fixed" : "allowed",
-    clearAbsentRegistration: state.clear,
+    clearAbsentRegistration() {
+      state.clear();
+      state.progress.clearRegistration("acquire");
+    },
     record(rejection,action) {
-      state.rejected?.();
+      state.progress.clear("acquire");
       const committed = history.record(rejection,action);
       if (committed === "stop") state.stop?.();
       return committed;
@@ -79,13 +80,14 @@ function videoPlan<A,R,D,S,I,V>(run: MovieRun | TvRun, ports:MediaAdapter<A,R,D,
 }
 
 
-export async function movieInputs(ctx:WorkerContext, job:JobRow, services:MovieServices, inspections:InspectionProgress<MovieInspection>) {
+export async function movieInputs(ctx:WorkerContext, job:JobRow, services:MovieServices, inspections:MovieProgress) {
   const run = await prepareMovie(ctx,job,services);
   if (!run) return null;
-  const {repo,acquisition,target,configuration,active,pinned,current,emit} = run;
+  const {repo,acquisition,target,configuration,active,current,emit} = run;
   const {select,canReplace,discovery,exhausted} = movieSelection(run);
-  const {layout,attach,download} = movieTransfer(run,canReplace);
-  const {adding,transfer:pending} = pinned;
+  const {layout,attach,download} = movieTransfer(run,canReplace,inspections);
+  const pending = inspections.resume?.transfer ?? inspections.attachment;
+  const {adding} = inspections;
   if (inspections.resume && (!pending || fingerprint(pending) !== inspections.resume.binding))
     throw Error("Movie inspection binding changed");
   function restore(attachment:Attachment) {
@@ -114,9 +116,8 @@ export async function movieInputs(ctx:WorkerContext, job:JobRow, services:MovieS
     clear() {
       if (!adding || repo.acquisition(acquisition.id)?.decision_json !== acquisition.decision_json)
         throw Error("Movie registration changed during reconciliation");
-      repo.decision(acquisition.id,{...run.manual,attempt:adding.attempt,selection:adding.selection});
     },
-    rejected:() => inspections.clear("acquire"),
+    progress:inspections,
     stop() {
       emit("manual-rejected",current ? "retained" : "blocked",
         "The selected release couldn't be used. Choose another release to try again.");
@@ -143,7 +144,7 @@ export async function tvInputs(ctx: WorkerContext, job: JobRow, services: TvServ
     discovery,select,exhausted,attach,download,inspect:(input:Source) => inspect(input,input.inspection),
     claim,...tvPublication(run,choices.readRanking),
   },{
-    layout, adding,
+    layout, adding, progress:inspections,
     register(plan) {
       if (!adding) throw Error("Missing TV registration");
       return {...adding,kind:"new" as const,plan};
@@ -180,7 +181,6 @@ export async function tvInputs(ctx: WorkerContext, job: JobRow, services: TvServ
     },
     clear() {
       if (!adding || inspections.adding !== adding) throw Error("TV registration changed during reconciliation");
-      inspections.clearRegistration("acquire");
     },
   });
 }

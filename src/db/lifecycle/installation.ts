@@ -4,12 +4,13 @@ import { InventoryStore, migrateDecisions } from "@podible/lifecycle/store";
 import { migrateEvictions } from "./evictions";
 import { installCatalogSuspensions } from "./catalog";
 import { installHandoffs } from "./job-links";
+import { migrateMovieCheckpoints } from "../operations";
 
 import { installTestDemands } from "@podible/lifecycle/test-demands";
 
 import { migrateRegistrationJournal } from "@podible/lifecycle/registration";
 
-export const revision = 43;
+export const revision = 44;
 
 export function upgradeInventory(db: Database, prior: number) {
   if (!db.inTransaction) throw new Error("Inventory upgrade requires a transaction");
@@ -18,13 +19,14 @@ export function upgradeInventory(db: Database, prior: number) {
     InventoryStore.migrateCustody(db);
     migrateEvictions(db);
   }
+  migrateMovieCheckpoints(db);
   if (prior < 40) {
     installCheckpoints(db);
     migrateCheckpoints(db);
   }
   if (prior < 41) InventoryStore.migrateLayouts(db);
   if (prior < 42) installTestDemands(db);
-  migrateRegistrationJournal(db);
+  if (prior < 43) migrateRegistrationJournal(db);
   if (db.query("PRAGMA foreign_key_check").get()) throw new Error("Broken inventory reference");
 }
 

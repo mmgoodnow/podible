@@ -5,7 +5,6 @@ import { assertPositiveInt } from "./positive-id";
 import { dbSql, typedGet } from "./typed";
 import { ensureJob, linkJob } from "./job-records";
 import { operationId, operationJobs } from "./operation-jobs";
-import { z } from "zod";
 import { handoff, pendingRegistration } from "./lifecycle/job-links";
 import { AcquisitionParts } from "./lifecycle/parts";
 import { assignDestination, splitDestination } from "./lifecycle/writer-destinations";
@@ -364,12 +363,8 @@ export class JobStore {
       const registration = jobPolicy[job.type].registration;
       if (!current || current.kind !== job.type || !registration) throw new Error("Invalid acquisition operation");
       if (current.stage === "settle-add") return;
-      const attempt = registration === "decision" ? this.db.query<{decision_json:string|null},[string]>(
-        "SELECT decision_json FROM lifecycle_acquisitions WHERE id=?").get(this.boundAcquisition(job)) : null;
-      if (registration === "decision" && !attempt) throw new Error("Missing acquisition decision record");
-      const pending = pendingRegistration(job.type,current.stage,attempt?.decision_json,current.state_json);
-      if (pending) {
-        ops.redirect(current.id,current.stage,"settle-add",pending.add === undefined ? undefined : z.json().parse(pending.add));
+      if (pendingRegistration(job.type,current.stage,current.state_json)) {
+        ops.redirect(current.id,current.stage,"settle-add");
       } else if (job.status !== "failed") this.markJobCancelled(jobId);
     });
   }

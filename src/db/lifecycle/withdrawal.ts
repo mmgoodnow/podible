@@ -26,7 +26,7 @@ export function applyWithdrawal(db: Database, jobs: Pick<JobStore,"resumeWriters
     const binding = service.ownership;
     if ("cooperative" in binding) return { control: "cooperative", ...binding.cooperative(attempt) };
     const rows = db.query<WriterEvidence & { id:number; payload_json:string|null; reason:string; dedupe_key:string|null },[string]>(`
-      SELECT j.id,j.payload_json,j.dedupe_key,a.reason,a.decision_json,${writerFields(db)} FROM jobs j
+      SELECT j.id,j.payload_json,j.dedupe_key,a.reason,${writerFields(db)} FROM jobs j
       JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id AND a.status='open' ${executionJoin}
       WHERE j.acquisition_id=? LIMIT 2`).all(attempt);
     const row = rows[0];

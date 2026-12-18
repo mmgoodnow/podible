@@ -6,13 +6,13 @@ import { configuredMovieServices } from "../movies/runtime";
 import { matchMovieFeed } from "../movies/feed";
 import { matchBookFeed } from "./book-feeds";
 import { matchTvFeed } from "../tv/feed";
-import { addIntent, movieInspection } from "../movies/acquisition-state";
+import { addIntent, movieInspection, transferIntent } from "../movies/acquisition-state";
 import { movieConfigurationIdentity } from "../movies/acquisition-input";
 import { inspectionSchema, tvAttachment, tvRegistration, type TvInspectionStore } from "../tv/inspection";
 import { configuredTvServices } from "../tv/runtime";
 import { assertTvRegistration } from "../tv/acquisition-input";
 import { withdrawnRegistration } from "./settle-add";
-import { acquisitionProgress, inspectionProgress } from "./transfer-wait";
+import { acquisitionProgress } from "./transfer-wait";
 import { acquisitionPlan, advanceAcquisition, type AcquisitionAdapter } from "./acquisition-operation";
 import { bookAcquisition, bookWriter } from "./book-operation";
 import { itemAcquisition } from "./item-operation";
@@ -44,10 +44,10 @@ const movie: AcquisitionAdapter = {
       },
     });
   },
-  prepare({ctx,job,claim}) {
+  prepare({ctx,job,claim},waits) {
     return {load: () => movieInputs(ctx,job,
       ctx.movieServices ?? configuredMovieServices(ctx.getSettings(),ctx.modelProvider,ctx.repo),
-      inspectionProgress(ctx.repo.operations,claim,movieInspection))};
+      acquisitionProgress(ctx.repo.operations,claim,waits,{registration:addIntent,attachment:transferIntent,inspection:movieInspection}))};
   },
 };
 
@@ -69,6 +69,8 @@ function television(afterBatch?: TvInspectionStore["afterBatch"]): AcquisitionAd
       });
       return {load: () => tvInputs(ctx,job,ctx.tvServices,{
         ...progress,
+        get resume() { return progress.resume; },
+        get attachment() { return progress.attachment; },
         prefill(downloadId,state) {
           const attachment = progress.attachment;
           if (!attachment || attachment.downloadId !== downloadId || attachment.shared)

@@ -11,6 +11,7 @@ import { dbSql, typedAll, typedGet, typedRun } from "./typed";
 import { immediateTransaction, type SyncTransactionCallback } from "../db-transaction";
 import { syncDiscovery, withdrawnAtFailure } from "./lifecycle/discovery";
 import { verificationStage, publicationCursor } from "../media/publication-cursor";
+import { AttemptStore } from "@podible/lifecycle/store";
 
 export type { Claim, IndependentWork, Transition } from "@podible/operations/store";
 export const metricsId = "periodic:transfer-metrics";
@@ -29,6 +30,37 @@ const policy: OperationPolicy = {
   },
   LostLease,
 };
+
+// Translate the previous worker's movie checkpoint once, without changing
+// its lease, attempts, deadlines or ability to retry a failed operation.
+export function migrateMovieCheckpoints(db:Database) {
+  if (!db.inTransaction) throw new Error("Movie checkpoint migration requires a transaction");
+  const attempts = new AttemptStore(db);
+  for (const row of db.query<{id:string;decision_json:string;run:string|null;stage:string;state_json:string|null;job:number},[]>(
+    `SELECT a.id,a.decision_json,o.id AS run,o.stage,o.state_json,j.id AS job FROM lifecycle_acquisitions a
+      LEFT JOIN jobs j ON j.acquisition_id=a.id AND j.type='movie_acquire'
+      LEFT JOIN job_executions e ON e.job_id=j.id
+      LEFT JOIN operations o ON o.id=e.run_id AND o.kind=j.type
+      WHERE a.id GLOB 'movie:*' AND a.status='open' AND json_valid(a.decision_json)`).all()) {
+    const {adding,transfer,...rest} = JSON.parse(row.decision_json);
+    const receipt = adding ?? transfer;
+    if (!receipt && !(rest.publication && row.stage === "observe-transfer")) continue;
+    if (!row.run || (adding && transfer) || (receipt && (receipt.jobId !== row.job || "movie:"+receipt.acquisitionId !== row.id)))
+      throw new Error("Finish pending movie registrations with the previous worker before upgrading");
+    let stage = adding ? "adding" : transfer ? "attached" : "acquire";
+    let state = receipt ?? null;
+    if (transfer && (row.stage === "inspect" || row.stage === "observe-transfer")) {
+      const prior = JSON.parse(row.state_json ?? "null");
+      if (row.stage === "inspect" || prior?.v === 2) {
+        stage = row.stage;
+        state = {...prior,[stage === "inspect" ? "transfer" : "attachment"]:transfer};
+      }
+    }
+    if (transfer) rest.transfer = {downloadId:transfer.downloadId};
+    attempts.saveDecision(row.id,JSON.stringify(rest));
+    db.run("UPDATE operations SET stage=?,state_json=? WHERE id=?",[stage,JSON.stringify(state),row.run]);
+  }
+}
 
 function wakeQuery(now: number) {
   return dbSql.updateTable("operations").set(eb => ({

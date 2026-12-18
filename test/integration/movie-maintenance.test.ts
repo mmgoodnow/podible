@@ -282,10 +282,17 @@ test.each(["lost acknowledgement", "changed cache", "resume", "withdrawn", "chan
         await expect(run(repo,jobId)).rejects.toThrow("Interrupted");
         const saved = JSON.parse(repo.movies.acquisition(acquisition.id)!.decision_json!);
         if (duringAdd) {
-          expect(saved.adding.cache.infoHash).toBe([...fixture.downloads.keys()][0]);
-          expect(JSON.stringify(saved.adding)).not.toContain("fixture.invalid");
+          const operation = repo.operations.get(repo.getJobExecution(jobId)!.run_id)!;
+          expect(operation.stage).toBe("adding");
+          expect(JSON.parse(operation.state_json!).cache.infoHash).toBe([...fixture.downloads.keys()][0]);
+          expect(operation.state_json).not.toContain("fixture.invalid");
+          expect(saved.adding).toBeUndefined();
           expect(repo.movies.downloads(targetId)).toHaveLength(0);
-        } else expect(saved.transfer.offer).toEqual({ key: "selected", title: "A Fixture Film selected" });
+        } else {
+          const operation = repo.operations.get(repo.getJobExecution(jobId)!.run_id)!;
+          expect(operation.stage).toBe("observe-transfer");
+          expect(JSON.parse(operation.state_json!).attachment.offer).toEqual({ key: "selected", title: "A Fixture Film selected" });
+        }
         expect(stats.snatches).toBe(1);
       }
       services.client.ensureAdded = ensure;
@@ -366,9 +373,8 @@ test.each(["resume", "replace", "replace during review", "change transfer"])(
         await expect(tick()).rejects.toThrow("Interrupted before adoption");
         expect(repo.operations.get(repo.getJobExecution(jobId)!.run_id)?.stage).toBe("inspect");
         if (scenario === "change transfer") {
-          const decision = JSON.parse(repo.movies.acquisition(attempt.id)!.decision_json!);
-          decision.transfer.fileId = crypto.randomUUID();
-          repo.movies.decision(attempt.id,decision);
+          db.run("UPDATE operations SET state_json=json_set(state_json,'$.transfer.fileId',?) WHERE id=?",
+            [crypto.randomUUID(),repo.getJobExecution(jobId)!.run_id]);
         }
       }
       if (scenario === "replace") await replace();

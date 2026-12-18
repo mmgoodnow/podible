@@ -59,6 +59,20 @@ test("first boot and offline conversion install identical application objects an
   expect(worker.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[revision]]);
 });
 
+test.each([{adding:{attempt:0}}, {transfer:{metadata:{}}}])("old movie effects cannot be forgotten at upgrade: %j", decision => {
+  using f = fixture();
+  {
+    using db = openDatabase(f.file);
+    db.exec("UPDATE lifecycle_installation SET revision=43");
+    db.run(`INSERT INTO lifecycle_acquisitions(id,reason,status,created_at,decision_json)
+      VALUES('movie:1','initial','open','now',?)`,[JSON.stringify(decision)]);
+  }
+  expect(() => openDatabase(f.file)).toThrow("Finish pending movie registrations");
+  using original = new Database(f.file);
+  expect(original.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[43]]);
+  expect(original.query("SELECT decision_json FROM lifecycle_acquisitions").values()).toEqual([[JSON.stringify(decision)]]);
+});
+
 test("upgrade preserves an interrupted removal and refuses a contradictory binding", () => {
   using f = fixture();
   const operationId = crypto.randomUUID(), id = crypto.randomUUID(), at = new Date().toISOString();

@@ -1,7 +1,7 @@
 type Resource = "none" | "exclusive" | "stewardship" | "metrics" | "reuse" | "tv" | "movie" | "book" | "release" | "chapters" | "work";
 type Options = {
   resume?: readonly string[];
-  registration?: "decision" | "parts" | { stage: string };
+  registration?: "parts" | { stage: string };
   exclusive?: boolean;
   periodic?: readonly string[];
   expireRoutineSuccess?: boolean;
@@ -22,7 +22,8 @@ function job<M extends "handler" | "machine" | "maintenance">(
   return { mode, stage, ...capacity, resource, ...options, attempts: options.attempts ?? 5 };
 }
 
-const video = { activity: "acquisition", completionEvents: true, refreshLibrary: true } as const;
+const video = { registration:{stage:"adding"}, resume:["wait-provider","attached","observe-transfer","inspect","verify-publication"],
+  activity: "acquisition", completionEvents: true, refreshLibrary: true } as const;
 
 // Data only: importing the API inventory must not load worker integrations.
 // The dispatcher supplies exactly one handler for every key.
@@ -30,9 +31,8 @@ const video = { activity: "acquisition", completionEvents: true, refreshLibrary:
 export const jobPolicy = {
   item_lifecycle: job("machine", "discover", writers, "work",
     { registration:{stage:"register"}, resume: ["observe","observe-transfer","verify","verify-publication","retire"], completionEvents:true, refreshLibrary: true }),
-  movie_acquire: job("machine", "acquire", writers, "movie", { ...video, registration:"decision", resume: ["wait-provider", "observe-transfer", "inspect", "verify-publication"] }),
-  tv_acquire: job("machine", "acquire", writers, "tv", { ...video, registration:{stage:"adding"},
-    resume: ["wait-provider", "attached", "observe-transfer", "inspect", "verify-publication"] }),
+  movie_acquire: job("machine", "acquire", writers, "movie", video),
+  tv_acquire: job("machine", "acquire", writers, "tv", video),
   acquire: job("machine", "select", writers, "book", { registration:"parts", resume: ["wait-provider"], activity: "acquisition" }),
   download: job("machine", "download", writers, "release", { resume: ["observe-transfer", "inspect"], activity: "download", completionEvents: true, refreshLibrary: true }),
   import: job("machine", "import", writers, "release", { activity: "acquisition" }),

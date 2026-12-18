@@ -1,4 +1,5 @@
-import { addIntent, transferIntent } from "../movies/acquisition-state";
+import type { acquisitionProgress } from "./transfer-wait";
+import { addIntent, transferIntent, type MovieInspection } from "../movies/acquisition-state";
 import { randomUUID } from "node:crypto";
 import type { MovieRun } from "../movies/acquisition-input";
 import type { TvRegistration } from "../tv/inspection";
@@ -30,6 +31,8 @@ type Metadata = Registration["metadata"];
 
 type MovieChoices = ReturnType<typeof movieSelection>;
 type Packs = ReturnType<typeof tvSelection>;
+export type MovieProgress = ReturnType<typeof acquisitionProgress<
+  ReturnType<typeof addIntent.parse>, ReturnType<typeof transferIntent.parse>, MovieInspection>>;
 type MovieRelease = Evidence<MovieChoices["select"]>["release"] | (ReturnType<typeof addIntent.parse> & { prefix: string });
 type PackRelease = Evidence<Packs["select"]>["release"] | (TvRegistration & { kind: "new"; plan: Attempt });
 type Bound = Evidence<typeof attachDownload> & { metadata: Metadata };
@@ -64,11 +67,11 @@ type Watch<S> = Pick<Completion, "stallMs" | "observation" | "guardedResume"> & 
   completed(): S | Promise<S>;
 };
 
-export function movieTransfer(run: MovieRun, canReplace: MovieChoices["canReplace"]) {
+export function movieTransfer(run: MovieRun, canReplace: MovieChoices["canReplace"], progress:MovieProgress) {
   return videoTransfer<MovieRelease, MovieDownload, MovieDownload>(run, {
     media: "movie", settings: run.settings.movies, rootId: "movies", owner: "Podible Movies",
     rediscover: run.manual.manualOffer ? undefined : () => run.services.search(run.movie),
-    intent: release => ({ release, plan: release, checkpoint: metadata => movieRegistration(run, release, metadata),
+    intent: release => ({ release, plan: release, checkpoint: metadata => movieRegistration(run, release, metadata,progress),
       bound: binding => ({ ...release, ...binding }) }),
     watch: source => ({
       source, plan: source, recover: run.initial.lossRecoveryKeys?.includes(source.offer.key),
@@ -304,7 +307,7 @@ type Checkpoint = {
   bind(ref: TorrentRef, location: DownloadLocation, id: number, shared: boolean): void;
 };
 
-function movieRegistration(run: MovieRun, { attempt, offer, selection }: MovieRelease, metadata: Metadata): Checkpoint {
+function movieRegistration(run: MovieRun, { attempt, offer, selection }: MovieRelease, metadata: Metadata, progress:MovieProgress): Checkpoint {
   const { job, acquisition, target, configuration, services, repo, manual } = run;
   const base = { v: 1, jobId: job.id, acquisitionId: acquisition.id, targetId: target.id,
     revision: target.revision, configuration, attempt, offer, selection };
@@ -312,11 +315,13 @@ function movieRegistration(run: MovieRun, { attempt, offer, selection }: MovieRe
     pin(location, cache) {
       run.assertChoice();
       const adding = addIntent.parse({ ...base, clientId: services.client.id, location, cache });
-      repo.decision(acquisition.id, { ...manual, attempt, selection, adding });
+      repo.decision(acquisition.id, { ...manual, attempt, selection });
+      progress.beforeAdd(adding);
     },
     bind(_ref, location, downloadId, shared) {
       const transfer = transferIntent.parse({ ...base, downloadId, fileId: randomUUID(), shared, location, metadata });
-      repo.decision(acquisition.id, { ...manual, attempt, selection, transfer });
+      repo.decision(acquisition.id, { ...manual, attempt, selection, transfer:{downloadId} });
+      progress.bind(transfer);
     },
   };
 }

@@ -27,7 +27,7 @@ export { handoff } from "@podible/lifecycle/coordination";
 
 export type WriterEvidence = {
   live: number | null; status: string | null; stage: string | null; kind: JobName;
-  effect: number; state_json: string | null; decision_json: string | null;
+  effect: number; state_json: string | null;
 };
 
 // Use the same snapshot for demand admission and withdrawal, including
@@ -45,7 +45,7 @@ export function writerFields(db: Database) {
 export function reservedJobs(db: Database, itemIds: readonly string[]) {
   if (!itemIds.length) return [];
   const rows = db.query<WriterEvidence & { attempt:string; item:string; reason:string; jobId:number },[string]>(`
-    SELECT a.id AS attempt,m.item_id AS item,a.reason,j.id AS jobId,a.decision_json,${writerFields(db)}
+    SELECT a.id AS attempt,m.item_id AS item,a.reason,j.id AS jobId,${writerFields(db)}
     FROM lifecycle_acquisition_items m
     JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id AND a.status='open'
     JOIN jobs j ON j.acquisition_id=a.id
@@ -56,14 +56,9 @@ export function reservedJobs(db: Database, itemIds: readonly string[]) {
 }
 
 // Retry and withdrawal must agree on whether an add may have landed.
-export function pendingRegistration(kind: JobName, stage: string | null, decision?: string | null, checkpoint?:string|null) {
+export function pendingRegistration(kind: JobName, stage: string | null, checkpoint:string|null) {
   const registration = jobPolicy[kind].registration;
-  if (registration === "parts") return hasPendingBookAdd(checkpoint ?? null) ? {add:undefined} : null;
-  if (registration === "decision") {
-    const add: unknown = decision ? JSON.parse(decision)?.adding : undefined;
-    return add === undefined ? null : { add };
-  }
-  return registration && registration.stage === stage ? { add: undefined } : null;
+  return registration === "parts" ? hasPendingBookAdd(checkpoint) : registration?.stage === stage;
 }
 
 // A failed operation still has a checkpoint. An archived failure does
@@ -71,7 +66,7 @@ export function pendingRegistration(kind: JobName, stage: string | null, decisio
 export function reservationWriter(db: Database, id: number, attempt: string, row: WriterEvidence): Writer {
   if (row.live === null) throw new Error("Invalid reservation execution link");
   if (row.stage === "settle-add") throw new Error("Settlement cannot own an open acquisition");
-  const outstanding = !!row.effect || !!pendingRegistration(row.kind,row.stage,row.decision_json,row.state_json);
+  const outstanding = !!row.effect || pendingRegistration(row.kind,row.stage,row.state_json);
   if (row.status === "failed" && outstanding && new AttemptStore(db).authority(attempt) === "unknown")
     throw new Error("Missing acquisition authorization");
   if (row.status === null && outstanding) throw new Error("Unresolved reservation has no checkpoint");

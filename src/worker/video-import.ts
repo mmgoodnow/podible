@@ -9,7 +9,7 @@ import { acceptCandidate, fileClaims } from "@podible/engine/rules";
 import { RejectedRelease, type Evidence } from "@podible/engine/acquisition";
 import type { TorrentRef } from "../media/torrent-client";
 import { fingerprint } from "../media/ranking";
-import { publicationIntent, readMovieIntake, type MovieInspection } from "../movies/acquisition-state";
+import { publicationIntent, type MovieInspection } from "../movies/acquisition-state";
 import type { MovieRun } from "../movies/acquisition-input";
 import type { TvRun } from "../tv/acquisition-input";
 import type { TvInspection } from "../tv/inspection";
@@ -17,8 +17,7 @@ import { validateTvImportPlan, type TvImportPlan } from "../tv/agents";
 import { completeTvSource, tvSourceFiles } from "../tv/source-reuse";
 import { eligibleTvSeasonPlan } from "../tv/season-promotion";
 import { assertDownloadBinding } from "./attach-download";
-import type { InspectionProgress } from "./transfer-wait";
-import type { MovieDownload, TvDownload } from "./video-transfer";
+import type { MovieDownload, MovieProgress, TvDownload } from "./video-transfer";
 import { finalizeCanonicalDownloadFile, readCanonicalDownload, resolveDownloadFile } from "../media/canonical-download";
 import { adoptContentFile } from "../media/content-store";
 import { assertVideoStorage } from "../media/video-storage";
@@ -114,10 +113,10 @@ async function claimVideo<M, F, C, V>(run: MovieRun | TvRun, inspection: { sourc
   return { ...version.publication, ref, versionId };
 }
 
-export function movieImport(run: MovieRun, inspections: InspectionProgress<MovieInspection>) {
+export function movieImport(run: MovieRun, inspections: MovieProgress) {
   const { ctx, services, job, acquisition, repo, target, configuration, manual, emit, movie, policy } = run;
   const managedRoot = run.settings.movies.managedRoot;
-  const binding = () => readMovieIntake(repo.acquisition(acquisition.id)!.decision_json)?.transfer ?? null;
+  const binding = () => inspections.resume?.transfer ?? inspections.attachment;
   async function inspect({ attempt, prefix, offer, metadata, ref, control, sourceRoot, selection }: MovieDownload) {
     emit(`${attempt}:verify`, "verifying", "Probing completed media and checking the selected movie");
     const receipt = binding(), prior = inspections.resume;
@@ -129,7 +128,7 @@ export function movieImport(run: MovieRun, inspections: InspectionProgress<Movie
     const files = await services.client.files(ref);
     const manifest = metadata.files.map((file,i) => ({ ...file, identity: prior?.identities[i] }));
     const identities = await inspectDownloadMembers({ managedRoot, sourceRoot, files, manifest });
-    const state: MovieInspection = prior ?? { v:1, binding:fingerprint(receipt), identities, probes:{} };
+    const state: MovieInspection = prior ?? { v:1, transfer:receipt, binding:fingerprint(receipt), identities, probes:{} };
     manifest.forEach((file,i) => { file.identity = state.identities[i]; });
     const result = await inspectVideo(run, {
       attempt, prefix, offerKey: offer.key, ref, managedRoot, sourceRoot, manifest, files,

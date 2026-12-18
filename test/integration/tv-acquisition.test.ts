@@ -670,7 +670,7 @@ test("saved alternatives cannot widen a feed after an unsupported release", asyn
     const job = s.repo.getJob(a.job_id!)!;
     const unexpected = () => { throw Error("Reading search inputs should not change the acquisition"); };
     const run = (await prepareTv(s.context,job,s.fixture.services,{
-      beforeAdd:unexpected, clearRegistration:unexpected, bind:unexpected, prefill:unexpected, save:unexpected,
+      beforeAdd:unexpected, clearRegistration:unexpected, bind:unexpected, prefill:unexpected, save:unexpected, clear:unexpected,
     }))!;
     const rules = [s.repo.jobExecutionGeneration(job.id),run.expected,run.snapshot.episodeIds,run.policy,undefined,[first.key]];
     const review = {reason:"Review"};
