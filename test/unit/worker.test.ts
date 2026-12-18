@@ -13,7 +13,7 @@ import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
-import { ensureBookTorrentAdded } from "../../src/media/book-torrents";
+import { registerBookDownload } from "../../src/media/book-torrents";
 import { runWorker } from "../../src/worker";
 import { downloadPollDecision } from "../../src/media/download-lifecycle";
 import { processAcquireJob } from "../fixtures/acquisition-plans";
@@ -342,7 +342,7 @@ describe("worker import recovery", () => {
     const client = new MockBookTorrentClient(path.join(root,".podible","downloads"));
     repo.updateSettings(defaultSettings({libraryRoot:root}));
     const book = repo.catalog.createBook({ title: "Red Rising", author: "Pierce Brown" });
-    await ensureBookTorrentAdded(repo,repo.getSettings(),book.id,metainfo,{bookTorrentClient:client});
+    await registerBookDownload(repo,repo.getSettings(),book.id,metainfo,{bookTorrentClient:client},binding=>binding,"audio");
     const record = client.records.get(infoHash)!;
     await writeFile(record.files[0]!.path,Buffer.alloc(10));
     Object.assign(record.snapshot,{state:"seeding",complete:true,bytesDone:10});
@@ -587,7 +587,7 @@ describe("worker stalled torrent recovery", () => {
     repo.updateSettings(defaultSettings({libraryRoot}));
     const book=repo.catalog.createBook({title:"Dune",author:"Frank Herbert"});
     const torrent=makeTorrentBytes("stalled.m4b"), infoHash=infoHashFromTorrentBytes(torrent);
-    await ensureBookTorrentAdded(repo,repo.getSettings(),book.id,torrent,{bookTorrentClient});
+    await registerBookDownload(repo,repo.getSettings(),book.id,torrent,{bookTorrentClient},binding=>binding,"audio");
     const release=repo.bookReleases.create({bookId:book.id,provider:"mock",title:"Dune Audio",mediaType:"audio",
       infoHash,url:"https://example.com/dune-audio.torrent",status:"downloading"});
     repo.bookTorrents.attach(infoHash,release.id);

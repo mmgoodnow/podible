@@ -16,7 +16,7 @@ import { defaultSettings } from "../../src/settings";
 import { RtorrentClient } from "../../src/rtorrent";
 import {
   bookDownloadClient,
-  ensureBookTorrentAdded,
+  registerBookDownload,
 } from "../../src/media/book-torrents";
 import {
   managedBookTransmission,
@@ -44,6 +44,16 @@ const metainfo = (name = "book.mp3") =>
     },
   });
 
+function registerAudio(
+  repo: BooksRepo,
+  settings: ReturnType<typeof defaultSettings>,
+  id: number,
+  bytes: Uint8Array,
+  options: Parameters<typeof registerBookDownload>[4],
+) {
+  return registerBookDownload(repo, settings, id, bytes, options, binding => binding, "audio");
+}
+
 async function fixture() {
   const root = await fs.realpath(
     await fs.mkdtemp(path.join(os.tmpdir(), "book-transport-")),
@@ -56,7 +66,7 @@ async function fixture() {
     path.join(root, ".podible", "downloads"),
   );
   const reserve = () =>
-    ensureBookTorrentAdded(repo, settings, book.id, metainfo(), {
+    registerAudio(repo, settings, book.id, metainfo(), {
       bookTorrentClient: client,
     });
   return {
@@ -310,7 +320,7 @@ test("resuming a durable intent keeps its original root despite settings changes
   const f = await fixture();
   try {
     const first = await f.reserve();
-    const second = await ensureBookTorrentAdded(
+    const second = await registerAudio(
       f.repo,
       { ...f.settings, libraryRoot: path.join(f.root, "changed") },
       f.book.id,
@@ -337,7 +347,7 @@ test("ownership rejects cross-book or changed-client retries before touching the
       author: "Other",
     });
     await expect(
-      ensureBookTorrentAdded(f.repo, f.settings, other.id, metainfo(), {
+      registerAudio(f.repo, f.settings, other.id, metainfo(), {
         bookTorrentClient: f.client,
       }),
     ).rejects.toThrow("already belongs");
@@ -346,7 +356,7 @@ test("ownership rejects cross-book or changed-client retries before touching the
       "transmission:replacement",
     );
     await expect(
-      ensureBookTorrentAdded(f.repo, f.settings, f.book.id, metainfo(), {
+      registerAudio(f.repo, f.settings, f.book.id, metainfo(), {
         bookTorrentClient: replacement,
       }),
     ).rejects.toThrow("another client");
@@ -386,7 +396,7 @@ test("unsafe metainfo and symlinked roots are rejected before an external add", 
   const f = await fixture();
   try {
     await expect(
-      ensureBookTorrentAdded(
+      registerAudio(
         f.repo,
         f.settings,
         f.book.id,
@@ -434,7 +444,7 @@ test("delete and re-add reclaims only an orphaned owned torrent without another 
       author: f.book.author,
     });
     expect(book.id).not.toBe(f.book.id);
-    const reclaimed = await ensureBookTorrentAdded(
+    const reclaimed = await registerAudio(
       f.repo,
       f.settings,
       book.id,
@@ -483,7 +493,7 @@ test("orphan reclamation refuses a missing torrent and does not create a replace
     const book = f.repo.catalog.createBook({ title: "Readded", author: "Same" });
     f.client.records.clear();
     await expect(
-      ensureBookTorrentAdded(f.repo, f.settings, book.id, metainfo(), {
+      registerAudio(f.repo, f.settings, book.id, metainfo(), {
         bookTorrentClient: f.client,
       }),
     ).rejects.toThrow(TorrentNotFoundError);
@@ -498,7 +508,7 @@ test("execution fencing prevents both initial adds and retry-side resume effects
   const f = await fixture();
   try {
     await expect(
-      ensureBookTorrentAdded(f.repo, f.settings, f.book.id, metainfo(), {
+      registerAudio(f.repo, f.settings, f.book.id, metainfo(), {
         bookTorrentClient: f.client,
         assertActive() {
           throw new Error("Execution revoked");
@@ -509,7 +519,7 @@ test("execution fencing prevents both initial adds and retry-side resume effects
     const binding = await f.reserve();
     const resumes = f.client.resumes.length;
     await expect(
-      ensureBookTorrentAdded(f.repo, f.settings, f.book.id, metainfo(), {
+      registerAudio(f.repo, f.settings, f.book.id, metainfo(), {
         bookTorrentClient: f.client,
         assertActive() {
           throw new Error("Execution revoked");
@@ -775,6 +785,7 @@ test(`stalled private downloads without alternatives stay active and never stop 
   const f = await fixture();
   try {
     const { release, record } = await f.attach();
+    await f.client.resume({ clientId: f.client.id, nativeId: release.info_hash! });
     const job = f.repo.createJob({
       type: "download",
       releaseId: release.id,

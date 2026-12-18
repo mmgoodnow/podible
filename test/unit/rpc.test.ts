@@ -1,5 +1,5 @@
 import { setJob, seedJob } from "../fixtures/jobs";
-import { ensureBookTorrentAdded } from "../../src/media/book-torrents";
+import { registerBookDownload } from "../../src/media/book-torrents";
 import { bookTorrentMetainfo } from "../mocks/book-torrent";
 import { mkdir, mkdtempDisposable, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -1612,8 +1612,8 @@ describe("json-rpc handler", () => {
     const client=new MockBookTorrentClient(path.join(libraryRoot,".podible","downloads"));
     repo.updateSettings(defaultSettings({libraryRoot}));
     const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
-    const binding=await ensureBookTorrentAdded(repo,repo.getSettings(),book.id,
-      bookTorrentMetainfo("audio.mp3",Buffer.alloc(1000)),{bookTorrentClient:client});
+    const binding=await registerBookDownload(repo,repo.getSettings(),book.id,
+      bookTorrentMetainfo("audio.mp3",Buffer.alloc(1000)),{bookTorrentClient:client},binding=>binding,"audio");
     Object.assign(client.records.get(binding.info_hash)!.snapshot,{state:"downloading",bytesDone:500,downloadBytesPerSecond:100});
     const release = repo.bookReleases.create({
         bookId: book.id,
@@ -1651,8 +1651,8 @@ describe("json-rpc handler", () => {
     const client=new MockBookTorrentClient(path.join(libraryRoot,".podible","downloads"));
     repo.updateSettings(defaultSettings({libraryRoot}));
     const book = repo.catalog.createBook({ title: "Twilight", author: "Stephenie Meyer" });
-    const binding=await ensureBookTorrentAdded(repo,repo.getSettings(),book.id,
-      bookTorrentMetainfo("audio.mp3",Buffer.alloc(1000)),{bookTorrentClient:client});
+    const binding=await registerBookDownload(repo,repo.getSettings(),book.id,
+      bookTorrentMetainfo("audio.mp3",Buffer.alloc(1000)),{bookTorrentClient:client},binding=>binding,"audio");
     Object.assign(client.records.get(binding.info_hash)!.snapshot,{state:"downloading",bytesDone:500,downloadBytesPerSecond:100});
     const release = repo.bookReleases.create({
         bookId: book.id,

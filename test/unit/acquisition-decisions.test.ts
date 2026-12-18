@@ -3,7 +3,7 @@ import bencode from "bencode";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { ensureBookTorrentAdded } from "../../src/media/book-torrents";
+import { registerBookDownload } from "../../src/media/book-torrents";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
 import { bestReusableVersion } from "../../src/worker/publish-versions";
 import { recoveryProbes } from "../../src/tv/acquisition-input";
@@ -231,7 +231,7 @@ test.each([false, true])("managed review cannot publish by fallback or select an
   const transport = spyOn(globalThis, "fetch").mockImplementation(Object.assign(request, { preconnect: fetch.preconnect }));
   try {
     const torrent = bencode.encode({ info: { name: "Dune Frank Herbert.pdf", length: 10, "piece length": 16384, pieces: Buffer.alloc(20) } });
-    const binding = await ensureBookTorrentAdded(repo, config, book.id, torrent, { bookTorrentClient: client });
+    const binding = await registerBookDownload(repo, config, book.id, torrent, { bookTorrentClient: client },binding=>binding,"audio");
     const release = repo.bookReleases.create({ bookId: book.id, provider: "fixture", title: "Dune Frank Herbert PDF",
       mediaType: "ebook", url: offer.url, infoHash: binding.info_hash, status: "downloaded" });
     repo.bookTorrents.attach(binding.info_hash, release.id);

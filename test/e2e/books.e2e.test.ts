@@ -15,7 +15,7 @@ import { defaultSettings } from "../../src/settings";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 import { runWorker } from "../../src/worker";
 import { testWorker } from "../fixtures/native-worker";
-import { ensureBookTorrentAdded } from "../../src/media/book-torrents";
+import { registerBookDownload } from "../../src/media/book-torrents";
 import { startMockTorznab } from "../mocks/torznab";
 import { FakeBookTorrentClient, bookTorrentMetainfo } from "../mocks/book-torrent";
 
@@ -315,7 +315,7 @@ describe("books e2e", () => {
       expect(feedXml.includes(`/stream/m/${manifestation!.id}.`)).toBe(true);
 
       const book2 = repo.catalog.createBook({ title: "Dune 2", author: "Frank Herbert" });
-      await ensureBookTorrentAdded(repo,repo.getSettings(),book2.id,reconcileTorrent,{bookTorrentClient});
+      await registerBookDownload(repo,repo.getSettings(),book2.id,reconcileTorrent,{bookTorrentClient},binding=>binding,"ebook");
       await bookTorrentClient.resume({clientId:bookTorrentClient.id,nativeId:reconcileHash});
       const completed=repo.bookReleases.create({
         bookId: book2.id,

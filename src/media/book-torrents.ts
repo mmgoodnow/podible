@@ -438,11 +438,6 @@ type AddOptions = {
   currentMetainfo?: () => Uint8Array;
 };
 
-export function ensureBookTorrentAdded(repo: BookRepo, settings: AppSettings, bookId: number,
-  metainfo: Uint8Array, options: AddOptions = {}) {
-  return registerBookDownload(repo, settings, bookId, metainfo, options, binding => binding);
-}
-
 export async function registerBookDownload<T>(
   repo: BookRepo,
   settings: AppSettings,
@@ -450,7 +445,7 @@ export async function registerBookDownload<T>(
   metainfo: Uint8Array,
   options: AddOptions,
   commit: (binding: BookTorrentBinding) => T,
-  media?: MediaType,
+  media: MediaType,
 ) {
   const metadata = inspectMetainfo(metainfo);
   if (
@@ -468,7 +463,7 @@ export async function registerBookDownload<T>(
   assertActive();
   let binding = repo.bookTorrents.get(metadata.infoHash);
   let priorReservation = !!binding;
-  if (!binding && media && repo.bookReleases.forHash(metadata.infoHash).length)
+  if (!binding && repo.bookReleases.forHash(metadata.infoHash).length)
     throw new Error("Cannot share a book transfer without an exact binding");
   if (!binding) {
     const { rootPath, rootToken } = await managedRoot(settings.libraryRoot);
@@ -493,7 +488,7 @@ export async function registerBookDownload<T>(
     const binding = repo.bookTorrents.get(metadata.infoHash);
     if (!binding || binding.client_id !== reserved.client_id || binding.root_token !== reserved.root_token ||
         binding.root_path !== reserved.root_path) throw new Error("Book torrent ownership changed");
-    const siblings = media ? repo.bookReleases.forHash(metadata.infoHash) : [];
+    const siblings = repo.bookReleases.forHash(metadata.infoHash);
     if (siblings.some(row => row.book_id !== bookId)) throw new Error("Book torrent belongs to another book");
     if (siblings.some(row => row.media_type !== media)) {
       if (!isBookBundle(metadata.files.map(file => path.extname(file.path).toLowerCase())))
@@ -513,7 +508,7 @@ export async function registerBookDownload<T>(
     if (!repo.bookTorrents.usesCanonicalDownload(binding)) repo.bookTorrents.rememberMembers(metadata);
     if (options.retainedReleaseId !== undefined && !binding.releaseIds.includes(options.retainedReleaseId))
       throw new Error("Retained book registration changed ownership");
-    if (media && binding.releaseIds.some(id => id !== options.retainedReleaseId)) {
+    if (binding.releaseIds.some(id => id !== options.retainedReleaseId)) {
       // The sibling already owns this transfer. Joining is observation-only:
       // never re-add or resume a paused transfer to create another consumer.
       const directory = await validateDirectory(binding);
@@ -547,11 +542,11 @@ export async function registerBookDownload<T>(
     return repo.bookTorrents.use(owner, async () => {
       // A binding proves ownership, not that the torrent still exists.
       // Only an explicit not-found under this lock permits another add.
-      const seen = media && priorReservation
+      const seen = priorReservation
         ? await observePinnedDownload(client,refFor(owner),locationFor(owner),assertActive,metadata.files) : "absent";
-      const {ref,existing:present} = await ensureRegistration({
+      const {ref} = await ensureRegistration({
         identity:refFor(owner),assertActive,
-        prior:seen !== "absent" ? refFor(owner) : media && priorReservation ? null : "fresh",
+        prior:seen !== "absent" ? refFor(owner) : priorReservation ? null : "fresh",
         add() {
           options.assertWanted?.();
           return registerTransfer(client,{
@@ -563,21 +558,17 @@ export async function registerBookDownload<T>(
       const snapshot = seen === "absent" ? await client.inspect(ref) : seen;
       validateSnapshot(owner, snapshot);
       if (snapshot.seedOnly) throw new Error("Cannot resume a seed-only registration as a book download");
-      // A job-backed registration stays paused until the binding and the
-      // observing job commit. Standalone maintenance has no child worker.
-      if (!media) await resumeDownload(client, { ref, location: locationFor(owner), assertActive },
-        snapshot, present ? "recover" : "start");
       return () => commit(owner);
-    }, media ? "book-add:" + media : undefined, media ? () => {
+    }, "book-add:" + media, () => {
       options.assertWanted?.();
       const fresh = repo.bookTorrents.get(metadata.infoHash);
       if (!fresh || fresh.book_id !== bookId || fresh.client_id !== client.id ||
           fresh.root_token !== owner.root_token || fresh.root_path !== owner.root_path)
         throw new Error("Book registration changed before admission");
       options.beforeAdd?.(fresh);
-    } : undefined);
+    });
   };
-  return media ? withRegistrationLock({clientId:reserved.client_id,infoHash:metadata.infoHash}, register) : register();
+  return withRegistrationLock({clientId:reserved.client_id,infoHash:metadata.infoHash}, register);
 }
 
 function downloadBinding(repo:BookRepo, hash:string, releaseId?:number) {
