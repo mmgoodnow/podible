@@ -2,15 +2,13 @@ import { expect, spyOn, test } from "bun:test";
 import { TorrentNotFoundError } from "../../src/media/torrent-client";
 import bencode from "bencode";
 import { promises as fs } from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { openDatabase } from "../../src/db";
 import { convertAndStart, offlineDatabase } from "../fixtures/offline-lifecycle";
-import { application } from "../fixtures/application";
+import { movieLibrary as setup } from "../fixtures/movie-library";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { BooksRepo } from "../../src/repo";
 import { LostLease } from "../../src/runtime/lease";
-import { defaultSettings } from "../../src/settings";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
 import { acquireMovie } from "../../src/movies/acquisition";
 import { movieRoots, prepareMovie } from "../../src/movies/acquisition-input";
@@ -25,65 +23,10 @@ import { readCanonicalDownload } from "../../src/media/canonical-download";
 import { queueMovieEviction, type RetentionAdapters } from "../../src/media/retention-policy";
 import { TorrentRecordsRepo } from "../../src/media/torrent-records";
 import {
-  createFixtureMovieServices,
   fixtureFacts,
   fixtureMovie,
 } from "../fixtures/movie-services";
 
-async function setup(requestedPolicy = policy, store: "converted" | "fresh" = "fresh") {
-  const root = await fs.realpath(
-    await fs.mkdtemp(path.join(os.tmpdir(), "movie-acquire-")),
-  );
-  const file = path.join(root, "app.sqlite");
-  const db = application(file, store);
-  const repo = new BooksRepo(db);
-  const settings = defaultSettings();
-  settings.movies = {
-    ...settings.movies,
-    managedRoot: root,
-    plexViewPath: "/data/views/plex/movies",
-  };
-  repo.updateSettings(settings);
-  const user = repo.identity.upsertUser({
-    provider: "local",
-    providerUserId: "movie",
-    username: "requester",
-    isAdmin: false,
-  });
-  const request = repo.movies.request(user.id, fixtureMovie, requestedPolicy);
-  const fixture = createFixtureMovieServices(root);
-  const context = {
-    repo,
-    getSettings: () => repo.getSettings(),
-    onLog: () => {},
-    movieServices: fixture.services,
-  };
-  const enqueue = (reason: "initial" | "upgrade" = "initial", maxAttempts = 1) =>
-    repo.movies.startAcquisition(
-      request.targetId,
-      reason,
-      (id) =>
-        repo.createJob({
-          type: "movie_acquire",
-          payload: { acquisitionId: id },
-          maxAttempts,
-        }).id,
-    ).acquisition;
-  return {
-    root,
-    db,
-    repo,
-    fixture,
-    user,
-    request,
-    context,
-    enqueue,
-    close: async () => {
-      db.close();
-      await fs.rm(root, { recursive: true, force: true });
-    },
-  };
-}
 test("the movie configuration pins the client that will actually register the transfer", async () => {
   const s = await setup();
   try {

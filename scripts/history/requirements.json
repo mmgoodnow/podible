@@ -570,14 +570,14 @@
     "id": "O02",
     "title": "Limit work and recover stalls",
     "requirement": "Limit how many jobs run at once, how long they can go without progress and how often they retry. A job waiting for Plex shouldn’t hold up unrelated requests. A timeout doesn’t mean the old job stopped. Before another job takes over, prevent the old one from making further changes and check what it already did.",
-    "remaining": "Saturate workers and verify fairness, bounded retries and no overlapping writes after timeout.",
+    "remaining": "",
     "checks": [
       "unit/operation-safety.test.ts#polling scoped reads cannot hide a stalled handler or run its deferred commit",
       "unit/operation-safety.test.ts#cooperative abort waits for cleanup, keeps the runtime reservation and respects subsequent cancellation",
       "unit/operation-safety.test.ts#a late disk probe cannot park or launch an acquisition after its deadline",
       "integration/operation-metrics.test.ts#oldest queue age starts at eligibility, including due waits and expired leases"
     ],
-    "proof": []
+    "proof": ["acceptance/admission.test.ts#A timed out add stays fenced until exit and a parked Plex verification frees every writer slot"]
   },
   {
     "id": "O03",

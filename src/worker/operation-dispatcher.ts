@@ -1,4 +1,5 @@
 import { withAgentUsageAccounting } from "../agent-usage";
+import { isExecutionInterruption } from "../runtime/execution-control";
 import { effectCheckpoint, validateStallMs } from "../runtime/execution-effects";
 import { underPressure } from "@podible/engine/retention";
 import { acquisitionRoot } from "../media/formats";
@@ -148,9 +149,16 @@ export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
         if (root && settings.retention.minimumFreeBytes > 0) {
           // The disk probe itself may block. Start renewal before awaiting it.
           preflight = async () => {
-            const disk = await observeDisk(root);
-            if (disk.state === "known" && underPressure(disk.availableBytes, settings.retention.minimumFreeBytes))
-              return { to: "waiting", stage: claim.stage, deadline: Date.now() + 60_000 };
+            try {
+              const disk = await observeDisk(root);
+              // A new library may not have a directory yet. The transfer
+              // still checks actual space on the destination before adding.
+              if (disk.state === "unknown" || !underPressure(disk.availableBytes, settings.retention.minimumFreeBytes))
+                return;
+            } catch (error) {
+              if (isExecutionInterruption(error)) throw error;
+            }
+            return { to: "waiting", stage: claim.stage, deadline: Date.now() + 60_000 };
           };
         }
       }
