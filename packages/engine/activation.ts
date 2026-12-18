@@ -96,7 +96,6 @@ type Publisher<T> = {
   submit(missing: readonly string[]): Promise<unknown>;
   receipts?: {
     scope: readonly string[];
-    wanted: readonly string[];
     submitted(): Promise<readonly string[]>;
     retract(obsolete: readonly string[]): Promise<void>;
     cancel(): T;
@@ -129,6 +128,9 @@ type Publication<T> = {
   eligible?(): void;
   publisher?: Publisher<T>;
   verify(expected: readonly PublicationBinding[]): Promise<DestinationResult>;
+  // A durable wait must park while the operation still owns its subscription.
+  subscribe?(): () => never;
+  demand?: { current(): readonly string[]; retry(): T };
   pending?():T;
   promote(verified: string[]): T;
   unverified(): T;
@@ -158,14 +160,35 @@ export function prepareActivation<T>(input: Publication<T>): Promise<() => T> {
 // A local selection has already read the bindings together with the files
 // it will verify. Never take a second snapshot for that proof.
 async function prepare<T>(input: Publication<T>, initial?: readonly PublicationBinding[]): Promise<() => T> {
-  const {publisher, assertActive} = input;
   const batch = input.batch && {...input.batch, scope:[...input.batch.scope]};
+  const { demand } = input;
+  const changed = () => {
+    input.assertActive?.();
+    return demand && batch && !exactCoverage(batch.scope, demand.current());
+  };
+  if (demand && !batch) throw new Error("Missing publication scope");
+  // A withdrawal invalidates even a failed observation. Never consume the
+  // last retry on stale demand, or promote it after the async handoff.
+  try {
+    const commit = await observe(input, batch, initial, () => {
+      if (changed()) throw new Error("Publication demand changed coverage");
+    });
+    return () => changed() ? demand!.retry() : commit();
+  } catch (error) {
+    if (demand && changed()) return () => { input.assertActive?.(); return demand.retry(); };
+    throw error;
+  }
+}
+
+async function observe<T>(input: Publication<T>, batch: PublicationBatch | undefined,
+  initial: readonly PublicationBinding[] | undefined, assertActive: () => void): Promise<() => T> {
+  const {publisher} = input;
   const receipts = publisher?.receipts;
-  assertActive?.();
+  assertActive();
   const scope = new Set(receipts?.scope);
   const submitted = async (source: NonNullable<typeof receipts>) => {
     const ids = await source.submitted();
-    assertActive?.();
+    assertActive();
     if (!Array.isArray(ids) || ids.some(id => !scope.has(id)) || new Set(ids).size !== ids.length)
       throw new Error("Unexpected submitted item");
     return new Set<string>(ids);
@@ -174,22 +197,19 @@ async function prepare<T>(input: Publication<T>, initial?: readonly PublicationB
   // healthy file. Never retract by path or outside this publisher's scope.
   let accepted = new Set<string>();
   if (receipts) {
-    const wanted = new Set(receipts.wanted);
-    if (!scope.size || scope.size !== receipts.scope.length || wanted.size !== receipts.wanted.length ||
-        receipts.wanted.some(id => !id || !scope.has(id)) || receipts.scope.some(id => !id))
+    const wanted = new Set(batch?.scope);
+    if (!batch || batch.partial || !scope.size || scope.size !== receipts.scope.length || wanted.size !== batch.scope.length ||
+        batch.scope.some(id => !id || !scope.has(id)) || receipts.scope.some(id => !id))
       throw new Error("Invalid publication scope");
     accepted = await submitted(receipts);
     const obsolete = [...accepted].filter(id => !wanted.has(id));
     if (obsolete.length) {
       await receipts.retract(obsolete);
-      assertActive?.();
+      assertActive();
       accepted = await submitted(receipts);
       if ([...accepted].some(id => !wanted.has(id))) throw new Error("Retraction not verified");
     }
-    if (!wanted.size) return () => {
-      assertActive?.();
-      return receipts.cancel();
-    };
+    if (!wanted.size) return () => receipts.cancel();
   }
 
   const bindings = () => {
@@ -200,9 +220,8 @@ async function prepare<T>(input: Publication<T>, initial?: readonly PublicationB
   const wanted = [...expected.keys()];
   if (!wanted.length) throw new Error("Empty publication");
   if (batch) assertScope(batch, wanted);
-  if (receipts && !exactCoverage(receipts.wanted,wanted)) throw new Error("Publication changed coverage");
   function unchanged() {
-    assertActive?.();
+    assertActive();
     return matches(expected, bindings());
   }
   const missing = wanted.filter(id => !accepted.has(id));
@@ -212,6 +231,8 @@ async function prepare<T>(input: Publication<T>, initial?: readonly PublicationB
     if (!unchanged()) throw new Error("Publication changed during reconciliation");
   }
   const projection = [...expected].map(([itemId,identity])=>({itemId,identity}));
+  if (receipts) input.eligible?.();
+  const suspend = input.subscribe?.();
   let proof:DestinationResult;
   try {
     proof = await input.verify(projection);
@@ -222,16 +243,20 @@ async function prepare<T>(input: Publication<T>, initial?: readonly PublicationB
         !["EBUSY","EAGAIN","ESTALE","ETIMEDOUT"].includes(String(error.code))) throw error;
     proof = {status:"pending"};
   }
+  if (proof.status === "pending" && suspend) {
+    if (!unchanged()) throw new Error("Publication changed during verification");
+    return suspend();
+  }
   // A positive catalog read can outlive an accepted write. Require both
   // proofs, in this order, before letting the operation commit.
   const verified = proof.status==="ready" && matches(expected,proof.bindings) &&
     (!receipts || exactCoverage(wanted,[...await submitted(receipts)]));
   if (verified && batch?.inventory?.confirmFiles) {
-    assertActive?.();
+    assertActive();
     await batch.inventory.confirmFiles();
   }
   return () => {
-    if (!unchanged()) {
+    if (!matches(expected, bindings())) {
       if (input.changed) return input.changed();
       throw new Error("Publication changed during verification");
     }
@@ -284,7 +309,7 @@ type SelectedMember = PublicationBinding & { files: readonly PublishedFile[] };
 
 // A file can serve several items. Pin its order in each item independently,
 // but check a shared file only once and reject conflicting descriptions.
-function selection(members: readonly SelectedMember[]) {
+export function publicationFiles(members: readonly SelectedMember[]) {
   const files = new Map<PublishedFile["id"],PublishedFile>();
   const bindings = members.map(({itemId,identity,files:parts}) => {
     if (!identity || !parts.length) throw new Error("Missing selected publication files");
@@ -314,7 +339,7 @@ export async function recoverCommitted<T>(input: {
 }) {
   const committed = await activateSelection({
     read() {
-      const {bindings,files} = selection(input.read());
+      const {bindings,files} = publicationFiles(input.read());
       return {bindings,evidence:files};
     },
     assertActive: input.assertActive,

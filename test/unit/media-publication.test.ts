@@ -153,6 +153,31 @@ test("a deferred commit cannot select a replacement under the same item ID", asy
   expect(commit).toThrow("Publication changed during verification");
 });
 
+test.each(["busy","failed","handoff"])("activation rechecks live demand after %s", async phase => {
+  const scope = ["one"];
+  let wanted = scope;
+  const prepare = () => prepareActivation({
+    batch:{scope},
+    demand:{current:() => wanted,retry:() => "retry"},
+    bindings:() => [{itemId:"one",identity:"file"}],
+    async verify(expected) {
+      if (phase === "busy") throw Object.assign(new Error("busy"),{code:"EBUSY"});
+      if (phase === "failed") {
+        wanted = [];
+        throw new Error("stale read");
+      }
+      return destinationResult(expected,true);
+    },
+    subscribe:() => () => { throw new Error("park on original deadline"); },
+    unverified() { throw new Error("unexpected failure"); },
+    promote() { throw new Error("stale promotion"); },
+  });
+  if (phase === "busy") return expect(prepare()).rejects.toThrow("park on original deadline");
+  const commit = await prepare();
+  wanted = [];
+  expect(commit()).toBe("retry");
+});
+
 test("the publisher must prove exactly the wanted items, once each", async () => {
   for (const ids of [["one"], ["one","one"], ["one","other"], ["two","one"]]) {
     const result = await activateVerified<string[]>({
@@ -170,11 +195,12 @@ test("invalid publisher receipts cannot cause writes, even if an obsolete item n
   for (const ids of [["old","old"], ["old","foreign"]]) {
     const writes: string[] = [];
     await expect(prepareActivation({
+      batch: { scope:["new"] },
       bindings: () => [{ itemId:"new", identity:"file" }],
       publisher: {
         async submit() { writes.push("submit"); },
         receipts: {
-          scope: ["new","old"], wanted: ["new"],
+          scope: ["new","old"],
           async submitted() { return ids; },
           async retract() { writes.push("retract"); },
           cancel() { writes.push("cancel"); },

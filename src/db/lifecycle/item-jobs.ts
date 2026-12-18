@@ -155,13 +155,7 @@ export class ItemJobs {
       .get(jobId,attempt)) throw new Error("Mismatched job acquisition");
   }
 
-  assertSelection(id: string, {release,transfer}: Selection, legacy = false) {
-    // Without a decision cursor, independent memberships prove a pair only
-    // when there was exactly one release and one transfer.
-    if (legacy && this.db.query(`
-      SELECT 1 FROM lifecycle_acquisition_transfers WHERE acquisition_id=?1 AND transfer_id<>?2
-      UNION ALL SELECT 1 FROM lifecycle_acquisition_releases WHERE acquisition_id=?1 AND release_id<>?3
-      LIMIT 1`).get(id,transfer.id,release.id)) throw new Error("Ambiguous legacy selection");
+  assertSelection(id: string, {release,transfer}: Selection) {
     if (!this.db.query(`
       SELECT 1 FROM lifecycle_source_pairs t JOIN lifecycle_transfers client ON client.id=t.transfer_id
       JOIN lifecycle_releases offer ON offer.id=t.release_id

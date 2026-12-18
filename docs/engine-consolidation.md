@@ -73,8 +73,8 @@ Check the ledger against the diff and the independent review.
 | Before | Replacement | Deletion commit |
 | --- | --- | --- |
 | Book selection, registration, download and standalone orchestration | Pending | Open |
-| Movie search, transfer, import and publication controller | Pending | Open |
-| TV pack, transfer, import and publication controller | Pending | Open |
+| Movie search, transfer, import and publication controller | Shared video selection, attachment, inspection and publication | `0c8529ef` |
+| TV pack, transfer, import and publication controller | Same video pipeline; pack coverage and prefill remain inputs | `0c8529ef` |
 | Synthetic-only item controller and service composition | Pending | Open |
 | Job execution, publication inventory and separate attempt coordination writes | Shared job, inventory and attempt stores | `aaae8707`, `cb43de71` |
 | Per-family decision columns, book torrent owners, separate eviction plans | Acquisition decisions, transfer permissions and custody, and one eviction journal | `5293da15` |
@@ -91,6 +91,12 @@ At `202b06e1` all six writer checks passed, moving architecture to 18/22.
 All 51 behavior checks passed. Checkpoint schema, generated types and the
 conversion from settings storage raised app size to 84,260 (+839). This is
 not a retirement of the controllers or of all conversion code.
+
+At `0c8529ef`, 20/22 architecture checks and 51/51 behaviors passed.
+Ten movie and TV modules were removed. The app still had 84,153 lines
+(+732). The video pipeline still contains format-specific choices. The
+execution probes show a common program at entry, not full end-to-end parity.
+The two remaining controller checks cover books and the synthetic family.
 
 Isolated Cyprus rehearsal: the revision 38 snapshot upgraded to 39 and
 reopened successfully. A separate snapshot went directly from 38 to 40.

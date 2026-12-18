@@ -12,21 +12,23 @@ export function rankings<T, C>(attempt: z.ZodType<T>, context: z.ZodType<C>) {
     first:z.number().int().nonnegative(), position:z.number().int().nonnegative(),
     attempts:z.array(attempt).min(1), context,
   });
-  function decode(raw:unknown, id:string, acquisitionId?:string) {
-    if (!raw || fingerprint(raw) !== id) throw new Error("Mismatched selection checkpoint");
+  function decode(raw:unknown) {
     const plan = schema.parse(raw);
-    if (acquisitionId !== undefined && plan.acquisitionId !== acquisitionId)
-      throw new Error("Ranking belongs to a different acquisition");
-    return {...plan,...rankedWindow(plan)};
+    const {current,remaining} = rankedWindow(plan);
+    if (current === undefined) throw new Error("Mismatched selection checkpoint");
+    return {plan,current,remaining};
   }
   return {
     save(store:RankingStore, input:Omit<z.infer<typeof schema>,"v">) {
-      const plan = schema.parse({...input,v:1});
-      rankedWindow(plan);
-      return store.save(plan);
+      return store.save(decode({...input,v:1}).plan);
     },
     read(store:RankingStore, id:string, acquisitionId?:string) {
-      return decode(store.read(id),id,acquisitionId);
+      const raw = store.read(id);
+      if (!raw || fingerprint(raw) !== id) throw new Error("Mismatched selection checkpoint");
+      const {plan,current,remaining} = decode(raw);
+      if (acquisitionId !== undefined && plan.acquisitionId !== acquisitionId)
+        throw new Error("Ranking belongs to a different acquisition");
+      return {...plan,current,remaining};
     },
   };
 }

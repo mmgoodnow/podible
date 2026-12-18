@@ -1,18 +1,16 @@
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
-import { destinationResult, prepareActivation } from "@podible/engine/activation";
+import { destinationResult, prepareActivation, publicationFiles } from "@podible/engine/activation";
 import { fingerprint } from "../media/ranking";
 import type { Coverage, ItemCommand, ItemServices } from "../media/item-family";
 import type { JobClaim } from "./job-operation";
 import type { PublicationWait } from "./publication-wait";
-import { baseline, checkBaseline, incumbents } from "./item-selection";
+import { baseline, checkBaseline } from "./item-selection";
 
 const publication = z.union([
   z.strictObject({ v:z.literal(4),versionId:z.string(),baseline,seal:z.string().length(64) }),
-  z.strictObject({ v:z.literal(3),versionId:z.string(),baseline,seal:z.string().length(64) }),
+  // Unsealed inventory can only be retracted.
   z.strictObject({ v:z.literal(2),versionId:z.string(),baseline }),
-  z.strictObject({ v:z.literal(1),versionId:z.string(),baseline:baseline.optional(),
-    sent:z.array(z.string()),pending:z.array(z.string()) }),
 ]);
 
 // Publisher adapters must not change the bindings being proved, including
@@ -32,16 +30,17 @@ function freezeCoverage(coverage: Coverage) {
 export function publicationSnapshot(repo:BooksRepo, writer:number, acquisition:string, version:string, items:readonly string[]) {
   const jobs = repo.itemJobs;
   const sources = jobs.store.versionSources(version,acquisition);
-  const source = sources[0]!.source;
   const coverage = jobs.versionFiles(version,items);
-  if (coverage.some(row => !row.files.length)) throw new Error("Incomplete staged publication");
-  const prior = fingerprint([version,sources.length === 1 ? source : sources,coverage]);
+  const files = fingerprint([version,sources.length === 1 ? sources[0]!.source : sources,coverage]);
   const choice = repo.acquisitionParts.proof(version,"inline",sources.map(({source,fileIds}) => ({
     writer, release:source.key, transfer:source.transferId, nativeId:source.infoHash, files:fileIds,
   })));
   if (!choice) throw new Error("Publication changed: incomplete ordered choice");
-  if (sources.length === 1) return { source, sources, coverage, seal:prior, prior };
-  return { source, sources, coverage, seal:fingerprint([prior,choice.id,writer]), prior };
+  const seal = sources.length === 1 ? files : fingerprint([files,choice.id,writer]);
+  const { bindings } = publicationFiles(coverage.map(({itemId,files}) => ({
+    itemId, identity:seal, files:files.map(({id,path,sizeBytes}) => ({id,path,size:sizeBytes})),
+  })));
+  return { sources, coverage, seal, bindings };
 }
 
 // The staged version is the durable intent. Only the publisher can say
@@ -53,49 +52,41 @@ export async function reconcilePublication(repo: BooksRepo, writer:number, comma
   const receipt = publication.parse(wait.pending ?? JSON.parse(claim.state_json ?? "null"));
   const versionId = "version:" + command.id;
   const items = Object.freeze(scope.items.map(item => item.id));
-  if (receipt.versionId !== versionId || receipt.v === 1 &&
-      [...receipt.sent,...receipt.pending].some(id => !items.includes(id)))
-    throw new Error("Publication changed identity");
-  const compared = receipt.baseline ?? incumbents(scope);
-  const wanted = new Set(scope.items.filter(item => item.wanted).map(item => item.id));
+  if (receipt.versionId !== versionId) throw new Error("Publication changed identity");
+  const requested = (current: typeof scope) => current.items.filter(item => item.wanted).map(item => item.id);
+  const wanted = requested(scope);
   let projection: ReturnType<typeof publicationSnapshot>;
-  let binding: string;
-  const eligible = () => {
-    for (const {source} of projection.sources) repo.releaseHealth.assertEligible(source.key,source.infoHash);
-  };
   const done = {to:"done"} as const;
   const recheck = {to:"ready",stage:"verify",state:receipt} as const;
-  const demandChanged = () => {
-    active();
-    const current = jobs.scope(command,"reconcile",position);
-    checkBaseline(current,compared);
-    jobs.store.assertStaged(command.id,versionId);
-    return current.items.some(item => item.wanted !== wanted.has(item.id));
-  };
-  const commit = await prepareActivation({
+  return prepareActivation({
+    assertActive:active,
+    demand:{
+      current() {
+        const current = jobs.scope(command,"reconcile",position);
+        checkBaseline(current,receipt.baseline);
+        jobs.store.assertStaged(command.id,versionId);
+        return requested(current);
+      },
+      retry:(): typeof recheck | typeof done => recheck,
+    },
     batch:{
-      scope:[...wanted],
+      scope:wanted,
       inventory:{
-        // A pre-seal receipt can authorize withdrawal cleanup, never promotion.
         seal: "seal" in receipt ? receipt.seal : "",
         read() {
           const staged = publicationSnapshot(repo,writer,command.id,versionId,items);
           wait.assertSeal(staged.seal);
-          const coverage = staged.coverage.filter(row => wanted.has(row.itemId));
-          projection ??= {...staged,coverage:freezeCoverage(coverage)};
-          // Older seals cover only file origins. Pin the full choice during verification.
-          binding = staged.seal;
-          return receipt.v === 3 ? staged.prior : staged.seal;
+          projection ??= {...staged,coverage:freezeCoverage(staged.coverage.filter(row => wanted.includes(row.itemId)))};
+          return staged.seal;
         },
       },
     },
-    assertActive() {
-      if (demandChanged()) throw new Error("Publication demand changed coverage");
-    },
     bindings() {
-      return projection.coverage.map(row => ({itemId:row.itemId,identity:binding}));
+      return projection.bindings.filter(row => wanted.includes(row.itemId));
     },
-    eligible,
+    eligible() {
+      for (const {source} of projection.sources) repo.releaseHealth.assertEligible(source.key,source.infoHash);
+    },
     publisher:{
       submit(ids) {
         const missing = projection.coverage.filter(row => ids.includes(row.itemId));
@@ -103,7 +94,7 @@ export async function reconcilePublication(repo: BooksRepo, writer:number, comma
         return services.publish(versionId,missing);
       },
       receipts:{
-        scope:items, wanted:[...wanted],
+        scope:items,
         submitted:() => services.submitted(versionId,items),
         retract:ids => services.retract(versionId,ids),
         cancel() {
@@ -112,14 +103,13 @@ export async function reconcilePublication(repo: BooksRepo, writer:number, comma
         },
       },
     },
-    async verify(bindings) {
-      // On resume the publisher may already have every binding, skipping submit.
-      eligible();
+    subscribe() {
       const check = wait.begin("publication:" + versionId, receipt, projection.seal);
+      return () => check.pending("Publication not verified");
+    },
+    async verify(bindings) {
       const proof = await services.verify(versionId,projection.coverage);
-      if (demandChanged()) throw new Error("Publication demand changed coverage");
-      if (proof === "pending") return check.pending("Publication not verified");
-      return destinationResult(bindings,Array.isArray(proof) ? proof : false);
+      return destinationResult(bindings,proof === "pending" || Array.isArray(proof) ? proof : false);
     },
     unverified() { throw new Error("Publication not verified"); },
     promote(verified) {
@@ -132,11 +122,5 @@ export async function reconcilePublication(repo: BooksRepo, writer:number, comma
       });
       return done;
     },
-  }).catch(error => {
-    // A valid scope change invalidates the old observation, not the job.
-    // Never use the last failure allowance to handle a withdrawal.
-    if (demandChanged()) return () => recheck;
-    throw error;
   });
-  return () => demandChanged() ? recheck : commit();
 }

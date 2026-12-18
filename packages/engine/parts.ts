@@ -2,6 +2,26 @@ import { resumeAction, type Writer } from "./demand";
 
 type RegistrationIdentity = {clientId:string; nativeId:string};
 
+// Run under the registration lock. A fresh intent may submit immediately;
+// an interrupted one requires explicit absence, never a timeout or missing reply.
+// Keep admission and dispatch synchronous with each other after the last read.
+export async function ensureRegistration(input: {
+  identity: RegistrationIdentity;
+  assertActive(): void;
+  prior: "fresh" | RegistrationIdentity | null;
+  add(): Promise<RegistrationIdentity>;
+}) {
+  const {clientId,nativeId} = input.identity;
+  input.assertActive();
+  if (!clientId || !nativeId || input.prior === undefined) throw new Error("Unconfirmed registration identity");
+  const existing = input.prior !== "fresh" && input.prior !== null;
+  const ref = existing ? input.prior : await input.add();
+  input.assertActive();
+  if (!ref || ref === "fresh" || ref.clientId !== clientId || ref.nativeId !== nativeId)
+    throw new Error("Torrent client returned another torrent identity");
+  return {ref,existing};
+}
+
 // Called inside the binding transaction under the registration lock. Loss of
 // demand or of eligibility may prevent a handoff, never erase a client effect.
 export function settleObservedAdd<T>(intent:RegistrationIdentity, observed:RegistrationIdentity | null,

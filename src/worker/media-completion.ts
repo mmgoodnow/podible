@@ -2,7 +2,7 @@ import { pauseIfUnneeded, resumeDownload, type DownloadClaim } from "../media/tr
 import { readCanonicalDownload, sealCanonicalDownload } from "../media/canonical-download";
 import { TorrentNotFoundError, type TorrentClient } from "../media/torrent-client";
 import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "../media/torrent-client";
-import { downloadComplete, scheduleObservation, type DownloadProgress, type SavedProgress, type Replacement } from "@podible/engine/observation";
+import { scheduleObservation, type DownloadProgress, type SavedProgress, type Replacement } from "@podible/engine/observation";
 import { assertDownloadIdentity, downloadPollDecision } from "../media/download-lifecycle";
 import { assertWorkerActive, durableStep, type WorkerContext } from "./context";
 import { assertVideoStorage } from "../media/video-storage";
@@ -99,31 +99,24 @@ export async function waitForTorrentCompletion(ctx: Partial<Pick<WorkerContext,
     assertWorkerActive(ctx);
     const seen = await watch.observe();
     assertWorkerActive(ctx);
-    if (!seen) return { complete:false, seen };
-    assertDownloadIdentity(seen, watch.ref, watch.location);
-    watch.onObservation?.(seen);
-    const complete = downloadComplete(seen) && (!watch.isComplete || watch.isComplete(seen));
-    if (complete) {
-      if (!watch.readyForInspection || await watch.readyForInspection()) return { complete, seen };
-    } else if (seen.integrityError || (seen.errorKind !== "storage" && (seen.seedOnly || (watch.canWait && !watch.canWait(seen))))) {
-      return { complete:false, seen };
+    if (seen) {
+      assertDownloadIdentity(seen, watch.ref, watch.location);
+      watch.onObservation?.(seen);
     }
-    const initial = !saved && watch.initialProgress?.(seen);
-    const next = await scheduleObservation([{
-      seen,previous:initial ? {progress:initial,offline:false} : saved,
-      resumable:!complete && seen.state === "inactive" && !!watch.resume,
-    }], {stallMs:watch.stallMs,online:ctx.downloadNetworkAvailable,awaitingSeal:complete,canReplace:watch.canReplace,
-      assertActive:() => assertWorkerActive(ctx)});
-    if (next.stalled !== undefined) return { complete:false, seen };
+    const restart = (start: DownloadWatch["resume"]) =>
+      start && (() => durableStep(ctx, `${name}:resume:${index}`, start));
+    const next = await scheduleObservation([seen], [saved], {
+      assertActive: () => assertWorkerActive(ctx), online: ctx.downloadNetworkAvailable,
+      stallMs: watch.stallMs, initialProgress: watch.initialProgress, canReplace: watch.canReplace,
+      isComplete: watch.isComplete, canWait: watch.canWait, readyForInspection: watch.readyForInspection,
+      resume: restart(watch.resume), resumeWhenStable: restart(watch.resumeWhenStable),
+    });
+    if (next.kind !== "wait") return { complete: next.kind === "complete", seen };
     saved = next.saved[0]!;
-    const {offline} = saved;
     const {remaining} = next;
-    const start = seen.state === "inactive" ? watch.resume : seen.state === "checking" ? watch.resumeWhenStable : undefined;
-    if (start && !offline && !saved.storageBlocked) await durableStep(ctx, `${name}:resume:${index}`, start);
-    // The writer's seal is local, so it won't trigger a daemon event.
     ctx.transferWait?.park(saved,next.delay);
-    const interval = watch.pollMs ?? downloadPollDecision(seen, ctx.getSettings?.().polling.rtorrentMs ?? 5000).pollMs;
-    const delay = offline || saved.storageBlocked ? remaining : Math.min(interval, remaining);
+    const interval = watch.pollMs ?? downloadPollDecision(next.rows[0]!, ctx.getSettings?.().polling.rtorrentMs ?? 5000).pollMs;
+    const delay = saved.offline || saved.storageBlocked ? remaining : Math.min(interval, remaining);
     if (execution) await execution.sleep(`${name}:wait:${index}`, delay);
     else await Bun.sleep(delay);
   }

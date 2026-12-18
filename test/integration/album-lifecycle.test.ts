@@ -956,7 +956,7 @@ test.each(["waiting","absent","conflict"] as const)("a blocked album resumes onl
   expect([...f.published.values()]).toEqual([itemIds.map(itemId => ({itemId,files:[f.disc("remaster")]}))]);
 });
 
-test.each(["different","missing","unanimous-wrong"] as const)("a saved album ranking requires matching decisions on every track (%s)", async scenario => {
+test.each(["different","missing","unanimous-wrong","baseline"] as const)("a saved album ranking requires matching decisions on every track (%s)", async scenario => {
   using f = fixture();
   const job = (await f.app.command("first")).jobId!;
   f.state.interrupt = true;
@@ -964,6 +964,9 @@ test.each(["different","missing","unanimous-wrong"] as const)("a saved album ran
   const {db} = f.app;
   if (scenario === "missing") {
     db.run("DELETE FROM lifecycle_events WHERE event='candidate-selected' AND item_id=?",[itemIds[1]!]);
+  } else if (scenario === "baseline") {
+    expect(db.run(`UPDATE lifecycle_events SET reference=json_set(reference,'$.baseline',?)
+      WHERE event='candidate-selected'`,["0".repeat(64)]).changes).toBe(itemIds.length);
   } else {
     db.run(`UPDATE lifecycle_events SET reference=json_set(reference,'$.releaseId','release:remaster','$.transferId','transfer:remaster')
       WHERE event='candidate-selected' AND (item_id=? OR ?)`,[itemIds[1]!,Number(scenario === "unanimous-wrong")]);
@@ -1012,7 +1015,7 @@ test("withdrawal before selection or while waiting for progress cancels without 
   expect(f.published.size).toBe(0);
 });
 
-test("a legacy registration checkpoint must identify a single release and transfer", async () => {
+test("settlement never infers the selected release from membership without a decision", async () => {
   using f = fixture("fresh");
   const {command,db,step,operation} = f.app;
   const first = await command("first");
@@ -1020,16 +1023,10 @@ test("a legacy registration checkpoint must identify a single release and transf
   f.state.interrupt = true;
   await expect(step(job)).rejects.toThrow("Lost register response");
   db.run("DELETE FROM lifecycle_events WHERE event='candidate-selected'");
-  db.run("UPDATE operations SET state_json=? WHERE id=?",[JSON.stringify({v:1,choice:offer("original")}),operation(job).id]);
-  db.run("INSERT INTO lifecycle_releases VALUES('alias','fixture','alias')");
-  db.run("INSERT INTO lifecycle_acquisition_releases SELECT id,'alias' FROM lifecycle_acquisitions");
   await command("first","withdraw",{requestId:first.requestId});
-  await expect(step(job)).rejects.toThrow("Ambiguous legacy selection");
+  await expect(step(job)).rejects.toThrow("Mismatched selection checkpoint");
   expect(f.observations).toEqual(["original"]);
-  db.run("DELETE FROM lifecycle_acquisition_releases WHERE release_id='alias'");
-  await step(job);
-  expect(operation(job).status).toBe("cancelled");
-  expect(f.observations).toEqual(["original","original"]);
+  expect(operation(job).stage).toBe("settle-add");
   expect(f.registrations).toEqual(["original"]);
 });
 

@@ -1,3 +1,4 @@
+import { ensureRegistration } from "@podible/engine/parts";
 import path from "node:path";
 import { isBookBundle } from "@podible/books/files";
 import { InventoryStore, provenConsumers } from "@podible/lifecycle/store";
@@ -549,14 +550,18 @@ export async function registerBookDownload<T>(
       // Only an explicit not-found under this lock permits another add.
       const seen = media && priorReservation
         ? await observePinnedDownload(client,refFor(owner),locationFor(owner),assertActive,metadata.files) : "absent";
-      const present = seen !== "absent";
-      options.assertWanted?.();
-      const ref = present ? refFor(owner) : await registerTransfer(client, {
-        mode: "download", infoHash: owner.info_hash,
-        metainfo: options.currentMetainfo?.() ?? metainfo,
-        location: locationFor(owner),
+      const {ref,existing:present} = await ensureRegistration({
+        identity:refFor(owner),assertActive,
+        prior:seen !== "absent" ? refFor(owner) : media && priorReservation ? null : "fresh",
+        add() {
+          options.assertWanted?.();
+          return registerTransfer(client,{
+            mode:"download",infoHash:owner.info_hash,location:locationFor(owner),
+            metainfo:options.currentMetainfo?.() ?? metainfo,
+          });
+        },
       });
-      const snapshot = present ? seen : await client.inspect(ref);
+      const snapshot = seen === "absent" ? await client.inspect(ref) : seen;
       validateSnapshot(owner, snapshot);
       if (snapshot.seedOnly) throw new Error("Cannot resume a seed-only registration as a book download");
       // A job-backed registration stays paused until the binding and the

@@ -1,6 +1,6 @@
 import { supportsAudio, supportsEbook } from "@podible/books/files";
 import { fileClaims } from "@podible/engine/rules";
-import { activateVerified, destinationResult, recoverCommitted } from "@podible/engine/activation";
+import { activateVerified, destinationResult, publicationFiles, recoverCommitted } from "@podible/engine/activation";
 import { physicalFileProof } from "../media/file-inventory";
 import { constants, promises as fs } from "node:fs";
 import path from "node:path";
@@ -269,7 +269,6 @@ export async function importReleaseFromPath(
   const item = { media: release.media_type, id: book.id };
   const claim = fileClaims([item], discovered, file => file.sourcePath, { multipart: true });
   const claimed = selected.files.map(file => claim(file.sourcePath, [item]));
-  const linkedFiles: string[] = [];
 
   let cursor = 0;
   let durationMsTotal = 0;
@@ -289,7 +288,6 @@ export async function importReleaseFromPath(
       release.id, index, file.sourcePath, file.size, file.mtimeMs
     ])).digest("hex");
     const linkedPath = await adoptBookContent(libraryRoot, await fs.realpath(file.sourcePath), identity);
-    linkedFiles.push(linkedPath);
 
     const durationSeconds = release.media_type === "audio" ? (getDurationSeconds(linkedPath, file.mtimeMs) ?? 0) : 0;
     const durationMs = Math.max(0, Math.round(durationSeconds * 1000));
@@ -309,7 +307,9 @@ export async function importReleaseFromPath(
     });
   }
 
-  const totalSize = assetFiles.reduce((sum, item) => sum + item.size, 0);
+  const files = assetFiles.map(({sourcePath:id,path,size}) => ({id,path,size}));
+  const linkedFiles = files.map(file => file.path);
+  const totalSize = files.reduce((sum, item) => sum + item.size, 0);
   const coverRoot = path.join(libraryRoot, bookViewDirectory(book));
   const existingCover = await fs.readdir(coverRoot, { withFileTypes: true })
     .then((entries) => entries.find((entry) => entry.isFile() && [".jpg", ".jpeg", ".png"].includes(path.extname(entry.name).toLowerCase())))
@@ -328,12 +328,12 @@ export async function importReleaseFromPath(
     transaction: commit => repo.transaction(commit),
     bindings() {
       const source = repo.bookReleases.get(release.id);
-      return [{ itemId, identity: JSON.stringify([
+      return publicationFiles([{ itemId, files, identity: JSON.stringify([
         source?.book_id, source?.media_type, source?.info_hash,
-        options.manifestationId, options.sequenceInManifestation, assetFiles.map(file => [file.path, file.size]),
-      ]) }];
+        options.manifestationId, options.sequenceInManifestation,
+      ]) }]).bindings;
     },
-    verify: async bindings => destinationResult(bindings,await physicalFileProof(assetFiles) !== null),
+    verify: async bindings => destinationResult(bindings,await physicalFileProof(files) !== null),
     unverified() { throw new Error("Book files changed before import"); },
     promote() {
       if (committed()) throw new Error("Another import committed during verification; retry to verify its files");

@@ -2,6 +2,7 @@ import { fingerprint, rankingId, rankings } from "../media/ranking";
 import type { BooksRepo } from "../repo";
 import { rankedGroups } from "@podible/engine/choices";
 import { rejectionReasons } from "@podible/engine/acquisition";
+import { selectionReceipt } from "./selection";
 import { z } from "zod";
 import { resolveReleaseIndexes } from "@podible/engine/rules";
 import type { ItemJobs } from "../db/lifecycle/item-jobs";
@@ -11,32 +12,33 @@ import { choiceParts, orderedChoice, releaseChoice, selection, type ItemCommand,
 export const baseline = z.array(z.strictObject({
   id:z.string(), format:z.string(), policyKey:z.string(), active:z.string().nullable(),
 }));
-const cursor = z.strictObject({
-  v:z.literal(2), baseline, attempts:selection.array(), position:z.number().int().nonnegative(),
-});
-export type Cursor = Omit<z.infer<typeof cursor>,"attempts"> & {attempts: ReleaseChoice[]};
-const legacy = z.strictObject({ v:z.literal(1), choice:selection });
+type Baseline = z.infer<typeof baseline>;
+type Plan = {
+  baseline:Baseline; attempts:ReleaseChoice[]; position:number;
+  rankingId?:string; part?:number; ordered?:ReturnType<typeof orderedChoice>;
+};
+
 const reference = z.strictObject({v:z.literal(3),rankingId,part:z.number().int().positive().optional()});
 const rejection = z.strictObject({
   choiceId:z.string(), part:z.number().int().nonnegative(),
   reason:z.enum(rejectionReasons), action:z.enum(["next","stop"]),
 });
 export type ItemRejection = z.infer<typeof rejection>;
-const decision = z.object({
-  releaseId:z.string(), transferId:z.string(), cursor:z.string(),
-  rankingId:rankingId.optional(), position:z.number().int().nonnegative().optional(),
-}).extend(rejection.partial().shape);
-// Keep the ordered receipt in the hashed ranking, not the mutable part offset.
-// Array-only contexts predate ordered slots and are imported at upgrade.
-const plans = rankings(releaseChoice,z.union([
-  baseline,z.strictObject({baseline,choiceId:z.string()}),z.strictObject({baseline,rejection}),
-]));
+const plans = rankings(releaseChoice,z.strictObject({baseline,choiceId:z.string().optional(),rejection:rejection.optional()}));
+
+function receipt(choice:ReleaseChoice, rules:string, position:number, id:string, rejected?:ItemRejection) {
+  const member = choiceParts(choice)[rejected?.part ?? 0];
+  if (!member) throw new Error("Mismatched selection checkpoint");
+  const {key,...row} = selectionReceipt(rules,position,member.release.id,id,id);
+  return {...row,releaseId:key,transferId:member.transfer.id,...rejected};
+}
 
 export function saveItemPlan(repo:BooksRepo, acquisitionId:string, plan:Plan, rejected?:ItemRejection) {
-  const context = rejected ? {baseline:plan.baseline,rejection:rejected} :
-    plan.ordered ? {baseline:plan.baseline,choiceId:plan.ordered.id} : plan.baseline;
-  const id = plans.save(repo.rankings,{acquisitionId,baseline:fingerprint(plan.baseline),first:0,
-    position:plan.position,attempts:plan.attempts,context});
+  const position = rejected ? plan.position - 1 : plan.position;
+  const rules = fingerprint(plan.baseline);
+  const id = plans.save(repo.rankings,{acquisitionId,baseline:rules,first:0,position,attempts:plan.attempts,
+    context:{baseline:plan.baseline,choiceId:plan.ordered?.id,rejection:rejected}});
+  repo.itemJobs.store.decision(acquisitionId,receipt(plan.attempts[position]!,rules,position,id,rejected));
   return {v:3,rankingId:id};
 }
 
@@ -44,14 +46,13 @@ export function incumbents(scope: ItemScope) {
   return scope.items.map(({id,format,policyKey,active}) => ({id,format,policyKey,active}));
 }
 
-export function checkBaseline(scope: ItemScope, expected: Cursor["baseline"]) {
+export function checkBaseline(scope: ItemScope, expected: Baseline) {
   if (JSON.stringify(incumbents(scope)) !== JSON.stringify(expected) ||
       scope.items.some(item => (scope.action === "initial") !== (item.active === null)))
     throw new Error("Candidate comparison baseline changed");
 }
 
 type Checkpoint = {stage:string; state_json:string|null};
-type Plan = Cursor & {rankingId?:string; part?:number; ordered?:ReturnType<typeof orderedChoice>};
 
 export async function selectionPlan(repo: BooksRepo, jobs: ItemJobs, command: ItemCommand, scope: ItemScope, family: ItemFamily,
   services: ItemServices, claim: Checkpoint, jobId:number): Promise<Plan> {
@@ -68,7 +69,7 @@ export async function selectionPlan(repo: BooksRepo, jobs: ItemJobs, command: It
   });
   const attempts = rankedGroups(ranked, choice => choiceParts(choice).map(({release,transfer}) =>
     ({key:release.id,id:transfer.id,transfer:JSON.stringify([transfer.clientId,transfer.nativeId.toLowerCase()])})));
-  return { v:2, baseline:incumbents(scope), attempts, position:0 };
+  return { baseline:incumbents(scope), attempts, position:0 };
 }
 
 export function restorePlan(repo: BooksRepo, jobs: ItemJobs, command: ItemCommand, scope: ItemScope, claim: Checkpoint,
@@ -76,56 +77,31 @@ export function restorePlan(repo: BooksRepo, jobs: ItemJobs, command: ItemComman
   const row = jobs.store.lastDecision(command.id);
   const discovering = claim.stage === "discover";
   const raw = JSON.parse(claim.state_json ?? "null");
-  // A pre-cutover job knows exactly one selection. Never invent alternatives
-  // after an external registration may already have been submitted.
-  if (!row && !discovering && raw?.v === 1) {
-    const { choice } = legacy.parse(raw);
-    jobs.assertSelection(command.id,choice,true);
-    return { v:2, baseline:incumbents(scope), attempts:[choice], position:0 };
-  }
-  const last = row && decision.safeParse(JSON.parse(row.reference)).data;
-  if (!last || row.event !== (discovering ? "candidate-rejected" : "candidate-selected") ||
-      (discovering ? last.action !== "next" || !last.reason : last.action !== undefined || last.reason !== undefined))
+  const ref = reference.safeParse(raw).data;
+  if (!row || !ref || row.event !== (discovering ? "candidate-rejected" : "candidate-selected"))
     throw new Error("Mismatched selection checkpoint");
-  let plan: Plan;
-  let rejected: ItemRejection | undefined;
-  if (raw?.v === 3) {
-    const {rankingId:id,part} = reference.parse(raw);
-    const saved = plans.read(repo.rankings,id,command.id);
-    const baseline = Array.isArray(saved.context) ? saved.context : saved.context.baseline;
-    if (last.cursor !== id || last.rankingId !== id || saved.first !== 0 || saved.baseline !== fingerprint(baseline))
-      throw new Error("Mismatched selection checkpoint");
-    plan = {v:2,baseline,position:saved.position,attempts:saved.attempts,rankingId:id,part};
-    if ("rejection" in saved.context) {
-      rejected = saved.context.rejection;
-      if (!discovering || rejected.choiceId !== orderedChoice(jobId,plan.position - 1).id ||
-          rejected.action !== last.action || rejected.reason !== last.reason)
-        throw new Error("Mismatched selection checkpoint");
-    } else if ("choiceId" in saved.context) {
-      plan.ordered = orderedChoice(jobId,plan.position);
-      if (discovering || saved.context.choiceId !== plan.ordered.id) throw new Error("Mismatched selection checkpoint");
-    }
-  } else {
-    const parsed = cursor.safeParse(raw);
-    if (!parsed.success || last.cursor !== fingerprint(parsed.data)) throw new Error("Mismatched selection checkpoint");
-    plan = parsed.data;
-  }
-  // The next cursor seals the failed member of the preceding choice.
-  // Older rankings only recorded the head, never a mutable part offset.
-  const position = discovering ? plan.position - 1 : plan.position;
-  const choice = plan.attempts[position];
-  if (!choice || last.part !== rejected?.part || last.choiceId !== rejected?.choiceId ||
-      ((plan.rankingId !== undefined || last.position !== undefined) && last.position !== position))
+  const {rankingId:id,part} = ref;
+  const {context,current,attempts,position,first,baseline:rules} = plans.read(repo.rankings,id,command.id);
+  const last = JSON.parse(row.reference);
+  const parts = choiceParts(current);
+  const ordered = orderedChoice(jobId,position);
+  const rejected = context.rejection;
+  if (first || rules !== fingerprint(context.baseline) ||
+      context.choiceId !== (!discovering && parts.length > 1 ? ordered.id : undefined) ||
+      discovering !== !!rejected ||
+      (discovering && (part !== undefined || rejected?.choiceId !== ordered.id || rejected.action !== "next")) ||
+      !parts[part ?? 0])
     throw new Error("Mismatched selection checkpoint");
-  const parts = choiceParts(choice);
-  const member = parts[rejected?.part ?? 0];
-  if (!member || last.releaseId !== member.release.id || last.transferId !== member.transfer.id)
+  const expected = receipt(current,rules,position,id,rejected);
+  if (Object.entries(expected).some(([key,value]) => last[key] !== value) ||
+      (!discovering && ["choiceId","reason","action","part"].some(key => key in last)))
     throw new Error("Mismatched selection checkpoint");
-  if (plan.part !== undefined && (discovering || !parts[plan.part])) throw new Error("Mismatched selection checkpoint");
-  if (!discovering) {
-    if (parts.length > 1) plan.ordered ??= orderedChoice(jobId,position);
+  const plan:Plan = {baseline:context.baseline,attempts,position,rankingId:id,part};
+  if (discovering) plan.position++;
+  else {
+    if (parts.length > 1) plan.ordered = ordered;
     const registering = claim.stage === "register" || claim.stage === "settle-add";
-    jobs.assertPartPrefix(command.id,parts,registering ? plan.part ?? 0 : parts.length - 1,plan.ordered);
+    jobs.assertPartPrefix(command.id,parts,registering ? part ?? 0 : parts.length - 1,plan.ordered);
   }
   return plan;
 }

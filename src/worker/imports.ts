@@ -96,8 +96,6 @@ async function inspectBookSource(ctx: WorkerContext, job: JobRow, payload: Impor
   return { release, payload, settings, importSource, basePath };
 }
 
-class ImportReviewUnavailable extends Error {}
-
 async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<typeof inspectBookSource>,
   assertWanted?: () => void): Promise<"done" | RejectedRelease> {
   const { release, payload, settings, importSource, basePath } = inspection;
@@ -116,170 +114,79 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
     return "done";
   }
 
-  async function publish(step: string, selectedPaths: string[], note: string,
-    { repairId, selection = "parts" }: { repairId?: number; selection?: "parts" | "inventory" } = {}) {
-    await durableStep(ctx, step, () =>
-      importReleaseFromPath(ctx.repo, release, basePath, settings.libraryRoot, {
-        ...identity, selectedPaths, selection, importNote: note,
-        ...(repairId === undefined ? {} : { manifestationId: repairId, sequenceInManifestation: 0 }),
-      }));
-  }
-
-  if (payload.userReportedIssue === true) {
-    let agentDecisionReason = "not_attempted";
-    let agentDecisionError: string | null = null;
-    try {
-      const files = await durableStep(ctx, "import:review:inspect", () => inspectImportPath(basePath, settings.libraryRoot));
-      const importableFiles = importableFilesForMedia(files, release.media_type);
-      if (importableFiles.length <= 1) {
-        agentDecisionReason = `deterministic:no_alternative_single_importable_file:${importableFiles.length}`;
-      } else {
-        const book = ctx.repo.catalog.getBookRow(release.book_id);
-        const decision = await durableStep(ctx, "import:review:select", () =>
-          selectManualImportPaths(
-            settings,
-            {
-              mediaType: release.media_type,
-              files,
-              rejectedSourcePaths: Array.isArray(payload.rejectedSourcePaths) ? payload.rejectedSourcePaths : [],
-              forceAgent: true,
-              priorFailure: true,
-              book: book ? { id: book.id, title: book.title, author: book.author } : null
-            },
-            { modelProvider: ctx.modelProvider }
-          )
-        );
-        agentDecisionReason = `${decision.mode}:${decision.reason}`;
-        agentDecisionError = decision.error;
-
-        if (decision.selectedPaths.length > 0) {
-          const repaired = await durableStep(ctx, "import:review:manifestation", () => ctx.repo.transaction(() => {
-            if (!importSource.inspected) throw new Error("Missing repair source identity");
-            const candidate = ctx.repo.assets.ensureManifestation(`book-repair:${job.id}`, {
-              bookId: release.book_id, kind: release.media_type, preferredScore: PENDING_EDITION_SCORE,
-              selectionNote: importNote("wrong_file_review", decision),
-            });
-            stageBookRepair(ctx.repo, { bookId: release.book_id, media: release.media_type,
-              candidateId: candidate.id, parts: 1, reviewJobId: job.id }, importSource.inspected);
-            return candidate.id;
-          }));
-          await publish("import:review:publish", decision.selectedPaths, importNote("wrong_file_review", decision), { repairId: repaired });
-          workerLog(
-            ctx,
-            `[import] job=${job.id} release=${release.id} wrong_file_agent_reimport=success selected=${decision.selectedPaths.length}`
-          );
-          return "done";
-        }
-      }
-    } catch (agentImportError) {
-      if (!(agentImportError instanceof ImportSelectionError)) throw agentImportError;
-      agentDecisionError = (agentImportError as Error).message || "agent import failed";
-      agentDecisionReason = "agent_import_exception";
-      workerLog(
-        ctx,
-        `[import] job=${job.id} release=${release.id} wrong_file_agent_error=${JSON.stringify(agentDecisionError)}`
-      );
+  const required = importSource.freshDecisionReview;
+  const inventory = new Set(importSource.selectedPaths);
+  type Review = "review" | "agent-first" | "recovery";
+  const review = async (mode: Review) => {
+    const first = mode === "agent-first";
+    const repair = mode === "review";
+    const prefix = "import:" + mode;
+    const files = await durableStep(ctx, prefix + ":inspect", () => inspectImportPath(basePath, settings.libraryRoot));
+    const count = importableFilesForMedia(files,release.media_type).length;
+    if (repair && count <= 1) return "no alternative file";
+    const book = ctx.repo.catalog.getBookRow(release.book_id);
+    const decision = await durableStep(ctx, prefix + ":select", () => selectManualImportPaths(settings,{
+      mediaType:release.media_type, forceAgent:true, priorFailure:!first,
+      files:required ? files.filter(f => inventory.has(f.sourcePath)) : files,
+      releaseTitle:first ? release.title : undefined,
+      rejectedSourcePaths:repair ? payload.rejectedSourcePaths ?? [] : undefined,
+      book:book && {id:book.id,title:book.title,author:book.author},
+    },{
+      modelProvider:ctx.modelProvider, freshImportDecisions:required && !ctx.modelProvider ? fetch : undefined,
+    }).catch(error => {
+      if (!first || required || isExecutionInterruption(error)) throw error;
+      workerLog(ctx,`[import] job=${job.id} optional review unavailable`);
+      return null;
+    }));
+    if (!decision || !decision.selectedPaths.length) {
+      if (required) throw new Error("Book import review did not confirm a safe file; deterministic publish was not attempted");
+      return decision ? decision.mode + ":" + decision.reason + "; agentError=" + (decision.error ?? "none") : "review unavailable";
     }
+    if (required && decision.selectedPaths.some(path => !inventory.has(path)))
+      throw new Error("Book import review selected a file outside the owned torrent");
+    const note = importNote(repair ? "wrong_file_review" : first ? "agent_first" : "agent_recovery", decision);
+    const repaired = repair ? await durableStep(ctx, prefix + ":manifestation", () => ctx.repo.transaction(() => {
+      if (!importSource?.inspected) throw new Error("Missing repair source identity");
+      const { id } = ctx.repo.assets.ensureManifestation("book-repair:" + job.id, {
+        bookId:release.book_id, kind:release.media_type, preferredScore:PENDING_EDITION_SCORE, selectionNote:note,
+      });
+      stageBookRepair(ctx.repo,{bookId:release.book_id,media:release.media_type,
+        candidateId:id,parts:1,reviewJobId:job.id},importSource.inspected);
+      return id;
+    })) : undefined;
+    await durableStep(ctx,prefix + ":publish", () => importReleaseFromPath(ctx.repo,release,basePath,settings.libraryRoot,{
+      ...identity,selectedPaths:decision.selectedPaths,selection:"parts",importNote:note,
+      ...(repaired === undefined ? {} : {manifestationId:repaired,sequenceInManifestation:0}),
+    }));
+    return null;
+  };
 
-    const terminalError = `Wrong-file review failed to produce alternate import. decision=${agentDecisionReason}; agentError=${agentDecisionError ?? "none"}`;
-    return new RejectedRelease("wrong-file", String(release.id), release.info_hash, terminalError);
-  }
-
-  if (payload.preferAgentFirst === true || importSource.freshDecisionReview === true) {
-    // Old source receipts have no flag; never add a new gate to an in-flight legacy import.
-    const requireReviewedSelection = importSource.freshDecisionReview === true;
+  const repair = payload.userReportedIssue === true;
+  let reason = "Wrong-file review failed to produce alternate import";
+  if (!repair) {
+    // An optional review can decline. A concrete but invalid selection must
+    // fail closed rather than silently publishing a different file.
+    if ((payload.preferAgentFirst || required) && await review("agent-first") === null) return "done";
     try {
-      const files = await durableStep(ctx, "import:agent-first:inspect", () => inspectImportPath(basePath, settings.libraryRoot));
-      const book = ctx.repo.catalog.getBookRow(release.book_id);
-      const ownedPaths = new Set(importSource.selectedPaths);
-      const input = { mediaType: release.media_type, files: requireReviewedSelection ? files.filter(file => ownedPaths.has(file.sourcePath)) : files,
-        releaseTitle: release.title, forceAgent: true, priorFailure: false,
-        book: book ? { id: book.id, title: book.title, author: book.author } : null };
-      const decision = await durableStep(ctx, "import:agent-first:select", () => selectManualImportPaths(settings, input, {
-        modelProvider: ctx.modelProvider, freshImportDecisions: requireReviewedSelection && !ctx.modelProvider ? fetch : undefined,
-      }).catch(error => {
-        if (requireReviewedSelection || isExecutionInterruption(error)) throw error;
-        throw new ImportReviewUnavailable((error as Error).message, { cause: error });
-      }));
-      if (decision.selectedPaths.length > 0) {
-        if (requireReviewedSelection && decision.selectedPaths.some(file => !ownedPaths.has(file)))
-          throw new Error("Book import review selected a file outside the owned torrent");
-        await publish("import:agent-first:publish", decision.selectedPaths, importNote("agent_first", decision));
-        workerLog(
-          ctx,
-          `[import] job=${job.id} release=${release.id} agent_first=success mode=${decision.mode} selected=${decision.selectedPaths.length}`
-        );
-        return "done";
-      }
-      workerLog(
-        ctx,
-        `[import] job=${job.id} release=${release.id} agent_first=no_selection mode=${decision.mode} reason=${JSON.stringify(decision.reason)}`
-      );
-      if (requireReviewedSelection) throw new Error("Book import review did not confirm a safe file; deterministic publish was not attempted");
+      await durableStep(ctx,"import:deterministic:publish", () =>
+        importReleaseFromPath(ctx.repo,release,basePath,settings.libraryRoot,{
+          ...identity,selectedPaths:importSource.selectedPaths,selection:"inventory",
+          importNote:importNote("deterministic",importSource),
+        }));
+      return "done";
     } catch (error) {
-      if (!(error instanceof ImportReviewUnavailable)) throw error;
-      const agentFirstError = (error as Error).message || "agent-first import failed";
-      workerLog(
-        ctx,
-        `[import] job=${job.id} release=${release.id} agent_first_error=${JSON.stringify(agentFirstError)}`
-      );
+      if (!(error instanceof ImportSelectionError)) throw error;
+      if (payload.audioEditionRequestId !== undefined)
+        return new RejectedRelease("invalid-files",String(release.id),release.info_hash,"No usable audio for the requested performance");
+      reason = "Import failed after deterministic+agent attempts. deterministic=" + error.message;
     }
   }
-
-  try {
-    await publish("import:deterministic:publish", importSource.selectedPaths, importNote("deterministic", importSource), {
-      selection: "inventory",
-    });
-    return "done";
-  } catch (firstError) {
-    if (!(firstError instanceof ImportSelectionError)) throw firstError;
-    if (payload.audioEditionRequestId !== undefined)
-      return new RejectedRelease("invalid-files", String(release.id), release.info_hash, "No usable audio for the requested performance");
-    const deterministicMessage = (firstError as Error).message || "deterministic import failed";
-    workerLog(
-      ctx,
-      `[import] job=${job.id} release=${release.id} deterministic_error=${JSON.stringify(deterministicMessage)}`
-    );
-
-    let agentDecisionReason = "not_attempted";
-    let agentDecisionError: string | null = null;
-    try {
-      const files = await durableStep(ctx, "import:recovery:inspect", () => inspectImportPath(basePath, settings.libraryRoot));
-      const book = ctx.repo.catalog.getBookRow(release.book_id);
-      const decision = await durableStep(ctx, "import:recovery:select", () =>
-        selectManualImportPaths(
-          settings,
-          {
-            mediaType: release.media_type,
-            files,
-            forceAgent: true,
-            priorFailure: true,
-            book: book ? { id: book.id, title: book.title, author: book.author } : null
-          },
-          { modelProvider: ctx.modelProvider }
-        )
-      );
-      agentDecisionReason = `${decision.mode}:${decision.reason}`;
-      agentDecisionError = decision.error;
-
-      if (decision.selectedPaths.length > 0) {
-        await publish("import:recovery:publish", decision.selectedPaths, importNote("agent_recovery", decision));
-        workerLog(
-          ctx,
-          `[import] job=${job.id} release=${release.id} agent_recovery=success selected=${decision.selectedPaths.length}`
-        );
-        return "done";
-      }
-    } catch (agentImportError) {
-      if (!(agentImportError instanceof ImportSelectionError)) throw agentImportError;
-      agentDecisionError = (agentImportError as Error).message || "agent import failed";
-      agentDecisionReason = "agent_import_exception";
-      workerLog(ctx, `[import] job=${job.id} release=${release.id} agent_error=${JSON.stringify(agentDecisionError)}`);
-    }
-
-    const terminalError = `Import failed after deterministic+agent attempts. deterministic=${deterministicMessage}; decision=${agentDecisionReason}; agentError=${agentDecisionError ?? "none"}`;
-    return new RejectedRelease("invalid-files", String(release.id), release.info_hash, terminalError);
-  }
+  const detail = await review(repair ? "review" : "recovery").catch(error => {
+    if (!(error instanceof ImportSelectionError)) throw error;
+    return error.message;
+  });
+  return detail === null ? "done" : new RejectedRelease(repair ? "wrong-file" : "invalid-files",
+    String(release.id),release.info_hash,reason + "; decision=" + detail);
 }
 
 export async function processImportJob(ctx: WorkerContext, job: JobRow): Promise<"done"> {

@@ -68,40 +68,65 @@ export function passiveWait(seen:TransferObservation & {seedOnly?:boolean}, prev
 }
 
 export type SavedProgress = {progress:DownloadProgress; offline:boolean; storageBlocked?:boolean; reconsiderAt?:number};
-type Pending = {seen:TransferObservation; previous?:SavedProgress; resumable?:boolean};
 
 // One connectivity check for the whole snapshot, but each transfer keeps
 // its own clock. Never let a busy sibling renew another member's deadline.
 export type Replacement = boolean | {retryInMs:number};
-export async function scheduleObservation(pending: readonly Pending[], options: {
+export async function scheduleObservation<T extends TransferObservation & {seedOnly?:boolean}>(
+  snapshot: readonly (T|null)[], savedBefore: readonly (SavedProgress|undefined)[], options: {
   online?: () => Promise<boolean>;
   assertActive(): void;
   stallMs?: number;
-  awaitingSeal?: boolean;
+  seedOnly?: boolean;
+  isComplete?: (seen:T) => boolean;
+  canWait?: (seen:T) => boolean;
+  readyForInspection?: () => Promise<boolean>;
+  initialProgress?: (seen:T) => DownloadProgress | undefined;
+  resume?: (index:number) => Promise<unknown>;
+  resumeWhenStable?: (index:number) => Promise<unknown>;
   canReplace?: () => Replacement | Promise<Replacement>;
 }) {
+  if (!snapshot.length || snapshot.length !== savedBefore.length) throw new Error("Incomplete observation group");
+  const missing = snapshot.lastIndexOf(null);
+  if (missing !== -1) return {kind:"missing-transfer",index:missing} as const;
+  const rows = snapshot.filter((seen): seen is T => seen !== null);
+  const complete = rows.map(seen => downloadComplete(seen) && (!options.isComplete || options.isComplete(seen)));
+  const awaitingSeal = complete.every(Boolean);
+  if (awaitingSeal) {
+    const ready = !options.readyForInspection || await options.readyForInspection();
+    options.assertActive();
+    if (ready) return {kind:"complete",rows} as const;
+  }
+  const rejected = rows.findIndex((seen,i) => !complete[i] && (seen.integrityError ||
+    (seen.errorKind !== "storage" && ((seen.seedOnly && !options.seedOnly) || options.canWait?.(seen) === false))));
+  if (rejected !== -1) return {kind:"stalled",index:rejected} as const;
   const stallMs = options.stallMs ?? DOWNLOAD_STALL_MS;
+  const clocks = rows.map((seen,i) => {
+    const previous = savedBefore[i];
+    const progress = previous?.storageBlocked ? undefined : previous?.progress ?? options.initialProgress?.(seen);
+    const resumable = !complete[i] && seen.state === "inactive" && !!options.resume;
+    return {seen,previous,resumable,...progressWindow(seen,progress,stallMs,resumable)};
+  });
   // A full disk is not a failure of the selected release. Hold every member
   // and start a fresh observation window when the client clears the error.
-  const clocks = pending.map(({seen,previous,resumable}) =>
-    progressWindow(seen,previous?.storageBlocked ? undefined : previous?.progress,stallMs,!!resumable));
-  if (pending.some(({seen}) => seen.errorKind === "storage" && !seen.integrityError)) {
+  if (rows.some(seen => seen.errorKind === "storage")) {
     options.assertActive();
-    return {saved:clocks.map(({progress},i):SavedProgress => ({...pending[i]!.previous,progress,offline:false,storageBlocked:true})),
-      delay:60_000,remaining:60_000};
+    const saved = clocks.map(({progress,previous}):SavedProgress =>
+      ({...previous,progress,offline:false,storageBlocked:true}));
+    return {kind:"wait" as const,rows,saved,delay:60_000,remaining:60_000};
   }
-  const due = (clock:typeof clocks[number], i:number) => !pending[i]!.seen.complete &&
-    pending[i]!.seen.state !== "checking" && (clock.remaining <= 0 || pending[i]!.previous?.offline);
+  const due = ({seen,remaining,previous}:typeof clocks[number]) =>
+    !seen.complete && seen.state !== "checking" && (remaining <= 0 || previous?.offline);
   const offline = clocks.some(due) && !!options.online && !await options.online();
   options.assertActive();
   const saved:SavedProgress[] = [];
   let replacement:Replacement|undefined;
   let remaining = Infinity;
   for (const [i,clock] of clocks.entries()) {
-    const {previous,resumable,seen} = pending[i]!;
+    const {previous,resumable,seen} = clock;
     if (offline) clock.remaining = 60_000;
     else if (seen.complete || seen.state === "checking") clock.remaining = downloadComplete(seen) ? 60_000 : 5_000;
-    else if (due(clock,i)) {
+    else if (due(clock)) {
       // Grant one guarded restart, or a fresh stall window on reconnect,
       // without extending the original hard deadline.
       if (previous?.offline || (resumable && !clock.progress.awaitingStart)) {
@@ -115,7 +140,7 @@ export async function scheduleObservation(pending: readonly Pending[], options: 
         if (clock.now >= review) {
           replacement ??= options.canReplace ? await options.canReplace() : true;
           options.assertActive();
-          if (replacement === true) return {stalled:i};
+          if (replacement === true) return {kind:"stalled",index:i} as const;
         }
         const delay = typeof replacement === "object" ? replacement.retryInMs : stallMs || DOWNLOAD_STALL_MS;
         const reconsiderAt = review > clock.now ? review : clock.now + delay;
@@ -128,5 +153,12 @@ export async function scheduleObservation(pending: readonly Pending[], options: 
     saved.push({progress:clock.progress,offline,...(previous?.reconsiderAt && previous.reconsiderAt > clock.now
       ? {reconsiderAt:previous.reconsiderAt} : {})});
   }
-  return {saved,remaining,delay:parkDelay(remaining,options.awaitingSeal)};
+  if (!offline) for (const [i,seen] of rows.entries()) {
+    const start = seen.state === "inactive" ? options.resume : seen.state === "checking" ? options.resumeWhenStable : undefined;
+    if (start) {
+      await start(i);
+      options.assertActive();
+    }
+  }
+  return {kind:"wait" as const,rows,saved,remaining,delay:parkDelay(remaining,awaitingSeal)};
 }

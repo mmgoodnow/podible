@@ -1,6 +1,6 @@
 import { fulfill, prepared, ReconciledRejection, RejectedRelease } from "@podible/engine/acquisition";
-import { downloadComplete, scheduleObservation } from "@podible/engine/observation";
-import { readPartSnapshot, submitParts } from "@podible/engine/parts";
+import { scheduleObservation } from "@podible/engine/observation";
+import { ensureRegistration, readPartSnapshot, submitParts } from "@podible/engine/parts";
 import { beginRetirementPass } from "@podible/engine/retirement";
 import { exactCoverage } from "@podible/engine/activation";
 import { candidateRejection } from "@podible/engine/rules";
@@ -107,20 +107,9 @@ async function itemInputs({ctx,claim,job,active}: Parameters<AcquisitionAdapter[
     const checkCurrent = () => checkBaseline(jobs.scope(command,"acquire",family.position),plan.baseline);
     checkCurrent();
     let state = plan.rankingId ? {v:3,rankingId:plan.rankingId} : plan;
-    const decision = (choice: Selection, rejected?: ItemRejection) => {
-      const ref = saveItemPlan(repo,acquisitionId,plan,rejected);
-      store.decision(acquisitionId,{
-        releaseId:choice.release.id,transferId:choice.transfer.id,cursor:ref.rankingId,...rejected,
-        rankingId:ref.rankingId,position:rejected ? plan.position - 1 : plan.position,
-      });
-      state = ref;
+    const decision = (rejected?: ItemRejection) => {
+      state = saveItemPlan(repo,acquisitionId,plan,rejected);
     };
-    if (claim.stage !== "discover" && !store.lastDecision(acquisitionId)) {
-      repo.transaction(() => {
-        decision(plan.attempts[plan.position]!);
-        repo.operations.checkpoint(claim,state,claim.stage);
-      });
-    }
     const chosen = plan.attempts[plan.position];
     const pinned = chosen && choiceParts(chosen)[plan.part ?? 0];
     const blocked = (choice: ReleaseChoice) => {
@@ -175,11 +164,15 @@ async function itemInputs({ctx,claim,job,active}: Parameters<AcquisitionAdapter[
               if (prior) ownedRegistration(prior,part.transfer,seedOnly);
               const failure = blocked(choice);
               if (failure) return new BlockedRegistration(parts[start]!,prior || index > start ? "bound" : "absent",failure,index);
-              if (!prior) {
-                const effect = index ? key + ":part:" + index : key;
-                await services.register(part,seedOnly
-                  ? {key:effect,mode:"seed-only",files} : {key:effect,mode:"download"});
-              }
+              await ensureRegistration({
+                identity:part.transfer,assertActive,prior:prior?.transfer ?? null,
+                async add() {
+                  const effect = index ? key + ":part:" + index : key;
+                  await services.register(part,seedOnly
+                    ? {key:effect,mode:"seed-only",files} : {key:effect,mode:"download"});
+                  return part.transfer;
+                },
+              });
               return null;
             });
           },
@@ -203,23 +196,16 @@ async function itemInputs({ctx,claim,job,active}: Parameters<AcquisitionAdapter[
         checkCurrent();
         const failure = blocked(choice);
         if (failure) return failure;
-        const missing = snapshot.lastIndexOf(null);
-        if (missing !== -1) {
-          const part = parts[missing]!;
-          return new RejectedRelease("missing-transfer",part.release.id,part.transfer.nativeId);
+        const next = await scheduleObservation(snapshot,saved,{
+          online:ctx.downloadNetworkAvailable,assertActive,seedOnly,
+          canReplace:() => seedOnly || plan.attempts.slice(plan.position+1).some(candidate => !assess(candidate)),
+        });
+        if (next.kind === "wait") return waits.parkGroup(next.saved,next.delay);
+        if (next.kind !== "complete") {
+          const part = parts[next.index]!;
+          return new RejectedRelease(next.kind,part.release.id,part.transfer.nativeId);
         }
-        const rows = snapshot.filter(row => row !== null);
-        if (!rows.every(downloadComplete)) {
-          const members = rows.map((seen,index) => ({seen,previous:saved[index]}));
-          const next = await scheduleObservation(members,{online:ctx.downloadNetworkAvailable,assertActive,
-            canReplace:() => seedOnly || plan.attempts.slice(plan.position+1).some(candidate => !assess(candidate)),
-          });
-          if (next.stalled !== undefined) {
-            const part = parts[next.stalled]!;
-            return new RejectedRelease("stalled",part.release.id,part.transfer.nativeId);
-          }
-          return waits.parkGroup(next.saved,next.delay);
-        }
+        const {rows} = next;
         if (seedOnly) {
           if (!sameFiles(rows[0]!.files,files)) throw new Error("Reuse requires the exact active files");
           commit = () => {
@@ -309,7 +295,7 @@ async function itemInputs({ctx,claim,job,active}: Parameters<AcquisitionAdapter[
           const choiceId = orderedChoice(job.id,plan.position).id;
           plan.position++;
           plan.ordered = undefined;
-          decision(member,{choiceId,part,reason:failed.reason,action});
+          decision({choiceId,part,reason:failed.reason,action});
           repo.operations.checkpoint(claim,state,"discover");
           return action;
         },
@@ -322,7 +308,7 @@ async function itemInputs({ctx,claim,job,active}: Parameters<AcquisitionAdapter[
           const parts = choiceParts(choice);
           if (parts.length > 1) plan.ordered = orderedChoice(job.id,plan.position);
           jobs.attachPart(acquisitionId,parts,0,plan.ordered);
-          decision(choice);
+          decision();
           repo.operations.checkpoint(claim,state,"register");
         });
         return choice;

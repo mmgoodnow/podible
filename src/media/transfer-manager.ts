@@ -1,5 +1,5 @@
 import { promises as fs } from "node:fs";
-import { settleObservedAdd } from "@podible/engine/parts";
+import { ensureRegistration, settleObservedAdd } from "@podible/engine/parts";
 import path from "node:path";
 import { prepareCanonicalDownload } from "./canonical-download";
 import { downloadCapacityProblem } from "./download-capacity";
@@ -199,17 +199,18 @@ export function registerLibraryDownload(
     assertActive();
     if (requireReuse && !requireReuse.eligible()) return skipPromotion();
     if (input.blocked()) return rejected();
-    if (landed) {
-      reconcile(landed, location);
-      return { ref: landed, location, existingId: existing?.id ?? null, reconciliation: "bound" as const };
-    }
-    const acknowledge = store.transaction(() => {
-      assertActive();
-      input.beforeAdd?.(location);
-      return begin(location);
-    });
-    const ref = await registerTransfer(client, {
-      mode: "download", infoHash, location, metainfo: input.currentMetainfo(),
+    let acknowledge: () => void = () => settleDownloadAdd(store,identity,layout.owner,input.acquisitionId,location.relativePath,true);
+    const {ref} = await ensureRegistration({
+      identity:{clientId:client.id,nativeId:infoHash},assertActive,
+      prior:pinned ? landed! : "fresh",
+      add() {
+        acknowledge = store.transaction(() => {
+          assertActive();
+          input.beforeAdd?.(location);
+          return begin(location);
+        });
+        return registerTransfer(client, {mode:"download",infoHash,location,metainfo:input.currentMetainfo()});
+      },
     });
     settle(ref,location,acknowledge);
     return { ref, location, existingId: existing?.id ?? null,
