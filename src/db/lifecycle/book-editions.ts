@@ -3,6 +3,7 @@ import type { AssetRow, ManifestationRow } from "../../app-types";
 import { PENDING_EDITION_SCORE, selectPreferredAudioManifestation, selectPreferredDownloadableEbookAsset,
   type ManifestationWithContainers } from "../../library/asset-selection";
 import { blockedFile } from "./release-evidence";
+import { hiddenVersions } from "./evictions";
 
 export function isBookEditionBlocked(db: Database, manifestationId: number) {
   const files = db.query<{ id: number }, [number]>(`
@@ -39,6 +40,7 @@ function availableEditions() {
     p.version_id IS NOT NULL AND m.preferred_score>=0 AS published
     FROM ${source}
     WHERE m.preferred_score<>${PENDING_EDITION_SCORE}
+    AND v.id NOT IN (${hiddenVersions})
     AND EXISTS (SELECT 1 FROM assets a JOIN ${files} f ON f.asset_id=a.id
       WHERE a.manifestation_id=m.id AND a.book_id=m.book_id
         AND (m.kind='audio' OR a.mime IN ('application/epub+zip','application/pdf')))

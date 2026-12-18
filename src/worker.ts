@@ -111,7 +111,8 @@ export async function runWorker(
         }
         const movieStorage = ctx.getSettings().movies;
         if (Date.now() >= nextRetention && ((ctx.repo.movies.hasTargets() && movieStorage.managedRoot && movieStorage.plexViewPath) ||
-            (ctx.repo.tv.hasTargets() && tv.managedRoot && tv.plexViewPath && tv.plexSectionId))) {
+            (ctx.repo.tv.hasTargets() && tv.managedRoot && tv.plexViewPath && tv.plexSectionId) ||
+            ctx.repo.retention.journal.editions().length)) {
           schedule({
             type: "retention_cleanup",
             idempotencyKey: `retention-pressure:${Math.floor(Date.now() / RETENTION_PRESSURE_INTERVAL_MS)}`,

@@ -1,49 +1,18 @@
 import { ownsMaintenance } from "../worker/maintenance-operation";
-import { lstatSync, readFileSync, unlinkSync, readlinkSync as readFileLink, openSync, fsyncSync, closeSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import type { JobRow } from "../app-types";
 import type { WorkerContext } from "../worker/context";
-import { executeFileEviction } from "./eviction";
-import { recoveryContained, recoveryDirectory } from "./recovery-filesystem";
+import { executeFileEviction, retireLinks, videoMount } from "./eviction";
 import { retentionDigest } from "./retention-filesystem";
 import { TvRetentionService, type TvRetentionAdapters } from "./tv-retention";
 import { observeTvRetentionSeeds } from "./tv-retention-seeds";
 import { createTvRetentionPlexReader } from "./tv-retention-plex";
-import type { TvRetentionPlan } from "./tv-retention-types";
 import { TV_RETENTION_DEFAULT_HASH_BYTES, TV_RETENTION_DEFAULT_TIMEOUT_MS } from "./tv-retention-types";
 import { tvEvictionKey } from "./tv-retention-repo";
 import { tvRoots, tvViewEntries } from "../tv/publication";
 
 const plex = createTvRetentionPlexReader();
-
-function retireView(plan: TvRetentionPlan, root: string, fence: (action: () => void) => void) {
-  const viewRoot = path.join(root, "views", "plex", "tv"), manifestPath = path.join(viewRoot, ".podible-view.json");
-  if (!recoveryDirectory(viewRoot)) return;
-  const stat = lstatSync(manifestPath);
-  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 1024 ** 2) throw new Error("TV view manifest is unverified");
-  const manifest = z.object({ contentId: z.string().uuid(), files: z.record(z.string(), z.array(z.string())) }).strict().parse(JSON.parse(readFileSync(manifestPath, "utf8")));
-  if (manifest.contentId !== plan.contentId) throw new Error("TV view mount changed");
-  try { lstatSync(path.join(viewRoot, ".podible-view-pending.json")); throw new Error("TV view publication is pending"); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-  for (const view of plan.views) {
-    const destination = recoveryContained(viewRoot, view.relativePath), content = recoveryContained(path.join(root, "objects"), view.contentRelativePath);
-    if (!recoveryDirectory(path.dirname(destination))) continue;
-    let found;
-    try { found = lstatSync(destination); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; throw error; }
-    if (!found.isSymbolicLink() || path.resolve(path.dirname(destination), readFileLink(destination)) !== content ||
-        !manifest.files[view.relativePath]?.includes(view.contentRelativePath)) throw new Error("TV view path is foreign or changed");
-    fence(() => {
-      if (!recoveryDirectory(path.dirname(destination)) || !lstatSync(destination).isSymbolicLink() ||
-          path.resolve(path.dirname(destination), readFileLink(destination)) !== content) throw new Error("TV view changed at retirement fence");
-      unlinkSync(destination);
-    });
-    const directory = openSync(path.dirname(destination), "r");
-    try { fsyncSync(directory); } finally { closeSync(directory); }
-  }
-  // Retain ownership entries during eviction. Missing links are replayable and can be restored
-  // after newer demand; unrelated manifest entries are never rewritten or retired here.
-}
 
 /** Parent dispatches this job under the same global '*' resource lane as movie retention. */
 export async function runTvRetentionCleanup(ctx: WorkerContext, job: JobRow, adapters: TvRetentionAdapters = {}): Promise<"done"> {
@@ -58,7 +27,7 @@ export async function runTvRetentionCleanup(ctx: WorkerContext, job: JobRow, ada
   const budget = () => ({ remainingBytes: Math.max(0, Math.min(TV_RETENTION_DEFAULT_HASH_BYTES, adapters.maxHashBytes ?? TV_RETENTION_DEFAULT_HASH_BYTES)),
     deadline: performance.now() + Math.max(1, Math.min(120_000, adapters.timeoutMs ?? TV_RETENTION_DEFAULT_TIMEOUT_MS)), onBytesRead: adapters.onHashBytes });
   await executeFileEviction(ctx, eviction, {
-    root, view: "tv", checkpoint: "tv-retention", directory: ".podible-tv-retention",
+    mount: videoMount(ctx,root,"tv"), checkpoint: "tv-retention", directory: ".podible-tv-retention",
     afterCheckpoint: adapters.afterCheckpoint, reclaimableAllocation: adapters.reclaimableAllocation, observeDisk: adapters.observeDisk,
     digest: name => retentionDigest(name, budget()),
     checkProof(file, sha256) {
@@ -72,7 +41,7 @@ export async function runTvRetentionCleanup(ctx: WorkerContext, job: JobRow, ada
       if (intent?.desiredPresence === "present" && intent.revision > plan.intentRevision) return intent.revision;
       return repository.demandChanged(plan) ? plan.intentRevision : null;
     },
-    retireView: fence => retireView(plan, root, fence),
+    retireView: fence => retireLinks(plan,contentRoot,path.join(root,"views","plex","tv"),fence),
     async revalidate(currentFile, proofs) {
       const membership = await new TvRetentionService(ctx.repo, adapters).membership(plan.work, plan.scope);
       if (!membership.complete || !membership.fullyAired || membership.workKey !== plan.work.key || membership.episodeKeys.length !== plan.episodes.length ||

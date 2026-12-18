@@ -13,12 +13,13 @@ export const retentionPreviewParamsSchema = z.object({ targetId: id.optional(), 
 export const retentionEvictParamsSchema = z.object({ targetId: id, expectedRevision: id, reason: z.string().trim().min(1).max(1000) }).strict();
 export const retentionEvictResultSchema = z.object({ evictionId: z.string().uuid(), jobId: id }).strict();
 
-export const retentionFilePlanSchema = z.object({
+export const physicalRemovalFile = z.object({
   id: z.string().uuid(), relativePath: z.string().min(1), sizeBytes: count,
   device: z.string().regex(/^\d+$/), inode: z.string().regex(/^\d+$/),
   mtimeNs: z.string().regex(/^\d+$/), ctimeNs: z.string().regex(/^\d+$/),
   allocatedBytes: count, reclaimableBytes: count,
-}).strict().refine((file) => {
+}).strict();
+export const retentionFilePlanSchema = physicalRemovalFile.refine((file) => {
   const extension = file.relativePath.slice(file.relativePath.lastIndexOf("."));
   return isVideoExtension(extension) && file.relativePath === `files/${file.id.slice(0, 2)}/${file.id}${extension}`;
 });

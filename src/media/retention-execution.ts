@@ -6,10 +6,11 @@ import { durableStep, type WorkerContext } from "../worker/context";
 import { movieProjection, reconcileMovieView } from "../movies/publication";
 import { createPlexWatchHistoryReader } from "./plex-watch-history";
 import { RetentionService } from "./retention-service";
-import { executeFileEviction } from "./eviction";
+import { executeFileEviction, videoMount } from "./eviction";
 import { prepareMovieEviction, retentionAdapters, retentionConfiguration, type RetentionAdapters } from "./retention-policy";
 import type { RetentionEviction } from "./retention-policy-types";
 import { runLibraryPressure } from "./library-pressure";
+import { executeBookRemoval } from "./book-pressure";
 
 const freshWatch = createPlexWatchHistoryReader({ cacheTtlMs: 0 });
 
@@ -25,7 +26,7 @@ async function executeEviction(ctx: WorkerContext, input: RetentionEviction, ada
   const target = repo.movies.target(plan.targetId), movie = target && repo.movies.movie(target.movie_id);
   if (!movie) throw new Error("Movie identity is unavailable");
   await executeFileEviction(ctx, eviction, {
-    root: configuration.movies.managedRoot, view: "movies", checkpoint: "retention", directory: ".podible-retention",
+    mount: videoMount(ctx,configuration.movies.managedRoot,"movies"), checkpoint: "retention", directory: ".podible-retention",
     afterCheckpoint: adapters.afterCheckpoint, observeDisk: adapters.observeDisk,
     reclaimableAllocation: actionAdapters.reclaimableAllocation,
     assertCurrent: () => repo.retention.assertEviction(plan.id),
@@ -80,7 +81,12 @@ export async function runRetentionCleanup(ctx: WorkerContext, job: JobRow, adapt
   const existing = ctx.repo.retention.evictions(job.id);
   for (const eviction of existing) await executeEviction(ctx, eviction, adapters);
   if (existing.length) return "done";
-  await runLibraryPressure(ctx, adapters, async (candidate, stillNeeded) => {
+  const edition = ctx.repo.retention.journal.itemPlan(job.id);
+  if (edition) {
+    await executeBookRemoval(ctx,edition,adapters);
+    return "done";
+  }
+  await runLibraryPressure(ctx, job.id, adapters, async (candidate, stillNeeded) => {
     const eviction = await durableStep(ctx, "retention:plan:0", async () => {
       const plan = await prepareMovieEviction(ctx.repo, { targetId: candidate.targetId, expectedRevision: candidate.revision,
         reason: "Free disk space by removing a watched movie", mode: "pressure" },

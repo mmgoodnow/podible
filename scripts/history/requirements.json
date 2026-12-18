@@ -506,14 +506,14 @@
     "id": "R02",
     "title": "Protect ineligible files",
     "requirement": "Before making space on a device, rule out anything still protected by a grace period, an active writer, a seeding commitment or another item that needs the files. If free space or permission to remove an item is unknown, leave it alone.",
-    "remaining": "Combine grace, active writers, uncertain space and shared files in one mixed-device run.",
+    "remaining": "Combine seeding commitments and protected items on two devices in a single pressure run.",
     "checks": [
       "integration/tv-retention-pressure.test.ts#healthy/unknown TV space is a read-only no-op without metadata audits or writes",
       "integration/retention-execution.test.ts#retention protects a movie used by an additional seed",
       "integration/retention-execution.test.ts#unrelated file references do not exhaust the budget; a new consumer still blocks removal",
       "integration/album-lifecycle.test.ts#a wanted track protects its shared pack after the album request's grace expires"
     ],
-    "proof": []
+    "proof": ["acceptance/pressure.test.ts#book grace, shared links and active work prevent cleanup"]
   },
   {
     "id": "R03",
@@ -540,7 +540,7 @@
       "integration/shared-demand-movies.test.ts#movie eviction and repeat request change shared presence without changing membership",
       "integration/tv-retention-pressure.test.ts#TV pressure scans bounded whole targets, ranks low plays/old watch, and rechecks space before queueing"
     ],
-    "proof": []
+    "proof": ["acceptance/pressure.test.ts#pressure compares a book and a watched movie without dropping requests or seed files"]
   },
   {
     "id": "R05",

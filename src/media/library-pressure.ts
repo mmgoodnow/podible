@@ -7,6 +7,7 @@ import { observeRecoveryMount } from "./recovery-filesystem";
 import { observeRetentionDisk } from "./retention-filesystem";
 import { movieRemoval, movieRetentionPage, retentionConfiguration, type RetentionAdapters } from "./retention-policy";
 import { TvRetentionService } from "./tv-retention";
+import { books } from "./book-pressure";
 
 type RemoveMovie = (movie: { targetId: number; revision: number }, stillNeeded: PressureGuard) => Promise<void>;
 
@@ -77,9 +78,7 @@ function films(ctx: WorkerContext, adapters: RetentionAdapters, remove: RemoveMo
   };
 }
 
-// Storage admission does not grant removal rights. Books lack a consumption
-// and seed-safety audit, so they deliberately supply no pressure source.
-export async function runLibraryPressure(ctx: WorkerContext, movies: RetentionAdapters, removeMovie: RemoveMovie) {
+export async function runLibraryPressure(ctx: WorkerContext, job:number, movies: RetentionAdapters, removeMovie: RemoveMovie) {
   // TV queues its own executor. If this turn already committed its plan,
   // even a finished executor must prevent a second selection on restart.
   const queued = ctx.maintenance?.savedId("pressure");
@@ -87,7 +86,7 @@ export async function runLibraryPressure(ctx: WorkerContext, movies: RetentionAd
   const settings = ctx.repo.readSettings();
   if (!settings) return;
   const snapshot = JSON.stringify(settings);
-  await relievePressure([seasons(ctx), films(ctx, movies, removeMovie)], settings.retention.minimumFreeBytes, () => {
+  await relievePressure([seasons(ctx), films(ctx, movies, removeMovie), books(ctx,job,movies)], settings.retention.minimumFreeBytes, () => {
     assertWorkerActive(ctx);
     return JSON.stringify(ctx.repo.readSettings()) === snapshot;
   },device => ctx.repo.retention.unfinishedOn(device));

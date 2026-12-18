@@ -138,6 +138,8 @@ export class RetentionRepo implements TransactionalRepository {
     return new EvictionJournal(this.db).pending(device);
   }
 
+  get journal() { return new EvictionJournal(this.db); }
+
   eviction(id: string): RetentionEviction | null {
     return new EvictionJournal(this.db).read(id,retentionEvictionPlanSchema,
       plan => ({namespace:"movie-target",id:String(plan.targetId)}));

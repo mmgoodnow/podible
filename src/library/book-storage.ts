@@ -133,6 +133,20 @@ export async function prepareBookStorage(libraryRoot: string): Promise<string> {
   return contentRoot;
 }
 
+export const ownedBookPath = /^files\/([a-f0-9]{2})\/\1[a-f0-9]{62}\/content(?:\.[a-z0-9]{1,16})?$/;
+
+export function verifyBookRecord(source:string, file:{device:string;inode:string;sizeBytes:number;mtimeNs:string}, raw:unknown) {
+  const record = recordSchema.parse(raw);
+  return path.basename(source) === record.name && file.device===record.dev && file.inode===record.ino &&
+    String(file.sizeBytes)===record.size && file.mtimeNs===record.mtimeNs;
+}
+
+async function assertBookRecord(source:string, before:BigIntStats) {
+  const record = recordSchema.parse(await readRecord(path.join(path.dirname(source), recordName)));
+  if (path.basename(source) !== record.name || !matches(before, record))
+    throw new Error("Canonical book content identity changed");
+}
+
 function fingerprint(info: BigIntStats) {
   return { dev: String(info.dev), ino: String(info.ino), size: String(info.size), mtimeNs: String(info.mtimeNs) };
 }
@@ -189,11 +203,9 @@ export async function adoptBookContent(libraryRoot: string, sourcePath: string, 
       throw new Error("Cannot adopt a book ownership marker");
     if (source.startsWith(`${contentRoot}${path.sep}`)) {
       const relative = path.relative(contentRoot, source);
-      if (!/^files\/[a-f0-9]{2}\/[a-f0-9]{64}\/content(?:\.[a-z0-9]{1,16})?$/.test(relative))
+      if (!ownedBookPath.test(relative))
         throw new Error("Source is not owned canonical book content");
-      const record = recordSchema.parse(await readRecord(path.join(path.dirname(source), recordName)));
-      if (path.basename(source) !== record.name || !matches(before, record))
-        throw new Error("Canonical book content identity changed");
+      await assertBookRecord(source,before);
       await assertOwner(contentRoot);
       return source;
     }

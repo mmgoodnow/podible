@@ -1,11 +1,11 @@
-import { lstatSync } from "node:fs";
+import { lstatSync, readFileSync, unlinkSync, readlinkSync as readFileLink, openSync, fsyncSync, closeSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import { evict, type EvictionOutcome, type Restoration } from "@podible/engine/eviction";
 import { assertWorkerActive, durableStep, type WorkerContext } from "../worker/context";
 import { ownsMaintenance, retentionDisk, retentionProof } from "../worker/maintenance-operation";
 import { evictionFiles, originalProof } from "./eviction-files";
-import { observeRecoveryMount, observeRecoveryView, repairRecoveryView } from "./recovery-filesystem";
+import { observeRecoveryMount, observeRecoveryView, repairRecoveryView, recoveryContained, recoveryDirectory, type RecoveryMount } from "./recovery-filesystem";
 import { withPublicationLock } from "./publication";
 import type { LibraryViewEntry } from "./library-view";
 import { observeRetentionDisk, retentionDigest } from "./retention-filesystem";
@@ -34,8 +34,7 @@ type Reservation = {
 };
 type Fence = (effect: () => void) => void;
 type Policy = Pick<Parameters<typeof evictionFiles>[0], "directory" | "reclaimableAllocation" | "afterCheckpoint"> & {
-  root: string;
-  view: "movies" | "tv";
+  mount(): RecoveryMount;
   checkpoint: string;
   observeDisk?: typeof observeRetentionDisk;
   digest?: (name: string) => Promise<string>;
@@ -51,11 +50,47 @@ type Policy = Pick<Parameters<typeof evictionFiles>[0], "directory" | "reclaimab
   selectedEntries(): LibraryViewEntry[];
 };
 
+export function retireLinks(plan:{contentId:string;views:{relativePath:string;contentRelativePath:string}[]},
+  contentRoot:string,viewRoot:string,fence:Fence) {
+  const manifestPath = path.join(viewRoot, ".podible-view.json");
+  if (!recoveryDirectory(viewRoot)) return;
+  const stat = lstatSync(manifestPath);
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 1024 ** 2) throw new Error("Library view manifest is unverified");
+  const manifest = z.object({ contentId: z.string().uuid(), files: z.record(z.string(), z.array(z.string())) }).strict().parse(JSON.parse(readFileSync(manifestPath, "utf8")));
+  if (manifest.contentId !== plan.contentId) throw new Error("Library view mount changed");
+  try { lstatSync(path.join(viewRoot, ".podible-view-pending.json")); throw new Error("Library view publication is pending"); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  for (const view of plan.views) {
+    const destination = recoveryContained(viewRoot, view.relativePath), content = recoveryContained(contentRoot, view.contentRelativePath);
+    if (!recoveryDirectory(path.dirname(destination))) continue;
+    let found;
+    try { found = lstatSync(destination); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; throw error; }
+    if (!found.isSymbolicLink() || path.resolve(path.dirname(destination), readFileLink(destination)) !== content ||
+        !manifest.files[view.relativePath]?.includes(view.contentRelativePath)) throw new Error("Library view path is foreign or changed");
+    fence(() => {
+      if (!recoveryDirectory(path.dirname(destination)) || !lstatSync(destination).isSymbolicLink() ||
+          path.resolve(path.dirname(destination), readFileLink(destination)) !== content) throw new Error("Library view changed at retirement fence");
+      unlinkSync(destination);
+    });
+    const directory = openSync(path.dirname(destination), "r");
+    try { fsyncSync(directory); } finally { closeSync(directory); }
+  }
+  // Retain ownership entries during eviction. Missing links are replayable and can be restored
+  // after newer demand; unrelated manifest entries are never rewritten or retired here.
+}
+
+export function videoMount(ctx: WorkerContext, root:string, view:"movies"|"tv") {
+  return () => {
+    if (ctx.repo.readSettings()?.[view].managedRoot!==root) throw new Error("Retention mount changed");
+    return observeRecoveryMount(ctx.repo,root,view);
+  };
+}
+
 export async function executeFileEviction(ctx: WorkerContext, reservation: Reservation, policy: Policy) {
   if (!ownsMaintenance(ctx)) throw new Error("Retention deletion requires durable execution");
   const { plan } = reservation;
-  const { root, view, directory, afterCheckpoint, digest = retentionDigest } = policy;
-  const contentRoot = path.join(root, "objects");
+  const { directory, afterCheckpoint, digest = retentionDigest } = policy;
+  const {contentRoot,viewRoot} = policy.mount();
   const key = policy.checkpoint + ":" + plan.id;
   const observe = async () => measurement(await (policy.observeDisk ?? observeRetentionDisk)(contentRoot),plan.device);
 
@@ -63,9 +98,9 @@ export async function executeFileEviction(ctx: WorkerContext, reservation: Reser
   // Restoration needs the same pinned storage, not unchanged unrelated settings.
   const mount = () => {
     assertWorkerActive(ctx);
-    const current = observeRecoveryMount(ctx.repo, root, view);
+    const current = policy.mount();
     if (current.state !== "verified" || current.contentId !== plan.contentId ||
-        ctx.repo.readSettings()?.[view].managedRoot !== root ||
+        current.contentRoot!==contentRoot || current.viewRoot!==viewRoot ||
         String(lstatSync(contentRoot, { bigint: true }).dev) !== plan.device)
       throw new Error("Retention mount changed");
     return current;

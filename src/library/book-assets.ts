@@ -1,4 +1,6 @@
 import { assertPositiveInt } from "../db/positive-id";
+import { hiddenVersions } from "../db/lifecycle/evictions";
+import { sql } from "kysely";
 import { InventoryStore } from "@podible/lifecycle/store";
 import { BookVersions, editionRows } from "../db/lifecycle/book-versions";
 import { bookOutput, bookProducer, editionPublisher, recordBookOutput, type EditionPublisher } from "../db/lifecycle/book-outputs";
@@ -287,7 +289,8 @@ export class BookAssets {
 
   getAsset(assetId: number): AssetRow | null {
     assertPositiveInt(assetId);
-    const row = typedGet(this.db, dbSql.selectFrom("assets").selectAll().where("id", "=", assetId));
+    const row = typedGet(this.db, dbSql.selectFrom("assets").selectAll().where("id", "=", assetId)
+      .where(sql<boolean>`(manifestation_id IS NULL OR 'book:' || manifestation_id NOT IN (${sql.raw(hiddenVersions)}))`));
     return row && assetRow(row);
   }
 
@@ -318,7 +321,9 @@ export class BookAssets {
     assertPositiveInt(bookId);
     return typedAll(this.db, dbSql.selectFrom("assets as a").leftJoin(editionRows(this.db), "m.id", "a.manifestation_id")
       .selectAll("a").select("m.preferred_score as manifestation_preferred_score")
-      .where("a.book_id", "=", bookId).orderBy("a.created_at", "desc").orderBy("a.id", "desc")).map(assetRow);
+      .where("a.book_id", "=", bookId)
+      .where(sql<boolean>`(a.manifestation_id IS NULL OR 'book:' || a.manifestation_id NOT IN (${sql.raw(hiddenVersions)}))`)
+      .orderBy("a.created_at", "desc").orderBy("a.id", "desc")).map(assetRow);
   }
 
   getAssetFiles(assetId: number): AssetFileRow[] {

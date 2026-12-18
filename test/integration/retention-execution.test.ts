@@ -1,12 +1,11 @@
 import { expect, spyOn, test } from "bun:test";
+import { bookViewEntries } from "../../src/library/book-storage";
 import { AttemptStore, InventoryStore, VersionStore } from "@podible/lifecycle/store";
 import { setJob } from "../fixtures/jobs";
 import { promises as fs } from "node:fs";
 import { randomUUID } from "node:crypto";
-import os from "node:os";
 import path from "node:path";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
-import { openDatabase } from "../../src/db";
 import { publishSharedVersion, requestSharedItem } from "../fixtures/shared-version";
 import { TorrentRecordsRepo } from "../../src/media/torrent-records";
 import { BooksRepo } from "../../src/repo";
@@ -17,8 +16,7 @@ import { testWorker } from "../fixtures/native-worker";
 import type { WorkerContext } from "../../src/worker/context";
 import { LostLease } from "../../src/runtime/lease";
 import { DEFAULT_RETENTION_POLICY, retentionPreviewSchema } from "../../src/media/retention-policy-types";
-import { inspectRetentionCandidate, previewRetention, queueMovieEviction, type RetentionAdapters } from "../../src/media/retention-policy";
-import { observeRetentionDisk } from "../../src/media/retention-filesystem";
+import { inspectRetentionCandidate, previewRetention, queueMovieEviction } from "../../src/media/retention-policy";
 import { runRetentionCleanup } from "../../src/media/retention-execution";
 import { RetentionRepo } from "../../src/media/retention-repo";
 import { RetentionService } from "../../src/media/retention-service";
@@ -26,92 +24,29 @@ import { TvRetentionService } from "../../src/media/tv-retention";
 import { pressureSeason } from "../fixtures/pressure-season";
 import type { TvRetentionAudit } from "../../src/media/tv-retention-types";
 
-const clientId = "transmission:11111111-1111-4111-8111-111111111111";
-const facts = { identityVerified: true, cut: "theatrical", source: "web" as const, width: 1920, height: 1080,
-  videoCodec: "h264", dynamicRange: "sdr" as const, audioLanguages: ["en"], proper: false };
+import { clientId, fixture, addEdition } from "../fixtures/pressure";
 
-async function fixture() {
-  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "retention-execution-")));
-  const databasePath = path.join(root, "app.sqlite");
-  let db = openDatabase(databasePath);
-  let repo = new BooksRepo(db);
-  const settings = repo.getSettings();
-  settings.movies.managedRoot = path.join(root, "movies");
-  settings.movies.plexViewPath = "/fixture/movies";
-  settings.movies.plexUrl = "https://plex.invalid";
-  settings.movies.plexToken = "private-plex-secret";
-  settings.movies.plexSectionId = "4";
-  repo.updateSettings(settings);
-  const contentRoot = path.join(settings.movies.managedRoot, "objects");
-  await prepareVideoStorage(repo, contentRoot);
-  const roots = { contentRoot, viewRoot: path.join(settings.movies.managedRoot, "views", "plex", "movies"), serverViewRoot: settings.movies.plexViewPath };
-  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "retention-test", username: "viewer", isAdmin: true });
-  const watches = new Map<number, { state: "watched" | "unwatched" | "unknown"; coverage: "global-all-users" | "unknown";
-    playCount: number | null; lastViewedAt: string | null; activePlayback: "active" | "none" | "unknown" }>();
-  const torrents = new Map<string, Record<string, unknown>>();
-  let available = 0, watchCalls = 0;
-  const rpcCalls: string[] = [];
-  const adapters: RetentionAdapters = {
-    watchHistory: async ({ tmdbId }) => { watchCalls++; return watches.get(tmdbId)!; },
-    reclaimableAllocation: async (file) => file.allocatedBytes,
-    observeDisk: async (directory) => ({ ...await observeRetentionDisk(directory), availableBytes: available }),
-    transmission: { clientId, rpc: { call: async (method, args) => {
-      rpcCalls.push(method); expect(method).toBe("torrent-get");
-      return { torrents: (args!.ids as string[]).map((hash) => torrents.get(hash)).filter(Boolean) };
-    } } },
-  };
-  const context: WorkerContext = { get repo() { return repo; }, getSettings: () => repo.getSettings(), onLog() {} };
-  const saved = new Map<string, unknown>();
-  const execution: NonNullable<WorkerContext["execution"]> = { key: "retention-fixture", assertActive() {}, sleep: async () => {},
-    run: async <T>(name: string, action: () => T | Promise<T>) => {
-      if (saved.has(name)) return structuredClone(saved.get(name)) as T;
-      const result = await action(); saved.set(name, structuredClone(result)); return result;
-    } };
-  const add = async (number: number, playCount = 1, viewedDaysAgo = 180, parts = 1) => {
-    const movie = { tmdbId: number, title: `Owned movie ${number}`, originalTitle: `Owned movie ${number}`, year: 2020,
-      overview: "Fixture", originalLanguage: "en", posterUrl: null, imdbId: null };
-    const requested = repo.movies.request(user.id, movie, defaultVideoQualityPolicy);
-    const acquisition = repo.movies.startAcquisition(requested.targetId, "initial", () => repo.createJob({ type: "metadata_hydration" }).id).acquisition;
-    const files = [];
-    for (let index = 0; index < parts; index++) {
-      const fileId = randomUUID(), relativePath = `files/${fileId.slice(0, 2)}/${fileId}.mkv`, canonical = path.join(contentRoot, relativePath);
-      await fs.mkdir(path.dirname(canonical), { recursive: true });
-      await fs.writeFile(canonical, Buffer.alloc(5000, number + index));
-      files.push({ fileId, relativePath, canonical });
-    }
-    const { fileId, relativePath, canonical } = files[0]!;
-    const versionId = repo.movies.recordVersion(acquisition.id, facts,
-      files.map((file) => ({ id: file.fileId, relativePath: file.relativePath, sizeBytes: 5000, probe: {} })));
-    repo.movies.selectVersion(requested.targetId, versionId, 0); repo.movies.finishAcquisition(acquisition.id);
-    setJob(repo, acquisition.job_id!, { status: "succeeded" });
-    const key = { namespace: "movie-target", id: String(requested.targetId) };
-    const old = new Date(Date.now() - 90 * 86_400_000).toISOString();
-    db.query("UPDATE retention_events SET created_at=? WHERE namespace=? AND resource_id=?").run(old, key.namespace, key.id);
-    db.query("UPDATE lifecycle_requests SET created_at=? WHERE id=?").run(old, "movie:" + requested.requestId);
-    const hash = number.toString(16).padStart(40, "0"), seedRoot = path.join(settings.movies.managedRoot, "downloads", hash);
-    await fs.mkdir(seedRoot, { recursive: true });
-    const seedFiles = [];
-    for (const [index, file] of files.entries()) {
-      const name = index ? `movie-${index}.mkv` : "movie.mkv";
-      await fs.copyFile(file.canonical, path.join(seedRoot, name));
-      seedFiles.push({ name, length: 5000, bytesCompleted: 5000 });
-    }
-    const downloadId = repo.movies.bindDownload(acquisition.id, { clientId, nativeId: hash }, { rootId: "movies", relativePath: hash }, `offer-${number}`);
-    repo.releaseHealth.bindMovieVersionSource(versionId, downloadId);
-    torrents.set(hash, { hashString: hash, downloadDir: seedRoot, labels: ["Podible Movies"], files: seedFiles,
-      leftUntilDone: 0, secondsSeeding: 0, error: 0, status: 6 });
-    watches.set(number, { state: "watched", coverage: "global-all-users", playCount,
-      lastViewedAt: new Date(Date.now() - viewedDaysAgo * 86_400_000).toISOString(), activePlayback: "none" });
-    await reconcileMovieView(repo.movies, roots);
-    return { requested, acquisition, fileId, relativePath, canonical, versionId, key, seed: path.join(seedRoot, "movie.mkv"), hash, movie, files };
-  };
-  return { root, roots, contentRoot, settings, user, context, execution, adapters, add, watches, torrents, rpcCalls, saved,
-    get repo() { return repo; }, get db() { return db; }, get watchCalls() { return watchCalls; },
-    setAvailable(value: number) { available = value; },
-    async reopen() { db.close(); db = openDatabase(databasePath); repo = new BooksRepo(db); },
-    async [Symbol.asyncDispose]() { db.close(); await fs.rm(root, { recursive: true, force: true }); },
-  };
-}
+test.each([false,true])("book pressure survives restart with returning demand: %s",async returning=>{
+  await using f = await fixture();
+  const {book,item,version,file,link} = await addEdition(f);
+  const tick = () => operationDispatcher({...f.context,retentionAdapters:f.adapters})();
+  const job = f.repo.createJob({type:"retention_cleanup",maxAttempts:1});
+  f.adapters.afterCheckpoint = name=>{if(name==="file-staged") throw new Error("interrupted");};
+  await expect(tick()).rejects.toThrow("interrupted");
+  await f.reopen();
+  expect(f.repo.retention.journal.selection(item)).toBeNull();
+  expect(bookViewEntries(f.repo,f.settings.libraryRoot)).toHaveLength(0);
+  expect(()=>f.repo.catalog.deleteBook(book.id)).toThrow("cleanup");
+  if (returning) f.repo.catalog.recordRequest(book.id,f.user.id);
+  delete f.adapters.afterCheckpoint;
+  f.repo.retryJob(job.id);
+  await tick();
+  expect(f.repo.getJob(job.id)?.status).toBe("succeeded");
+  expect(f.repo.retention.journal.selection(item)?.version).toBe(returning?version:undefined);
+  expect(await Bun.file(file).exists()).toBe(returning);
+  expect(await Bun.file(link).exists()).toBe(returning);
+  expect(f.repo.catalog.claims({id:book.id,addedAt:book.added_at})).toHaveLength(1);
+});
 
 test("reconciliation keeps the existing link when the active movie no longer matches its catalog key", async () => {
   await using f = await fixture();

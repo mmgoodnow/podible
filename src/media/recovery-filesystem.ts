@@ -41,7 +41,7 @@ export function recoveryDirectory(root: string, create = false): boolean {
   }
   return true;
 }
-function json(file: string): unknown | null {
+export function recoveryJson(file: string): unknown | null {
   const found = stat(file);
   if (!found) return null;
   if (!found.isFile() || found.isSymbolicLink() || found.size > 1024n * 1024n) throw new Error("Unsafe ownership marker");
@@ -64,7 +64,7 @@ export function observeRecoveryMount(repo: BooksRepo, root: string, kind: "movie
     if (!recoveryDirectory(root) || !recoveryDirectory(contentRoot) || realpathSync(root) !== root)
       throw new Error("Missing root");
     const pin = repo.getJsonState<string>(`movie-content-mount:${createHash("sha256").update(path.resolve(contentRoot)).digest("hex")}`);
-    const marker = z.object({ id: z.string().uuid() }).parse(json(path.join(contentRoot, ".podible-content.json")));
+    const marker = z.object({ id: z.string().uuid() }).parse(recoveryJson(path.join(contentRoot, ".podible-content.json")));
     if (!pin || marker.id !== pin) throw new Error("Unpinned or replaced mount");
     return { state: "verified", contentId: marker.id, root, contentRoot, viewRoot,
       reason: "Canonical root and existing retained mount pin match the content marker; absence can be inspected.",
@@ -108,7 +108,7 @@ export function observeRecoveryView(mount: RecoveryMount, entries: LibraryViewEn
   if (mount.state !== "verified") return unknown;
   try {
     const exists = recoveryDirectory(mount.viewRoot);
-    const raw = exists ? json(path.join(mount.viewRoot, ".podible-view.json")) : null;
+    const raw = exists ? recoveryJson(path.join(mount.viewRoot, ".podible-view.json")) : null;
     if (exists && stat(path.join(mount.viewRoot, ".podible-view-pending.json"))) return unknown;
     const manifest = raw === null ? { contentId: mount.contentId!, files: {} } : manifestSchema.parse(raw);
     if (manifest.contentId !== mount.contentId || Object.keys(manifest.files).length > RECOVERY_ROW_LIMIT) return unknown;
