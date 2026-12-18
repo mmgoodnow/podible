@@ -26,7 +26,7 @@ class BatchClient extends MockBookTorrentClient {
   }
 }
 
-export function threeVolumes() {
+export function threeVolumes(audio?: readonly Buffer[]) {
   const root = realpathSync(mkdtempSync(join(tmpdir(),"transfer-group-")));
   const file = join(root,"app.sqlite");
   let db = openDatabase(file);
@@ -38,9 +38,9 @@ export function threeVolumes() {
   const reader = repo.identity.upsertUser({provider:"local",providerUserId:"reader",username:"reader"});
   const book = repo.catalog.createBook({title:"Three volumes",author:"An Author"});
   repo.catalog.recordRequest(book.id,reader.id);
-  const bytes = Buffer.from("%PDF-1.4\nAn example.");
-  const parts = ["one","two","three"].map(title => {
-    const torrentBytes = bencode.encode({info:{name:title+".pdf",length:bytes.length,
+  const payload = (i:number) => audio ? audio[i]! : Buffer.from("%PDF-1.4\nAn example.");
+  const parts = ["one","two","three"].map((title,i) => {
+    const torrentBytes = bencode.encode({info:{name:title+(audio?".mp3":".pdf"),length:payload(i).length,
       "piece length":16384,pieces:Buffer.alloc(20)}});
     const infoHash = inspectMetainfo(torrentBytes).infoHash;
     const source = {provider:"fixture",providerGuid:title,url:"https://fixture.invalid/"+title,infoHash};
@@ -80,6 +80,7 @@ export function threeVolumes() {
     reopen() {db.close();db=openDatabase(file);repo=new BooksRepo(db);},
     complete(i:number) {
       const record = client.records.get(hashes[i]!)!;
+      const bytes = payload(i);
       writeFileSync(record.files[0]!.path,bytes);
       Object.assign(record.snapshot,{state:"seeding",complete:true,bytesDone:bytes.length});
     },

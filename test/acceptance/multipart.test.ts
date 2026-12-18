@@ -10,6 +10,62 @@ import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { threeVolumes } from "../fixtures/three-volumes";
 import { catalog, fixtureServices } from "../fixtures/tv-services";
 import { model } from "../fixtures/model";
+import { preferredAudioManifestationsForBooks, streamAudioManifestation } from "../../src/library/media";
+
+test("the reader hears each part once in edition order after the middle transfer returns", async () => {
+  const audio = [220,440,660].map(frequency=>{
+    const result = Bun.spawnSync(["ffmpeg","-loglevel","error","-f","lavfi","-i",
+      "sine=frequency="+frequency+":duration=0.3","-c:a","libmp3lame","-f","mp3","pipe:1"]);
+    expect(result.exitCode).toBe(0);
+    return result.stdout;
+  });
+  using f = threeVolumes(audio);
+  f.settings.agents.apiKey = "fixture";
+  f.repo.updateSettings(f.settings);
+  const search = spyOn(service,"runSearchBatch").mockResolvedValue({
+    results:f.parts.map(({torrentBytes,...part},i)=>({...part,guid:part.providerGuid,
+      title:"Three volumes An Author English "+part.title+" MP3",mediaType:"audio" as const,
+      sizeBytes:audio[i]!.length,seeders:10-i,leechers:0,raw:{}})),failures:[],
+  });
+  const review = model([
+    {primaryQuery:"Three volumes An Author",alternateQuery:null},
+    {selections:[{parts:[0,1,2]}],confidence:1,reason:"Three volumes of the same recording"},
+    ...audio.map(()=>({selectedIndices:[0],confidence:1,reason:"Single MP3"})),
+  ]);
+  const tick = () => operationDispatcher({repo:f.repo,getSettings:()=>f.settings,
+    bookTorrentClient:f.client,modelProvider:review.provider,downloadNetworkAvailable:async()=>true,onLog(){}})();
+  try {
+    service.triggerAutoAcquire(f.repo,f.book.id,["audio"]);
+    expect(await tick()).toBe(true);
+    for (const i of [2,0,1]) {
+      f.reopen();
+      expect(preferredAudioManifestationsForBooks(f.repo)).toHaveLength(0);
+      f.complete(i);
+      f.signal(i);
+      for (let j=0;j<12 && f.job(i).status!=="succeeded";j++) expect(await tick()).toBe(true);
+      expect(f.job(i).status).toBe("succeeded");
+    }
+    f.reopen();
+    const available = preferredAudioManifestationsForBooks(f.repo);
+    expect(available).toHaveLength(1);
+    const {manifestation,containers} = available[0]!;
+    expect(containers).toHaveLength(3);
+    const stream = await streamAudioManifestation(new Request("http://localhost/stream"),f.repo,manifestation,containers);
+    expect(stream.ok).toBe(true);
+    const body = Buffer.from(await stream.arrayBuffer());
+    let end = 0;
+    for (const volume of audio) {
+      // The reader replaces the MP3 tags, not the encoded audio.
+      const frames = volume.subarray(256);
+      const offset = body.indexOf(frames);
+      expect(offset).toBeGreaterThanOrEqual(end);
+      expect(body.lastIndexOf(frames)).toBe(offset);
+      end = offset + frames.length;
+    }
+    expect(search).toHaveBeenCalledTimes(1);
+    expect(f.client.adds).toEqual(f.hashes);
+  } finally {search.mockRestore();}
+});
 
 test("three torrents supply one edition while one pack supplies ten episodes across restart", async () => {
   using f = threeVolumes();

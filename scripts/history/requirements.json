@@ -100,13 +100,16 @@
     "id": "F02",
     "title": "Assemble one edition",
     "requirement": "One edition can require several ordered parts from several transfers. Present the complete reviewed sequence once, never a partial audiobook or a mixture of performances. One failed part must not start competing replacements.",
-    "remaining": "Restart a multi-torrent import with one missing part and verify exact order after recovery.",
+    "remaining": "",
     "checks": [
       "integration/library-inventory.test.ts#multipart books require every part, but a complete alternative keeps the title available",
       "integration/book-quality.test.ts#staged multipart audio is invisible until every verified part passes the actual SDK reviewer; old manifestation survives",
-      "integration/book-quality.test.ts#a finishing multipart sibling cannot publish the incomplete upgrade or displace its recovery on restart"
+      "integration/book-quality.test.ts#a finishing multipart sibling cannot publish the incomplete upgrade or displace its recovery on restart",
+      "integration/book-quality.test.ts#multipart book recovery has one owner after a lost add reply: interrupted-handoff"
     ],
-    "proof": []
+    "proof": [
+      "acceptance/multipart.test.ts#the reader hears each part once in edition order after the middle transfer returns"
+    ]
   },
   {
     "id": "F03",
