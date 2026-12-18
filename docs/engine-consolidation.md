@@ -72,17 +72,26 @@ Check the ledger against the diff and the independent review.
 
 | Before | Replacement | Deletion commit |
 | --- | --- | --- |
-| Book selection, registration and recovery | Pending | Open |
+| Book selection loop and repeated private ranking writes | Engine advances a ranked list and reconciles submitted parts; book dispatch still assembles its own registration and handoff | `1d16392`, `4e092b3` (partial) |
+| Pre-ranking video recovery via the cross-seed inventory | One immutable ranking checked against selection history | `1d16392` |
+| Publication-only bypass after restart | Same engine publication transition as a fresh import | `33de06e` |
 | Book download controller and standalone import loop | Shared attached transfer and inspection/claim, including manual repairs | `83b17483` |
 | Worker replay journal and alternate execution mode | SQLite operation checkpoints only | `cc59edec` |
 | Independent polling decisions and eager cross-seed hashing | Shared observation; seed-only registration without payload reads | `8ad9bb52` |
 | Movie search, transfer, import and publication controller | Shared video selection, attachment, inspection and publication | `0c8529ef` |
 | TV pack, transfer, import and publication controller | Same video pipeline; pack coverage and prefill remain inputs | `0c8529ef` |
-| Synthetic-only item controller and service composition | Pending | Open |
+| Synthetic-only item controller and service composition | Shares approval, ordered part submission, publication and retirement pass. Still has its own service composition. | `2d8a12f4`, `33de06e`, `4e092b3` (partial) |
 | Job execution, publication inventory and separate attempt coordination writes | Shared job, inventory and attempt stores | `aaae8707`, `cb43de71` |
 | Per-family decision columns, book torrent owners, separate eviction plans | Acquisition decisions, transfer permissions and custody, and one eviction journal | `5293da15` |
 | Settings-backed selections, recovery commands and reuse registrations | Shared checkpoint tables | `202b06e1` |
-| Family-specific feed, cleanup and recovery orchestration | Pending | Open |
+| Family-specific feed, cleanup and recovery orchestration | Shared inbox lookup and pending-first retirement pass; inventory enumeration and dispatch remain separate | `1d16392`, `4e092b3` (partial) |
+
+At `4e092b3`, all 22 architecture checks and all 51 behavior requirements
+passed together for the first time. The app still had 83,535 lines (+114).
+The four local [request journeys](../test/architecture/journeys.test.ts)
+lose an add reply, reopen the database and check the actual transfer and
+verified item IDs. They substitute external clients. They do not establish
+production rollout or rule out independent control inside worker callbacks.
 
 At `5293da15`, 51/51 behaviors and 17/22 architecture checks passed.
 The four acquisition paths enter the same program, but substantial control

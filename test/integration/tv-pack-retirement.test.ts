@@ -27,6 +27,21 @@ test("at 30 actual seed days, retire only the exact displaced daemon record and 
   } finally { await s.close(); }
 });
 
+test.each([0,1])("retiring both singles starting at %i preserves the selected pack and every file", async first => {
+  const s = await fixture();
+  try {
+    const selected = s.repo.tv.activeEpisodes(s.targetId);
+    for (const index of [first,1-first]) {
+      expect(await s.execute({},s.locator(index))).toMatchObject({status:"retired"});
+      expect(s.removes.at(-1)).toEqual({ids:[s.old[index]!.record.id],"delete-local-data":false});
+      expect(s.records.has(s.pack.ref.nativeId)).toBe(true);
+      expect(s.repo.tv.activeEpisodes(s.targetId)).toEqual(selected);
+      await s.unchanged();
+    }
+    expect(s.removes).toHaveLength(2);
+  } finally { await s.close(); }
+});
+
 test("a live writer after a long job history blocks pack retirement only until it finishes", async () => {
   const s = await fixture();
   try {
