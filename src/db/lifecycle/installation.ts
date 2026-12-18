@@ -7,7 +7,9 @@ import { installHandoffs } from "./job-links";
 
 import { installTestDemands } from "@podible/lifecycle/test-demands";
 
-export const revision = 42;
+import { migrateRegistrationJournal } from "@podible/lifecycle/registration";
+
+export const revision = 43;
 
 export function upgradeInventory(db: Database, prior: number) {
   if (!db.inTransaction) throw new Error("Inventory upgrade requires a transaction");
@@ -21,7 +23,8 @@ export function upgradeInventory(db: Database, prior: number) {
     migrateCheckpoints(db);
   }
   if (prior < 41) InventoryStore.migrateLayouts(db);
-  installTestDemands(db);
+  if (prior < 42) installTestDemands(db);
+  migrateRegistrationJournal(db);
   if (db.query("PRAGMA foreign_key_check").get()) throw new Error("Broken inventory reference");
 }
 
@@ -29,6 +32,7 @@ export function markInstalled(db: Database) {
   if (!db.inTransaction) throw new Error("Lifecycle installation must be atomic");
   installCatalogSuspensions(db);
   installHandoffs(db);
+  migrateRegistrationJournal(db);
   installTestDemands(db);
   db.exec("CREATE TABLE lifecycle_installation(revision INTEGER NOT NULL) STRICT");
   db.run("INSERT INTO lifecycle_installation VALUES (?)",[revision]);
@@ -40,11 +44,12 @@ export function requireCurrentInstallation(db: Database) {
   if (!tables.has("lifecycle_installation"))
     throw new Error("Missing lifecycle installation. Use the matching Podible build for this database.");
   const versions = db.query<{ revision: number }, []>("SELECT revision FROM lifecycle_installation LIMIT 2").all();
-  if (versions.length === 1 && [38,39,40,41].includes(versions[0]!.revision) && !db.inTransaction) {
+  const upgradable = (n:number | undefined): n is number => n !== undefined && Number.isInteger(n) && n >= 38 && n < revision;
+  if (versions.length === 1 && upgradable(versions[0]!.revision) && !db.inTransaction) {
     // The worker and HTTP server may both see the old revision. Re-read under the writer lock.
     db.transaction(() => {
       const prior = db.query<{revision:number},[]>("SELECT revision FROM lifecycle_installation").get()?.revision;
-      if (prior === 38 || prior === 39 || prior === 40 || prior === 41) {
+      if (upgradable(prior)) {
         upgradeInventory(db, prior);
         db.run("UPDATE lifecycle_installation SET revision=? WHERE revision=?",[revision,prior]);
       }
@@ -54,7 +59,7 @@ export function requireCurrentInstallation(db: Database) {
   }
   if (versions.length !== 1 || versions[0]?.revision !== revision)
     throw new Error("Unsupported lifecycle installation. Prepare a copy before upgrading.");
-  const required = ["lifecycle_test_demands","lifecycle_rankings","lifecycle_recovery_operations","lifecycle_recovery_targets","lifecycle_selected_copies","lifecycle_selections",
+  const required = ["lifecycle_removals","lifecycle_admissions","lifecycle_test_demands","lifecycle_rankings","lifecycle_recovery_operations","lifecycle_recovery_targets","lifecycle_selected_copies","lifecycle_selections",
     "lifecycle_reuse_operations","lifecycle_reuse_pending","lifecycle_reuse_layouts","lifecycle_reuse_plans","lifecycle_reuse_owners","lifecycle_reuse_defects",
     "lifecycle_transfer_custody","lifecycle_evictions","lifecycle_imports","operation_cutover","lifecycle_requests","lifecycle_job_handoffs","book_import_outputs",
     "lifecycle_choices","lifecycle_choice_parts","lifecycle_choice_recovery","lifecycle_writer_destinations","lifecycle_source_pairs"];
@@ -64,6 +69,8 @@ export function requireCurrentInstallation(db: Database) {
       !db.query("SELECT 1 FROM pragma_table_info('lifecycle_transfers') WHERE name='ownership_tag'").get() ||
       !db.query("SELECT 1 FROM pragma_table_info('lifecycle_transfers') WHERE name='layout_json'").get() ||
       !db.query("SELECT 1 FROM sqlite_schema WHERE name='retention_tv_job' AND type='index'").get() ||
+      !db.query(`SELECT 1 FROM pragma_index_list('lifecycle_removals')
+        WHERE name='lifecycle_removal_owner' AND "unique"=1 AND partial=1`).get() ||
       !db.query(`SELECT 1 FROM pragma_foreign_key_list('tv_episode_absences')
         WHERE "from"='eviction_id' AND "table"='lifecycle_evictions'`).get() ||
       !db.query("SELECT 1 FROM pragma_table_info('movie_request_keys') WHERE name='request_key'").get() ||

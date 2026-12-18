@@ -14,10 +14,9 @@ import { hashSessionToken } from "../../src/auth";
 import { defaultSettings } from "../../src/settings";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 import { runWorker } from "../../src/worker";
-import { testWorker } from "../fixtures/native-worker";
 import { registerBookDownload } from "../../src/media/book-torrents";
 import { startMockTorznab } from "../mocks/torznab";
-import { FakeBookTorrentClient, bookTorrentMetainfo } from "../mocks/book-torrent";
+import { FakeBookTorrentClient, bookTorrentMetainfo, silentMp3 } from "../mocks/book-torrent";
 
 async function createMinimalEpub(filePath: string): Promise<void> {
   const zip = new JSZip();
@@ -121,7 +120,7 @@ describe("books e2e", () => {
     const audioFile = path.join(downloadAudio, "book.mp3");
     const ebookFile = path.join(downloadEbook, "book.epub");
     const reconcileFile = path.join(downloadRecon, "other.epub");
-    await writeFile(audioFile, Buffer.from("ID3-audio-test-data"));
+    await writeFile(audioFile, silentMp3());
     await createMinimalEpub(ebookFile);
     await createMinimalEpub(reconcileFile);
 
@@ -267,10 +266,11 @@ describe("books e2e", () => {
         expect(repo.operations.signalTransfers("torrent:" + hash)).toBe(1);
 
       const isEbookMime = (mime: string) => mime === "application/epub+zip" || mime === "application/pdf";
-      await eventually(
-        () => repo.assets.listAssetsByBook(book.id),
-        (assets) => assets.some((asset) => !isEbookMime(asset.mime)) && assets.some((asset) => isEbookMime(asset.mime)),
-        "audio+ebook assets"
+      // Asset rows are committed before the edition is available to readers.
+      const published = await eventually(
+        () => repo.assets.editions(book.id),
+        ({ audio, ebookAsset }) => !!audio && !!ebookAsset,
+        "published audio and ebook"
       );
 
       const assetsRes = await fetchHandler(
@@ -284,6 +284,8 @@ describe("books e2e", () => {
       const ebookAsset = assetsJson.assets.find((asset: any) => isEbookMime(asset.mime));
       expect(audioAsset).toBeTruthy();
       expect(ebookAsset).toBeTruthy();
+      expect(audioAsset.manifestation_id).toBe(published.audio!.manifestation.id);
+      expect(ebookAsset.id).toBe(published.ebookAsset!.id);
 
       const streamRes = await fetchHandler(
         new Request(`http://localhost/stream/m/${audioAsset.manifestation_id}.mp3`, {
@@ -336,8 +338,8 @@ describe("books e2e", () => {
       expect(reconcileRes.result.jobId).toBeGreaterThan(0);
 
       await eventually(
-        () => repo.assets.listAssetsByBook(book2.id),
-        (assets) => assets.some((asset) => isEbookMime(asset.mime)),
+        () => repo.assets.editions(book2.id).ebookAsset,
+        (asset) => !!asset && isEbookMime(asset.mime),
         "reconcile import"
       );
       expect(bookTorrentClient.adds).toEqual(priorAdds);

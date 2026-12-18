@@ -82,9 +82,14 @@ test("withdrawn requests finish after restart without a secondary index for the 
     await processTorrentRetirements(f.ctx, f.job, batch, f.adapters);
     expect(f.repo.testRequests.pending()[0]?.phase).toBe("withdrawn");
     expect(f.repo.registrations.review(f.ref).status).toBe("retired");
-    expect(f.db.run("DELETE FROM app_state WHERE key GLOB 'torrent-retirement:binding:v1:*'").changes).toBe(1);
+    expect(f.db.query(`SELECT key FROM app_state WHERE key GLOB 'torrent-retirement:*'
+      AND key NOT GLOB 'torrent-retirement:evidence:*'`).all()).toEqual([]);
     using db = new Database(f.db.filename);
     const repo = new BooksRepo(db);
+    const removal = db.query<{key:string},[string]>(`SELECT key FROM lifecycle_removals
+      WHERE json_extract(value_json,'$.bindingKey')=? AND json_extract(value_json,'$.phase')='retired'`).get(f.binding.key);
+    expect(removal).not.toBeNull();
+    expect(repo.registrations.bindingOperation(f.binding.key)).toBe(removal!.key);
     const reads = f.readCount();
     await processTorrentRetirements({ ...f.ctx, repo }, f.job, batch, f.adapters);
     expect(repo.testRequests.pending()).toEqual([]);

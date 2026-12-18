@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { journalDigest } from "@podible/lifecycle/registration";
 import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -56,6 +57,37 @@ test("first boot and offline conversion install identical application objects an
   using worker = openDatabase(f.file);
   expect(new BooksRepo(worker).getJob(job.id)).toEqual(job);
   expect(worker.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[revision]]);
+});
+
+test("upgrade preserves an interrupted removal and refuses a contradictory binding", () => {
+  using f = fixture();
+  const operationId = crypto.randomUUID(), id = crypto.randomUUID(), at = new Date().toISOString();
+  const clientId = "fixture", infoHash = "a".repeat(40), bindingKey = "b".repeat(64);
+  const prefix = "torrent-retirement:";
+  const binding = prefix+"binding:v1:"+bindingKey;
+  {
+    using db = openDatabase(f.file);
+    db.exec("DROP TABLE lifecycle_admissions; DROP TABLE lifecycle_removals; UPDATE lifecycle_installation SET revision=42");
+    const save = (key:string,value:unknown) => db.run("INSERT INTO app_state VALUES(?,?,?)",[key,JSON.stringify(value),at]);
+    save(prefix+"intent:v1:"+operationId,{operationId,clientId,infoHash,bindingKey,fenceId:id,
+      fenceGeneration:1,phase:"uncertain",createdAt:at,updatedAt:at});
+    save(prefix+"admission:v1:"+journalDigest([clientId,infoHash]),{users:[],generation:1,useRevision:2,retired:false,
+      claim:{operationId,id,generation:1,bindingDigest:"b",configurationDigest:"c",consumerRevision:"1"}});
+    save(binding,crypto.randomUUID());
+  }
+  expect(() => openDatabase(f.file)).toThrow("Conflicting retirement owner");
+  {
+    using db = new Database(f.file);
+    expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[42]]);
+    expect(db.query("SELECT count(*) FROM app_state WHERE key GLOB 'torrent-retirement:*'").values()).toEqual([[3]]);
+    db.run("UPDATE app_state SET value_json=? WHERE key=?",[JSON.stringify(operationId),binding]);
+  }
+  using upgraded = openDatabase(f.file);
+  const journal = new BooksRepo(upgraded).registrations;
+  expect(journal.pending()).toMatchObject([{ref:{clientId,infoHash},claim:{operationId,id}}]);
+  expect(journal.bindingOperation(bindingKey)).toBe(operationId);
+  expect(() => journal.assertWritable({clientId,infoHash})).toThrow("retiring");
+  expect(upgraded.query("SELECT key FROM app_state WHERE key GLOB 'torrent-retirement:*'").all()).toEqual([]);
 });
 
 test("test ownership survives upgrade, rejecting a conflicting key without losing any markers", () => {

@@ -35,8 +35,7 @@ const trackerCacheCursor = "transfer-metrics:tracker-cache-source-cursor";
 // Retirement keeps the binding and historical counters, but the daemon no longer
 // has a record to sample. Pending or ambiguous removals still require observation.
 const liveTorrent = `NOT EXISTS (
-  SELECT 1 FROM app_state a WHERE a.key GLOB 'torrent-retirement:intent:v1:*'
-    AND json_extract(a.value_json,'$.phase')='retired'
+  SELECT 1 FROM lifecycle_removals a WHERE json_extract(a.value_json,'$.phase')='retired'
     AND json_extract(a.value_json,'$.clientId')=t.client_id
     AND json_extract(a.value_json,'$.infoHash')=t.native_id
 )`;

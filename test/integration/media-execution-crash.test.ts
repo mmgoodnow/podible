@@ -6,7 +6,7 @@ import { application } from "../fixtures/application";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
-import { FakeBookTorrentClient, bookTorrentMetainfo, startBookTorrentFixture } from "../mocks/book-torrent";
+import { FakeBookTorrentClient, bookTorrentMetainfo, silentMp3, startBookTorrentFixture } from "../mocks/book-torrent";
 import { startMockTorznab } from "../mocks/torznab";
 
 async function waitFor(file: string, needle: string) {
@@ -35,18 +35,24 @@ for (const { boundary, mode, layout } of scenarios.flatMap(scenario =>
   (["fresh","converted"] as const).map(layout => ({...scenario,layout})))) {
   test(`real media pipeline survives ${mode} at ${boundary} (${layout})`, async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "podible-media-crash-"));
-    const a = bookTorrentMetainfo("part-a.mp3"),
-      b = bookTorrentMetainfo("part-b.mp3");
+    const audio = silentMp3();
+    const a = bookTorrentMetainfo("part-a.mp3", audio),
+      b = bookTorrentMetainfo("part-b.mp3", audio);
     const hashes = [a, b].map(infoHashFromTorrentBytes);
     const torznab = startMockTorznab({
       results: ["a", "b"].map((id, index) => ({
         title: `Red Rising Part ${index + 1} [MP3]`,
         torrentId: id,
-        size: 10
+        size: audio.length
       })),
       torrents: { a, b }
     });
-    const bookTorrentClient = new FakeBookTorrentClient(path.join(root, "library"));
+    const bookTorrentClient = new FakeBookTorrentClient(path.join(root, "library"), {
+      contents: {
+        [hashes[0]!]: { "part-a.mp3": audio },
+        [hashes[1]!]: { "part-b.mp3": audio },
+      },
+    });
     const torrentServer = startBookTorrentFixture(bookTorrentClient);
     await writeFile(`${root}/book-torrent-url`, torrentServer.url);
     const file = path.join(root,"domain.sqlite");
@@ -108,11 +114,16 @@ for (const { boundary, mode, layout } of scenarios.flatMap(scenario =>
       if (mode !== "takeover") first.kill("SIGKILL");
       if (mode !== "takeover") await first.exited;
       if (mode !== "takeover") await writeFile(`${root}/resume`, "yes");
+      // Only the stopped process owns leases here. Expire those explicitly
+      // instead of racing live workers' synchronous probes against a 300 ms lease.
+      if (mode === "kill" || mode === "takeover")
+        expect(db.run("UPDATE operations SET due_ms=0 WHERE status='running'").changes).toBeGreaterThan(0);
       second = launch("");
       const exit = await Promise.race([second.exited, Bun.sleep(15_000).then(() => -1)]);
       if (exit !== 0) {
         if (exit === -1) second.kill("SIGKILL");
-        throw new Error(await new Response(second.stderr).text());
+        throw new Error([await new Response(second.stderr).text(),
+          await readFile(`${root}/worker.log`, "utf8").catch(() => "")].join("\n"));
       }
       if (mode === "takeover") {
         await writeFile(`${root}/resume`, "yes");

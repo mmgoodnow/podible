@@ -6,7 +6,7 @@ export type RegistrationRef = z.infer<typeof refSchema>;
 const owner = z.union([z.string().uuid(),z.string().regex(/^item:[a-f0-9]{64}$/)]);
 const claimSchema = z.strictObject({
   operationId:owner, id:z.string().uuid(), generation:z.number().int().positive(),
-  ref:refSchema.optional(),
+  ref:refSchema,
   bindingDigest:z.string(), configurationDigest:z.string(), consumerRevision:z.string(),
 });
 type Claim = z.infer<typeof claimSchema>;
@@ -43,7 +43,6 @@ export type IntentContract<T extends Intent> = {
   schema: z.ZodType<T>;
   operation: z.ZodType<string>;
   revisions(value: T): Revisions;
-  binding?(value:T):string;
 };
 
 function assertClaim(value: Intent, claim: Claim | null, expected: Revisions) {
@@ -63,37 +62,86 @@ const stateSchema = z.strictObject({
 type State = z.infer<typeof stateSchema>;
 // Index the authoritative rows, never a second list updated by each writer.
 // Invalid JSON must be read and rejected, not silently treated as idle.
-const pendingRows = `key GLOB 'torrent-retirement:admission:v1:*' AND
-  CASE WHEN json_valid(value_json) THEN json_type(value_json,'$.claim') IS NOT 'null' ELSE 1 END`;
+const pendingRows = "json_type(value_json,'$.claim') IS NOT 'null'";
+const liveBinding = "json_extract(value_json,'$.phase')!='aborted'";
+export function installRegistrationJournal(db: Database) {
+  db.exec(`CREATE TABLE IF NOT EXISTS lifecycle_admissions(
+      key TEXT PRIMARY KEY CHECK(length(key)=64), value_json TEXT NOT NULL CHECK(json_valid(value_json))
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS lifecycle_pending_admissions ON lifecycle_admissions(key) WHERE ${pendingRows};
+    CREATE TABLE IF NOT EXISTS lifecycle_removals(
+      key TEXT PRIMARY KEY, value_json TEXT NOT NULL CHECK(key IS json_extract(value_json,'$.operationId'))
+    ) STRICT;
+    CREATE UNIQUE INDEX IF NOT EXISTS lifecycle_removal_owner
+      ON lifecycle_removals(json_extract(value_json,'$.bindingKey')) WHERE ${liveBinding}`);
+}
 
-export function indexRegistrationClaims(db: Database) {
-  db.exec(`CREATE INDEX IF NOT EXISTS lifecycle_pending_registrations ON app_state(key) WHERE ${pendingRows}`);
+export function migrateRegistrationJournal(db: Database) {
+  if (!db.inTransaction) throw new Error("Registration migration requires a transaction");
+  installRegistrationJournal(db);
+  const journal = new RegistrationJournal(db);
+  for (const kind of ["intent","admission"]) {
+    const prefix = "torrent-retirement:"+kind+":v1:";
+    const insert = kind === "intent"
+      ? db.query("INSERT INTO lifecycle_removals(key,value_json) VALUES(?,?)")
+      : db.query("INSERT INTO lifecycle_admissions(key,value_json) VALUES(?,?)");
+    for (const row of db.query<{key:string;value_json:string},[string]>(
+      "SELECT key,value_json FROM app_state WHERE key GLOB ?").all(prefix+"*")) {
+      const id = row.key.slice(prefix.length);
+      const value = JSON.parse(row.value_json);
+      if (kind === "intent") {
+        if (removalIntent.strip().parse(value).operationId !== id) throw new Error("Retirement identity mismatch");
+      } else {
+        digest.parse(id);
+        if (value?.claim && value.claim.ref === undefined) {
+          const prior = db.query<{value_json:string},[string]>("SELECT value_json FROM lifecycle_removals WHERE key=?").get(value.claim.operationId);
+          if (!prior) throw new Error("Missing retirement intent");
+          value.claim.ref = refSchema.strip().parse(JSON.parse(prior.value_json));
+        }
+        stateSchema.parse(value);
+      }
+      insert.run(id,JSON.stringify(value));
+    }
+    db.run("DELETE FROM app_state WHERE key GLOB ?",[prefix+"*"]);
+  }
+  journal.pending();
+  const bindings = "torrent-retirement:binding:v1:";
+  for (const row of db.query<{key:string;value_json:string},[string]>(
+    "SELECT key,value_json FROM app_state WHERE key GLOB ?").all(bindings+"*")) {
+    if (journal.bindingOperation(row.key.slice(bindings.length)) !== JSON.parse(row.value_json))
+      throw new Error("Conflicting retirement owner");
+  }
+  db.run("DELETE FROM app_state WHERE key GLOB ?",[bindings+"*"]);
+  db.exec("DROP INDEX IF EXISTS lifecycle_pending_registrations");
 }
 export const journalDigest = (value: unknown) => new Bun.CryptoHasher("sha256").update(JSON.stringify(value)).digest("hex");
-const key = (ref: RegistrationRef) => "torrent-retirement:admission:v1:" + journalDigest([ref.clientId,ref.infoHash]);
-const intentKey = (id: string) => "torrent-retirement:intent:v1:" + owner.parse(id);
-const bindingKey = (binding:string) => "torrent-retirement:binding:v1:" + digest.parse(binding);
+const key = (ref: RegistrationRef) => journalDigest([ref.clientId,ref.infoHash]);
+type Table = "lifecycle_removals" | "lifecycle_admissions";
 
 // A producer can be in flight before there is a transfer row. The durable
 // identity is always the client plus native ID, never a catalog or job key.
 export class RegistrationJournal {
   constructor(private db: Database, private beforeWrite: () => void = () => {}) {}
 
-  private read<T>(name: string, schema: z.ZodType<T>): T | null {
-    const row = this.db.query<{value_json:string},[string]>("SELECT value_json FROM app_state WHERE key=?").get(name);
+  private read<T>(table:Table, name: string, schema: z.ZodType<T>): T | null {
+    const row = this.db.query<{value_json:string},[string]>(`SELECT value_json FROM ${table} WHERE key=?`).get(name);
     return row ? schema.parse(JSON.parse(row.value_json)) : null;
   }
 
-  private write(name: string, value: unknown) {
+  private write(table:Table, name: string, value: unknown) {
     if (!this.db.inTransaction) throw new Error("Registration changes require a transaction");
     this.beforeWrite();
-    this.db.run(`INSERT INTO app_state(key,value_json,updated_at) VALUES(?,?,?)
-      ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at`,
-      [name,JSON.stringify(value),new Date().toISOString()]);
+    const values = [name,JSON.stringify(value)];
+    if (table === "lifecycle_removals")
+      this.db.run(`INSERT INTO lifecycle_removals(key,value_json) VALUES(?,?)
+        ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json`, values);
+    else
+      this.db.run(`INSERT INTO lifecycle_admissions(key,value_json) VALUES(?,?)
+        ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json`, values);
   }
 
   intent<T extends Intent>(id: string, contract: IntentContract<T>) {
-    const value = this.read(intentKey(contract.operation.parse(id)),contract.schema);
+    const value = this.read("lifecycle_removals",contract.operation.parse(id),contract.schema);
     if (!value) return null;
     if (value.operationId !== id) throw new Error("Retirement operation changed identity");
     if (!terminal(value)) assertClaim(value,this.state(value).claim,contract.revisions(value));
@@ -111,7 +159,8 @@ export class RegistrationJournal {
   }
 
   bindingOperation(binding:string) {
-    return this.read(bindingKey(binding),owner.nullable());
+    return this.db.query<{key:string},[string]>(`SELECT key FROM lifecycle_removals
+      WHERE json_extract(value_json,'$.bindingKey')=? AND ${liveBinding}`).get(digest.parse(binding))?.key ?? null;
   }
 
   // Both creation and transition run under the same admission claim.
@@ -122,24 +171,14 @@ export class RegistrationJournal {
     if (journalDigest(saved) !== journalDigest(prior) || !removalTransition(saved?.phase ?? null,next.phase))
       throw new Error("Retirement intent changed");
     assertClaim(next,this.state(next).claim,contract.revisions(next));
-    if (contract.binding) {
-      const binding = contract.binding(next);
-      const indexed = this.bindingOperation(binding);
-      // A lost secondary index cannot authorize another dispatch. It also
-      // cannot prevent closing a verified claim after confirmed absence.
-      if ((saved && contract.binding(saved) !== binding) ||
-          (indexed !== null && indexed !== saved?.operationId) ||
-          (saved && indexed === null && !terminal(next)))
-        throw new Error("Retirement intent changed");
-      if (next.phase === "aborted" || indexed === null)
-        this.write(bindingKey(binding),next.phase === "aborted" ? null : next.operationId);
-    }
-    this.write(intentKey(next.operationId),next);
+    if (saved && "bindingKey" in saved && (!("bindingKey" in next) || saved.bindingKey !== next.bindingKey))
+      throw new Error("Retirement intent changed");
+    this.write("lifecycle_removals",next.operationId,next);
     return next;
   }
 
   state(ref: RegistrationRef): State {
-    const state = this.read(key(ref),stateSchema);
+    const state = this.read("lifecycle_admissions",key(ref),stateSchema);
     if (state?.claim && (state.retired || state.users.length || state.claim.generation!==state.generation))
       throw new Error("Inconsistent registration claim");
     return state ?? {useRevision:0,generation:0,retired:false,users:[],claim:null};
@@ -157,14 +196,13 @@ export class RegistrationJournal {
 
   pending() {
     const rows = this.db.query<{key:string;value_json:string},[]>(`
-      SELECT key,value_json FROM app_state WHERE ${pendingRows} ORDER BY key`).all();
+      SELECT key,value_json FROM lifecycle_admissions WHERE ${pendingRows} ORDER BY key`).all();
     return rows.map(row => {
       const state = stateSchema.parse(JSON.parse(row.value_json));
       const claim = state.claim;
       if (!claim || state.retired || state.users.length || state.generation!==claim.generation)
         throw new Error("Inconsistent pending registration claim");
-      // Before the shared journal, the client identity lived on the intent.
-      const ref = claim.ref ?? this.read(intentKey(claim.operationId),refSchema.strip());
+      const {ref} = claim;
       if (!ref || key(ref)!==row.key) throw new Error("Retirement claim belongs to another registration");
       return {ref,claim};
     });
@@ -193,7 +231,7 @@ export class RegistrationJournal {
     if (state.users.length) return;
     state.users.push({operationId:z.string().uuid().parse(operationId),token:crypto.randomUUID(),removing:true});
     state.useRevision++;
-    this.write(key(ref),state);
+    this.write("lifecycle_admissions",key(ref),state);
   }
 
   finishSeedRemoval(ref: RegistrationRef, operationId: string) {
@@ -201,7 +239,7 @@ export class RegistrationJournal {
     if (state.users.length!==1 || !this.canRemoveSeed(ref,operationId)) throw new Error("Missing seed removal claim");
     state.users = [];
     state.useRevision++;
-    this.write(key(ref),state);
+    this.write("lifecycle_admissions",key(ref),state);
   }
 
   admit(ref: RegistrationRef, operationId: string) {
@@ -213,7 +251,7 @@ export class RegistrationJournal {
     const token = crypto.randomUUID();
     current.users.push({token,operationId});
     current.useRevision++;
-    this.write(key(ref),current);
+    this.write("lifecycle_admissions",key(ref),current);
     return token;
   }
 
@@ -221,7 +259,7 @@ export class RegistrationJournal {
     const current = this.assertWritable(ref,token);
     current.users = current.users.filter(user => user.token!==token);
     current.useRevision++;
-    this.write(key(ref),current);
+    this.write("lifecycle_admissions",key(ref),current);
   }
 
   claim(ref: RegistrationRef, input: Omit<Claim,"id"|"generation"|"ref">) {
@@ -237,10 +275,10 @@ export class RegistrationJournal {
     const pending = this.pending();
     if (!input.operationId.startsWith("item:") && pending.filter(p => !p.claim.operationId.startsWith("item:")).length>=5)
       throw new Error("Retirement claim budget exhausted");
-    if (pending.some(p => p.claim.operationId===input.operationId) || this.db.query("SELECT 1 FROM app_state WHERE key=?").get(intentKey(input.operationId)))
+    if (pending.some(p => p.claim.operationId===input.operationId) || this.db.query("SELECT 1 FROM lifecycle_removals WHERE key=?").get(input.operationId))
       throw new Error("Retirement already claimed");
     current.claim = claimSchema.parse({...input,ref,id:crypto.randomUUID(),generation:++current.generation});
-    this.write(key(ref),current);
+    this.write("lifecycle_admissions",key(ref),current);
     return current.claim;
   }
 
@@ -251,6 +289,6 @@ export class RegistrationJournal {
       throw new Error("Torrent retirement claim changed before completion");
     current.claim = null;
     current.retired = retired;
-    this.write(key(ref),current);
+    this.write("lifecycle_admissions",key(ref),current);
   }
 }

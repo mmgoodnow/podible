@@ -3,7 +3,7 @@ import { recoveriesSchema, migrateRecoveryStore } from "./recoveries";
 import { selectionsSchema, migrateSelectionStore } from "./selections";
 import { reuseSchema, migrateReuse } from "./reuse";
 import type { Database } from "bun:sqlite";
-import { indexRegistrationClaims } from "./registration";
+import { installRegistrationJournal } from "./registration";
 
 export const retentionResources = `
 CREATE TABLE IF NOT EXISTS retention_resources (
@@ -42,7 +42,7 @@ function createDemand(db: Database) {
   value_json TEXT NOT NULL,
   updated_at TEXT NOT NULL
 )`);
-  indexRegistrationClaims(db);
+  installRegistrationJournal(db);
   db.exec(`
     ${retentionResources}
     CREATE VIEW lifecycle_suspensions AS ${directSuspensions};

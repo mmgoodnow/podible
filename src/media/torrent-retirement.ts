@@ -21,7 +21,6 @@ const maintenanceContract = {
   schema:retirementIntentSchema,
   operation:retirementIntentSchema.shape.operationId,
   revisions:(value:RetirementIntent) => value,
-  binding:(value:RetirementIntent) => value.bindingKey,
 };
 export type TorrentRetirementAdapters = { fence?: TorrentRetirementFence; daemon?: RetirementDaemon | null;
   now?: () => number; readIdentityDigest?: () => string;

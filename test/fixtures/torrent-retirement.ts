@@ -53,8 +53,10 @@ export async function retirementFixture(options: { frozenSeedSeconds?: number; t
       if (db.inTransaction) throw new Error("Network removal under SQLite writer");
       beforeSend(daemonRemovalProof(binding,snapshot,now)!);
       removes++;
-      const intent = db.query("SELECT value_json FROM app_state WHERE key LIKE 'torrent-retirement:intent:%'").get() as { value_json: string };
-      if (JSON.parse(intent.value_json).phase !== "dispatching") throw new Error("Intent was not durable before removal");
+      const intent = db.query(`SELECT key FROM lifecycle_removals
+        WHERE json_extract(value_json,'$.bindingKey')=? AND json_extract(value_json,'$.phase')='dispatching'
+          AND key=json_extract(value_json,'$.operationId')`).get(binding.key);
+      if (!intent) throw new Error("Intent was not durable before removal");
       if (rejectBeforeEffect) { rejectBeforeEffect = false; throw new Error("No acknowledgement before effect"); }
       record = null;
       if (loseAck) { loseAck = false; throw new Error("Lost acknowledgement after effect"); }

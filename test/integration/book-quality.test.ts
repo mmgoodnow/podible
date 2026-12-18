@@ -809,7 +809,7 @@ for (const at of ["queued", "search", "add", "lost-reply", "manual-after-lost", 
           WHEN NEW.kind='acquire' AND json_type(NEW.state_json,'$.ebook.adding')='object'
           BEGIN SELECT raise(ABORT,'pin interrupted'); END`);
         await expect(operationDispatcher(ctx)()).rejects.toThrow("pin interrupted");
-        expect(f.db.query("SELECT 1 FROM app_state WHERE key GLOB 'torrent-retirement:admission:v1:*'").get()).toBeNull();
+        expect(f.db.query("SELECT 1 FROM lifecycle_admissions").get()).toBeNull();
         withdraw();
         f.db.exec("DROP TRIGGER reject_pin; UPDATE operations SET due_ms=0 WHERE kind='acquire'");
       }
@@ -905,8 +905,7 @@ for (const at of ["queued", "search", "add", "lost-reply", "manual-after-lost", 
         const release = repo.bookReleases.byInfoHash(infoHash)!;
         expect(release.status).toBe("failed");
         expect(repo.bookTorrents.get(infoHash)?.releaseIds).toEqual([release.id]);
-        expect(f.db.query(`SELECT json_array_length(value_json,'$.users') FROM app_state
-          WHERE key GLOB 'torrent-retirement:admission:v1:*'`).values()).toEqual([[0]]);
+        expect(f.db.query("SELECT json_array_length(value_json,'$.users') FROM lifecycle_admissions").values()).toEqual([[0]]);
       }
       expect(repo.catalog.claims(repo.catalog.getBook(book.id)!)).toHaveLength(at === "second-reader" || at === "renew" || at === "manual-after-lost" ? 1 : 0);
     } finally { search.mockRestore(); await f.close(); }
@@ -1041,7 +1040,7 @@ for (const outcome of ["blocked", "changed-location", "manual-hold", "listing-re
       client.ensureAdded = async input => { await add(input); throw new Error("Lost acknowledgement"); };
       await expect(operationDispatcher(ctx)()).rejects.toThrow("Lost acknowledgement");
       const protections = () => f.db.query(`SELECT json_array_length(value_json, '$.users')
-        FROM app_state WHERE key GLOB 'torrent-retirement:admission:v1:*'`).values();
+        FROM lifecycle_admissions`).values();
       expect(protections()).toEqual([[1]]);
       expect(f.repo.bookTorrents.get(infoHash)?.releaseIds).toEqual([]);
       if (outcome === "listing-replaced") {

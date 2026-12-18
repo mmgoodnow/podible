@@ -93,7 +93,8 @@ test("the whole pack shares one dispatch record even if activity history is unav
   using db = fixture();
   const store = new RetirementStore(db);
   expect(store.claim(workId,"source","op","1",authorize)).toBe(true);
-  db.exec("DELETE FROM lifecycle_events; DELETE FROM app_state WHERE key='torrent-retirement:claims:v1'");
+  expect(db.query("SELECT key=json_extract(value_json,'$.operationId') FROM lifecycle_removals").values()).toEqual([[1]]);
+  db.exec("DELETE FROM lifecycle_events");
   using reopened = Database.deserialize(db.serialize());
   const restart = new RetirementStore(reopened);
   expect(restart.pending(workId,"op")).toEqual([registration("source")]);
@@ -109,8 +110,8 @@ test.each(["bindingDigest","configurationDigest","consumerRevision"])(
     using db = fixture();
     expect(new RetirementStore(db).claim(workId,"source","op","1",authorize)).toBe(true);
     using copy = Database.deserialize(db.serialize());
-    expect(copy.run(`UPDATE app_state SET value_json=json_set(value_json,?,?)
-      WHERE key GLOB 'torrent-retirement:admission:v1:*'`,["$.claim."+field,"f".repeat(64)]).changes).toBe(1);
+    expect(copy.run("UPDATE lifecycle_admissions SET value_json=json_set(value_json,?,?)",
+      ["$.claim."+field,"f".repeat(64)]).changes).toBe(1);
     const restart = new RetirementStore(copy);
     expect(() => restart.finish(workId,"source","op","2")).toThrow(/retirement/i);
     const journal = new RegistrationJournal(copy);

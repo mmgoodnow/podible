@@ -10,7 +10,7 @@ function fixture() {
   const db = new Database(":memory:"); initializeApplication(db);
   const repo = new BooksRepo(db), ref = { clientId: `transmission:${randomUUID()}`, infoHash: "a".repeat(40) };
   const scope = { jobId: 1, runId: randomUUID(), stepName: "add", signal: new AbortController().signal };
-  const users = () => (JSON.parse((db.query("SELECT value_json FROM app_state WHERE key LIKE 'torrent-retirement:admission:%'").get() as { value_json: string }).value_json) as { users: unknown[] }).users;
+  const users = () => (JSON.parse((db.query("SELECT value_json FROM lifecycle_admissions").get() as { value_json: string }).value_json) as { users: unknown[] }).users;
   return { db, repo, ref, scope, users };
 }
 

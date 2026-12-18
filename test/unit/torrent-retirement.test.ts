@@ -59,10 +59,9 @@ test("uncertain maintenance dispatch fences lifecycle attachment on another conn
     const locator = {...s.locator,operationId:randomUUID()};
     s.loseAck();
     expect((await s.service.execute(s.ctx,s.job,locator)).status).toBe("pending");
-    // Pre-upgrade maintenance claims kept the identity on the intent only.
-    s.db.exec(`UPDATE app_state SET value_json=json_remove(value_json,'$.claim.ref')
-      WHERE key GLOB 'torrent-retirement:admission:v1:*';
-      DELETE FROM app_state WHERE key IN ('torrent-retirement:claims:v1','torrent-retirement:pending:v1')`);
+    expect(s.db.query(`SELECT json_extract(value_json,'$.claim.operationId') AS operationId
+      FROM lifecycle_admissions WHERE key=?`).get(retirementDigest([s.ref.clientId,s.ref.infoHash])))
+      .toEqual({operationId:locator.operationId});
     using reopened = openDatabase(s.db.filename);
     expect(new TorrentRetirement(new BooksRepo(reopened)).pending().map(p => p.operationId)).toEqual([locator.operationId]);
     const bind = reopened.transaction(() => new InventoryStore(reopened).attach("other","torrent:1","now"));
@@ -80,8 +79,8 @@ test.each(["bindingDigest","configurationDigest","consumerRevision"])(
       const locator = {...s.locator,operationId:randomUUID()};
       s.loseAck();
       expect((await s.service.execute(s.ctx,s.job,locator)).status).toBe("pending");
-      expect(s.db.run(`UPDATE app_state SET value_json=json_set(value_json,?,?)
-        WHERE key GLOB 'torrent-retirement:admission:v1:*'`,["$.claim."+field,"f".repeat(64)]).changes).toBe(1);
+      expect(s.db.run(`UPDATE lifecycle_admissions SET value_json=json_set(value_json,?,?)
+        WHERE key=?`,["$.claim."+field,"f".repeat(64),retirementDigest([s.ref.clientId,s.ref.infoHash])]).changes).toBe(1);
       using copy = openDatabase(s.db.filename);
       const service = new TorrentRetirement(new BooksRepo(copy));
       expect(() => service.pending()).toThrow(/retirement/i);
@@ -93,15 +92,19 @@ test.each(["bindingDigest","configurationDigest","consumerRevision"])(
     } finally { await s.close(); }
   });
 
-test.each(["pending","retired"] as const)("the shared %s record excludes a duplicate candidate without the binding index", async status => {
+test.each(["pending","retired"] as const)("SQLite rejects a second owner of a %s binding across restart", async status => {
   const s = await retirementFixture({ converted: true });
   try {
     if (status === "pending") s.loseAck();
     const operationId = randomUUID();
     expect((await s.service.execute(s.ctx,s.job,{...s.locator,operationId})).status).toBe(status);
-    expect(s.db.run("DELETE FROM app_state WHERE key GLOB 'torrent-retirement:binding:v1:*'").changes).toBe(1);
     using reopened = openDatabase(s.db.filename);
+    const other = randomUUID();
+    expect(() => reopened.run(`INSERT INTO lifecycle_removals(key,value_json)
+      SELECT ?,json_set(value_json,'$.operationId',?) FROM lifecycle_removals WHERE key=?`,
+      [other,other,operationId])).toThrow(/UNIQUE constraint failed/i);
     const repo = new BooksRepo(reopened);
+    expect(repo.registrations.bindingOperation(s.binding.key)).toBe(operationId);
     const service = new TorrentRetirement(repo,s.adapters);
     expect(service.preview().items[0]).toMatchObject({eligible:false,disposition:status === "pending" ? "pending" : "complete"});
     expect(service.pending().map(p => p.operationId)).toEqual(status === "pending" ? [operationId] : []);
@@ -109,12 +112,12 @@ test.each(["pending","retired"] as const)("the shared %s record excludes a dupli
     expect(service.pending()).toEqual([]);
     expect(service.preview().items[0]).toMatchObject({eligible:false,disposition:"complete"});
     expect(repo.registrations.review(s.ref).status).toBe("retired");
-    if (status === "pending") expect(repo.registrations.bindingOperation(s.binding.key)).toBe(operationId);
+    expect(repo.registrations.bindingOperation(s.binding.key)).toBe(operationId);
     expect(s.removeCount()).toBe(1);
   } finally { await s.close(); }
 });
 
-test("an absent record cannot overwrite another binding's retirement owner", async () => {
+test("lost acknowledgement reconciliation ignores stale app_state binding ownership", async () => {
   const s = await retirementFixture({ converted: true });
   try {
     const operationId = randomUUID(), other = randomUUID();
@@ -122,9 +125,10 @@ test("an absent record cannot overwrite another binding's retirement owner", asy
     expect((await s.service.execute(s.ctx,s.job,{...s.locator,operationId})).status).toBe("pending");
     const key = "torrent-retirement:binding:v1:" + s.binding.key;
     s.repo.setJsonState(key,other);
-    await expect(s.service.execute(s.ctx,s.job,{...s.locator,operationId})).rejects.toThrow("Retirement intent changed");
+    expect(s.repo.registrations.bindingOperation(s.binding.key)).toBe(operationId);
+    expect((await s.service.execute(s.ctx,s.job,{...s.locator,operationId})).status).toBe("retired");
     expect(s.repo.getJsonState<string>(key)).toBe(other);
-    expect(s.service.pending().map(p => p.operationId)).toEqual([operationId]);
+    expect(s.service.pending()).toEqual([]);
     expect(s.removeCount()).toBe(1);
   } finally { await s.close(); }
 });
@@ -182,7 +186,9 @@ test("default orphan fence retires only the daemon record, with durable intent b
     const reads = s.readCount();
     expect(await s.service.execute(s.ctx, s.job, { ...s.locator, operationId })).toMatchObject({ status: "retired" });
     expect(s.readCount()).toBe(reads); expect(s.removeCount()).toBe(1);
-    const persisted = JSON.stringify(s.db.query("SELECT * FROM app_state").all());
+    const persisted = JSON.stringify(s.db.query(`SELECT key,value_json FROM app_state
+      UNION ALL SELECT key,value_json FROM lifecycle_admissions
+      UNION ALL SELECT key,value_json FROM lifecycle_removals`).all());
     expect(persisted).not.toContain(retirementFixtureSecret); expect(persisted).not.toContain("tracker0.invalid");
   } finally { await s.close(); }
 });
@@ -268,8 +274,13 @@ test("durable claim excludes the real producer wrapper and settings writer; safe
     const job = s.repo.createJob({ type: "torrent_stewardship_collect", maxAttempts: 1 });
     const ctx = claimMaintenance(s.repo, job.id)();
     expect(await s.service.execute(ctx, job, { ...s.locator, operationId })).toMatchObject({ status: "aborted" });
+    expect(s.repo.registrations.bindingOperation(s.binding.key)).toBeNull();
     expect(() => assertTorrentDatabaseWritable(s.db, s.ref)).not.toThrow();
     expect(s.repo.bookTorrents.get(retirementFixtureHash)).not.toBeNull();
+    const retry = randomUUID();
+    expect((await s.service.execute(ctx, job, { ...s.locator, operationId: retry })).status).toBe("retired");
+    expect(s.repo.registrations.bindingOperation(s.binding.key)).toBe(retry);
+    expect(s.removeCount()).toBe(1);
   } finally { await s.close(); }
 });
 
@@ -280,8 +291,8 @@ test("a changed dispatch receipt blocks removal even when client counters did no
     const send = s.daemon.removeRecord;
     s.daemon.removeRecord = async (binding,snapshot,obligation,beforeSend) => {
       const unchanged = s.service.intent(operationId)!.removalProof!;
-      expect(s.db.run(`UPDATE app_state SET value_json=json_set(value_json,'$.removalProof.seedSeconds',99999999)
-        WHERE key=?`,["torrent-retirement:intent:v1:"+operationId]).changes).toBe(1);
+      expect(s.db.run(`UPDATE lifecycle_removals SET value_json=json_set(value_json,'$.removalProof.seedSeconds',99999999)
+        WHERE key=?`,[operationId]).changes).toBe(1);
       return send(binding,snapshot,obligation,() => beforeSend(unchanged));
     };
     await expect(s.service.execute(s.ctx,s.job,{...s.locator,operationId})).rejects.toThrow("Retirement intent changed");
@@ -479,7 +490,7 @@ test("binding, daemon session, seed-time and all-tracker evidence changes cannot
 test("intent persistence failure rolls back the claim and never performs removal under a SQLite writer", async () => {
   const s = await retirementFixture();
   try {
-    s.db.exec(`CREATE TRIGGER reject_retirement_intent BEFORE INSERT ON app_state WHEN NEW.key LIKE 'torrent-retirement:intent:%'
+    s.db.exec(`CREATE TRIGGER reject_retirement_intent BEFORE INSERT ON lifecycle_removals
       BEGIN SELECT RAISE(ABORT,'intent persistence rejected'); END`);
     await expect(s.service.execute(s.ctx, s.job, { ...s.locator, operationId: randomUUID() })).rejects.toThrow("intent persistence rejected");
     expect(s.removeCount()).toBe(0); expect(s.service.pending()).toEqual([]);
@@ -532,7 +543,12 @@ test("admin retirement inspection is read-only and does not expose a direct HTTP
     const context: RpcContext = { repo: s.repo, startTime: 0, request: new Request("http://localhost/rpc"), session: null };
     await expect(executeMethod(router.routes.preview, context, {})).rejects.toMatchObject({ code: -32001 });
     expect(s.readCount()).toBe(0); expect(s.removeCount()).toBe(0);
-    const before = s.db.query("SELECT * FROM app_state ORDER BY key").all();
+    const snapshot = () => ({
+      settings: s.db.query("SELECT * FROM app_state ORDER BY key").all(),
+      admissions: s.db.query("SELECT * FROM lifecycle_admissions ORDER BY key").all(),
+      removals: s.db.query("SELECT * FROM lifecycle_removals ORDER BY key").all(),
+    });
+    const before = snapshot();
     const admin = s.repo.identity.upsertUser({ provider: "local", providerUserId: "retirement-admin", username: "admin", isAdmin: true });
     s.repo.identity.createSession(admin.id, hashSessionToken("retirement-admin"), null, "browser");
     context.session = s.repo.identity.getSessionByTokenHash(hashSessionToken("retirement-admin"));
@@ -540,7 +556,7 @@ test("admin retirement inspection is read-only and does not expose a direct HTTP
     expect(await executeMethod(router.routes.preview, context, {})).toMatchObject({
       automaticConfigured: true, items: [{ evidenceQualified: true, eligible: true }],
     });
-    expect(s.db.query("SELECT * FROM app_state ORDER BY key").all()).toEqual(before);
+    expect(snapshot()).toEqual(before);
     expect(s.readCount()).toBe(0); expect(s.removeCount()).toBe(0);
   } finally { await s.close(); }
 });

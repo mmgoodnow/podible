@@ -144,8 +144,6 @@ const runtime = await testWorker({
     modelProvider,
     bookTorrentClient,
     onLog: (message) => appendFileSync(`${root}/worker.log`, `${message}\n`)
-  }, {
-    leaseMs: 300,
   });
 const deadline = Date.now() + 12_000;
 while (Date.now() < deadline) {

@@ -21,7 +21,7 @@ async function producerFixture() {
   const book = repo.catalog.createBook({ title: "Admission", author: "Fixture" });
   const client = new MockBookTorrentClient(path.join(root, ".podible", "downloads"), "transmission:11111111-1111-4111-8111-111111111111");
   const metainfo = bencode.encode({ info: { name: "book.mp3", length: 4, "piece length": 16384, pieces: Buffer.alloc(20) } });
-  const states = () => (db.query("SELECT value_json FROM app_state WHERE key LIKE 'torrent-retirement:admission:v1:%'").all() as { value_json: string }[])
+  const states = () => (db.query("SELECT value_json FROM lifecycle_admissions").all() as { value_json: string }[])
     .map(row => JSON.parse(row.value_json));
   const add = (id: number, runId = randomUUID()) => withExecutionEffects(
     { jobId: id, runId, stepName: "register", signal: new AbortController().signal },

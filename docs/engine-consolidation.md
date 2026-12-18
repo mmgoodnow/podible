@@ -94,6 +94,11 @@ Check the ledger against the diff and the independent review.
 | Per-family decision columns, book torrent owners, separate eviction plans | Acquisition decisions, transfer permissions and custody, and one eviction journal | `5293da15` |
 | Settings-backed selections, recovery commands and reuse registrations | Shared checkpoint tables | `202b06e1` |
 | Family-specific feed, cleanup and recovery orchestration | Shared inbox lookup and pending-first retirement pass; inventory enumeration and dispatch remain separate | `1d16392`, `4e092b3` (partial) |
+| Separate checks when joining an existing download | One read-only inspection of identity, ownership and layout. A join cannot resume a paused transfer by adding it again. | `1efb9ce6` |
+| Second admission decision during withdrawal | Both read the same writer evidence. | `20c6d39f` |
+| Test cleanup shortcut and settings-based test markers | The maintenance sweep releases test demand and respects seed time. The lifecycle database owns the receipt. | `cf75bb98` |
+| In-process polling for a missing source | The worker saves the recheck deadline before calling the client, then resumes without repeating the check. | `cf75bb98` |
+| Separate book download registration | Books and video share registration, capacity checks, storage preparation and client confirmation. Book reservations and the fourth-family client still differ. | `967eff3d` (partial) |
 
 At `4e092b3`, all 22 architecture checks and all 51 behavior requirements
 passed together for the first time. The app still had 83,535 lines (+114).
@@ -139,17 +144,24 @@ revision 38 under the old image. The four local journeys now lose the worker
 lease after publication proof and restart before promotion. Each requires the
 same verified files and only one version after restart.
 
-## Production evidence required after rollout
-
 At `e0d17b08`, the 51 behavior and 22 architecture checks pass. The
 82,788 app lines are down only 633 from baseline, not a material reduction.
 All four local journeys now exercise duplicate demand and a second person
 sharing the published files. The TV test uses request admission below the
 catalog selector; it does not prove a second viewer can use the public UI.
-The fourth family still has separate service composition and registration
-storage. A clean Cyprus snapshot upgraded to 40, initialized the dispatcher
-including historical jobs, then rolled back to 38. No live rollout is
-implied: the CI receiver DNS check failed after all test jobs on `b6bac8cc`.
+
+At `967eff3d`, the checks still pass but app code grew to 83,019 lines,
+only 402 below baseline. The four local upgrade journeys now check partial
+progress through two restarts, continued access to the previous version and
+the contents of the replacement. A selected disc is no longer counted as
+attached until the client confirms it. The fourth family still supplies its
+own client interface, selection and publication wiring.
+
+## Production evidence required after rollout
+
+The isolated revision 38 to 42 rehearsal verified the test markers,
+started the candidate dispatcher and restored the old database under the
+previous image. No live rollout is implied by a rehearsal or local checks.
 
 Record revision, safe request identifier, verified outcome and cleanup state.
 Count each scenario once. An external outage or unavailable source is not a pass.

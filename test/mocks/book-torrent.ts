@@ -20,6 +20,13 @@ type RecordState = {
   polls: number;
 };
 
+export function silentMp3() {
+  // MPEG-1 Layer III, 128 kbps at 44.1 kHz, no padding, zero granule data.
+  const frame = Buffer.alloc(417);
+  frame.set([0xff, 0xfb, 0x90, 0x00]);
+  return Buffer.concat(Array(8).fill(frame));
+}
+
 export function bookTorrentMetainfo(
   name: string,
   contents: Uint8Array | string = "ID3-fixture",

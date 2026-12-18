@@ -687,8 +687,8 @@ describe("snatch transport", () => {
   test("registration and admission cleanup roll back together", async () => {
     const f = await fixture("transmission:"+crypto.randomUUID());
     try {
-      f.db.exec(`CREATE TRIGGER interrupt BEFORE UPDATE ON app_state
-        WHEN new.key GLOB 'torrent-retirement:admission:v1:*' AND json_array_length(new.value_json,'$.users')=0
+      f.db.exec(`CREATE TRIGGER interrupt BEFORE UPDATE ON lifecycle_admissions
+        WHEN json_array_length(new.value_json,'$.users')=0
         BEGIN SELECT RAISE(ABORT,'admission interrupted'); END`);
       await expect(f.snatch()).rejects.toThrow("admission interrupted");
       expect(f.repo.bookReleases.forBook(f.book.id)).toHaveLength(0);
@@ -696,8 +696,7 @@ describe("snatch transport", () => {
       f.db.exec("DROP TRIGGER interrupt");
       await f.snatch();
       expect(f.repo.listJobsByType("download")).toHaveLength(1);
-      expect(f.db.query(`SELECT json_array_length(value_json,'$.users') FROM app_state
-        WHERE key GLOB 'torrent-retirement:admission:v1:*'`).values()).toEqual([[0]]);
+      expect(f.db.query("SELECT json_array_length(value_json,'$.users') FROM lifecycle_admissions").values()).toEqual([[0]]);
     } finally { await f.close(); }
   });
 

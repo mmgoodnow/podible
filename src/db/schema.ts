@@ -197,6 +197,11 @@ export interface DB {
     "reservation_manifest": string | null;
   };
 
+  "lifecycle_admissions": {
+    "key": string;
+    "value_json": string;
+  };
+
   "lifecycle_choice_parts": {
     "choice_id": string;
     "position": number;
@@ -339,6 +344,11 @@ export interface DB {
     "id": string;
     "provider": string;
     "external_id": string | null;
+  };
+
+  "lifecycle_removals": {
+    "key": string;
+    "value_json": string;
   };
 
   "lifecycle_request_items": {

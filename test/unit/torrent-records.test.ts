@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { openDatabase } from "../../src/db";
+import { journalDigest } from "@podible/lifecycle/registration";
 import { requireCurrentInstallation } from "../../src/db/lifecycle/installation";
 import { BooksRepo } from "../../src/repo";
 import { TorrentRecordsRepo } from "../../src/media/torrent-records";
@@ -120,13 +121,14 @@ test("retired tombstones and execution fencing protect every shared/domain bindi
   try {
     const acq = screenAcquisitions(f.repo), ref = { clientId, infoHash: hash };
     admitTorrentUse(f.repo,ref,randomUUID());
-    const key = (f.db.query("SELECT key FROM app_state WHERE key LIKE 'torrent-retirement:admission:v1:%'").get() as { key: string }).key;
-    const before = { ...f.repo.getJsonState<object>(key), users: [], retired: true };
-    f.repo.setJsonState(key,before);
+    const key = journalDigest([clientId,hash]);
+    const admission = f.db.query<{ value_json: string }, [string]>("SELECT value_json FROM lifecycle_admissions WHERE key=?");
+    const before = { ...JSON.parse(admission.get(key)!.value_json), users: [], retired: true };
+    expect(f.db.run("UPDATE lifecycle_admissions SET value_json=? WHERE key=?", [JSON.stringify(before),key]).changes).toBe(1);
     expect(() => f.repo.bookTorrents.reserve(f.reserve)).toThrow(/retir/i);
     expect(() => f.repo.movies.bindDownload(acq.movie.id,{ clientId, nativeId: hash },{ rootId: "movies", relativePath: hash },"offer")).toThrow(/retir/i);
     expect(() => f.repo.tv.bindDownload(acq.tv.id,{ clientId, nativeId: hash },{ rootId: "tv", relativePath: hash },"offer")).toThrow(/retir/i);
-    expect(f.repo.getJsonState<object>(key)).toEqual(before);
+    expect(JSON.parse(admission.get(key)!.value_json)).toEqual(before);
     const fenced = f.repo.forExecution(() => { throw new Error("stale execution"); });
     expect(() => fenced.bookTorrents.reserve({ ...f.reserve, infoHash: "b".repeat(40) })).toThrow("stale execution");
     expect(() => fenced.movies.bindDownload(acq.movie.id,{ clientId, nativeId: "b".repeat(40) },{ rootId: "movies", relativePath: hash },"offer")).toThrow("stale execution");

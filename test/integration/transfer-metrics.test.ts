@@ -125,14 +125,16 @@ test("only confirmed retirement of the exact daemon record stops live sampling w
     await collectTransferMetrics(f.repo, f.adapters);
     f.rows.shift();
     f.advance();
-    const key = "torrent-retirement:intent:v1:" + randomUUID();
-    const intent = { clientId: old.ref.clientId, infoHash: old.ref.nativeId, phase: "retired" };
-    f.repo.setJsonState(key, { ...intent, phase: "dispatched" });
+    const operationId = randomUUID();
+    const intent = { operationId, clientId: old.ref.clientId, infoHash: old.ref.nativeId, phase: "retired" };
+    f.db.run("INSERT INTO lifecycle_removals(key,value_json) VALUES(?,?)",
+      [operationId, JSON.stringify({ ...intent, phase: "dispatched" })]);
     await collectTransferMetrics(f.repo, f.adapters);
     expect(metrics.status({}, f.now()).stale).toBe(true);
-    f.repo.setJsonState(key, { ...intent, clientId: "other" });
+    const update = f.db.query("UPDATE lifecycle_removals SET value_json=? WHERE key=?");
+    expect(update.run(JSON.stringify({ ...intent, clientId: "other" }), operationId).changes).toBe(1);
     expect(metrics.inventoryCount()).toBe(2);
-    f.repo.setJsonState(key, intent);
+    expect(update.run(JSON.stringify(intent), operationId).changes).toBe(1);
     expect(metrics.inventory().map(row => row.id)).toEqual([pack.record.id]);
     f.advance();
     await collectTransferMetrics(f.repo, f.adapters);
