@@ -1,5 +1,6 @@
 """Run with python3 -B -m unittest discover -s scripts/history."""
 
+import io
 import json
 import re
 import shutil
@@ -11,6 +12,53 @@ from datetime import date, timedelta
 from unittest.mock import call, patch
 
 import server
+import acceptance
+
+
+class AcceptanceTest(unittest.TestCase):
+    def test_all_requirements_have_executable_scenarios(self):
+        rows = acceptance.contract()
+        self.assertEqual(len(rows), 51)
+        for row in rows:
+            for key in row["checks"] + row["proof"]:
+                self.assertTrue((acceptance.ROOT / "test" / key.split("#", 1)[0]).is_file(), key)
+
+    def test_proof_requires_shared_path_tests_and_closed_gaps(self):
+        row = dict(checks=["a"], proof=[], remaining="prove restart")
+        def state(results):
+            return acceptance.evaluate([row], results)[0]["status"]
+        self.assertEqual(state({"a": "passed"}), "partial")
+        row["proof"] = ["b"]
+        self.assertEqual(state({"a": "passed"}), "missing")
+        self.assertEqual(state({"a": "failed"}), "failed")
+        self.assertEqual(state({"a": "passed", "b": "passed"}), "partial")
+        row["remaining"] = ""
+        self.assertEqual(state({"a": "passed", "b": "passed"}), "proven")
+        self.assertEqual(state({"a": "passed", "b": "failed"}), "failed")
+
+    def test_exact_identity_and_skipped_assertions(self):
+        xml = io.StringIO("""<testsuite>
+          <testcase file="test/other" name="one" assertions="4"/>
+          <testcase file="test/a" name="one" assertions="0"/>
+          <testcase file="test/a" name="two"><skipped/></testcase>
+          <testcase file="test/a" name="three"><failure/></testcase>
+          <testcase file="test/a" name="four" assertions="1"/>
+        </testsuite>""")
+        expected = {"a#one":"missing", "a#two":"missing", "a#three":"failed", "a#four":"passed"}
+        self.assertEqual(acceptance.outcomes(xml, expected), expected)
+
+    def test_only_exact_tree_gets_evidence_and_preserves_its_contract(self):
+        rows = acceptance.contract()
+        with TemporaryDirectory() as tmp, patch.object(acceptance, "STORE", Path(tmp)):
+            acceptance.save("first", rows, {})
+            rows[0]["requirement"] = "changed"
+            acceptance.save("second", rows, {})
+            report = server.matrix({"data": [{"commit":["sha","date","title",tree]}
+                                            for tree in ("first","second","unmeasured")]})
+            self.assertEqual(set(report["runs"]), {"first","second"})
+            first = report["runs"]["first"]["contract"]
+            self.assertNotEqual(first, report["runs"]["second"]["contract"])
+            self.assertNotEqual(report["contracts"][first][0]["requirement"], "changed")
 
 
 class FileBurndownTest(unittest.TestCase):

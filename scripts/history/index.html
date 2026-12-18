@@ -58,6 +58,25 @@ hr { border:none; border-top:1px solid #e4e8e6; margin:23px 0 16px }
 .bar div { height:100%; background:#21847f; border-radius:3px }
 footer { text-align:center }
 #arch-link { color:#14665d; font-weight:600 }
+#acceptance { border-block:1px solid #d7ddd9; margin:22px 0 0; padding:20px 0; font-size:14px }
+#acceptance select { font:inherit; color:inherit; max-width:100%; padding:5px; border:1px solid #ccd6d4; border-radius:5px; background:white }
+#acceptance-grid { max-height:480px; overflow:auto; margin-top:12px }
+#acceptance-grid details { margin:0; border-bottom:1px solid #edf1ef }
+#acceptance-grid summary { display:flex; justify-content:space-between; align-items:center; gap:10px; padding:9px 4px }
+#acceptance-grid summary:hover,#acceptance-grid details[open] { background:#f5f8f7 }
+#acceptance-grid summary:before { content:"+"; color:#586368 }
+#acceptance-grid details[open] summary:before { content:"−" }
+#acceptance-grid summary b { flex:1 }
+#acceptance-grid p,#acceptance-grid code { display:block; padding:0 15px 8px; margin:0; overflow-wrap:anywhere }
+#acceptance-grid code { font-size:11px }
+#acceptance-grid .partial { color:#895400 }
+#acceptance-grid .proven { color:#0b6754 }
+#acceptance-grid .failed,#acceptance-grid .missing { color:#b2392d }
+#run-history { display:flex; align-items:end; gap:4px; padding:4px 2px; overflow-x:auto }
+#run-history button { padding:6px; min-width:83px; background:#eff3f1; font-weight:500 }
+#run-history button[aria-pressed=true] { outline:2px solid #14665d; color:#164744 }
+#run-history i { display:flex; height:8px; background:#ced6d6; margin:5px 0 }
+#run-history span { display:block; font-size:11px }
 #architecture h3 { margin:18px 0 0 }
 #architecture details { font-size:13px; cursor:pointer; margin-top:16px }
 #revision { overflow-wrap:anywhere; min-height:44px }
@@ -103,6 +122,7 @@ footer { text-align:center }
     </svg>
     <h1>Podible <span>/ History</span></h1>
     <a href="#architecture" id="arch-link">Architecture</a>
+    <a href="#acceptance" style="color:#14665d">Acceptance</a>
   </div>
   <div class="row"><code id="meta"></code><div id="status" role="status">Connecting</div></div>
 </header>
@@ -115,6 +135,25 @@ footer { text-align:center }
     <div id="trends"></div>
     <input id="revision-range" type="range" min="0" aria-label="Select main commit">
     <div class="row"><code id="first-date"></code><code id="position"></code><code id="last-date"></code></div>
+    <div id="acceptance">
+      <div class="title"><h2>Lifecycle acceptance</h2>
+        <select id="accept-filter" aria-label="Filter requirements">
+          <option value="all">All requirements</option>
+          <option value="changed">Changed since previous run</option>
+          <option value="issues">Failed or missing checks</option>
+          <option value="partial">Checks pass, proof pending</option>
+          <option value="proven">Replacement proven</option>
+        </select>
+      </div>
+      <p id="accept-summary" role="status"></p>
+      <div id="run-history" aria-label="Measured commits"></div>
+      <p id="accept-caption"></p>
+      <div id="acceptance-grid"></div>
+      <details><summary>How to read this</summary>
+        <p>Gold: the selected checks pass, but the replacement still needs proof. Green: the shared production path passed its acceptance tests and the documented gaps are closed. Red: a check failed. Gray: missing or skipped. Expand a requirement to see the evidence.</p>
+        <p>Only measured commits appear above. The main slider also visits unmeasured commits. Run <code>bun run acceptance</code> on a clean checkout or after staging the exact changes to commit. Results stay local. A changed contract may change the checks or what counts as proven.</p>
+      </details>
+    </div>
     <div id="arch-body">
       <div><h3>Imports by area</h3><p>Rows import columns. Select a count to see the files.</p><div id="matrix"></div></div>
       <div><h3 id="group-title"></h3><p id="group-info"></p><div id="arch-list"></div></div>

@@ -68,11 +68,14 @@ function build(head) {
     "log",
     "--first-parent",
     "--reverse",
-    "--format=%H%x09%as%x09%s",
+    "--format=%H%x09%as%x09%T%x09%s",
     "83b6bde0^.." + head,
   )
     .split("\n")
-    .map((l) => l.split("\t"));
+    .map((l) => {
+      const [sha, day, tree, ...title] = l.split("\t");
+      return [sha, day, title.join(" "), tree];
+    });
   let missing = new Map();
   let trees = commits.map(([sha]) => {
     let tree = new Map();

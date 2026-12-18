@@ -20,6 +20,7 @@
     "export-prod-corpus-case": "bun run scripts/export-prod-corpus-case.ts",
     "compare-curation-modes": "bun run scripts/compare-curation-modes.ts",
     "test": "bun test",
+    "acceptance": "python3 -B scripts/history/acceptance.py",
     "generate:db-types": "bun run scripts/generate-db-types.ts",
     "check:db-types": "bun run scripts/generate-db-types.ts --check",
     "typecheck": "bun check && bun check -p web"

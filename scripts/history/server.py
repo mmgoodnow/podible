@@ -9,6 +9,7 @@
 """Local, read-only history dashboard. Run from a full Podible checkout."""
 
 import argparse
+import acceptance
 import io
 import json
 import os
@@ -147,9 +148,36 @@ def summarize(raw):
                 cohorts={k: v.tolist() for k, v in cohorts.items()}, pairs=ranking[:10])
 
 
+def matrix(architecture):
+    # Share repeated contract text across the timeline. Never apply today's
+    # requirements to a past run, or copy a score onto an unmeasured tree.
+    contracts, runs = {}, {}
+    for step in architecture["data"]:
+        tree = step["commit"][3]
+        if tree in runs:
+            continue
+        try:
+            record = json.loads((acceptance.STORE / (tree + ".json")).read_text())
+            if record["tree"] != tree or [r["id"] for r in record["rows"]] != acceptance.IDS:
+                continue
+            revision = record["contract"]
+            contracts[revision] = [{k: r[k] for k in ("id", "title", "requirement", "remaining", "checks", "proof")}
+                                   for r in record["rows"]]
+            runs[tree] = dict(contract=revision, measured=record["measured"],
+                              status=[r["status"] for r in record["rows"]],
+                              exceptions={k: v for r in record["rows"] for k, v in r["states"].items()
+                                          if v != "passed"})
+        except FileNotFoundError:
+            continue
+        except (KeyError, TypeError, ValueError, OSError):
+            traceback.print_exc()
+    return dict(contracts=contracts, runs=runs)
+
+
 class History:
     report = None
     status = "Starting"
+    version = None
 
     def refresh(self):
         try:
@@ -157,7 +185,15 @@ class History:
             if not self.report or sha != self.report["sha"]:
                 self.status = "Analyzing " + sha[:7]
                 print(self.status, flush=True)
-                self.report = analyze(sha)
+                report = analyze(sha)
+            else:
+                report = self.report
+            stamp = acceptance.STORE.stat().st_mtime_ns if acceptance.STORE.exists() else 0
+            version = f"{sha}:{stamp}"
+            if version != self.version and report.get("architecture"):
+                report = {**report, "version": version, "matrix": matrix(report["architecture"])}
+            self.report = report
+            self.version = version
             self.status = "Watching main"
         except Exception:
             self.status = "Analysis failed · retrying"
@@ -179,7 +215,7 @@ class Handler(BaseHTTPRequestHandler):
             content_type = "application/json"
             report = history.report
             # Keep status updates cheap when the tab already has every file.
-            if report and self.headers.get("X-History-Revision") == report["sha"]:
+            if report and self.headers.get("X-History-Revision") == report.get("version", report["sha"]):
                 report = None
             body = json.dumps(dict(status=history.status, report=report)).encode()
         elif self.path in ("/", "/charts.js"):

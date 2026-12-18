@@ -1,0 +1,618 @@
+[
+  {
+    "id": "D01",
+    "title": "Share a request",
+    "requirement": "If two people request the same item, both can see their request, but Podible only needs to get one copy. Asking twice doesn’t start another download or send another notice.",
+    "remaining": "Two simultaneous requests produce one download and one notification per requester across all families.",
+    "checks": [
+      "integration/shared-demand-tv.test.ts#a second viewer joins a TV job and sees progress but not private decisions",
+      "integration/shared-demand-books.test.ts#books keep other readers' demand, stop after the last withdrawal and can be requested again",
+      "integration/album-lifecycle.test.ts#repeating an explicit request restores item intent once without replacing the claim or job"
+    ],
+    "proof": []
+  },
+  {
+    "id": "D02",
+    "title": "Keep independent requests",
+    "requirement": "If you ask for a season in Podible and also through Seerr, either request keeps it wanted. Deleting one leaves the other intact. A Seerr outage never counts as a cancellation. Count one viewer, not two, when deciding what to keep.",
+    "remaining": "Simulate a partial Seerr sync and count one person once across both sources.",
+    "checks": [
+      "integration/shared-demand-movies.test.ts#Seerr attaches to the owner's movie demand and replay does not revive a withdrawn request",
+      "integration/shared-demand-tv.test.ts#Seerr extends the original TV demand without renewing a withdrawn request"
+    ],
+    "proof": []
+  },
+  {
+    "id": "D03",
+    "title": "Share overlapping episodes",
+    "requirement": "If Alice wants episodes 1–5 and Bob wants 4–8, download 4 and 5 only once. If the first download covers only 1–5, keep looking for 6–8.",
+    "remaining": "Exercise overlapping requests through one dispatcher, including an episode added after selection.",
+    "checks": [
+      "integration/tv-acquisition.test.ts#overlapping TV requests share only covered items; the last interested viewer cancels each batch",
+      "integration/tv-acquisition.test.ts#a late viewer does not join a narrowed search for other episodes"
+    ],
+    "proof": []
+  },
+  {
+    "id": "D04",
+    "title": "Withdraw without deleting",
+    "requirement": "Withdrawing a request removes your interest and stops your notifications. If nobody else wants it, don’t start new searches. Let an existing download finish and let routine cleanup handle it. Don’t delete files when someone clicks Withdraw.",
+    "remaining": "Verify an in-flight download finishes silently after the last withdrawal, without another search.",
+    "checks": [
+      "integration/shared-demand-books.test.ts#last withdrawal stops discovery without losing the book, even across offline conversion",
+      "integration/shared-demand-books.test.ts#withdrawal wakes only the last reader's transfer writer, not other observers of the torrent",
+      "integration/album-lifecycle.test.ts#a shared pack survives partial withdrawal and publishes only the remaining listener's track"
+    ],
+    "proof": []
+  },
+  {
+    "id": "D05",
+    "title": "Restore returning demand",
+    "requirement": "If someone requests the item again, keep it if it’s still there. If cleanup has already removed it, restore it through the usual request process. Check for new requests before removal.",
+    "remaining": "Return during and after cleanup; restore once without reviving a stale cancellation.",
+    "checks": [
+      "integration/retention-execution.test.ts#a stale cleanup cannot outlive newer shared demand across restart",
+      "integration/shared-demand-movies.test.ts#movie eviction and repeat request change shared presence without changing membership",
+      "integration/album-lifecycle.test.ts#demand returning during grace prevents the queued retirement even after the old withdrawal expires"
+    ],
+    "proof": []
+  },
+  {
+    "id": "D06",
+    "title": "Adopt an existing library",
+    "requirement": "Bring every discovered file and torrent into Podible’s inventory, including existing cross-seeds. Link known matches automatically. Show uncertain matches under Needs review with a way to confirm them. Keep them seeding and protect them from removal while unresolved. Preserve IDs, history, reader progress and links.",
+    "remaining": "Import a mixed library including unmatched torrents into a protected review queue, with no download.",
+    "checks": [
+      "unit/library-migration.test.ts#migration inventories preserve unknowns, source numbering and paging without commands or file claims",
+      "unit/library-migration.test.ts#joint scan preserves partial failure and uses exact IDs without claiming file availability or exposing upstream fields",
+      "integration/book-storage-publication.test.ts#legacy books become rebuildable views without changing IDs, bytes, or paid transcript identity",
+      "integration/lifecycle-provenance.test.ts#offline conversion preserves a pack's offer aliases and independent seed history"
+    ],
+    "proof": []
+  },
+  {
+    "id": "D07",
+    "title": "Enforce permissions",
+    "requirement": "All library information and actions are private. Check what the signed-in person or connected service may see and do. A viewer may withdraw their own request, not somebody else’s. Reject unknown or outdated item identifiers.",
+    "remaining": "Exercise each write as owner, unrelated viewer and service, including unknown item identities.",
+    "checks": [
+      "integration/library-bootstrap.test.ts#missing, expired or revoked actors cannot bootstrap or execute Library reads; input remains bounded",
+      "integration/tv-native.test.ts#USER TV catalog/request methods authenticate before provider access and leave administrative audit methods unchanged",
+      "integration/tv-native.test.ts#own request RPC hides other users' scope and diagnostics; withdrawal preserves shared demand and durable cancellation",
+      "integration/cross-seed-backfill.test.ts#backfill RPCs require admin and never accept client-authored download URLs"
+    ],
+    "proof": []
+  },
+  {
+    "id": "F01",
+    "title": "Keep alternate editions",
+    "requirement": "Treat every copy someone wants to keep separately as its own item under the same work. Audio and ebook are independent. A GraphicAudio adaptation, a particular narrator or another language can be requested alongside the existing recording. Never silently substitute one for another.",
+    "remaining": "Request two languages and two performances together without substituting or replacing either.",
+    "checks": [
+      "integration/shared-demand-books.test.ts#a requested book keeps both format claims through download and ebook import",
+      "integration/book-audio-editions.test.ts#only the fixed authenticated edition request is accepted; uncertain or mismatched selections never snatch",
+      "integration/book-audio-editions.test.ts#targeted import failure does not fall back to another performance or publish audio",
+      "integration/lifecycle-startup.test.ts#offline conversion preserves search identity and keeps specific performances separate"
+    ],
+    "proof": []
+  },
+  {
+    "id": "F02",
+    "title": "Assemble one edition",
+    "requirement": "One edition can require several ordered parts from several transfers. Present the complete reviewed sequence once, never a partial audiobook or a mixture of performances. One failed part must not start competing replacements.",
+    "remaining": "Restart a multi-torrent import with one missing part and verify exact order after recovery.",
+    "checks": [
+      "integration/library-inventory.test.ts#multipart books require every part, but a complete alternative keeps the title available",
+      "integration/book-quality.test.ts#staged multipart audio is invisible until every verified part passes the actual SDK reviewer; old manifestation survives",
+      "integration/book-quality.test.ts#a finishing multipart sibling cannot publish the incomplete upgrade or displace its recovery on restart"
+    ],
+    "proof": []
+  },
+  {
+    "id": "F03",
+    "title": "Keep separate movie copies",
+    "requirement": "Use the same item model for movies. A request for an additional 4K copy leaves the normal 1080p copy in place. A separately requested cut also stays distinct. A better encode of the same requested copy is an upgrade, not another item. Apply quality preferences separately to each.",
+    "remaining": "Keep two cuts and two resolutions through an upgrade without replacing the other items.",
+    "checks": [
+      "integration/movie-versions.test.ts#independent 1080p and 4K movie targets publish together; compatible requests reuse canonical bytes without snatching",
+      "integration/movie-dual-write.test.ts#4K Seerr intent creates a 2160-only target without dropping explicit cut/language/HDR constraints"
+    ],
+    "proof": []
+  },
+  {
+    "id": "F04",
+    "title": "Honor episode selection",
+    "requirement": "Honor exact seasons, episodes, specials, numbering and air dates. Upcoming episodes wait and become eligible without another request. No accidental whole-series request or widening of consent.",
+    "remaining": "Advance the clock through an air date and verify exactly the requested episodes are acquired.",
+    "checks": [
+      "integration/tv-native.test.ts#native requests select all known season episodes including future/undated, exclude other seasons, and deduplicate concurrent submissions",
+      "integration/tv-native.test.ts#special selection verifies provider identity and queues only selected aired specials with regular season intent",
+      "integration/tv-native.test.ts#native future-only season intent survives reopening, metadata expansion, and air-date changes without premature acquisition"
+    ],
+    "proof": []
+  },
+  {
+    "id": "F05",
+    "title": "Use partial packs safely",
+    "requirement": "A pack can contain several episodes, and one file can hold more than one episode. Mark only complete, requested episodes ready. Keep looking for any missing ones. Don’t split or delete a file that another episode still needs.",
+    "remaining": "Publish only complete requested episodes, fill gaps and protect a multi-episode file.",
+    "checks": [
+      "integration/tv-native.test.ts#a publishing batch only marks the episodes actually in its version",
+      "unit/media-publication.test.ts#a publication cannot include another batch or silently drop part of an indivisible group",
+      "integration/album-lifecycle.test.ts#a shared pack survives partial withdrawal and publishes only the remaining listener's track"
+    ],
+    "proof": []
+  },
+  {
+    "id": "F06",
+    "title": "Add a test-only family",
+    "requirement": "Test extensibility with a fictional album fixture only. Test ordered tracks, a shared file and a missing track through the usual server and worker. Ship no music catalog, player, workflow or album-specific application logic.",
+    "remaining": "Run the album through the same production composition as existing families without a separate runner.",
+    "checks": [
+      "integration/album-lifecycle.test.ts#partial disc coverage is rejected before staging or publication and can be retried",
+      "integration/album-lifecycle.test.ts#multipart album reconciles the second add after restart and retires only its exact file origins",
+      "integration/album-lifecycle.test.ts#listeners share a disc through restart, verified upgrade, seed-only reuse and record-only retirement (fresh)",
+      "integration/album-lifecycle.test.ts#listeners share a disc through restart, verified upgrade, seed-only reuse and record-only retirement (converted)"
+    ],
+    "proof": []
+  },
+  {
+    "id": "S01",
+    "title": "Search eligible sources",
+    "requirement": "Search all eligible configured sources, deduplicating manual and discovered endpoints. A broken source must not hide good results from another. Distinguish temporarily unavailable, disallowed and genuinely empty.",
+    "remaining": "Combine direct and discovered endpoints without duplicate calls; distinguish disabled, offline and empty.",
+    "checks": [
+      "unit/movie-prowlarr.test.ts#Prowlarr discovers configured enabled searchable torrents by category without discarding temporarily disabled sources",
+      "integration/cross-seed-backfill.test.ts#SQLite restart preserves provider cooldown progress, isolates failures and retries only failed searches",
+      "integration/indexer-search-execution.test.ts#only-provider downtime queues both media with one upstream request, and remains cancellable"
+    ],
+    "proof": []
+  },
+  {
+    "id": "S02",
+    "title": "Recognize repeat offers",
+    "requirement": "The same discovery system handles search, RSS, rescans and existing files for every media type. Remember where each offer came from. A changed download link shouldn’t start another download, and a link that now points at different content must not silently replace what we selected.",
+    "remaining": "Send the same torrent through every discovery route in both orders and observe one client add.",
+    "checks": [
+      "integration/cross-seed-backfill.test.ts#explicit backfill reconsiders terminal attempts but skips pending and currently registered seeds",
+      "integration/movie-acquisition.test.ts#a movie cannot select a changed torrent under an existing cross-seed source key",
+      "integration/tv-acquisition.test.ts#TV fetch resolves the current inbox URL even when it rotates after selection",
+      "integration/cross-seed.test.ts#selection-discovered copies use the same verified executor without an RSS entry or duplicate jobs"
+    ],
+    "proof": []
+  },
+  {
+    "id": "S03",
+    "title": "Prefer existing files",
+    "requirement": "If the actual media files already meet the request, use them instead of downloading them again. A better release may still qualify as an upgrade. An RSS miss doesn’t trigger a full search. After download, use saved alternatives for cross-seeding without searching again.",
+    "remaining": "Verify local fulfillment, better-copy upgrade and saved alternatives without a redundant search.",
+    "checks": [
+      "integration/transfer-manager.test.ts#an upgrade requiring local reuse never falls back to a full download",
+      "integration/tv-acquisition.test.ts#rejected local pack files cannot authorize a title search on a feed miss",
+      "integration/movie-acquisition.test.ts#movie completion queues selected tracker copies before Plex, without duplicate dispatch"
+    ],
+    "proof": []
+  },
+  {
+    "id": "S04",
+    "title": "Reject unacceptable releases",
+    "requirement": "First rule out releases that are wrong, incompatible, known bad, too large for available space or missing required approval. Rank the rest. An AI recommendation can’t waive those checks. If an extra tracker offers the wrong file, keep the good original download.",
+    "remaining": "Run the same bad recommendations and approval restrictions across all family adapters.",
+    "checks": [
+      "unit/movie-quality.test.ts#wrong identity/cut/language, unknown facts and device incompatibility cannot be scored into an upgrade",
+      "unit/tv-agents.test.ts#ineligible optional copies cannot poison a valid TV primary selection",
+      "integration/book-feeds.test.ts#book routing rejects invented targets, category crossover and missing evidence before creating work"
+    ],
+    "proof": []
+  },
+  {
+    "id": "S05",
+    "title": "Respect explicit selections",
+    "requirement": "If you pick a specific release or recording and Podible can’t use it, it should tell you why instead of silently picking another. For automatic requests, try a limited number of alternatives. Remember failed attempts after restart and explain why the search stopped.",
+    "remaining": "Exhaust automatic alternatives across restart and expose the reason without substituting fixed choices.",
+    "checks": [
+      "integration/movie-acquisition.test.ts#a stalled manual movie selection never authorizes an automatic replacement",
+      "integration/movie-acquisition.test.ts#a new automatic search excludes prior movie transfers even under another listing",
+      "unit/acquisition-engine.test.ts#reviewed backups can hand off only the unspent budget, never repeat the search",
+      "integration/book-audio-editions.test.ts#targeted download failure cannot enqueue generic recovery or leak private provider errors"
+    ],
+    "proof": []
+  },
+  {
+    "id": "S06",
+    "title": "Upgrade only when better",
+    "requirement": "Replace a working copy only when the new one is clearly better under the current preferences. If the comparison is a tie or uncertain, keep what you have. A confirmed wrong copy can be replaced even if the replacement isn’t higher quality.",
+    "remaining": "Use a shared comparison path for ties, stale evidence and confirmed repairs.",
+    "checks": [
+      "integration/movie-acquisition.test.ts#movie acquisition publishes, upgrades without losing old bytes, and retains equal-quality versions",
+      "integration/book-quality.test.ts#book upgrades require every semantic requirement; format preference cannot override uncertainty or equal quality",
+      "integration/book-quality.test.ts#user-reported wrong-file repair can replace a held manual edition without equating it to the invalid original"
+    ],
+    "proof": []
+  },
+  {
+    "id": "S07",
+    "title": "Recheck user intent",
+    "requirement": "Before starting a download or replacing a copy, check that the request, manual selection and current best copy haven’t changed since the search or review began. If two upgrades finish together, compare the second with the new winner.",
+    "remaining": "Race two upgrades and a manual selection across the same publication boundary.",
+    "checks": [
+      "integration/book-quality.test.ts#manual choices and concurrent incumbent changes fence both staging and promotion",
+      "integration/album-lifecycle.test.ts#a changed incumbent invalidates an upgrade across restart without publishing it"
+    ],
+    "proof": []
+  },
+  {
+    "id": "S08",
+    "title": "Scope defect reports",
+    "requirement": "A report should identify the exact copy and what went wrong. Don’t replace it on suspicion alone. If one part is confirmed bad, don’t reject unrelated parts or a newer copy that fixed the problem.",
+    "remaining": "File a report and verify diagnosis alone changes no copy, then confirm one bad contribution.",
+    "checks": [
+      "integration/decision-history.test.ts#wrong-file review follows the asset producer across jobs on the same acquisition",
+      "integration/book-quality.test.ts#a manual part cannot promote an earlier defective contribution",
+      "integration/book-quality.test.ts#defective earlier part reported during review prevents upgrade"
+    ],
+    "proof": []
+  },
+  {
+    "id": "T01",
+    "title": "Recover uncertain adds",
+    "requirement": "Before asking the torrent client to add a download, save which torrent should go where. If the reply gets lost, check that same client for the torrent and its folder. Until Podible knows what happened and whether it manages that torrent, don’t add it again, choose a replacement or change the existing torrent.",
+    "remaining": "Interrupt the actual dispatcher after client success and before the database commit for all families.",
+    "checks": [
+      "integration/transfer-manager.test.ts#an eligible pinned retry binds a lost add reply without a second add, but not on conflict",
+      "integration/transfer-manager.test.ts#an eligible pinned retry adds only after definitive absence",
+      "integration/transfer-manager.test.ts#a client identity mismatch cannot bind or record a pick"
+    ],
+    "proof": []
+  },
+  {
+    "id": "T02",
+    "title": "Coordinate multipart downloads",
+    "requirement": "One requested edition can require three torrents. One season torrent can satisfy ten episode requests. Remember exactly which files and torrents supply each item, and coordinate retries so they don’t start competing downloads.",
+    "remaining": "Resume many-to-many item and torrent assignments using a single durable acquisition owner.",
+    "checks": [
+      "integration/album-lifecycle.test.ts#multipart album reconciles the second add after restart and retires only its exact file origins",
+      "integration/transfer-group.test.ts#one dispatcher turn observes three transfers and routes completed siblings to their original importers",
+      "integration/transfer-group.test.ts#a misdirected last member rejects the whole response before any inspection handoff"
+    ],
+    "proof": []
+  },
+  {
+    "id": "T03",
+    "title": "Observe every transfer",
+    "requirement": "Notice when a download finishes even if Podible missed the notification or restarted. Check where the files are, how much of each requested part arrived, when it last made progress and whether the client reported errors. Wait for checks and moves to finish. One active part must not hide another that’s stuck.",
+    "remaining": "Lose an event during a move and recover exact per-part progress after restart.",
+    "checks": [
+      "integration/album-lifecycle.test.ts#every part can wake the same writer during its first read, with no second snapshot",
+      "integration/album-lifecycle.test.ts#progress on a sibling cannot hide a stalled part; restart and outage preserve the choice",
+      "integration/album-lifecycle.test.ts#a complete but checking transfer waits; storage failure retains the choice"
+    ],
+    "proof": []
+  },
+  {
+    "id": "T04",
+    "title": "Show live progress",
+    "requirement": "While viewed, show useful live progress, rate and ETA where known. Unknown is not zero. A progress estimate cannot declare completion. Keep waiting work cheap when nobody is watching.",
+    "remaining": "Exercise the displayed progress, unknown values, ETA and subscriber shutdown with a controlled clock.",
+    "checks": [
+      "integration/acquisition-transfer.test.ts#movie transfer samples stay scoped to an owned active download, dedupe subscribers, and stop on revocation",
+      "integration/tv-native.test.ts#request detail distinguishes stale speed from last reported bytes and excludes earlier attempts"
+    ],
+    "proof": []
+  },
+  {
+    "id": "T05",
+    "title": "Wait through outages",
+    "requirement": "When the internet is down, disk is full or an indexer asks us to wait, resume when conditions improve. Don’t mark the release bad or use up retries. If one torrent stops progressing while the connection works, try another eligible release if available. Keep the only viable download alive.",
+    "remaining": "Prove that the only viable stalled torrent is preserved, including during disk pressure.",
+    "checks": [
+      "integration/album-lifecycle.test.ts#progress on a sibling cannot hide a stalled part; restart and outage preserve the choice",
+      "integration/movie-acquisition.test.ts#a capacity rejection before restart leaves the movie blocked, not waiting for a new release",
+      "integration/movie-acquisition.test.ts#partial provider deferrals survive replay and do not consume acquisition attempts or become no-results"
+    ],
+    "proof": []
+  },
+  {
+    "id": "T06",
+    "title": "Protect shared torrents",
+    "requirement": "Before controlling a torrent, check that Podible manages it and what else relies on it. Don’t pause a season pack to fix one episode while another viewer still needs the rest. If the torrent or its file links can’t be identified, leave it running and flag it for review.",
+    "remaining": "Change consumers during a pending client action and prove no unrelated transfer is changed.",
+    "checks": [
+      "integration/transfer-manager.test.ts#a late join, resumed progress or loss of ownership revokes a stale pause",
+      "integration/transfer-manager.test.ts#a replayed resume reads current state and cannot start a seed-only or damaged download",
+      "integration/transfer-group.test.ts#withdrawal during a group read cannot start sibling imports or resume a torrent"
+    ],
+    "proof": []
+  },
+  {
+    "id": "T07",
+    "title": "Inspect selected files",
+    "requirement": "Inspect actual files against approved contents, size, location and completeness. Reject wrong, missing, substituted or unsafe paths. Use client completion and file identity rather than routinely hashing payloads in Podible.",
+    "remaining": "Exercise path substitution and incomplete content without a full payload read across all imports.",
+    "checks": [
+      "unit/media-publication.test.ts#physical proof accepts a hardlink even if realpath returns its peer, not a symlinked parent",
+      "unit/media-publication.test.ts#an equal-sized replacement or symlink during review cannot inherit the original proof",
+      "integration/book-quality.test.ts#bad file sizes never invoke the reviewer or activate a candidate",
+      "integration/book-quality.test.ts#same-size canonical replacement during the awaited reviewer cannot activate an upgrade"
+    ],
+    "proof": []
+  },
+  {
+    "id": "P01",
+    "title": "Publish the exact files",
+    "requirement": "Keep a new copy private until the destination confirms it can serve the exact files Podible selected. Starting a scan, finding the same title or hearing that an older copy is ready isn’t enough.",
+    "remaining": "Submit a stale acknowledgment and prove the wrong version never becomes visible.",
+    "checks": [
+      "unit/media-publication.test.ts#the publisher must prove exactly the wanted items, once each",
+      "unit/media-publication.test.ts#invalid publisher receipts cannot cause writes, even if an obsolete item needs retraction",
+      "integration/album-lifecycle.test.ts#a batch acknowledgement cannot stand in for the verified track IDs"
+    ],
+    "proof": []
+  },
+  {
+    "id": "P02",
+    "title": "Verify through destinations",
+    "requirement": "The engine asks each publishing destination the same question: can the user access this exact version yet? The destination reports ready, still processing or failed, with evidence tied to the selected files. The engine decides when to retry, when to notify and when to keep the previous copy. A slow destination never triggers a fresh download.",
+    "remaining": "Use the same ready, pending and failed contract with both a reader and Plex.",
+    "checks": [
+      "integration/movie-acquisition.test.ts#Plex infrastructure failure retains the current version and does not reacquire unrelated releases",
+      "integration/album-lifecycle.test.ts#an interrupted batch retries only the item confirmed absent at the publisher",
+      "integration/book-quality.test.ts#staged multipart audio is invisible until every verified part passes the actual SDK reviewer; old manifestation survives"
+    ],
+    "proof": []
+  },
+  {
+    "id": "P03",
+    "title": "Keep the current copy",
+    "requirement": "Keep the working copy available until the replacement is ready. Just before switching, confirm the files and request still match. If the destination accepted the new copy before Podible crashed, resume from there without publishing it twice.",
+    "remaining": "Interrupt each real publisher before and after its acknowledgment and recover without duplicate writes.",
+    "checks": [
+      "integration/album-lifecycle.test.ts#lost publish response and partial visibility reconcile across restart without republishing",
+      "integration/album-lifecycle.test.ts#an unverified upgrade finishes without publishing, leaving room for a future attempt",
+      "unit/media-publication.test.ts#losing ownership while verifying prevents selection"
+    ],
+    "proof": []
+  },
+  {
+    "id": "P04",
+    "title": "Preserve reader assets",
+    "requirement": "Preserve stable links and paid work for unchanged content. Never attach an old transcript to different audio. Run independent covers, thumbnails, chapters and analysis off the readiness path.",
+    "remaining": "Replace audio with changed bytes and verify stale transcripts are not attached; delay thumbnails separately.",
+    "checks": [
+      "integration/book-storage-publication.test.ts#legacy books become rebuildable views without changing IDs, bytes, or paid transcript identity",
+      "integration/chapter-execution.test.ts#worker transcribes a requested alternate with the active EPUB at execution"
+    ],
+    "proof": []
+  },
+  {
+    "id": "P05",
+    "title": "Notify on request fulfillment",
+    "requirement": "Notify the requester once when the specific item they asked for first becomes available. A routine upgrade is silent. A separately requested edition, cut or 4K copy gets its own notice. Respect delivery preferences and dry run. Delivery failures never restart downloads.",
+    "remaining": "Prove routine upgrades are silent, a requested alternate edition notifies once and dry runs never send.",
+    "checks": [
+      "integration/notifications.test.ts#movie publication atomically queues email and Pushover once, including a watch, without an inbox",
+      "integration/notifications.test.ts#an individual native special notifies only its owner after exact Plex verification",
+      "integration/notifications.test.ts#TV notices match exact episode membership, keep remaining watches, and never enqueue work"
+    ],
+    "proof": []
+  },
+  {
+    "id": "P06",
+    "title": "Repair missing views",
+    "requirement": "A missing view with intact files is rebuilt locally. If content is lost, identify all affected versions, suppress false readiness and repair only where authorized. A transient mount outage cannot authorize destructive cleanup.",
+    "remaining": "Restore a view without downloading; distinguish missing content from an unavailable mount.",
+    "checks": [
+      "integration/movie-acquisition.test.ts#lost acknowledgement of a reused movie repairs the missing target view without republishing",
+      "integration/library-inventory.test.ts#an unavailable content root is unknown storage, not confirmed individual file loss",
+      "unit/media-publication.test.ts#repair needs surviving bytes and replacement needs independent evidence of missing demand"
+    ],
+    "proof": []
+  },
+  {
+    "id": "X01",
+    "title": "Register each match once",
+    "requirement": "Cross-seeding means using files we already have to seed another torrent without changing the edition people see. Find matches from saved search results, RSS or rescans. Add each matching torrent to the client only once.",
+    "remaining": "Discover one offer by search, feed and rescan concurrently, with no selection changes.",
+    "checks": [
+      "integration/cross-seed-backfill.test.ts#explicit backfill reconsiders terminal attempts but skips pending and currently registered seeds",
+      "integration/cross-seed.test.ts#selection-discovered copies use the same verified executor without an RSS entry or duplicate jobs",
+      "integration/cross-seed.test.ts#reuse does not snatch a release with an already-registered advertised identity"
+    ],
+    "proof": []
+  },
+  {
+    "id": "X02",
+    "title": "Match without eager hashing",
+    "requirement": "Match using existing file names, sizes, layout and known sources within reuse and download limits. Use one matcher across media types. It should recognize renamed files and reorganized folders, explain uncertain matches and leave them out rather than guess. Keep matching separate from searching, adding torrents and monitoring them. Do not reread or hash the files before or after adding a torrent. Only investigate the affected data if Transmission actually tries to transfer it and reports a mismatch.",
+    "remaining": "Verify the shared matcher handles ambiguous layouts and waits for a real client mismatch before reading bytes.",
+    "checks": [
+      "integration/cross-seed.test.ts#optimistic seed-only symlinks avoid CoW and recover a lost layout checkpoint without hashing",
+      "integration/cross-seed.test.ts#cross-seed durable pipeline reuses renamed media without a full scan or changing library selection",
+      "integration/cross-seed.test.ts#a 400 GiB reusable source is admitted without reading its payload; extra downloads remain bounded",
+      "integration/cross-seed.test.ts#same-length tail mismatch removes only its incompatible registration when the client detects it"
+    ],
+    "proof": []
+  },
+  {
+    "id": "X03",
+    "title": "Keep seeds read-only",
+    "requirement": "Never download repair pieces into shared files for a seed-only torrent. If that protection disappears or Transmission reports bad data, stop only the affected managed torrent. Keep the originals. A tracker outage is not evidence of bad data.",
+    "remaining": "Simulate loss of seed-only protection and observe no writes to shared bytes.",
+    "checks": [
+      "integration/cross-seed.test.ts#lost seed-only flags after resume still quiesce the exact owned symlink torrent",
+      "integration/cross-seed.test.ts#tail differences do not trigger an up-front hash or repair of shared files",
+      "integration/cross-seed-monitor.test.ts#tracker errors never blacklist or remove optimistic candidates"
+    ],
+    "proof": []
+  },
+  {
+    "id": "X04",
+    "title": "Track late defects",
+    "requirement": "Keep track of every torrent Transmission accepts, even if Podible crashes before saving the reply. If a source is later confirmed wrong or corrupt, stop relying on that source and account for affected torrents. Don’t kick off a full disk check.",
+    "remaining": "Crash after client acceptance, confirm a bad source and reconcile the exact client record.",
+    "checks": [
+      "integration/cross-seed.test.ts#a defect confirmed during seed admission prevents resume of the registered layout",
+      "integration/cross-seed.test.ts#a lost add checkpoint reconciles the same owned record and never repeats publication",
+      "integration/cross-seed-monitor.test.ts#a seed-only record that loses protection while stopping is retained for reconciliation"
+    ],
+    "proof": []
+  },
+  {
+    "id": "X05",
+    "title": "Keep independent seeds",
+    "requirement": "Several torrents can seed the same files. Count torrents actually added to the client, not possible matches. Removing one must leave the others working.",
+    "remaining": "Remove one of two trackers sharing files and verify the other remains usable.",
+    "checks": [
+      "integration/retention-execution.test.ts#retention protects a movie used by an additional seed",
+      "integration/cross-seed.test.ts#same-length tail mismatch removes only its incompatible registration when the client detects it",
+      "integration/lifecycle-provenance.test.ts#offline conversion preserves a pack's offer aliases and independent seed history"
+    ],
+    "proof": []
+  },
+  {
+    "id": "R01",
+    "title": "Separate removal actions",
+    "requirement": "Withdrawing a request, hiding an item from the library, removing a torrent from Transmission and deleting the files are four different actions. For example, a movie can disappear from Plex and still need to stay on disk for seeding.",
+    "remaining": "Exercise withdrawal, hiding, client removal and byte reclamation independently.",
+    "checks": [
+      "integration/tv-pack-retirement.test.ts#at 30 actual seed days, retire only the exact displaced daemon record and retain files, selected views and history",
+      "integration/test-request-retirement.test.ts#test cleanup and direct book deletion both preserve a shared publication without a torrent origin"
+    ],
+    "proof": []
+  },
+  {
+    "id": "R02",
+    "title": "Protect ineligible files",
+    "requirement": "Before making space on a device, rule out anything still protected by a grace period, an active writer, a seeding commitment or another item that needs the files. If free space or permission to remove an item is unknown, leave it alone.",
+    "remaining": "Combine grace, active writers, uncertain space and shared files in one mixed-device run.",
+    "checks": [
+      "integration/tv-retention-pressure.test.ts#healthy/unknown TV space is a read-only no-op without metadata audits or writes",
+      "integration/retention-execution.test.ts#retention protects a movie used by an additional seed",
+      "integration/retention-execution.test.ts#unrelated file references do not exhaust the budget; a new consumer still blocks removal",
+      "integration/album-lifecycle.test.ts#a wanted track protects its shared pack after the album request's grace expires"
+    ],
+    "proof": []
+  },
+  {
+    "id": "R03",
+    "title": "Reclaim only real space",
+    "requirement": "Clean up one device at a time and measure free space after each removal. Count shared files only once. Just before deleting anything, confirm it’s still the same file, no other copy or active job needs it and all seeding commitments are met. After a crash, check what’s already gone before continuing.",
+    "remaining": "Interrupt cleanup on two volumes and measure actual freed bytes without double counting.",
+    "checks": [
+      "integration/retention-execution.test.ts#pressure ranks inspected low-watch/old-watch targets, preserves seeds and measures free space before stopping",
+      "integration/retention-execution.test.ts#a stale cleanup cannot outlive newer shared demand across restart",
+      "integration/retention-execution.test.ts#movie eviction cannot publish staging after lease loss at staging-initialized",
+      "integration/retention-execution.test.ts#supersession never overwrites a new canonical file or restores corrupted staging"
+    ],
+    "proof": []
+  },
+  {
+    "id": "R04",
+    "title": "Rank across media types",
+    "requirement": "All media types participate in automatic cleanup. Each reports use, such as a watch or book download. When space is tight, one collector compares eligible items on the same device by distinct requesters, frequency and recency of use, bytes actually freed, difficulty of replacing the copy and what else we could seed with that space. Keep request history after removal. Only an explicit new request brings the item back.",
+    "remaining": "Rank books, movies and episodes together by use, demand, scarcity, freed bytes and seeding opportunity.",
+    "checks": [
+      "integration/shared-demand-movies.test.ts#movie eviction and repeat request change shared presence without changing membership",
+      "integration/tv-retention-pressure.test.ts#TV pressure scans bounded whole targets, ranks low plays/old watch, and rechecks space before queueing"
+    ],
+    "proof": []
+  },
+  {
+    "id": "R05",
+    "title": "Retire replaced episodes",
+    "requirement": "When a verified season pack replaces a single episode, keep the old torrent until it has actually seeded for at least 30 days. Time spent paused doesn’t count. Before removing just that torrent from the client, confirm the pack still supplies the episode and nothing else needs the old torrent. Keep the files.",
+    "remaining": "Exercise both sides of the 30 actual seed-day boundary through normal maintenance.",
+    "checks": [
+      "integration/tv-pack-retirement.test.ts#at 30 actual seed days, retire only the exact displaced daemon record and retain files, selected views and history",
+      "integration/tv-pack-retirement.test.ts#a live writer after a long job history blocks pack retirement only until it finishes",
+      "integration/tv-pack-retirement.test.ts#post-intent Plex loss and final Transmission seed regression are both blocked"
+    ],
+    "proof": []
+  },
+  {
+    "id": "R06",
+    "title": "Retire test requests",
+    "requirement": "Test requests follow the normal download and publication process. Once the test finishes or is abandoned, release its temporary request. Ordinary cleanup handles the files and torrents, respecting actual seed time and other requests. A real request keeps the item. Never turn existing holdings into test data.",
+    "remaining": "Release temporary demand after success or abandonment and run ordinary cleanup with returning real demand.",
+    "checks": [
+      "integration/test-request-retirement.test.ts#TV metadata refresh preserves the marker; an explicit re-request adopts the season",
+      "integration/test-request-retirement.test.ts#withdrawn requests finish after restart without a secondary index for the settled removal",
+      "integration/test-request-retirement.test.ts#a second item's binding blocks retirement even after 30 seed days",
+      "integration/test-request-retirement.test.ts#test cleanup and direct book deletion both preserve a shared publication without a torrent origin"
+    ],
+    "proof": []
+  },
+  {
+    "id": "R07",
+    "title": "Remove confirmed orphans",
+    "requirement": "If a tracker repeatedly confirms it no longer lists a torrent, Podible may remove that torrent from Transmission when policy allows. Leave its files alone. A timeout or a missing label isn’t enough. If the removal reply gets lost, check the client before trying again.",
+    "remaining": "Lose the client removal reply after repeated tracker confirmation and prove files remain intact.",
+    "checks": [
+      "unit/torrent-retirement.test.ts#default orphan fence retires only the daemon record, with durable intent before I/O and a non-expiring re-add tombstone",
+      "integration/cross-seed-monitor.test.ts#restart reconciles a lost remove acknowledgement without another removal",
+      "integration/cross-seed-monitor.test.ts#tracker errors never blacklist or remove optimistic candidates"
+    ],
+    "proof": []
+  },
+  {
+    "id": "O01",
+    "title": "Preserve accepted work",
+    "requirement": "Save the request and the work it needs together. If Podible crashes before replying, trying again must neither lose the request nor start a second download. Moving to the new system must preserve IDs, history and work in progress.",
+    "remaining": "Restart across each command boundary on fresh and converted copies and compare effects.",
+    "checks": [
+      "integration/tv-native.test.ts#native outbox failure atomically rolls back catalog identity, requests, retention and jobs",
+      "integration/lifecycle-startup.test.ts#offline conversion resumes a lost book add without duplicating either search",
+      "integration/lifecycle-startup.test.ts#ending a discovery and handing its item to a transfer are fenced by the same transaction"
+    ],
+    "proof": []
+  },
+  {
+    "id": "O02",
+    "title": "Limit work and recover stalls",
+    "requirement": "Limit how many jobs run at once, how long they can go without progress and how often they retry. A job waiting for Plex shouldn’t hold up unrelated requests. A timeout doesn’t mean the old job stopped. Before another job takes over, prevent the old one from making further changes and check what it already did.",
+    "remaining": "Saturate workers and verify fairness, bounded retries and no overlapping writes after timeout.",
+    "checks": [
+      "unit/operation-safety.test.ts#polling scoped reads cannot hide a stalled handler or run its deferred commit",
+      "unit/operation-safety.test.ts#cooperative abort waits for cleanup, keeps the runtime reservation and respects subsequent cancellation",
+      "unit/operation-safety.test.ts#a late disk probe cannot park or launch an acquisition after its deadline",
+      "integration/operation-metrics.test.ts#oldest queue age starts at eligibility, including due waits and expired leases"
+    ],
+    "proof": []
+  },
+  {
+    "id": "O03",
+    "title": "Explain decisions consistently",
+    "requirement": "Activity, the release feed and diagnostics should tell the same story: which item a release was for and why Podible used it, skipped it or decided to wait. Count one season pack once in the metrics, not once per episode. Show how long jobs have waited and which are stuck. Keep credentials and other people’s private data out of these views.",
+    "remaining": "Compare the same pack decision in Activity, release feed, diagnostics and metrics with private data hidden.",
+    "checks": [
+      "integration/decision-history.test.ts#historical pack rows coalesce and malformed evidence never becomes a label",
+      "unit/decision-metrics.test.ts#decision counts are grouped by outcome and reason for this scrape only",
+      "integration/operation-metrics.test.ts#authenticated metrics see background stalls through late settlement without identity labels",
+      "unit/activity-release-history.test.tsx#release choices stay collapsed and distinguish permission to retry from an actual selection"
+    ],
+    "proof": []
+  },
+  {
+    "id": "O04",
+    "title": "Measure time to availability",
+    "requirement": "Start the clock when the download finishes. Stop when the requested copy is available, not when Podible asks Plex to scan. Aim for 12 seconds for a movie and 20 seconds for a batch of episodes. Don’t skip checks to hit those times.",
+    "remaining": "Record completion-to-verification elapsed time for a movie and TV batch; compare with 12 s and 20 s goals.",
+    "checks": [
+      "unit/acquisition-latency.test.ts#publication diagnostics time failed calls without swallowing the error",
+      "unit/acquisition-latency.test.ts#publication latency is persisted once and reused torrents do not count as new downloads"
+    ],
+    "proof": []
+  },
+  {
+    "id": "O05",
+    "title": "Restore the previous system",
+    "requirement": "Run one service with one SQLite database. Build media support into the app rather than loading plugins. The new system must restart without the old workers. Keep the previous app and its original database together so we can restore them as a pair.",
+    "remaining": "Rehearse isolated conversion, restart and restore with the previous binary and its original database.",
+    "checks": [
+      "integration/lifecycle-startup.test.ts#first boot and offline conversion install identical application objects and job constraints",
+      "integration/lifecycle-startup.test.ts#startup refuses a pre-cutover database without changing even its journal mode",
+      "integration/lifecycle-startup.test.ts#offline conversion resumes a lost book add without duplicating either search"
+    ],
+    "proof": []
+  }
+]

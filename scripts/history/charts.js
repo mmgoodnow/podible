@@ -160,8 +160,12 @@ function timeline() {
     // Count net additions across the full history before taking a date slice.
     // Burndown estimates can drift slightly when tracking lines across moves.
     let count = 0;
-    const values = source.days.map(day => count += day.added - day.removed);
-    return { ...group, values: values.slice(-range), changes: source.days.slice(-range) };
+    // Filtered histories can start later or end earlier than the repo.
+    const byDate = new Map(source.days.map(day => [day.date, day]));
+    const changes = report.days.map(({date}) =>
+      byDate.get(date) ?? { date, added: 0, removed: 0, changed: 0 });
+    const values = changes.map(day => count += day.added - day.removed);
+    return { ...group, values: values.slice(-range), changes: changes.slice(-range) };
   }) : Object.entries(data.cohorts).map(([month, values]) => ({
     name: date(month, { month: "short", year: "numeric" }),
     color: palette[Object.keys(report.cohorts).indexOf(month) % palette.length], values: values.slice(-days.length),
@@ -332,7 +336,7 @@ function chooseFile() {
   if (path) scope = match ? "file" : "split";
 }
 window.onhashchange = () => {
-  if (location.hash === "#architecture") return;
+  if (["#architecture", "#acceptance"].includes(location.hash)) return;
   if (!report) return;
   if (!location.hash) scope = "split";
   chooseFile();
@@ -342,7 +346,86 @@ window.onhashchange = () => {
 $("#releases").onchange = timeline;
 window.onresize = () => { if (report) render(); };
 
-function renderArchitecture(report) {
+function acceptanceView(matrix, data, select) {
+  const { contracts, runs } = matrix;
+  const grid = $("#acceptance-grid"), filter = $("#accept-filter");
+  const buttons = $("#run-history");
+  const samples = data.flatMap(({commit:[sha,,,tree]},i) =>
+    runs[tree] ? [{...runs[tree],i,sha:sha.slice(0,8)}] : []);
+  const states = ["proven","partial","failed","missing"];
+  const colors = ["#188473","#dfa745","#bc4837","#ced6d6"];
+  const labels = ["Proven","Proof pending","Failed","Missing"];
+  const el = (tag,text) => {
+    const node = document.createElement(tag);
+    node.textContent = text;
+    return node;
+  };
+  buttons.replaceChildren();
+  for (const sample of samples) {
+    const counts = states.map(state => sample.status.filter(s => s === state).length);
+    const b = el("button",sample.sha);
+    const bar = el("i","");
+    counts.forEach((count,k) => {
+      const segment = el("span","");
+      segment.style.flex = count;
+      segment.style.background = colors[k];
+      bar.append(segment);
+    });
+    b.append(bar,el("span",counts[0]+" proven"));
+    b.title = data[sample.i].commit[2]+" · "+sample.measured;
+    b.onclick = () => select(sample.i);
+    buttons.append(b);
+  }
+  function show(i) {
+    const pos = samples.findIndex(s => s.i===i), run = samples[pos];
+    const previous = samples[pos-1];
+    const expanded = new Set([...grid.querySelectorAll("details[open]")].map(n=>n.dataset.id));
+    grid.replaceChildren();
+    filter.disabled = !run;
+    [...buttons.children].forEach((b,j) => b.setAttribute("aria-pressed",String(pos===j)));
+    const summary = $("#accept-summary"), caption = $("#accept-caption");
+    if (!run) {
+      summary.textContent = data[i].commit[0].slice(0,8)+" · Not measured. No result inferred.";
+      caption.textContent = samples.length ? "Select a measured commit above." : "No measured commits yet.";
+      return;
+    }
+    const rows = contracts[run.contract], unique = new Set(rows.flatMap(r => [...r.checks,...r.proof]));
+    const proven = run.status.filter(s=>s==="proven").length;
+    const bad = Object.keys(run.exceptions).length;
+    summary.textContent = run.sha+" · "+proven+" / "+rows.length+" proven on the replacement · "+
+      (unique.size-bad)+" / "+unique.size+" individual checks passed";
+    const changed = run.status.filter((s,k)=>previous && s!==previous.status[k]).length;
+    caption.textContent = previous ? changed+" requirement statuses changed since "+previous.sha+
+      (previous.contract===run.contract ? "." : ". The contract changed too.") : "First measured commit.";
+    rows.forEach((r,k) => {
+      const status = run.status[k], prior = previous?.status[k], delta = prior && status!==prior;
+      if (!(filter.value==="all" || filter.value===status || filter.value==="changed" && delta ||
+          filter.value==="issues" && ["failed","missing"].includes(status))) return;
+      const item = el("details","");
+      item.dataset.id = r.id;
+      item.open = expanded.has(r.id);
+      const heading = el("summary","");
+      const name = s => labels[states.indexOf(s)];
+      const label = el("span",(delta ? name(prior)+" → " : "")+name(status));
+      label.className = status;
+      heading.append(el("b",r.id+" · "+r.title), label);
+      item.append(heading,el("p",r.requirement));
+      if (r.remaining) item.append(el("p","Still to prove: "+r.remaining));
+      for (const key of [...r.checks,...r.proof]) {
+        const outcome = run.exceptions[key] || "passed";
+        const line = el("code",outcome+" · "+(r.proof.includes(key) ? "replacement · " : "")+key.replace("#"," · "));
+        line.className = outcome;
+        item.append(line);
+      }
+      grid.append(item);
+    });
+    if (!grid.children.length) grid.append(el("p","No requirements match this filter."));
+    if (buttons.children[pos]) buttons.scrollLeft = buttons.children[pos].offsetLeft-buttons.offsetLeft;
+  }
+  return show;
+}
+
+function renderArchitecture(report, matrix) {
   if (!report) {
     $("#architecture").hidden = true;
     $("#arch-link").hidden = true;
@@ -374,9 +457,12 @@ function renderArchitecture(report) {
   $("#first-date").textContent = date(data[0].commit[1]);
   $("#last-date").textContent = date(data[last].commit[1]);
   let mode = 0, pair = null;
+  const showAcceptance = acceptanceView(matrix, data, index => { slider.value = index; draw(); });
+  $("#accept-filter").onchange = () => showAcceptance(Number(slider.value));
   function draw() {
     const i = Number(slider.value), d = data[i], [sha, day, title] = d.commit;
     slider.dataset.pinned = i === last ? "" : sha;
+    showAcceptance(i);
     $("#revision").textContent = date(day) + " · " + sha.slice(0,8) + " · " + title;
     $("#position").textContent = (i+1) + " / " + data.length;
     $("#earlier").disabled = !i;
@@ -464,14 +550,16 @@ function renderArchitecture(report) {
 async function refresh() {
   const status = $("#status");
   try {
-    const response = await fetch("/data.json", { headers: report ? { "X-History-Revision": report.sha } : {} });
+    const response = await fetch("/data.json", { headers: report ? { "X-History-Revision": report.version || report.sha } : {} });
     const data = await response.json();
-    if (data.report && report?.sha !== data.report.sha) {
+    if (data.report) {
+      const initial = !report;
       report = data.report;
-      renderArchitecture(report.architecture);
+      renderArchitecture(report.architecture, report.matrix || {contracts:{},runs:{}});
       files = indexFiles(report.files).sort((a, b) => b.drop - a.drop);
       chooseFile();
       render();
+      if (initial && location.hash === "#acceptance") $("#acceptance").scrollIntoView();
     }
     status.textContent = data.status;
     status.classList.toggle("live", data.status === "Watching main");
