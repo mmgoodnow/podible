@@ -10,7 +10,9 @@ import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { threeVolumes } from "../fixtures/three-volumes";
 import { catalog, fixtureServices } from "../fixtures/tv-services";
 import { model } from "../fixtures/model";
-import { preferredAudioManifestationsForBooks, streamAudioManifestation } from "../../src/library/media";
+import { preferredAudioManifestationsForBooks } from "../../src/library/media";
+import { createPodibleFetchHandler } from "../../src/http";
+import { hashSessionToken } from "../../src/auth";
 
 test("the reader hears each part once in edition order after the middle transfer returns", async () => {
   const audio = [220,440,660].map(frequency=>{
@@ -50,9 +52,17 @@ test("the reader hears each part once in edition order after the middle transfer
     expect(available).toHaveLength(1);
     const {manifestation,containers} = available[0]!;
     expect(containers).toHaveLength(3);
-    const stream = await streamAudioManifestation(new Request("http://localhost/stream"),f.repo,manifestation,containers);
+    f.repo.identity.createSession(f.reader.id,hashSessionToken("fixture"),new Date(Date.now()+60000).toISOString());
+    const handle = createPodibleFetchHandler(f.repo,Date.now());
+    const listen = (range?:string) => handle(new Request("http://localhost/stream/m/"+manifestation.id+".mp3",
+      {headers:{cookie:"podible_session=fixture",...range ? {range} : {}}}));
+    const stream = await listen();
     expect(stream.ok).toBe(true);
     const body = Buffer.from(await stream.arrayBuffer());
+    for (const range of ["bytes=0-31","bytes=32-63"]) expect((await (await listen(range)).arrayBuffer()).byteLength).toBe(32);
+    const store = f.repo.itemJobs.store, item = "audio:"+f.book.id;
+    expect(store.usage(item,"book:"+manifestation.id).days).toBe(1);
+    expect(store.history(item).filter(e=>e.event==="accessed")).toHaveLength(1);
     let end = 0;
     for (const volume of audio) {
       // The reader replaces the MP3 tags, not the encoded audio.

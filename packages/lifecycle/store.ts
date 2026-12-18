@@ -76,6 +76,24 @@ export class LifecycleStore {
     return this.db.query<{ event: string; reference: string; occurred_at: string }, [string]>(
       "SELECT event,reference,occurred_at FROM lifecycle_events WHERE item_id=? ORDER BY sequence").all(id);
   }
+
+  // Range requests are not plays. Sample at most once per ten minutes per
+  // version, counting distinct UTC days without retaining reader identities.
+  accessed(item: string, version: string) {
+    const at = this.now();
+    this.db.run(`INSERT INTO lifecycle_events(item_id,event,reference,occurred_at)
+      SELECT item_id,'accessed',version_id,?3 FROM lifecycle_version_items
+      WHERE item_id=?1 AND version_id=?2 AND NOT EXISTS (
+        SELECT 1 FROM lifecycle_events WHERE item_id=?1 AND event='accessed'
+          AND reference=?2 AND occurred_at>?4 AND occurred_at>=substr(?3,1,10)
+      )`,[item,version,at,new Date(Date.parse(at)-600_000).toISOString()]);
+  }
+
+  usage(item: string, version: string) {
+    return this.db.query<{days:number;latest:string|null},[string,string]>(`
+      SELECT COUNT(DISTINCT substr(occurred_at,1,10)) days,MAX(occurred_at) latest
+      FROM lifecycle_events WHERE item_id=? AND event='accessed' AND reference=?`).get(item,version)!;
+  }
   status(id: string) {
     const status = this.row("SELECT status FROM lifecycle_acquisitions WHERE id=?", id)?.status;
     if (typeof status !== "string") throw new Error("Unknown acquisition");

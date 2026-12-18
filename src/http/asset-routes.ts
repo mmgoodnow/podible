@@ -45,7 +45,10 @@ export function createStreamRoutes(repo: BooksRepo): Hono<HttpEnv> {
       return c.notFound();
     }
     const book = repo.catalog.getBookRow(target.manifestation.book_id);
-    return streamAudioManifestation(c.req.raw, repo, target.manifestation, target.containers, book?.cover_path);
+    const response = await streamAudioManifestation(c.req.raw, repo, target.manifestation, target.containers, book?.cover_path);
+    if (c.req.method === "GET" && response.ok && response.body)
+      repo.itemJobs.store.accessed("audio:"+target.manifestation.book_id,"book:"+manifestationId);
+    return response;
   });
   return app;
 }
@@ -160,6 +163,8 @@ export function createEbookRoutes(repo: BooksRepo): Hono<HttpEnv> {
     if (!(await file.exists())) {
       return c.notFound();
     }
+    if (c.req.method === "GET" && target.asset.manifestation_id && file.size)
+      repo.itemJobs.store.accessed("ebook:"+target.asset.book_id,"book:"+target.asset.manifestation_id);
     return new Response(file, {
       headers: {
         "Content-Type": target.asset.mime,

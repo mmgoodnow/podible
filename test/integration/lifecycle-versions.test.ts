@@ -68,6 +68,22 @@ function fixture() {
   return db;
 }
 
+test("use belongs to the served edition and counts days rather than range requests", () => {
+  using db = fixture();
+  convert(db);
+  let at = "2026-12-14T23:59:00.000Z";
+  const store = new LifecycleStore(db,()=>at);
+  store.accessed("audio:1","book:1");
+  store.accessed("audio:1","book:3");
+  at = "2026-12-15T00:00:00.000Z";
+  store.accessed("audio:1","book:1");
+  store.accessed("audio:1","book:1");
+  expect(store.usage("audio:1","book:1")).toEqual({days:2,latest:at});
+  expect(store.usage("audio:1","book:2").days).toBe(0);
+  expect(store.usage("ebook:1","book:3").days).toBe(0);
+  expect(store.history("audio:1").filter(e=>e.event==="accessed")).toHaveLength(2);
+});
+
 test("mixed catalog reopens with only one writable request and attempt history", () => {
   using source = fixture();
   source.exec(`

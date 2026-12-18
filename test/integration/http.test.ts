@@ -220,12 +220,16 @@ describe("podible http", () => {
 
     const fetchHandler = createPodibleFetchHandler(repo, Date.now());
     const cookie = createBrowserSessionCookie(repo, { username: "reader" });
+    const usage = () => repo.itemJobs.store.usage("ebook:"+book.id,"book:"+manifestation.id);
+    await fetchHandler(new Request(`http://localhost/ebook/${asset.id}`, { method:"HEAD", headers:{cookie} }));
+    expect(usage()).toEqual({days:0,latest:null});
     const response = await fetchHandler(new Request(`http://localhost/ebook/${asset.id}`, { headers: { cookie } }));
 
     expect(response.status).toBe(200);
     expect(response.headers.get("content-disposition")).toContain("filename*=");
     expect(response.headers.get("content-disposition")).toContain("Carl%E2%80%99s%20Doomsday%20Scenario.epub");
     expect(await response.text()).toBe("epub bytes");
+    expect(usage().days).toBe(1);
     repo.assets.setManifestationPreference(manifestation.id,-2);
     const download = () => fetchHandler(new Request(`http://localhost/ebook/${asset.id}`, { headers: { cookie } }));
     expect((await download()).status).toBe(404);
