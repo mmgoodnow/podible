@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { discover, reviewSequence } from "@podible/engine/choices";
-import { acquire, importVersion, receiveDownload, registerRelease, ReconciledRejection, RejectedRelease, type Alternatives } from "@podible/engine/acquisition";
+import { acquire, advance, ReconciledRejection, RejectedRelease, type Alternatives } from "@podible/engine/acquisition";
 import { acquisitionRoot, formatJobs, libraryFormats, managedRoots, type LibraryFormat } from "../../src/media/formats";
 import { isMachineJob } from "../../src/job-types";
 import { managedPaths } from "../../src/media/managed-storage";
@@ -205,8 +205,8 @@ test("a lost request stops before claiming files, not a fallback to a different 
 test("only a fresh registration may skip an unattached release", async () => {
   const events: string[] = [];
   const adapter = { ...example("movie", events), async attach() { return new RejectedRelease("blocked", "offer"); } };
-  expect(await registerRelease(adapter, { id: 1 }, "new")).toBe("retry");
-  await expect(registerRelease(adapter, { id: 1 }, offer)).rejects.toThrow("Cannot reconcile pending registration");
+  expect(await advance({stage:"register",ports:adapter,release:{id:1}})).toBe("retry");
+  await expect(advance({stage:"register",ports:adapter,release:{id:1},pending:offer})).rejects.toThrow("Cannot reconcile pending registration");
   expect(events).toEqual([]);
 });
 
@@ -362,10 +362,11 @@ test("independent book jobs resume without running earlier phases or exhausting 
   });
   expect(events).toEqual(["select1", "queue1"]);
   events.length = 0;
-  await receiveDownload({ ...scope, download, inspect, claim, publish }, { id: 3 });
+  await advance({stage:"resume",ports:{...scope, download, inspect, claim, publish},
+    eligibility:{isBlocked:() => false},saved:{...offer,attachment:{id:3}}});
   expect(events).toEqual(["download3", "inspect3", "claim3", "publish3"]);
   events.length = 0;
-  await importVersion({ ...scope, inspect, claim, publish }, { id: 3 });
+  await advance({stage:"inspect",ports:{...scope, inspect, claim, publish},source:{id:3}});
   expect(events).toEqual(["inspect3", "claim3", "publish3"]);
 });
 

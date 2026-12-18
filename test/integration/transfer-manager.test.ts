@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { registerRelease, type RejectedRelease } from "@podible/engine/acquisition";
+import { advance, type RejectedRelease } from "@podible/engine/acquisition";
 import { lstat, mkdir, mkdtemp, realpath, rm, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -272,10 +272,10 @@ test.each(["reuse", "capacity"] as const)("a settled %s refusal survives receipt
   await expect(withExecutionEffects(scope, () => attach(false))).rejects.toThrow("Interrupted add");
   const rejected: RejectedRelease[] = [];
   const unexpected = async (): Promise<never> => { throw new Error("Unexpected transfer"); };
-  const retry = () => withExecutionEffects(scope, () => registerRelease({
+  const retry = () => withExecutionEffects(scope, () => advance({stage:"register",ports:{
     items: ["item"], assertActive() {}, attach, download: unexpected, inspect: unexpected, stageForPublication: unexpected,
     recovery: { substitution: "fixed", transaction: decide => decide(), record(rejection,action) { rejected.push(rejection); return action; } },
-  }, true, source));
+  }, release:true,pending:source}));
   expect(await retry()).toBe("done");
   expect(await retry()).toBe("done");
   expect(rejected).toHaveLength(2);

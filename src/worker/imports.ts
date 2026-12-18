@@ -1,4 +1,4 @@
-import { importVersion, RejectedRelease, type Evidence } from "@podible/engine/acquisition";
+import { advance, RejectedRelease, type Evidence } from "@podible/engine/acquisition";
 import { bookRecovery } from "./book-recovery";
 import { selectManualImportPaths } from "../library/agents";
 import { ImportSelectionError, importReleaseFromPath, inspectImportPath, type ImportInspectionFile } from "../library/importer";
@@ -290,7 +290,7 @@ export async function processImportJob(ctx: WorkerContext, job: JobRow): Promise
     throw new Error(`Release ${job.release_id} not found`);
   }
   if (job.book_id !== release.book_id) throw new Error("Import job does not own this book");
-  await importVersion(bookImportStages(ctx, job, release, payload), release);
+  await advance({stage:"inspect",ports:bookImportStages(ctx, job, release, payload),source:release});
   return "done";
 }
 

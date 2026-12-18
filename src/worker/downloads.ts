@@ -1,4 +1,4 @@
-import { continueTransfer, RejectedRelease } from "@podible/engine/acquisition";
+import { advance, RejectedRelease } from "@podible/engine/acquisition";
 import { bookImportStages } from "./imports";
 import { bookDownloadClient, type BookTorrentBinding } from "../media/book-torrents";
 import type { TorrentSnapshot } from "../media/torrent-client";
@@ -67,7 +67,7 @@ export async function processDownloadJob(ctx: WorkerContext, job: JobRow,
   const committed = ctx.repo.assets.findAssetByProducer(job.id);
   if (!committed && progress) assertWanted();
   const source = {key:String(release.id),infoHash:hash};
-  await continueTransfer({
+  await advance({stage:"resume",ports:{
     ...stages,
     async download(binding) {
       const client = bookDownloadClient(ctx.repo, settings, ctx.bookTorrentClient, release.id);
@@ -100,12 +100,12 @@ export async function processDownloadJob(ctx: WorkerContext, job: JobRow,
         return ctx.repo.bookReleases.setStatus(release.id, "downloaded");
       });
     },
-  }, {
+  }, eligibility:{
     // A lost acknowledgement must finish the committed import, not replace
     // it. Book release IDs are local; match health by torrent, not by ID.
     isBlocked: () => !committed && ctx.repo.releaseHealth.isOfferBlocked({key:"",infoHash:hash}),
-  }, committed || progress?.inspecting
+  }, saved:committed || progress?.inspecting
     ? {...source,read:() => release}
-    : {...source,attachment:ctx.repo.bookTorrents.get(hash)});
+    : {...source,attachment:ctx.repo.bookTorrents.get(hash)}});
   return "done";
 }

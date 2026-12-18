@@ -130,66 +130,89 @@ function checkScope(scope: Scope) {
   scope.assertActive();
 }
 
-// A checkpoint may resume at either boundary, without repeating earlier effects.
-export async function importVersion<S, I, V>(adapter: Scope & Import<S, I, V>, source: S): Promise<"retry" | "done"> {
-  checkScope(adapter);
-  const evidence = await adapter.inspect(source);
-  if (evidence instanceof RejectedRelease) return recover(adapter, evidence);
-  if (evidence === "done") return "done";
-  adapter.assertActive();
-  if ("stageForPublication" in adapter) return adapter.stageForPublication(evidence);
-  const version = await adapter.claim(evidence);
-  if (version instanceof RejectedRelease) return recover(adapter, version);
-  if (version === "done") return "done";
-  adapter.assertActive();
-  return adapter.publish(version);
+// The entry point names the earliest uncommitted effect. A child writer
+// gets no selector, and an import cannot get back to the torrent client.
+type Resume<S,D> = Source & ({attachment:D} | {read():S | Promise<S>; validate?():void});
+type Phase<R,D,S,I,V> =
+  | {stage:"register"; ports:Registration<R,D,S,I,V>; release:R; pending?:Source}
+  | {stage:"resume"; ports:Scope & Transfer<D,S,I,V>; saved:Resume<S,D>; eligibility:Eligibility}
+  | {stage:"observe"; ports:Scope & Transfer<D,S,I,V>; attachment:D}
+  | {stage:"inspect"; ports:Scope & Import<S,I,V>; source:S}
+  | {stage:"claim"; ports:Scope & Import<S,I,V>; evidence:I}
+  | {stage:"publish"; ports:Scope & {publish(version:V):Promise<"done">}; version:V};
+
+// Callers may start a transfer or resume durable work, never promote an
+// arbitrary version. Claim and publication are engine-internal transitions.
+type Entry<R,D,S,I,V> = Exclude<Phase<R,D,S,I,V>,{stage:"publish"|"claim"|"observe"}>;
+
+export function advance<R,D,S,I,V>(entry:Entry<R,D,S,I,V>) {
+  return execute<R,D,S,I,V>(entry);
 }
 
-export async function receiveDownload<D, S, I, V>(adapter: Scope & Transfer<D, S, I, V>, attachment: D): Promise<"retry" | "done"> {
-  checkScope(adapter);
-  const source = await adapter.download(attachment);
-  if (source instanceof RejectedRelease) return recover(adapter, source);
-  if (source === "done") return "done";
-  return importVersion(adapter, source);
-}
-
-// An interrupted add may already exist at the client. A refusal to attach
-// cannot authorize a second add until the first has been reconciled.
-export async function registerRelease<R, D, S, I, V>(adapter: Registration<R, D, S, I, V>, release: R,
-  mode: "new" | Source): Promise<"retry" | "done"> {
-  checkScope(adapter);
-  const attachment = await adapter.attach(release);
-  if (attachment === "done") return "done";
-  if (attachment instanceof RejectedRelease) {
-    if (mode !== "new" && (!(attachment instanceof ReconciledRejection) || attachment.key !== mode.key ||
-        attachment.hash?.toLowerCase() !== mode.infoHash.toLowerCase()))
-      throw new Error("Cannot reconcile pending registration");
-    return recover(adapter, attachment);
+async function execute<R,D,S,I,V>(entry:Phase<R,D,S,I,V>): Promise<"done" | "retry"> {
+  checkScope(entry.ports);
+  let phase = entry;
+  for (;;) {
+    phase.ports.assertActive();
+    switch (phase.stage) {
+      case "register": {
+        const {ports,release,pending} = phase;
+        const attachment = await ports.attach(release);
+        if (attachment === "done") return "done";
+        if (attachment instanceof RejectedRelease) {
+          if (pending && (!(attachment instanceof ReconciledRejection) || attachment.key !== pending.key ||
+              attachment.hash?.toLowerCase() !== pending.infoHash.toLowerCase()))
+            throw new Error("Cannot reconcile pending registration");
+          return recover(ports,attachment);
+        }
+        if ("handoff" in ports) {
+          ports.assertActive();
+          ports.handoff(attachment);
+          return "done";
+        }
+        phase = {stage:"observe",ports,attachment};
+        break;
+      }
+      case "resume": {
+        const {ports,saved,eligibility} = phase;
+        const {key,infoHash} = saved;
+        if ("read" in saved) saved.validate?.();
+        const previous = eligibility.history?.find(key,infoHash);
+        if (previous) return recover(ports,previous);
+        if (eligibility.isBlocked({key,infoHash}))
+          return recover(ports,new RejectedRelease("blocked",key,infoHash));
+        phase = "read" in saved ? {stage:"inspect",ports,source:await saved.read()}
+          : {stage:"observe",ports,attachment:saved.attachment};
+        break;
+      }
+      case "observe": {
+        const {ports,attachment} = phase;
+        const source = await ports.download(attachment);
+        if (source instanceof RejectedRelease) return recover(ports,source);
+        if (source === "done") return "done";
+        phase = {stage:"inspect",ports,source};
+        break;
+      }
+      case "inspect": {
+        const {ports,source} = phase;
+        const evidence = await ports.inspect(source);
+        if (evidence instanceof RejectedRelease) return recover(ports,evidence);
+        if (evidence === "done") return "done";
+        phase = {stage:"claim",ports,evidence};
+        break;
+      }
+      case "claim": {
+        const {ports,evidence} = phase;
+        if ("stageForPublication" in ports) return ports.stageForPublication(evidence);
+        const version = await ports.claim(evidence);
+        if (version instanceof RejectedRelease) return recover(ports,version);
+        if (version === "done") return "done";
+        phase = {stage:"publish",ports,version};
+        break;
+      }
+      case "publish": return phase.ports.publish(phase.version);
+    }
   }
-  if ("handoff" in adapter) {
-    adapter.assertActive();
-    adapter.handoff(attachment);
-    return "done";
-  }
-  return receiveDownload(adapter, attachment);
-}
-
-// The child of a multipart choice has a transfer, not a search budget.
-// Its owner records the outcome and coordinates any remaining alternatives.
-export async function continueTransfer<D, S, I, V>(
-  adapter: Scope & Transfer<D,S,I,V>, eligibility: Eligibility, saved: Source & (
-    { attachment: D } | { read(): S | Promise<S>; validate?(): void }
-  ),
-): Promise<"retry" | "done"> {
-  checkScope(adapter);
-  const {key,infoHash} = saved;
-  if ("read" in saved) saved.validate?.();
-  const previous = eligibility.history?.find(key,infoHash);
-  if (previous) return recover(adapter,previous);
-  if (eligibility.isBlocked({key,infoHash}))
-    return recover(adapter,new RejectedRelease("blocked",key,infoHash));
-  if ("read" in saved) return importVersion(adapter,await saved.read());
-  return receiveDownload(adapter,saved.attachment);
 }
 
 export async function acquire<A, R, D, S, I, V>(adapter: MediaAdapter<A, R, D, S, I, V>): Promise<"done"> {
@@ -205,12 +228,16 @@ export async function acquire<A, R, D, S, I, V>(adapter: MediaAdapter<A, R, D, S
     adapter.assertActive();
     if (staged !== undefined) {
       if (registration) throw new Error("Publication conflicts with a pending registration");
-      return adapter.publish(staged);
+      await execute({stage:"publish",ports:adapter,version:staged});
+      return "done";
     }
     if (!saved && adapter.reusableVersion) {
       const reusable = await adapter.reusableVersion();
       adapter.assertActive();
-      if (reusable !== undefined) return adapter.publish(reusable);
+      if (reusable !== undefined) {
+        await execute({stage:"publish",ports:adapter,version:reusable});
+        return "done";
+      }
     }
   }
   const location = saved?.position;
@@ -236,14 +263,14 @@ export async function acquire<A, R, D, S, I, V>(adapter: MediaAdapter<A, R, D, S
     // release has since been blocked. Only a settled add can be replaced.
     let outcome: "done" | "retry";
     if (registration) {
-      outcome = await registerRelease(adapter,await registration.read(attempts[0]!),registration);
+      outcome = await advance({stage:"register",ports:adapter,release:await registration.read(attempts[0]!),pending:registration});
     } else if ("handoff" in adapter) {
       throw new Error("Transfer belongs to its delegated writer");
     } else if (transfer) {
       const attachment = await transfer.read(attempts[0]!);
-      outcome = await continueTransfer(adapter,checkpoints,{key:transfer.key,infoHash:transfer.infoHash,attachment});
+      outcome = await advance({stage:"resume",ports:adapter,eligibility:checkpoints,saved:{key:transfer.key,infoHash:transfer.infoHash,attachment}});
     } else if (inspection) {
-      outcome = await continueTransfer(adapter,checkpoints,inspection);
+      outcome = await advance({stage:"resume",ports:adapter,eligibility:checkpoints,saved:inspection});
     } else {
       throw new Error("Missing acquisition checkpoint");
     }
@@ -263,7 +290,7 @@ export async function acquire<A, R, D, S, I, V>(adapter: MediaAdapter<A, R, D, S
       if (await recover(adapter,release) === "done") return "done";
       continue;
     }
-    if (await registerRelease(adapter, release, "new") === "done") return "done";
+    if (await advance({stage:"register",ports:adapter,release}) === "done") return "done";
   }
   adapter.assertActive();
   return adapter.exhausted();

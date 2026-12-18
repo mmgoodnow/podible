@@ -90,7 +90,7 @@ test("media workflows share the attempt loop and screen registration checkpoints
     expect(source).toContain("acquire({");
     expect(source).not.toContain("searchPositions");
     expect(source).not.toMatch(/\brestore\s*\(|\bresumeAfter\b/);
-    expect(source).not.toMatch(/\b(registerRelease|receiveDownload|importVersion)\s*\(/);
+    expect(source).not.toMatch(/\badvance\s*\(/);
     expect(source).not.toContain("registerLibraryDownload(");
     if (!file.startsWith("worker/")) {
       const search = await Bun.file(path.join(src, file.replace("acquisition.ts", "acquisition-search.ts"))).text();
@@ -103,11 +103,10 @@ test("media workflows share the attempt loop and screen registration checkpoints
     }
   }
   const downloads = await Bun.file(path.join(src, "worker/downloads.ts")).text();
-  expect(downloads).toContain("continueTransfer({");
-  expect(downloads).not.toMatch(/\b(receiveDownload|importVersion)\s*\(/);
+  expect(downloads).toContain('advance({stage:"resume"');
   expect(downloads).toContain("bookImportStages(");
   expect(downloads).not.toContain("createJob(");
-  expect(await Bun.file(path.join(src, "worker/imports.ts")).text()).toContain("importVersion(bookImportStages(");
+  expect(await Bun.file(path.join(src, "worker/imports.ts")).text()).toContain('advance({stage:"inspect",ports:bookImportStages(');
 });
 
 test("eviction policies cannot stage, remove or restore canonical media on their own", async () => {
