@@ -49,7 +49,7 @@
     "id": "D05",
     "title": "Restore returning demand",
     "requirement": "If someone requests the item again, keep it if it’s still there. If cleanup has already removed it, restore it through the usual request process. Check for new requests before removal.",
-    "remaining": "Return during and after cleanup; restore once without reviving a stale cancellation.",
+    "remaining": "",
     "checks": [
       "integration/retention-execution.test.ts#a stale cleanup cannot outlive newer shared demand across restart",
       "integration/shared-demand-movies.test.ts#movie eviction and repeat request change shared presence without changing membership",
@@ -57,7 +57,7 @@
       "integration/lifecycle-versions.test.ts#use belongs to the served edition and counts days rather than range requests",
       "integration/album-lifecycle.test.ts#demand returning during grace prevents the queued retirement even after the old withdrawal expires"
     ],
-    "proof": []
+    "proof": ["acceptance/pressure.test.ts#repeated requests through the app restore a staged movie or acquire one missing copy"]
   },
   {
     "id": "D06",
@@ -495,12 +495,15 @@
     "id": "R01",
     "title": "Separate removal actions",
     "requirement": "Withdrawing a request, hiding an item from the library, removing a torrent from Transmission and deleting the files are four different actions. For example, a movie can disappear from Plex and still need to stay on disk for seeding.",
-    "remaining": "Exercise withdrawal, hiding, client removal and byte reclamation independently.",
+    "remaining": "",
     "checks": [
       "integration/tv-pack-retirement.test.ts#at 30 actual seed days, retire only the exact displaced daemon record and retain files, selected views and history",
       "integration/test-request-retirement.test.ts#test cleanup and direct book deletion both preserve a shared publication without a torrent origin"
     ],
-    "proof": []
+    "proof": [
+      "acceptance/pressure.test.ts#withdrawal, hiding and deleting a movie leave the seed alone",
+      "acceptance/retirement.test.ts#maintenance reconciles lost orphan removal after independent tracker observations"
+    ]
   },
   {
     "id": "R02",

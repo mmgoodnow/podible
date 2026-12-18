@@ -2,6 +2,80 @@ import { expect,test } from "bun:test";
 import { link,unlink } from "node:fs/promises";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { addEdition,fixture } from "../fixtures/pressure";
+import { executeMethod } from "../../src/rpc/framework";
+import { moviesRouter } from "../../src/rpc/movies-router";
+import type { RpcContext } from "../../src/rpc/shared";
+import { createFixtureMovieServices } from "../fixtures/movie-services";
+import { movieViewEntries } from "../../src/movies/publication";
+import { withdrawMediaRequest } from "../../src/media/request-lifecycle";
+import { join } from "node:path";
+
+test("withdrawal, hiding and deleting a movie leave the seed alone",async()=>{
+  await using f = await fixture();
+  const movie = await f.add(1);
+  const view = join(f.roots.viewRoot,movieViewEntries(f.repo.movies,f.roots)[0]!.relativePath);
+  const seed = await Bun.file(movie.seed).text();
+  const {services:movieServices}=createFixtureMovieServices(f.settings.movies.managedRoot);
+  const tick = ()=>operationDispatcher({...f.context,retentionAdapters:f.adapters,movieServices})();
+  withdrawMediaRequest(f.repo,"movies",movie.requested.requestId);
+  await tick(); // reconcile the library after withdrawal
+  expect(f.repo.movies.requestById(movie.requested.requestId)?.withdrawn_at).toBeTruthy();
+  expect(await Bun.file(view).text()).toBe(seed);
+  expect(await Bun.file(movie.canonical).text()).toBe(seed);
+  const job=f.repo.createJob({type:"retention_cleanup",maxAttempts:1});
+  f.adapters.afterCheckpoint=name=>{if(name==="view-retired") throw new Error("after hiding");};
+  await expect(tick()).rejects.toThrow("after hiding");
+  expect(await Bun.file(view).exists()).toBe(false);
+  expect(await Bun.file(movie.canonical).text()).toBe(seed);
+  expect(await Bun.file(movie.seed).text()).toBe(seed);
+  await f.reopen();
+  delete f.adapters.afterCheckpoint;
+  f.repo.retryJob(job.id);
+  await tick();
+  expect(f.repo.getJobStatus(job.id)).toBe("succeeded");
+  expect(await Bun.file(movie.canonical).exists()).toBe(false);
+  expect(await Bun.file(movie.seed).text()).toBe(seed);
+  expect(f.torrents.has(movie.hash)).toBe(true);
+  expect(new Set(f.rpcCalls)).toEqual(new Set(["torrent-get"]));
+});
+
+test("repeated requests through the app restore a staged movie or acquire one missing copy",async()=>{
+  for (const boundary of ["file-staged","file-unlinked","finished"]) {
+    await using f = await fixture();
+    const movie = await f.add(101);
+    const services = createFixtureMovieServices(f.settings.movies.managedRoot);
+    services.addOffer("replacement",1920);
+    const tick = ()=>operationDispatcher({...f.context,retentionAdapters:f.adapters,movieServices:services.services})();
+    let writer:number|undefined;
+    async function request() {
+      const rpc = ()=>executeMethod(moviesRouter.routes.request,{
+        repo:f.repo, startTime:Date.now(), request:new Request("https://podible.invalid/rpc"),
+        session:{user_id:f.user.id,is_admin:1} as RpcContext["session"],movieServices:services.services,
+      },{tmdbId:101});
+      const [a,b] = await Promise.all([rpc(),rpc()]);
+      expect(a.request.id).toBe(movie.requested.requestId);
+      writer=a.request.job!.id;
+      expect(b.request.job!.id).toBe(writer);
+    }
+    f.adapters.afterCheckpoint=async name=>{if(name===boundary) await request();};
+    const cleanup=f.repo.createJob({type:"retention_cleanup",maxAttempts:1});
+    await tick();
+    expect(f.repo.getJob(cleanup.id)?.status).toBe("succeeded");
+    if(boundary==="finished") await request();
+    await f.reopen();
+    expect(writer).toBeDefined();
+    for(let i=0;i<10 && f.repo.getJobStatus(writer!)!=="succeeded";i++) {
+      f.db.run("UPDATE operations SET due_ms=0 WHERE id=?",[f.repo.getJobExecution(writer!)!.run_id]);
+      await tick();
+    }
+    expect(f.repo.getJobStatus(writer!),boundary+": "+f.repo.getJob(writer!)?.error).toBe("succeeded");
+    const active=f.repo.movies.target(movie.requested.targetId)!.active_version_id;
+    expect(active).not.toBeNull();
+    expect(active===movie.versionId).toBe(boundary==="file-staged");
+    expect(services.stats.snatches).toBe(boundary==="file-staged"?0:1);
+    expect(await Bun.file(movie.seed).exists()).toBe(true);
+  }
+});
 
 test("pressure compares a book and a watched movie without dropping requests or seed files",async()=>{
   await using f = await fixture();
