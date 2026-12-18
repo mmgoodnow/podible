@@ -171,10 +171,7 @@ export class JobStore {
   }
 
   bookWriters(bookId: number, formats: readonly BookFormat[]) {
-    return bookWriters(this.db,bookId,formats).map(({writer,...row}) => {
-      if (!writer) throw new Error("Download may already exist. Retry job " + row.job + " before searching again.");
-      return {...row,writer};
-    });
+    return bookWriters(this.db,bookId,formats);
   }
 
   bookReservations(bookId: number, formats: readonly BookFormat[]) {
@@ -351,7 +348,7 @@ export class JobStore {
     return applyWithdrawal(this.db,this,plan,service);
   }
 
-  cancelAcquisition(jobId: number, decision?: string | null) {
+  cancelAcquisition(jobId: number) {
     this.transaction(() => {
       const job = this.getJob(jobId);
       const link = this.getJobExecution(jobId);
@@ -367,7 +364,10 @@ export class JobStore {
       const registration = jobPolicy[job.type].registration;
       if (!current || current.kind !== job.type || !registration) throw new Error("Invalid acquisition operation");
       if (current.stage === "settle-add") return;
-      const pending = pendingRegistration(job.type,current.stage,decision,current.state_json);
+      const attempt = registration === "decision" ? this.db.query<{decision_json:string|null},[string]>(
+        "SELECT decision_json FROM lifecycle_acquisitions WHERE id=?").get(this.boundAcquisition(job)) : null;
+      if (registration === "decision" && !attempt) throw new Error("Missing acquisition decision record");
+      const pending = pendingRegistration(job.type,current.stage,attempt?.decision_json,current.state_json);
       if (pending) {
         ops.redirect(current.id,current.stage,"settle-add",pending.add === undefined ? undefined : z.json().parse(pending.add));
       } else if (job.status !== "failed") this.markJobCancelled(jobId);

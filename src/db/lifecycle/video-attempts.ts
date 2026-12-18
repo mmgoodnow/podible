@@ -1,7 +1,7 @@
 import { AttemptStore, attemptDemand, reservationManifest } from "@podible/lifecycle/store";
 import { planAdmission, type Admission, type Resume } from "@podible/engine/demand";
 import { recordDecisionReleases } from "./releases";
-import { linkJob, reservationWriter } from "./job-links";
+import { linkJob, reservationWriter, writerFields, type WriterEvidence } from "./job-links";
 import { formatJobs } from "../../media/formats";
 import { executionJoin, liveExecution } from "../execution-link";
 import type { Database } from "bun:sqlite";
@@ -20,7 +20,7 @@ function tvCoverage(target: string) {
     LEFT JOIN tv_request_keys viewer ON 'tv:' || viewer.id=m.request_id AND viewer.target_id=${target}`;
 }
 
-function sharedAttempts(kind: Video, executionDb?: Database | "admission") {
+function sharedAttempts(kind: Video, executionDb?: Database, admission = false) {
   const validMembership = kind === "movie" ? `EXISTS(
       SELECT 1 FROM lifecycle_acquisition_items m
       WHERE m.acquisition_id=a.id AND m.item_id='movie:' || k.target_id AND m.reserved=1
@@ -32,7 +32,7 @@ function sharedAttempts(kind: Video, executionDb?: Database | "admission") {
   return {
     query: `SELECT k.id,k.target_id,${kind === "tv" ? "k.request_id," : ""}
       a.reason,j.id AS job_id,a.decision_json,a.finished_at,a.created_at
-      ${executionDb === "admission" ? `,j.type AS kind,
+      ${executionDb && admission ? `,${writerFields(executionDb)},
         CASE WHEN ${validMembership} AND a.authority!='unknown' AND a.reservation_manifest IS ${reservationManifest}
           THEN a.reservation_manifest END AS footprint`
         : executionDb ? `,CASE ${liveExecution(executionDb)}
@@ -41,7 +41,7 @@ function sharedAttempts(kind: Video, executionDb?: Database | "admission") {
       FROM ${kind}_attempt_keys k
       JOIN lifecycle_acquisitions a ON a.id='${kind}:' || k.id
       LEFT JOIN jobs j ON j.acquisition_id=a.id
-      ${executionDb && executionDb !== "admission" ? executionJoin : ""}`,
+      ${executionDb ? executionJoin : ""}`,
     keys: kind + "_attempt_keys",
     open: "a.status='open'",
   };
@@ -77,6 +77,12 @@ export function openVideoJobs<K extends Video>(db: Database, kind: K, targetId: 
   });
 }
 
+function videoProjection<K extends Video>(row: VideoAttempt<K> & WriterEvidence & { footprint: string | null }): VideoAttempt<K>;
+function videoProjection(row: VideoAttempt<Video> & WriterEvidence & { footprint: string | null }) {
+  const { kind, footprint, live, status, stage, state_json, effect, ...attempt } = row;
+  return attempt;
+}
+
 export type ResumeVideo = (actions: readonly Resume[]) => void;
 
 // Feed previews use the same reservations as explicit admission, without
@@ -84,21 +90,20 @@ export type ResumeVideo = (actions: readonly Resume[]) => void;
 export function allocateVideo<K extends Video>(db: Database, kind: K, targetId: number,
   ids: number[],
   coverage: (attempt: VideoAttempt<K>) => number[] | null, resume?: ResumeVideo) {
-  const { query, open } = sharedAttempts(kind, "admission");
-  type Row = VideoAttempt<K> & { kind?: string | null; footprint?: string | null };
+  const { query, open } = sharedAttempts(kind, db, true);
+  type Row = VideoAttempt<K> & WriterEvidence & { footprint: string | null };
   const rows = db.query<Row,[number]>(`${query} WHERE k.target_id=? AND ${open} ORDER BY k.id DESC`).all(targetId);
   const candidates: Admission<number, VideoAttempt<K>>[] = [];
   const seen = new Set<number>();
-  for (const attempt of rows) {
-    if (attempt.job_id === null || attempt.kind !== formatJobs[kind].acquire || seen.has(attempt.id))
+  for (const row of rows) {
+    if (row.job_id === null || row.kind !== formatJobs[kind].acquire || seen.has(row.id))
       throw new Error("Invalid reservation execution link");
-    seen.add(attempt.id);
-    const writer = reservationWriter(db, attempt.job_id, kind + ":" + attempt.id, { decision:attempt.decision_json });
-    const footprint = attempt.footprint;
+    seen.add(row.id);
+    const writer = reservationWriter(db, row.job_id, kind + ":" + row.id, row);
+    const { footprint } = row;
     if (!footprint && (writer.state === "live" || writer.outstanding))
       throw new Error("Missing acquisition reservation or authorization");
-    delete attempt.kind;
-    delete attempt.footprint;
+    const attempt = videoProjection<K>(row);
     candidates.push({ job: attempt, items: coverage(attempt) ?? [],
       footprint: footprint ? JSON.parse(footprint) : [], writers: [writer] });
   }

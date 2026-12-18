@@ -25,13 +25,27 @@ export function installHandoffs(db: Database) {
 
 export { handoff } from "@podible/lifecycle/coordination";
 
+export type WriterEvidence = {
+  live: number | null; status: string | null; stage: string | null; kind: JobName;
+  effect: number; state_json: string | null; decision_json: string | null;
+};
+
+// Use the same snapshot for demand admission and withdrawal, including
+// an add whose reply may have been lost before the transfer was recorded.
+export function writerFields(db: Database) {
+  return `${liveExecution(db)} AS live, o.status, o.stage, o.state_json, j.type AS kind,
+    (EXISTS(SELECT 1 FROM lifecycle_acquisition_transfers WHERE acquisition_id=a.id)
+     OR EXISTS(SELECT 1 FROM lifecycle_publication_intents WHERE publisher_id=a.id)
+     OR EXISTS(SELECT 1 FROM lifecycle_versions v JOIN lifecycle_publications p ON p.version_id=v.id
+       WHERE v.acquisition_id=a.id AND p.status='staged')) AS effect`;
+}
+
 /** An admission check needs only the requested items, never every job or
  * its payload. The execution determines whether a worker can still run. */
 export function reservedJobs(db: Database, itemIds: readonly string[]) {
   if (!itemIds.length) return [];
-  const rows = db.query<{ attempt:string; item:string; reason:string; jobId:number; kind:string; live:number|null },[string]>(`
-    SELECT a.id AS attempt,m.item_id AS item,a.reason,j.id AS jobId,j.type AS kind,
-      ${liveExecution(db)} AS live
+  const rows = db.query<WriterEvidence & { attempt:string; item:string; reason:string; jobId:number },[string]>(`
+    SELECT a.id AS attempt,m.item_id AS item,a.reason,j.id AS jobId,a.decision_json,${writerFields(db)}
     FROM lifecycle_acquisition_items m
     JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id AND a.status='open'
     JOIN jobs j ON j.acquisition_id=a.id
@@ -54,22 +68,10 @@ export function pendingRegistration(kind: JobName, stage: string | null, decisio
 
 // A failed operation still has a checkpoint. An archived failure does
 // not. Treat the latter as history, never as a resumable operation.
-export function reservationWriter(db: Database, id: number, attempt: string, evidence: {
-  decision?: string | null;
-} = {}): Writer {
-  const row = db.query<{
-    live: number | null; status: string | null; stage: string | null; kind: JobName; effect: number; state_json: string | null;
-  }, [number, string]>(`
-    SELECT ${liveExecution(db)} AS live, o.status, o.stage, o.state_json, j.type AS kind,
-      (EXISTS(SELECT 1 FROM lifecycle_acquisition_transfers WHERE acquisition_id=a.id)
-       OR EXISTS(SELECT 1 FROM lifecycle_publication_intents WHERE publisher_id=a.id)
-       OR EXISTS(SELECT 1 FROM lifecycle_versions v JOIN lifecycle_publications p ON p.version_id=v.id
-         WHERE v.acquisition_id=a.id AND p.status='staged')) AS effect
-    FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id ${executionJoin}
-    WHERE j.id=? AND a.id=? AND a.status='open'`).get(id, attempt);
-  if (!row || row.live === null) throw new Error("Invalid reservation execution link");
+export function reservationWriter(db: Database, id: number, attempt: string, row: WriterEvidence): Writer {
+  if (row.live === null) throw new Error("Invalid reservation execution link");
   if (row.stage === "settle-add") throw new Error("Settlement cannot own an open acquisition");
-  const outstanding = !!row.effect || !!pendingRegistration(row.kind,row.stage,evidence.decision,row.state_json);
+  const outstanding = !!row.effect || !!pendingRegistration(row.kind,row.stage,row.decision_json,row.state_json);
   if (row.status === "failed" && outstanding && new AttemptStore(db).authority(attempt) === "unknown")
     throw new Error("Missing acquisition authorization");
   if (row.status === null && outstanding) throw new Error("Unresolved reservation has no checkpoint");

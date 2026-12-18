@@ -56,10 +56,11 @@ export class ItemJobs {
   private admit(rows: ReturnType<ItemJobs["open"]>, requested: string[]) {
     const scope = new Set(requested);
     const batches = new Map<number, { job: number; attempt: string; items: string[]; writers: [Writer] }>();
-    for (const { jobId, attempt, item } of rows) {
+    for (const row of rows) {
+      const { jobId, attempt, item } = row;
       let batch = batches.get(jobId);
       if (!batch) {
-        batch = { job: jobId, attempt, items: [], writers: [reservationWriter(this.db,jobId,attempt)] };
+        batch = { job: jobId, attempt, items: [], writers: [reservationWriter(this.db,jobId,attempt,row)] };
         batches.set(jobId,batch);
       }
       batch.items.push(item);

@@ -27,7 +27,6 @@ export function withdrawMediaRequest(repo: BooksRepo, kind: "movies" | "tv", req
       ownership: {
         job: kind === "movies" ? "movie_acquire" : "tv_acquire",
         matches: (id,command) => attempts.has(id) && attempts.get(id)!.id === videoAcquisitionCommand.parse(command).acquisitionId,
-        decision: id => attempts.get(id)!.decision_json,
       },
       repair,
     });

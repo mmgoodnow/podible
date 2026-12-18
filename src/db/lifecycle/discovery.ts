@@ -256,8 +256,7 @@ export function bookWriters(db: Database, bookId:number, formats:readonly BookFo
   return jobs.flatMap(row => {
     const {kind} = row;
     if (kind !== bookJobs.acquire && kind !== bookJobs.download && kind !== bookJobs.import) return [];
-    const writer = row.live ? {id:row.jobId,state:"live" as const,outstanding:false}
-      : reservationWriter(db,row.jobId,row.attempt);
+    const writer = reservationWriter(db,row.jobId,row.attempt,row);
     if (!row.live && (writer.state !== "failed" || !writer.outstanding)) return [];
     return [{job:row.jobId,items:[keys.get(row.item)!],specific:specificJob(db,row),writer}];
   });

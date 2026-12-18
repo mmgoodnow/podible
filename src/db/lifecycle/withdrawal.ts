@@ -3,12 +3,12 @@ import { withdrawalCommands, type WithdrawalPlan } from "@podible/engine/demand"
 import { AttemptStore } from "@podible/lifecycle/store";
 import type { JobStore } from "../job-store";
 import type { JobName } from "../../job-types";
-import { reservationWriter } from "./job-links";
+import { executionJoin } from "../execution-link";
+import { reservationWriter, writerFields, type WriterEvidence } from "./job-links";
 
 type Binding = {
   job: JobName;
   matches: (attempt: string, command: unknown, reason: string, key: string | null) => boolean;
-  decision?: (attempt: string) => string | null;
 };
 
 export type WithdrawalService = {
@@ -22,24 +22,21 @@ export type WithdrawalService = {
 export function applyWithdrawal(db: Database, jobs: Pick<JobStore,"resumeWriters"|"cancelAcquisition">,
   plan: WithdrawalPlan, service: WithdrawalService) {
   if (!db.inTransaction) throw new Error("Expected withdrawal transaction");
-  const decisions = new Map<number,string | null>();
   const commands = withdrawalCommands(plan, attempt => {
     const binding = service.ownership;
     if ("cooperative" in binding) return { control: "cooperative", ...binding.cooperative(attempt) };
-    const rows = db.query<{ id:number; type:string; payload_json:string|null; reason:string; dedupe_key:string|null },[string]>(`
-      SELECT j.id,j.type,j.payload_json,j.dedupe_key,a.reason FROM jobs j
-      JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id AND a.status='open'
+    const rows = db.query<WriterEvidence & { id:number; payload_json:string|null; reason:string; dedupe_key:string|null },[string]>(`
+      SELECT j.id,j.payload_json,j.dedupe_key,a.reason,a.decision_json,${writerFields(db)} FROM jobs j
+      JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id AND a.status='open' ${executionJoin}
       WHERE j.acquisition_id=? LIMIT 2`).all(attempt);
     const row = rows[0];
-    if (rows.length !== 1 || !row || row.type !== binding.job || !row.payload_json ||
+    if (rows.length !== 1 || !row || row.kind !== binding.job || !row.payload_json ||
         !binding.matches(attempt,JSON.parse(row.payload_json),row.reason,row.dedupe_key))
       throw new Error("Invalid withdrawal writer");
-    const decision = binding.decision?.(attempt) ?? null;
-    decisions.set(row.id,decision);
-    return { control: "exclusive", writer: reservationWriter(db,row.id,attempt,{decision}) };
+    return { control: "exclusive", writer: reservationWriter(db,row.id,attempt,row) };
   });
   jobs.resumeWriters(commands.resume);
-  for (const id of commands.cancel) jobs.cancelAcquisition(id,decisions.get(id));
+  for (const id of commands.cancel) jobs.cancelAcquisition(id);
   const attempts = new AttemptStore(db);
   const at = new Date().toISOString();
   for (const id of commands.close) attempts.finish(id,at,"cancelled");
