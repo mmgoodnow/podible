@@ -72,6 +72,8 @@ Check the ledger against the diff and the independent review.
 
 | Before | Replacement | Deletion commit |
 | --- | --- | --- |
+| Unlocked registration helper that resumed before a worker committed | Tests enter the production lock and explicitly start transfers when needed | `8785b270` |
+| Separate seed activation and receipt writers | Shared admission and recording with the original attempt and registration time | `631e211a`, `cb379cdc` |
 | TV-only disk pressure job, child executor and restart marker | One job per removal, resumed by reservation across books, films and seasons | `e0d17b08` |
 | Separate cached progress per movie request | One live movie snapshot; a late queue response cannot overwrite a worker update | `b6bac8cc` |
 | Staging-only claim followed by a second turn for the fourth family | Checkpoint the files and continue through the common publication phase | `a4e42e06` |
@@ -128,6 +130,12 @@ contained 605 attempts, 486 transfers, 2,616 files, 379 versions, 1,966
 publications and 140 requests. Counts, foreign keys, integrity, and comparison
 of custody, decisions, cleanup plans, saved copies and seed receipts passed.
 These are rehearsals, not evidence of deployment.
+
+The revision 41 rehearsal checked the approved download layouts against the
+original storage roots, reopened the candidate with the dispatcher and restored
+revision 38 under the old image. The four local journeys now lose the worker
+lease after publication proof and restart before promotion. Each requires the
+same verified files and only one version after restart.
 
 ## Production evidence required after rollout
 

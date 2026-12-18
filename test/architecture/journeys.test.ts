@@ -7,6 +7,7 @@ import { queueAudioEditionRequest } from "../../src/library/audio-editions";
 import { moviesRouter } from "../../src/rpc/movies-router";
 import { executeMethod } from "../../src/rpc/framework";
 import { hashSessionToken } from "../../src/auth";
+import { currentEffects } from "../../src/runtime/execution-effects";
 import { queueTvSeasons } from "../../src/tv/acquisition-input";
 import { album, tracks, workId } from "../fixtures/album";
 import { fixtureMovie } from "../fixtures/movie-services";
@@ -70,7 +71,7 @@ function claims(f: Host, userId: number) {
     AND p.status='active' ORDER BY d.item_id`).all(userId);
 }
 
-for (const { family, run } of journeys) test(family + ": recover a lost add, verify every requested item and reuse it for shared demand", async () => {
+for (const { family, run } of journeys) test(family + ": recover a lost add and interrupted publication, verify every requested item and reuse it for shared demand", async () => {
   // Observe the production generator, including resumed turns, without driving
   // it ourselves or replacing any of the ports that perform the work.
   const stages = new Set<string>();
@@ -82,11 +83,19 @@ for (const { family, run } of journeys) test(family + ": recover a lost add, ver
     }));
   using registration = spyOn(parts, "ensureRegistration");
   using download = spyOn(observation, "observeTransfers");
-  using destination = spyOn(activation, "destinationResult");
-
-  // Lend the journey the real fixture, retaining ownership until the second
-  // reopen. Inherit its live repo/db getters across the recovery restart.
   await using f = await pressure.fixture();
+  // Expire the real claim after destination proof, before promotion. Let the
+  // production lease fence stop the writer and the dispatcher reclaim it.
+  const prove = activation.destinationResult;
+  let interrupted: readonly activation.PublicationBinding[] | undefined;
+  using destination = spyOn(activation, "destinationResult").mockImplementation((bindings, evidence) => {
+    const result = prove(bindings, evidence);
+    if (!interrupted && result.status === "ready") {
+      interrupted = result.bindings;
+      f.db.run("UPDATE operations SET due_ms=0 WHERE id=? AND status='running'", [currentEffects()!.runId]);
+    }
+    return result;
+  });
   const { nativeId, items } = await run(f);
   for (const stage of ["observe", "inspect", "claim", "publish"]) expect(stages).toContain(stage);
 
@@ -106,12 +115,18 @@ for (const { family, run } of journeys) test(family + ": recover a lost add, ver
     return r.value.rows.filter(row => row.complete).map(row => "ref" in row ? row.ref : "transfer" in row ? row.transfer : null);
   });
   expect(completed).toContainEqual(expect.objectContaining({ clientId:identity.clientId, nativeId }));
-  const verified = destination.mock.results.flatMap(result =>
-    result.type === "return" && result.value.status === "ready" ? result.value.bindings.map(b => b.itemId) : []);
+  const proofs = destination.mock.results.flatMap(result =>
+    result.type === "return" && result.value.status === "ready" ? [result.value.bindings] : []);
+  if (!interrupted) throw Error("Publication never reached the interruption point");
+  expect(proofs[0]).toBe(interrupted);
+  expect(proofs[1]).toEqual(interrupted);
+  const verified = proofs.slice(1).flatMap(bindings => bindings.map(b => b.itemId));
   expect([...new Set(verified)].sort()).toEqual([...items].sort());
 
   const before = inventory(f);
   expect(before.transfers).toEqual([[nativeId]]);
+  expect(f.db.query("SELECT id FROM lifecycle_versions").values()).toHaveLength(1);
+  expect(f.db.query("SELECT item_id FROM lifecycle_publications WHERE status='staged'").values()).toEqual([]);
   expect([...new Set(before.files.map(row => row[0]))]).toEqual([...items].sort());
   const original = claims(f, f.user.id);
   expect(original.map(row => row.item_id)).toEqual([...items].sort());

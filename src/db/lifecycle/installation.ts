@@ -5,13 +5,20 @@ import { migrateEvictions } from "./evictions";
 import { installCatalogSuspensions } from "./catalog";
 import { installHandoffs } from "./job-links";
 
-export const revision = 40;
+export const revision = 41;
 
-export function upgradeInventory(db: Database) {
+export function upgradeInventory(db: Database, prior: number) {
   if (!db.inTransaction) throw new Error("Inventory upgrade requires a transaction");
-  migrateDecisions(db);
-  InventoryStore.migrateCustody(db);
-  migrateEvictions(db);
+  if (prior < 39) {
+    migrateDecisions(db);
+    InventoryStore.migrateCustody(db);
+    migrateEvictions(db);
+  }
+  if (prior < 40) {
+    installCheckpoints(db);
+    migrateCheckpoints(db);
+  }
+  InventoryStore.migrateLayouts(db);
   if (db.query("PRAGMA foreign_key_check").get()) throw new Error("Broken inventory reference");
 }
 
@@ -29,15 +36,12 @@ export function requireCurrentInstallation(db: Database) {
   if (!tables.has("lifecycle_installation"))
     throw new Error("Missing lifecycle installation. Use the matching Podible build for this database.");
   const versions = db.query<{ revision: number }, []>("SELECT revision FROM lifecycle_installation LIMIT 2").all();
-  if (versions.length === 1 && [38,39].includes(versions[0]!.revision) && !db.inTransaction) {
+  if (versions.length === 1 && [38,39,40].includes(versions[0]!.revision) && !db.inTransaction) {
     // The worker and HTTP server may both see the old revision. Re-read under the writer lock.
     db.transaction(() => {
       const prior = db.query<{revision:number},[]>("SELECT revision FROM lifecycle_installation").get()?.revision;
-      if (prior === 38 || prior === 39) {
-        if (prior === 38) upgradeInventory(db);
-        installCheckpoints(db);
-        migrateCheckpoints(db);
-        if (db.query("PRAGMA foreign_key_check").get()) throw Error("Broken checkpoint reference");
+      if (prior === 38 || prior === 39 || prior === 40) {
+        upgradeInventory(db, prior);
         db.run("UPDATE lifecycle_installation SET revision=? WHERE revision=?",[revision,prior]);
       }
       requireCurrentInstallation(db);
@@ -54,6 +58,7 @@ export function requireCurrentInstallation(db: Database) {
   if (tables.has("tv_retention_evictions") || tables.has("retention_evictions") || tables.has("book_torrent_owners") ||
       !db.query("SELECT 1 FROM pragma_table_info('lifecycle_acquisitions') WHERE name='decision_json'").get() ||
       !db.query("SELECT 1 FROM pragma_table_info('lifecycle_transfers') WHERE name='ownership_tag'").get() ||
+      !db.query("SELECT 1 FROM pragma_table_info('lifecycle_transfers') WHERE name='layout_json'").get() ||
       !db.query("SELECT 1 FROM sqlite_schema WHERE name='retention_tv_job' AND type='index'").get() ||
       !db.query(`SELECT 1 FROM pragma_foreign_key_list('tv_episode_absences')
         WHERE "from"='eviction_id' AND "table"='lifecycle_evictions'`).get() ||

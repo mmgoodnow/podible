@@ -4,7 +4,6 @@ import { copyFileSync, constants, existsSync, linkSync, mkdtempSync, rmSync } fr
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import { installImports, destinationSchema, sourcePairSchema, installTransferFiles, installVersionOrigins } from "@podible/lifecycle/schema";
-import { installCheckpoints, migrateCheckpoints } from "@podible/lifecycle/schema";
 import { revision, requireCurrentInstallation, upgradeInventory } from "../src/db/lifecycle/installation";
 import { PENDING_EDITION_SCORE } from "../src/library/asset-selection";
 import { assignDestination, splitDestination, type writerDestination } from "../src/db/lifecycle/writer-destinations";
@@ -205,9 +204,7 @@ export function upgradeInstallation(db: Database) {
     const prior = installedRevision(db);
     if (prior === revision) throw new Error("Already prepared");
     mergeEvictions(db);
-    if (prior < 39) upgradeInventory(db);
-    installCheckpoints(db);
-    migrateCheckpoints(db);
+    upgradeInventory(db, prior);
     separateMovieRequests(db);
     widenOrigins(db);
     if (prior < 34) {

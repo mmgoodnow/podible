@@ -11,6 +11,7 @@ import { itemsRouter } from "../../src/rpc/items-router";
 import { movieRequestsRouter, moviesRouter } from "../../src/rpc/movies-router";
 import { createTvRouter } from "../../src/rpc/tv-router";
 import type { WorkerContext } from "../../src/worker/context";
+import { LostLease } from "../../src/runtime/lease";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { bookTorrentMetainfo, FakeBookTorrentClient } from "../mocks/book-torrent";
 import { startMockTorznab } from "../mocks/torznab";
@@ -60,6 +61,15 @@ async function recover(f: Host, job: number, services: Partial<WorkerContext>, i
   await expect(run()).rejects.toThrow("Lost register response");
   expect(active()).toEqual([]);
   await f.reopen();
+  await expect(run()).rejects.toBeInstanceOf(LostLease);
+  expect(active()).toEqual([]);
+  // A delegated import may own publication instead of the request job.
+  const expired = f.db.query<{ id:string }, []>("SELECT id FROM operations WHERE status='running' AND due_ms=0").all();
+  expect(expired).toHaveLength(1);
+  const owner = expired[0]!.id;
+  await f.reopen();
+  expect(f.repo.operations.get(owner)).toMatchObject({ status:"running", due_ms:0 });
+  expect(active()).toEqual([]);
   await run();
   expect(active()).toEqual([...items].sort());
   return sent;
@@ -115,10 +125,12 @@ export async function movieJourney(f: Host) {
   const movie = createFixtureMovieServices(root);
   const nativeId = movie.addOffer("film", 1920).infoHash!;
   const services = { movieServices:movie.services };
+  using scans = spyOn(movie.services.library, "scan");
   using verified = spyOn(movie.services.library, "verify");
   const { request } = await executeMethod(moviesRouter.routes.request, { ...caller(f), ...services }, { tmdbId:fixtureMovie.tmdbId });
   const items = ["movie:" + request.targetId];
   expect(await recover(f, request.job!.id, services, items, movie.services.client)).toEqual([nativeId]);
+  expect(scans).toHaveBeenCalledTimes(1);
   const result = await executeMethod(movieRequestsRouter.routes.get, caller(f), { requestId:request.id });
   expect(result.request).toMatchObject({ available:true, movie:{ tmdbId:fixtureMovie.tmdbId } });
   const [film, paths] = verified.mock.calls.at(-1)!;
@@ -140,11 +152,13 @@ export async function tvJourney(f: Host) {
   const routes = createTvRouter(catalog).routes;
   const tv = fixtureServices(root);
   const nativeId = tv.addPack("season", keys).infoHash;
+  using scans = spyOn(tv.services.library, "scan");
   using verified = spyOn(tv.services.library, "verify");
   const { request } = await executeMethod(routes.request, caller(f), { tmdbId:70, seasonNumbers:[1] });
   const items = f.repo.tv.wantedEpisodeIds(request.requestId).map(id => "tv:" + request.targetId + ":" + id);
   expect(items).toHaveLength(2);
   expect(await recover(f, request.acquisitions[0]!.jobId!, { tvServices:tv.services }, items, tv.services.client)).toEqual([nativeId]);
+  expect(scans).toHaveBeenCalledTimes(1);
   const result = await executeMethod(routes.myRequest, caller(f), { requestId:request.requestId });
   expect(result.request).toMatchObject({ requestedEpisodes:2, availableEpisodes:2 });
   const [, files] = verified.mock.calls.at(-1)!;
@@ -156,10 +170,12 @@ export async function tvJourney(f: Host) {
 
 export async function albumJourney(f: Host) {
   const disc = albumClients(f.root);
+  using published = spyOn(disc.services, "publish");
   const services = { itemServices:disc.services };
   const request = await executeMethod(itemsRouter.routes.request, { ...caller(f), ...services }, album);
   disc.state.interrupt = true;
   await recover(f, request.jobId!, services, itemIds);
+  expect(published).toHaveBeenCalledTimes(1);
   const { nativeId } = offer("original").transfer;
   expect(disc.registrations).toEqual([nativeId]);
   const file = disc.disc(nativeId);

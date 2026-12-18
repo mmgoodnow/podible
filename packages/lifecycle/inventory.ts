@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { z } from "zod";
 import { transferCustodySchema } from "./schema";
 import { reservationManifest } from "./attempts";
 import { RegistrationJournal } from "./registration";
@@ -127,7 +128,46 @@ export function provenConsumers(db:Database, clientId:string, nativeId:string) {
 
 /** Identity, participation in an attempt and proof of file membership are
  * separate facts. Reserving a transfer alone proves neither of the others. */
+const layout = z.union([z.literal("canonical"), z.array(z.object({
+  path: z.string().min(1), size: z.number().int().nonnegative(),
+})).nonempty()]);
+
 export class InventoryStore {
+  static migrateLayouts(db: Database) {
+    if (!db.inTransaction) throw Error("Layout conversion must be atomic");
+    if (!db.query("SELECT 1 FROM pragma_table_info('lifecycle_transfers') WHERE name='layout_json'").get())
+      db.exec("ALTER TABLE lifecycle_transfers ADD COLUMN layout_json TEXT CHECK(layout_json IS NULL OR json_valid(layout_json))");
+    const rows = db.query<{key:string;value_json:string},[]>(`SELECT key,value_json FROM app_state
+      WHERE key GLOB 'canonical-book-download:*' OR key GLOB 'download-members:*'`).all();
+    for (const {key,value_json} of rows) {
+      const canonical = key.startsWith("canonical-book-download:");
+      const value = canonical ? "canonical" : layout.parse(JSON.parse(value_json));
+      const root = canonical ? z.string().min(1).parse(JSON.parse(value_json).rootToken) : null;
+      if (!canonical && !Array.isArray(value)) throw Error("Invalid file list");
+      const result = db.run(`UPDATE lifecycle_transfers SET layout_json=? WHERE layout_json IS NULL
+        AND id IN (SELECT transfer_id FROM lifecycle_transfer_custody)
+        AND CASE WHEN ? IS NULL THEN 'download-members:'||native_id=?
+          ELSE 'canonical-book-download:'||client_id||':'||native_id=? AND root_token=? END`,
+        [JSON.stringify(value),root,key,key,root]);
+      if (result.changes !== 1) throw Error("Cannot associate download layout with one transfer");
+      db.run("DELETE FROM app_state WHERE key=?", [key]);
+    }
+  }
+
+  pinLayout(id: string, value: z.input<typeof layout>) {
+    const encoded = JSON.stringify(layout.parse(value));
+    if (!this.db.run(`UPDATE lifecycle_transfers SET layout_json=?
+      WHERE id=? AND (layout_json IS NULL OR layout_json=?)`, [encoded,id,encoded]).changes)
+      throw Error("Transfer layout changed");
+  }
+
+  static layout(db: Database, clientId: string, nativeId: string) {
+    const row = db.query<{layout_json:string|null},[string,string]>(
+      "SELECT layout_json FROM lifecycle_transfers WHERE client_id=? AND native_id=?").get(clientId,nativeId);
+    if (!row) throw Error("Missing transfer");
+    return row.layout_json === null ? null : layout.parse(JSON.parse(row.layout_json));
+  }
+
   static saveProof(db: Database, clientId: string, nativeId: string, proof: string) {
     db.query("UPDATE lifecycle_transfers SET stewardship_binding_json=? WHERE client_id=? AND native_id=?")
       .run(proof,clientId,nativeId);

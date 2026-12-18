@@ -113,7 +113,7 @@ async function checkMixedLibrary() {
   {
     using original = new Database(backup,{readonly:true});
     using db = openDatabase(candidate);
-    // Project the backup into revision 39, including nulls on unrelated rows.
+    // This backup predates managed layouts. Never authorize creating one on upgrade.
     const projections = new Map([
       ["movie_attempt_keys","SELECT id,target_id FROM movie_attempt_keys"],
       ["tv_attempt_keys","SELECT id,target_id,request_id FROM tv_attempt_keys"],
@@ -122,7 +122,7 @@ async function checkMixedLibrary() {
         LEFT JOIN movie_attempt_keys m ON a.id='movie:'||m.id
         LEFT JOIN tv_attempt_keys t ON a.id='tv:'||t.id`],
       ["torrent_keys","SELECT id,transfer_id,location_json,offer_key,observation_json FROM torrent_keys"],
-      ["lifecycle_transfers",`SELECT t.*,k.backend,k.root_path,k.root_token,k.ownership_tag,k.stewardship_binding_json
+      ["lifecycle_transfers",`SELECT t.*,k.backend,k.root_path,k.root_token,k.ownership_tag,k.stewardship_binding_json,NULL
         FROM lifecycle_transfers t LEFT JOIN torrent_keys k ON t.id=k.transfer_id`],
       ["book_torrent_owners","SELECT 'torrent:'||torrent_id,'book:'||book_id,created_at FROM book_torrent_owners"],
     ]);
@@ -149,7 +149,7 @@ async function checkMixedLibrary() {
       });
       assert.deepEqual(rows(db,destinations.get(table) ?? sql).sort(),expected.sort(),table);
     }
-    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[40]]);
+    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[41]]);
     assert.deepEqual(db.query("SELECT request_id FROM movie_request_origins ORDER BY external_request_id").values(),[[2],[2]]);
     assert.deepEqual(db.query(`SELECT p.acquisition_id,p.release_id,t.client_id,t.native_id
       FROM lifecycle_source_pairs p JOIN lifecycle_transfers t ON t.id=p.transfer_id ORDER BY p.acquisition_id`).values(),

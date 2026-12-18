@@ -119,6 +119,7 @@ export function convertApplication(db: Database) {
     importParts(db);
     importRecovery(db);
     migrateCheckpoints(db);
+    InventoryStore.migrateLayouts(db);
     const history = requestReads;
     const selections = publicationSql();
     const offers = dbSql.selectFrom(bookReleaseRows(db)).selectAll().compile();

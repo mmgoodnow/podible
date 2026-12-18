@@ -75,7 +75,7 @@ export class BookTorrentsRepo {
     clientId: string;
     rootPath: string;
     rootToken: string;
-    canonicalDownload?: boolean;
+    layout?: "canonical" | ReturnType<typeof inspectMetainfo>["files"];
   }): BookTorrentBinding {
     return this.db.transaction(() => {
     this.beforeWrite();
@@ -100,35 +100,27 @@ export class BookTorrentsRepo {
     const record = new TorrentRecordsRepo(this.db, this.beforeWrite).reserve({ clientId: input.clientId, nativeId: hash },
       { rootId: "books", relativePath: hash }, "", { backend: "transmission", root_path: input.rootPath,
         root_token: input.rootToken, ownership_tag: "Podible Books" });
-    new InventoryStore(this.db).claimCustody("torrent:" + record.id, "book:" + input.bookId);
-    if (!existing && input.canonicalDownload) this.db.query(`INSERT INTO app_state(key,value_json,updated_at) VALUES(?,?,?)`)
-      .run(`canonical-book-download:${input.clientId}:${hash}`, JSON.stringify({ rootToken: input.rootToken }), new Date().toISOString());
+    const inventory = new InventoryStore(this.db);
+    inventory.claimCustody("torrent:" + record.id, "book:" + input.bookId);
+    if (!existing && input.layout) inventory.pinLayout("torrent:" + record.id, input.layout);
     return this.get(hash)!;
     }).immediate();
   }
 
-  // Direct downloads don't have the canonical layout's on-disk manifest.
-  rememberMembers(metadata: ReturnType<typeof inspectMetainfo>) {
-    this.beforeWrite();
-    this.db.run("INSERT OR IGNORE INTO app_state(key,value_json,updated_at) VALUES(?,?,?)",
-      ["download-members:" + metadata.infoHash, JSON.stringify(metadata.files), new Date().toISOString()]);
+  layout(binding: BookTorrentBinding) {
+    return InventoryStore.layout(this.db, binding.client_id, binding.info_hash);
   }
 
-  members(hash: string) {
-    const row = this.db.query<{value_json:string},[string]>("SELECT value_json FROM app_state WHERE key=?")
-      .get("download-members:" + hash);
-    if (row) return z.array(z.object({path:z.string(),size:z.number().int().nonnegative()})).nonempty().parse(JSON.parse(row.value_json));
+  members(binding: BookTorrentBinding) {
+    const files = this.layout(binding);
+    if (files === "canonical") throw Error("Missing canonical download manifest");
+    if (files) return files;
+    const hash = binding.info_hash;
     const cached = this.db.query<{torrent_bytes:Uint8Array},[string]>(
       "SELECT torrent_bytes FROM torrent_cache WHERE info_hash=? AND torrent_bytes IS NOT NULL LIMIT 1").get(hash);
     if (!cached) throw new Error("Missing approved file list for managed book torrent");
     return inspectMetainfo(cached.torrent_bytes,hash).files;
   }
-
-  usesCanonicalDownload(binding: BookTorrentBinding): boolean {
-    const row = this.db.query("SELECT value_json FROM app_state WHERE key=?").get(`canonical-book-download:${binding.client_id}:${binding.info_hash}`) as { value_json: string } | null;
-    return row ? JSON.parse(row.value_json).rootToken === binding.root_token : false;
-  }
-
 
   attach(infoHash: string, releaseId: number) {
     return this.db.transaction(() => {
@@ -478,7 +470,7 @@ export async function registerBookDownload<T>(
       clientId: client.id,
       rootPath,
       rootToken,
-      canonicalDownload: Boolean(client.capabilities.canonicalDownloads),
+      layout: client.capabilities.canonicalDownloads ? "canonical" : metadata.files,
     });
   }
   const reserved = binding;
@@ -505,7 +497,7 @@ export async function registerBookDownload<T>(
         `Torrent intent already belongs to book ${binding.book_id}`,
       );
     const client = clientFor(binding, options.bookTorrentClient);
-    if (!repo.bookTorrents.usesCanonicalDownload(binding)) repo.bookTorrents.rememberMembers(metadata);
+    const canonical = repo.bookTorrents.layout(binding) === "canonical";
     if (options.retainedReleaseId !== undefined && !binding.releaseIds.includes(options.retainedReleaseId))
       throw new Error("Retained book registration changed ownership");
     if (binding.releaseIds.some(id => id !== options.retainedReleaseId)) {
@@ -526,10 +518,10 @@ export async function registerBookDownload<T>(
     }
     const directory = await validateDirectory(binding, !reclaim);
     const originalLibraryRoot = path.resolve(binding.root_path, "../..");
-    const contentRoot = repo.bookTorrents.usesCanonicalDownload(binding)
+    const contentRoot = canonical
       ? await prepareBookStorage(originalLibraryRoot) : bookContentRoot(originalLibraryRoot);
     await prepareCanonicalDownload({ contentRoot, sourceRoot: directory, clientId: client.id, metainfo,
-      allowCreate: repo.bookTorrents.usesCanonicalDownload(binding), assertActive: options.assertActive });
+      allowCreate: canonical, assertActive: options.assertActive });
     await validateDownloadTree(directory, metadata, contentRoot);
     assertActive();
     if (reclaim) {
@@ -637,7 +629,7 @@ export function bookDownloadClient(
       const files = await client.files(refFor(binding));
       if (!files.length) throw new Error("Managed book torrent has no files");
       await inspectDownloadMembers({ downloads: binding.root_path, contentRoot, sourceRoot:directory, files,
-        manifest: canonical?.files ?? repo.bookTorrents.members(binding.info_hash) });
+        manifest: canonical?.files ?? repo.bookTorrents.members(binding) });
       const selectedPaths: string[] = [];
       for (const file of files) {
         const expected = canonical?.files[file.index];

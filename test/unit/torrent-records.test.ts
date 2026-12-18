@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { openDatabase } from "../../src/db";
+import { requireCurrentInstallation } from "../../src/db/lifecycle/installation";
 import { BooksRepo } from "../../src/repo";
 import { TorrentRecordsRepo } from "../../src/media/torrent-records";
 import { admitTorrentUse } from "../../src/media/torrent-retirement-admission";
@@ -21,6 +22,28 @@ function fixture() {
   const reserve = { infoHash: hash, bookId: book.id, clientId, rootPath: "/library/.podible/downloads", rootToken };
   return { db, repo, book, release, reserve, records: new TorrentRecordsRepo(db) };
 }
+
+test("layout conversion restores both download modes and rolls back on a changed root", () => {
+  const {db, repo, reserve} = fixture();
+  try {
+    const direct = repo.bookTorrents.reserve(reserve);
+    const managed = repo.bookTorrents.reserve({...reserve, infoHash:"b".repeat(40)});
+    const files = [{path:"book.mp3",size:42}];
+    const key = "canonical-book-download:" + clientId + ":" + managed.info_hash;
+    db.exec("ALTER TABLE lifecycle_transfers DROP COLUMN layout_json; UPDATE lifecycle_installation SET revision=40");
+    for (const [id, value] of [["download-members:"+hash, files], [key, {rootToken:randomUUID()}]] as const)
+      db.run("INSERT INTO app_state VALUES(?,?,?)", [id,JSON.stringify(value),new Date().toISOString()]);
+    expect(() => requireCurrentInstallation(db)).toThrow("Cannot associate");
+    expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[40]]);
+    expect(db.query("SELECT count(*) FROM app_state WHERE key IN (?,?)").values(key,"download-members:"+hash)).toEqual([[2]]);
+    db.run("UPDATE app_state SET value_json=? WHERE key=?", [JSON.stringify({rootToken}),key]);
+    requireCurrentInstallation(db);
+    requireCurrentInstallation(db);
+    expect(repo.bookTorrents.members(direct)).toEqual(files);
+    expect(repo.bookTorrents.layout(managed)).toBe("canonical");
+    expect(db.query("SELECT count(*) FROM app_state WHERE key IN (?,?)").values(key,"download-members:"+hash)).toEqual([[0]]);
+  } finally { db.close(); }
+});
 
 function screenAcquisitions(repo: BooksRepo) {
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "torrent-fixture", username: "fixture", isAdmin: false });

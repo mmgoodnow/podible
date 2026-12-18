@@ -119,7 +119,8 @@ function installInventory(db: Database) {
   db.exec(`
     CREATE TABLE lifecycle_transfers(
       id TEXT PRIMARY KEY, client_id TEXT NOT NULL, native_id TEXT NOT NULL, consumer_manifest TEXT,
-      backend TEXT, root_path TEXT, root_token TEXT, ownership_tag TEXT, stewardship_binding_json TEXT
+      backend TEXT, root_path TEXT, root_token TEXT, ownership_tag TEXT, stewardship_binding_json TEXT,
+      layout_json TEXT CHECK(layout_json IS NULL OR json_valid(layout_json))
     ) STRICT;
     ${transferCustodySchema}
     CREATE UNIQUE INDEX lifecycle_transfer_identity ON lifecycle_transfers(client_id,native_id);
