@@ -160,7 +160,7 @@ for (const first of ["rss", "acquisition-search"] as const) {
         DROP TABLE lifecycle_reuse_layouts;
         DROP TABLE lifecycle_reuse_defects;
         DROP TABLE lifecycle_reuse_operations;
-        UPDATE lifecycle_installation SET revision=39;
+        DROP TABLE lifecycle_test_demands; UPDATE lifecycle_installation SET revision=39;
       `);
       const reopened = openDatabase(path.join(f.root, "app.sqlite"));
       reopened.close();

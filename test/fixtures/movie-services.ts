@@ -61,6 +61,7 @@ export function createFixtureMovieServices(root: string) {
       ref: TorrentRef;
       location: DownloadLocation;
       resumed: boolean;
+      written: boolean;
       polls: number;
     }
   >();
@@ -173,6 +174,7 @@ export function createFixtureMovieServices(root: string) {
           ref,
           location,
           resumed: false,
+          written: false,
           polls: 0,
         });
         return ref;
@@ -182,17 +184,12 @@ export function createFixtureMovieServices(root: string) {
         const payload = payloads.get(ref.nativeId)!;
         item.polls++;
         const complete = item.resumed && !payload.stalled;
-        if (complete) {
-          const directory = path.join(
-            root,
-            "downloads",
-            item.location.relativePath,
-          );
-          await fs.mkdir(directory, { recursive: true });
-          await fs.writeFile(
-            path.join(directory, inspectMetainfo(payload.metainfo).name),
-            payload.bytes,
-          );
+        // Materialize once on completion, not every time status is read.
+        if (complete && !item.written) {
+          const directory = path.join(root,"downloads",item.location.relativePath);
+          await fs.mkdir(directory,{recursive:true});
+          await fs.writeFile(path.join(directory,inspectMetainfo(payload.metainfo).name),payload.bytes);
+          item.written = true;
         }
         return {
           ref,
@@ -227,7 +224,10 @@ export function createFixtureMovieServices(root: string) {
         stats.quiesces++;
         downloads.get(ref.nativeId)!.resumed = false;
       },
-      recheck: async (ref) => { stats.rechecks++; downloads.get(ref.nativeId)!.resumed = false; },
+      recheck: async (ref) => {
+        stats.rechecks++;
+        Object.assign(downloads.get(ref.nativeId)!,{resumed:false,written:false});
+      },
       resume: async (ref) => {
         downloads.get(ref.nativeId)!.resumed = true;
       },

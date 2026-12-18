@@ -93,6 +93,7 @@ test.each([31,32])("revision %i keeps the clock and attachment while upgrading a
   f.a.advance(f.a.claim(kind,limits)!,()=>({to:"waiting",stage:"observe-transfer",deadline:500,state:original}));
   if (prior===31) f.db.exec("DROP TABLE lifecycle_writer_destinations");
   f.db.exec("DROP TABLE lifecycle_source_pairs");
+  f.db.exec("DROP TABLE lifecycle_test_demands");
   f.db.run("UPDATE lifecycle_installation SET revision=?",[prior]);
   const before = f.a.get("one")!;
   f.db.exec("CREATE TEMP TRIGGER interrupt BEFORE UPDATE ON lifecycle_installation BEGIN SELECT raise(ABORT,'interrupt'); END");

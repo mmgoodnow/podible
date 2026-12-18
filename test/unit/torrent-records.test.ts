@@ -30,7 +30,7 @@ test("layout conversion restores both download modes and rolls back on a changed
     const managed = repo.bookTorrents.reserve({...reserve, infoHash:"b".repeat(40)});
     const files = [{path:"book.mp3",size:42}];
     const key = "canonical-book-download:" + clientId + ":" + managed.info_hash;
-    db.exec("ALTER TABLE lifecycle_transfers DROP COLUMN layout_json; UPDATE lifecycle_installation SET revision=40");
+    db.exec("ALTER TABLE lifecycle_transfers DROP COLUMN layout_json; DROP TABLE lifecycle_test_demands; UPDATE lifecycle_installation SET revision=40");
     for (const [id, value] of [["download-members:"+hash, files], [key, {rootToken:randomUUID()}]] as const)
       db.run("INSERT INTO app_state VALUES(?,?,?)", [id,JSON.stringify(value),new Date().toISOString()]);
     expect(() => requireCurrentInstallation(db)).toThrow("Cannot associate");

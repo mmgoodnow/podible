@@ -92,12 +92,6 @@ export async function processTorrentRetirements(ctx: WorkerContext, job: JobRow,
   ]);
 }
 
-export async function retireTestRequest(ctx: WorkerContext, job: JobRow, test: TestRequest,
-  service: TorrentRetirement, daemon: RetirementDaemon) {
-  const candidate = await testCandidate(ctx,job,test,service,daemon);
-  if (candidate) await beginRetirementPass([],Date.now,[() => [candidate]]);
-}
-
 async function testCandidate(ctx: WorkerContext, job: JobRow, test: TestRequest,
   service: TorrentRetirement, daemon: RetirementDaemon) {
   if (!ownsMaintenance(ctx) || !ctx.activeLocks?.has("*")) throw new Error("Test retirement requires exclusive maintenance");

@@ -13,51 +13,25 @@ import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import type { RetirementBinding } from "./torrent-retirement-types";
 
-const prefix = "test-request:v1:";
-const id = z.number().int().positive().safe();
-const kind = z.enum(["book", "movie", "tv"]);
-type Kind = z.infer<typeof kind>;
-const registration = z.strictObject({ id, clientId: z.string(), hash: z.string().regex(/^[a-f0-9]{40}$/) });
-const marker = z.strictObject({
-  kind, itemId: id, userId: id, requestId: id, afterTorrent: id.or(z.literal(0)), createdAt: z.iso.datetime(),
-  phase: z.enum(["testing", "released", "withdrawn", "retired"]), registrations: z.array(registration).max(64),
-});
-export type TestRequest = z.infer<typeof marker>;
-const key = (type: Kind, itemId: number) => prefix + type + ":" + itemId;
-
-// A second request, even by the original admin, adopts the item permanently.
-export function keepRequestedItem(db: Database, type: Kind, itemId: number) {
-  db.query("DELETE FROM app_state WHERE key=?").run(key(type, itemId));
-}
+import { keepRequestedItem, registration, saveTestDemand, testDemands, type TestRequest as Receipt } from "@podible/lifecycle/test-demands";
+const family = z.enum(["book","movie","tv"]);
+type Kind = z.infer<typeof family>;
+export type TestRequest = Receipt & {kind:Kind};
+const supported = (row:Receipt):TestRequest => ({...row,kind:family.parse(row.kind)});
 
 export class TestRequests {
   constructor(private db: Database, private busy: (bookId: number) => boolean) {}
   adopt(type: Kind, itemId: number) { keepRequestedItem(this.db, type, itemId); }
-  private save(test: TestRequest) {
-    const now = new Date().toISOString();
-    this.db.query("INSERT OR REPLACE INTO app_state(key,value_json,updated_at) VALUES(?,?,?)")
-      .run(key(test.kind, test.itemId), JSON.stringify(marker.parse(test)), now);
-  }
   // Called only inside the transaction creating a previously unseen item.
   mark(type: Kind, itemId: number, requestId: number, userId: number) {
     if (!this.db.inTransaction || !this.db.query("SELECT 1 FROM users WHERE id=? AND is_admin=1").get(userId))
       throw new Error("Test requests require an administrator and atomic creation");
     const { n } = this.db.query(`SELECT coalesce(max(id),0) n FROM ${torrentSql().keys}`).get() as { n: number };
-    this.save({ kind: type, itemId, requestId, userId, afterTorrent: n, createdAt: new Date().toISOString(),
+    saveTestDemand(this.db,{ kind: type, itemId, requestId, userId, afterTorrent: n, createdAt: new Date().toISOString(),
       phase: "testing", registrations: [] });
   }
-  get(type: Kind, itemId: number) {
-    const row = this.db.query("SELECT value_json FROM app_state WHERE key=?").get(key(type, itemId)) as { value_json: string } | null;
-    if (!row) return null;
-    const test = marker.parse(JSON.parse(row.value_json));
-    if (test.kind !== type || test.itemId !== itemId) throw new Error("Test request identity changed");
-    return test;
-  }
-  pending() {
-    const rows = this.db.query("SELECT value_json FROM app_state WHERE key GLOB ? AND json_extract(value_json,'$.phase')!='retired' ORDER BY key")
-      .all(prefix + "*") as { value_json: string }[];
-    return rows.map(row => marker.parse(JSON.parse(row.value_json)));
-  }
+  get(type: Kind, itemId: number) { return testDemands(this.db,type,itemId).map(supported)[0] ?? null; }
+  pending() { return testDemands(this.db).map(supported); }
   private claim(test: TestRequest) {
     const { kind, itemId, requestId, userId } = test;
     const member = kind === "book" ? "i.work_id='book:' || ?1"
@@ -176,7 +150,7 @@ export class TestRequests {
         if (!new DemandStore(this.db).withdraw(claim,test.userId,new Date().toISOString()))
           throw new Error("Test request changed");
       }
-      this.save(released);
+      saveTestDemand(this.db,released);
     }).immediate();
   }
   withdraw(repo: BooksRepo, test: TestRequest, registrations: TestRequest["registrations"]) {
@@ -202,7 +176,7 @@ export class TestRequests {
         }
         repo.createJob({ type: type === "movie" ? "movie_reconcile" : "tv_reconcile", payload: {} });
       }
-      this.save({ ...test, phase: "withdrawn", registrations });
+      saveTestDemand(this.db,{ ...test, phase: "withdrawn", registrations });
     });
   }
   // Only the withdrawn item's own historical download and version references may remain.
@@ -217,6 +191,6 @@ export class TestRequests {
     return history;
   }
   finish(test: TestRequest) {
-    if (test.phase === "withdrawn" && this.inventory(test)) this.save({ ...test, phase: "retired" });
+    if (test.phase === "withdrawn" && this.inventory(test)) saveTestDemand(this.db,{ ...test, phase: "retired" });
   }
 }

@@ -73,7 +73,7 @@ test("a checkpoint cannot combine an attached release with another transfer from
 test("revision 33 imports only witnessed pairs and never grants ownership again on restart", () => {
   using db = fixture();
   const jobs = new BooksRepo(db).itemJobs;
-  db.exec("DROP TABLE lifecycle_source_pairs; UPDATE lifecycle_installation SET revision=33");
+  db.exec("DROP TABLE lifecycle_source_pairs; DROP TABLE lifecycle_test_demands; UPDATE lifecycle_installation SET revision=33");
   const first = parts[0]!;
   const witness = JSON.stringify([acquisitionId,first.transfer.id,first.release.id]);
   db.run("INSERT INTO lifecycle_events(item_id,event,reference,occurred_at) VALUES('track','source-pair',?,'then')",[witness]);

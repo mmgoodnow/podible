@@ -2,6 +2,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { WorkerContext } from "../worker/context";
 import { assertWorkerActive } from "../worker/context";
+import { assertDownloadIdentity } from "./download-lifecycle";
 import type { TorrentClient } from "./torrent-client";
 import { recheckDownload, type DownloadClaim } from "./transfer-controls";
 import type { inspectMetainfo } from "./metainfo";
@@ -15,6 +16,31 @@ export async function recoverMissingTorrentSource(input: {
   const { ref, assertActive: active } = claim;
   assertWorkerActive(ctx);
   active();
+  const watch = ctx.transferWait?.recovery(input.prefix,ref,claim.location);
+  if (!watch) throw new Error("Source recovery requires a transfer subscription");
+  let deadline = watch.state;
+  if (deadline === "confirmed") return;
+  if (deadline === undefined) {
+    if (!await missingSource(sourceRoot,metadata)) return;
+    deadline = Date.now()+10_000;
+    assertWorkerActive(ctx);
+    watch.save(deadline);
+    await recheckDownload(client,claim);
+  }
+  // Transmission can still report the previous completion after accepting
+  // verification. Wait for fresh evidence without sending another check.
+  active();
+  const seen = await client.inspect(ref);
+  active();
+  assertDownloadIdentity(seen,ref,claim.location);
+  if (seen.seedOnly) throw new Error("Recovery cannot repair a seed-only transfer");
+  if (seen.state === "checking" || !seen.complete) return watch.save("confirmed");
+  const remaining = deadline-Date.now();
+  if (remaining <= 0) throw new Error("Recovery recheck did not establish a fresh incomplete/checking state");
+  return watch.park(Math.min(remaining,500));
+}
+
+async function missingSource(sourceRoot:string, metadata:ReturnType<typeof inspectMetainfo>) {
   if (await fs.realpath(sourceRoot) !== sourceRoot) throw new Error("Recovery source root is not canonical");
   let absent = false;
   for (const file of metadata.files) {
@@ -35,19 +61,5 @@ export async function recoverMissingTorrentSource(input: {
         throw new Error("Existing recovery source changed; absence is not established");
     } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; absent = true; }
   }
-  if (!absent) return;
-  assertWorkerActive(ctx);
-  await recheckDownload(client, claim);
-  // A verify RPC acknowledgement is not evidence that the daemon has stopped
-  // serving its old completion state. Require a check/incomplete observation.
-  for (let poll = 0; poll < 100; poll++) {
-    assertWorkerActive(ctx);
-    active(); const observed = await client.inspect(ref); active();
-    if (observed.ref.clientId !== ref.clientId || observed.ref.nativeId !== ref.nativeId)
-      throw new Error("Recovery recheck changed torrent identity");
-    assertWorkerActive(ctx);
-    if (observed.state === "checking" || !observed.complete) return;
-    if (poll < 99) await Bun.sleep(100);
-  }
-  throw new Error("Recovery recheck did not establish a fresh incomplete/checking state");
+  return absent;
 }

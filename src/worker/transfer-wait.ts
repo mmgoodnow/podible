@@ -18,6 +18,7 @@ const progress = z.object({
 const identity = {clientId:z.string(),nativeId:z.string(),source:z.string(),saved:progress.optional()};
 const subscription = z.strictObject({
   v:z.literal(2), name:z.string().optional(), attachment:z.json().optional(), needsOwner:z.literal(true).optional(),
+  recovery:z.union([z.literal("confirmed"),z.int().positive()]).optional(),
   members:z.array(z.union([
     z.strictObject({...identity,id:z.string()}),
     z.strictObject({...identity,location:z.strictObject({rootId:z.string(),relativePath:z.string()})}),
@@ -165,9 +166,25 @@ export async function acquisitionTurn<T>(ops: Pick<OperationStore,"checkpoint" |
     return suspend(waitingForTransfers(current,saved,deadline(delay)));
   }
   const transferWait: TransferWait = {
+    recovery(name,ref,location) {
+      this.begin(name,ref,location);
+      const watch = current!;
+      return {
+        state:watch.recovery,
+        save(state) {
+          watch.recovery = state;
+          ops.checkpoint(claim,watch,stage);
+        },
+        park:delay => parkGroup([watch.members[0]!.saved],delay),
+      };
+    },
     begin(name,ref,location) {
       const value = transferSubscription(name,ref,location,attachment);
-      if (claim.stage === stage) current = savedSubscription(value,claim.state_json,true);
+      if (!current && claim.stage === stage) current = savedSubscription(value,claim.state_json,true);
+      if (current?.name === name && current.recovery !== undefined) {
+        if (!sameMember(current.members[0]!,value.members[0]!)) throw new Error("Recovery transfer changed identity");
+        value.recovery = current.recovery;
+      }
       return subscribe(value)[0];
     },
     park: (saved,delay) => parkGroup([saved],delay),

@@ -5,7 +5,7 @@ import { BooksRepo } from "../../src/repo";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { MINIMUM_SEED_SECONDS as minimum } from "../../src/media/torrent-stewardship-types";
-import { processTorrentRetirements, retireTestRequest } from "../../src/media/torrent-retirement-worker";
+import { processTorrentRetirements } from "../../src/media/torrent-retirement-worker";
 import { retirementFixture } from "../fixtures/torrent-retirement";
 import { requestSharedItem } from "../fixtures/shared-version";
 import { daemonRemovalProof } from "../../src/media/torrent-retirement-transmission";
@@ -13,6 +13,11 @@ import { fixtureFacts, fixtureMovie } from "../fixtures/movie-services";
 import { DemandStore, InventoryStore, VersionStore } from "@podible/lifecycle/store";
 import { fixtureTvEntry, fixtureTvCatalog } from "../fixtures/tv-catalog";
 import { refreshNativeTvRequests, requestTvSelection } from "../../src/tv/service";
+
+async function review(f:Awaited<ReturnType<typeof retirementFixture>>) {
+  f.db.run("UPDATE lifecycle_test_demands SET created_at=?",[new Date(f.now()-minimum*1000).toISOString()]);
+  await processTorrentRetirements(f.ctx,f.job,{source:"screen",offset:0},f.adapters);
+}
 
 test("TV metadata refresh preserves the marker; an explicit re-request adopts the season", async () => {
   const f = await retirementFixture();
@@ -98,7 +103,7 @@ test("a second item's binding blocks retirement even after 30 seed days", async 
       repo.createJob({ type: "metadata_hydration" }).id).acquisition;
     const transfer = f.db.query<{id:string},[]>("SELECT transfer_id AS id FROM lifecycle_transfer_custody WHERE work_id GLOB 'book:*'").get()!;
     repo.transaction(() => new InventoryStore(f.db).attach("movie:"+a.id, transfer.id, new Date().toISOString()));
-    await retireTestRequest(f.ctx, f.job, book, f.service, f.daemon);
+    await review(f);
     expect(repo.catalog.getBookRow(book.itemId)).not.toBeNull();
     expect(f.readCount()).toBe(0);
     expect(f.removeCount()).toBe(0);
@@ -112,7 +117,7 @@ test.each(["catalog","shared"])("an independent book claim blocks test retiremen
     const reader = f.repo.identity.upsertUser({ provider: "local", providerUserId: "reader", username: "Reader", isAdmin: false });
     if (source === "shared") requestSharedItem(f.db, "ebook:" + book.itemId);
     else f.repo.catalog.recordRequest(book.itemId, reader.id);
-    await retireTestRequest(f.ctx, f.job, book, f.service, f.daemon);
+    await review(f);
     expect(f.repo.catalog.getBookRow(book.itemId)).not.toBeNull();
     expect(f.readCount()).toBe(0);
     expect(f.removeCount()).toBe(0);
@@ -133,7 +138,7 @@ test("test cleanup and direct book deletion both preserve a shared publication w
         items:["audio:" + book.itemId,"track:1"].map(itemId => ({itemId,files:[{id:"file",sequence:0}]}))});
       versions.publish("track:1","mix:1");
     })();
-    await retireTestRequest(f.ctx, f.job, book, f.service, f.daemon);
+    await review(f);
     expect(f.readCount()).toBe(0);
     expect(() => repo.catalog.deleteBook(book.itemId)).toThrow("shared with another work");
     expect(repo.catalog.getBookRow(book.itemId)).not.toBeNull();
@@ -146,7 +151,8 @@ test.each([true,false])("ordinary book adoption during client read cancels test 
   try {
     const book = f.repo.testRequests.pending()[0]!;
     f.setReadHook(() => f.repo.catalog.recordRequest(book.itemId,book.userId));
-    await expect(retireTestRequest(f.ctx, f.job, book, f.service, f.daemon)).rejects.toThrow("ownership changed");
+    await review(f);
+    expect(f.readCount()).toBeGreaterThan(0);
     expect(f.repo.testRequests.pending()).toEqual([]);
     expect(f.repo.catalog.getBookRow(book.itemId)).not.toBeNull();
     expect(f.removeCount()).toBe(0);
@@ -218,9 +224,19 @@ for (const kind of ["movie", "tv"] as const) {
         beforeSend(daemonRemovalProof(binding,snapshot,f.now())!);
         records.delete(binding.hash);
       };
-      const step = () => retireTestRequest(f.ctx, f.job, repo.testRequests.pending()[0]!, f.service, f.daemon);
+      const step = () => review(f);
+      const version = kind === "movie" ? repo.movies.target(targetId)!.active_version_id : null;
+      const protectedState = () => {
+        expect(records.size).toBe(2);
+        expect(repo.testRequests.get(kind,targetId)?.phase).toBe(version ? "released" : "testing");
+        const request = repo[media].requestById(requestId)!;
+        if (version) {
+          expect(request.withdrawn_at).toBeTruthy();
+          expect(repo.movies.target(targetId)!.active_version_id).toBe(version);
+        } else expect(request.withdrawn_at).toBeNull();
+      };
       await step();
-      expect(repo[media].requestById(requestId)?.withdrawn_at).toBeNull();
+      protectedState();
       records.get("c".repeat(40))!.secondsSeeding = minimum;
       if (scenario !== "original" && scenario !== "converted") {
         const member = f.db.query<{item_id:string},[string]>("SELECT item_id FROM lifecycle_request_items WHERE id=?").get(kind + ":" + requestId)!;
@@ -230,14 +246,12 @@ for (const kind of ["movie", "tv"] as const) {
           f.db.run("INSERT INTO lifecycle_acquisition_transfers SELECT 'other',id FROM lifecycle_transfers WHERE native_id=?",["c".repeat(40)]);
         }
         await step();
-        expect(repo[media].requestById(requestId)?.withdrawn_at).toBeNull();
-        if (movieFaults.includes(scenario))
-          expect(repo.movies.target(targetId)?.active_version_id).toBeTruthy();
-        expect(records.size).toBe(2);
+        protectedState();
         return;
       }
       await step();
       expect(repo[media].requestById(requestId)?.withdrawn_at).toBeTruthy();
+      expect(repo.testRequests.get(kind,targetId)?.phase).toBe("withdrawn");
       await step();
       await step();
       await step();

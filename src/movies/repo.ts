@@ -13,7 +13,7 @@ import { bindTransfer } from "../db/lifecycle/bindings";
 import type { ItemDemand, RequestClaim } from "@podible/engine/demand";
 import { releaseOfferSchema } from "../media/release-offer";
 import { claimManagedFile } from "../media/file-inventory";
-import { keepRequestedItem } from "../media/test-requests";
+import { keepRequestedItem } from "@podible/lifecycle/test-demands";
 import type { Database } from "bun:sqlite";
 import { immediateTransaction, type SyncTransactionCallback } from "../db-transaction";
 import { createHash, randomUUID } from "node:crypto";

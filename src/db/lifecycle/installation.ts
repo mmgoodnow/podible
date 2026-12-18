@@ -5,7 +5,9 @@ import { migrateEvictions } from "./evictions";
 import { installCatalogSuspensions } from "./catalog";
 import { installHandoffs } from "./job-links";
 
-export const revision = 41;
+import { installTestDemands } from "@podible/lifecycle/test-demands";
+
+export const revision = 42;
 
 export function upgradeInventory(db: Database, prior: number) {
   if (!db.inTransaction) throw new Error("Inventory upgrade requires a transaction");
@@ -18,7 +20,8 @@ export function upgradeInventory(db: Database, prior: number) {
     installCheckpoints(db);
     migrateCheckpoints(db);
   }
-  InventoryStore.migrateLayouts(db);
+  if (prior < 41) InventoryStore.migrateLayouts(db);
+  installTestDemands(db);
   if (db.query("PRAGMA foreign_key_check").get()) throw new Error("Broken inventory reference");
 }
 
@@ -26,6 +29,7 @@ export function markInstalled(db: Database) {
   if (!db.inTransaction) throw new Error("Lifecycle installation must be atomic");
   installCatalogSuspensions(db);
   installHandoffs(db);
+  installTestDemands(db);
   db.exec("CREATE TABLE lifecycle_installation(revision INTEGER NOT NULL) STRICT");
   db.run("INSERT INTO lifecycle_installation VALUES (?)",[revision]);
 }
@@ -36,11 +40,11 @@ export function requireCurrentInstallation(db: Database) {
   if (!tables.has("lifecycle_installation"))
     throw new Error("Missing lifecycle installation. Use the matching Podible build for this database.");
   const versions = db.query<{ revision: number }, []>("SELECT revision FROM lifecycle_installation LIMIT 2").all();
-  if (versions.length === 1 && [38,39,40].includes(versions[0]!.revision) && !db.inTransaction) {
+  if (versions.length === 1 && [38,39,40,41].includes(versions[0]!.revision) && !db.inTransaction) {
     // The worker and HTTP server may both see the old revision. Re-read under the writer lock.
     db.transaction(() => {
       const prior = db.query<{revision:number},[]>("SELECT revision FROM lifecycle_installation").get()?.revision;
-      if (prior === 38 || prior === 39 || prior === 40) {
+      if (prior === 38 || prior === 39 || prior === 40 || prior === 41) {
         upgradeInventory(db, prior);
         db.run("UPDATE lifecycle_installation SET revision=? WHERE revision=?",[revision,prior]);
       }
@@ -50,7 +54,7 @@ export function requireCurrentInstallation(db: Database) {
   }
   if (versions.length !== 1 || versions[0]?.revision !== revision)
     throw new Error("Unsupported lifecycle installation. Prepare a copy before upgrading.");
-  const required = ["lifecycle_rankings","lifecycle_recovery_operations","lifecycle_recovery_targets","lifecycle_selected_copies","lifecycle_selections",
+  const required = ["lifecycle_test_demands","lifecycle_rankings","lifecycle_recovery_operations","lifecycle_recovery_targets","lifecycle_selected_copies","lifecycle_selections",
     "lifecycle_reuse_operations","lifecycle_reuse_pending","lifecycle_reuse_layouts","lifecycle_reuse_plans","lifecycle_reuse_owners","lifecycle_reuse_defects",
     "lifecycle_transfer_custody","lifecycle_evictions","lifecycle_imports","operation_cutover","lifecycle_requests","lifecycle_job_handoffs","book_import_outputs",
     "lifecycle_choices","lifecycle_choice_parts","lifecycle_choice_recovery","lifecycle_writer_destinations","lifecycle_source_pairs"];

@@ -43,6 +43,7 @@ test("losing the lease while sealing prevents the inspection handoff", async () 
   await expect(completeAttachment({
     getSettings: defaultSettings,
     transferWait: {
+      recovery() { throw new Error("Unexpected recovery"); },
       begin: () => undefined,
       park() { throw new Error("Completed download should not park"); },
     },

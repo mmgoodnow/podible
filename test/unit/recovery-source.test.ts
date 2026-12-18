@@ -1,3 +1,4 @@
+import { acquisitionTurn } from "../../src/worker/transfer-wait";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { promises as fs } from "node:fs";
@@ -24,12 +25,26 @@ test("source recovery rejects symlink/wrong-size ambiguity and waits past stale 
     records: { torrent: () => ({ id: 1, ownership_tag: "Podible Movies", location_json: JSON.stringify(location) }),
       canInterruptDownload: () => true } };
   const input = { ctx, client: fixture.services.client, claim, metadata, sourceRoot, prefix: "recovery" };
+  const ops = repo.operations;
+  ops.enqueue("recovery","fixture","observe",{});
+  async function run(client = input.client) {
+    const lease = ops.claim("fixture",{concurrency:1,leaseMs:10_000})!;
+    const outcome = await acquisitionTurn(ops,lease,({transferWait}) =>
+      recoverMissingTorrentSource({...input,client,ctx:{...ctx,transferWait}}));
+    if (outcome.parked) {
+      ops.advance(lease,()=>outcome.next);
+      ops.wake(lease.id);
+    }
+    return outcome.parked;
+  }
   try {
     await fs.writeFile(full, "wrong size");
-    await expect(recoverMissingTorrentSource(input)).rejects.toThrow("changed");
+    await expect(run()).rejects.toThrow("changed");
+    db.run("UPDATE operations SET due_ms=0 WHERE id='recovery'");
     expect(fixture.stats.rechecks).toBe(0);
     await fs.unlink(full); await fs.symlink(path.join(root, "absent"), full);
-    await expect(recoverMissingTorrentSource(input)).rejects.toThrow("changed");
+    await expect(run()).rejects.toThrow("changed");
+    db.run("UPDATE operations SET due_ms=0 WHERE id='recovery'");
     expect(fixture.stats.rechecks).toBe(0);
     await fs.unlink(full);
     let observations = 0;
@@ -38,7 +53,9 @@ test("source recovery rejects symlink/wrong-size ambiguity and waits past stale 
       return { ref, location: { rootId: "movies", relativePath: "recovery" }, state: observations < 4 ? "seeding" as const : "checking" as const,
         complete: true, bytesDone: metadata.size, sizeBytes: metadata.size, downloadBytesPerSecond: 0, message: null, observedAt: new Date().toISOString() };
     } };
-    await recoverMissingTorrentSource({ ...input, client });
+    expect(await run(client)).toBe(true);
+    expect(await run(client)).toBe(true);
+    expect(await run(client)).toBe(false);
     expect(observations).toBe(4); // One ownership check, then three observations after the RPC.
     expect(fixture.stats.rechecks).toBe(1);
   } finally { db.close(); await fs.rm(root, { recursive: true, force: true }); }

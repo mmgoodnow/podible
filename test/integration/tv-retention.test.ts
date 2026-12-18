@@ -80,7 +80,7 @@ test.each(["queued","finished"])("the shared removal journal preserves a %s seas
     DROP INDEX lifecycle_evictions_job;
     DROP INDEX lifecycle_evictions_resource;
     ALTER TABLE lifecycle_evictions RENAME TO retention_evictions;
-    UPDATE lifecycle_installation SET revision=${revision}`);
+    DROP TABLE lifecycle_test_demands; UPDATE lifecycle_installation SET revision=${revision}`);
   if (revision===36) {
     f.db.exec(`DROP INDEX retention_tv_job;
     CREATE TABLE tv_retention_evictions AS

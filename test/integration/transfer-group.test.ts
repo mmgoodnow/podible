@@ -77,7 +77,7 @@ test.each(["lost","redirect","hash only","intact"])("upgrading a pending downloa
   const other = f.repo.assets.addManifestation({bookId:f.book.id,kind:"ebook",label:"Other",preferredScore:0});
   const id = f.job(0).id;
   legacyWriterCommands(f.db);
-  f.db.exec("DROP TABLE lifecycle_source_pairs; DROP TABLE lifecycle_writer_destinations; UPDATE lifecycle_installation SET revision=31");
+  f.db.exec("DROP TABLE lifecycle_source_pairs; DROP TABLE lifecycle_writer_destinations; DROP TABLE lifecycle_test_demands; UPDATE lifecycle_installation SET revision=31");
   if (scenario === "lost") f.db.run("UPDATE jobs SET payload_json=NULL WHERE id=?",[id]);
   if (scenario === "redirect") f.db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.manifestationId',?) WHERE id=?",[other.id,id]);
   if (scenario === "hash only") f.db.run("UPDATE jobs SET payload_json=json_object('infoHash',?) WHERE id=?",[f.hashes[0]!,id]);

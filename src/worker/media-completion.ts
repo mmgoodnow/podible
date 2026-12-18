@@ -67,6 +67,11 @@ export async function recoverPublishedView<Roots extends {contentRoot:string;vie
 }
 
 export type TransferWait = {
+  recovery(name:string, ref:TorrentRef, location:DownloadLocation): {
+    state: number | "confirmed" | undefined;
+    save(state:number | "confirmed"):void;
+    park(delay:number):never;
+  };
   begin(name: string, ref: TorrentRef, location: DownloadLocation): SavedProgress | undefined;
   park(saved: SavedProgress, delay: number): never;
 };

@@ -391,7 +391,7 @@ describe("snatch transport", () => {
   function upgradeMultipart(f: Awaited<ReturnType<typeof fixture>>) {
     legacyWriterCommands(f.db);
     f.db.exec(`DROP TABLE lifecycle_source_pairs; DROP TABLE lifecycle_writer_destinations;
-      UPDATE lifecycle_installation SET revision=31`);
+      DROP TABLE lifecycle_test_demands; UPDATE lifecycle_installation SET revision=31`);
     upgradeInstallation(f.db);
     initializeApplication(f.db);
   }
@@ -580,7 +580,7 @@ describe("snatch transport", () => {
         const {release} = await audio;
         const location = client.records.get(release.info_hash)!.snapshot.location;
         location.relativePath = "unrelated";
-        await expect(f.snatch({url,mediaType:"ebook"})).rejects.toThrow("identity or location");
+        await expect(f.snatch({url,mediaType:"ebook"})).rejects.toThrow("changed identity or layout");
         expect(repo.listJobsByType("download")).toHaveLength(1);
         location.relativePath = release.info_hash;
       }
@@ -723,6 +723,7 @@ describe("snatch transport", () => {
       if (prior != null) {
         if (prior === 31) db.exec("DROP TABLE lifecycle_writer_destinations");
         db.exec("DROP TABLE lifecycle_source_pairs; DELETE FROM lifecycle_transfer_custody WHERE work_id GLOB 'book:*'");
+        db.exec("DROP TABLE lifecycle_test_demands");
         db.run("UPDATE lifecycle_installation SET revision=?",[prior]);
         upgradeInstallation(db);
       } else {
@@ -745,7 +746,7 @@ describe("snatch transport", () => {
       const {release,jobId} = await f.snatch();
       const before = repo.bookTorrents.get(release.info_hash);
       db.exec(`DROP TABLE lifecycle_source_pairs; DROP TABLE lifecycle_writer_destinations;
-        UPDATE lifecycle_installation SET revision=31;
+        DROP TABLE lifecycle_test_demands; UPDATE lifecycle_installation SET revision=31;
         CREATE TRIGGER interrupt BEFORE UPDATE ON lifecycle_installation BEGIN SELECT RAISE(ABORT,'interrupted upgrade'); END;`);
       expect(()=>upgradeInstallation(db)).toThrow("interrupted upgrade");
       expect(db.query("SELECT acquisition_id FROM lifecycle_acquisition_transfers").values()).toEqual([["book:" + release.id]]);

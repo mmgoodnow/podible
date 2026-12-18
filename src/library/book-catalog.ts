@@ -2,7 +2,7 @@ import { assertPositiveInt } from "../db/positive-id";
 import { requests } from "../db/lifecycle/demand";
 import { bookTransferObservers, bookWithdrawalOwners } from "../db/lifecycle/discovery";
 import type { JobStore } from "../db/job-store";
-import { keepRequestedItem } from "../media/test-requests";
+import { keepRequestedItem } from "@podible/lifecycle/test-demands";
 import { bookFormats } from "../media/formats";
 import type { RetentionRepo } from "../media/retention-repo";
 import { bookPathClaims } from "../db/lifecycle/files";

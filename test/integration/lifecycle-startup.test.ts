@@ -58,6 +58,29 @@ test("first boot and offline conversion install identical application objects an
   expect(worker.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[revision]]);
 });
 
+test("test ownership survives upgrade, rejecting a conflicting key without losing any markers", () => {
+  using f = fixture();
+  const receipt: import("../../src/media/test-requests").TestRequest = {
+    kind:"movie",itemId:3,userId:5,requestId:9,afterTorrent:10,createdAt:new Date().toISOString(),
+    phase:"withdrawn",registrations:[{id:13,clientId:"fixture",hash:"c".repeat(40)}]};
+  {
+    using db = openDatabase(f.file);
+    db.exec("DROP TABLE lifecycle_test_demands; UPDATE lifecycle_installation SET revision=41");
+    for (const key of [3,4]) db.run("INSERT INTO app_state VALUES(?,?,?)",
+      ["test-request:v1:movie:"+key,JSON.stringify(receipt),receipt.createdAt]);
+  }
+  expect(() => openDatabase(f.file)).toThrow("Test request identity changed");
+  {
+    using db = new Database(f.file);
+    expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[41]]);
+    expect(db.query("SELECT count(*) FROM app_state WHERE key GLOB 'test-request:v1:*'").values()).toEqual([[2]]);
+    db.run("DELETE FROM app_state WHERE key='test-request:v1:movie:4'");
+  }
+  using upgraded = openDatabase(f.file);
+  expect(new BooksRepo(upgraded).testRequests.pending()).toEqual([receipt]);
+  expect(upgraded.query("SELECT key FROM app_state WHERE key GLOB 'test-request:v1:*'").all()).toEqual([]);
+});
+
 test.each([5, 20, 30, 31, 32, 33, 34, revision + 1])("rejects revision %i before changing journal mode", value => {
   using f = fixture();
   {

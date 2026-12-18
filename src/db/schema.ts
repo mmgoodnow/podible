@@ -431,6 +431,17 @@ export interface DB {
     "release_id": string;
   };
 
+  "lifecycle_test_demands": {
+    "family": string;
+    "subject_id": number;
+    "user_id": number;
+    "request_id": number;
+    "after_torrent": number;
+    "created_at": string;
+    "phase": string;
+    "registrations_json": string;
+  };
+
   "lifecycle_transfer_custody": {
     "transfer_id": string;
     "work_id": string;
