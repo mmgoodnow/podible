@@ -13,7 +13,7 @@ import {
   queueMovieAcquisition,
   movieRequestView,
 } from "../../src/movies/service";
-import { acquireMovie } from "../../src/movies/acquisition";
+import { acquireMovie } from "../fixtures/acquisition-plans";
 import { reconcileMovies } from "../../src/movies/maintenance";
 import { jobAdmissionBlocked } from "../../src/worker/locks";
 import { readConsumerCount } from "../../src/media/torrent-retirement-query";

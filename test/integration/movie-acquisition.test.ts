@@ -10,7 +10,7 @@ import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { BooksRepo } from "../../src/repo";
 import { LostLease } from "../../src/runtime/lease";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
-import { acquireMovie } from "../../src/movies/acquisition";
+import { acquireMovie } from "../fixtures/acquisition-plans";
 import { movieRoots, prepareMovie } from "../../src/movies/acquisition-input";
 import { movieViewEntries } from "../../src/movies/publication";
 import { movieRequestView, queueMovieAcquisition } from "../../src/movies/service";

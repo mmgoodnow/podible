@@ -7,7 +7,7 @@ import { openDatabase } from "../../src/db";
 import type { JobRow } from "../../src/app-types";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
-import { acquireMovie } from "../../src/movies/acquisition";
+import { acquireMovie } from "../fixtures/acquisition-plans";
 import { matchMovieFeed } from "../../src/movies/feed";
 import type { ReleaseOffer } from "../../src/media/offers";
 import { defaultVideoQualityPolicy, type VideoQualityPolicy } from "@podible/video/quality";

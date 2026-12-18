@@ -2,11 +2,11 @@ import type { JobRow } from "../app-types";
 import { bookJobs, formatJobs } from "../media/formats";
 import type { WorkerContext } from "./context";
 import { processImportJob } from "./imports";
-import { acquireMovie } from "../movies/acquisition";
+import { planMovie } from "../movies/acquisition";
 import { configuredMovieServices } from "../movies/runtime";
 import { matchMovieFeed } from "../movies/feed";
 import { matchBookFeed } from "./book-feeds";
-import { acquireTv } from "../tv/acquisition";
+import { planTv } from "../tv/acquisition";
 import { matchTvFeed } from "../tv/feed";
 import { addIntent, movieInspection } from "../movies/acquisition-state";
 import { movieConfigurationIdentity } from "../movies/acquisition-input";
@@ -49,8 +49,8 @@ const movie: AcquisitionAdapter = {
       },
     });
   },
-  run({ctx,job,claim}, {transferWait,publicationWait,deferProvider}) {
-    return acquireMovie({...ctx,transferWait,publicationWait,deferProvider},job,
+  plan({ctx,job,claim}, {transferWait,publicationWait,deferProvider}) {
+    return planMovie({...ctx,transferWait,publicationWait,deferProvider},job,
       ctx.movieServices ?? configuredMovieServices(ctx.getSettings(),ctx.modelProvider,ctx.repo),
       inspectionProgress(ctx.repo.operations,claim,movieInspection));
   },
@@ -68,11 +68,11 @@ function television(afterBatch?: TvInspectionStore["afterBatch"]): AcquisitionAd
         validate() { assertTvRegistration(ctx,services,pin); },
       });
     },
-    run({ctx,job,claim}, waits) {
+    plan({ctx,job,claim}, waits) {
       const progress = acquisitionProgress(ctx.repo.operations,claim,waits,{
         registration:tvRegistration, attachment:tvAttachment, inspection:inspectionSchema,
       });
-      return acquireTv({...ctx,transferWait:waits.transferWait,publicationWait:waits.publicationWait,deferProvider:waits.deferProvider},job,ctx.tvServices,{
+      return planTv({...ctx,transferWait:waits.transferWait,publicationWait:waits.publicationWait,deferProvider:waits.deferProvider},job,ctx.tvServices,{
         ...progress,
         verifiedPrefill(downloadId,localBytes) {
           const attachment = progress.attachment;

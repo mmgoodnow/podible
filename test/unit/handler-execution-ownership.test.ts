@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { processAcquireJob } from "../../src/worker/acquire";
+import { processAcquireJob } from "../fixtures/acquisition-plans";
 import { processReconcileJob, processFullLibraryRefreshJob } from "../../src/worker/maintenance";
 import { processMetadataHydrationJob } from "../../src/worker/metadata-hydration";
 import { processCoverGenerationJob } from "../../src/library/cover-generation";

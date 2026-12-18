@@ -29,11 +29,11 @@ import { selectPreferredAudioManifestation, selectPreferredDownloadableEbookAsse
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
 import { feedIdentity } from "../../src/media/release-inbox";
-import { processAcquireJob } from "../../src/worker/acquire";
+import { processAcquireJob } from "../fixtures/acquisition-plans";
 import { bookRecovery } from "../../src/worker/book-recovery";
 import { restoreBookRanking } from "../../src/worker/book-selection";
 import { fingerprint } from "../../src/media/ranking";
-import { processDownloadJob } from "../../src/worker/downloads";
+import { processDownloadJob } from "../fixtures/acquisition-plans";
 import { processImportJob } from "../../src/worker/imports";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
 import { machineHandlers, operationDispatcher } from "../../src/worker/operation-dispatcher";

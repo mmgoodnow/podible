@@ -1,6 +1,6 @@
 import { bookFormats } from "../media/formats";
 import { createHash } from "node:crypto";
-import { acquire, RejectedRelease, type Evidence } from "@podible/engine/acquisition";
+import { discover, together, type Program, RejectedRelease, type Evidence } from "@podible/engine/acquisition";
 import type { BookProgress } from "./book-operation";
 import { fingerprint } from "../media/ranking";
 import { selectionCheckpoint } from "./selection";
@@ -111,7 +111,7 @@ function selectionNote(media: MediaType, decision: { mode: string; trigger: stri
   return `${prefix} this ${media} manifestation (confidence ${decision.confidence.toFixed(2)}, trigger ${decision.trigger}): ${decision.reason}`;
 }
 
-export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progress?: BookProgress): Promise<"done"> {
+export async function* planBook(ctx: WorkerContext, job: JobRow, progress?: BookProgress): Program {
   const settings = ctx.getSettings();
   const payload = job.payload_json ? (JSON.parse(job.payload_json) as AcquirePayload) : {};
   const audioEdition = payload.audioEdition === undefined ? undefined : audioEditionSchema.parse(payload.audioEdition);
@@ -154,7 +154,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
     skipped.add(media);
     return false;
   };
-  const pending = mediaList.map(async (media) => {
+  const pending = mediaList.map(async function* (media) {
       const result: {
         snatchSucceeded: boolean;
         snatchError: string | null;
@@ -227,7 +227,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
       if (reconciled && reconciled !== "queued") saved = reconciled;
       // Finish an already submitted edition under its original identity.
       // A stale review can be replaced only for an unrestricted request.
-      if (saved?.ranking && saved.ranking.rules !== rules && saved.handedOff === undefined &&
+      if (saved?.ranking && saved.ranking.rules !== rules &&
           !saved.approved?.submitted?.length && !stopped && !saved.adding) {
         if (audioEdition) return result;
         saved = undefined;
@@ -329,12 +329,8 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
           const checkpoint = plan?.ranking
             ? selectionCheckpoint(rejected,[registration.baseline,plan.ranking.rules,backup]) : registration;
           // Older workers wrote an intermediate receipt before releasing the reservation.
-          const handedOff = plan?.handedOff;
-          result.snatchSucceeded = handedOff !== undefined;
           const selectGroup = async (selectionIndex: number) => {
             if (delegated()) return "done" as const;
-            if (handedOff !== undefined && !plan?.approved) return "done" as const;
-            if (handedOff !== undefined && selectionIndex <= handedOff) return "retry" as const;
             const selection = decision.selections[selectionIndex]!;
             const groupEligible = payload.feedCandidateIds
               ? await durableStep(ctx, `${media}:feed-group:${selectionIndex}:eligibility`, () => feedNeedsBook(ctx, book.id, media, payload.considerUpgrade))
@@ -408,7 +404,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
               const remainingChoices = submitted.length ? plan.approved?.remainingChoices : id;
               checkpoint.save(first + selectionIndex, key, evidence(assessment,remainingChoices),id);
               progress.save(media, {decision:plan.decision, partIds:plan.partIds, ...(plan.ranking && {ranking:plan.ranking}),
-                ...(handedOff === undefined ? {} : {handedOff}), approved:{position:selectionIndex, assessment,
+                approved:{position:selectionIndex, assessment,
                   ...(remainingChoices && {remainingChoices}),
                   submitted}});
             });
@@ -480,7 +476,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
             }
             return {assertAssigned};
           };
-          await acquire({
+          yield discover({
             items: [{ media, id: book.id }], assertActive: ctx.assertOperationActive ?? (() => ctx.execution?.assertActive()),
             discovery: {
               first: first + (plan?.approved?.position ?? 0), end: first + decision.selections.length,
@@ -512,8 +508,6 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
             },
             exhausted: async () => { exhausted = true; return "done" as const; },
           });
-          // The child jobs now own the chosen edition, including all its parts.
-          if (handedOff !== undefined && progress?.read(media) !== "queued") progress?.save(media,"queued");
         } catch (error) {
           if (isExecutionInterruption(error)) throw error;
           if (error instanceof DemandEnded) {
@@ -530,15 +524,14 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
       }
       return result;
     });
-  // Do not release the operation lease on a sibling's provider error while
-  // another format can still be committing its transfer.
-  if (progress) {
-    const results = await Promise.allSettled(pending);
-    results.forEach((result, i) => {
-      if (result.status === "rejected") progress.failed(mediaList[i]!, result.reason);
-    });
-  }
-  const mediaResults = await Promise.all(pending);
+  const results = yield* together(pending);
+  results.forEach((result, i) => {
+    if (result.status === "rejected") progress?.failed(mediaList[i]!, result.reason);
+  });
+  const mediaResults = results.map(result => {
+    if (result.status === "rejected") throw result.reason;
+    return result.value;
+  });
 
   const snatchErrors = mediaResults.flatMap((result) => (result.snatchError ? [result.snatchError] : []));
   const noResultReasons = mediaResults.flatMap((result) => (result.noResultReason ? [result.noResultReason] : []));

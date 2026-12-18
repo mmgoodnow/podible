@@ -12,7 +12,7 @@ import { inspectMetainfo } from "../../src/media/metainfo";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
-import { processDownloadJob } from "../../src/worker/downloads";
+import { processDownloadJob } from "../fixtures/acquisition-plans";
 import { bookDemand } from "../../src/worker/book-demand";
 import { bookTorrentMetainfo, FakeBookTorrentClient } from "../mocks/book-torrent";
 

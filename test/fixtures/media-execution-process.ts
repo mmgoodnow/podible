@@ -135,7 +135,7 @@ OperationStore.prototype.checkpoint = function(claim, state, stage) {
   if (claim.kind === "acquire" && state && typeof state === "object" && "audio" in state &&
       state.audio && typeof state.audio === "object" && "rankingId" in state.audio) {
     if ("approved" in state.audio) approvalPending = true;
-    else if (!("handedOff" in state.audio)) selectionPending = true;
+    else selectionPending = true;
   }
 };
 const runtime = await testWorker({

@@ -25,7 +25,7 @@ import {
 } from "../../src/media/managed-transmission";
 import { TorrentNotFoundError } from "../../src/media/torrent-client";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
-import { processDownloadJob } from "../../src/worker/downloads";
+import { processDownloadJob } from "../fixtures/acquisition-plans";
 import { testWorker } from "../fixtures/native-worker";
 import { processImportJob } from "../../src/worker/imports";
 import { bookContentRoot } from "../../src/library/book-storage";

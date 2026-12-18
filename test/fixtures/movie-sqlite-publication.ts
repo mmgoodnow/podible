@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { rename } from "node:fs/promises";
 import path from "node:path";
-import { acquireMovie } from "../../src/movies/acquisition";
+import { acquireMovie } from "../fixtures/acquisition-plans";
 import { BooksRepo } from "../../src/repo";
 import { createFixtureMovieServices } from "./movie-services";
 

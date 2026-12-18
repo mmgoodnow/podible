@@ -1,4 +1,4 @@
-import { advance, RejectedRelease } from "@podible/engine/acquisition";
+import { resume, type Program, RejectedRelease } from "@podible/engine/acquisition";
 import { bookImportStages } from "./imports";
 import { bookTransfer, bookDownloadClient, type BookTorrentBinding } from "../media/book-torrents";
 import type { TorrentSnapshot } from "../media/torrent-client";
@@ -35,9 +35,9 @@ export function initialDownloadProgress(telemetry:DownloadJobPayload["telemetry"
   };
 }
 
-export async function processDownloadJob(ctx: WorkerContext, job: JobRow,
+export async function* planDownload(ctx: WorkerContext, job: JobRow,
   progress?: { inspecting: boolean; observe?():Promise<TorrentSnapshot>;
-    inspect(binding: BookTorrentBinding): void; cancelled(): void }): Promise<"done"> {
+    inspect(binding: BookTorrentBinding): void; cancelled(): void }): Program {
   if (!job.release_id) {
     throw new Error("Download job missing release_id");
   }
@@ -66,7 +66,7 @@ export async function processDownloadJob(ctx: WorkerContext, job: JobRow,
   const committed = ctx.repo.assets.findAssetByProducer(job.id);
   if (!committed && progress) assertWanted();
   const source = {key:String(release.id),infoHash:hash};
-  await advance({stage:"resume",ports:{
+  yield resume({stage:"resume",ports:{
     ...stages,
     async download(binding) {
       const client = bookDownloadClient(ctx.repo, ctx.bookTorrentClient, release.id);

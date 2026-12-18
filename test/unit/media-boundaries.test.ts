@@ -87,7 +87,8 @@ test("only the shared feed dispatcher commits acquisition receipts", async () =>
 test("media workflows share the attempt loop and screen registration checkpoints", async () => {
   for (const file of ["movies/acquisition.ts", "tv/acquisition.ts", "worker/acquire.ts", "worker/item-operation.ts"]) {
     const source = await Bun.file(path.join(src, file)).text();
-    expect(source).toContain("acquire({");
+    expect(source).toContain("yield discover({");
+    expect(source).not.toMatch(/\b(?:drive|acquire)\s*\(/);
     expect(source).not.toContain("searchPositions");
     expect(source).not.toMatch(/\brestore\s*\(|\bresumeAfter\b/);
     expect(source).not.toMatch(/\badvance\s*\(/);
@@ -103,7 +104,8 @@ test("media workflows share the attempt loop and screen registration checkpoints
     }
   }
   const downloads = await Bun.file(path.join(src, "worker/downloads.ts")).text();
-  expect(downloads).toContain('advance({stage:"resume"');
+  expect(downloads).toContain('yield resume({stage:"resume"');
+  expect(downloads).not.toMatch(/\b(?:drive|advance)\s*\(/);
   expect(downloads).toContain("bookImportStages(");
   expect(downloads).not.toContain("createJob(");
   expect(await Bun.file(path.join(src, "worker/imports.ts")).text()).toContain('advance({stage:"inspect",ports:bookImportStages(');

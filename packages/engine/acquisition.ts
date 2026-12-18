@@ -168,6 +168,42 @@ type Phase<R,D,S,I,V> =
 // arbitrary version. Claim and publication are engine-internal transitions.
 type Entry<R,D,S,I,V> = Exclude<Phase<R,D,S,I,V>,{stage:"publish"|"claim"|"observe"}>;
 
+// A family can describe the next acquisition or a checkpoint to resume.
+// The closure keeps each plan's associated types together without exposing
+// an untyped "run" hook. Programs are rebuilt from SQLite on every claim.
+const step = Symbol("acquisition");
+type Step = { [step](): Promise<unknown> };
+export type Program<T = "done"> = AsyncGenerator<Step,T,void>;
+
+export function discover<A,R,D,S,I,V>(ports: MediaAdapter<A,R,D,S,I,V>): Step {
+  return { [step]: () => acquire(ports) };
+}
+
+export function resume<D,S,I,V>(entry:Exclude<Entry<never,D,S,I,V>,{stage:"register"}>): Step {
+  return { [step]: () => advance<never,D,S,I,V>(entry) };
+}
+
+export async function drive<T>(program: Program<T>): Promise<T> {
+  let next = await program.next();
+  while (!next.done) {
+    try {
+      await next.value[step]();
+    } catch (error) {
+      next = await program.throw(error);
+      continue;
+    }
+    next = await program.next();
+  }
+  return next.value;
+}
+
+// Keep the lease until all sibling writers have stopped, even on failure.
+export async function* together<T>(programs: Program<T>[]): Program<PromiseSettledResult<T>[]> {
+  const results: PromiseSettledResult<T>[] = [];
+  yield { async [step]() { results.push(...await Promise.allSettled(programs.map(drive))); } };
+  return results;
+}
+
 export function advance<R,D,S,I,V>(entry:Entry<R,D,S,I,V>) {
   return execute<R,D,S,I,V>(entry);
 }

@@ -1,6 +1,6 @@
 import type { TvInspectionStore } from "./inspection";
 import { restoreDownload } from "../worker/attach-download";
-import { acquire, type Evidence, type Checkpoints } from "@podible/engine/acquisition";
+import { discover, type Program, type Evidence, type Checkpoints } from "@podible/engine/acquisition";
 import type { JobRow } from "../app-types";
 import { type WorkerContext } from "../worker/context";
 import { configuredTvServices, type TvServices } from "./runtime";
@@ -14,8 +14,8 @@ import { importStages } from "./acquisition-import";
 
 export { queueTvAcquisition, queueTvSeasons, tvAcquisitionBatch } from "./acquisition-input";
 
-export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvServices = ctx.tvServices ?? configuredTvServices(ctx.getSettings(), ctx.modelProvider, ctx.repo),
-  inspections?: TvInspectionStore): Promise<"done"> {
+export async function* planTv(ctx: WorkerContext, job: JobRow, services: TvServices = ctx.tvServices ?? configuredTvServices(ctx.getSettings(), ctx.modelProvider, ctx.repo),
+  inspections?: TvInspectionStore): Program {
   const run = await prepareTv(ctx, job, services, inspections);
   if (!run) return "done";
   if (run.snapshot.consumedSources) run.emit("sources-consumed", "retained", `Skipped ${run.snapshot.consumedSources} verified source(s): no unused playable members for missing requested episodes`);
@@ -79,7 +79,7 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
       },
     },
   };
-  return acquire({ ...stages, discovery, select, attach, exhausted, checkpoints,
+  yield discover({ ...stages, discovery, select, attach, exhausted, checkpoints,
     recovery: {
       transaction: decide => ctx.repo.transaction(decide),
       substitution: "allowed",
@@ -96,4 +96,5 @@ export async function acquireTv(ctx: WorkerContext, job: JobRow, services: TvSer
       },
     },
   });
+  return "done";
 }

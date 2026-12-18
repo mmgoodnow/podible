@@ -3,7 +3,7 @@ import type { MovieInspection } from "./acquisition-state";
 import { fingerprint } from "../media/ranking";
 import { restoreDownload } from "../worker/attach-download";
 import { capacityStop } from "../media/download-capacity";
-import { acquire, type Evidence, type Checkpoints } from "@podible/engine/acquisition";
+import { discover, type Program, type Evidence, type Checkpoints } from "@podible/engine/acquisition";
 import type { JobRow } from "../app-types";
 import { durableStep, type WorkerContext } from "../worker/context";
 import type { MovieServices } from "./operations";
@@ -16,12 +16,12 @@ import { importStages } from "./acquisition-import";
 
 export { movieRoots, movieConfigurationIdentity } from "./acquisition-input";
 
-export async function acquireMovie(
+export async function* planMovie(
   ctx: WorkerContext,
   job: JobRow,
   services: MovieServices,
   inspections?: InspectionProgress<MovieInspection>,
-): Promise<"done"> {
+): Program {
   const run = await prepareMovie(ctx, job, services);
   if (!run) return "done";
   const { repo, acquisition, target, configuration, active, pinned, current, emit, history } = run;
@@ -67,7 +67,7 @@ export async function acquireMovie(
     inspection: inspections?.resume ? saved : undefined,
   };
 
-  return acquire({
+  yield discover({
     ...stages,
     recovery: {
       transaction: decide => ctx.repo.transaction(decide),
@@ -102,4 +102,5 @@ export async function acquireMovie(
       return "done";
     },
   });
+  return "done";
 }

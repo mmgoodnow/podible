@@ -1,3 +1,4 @@
+import { drive, type Program } from "@podible/engine/acquisition";
 import type { JobRow } from "../app-types";
 import type { Transition } from "../db/operations";
 import type { MachineJob } from "../job-types";
@@ -21,7 +22,7 @@ export type AcquisitionAdapter = {
     pending(checkpoint:string):boolean;
   };
   settlement?(scope: Scope): RegistrationCheck;
-  run(scope: Scope, waits: AcquisitionWaits): Promise<"done" | "cancelled-by-recovery" | Transition | (() => Transition)>;
+  plan(scope: Scope, waits: AcquisitionWaits): Program<"done" | "cancelled-by-recovery" | Transition | (() => Transition)>;
 };
 
 // A part may fail before its coordinator has settled another client add.
@@ -59,7 +60,7 @@ export async function advanceAcquisition(ctx: WorkerContext, claim: JobClaim, ki
       }
       const pending = waitForOwner(scope,adapter);
       if (pending) return pending;
-      const turn = await acquisitionTurn(repo.operations,claim,waits => adapter.run(scope,waits));
+      const turn = await acquisitionTurn(repo.operations,claim,waits => drive(adapter.plan(scope,waits)));
       if (turn.parked) return turn.next;
       if (turn.result === "cancelled-by-recovery") {
         if (ctx.repo.operations.get(claim.id)?.status !== "cancelled")

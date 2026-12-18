@@ -1,4 +1,4 @@
-import { acquire, ReconciledRejection, RejectedRelease } from "@podible/engine/acquisition";
+import { discover, ReconciledRejection, RejectedRelease } from "@podible/engine/acquisition";
 import { downloadComplete, scheduleObservation } from "@podible/engine/observation";
 import { readPartSnapshot, submitParts } from "@podible/engine/parts";
 import { beginRetirementPass } from "@podible/engine/retirement";
@@ -79,7 +79,7 @@ export const itemAcquisition: AcquisitionAdapter = {
       },
     };
   },
-  async run({ctx,claim,job,active},waits) {
+  async *plan({ctx,claim,job,active},waits) {
     const { repo } = ctx;
     const { jobs,command,family,services } = authorize(ctx,job);
     if (command.action === "retire") return retire(jobs,command,services,active);
@@ -275,7 +275,7 @@ export const itemAcquisition: AcquisitionAdapter = {
         return chosen;
       },
     };
-    await acquire({
+    yield discover({
       ...adapter,
       discovery:{
         first:plan.position, end:plan.attempts.length, attempt:position => plan.attempts[position]!,

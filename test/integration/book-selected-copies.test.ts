@@ -10,7 +10,7 @@ import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { runSnatch, runSnatchGroup } from "../../src/library/service";
-import { processAcquireJob } from "../../src/worker/acquire";
+import { processAcquireJob } from "../fixtures/acquisition-plans";
 import { importReleaseFromPath } from "../../src/library/importer";
 import type { TorznabResult } from "../../src/library/torznab";
 import { selectedCopies } from "../../src/media/selected-copies";

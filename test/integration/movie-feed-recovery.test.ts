@@ -10,7 +10,7 @@ import {
   movieRequestView,
 } from "../../src/movies/service";
 import { releaseOfferFromResult, type ReleaseOffer } from "../../src/media/offers";
-import { acquireMovie } from "../../src/movies/acquisition";
+import { acquireMovie } from "../fixtures/acquisition-plans";
 import {
   createFixtureMovieServices,
   fixtureMovie,

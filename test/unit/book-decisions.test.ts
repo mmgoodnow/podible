@@ -8,7 +8,7 @@ import { decideBookRelease } from "../../src/media/decisions";
 import type { TorznabResult } from "../../src/library/torznab";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
-import { processAcquireJob } from "../../src/worker/acquire";
+import { processAcquireJob } from "../fixtures/acquisition-plans";
 import { selectWithIndexerRecovery } from "../../src/worker/indexer-search";
 
 const evidence = {

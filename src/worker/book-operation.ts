@@ -5,14 +5,14 @@ import type { MediaType, ReleaseRow } from "../app-types";
 import { IndexerSearchError } from "../media/indexer-errors";
 import { bookQualityAssessmentSchema } from "../library/quality";
 import { registrationCacheRef } from "../db/registration-cache";
-import { processAcquireJob } from "./acquire";
+import { planBook } from "./acquire";
 import { readBookChoices, restoreBookRanking, saveBookRanking } from "./book-selection";
 import { reviewedBooks } from "../media/book-ranking";
 import { rankingId } from "../media/ranking";
 import { requestedForJob } from "./book-demand";
 import { registrationOnly, retainedRegistration } from "../library/book-releases";
 import type { AcquisitionAdapter } from "./acquisition-operation";
-import { bookDownloadAction, DownloadNotWanted, initialDownloadProgress, processDownloadJob } from "./downloads";
+import { bookDownloadAction, DownloadNotWanted, initialDownloadProgress, planDownload } from "./downloads";
 import { bookTransfer, bookGroupReader, type BookTorrentBinding } from "../media/book-torrents";
 import { groupObservation } from "./transfer-group";
 import { inspectionProgress } from "./transfer-wait";
@@ -30,7 +30,6 @@ const offer = reviewedBooks.extend({
     baseline:z.string().length(64),
     admissionFormat: z.enum(["audio","ebook"]).optional(),
   }).optional(),
-  handedOff: z.number().int().nonnegative().optional(),
   approved: z.object({
     remainingChoices: z.string().length(64).optional(),
     position: z.number().int().nonnegative(),
@@ -58,7 +57,7 @@ export interface BookProgress {
 function readSelection(repo:Parameters<typeof restoreBookRanking>[0], jobId:number, media:MediaType,
   saved:z.infer<typeof stored> | undefined) {
   if (!saved || saved === "queued" || !("rankingId" in saved)) return saved;
-  const position = saved.approved?.position ?? saved.handedOff ?? 0;
+  const position = saved.approved?.position ?? 0;
   const plan = restoreBookRanking(repo,jobId,saved.rankingId,position);
   if (plan.decision.selections.some(group => group.parts.some(p => p.mediaType !== media)))
     throw new Error("Wrong format selected");
@@ -96,7 +95,7 @@ export const bookAcquisition: AcquisitionAdapter = {
     delete state[media];
     return pins.length > 1 ? {...check,remaining:z.json().parse(state)} : check;
   },
-  async run({ctx,claim,job,active}, waitsFor) {
+  async *plan({ctx,claim,job,active}, waitsFor) {
     const {repo} = ctx;
     const state = selection.parse(claim.state_json ? JSON.parse(claim.state_json) : { v: 1, book: job.book_id });
     if (state.book !== job.book_id || state.book !== JSON.parse(job.payload_json!).bookId)
@@ -124,11 +123,10 @@ export const bookAcquisition: AcquisitionAdapter = {
           group.parts.some(p => p.mediaType !== media))) throw new Error("Wrong format selected");
         repo.transaction(() => {
           const receipt = selected !== "queued" && selected.ranking ? pinned.parse({
-            rankingId:saveBookRanking(repo,job.id,selected.ranking.rules,selected.approved?.position ?? selected.handedOff ?? 0,
+            rankingId:saveBookRanking(repo,job.id,selected.ranking.rules,selected.approved?.position ?? 0,
               selected,selected.ranking.backup,selected.ranking.first),
             ...(selected.approved && {approved:selected.approved}),
             ...(selected.adding && {adding:selected.adding}),
-            ...(selected.handedOff !== undefined && {handedOff:selected.handedOff}),
           }) : selected;
           repo.operations.checkpoint(claim, z.json().parse({...state, [media]: receipt}), "select");
           state[media] = receipt;
@@ -136,7 +134,7 @@ export const bookAcquisition: AcquisitionAdapter = {
       },
     };
     try {
-      await processAcquireJob(ctx, job, progress);
+      yield* planBook(ctx, job, progress);
       for (const media of ["audio","ebook"] as const) {
         const plan = state[media];
         if (plan && plan !== "queued" && plan.adding) throw new Error("Unsettled book registration");
@@ -173,7 +171,7 @@ function inspectionReceipt(release:ReleaseRow, binding:z.infer<typeof inspection
   return {v:2 as const,release:release.id,hash:release.info_hash,binding};
 }
 
-function observeEdition({ctx,job,claim,active}:Parameters<AcquisitionAdapter["run"]>[0], release:ReleaseRow) {
+function observeEdition({ctx,job,claim,active}:Parameters<AcquisitionAdapter["plan"]>[0], release:ReleaseRow) {
   const {repo} = ctx;
   if (!repo.bookChoice(job) || bookDownloadAction(repo,job,release) !== "keep") return;
   const owner = bookTransfer(repo,release);
@@ -215,7 +213,7 @@ function observeEdition({ctx,job,claim,active}:Parameters<AcquisitionAdapter["ru
 export const bookDownload: AcquisitionAdapter = {
   failure: (ctx,claim,error) => operationFailure(error,
     ctx.repo.operations.get(claim.id)?.stage === "inspect" ? "import-failed" : "book-transfer-failed"),
-  async run(scope, {transferWait}) {
+  async *plan(scope, {transferWait}) {
     const {ctx,claim,job,active} = scope;
     const {repo} = ctx;
     const release = job.release_id && repo.bookReleases.get(job.release_id);
@@ -238,7 +236,7 @@ export const bookDownload: AcquisitionAdapter = {
     const action = () => bookDownloadAction(repo,job,release);
     try {
       let cancelled = false;
-      await processDownloadJob({...ctx,transferWait},job,{
+      yield* planDownload({...ctx,transferWait},job,{
         inspecting,
         observe: inspecting || committed() ? undefined : observeEdition(scope,release),
         inspect(observed) {

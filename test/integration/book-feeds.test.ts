@@ -31,9 +31,9 @@ import {
   matchBookFeed,
   type BookFeedContext,
 } from "../../src/worker/book-feeds";
-import { processAcquireJob } from "../../src/worker/acquire";
+import { processAcquireJob } from "../fixtures/acquisition-plans";
 import { finalizeBookUpgrade } from "../../src/library/quality-state";
-import { processDownloadJob } from "../../src/worker/downloads";
+import { processDownloadJob } from "../fixtures/acquisition-plans";
 import { testWorker } from "../fixtures/native-worker";
 import { ProwlarrDiscovery } from "../../src/media/prowlarr";
 
