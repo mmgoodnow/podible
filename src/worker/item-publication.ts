@@ -47,9 +47,9 @@ export function publicationSnapshot(repo:BooksRepo, writer:number, acquisition:s
 // The staged version is the durable intent. Only the publisher can say
 // which writes took effect before a crash; its search index can lag both ways.
 export async function reconcilePublication(repo: BooksRepo, writer:number, command: ItemCommand, services: ItemServices,
-  claim: JobClaim, active: () => void, wait: PublicationWait) {
+  claim: JobClaim, active: () => void, wait: PublicationWait, position?:(itemId:string)=>number) {
   const jobs = repo.itemJobs;
-  const scope = jobs.scope(command,"reconcile");
+  const scope = jobs.scope(command,"reconcile",position);
   const receipt = publication.parse(wait.pending ?? JSON.parse(claim.state_json ?? "null"));
   const versionId = "version:" + command.id;
   const items = Object.freeze(scope.items.map(item => item.id));
@@ -67,7 +67,7 @@ export async function reconcilePublication(repo: BooksRepo, writer:number, comma
   const recheck = {to:"ready",stage:"verify",state:receipt} as const;
   const demandChanged = () => {
     active();
-    const current = jobs.scope(command,"reconcile");
+    const current = jobs.scope(command,"reconcile",position);
     checkBaseline(current,compared);
     jobs.store.assertStaged(command.id,versionId);
     return current.items.some(item => item.wanted !== wanted.has(item.id));

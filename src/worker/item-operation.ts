@@ -60,12 +60,12 @@ function authorize({repo,itemServices:services}: WorkerContext, job: JobRow) {
 export const itemAcquisition: AcquisitionAdapter = {
   failure:"item-lifecycle-failed",
   settlement({ctx,claim,job,active}) {
-    const { jobs, command, services } = authorize(ctx,job);
+    const { jobs, command, services, family } = authorize(ctx,job);
     // New demand may already have published a replacement. The old call still needs an answer.
     const validate = () => {
       active();
       jobs.assertJob(job.id,command);
-      const scope = jobs.scope(command,"settle-add");
+      const scope = jobs.scope(command,"settle-add",family.position);
       const plan = restorePlan(ctx.repo,jobs,command,scope,claim,job.id);
       return choiceParts(plan.attempts[plan.position]!)[plan.part ?? 0]!.transfer;
     };
@@ -84,8 +84,8 @@ export const itemAcquisition: AcquisitionAdapter = {
     const { jobs,command,family,services } = authorize(ctx,job);
     if (command.action === "retire") return retire(jobs,command,services,active);
     if (claim.stage === "verify" || claim.stage === verificationStage)
-      return reconcilePublication(repo,job.id,command,services,claim,active,waits.publicationWait);
-    const scope = jobs.scope(command);
+      return reconcilePublication(repo,job.id,command,services,claim,active,waits.publicationWait,family.position);
+    const scope = jobs.scope(command,"acquire",family.position);
     const items = scope.items.map(item => item.id);
     const store = jobs.store;
     const acquisitionId = command.id, versionId = "version:" + acquisitionId;
@@ -98,7 +98,7 @@ export const itemAcquisition: AcquisitionAdapter = {
       ? {stage:claim.stage,state_json:JSON.stringify(transferAttachment(claim))} : claim;
     const plan = await selectionPlan(repo,jobs,command,scope,family,services,cursor,job.id);
     assertActive();
-    const checkCurrent = () => checkBaseline(jobs.scope(command),plan.baseline);
+    const checkCurrent = () => checkBaseline(jobs.scope(command,"acquire",family.position),plan.baseline);
     checkCurrent();
     let state = plan.rankingId ? {v:3,rankingId:plan.rankingId} : plan;
     const decision = (choice: Selection, rejected?: ItemRejection) => {

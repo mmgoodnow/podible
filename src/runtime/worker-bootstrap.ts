@@ -28,6 +28,7 @@ async function startupMaintenance(repo: BooksRepo, stopping: () => boolean) {
 
 /** Local fixture hooks are functions loaded inside the worker, not serialized job executors. */
 export async function bootBackgroundWorker(options: {
+  itemServices?: import("../media/item-family").ItemServices;
   startupMaintenance?: boolean;
   execution?: Parameters<typeof createOperationRuntime>[3];
 } = {}): Promise<void> {
@@ -50,7 +51,7 @@ export async function bootBackgroundWorker(options: {
     const repo = new BooksRepo(db);
     bindProbeCache(repo);
     repo.ensureSettings();
-    const context = { repo, recentWorkMatches: new RecentWorkMatches(), getSettings: () => repo.getSettings(), shouldStop: () => stopping,
+    const context = { repo, itemServices:options.itemServices, recentWorkMatches: new RecentWorkMatches(), getSettings: () => repo.getSettings(), shouldStop: () => stopping,
       downloadNetworkAvailable: downloadNetworkProbe(),
       onAcquisitionChange: () => {
         acquisitionUpdate ??= setTimeout(() => {

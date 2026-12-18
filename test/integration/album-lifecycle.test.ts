@@ -2,7 +2,7 @@ import { RegistrationJournal } from "@podible/lifecycle/registration";
 import { configureDelivery, drainDeliveries, addressFor } from "../fixtures/notifications";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { hashSessionToken } from "../../src/auth";
@@ -10,130 +10,20 @@ import { openDatabase } from "../../src/db";
 import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { convertApplication } from "../fixtures/cutover/application";
 import { createPodibleFetchHandler } from "../../src/http";
-import type { Coverage, ItemServices, Registration, Selection } from "../../src/media/item-family";
+import type { Coverage } from "../../src/media/item-family";
 import { BooksRepo } from "../../src/repo";
 import { mutexDiagnostics } from "../../src/runtime/keyed-mutex";
 import { LostLease } from "../../src/runtime/lease";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 
-const album = { family: "album", catalogId: "live-set" };
-const workId = "album:live-set";
-const tracks = ["opening", "encore"].map(name => ({
-  id: `${workId}:track:${name}`, format: "album-track", policyKey: "lossless",
-}));
-const itemIds = tracks.map(track => track.id).sort();
-const day = 86_400;
-
-function offer(name: string): Selection {
-  return {
-    release: { id: `release:${name}`, provider: "fixture", externalId: name },
-    transfer: { id: `transfer:${name}`, clientId: "fixture", nativeId: name },
-  };
-}
-
-function albumClients(root: string) {
-  const disc = (name: string) => ({ id: `disc:${name}`, path: join(root, name + ".flac"), sizeBytes: 4096 });
-  const records = new Map<string, Registration>();
-  const registrations: string[] = [];
-  const published = new Map<string, Coverage>();
-  const observations: string[] = [];
-  const removals: string[] = [];
-  const state = { interrupt: false, missingEncore: false, mirror: "mirror-a", wrongDisc: false, seedSeconds: 30 * day - 1, online:true };
-  const services: ItemServices = {
-    families: [{
-      family: album.family,
-      async resolve(catalogId) {
-        expect(catalogId).toBe(album.catalogId);
-        return { workId, items: tracks };
-      },
-      rank(scope, offers) {
-        const wanted = { initial: "original", upgrade: "remaster", reuse: state.mirror }[scope.action];
-        return offers.filter(candidate => candidate.release.externalId === wanted);
-      },
-      assess(item, choice, evidence) {
-        const original = item.files[0]?.id === "disc:original";
-        const remaster = evidence.phase === "release" ? choice.release.externalId === "remaster"
-          : evidence.files[0]?.id === "disc:remaster";
-        return { eligibility: "eligible", improvement: original && remaster ? "better" : "unknown" };
-      },
-      coverage(scope, files) {
-        // Both cue points are on the same continuous recording.
-        expect(files).toHaveLength(1);
-        return scope.items.map(item => ({ itemId: item.id, fileIds: [files[0]!.id] }));
-      },
-    }],
-    async discover() {
-      return ["unrelated", "original", "remaster", "mirror-a", "mirror-b"].map(offer);
-    },
-    async observeGroup(transfers) {
-      return transfers.map(transfer => {
-        observations.push(transfer.nativeId);
-        const row = records.get(transfer.id);
-        return row ? structuredClone({...row,seedSeconds:state.seedSeconds}) : null;
-      });
-    },
-    async observe(transfer) {
-      observations.push(transfer.nativeId);
-      const record = records.get(transfer.id);
-      if (!record) return null;
-      const files = record.seedOnly && state.wrongDisc ? [disc("original")] : record.files;
-      return { ...record, files, seedSeconds: state.seedSeconds };
-    },
-    async register({ transfer }, intent) {
-      const name = transfer.nativeId;
-      registrations.push(name);
-      const seedOnly = intent.mode === "seed-only";
-      expect(seedOnly).toBe(name.startsWith("mirror-"));
-      const files = intent.mode === "seed-only" ? [...intent.files] : [disc(name)];
-      if (seedOnly) {
-        expect(files).toEqual([disc("remaster")]);
-      } else {
-        writeFileSync(files[0]!.path, Buffer.alloc(4096, name));
-      }
-      records.set(transfer.id, { transfer, owned: true, complete: true, seedOnly, files, seedSeconds: state.seedSeconds,
-        state:"seeding", bytesDone:0, downloadBytesPerSecond:0, observedAt:new Date().toISOString(),
-        registrationDigest:"a".repeat(64), trackerSetDigest:"b".repeat(64), announcedAt:[100] });
-      if (state.interrupt) {
-        state.interrupt = false;
-        throw new Error("Lost register response");
-      }
-    },
-    async publish(version, coverage) {
-      const prior = published.get(version) ?? [];
-      expect(coverage.some(row => prior.some(old => old.itemId === row.itemId))).toBe(false);
-      published.set(version, [...prior,...structuredClone(coverage)]);
-    },
-    async submitted(version, ids) {
-      return ids.filter(id => published.get(version)?.some(row => row.itemId === id));
-    },
-    async retract(version, ids) {
-      const keep = published.get(version)?.filter(row => !ids.includes(row.itemId));
-      if (keep?.length) published.set(version,keep);
-      else published.delete(version);
-    },
-    async verify(version, coverage) {
-      const visible = published.get(version);
-      if (!visible) return [];
-      return coverage.filter(entry => visible.some(old => old.itemId === entry.itemId))
-        .map(entry => entry.itemId).filter(id => !state.missingEncore || !id.endsWith(":encore"));
-    },
-    async removeRecord(transfer, operationId, beforeSend) {
-      expect(operationId).toEqual(expect.any(String));
-      const live = records.get(transfer.id)!;
-      if (!beforeSend({...live,seedSeconds:state.seedSeconds})) return;
-      removals.push(transfer.nativeId);
-      expect(records.delete(transfer.id)).toBe(true);
-    },
-  };
-  return { services, state, disc, records, registrations, published, observations, removals };
-}
+import { album, albumClients, workId, tracks, itemIds, day, offer } from "../fixtures/album";
 
 type Result = { requestId: string; jobId: number | null };
 
 function host(db: Database, {services,state}: ReturnType<typeof albumClients>) {
   expect(db.query("PRAGMA foreign_keys").values()).toEqual([[1]]);
   const repo = new BooksRepo(db);
-  const handler = createPodibleFetchHandler(repo, Date.now(), null, { itemFamilies: services.families });
+  const handler = createPodibleFetchHandler(repo, Date.now(), null, { itemServices: services });
   const tick = operationDispatcher({ repo, getSettings: () => repo.ensureSettings(), itemServices: services,
     downloadNetworkAvailable:async () => state.online });
 

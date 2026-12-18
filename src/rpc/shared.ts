@@ -41,7 +41,7 @@ export type RpcFailure = {
 export type RpcAuthLevel = "public" | "user" | "admin";
 
 export type RpcContext = {
-  itemFamilies?: readonly import("../media/item-family").ItemFamily[];
+  itemServices?: Pick<import("../media/item-family").ItemServices,"families">;
   acquisitionEvents?: import("../runtime/acquisition-events").AcquisitionEvents;
   acquisitionTransmission?: import("./admin-torrents").AdminTransmissionReader;
   bookTorrentClient?: import("../media/torrent-client").TorrentClient;

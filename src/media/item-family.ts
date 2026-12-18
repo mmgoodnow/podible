@@ -39,6 +39,8 @@ export type ItemScope = {
 /** Family code interprets catalog and release facts, never jobs or database state. */
 export type ItemFamily = {
   family: string;
+  /** Stable catalog position within a work, independent of request or file order. */
+  position?(itemId:string):number;
   resolve(catalogId: string): Promise<Work>;
   rank(scope: ItemScope, offers: readonly Selection[]): readonly (Selection | readonly Selection[])[];
   assess(item: ItemScope["items"][number], choice: ReleaseChoice, evidence:

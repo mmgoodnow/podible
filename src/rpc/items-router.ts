@@ -10,7 +10,7 @@ function change(action: "upgrade" | "reuse" | "withdraw", summary: string) {
       const jobs = ctx.repo.itemJobs;
       const user = ctx.session!.user_id;
       const { workId } = jobs.owned(requestId,user);
-      familyFor(ctx.itemFamilies,jobs.family(workId));
+      familyFor(ctx.itemServices?.families,jobs.family(workId));
       return jobs.change(requestId,user,action);
     },
   });
@@ -22,7 +22,7 @@ export const itemsRouter = defineRouter({
     paramsSchema: z.strictObject({ family:z.string().min(1).max(64), catalogId:z.string().min(1).max(512) }),
     resultSchema,
     async handler(ctx,{ family,catalogId }) {
-      const adapter = familyFor(ctx.itemFamilies,family);
+      const adapter = familyFor(ctx.itemServices?.families,family);
       const work = catalogWork.parse(await adapter.resolve(catalogId));
       return ctx.repo.itemJobs.request(ctx.session!.user_id,family,work);
     },

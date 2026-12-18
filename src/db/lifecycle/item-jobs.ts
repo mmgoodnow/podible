@@ -194,7 +194,8 @@ export class ItemJobs {
       parts.map(({release,transfer}) => ({release:release.id,transfer:transfer.id})),through);
   }
 
-  scope({ id, workId, action }: ItemCommand, phase: "acquire" | "reconcile" | "settle-add" = "acquire"): ItemScope {
+  scope({ id, workId, action }: ItemCommand, phase: "acquire" | "reconcile" | "settle-add" = "acquire",
+    position?:(itemId:string)=>number): ItemScope {
     const settling = phase === "settle-add";
     if (settling && this.db.query("SELECT 1 FROM lifecycle_versions WHERE acquisition_id=?").get(id))
       throw new Error("Cannot settle registration after staging");
@@ -218,6 +219,13 @@ export class ItemJobs {
       return { id,format,policyKey,wanted:claims > 0 && !evicted,active,files };
     });
     if (phase === "acquire" && !members.some(item => item.wanted)) throw new Error("Item demand changed");
+    if (position) {
+      const ordered = members.map(item=>({item,index:position(item.id)}));
+      if (ordered.some(row=>!Number.isSafeInteger(row.index) || row.index<0) ||
+          new Set(ordered.map(row=>row.index)).size!==ordered.length)
+        throw new Error("Invalid catalog order");
+      return {workId,action,items:ordered.sort((a,b)=>a.index-b.index).map(row=>row.item)};
+    }
     return { workId,action,items: members };
   }
 }

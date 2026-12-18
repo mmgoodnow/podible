@@ -36,7 +36,7 @@ export function createPodibleFetchHandler(
   startTime: number,
   buildInfo: BuildInfo | null = BUILD_INFO,
   dependencies: {
-    itemFamilies?: readonly import("./media/item-family").ItemFamily[];
+    itemServices?: Pick<import("./media/item-family").ItemServices,"families">;
     movieServices?: import("./movies/operations").MovieServices;
     bookTorrentClient?: import("./media/torrent-client").TorrentClient;
     metricsTokenDigestPath?: string;

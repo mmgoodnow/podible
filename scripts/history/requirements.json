@@ -152,14 +152,14 @@
     "id": "F06",
     "title": "Add a test-only family",
     "requirement": "Test extensibility with a fictional album fixture only. Test ordered tracks, a shared file and a missing track through the usual server and worker. Ship no music catalog, player, workflow or album-specific application logic.",
-    "remaining": "Run the album through the same production composition as existing families without a separate runner.",
+    "remaining": "",
     "checks": [
       "integration/album-lifecycle.test.ts#partial disc coverage is rejected before staging or publication and can be retried",
       "integration/album-lifecycle.test.ts#multipart album reconciles the second add after restart and retires only its exact file origins",
       "integration/album-lifecycle.test.ts#listeners share a disc through restart, verified upgrade, seed-only reuse and record-only retirement (fresh)",
       "integration/album-lifecycle.test.ts#listeners share a disc through restart, verified upgrade, seed-only reuse and record-only retirement (converted)"
     ],
-    "proof": []
+    "proof": ["acceptance/composition.test.ts#HTTP and the background worker hold an incomplete disc then publish both tracks in catalog order"]
   },
   {
     "id": "S01",
