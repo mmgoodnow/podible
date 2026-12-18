@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { indexerDiscoveryStatus, indexerSources } from "../../src/media/indexer-discovery";
+import { indexerDiscoveryStatus, sourceInventory } from "../../src/media/indexer-discovery";
 import { defaultSettings } from "../../src/settings";
 
 test("summarizes discovered indexers and identifies manual aliases by endpoint, not name", async () => {
@@ -31,10 +31,10 @@ test("search and feed resolution union discovered and direct sources by endpoint
     prowlarr: { url: "https://prowlarr.invalid/base", apiKey: "discovered" },
     torznab: [duplicate, direct, invalid],
   });
-  const discover: Parameters<typeof indexerSources>[3] = async (_settings, media, mode) =>
+  const discover: Parameters<typeof sourceInventory>[3] = async (_settings, media, mode) =>
     media === "audio" && mode === "rss" ? [] : [discovered];
-  expect(await indexerSources(settings, "movie", "search", discover)).toEqual([discovered, direct, invalid]);
-  expect(await indexerSources(settings, "tv", "rss", discover)).toEqual([discovered, direct, invalid]);
-  expect(await indexerSources(settings, "audio", "rss", discover)).toEqual([duplicate, direct, invalid]);
-  expect(await indexerSources(defaultSettings({ torznab: [direct] }), "ebook", "search", discover)).toEqual([direct]);
+  expect((await sourceInventory(settings, "movie", "search", discover)).sources).toEqual([discovered, direct, invalid]);
+  expect((await sourceInventory(settings, "tv", "rss", discover)).sources).toEqual([discovered, direct, invalid]);
+  expect((await sourceInventory(settings, "audio", "rss", discover)).sources).toEqual([duplicate, direct, invalid]);
+  expect((await sourceInventory(defaultSettings({ torznab: [direct] }), "ebook", "search", discover)).sources).toEqual([direct]);
 });

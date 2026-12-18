@@ -7,9 +7,8 @@ import { registerBookDownload, type BookTorrentBinding } from "../media/book-tor
 import type { TorrentClient } from "../media/torrent-client";
 import { getOrFetchCachedTorrentBytes } from "../media/torrent-cache";
 import { normalizeInfoHash } from "../media/torrent";
-import { searchTorznabBatch } from "./torznab";
-import { bookIndexerSources } from "./indexer-discovery";
-import { IndexerError, IndexerSearchError } from "../media/indexer-errors";
+import { searchInventory } from "../media/indexer-discovery";
+import { IndexerSearchError } from "../media/indexer-errors";
 import { inferLanguageFromReleaseTitles, normalizeLanguageCode } from "@podible/policy/language";
 import type { IndexerSearchBatch, TorznabResult } from "./torznab";
 import type { AppSettings, JobRow, MediaType, ReleaseRow } from "../app-types";
@@ -325,15 +324,8 @@ export async function runSearch(settings: AppSettings, request: SearchRequest) {
 }
 
 export async function runSearchBatch(settings: AppSettings, request: SearchRequest, options?: import("../media/indexer-gateway").SearchOptions): Promise<IndexerSearchBatch> {
-  let sources;
-  try {
-    sources = await bookIndexerSources(settings, request.media);
-  } catch (error) {
-    if (!(error instanceof IndexerError)) throw error;
-    return { results: [], failures: [error.failure] };
-  }
-  const batch = await searchTorznabBatch(sources, request.query, request.media, options);
-  return { ...batch, results: rankSearchResults(request.query, request.media, batch.results).map((entry) => entry.result) };
+  const {results,failures} = await searchInventory(settings, request.media, request.query, options);
+  return { failures, results: rankSearchResults(request.query, request.media, results).map((entry) => entry.result) };
 }
 
 function snatchOffer(request: SnatchRequest, selected?: TorznabResult) {

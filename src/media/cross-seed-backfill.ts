@@ -4,7 +4,7 @@ import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import { matchRetainedItem, type ReuseMatching } from "./reuse-matching";
 import { canReuse } from "./reuse-policy";
-import { indexerSources } from "./indexer-discovery";
+import { sourceInventory } from "./indexer-discovery";
 import { indexerGateway, type IndexerGateway, type IndexerMedia, type SearchResult } from "./indexer-gateway";
 import { IndexerError, indexerFailure } from "./indexer-errors";
 import type { DiscoveredIndexer } from "./prowlarr";
@@ -163,7 +163,9 @@ export async function prepareBackfill(ctx: ReuseMatching, id: string, active: ()
 export async function providerRound(ctx: ReuseMatching, state: Summary, inventory: Snapshot,
   generation: number | null, round: number, active: () => void, adapters: CrossSeedBackfillAdapters, now = Date.now) {
   const id = state.requestId;
-  const sourceList = adapters.sources ?? ((media: IndexerMedia) => indexerSources(ctx.getSettings(), media, "search"));
+  const sourceList = async (media: IndexerMedia) => adapters.sources
+    ? {sources:await adapters.sources(media),failure:null}
+    : sourceInventory(ctx.getSettings(),media);
   const gateway = adapters.gateway ?? indexerGateway;
   const waits: number[] = [];
   const providers: Partial<Record<IndexerMedia, Provider[]>> = {};
@@ -176,8 +178,9 @@ export async function providerRound(ctx: ReuseMatching, state: Summary, inventor
         cached.failure?.retryAt === null && cached.generation === generation && cached.round >= round)) return cached;
       let result: Discovery;
       try {
-        const sources = [...new Map((await sourceList(media)).map(source => [feedIdentity(source, media), { key: feedIdentity(source, media), provider: safeName(source.name) }])).values()];
-        result = { generation, round, sources, failure: sources.length ? null : indexerFailure(`No configured ${media} indexers`, 400, null) };
+        const inventory = await sourceList(media);
+        const sources = [...new Map(inventory.sources.map(source => [feedIdentity(source, media), { key: feedIdentity(source, media), provider: safeName(source.name) }])).values()];
+        result = { generation, round, sources, failure: inventory.failure ?? (sources.length ? null : indexerFailure(`No configured ${media} indexers`, 400, null)) };
       } catch (error) {
         if (isExecutionInterruption(error)) throw error;
         result = { generation, round, sources: [], failure: error instanceof IndexerError ? error.failure : indexerFailure("Indexer discovery", null, now() + 60_000) };
@@ -185,15 +188,18 @@ export async function providerRound(ctx: ReuseMatching, state: Summary, inventor
       active(); ctx.repo.setJsonState(cacheKey, result); return result;
     }
     const discovered = await discover();
-    if (!discovered.failure) providers[media] = discovered.sources;
-    else if (discovered.failure.retryAt !== null) waits.push(discovered.failure.retryAt);
+    providers[media] = discovered.sources;
+    if (discovered.failure?.retryAt != null) waits.push(discovered.failure.retryAt);
     active();
     for (const [index, target] of inventory.targets.entries()) if (target.scope.media === media) updateTarget(ctx.repo, id, index, progress => {
-      if (discovered.failure) progress.providers = [{ key: `discovery:${media}`, provider: discovered.failure.provider,
+      progress.providers = progress.providers.filter(p => !p.key.startsWith("discovery:"));
+      for (const provider of discovered.sources) {
+        if (!progress.providers.some(p => p.key === provider.key))
+          progress.providers.push({ ...provider, status: "pending", queued: 0, skipped: 0, error: null, retryAt: null });
+      }
+      if (discovered.failure) progress.providers.push({ key: `discovery:${media}`, provider: discovered.failure.provider,
         status: discovered.failure.retryAt === null ? "error" : "waiting", queued: 0, skipped: 0,
-        error: discovered.failure.message, retryAt: discovered.failure.retryAt }];
-      else if (progress.providers.every(provider => provider.key.startsWith("discovery:")))
-        progress.providers = discovered.sources.map(provider => ({ ...provider, status: "pending", queued: 0, skipped: 0, error: null, retryAt: null }));
+        error: discovered.failure.message, retryAt: discovered.failure.retryAt });
     }, step + ":record");
   }
   for (const [index, target] of inventory.targets.entries()) for (const provider of providers[target.scope.media] ?? []) {
@@ -227,7 +233,7 @@ export async function providerRound(ctx: ReuseMatching, state: Summary, inventor
       };
       let batch: Awaited<ReturnType<IndexerGateway["search"]>>;
       try {
-        const source = (await sourceList(target.scope.media)).find(source => feedIdentity(source, target.scope.media) === provider.key);
+        const source = (await sourceList(target.scope.media)).sources.find(source => feedIdentity(source, target.scope.media) === provider.key);
         if (!source) return remember([], indexerFailure(provider.provider, 400, null));
         active();
         const plan = await planIndexerQuery(ctx.getSettings(), evidence, ctx.modelProvider);

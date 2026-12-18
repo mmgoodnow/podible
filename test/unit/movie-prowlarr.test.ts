@@ -1,6 +1,8 @@
 import { expect, spyOn, test } from "bun:test";
 import { ProwlarrDiscovery } from "../../src/media/prowlarr";
-import { DiscoveredMovieIndexers, MovieIndexers } from "../../src/movies/indexers";
+import { movieSearch } from "../fixtures/movie-search";
+import { searchInventory } from "../../src/media/indexer-discovery";
+import { defaultSettings } from "../../src/settings";
 import { ReleaseIndexerError } from "../../src/media/offers";
 import { fixtureMovie } from "../fixtures/movie-services";
 
@@ -88,7 +90,7 @@ test("Prowlarr discovery refreshes membership/health and a partial search retrie
     );
   }) as typeof fetch;
   const discovery = new ProwlarrDiscovery(settings, fetcher);
-  const movies = new DiscoveredMovieIndexers(discovery, fetcher);
+  const movies = movieSearch(() => discovery.sources("movie"), fetcher);
   try {
     const partial = await movies.search(fixtureMovie);
     expect(partial.offers).toHaveLength(0);
@@ -112,7 +114,7 @@ test("partial search cache expires at provider retry time rather than retaining 
   const clock = spyOn(Date, "now").mockImplementation(() => now);
   let blocked = true;
   let calls = 0;
-  const movies = new MovieIndexers(
+  const movies = movieSearch(
     [
       { name: "empty", baseUrl: "https://indexer.invalid/1/api" },
       { name: "retry", baseUrl: "https://indexer.invalid/2/api" },
@@ -141,7 +143,7 @@ test("partial search cache expires at provider retry time rather than retaining 
 
 test("all deferred providers, discovery outages and discovery health failures are retryable, never no-results", async () => {
   let searches = 0;
-  const movies = new MovieIndexers(
+  const movies = movieSearch(
     [1, 2].map((id) => ({
       name: `provider-${id}`,
       baseUrl: `https://indexer.invalid/${id}/api`,
@@ -157,18 +159,20 @@ test("all deferred providers, discovery outages and discovery health failures ar
   );
   expect(searches).toBe(0);
   for (const endpoint of ["indexer", "indexerstatus"]) {
-    const discovery = new ProwlarrDiscovery(settings, (async (input) => {
+    const network = spyOn(globalThis,"fetch").mockImplementation((async (input) => {
       if (String(input).endsWith(`/${endpoint}`))
         throw new Error("https://private-key@upstream.invalid");
       return Response.json([indexer(1, 2000)]);
     }) as typeof fetch);
-    const dynamic = new DiscoveredMovieIndexers(discovery);
-    await expect(dynamic.search(fixtureMovie)).rejects.toThrow(
-      "temporarily unavailable",
-    );
-    await expect(dynamic.search(fixtureMovie)).rejects.not.toThrow(
-      "private-key",
-    );
+    try {
+      const config = defaultSettings({prowlarr:{...settings,url:settings.url+"/"+endpoint}});
+      const batch = await searchInventory(config,"movie",fixtureMovie.title);
+      expect(batch.failures[0]?.kind).toBe("unavailable");
+      expect(batch.failures[0]?.message).toContain("temporarily unavailable");
+      expect(JSON.stringify(batch)).not.toContain("private-key");
+    } finally {
+      network.mockRestore();
+    }
   }
 });
 

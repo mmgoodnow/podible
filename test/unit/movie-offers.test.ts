@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
-import { MovieIndexers } from "../../src/movies/indexers";
+import { movieSearch } from "../fixtures/movie-search";
 import { fixtureMovie } from "../fixtures/movie-services";
 test("movie searches coalesce, retain unknown release titles, and never treat upstream errors as empty results", async () => {
   let calls = 0;
-  const indexers = new MovieIndexers(
+  const indexers = movieSearch(
     [
       {
         name: "test",
@@ -26,7 +26,7 @@ test("movie searches coalesce, retain unknown release titles, and never treat up
   expect(a).toEqual(b);
   expect(a.offers).toHaveLength(1);
   expect(calls).toBe(1);
-  const invalid = new MovieIndexers(
+  const invalid = movieSearch(
     [{ name: "bad", baseUrl: "https://indexer.invalid" }],
     async () => new Response("<html>unavailable</html>"),
   );
@@ -36,7 +36,7 @@ test("movie searches coalesce, retain unknown release titles, and never treat up
 });
 test("indexer 429 backoff survives the next search and does not expose provider credentials", async () => {
   let calls = 0;
-  const indexers = new MovieIndexers(
+  const indexers = movieSearch(
     [{ name: "limited", baseUrl: "https://indexer.invalid/private-key" }],
     async () => {
       calls++;

@@ -1884,13 +1884,14 @@ describe("json-rpc handler", () => {
   });
 
   test("agent.search.plan returns deterministic planning payload", async () => {
+    using empty = Bun.serve({hostname:"127.0.0.1",port:0,fetch:() => new Response("<rss><channel/></rss>")});
     const db = new Database(":memory:");
     initializeApplication(db);
     const repo = new BooksRepo(db);
     repo.updateSettings(
       defaultSettings({
         auth: { mode: "plex" },
-        torznab: [],
+        torznab: [{name:"Empty",baseUrl:empty.url.origin}],
       })
     );
 

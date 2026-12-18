@@ -9,7 +9,7 @@ import { createPodibleFetchHandler } from "../../src/http";
 import { testWorker } from "../fixtures/native-worker";
 import { RtorrentAdapter } from "../../src/media/rtorrent-client";
 import { hashSessionToken } from "../../src/auth";
-import { MovieIndexers } from "../../src/movies/indexers";
+import { searchMovieReleases } from "../../src/movies/runtime";
 import { fetchReleaseMetainfo } from "../../src/media/offers";
 import { probeVideo } from "@podible/video/probe";
 import {
@@ -190,7 +190,6 @@ settings.torznab = [
   },
 ];
 repo.updateSettings(settings);
-const indexes = new MovieIndexers(settings.torznab);
 const probeHashes = new Set([
   createHash("sha256").update(lowerBytes).digest("hex"),
   createHash("sha256").update(higherBytes).digest("hex"),
@@ -210,10 +209,8 @@ const services: MovieServices = {
     },
   },
   search: (target, query) =>
-    indexes.search(
-      target,
-      query ?? (upgrade ? `${target.title} ${target.year} Upgrade` : undefined),
-    ),
+    searchMovieReleases(repo, settings, target,
+      query ?? `${target.title} ${target.year}${upgrade ? " Upgrade" : ""}`),
   decider: {
     select: async ({ offers, policy, current }) => {
       const ranked = offers

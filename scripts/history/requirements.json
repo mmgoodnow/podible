@@ -160,13 +160,13 @@
     "id": "S01",
     "title": "Search eligible sources",
     "requirement": "Search all eligible configured sources, deduplicating manual and discovered endpoints. A broken source must not hide good results from another. Distinguish temporarily unavailable, disallowed and genuinely empty.",
-    "remaining": "Combine direct and discovered endpoints without duplicate calls; distinguish disabled, offline and empty.",
+    "remaining": "",
     "checks": [
       "unit/movie-prowlarr.test.ts#Prowlarr discovers configured enabled searchable torrents by category without discarding temporarily disabled sources",
       "integration/cross-seed-backfill.test.ts#SQLite restart preserves provider cooldown progress, isolates failures and retries only failed searches",
       "integration/indexer-search-execution.test.ts#only-provider downtime queues both media with one upstream request, and remains cancellable"
     ],
-    "proof": []
+    "proof": ["acceptance/discovery.test.ts#One search combines eligible endpoints and separates outages from disabled and empty sources"]
   },
   {
     "id": "S02",

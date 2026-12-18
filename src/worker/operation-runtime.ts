@@ -9,7 +9,7 @@ import { observeRetentionDisk } from "../media/retention-filesystem";
 // runWorker owns periodic enqueue, notification delivery and transfer samples.
 // This runtime owns only application jobs. It never opens a replay journal.
 export function createOperationRuntime(ctx: WorkerContext, directory?: string, plexEventFetcher?: typeof fetch,
-  options: Pick<NonNullable<Parameters<typeof operationDispatcher>[1]>, "leaseMs" | "stallMs" | "processJob" | "chapterDeps" | "backfill"> = {}) {
+  options: Pick<NonNullable<Parameters<typeof operationDispatcher>[1]>, "leaseMs" | "stallMs" | "processJob" | "chapterDeps" | "backfill" | "observeDisk"> = {}) {
   let stopping = false;
   const plex = watchPlexCompletions(async (source, prefix) => {
     if (!stopping) ctx.repo.operations.signalPublications(source, prefix);

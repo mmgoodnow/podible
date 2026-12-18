@@ -13,7 +13,7 @@ import type { Movie, CatalogMovie } from "../src/movies/types";
 import type { MovieRequestView } from "../src/movies/contracts";
 import type { VideoQualityPolicy, VideoFacts, QualityEvaluation } from "@podible/video/quality";
 import type { MovieCatalog } from "../src/movies/catalog";
-import type { MovieIndexers } from "../src/movies/indexers";
+import type { MovieServices as RuntimeMovieServices } from "../src/movies/operations";
 import type { ReleaseOffer, fetchReleaseMetainfo } from "../src/media/offers";
 import type { MovieDecider, MovieServices, MovieSelection, MovieFileCandidate } from "../src/movies/operations";
 import type { MovieRepo } from "../src/movies/repo";
@@ -81,7 +81,7 @@ export interface AdminSettingsRpc {
 // PRIVATE: server-to-server/code boundaries. No generic torrent RPC proxy.
 export interface PrivateMovieApi {
   catalog: MovieCatalog;
-  indexers: Pick<MovieIndexers, "search">;
+  indexers: Pick<RuntimeMovieServices, "search">;
   decisions: MovieDecider;
   torrents: TorrentClient;
   plex: MovieLibrary;

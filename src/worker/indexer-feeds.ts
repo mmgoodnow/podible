@@ -1,7 +1,7 @@
 import { activeFormats, libraryFormats } from "../media/formats";
 import { createHash } from "node:crypto";
 import { isExecutionInterruption } from "../runtime/execution-control";
-import { indexerSources } from "../media/indexer-discovery";
+import { sourceInventory } from "../media/indexer-discovery";
 import {
   indexerGateway,
   type IndexerMedia,
@@ -58,12 +58,14 @@ export async function syncIndexerFeeds(
       ? ["movie"]
       : activeFormats(ctx.repo);
   const inventory: { source: DiscoveredIndexer; media: IndexerMedia }[] = [];
+  let discoveryError: IndexerFailure | null = null;
   for (const kind of media) {
-    const sources = ctx.indexerFeedMediaSources
-      ? await ctx.indexerFeedMediaSources(kind)
+    const {sources,failure} = ctx.indexerFeedMediaSources
+      ? {sources:await ctx.indexerFeedMediaSources(kind),failure:null}
       : ctx.indexerFeedSources
-        ? await ctx.indexerFeedSources()
-        : await indexerSources(ctx.getSettings(), kind, "rss");
+        ? {sources:await ctx.indexerFeedSources(),failure:null}
+        : await sourceInventory(ctx.getSettings(), kind, "rss");
+    discoveryError ??= failure;
     for (const source of sources)
       inventory.push({
         source: {
@@ -207,5 +209,6 @@ export async function syncIndexerFeeds(
       }),
     );
   }
+  if (discoveryError) throw new IndexerError(discoveryError);
   return "done";
 }

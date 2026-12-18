@@ -87,6 +87,7 @@ describe("worker acquire auto-acquire retries", () => {
     repo.updateSettings(
       defaultSettings({
         libraryRoot: root,
+        retention: {minimumFreeBytes:1024 ** 2},
         auth: { mode: "plex" },
         torznab: [{ name: "mock", baseUrl: torznab.baseUrl }],
         // Legacy configuration is not used for new book snatches.
@@ -166,6 +167,7 @@ describe("worker acquire auto-acquire retries", () => {
     repo.updateSettings(
       defaultSettings({
         libraryRoot: root,
+        retention: {minimumFreeBytes:1024 ** 2},
         auth: { mode: "plex" },
         torznab: [{ name: "mock", baseUrl: torznab.baseUrl }],
         rtorrent: {
@@ -855,7 +857,7 @@ describe("worker stalled torrent recovery", () => {
     repo.updateSettings(
       defaultSettings({
         auth: { mode: "plex" },
-        torznab: [],
+        torznab: [{name:"Empty",baseUrl:"https://empty.invalid/api"}],
         notifications: {
           delivery: "live",
           pushover: {
@@ -886,6 +888,7 @@ describe("worker stalled torrent recovery", () => {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
       const url = String(input);
+      if (url.startsWith("https://empty.invalid/")) return new Response("<rss><channel/></rss>");
       if (url === "https://api.pushover.net/1/messages.json") {
         pushoverBodies.push(String(init?.body ?? ""));
         return new Response('{"status":1}', {

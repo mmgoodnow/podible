@@ -8,9 +8,8 @@ import { TmdbCatalog } from "./catalog";
 import type { MovieCatalog } from "./catalog";
 import { SeerrClient } from "./seerr";
 import { createMovieDecider } from "./agents";
-import { MovieIndexers, DiscoveredMovieIndexers } from "./indexers";
-import { cachedReleaseMetainfo } from "../media/offers";
-import { indexerSources } from "../media/indexer-discovery";
+import { cachedReleaseMetainfo, videoSearchResult } from "../media/offers";
+import { searchInventory } from "../media/indexer-discovery";
 import { probeVideo } from "@podible/video/probe";
 import type { MovieServices } from "./operations";
 import { movieRoots } from "./acquisition";
@@ -19,7 +18,6 @@ import { movieQueryEvidence, movieSearchIds, planIndexerQuery } from "../media/i
 import { recordIndexerTraffic } from "../media/indexer-traffic";
 
 let catalog: { token: string; value: MovieCatalog } | undefined;
-let indexers: { key: string; value: Pick<MovieIndexers, "search"> } | undefined;
 export function movieCatalog(settings: AppSettings) {
   const key = createHash("sha256")
     .update(
@@ -35,19 +33,6 @@ export function movieCatalog(settings: AppSettings) {
           : new SeerrClient(settings.movies.seerr),
     };
   return catalog!.value;
-}
-export function movieIndexers(settings: AppSettings) {
-  const key = createHash("sha256")
-    .update(JSON.stringify([settings.prowlarr, settings.torznab]))
-    .digest("hex");
-  if (indexers?.key !== key)
-    indexers = {
-      key,
-      value: new DiscoveredMovieIndexers({
-        sources: (kind, mode) => indexerSources(settings, kind, mode),
-      }),
-    };
-  return indexers!.value;
 }
 export function configuredMovieServices(
   settings: AppSettings,
@@ -72,7 +57,10 @@ export function configuredMovieServices(
 
 export async function searchMovieReleases(repo: BooksRepo, settings: AppSettings, movie: Movie, query?: string, modelProvider?: ModelProvider) {
   const onRequest = (mode: "id" | "text") => recordIndexerTraffic(repo, "acquisition", mode === "id" ? "search_id" : "search_text");
-  if (query?.trim()) return movieIndexers(settings).search(movie, query, { onRequest });
-  const plan = await planIndexerQuery(settings, movieQueryEvidence(movie), modelProvider);
-  return movieIndexers(settings).search(movie, plan.primaryQuery, { ids: movieSearchIds(movie), alternateQuery: plan.alternateQuery, onRequest });
+  const plan = query?.trim() ? {primaryQuery:query.trim(), alternateQuery:null}
+    : await planIndexerQuery(settings, movieQueryEvidence(movie), modelProvider);
+  const batch = await searchInventory(settings,"movie",plan.primaryQuery,{
+    limit:100, ids:query?.trim() ? undefined : movieSearchIds(movie), alternateQuery:plan.alternateQuery, onRequest,
+  });
+  return videoSearchResult(batch,batch.sourceCount);
 }

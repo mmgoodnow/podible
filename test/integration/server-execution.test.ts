@@ -15,7 +15,9 @@ test("server starts durable media execution, serves its published asset, and dra
   db.exec("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000");
   initializeApplication(db);
   const repo = new BooksRepo(db);
-  repo.updateSettings(defaultSettings({ libraryRoot: path.join(root, "library") }));
+  const settings = defaultSettings({ libraryRoot: path.join(root, "library") });
+  settings.retention.minimumFreeBytes = 1024 ** 2;
+  repo.updateSettings(settings);
   const book = repo.catalog.createBook({ title: "Acceptance PDF", author: "Fixture" });
   repo.catalog.updateBookMetadata(book.id, { openLibraryMetadataVersion: CURRENT_OPENLIBRARY_METADATA_VERSION });
   const release = repo.bookReleases.create({

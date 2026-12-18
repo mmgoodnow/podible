@@ -241,13 +241,17 @@ describe("book discovery and durable search phases", () => {
     } finally { await server.stop(true); }
   });
 
-  test("discovery authentication failures stay configuration errors and never silently use legacy sources", async () => {
+  test("discovery authentication errors remain visible alongside independently configured direct results", async () => {
     let calls = 0;
-    const server = Bun.serve({ port: 0, fetch() { calls++; return new Response("secret", { status: 401 }); } });
+    const server = Bun.serve({ port: 0, fetch(request) {
+      if (new URL(request.url).pathname.startsWith("/direct")) return new Response(RSS);
+      calls++;
+      return new Response("secret", { status: 401 });
+    } });
     try {
-      const settings = defaultSettings({ prowlarr: { url: server.url.origin, apiKey: "private-key" }, torznab: [{ name: "Legacy", baseUrl: "https://unused.example" }] });
+      const settings = defaultSettings({ prowlarr: { url: server.url.origin, apiKey: "private-key" }, torznab: [{ name: "Direct", baseUrl: server.url.origin+"/direct/api" }] });
       const batch = await runSearchBatch(settings, { query: "Dune", media: "audio" });
-      expect(batch.results).toHaveLength(0);
+      expect(batch.results[0]?.provider).toBe("Direct");
       expect(batch.failures[0]).toMatchObject({ kind: "configuration", status: 401 });
       await runSearchBatch(settings, { query: "Other book", media: "ebook" });
       expect(calls).toBe(1);

@@ -2,7 +2,7 @@ import { libraryFormats } from "./formats";
 import { createHash } from "node:crypto";
 import { isExecutionInterruption } from "../runtime/execution-control";
 import type { AppSettings } from "../app-types";
-import type { IndexerMedia } from "./indexer-gateway";
+import { indexerGateway, type IndexerMedia, type SearchOptions } from "./indexer-gateway";
 import { ProwlarrDiscovery, type DiscoveredIndexer } from "./prowlarr";
 import { INDEXER_RETRY_MS, IndexerError, indexerFailure, type IndexerFailure } from "./indexer-errors";
 
@@ -51,11 +51,18 @@ export async function indexerDiscoveryStatus(settings: AppSettings, sourcesFor =
   }
 }
 
-export async function indexerSources(settings: AppSettings, media: IndexerMedia, mode: "search" | "rss" = "search",
-  discover = prowlarrSources): Promise<DiscoveredIndexer[]> {
-  const discovered = settings.prowlarr?.url.trim() ? await discover(settings, media, mode) : [];
+export async function sourceInventory(settings: AppSettings, media: IndexerMedia, mode: "search" | "rss" = "search",
+  discover = prowlarrSources) {
+  let discovered: DiscoveredIndexer[] = [];
+  let failure: IndexerFailure | null = null;
+  try {
+    if (settings.prowlarr?.url.trim()) discovered = await discover(settings, media, mode);
+  } catch (error) {
+    if (!(error instanceof IndexerError)) throw error;
+    failure = error.failure;
+  }
   const seen = new Set<string>();
-  return [...discovered, ...settings.torznab].filter(source => {
+  const sources = [...discovered, ...settings.torznab].filter(source => {
     const endpoint = endpointIdentity(source.baseUrl);
     // Keep malformed entries for the gateway to report as configuration errors.
     if (endpoint === null) return true;
@@ -63,6 +70,21 @@ export async function indexerSources(settings: AppSettings, media: IndexerMedia,
     seen.add(endpoint);
     return true;
   });
+  return { sources, failure };
+}
+
+// Discovery is an independent provider. A failure must survive alongside
+// direct results so an empty partial search doesn't exhaust the request.
+export async function searchInventory<T extends IndexerMedia>(settings: AppSettings, media: T, query: string,
+  options?: SearchOptions) {
+  const { sources, failure } = await sourceInventory(settings, media);
+  const batch = await indexerGateway.search(sources, query, media, options);
+  if (failure) batch.failures.push(failure);
+  else if (!sources.length) batch.failures.push({
+    provider:"Indexer discovery", kind:"configuration", status:null, retryAt:null,
+    message:`No indexers are configured for ${media} searches.`,
+  });
+  return { ...batch, sourceCount: sources.length + Number(!!failure || !sources.length) };
 }
 
 async function prowlarrSources(settings: AppSettings, media: IndexerMedia, mode: "search" | "rss"): Promise<DiscoveredIndexer[]> {
