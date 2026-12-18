@@ -1,4 +1,4 @@
-import { activateVerified, reconcileBatch, type PublicationBatch, type PublicationBinding } from "@podible/engine/activation";
+import { activateVerified, destinationResult, reconcileBatch, type PublicationBatch, type PublicationBinding } from "@podible/engine/activation";
 import { IncompletePublication } from "@podible/lifecycle/store";
 import type { SyncTransactionCallback } from "../db-transaction";
 import path from "node:path";
@@ -94,7 +94,7 @@ export function publishToPlex<E>(input: {
             effectPhase("publication:reconcile");
             return input.reconcile();
           } },
-          async verify() {
+          async verify(bindings) {
             verifying = true;
             effectPhase("publication:scan");
             if (input.scan) await measurePublicationPhase(media, "scan_request", () => input.scan!(evidence));
@@ -105,10 +105,10 @@ export function publishToPlex<E>(input: {
               input.assertActive();
               await input.confirm();
             }
-            return verified;
+            return destinationResult(bindings,!verified && input.pendingIsExpected ? "pending" : verified);
           },
+          pending: () => false,
           unverified() {
-            if (input.pendingIsExpected) return false;
             throw new Error(input.failure);
           },
           promote() {

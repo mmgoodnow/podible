@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
-import { prepareActivation } from "@podible/engine/activation";
+import { destinationResult, prepareActivation } from "@podible/engine/activation";
 import { fingerprint } from "../media/ranking";
 import type { Coverage, ItemCommand, ItemServices } from "../media/item-family";
 import type { JobClaim } from "./job-operation";
@@ -112,14 +112,14 @@ export async function reconcilePublication(repo: BooksRepo, writer:number, comma
         },
       },
     },
-    async verify() {
+    async verify(bindings) {
       // On resume the publisher may already have every binding, skipping submit.
       eligible();
       const check = wait.begin("publication:" + versionId, receipt, projection.seal);
       const proof = await services.verify(versionId,projection.coverage);
       if (demandChanged()) throw new Error("Publication demand changed coverage");
       if (proof === "pending") return check.pending("Publication not verified");
-      return proof;
+      return destinationResult(bindings,Array.isArray(proof) ? proof : false);
     },
     unverified() { throw new Error("Publication not verified"); },
     promote(verified) {

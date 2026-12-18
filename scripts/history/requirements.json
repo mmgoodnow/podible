@@ -359,25 +359,30 @@
     "id": "P01",
     "title": "Publish the exact files",
     "requirement": "Keep a new copy private until the destination confirms it can serve the exact files Podible selected. Starting a scan, finding the same title or hearing that an older copy is ready isn’t enough.",
-    "remaining": "Submit a stale acknowledgment and prove the wrong version never becomes visible.",
+    "remaining": "",
     "checks": [
       "unit/media-publication.test.ts#the publisher must prove exactly the wanted items, once each",
       "unit/media-publication.test.ts#invalid publisher receipts cannot cause writes, even if an obsolete item needs retraction",
-      "integration/album-lifecycle.test.ts#a batch acknowledgement cannot stand in for the verified track IDs"
+      "integration/album-lifecycle.test.ts#a batch acknowledgement cannot stand in for the verified track IDs",
+      "unit/media-publication.test.ts#a ready receipt for an older projection of the same item is not evidence"
     ],
-    "proof": []
+    "proof": ["acceptance/availability.test.ts#Plex finding the old path cannot publish a new copy before or after restart"]
   },
   {
     "id": "P02",
     "title": "Verify through destinations",
     "requirement": "The engine asks each publishing destination the same question: can the user access this exact version yet? The destination reports ready, still processing or failed, with evidence tied to the selected files. The engine decides when to retry, when to notify and when to keep the previous copy. A slow destination never triggers a fresh download.",
-    "remaining": "Use the same ready, pending and failed contract with both a reader and Plex.",
+    "remaining": "",
     "checks": [
       "integration/movie-acquisition.test.ts#Plex infrastructure failure retains the current version and does not reacquire unrelated releases",
       "integration/album-lifecycle.test.ts#an interrupted batch retries only the item confirmed absent at the publisher",
       "integration/book-quality.test.ts#staged multipart audio is invisible until every verified part passes the actual SDK reviewer; old manifestation survives"
     ],
-    "proof": []
+    "proof": [
+      "acceptance/availability.test.ts#Plex finding the old path cannot publish a new copy before or after restart",
+      "acceptance/availability.test.ts#a busy reader waits for the same file across restart without spending a download retry",
+      "acceptance/availability.test.ts#a denied reader file fails verification instead of publishing or endlessly waiting"
+    ]
   },
   {
     "id": "P03",

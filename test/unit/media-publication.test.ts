@@ -4,7 +4,7 @@ import { Database } from "bun:sqlite";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { activateVerified, prepareActivation, publicationRepair, reconcileBatch, recoverCommitted } from "@podible/engine/activation";
+import { activateVerified, destinationResult, prepareActivation, publicationRepair, reconcileBatch, recoverCommitted } from "@podible/engine/activation";
 import { publishToPlex } from "../../src/media/publication";
 import { bookFilesUnder, bookReferences, claimAssetFiles, claimManagedFile, managedFile, physicalFileProof } from "../../src/media/file-inventory";
 
@@ -131,11 +131,21 @@ test.each(["intact","selection","path","conflict","absent","gone","lost lease","
     }
   });
 
+test("a ready receipt for an older projection of the same item is not evidence",async()=>{
+  const commit=await prepareActivation({
+    bindings:()=>[{itemId:"movie:7",identity:"second-cut"}],
+    async verify(){return {status:"ready",bindings:[{itemId:"movie:7",identity:"first-cut"}]};},
+    promote(){throw new Error("accepted a stale publisher receipt");},
+    unverified(){return "rejected";},
+  });
+  expect(commit()).toBe("rejected");
+});
+
 test("a deferred commit cannot select a replacement under the same item ID", async () => {
   let identity = "original";
   const commit = await prepareActivation({
     bindings: () => [{ itemId: "one", identity }],
-    async verify() { return ["one"]; },
+    async verify(expected) { return destinationResult(expected,["one"]); },
     promote() { throw new Error("selected stale version"); },
     unverified() { throw new Error("expected a verification"); },
   });
@@ -148,7 +158,7 @@ test("the publisher must prove exactly the wanted items, once each", async () =>
     const result = await activateVerified<string[]>({
       transaction: commit => commit(),
       bindings: () => ["one","two"].map(itemId => ({ itemId, identity: "shared file" })),
-      async verify() { return ids; },
+      async verify(expected) { return destinationResult(expected,ids); },
       promote: verified => verified,
       unverified: () => [],
     });
@@ -170,7 +180,7 @@ test("invalid publisher receipts cannot cause writes, even if an obsolete item n
           cancel() { writes.push("cancel"); },
         },
       },
-      async verify() { return true; },
+      async verify(expected) { return destinationResult(expected,true); },
       promote() { writes.push("promote"); },
       unverified() {},
     })).rejects.toThrow("Unexpected submitted item");
@@ -185,7 +195,7 @@ test("a publication cannot include another batch or silently drop part of an ind
       batch: { scope:["one","two"], finish() { effects.push("finish"); } },
       bindings: () => projected.map(itemId => ({itemId,identity:"file"})),
       publisher: { async submit() { effects.push("publish"); } },
-      async verify() { return projected; },
+      async verify(expected) { return destinationResult(expected,projected); },
       promote() { effects.push("select"); },
       unverified() {},
     })).rejects.toThrow("acquisition scope");
@@ -218,10 +228,10 @@ test("reserve only live gaps in the original batch, atomically with activation a
     },
     transaction:commit => db.transaction(commit)(),
     bindings:() => [{itemId:"a",identity:"path"}],
-    async verify() {
+    async verify(expected) {
       expect(db.inTransaction).toBe(false);
       scope.push("unrelated");
-      return ["a"];
+      return destinationResult(expected,["a"]);
     },
     promote() { write("select"); },
     unverified() { throw new Error("Unexpected failure"); },
@@ -258,7 +268,7 @@ for (const phase of ["submit","verify","commit"] as const) test("unchanged paths
     batch:{ scope:["item"], inventory:{seal:"original", read:() => source} },
     bindings:() => [{itemId:"item",identity:"same-path"}],
     publisher: { async submit() { actions.push("submit"); if (phase === "submit") source = "other"; } },
-    async verify() { actions.push("verify"); if (phase === "verify") source = "other"; return true; },
+    async verify(expected) { actions.push("verify"); if (phase === "verify") source = "other"; return destinationResult(expected,true); },
     transaction(commit) { if (phase === "commit") source = "other"; return commit(); },
     promote() { actions.push("promote"); },
     unverified() {},
@@ -275,7 +285,7 @@ test("losing ownership while verifying prevents selection", async () => {
   await expect(activateVerified({
     bindings:() => [{itemId:"item",identity:"path"}], transaction:commit => commit(),
     assertActive() { if (!active) throw new Error("withdrawn"); },
-    async verify() { active = false; return true; },
+    async verify(expected) { active = false; return destinationResult(expected,true); },
     promote() { promoted = true; },
     unverified() {},
   })).rejects.toThrow("withdrawn");

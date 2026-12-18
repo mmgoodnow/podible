@@ -103,15 +103,33 @@ type Publisher<T> = {
   };
 };
 
+export type DestinationResult =
+  | {status:"ready"; bindings:readonly PublicationBinding[]}
+  | {status:"pending"}
+  | {status:"failed"};
+
+export class DestinationPending extends Error {
+  constructor() { super("Publication destination is still processing"); }
+}
+
+// Atomic views can attest to the whole projection. Independently submitted
+// items must return the exact IDs; never let one item's receipt cover another.
+export function destinationResult(bindings:readonly PublicationBinding[],
+  observed:boolean | readonly string[] | "pending"):DestinationResult {
+  if (observed === "pending") return {status:"pending"};
+  if (observed === false || (observed !== true && !exactCoverage(bindings.map(b=>b.itemId),observed)))
+    return {status:"failed"};
+  return {status:"ready",bindings};
+}
+
 type Publication<T> = {
   batch?: PublicationBatch;
   bindings(): readonly PublicationBinding[];
   assertActive?(): void;
   eligible?(): void;
   publisher?: Publisher<T>;
-  // Independent writes require individual confirmations. Only an atomic
-  // projection can acknowledge the batch with a boolean.
-  verify(): Promise<boolean | readonly string[]>;
+  verify(expected: readonly PublicationBinding[]): Promise<DestinationResult>;
+  pending?():T;
   promote(verified: string[]): T;
   unverified(): T;
   changed?(): T;
@@ -193,12 +211,21 @@ async function prepare<T>(input: Publication<T>, initial?: readonly PublicationB
     await publisher.submit(missing);
     if (!unchanged()) throw new Error("Publication changed during reconciliation");
   }
-  const proof = await input.verify();
+  const projection = [...expected].map(([itemId,identity])=>({itemId,identity}));
+  let proof:DestinationResult;
+  try {
+    proof = await input.verify(projection);
+  } catch (error) {
+    // A busy destination is not a bad release. Retry the same selection;
+    // access denial, a missing file or a failed identity check is not pending.
+    if (!(error instanceof Error) || !("code" in error) ||
+        !["EBUSY","EAGAIN","ESTALE","ETIMEDOUT"].includes(String(error.code))) throw error;
+    proof = {status:"pending"};
+  }
   // A positive catalog read can outlive an accepted write. Require both
   // proofs, in this order, before letting the operation commit.
-  const verified = Array.isArray(proof)
-    ? exactCoverage(wanted,proof) && (!receipts || exactCoverage(wanted,[...await submitted(receipts)]))
-    : !receipts && proof === true;
+  const verified = proof.status==="ready" && matches(expected,proof.bindings) &&
+    (!receipts || exactCoverage(wanted,[...await submitted(receipts)]));
   if (verified && batch?.inventory?.confirmFiles) {
     assertActive?.();
     await batch.inventory.confirmFiles();
@@ -207,6 +234,10 @@ async function prepare<T>(input: Publication<T>, initial?: readonly PublicationB
     if (!unchanged()) {
       if (input.changed) return input.changed();
       throw new Error("Publication changed during verification");
+    }
+    if (proof.status==="pending") {
+      if (input.pending) return input.pending();
+      throw new DestinationPending();
     }
     if (!verified) return input.unverified();
     input.eligible?.();
@@ -240,7 +271,7 @@ export async function activateSelection<E,T>(input: {
   const commit = await prepare<T>({
     assertActive: input.assertActive,
     bindings: () => input.read()?.bindings ?? [],
-    verify: () => input.verify(selected.evidence),
+    verify: async bindings => destinationResult(bindings,await input.verify(selected.evidence)),
     changed: input.changed,
     unverified: input.unverified,
     promote: () => input.promote(selected.evidence),

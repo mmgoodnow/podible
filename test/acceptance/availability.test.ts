@@ -1,13 +1,115 @@
-import { expect, test } from "bun:test";
+import { expect, test,spyOn } from "bun:test";
+import { promises as fs } from "node:fs";
+import { threeVolumes } from "../fixtures/three-volumes";
 import { join } from "node:path";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { queueTvSeasons } from "../../src/tv/acquisition";
 import { acquisitionLatencyPrometheus } from "../../src/media/acquisition-latency";
+import { PlexMovieLibrary } from "../../src/media/plex-library";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { fixture } from "../fixtures/pressure";
 import { createFixtureMovieServices,fixtureMovie } from "../fixtures/movie-services";
 import { catalog,fixtureServices } from "../fixtures/tv-services";
+
+test("a busy reader waits for the same file across restart without spending a download retry",async()=>{
+  using f=threeVolumes();
+  await f.one(0,"manual");
+  f.complete(0);
+  const access=fs.access.bind(fs);
+  const blocked=spyOn(fs,"access").mockImplementation(async (file,mode)=>{
+    if(String(file).startsWith(f.root) && mode===fs.constants.R_OK)
+      throw Object.assign(new Error("Reader storage busy"),{code:"EBUSY"});
+    return access(file,mode);
+  });
+  try {
+    await f.tick();
+    expect(f.op(0)).toMatchObject({status:"waiting",failures:0,stage:"inspect"});
+    expect(f.repo.assets.editions(f.book.id).ebook).toBeFalsy();
+  } finally {blocked.mockRestore();}
+  f.reopen();
+  f.db.run("UPDATE operations SET due_ms=0 WHERE id=?",[f.op(0).id]);
+  await f.tick();
+  expect(f.repo.assets.editions(f.book.id).ebook).toBeTruthy();
+  expect(f.client.adds).toEqual([f.hashes[0]!]);
+});
+
+test("a denied reader file fails verification instead of publishing or endlessly waiting",async()=>{
+  using f=threeVolumes();
+  await f.one(0,"manual");
+  f.complete(0);
+  const access=fs.access.bind(fs);
+  const denied=spyOn(fs,"access").mockImplementation(async (file,mode)=>{
+    if(String(file).startsWith(f.root) && mode===fs.constants.R_OK)
+      throw Object.assign(new Error("Reader access denied"),{code:"EACCES"});
+    return access(file,mode);
+  });
+  try {
+    await expect(f.tick()).rejects.toThrow("Book files changed before import");
+    expect(f.op(0).failures).toBe(1);
+    expect(f.repo.assets.editions(f.book.id).ebook).toBeFalsy();
+    expect(f.client.adds).toHaveLength(1);
+  } finally {denied.mockRestore();}
+});
+
+test("Plex finding the old path cannot publish a new copy before or after restart",async()=>{
+  await using f=await fixture();
+  const {services,addOffer,stats}=createFixtureMovieServices(f.settings.movies.managedRoot);
+  const {targetId}=f.repo.movies.request(f.user.id,fixtureMovie,defaultVideoQualityPolicy);
+  const active=()=>f.repo.movies.target(targetId)!.active_version_id;
+  let reads=0,scans=0;
+  let visible:string[]=[],expected:string[]=[];
+  const server=Bun.serve({hostname:"127.0.0.1",port:0,fetch(request){
+    const path=new URL(request.url).pathname;
+    if(path==="/library/sections") return Response.json({MediaContainer:{Directory:[{key:"4"}]}});
+    if(path.endsWith("/refresh")){scans++;return new Response();}
+    if(!path.endsWith("/all")) return new Response(null,{status:404});
+    reads++;
+    return Response.json({MediaContainer:{Metadata:[{Guid:[{id:"tmdb://"+fixtureMovie.tmdbId}],
+      Media:[{Part:visible.map(file=>({file}))}]}]}});
+  }});
+  try {
+    const plex=new PlexMovieLibrary({url:server.url.href,token:"fixture",sectionId:"4"});
+    services.timing={...services.timing,plexAttempts:10,plexRetryMs:5000};
+    services.library={scan:()=>plex.scan(),async verify(movie,paths){
+      if (!reads) visible=paths;
+      expected=paths;
+      return plex.verify(movie,paths);
+    }};
+    const hashes:string[]=[];
+    const nextRead=async()=>{
+      const before=reads;
+      const tick=operationDispatcher({...f.context,movieServices:services});
+      for(let i=0;i<16&&before===reads;i++){
+        f.repo.operations.signalPublications("plex:4");
+        for(const hash of hashes) f.repo.operations.signalTransfers("torrent:"+hash);
+        f.db.run("UPDATE operations SET due_ms=0 WHERE status='ready'");
+        await tick();
+      }
+      expect(reads,JSON.stringify(f.repo.listJobsByType("movie_acquire").map(job=>[job.status,job.error]))).toBe(before+1);
+    };
+    hashes.push(addOffer("original",1280).infoHash!);
+    queueMovieAcquisition(f.repo,targetId,"initial");
+    await nextRead();
+    const old=active();
+    expect(old).toBeTruthy();
+    hashes.push(addOffer("upgrade",1920).infoHash!);
+    queueMovieAcquisition(f.repo,targetId,"upgrade");
+    await nextRead();
+    const staged=f.repo.movies.publications()[0]!.version_id;
+    expect(expected).not.toEqual(visible);
+    expect(active()).toBe(old);
+    await f.reopen();
+    await nextRead();
+    expect(active()).toBe(old);
+    visible=expected;
+    await nextRead();
+    expect(active()).toBe(staged);
+    expect(f.repo.movies.publications()).toEqual([]);
+    expect(stats.snatches).toBe(2);
+    expect(scans).toBe(1);
+  } finally {server.stop(true);}
+});
 
 test("movie and episode batch latency include Plex verification and survive restart",async()=>{
   await using f = await fixture();

@@ -1,4 +1,5 @@
 import { operationFailure } from "../job-outcome";
+import { DestinationPending } from "@podible/engine/activation";
 import { isJobStage } from "../job-types";
 import { currentEffects, defaultStallMs, StepDeadlineError, withExecutionEffects } from "../runtime/execution-effects";
 import type { BooksRepo } from "../repo";
@@ -84,13 +85,13 @@ export async function runJobOperation(repo: BooksRepo, claim: JobClaim, reason: 
   } catch (error) {
     if (controller.signal.aborted) throw lost;
     if (error instanceof LostLease) throw error;
-    if (storagePressure(error)) {
+    if (error instanceof DestinationPending || storagePressure(error)) {
       // A registration may have been pinned since the initial claim. Keep
       // the latest checkpoint so the next turn reconciles that exact add.
       ops.advance(claim, () => {
         assertOwned();
         const current = ops.get(claim.id)!;
-        return { to:"waiting",stage:current.stage,deadline:Date.now()+60_000,
+        return { to:"waiting",stage:current.stage,deadline:Date.now()+(error instanceof DestinationPending ? 5000 : 60_000),
           state:current.state_json === null ? undefined : JSON.parse(current.state_json) };
       });
       return;
