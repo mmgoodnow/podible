@@ -1,12 +1,13 @@
+import { fulfill } from "@podible/engine/acquisition";
 import type { JobRow } from "../app-types";
 import { bookJobs, formatJobs } from "../media/formats";
 import type { WorkerContext } from "./context";
 import { processImportJob } from "./imports";
-import { planMovie } from "../movies/acquisition";
+import { movieInputs } from "../movies/acquisition-ports";
 import { configuredMovieServices } from "../movies/runtime";
 import { matchMovieFeed } from "../movies/feed";
 import { matchBookFeed } from "./book-feeds";
-import { planTv } from "../tv/acquisition";
+import { tvInputs } from "../tv/acquisition-ports";
 import { matchTvFeed } from "../tv/feed";
 import { addIntent, movieInspection } from "../movies/acquisition-state";
 import { movieConfigurationIdentity } from "../movies/acquisition-input";
@@ -50,9 +51,9 @@ const movie: AcquisitionAdapter = {
     });
   },
   plan({ctx,job,claim}, {transferWait,publicationWait,deferProvider}) {
-    return planMovie({...ctx,transferWait,publicationWait,deferProvider},job,
+    return fulfill(() => movieInputs({...ctx,transferWait,publicationWait,deferProvider},job,
       ctx.movieServices ?? configuredMovieServices(ctx.getSettings(),ctx.modelProvider,ctx.repo),
-      inspectionProgress(ctx.repo.operations,claim,movieInspection));
+      inspectionProgress(ctx.repo.operations,claim,movieInspection)));
   },
 };
 
@@ -72,7 +73,7 @@ function television(afterBatch?: TvInspectionStore["afterBatch"]): AcquisitionAd
       const progress = acquisitionProgress(ctx.repo.operations,claim,waits,{
         registration:tvRegistration, attachment:tvAttachment, inspection:inspectionSchema,
       });
-      return planTv({...ctx,transferWait:waits.transferWait,publicationWait:waits.publicationWait,deferProvider:waits.deferProvider},job,ctx.tvServices,{
+      return fulfill(() => tvInputs({...ctx,transferWait:waits.transferWait,publicationWait:waits.publicationWait,deferProvider:waits.deferProvider},job,ctx.tvServices,{
         ...progress,
         verifiedPrefill(downloadId,localBytes) {
           const attachment = progress.attachment;
@@ -81,7 +82,7 @@ function television(afterBatch?: TvInspectionStore["afterBatch"]): AcquisitionAd
           progress.bind({...attachment,localBytes});
         },
         afterBatch,
-      });
+      }));
     },
   };
 }

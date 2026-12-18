@@ -1,6 +1,6 @@
-import { drive, type Program } from "@podible/engine/acquisition";
-import { planMovie } from "../../src/movies/acquisition";
-import { planTv } from "../../src/tv/acquisition";
+import { drive, fulfill, type Program } from "@podible/engine/acquisition";
+import { movieInputs } from "../../src/movies/acquisition-ports";
+import { tvInputs } from "../../src/tv/acquisition-ports";
 import { planBook } from "../../src/worker/acquire";
 import { planDownload } from "../../src/worker/downloads";
 
@@ -8,7 +8,7 @@ import { planDownload } from "../../src/worker/downloads";
 function direct<Args extends unknown[]>(plan: (...args:Args) => Program) {
   return (...args:Args) => drive(plan(...args));
 }
-export const acquireMovie = direct(planMovie);
-export const acquireTv = direct(planTv);
+export const acquireMovie = (...args: Parameters<typeof movieInputs>) => drive(fulfill(() => movieInputs(...args)));
+export const acquireTv = (...args: Parameters<typeof tvInputs>) => drive(fulfill(() => tvInputs(...args)));
 export const processAcquireJob = direct(planBook);
 export const processDownloadJob = direct(planDownload);

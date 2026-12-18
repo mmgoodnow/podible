@@ -6,7 +6,7 @@ import { RpcError, type RpcContext } from "./shared";
 import { seerrInstance } from "../media/seerr";
 import { tvCatalogEntrySchema } from "../tv/types";
 import { tvSeerrFeedKey } from "../tv/sync";
-import { queueTvSeasons } from "../tv/acquisition";
+import { queueTvSeasons } from "../tv/acquisition-input";
 import { ensurePresentIntent } from "../media/retention-service";
 import { configuredTvCatalog, TvCatalogError, tvSearchResultSchema, tvSeriesDetailsSchema, tvSpecialEpisodeKeySchema, tvSpecialSchema, type TvCatalog } from "../tv/catalog";
 import { nativeTvRequestScope, nativeTvRequestSeasonNumbers, requestTvSelection, tvRequestSelectionSchema, withdrawTvRequest } from "../tv/service";

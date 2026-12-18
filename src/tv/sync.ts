@@ -5,7 +5,7 @@ import { seerrDemand, seerrInstance } from "../media/seerr";
 import { ensurePresentIntent } from "../media/retention-service";
 import { assertWorkerActive, durableStep, workerLog, type WorkerContext } from "../worker/context";
 import { providerStep } from "../worker/provider-step";
-import { queueTvSeasons } from "./acquisition";
+import { queueTvSeasons } from "./acquisition-input";
 import { enrichAnimeEntry, type AnimeCatalogProjection } from "./anime";
 import { SonarrCatalog, MissingSonarrSeries } from "./sonarr";
 import { approvedSeerrTv, selectedSeerrTvSeasons, SeerrTvClient, TvUpstreamError, type SeerrTvRequest, type SeerrTvSource, type SeerrTvSeason } from "./upstream";

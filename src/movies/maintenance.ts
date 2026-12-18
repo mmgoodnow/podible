@@ -1,7 +1,7 @@
 import type { WorkerContext } from "../worker/context";
 import { reconcileVideoLibrary } from "../worker/video-maintenance";
 import { configuredMovieServices } from "./runtime";
-import { movieRoots } from "./acquisition";
+import { movieRoots } from "./acquisition-input";
 import { publishMovieVersion, reconcileMovieView } from "./publication";
 
 export async function reconcileMovies(ctx: WorkerContext): Promise<"done"> {

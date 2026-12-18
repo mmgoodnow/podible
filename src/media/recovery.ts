@@ -4,7 +4,7 @@ import { movieViewEntries } from "../movies/publication";
 import type { MovieAcquisition } from "../movies/repo";
 import { queueMovieAcquisition } from "../movies/service";
 import { tvRoots, tvViewEntries } from "../tv/publication";
-import { queueTvSeasons } from "../tv/acquisition";
+import { queueTvSeasons } from "../tv/acquisition-input";
 import { publicationRepair } from "@podible/engine/activation";
 import type { LibraryViewEntry } from "./library-view";
 import {

@@ -168,50 +168,32 @@ type Phase<R,D,S,I,V> =
 // arbitrary version. Claim and publication are engine-internal transitions.
 type Entry<R,D,S,I,V> = Exclude<Phase<R,D,S,I,V>,{stage:"publish"|"claim"|"observe"}>;
 
-// A family can describe the next acquisition or a checkpoint to resume.
-// The closure keeps each plan's associated types together without exposing
-// an untyped "run" hook. Programs are rebuilt from SQLite on every claim.
-const step = Symbol("acquisition");
-type Step = { [step](): Promise<unknown> };
-export type Program<T = "done"> = AsyncGenerator<Step,T,void>;
+type Stage = Phase<never,never,never,never,never>["stage"] | "select";
+export type Program<T = "done"> = AsyncGenerator<Stage,T,void>;
 
-export function discover<A,R,D,S,I,V>(ports: MediaAdapter<A,R,D,S,I,V>): Step {
-  return { [step]: () => acquire(ports) };
-}
-
-export function resume<D,S,I,V>(entry:Exclude<Entry<never,D,S,I,V>,{stage:"register"}>): Step {
-  return { [step]: () => advance<never,D,S,I,V>(entry) };
-}
-
-export async function drive<T>(program: Program<T>): Promise<T> {
+// Yield the actual transitions, never executable callbacks supplied by a family.
+export async function drive<T>(program: Program<T>, observe?: (stage:Stage) => void): Promise<T> {
   let next = await program.next();
   while (!next.done) {
-    try {
-      await next.value[step]();
-    } catch (error) {
-      next = await program.throw(error);
-      continue;
-    }
+    observe?.(next.value);
     next = await program.next();
   }
   return next.value;
 }
 
-// Keep the lease until all sibling writers have stopped, even on failure.
-export async function* together<T>(programs: Program<T>[]): Program<PromiseSettledResult<T>[]> {
-  const results: PromiseSettledResult<T>[] = [];
-  yield { async [step]() { results.push(...await Promise.allSettled(programs.map(drive))); } };
-  return results;
+export function resume<D,S,I,V>(entry:Exclude<Entry<never,D,S,I,V>,{stage:"register"}>) {
+  return execute<never,D,S,I,V>(entry);
 }
 
 export function advance<R,D,S,I,V>(entry:Entry<R,D,S,I,V>) {
-  return execute<R,D,S,I,V>(entry);
+  return drive(execute<R,D,S,I,V>(entry));
 }
 
-async function execute<R,D,S,I,V>(entry:Phase<R,D,S,I,V>): Promise<"done" | "retry"> {
+async function* execute<R,D,S,I,V>(entry:Phase<R,D,S,I,V>): Program<"done" | "retry"> {
   checkScope(entry.ports);
   let phase = entry;
   for (;;) {
+    yield phase.stage;
     phase.ports.assertActive();
     switch (phase.stage) {
       case "register": {
@@ -274,7 +256,22 @@ async function execute<R,D,S,I,V>(entry:Phase<R,D,S,I,V>): Promise<"done" | "ret
   }
 }
 
-export async function acquire<A, R, D, S, I, V>(adapter: MediaAdapter<A, R, D, S, I, V>): Promise<"done"> {
+export function acquire<A,R,D,S,I,V>(adapter: MediaAdapter<A,R,D,S,I,V>) {
+  return drive(fulfill(async () => ({adapter})));
+}
+
+export function prepared<A,R,D,S,I,V,T = never>(adapter: MediaAdapter<A,R,D,S,I,V>, finish?: () => T) {
+  return { adapter, finish };
+}
+
+export async function* fulfill<A,R,D,S,I,V,T = never,U = never>(
+  load: () => Promise<{adapter: MediaAdapter<A,R,D,S,I,V>; finish?: () => T} | {result:U} | null>,
+): Program<T | U | "done"> {
+  const input = await load();
+  if (!input) return "done";
+  if ("result" in input) return input.result;
+  const {adapter,finish} = input;
+  const completed = () => finish ? finish() : "done" as const;
   checkScope(adapter);
   const substitution = adapter.recovery?.substitution ?? "allowed";
   const {checkpoints} = adapter;
@@ -287,15 +284,15 @@ export async function acquire<A, R, D, S, I, V>(adapter: MediaAdapter<A, R, D, S
     adapter.assertActive();
     if (staged !== undefined) {
       if (registration) throw new Error("Publication conflicts with a pending registration");
-      await execute({stage:"publish",ports:adapter,version:staged});
-      return "done";
+      yield* execute({stage:"publish",ports:adapter,version:staged});
+      return completed();
     }
     if (!saved && adapter.reusableVersion) {
       const reusable = await adapter.reusableVersion();
       adapter.assertActive();
       if (reusable !== undefined) {
-        await execute({stage:"publish",ports:adapter,version:reusable});
-        return "done";
+        yield* execute({stage:"publish",ports:adapter,version:reusable});
+        return completed();
       }
     }
   }
@@ -322,35 +319,38 @@ export async function acquire<A, R, D, S, I, V>(adapter: MediaAdapter<A, R, D, S
     // release has since been blocked. Only a settled add can be replaced.
     let outcome: "done" | "retry";
     if (registration) {
-      outcome = await advance({stage:"register",ports:adapter,release:await registration.read(attempts[0]!),pending:registration});
+      outcome = yield* execute({stage:"register",ports:adapter,release:await registration.read(attempts[0]!),pending:registration});
     } else if ("handoff" in adapter) {
       throw new Error("Transfer belongs to its delegated writer");
     } else if (transfer) {
       const attachment = await transfer.read(attempts[0]!);
-      outcome = await advance({stage:"resume",ports:adapter,eligibility:checkpoints,saved:{key:transfer.key,infoHash:transfer.infoHash,attachment}});
+      outcome = yield* execute({stage:"resume",ports:adapter,eligibility:checkpoints,saved:{key:transfer.key,infoHash:transfer.infoHash,attachment}});
     } else if (inspection) {
-      outcome = await advance({stage:"resume",ports:adapter,eligibility:checkpoints,saved:inspection});
+      outcome = yield* execute({stage:"resume",ports:adapter,eligibility:checkpoints,saved:inspection});
     } else {
       throw new Error("Missing acquisition checkpoint");
     }
-    if (outcome === "done") return "done";
+    if (outcome === "done") return completed();
   }
   adapter.assertActive();
   const queue = attempts.slice(start);
   for (let position = 0; position < queue.length; position++) {
     if (position && substitution === "fixed") break;
     adapter.assertActive();
+    yield "select";
+    adapter.assertActive();
     const release = await adapter.select(queue[position]!, {
       insertRetained: (...entries) => { queue.splice(position + 1, 0, ...entries); },
     });
-    if (release === "done") return "done";
+    if (release === "done") return completed();
     if (release === "retry") continue;
     if (release instanceof RejectedRelease) {
-      if (await recover(adapter,release) === "done") return "done";
+      if (await recover(adapter,release) === "done") return completed();
       continue;
     }
-    if (await advance({stage:"register",ports:adapter,release}) === "done") return "done";
+    if ((yield* execute({stage:"register",ports:adapter,release})) === "done") return completed();
   }
   adapter.assertActive();
-  return adapter.exhausted();
+  await adapter.exhausted();
+  return completed();
 }

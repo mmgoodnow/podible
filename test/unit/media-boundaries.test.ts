@@ -85,26 +85,19 @@ test("only the shared feed dispatcher commits acquisition receipts", async () =>
 });
 
 test("media workflows share the attempt loop and screen registration checkpoints", async () => {
-  for (const file of ["movies/acquisition.ts", "tv/acquisition.ts", "worker/acquire.ts", "worker/item-operation.ts"]) {
-    const source = await Bun.file(path.join(src, file)).text();
-    expect(source).toContain("yield discover({");
-    expect(source).not.toMatch(/\b(?:drive|acquire)\s*\(/);
-    expect(source).not.toContain("searchPositions");
-    expect(source).not.toMatch(/\brestore\s*\(|\bresumeAfter\b/);
-    expect(source).not.toMatch(/\badvance\s*\(/);
-    expect(source).not.toContain("registerLibraryDownload(");
-    if (!file.startsWith("worker/")) {
-      const search = await Bun.file(path.join(src, file.replace("acquisition.ts", "acquisition-search.ts"))).text();
-      expect(search).toContain("choices.choose(");
-      expect(search).not.toMatch(/\b(discover|waitForIndexers|restoreChoice|searchSources)\s*\(/);
-      const transfer = await Bun.file(path.join(src, file.replace("acquisition.ts", "acquisition-transfer.ts"))).text();
-      expect(transfer).toContain("attachDownload(ctx,");
-      expect(transfer).toContain("downloadDescriptor(ctx,");
-      expect(transfer).not.toContain("registerLibraryDownload(");
+  for (const family of ["movies", "tv"]) {
+    const files = new Bun.Glob("acquisition*.ts").scanSync(path.join(src,family));
+    for (const file of files) {
+      const source = await Bun.file(path.join(src,family,file)).text();
+      expect(source).not.toMatch(/\b(?:drive|acquire|advance|fulfill|registerLibraryDownload|attachDownload|downloadDescriptor)\s*\(/);
+      expect(source).not.toContain("searchPositions");
     }
+    const search = await Bun.file(path.join(src, family, "acquisition-search.ts")).text();
+    expect(search).toContain("choices.choose(");
+    expect(search).not.toMatch(/\b(discover|waitForIndexers|restoreChoice|searchSources)\s*\(/);
   }
   const downloads = await Bun.file(path.join(src, "worker/downloads.ts")).text();
-  expect(downloads).toContain('yield resume({stage:"resume"');
+  expect(downloads).toContain('yield* resume({stage:"resume"');
   expect(downloads).not.toMatch(/\b(?:drive|advance)\s*\(/);
   expect(downloads).toContain("bookImportStages(");
   expect(downloads).not.toContain("createJob(");

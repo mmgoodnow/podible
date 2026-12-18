@@ -1,6 +1,6 @@
 import { bookFormats } from "../media/formats";
 import { createHash } from "node:crypto";
-import { discover, together, type Program, RejectedRelease, type Evidence } from "@podible/engine/acquisition";
+import { fulfill, prepared, drive, type Program, RejectedRelease, type Evidence } from "@podible/engine/acquisition";
 import type { BookProgress } from "./book-operation";
 import { fingerprint } from "../media/ranking";
 import { selectionCheckpoint } from "./selection";
@@ -476,7 +476,7 @@ export async function* planBook(ctx: WorkerContext, job: JobRow, progress?: Book
             }
             return {assertAssigned};
           };
-          yield discover({
+          yield* fulfill(async () => prepared({
             items: [{ media, id: book.id }], assertActive: ctx.assertOperationActive ?? (() => ctx.execution?.assertActive()),
             discovery: {
               first: first + (plan?.approved?.position ?? 0), end: first + decision.selections.length,
@@ -507,7 +507,7 @@ export async function* planBook(ctx: WorkerContext, job: JobRow, progress?: Book
               result.snatchSucceeded = true;
             },
             exhausted: async () => { exhausted = true; return "done" as const; },
-          });
+          }));
         } catch (error) {
           if (isExecutionInterruption(error)) throw error;
           if (error instanceof DemandEnded) {
@@ -524,7 +524,8 @@ export async function* planBook(ctx: WorkerContext, job: JobRow, progress?: Book
       }
       return result;
     });
-  const results = yield* together(pending);
+  // Do not release the lease while a sibling can still write.
+  const results = await Promise.allSettled(pending.map(program => drive(program)));
   results.forEach((result, i) => {
     if (result.status === "rejected") progress?.failed(mediaList[i]!, result.reason);
   });

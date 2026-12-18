@@ -3,7 +3,7 @@ import type { MovieInspection } from "./acquisition-state";
 import { fingerprint } from "../media/ranking";
 import { restoreDownload } from "../worker/attach-download";
 import { capacityStop } from "../media/download-capacity";
-import { discover, type Program, type Evidence, type Checkpoints } from "@podible/engine/acquisition";
+import { prepared, type Evidence, type Checkpoints } from "@podible/engine/acquisition";
 import type { JobRow } from "../app-types";
 import { durableStep, type WorkerContext } from "../worker/context";
 import type { MovieServices } from "./operations";
@@ -14,16 +14,14 @@ import { search } from "./acquisition-search";
 import { transfer } from "./acquisition-transfer";
 import { importStages } from "./acquisition-import";
 
-export { movieRoots, movieConfigurationIdentity } from "./acquisition-input";
-
-export async function* planMovie(
+export async function movieInputs(
   ctx: WorkerContext,
   job: JobRow,
   services: MovieServices,
   inspections?: InspectionProgress<MovieInspection>,
-): Program {
+) {
   const run = await prepareMovie(ctx, job, services);
-  if (!run) return "done";
+  if (!run) return null;
   const { repo, acquisition, target, configuration, active, pinned, current, emit, history } = run;
   const { publish, stagedVersion, reusableVersion } = publication(run);
   const { select, canReplace } = search(run);
@@ -67,7 +65,7 @@ export async function* planMovie(
     inspection: inspections?.resume ? saved : undefined,
   };
 
-  yield discover({
+  return prepared({
     ...stages,
     recovery: {
       transaction: decide => ctx.repo.transaction(decide),
@@ -102,5 +100,4 @@ export async function* planMovie(
       return "done";
     },
   });
-  return "done";
 }

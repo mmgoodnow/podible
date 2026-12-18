@@ -66,7 +66,7 @@ export async function* planDownload(ctx: WorkerContext, job: JobRow,
   const committed = ctx.repo.assets.findAssetByProducer(job.id);
   if (!committed && progress) assertWanted();
   const source = {key:String(release.id),infoHash:hash};
-  yield resume({stage:"resume",ports:{
+  yield* resume({stage:"resume",ports:{
     ...stages,
     async download(binding) {
       const client = bookDownloadClient(ctx.repo, ctx.bookTorrentClient, release.id);

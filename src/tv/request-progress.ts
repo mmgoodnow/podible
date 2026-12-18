@@ -3,7 +3,7 @@ import { tvDecisionProgress } from "./decision";
 import { z } from "zod";
 import type { JobStatus } from "../app-types";
 import type { TvRepo } from "./repo";
-import { tvAcquisitionBatch } from "./acquisition";
+import { tvAcquisitionBatch } from "./acquisition-input";
 import type { TvAcquisition, TvEpisode, TvEvent } from "./types";
 import type { AdminTorrentObservation } from "../rpc/admin-torrents";
 

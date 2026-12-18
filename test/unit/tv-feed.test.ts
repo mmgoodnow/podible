@@ -8,7 +8,7 @@ import { BooksRepo } from "../../src/repo";
 import { ReleaseIndexerError, type ReleaseOffer } from "../../src/media/offers";
 import { refreshFeedOffer } from "../../src/media/feed-offers";
 import { matchTvFeed, type TvFeedContext, type TvFeedMatcher } from "../../src/tv/feed";
-import { queueTvAcquisition, queueTvSeasons } from "../../src/tv/acquisition";
+import { queueTvAcquisition, queueTvSeasons } from "../../src/tv/acquisition-input";
 import type { TvCatalogEntry } from "../../src/tv/types";
 import type { IndexerMedia, SearchResult } from "../../src/media/indexer-gateway";
 import { appSettingsSchema } from "../../src/rpc/schemas";

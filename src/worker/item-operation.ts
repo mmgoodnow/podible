@@ -1,4 +1,4 @@
-import { discover, ReconciledRejection, RejectedRelease } from "@podible/engine/acquisition";
+import { fulfill, prepared, ReconciledRejection, RejectedRelease } from "@podible/engine/acquisition";
 import { downloadComplete, scheduleObservation } from "@podible/engine/observation";
 import { readPartSnapshot, submitParts } from "@podible/engine/parts";
 import { beginRetirementPass } from "@podible/engine/retirement";
@@ -79,12 +79,18 @@ export const itemAcquisition: AcquisitionAdapter = {
       },
     };
   },
-  async *plan({ctx,claim,job,active},waits) {
+  plan(scope,waits) { return fulfill(() => itemInputs(scope,waits)); },
+};
+
+async function itemInputs({ctx,claim,job,active}: Parameters<AcquisitionAdapter["plan"]>[0], waits: Parameters<AcquisitionAdapter["plan"]>[1]) {
     const { repo } = ctx;
     const { jobs,command,family,services } = authorize(ctx,job);
-    if (command.action === "retire") return retire(jobs,command,services,active);
+    if (command.action === "retire") {
+      const result = await retire(jobs,command,services,active);
+      return {result: () => result};
+    }
     if (claim.stage === "verify" || claim.stage === verificationStage)
-      return reconcilePublication(repo,job.id,command,services,claim,active,waits.publicationWait,family.position);
+      return {result: await reconcilePublication(repo,job.id,command,services,claim,active,waits.publicationWait,family.position)};
     const scope = jobs.scope(command,"acquire",family.position);
     const items = scope.items.map(item => item.id);
     const store = jobs.store;
@@ -275,7 +281,7 @@ export const itemAcquisition: AcquisitionAdapter = {
         return chosen;
       },
     };
-    yield discover({
+    return prepared({
       ...adapter,
       discovery:{
         first:plan.position, end:plan.attempts.length, attempt:position => plan.attempts[position]!,
@@ -328,8 +334,8 @@ export const itemAcquisition: AcquisitionAdapter = {
         };
         return "done";
       },
+    }, () => {
+      if (!commit) throw new Error("Missing lifecycle transition");
+      return commit;
     });
-    if (!commit) throw new Error("Missing lifecycle transition");
-    return commit;
-  },
-};
+}

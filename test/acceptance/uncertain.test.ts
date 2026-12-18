@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { queueTvSeasons } from "../../src/tv/acquisition";
+import { queueTvSeasons } from "../../src/tv/acquisition-input";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { movieLibrary } from "../fixtures/movie-library";
 import { catalog, fixtureServices } from "../fixtures/tv-services";

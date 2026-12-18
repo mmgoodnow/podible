@@ -4,6 +4,7 @@ import { refreshFeedOffer } from "./feed-offers";
 import type { MetainfoFetcher, ReleaseOffer, ReleaseSearch } from "./offers";
 import { MetainfoHttpError } from "./metainfo-client";
 import { inspectMetainfo } from "./metainfo";
+import type { DownloadLocation } from "./torrent-client";
 import type { RegistrationCache } from "../db/registration-cache";
 
 // Refresh inside each attempt, never outside a durable wait. Only checkpoint
@@ -22,7 +23,8 @@ export function readRelease(encoded: string | Uint8Array, expected?: string | nu
 export async function downloadDescriptor(
   ctx: Pick<WorkerContext, "repo" | "execution" | "assertOperationActive" | "deferProvider">,
   media: "movie" | "tv", prefix: string,
-  release: { offer: ReleaseOffer; restored?: boolean } | { cache: Parameters<RegistrationCache["resolve"]>[0]; offer: Pick<ReleaseOffer, "provider"> },
+  release: { offer: ReleaseOffer; restored?: boolean } | { cache: Parameters<RegistrationCache["resolve"]>[0];
+    location: DownloadLocation; offer: Pick<ReleaseOffer, "provider" | "key" | "inboxId"> },
   fetch: MetainfoFetcher,
   rediscover?: () => Promise<ReleaseSearch>,
 ) {

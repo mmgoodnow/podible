@@ -1,10 +1,8 @@
 import { durableStep } from "../worker/context";
-import { publishWhenVerified, videoPublicationInventory } from "../worker/media-completion";
-import { recordPublicationLatency, recordViewLatency, savedCompletionTime } from "../media/acquisition-latency";
+import { publishVersion } from "../worker/publish-versions";
 import { assertVideoStorage } from "../media/video-storage";
 import { evaluateVideoQuality } from "@podible/video/quality";
 import { publishMovieVersion } from "./publication";
-import { dispatchVideoCopies } from "../media/reuse-dispatch";
 
 import type { MovieRun } from "./acquisition-input";
 import type { TorrentRef } from "../media/torrent-client";
@@ -23,53 +21,27 @@ export function bestReusableVersion(candidates: { id: number; quality: ReturnTyp
 export function publication(run: MovieRun) {
   const {
     ctx, job, services, repo, acquisition, target, movie, settings, roots, configuration,
-    active, manual, pinned, policy, current, emit,
+    active, manual, pinned, policy, current,
   } = run;
-  const publishToLibrary = async (versionId: number, inventory: Awaited<ReturnType<typeof videoPublicationInventory>>,
-    eventKey: string, completeAt?: string | null) => {
-    const onReconcile = (ms: number) => recordViewLatency(ctx.repo, "movie", ms);
-    await publishWhenVerified(ctx, {
-      inventory,
+  const publish = (version: Version) => {
+    const { versionId } = version;
+    const imported = "reused" in version ? undefined : version;
+    const event = imported ? `${imported.attempt}:publish` : "existing:publish";
+    return publishVersion(run, {
+      media: "movie", section: settings.movies.plexSectionId, scope: ["movie:" + target.id],
       identity: { acquisitionId: acquisition.id, versionId, configuration, items: [target.id] },
-      section: settings.movies.plexSectionId, timing: services.timing, assertActive: active,
-      isStaged: () => repo.publications().some(entry => entry.target_id === target.id && entry.version_id === versionId),
+      source: imported && { ref: imported.ref, offerKey: imported.offerKey, downloadId: pinned.publication?.downloadId },
+      copies: imported && { prefix: "movie:attempt:" + imported.attempt, key: imported.offerKey },
+      event, message: imported ? "Publishing to Plex; the previous version stays available until verification"
+        : "Adding the existing matching version to this target; no new download",
+      publishingEvent: `acquisition:${acquisition.id}:${event}`,
+      publicationEvent: `published:${target.id}:${versionId}`,
       failure: "Plex did not verify the published movie; previous version retained",
-      async attempt(scan, pendingIsExpected) {
+      async publish(options) {
         await assertVideoStorage(ctx.repo, roots.contentRoot);
-        return publishMovieVersion({ repo, roots, library: services.library, targetId: target.id, versionId,
-          batch: { inventory, scope:["movie:" + target.id], finish() { active(); repo.finishAcquisition(acquisition.id); } },
-          publisherId: acquisition.id, assertActive: active, scan, pendingIsExpected, onReconcile });
+        return publishMovieVersion({ repo, roots, library: services.library, publisherId: acquisition.id, ...options });
       },
     });
-    recordPublicationLatency(ctx.repo, { media: "movie", acquisitionId: acquisition.id, queuedAt: acquisition.created_at,
-      completeAt, publishingEvent: `acquisition:${acquisition.id}:${eventKey}`,
-      publicationEvent: `published:${target.id}:${versionId}` });
-  };
-  const publish = async (version: Version) => {
-    const inventory = await videoPublicationInventory(ctx,repo,roots.contentRoot,version.versionId,"reused" in version ? undefined : {
-      ref:version.ref, offerKey:version.offerKey, downloadId:pinned.publication?.downloadId,
-    });
-    active();
-    if ("reused" in version) {
-      emit("existing:publish", "publishing", "Adding the existing matching version to this target; no new download");
-      await publishToLibrary(version.versionId, inventory, "existing:publish");
-      ctx.onAcquisitionChange?.();
-      return "done" as const;
-    }
-    const { attempt, offerKey, ref } = version;
-    const prefix = `movie:attempt:${attempt}`;
-    await durableStep(ctx, `${prefix}:cross-seed-copies`, () => {
-      active();
-      dispatchVideoCopies(ctx.repo, { media: "movie", targetId: target.id }, acquisition.id, offerKey);
-    });
-    emit(
-      `${attempt}:publish`,
-      "publishing",
-      "Publishing to Plex; the previous version stays available until verification",
-    );
-    await publishToLibrary(version.versionId, inventory, `${attempt}:publish`, savedCompletionTime(repo.torrent(ref.clientId, ref.nativeId)?.observation_json));
-    ctx.onAcquisitionChange?.();
-    return "done" as const;
   };
   async function stagedVersion(): Promise<Version | undefined> {
     const staged = repo.publications().find(row => row.target_id === target.id);

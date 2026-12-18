@@ -2,7 +2,7 @@ import { expect,test } from "bun:test";
 import { realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { itemKey } from "@podible/engine/item";
-import { movieRoots } from "../../src/movies/acquisition";
+import { movieRoots } from "../../src/movies/acquisition-input";
 import { movieViewEntries } from "../../src/movies/publication";
 import { executeMethod } from "../../src/rpc/framework";
 import { movieRequestsRouter,moviesRouter } from "../../src/rpc/movies-router";

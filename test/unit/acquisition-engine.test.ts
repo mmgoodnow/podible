@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { discover, reviewSequence } from "@podible/engine/choices";
-import { acquire, advance, ReconciledRejection, RejectedRelease, type Alternatives } from "@podible/engine/acquisition";
+import { acquire, advance, drive, fulfill, ReconciledRejection, RejectedRelease, type Alternatives } from "@podible/engine/acquisition";
 import { acquisitionRoot, formatJobs, libraryFormats, managedRoots, type LibraryFormat } from "../../src/media/formats";
 import { isMachineJob } from "../../src/job-types";
 import { managedPaths } from "../../src/media/managed-storage";
@@ -67,13 +67,18 @@ for (const media of libraryFormats) {
     expect(acquisitionRoot(formatJobs[media].feed)).toBeUndefined();
     const events: string[] = [];
     const adapter = example(media, events);
-    await acquire({
+    const stages: string[] = [];
+    await drive(fulfill(async () => ({adapter:{
       ...adapter,
-      async inspect(input) {
+      async inspect(input: {id:number}) {
         const inspected = await adapter.inspect(input);
         return input.id === 1 ? new RejectedRelease("invalid-files", "first") : inspected;
       },
-    });
+    }})), stage => stages.push(stage));
+    expect(stages).toEqual([
+      "select", "register", "observe", "inspect",
+      "select", "register", "observe", "inspect", "claim", "publish",
+    ]);
     expect(events).toEqual([
       "select1", "attach1", "download1", "inspect1",
       "select2", "attach2", "download2", "inspect2", "claim2", "publish2",

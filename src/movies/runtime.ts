@@ -12,7 +12,7 @@ import { cachedReleaseMetainfo, videoSearchResult } from "../media/offers";
 import { searchInventory } from "../media/indexer-discovery";
 import { probeVideo } from "@podible/video/probe";
 import type { MovieServices } from "./operations";
-import { movieRoots } from "./acquisition";
+import { movieRoots } from "./acquisition-input";
 import type { Movie } from "./types";
 import { movieQueryEvidence, movieSearchIds, planIndexerQuery } from "../media/indexer-query-plan";
 import { recordIndexerTraffic } from "../media/indexer-traffic";

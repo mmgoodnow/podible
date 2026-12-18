@@ -5,7 +5,7 @@ import {BooksRepo} from "../../src/repo";
 import {defaultVideoQualityPolicy} from "@podible/video/quality";
 import {operationDispatcher} from "../../src/worker/operation-dispatcher";
 import * as service from "../../src/library/service";
-import {queueTvSeasons} from "../../src/tv/acquisition";
+import {queueTvSeasons} from "../../src/tv/acquisition-input";
 import {movieLibrary} from "../fixtures/movie-library";
 import {catalog,fixtureServices} from "../fixtures/tv-services";
 import {threeVolumes} from "../fixtures/three-volumes";

@@ -3,7 +3,7 @@ import {join} from "node:path";
 import {hashSessionToken} from "../../src/auth";
 import {createPodibleFetchHandler} from "../../src/http";
 import {createAdminWebRouter} from "../../src/rpc/admin-web-router";
-import {queueTvAcquisition} from "../../src/tv/acquisition";
+import {queueTvAcquisition} from "../../src/tv/acquisition-input";
 import {operationDispatcher} from "../../src/worker/operation-dispatcher";
 import {releaseOfferFromResult} from "../../src/media/release-offer";
 import {defaultVideoQualityPolicy} from "@podible/video/quality";

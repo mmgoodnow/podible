@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import { provenFiles } from "@podible/lifecycle/store";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import * as service from "../../src/library/service";
-import { queueTvSeasons } from "../../src/tv/acquisition";
+import { queueTvSeasons } from "../../src/tv/acquisition-input";
 import { tvRoots, tvViewEntries } from "../../src/tv/publication";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { threeVolumes } from "../fixtures/three-volumes";

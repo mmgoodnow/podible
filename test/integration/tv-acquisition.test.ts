@@ -19,7 +19,7 @@ import { defaultSettings } from "../../src/settings";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { acquireTv } from "../fixtures/acquisition-plans";
-import { tvAcquisitionBatch, queueTvAcquisition, queueTvSeasons } from "../../src/tv/acquisition";
+import { tvAcquisitionBatch, queueTvAcquisition, queueTvSeasons } from "../../src/tv/acquisition-input";
 import { withdrawTvRequest } from "../../src/tv/service";
 import { PlexTvLibrary } from "../../src/tv/plex";
 import { tvRoots, tvViewEntries, type TvPublishedFile } from "../../src/tv/publication";

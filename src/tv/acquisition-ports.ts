@@ -1,6 +1,6 @@
 import type { TvInspectionStore } from "./inspection";
 import { restoreDownload } from "../worker/attach-download";
-import { discover, type Program, type Evidence, type Checkpoints } from "@podible/engine/acquisition";
+import { prepared, type Evidence, type Checkpoints } from "@podible/engine/acquisition";
 import type { JobRow } from "../app-types";
 import { type WorkerContext } from "../worker/context";
 import { configuredTvServices, type TvServices } from "./runtime";
@@ -12,12 +12,10 @@ import { search, type Attempt } from "./acquisition-search";
 import { transfer } from "./acquisition-transfer";
 import { importStages } from "./acquisition-import";
 
-export { queueTvAcquisition, queueTvSeasons, tvAcquisitionBatch } from "./acquisition-input";
-
-export async function* planTv(ctx: WorkerContext, job: JobRow, services: TvServices = ctx.tvServices ?? configuredTvServices(ctx.getSettings(), ctx.modelProvider, ctx.repo),
-  inspections?: TvInspectionStore): Program {
+export async function tvInputs(ctx: WorkerContext, job: JobRow, services: TvServices = ctx.tvServices ?? configuredTvServices(ctx.getSettings(), ctx.modelProvider, ctx.repo),
+  inspections?: TvInspectionStore) {
   const run = await prepareTv(ctx, job, services, inspections);
-  if (!run) return "done";
+  if (!run) return null;
   if (run.snapshot.consumedSources) run.emit("sources-consumed", "retained", `Skipped ${run.snapshot.consumedSources} verified source(s): no unused playable members for missing requested episodes`);
   const { acquisition, repo, settings, resumeInspection, pending, adding, active, episodes, history } = run;
   const choices = search(run);
@@ -79,7 +77,7 @@ export async function* planTv(ctx: WorkerContext, job: JobRow, services: TvServi
       },
     },
   };
-  yield discover({ ...stages, discovery, select, attach, exhausted, checkpoints,
+  return prepared({ ...stages, discovery, select, attach, exhausted, checkpoints,
     recovery: {
       transaction: decide => ctx.repo.transaction(decide),
       substitution: "allowed",
@@ -96,5 +94,4 @@ export async function* planTv(ctx: WorkerContext, job: JobRow, services: TvServi
       },
     },
   });
-  return "done";
 }

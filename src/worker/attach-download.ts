@@ -1,4 +1,8 @@
-import { registrationReference, type ReleaseOffer } from "../media/offers";
+import { downloadDescriptor } from "../media/release-retrieval";
+import { assertVideoStorage } from "../media/video-storage";
+import { recoverMissingTorrentSource } from "../media/recovery-source";
+import { finishAttachedDownload } from "./media-completion";
+import { registrationReference } from "../media/offers";
 import type { BooksRepo } from "../repo";
 import { realpath } from "node:fs/promises";
 import { torrentLocation, type TorrentRecord } from "../media/torrent-records-schema";
@@ -20,22 +24,102 @@ type Receipt = TorrentRef | { ref: TorrentRef; location: DownloadLocation; share
   | (({ noSpace: string; reconciliation?: "absent" } | { promotionSkipped: true; reconciliation?: "bound" | "absent" })
     & { key?: string; infoHash?: string });
 
-// A daemon may accept an add even when its reply never reaches us. Pin the
-// exact metadata and destination before the call, not a renewable provider URL.
-export function pinRegistration(repo: Pick<BooksRepo, "registrationCache" | "transaction">,
-  release: { offer: ReleaseOffer } | { cache: unknown; location: DownloadLocation },
-  location: DownloadLocation, metainfo: Uint8Array, infoHash: string,
-  save: (cache: NonNullable<ReturnType<typeof registrationReference>>) => void) {
-  if ("cache" in release) {
-    if (location.rootId !== release.location.rootId || location.relativePath !== release.location.relativePath)
-      throw new Error("Registration moved before reconciliation");
-    return;
+type Descriptor = Parameters<typeof downloadDescriptor>;
+type Completion = Parameters<typeof finishAttachedDownload>[2];
+type Metadata = Registration["metadata"];
+type TransferRun = {
+  ctx: WorkerContext;
+  services: { client: Completion["client"]; fetchMetainfo: Descriptor[4]; timing?: { pollMs?: number } };
+  repo: Attachment["records"];
+  acquisition: { id: number; reason: Parameters<BooksRepo["releaseInbox"]["recordPick"]>[3] };
+  target: { id: number };
+  history: { excludes(key: string, hash: string): boolean };
+  active(): void;
+  emit(key: string, stage: "replacing" | "downloading", message: string): void;
+};
+type Plan = { prefix: string; attempt: number };
+
+export function videoTransfer(run: TransferRun, media: Descriptor[1], layout: Attachment["layout"],
+  maxBytes: number | null | undefined, rediscover?: Descriptor[5]) {
+  const { ctx, services, repo: records, acquisition, active, emit } = run;
+  const { client } = services;
+  const { contentRoot } = layout;
+  const acquisitionId = acquisition.id;
+
+  async function register<T extends "done" = never>(release: Descriptor[3], { prefix, attempt }: Plan, policy: {
+    validate?(metadata: Metadata): Promise<RejectedRelease | T | undefined>;
+    requireReuse?: (metadata: Metadata) => Registration["requireReuse"];
+    pin?(location: DownloadLocation, cache: NonNullable<ReturnType<typeof registrationReference>>): void;
+    bind(ref: TorrentRef, location: DownloadLocation, id: number, metadata: Metadata, shared: boolean): void;
+  }) {
+    const { key, provider, inboxId } = release.offer;
+    // A pinned add must reach reconciliation even if the release was since blocked.
+    if (!("cache" in release) && ctx.repo.releaseHealth.isOfferBlocked(release.offer))
+      return new RejectedRelease("blocked", key, release.offer.infoHash ?? undefined);
+    const { metainfo, metadata } = await downloadDescriptor(ctx, media, prefix, release,
+      current => services.fetchMetainfo(current), rediscover);
+    active();
+    const { infoHash } = metadata;
+    if (!("cache" in release) && (run.history.excludes(key, infoHash) || ctx.repo.releaseHealth.isOfferBlocked({ key, infoHash }))) {
+      emit(`${attempt}:nuked-metainfo`, "replacing", "Torrent was previously rejected; trying another release");
+      return new RejectedRelease("blocked", key, infoHash);
+    }
+    if (metadata.size > (maxBytes ?? Infinity)) {
+      emit(`${attempt}:oversize`, "replacing", "Release exceeds the configured size limit; trying another release");
+      return new RejectedRelease("oversize", key, infoHash);
+    }
+    const rejected = await policy.validate?.(metadata);
+    if (rejected) return rejected;
+    const registered = await attachDownload(ctx, {
+      prefix, attempt, client, records, layout, acquisitionId, offerKey: key, metainfo, metadata,
+      assertActive: active, pinned: "cache" in release ? release.location : undefined, requireReuse: policy.requireReuse?.(metadata),
+      checkStorage: () => assertVideoStorage(ctx.repo, contentRoot),
+      currentMetainfo: () => ctx.repo.trackerAnnounces.currentMetainfo(provider, metainfo),
+      beforeAdd(location) {
+        active();
+        if ("cache" in release) {
+          if (location.rootId !== release.location.rootId || location.relativePath !== release.location.relativePath)
+            throw new Error("Registration moved before reconciliation");
+          return;
+        }
+        const { pin } = policy;
+        if (pin) ctx.repo.transaction(() => {
+          const cache = registrationReference(ctx.repo, release.offer, metainfo, infoHash);
+          if (!cache) throw new Error("Cannot pin registration metadata");
+          pin(location, cache);
+        });
+      },
+      recordPick(ref, location, id) {
+        ctx.repo.releaseInbox.recordPick(inboxId, media, run.target.id, acquisition.reason);
+        policy.bind(ref, location, id, metadata, !records.canInterruptDownload(id, acquisitionId));
+      },
+    });
+    if (!(registered instanceof RejectedRelease)) return { ...registered, metadata };
+    if (registered.reason === "capacity" && registered.detail)
+      emit(`${attempt}:disk-space`, "replacing", registered.detail);
+    return registered;
   }
-  repo.transaction(() => {
-    const cache = registrationReference(repo, release.offer, metainfo, infoHash);
-    if (!cache) throw new Error("Cannot pin registration metadata");
-    save(cache);
-  });
+
+  async function observe(attachment: { control: Completion["claim"]; sourceRoot: string; shared?: boolean;
+    metadata: Metadata; offer: { key: string; title: string } }, { attempt, prefix }: Plan,
+    options: Pick<Completion, "stallStep" | "stallMs" | "observation" | "guardedResume"> & {
+      recover?: boolean; finishPackWait?: () => void;
+    }) {
+    const { control: claim, sourceRoot, shared, metadata, offer } = attachment;
+    const { recover, finishPackWait, ...watch } = options;
+    if (recover && !shared) await recoverMissingTorrentSource({ ctx, client, claim, sourceRoot, metadata, prefix });
+    emit(`${attempt}:downloading`, "downloading", `Downloading ${offer.title}`);
+    const complete = await finishAttachedDownload(ctx, finishPackWait ? `${prefix}:shared-pack` : prefix, {
+      ...watch, client, claim, contentRoot, sourceRoot, shared, pollMs: services.timing?.pollMs,
+    });
+    finishPackWait?.();
+    if (complete) return;
+    if (finishPackWait) return new RejectedRelease("coverage", offer.key, claim.ref.nativeId);
+    emit(`${attempt}:stalled`, "replacing",
+      "Download stalled; retained its data and looking for a different release");
+    return new RejectedRelease("stalled", offer.key, claim.ref.nativeId);
+  }
+  return { register, observe };
 }
 
 export async function attachDownload(ctx: Pick<WorkerContext, "execution"> & {

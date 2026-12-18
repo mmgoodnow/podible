@@ -18,7 +18,7 @@ import { observedFiles } from "../../src/media/observed-files";
 import { factsFromVideoProbe } from "@podible/video/probe";
 import { evaluateVideoQuality } from "@podible/video/quality";
 import type { TvCatalogEntry } from "../../src/tv/types";
-import { queueTvAcquisition } from "../../src/tv/acquisition";
+import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { tvShadowInputSchema } from "../../src/tv/shadow-types";
 import { createHash } from "node:crypto";
 import { safeReturnPath } from "../../src/redirects";

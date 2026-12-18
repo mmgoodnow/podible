@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import { ensurePresentIntent } from "../media/retention-service";
 import { withdrawMediaRequest } from "../media/request-lifecycle";
-import { queueTvSeasons } from "./acquisition";
+import { queueTvSeasons } from "./acquisition-input";
 import { canonicalTvSeasons, configuredTvCatalog, tvSpecialEpisodeKeySchema, verifiedTvSpecials, TvCatalogError, type TvCatalog } from "./catalog";
 import { nativeTvRequestKey } from "./repo";
 import type { TvRequest } from "./types";

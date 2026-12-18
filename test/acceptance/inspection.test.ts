@@ -2,7 +2,7 @@ import { test, expect } from "bun:test";
 import { promises as fs } from "node:fs";
 import { join } from "node:path";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
-import { queueTvSeasons } from "../../src/tv/acquisition";
+import { queueTvSeasons } from "../../src/tv/acquisition-input";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { movieLibrary } from "../fixtures/movie-library";
 import { catalog, fixtureServices } from "../fixtures/tv-services";

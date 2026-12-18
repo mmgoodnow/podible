@@ -2,7 +2,7 @@ import { expect, test, setSystemTime } from "bun:test";
 import { join } from "node:path";
 import { requestTvSelection, withdrawTvRequest } from "../../src/tv/service";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
-import { queueTvSeasons } from "../../src/tv/acquisition";
+import { queueTvSeasons } from "../../src/tv/acquisition-input";
 import { tvRoots, tvViewEntries } from "../../src/tv/publication";
 import { realpath, unlink } from "node:fs/promises";
 import { randomUUID } from "node:crypto";

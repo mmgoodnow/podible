@@ -9,7 +9,7 @@ import { executeMethod } from "../../src/rpc/framework";
 import { moviesRouter } from "../../src/rpc/movies-router";
 import type { RpcContext } from "../../src/rpc/shared";
 import { acquireMovie } from "../fixtures/acquisition-plans";
-import { movieRoots } from "../../src/movies/acquisition";
+import { movieRoots } from "../../src/movies/acquisition-input";
 import { movieViewEntries } from "../../src/movies/publication";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { movieVersionSpecSchema, policyForMovieVersion } from "@podible/movies/versions";

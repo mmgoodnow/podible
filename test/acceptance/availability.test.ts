@@ -4,7 +4,7 @@ import { threeVolumes } from "../fixtures/three-volumes";
 import { join } from "node:path";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { queueMovieAcquisition } from "../../src/movies/service";
-import { queueTvSeasons } from "../../src/tv/acquisition";
+import { queueTvSeasons } from "../../src/tv/acquisition-input";
 import { acquisitionLatencyPrometheus } from "../../src/media/acquisition-latency";
 import { PlexMovieLibrary } from "../../src/media/plex-library";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
