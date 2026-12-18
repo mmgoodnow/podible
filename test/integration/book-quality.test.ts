@@ -2201,7 +2201,7 @@ test("a rejected ebook upgrade survives replay without disqualifying a new searc
     const review = model([choice,{...good,improvement:"equal"},choice,{...good,improvement:"equal"}]);
     const client = new MockBookTorrentClient(path.join(f.root,".podible","downloads"));
     const ctx = {repo:f.repo,getSettings:()=>f.settings,modelProvider:review.provider,bookTorrentClient:client,onLog() {}};
-    await processAcquireJob(ctx,job);
+    await processAcquireJob(ctx,job,"before-completion");
     await processAcquireJob({...ctx,repo:new BooksRepo(f.db)},job);
     const rows = f.db.query(`SELECT item_id,reference FROM lifecycle_events WHERE event='candidate-rejected'`).values();
     expect(rows).toHaveLength(1);

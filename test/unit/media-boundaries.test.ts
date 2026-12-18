@@ -107,12 +107,15 @@ test("media workflows share the attempt loop and screen registration checkpoints
   for (const step of ["discover","searchSources","waitForIndexers"]) {
     expect(selection.match(new RegExp("\\b"+step+"\\s*\\(","g"))).toHaveLength(1);
   }
-  const downloads = await Bun.file(path.join(src, "worker/downloads.ts")).text();
+  expect(await Bun.file(path.join(src,"worker/downloads.ts")).exists()).toBe(false);
+  const downloads = await Bun.file(path.join(src, "worker/book-operation.ts")).text();
   expect(downloads).toContain('return resume({stage:"resume"');
   expect(downloads).not.toMatch(/\b(?:drive|advance)\s*\(/);
   expect(downloads).toContain("bookImportStages(");
   expect(downloads).not.toContain("createJob(");
-  expect(await Bun.file(path.join(src, "worker/imports.ts")).text()).toContain('advance({stage:"inspect",ports:bookImportStages(');
+  const imports = await Bun.file(path.join(src, "worker/imports.ts")).text();
+  expect(imports).toContain('resume({stage:"inspect",ports,source:release}');
+  expect(imports).toContain("const ports = bookImportStages(");
 });
 
 test("eviction policies cannot stage, remove or restore canonical media on their own", async () => {

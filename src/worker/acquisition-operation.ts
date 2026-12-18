@@ -5,7 +5,7 @@ import type { MachineJob } from "../job-types";
 import type { WorkerContext } from "./context";
 import { notifyJobFailure } from "./failure";
 import { runJobOperation, type JobClaim } from "./job-operation";
-import { settleRegistration, type RegistrationCheck } from "./settle-add";
+import { reconcileRegistration, type RegistrationCheck } from "./settle-add";
 import { acquisitionTurn, type AcquisitionWaits } from "./transfer-wait";
 
 type Scope = {
@@ -56,7 +56,7 @@ export async function advanceAcquisition(ctx: WorkerContext, claim: JobClaim, ki
       const scope = { ctx:{...ctx,repo,assertOperationActive:active},job,claim,active };
       if (claim.stage === "settle-add") {
         if (!adapter.settlement) throw new Error("Unsupported registration settlement");
-        return settleRegistration(repo,claim,adapter.settlement(scope));
+        return reconcileRegistration(repo,adapter.settlement(scope),claim);
       }
       const pending = waitForOwner(scope,adapter);
       if (pending) return pending;

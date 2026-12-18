@@ -201,7 +201,7 @@ export class BookTorrentsRepo {
     }).immediate();
   }
 
-  use<T>(binding: BookTorrentBinding, prepare: () => Promise<() => T>, identity?: string, pin?: () => void, after?:()=>void) {
+  use<T>(binding: BookTorrentBinding, prepare: () => Promise<() => T>, identity?: string, pin?: () => void, after?:(result:T)=>void) {
     return withDatabaseTorrentUse(this.db, this.beforeWrite, { clientId: binding.client_id, infoHash: binding.info_hash },
       async settle => {
         const bind = await prepare();
@@ -210,7 +210,7 @@ export class BookTorrentsRepo {
         return this.db.transaction(() => {
           const result = bind();
           settle();
-          after?.();
+          after?.(result);
           return result;
         }).immediate();
       }, identity, pin);
@@ -408,8 +408,7 @@ async function sealedBundle(binding: BookTorrentBinding, directory: string) {
 // The caller holds the registration lock until the observation commits.
 export function reconcileBookAdd(repo: BookRepo, client: TorrentClient | undefined, bookId: number,
   intent: { infoHash:string; clientId:string; rootToken:string; rootPath:string; admissionFormat?:MediaType },
-  active: () => void, settle: (observed: TorrentRef | null) => void, files: import("./torrent-client").TorrentManifest,
-  after:()=>void) {
+  active: () => void, files: import("./torrent-client").TorrentManifest, after:(observed:TorrentRef|null)=>void) {
   const current = () => {
     active();
     const row = repo.bookTorrents.get(intent.infoHash);
@@ -424,7 +423,7 @@ export function reconcileBookAdd(repo: BookRepo, client: TorrentClient | undefin
     const seen = await observePinnedDownload(clientFor(binding,client),refFor(binding),locationFor(binding),active,files);
     return () => {
       current();
-      settle(seen === "absent" ? null : refFor(binding));
+      return seen === "absent" ? null : refFor(binding);
     };
   }, intent.admissionFormat ? "book-add:" + intent.admissionFormat : "book-add", undefined, after);
 }

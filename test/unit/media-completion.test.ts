@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import type { TorrentSnapshot } from "../../src/media/torrent-client";
-import { publishWhenVerified, waitForTorrentCompletion } from "../../src/worker/media-completion";
+import { completeAttachment, publishWhenVerified, waitForTorrentCompletion } from "../../src/worker/media-completion";
+import { defaultSettings } from "../../src/settings";
 import { Database } from "bun:sqlite";
 import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
@@ -35,6 +36,23 @@ const base: TorrentSnapshot = {
   bytesDone: 0, sizeBytes: 100, state: "downloading", complete: false, downloadBytesPerSecond: 0,
   message: "Tracker unavailable", errorKind: "tracker", observedAt: "2026-01-01T00:00:00Z",
 };
+
+test("losing the lease while sealing prevents the inspection handoff", async () => {
+  const events: string[] = [];
+  let active = true;
+  await expect(completeAttachment({
+    getSettings: defaultSettings,
+    assertOperationActive() { if (!active) throw new Error("Lost lease"); },
+  }, "fixture", {
+    ref: base.ref, location: base.location, assertCurrent() {},
+    observe: async () => ({...base, state:"seeding", complete:true, bytesDone:100, errorKind:undefined}),
+    record() { events.push("observed"); },
+    async seal() { events.push("sealed"); active = false; },
+    inspection() { events.push("inspection"); },
+    stalled() { events.push("stalled"); },
+  })).rejects.toThrow("Lost lease");
+  expect(events).toEqual(["observed","sealed"]);
+});
 
 async function observeTurns(ctx: Parameters<typeof waitForTorrentCompletion>[0],
   watch: Parameters<typeof waitForTorrentCompletion>[2], elapsed: (delay: number) => void, revokeOnProbe = false) {

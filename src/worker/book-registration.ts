@@ -1,10 +1,8 @@
 import type { MediaType } from "../app-types";
-import { settleObservedAdd } from "@podible/engine/parts";
 import type { BookRegistration } from "../library/service";
 import { registrationOnly } from "../library/book-releases";
 import { reconcileBookAdd } from "../media/book-torrents";
-import { withRegistrationLock } from "../media/torrent-use";
-import type { RegistrationCheck } from "./settle-add";
+import { reconcileRegistration, type RegistrationCheck } from "./settle-add";
 import { registrationReference, releaseOfferFromResult } from "../media/offers";
 import type { BookProgress } from "./book-operation";
 import { assertWorkerActive, type WorkerContext } from "./context";
@@ -88,12 +86,14 @@ export function pendingBookRegistration(ctx:WorkerContext, bookId:number, media:
     throw new Error("Book registration no longer matches selection");
   const {repo} = ctx;
   if (adding.admissionFormat && adding.admissionFormat !== media) throw new Error("Registration format changed");
-  const intent = {clientId:adding.clientId,nativeId:infoHash};
   const validate = () => assertWorkerActive(ctx);
-  const observe: RegistrationCheck["observe"] = commit => reconcileBookAdd(
-    repo, ctx.bookTorrentClient, bookId, {...adding, infoHash}, validate, observed => settleObservedAdd(intent, observed, () => {
-      // A sibling can reject the entire choice immediately after observation.
-      // Bind now, while admission is still held, not on the next worker turn.
+  return {
+    identity:{clientId:adding.clientId,infoHash},validate,
+    async observe(commit) {
+      const {metadata} = repo.registrationCache.pinned(adding.cache,part.provider);
+      await reconcileBookAdd(repo,ctx.bookTorrentClient,bookId,{...adding,infoHash},validate,metadata.files,commit);
+    },
+    bind() {
       const existing = repo.bookReleases.byInfoHash(infoHash,media);
       if (existing && (existing.book_id !== bookId || existing.media_type !== media))
         throw new Error("Book registration already belongs to another item");
@@ -104,12 +104,13 @@ export function pendingBookRegistration(ctx:WorkerContext, bookId:number, media:
       repo.bookTorrents.attach(infoHash, release.id);
       if (!existing) repo.bookReleases.setStatus(release.id, "failed", registrationOnly);
       return release.id;
-    }, result => {
-      acknowledge?.(result.kind === "bound" ? result.binding : null,
-        !repo.releaseHealth.isOfferBlocked({key:adding.key,infoHash}) &&
-        !group.parts.some(p => repo.releaseHealth.isOfferBlocked(releaseOfferFromResult(p))));
-    }),repo.registrationCache.pinned(adding.cache,releaseOfferFromResult(part).provider).metadata.files,commit);
-  return {identity:{clientId:adding.clientId,infoHash},validate,observe};
+    },
+    acknowledge(id) {
+      if (typeof id === "string") throw new Error("Invalid book release");
+      acknowledge?.(id,!group.parts.some(p => repo.releaseHealth.isOfferBlocked(releaseOfferFromResult(p))) &&
+        !repo.releaseHealth.isOfferBlocked({key:adding.key,infoHash}));
+    },
+  };
 }
 
 export async function reconcileBookRegistration(ctx: WorkerContext, progress: BookProgress, bookId: number,
@@ -125,6 +126,6 @@ export async function reconcileBookRegistration(ctx: WorkerContext, progress: Bo
     }
     progress.save(media, rest, adding);
   });
-  await withRegistrationLock(check.identity, () => check.observe(() => {}));
+  await reconcileRegistration(ctx.repo,check);
   return stopped ? {position:plan.approved!.position, infoHash:adding.cache.infoHash} : undefined;
 }

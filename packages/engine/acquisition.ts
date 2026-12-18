@@ -98,6 +98,10 @@ type Import<S, I, V> = {
   // Only the staged version can take precedence over an in-flight transfer.
   stagedVersion?(): Promise<V | undefined>;
   reusableVersion?(): Promise<V | undefined>;
+  fileReview?: {
+    policy(inspection:I): { initial:"none"|"optional"|"required"; onInvalid:boolean };
+    select(inspection:I, failure?:RejectedRelease): Promise<I | RejectedRelease | null>;
+  };
   claim(inspection: I): Outcome<V>;
   publish(version: V): Promise<"done">;
 } | {
@@ -161,7 +165,7 @@ type Phase<R,D,S,I,V> =
   | {stage:"resume"; ports:Scope & Transfer<D,S,I,V>; saved:Resume<S,D>; eligibility:Eligibility}
   | {stage:"observe"; ports:Scope & Transfer<D,S,I,V>; attachment:D}
   | {stage:"inspect"; ports:Scope & Import<S,I,V>; source:S}
-  | {stage:"claim"; ports:Scope & Import<S,I,V>; evidence:I}
+  | {stage:"claim"; ports:Scope & Import<S,I,V>; evidence:I; reviewInvalid?:boolean}
   | {stage:"publish"; ports:Scope & {publish(version:V):Promise<"done">}; version:V};
 
 // Callers may start a transfer or resume durable work, never promote an
@@ -243,13 +247,37 @@ async function* execute<R,D,S,I,V>(entry:Phase<R,D,S,I,V>): Program<"done" | "re
         const evidence = await ports.inspect(source);
         if (evidence instanceof RejectedRelease) return recover(ports,evidence);
         if (evidence === "done") return "done";
-        phase = {stage:"claim",ports,evidence};
+        const review = "fileReview" in ports && ports.fileReview;
+        const policy = review ? review.policy(evidence) : undefined;
+        if (review && policy && policy.initial !== "none") {
+          ports.assertActive();
+          const selected = await review.select(evidence);
+          if (selected instanceof RejectedRelease) return recover(ports,selected);
+          if (selected !== null) {
+            phase = {stage:"claim",ports,evidence:selected};
+            break;
+          }
+          if (policy.initial === "required") throw new Error("Missing required file selection");
+        }
+        phase = {stage:"claim",ports,evidence,reviewInvalid:policy?.onInvalid};
         break;
       }
       case "claim": {
         const {ports,evidence} = phase;
         if ("stageForPublication" in ports) return ports.stageForPublication(evidence);
         const version = await ports.claim(evidence);
+        // Only an unreviewed inventory can be reconsidered. A concrete
+        // selection never silently falls back to a different set of files.
+        if (version instanceof RejectedRelease && version.reason === "invalid-files" &&
+            phase.reviewInvalid && ports.fileReview) {
+          yield "inspect";
+          ports.assertActive();
+          const selected = await ports.fileReview.select(evidence,version);
+          if (selected instanceof RejectedRelease) return recover(ports,selected);
+          if (selected === null) return recover(ports,version);
+          phase = {stage:"claim",ports,evidence:selected};
+          break;
+        }
         if (version instanceof RejectedRelease) return recover(ports,version);
         if (version === "done") return "done";
         phase = {stage:"publish",ports,version};

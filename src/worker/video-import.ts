@@ -140,9 +140,10 @@ export function movieImport(run: MovieRun, inspections?: InspectionProgress<Movi
         allowDecisions: single && !run.current && !manual.manualOffer && !run.replacingNukedCurrent() }),
       decision: importDecision => ({ ...manual, selection, transfer:receipt, importDecision, attempt }),
       mappings(plan, files) {
-        if (plan.fileIndex === null || !files.some(file => file.index === plan.fileIndex)) return [];
         const item = { media: "movie", id: target.id };
-        fileClaims([item], files, file => file.index)(plan.fileIndex, [item]);
+        const claim = fileClaims([item], files, file => file.index);
+        if (plan.fileIndex === null || !claim.candidate(plan.fileIndex)) return [];
+        claim(plan.fileIndex, [item]);
         return [plan];
       },
       improves: run.improvesOrRepairs,

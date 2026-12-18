@@ -2,8 +2,7 @@ import { fulfill, prepared, ReconciledRejection, RejectedRelease } from "@podibl
 import { observeTransfers } from "@podible/engine/observation";
 import { ensureRegistration, submitParts } from "@podible/engine/parts";
 import { beginRetirementPass } from "@podible/engine/retirement";
-import { exactCoverage } from "@podible/engine/activation";
-import { candidateRejection } from "@podible/engine/rules";
+import { candidateRejection, fileClaims } from "@podible/engine/rules";
 import { observedRegistration, ownedRegistration, retireRegistration, sameFiles } from "../media/transfer-controls";
 import { withRegistrationLock } from "../media/torrent-use";
 import { jobKey, type ItemJobs } from "../db/lifecycle/item-jobs";
@@ -72,10 +71,11 @@ export const itemAcquisition: AcquisitionAdapter = {
     const transfer = validate();
     return {
       identity:{clientId:transfer.clientId,infoHash:transfer.nativeId},validate,
+      bind:() => transfer.id,
       async observe(commit) {
         const row = await services.observe(transfer);
         if (row !== null) ownedRegistration(row,transfer,command.action === "reuse");
-        commit();
+        commit(row?.transfer ?? null);
       },
     };
   },
@@ -217,24 +217,11 @@ async function itemInputs({ctx,claim,job,active}: Parameters<AcquisitionAdapter[
       },
       async inspect({choice,rows}: {choice: ReleaseChoice; rows: Registration[]}) {
         const files = rows.flatMap(row => row.files);
-        const inventory = new Map(files.map(file => [file.id,file]));
-        if (inventory.size !== files.length) throw new Error("Duplicate file identity");
-        const coverage = family.coverage(scope,files).map(({itemId,fileIds}) => ({
-          itemId,files:fileIds.map(id => {
-            const file = inventory.get(id);
-            if (!file) throw new Error("Unknown inspected file");
-            return file;
-          }),
-        }));
-        if (!exactCoverage(items,coverage.map(c => c.itemId)) || coverage.some(c => !c.files.length ||
-            new Set(c.files.map(file => file.id)).size !== c.files.length))
-          throw new Error("Incomplete or ambiguous item coverage");
-        const used = new Set(coverage.flatMap(item => item.files.map(file => file.id)));
-        const sources = choiceParts(choice).map(({release,transfer},index) => ({
-          transferId:transfer.id, releaseId:release.id,
-          fileIds:rows[index]!.files.map(file => file.id).filter(id => used.has(id)),
-        }));
-        const unused = sources.find(source => !source.fileIds.length);
+        const claim = fileClaims(items, files, file => file.id, { multipart: true });
+        const coverage = claim.complete(family.coverage(scope, files));
+        const { sources, unused } = claim.sources(choiceParts(choice).map(({release,transfer},index) => ({
+          transferId: transfer.id, releaseId: release.id, files: rows[index]!.files,
+        })));
         if (unused) return new RejectedRelease("coverage",unused.releaseId);
         return assess(choice,coverage) ?? {
           transferId:choice.transfer.id,releaseId:choice.release.id,items:coverage,

@@ -62,14 +62,19 @@ function contradictsSeason(name: string, assigned: TvEpisode[], entry: TvEntry):
     ep.numbering.some(n => n.scheme === "tvdb:aired" && n.season === season && n.episode === episode));
 }
 
+function episodeClaims<F extends { index: number }>(episodes: TvEpisode[], files: F[]) {
+  const item = (id: number) => ({ media: "tv", id });
+  const claim = fileClaims(episodes.map(ep => item(ep.id)), files, file => file.index, { itemLabel: "episode" });
+  return ({ fileIndex, episodeIds }: { fileIndex: number; episodeIds: number[] }) => claim(fileIndex, episodeIds.map(item));
+}
+
 /** Validate identities independently of the model, including multi-episode files and partial packs. */
 export function validateTvImportPlan(raw: unknown, files: TvFileCandidate[], episodes: TvEpisode[], entry: TvEntry): TvImportPlan {
   const plan = tvImportPlanSchema.parse(raw);
   const wanted = new Map(episodes.map(episode => [episode.id, episode]));
-  const item = (id: number) => ({ media: "tv", id });
-  const claim = fileClaims(episodes.map(episode => item(episode.id)), files, file => file.index, { itemLabel: "episode" });
+  const claim = episodeClaims(episodes, files);
   const accepted = plan.files.filter(file => {
-    const candidate = claim(file.fileIndex, file.episodeIds.map(item));
+    const candidate = claim(file);
     return !contradictsSeason(candidate.name, file.episodeIds.map(id => wanted.get(id)!), entry);
   });
   if (accepted.length !== plan.files.length)
@@ -183,8 +188,6 @@ Omit previously-attempted or release-size-limit copies; optional copies can't ju
       const playable = files.flatMap((file, index) => file.size > 0 && playableVideoMember(file.path)
         ? [{ index, name: modelEvidenceText(file.path, 240), sizeBytes: file.size }] : []);
       if (!playable.length || !episodes.length) return [];
-      const wanted = new Set(episodes.map(episode => episode.id));
-      const indexes = new Set(playable.map(file => file.index));
       const mappings = z.object({ files: z.array(z.object({
         fileIndex: z.number().int().nonnegative(), episodeIds: z.array(z.number().int().positive()).min(1),
       })) });
@@ -195,10 +198,8 @@ Omit previously-attempted or release-size-limit copies; optional copies can't ju
         [episodeTool(episodes), tool({ name: "listPackFiles", description: "Page through playable files in the exact owned torrent metainfo.", parameters: z.object(pageParams),
           execute: async ({ offset, limit }) => list(offset, limit) })],
         output => {
-          const episodeIds = output.files.flatMap(file => file.episodeIds);
-          return output.files.some(file => !indexes.has(file.fileIndex)) || new Set(output.files.map(file => file.fileIndex)).size !== output.files.length ||
-            episodeIds.some(id => !wanted.has(id)) || new Set(episodeIds).size !== episodeIds.length
-            ? "Return only unique, known file indexes and requested episode IDs" : null;
+          try { output.files.forEach(episodeClaims(episodes, playable)); return null; }
+          catch { return "Return only unique, known file indexes and requested episode IDs"; }
         });
       return result.files.flatMap(file => file.episodeIds);
     },

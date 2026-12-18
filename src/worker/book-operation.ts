@@ -14,8 +14,14 @@ import { rankingId } from "../media/ranking";
 import { requestedForJob } from "./book-demand";
 import { registrationOnly, retainedRegistration } from "../library/book-releases";
 import type { AcquisitionAdapter } from "./acquisition-operation";
-import { bookDownloadAction, DownloadNotWanted, initialDownloadProgress, downloadInputs } from "./downloads";
-import { bookTransfer, bookGroupReader, type BookTorrentBinding } from "../media/book-torrents";
+import { resume, RejectedRelease } from "@podible/engine/acquisition";
+import type { JobRow } from "../app-types";
+import type { TorrentSnapshot } from "../media/torrent-client";
+import { downloadRemainingBytes } from "../media/download-lifecycle";
+import { bookImportStages } from "./imports";
+import { completeAttachment } from "./media-completion";
+import { assertWorkerActive, type WorkerContext } from "./context";
+import { bookDownloadClient, bookTransfer, bookGroupReader, type BookTorrentBinding } from "../media/book-torrents";
 import { groupObservation } from "./transfer-group";
 import { inspectionProgress } from "./transfer-wait";
 import { bookFormats } from "../media/formats";
@@ -160,6 +166,22 @@ export const bookAcquisition: AcquisitionAdapter = {
   },
 };
 
+class DownloadNotWanted extends Error {}
+
+function bookDownloadAction(repo: WorkerContext["repo"], job: JobRow, release: ReleaseRow) {
+  if (job.release_id !== release.id || job.book_id !== release.book_id)
+    throw new Error("Missing download authorization");
+  return repo.downloadAction(job);
+}
+
+function initialDownloadProgress(job: JobRow, seen: TorrentSnapshot) {
+  const telemetry = JSON.parse(job.payload_json ?? "{}").telemetry;
+  const since = Date.parse(telemetry?.stagnantSince ?? "");
+  if (Number.isFinite(since)) return {
+    lastBytes:telemetry.lastBytesDone ?? seen.bytesDone ?? -1, progressedAt:since, startedAt:since,
+  };
+}
+
 const inspectionBinding = z.strictObject({
   clientId: z.string(), rootId: z.string(), rootPath: z.string(), rootToken: z.string(), relativePath: z.string(),
 }).nullable();
@@ -201,7 +223,7 @@ function observeEdition({ctx,job,claim,active}:Parameters<AcquisitionAdapter["pl
       const identity = identityOf(part,binding);
       return {
         ...member,inspection:inspectionReceipt(part,identity),
-        initialProgress: seen => initialDownloadProgress(JSON.parse(writer.payload_json ?? "{}").telemetry,seen),
+        initialProgress: seen => initialDownloadProgress(writer,seen),
         current: () => repo.bookReleases.get(part.id)?.status === part.status &&
           !repo.assets.findAssetByProducer(writer.id) &&
           isDeepStrictEqual(bookTransfer(repo,part),member) &&
@@ -215,41 +237,91 @@ function observeEdition({ctx,job,claim,active}:Parameters<AcquisitionAdapter["pl
   });
 }
 
+async function bookTransferInputs(scope:Parameters<AcquisitionAdapter["plan"]>[0],
+  release:ReleaseRow, cancelled:()=>void) {
+  const {ctx,job} = scope;
+  const {repo} = ctx;
+  const destination = repo.acquisitionParts.requireDestination(job);
+  const hash = release.info_hash;
+  if (destination.infoHash !== hash) throw new Error("Download identity changed");
+  repo.bookChoice(job);
+  const committed = repo.assets.findAssetByProducer(job.id);
+  const wanted = () => {
+    if (bookDownloadAction(repo,job,release) !== "keep") throw new DownloadNotWanted("Download no longer requested");
+  };
+  const identity = {release:z.literal(release.id),hash:z.literal(hash)};
+  const progress = inspectionProgress(repo.operations,scope.claim,z.discriminatedUnion("v", [
+    z.strictObject({v:z.literal(1),...identity}),
+    z.strictObject({v:z.literal(2),...identity,binding:inspectionBinding}),
+  ]));
+  const assertBinding = (expected:z.infer<typeof inspectionBinding>) => {
+    if (!isDeepStrictEqual(expected,identityOf(release,repo.bookTorrents.get(hash))))
+      throw new Error("Book inspection binding changed");
+  };
+  const receipt = progress.resume;
+  if (!committed) {
+    if (receipt?.v === 2) assertBinding(receipt.binding);
+    wanted();
+  }
+  const stages = bookImportStages(ctx,job,release,{
+    preferAgentFirst:destination.preferAgentFirst, manifestationId:destination.manifestationId,
+    sequenceInManifestation:destination.sequenceInManifestation, repairReviewJobId:destination.repairReviewJobId,
+    audioEditionRequestId:destination.audioEditionRequestId,
+  },cancelled,wanted);
+  const source = {key:String(release.id),infoHash:hash};
+  return resume({stage:"resume", eligibility:{
+    // A committed import is acknowledged from owned files, even if the registration is gone.
+    isBlocked: () => !committed && repo.releaseHealth.isOfferBlocked({key:"",infoHash:hash}),
+  }, saved: committed || receipt ? {...source,read:()=>release} : {...source,attachment:bookTransfer(repo,release)}, ports:{
+    ...stages,
+    download({ref,location,binding}) {
+      const client = bookDownloadClient(repo,ctx.bookTorrentClient,release.id);
+      const pinned = identityOf(release,binding);
+      const current = () => { wanted(); assertBinding(pinned); };
+      return completeAttachment<ReleaseRow | RejectedRelease>(ctx,"download",{
+        ref,location,assertCurrent:current,canReplace:stages.recovery.canReplace,
+        observe:observeEdition(scope,release) ?? (() => client.inspect(hash)),
+        initialProgress:seen => initialDownloadProgress(job,seen),
+        control:{whenStable:true,resume:() => client.resumeDownload(hash,() => {
+          assertWorkerActive(ctx);
+          current();
+        })},
+        record(seen) {
+          if (!seen.complete && repo.bookReleases.get(release.id)?.status === "snatched")
+            repo.bookReleases.setStatus(release.id,"downloading");
+        },
+        stalled(seen) {
+          if (!seen) throw new Error("Missing book download observation");
+          return new RejectedRelease("stalled",source.key,hash,
+            `Torrent stopped making progress; state=${seen.state}; leftBytes=${downloadRemainingBytes(seen)}`);
+        },
+        inspection:() => repo.transaction(() => {
+          assertWorkerActive(ctx);
+          current();
+          const live = repo.bookReleases.get(release.id);
+          if (!live || live.info_hash !== hash || live.status === "imported")
+            throw new Error("Download changed before inspection");
+          progress.save(inspectionReceipt(release,pinned));
+          return repo.bookReleases.setStatus(release.id,"downloaded");
+        }),
+      });
+    },
+  }});
+}
+
 export const bookDownload: AcquisitionAdapter = {
   failure: (ctx,claim,error) => operationFailure(error,
     ctx.repo.operations.get(claim.id)?.stage === "inspect" ? "import-failed" : "book-transfer-failed"),
   plan(scope, {transferWait}) {
-    const {ctx,claim,job,active} = scope;
+    const {ctx,claim,job} = scope;
     const {repo} = ctx;
     const release = job.release_id && repo.bookReleases.get(job.release_id);
     if (!release) throw new Error("Missing book transfer");
-    const receipt = { release: release.id, hash: release.info_hash };
     const committed = () => repo.assets.findAssetByProducer(job.id);
-    const identity = { release: z.literal(receipt.release), hash: z.literal(receipt.hash) };
-    const progress = inspectionProgress(repo.operations,claim,z.discriminatedUnion("v", [
-      z.strictObject({ v: z.literal(1), ...identity }),
-      z.strictObject({ v: z.literal(2), ...identity, binding: inspectionBinding }),
-    ]));
-    const inspecting = !!progress.resume;
-    const assertBinding = (expected: z.infer<typeof inspectionBinding>) => {
-      if (!isDeepStrictEqual(expected, identityOf(release,repo.bookTorrents.get(receipt.hash))))
-        throw new Error("Book inspection binding changed");
-    };
-    // A committed import is acknowledged from its owned files, not the downloader.
-    // Old receipts did not say whether this was a managed or legacy transfer.
-    if (progress.resume?.v === 2 && !committed()) assertBinding(progress.resume.binding);
     const action = () => bookDownloadAction(repo,job,release);
     let cancelled = false;
-    return fulfill(() => downloadInputs({...ctx,transferWait},job,{
-        inspecting,
-        observe: inspecting || committed() ? undefined : observeEdition(scope,release),
-        inspect(observed) {
-          const binding = identityOf(release,observed);
-          assertBinding(binding);
-          progress.save(inspectionReceipt(release,binding));
-        },
-        cancelled() { cancelled = true; },
-      }), () => cancelled ? "cancelled-by-recovery" as const : "done" as const, error => {
+    return fulfill(() => bookTransferInputs({...scope,ctx:{...ctx,transferWait}},release,() => { cancelled = true; }),
+      () => cancelled ? "cancelled-by-recovery" as const : "done" as const, error => {
       if (!(error instanceof DownloadNotWanted)) throw error;
       return (): Transition => {
         const decision = action();
@@ -266,7 +338,7 @@ export const bookDownload: AcquisitionAdapter = {
         const current = repo.bookReleases.get(release.id);
         const owned = saved.stage === "inspect" ? current?.status === "downloaded"
           : current?.status === "snatched" || current?.status === "downloading";
-        if (!current || current.info_hash !== receipt.hash || (!owned && !retainedRegistration(current)))
+        if (!current || current.info_hash !== release.info_hash || (!owned && !retainedRegistration(current)))
           throw new Error("Download ownership changed before withdrawal");
         repo.bookReleases.setStatus(release.id,"failed",registrationOnly);
         return { to:"cancelled" };

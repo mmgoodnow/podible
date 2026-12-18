@@ -111,7 +111,7 @@ function selectionNote(media: MediaType, decision: { mode: string; trigger: stri
   return `${prefix} this ${media} manifestation (confidence ${decision.confidence.toFixed(2)}, trigger ${decision.trigger}): ${decision.reason}`;
 }
 
-export async function bookInputs(ctx: WorkerContext, job: JobRow, progress?: BookProgress) {
+export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: BookProgress) {
   const settings = ctx.getSettings();
   const payload = job.payload_json ? (JSON.parse(job.payload_json) as AcquirePayload) : {};
   const audioEdition = payload.audioEdition === undefined ? undefined : audioEditionSchema.parse(payload.audioEdition);
@@ -165,7 +165,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress?: Boo
         noResultReason: null,
       };
 
-      let saved = progress?.read(media);
+      let saved = progress.read(media);
       if (saved === "queued") return {result:{...result,snatchSucceeded:true}};
       if (saved?.ranking && rankingDigest(saved, saved.ranking.rules, saved.ranking.backup) !== saved.ranking.digest)
         throw new Error("Mismatched book ranking");
@@ -173,7 +173,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress?: Boo
       if (!saved && requiresDemand && !directedSearch(payload) && !payload.feedCandidateIds &&
           !payload.remainingChoices && !payload.considerUpgrade && !audioEdition && !payload.repairReviewJobId) {
         if (await resumeBookReview(ctx,book.id,media,() => wanted(media))) {
-          progress?.save(media,"queued");
+          progress.save(media,"queued");
           return {result:{...result,snatchSucceeded:true}};
         }
         if (!wanted(media)) return {result};
@@ -194,7 +194,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress?: Boo
       // A child may have failed while the parent was awaiting an add reply.
       // Even a fixed choice that cannot queue a replacement closes the group.
       const delegated = () => {
-        const current = progress?.read(media);
+        const current = progress.read(media);
         const id = current && current !== "queued" && current.approved?.remainingChoices;
         return !!id && ctx.repo.recoveries.forRanking(id).reservation.delegated;
       };
@@ -215,15 +215,15 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress?: Boo
         held.add(media);
         return false;
       };
-      const reconcile = () => progress && reconcileBookRegistration(ctx, progress, book.id, media,
+      const reconcile = () => reconcileBookRegistration(ctx, progress, book.id, media,
         registration.baseline, () => allowed() && !failedPart, repair ? "recovery" : baseline ? "upgrade" : "initial");
       const stopped = await reconcile();
       if (delegated()) {
-        progress?.save(media,"queued");
+        progress.save(media,"queued");
         return {result:{...result,snatchSucceeded:true}};
       }
       if (!allowed()) return {result};
-      const reconciled = progress?.read(media);
+      const reconciled = progress.read(media);
       if (reconciled && reconciled !== "queued") saved = reconciled;
       // Finish an already submitted edition under its original identity.
       // A stale review can be replaced only for an unrestricted request.
@@ -303,7 +303,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress?: Boo
           (results, completeFreshBatch) => select(results, first, completeFreshBatch),
         );
         if (!allowed()) return null;
-        if (progress && (!ranking || !saved) && decision.selections.length) {
+        if ((!ranking || !saved) && decision.selections.length) {
           const review = { decision, partIds: feedSelection?.partIds ?? null };
           progress.save(media, { ...review, ranking: { rules, backup, digest:rankingDigest(review,rules,backup),...(first && {first}) } });
         }
@@ -322,9 +322,9 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress?: Boo
           return null;
         }
         let exhausted = false;
-        const plan = progress?.read(media);
-        if (plan === "queued") throw new Error("Book discovery already queued");
-        const checkpoint = plan?.ranking
+        const plan = progress.read(media);
+        if (!plan || plan === "queued") throw new Error("Book discovery already queued");
+        const checkpoint = plan.ranking
           ? selectionCheckpoint(rejected,[registration.baseline,plan.ranking.rules,backup]) : registration;
         // Older workers wrote an intermediate receipt before releasing the reservation.
         const selectGroup = async (selectionIndex: number) => {
@@ -336,7 +336,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress?: Boo
           if (!groupEligible) return "done" as const;
           // Resolve server-owned IDs again after agent work/replay: feed polling may
           // have refreshed expiring URLs while this acquisition was pending.
-          const pinned = plan?.approved?.position === selectionIndex &&
+          const pinned = plan.approved?.position === selectionIndex &&
             (plan.adding || plan.approved.submitted?.length);
           const parts = feedSelection && !pinned
             ? feedSelection.partIds[selectionIndex].map((id) =>
@@ -361,9 +361,9 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress?: Boo
           );
 
           const evidence = (assessment: BookQualityAssessment | null, remainingChoices?: string) =>
-            ({ selection: plan?.decision.selections[selectionIndex], ids: plan?.partIds?.[selectionIndex], assessment,
-              ranking:plan?.ranking, remainingChoices });
-          const restored = plan && checkpoint.restoreChoice(first + selectionIndex, selectedKey => {
+            ({ selection: plan.decision.selections[selectionIndex], ids: plan.partIds?.[selectionIndex], assessment,
+              ranking:plan.ranking, remainingChoices });
+          const restored = checkpoint.restoreChoice(first + selectionIndex, selectedKey => {
             if (selectedKey !== key || plan.approved?.position !== selectionIndex)
               throw new Error("Mismatched book selection checkpoint");
             return evidence(plan.approved.assessment,plan.approved.remainingChoices);
@@ -393,7 +393,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress?: Boo
             }
             bookUpgrade = { baseline, preflight: assessment };
           }
-          if (progress && plan && !approved) ctx.repo.transaction(() => {
+          if (!approved) ctx.repo.transaction(() => {
             const assessment = bookUpgrade?.preflight ?? null;
             const submitted = plan.approved?.position === selectionIndex ? plan.approved.submitted ?? [] : [];
             const remainingChoices = submitted.length ? plan.approved?.remainingChoices : undefined;
@@ -439,7 +439,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress?: Boo
               assertWanted() {
                 if (!allowed()) throw new DemandEnded();
               },
-              registration: progress && bookRegistration(ctx,job.id,progress,media,registration.baseline),
+              registration: bookRegistration(ctx,job.id,progress,media,registration.baseline),
               bookUpgrade,
               bookRepair: repair ? { reviewJobId: payload.repairReviewJobId! } : undefined,
               audioEditionRequestId: audioEdition ? job.id : undefined,
@@ -471,14 +471,14 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress?: Boo
         const selection = prepared({
           items: [{ media, id: book.id }], assertActive: () => assertWorkerActive(ctx),
           discovery: {
-            first: first + (plan?.approved?.position ?? 0), end: first + decision.selections.length,
+            first: first + (plan.approved?.position ?? 0), end: first + decision.selections.length,
             attempt: (position: number) => position - first,
           },
           recovery: {
             transaction: decide => ctx.repo.transaction(() => delegated() ? "done" : decide()),
             substitution,
             coordinator(r) {
-              const current = progress?.read(media);
+              const current = progress.read(media);
               const approval = current && current !== "queued" ? current.approved : undefined;
               // A writer inherited from an earlier request won't appear in
               // this job's submitted list, but still shares its recovery.
@@ -494,7 +494,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress?: Boo
           handoff({assertAssigned}) {
             ctx.repo.transaction(() => {
               assertAssigned();
-              progress?.save(media,"queued");
+              progress.save(media,"queued");
             });
             result.snatchSucceeded = true;
           },
@@ -516,7 +516,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress?: Boo
     });
   return independent(pending, async results => {
     results.forEach((result, i) => {
-      if (result.status === "rejected") progress?.failed(mediaList[i]!, result.reason);
+      if (result.status === "rejected") progress.failed(mediaList[i]!, result.reason);
     });
     const mediaResults = results.map(result => {
       if (result.status === "rejected") throw result.reason;
@@ -534,7 +534,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress?: Boo
 
     if (skipped.size || held.size) {
       // Only withdrawn requests can rejoin. A manual choice supersedes this operation.
-      progress?.withdrawn([...skipped], !snatchSucceeded && mediaList.every(m => skipped.has(m) || held.has(m)));
+      progress.withdrawn([...skipped], !snatchSucceeded && mediaList.every(m => skipped.has(m) || held.has(m)));
       return "done" as const;
     }
     if (!snatchSucceeded && payload.requireResult === true) {

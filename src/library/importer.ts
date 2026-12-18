@@ -101,36 +101,6 @@ async function collectFiles(basePath: string, contentRoot?: string): Promise<Fil
   return out;
 }
 
-function selectDiscoveredFiles(
-  files: FileInfo[],
-  selectedPaths: string[] | undefined,
-  selectionRoot: string
-): FileInfo[] {
-  if (!selectedPaths || selectedPaths.length === 0) {
-    return files;
-  }
-
-  const discovered = new Map(files.map((file) => [path.resolve(file.sourcePath), file]));
-  const chosen: FileInfo[] = [];
-  const seen = new Set<string>();
-
-  for (const selected of selectedPaths) {
-    const resolved = path.isAbsolute(selected) ? path.resolve(selected) : path.resolve(selectionRoot, selected);
-    if (seen.has(resolved)) continue;
-    const file = discovered.get(resolved);
-    if (!file) {
-      throw new Error(`Selected path not found in source set: ${selected}`);
-    }
-    chosen.push(file);
-    seen.add(resolved);
-  }
-
-  if (chosen.length === 0) {
-    throw new Error("No selected files to import");
-  }
-  return chosen;
-}
-
 function pickAudioCandidates(files: FileInfo[]): FileInfo[] {
   const largest = files.filter(file => normalizeAudioExt(file.ext) === "m4a")
     .sort((a, b) => b.size - a.size)[0];
@@ -164,11 +134,9 @@ export class ImportSelectionError extends Error {}
 
 function chooseFilesForMedia(
   mediaType: MediaType,
-  discovered: FileInfo[],
-  selectionRoot: string,
+  files: FileInfo[],
   options: ImportReleaseOptions
 ): { kind: AssetKind; files: FileInfo[]; mime: string } {
-  const files = selectDiscoveredFiles(discovered, options.selectedPaths, selectionRoot);
   // The deterministic worker supplies the downloader's inventory (including
   // sidecars and other formats), not a manual or reviewed part list.
   const explicit = !!options.selectedPaths?.length && options.selection !== "inventory";
@@ -264,11 +232,17 @@ export async function importReleaseFromPath(
   if ((await fs.lstat(basePath)).isSymbolicLink()) throw new Error("Import source must not be a symlink");
   const discovered = await collectFiles(basePath, await prepareBookStorage(libraryRoot));
   const selectionRoot = baseStat.isFile() ? path.dirname(basePath) : basePath;
-  const selected = chooseFilesForMedia(release.media_type, discovered, selectionRoot, options);
-
   const item = { media: release.media_type, id: book.id };
-  const claim = fileClaims([item], discovered, file => file.sourcePath, { multipart: true });
-  const claimed = selected.files.map(file => claim(file.sourcePath, [item]));
+  const key = (file: FileInfo) => path.resolve(file.sourcePath);
+  const claim = fileClaims([item], discovered, key, { multipart: item.media === "audio" });
+  const paths = new Set(options.selectedPaths?.map(name => path.resolve(selectionRoot, name)));
+  const candidates = paths.size ? [...paths].map(name => {
+    const file = claim.candidate(name);
+    if (!file) throw new Error(`Selected path not found in source set: ${name}`);
+    return file;
+  }) : discovered;
+  const selected = chooseFilesForMedia(item.media, candidates, options);
+  const [claimed] = claim.complete([{ itemId: item, fileIds: selected.files.map(key) }]);
 
   let cursor = 0;
   let durationMsTotal = 0;
@@ -283,7 +257,7 @@ export async function importReleaseFromPath(
     title?: string | null;
   }> = [];
 
-  for (const [index, file] of claimed.entries()) {
+  for (const [index, file] of claimed.files.entries()) {
     const identity = createHash("sha256").update(JSON.stringify([
       release.id, index, file.sourcePath, file.size, file.mtimeMs
     ])).digest("hex");

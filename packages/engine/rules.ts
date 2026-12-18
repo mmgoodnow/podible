@@ -1,4 +1,5 @@
 import { itemKey, type LibraryItemRef } from "./item";
+import { exactCoverage } from "./activation";
 import { desiredAvailability, type ItemDemand } from "./demand";
 
 type Fulfillment = {
@@ -72,24 +73,48 @@ export function resolveReleaseIndexes<T>(offers: readonly T[], indexes: readonly
   });
 }
 
-// A file can cover many items, or one item can require several ordered
-// files. A format must opt into the latter; a second TV mapping is a conflict.
-export function fileClaims<F, K>(items: readonly LibraryItemRef[], files: readonly F[], key: (file: F) => K,
+type Item = LibraryItemRef | string;
+const identity = (item: Item) => typeof item === "string" ? item : itemKey(item);
+
+// File-first plans may be partial. Item-first plans must cover the entire
+// scope and retain each item's own file order, even for shared files.
+export function fileClaims<F, K, I extends Item>(items: readonly I[], files: readonly F[], key: (file: F) => K,
   options: { multipart?: boolean; itemLabel?: string } = {}) {
-  const wanted = new Set(items.map(itemKey));
+  const wanted = new Set(items.map(identity));
   const available = new Map(files.map(file => [key(file), file]));
   if (wanted.size !== items.length) throw new Error("Import received a duplicate item");
   if (available.size !== files.length) throw new Error("Import received a duplicate file");
-  const assigned = new Set<string>();
-  return (fileKey: K, coverage: readonly LibraryItemRef[]) => {
-    const file = available.get(fileKey);
-    if (!file) throw new Error("Import selected an unknown or duplicate file");
+  const used = new Map<K, F>();
+  function claim(fileKey: K, coverage: readonly I[]) {
+    if (!available.has(fileKey)) throw new Error("Import selected an unknown or duplicate file");
+    const file = available.get(fileKey)!;
     if (!coverage.length) throw new Error("Import selected a file without an item");
-    const keys = coverage.map(itemKey);
-    if (new Set(keys).size !== keys.length || keys.some(id => !wanted.has(id) || (!options.multipart && assigned.has(id))))
+    const keys = coverage.map(identity);
+    if (new Set(keys).size !== keys.length || keys.some(id => !wanted.has(id)))
       throw new Error("Import selected an unknown or duplicate " + (options.itemLabel ?? "item"));
     available.delete(fileKey);
-    for (const id of keys) assigned.add(id);
+    used.set(fileKey, file);
+    if (!options.multipart) for (const id of keys) wanted.delete(id);
     return file;
+  }
+  claim.candidate = (id: K) => available.get(id);
+  claim.sources = <P extends { files: readonly F[] }>(parts: readonly P[]) => {
+    const sources = parts.map(({ files, ...part }) => ({
+      ...part, fileIds: files.map(key).filter(id => used.has(id)),
+    }));
+    return { sources, unused: sources.find(source => !source.fileIds.length) };
   };
+  claim.complete = (rows: readonly { itemId: I; fileIds: readonly K[] }[]) => {
+    if (used.size || !exactCoverage([...wanted], rows.map(row => identity(row.itemId))) || rows.some(row => !row.fileIds.length))
+      throw new Error("Incomplete or ambiguous item coverage");
+    const owners = new Map<K, I[]>();
+    for (const { itemId, fileIds } of rows) for (const id of fileIds) {
+      const group = owners.get(id) ?? [];
+      group.push(itemId);
+      owners.set(id, group);
+    }
+    for (const [id, group] of owners) claim(id, group);
+    return rows.map(({ itemId, fileIds }) => ({ itemId, files: fileIds.map(id => used.get(id)!) }));
+  };
+  return claim;
 }

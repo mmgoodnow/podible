@@ -14,13 +14,21 @@ import type { JobType, JobRow } from "../../src/app-types";
 import type { WorkerContext } from "../../src/worker/context";
 
 const handlers: Array<[JobType, (ctx: WorkerContext, job: JobRow) => Promise<"done">]> = [
-  ["acquire", processAcquireJob],
   ["reconcile", processReconcileJob],
   ["full_library_refresh", processFullLibraryRefreshJob],
   ["metadata_hydration", processMetadataHydrationJob],
   ["cover_generation", processCoverGenerationJob],
   ["chapter_analysis", processChapterAnalysisJob],
 ];
+
+test("an acquisition without a book cannot be acknowledged by the worker", async () => {
+  using db = new Database(":memory:");
+  initializeApplication(db);
+  const repo = new BooksRepo(db);
+  const job = repo.createJob({type:"acquire",maxAttempts:1});
+  await expect(processAcquireJob({repo,getSettings:()=>repo.getSettings()},job)).rejects.toThrow();
+  expect(repo.getJobStatus(job.id)).toBe("failed");
+});
 
 test.each(handlers)("%s handler leaves completion to the execution engine", async (type, handler) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "podible-handler-ownership-"));

@@ -195,10 +195,55 @@ export async function publishWhenVerified(ctx: Pick<WorkerContext, "onPlexChange
   }
 }
 
+type CompletionContext = Pick<WorkerContext, "transferWait" | "downloadNetworkAvailable" | "onAcquisitionChange" | "assertOperationActive" | "getSettings">;
+
+// Control rights are independent: permission to resume does not grant
+// permission to pause, and a shared reader may have neither.
+export async function completeAttachment<T>(ctx: CompletionContext, name: string,
+  input: Omit<DownloadWatch,"onObservation" | "resume" | "resumeWhenStable"> & {
+    assertCurrent(): void;
+    record(seen: TorrentSnapshot): void;
+    control?: { resume(): Promise<unknown>; whenStable: boolean };
+    pause?(seen: TorrentSnapshot): Promise<unknown>;
+    seal?(): Promise<unknown>;
+    inspection(): T;
+    stalled(seen: TorrentSnapshot | null): T;
+  }) {
+  const current = () => {
+    assertWorkerActive(ctx);
+    input.assertCurrent();
+  };
+  const resume = input.control && (() => {
+    current();
+    return input.control!.resume();
+  });
+  const {complete,seen} = await waitForTorrentCompletion({...ctx,assertOperationActive:current},name,{
+    ...input, resume, resumeWhenStable:input.control?.whenStable ? resume : undefined,
+    onObservation(row) {
+      current();
+      input.record(row);
+      ctx.onAcquisitionChange?.();
+    },
+  });
+  current();
+  if (!complete) {
+    if (seen && !seen.seedOnly && input.pause) {
+      await input.pause(seen);
+      current();
+    }
+    return input.stalled(seen);
+  }
+  if (input.seal) {
+    await input.seal();
+    current();
+  }
+  return input.inspection();
+}
+
 // An attachment may be shared even when the original add was exclusive.
 // pauseIfUnneeded checks for new consumers under the registration lock.
 export async function finishAttachedDownload(
-  ctx: Pick<WorkerContext, "transferWait" | "downloadNetworkAvailable" | "onAcquisitionChange">,
+  ctx: CompletionContext,
   prefix: string,
   input: {
     client: TorrentClient;
@@ -215,7 +260,8 @@ export async function finishAttachedDownload(
   const { claim, client, shared } = input;
   const { ref, location, assertActive } = claim;
   const resume = shared ? undefined : input.guardedResume ?? (() => resumeDownload(client, claim));
-  const { complete, seen } = await waitForTorrentCompletion(ctx, prefix, {
+  return completeAttachment(ctx, prefix, {
+    assertCurrent: assertActive,
     ...input.observation,
     ref, location, stallMs: input.stallMs, pollMs: input.pollMs,
     observe: async () => {
@@ -235,21 +281,11 @@ export async function finishAttachedDownload(
         throw new Error("Shared download reservation changed");
       return plan.sealed;
     } : undefined,
-    onObservation: observed => {
-      assertActive();
-      claim.records.observeDownload(claim.downloadId, observed);
-      ctx.onAcquisitionChange?.();
-    },
-    resume,
-    resumeWhenStable: !input.guardedResume && client.resumeWhenStable ? resume : undefined,
+    record: seen => claim.records.observeDownload(claim.downloadId, seen),
+    control: resume ? { resume, whenStable: !input.guardedResume && !!client.resumeWhenStable } : undefined,
+    pause: shared ? undefined : observed => pauseIfUnneeded(client, { ...claim, observed }),
+    seal: shared ? undefined : () => sealCanonicalDownload(input.contentRoot, input.sourceRoot, client, ref, assertActive),
+    stalled: () => false,
+    inspection: () => true,
   });
-  if (!complete) {
-    // Replacement alone never grants control over a shared or seed-only registration.
-    if (seen && !shared && !seen.seedOnly)
-      await pauseIfUnneeded(client, { ...claim, observed: seen });
-    return false;
-  }
-  if (shared) return true;
-  await sealCanonicalDownload(input.contentRoot, input.sourceRoot, client, ref, assertActive);
-  return true;
 }

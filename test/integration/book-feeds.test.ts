@@ -751,7 +751,7 @@ test("later RSS parts reuse earlier incomplete candidates and preserve agent par
     await matchBookFeed(f.ctx, f.job(firstIds));
     const incomplete = f.repo.listJobsByType("acquire")[0];
     await processAcquireJob(f.ctx, incomplete);
-    f.finish(incomplete.id);
+    expect(f.repo.getJobStatus(incomplete.id)).toBe("succeeded");
     expect(added).toHaveLength(0);
     expect(f.repo.releaseInbox.releaseFeedPage({ pickedOnly: true, limit: 10 }).items).toEqual([]);
     const secondIds = f.ingest([offer(2)]);
@@ -1007,7 +1007,7 @@ test("feed evidence rejects unrelated releases without a per-title search, and a
     }));
     await matchBookFeed(f.ctx, f.job(ids));
     const acquire = f.repo.listJobsByType("acquire")[0];
-    await processAcquireJob(f.ctx, acquire);
+    await processAcquireJob(f.ctx, acquire,"before-completion");
     expect(f.repo.bookReleases.forBook(book.id)).toHaveLength(0);
     expect(f.repo.assets.listManifestationsByBook(book.id)).toHaveLength(0);
     f.ready(book.id, "audio");
@@ -1183,8 +1183,7 @@ test("RSS ebook proceeds through selection, private-client snatch and import wit
     });
     await matchBookFeed(f.ctx, f.job(ids));
     const acquire = f.repo.listJobsByType("acquire")[0];
-    await processAcquireJob(f.ctx, acquire);
-    f.finish(acquire.id);
+    await processAcquireJob(f.ctx, acquire,"before-completion");
     const download = f.repo.listJobsByType("download")[0];
     await processDownloadJob(f.ctx, download);
     f.finish(download.id);
