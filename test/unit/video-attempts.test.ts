@@ -58,20 +58,6 @@ for (const kind of ["movie", "tv"] as const) {
     await pauseIfUnneeded(client, { ...claim, observed });
     expect(effects).toEqual(["recheck"]);
     await expect(recheckDownload(client, claim)).rejects.toThrow("exclusively owned");
-    if (kind === "movie") {
-      repo.movies.withdrawRequest(movie.requestId);
-      await pauseIfUnneeded(client, { ...binding, records: repo.movies });
-      expect(effects).toEqual(["recheck"]);
-      join = false;
-      db.exec("DELETE FROM lifecycle_acquisition_transfers WHERE acquisition_id='another'");
-      await pauseIfUnneeded(client, { ...binding, records: repo.movies });
-      expect(effects).toEqual(["recheck","pause"]);
-      const other = repo.identity.upsertUser({ provider: "local", providerUserId: "2", username: "second", isAdmin: false });
-      const renewed = repo.movies.request(other.id, fixtureMovie, policy);
-      db.run("DELETE FROM lifecycle_request_items WHERE id=?", ["movie:" + renewed.requestId]);
-      await pauseIfUnneeded(client, { ...binding, records: repo.movies });
-      expect(effects).toEqual(["recheck","pause"]);
-    }
     join = false;
     db.exec("DELETE FROM lifecycle_acquisition_transfers");
     await expect(recheckDownload(client, claim)).rejects.toThrow("exclusively owned");

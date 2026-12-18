@@ -8,9 +8,9 @@ export async function reconcileTv(ctx: WorkerContext): Promise<"done"> {
   if (!repo.hasTargets()) return "done";
   const settings = ctx.getSettings();
   const roots = tvRoots(settings.tv.managedRoot, settings.tv.plexViewPath);
-  const { client, library } = ctx.tvServices ?? configuredTvServices(settings, ctx.modelProvider, ctx.repo);
+  const { library } = ctx.tvServices ?? configuredTvServices(settings, ctx.modelProvider, ctx.repo);
   return reconcileVideoLibrary(ctx, {
-    repo, roots, client, owner: "Podible TV",
+    repo, roots,
     verify: input => publishTvVersion({ repo, roots, library, ...input }),
     reconcile: active => reconcileTvView(repo, roots, active),
     scan: () => library.scan(),

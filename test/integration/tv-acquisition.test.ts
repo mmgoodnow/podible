@@ -388,25 +388,17 @@ for (const scenario of ["withdrawn", "shared", "renewed", "unrelated", "unknown"
         expect(s.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
       }
       s.reopen();
-      const inspect = client.inspect.bind(client);
-      let renewed = false;
-      client.inspect = async ref => {
-        const seen = await inspect(ref);
-        if (scenario === "renewed" && !renewed) { join(); renewed = true; }
-        return scenario === "seed" ? {...seen,seedOnly:true} : seen;
-      };
+      if (scenario === "renewed") join();
       if (scenario === "shared") {
         expect(s.repo.getJobStatus(batch!.acquisition.job_id!)).toBe("queued");
-        expect(s.repo.tv.canPauseWithdrawnDownload(s.repo.tv.torrent(client.id,ref.nativeId)!.id)).toBe(false);
       } else {
         const jobs = s.repo.listJobsByType("tv_reconcile");
         expect(jobs).toHaveLength(1);
         const tick = operationDispatcher(s.context);
         expect(await tick()).toBe(true);
         expect(s.repo.getJobStatus(jobs[0]!.id)).toBe("succeeded");
-        expect(renewed).toBe(scenario === "renewed");
       }
-      expect(s.fixture.stats.quiesces).toBe(scenario === "withdrawn" || scenario === "unrelated" ? 1 : 0);
+      expect(s.fixture.stats.quiesces).toBe(0);
       expect(s.fixture.stats.removals).toBe(0);
     } finally { await s.close(); }
   });

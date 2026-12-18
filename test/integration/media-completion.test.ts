@@ -11,7 +11,7 @@ import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { bookTorrentMetainfo } from "../mocks/book-torrent";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
 
-test("returning demand resumes a withdrawn book after a lost pause reply and eleven minutes of downtime", async () => {
+test("returning demand resumes an externally paused book after withdrawal and eleven minutes of downtime", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "book-resume-")));
   const path = join(root, "app.sqlite");
   const settings = defaultSettings({ libraryRoot: root });
@@ -34,14 +34,9 @@ test("returning demand resumes a withdrawn book after a lost pause reply and ele
     const id = repo.getJobExecution(jobId!)!.run_id;
     expect(await tick()).toBe(true);
     expect(repo.operations.get(id)).toMatchObject({ stage: "observe-transfer", status: "waiting" });
-    const pause = client.quiesce.bind(client);
-    client.quiesce = async ref => {
-      await pause(ref);
-      throw new Error("Lost pause reply");
-    };
     expect(repo.catalog.withdrawRequest(book.id, reader.id)).toBe(true);
-    await expect(tick()).rejects.toThrow("Lost pause reply");
-    expect(snapshot.state).toBe("inactive");
+    expect(client.controls).toEqual([]);
+    Object.assign(snapshot,{state:"inactive"});
     db.close();
 
     snapshot.observedAt = new Date(Date.parse(snapshot.observedAt) + 11 * 60_000).toISOString();

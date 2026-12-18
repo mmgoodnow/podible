@@ -1,9 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { consumerManifest, transferClaims } from "@podible/lifecycle/store";
-import type { TorrentRecord } from "../../media/torrent-records-schema";
-import { requestReads } from "./request-reads";
-import { torrentSql } from "./transfers";
-
+import { consumerManifest } from "@podible/lifecycle/store";
 type Video = "movie" | "tv";
 
 // An owner outlives its catalog entry. A registration can have zero or more
@@ -55,50 +51,6 @@ export function canInterruptDownload(db: Database, kind: Video, torrent: number,
     AND EXISTS (SELECT 1 FROM consumers WHERE id=?2 AND finished_at IS NULL)
     AND NOT EXISTS (SELECT 1 FROM consumers WHERE id IS NULL OR (id<>?2 AND finished_at IS NULL))`
   ).get(torrent,attempt);
-}
-
-export function withdrawalCandidates(db: Database, kind: Video, client: string) {
-  const requests = requestReads;
-  const { records } = torrentSql();
-  const downloads = sharedVideoTransfers(kind);
-  return db.query<TorrentRecord,[string]>(`SELECT * FROM ${records} WHERE client_id=? AND id IN (
-    SELECT d.torrent_id FROM ${downloads} d JOIN ${requests[kind]} r ON r.target_id=d.target_id
-    WHERE r.withdrawn_at IS NOT NULL) ORDER BY id`).all(client);
-}
-
-// Check all item claims, including those without a catalog request key.
-export const endedTransferClaims = `NOT EXISTS (
-  SELECT 1 FROM torrent_keys t JOIN (${transferClaims}) d USING(transfer_id)
-  WHERE t.id=?1 AND (d.withdrawn_at IS NULL OR d.proven IS NOT 1))`;
-
-export function canPauseWithdrawnBook(db: Database, torrent: number, book: number) {
-  // The lifecycle checks authorization. The catalog proves identity only.
-  return !!db.query(`SELECT 1 FROM book_torrent_owners b JOIN torrent_keys t ON t.id=b.torrent_id
-    WHERE b.torrent_id=?1 AND b.book_id=?2 AND ${intactConsumers} AND ${endedTransferClaims}
-      AND NOT EXISTS (SELECT 1 FROM lifecycle_seed_files s WHERE s.transfer_id=t.transfer_id)
-      AND NOT EXISTS (SELECT 1 FROM book_request_keys k LEFT JOIN lifecycle_requests r ON r.id='book:' || k.id
-        WHERE k.book_id=?2 AND r.withdrawn_at IS NULL)
-      AND NOT EXISTS (
-        SELECT 1 FROM lifecycle_acquisition_transfers x WHERE x.transfer_id=t.transfer_id AND NOT EXISTS (
-          SELECT 1 FROM book_offers o JOIN lifecycle_acquisition_items m ON m.acquisition_id='book:' || o.id
-          WHERE m.acquisition_id=x.acquisition_id AND o.book_id=b.book_id
-            AND m.item_id=o.media_type || ':' || o.book_id AND m.reserved=1)
-      )`).get(torrent,book);
-}
-
-export function canPauseWithdrawnVideo(db: Database, kind: Video, torrent: number) {
-  const proof = `${controlEvidence(db, kind)} AND EXISTS (SELECT 1 FROM consumers)`;
-
-  // Independently verify catalog membership. A broken request link must
-  // not masquerade as the last withdrawal. Unrelated seasons can stay open.
-  const member = kind === "movie" ? "d.item_id='movie:' || c.target_id"
-    : "EXISTS (SELECT 1 FROM lifecycle_tv_items i WHERE i.item_id=d.item_id AND i.target_id=c.target_id)";
-  return !!db.query(`${proof} AND ${endedTransferClaims}
-    AND NOT EXISTS (SELECT 1 FROM consumers c WHERE c.id IS NULL OR NOT EXISTS (
-      SELECT 1 FROM lifecycle_acquisition_items d WHERE d.acquisition_id='${kind}:' || c.id AND d.reserved=1 AND ${member}))
-    AND NOT EXISTS (SELECT 1 FROM consumers c JOIN ${kind}_request_keys k ON k.target_id=c.target_id
-      WHERE NOT EXISTS (SELECT 1 FROM lifecycle_demands d
-        WHERE d.id='${kind}:' || k.id AND d.user_id=k.user_id AND ${member}))`).get(torrent);
 }
 
 export function sharedVideoTransfers(kind: Video) {

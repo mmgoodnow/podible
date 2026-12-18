@@ -1,13 +1,10 @@
 import { recoverPublications, withPublicationLock, type PublicationRecovery } from "../media/publication";
-import { reconcileWithdrawals } from "../media/transfer-controls";
 import { assertVideoStorage, prepareVideoStorage } from "../media/video-storage";
 import { assertWorkerActive, durableStep, type WorkerContext } from "./context";
 
 type Maintenance = {
   repo: WorkerContext["repo"]["movies" | "tv"];
   roots: { contentRoot: string; viewRoot: string };
-  client: Parameters<typeof reconcileWithdrawals>[0];
-  owner: string;
   verify(input: {targetId:number; versionId:number; assertActive():void; recovery:PublicationRecovery}): Promise<boolean>;
   reconcile(active: () => void): Promise<unknown>;
   scan(): Promise<void>;
@@ -16,11 +13,10 @@ type Maintenance = {
 /** Repair existing views only. A retry must read today's intents, not replay
  * an old list after a publisher has resumed or another batch has staged. */
 export async function reconcileVideoLibrary(ctx: WorkerContext, input: Maintenance): Promise<"done"> {
-  const {repo,roots,client,owner} = input;
+  const {repo,roots} = input;
   const active = () => assertWorkerActive(ctx);
   await durableStep(ctx, "video:storage", () => prepareVideoStorage(ctx.repo, roots.contentRoot));
   await assertVideoStorage(ctx.repo, roots.contentRoot);
-  await reconcileWithdrawals(client, owner, repo, active);
   await recoverPublications(repo.publications(), async row => {
     const {target_id:targetId,version_id:versionId} = row;
     const decision = () => {

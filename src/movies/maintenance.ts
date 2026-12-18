@@ -9,9 +9,9 @@ export async function reconcileMovies(ctx: WorkerContext): Promise<"done"> {
   if (!repo.hasTargets()) return "done";
   const settings = ctx.getSettings();
   const roots = movieRoots(settings.movies.managedRoot, settings.movies.plexViewPath);
-  const { client, library } = ctx.movieServices ?? configuredMovieServices(settings, ctx.modelProvider, ctx.repo);
+  const { library } = ctx.movieServices ?? configuredMovieServices(settings, ctx.modelProvider, ctx.repo);
   return reconcileVideoLibrary(ctx, {
-    repo, roots, client, owner: "Podible Movies",
+    repo, roots,
     verify: input => publishMovieVersion({ repo, roots, library, ...input }),
     reconcile: active => reconcileMovieView(repo, roots, active),
     scan: () => library.scan(),

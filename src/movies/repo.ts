@@ -1,7 +1,7 @@
 import { assertPublicationLinks, checkSharedLinks, publicationSql, publishedItems } from "../db/lifecycle/publication-reads";
 import { videoMembers, videoFiles, verifyRecordedVersion } from "../db/lifecycle/video-members";
 import { claimColumns, requestReads } from "../db/lifecycle/request-reads";
-import { canInterruptDownload, canPauseWithdrawnVideo, sharedVideoTransfers, withdrawalCandidates } from "../db/lifecycle/transfer-links";
+import { canInterruptDownload, sharedVideoTransfers } from "../db/lifecycle/transfer-links";
 import { torrentSql } from "../db/lifecycle/transfers";
 import { requests } from "../db/lifecycle/demand";
 import { versionDownloads } from "../db/lifecycle/origins";
@@ -267,12 +267,6 @@ export class MovieRepo {
   }
   canInterruptDownload(torrentId: number, acquisitionId: number): boolean {
     return canInterruptDownload(this.db, "movie", torrentId, acquisitionId);
-  }
-  canPauseWithdrawnDownload(torrentId: number): boolean {
-    return canPauseWithdrawnVideo(this.db, "movie", torrentId);
-  }
-  withdrawalCandidates(client: string) {
-    return withdrawalCandidates(this.db, "movie", client);
   }
   downloads(targetId: number, acquisitionId?: number) {
     const { records } = torrentSql();

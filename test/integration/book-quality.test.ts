@@ -783,7 +783,7 @@ test("RSS acquisition stages an ebook upgrade, download/import verifies and prom
 });
 
 for (const at of ["queued", "search", "add", "lost-reply", "manual-after-lost", "pin", "renew", "second-reader", "one-shot",
-  "handoff", "resume-read", "running", "late-reader", "pause-retry"] as const) {
+  "handoff", "resume-read", "running", "late-reader"] as const) {
   test(`automatic book acquisition rechecks demand around external work: ${at}`, async () => {
     const f = await fixture("ebook");
     const search = spyOn(service, "runSearchBatch");
@@ -854,7 +854,7 @@ for (const at of ["queued", "search", "add", "lost-reply", "manual-after-lost", 
         f.db.run("UPDATE operations SET due_ms=0 WHERE kind='acquire'");
       }
       expect(await operationDispatcher({...ctx,repo:new BooksRepo(f.db)})()).toBe(true);
-      const child = ["handoff","resume-read","running","late-reader","pause-retry"].includes(at);
+      const child = ["handoff","resume-read","running","late-reader"].includes(at);
       const wanted = child || at === "second-reader" || at === "one-shot" || at === "renew";
       expect(repo.getJobStatus(jobId)).toBe(wanted ? "succeeded" : "cancelled");
       expect(search).toHaveBeenCalledTimes(at === "queued" ? 0 : 1);
@@ -877,17 +877,7 @@ for (const at of ["queued", "search", "add", "lost-reply", "manual-after-lost", 
           expect(await tick()).toBe(true);
           expect(client.resumes).toEqual([infoHash]);
           withdraw();
-          if (at === "late-reader") client.inspect = async ref => {
-            const snapshot = await inspect(ref);
-            repo.catalog.recordRequest(book.id,reader.id);
-            return snapshot;
-          };
-          if (at === "pause-retry") {
-            const pause = client.quiesce.bind(client);
-            client.quiesce = async ref => { await pause(ref); throw new Error("Lost pause reply"); };
-            await expect(tick()).rejects.toThrow("Lost pause reply");
-            f.db.run("UPDATE operations SET due_ms=0 WHERE kind='download'");
-          }
+          if (at === "late-reader") repo.catalog.recordRequest(book.id,reader.id);
         }
         expect(await tick()).toBe(true);
         if (at === "late-reader") {
@@ -900,8 +890,8 @@ for (const at of ["queued", "search", "add", "lost-reply", "manual-after-lost", 
           return;
         }
         expect(repo.getJobStatus(download.id)).toBe("cancelled");
-        expect(client.controls).toEqual(at === "running" || at === "pause-retry" ? ["quiesce"] : []);
-        expect(client.resumes).toHaveLength(at === "running" || at === "pause-retry" ? 1 : 0);
+        expect(client.controls).toEqual([]);
+        expect(client.resumes).toHaveLength(at === "running" ? 1 : 0);
         expect(repo.catalog.getBook(book.id)?.ebookStatus).toBe("wanted");
         expect(repo.bookTorrents.get(infoHash)?.releaseIds).toEqual([download.release_id!]);
         expect(repo.assets.listAssetsByBook(book.id)).toEqual([]);
@@ -917,7 +907,7 @@ for (const at of ["queued", "search", "add", "lost-reply", "manual-after-lost", 
             expect(repo.listReleaseDownloadJobs(download.release_id!)).toHaveLength(2);
             await tick();
             await tick();
-            expect(client.resumes).toEqual([infoHash,infoHash]);
+            expect(client.resumes).toEqual([infoHash]);
             expect(client.adds).toEqual([infoHash]);
           } finally { upstream.mockRestore(); }
         }
@@ -1701,7 +1691,7 @@ test.each(["same", "reversed", "changed", "changed-later", "lost-add", "absent-a
     } else {
       await turn(second!);
       expect(download(second!).status).toBe("cancelled");
-      expect(client.controls).toEqual(["quiesce"]);
+      expect(client.controls).toEqual([]);
     }
     if (scenario === "old partial selection") {
       const key = bookUpgradeKey(original.manifestation_id!);

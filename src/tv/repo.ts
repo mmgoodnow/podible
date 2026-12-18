@@ -1,6 +1,6 @@
 import { assertPublicationLinks, checkSharedLinks, publicationSql, publishedItems } from "../db/lifecycle/publication-reads";
 import { videoFileMembers, videoMembership, videoMembers, videoFiles, verifyRecordedVersion } from "../db/lifecycle/video-members";
-import { canInterruptDownload, canPauseWithdrawnVideo, sharedVideoTransfers, withdrawalCandidates } from "../db/lifecycle/transfer-links";
+import { canInterruptDownload, sharedVideoTransfers } from "../db/lifecycle/transfer-links";
 import { torrentSql } from "../db/lifecycle/transfers";
 import { claimManagedFile } from "../media/file-inventory";
 import { claimColumns, requestReads } from "../db/lifecycle/request-reads";
@@ -414,13 +414,6 @@ export class TvRepo {
   canInterruptDownload(torrentId: number, acquisitionId: number): boolean {
     return canInterruptDownload(this.db, "tv", torrentId, acquisitionId);
   }
-  canPauseWithdrawnDownload(torrentId: number): boolean {
-    return canPauseWithdrawnVideo(this.db, "tv", torrentId);
-  }
-  withdrawalCandidates(client: string) {
-    return withdrawalCandidates(this.db, "tv", client);
-  }
-
   siblingPackEvidence(targetId: number, acquisitionId: number) {
     const { keys } = torrentSql();
     return this.db.query<{ torrent_id: number; source_json: string; job_ids_json: string }, [number, number]>(`

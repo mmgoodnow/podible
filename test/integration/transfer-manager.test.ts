@@ -390,34 +390,6 @@ test("a late join, resumed progress or loss of ownership revokes a stale pause",
   expect(pauses).toBe(1);
 });
 
-test("withdrawal cannot stop a movie requested again during inspection", async () => {
-  await using f = await fixture();
-  const registered = await registerLibraryDownload(f.repo, f.input);
-  if (!("ref" in registered)) throw new Error("Missing fixture transfer");
-  const { ref, location } = registered;
-  const records = f.repo.movies;
-  const downloadId = records.torrent(ref.clientId, ref.nativeId)!.id;
-  const claim = { ref, location, downloadId, owner: f.input.layout.owner, records, assertActive() {} };
-  const user = f.repo.identity.upsertUser({ provider: "local", providerUserId: "2", username: "second", isAdmin: false });
-  let pauses = 0, inspections = 0;
-  const client = {
-    id: ref.clientId,
-    async inspect() {
-      inspections++;
-      records.request(user.id, fixtureMovie, f.repo.getSettings().movies.qualityPolicy);
-      return { ref, location, state: "downloading" as const, complete: false, bytesDone: 10,
-        sizeBytes: 100, downloadBytesPerSecond: 0, message: null, observedAt: new Date().toISOString() };
-    },
-    async quiesce() { pauses++; },
-  };
-  await pauseIfUnneeded(client, claim);
-  expect(inspections).toBe(0);
-  records.withdrawRequest(f.request.requestId);
-  await pauseIfUnneeded(client, claim);
-  expect(inspections).toBe(1);
-  expect(pauses).toBe(0);
-});
-
 test("a replayed resume reads current state and cannot start a seed-only or damaged download", async () => {
   const ref = { clientId: "fixture", nativeId: "a".repeat(40) };
   const location = { rootId: "books", relativePath: ref.nativeId };

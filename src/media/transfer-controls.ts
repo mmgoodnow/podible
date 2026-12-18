@@ -81,55 +81,30 @@ export type DownloadClaim = Managed & {
   acquisitionId: number;
   records: { canInterruptDownload(id: number, acquisitionId: number): boolean };
 };
-type Withdrawal = Managed & { records: { canPauseWithdrawnDownload(id: number): boolean } };
 
-function exclusive(input: DownloadClaim | Withdrawal) {
+function exclusive(input: DownloadClaim) {
   const { ref, location, records, downloadId } = input;
   input.assertActive();
   const row = records.torrent(ref.clientId, ref.nativeId);
   if (!row || row.id !== downloadId || row.ownership_tag !== input.owner) return false;
   const current = torrentLocation(JSON.parse(row.location_json));
   if (current.rootId !== location.rootId || current.relativePath !== location.relativePath) return false;
-  return "acquisitionId" in input
-    ? input.records.canInterruptDownload(downloadId, input.acquisitionId)
-    : input.records.canPauseWithdrawnDownload(downloadId);
+  return input.records.canInterruptDownload(downloadId, input.acquisitionId);
 }
 
-type Pause = (DownloadClaim & { observed: TorrentSnapshot }) | Withdrawal;
+type Pause = DownloadClaim & { observed: TorrentSnapshot };
 
-export async function reconcileWithdrawals(client: TorrentClient, owner: string,
-  records: Withdrawal["records"] & { withdrawalCandidates(client: string): TorrentRecord[] },
-  assertActive: () => void) {
-  for (const row of records.withdrawalCandidates(client.id)) {
-    assertActive();
-    if (row.ownership_tag !== owner || !records.canPauseWithdrawnDownload(row.id)) continue;
-    await pauseIfUnneeded(client, {
-      ref: { clientId: row.client_id, nativeId: row.native_id }, location: torrentLocation(JSON.parse(row.location_json)),
-      records, owner, downloadId: row.id, assertActive,
-    });
-  }
-}
-
-/** A saved stall or withdrawal is evidence, not continuing permission to pause. */
+/** A stall is evidence, not continuing permission to pause. */
 export function pauseIfUnneeded(client: Pick<TorrentClient, "id" | "inspect" | "quiesce">, input: Pause) {
   const { ref } = input;
   return withRegistrationLock({ clientId: ref.clientId, infoHash: ref.nativeId }, async () => {
     if (client.id !== ref.clientId || !exclusive(input)) return;
-    const fresh = await client.inspect(ref).catch(error => {
-      if (!("observed" in input) && error instanceof TorrentNotFoundError) return null;
-      throw error;
-    });
-    if (!fresh) return;
+    const fresh = await client.inspect(ref);
     assertIdentity(client, input, fresh);
-    if (fresh.seedOnly || fresh.complete || fresh.state === "seeding" || fresh.state === "inactive") return;
-    if ("observed" in input) {
-      // Verification is not a stall. Withdrawal, however, must revoke a
-      // deferred start before the client begins fetching missing pieces.
-      if (fresh.state === "checking") return;
-      assertIdentity(client, input, input.observed);
-      if (input.observed.seedOnly || fresh.bytesDone === null || fresh.bytesDone !== input.observed.bytesDone ||
-        (fresh.downloadBytesPerSecond ?? 0) > 0) return;
-    }
+    if (fresh.seedOnly || fresh.complete || fresh.state !== "downloading" || fresh.errorKind === "storage") return;
+    assertIdentity(client, input, input.observed);
+    if (input.observed.seedOnly || fresh.bytesDone === null || fresh.bytesDone !== input.observed.bytesDone ||
+      (fresh.downloadBytesPerSecond ?? 0) > 0) return;
     if (exclusive(input)) await client.quiesce(ref);
   });
 }

@@ -4,12 +4,12 @@ import { provenConsumers } from "@podible/lifecycle/store";
 import { promises as fs } from "node:fs";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
-import { bookRegistrationSql, canPauseWithdrawnBook } from "../db/lifecycle/transfer-links";
+import { bookRegistrationSql } from "../db/lifecycle/transfer-links";
 import { torrentSql } from "../db/lifecycle/transfers";
 import { dbSql, typedGet } from "../db/typed";
 import { bookReleaseRows } from "../db/lifecycle/book-attempts";
 import { initializeManagedContent } from "./library-view";
-import { pauseIfUnneeded, resumeDownload } from "./transfer-controls";
+import { resumeDownload } from "./transfer-controls";
 import { observePinnedDownload, registerTransfer } from "./transfer-manager";
 import type { AppSettings, MediaType } from "../app-types";
 import type { BooksRepo } from "../repo";
@@ -60,10 +60,6 @@ export class BookTorrentsRepo {
   ) {}
 
   get(infoHash: string): BookTorrentBinding | null {
-    return this.binding(infoHash, "read");
-  }
-
-  private binding(infoHash: string, purpose: "read" | "pause"): BookTorrentBinding | null {
     const rows = this.db.query<Omit<BookTorrentBinding, "releaseIds"> & {release_ids: string; consumers_complete: number}, [string]>(
       `${bindingSelect()} WHERE t.native_id=? LIMIT 2`).all(infoHash.toLowerCase());
     if (rows.length > 1) throw new Error("Book torrent hash has ambiguous client bindings");
@@ -72,10 +68,7 @@ export class BookTorrentsRepo {
     if (row.backend !== "transmission" || row.root_id !== "books" || !row.root_path || !row.root_token || row.relative_path !== row.info_hash)
       throw new Error("Unknown book torrent backend or root");
     const { release_ids, consumers_complete, ...binding } = row;
-    if (!consumers_complete) {
-      if (purpose === "pause") return null;
-      throw new Error("Book torrent has an unknown consumer");
-    }
+    if (!consumers_complete) throw new Error("Book torrent has an unknown consumer");
     return { ...binding, releaseIds: releaseIds.parse(JSON.parse(release_ids)) };
   }
 
@@ -123,27 +116,6 @@ export class BookTorrentsRepo {
     return row ? JSON.parse(row.value_json).rootToken === binding.root_token : false;
   }
 
-
-  async pauseWithdrawn(hash: string, releaseId: number, client: TorrentClient | undefined, assertActive: () => void) {
-    const binding = this.binding(hash,"pause");
-    if (!binding) return; // No control over legacy or unidentified consumers.
-    const records = new TorrentRecordsRepo(this.db, this.beforeWrite);
-    const row = records.get(binding.client_id, hash);
-    if (!row || !binding.releaseIds.includes(releaseId)) throw new Error("Missing download owner");
-    await validateDirectory(binding);
-    await pauseIfUnneeded(clientFor(binding,client), {
-      ref: refFor(binding), location: locationFor(binding), owner: "Podible Books", downloadId: row.id, assertActive,
-      records: {
-        torrent: (id,hash) => records.get(id,hash),
-        canPauseWithdrawnDownload: id => {
-          const fresh = this.binding(hash,"pause");
-          return !!fresh && fresh.client_id === binding.client_id && fresh.root_token === binding.root_token &&
-            fresh.root_path === binding.root_path && fresh.releaseIds.includes(releaseId) &&
-            canPauseWithdrawnBook(this.db,id,binding.book_id);
-        },
-      },
-    });
-  }
 
   attach(infoHash: string, releaseId: number) {
     return this.db.transaction(() => {

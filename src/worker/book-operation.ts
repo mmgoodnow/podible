@@ -259,8 +259,6 @@ export const bookDownload: AcquisitionAdapter = {
       return cancelled ? "cancelled-by-recovery" : "done";
     } catch (error) {
       if (!(error instanceof DownloadNotWanted)) throw error;
-      if (action() === "cancel" && repo.operations.get(claim.id)?.stage !== "inspect" && !committed())
-        await repo.bookTorrents.pauseWithdrawn(release.info_hash,release.id,ctx.bookTorrentClient,active);
       return () => {
         const decision = action();
         // Inspection can have been checkpointed in this very turn. Never

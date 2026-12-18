@@ -37,13 +37,13 @@
     "id": "D04",
     "title": "Withdraw without deleting",
     "requirement": "Withdrawing a request removes your interest and stops your notifications. If nobody else wants it, don’t start new searches. Let an existing download finish and let routine cleanup handle it. Don’t delete files when someone clicks Withdraw.",
-    "remaining": "Verify an in-flight download finishes silently after the last withdrawal, without another search.",
+    "remaining": "",
     "checks": [
       "integration/shared-demand-books.test.ts#last withdrawal stops discovery without losing the book, even across offline conversion",
       "integration/shared-demand-books.test.ts#withdrawal wakes only the last reader's transfer writer, not other observers of the torrent",
       "integration/album-lifecycle.test.ts#a shared pack survives partial withdrawal and publishes only the remaining listener's track"
     ],
-    "proof": []
+    "proof": ["acceptance/demand.test.ts#last withdrawal leaves a running download to finish silently across restart"]
   },
   {
     "id": "D05",

@@ -7,6 +7,44 @@ import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import type { SeerrTvRequest } from "../../src/tv/upstream";
 import { fixtureTvCatalog } from "../fixtures/tv-catalog";
 import { requestTvSelection } from "../../src/tv/service";
+import { join } from "node:path";
+import { stat } from "node:fs/promises";
+import { movieLibrary } from "../fixtures/movie-library";
+import { pendingDeliveries, addressFor } from "../fixtures/notifications";
+
+test("last withdrawal leaves a running download to finish silently across restart", async () => {
+  const s = await movieLibrary();
+  try {
+    const settings = s.repo.getSettings();
+    settings.notifications.delivery = "live";
+    settings.notifications.email = {...settings.notifications.email,host:"smtp.example.test",
+      from:"podible@example.test",recipients:s.user.id+"="+addressFor(s.user)};
+    s.repo.updateSettings(settings);
+    const offer = s.fixture.addOffer("in-progress",1920,true);
+    const {client} = s.fixture.services;
+    s.enqueue();
+    expect(await operationDispatcher(s.context)()).toBe(true);
+    const ref = s.fixture.downloads.get(offer.infoHash!)!.ref;
+    expect((await client.inspect(ref)).state).toBe("downloading");
+    withdrawMediaRequest(s.repo,"movies",s.request.requestId);
+    using db = openDatabase(join(s.root,"app.sqlite"));
+    const repo = new BooksRepo(db);
+    const step = operationDispatcher({...s.context,repo,getSettings:()=>repo.getSettings()});
+    expect(await step()).toBe(true);
+    expect((await client.inspect(ref)).state).toBe("downloading");
+    s.fixture.addOffer("in-progress",1920,false);
+    expect((await client.inspect(ref)).state).toBe("seeding");
+    const file = (await client.files(ref))[0]!.path;
+    repo.operations.signalTransfers();
+    repo.createJob({type:"movie_reconcile"});
+    expect(await step()).toBe(true);
+    expect((await stat(file)).size).toBeGreaterThan(0);
+    expect(repo.movies.torrent(ref.clientId,ref.nativeId)).not.toBeNull();
+    expect(repo.movies.target(s.request.targetId)?.active_version_id).toBeNull();
+    expect(pendingDeliveries(db)).toEqual([]);
+    expect(s.fixture.stats).toMatchObject({searches:1,snatches:1,removals:0,quiesces:0});
+  } finally {await s.close();}
+});
 
 test("Direct and synced seasons survive a partial sync and either withdrawal counts the viewer once", async () => {
   for (const remove of ["direct","seerr"]) {
