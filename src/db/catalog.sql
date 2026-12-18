@@ -739,18 +739,6 @@ CREATE UNIQUE INDEX ux_sessions_token_hash ON sessions(token_hash);
 
 CREATE UNIQUE INDEX ux_users_provider_user ON users(provider, provider_user_id);
 
-CREATE TRIGGER delete_asset_file AFTER DELETE ON asset_file_keys BEGIN
-      DELETE FROM lifecycle_files WHERE id=OLD.inventory_id;
-    END;
-
-CREATE TRIGGER delete_managed_file AFTER DELETE ON managed_content_file_keys BEGIN
-      DELETE FROM lifecycle_files WHERE id=OLD.inventory_id;
-    END;
-
-CREATE TRIGGER delete_torrent_transfer AFTER DELETE ON torrent_keys BEGIN
-      DELETE FROM lifecycle_transfers WHERE id=OLD.transfer_id;
-    END;
-
 CREATE TRIGGER retention_eviction_plan_immutable BEFORE UPDATE OF namespace,resource_id,plan_json,job_id,created_at ON retention_evictions
 BEGIN SELECT RAISE(ABORT,'Retention eviction plan is immutable'); END;
 

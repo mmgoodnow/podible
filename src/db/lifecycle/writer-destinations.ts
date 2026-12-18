@@ -1,3 +1,4 @@
+import { grantDestination, writerSource } from "@podible/lifecycle/coordination";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { bookTransferIntent } from "../../media/book-search";
@@ -17,13 +18,6 @@ export function splitDestination(payload:unknown) {
   return {grant,options};
 }
 
-// Start from membership, not the proof: a missing proof must not make
-// a transfer-backed job look like an independent local import.
-const writerSource = `LEFT JOIN lifecycle_acquisition_transfers x ON x.acquisition_id=j.acquisition_id
-  LEFT JOIN lifecycle_source_pairs p ON p.acquisition_id=x.acquisition_id
-    AND p.transfer_id=x.transfer_id AND p.release_id=j.acquisition_id
-  LEFT JOIN lifecycle_transfers t ON t.id=p.transfer_id AND t.native_id=lower(b.info_hash)`;
-
 export function assignDestination(db:Database, writer:number, input:Destination) {
   if (!db.inTransaction) throw new Error("Writer destination requires a transaction");
   const {manifestationId:edition, sequenceInManifestation:index, audioEditionRequestId:specific,
@@ -32,23 +26,19 @@ export function assignDestination(db:Database, writer:number, input:Destination)
   if ((specific != null && repair != null) || (request != null && (!Number.isSafeInteger(request) || request < 1 || request >= writer)) ||
       (edition == null && (index != null || request != null)) || (edition != null && (report || index == null || !input.infoHash))) return false;
   const purpose = report ? "report" : specific ? "specific" : repair ? "repair" : edition ? "selection" : "allocate";
-  const result = db.run(`INSERT INTO lifecycle_writer_destinations
-    (job_id,acquisition_id,version_id,position,transfer_id,purpose,requested_by,review_first)
-    SELECT j.id,j.acquisition_id,m.version_id,?3,t.id,?4,?5,?7 FROM jobs j
-    JOIN book_offers b ON b.id=j.release_id AND b.book_id=j.book_id
-    JOIN lifecycle_acquisition_items i ON i.acquisition_id=j.acquisition_id AND i.item_id=b.media_type||':'||b.book_id
+  const facts = db.query<{acquisition:string; item:string; version:string|null; native:string},
+    [number,number|null,string,number|null,string|null]>(`
+    SELECT j.acquisition_id AS acquisition,b.media_type||':'||b.book_id AS item,m.version_id AS version,lower(b.info_hash) AS native
+    FROM jobs j JOIN book_offers b ON b.id=j.release_id AND b.book_id=j.book_id
     LEFT JOIN manifestation_keys m ON m.id=?2 AND m.book_id=b.book_id AND m.kind=b.media_type
-    ${writerSource}
     WHERE j.id=?1 AND j.type IN ('download','import') AND j.acquisition_id='book:'||b.id
-      AND x.transfer_id IS t.id
-      AND (?4<>'report' OR j.type='import')
-      AND (?2 IS NULL OR (m.id IS NOT NULL AND b.info_hash=?6 AND t.id IS NOT NULL
-        AND EXISTS (SELECT 1 FROM lifecycle_version_items v WHERE v.version_id=m.version_id AND v.item_id=i.item_id)))
-      AND (?5 IS NULL OR EXISTS (SELECT 1 FROM jobs p WHERE p.id=?5 AND p.book_id=j.book_id AND
-        ((?4='specific' AND p.type='acquire' AND b.media_type='audio') OR (?4='repair' AND p.type='import'))))`,
-    [writer,edition ?? null,index ?? null,purpose,request ?? null,input.infoHash ?? null,
-      Number(!!(input.preferAgentFirst || input.preferAgentImport))]);
-  return result.changes === 1;
+      AND (?3<>'report' OR j.type='import')
+      AND (?2 IS NULL OR (m.version_id IS NOT NULL AND b.info_hash=?5))
+      AND (?4 IS NULL OR EXISTS (SELECT 1 FROM jobs p WHERE p.id=?4 AND p.book_id=j.book_id AND
+        ((?3='specific' AND p.type='acquire' AND b.media_type='audio') OR (?3='repair' AND p.type='import'))))`)
+    .get(writer,edition ?? null,purpose,request ?? null,input.infoHash ?? null);
+  return !!facts && grantDestination(db,{...facts,writer,position:index ?? null,purpose,request:request ?? null,
+    review:!!(input.preferAgentFirst || input.preferAgentImport)});
 }
 
 type RecordRow = {purpose:string; edition:number|null; position:number|null; request:number|null; hash:string; review_first:number};
@@ -60,7 +50,7 @@ export function writerDestination(db:Database, job:Writer) {
     JOIN book_offers b ON b.id=j.release_id AND b.book_id=j.book_id AND 'book:'||b.id=d.acquisition_id
     JOIN lifecycle_acquisition_items i ON i.acquisition_id=d.acquisition_id AND i.item_id=b.media_type||':'||b.book_id
     LEFT JOIN manifestation_keys m ON m.version_id=d.version_id AND m.book_id=b.book_id AND m.kind=b.media_type
-    ${writerSource}
+    ${writerSource} AND t.native_id=lower(b.info_hash)
     WHERE j.id=? AND j.type=? AND j.book_id=? AND j.release_id=?
       AND x.transfer_id IS t.id AND d.transfer_id IS t.id AND (d.version_id IS NULL OR (
       t.id IS NOT NULL AND m.id IS NOT NULL AND EXISTS (SELECT 1 FROM lifecycle_version_items v WHERE v.version_id=m.version_id AND v.item_id=i.item_id)

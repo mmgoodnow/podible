@@ -23,16 +23,7 @@ export function installHandoffs(db: Database) {
   installRecovery(db);
 }
 
-export function handoff(db: Database, previous: number, next: number) {
-  if (!db.inTransaction) throw new Error("Expected job handoff transaction");
-  const result = db.run(`INSERT INTO lifecycle_job_handoffs(job_id,previous_job_id,item_id,through_sequence)
-    SELECT child.id,parent.id,c.item_id,COALESCE((SELECT max(sequence) FROM lifecycle_events),0)
-    FROM jobs child JOIN jobs parent ON parent.id=?
-    JOIN lifecycle_acquisition_items c ON c.acquisition_id=child.acquisition_id AND c.reserved=1
-    JOIN lifecycle_acquisition_items p ON p.acquisition_id=parent.acquisition_id AND p.item_id=c.item_id
-    WHERE child.id=?`,[previous,next]);
-  if (!result.changes) throw new Error("Acquisition handoff has no common items");
-}
+export { handoff } from "@podible/lifecycle/coordination";
 
 /** An admission check needs only the requested items, never every job or
  * its payload. The execution determines whether a worker can still run. */

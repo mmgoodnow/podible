@@ -14,7 +14,7 @@ import type { DownloadLocation } from "./torrent-client";
 import { immediateTransaction } from "../db-transaction";
 import { InventoryStore, unprovenSources } from "@podible/lifecycle/store";
 import { RegistrationJournal } from "@podible/lifecycle/registration";
-import { torrentSql } from "../db/lifecycle/transfers";
+import { removeRetractedSeed, torrentSql } from "../db/lifecycle/transfers";
 import { TorrentRecordsRepo } from "./torrent-records";
 import { reuseDigest, type ReusePlan } from "./reuse-plan";
 
@@ -210,15 +210,14 @@ export class CrossSeedRepo {
       if (!registration || registration.status === "removed") return;
       if (registration.status !== "removing" || !this.isIncompatible(registration.ref.nativeId, registration.planId) ||
         this.registrationOwner(registration.ref) !== operationId) throw new Error("Optimistic removal ownership changed");
-      const { records, keys } = torrentSql();
-      const row = this.db.query<TorrentRecord,[number]>(`SELECT * FROM ${records} WHERE id=?`).get(registration.torrentId);
+      const row = new TorrentRecordsRepo(this.db).byId(registration.torrentId);
       if (!row || row.client_id !== registration.ref.clientId || row.native_id !== registration.ref.nativeId ||
         reuseDigest(JSON.parse(row.location_json)) !== reuseDigest(registration.location)) throw new Error("Optimistic removal registry changed");
       if (hasOtherOwner(this.db,registration.torrentId,operationId))
         throw new Error("Primary torrent cannot be removed by optimistic monitoring");
       new RegistrationJournal(this.db).finishSeedRemoval(seedRef(registration.ref),operationId);
       new InventoryStore(this.db).retractSeed("torrent:" + registration.torrentId,operationId);
-      this.db.query(`DELETE FROM ${keys} WHERE id=?`).run(registration.torrentId);
+      removeRetractedSeed(this.db, row);
       this.db.query("DELETE FROM app_state WHERE key=?").run(crossSeedRegistrationKey(registration.ref));
       this.save(optimisticPrefix + operationId, { ...registration, status: "removed" });
     });

@@ -1,5 +1,6 @@
+import { RecoveryStore } from "@podible/lifecycle/coordination";
 import type { Database } from "bun:sqlite";
-import { recoveryReservation, type RecoveryOwner } from "@podible/engine/parts";
+import { recoveryReservation } from "@podible/engine/parts";
 import { rankingId as digest } from "../../media/ranking";
 
 export function installRecovery(db: Database) {
@@ -14,49 +15,8 @@ export function installRecovery(db: Database) {
   ) STRICT`);
 }
 
-type Row = {
-  id:number; ranking_id:string|null; coordinator_job_id:number|null;
-  decision:RecoveryOwner|null;
-};
-
-export class ChoiceRecovery {
-  constructor(private readonly db:Database, private readonly beforeWrite:()=>void) {}
-
-  private writing() {
-    if (!this.db.inTransaction) throw new Error("Recovery requires a decision transaction");
-    this.beforeWrite();
-  }
-
-  // Called after validating the complete ordered selection, before any add.
-  // A returning request can keep a writer from the previous search. Its
-  // original instructions must not give it a second set of alternatives.
-  coordinate(choice:string, coordinator:number, ranking:string) {
-    this.writing();
-    digest.parse(ranking);
-    const prior = this.byChoice(choice);
-    if (prior?.coordinator_job_id === coordinator && prior.ranking_id === ranking) return;
-    if (prior && (prior.decision || !this.db.query(`SELECT 1 FROM jobs j
-      JOIN lifecycle_acquisitions a ON j.acquisition_id=a.id
-      WHERE j.id=? AND a.status IN ('finished','cancelled')`).get(prior.coordinator_job_id)))
-      throw new Error("Ordered choice already has a recovery owner");
-    if (!this.db.run(`INSERT INTO lifecycle_choice_recovery(choice_id,coordinator_job_id,ranking_id)
-      SELECT ?1,j.id,?3 FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
-      WHERE j.id=?2 AND a.status='open' AND EXISTS (
-        SELECT 1 FROM lifecycle_acquisition_items i JOIN lifecycle_version_items v USING(item_id)
-        JOIN lifecycle_choices c ON c.version_id=v.version_id
-        WHERE i.acquisition_id=a.id AND i.reserved=1 AND c.id=?1)
-      ON CONFLICT(choice_id) DO UPDATE SET coordinator_job_id=excluded.coordinator_job_id,
-        ranking_id=excluded.ranking_id WHERE decision IS NULL
-      -- Before the first acknowledgement there may be no version to keep.
-      -- Only the original coordinator can reattach its undecided ranking.
-      ON CONFLICT(ranking_id) DO UPDATE SET choice_id=excluded.choice_id
-        WHERE choice_id IS NULL AND coordinator_job_id=?2 AND decision IS NULL`,[choice,coordinator,ranking]).changes)
-      throw new Error("Missing choice recovery authority");
-  }
-
-  private byChoice(choice:string) {
-    return this.db.query<Row,[string]>("SELECT * FROM lifecycle_choice_recovery WHERE choice_id=?").get(choice);
-  }
+export class ChoiceRecovery extends RecoveryStore {
+  protected readonly validateRanking = digest.parse;
 
   // Resolve inside the rejection transaction, not at the start of a download.
   forPart(choice:string|undefined, original:string|undefined) {
@@ -72,34 +32,7 @@ export class ChoiceRecovery {
   }
 
   private sharedReservation(ranking?:string, choice?:string) {
-    const row = () => choice ? this.byChoice(choice) :
-      this.db.query<Row,[string]>("SELECT * FROM lifecycle_choice_recovery WHERE ranking_id=?").get(ranking!);
-    const reservation = recoveryReservation(() => row()?.decision ?? undefined, decision => {
-      this.writing();
-      const current = row();
-      if (!current) {
-        this.db.run("INSERT INTO lifecycle_choice_recovery(choice_id,ranking_id,decision) VALUES(?,?,?)",
-          [choice ?? null,ranking ?? null,decision]);
-      } else if (!this.db.run("UPDATE lifecycle_choice_recovery SET decision=? WHERE id=? AND decision IS NULL",
-        [decision,current.id]).changes) throw new Error("Recovery already decided");
-    });
-    return { ranking, reservation, bind:(previous:number,next:number) => {
-      this.writing();
-      const current = row();
-      if (!current || !this.db.run(`UPDATE lifecycle_choice_recovery SET successor_job_id=?1
-        WHERE id=?2 AND decision='child' AND successor_job_id IS NULL AND EXISTS (
-          SELECT 1 FROM lifecycle_job_handoffs h WHERE h.job_id=?1 AND h.previous_job_id=?3
-            AND (lifecycle_choice_recovery.choice_id IS NULL OR EXISTS (
-              SELECT 1 FROM lifecycle_choice_parts p JOIN lifecycle_choices c ON c.id=p.choice_id
-              JOIN lifecycle_version_items i ON i.version_id=c.version_id
-              WHERE p.choice_id=lifecycle_choice_recovery.choice_id AND p.writer_job_id=?3
-                AND p.role='delegate' AND i.item_id=h.item_id)))`,
-        [next,current.id,previous]).changes) throw new Error("Unbound recovery successor");
-    } };
-  }
-
-  successor(job:number) {
-    const row = this.db.query<Row,[number]>("SELECT * FROM lifecycle_choice_recovery WHERE successor_job_id=?").get(job);
-    return row?.ranking_id ? {ranking:row.ranking_id,coordinator:row.coordinator_job_id} : undefined;
+    const {read,save,bind} = this.recovery(ranking,choice);
+    return {ranking,reservation:recoveryReservation(read,save),bind};
   }
 }

@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { bookRegistrationSql } from "../db/lifecycle/transfer-links";
-import { torrentSql } from "../db/lifecycle/transfers";
+import { setStewardshipBindingProof, torrentSql } from "../db/lifecycle/transfers";
 import { bookContext } from "./stewardship-attention-query";
 import { parseSettings } from "../settings";
 import type { AppSettings } from "../app-types";
@@ -17,21 +17,19 @@ export function stewardshipStatusIndex(settings: AppSettings, source: Stewardshi
 }
 
 /** One-time migration only. Batches 100 rows; never called by status/render, never samples a daemon or touches files. */
-export function backfillStewardshipStatusIndex(db: Database, source = { ...torrentSql(), registrations: bookRegistrationSql() }) {
+export function backfillStewardshipStatusIndex(db: Database) {
   const settingsRow = db.query("SELECT value_json FROM settings WHERE id=1").get() as { value_json: string } | null;
   if (!settingsRow) return { scannedCount: 0, indexedCount: 0 };
   let settings: AppSettings;
   try { settings = parseSettings(settingsRow.value_json); }
   catch { return { scannedCount: 0, indexedCount: 0 }; }
-  const { records, keys, registrations } = source;
   const read = db.query(`SELECT t.*,b.torrent_id,b.book_id,${bookContext} AS release_context,
     CASE WHEN json_valid(t.location_json) THEN json_extract(t.location_json,'$.rootId') END AS root_id,
     CASE WHEN json_valid(t.location_json) THEN json_extract(t.location_json,'$.relativePath') END AS relative_path
-    FROM ${records} t LEFT JOIN ${registrations} b ON b.torrent_id=t.id WHERE t.id>? ORDER BY t.id LIMIT 100`);
+    FROM ${torrentSql().records} t LEFT JOIN ${bookRegistrationSql()} b ON b.torrent_id=t.id WHERE t.id>? ORDER BY t.id LIMIT 100`);
   const observation = db.query("SELECT value_json FROM app_state WHERE key=?");
   const write = db.query(`INSERT INTO app_state(key,value_json,updated_at) VALUES(?,?,?)
     ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at`);
-  const bind = db.query(`UPDATE ${keys} SET stewardship_binding_json=? WHERE id=?`);
   let cursor = 0, scannedCount = 0, indexedCount = 0;
   for (;;) {
     const rows = read.all(cursor) as (Record<string, unknown> & { id: number; native_id: string; client_id: string; torrent_id: number | null })[];
@@ -47,7 +45,9 @@ export function backfillStewardshipStatusIndex(db: Database, source = { ...torre
       const entry = stewardshipStatusIndex(settings, source, row, binding, latest);
       if (!entry) continue;
       write.run(entry.key, JSON.stringify(entry.value), new Date().toISOString());
-      bind.run(JSON.stringify({ key: binding.key, bindingDigest: binding.bindingDigest, contextJson: entry.value.contextJson }), raw.id);
+      setStewardshipBindingProof(db, raw.client_id, raw.native_id, {
+        key: binding.key, bindingDigest: binding.bindingDigest, contextJson: entry.value.contextJson,
+      });
       indexedCount++;
     }
   }

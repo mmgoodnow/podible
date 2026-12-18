@@ -127,6 +127,23 @@ export function provenConsumers(db:Database, clientId:string, nativeId:string) {
 /** Identity, participation in an attempt and proof of file membership are
  * separate facts. Reserving a transfer alone proves neither of the others. */
 export class InventoryStore {
+  // Install after the catalog tables, in the same transaction as the inventory.
+  static installCleanup(db: Database) {
+    db.exec(`
+    CREATE TRIGGER delete_asset_file AFTER DELETE ON asset_file_keys BEGIN
+      DELETE FROM lifecycle_files WHERE id=OLD.inventory_id;
+    END;
+
+    CREATE TRIGGER delete_managed_file AFTER DELETE ON managed_content_file_keys BEGIN
+      DELETE FROM lifecycle_files WHERE id=OLD.inventory_id;
+    END;
+
+    CREATE TRIGGER delete_torrent_transfer AFTER DELETE ON torrent_keys BEGIN
+      DELETE FROM lifecycle_transfers WHERE id=OLD.transfer_id;
+    END;
+    `);
+  }
+
   constructor(private readonly db: Database) {
     if (!db.inTransaction) throw new Error("Inventory writes require a transaction");
   }

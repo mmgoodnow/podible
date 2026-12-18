@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { Database } from "bun:sqlite";
 import { indexDecisions, installLifecycle } from "@podible/lifecycle/schema";
+import { InventoryStore } from "@podible/lifecycle/store";
 import { markInstalled, requireCurrentInstallation } from "./db/lifecycle/installation";
 import { indexReuseOffers } from "./db/reuse-offers";
 
@@ -39,6 +40,7 @@ export function initializeApplication(db: Database) {
       if (!empty()) return;
       installLifecycle(db);
       db.exec(schema);
+      InventoryStore.installCleanup(db);
       markInstalled(db);
     }).immediate();
     requireCurrentInstallation(db);

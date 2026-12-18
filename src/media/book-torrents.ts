@@ -20,7 +20,7 @@ import { bookContentRoot, prepareBookStorage } from "../library/book-storage";
 import { prepareCanonicalDownload, resolveDownloadFile, sealCanonicalDownload, finalizeCanonicalDownloadFile, readCanonicalDownload } from "./canonical-download";
 import { assertTorrentUseWritable, withDatabaseTorrentUse, withRegistrationLock } from "./torrent-use";
 import { TorrentRecordsRepo } from "./torrent-records";
-import { bindTransfer, bookOwners } from "../db/lifecycle/bindings";
+import { bindTransfer } from "../db/lifecycle/bindings";
 import { downloadComplete, matchesTorrent } from "./download-lifecycle";
 import type {
   DownloadLocation,
@@ -99,7 +99,7 @@ export class BookTorrentsRepo {
     const record = new TorrentRecordsRepo(this.db, this.beforeWrite).reserve({ clientId: input.clientId, nativeId: hash },
       { rootId: "books", relativePath: hash }, "", { backend: "transmission", root_path: input.rootPath,
         root_token: input.rootToken, ownership_tag: "Podible Books" });
-    this.db.query(`INSERT INTO ${bookOwners(this.db)}(torrent_id,book_id,created_at) VALUES(?,?,?) ON CONFLICT(torrent_id) DO NOTHING`)
+    this.db.query(`INSERT INTO book_torrent_owners(torrent_id,book_id,created_at) VALUES(?,?,?) ON CONFLICT(torrent_id) DO NOTHING`)
       .run(record.id, input.bookId, new Date().toISOString());
     if (!existing && input.canonicalDownload) this.db.query(`INSERT INTO app_state(key,value_json,updated_at) VALUES(?,?,?)`)
       .run(`canonical-book-download:${input.clientId}:${hash}`, JSON.stringify({ rootToken: input.rootToken }), new Date().toISOString());
@@ -194,7 +194,7 @@ export class BookTorrentsRepo {
         )
       )
         throw new Error("Cannot reclaim a torrent for a missing book");
-      this.db.query(`UPDATE ${bookOwners(this.db)} SET book_id=? WHERE torrent_id=(
+      this.db.query(`UPDATE book_torrent_owners SET book_id=? WHERE torrent_id=(
         SELECT id FROM ${torrentSql().records} WHERE client_id=? AND native_id=?)`)
         .run(bookId, binding.client_id, binding.info_hash);
       return this.get(binding.info_hash)!;
