@@ -124,6 +124,17 @@ export function MovieSearch() {
     </>
   );
 }
+function useMovieRefresh(tmdbId: number) {
+  const trpc = useTRPC(), cache = useQueryClient();
+  return async () => {
+    // Submission receipts can predate a worker event that already refreshed this page.
+    await Promise.all([
+      cache.invalidateQueries({ queryKey: trpc.movies.get.queryKey({ tmdbId }) }),
+      cache.invalidateQueries({ queryKey: trpc.requests.list.queryKey() }),
+    ]);
+  };
+}
+
 export function MovieDetail({ tmdbId }: { tmdbId: number }) {
   const trpc = useTRPC();
   const queryClient = useQueryClient();
@@ -131,24 +142,12 @@ export function MovieDetail({ tmdbId }: { tmdbId: number }) {
   useAcquisitionEvents(true, () => {
     void queryClient.invalidateQueries({ queryKey: trpc.movies.get.queryKey({ tmdbId }) });
     void queryClient.invalidateQueries({ queryKey: trpc.notifications.watchStatus.queryKey({ kind: "movie", tmdbId }) });
-    void queryClient.invalidateQueries({ queryKey: trpc.requests.get.pathKey() });
   });
   const extra = useQuery(trpc.movies.pageExtras.queryOptions({ tmdbId }, {
     enabled: details.isSuccess, staleTime: 10 * 60_000, retry: false,
   })).data;
-  const request = useMutation(
-    trpc.movies.request.mutationOptions({
-      onSuccess: ({ request }) => {
-        queryClient.setQueryData(trpc.movies.get.queryKey({ tmdbId }), current => current && ({
-          ...current, requests: [request, ...current.requests.filter(r => r.id !== request.id)],
-        }));
-        queryClient.setQueryData(trpc.requests.get.queryKey({ requestId: request.id }), { request });
-        void queryClient.invalidateQueries({
-          queryKey: trpc.requests.list.queryKey(),
-        });
-      },
-    }),
-  );
+  const refresh = useMovieRefresh(tmdbId);
+  const request = useMutation(trpc.movies.request.mutationOptions({ onSuccess: refresh }));
   if (details.isError) return <Failure message={details.error.message} />;
   if (!details.data) return <p role="status">Loading movie...</p>;
   const { movie, requests, availableInLibrary } = details.data;
@@ -194,7 +193,7 @@ export function MovieDetail({ tmdbId }: { tmdbId: number }) {
       <MovieVersionRequest tmdbId={tmdbId} />
       {tracked.map(entry => <section key={entry.id} aria-label={`${entry.versionLabel} version`}>
         {tracked.length > 1 && <h2>{entry.versionLabel}</h2>}
-        <MovieRequestPanel initialRequest={entry} />
+        <MovieRequestPanel request={entry} />
       </section>)}
       {(availableInLibrary || existing) && <ScreenIssuePanel key={tmdbId} title={{ media: "movie", tmdbId }} />}
       {extra && (extra.cast.length > 0 || extra.related.length > 0) && <div className="movie-extras">
@@ -210,16 +209,14 @@ export function MovieDetail({ tmdbId }: { tmdbId: number }) {
   );
 }
 function MovieVersionRequest({ tmdbId }: { tmdbId: number }) {
-  const trpc = useTRPC(), cache = useQueryClient();
+  const trpc = useTRPC();
   const [open, setOpen] = useState(false);
   const [resolution, setResolution] = useState("");
   const [cut, setCut] = useState("");
   const [audioLanguage, setAudioLanguage] = useState("");
   const [sdrOnly, setSdrOnly] = useState(false);
-  const request = useMutation(trpc.movies.request.mutationOptions({ onSuccess: async () => {
-    await cache.invalidateQueries({ queryKey: trpc.movies.get.queryKey({ tmdbId }) });
-    await cache.invalidateQueries({ queryKey: trpc.requests.list.queryKey() });
-  } }));
+  const refresh = useMovieRefresh(tmdbId);
+  const request = useMutation(trpc.movies.request.mutationOptions({ onSuccess: refresh }));
   return <section className="media-section" aria-label="Specific movie version">
     <button className="secondary" aria-expanded={open} aria-controls="movie-version-form" onClick={() => setOpen(!open)}>Request a specific version</button>
     {open && <form id="movie-version-form" className="panel" onSubmit={event => {
@@ -465,25 +462,10 @@ export function MovieRequestDetail({ requestId }: { requestId: number }) {
   return <p role="status">Opening movie...</p>;
 }
 
-function MovieRequestPanel({ initialRequest }: { initialRequest: MovieRequestView }) {
-  const requestId = initialRequest.id;
+function MovieRequestPanel({ request }: { request: MovieRequestView }) {
+  const requestId = request.id;
   const trpc = useTRPC();
-  const queryClient = useQueryClient();
-  const query = useQuery({
-    ...trpc.requests.get.queryOptions({ requestId }),
-    initialData: { request: initialRequest },
-  });
-  const refresh = () => {
-    void queryClient.invalidateQueries({
-      queryKey: trpc.movies.get.queryKey({ tmdbId: initialRequest.movie.tmdbId }),
-    });
-    void queryClient.invalidateQueries({
-      queryKey: trpc.requests.get.queryKey({ requestId }),
-    });
-    void queryClient.invalidateQueries({
-      queryKey: trpc.requests.list.queryKey(),
-    });
-  };
+  const refresh = useMovieRefresh(request.movie.tmdbId);
   const retry = useMutation(
     trpc.requests.retry.mutationOptions({ onSuccess: refresh }),
   );
@@ -493,9 +475,6 @@ function MovieRequestPanel({ initialRequest }: { initialRequest: MovieRequestVie
   const withdraw = useMutation(
     trpc.requests.withdraw.mutationOptions({ onSuccess: refresh }),
   );
-  if (query.isError) return <Failure message={query.error.message} />;
-  if (!query.data) return <p role="status">Loading request...</p>;
-  const request = query.data.request;
   const working =
     ["queued", "running"].includes(request.state) || request.upgrading;
   return (

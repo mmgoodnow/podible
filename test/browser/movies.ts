@@ -90,6 +90,15 @@ try {
     .getByRole("heading", { name: "A Fixture Film", exact: true })
     .click();
   await page.unroute("**/api/trpc/movies.search**");
+  // A fast worker can finish before the original HTTP response arrives.
+  let acknowledge!: () => void;
+  const delayed = new Promise<void>(resolve => { acknowledge = resolve; });
+  const acknowledged = page.waitForResponse("**/api/trpc/movies.request**");
+  await page.route("**/api/trpc/movies.request**", async route => {
+    const response = await route.fetch();
+    await delayed;
+    await route.fulfill({response});
+  }, { times:1 });
   await page
     .getByRole("button", { name: "Request movie", exact: true })
     .click();
@@ -97,12 +106,16 @@ try {
   await page
     .getByRole("heading", { name: "Watching for a release", exact: true })
     .waitFor();
+  acknowledge();
+  await acknowledged;
   releaseCredits();
   await page.getByText("Directed by Fixture Director", { exact: true }).waitFor();
   await page.getByText("97 min · Drama · Mystery", { exact: true }).waitFor();
   const cast = page.getByRole("region", { name: "Cast", exact: true });
   await cast.getByRole("heading", { name: "Fixture Actor" }).waitFor();
   await cast.getByText("Detective", { exact: true }).waitFor();
+  assert(await page.getByRole("heading", { name:"Watching for a release", exact:true }).isVisible(),
+    "Late request receipt replaced the worker's latest state");
   const related = page.getByRole("region", { name: "Related movies", exact: true }).getByRole("link", { name: /A Related Film/ });
   if (await related.getAttribute("href") !== "/movies/102") throw new Error("Related title does not link to its movie page");
   await page.unroute("**/api/trpc/movies.pageExtras**");
