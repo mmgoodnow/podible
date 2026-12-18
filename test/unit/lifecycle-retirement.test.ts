@@ -28,7 +28,7 @@ function fixture(reuse = false) {
   if (reuse) {
     store.begin({ id: "reuse",reason: "reuse",itemIds });
     store.attach(attachment("reuse","seed"));
-    store.reuse("reuse","seed",itemIds);
+    store.reuse("reuse","seed",itemIds,1);
   }
   store.withdraw(request.id,request.userId);
   return db;

@@ -231,7 +231,7 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
           commit = () => {
             checkCurrent();
             repo.releaseHealth.assertEligible(release.id,transfer.nativeId);
-            store.reuse(acquisitionId,transfer.id,files.map(f => f.id));
+            store.reuse(acquisitionId,transfer.id,files.map(f => f.id),job.id);
             return {to:"done"};
           };
           return "done" as const;

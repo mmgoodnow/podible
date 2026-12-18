@@ -34,7 +34,7 @@ export function recordImports(db:Database, rows:Incoming[], matches:Map<string,S
     if (file) inventory.claim({id:file,path:row.path,sizeBytes:row.size});
     const candidates = row.identity && matches.get(row.identity);
     const match = candidates && candidates.size===1 ? [...candidates][0]! : null;
-    if (transfer && file) inventory.seed(null,transfer,match ?? file);
+    if (transfer && file) inventory.importSeed(transfer,match ?? file);
     save.run(id,transfer,file,row.label,evidence,match);
   }
 }

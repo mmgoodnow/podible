@@ -311,34 +311,36 @@ export class InventoryStore {
     for (const row of pending) this.source(row.version_id,acquisition,transfer,row.expected_release);
   }
 
-  seed(acquisition: string | null, transfer: string, file: string) {
+  importSeed(transfer: string, file: string) {
     this.writable(transfer);
-    this.db.run("INSERT INTO lifecycle_seed_files(transfer_id,file_id,acquisition_id) VALUES(?,?,?) ON CONFLICT DO NOTHING",
-      [transfer,file,acquisition]);
+    this.db.run("INSERT INTO lifecycle_seed_files(transfer_id,file_id) VALUES(?,?) ON CONFLICT DO NOTHING",
+      [transfer,file]);
   }
 
   // Registration order is feed history, not permission to attach another
   // file. An operation replay must describe exactly the same contribution.
   recordSeed(transfer: string, registration: number, operation: string, at: string | null,
-    files: { key: string; id: string; mayArriveLater: boolean }[]) {
+    files: { key: string; id: string; mayArriveLater: boolean }[], acquisition:string|null = null) {
     this.writable(transfer);
-    if (!files.length || !operation || at==="") throw new Error("Missing seed evidence");
+    if (!files.length || !operation || at==="" || !Number.isSafeInteger(registration) || registration<1) throw new Error("Missing seed evidence");
     const sources = new Map(files.map(file => [file.key,file]));
-    const previous = this.db.query<{transfer_id:string|null;source_key:string;registration_no:number;expected:string|null},[string]>(
-      `SELECT transfer_id,source_key,registration_no,coalesce(file_id,pending_file) AS expected
+    if (files.some(file => sources.get(file.key)?.id !== file.id))
+      throw new Error("Ambiguous seed source");
+    const previous = this.db.query<{acquisition_id:string|null;transfer_id:string|null;source_key:string;registration_no:number;expected:string|null},[string]>(
+      `SELECT acquisition_id,transfer_id,source_key,registration_no,coalesce(file_id,pending_file) AS expected
         FROM lifecycle_seed_files WHERE operation_id=?`).all(operation);
     if (previous.length) {
-      if (previous.length !== sources.size || previous.some(row => row.transfer_id !== transfer ||
+      if (previous.length !== sources.size || previous.some(row => row.acquisition_id !== acquisition || row.transfer_id !== transfer ||
         row.registration_no !== registration || sources.get(row.source_key)?.id !== row.expected))
         throw new Error("Seed operation changed its registration or files");
       if (at) this.db.run("UPDATE lifecycle_seed_files SET seeded_at=? WHERE operation_id=? AND seeded_at IS NULL",[at,operation]);
       return;
     }
-    this.db.run(`INSERT INTO lifecycle_seed_files(transfer_id,file_id,operation_id,seeded_at,source_key,registration_no,pending_file)
+    this.db.run(`INSERT INTO lifecycle_seed_files(transfer_id,file_id,operation_id,seeded_at,source_key,registration_no,pending_file,acquisition_id)
       SELECT ?1,f.id,?2,?3,s.value ->> '$.key',?4,
-        CASE WHEN f.id IS NULL AND s.value ->> '$.mayArriveLater' THEN s.value ->> '$.id' END
+        CASE WHEN f.id IS NULL AND s.value ->> '$.mayArriveLater' THEN s.value ->> '$.id' END,?6
       FROM json_each(?5) s LEFT JOIN lifecycle_files f ON f.id=s.value ->> '$.id'`,
-      [transfer,operation,at,registration,JSON.stringify([...sources.values()])]);
+      [transfer,operation,at,registration,JSON.stringify([...sources.values()]),acquisition]);
   }
 
   retractSeed(transfer: string, operation: string) {

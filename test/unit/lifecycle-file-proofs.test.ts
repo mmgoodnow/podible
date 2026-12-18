@@ -176,7 +176,11 @@ test("forgetting imported cross-seed history cannot remove a finished reuse obli
   store.begin({id:"mirror",reason:"reuse",itemIds:["movie:1"]});
   store.attach({acquisitionId:"mirror",release:{id:"mirror",provider:"test",externalId:"copy"},
     transfer:{id:"torrent:3",clientId:"c",nativeId:"cc"}});
-  store.reuse("mirror","torrent:3",["managed:film"]);
+  store.reuse("mirror","torrent:3",["managed:film"],4);
+  const record = db.query("SELECT operation_id,seeded_at,registration_no FROM lifecycle_seed_files WHERE acquisition_id='mirror'").get();
+  expect(record).toEqual({operation_id:"acquisition:mirror",seeded_at:expect.any(String),registration_no:4});
+  expect(() => db.transaction(() => new InventoryStore(db).recordSeed("torrent:3",4,"acquisition:mirror",null,
+    [{key:"file:managed:film",id:"managed:film",mayArriveLater:false}],"another"))()).toThrow("changed its registration");
   expect(db.query("SELECT count(*) FROM lifecycle_seed_files").values()).toEqual([[2]]);
   db.transaction(() => {
     new InventoryStore(db).retractSeed("torrent:3","seed");
