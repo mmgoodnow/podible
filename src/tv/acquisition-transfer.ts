@@ -3,7 +3,7 @@ import { playableVideoMember } from "@podible/video/containers";
 import { recheckDownload, resumeDownload } from "../media/transfer-controls";
 import { attachDownload, joinDownload, pinRegistration } from "../worker/attach-download";
 import { assertDownloadObservation } from "../media/download-lifecycle";
-import { ChangedVideoSource } from "../media/video-members";
+import { ChangedVideoSource } from "../media/download-members";
 import { TorrentNotFoundError } from "../media/torrent-client";
 import { RejectedRelease, type Evidence } from "@podible/engine/acquisition";
 import { matchesTorrent } from "../media/download-lifecycle";

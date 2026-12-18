@@ -3,7 +3,7 @@ import { registrationCacheRef } from "../db/registration-cache";
 import { videoFactsSchema } from "@podible/video/quality";
 import { z } from "zod";
 import { releaseOfferSchema } from "../media/release-offer";
-import { videoFileIdentity } from "../media/video-members";
+import { videoFileIdentity } from "../media/download-members";
 import { videoProbeSchema } from "@podible/video/probe";
 
 const id = z.number().int().positive();

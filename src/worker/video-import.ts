@@ -6,10 +6,10 @@ import type { VideoProbe } from "@podible/video/probe";
 import { finalizeCanonicalDownloadFile, readCanonicalDownload, resolveDownloadFile } from "../media/canonical-download";
 import { adoptContentFile } from "../media/content-store";
 import { assertVideoStorage } from "../media/video-storage";
-import { inspectVideoMembers } from "../media/video-members";
+import { inspectDownloadMembers } from "../media/download-members";
 import { durableStep, type WorkerContext } from "./context";
 
-type Members = Parameters<typeof inspectVideoMembers>[0];
+type Members = Parameters<typeof inspectDownloadMembers>[0];
 type Candidate = { index: number; name: string; sizeBytes: number; probe: VideoProbe };
 type Run = { ctx: WorkerContext; prefix: string; active(): void; manifest: Members["manifest"] };
 
@@ -64,7 +64,7 @@ export async function adoptVideoMembers(input: Run & {
   const verify = async () => {
     active();
     const files = await input.read();
-    await inspectVideoMembers({managedRoot,sourceRoot,files,manifest});
+    await inspectDownloadMembers({managedRoot,sourceRoot,files,manifest});
     active();
     return files;
   };

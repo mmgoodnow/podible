@@ -8,7 +8,7 @@ import { RejectedRelease, type Evidence } from "@podible/engine/acquisition";
 import { durableStep } from "../worker/context";
 import { evaluateVideoQuality } from "@podible/video/quality";
 import { factsFromVideoProbe } from "@podible/video/probe";
-import { inspectVideoMembers } from "../media/video-members";
+import { inspectDownloadMembers } from "../media/download-members";
 import { playableVideoMember } from "@podible/video/containers";
 
 import type { MovieRun } from "./acquisition-input";
@@ -34,7 +34,7 @@ export function importStages(run: MovieRun, inspections?: InspectionProgress<Mov
     if (prior && prior.binding !== fingerprint(receipt)) throw new Error("Movie inspection binding changed");
     const members = await services.client.files(ref);
     if (prior && prior.identities.length !== metadata.files.length) throw new Error("Movie inspection inventory changed");
-    const identities = await inspectVideoMembers({ managedRoot: settings.movies.managedRoot, sourceRoot,
+    const identities = await inspectDownloadMembers({ managedRoot: settings.movies.managedRoot, sourceRoot,
       files: members, manifest: metadata.files.map((file,i) => ({...file,identity:prior?.identities[i]})) });
     const state: MovieInspection = prior ?? { v:1, binding:fingerprint(receipt), identities, probes:{} };
     const { files } = await probeVideoMembers({

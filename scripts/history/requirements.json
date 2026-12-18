@@ -358,14 +358,16 @@
     "id": "T07",
     "title": "Inspect selected files",
     "requirement": "Inspect actual files against approved contents, size, location and completeness. Reject wrong, missing, substituted or unsafe paths. Use client completion and file identity rather than routinely hashing payloads in Podible.",
-    "remaining": "Exercise path substitution and incomplete content without a full payload read across all imports.",
+    "remaining": "",
     "checks": [
       "unit/media-publication.test.ts#physical proof accepts a hardlink even if realpath returns its peer, not a symlinked parent",
       "unit/media-publication.test.ts#an equal-sized replacement or symlink during review cannot inherit the original proof",
       "integration/book-quality.test.ts#bad file sizes never invoke the reviewer or activate a candidate",
       "integration/book-quality.test.ts#same-size canonical replacement during the awaited reviewer cannot activate an upgrade"
     ],
-    "proof": []
+    "proof": [
+      "acceptance/inspection.test.ts#a completed torrent with a short file or substituted path cannot publish in any family"
+    ]
   },
   {
     "id": "P01",

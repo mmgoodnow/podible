@@ -4,7 +4,7 @@ import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import type { TorrentClient, TorrentSnapshot } from "../media/torrent-client";
 import { downloadComplete, matchesTorrent } from "../media/download-lifecycle";
-import { inspectVideoMembers, videoFileIdentity } from "../media/video-members";
+import { inspectDownloadMembers, videoFileIdentity } from "../media/download-members";
 
 const relative = z.string().min(1).refine((value) => !path.isAbsolute(value) && !/[\\\x00-\x1f\x7f]/.test(value) &&
   value.split("/").every((part) => part && part !== "." && part !== ".."));
@@ -82,7 +82,7 @@ export async function tvSourceFiles(source: TvSource, client: TorrentClient, man
   if (source.ref.clientId !== client.id) throw new Error("TV source belongs to another client");
   const root = path.resolve(managedRoot, "downloads"), sourceRoot = path.resolve(root, source.location.relativePath);
   const files = await client.files(source.ref);
-  const identities = await inspectVideoMembers({ managedRoot, sourceRoot, files, manifest: source.manifest.files });
+  const identities = await inspectDownloadMembers({ managedRoot, sourceRoot, files, manifest: source.manifest.files });
   const manifest = structuredClone(source.manifest);
   manifest.files.forEach((file, index) => { file.identity = identities[index]!; });
   return { files, sourceRoot, source: tvSourceSchema.parse({ ...source, manifest }) };
