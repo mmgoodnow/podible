@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { AttemptStore } from "./attempts";
+import { AttemptStore, attemptScope } from "./attempts";
 
 type FileRef = { id: string; sequence: number; sourceId?: string | null; part?: number };
 type Coverage = { itemId: string; files: readonly FileRef[] };
@@ -72,6 +72,25 @@ export class VersionStore {
     this.db.run("INSERT INTO lifecycle_publication_scopes(id) VALUES(?) ON CONFLICT DO NOTHING",[scope]);
   }
 
+  // Older backups may still need the multipart origin conversion. Preserve
+  // the exact existing membership; promotion checks the converted files.
+  adoptStaged(owner:string,version:string,at:string) {
+    const scope = attemptScope(owner);
+    this.ensureScope(scope);
+    this.db.run(`INSERT INTO lifecycle_publication_intents
+      (scope,expected_revision,created_at,version_id,item_count,publisher_id)
+      SELECT ?,0,?,?,count(*),? FROM lifecycle_publications
+      WHERE version_id=? AND status='staged' AND scope IS NULL`,[scope,at,version,owner,version]);
+    this.db.run("UPDATE lifecycle_publications SET scope=? WHERE version_id=? AND status='staged' AND scope IS NULL",[scope,version]);
+  }
+
+  // A one-shot destination belongs to this attempt, not to a permanent library view.
+  closeAttempt(id:string,version:string) {
+    const scope = attemptScope(id);
+    this.clear(scope,version);
+    this.db.run("DELETE FROM lifecycle_publication_scopes WHERE id=?",[scope]);
+  }
+
   // One fence per independently publishable group, not per file. A stale
   // worker must not promote even part of a group after eviction or repair.
   begin(scope: string, revision: number, at: string, version: string, items: readonly string[], publisher: string | null = null) {
@@ -88,12 +107,12 @@ export class VersionStore {
       [scope,revision]);
   }
 
-  private batch(scope: string, version: string) {
-    const intent = this.db.query<{ version_id:string; expected_revision:number; item_count:number; publisher_id:string|null },[string]>(
+  static batch(db:Database, scope: string, version: string) {
+    const intent = db.query<{ version_id:string; expected_revision:number; item_count:number; publisher_id:string|null },[string]>(
       "SELECT version_id,expected_revision,item_count,publisher_id FROM lifecycle_publication_intents WHERE scope=?").get(scope);
     if (!intent) return null;
     if (intent.version_id !== version) throw new Error("Another publication is pending");
-    const rows = this.db.query<{ item_id:string; version_id:string },[string]>(
+    const rows = db.query<{ item_id:string; version_id:string },[string]>(
       "SELECT item_id,version_id FROM lifecycle_publications WHERE scope=?").all(scope);
     if (rows.length !== intent.item_count || rows.some(row => row.version_id !== version))
       throw new IncompletePublication(scope);
@@ -101,7 +120,7 @@ export class VersionStore {
   }
 
   recovery(scope: string, version: string) {
-    const batch = this.batch(scope,version);
+    const batch = VersionStore.batch(this.db,scope,version);
     if (!batch) return "gone";
     const selected = this.db.query<{n:number},[string]>(`
       SELECT count(*) AS n FROM lifecycle_publications p JOIN lifecycle_publications active
@@ -113,7 +132,7 @@ export class VersionStore {
   }
 
   clear(scope: string, version: string) {
-    if (!this.batch(scope,version)) return;
+    if (!VersionStore.batch(this.db,scope,version)) return;
     this.db.run("DELETE FROM lifecycle_publications WHERE scope=?",[scope]);
     this.db.run("DELETE FROM lifecycle_publication_intents WHERE scope=?",[scope]);
   }
@@ -121,27 +140,18 @@ export class VersionStore {
   // Verification can cover a subset of a pack after withdrawal. The staged
   // inventory itself must still match what was inspected before the wait.
   promote(version: string, members: readonly string[], verified: readonly string[],
-    publication: { scope:string; revision:number } | { publisher:string }) {
-    const fence = "scope" in publication ? publication : undefined;
-    const batch = fence && this.batch(fence.scope,version);
-    if (fence && batch?.revision !== fence.revision) throw new Error("Scope changed during publication");
-    const staged = batch?.items ?? this.db.query<{item_id:string},[string]>(
-      "SELECT item_id FROM lifecycle_publications WHERE version_id=? AND status='staged' AND scope IS NULL")
-      .all(version).map(row => row.item_id);
+    {scope, revision}: { scope:string; revision:number }) {
+    const batch = VersionStore.batch(this.db,scope,version);
+    if (batch?.revision !== revision) throw new Error("Scope changed during publication");
+    const staged = batch.items;
     const expected = new Set(members);
     if (!verified.length || expected.size !== members.length || staged.length !== members.length ||
         staged.some(id => !expected.has(id)) || new Set(verified).size !== verified.length || verified.some(id => !expected.has(id)))
       throw new Error("Incomplete or ambiguous item coverage");
     assertVersionMembership(this.db,version);
-    if (fence && !this.advance(fence.scope,fence.revision).changes) throw new Error("Scope changed during publication");
+    if (!this.advance(scope,revision).changes) throw new Error("Scope changed during publication");
     // The attempt selecting a reused version need not have supplied its files.
-    const publisher = "publisher" in publication ? publication.publisher : batch!.publisher;
-    for (const item of verified) this.publishItem(item,version,publisher);
-    if (!fence) this.clearUnscoped(version);
-  }
-
-  clearUnscoped(version: string) {
-    this.db.run("DELETE FROM lifecycle_publications WHERE version_id=? AND status='staged' AND scope IS NULL",[version]);
+    for (const item of verified) this.publishItem(item,version,batch.publisher);
   }
 
   record(input: { id: string; acquisitionId: string | null; createdAt: string; items: readonly Coverage[] }) {
@@ -219,12 +229,7 @@ export class VersionStore {
       throw new Error("Missing item files");
   }
 
-  stage(item: string, version: string, scope: string | null = null) {
-    assertVersionMembership(this.db,version);
-    this.stageItem(item,version,scope);
-  }
-
-  private stageItem(item: string, version: string, scope: string | null) {
+  private stageItem(item: string, version: string, scope: string) {
     this.requireFiles(item,version);
     this.db.run("INSERT INTO lifecycle_publications(item_id,version_id,status,scope) VALUES(?,?,'staged',?)",[item,version,scope]);
   }

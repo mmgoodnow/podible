@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { installCheckpoints, migrateCheckpoints } from "@podible/lifecycle/schema";
 import type { Database } from "bun:sqlite";
-import { AttemptStore, InventoryStore, migrateDecisions } from "@podible/lifecycle/store";
+import { AttemptStore, InventoryStore, LifecycleStore, migrateDecisions } from "@podible/lifecycle/store";
 import { migrateEvictions } from "./evictions";
 import { installCatalogSuspensions } from "./catalog";
 import { installHandoffs } from "./job-links";
@@ -11,7 +11,7 @@ import { installTestDemands } from "@podible/lifecycle/test-demands";
 
 import { migrateRegistrationJournal } from "@podible/lifecycle/registration";
 
-export const revision = 46;
+export const revision = 47;
 
 export function migrateRegistrations(db: Database) {
   if (!db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='torrent_keys'").get()) return;
@@ -49,6 +49,7 @@ export function upgradeInventory(db: Database, prior: number) {
   if (prior < 41) InventoryStore.migrateLayouts(db);
   if (prior < 42) installTestDemands(db);
   if (prior < 43) migrateRegistrationJournal(db);
+  if (prior < 47) new LifecycleStore(db).migrateStagedPublications();
   if (db.query("PRAGMA foreign_key_check").get()) throw new Error("Broken inventory reference");
 }
 

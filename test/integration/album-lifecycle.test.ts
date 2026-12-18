@@ -684,6 +684,18 @@ test("multipart album rejects a delegated slot before staging an inline choice",
   expect(failure).toBeInstanceOf(Error);
 });
 
+test("a stale publication batch stops before the first external write after restart", async () => {
+  using f = fixture("fresh");
+  const job = (await f.app.command("first")).jobId!;
+  await interruptAfterStage(f.app,job);
+  const {versionId} = JSON.parse(f.app.operation(job).state_json!);
+  expect(f.app.db.run("UPDATE lifecycle_publication_scopes SET revision=revision+1").changes).toBe(1);
+  const app = f.restart();
+  await expect(app.step(job)).rejects.toThrow("Scope changed during publication");
+  expect(f.published.size).toBe(0);
+  app.expectTracks(1,null,versionId);
+});
+
 test.each(["choice deleted", "slot deleted", "role replaced during verification"] as const)(
   "multipart album requires ordered provenance after staging: %s", async fault => {
     using f = fixture();

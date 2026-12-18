@@ -4,6 +4,9 @@ import { decisionEvents, decisionOwner } from "./schema";
 import type { Authority, Reservation } from "@podible/engine/demand";
 export type { Authority };
 
+// One-shot publications have a single writer, independent of persistent view IDs.
+export const attemptScope = (id:string) => "attempt:" + id;
+
 export function migrateDecisions(db: Database) {
   db.transaction(() => {
     const hasDecision = db.query("SELECT 1 FROM pragma_table_info(?) WHERE name='decision_json'");
@@ -167,9 +170,8 @@ export class AttemptStore {
     const authority = this.authority(id);
     const uncertain = !!this.db.query(`SELECT 1 FROM lifecycle_acquisition_items m
       WHERE m.acquisition_id=? AND m.reserved=1 AND ${uncertainClaim} LIMIT 1`).get(id);
-    const stagedWrites = !!this.db.query(`SELECT 1 FROM lifecycle_publications p
-      JOIN lifecycle_versions v ON v.id=p.version_id
-      WHERE v.acquisition_id=? AND p.status='staged' AND p.scope IS NULL LIMIT 1`).get(id);
+    const stagedWrites = !!this.db.query(`SELECT 1 FROM lifecycle_publication_intents
+      WHERE scope=?`).get(attemptScope(id));
     return { id, authority, wanted:this.wanted(id).length > 0, uncertain, stagedWrites };
   }
 

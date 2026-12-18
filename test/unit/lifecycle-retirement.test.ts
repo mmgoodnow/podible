@@ -246,9 +246,13 @@ test("other open attempts and staged selections block the pack until cleared", (
   attempts.start({ id: "new",reason: "upgrade",createdAt: "1",itemIds: ["b"] });
   expect(dispatch(store,workId,"source","op","2")).toBe(false);
   attempts.finish("new","3","cancelled");
-  db.transaction(() => new VersionStore(db).stage("b","pack"))();
+  db.transaction(() => {
+    const versions = new VersionStore(db);
+    versions.ensureScope("pending");
+    versions.begin("pending",0,"now","pack",["b"]);
+  })();
   expect(store.candidates(workId)).toEqual([]);
-  db.exec("DELETE FROM lifecycle_publications WHERE status='staged'");
+  db.transaction(() => new VersionStore(db).clear("pending","pack"))();
   expect(dispatch(store,workId,"source","op","4")).toBe(true);
 });
 

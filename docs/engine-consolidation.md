@@ -110,6 +110,7 @@ Check the ledger against the diff and the independent review.
 | Separate item decision history and record retirement | Full candidate history and the engine's registration journal replace both shortcuts. | `9469d090` |
 | Separate movie and TV Plex controllers | One lock, staging, verification, promotion, rollback and view cleanup sequence. Family packages name links. Scope-specific persistence still differs. | `68566edc` |
 | Unprotected item sends | Shared dispatch holds retirement until binding commits. The fourth family still uses a distinct client contract. | `61cf6f4b` (partial) |
+| Duplicate movie and TV transfer repositories | One implementation for attempt reads, client links, interruption rights, event writes and batch lookup. Catalog and promotion rules remain distinct. | `a7acbb77` |
 
 At `4e092b3`, all 22 architecture checks and all 51 behavior requirements
 passed together for the first time. The app still had 83,535 lines (+114).

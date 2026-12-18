@@ -252,9 +252,17 @@ test("converted items continue through the same commands after the original tabl
     expect(() => store.attach({ ...bound, transfer: { ...bound.transfer, nativeId: "different" } })).toThrow("identity");
     store.stage({ acquisitionId, transferId: id, releaseId: id, versionId,
       items: [{ itemId: id, files: [{ id, path: "files/" + id, sizeBytes: 10 }] }] });
+    const batch = db.query("SELECT scope FROM lifecycle_publication_intents WHERE publisher_id=? AND version_id=?")
+      .get(acquisitionId,versionId) as {scope:string};
+    const advance = db.query("UPDATE lifecycle_publication_scopes SET revision=? WHERE id=?");
+    advance.run(1,batch.scope);
+    expect(() => store.activate(versionId,[id])).toThrow("Scope changed");
+    expect(store.item(id)).toMatchObject({active:previous,staged:versionId});
+    advance.run(0,batch.scope);
     expect(() => store.activate(versionId, ["wrong-item"])).toThrow("coverage");
     expect(store.item(id)).toMatchObject({ active: previous, staged: versionId });
     store.activate(versionId, [id]);
+    expect(db.query("SELECT 1 FROM lifecycle_publication_scopes WHERE id=?").get(batch.scope)).toBeNull();
     expect(store.item(id)).toMatchObject({ active: versionId, staged: null });
   }
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);

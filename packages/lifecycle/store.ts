@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { reservationAction } from "@podible/engine/demand";
 import { DemandStore } from "./demand";
-import { AttemptStore } from "./attempts";
+import { AttemptStore, attemptScope } from "./attempts";
 import { InventoryStore, provenFiles, reservedOrigins } from "./inventory";
 import { VersionStore } from "./versions";
 import { ReleaseStore } from "./releases";
@@ -126,13 +126,28 @@ export class LifecycleStore {
       return plan;
     });
   }
+  migrateStagedPublications() {
+    const versions = new VersionStore(this.db);
+    const batches = this.db.query<{id:string; owner:string|null; at:string},[]>(
+      `SELECT DISTINCT p.version_id AS id,v.acquisition_id AS owner,v.created_at AS at
+       FROM lifecycle_publications p JOIN lifecycle_versions v ON v.id=p.version_id
+       WHERE p.status='staged' AND p.scope IS NULL`).all();
+    for (const {id,owner,at} of batches) {
+      if (!owner) throw new Error("Unowned staged publication");
+      versions.adoptStaged(owner,id,at);
+      this.assertStaged(owner,id);
+    }
+  }
   assertStaged(id: string, versionId: string) {
     if (this.status(id) !== "open" ||
         !this.row("SELECT 1 FROM lifecycle_versions WHERE id=? AND acquisition_id=?",versionId,id) ||
         this.row("SELECT 1 FROM lifecycle_publications WHERE version_id=? AND status='active'",versionId))
       throw new Error("Publication no longer staged");
-    equalCoverage(this.members(id),this.ids(
-      "SELECT item_id AS id FROM lifecycle_publications WHERE status='staged' AND scope IS NULL AND version_id=?",versionId));
+    const batch = VersionStore.batch(this.db,attemptScope(id),versionId);
+    if (!batch || batch.publisher !== id || batch.revision !== 0) throw new Error("Publication no longer staged");
+    if (!this.row("SELECT 1 FROM lifecycle_publication_scopes WHERE id=? AND revision=?",attemptScope(id),batch.revision))
+      throw new Error("Scope changed during publication");
+    equalCoverage(this.members(id),batch.items);
   }
   cancelStaged(id: string, versionId: string) {
     this.transaction(at => {
@@ -140,7 +155,7 @@ export class LifecycleStore {
       this.assertStaged(id,versionId);
       if (reservationAction(attempts.reservation(id)) !== "settle")
         throw new Error("Publication cancellation no longer authorized");
-      new VersionStore(this.db).clearUnscoped(versionId);
+      new VersionStore(this.db).closeAttempt(id,versionId);
       attempts.finish(id,at,"cancelled");
     });
   }
@@ -224,7 +239,8 @@ export class LifecycleStore {
       for (const { files } of items) for (const file of files) inventory.claim(file);
       versions.record({ id: versionId, acquisitionId, createdAt: at, items: items.map(({ itemId, files }) =>
         ({ itemId, files: files.map(({ id }, sequence) => ({ id, sequence, part:positions.get(id)! })) })) });
-      for (const item of members) versions.stage(item,versionId);
+      versions.ensureScope(attemptScope(acquisitionId));
+      versions.begin(attemptScope(acquisitionId),0,at,versionId,members,acquisitionId);
       for (const [index,part] of parts.entries())
         inventory.source(versionId,acquisitionId,part.transferId,part.releaseId,index);
       this.record(members,"staged",versionId,at);
@@ -259,7 +275,9 @@ export class LifecycleStore {
       equalCoverage(wanted,verifiedItems);
       const sources = this.versionSources(versionId,id);
       for (const {source} of sources) assertEligible(this.db,source.key,source.infoHash);
-      new VersionStore(this.db).promote(versionId,members,wanted,{publisher:id});
+      this.assertStaged(id,versionId);
+      new VersionStore(this.db).promote(versionId,members,wanted,{scope:attemptScope(id),revision:0});
+      new VersionStore(this.db).closeAttempt(id,versionId);
       this.record(wanted,"activated",versionId,at);
       new AttemptStore(this.db).finish(id,at);
     });

@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { installLifecycle } from "@podible/lifecycle/schema";
 import { DemandStore, InventoryStore, recordImports, VersionStore } from "@podible/lifecycle/store";
 
-test("stale deselection and unscoped cleanup preserve the incumbent and fenced replacement", () => {
+test("stale deselection and cleanup of another batch preserve the incumbent and fenced replacement", () => {
   using db = new Database(":memory:");
   db.exec("PRAGMA foreign_keys=ON");
   installLifecycle(db);
@@ -20,7 +20,7 @@ test("stale deselection and unscoped cleanup preserve the incumbent and fenced r
     versions.publish("a","old");
     versions.ensureScope("group");
     versions.begin("group",0,at,"new",["a"]);
-    versions.clearUnscoped("new");
+    versions.clear("other","new");
     expect(versions.unpublish("a","new").changes).toBe(0);
     expect(() => versions.removeWork("a")).toThrow("shared with another work");
     expect(db.query("SELECT version_id,status FROM lifecycle_publications ORDER BY status").values())
