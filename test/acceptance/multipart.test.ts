@@ -52,6 +52,14 @@ test("three torrents supply one edition while one pack supplies ten episodes acr
     await expect(tick()).rejects.toThrow("Lost add acknowledgment");
     expect(submitted).toEqual(f.hashes.slice(0,2));
     f.reopen();
+    const snapshot = f.client.records.get(f.hashes[1]!)!.snapshot;
+    const expected = snapshot.location;
+    snapshot.location = {...expected,relativePath:"unrelated"};
+    f.db.run("UPDATE operations SET due_ms=0 WHERE id=?",[f.repo.getJobExecution(owner)!.run_id]);
+    await expect(tick()).rejects.toThrow("Interrupted registration changed identity or layout");
+    expect(submitted).toEqual(f.hashes.slice(0,2));
+    snapshot.location = expected;
+    f.reopen();
     f.db.run("UPDATE operations SET due_ms=0 WHERE id=?",[f.repo.getJobExecution(owner)!.run_id]);
     const request = f.repo.tv.request(f.reader.id,entry,defaultVideoQualityPolicy,keys);
     const batches = queueTvSeasons(f.repo,request.requestId);

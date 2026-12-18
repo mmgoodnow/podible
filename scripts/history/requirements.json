@@ -257,13 +257,16 @@
     "id": "T01",
     "title": "Recover uncertain adds",
     "requirement": "Before asking the torrent client to add a download, save which torrent should go where. If the reply gets lost, check that same client for the torrent and its folder. Until Podible knows what happened and whether it manages that torrent, don’t add it again, choose a replacement or change the existing torrent.",
-    "remaining": "Interrupt the actual dispatcher after client success and before the database commit for all families.",
+    "remaining": "",
     "checks": [
       "integration/transfer-manager.test.ts#an eligible pinned retry binds a lost add reply without a second add, but not on conflict",
       "integration/transfer-manager.test.ts#an eligible pinned retry adds only after definitive absence",
       "integration/transfer-manager.test.ts#a client identity mismatch cannot bind or record a pick"
     ],
-    "proof": []
+    "proof": [
+      "acceptance/multipart.test.ts#three torrents supply one edition while one pack supplies ten episodes across restart",
+      "acceptance/uncertain.test.ts#a lost movie or season add waits for the original folder across restarts"
+    ]
   },
   {
     "id": "T02",
