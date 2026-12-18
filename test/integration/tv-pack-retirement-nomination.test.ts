@@ -10,7 +10,8 @@ import { reuseDigest } from "../../src/media/reuse-plan";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { tvPackRetirementNominationKey } from "../../src/tv/pack-retirement-nominations";
-import { publishTvVersion, tvRoots, type TvPublicationGuard } from "../../src/tv/publication";
+import type { PublicationGuard } from "../../src/media/publication";
+import { publishTvVersion, tvRoots } from "../../src/tv/publication";
 import type { TvSource } from "../../src/tv/source-reuse";
 import type { TvCatalogEntry } from "../../src/tv/types";
 
@@ -75,7 +76,7 @@ async function fixture() {
   const revision = () => repo.tv.target(targetId)!.revision;
   const publish = (versionId: number, opts: Partial<Pick<Parameters<typeof publishTvVersion>[0], "guard" | "library" | "assertActive" | "pendingIsExpected">> = {}) =>
     publishTvVersion({ repo: repo.tv, targetId, roots, library, versionId, ...opts });
-  const guard = (): TvPublicationGuard => ({ expectedRevision: revision(), validate: () => {}, verifyRoster: async () => true });
+  const guard = (): PublicationGuard => ({ expectedRevision: revision(), validate: () => {}, verifyRoster: async () => true });
   const read = (versionId: number) => repo.tv.packRetirementNomination(targetId, versionId);
   const previous = async (fault?: SourceFault) => {
     const old: Awaited<ReturnType<typeof makeVersion>>[] = [];

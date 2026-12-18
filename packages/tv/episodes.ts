@@ -21,7 +21,8 @@ type Episode = {
 };
 
 export const maxEpisodes = 64;
-export const airedNumber = (item: Episode) => item.numbering.find(n => n.scheme === "tvdb:aired");
+export type NumberedEpisode = Pick<Episode, "numbering">;
+export const airedNumber = (item: NumberedEpisode) => item.numbering.find(n => n.scheme === "tvdb:aired");
 
 // Split execution, never demand. An approved whole-season replacement must
 // be validated as one indivisible roster rather than passed through here.

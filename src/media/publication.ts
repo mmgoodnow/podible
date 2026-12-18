@@ -1,8 +1,10 @@
-import { activateVerified, destinationResult, reconcileBatch, type PublicationBatch, type PublicationBinding } from "@podible/engine/activation";
+import { isVideoExtension } from "@podible/video/containers";
+import { reconcileLibraryView, type PublishedViewEntry } from "./library-view";
+import { activateVerified, exactCoverage, destinationResult, reconcileBatch, type PublicationBatch, type PublicationBinding } from "@podible/engine/activation";
 import { IncompletePublication } from "@podible/lifecycle/store";
 import type { SyncTransactionCallback } from "../db-transaction";
 import path from "node:path";
-import { measurePublicationPhase, recordPublicationPhase } from "./acquisition-latency";
+import { measurePublicationPhase, measureView, recordPublicationPhase } from "./acquisition-latency";
 import { effectPhase } from "../runtime/execution-effects";
 import { withKeyedMutex } from "../runtime/keyed-mutex";
 
@@ -40,84 +42,171 @@ export type PublicationRecovery = {
   finish(): boolean;
 };
 
-export function publishToPlex<E>(input: {
-  media: "movie" | "tv";
-  viewRoot: string;
-  assertActive(): void;
-  recovery?: PublicationRecovery;
-  batch?: PublicationBatch;
-  transaction<T>(commit: SyncTransactionCallback<T>): T;
-  stage: Stage;
-  reconcile(): Promise<unknown>;
-  evidence(phase: "reconciliation" | "verification"): { value:E; bindings:PublicationBinding[] };
-  scan?: (evidence: E) => Promise<void>;
-  verify(evidence: E): Promise<boolean>;
-  confirm?(): Promise<void>;
-  pendingIsExpected?: boolean;
-  failure: string;
-  promote(revision: number): undefined;
-  rollback?: () => Promise<void>;
-  complete(): void;
+export class PromotionRejected extends Error {}
+export class PublicationDemandChanged extends Error {}
+export type PublicationGuard = {
+  expectedRevision: number;
+  validate(): void;
+  verifyRoster(): Promise<boolean>;
+  onPromote?(): void;
+};
+
+export type ViewRoots = { contentRoot:string; viewRoot:string; serverViewRoot:string };
+export type PublicationRequest = {
+  targetId:number; versionId:number; roots:ViewRoots;
+  batch?:PublicationBatch; recovery?:PublicationRecovery;
+  assertActive?():void; scan?:boolean; pendingIsExpected?:boolean; onReconcile?(ms:number):void;
+};
+
+export function contentFile(root:string, file:string) {
+  const extension = path.extname(file).toLowerCase();
+  if (!isVideoExtension(extension)) throw new Error("Unsupported video container");
+  const contentPath = path.resolve(root,file);
+  if (!contentPath.startsWith(path.resolve(root) + path.sep)) throw new Error("Content file escapes root");
+  return {extension,contentPath};
+}
+
+export function reconcileView(roots:ViewRoots, entries:()=>PublishedViewEntry[], assertActive:()=>void = () => {}) {
+  return withPublicationLock(roots.viewRoot, () => {
+    assertActive();
+    return reconcileLibraryView({...roots,entries:entries(),assertActive,onLinkApplied:assertActive});
+  });
+}
+
+// A single item stages as a unit. A version spanning several independently
+// requested items may narrow before submission; an approved whole set may not.
+type Members = {
+  wanted?():number[]|undefined;
+  guard?:PublicationGuard;
+  revision():number;
+  complete():number[];
+  selected():number[];
+  staged():number[];
+  abort():void;
+  rescan():Promise<void>;
+  key(id:number):string;
+};
+
+export function publishToPlex<E>(input:PublicationRequest & {
+  media:"movie"|"tv";
+  repo:{
+    transaction<T>(commit:SyncTransactionCallback<T>):T;
+    publications():readonly {target_id:number; version_id:number; expected_revision:number}[];
+    clearPublication(target:number,version:number):void;
+  };
+  members?:Members;
+  stage(revision?:number,ids?:number[]):void;
+  entries():PublishedViewEntry[];
+  evidence():{value:E; bindings:PublicationBinding[]; paths:string[]};
+  requestScan(evidence:E):Promise<void>;
+  verify(evidence:E):Promise<boolean>;
+  failure:string;
+  promote(revision:number):void;
+  complete():void;
 }) {
-  const { media } = input;
-  if (input.batch && input.recovery) throw new Error("Recovery cannot close an acquisition");
+  const {media,repo,roots,targetId,versionId,batch,recovery,members} = input;
+  const active = input.assertActive ?? (() => {});
+  const {guard,wanted} = members ?? {};
+  if (batch && recovery) throw new Error("Recovery cannot close an acquisition");
+  const pending = () => repo.publications().find(row => row.target_id === targetId);
+  let original:number[]|undefined, recheckUnchangedPaths:Set<string>|undefined;
+  let fenceFailed = false;
+  function transaction<T>(commit:SyncTransactionCallback<T>) {
+    try { return repo.transaction(() => {active(); return commit();}); }
+    catch (error) { fenceFailed = true; throw error; }
+  }
+  const reconcile = () => measureView(() => reconcileLibraryView({
+    ...roots,entries:input.entries(),assertActive:active,onLinkApplied:active,recheckUnchangedPaths,
+  }),input.onReconcile);
+
+  const stage:Stage = () => {
+    active();
+    const prior = pending();
+    if (members && (guard || wanted)) {
+      const selected = members.selected();
+      const promoted = guard ? members.revision() === guard.expectedRevision+1 &&
+        members.complete().every(id => selected.includes(id)) : !prior;
+      if (selected.length && promoted) {
+        const result = {selected:selected.map(members.key)};
+        if (batch) reconcileBatch(batch,result);
+        input.complete();
+        return result;
+      }
+      if (prior?.version_id === versionId) original = members.staged();
+      guard?.validate();
+      const ids = guard ? undefined : wanted?.();
+      if (ids && !ids.length) throw new PublicationDemandChanged();
+      if (ids && original && !exactCoverage(original,ids)) {
+        if (selected.length) throw new Error("Cannot restage a selected version");
+        members.abort();
+      }
+      input.stage(guard?.expectedRevision,ids);
+    } else input.stage();
+    if (members) {
+      const staged = members.staged();
+      if (guard && !exactCoverage(staged,members.complete()))
+        throw new PromotionRejected("Season promotion requires the entire staged pack");
+      original = staged;
+    }
+    const row = pending();
+    if (row?.version_id !== versionId) throw new Error("Missing staged publication");
+    return row.expected_revision;
+  };
   effectPhase("publication:mutex-wait");
   const queued = performance.now();
-  return withPublicationLock(input.viewRoot, async () => {
-    recordPublicationPhase(media, "lock_wait", performance.now() - queued);
+  return withPublicationLock(roots.viewRoot, async () => {
+    recordPublicationPhase(media,"lock_wait",performance.now()-queued);
     try {
       effectPhase("publication:stage");
-      const stage = () => {
-        const result = input.stage();
-        if (typeof result !== "number") {
-          input.assertActive();
-          if (input.batch) reconcileBatch(input.batch, result);
-          input.complete();
-        }
-        return result;
-      };
-      const revision = input.recovery ? input.recovery.stage(stage) : input.transaction(stage);
+      const revision = recovery ? recovery.stage(stage) : transaction(stage);
       if (revision === false) return false;
       if (typeof revision === "number") {
-        let evidence: E;
+        let evidence:E;
         let verifying = false;
         const promoted = await activateVerified<boolean>({
-          batch: input.batch,
-          assertActive: input.assertActive,
-          transaction: input.transaction,
+          batch,assertActive:active,transaction,
           bindings() {
-            const projection = input.evidence(verifying ? "verification" : "reconciliation");
+            const projection = input.evidence();
+            if (original && members && !exactCoverage(original.map(members.key),projection.bindings.map(b=>b.itemId)))
+              throw new Error("Staged episodes changed during " + (verifying ? "verification" : "reconciliation"));
             evidence = projection.value;
+            recheckUnchangedPaths = new Set(projection.paths);
             return projection.bindings;
           },
-          publisher: { submit() {
+          publisher:{ submit() {
             effectPhase("publication:reconcile");
-            return input.reconcile();
+            return reconcile();
           } },
           async verify(bindings) {
             verifying = true;
             effectPhase("publication:scan");
-            if (input.scan) await measurePublicationPhase(media, "scan_request", () => input.scan!(evidence));
-            input.assertActive();
+            if (input.scan !== false) await measurePublicationPhase(media,"scan_request",()=>input.requestScan(evidence));
+            active();
             effectPhase("publication:verify");
-            const verified = await measurePublicationPhase(media, "verify_catalog", () => input.verify(evidence));
-            if (verified && input.confirm && !input.recovery) {
-              input.assertActive();
-              await input.confirm();
+            const verified = await measurePublicationPhase(media,"verify_catalog",()=>input.verify(evidence));
+            if (verified && guard && !recovery) {
+              active();
+              try {
+                if (!await measurePublicationPhase(media,"verify_roster",()=>guard.verifyRoster()))
+                  throw new PromotionRejected("Authoritative roster changed before promotion");
+              } catch (error) { fenceFailed = true; throw error; }
             }
             return destinationResult(bindings,!verified && input.pendingIsExpected ? "pending" : verified);
           },
-          pending: () => false,
-          unverified() {
-            throw new Error(input.failure);
-          },
+          pending:()=>false,
+          unverified() { throw new Error(input.failure); },
           promote() {
-            // Recovery acknowledges a previous promotion; it must never select again.
-            if (input.recovery) {
-              if (!input.recovery.finish()) return false;
+            if (recovery) {
+              if (!recovery.finish()) return false;
             } else {
               effectPhase("publication:promote");
-              input.promote(revision);
+              guard?.validate();
+              const ids = guard ? undefined : wanted?.();
+              if (ids && members && !exactCoverage(members.staged(),ids)) throw new PublicationDemandChanged();
+              input.promote(guard?.expectedRevision ?? revision);
+              active();
+              repo.clearPublication(targetId,versionId);
+              guard?.onPromote?.();
             }
             input.complete();
             return true;
@@ -126,13 +215,23 @@ export function publishToPlex<E>(input: {
         if (!promoted) return false;
       }
     } catch (error) {
-      await input.rollback?.();
+      if (members && (guard || wanted) && fenceFailed) {
+        effectPhase("publication:rollback");
+        repo.transaction(() => {
+          active();
+          if (original && pending()?.version_id === versionId && !members.selected().length &&
+              exactCoverage(original,members.staged())) members.abort();
+        });
+        recheckUnchangedPaths = undefined;
+        await reconcile();
+        await members.rescan();
+      }
       throw error;
     }
     effectPhase("publication:cleanup");
-    input.assertActive();
-    await input.reconcile();
-    input.assertActive();
+    active();
+    await reconcile();
+    active();
     effectPhase("publication:complete");
     return true;
   });

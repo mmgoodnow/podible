@@ -1,14 +1,9 @@
-import { isVideoExtension } from "@podible/video/containers";
-import type { PublicationBatch } from "@podible/engine/activation";
+import { movieLink } from "@podible/movies/plex";
 import path from "node:path";
-import { measureView } from "../media/acquisition-latency";
 import type { MovieRepo } from "./repo";
 import type { Movie } from "./types";
-import { publishToPlex, withPublicationLock, type PublicationRecovery } from "../media/publication";
-import {
-  reconcileLibraryView,
-  type PublishedViewEntry,
-} from "../media/library-view";
+import { contentFile, publishToPlex, reconcileView, type PublicationRequest, type ViewRoots } from "../media/publication";
+import type { PublishedViewEntry } from "../media/library-view";
 
 type MovieView = Pick<MovieRepo, "targets" | "publications" | "target" | "movie" | "version">;
 type MoviePublication = MovieView & Pick<MovieRepo, "stagePublication" | "selectVersion" | "clearPublication" | "event" | "transaction">;
@@ -17,39 +12,17 @@ export interface MovieLibrary {
   scan(paths?: string[]): Promise<void>;
   verify(movie: Movie, serverVisiblePaths: string[]): Promise<boolean>;
 }
-export type MovieViewRoots = {
-  contentRoot: string;
-  viewRoot: string;
-  serverViewRoot: string;
-};
-
-function safeTitle(value: string) {
-  return (
-    value
-      .normalize("NFC")
-      .replace(/[<>:"/\\|?*\x00-\x1f]/g, " ")
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 100) || "Movie"
-  );
-}
+export type MovieViewRoots = ViewRoots;
 
 // Profiles may share a version, so a content path cannot identify a Plex link.
 export function movieProjection(repo: MovieView, roots: MovieViewRoots, targetId: number, versionId: number) {
   const movie = repo.movie(repo.target(targetId)!.movie_id)!;
-  const title = safeTitle(movie.title);
-  const folder = `${title}${movie.year ? ` (${movie.year})` : ""} {tmdb-${movie.tmdbId}}`;
   const files = repo.version(versionId)!.files;
   const entries = files.map((file, index) => {
-    const extension = path.extname(file.relativePath).toLowerCase();
-    if (!isVideoExtension(extension))
-      throw new Error("Unsupported movie container");
-    const contentPath = path.resolve(roots.contentRoot, file.relativePath);
-    if (!contentPath.startsWith(`${path.resolve(roots.contentRoot)}${path.sep}`))
-      throw new Error("Content file escapes root");
+    const {extension,contentPath} = contentFile(roots.contentRoot,file.relativePath);
     return {
-      relativePath: `${folder}/${title} - t${targetId}v${versionId}${index ? ` - pt${index + 1}` : ""}${extension}`,
-      contentPath, sizeBytes: file.sizeBytes,
+      relativePath:movieLink(movie,targetId,versionId,index,extension),
+      contentPath,sizeBytes:file.sizeBytes,
     };
   });
   return { movie, entries, files };
@@ -77,69 +50,29 @@ export function movieViewEntries(
       ({...entry,versionId,itemIds:["movie:" + targetId]})));
 }
 
-export async function reconcileMovieView(
-  repo: MovieView,
-  roots: MovieViewRoots,
-  assertActive: () => void = () => {},
-) {
-  return withPublicationLock(path.resolve(roots.viewRoot), async () => {
-    assertActive();
-    return reconcileLibraryView({
-      ...roots,
-      entries: movieViewEntries(repo, roots),
-      assertActive,
-      onLinkApplied: assertActive,
-    });
-  });
+export function reconcileMovieView(repo:MovieView,roots:ViewRoots,active?:()=>void) {
+  return reconcileView(roots,()=>movieViewEntries(repo,roots),active);
 }
 
-/** Intent survives a crash before indexing, after promotion, or during link retirement. */
-export async function publishMovieVersion(input: {
-  repo: MoviePublication;
-  roots: MovieViewRoots;
-  library: MovieLibrary;
-  targetId: number;
-  versionId: number;
-  publisherId?: number;
-  batch?: PublicationBatch;
-  recovery?: PublicationRecovery;
-  assertActive?: () => void;
-  scan?: boolean;
-  pendingIsExpected?: boolean;
-  onReconcile?: (ms: number) => void;
+export function publishMovieVersion(input:PublicationRequest & {
+  repo:MoviePublication; library:MovieLibrary; publisherId?:number;
 }) {
-  const { repo, roots, library, targetId, versionId } = input;
-  const active = input.assertActive ?? (() => {});
-  let recheckUnchangedPaths: ReadonlySet<string> | undefined;
+  const {repo,roots,library,targetId,versionId} = input;
   return publishToPlex({
-    media: "movie", viewRoot: roots.viewRoot, assertActive: active, recovery: input.recovery, batch: input.batch,
-    transaction: commit => repo.transaction(commit),
-    stage() {
-      active();
-      repo.stagePublication(targetId, versionId, input.publisherId);
-      return repo.publications().find(entry => entry.target_id === targetId)!.expected_revision;
-    },
-    reconcile: () => measureView(() => reconcileLibraryView({
-      ...roots, entries: movieViewEntries(repo, roots), assertActive: active, onLinkApplied: active,
-      recheckUnchangedPaths,
-    }), input.onReconcile),
+    ...input,media:"movie",
+    stage:()=>repo.stagePublication(targetId,versionId,input.publisherId),
+    entries:()=>movieViewEntries(repo,roots),
     evidence() {
       const {movie,entries,files} = movieProjection(repo, roots, targetId, versionId);
       if (!entries.length) throw new Error("Missing movie publication files");
-      recheckUnchangedPaths = new Set(entries.map(entry => entry.relativePath));
       const paths = entries.map(entry => path.posix.join(roots.serverViewRoot, entry.relativePath));
       const identity = JSON.stringify([versionId,movie.tmdbId,paths,files.map(f => [f.id,f.relativePath,f.sizeBytes])]);
-      return { value:{movie,paths}, bindings:[{itemId:"movie:"+targetId,identity}] };
+      return { paths:entries.map(entry=>entry.relativePath),value:{movie,paths}, bindings:[{itemId:"movie:"+targetId,identity}] };
     },
-    scan: input.scan === false ? undefined : ({ paths }) => library.scan(paths),
-    verify: ({ movie, paths }) => library.verify(movie, paths),
-    pendingIsExpected: input.pendingIsExpected,
+    requestScan:({paths})=>library.scan(paths),
+    verify:({movie,paths})=>library.verify(movie,paths),
     failure: "Plex has not verified the expected movie and content paths; previous version remains active",
-    promote(revision) {
-      repo.selectVersion(targetId, versionId, revision, { plexVerified: true });
-      active();
-      repo.clearPublication(targetId, versionId);
-    },
-    complete: () => repo.event(targetId, null, `published:${targetId}:${versionId}`, "available", "Verified in Plex and ready to watch"),
+    promote:revision=>repo.selectVersion(targetId,versionId,revision,{plexVerified:true}),
+    complete:()=>repo.event(targetId,null,`published:${targetId}:${versionId}`,"available","Verified in Plex and ready to watch"),
   });
 }

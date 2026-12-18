@@ -107,6 +107,7 @@ Check the ledger against the diff and the independent review.
 | Two retirement dispatch state machines | One engine dispatches and reconciles record-only removal. Candidate discovery still differs. | `b087a180` |
 | Disc seed fixture accepted file IDs alone | The real metadata parser and layout planner now run before registration. Registration interfaces still differ. | `b087a180` (partial) |
 | Independent stall replacement decisions | Shared attempt budget, disjoint transfer and coverage checks. Discovery of alternatives still differs. | `b1e83562` (partial) |
+| Separate item decision history and record retirement | Full candidate history and the engine's registration journal replace both shortcuts. | `9469d090` |
 
 At `4e092b3`, all 22 architecture checks and all 51 behavior requirements
 passed together for the first time. The app still had 83,535 lines (+114).

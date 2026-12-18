@@ -9,7 +9,8 @@ import { assertVideoStorage } from "../media/video-storage";
 import type { MovieRun } from "../movies/acquisition-input";
 import { publishMovieVersion } from "../movies/publication";
 import type { TvRun } from "../tv/acquisition-input";
-import { publishTvVersion, TvDemandChanged, TvPromotionRejected, type TvPublicationGuard } from "../tv/publication";
+import { publishTvVersion } from "../tv/publication";
+import { PublicationDemandChanged, PromotionRejected, type PublicationGuard } from "../media/publication";
 import { eligibleTvSeasonVersion, type TvSeasonSelection } from "../tv/season-promotion";
 import { completeTvSource, tvSourceFiles, tvSourceSchema, type TvSource } from "../tv/source-reuse";
 import { publishWhenVerified, videoPublicationInventory } from "./media-completion";
@@ -21,7 +22,7 @@ type Projection = {
   source?: { ref: TorrentRef; offerKey: string; downloadId?: number };
   copies?: { key: string };
   wanted?(): number[] | undefined;
-  guard?: TvPublicationGuard;
+  guard?: PublicationGuard;
 };
 type Destination<V> = {
   media: "movie" | "tv";
@@ -106,12 +107,12 @@ function publication<V extends { versionId: number }>(run: MovieRun | TvRun, des
             return await destination.apply({ targetId, versionId, batch, assertActive: active, guard, wanted,
               scan: scan || retry, pendingIsExpected, onReconcile: ms => recordViewLatency(ctx.repo, media, ms) });
           } catch (error) {
-            if (promotion && error instanceof TvPromotionRejected) {
+            if (promotion && error instanceof PromotionRejected) {
               promotion.retain(error.message);
               retained = true;
               return true;
             }
-            if (!wanted || !(error instanceof TvDemandChanged)) throw error;
+            if (!wanted || !(error instanceof PublicationDemandChanged)) throw error;
             // Recheck under lock. Changed nonempty coverage needs a fresh scan.
             withdrawn = ctx.repo.transaction(() => {
               active();
@@ -187,7 +188,7 @@ export function moviePublication(run: MovieRun) {
   return { ...stages, reusableVersions };
 }
 
-function seasonGuard(run: TvRun, versionId: number, source: TvSource): TvPublicationGuard {
+function seasonGuard(run: TvRun, versionId: number, source: TvSource): PublicationGuard {
   let validated: TvSeasonSelection | undefined;
   return {
     expectedRevision: run.promotion!.revision,
@@ -195,7 +196,7 @@ function seasonGuard(run: TvRun, versionId: number, source: TvSource): TvPublica
       const current = run.promotionSelection();
       const candidate = run.repo.version(versionId);
       if (!current || candidate?.acquisitionId !== run.acquisition.id || !eligibleTvSeasonVersion(current, candidate))
-        throw new TvPromotionRejected("TV season opt-in, scope, selection, or quality changed; existing episodes retained");
+        throw new PromotionRejected("TV season opt-in, scope, selection, or quality changed; existing episodes retained");
       validated = current;
     },
     async verifyRoster() {
@@ -203,9 +204,9 @@ function seasonGuard(run: TvRun, versionId: number, source: TvSource): TvPublica
       const { client } = run.services;
       const observed = await client.inspect(source.ref);
       if (observed.integrityError || !completeTvSource(source, observed))
-        throw new TvPromotionRejected("TV season pack is no longer fully complete");
+        throw new PromotionRejected("TV season pack is no longer fully complete");
       try { await tvSourceFiles(source, client, run.settings.tv.managedRoot); }
-      catch { throw new TvPromotionRejected("TV season pack files changed before promotion"); }
+      catch { throw new PromotionRejected("TV season pack files changed before promotion"); }
       return true;
     },
   };

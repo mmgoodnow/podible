@@ -70,7 +70,7 @@ export function reconcileBatch(batch: PublicationBatch, result:
   settle(batch, verified);
 }
 
-export function exactCoverage(expected: readonly string[], actual: readonly string[]) {
+export function exactCoverage<T>(expected: readonly T[], actual: readonly T[]) {
   const ids = new Set(actual);
   return ids.size === actual.length && ids.size === expected.length &&
     new Set(expected).size === expected.length && expected.every(id => ids.has(id));

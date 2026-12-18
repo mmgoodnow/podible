@@ -4,6 +4,7 @@
   "type": "module",
   "exports": {
     "./identity": "./identity.ts",
+    "./plex": "./plex.ts",
     "./versions": "./versions.ts"
   },
   "dependencies": {

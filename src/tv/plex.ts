@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { TvEntry } from "./types";
 import type { TvLibrary, TvPublishedFile } from "./publication";
-import { tvdbAiredNumber } from "./publication";
+import { tvdbAiredNumber } from "@podible/tv/plex";
 
 const itemSchema = z.object({ ratingKey: z.string(), parentIndex: z.number().optional(), index: z.number().optional(),
   Guid: z.array(z.object({ id: z.string() })).default([]),

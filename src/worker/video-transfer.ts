@@ -9,7 +9,7 @@ import { assertDownloadObservation, matchesTorrent } from "../media/download-lif
 import { ChangedVideoSource } from "../media/download-members";
 import { TorrentNotFoundError, type DownloadLocation, type TorrentRef, type TorrentSnapshot } from "../media/torrent-client";
 import path from "node:path";
-import { TvPromotionRejected } from "../tv/publication";
+import { PromotionRejected } from "../media/publication";
 import { completeTvSource, tvSourceFiles, tvSourceSchema, type TvSource } from "../tv/source-reuse";
 import { readCanonicalDownload } from "../media/canonical-download";
 import { advanceDownloadProgress, retainsPrefill, verifyPrefill } from "@podible/engine/observation";
@@ -333,7 +333,7 @@ async function packRegistration(run: TvRun, release: Extract<PackRelease, { kind
   const base = { ...checkpoint(run, attempt), reason };
   const assertActive = () => {
     active();
-    if (!promotionAllowed()) throw new TvPromotionRejected("TV season promotion was disabled during pack preparation");
+    if (!promotionAllowed()) throw new PromotionRejected("TV season promotion was disabled during pack preparation");
   };
   const reject = (why: "unsupported" | "blocked" | "coverage") => new RejectedRelease(why, offer.key, metadata.infoHash);
   if (tvMetainfoBlockers(metadata).length) {
@@ -418,7 +418,7 @@ async function promotionResume(run: TvRun, source: PackDownload, inspect: () => 
     active();
     const seen = await inspect();
     if (!retainsPrefill(seen, size, verified) || !promotionScope())
-      throw new TvPromotionRejected("TV season pack can no longer resume safely with local reuse");
+      throw new PromotionRejected("TV season pack can no longer resume safely with local reuse");
     if (seen.state !== "downloading" && seen.state !== "seeding" && !seen.complete)
       return resumeDownload(services.client, control, seen);
   };
