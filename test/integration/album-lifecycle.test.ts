@@ -1,4 +1,5 @@
 import { RegistrationJournal } from "@podible/lifecycle/registration";
+import { configureDelivery, drainDeliveries, addressFor } from "../fixtures/notifications";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -235,11 +236,16 @@ test.each(["fresh", "converted"] as const)("listeners share a disc through resta
 
   const app = f.restart();
   const { db, run, expectTracks } = app;
+  const listeners = db.query<{id:number},[]>("SELECT id FROM users WHERE username IN ('first','second')").all();
+  expect(listeners).toHaveLength(2);
+  configureDelivery(app.repo,listeners);
   await run(first.jobId!);
   expect(f.registrations).toEqual(["original"]);
   const [original] = f.published.keys();
   expect(f.published.get(original!)).toEqual(itemIds.map(itemId => ({ itemId, files: [f.disc("original")] })));
   expectTracks(2, original!);
+  const deliveries = await drainDeliveries(app.repo,1+listeners.length*itemIds.length);
+  for (const viewer of listeners) expect(deliveries.emails.filter(m => m.to[0] === addressFor(viewer))).toHaveLength(itemIds.length);
 
   const upgrade = await app.command("first", "upgrade", owner);
   f.state.missingEncore = true;
@@ -253,6 +259,7 @@ test.each(["fresh", "converted"] as const)("listeners share a disc through resta
   f.state.missingEncore = false;
   await run(upgrade.jobId!);
   expectTracks(2, remaster!);
+  await drainDeliveries(app.repo,0);
   expect(db.query("SELECT version_id,release_id FROM lifecycle_version_releases ORDER BY release_id").values())
     .toEqual([[original!, "release:original"], [remaster!, "release:remaster"]]);
 

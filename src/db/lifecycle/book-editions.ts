@@ -22,6 +22,7 @@ export function bookPublicationGuard(db: Database, bookId: number, kind: Manifes
       const next = current();
       if (next !== undefined && next !== previous && isBookEditionBlocked(db, next))
         throw new Error("Book contains a confirmed defective release");
+      return next;
     },
   };
 }

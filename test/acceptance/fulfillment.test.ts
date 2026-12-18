@@ -1,0 +1,54 @@
+import { expect, test } from "bun:test";
+import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
+import { publishMovieVersion } from "../../src/movies/publication";
+import { deliverNextNotification } from "../../src/notifications/delivery";
+import { fixture, movie, verified, configureDelivery, drainDeliveries, addressFor } from "../fixtures/notifications";
+
+test("first availability and a separate 4K request notify once, upgrades and dry runs stay silent", async () => {
+  const f = await fixture();
+  const {repo,db} = f;
+  try {
+    const owner = f.user("owner"), other = f.user("other"), muted = f.user("muted");
+    configureDelivery(repo,[owner,other]);
+    const ordinary = repo.movies.request(owner.id,movie,policy);
+    repo.movies.request(other.id,movie,policy);
+    repo.movies.request(muted.id,movie,policy);
+    repo.movies.request(owner.id,movie,policy);
+    const publish = async (targetId:number, height:number, upgrade=false) => {
+      const {acquisition} = repo.movies.startAcquisition(targetId,upgrade ? "upgrade" : "initial",
+        () => repo.createJob({type:"reconcile"}).id);
+      const versionId = repo.movies.recordVersion(acquisition.id,{ identityVerified:true,cut:"theatrical",source:"web",
+        width:height*16/9,height,videoCodec:"h264",dynamicRange:"sdr",audioLanguages:["en"],proper:false },[await f.file()]);
+      const input = {repo:repo.movies,roots:f.roots,library:verified,targetId,versionId};
+      await publishMovieVersion(input);
+      await publishMovieVersion(input);
+      repo.movies.finishAcquisition(acquisition.id);
+      expect(repo.movies.target(targetId)?.active_version_id).toBe(versionId);
+    };
+    await publish(ordinary.targetId,720);
+    expect((await drainDeliveries(repo,3)).emails.map(m => m.to[0]).sort()).toEqual([owner,other].map(addressFor).sort());
+    await publish(ordinary.targetId,1080,true);
+    await drainDeliveries(repo,0);
+    const uhd = repo.movies.request(other.id,movie,{...policy,tiers:[{source:"web",resolution:2160}]});
+    await publish(uhd.targetId,2160);
+    const {emails} = await drainDeliveries(repo,2);
+    expect(emails.map(m => m.to)).toEqual([[addressFor(other)]]);
+    expect(emails[0]?.subject).toContain("4K");
+
+    configureDelivery(repo,[owner],"dry-run");
+    await publish(repo.movies.request(owner.id,{...movie,tmdbId:407},policy).targetId,1080);
+    configureDelivery(repo,[owner]);
+    await drainDeliveries(repo,0);
+    const last = repo.movies.request(owner.id,{...movie,tmdbId:408},policy);
+    await publish(last.targetId,1080);
+    const jobs = () => db.query("SELECT * FROM jobs ORDER BY id").all();
+    const before = jobs();
+    const fail = () => deliverNextNotification(repo.notifications.delivery,{
+      fetcher:async () => new Response(null,{status:403}),smtp:async () => { throw {command:"RCPT TO",responseCode:550}; },
+    });
+    for (let i=0; i<2; i++) expect((await fail())?.state).toBe("failed");
+    expect(await fail()).toBeNull();
+    expect(jobs()).toEqual(before);
+    expect(repo.movies.target(last.targetId)?.active_version_id).not.toBeNull();
+  } finally { await f.close(); }
+});

@@ -1,75 +1,19 @@
-import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
-import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import { hashSessionToken } from "../../src/auth";
 import { openDatabase } from "../../src/db";
 import { selectMovie } from "../../src/db/lifecycle/publications";
 import { createPodibleFetchHandler } from "../../src/http";
-import { initializeManagedContent } from "../../src/media/library-view";
 import { publishMovieVersion } from "../../src/movies/publication";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
 import { BooksRepo } from "../../src/repo";
-import { deliverNextNotification } from "../../src/notifications/delivery";
-import type { NotificationFetch } from "../../src/notify";
 import { defaultSettings } from "../../src/settings";
 import { PlexTvLibrary } from "../../src/tv/plex";
 import { publishTvVersion, tvRoots, tvViewEntries } from "../../src/tv/publication";
 import { requestTvSelection } from "../../src/tv/service";
 import type { TvCatalogEntry } from "../../src/tv/types";
 import { fixtureTvCatalog } from "../fixtures/tv-catalog";
-
-async function fixture() {
-  const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "podible-notifications-")));
-  const database = path.join(root, "app.sqlite");
-  const db = openDatabase(database);
-  const repo = new BooksRepo(db);
-  const user = (name: string, isAdmin = false) => repo.identity.upsertUser({ provider: "local", providerUserId: name, username: name, isAdmin });
-  const roots = { contentRoot: path.join(root, "objects"), viewRoot: path.join(root, "movies"), serverViewRoot: "/plex/movies" };
-  await initializeManagedContent(roots.contentRoot);
-  const file = async () => {
-    const id = randomUUID(), relativePath = `files/${id.slice(0, 2)}/${id}.mkv`;
-    const destination = path.join(roots.contentRoot, relativePath);
-    await mkdir(path.dirname(destination), { recursive: true });
-    await writeFile(destination, "media", { mode: 0o444 });
-    return { id, relativePath, sizeBytes: 5, probe: {} };
-  };
-  return { db, database, repo, user, root, roots, file, close: async () => { db.close(); await rm(root, { recursive: true, force: true }); } };
-}
-
-const movie = { tmdbId: 406, title: "Private Movie", originalTitle: "Private Movie", year: 2024, overview: "", originalLanguage: "en", imdbId: null, posterUrl: null };
-const verified = { scan: async () => {}, verify: async () => true };
-const addressFor = (user: { id: number }) => `user-${user.id}@example.test`;
-
-function configureDelivery(repo: BooksRepo, users: { id: number }[]) {
-  repo.updateSettings(defaultSettings({ notifications: {
-    delivery: "live",
-    email: { host: "smtp.example.test", from: "podible@example.test", recipients: users.map(user => `${user.id}=${addressFor(user)}`).join("\n") },
-    pushover: { enabled: true, lifecycleEnabled: true, apiToken: "fake", userKey: "owner-key" },
-  } }));
-}
-
-function pendingDeliveries(db: Database) {
-  return db.query("SELECT key FROM app_state WHERE key GLOB 'notifications:delivery:v1:pending:*'").all();
-}
-
-async function drainDeliveries(repo: BooksRepo, count: number) {
-  const emails: { to: string[]; subject: string; text: string }[] = [], pushes: URLSearchParams[] = [];
-  const fetcher: NotificationFetch = async (url, request) => {
-    expect(url).toBe("https://api.pushover.net/1/messages.json");
-    pushes.push(new URLSearchParams(String(request?.body)));
-    return Response.json({ status: 1 });
-  };
-  const tick = () => deliverNextNotification(repo.notifications.delivery, { fetcher, async smtp(target, message) {
-    emails.push({ to: [target.to], subject: message.subject, text: message.text });
-    return true;
-  } });
-  for (let i = 0; i < count; i++) expect(await tick()).toEqual({ state: "accepted" });
-  expect(await tick()).toBeNull();
-  return { emails, pushes };
-}
+import { fixture, movie, verified, addressFor, configureDelivery, pendingDeliveries, drainDeliveries } from "../fixtures/notifications";
 
 test("notification destinations are admin-only and survive a legacy settings update", async () => {
   const f = await fixture();
@@ -122,7 +66,7 @@ test("movie publication atomically queues email and Pushover once, including a w
     const request = repo.movies.request(owner.id, movie, policy);
     const dropped = repo.movies.request(withdrawn.id, movie, policy);
     repo.movies.withdrawRequest(dropped.requestId);
-    const legacy = repo.movies.request(imported.id, movie, policy);
+    const legacy = repo.movies.request(imported.id, movie, policy, { instance:"fixture", externalRequestId:1 });
     repo.movieSeerr.start("fixture", 0, "0");
     db.query("INSERT INTO movie_request_origins VALUES ('fixture',1,?,'{}','fixture')").run(legacy.requestId);
     expect((await rpc("watchStatus", title, "watcher")).result).toEqual({ status: "eligible" });

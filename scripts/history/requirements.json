@@ -388,13 +388,17 @@
     "id": "P05",
     "title": "Notify on request fulfillment",
     "requirement": "Notify the requester once when the specific item they asked for first becomes available. A routine upgrade is silent. A separately requested edition, cut or 4K copy gets its own notice. Respect delivery preferences and dry run. Delivery failures never restart downloads.",
-    "remaining": "Prove routine upgrades are silent, a requested alternate edition notifies once and dry runs never send.",
+    "remaining": "",
     "checks": [
+      "integration/shared-demand-books.test.ts#a requested book keeps both format claims through download and ebook import",
+      "integration/album-lifecycle.test.ts#listeners share a disc through restart, verified upgrade, seed-only reuse and record-only retirement (converted)",
       "integration/notifications.test.ts#movie publication atomically queues email and Pushover once, including a watch, without an inbox",
       "integration/notifications.test.ts#an individual native special notifies only its owner after exact Plex verification",
       "integration/notifications.test.ts#TV notices match exact episode membership, keep remaining watches, and never enqueue work"
     ],
-    "proof": []
+    "proof": [
+      "acceptance/fulfillment.test.ts#first availability and a separate 4K request notify once, upgrades and dry runs stay silent"
+    ]
   },
   {
     "id": "P06",

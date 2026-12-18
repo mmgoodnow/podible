@@ -234,6 +234,11 @@ test("restart verifies ordered files against both pinned origins without resubmi
     async submitted() { return ["track"]; },
     async verify(_,coverage) { expect(coverage).toEqual(items); return ["track"]; },
   });
+  reopened.exec(`CREATE TRIGGER interrupt_notice BEFORE INSERT ON app_state
+    WHEN NEW.key GLOB 'notifications:delivery:v1:event:*' BEGIN SELECT RAISE(ABORT,'interrupted'); END`);
+  expect(commit).toThrow("interrupted");
+  expect(jobs.store.item("track")).toMatchObject({active:null,staged:versionId});
+  reopened.exec("DROP TRIGGER interrupt_notice");
   commit();
   expect(jobs.store.item("track").active).toBe(versionId);
   expect(reopened.query("SELECT publisher_id FROM lifecycle_publications WHERE item_id='track'").values())

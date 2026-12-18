@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { configureDelivery, drainDeliveries, addressFor } from "../fixtures/notifications";
 import { expect, test } from "bun:test";
 import { promises as fs } from "node:fs";
 import os from "node:os";
@@ -178,7 +179,8 @@ test("a requested book keeps both format claims through download and ebook impor
   try {
     const settings = defaultSettings({ libraryRoot: root, agents: { apiKey: "" }, polling: { rtorrentMs: 500 } });
     repo.ensureSettings();
-    repo.updateSettings(settings);
+    configureDelivery(repo,[reader]);
+    repo.updateSettings({...settings,notifications:repo.getSettings().notifications});
     const contents = "%PDF-1.4\nThe Atlas";
     const torrentBytes = bookTorrentMetainfo("atlas.pdf", contents);
     const { infoHash } = inspectMetainfo(torrentBytes);
@@ -192,7 +194,10 @@ test("a requested book keeps both format claims through download and ebook impor
       ...offer, bookId: book.id, mediaType: "ebook", title: "The Atlas PDF",
     }, { bookTorrentClient });
     expect(bookTorrentClient.resumes).toEqual([]);
+    await drainDeliveries(repo,0);
     await processDownloadJob(ctx, repo.getJob(jobId!)!);
+    expect((await drainDeliveries(repo,2)).emails).toEqual([{to:[addressFor(reader)],
+      subject:"Available in Podible: The Atlas (ebook)",text:"The Atlas (ebook) is now available in Podible."}]);
     expect(bookTorrentClient.resumes).toEqual([infoHash]);
     expect(repo.listJobsByType("import")).toHaveLength(0);
 

@@ -13,6 +13,7 @@ const maxDeliveryAttempts = 6;
 type Settings = AppSettings["notifications"];
 type Message = { title: string; message: string };
 export type EmailNotice = { id: string; userId: number; title: string; episode: string | null };
+type Fulfillment = { item: string; title: string; episode?: string; watchers?: number[] };
 type PendingDelivery = {
   message: Message;
   binding: string;
@@ -59,8 +60,22 @@ export class NotificationOutbox {
     return !!this.db.query("SELECT 1 FROM users WHERE id=?").get(id);
   }
 
-  /** Called inside promotion, alongside watch consumption. Never performs I/O. */
-  enqueue(identity: string, ownerMessage: Message, notices: EmailNotice[], now: string) {
+  /** Only newly available items belong here. A viewer may have several requests and a watch. */
+  fulfilled(identity: string, owner: Message, items: Fulfillment[], destination: "Podible" | "Plex", now = new Date().toISOString()) {
+    if (!this.db.inTransaction) throw new Error("Fulfillment requires the publication transaction");
+    if (!items.length) return;
+    const recipients = new Map(items.map(row => [row.item, new Set(row.watchers)]));
+    const requests = this.db.query<{item_id:string; user_id:number},[string]>(`
+      SELECT d.item_id,d.user_id FROM lifecycle_demands d JOIN json_each(?) ids ON ids.value=d.item_id
+      WHERE d.withdrawn_at IS NULL AND d.source='direct' AND d.user_id IS NOT NULL`).all(JSON.stringify([...recipients.keys()]));
+    for (const row of requests) recipients.get(row.item_id)!.add(row.user_id);
+    const notices = items.flatMap(({item,title,episode}) => [...recipients.get(item)!].map(userId => ({
+      userId,title,episode:episode ?? null,id:hash([identity,item,userId]),
+    })));
+    this.enqueue(identity,owner,notices,now,destination);
+  }
+
+  enqueue(identity: string, ownerMessage: Message, notices: EmailNotice[], now: string, destination = "Plex") {
     const eventId = hash(identity), eventKey = prefix + "event:" + eventId;
     const settings = this.settings();
     const mode = settings.delivery === "live" ? "live" : "dry-run";
@@ -77,7 +92,7 @@ export class NotificationOutbox {
       const title = clean(notice.title), episode = notice.episode && clean(notice.episode);
       jobs.push({ id: hash(["email", notice.id]), job: {
         ...initial, channel: "email", userId: notice.userId, binding: target.binding,
-        message: { title: `Available in Plex: ${title}`, message: `${episode ? `${title} - ${episode}` : title} is now available in Plex.` },
+        message: { title: `Available in ${destination}: ${title}`, message: `${episode ? `${title} - ${episode}` : title} is now available in ${destination}.` },
       } });
     }
     const owner = pushoverTarget(settings);

@@ -3,6 +3,7 @@ import { InventoryStore } from "@podible/lifecycle/store";
 import { BookVersions, editionRows } from "../db/lifecycle/book-versions";
 import { bookOutput, bookProducer, editionPublisher, recordBookOutput, type EditionPublisher } from "../db/lifecycle/book-outputs";
 import { bookPublicationGuard, isBookEditionBlocked, readBookEditions } from "../db/lifecycle/book-editions";
+import { NotificationOutbox } from "../notifications/outbox";
 import { dbSql, typedGet, typedAll } from "../db/typed";
 import { z } from "zod";
 import { claimAssetFiles, type AssetFileClaim } from "../media/file-inventory";
@@ -194,7 +195,14 @@ export class BookAssets {
       this.db.query(`UPDATE ${table} SET preferred_score = ?, updated_at = ? WHERE id = ?`)
         .run(score, nowIso(), manifestationId);
       if (score >= 0 || publication.previous === manifestationId) versions.publish(manifestation,publisher);
-      publication.verify();
+      const selected = publication.verify();
+      if (publication.previous === undefined && selected === manifestationId && publisher) {
+        const book = typedGet(this.db, dbSql.selectFrom("books").select("title").where("id","=",manifestation.book_id));
+        if (!book) throw new Error("Missing published book");
+        const title = book.title + (manifestation.kind === "audio" ? " (audiobook)" : " (ebook)");
+        new NotificationOutbox(this.db,this.beforeWrite).fulfilled(publisher.version,
+          { title:"Book available in Podible",message:title },[{item:publisher.item,title}],"Podible");
+      }
     });
   }
 

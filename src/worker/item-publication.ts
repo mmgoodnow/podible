@@ -123,7 +123,13 @@ export async function reconcilePublication(repo: BooksRepo, writer:number, comma
     },
     unverified() { throw new Error("Publication not verified"); },
     promote(verified) {
-      jobs.store.activate(versionId,verified);
+      repo.transaction(() => {
+        const first = verified.filter(item => !jobs.store.item(item).active);
+        jobs.store.activate(versionId,verified);
+        if (first.length) repo.notifications.delivery.fulfilled("items:" + versionId,
+          { title:"Available in Podible",message:command.workId },
+          first.map(item => ({item,title:item})),"Podible");
+      });
       return done;
     },
   }).catch(error => {

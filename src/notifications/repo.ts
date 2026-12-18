@@ -1,9 +1,8 @@
 import { requestReads } from "../db/lifecycle/request-reads";
 import { publicationSql } from "../db/lifecycle/publication-reads";
 import type { Database } from "bun:sqlite";
-import { createHash } from "node:crypto";
 import { immediateTransaction } from "../db-transaction";
-import { NotificationOutbox, type EmailNotice } from "./outbox";
+import { NotificationOutbox } from "./outbox";
 
 export type WatchTitle = { kind: "movie" | "tv"; tmdbId: number };
 type Watch = { userId: number; tv?: { entryId: number; episodeIds: number[] } };
@@ -12,10 +11,7 @@ type WatchUpdate = { key: string; watch: Watch };
 type StateRow = { key: string; value_json: string; updated_at: string };
 const watchPrefix = ({ kind, tmdbId }: WatchTitle) => `notifications:watch:v1:${kind}:${tmdbId}:`;
 
-function prepareNotice(userId: number, identity: string, content: Pick<EmailNotice, "title" | "episode">): EmailNotice {
-  const id = createHash("sha256").update(`${userId}:${identity}`).digest("hex");
-  return { id, userId, ...content };
-}
+
 
 export class NotificationsRepo {
   constructor(private db: Database, private beforeWrite: () => void) {}
@@ -91,27 +87,22 @@ export class NotificationsRepo {
 
   /** Called inside the Plex-verified promotion transaction when this target was unavailable. */
   moviePublished(targetId: number, revision: number) {
-    const history = requestReads;
     const movie = this.db.query<{ tmdbId: number; title: string }, [number]>(`SELECT m.tmdb_id AS tmdbId,
-      json_extract(m.metadata_json,'$.title') AS title FROM ${publicationSql().moviePolicies} t
+      json_extract(m.metadata_json,'$.title') ||
+        coalesce(' (' || json_extract(t.policy_json,'$.cut') || ')','') ||
+        CASE WHEN (SELECT min(json_extract(value,'$.resolution')) FROM json_each(t.policy_json,'$.tiers'))=2160
+          THEN ' (4K)' ELSE '' END AS title FROM ${publicationSql().moviePolicies} t
       JOIN movies m ON m.id=t.movie_id WHERE t.id=?`).get(targetId)!;
-    const owners = this.db.query<{ userId: number }, [number]>(`SELECT user_id AS userId FROM ${history.movie} r
-      WHERE target_id=? AND withdrawn_at IS NULL
-      AND NOT EXISTS (SELECT 1 FROM movie_request_origins o WHERE o.request_id=r.id)`).all(targetId);
     const watches = this.watches({ kind: "movie", tmdbId: movie.tmdbId });
-    const users = new Set([...owners.map(o => o.userId), ...watches.map(w => w.watch.userId)]);
     const now = new Date().toISOString();
-    const content = { title: movie.title, episode: null };
-    const identity = `movie:${targetId}:${revision}`;
-    const notices = [...users].map(userId => prepareNotice(userId, identity, content));
-    this.delivery.enqueue(identity, { title: "Movie available in Plex", message: movie.title }, notices, now);
+    this.delivery.fulfilled(`movie:${targetId}:${revision}`, { title: "Movie available in Plex", message: movie.title },
+      [{ item:"movie:" + targetId, title:movie.title, watchers:watches.map(w => w.watch.userId) }],"Plex",now);
     this.consumeWatches(watches.map(w => w.key), [], now);
   }
 
   /** Match newly verified episodes to exact request membership and to explicit, entry-scoped watches. */
   tvPublished(targetId: number, revision: number, episodeIds: number[]) {
     if (!episodeIds.length) return;
-    const history = requestReads;
     const ids = JSON.stringify(episodeIds);
     const entry = this.db.query<{ id: number; tmdbId: number | null; title: string }, [number]>(`SELECT e.id,
       json_extract(e.metadata_json,'$.tmdbId') AS tmdbId,json_extract(e.metadata_json,'$.title') AS title
@@ -121,30 +112,23 @@ export class NotificationsRepo {
       FROM tv_episode_numbering n JOIN tv_episodes e ON e.id=n.episode_id JOIN json_each(?) ids ON ids.value=e.id
       WHERE n.entry_id=? AND n.scheme='tvdb:aired' AND n.season IS NOT NULL AND n.episode IS NOT NULL
     `).all(ids, entry.id);
-    const owners = this.db.query<{ userId: number; episodeId: number }, [number, string]>(`SELECT DISTINCT r.user_id AS userId,m.episode_id AS episodeId
-      FROM ${history.tv} r JOIN ${history.wanted} m ON m.request_id=r.id
-      WHERE r.target_id=? AND r.withdrawn_at IS NULL AND r.request_key GLOB 'native-seasons:*'
-      AND m.episode_id IN (SELECT value FROM json_each(?))`).all(targetId, ids);
+
     const byId = new Map(episodes.map(ep => {
       const code = `S${String(ep.season).padStart(2, "0")}E${String(ep.number).padStart(2, "0")}`;
       return [ep.id, {
+        item:`tv:${targetId}:${ep.id}`, watchers:new Array<number>(),
         title: entry.title, episode: ep.title ? `${code}: ${ep.title}` : code,
       }] as const;
     }));
     const now = new Date().toISOString();
-    const notices = new Map<string, EmailNotice>();
-    const queue = (userId: number, episodeId: number) => {
-      const content = byId.get(episodeId);
-      if (!content) return false;
-      const recipient = `${userId}:${episodeId}`;
-      if (!notices.has(recipient)) notices.set(recipient, prepareNotice(userId, `tv:${targetId}:${revision}:${episodeId}`, content));
-      return true;
-    };
     const remove: string[] = [], updates: WatchUpdate[] = [];
-    for (const owner of owners) queue(owner.userId, owner.episodeId);
     for (const { key, watch } of entry.tmdbId ? this.watches({ kind: "tv", tmdbId: entry.tmdbId }) : []) {
       if (watch.tv?.entryId !== entry.id) continue;
-      const remaining = watch.tv.episodeIds.filter(id => !queue(watch.userId, id));
+      const remaining = watch.tv.episodeIds.filter(id => {
+        const episode = byId.get(id);
+        episode?.watchers.push(watch.userId);
+        return !episode;
+      });
       if (!remaining.length) remove.push(key);
       else if (remaining.length < watch.tv.episodeIds.length) updates.push({ key, watch: { ...watch, tv: { entryId: entry.id, episodeIds: remaining } } });
     }
@@ -152,9 +136,9 @@ export class NotificationsRepo {
       const episodes = [...byId.values()].map(ep => ep.episode).sort();
       const listed = episodes.slice(0, 5).join(", ");
       const more = episodes.length > 5 ? ` (+${episodes.length - 5} more)` : "";
-      this.delivery.enqueue(`tv:${targetId}:${revision}`, {
+      this.delivery.fulfilled(`tv:${targetId}:${revision}`, {
         title: "TV available in Plex", message: `${entry.title}: ${listed}${more}`,
-      }, [...notices.values()], now);
+      }, [...byId.values()], "Plex", now);
     }
     this.consumeWatches(remove, updates, now);
   }
