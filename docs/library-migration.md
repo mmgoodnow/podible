@@ -18,6 +18,21 @@ Reads are bounded per source at 30 seconds, 16 MiB and 25,000 records. A failed
 source is reported separately, never as an empty successful library. Nothing is
 saved, adopted, requested, downloaded or deleted.
 
+## Import inventory
+
+**Sources > Existing files and seeds** is separate from preview. Select a directory
+visible to Podible, its configured Transmission client, or both. Each import
+records up to 100,000 files in one transaction. Scan additional directories
+separately. Existing managed jobs stay managed; newly discovered torrents
+stay on their original paths and are protected from automatic retirement.
+
+Files sharing an active library file's device, inode, size and modification
+time link automatically. **Needs review** lets you associate other accessible
+files with existing library items. Scan again after adding a missing title or
+when incomplete files finish. Confirmations are catalog associations, not
+playback verification, publication or permission to write. Import never
+downloads, moves or removes files and does not switch request routing.
+
 ## Stage one title
 
 Scan the sources, open **Stage a title**, then select a movie or series and

@@ -22,6 +22,8 @@ import { seerrInstance } from "../media/seerr";
 import { tvSeerrMappingIssues } from "../tv/sync";
 import { copyDispatchId, failedCopyDispatches, retryCopyDispatch } from "../media/reuse-dispatch";
 import { reuseItem, describeReuseIncident } from "./activity-reuse-incident";
+import { reviewInput, reviewOutput, scanInput, confirmInput } from "../media/library-intake";
+import { stewardshipConnection, type StewardshipConnection } from "../media/torrent-stewardship";
 import { migrationPlanParams, migrationPlanSchema, planLibraryMigration,
   migrationPreviewParams, migrationPreviewSchema, previewLibraryMigration } from "../media/library-migration";
 import { advanceRehearsal, prepareRehearsal, rehearsalAdvanceInput, rehearsalInput, rehearsalStatus,
@@ -93,6 +95,7 @@ type PublicServer = z.infer<typeof serverSchema>;
 type Work = z.infer<typeof workSchema>;
 type Context = Omit<Work, "job"> & { suppressIncident: boolean };
 export type AdminWebDependencies = {
+  inventoryConnection?: StewardshipConnection;
   migrationFetcher?: typeof fetch;
   now?: () => number;
   fetchPlexServers?: (settings: AppSettings) => Promise<PlexServerDevice[]>;
@@ -468,6 +471,22 @@ export function createAdminWebRouter(deps: AdminWebDependencies = {}) {
       } }),
     advanceMigrationRehearsal: defineMethod({ auth: "admin", readOnly: false, summary: "Stage or roll back a bounded batch of rehearsal links.",
       paramsSchema: rehearsalAdvanceInput, resultSchema: rehearsalStatusResult, handler: (ctx, input) => advanceRehearsal(ctx.repo,input) }),
+    importReview: defineMethod({auth:"admin",readOnly:true,summary:"Review protected files and torrents.",
+      paramsSchema:reviewInput,resultSchema:reviewOutput,
+      handler:(ctx,input)=>ctx.repo.intake.review(input,labelSanitizer(settingsForRead(ctx.repo))) }),
+    importInventory: defineMethod({auth:"admin",readOnly:false,summary:"Record existing files and torrents without controlling them.",
+      paramsSchema:scanInput,resultSchema:reviewOutput,
+      async handler(ctx,input) {
+        const settings=settingsForRead(ctx.repo);
+        await ctx.repo.intake.scan(settings,input,input.transmission ? deps.inventoryConnection ?? stewardshipConnection({}) : null);
+        return ctx.repo.intake.review({query:"",offset:0},labelSanitizer(settings));
+      }}),
+    confirmImport: defineMethod({auth:"admin",readOnly:false,summary:"Associate a protected file with a library item.",
+      paramsSchema:confirmInput,resultSchema:reviewOutput,
+      async handler(ctx,input) {
+        await ctx.repo.intake.confirm(input);
+        return ctx.repo.intake.review({query:"",offset:0},labelSanitizer(settingsForRead(ctx.repo)));
+      }}),
     users: defineMethod({ auth: "admin", readOnly: true, summary: "Read user account metadata, never sessions or credentials.", paramsSchema: empty, resultSchema: adminWebUsersSchema,
       handler(ctx) {
         const label = labelSanitizer(settingsForRead(ctx.repo));

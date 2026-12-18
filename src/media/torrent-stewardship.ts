@@ -44,6 +44,7 @@ const torrentSchema = z.object({
 export type StewardshipConnection = {
   clientId: string;
   /** Deliberately no generic RPC or control capability in the collector's adapter. */
+  listHashes?(): Promise<Record<string,unknown>>;
   get(ids: string[], fields: readonly string[]): Promise<Record<string, unknown>>;
 };
 export type StewardshipAdapters = {
@@ -78,7 +79,8 @@ export function stewardshipConnection(adapters: StewardshipAdapters): Stewardshi
     const identity = readTransmissionIdentity();
     const rpc = new TransmissionRpc({ url: "http://127.0.0.1:9091/transmission/rpc", username: identity.username,
       password: identity.password, timeoutMs: 5000, fetcher: boundedStewardshipFetch });
-    return { clientId: `transmission:${identity.id}`, get: (ids, selected) => rpc.call("torrent-get", { ids, fields: selected }) };
+    return { clientId: `transmission:${identity.id}`, listHashes:()=>rpc.call("torrent-get",{fields:["hashString"]}),
+      get: (ids, selected) => rpc.call("torrent-get", { ids, fields: selected }) };
   } catch { return null; }
 }
 export function stewardshipBinding(repo: BooksRepo, source: StewardshipSource, row: Record<string, unknown>, privateId: string): Binding | null {

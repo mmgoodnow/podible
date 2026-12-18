@@ -9,6 +9,7 @@ import { ReleaseStore } from "./releases";
 import { assertEligible, hasDefects } from "./defects";
 export { assertEligible, blockedOffer, hasDefects, evidenceSchema, sourceSchema, stateKey } from "./defects";
 export { ReleaseStore };
+export { recordImports, confirmImport, importEvidence, type Incoming } from "./imports";
 export { choiceSlots, consumerManifest, provenConsumers, provenFiles, provenOrigins, unprovenSources, versionsWithOrigins } from "./inventory";
 export { attemptDemand, transferClaims, reservationManifest, type Authority } from "./attempts";
 export { IncompletePublication } from "./versions";

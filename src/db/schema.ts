@@ -250,6 +250,16 @@ export interface DB {
     "size_bytes": number;
   };
 
+  "lifecycle_imports": {
+    "id": string;
+    "transfer_id": string | null;
+    "file_id": string | null;
+    "label": string;
+    "evidence": string;
+    "matched_file": string | null;
+    "confirmed_item": string | null;
+  };
+
   "lifecycle_installation": {
     "revision": number;
   };

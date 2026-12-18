@@ -199,7 +199,20 @@ export const destinationSchema = `CREATE TABLE lifecycle_writer_destinations(
 ) STRICT;
 CREATE INDEX lifecycle_destination_versions ON lifecycle_writer_destinations(version_id,position);`;
 
+// Imports are inventory, not authority to write to an existing seed or
+// promises of playback. File and transfer identities survive a later rescan.
+export function installImports(db:Database) {
+  db.exec(`CREATE TABLE IF NOT EXISTS lifecycle_imports(
+    id TEXT PRIMARY KEY, transfer_id TEXT REFERENCES lifecycle_transfers,
+    file_id TEXT REFERENCES lifecycle_files, label TEXT NOT NULL,
+    evidence TEXT NOT NULL, matched_file TEXT REFERENCES lifecycle_files ON DELETE SET NULL,
+    confirmed_item TEXT REFERENCES lifecycle_items ON DELETE SET NULL
+  ) STRICT;
+  CREATE INDEX IF NOT EXISTS lifecycle_import_transfer ON lifecycle_imports(transfer_id);`);
+}
+
 export function installLifecycle(db: Database) {
+  installImports(db);
   createDemand(db);
   installAttempts(db);
   installInventory(db);

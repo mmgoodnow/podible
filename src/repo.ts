@@ -1,3 +1,4 @@
+import { LibraryIntake } from "./media/library-intake";
 import { retentionInventory } from "./db/retention-inventory";
 import { BookCatalog } from "./library/book-catalog";
 import { BookAssets } from "./library/book-assets";
@@ -47,6 +48,7 @@ import { SettingsStore } from "./db/settings-store";
 export { PLEX_OWNER_DEVICE_STATE } from "./db/settings-store";
 
 export class BooksRepo extends JobStore {
+  get intake() { return new LibraryIntake(this.db,this.beforeWrite); }
   get registrations() { return new RegistrationJournal(this.db,this.beforeWrite); }
   get itemJobs() { return new ItemJobs(this.db,this,this.beforeWrite,this.retention); }
   readonly identity: IdentityStore;

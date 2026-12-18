@@ -20,6 +20,56 @@ const reasons = {
   "unmonitored": "Unmonitored",
 } satisfies Record<Scanned["review"][number]["reason"], string>;
 
+function Inventory() {
+  const trpc=useTRPC(), cache=useQueryClient();
+  const [directory,setDirectory]=useState("");
+  const [transmission,setTransmission]=useState(true);
+  const [offset,setOffset]=useState(0);
+  const [query,setQuery]=useState("");
+  const [selected,setSelected]=useState("");
+  const options=trpc.adminWeb.importReview.queryOptions({offset,query});
+  const {data,isError}=useQuery(options);
+  async function refresh() {
+    setOffset(0); setQuery(""); setSelected("");
+    await cache.invalidateQueries({queryKey:trpc.adminWeb.importReview.queryKey()});
+  }
+  const scan=useMutation(trpc.adminWeb.importInventory.mutationOptions({onSuccess:refresh}));
+  const confirm=useMutation(trpc.adminWeb.confirmImport.mutationOptions({onSuccess:refresh}));
+  const busy=scan.isPending || confirm.isPending;
+  return <section className="migration-section" aria-label="Existing files and seeds">
+    <div className="migration-section-heading"><h3>Existing files and seeds</h3>
+      <p>Record what you already have. Files stay in place and torrents keep running. This won’t start downloads or publish anything.</p></div>
+    <form className="migration-actions" onSubmit={e=>{e.preventDefault(); confirm.reset();
+      scan.mutate({directory:directory.trim() || undefined,transmission});}}>
+      <label>Library directory (optional) <input value={directory} onChange={e=>setDirectory(e.currentTarget.value)}
+        placeholder="/media/library" /></label>
+      <label><input type="checkbox" checked={transmission} onChange={e=>setTransmission(e.currentTarget.checked)} /> Include Transmission</label>
+      <button disabled={busy || (!transmission && !directory.trim())}>{scan.isPending?"Reading inventory...":"Import inventory"}</button>
+    </form>
+    {(isError || scan.isError || confirm.isError) && <p role="alert">Could not update the inventory. Check the directory and connection, then scan again.</p>}
+    {data && <><p>{number(data.files)} files · {number(data.transfers)} imported torrents</p>
+      {data.unresolved>0 && <details open>
+        <summary><strong>Needs review · {number(data.unresolved)}</strong></summary>
+        <p>These files are protected. Confirming the title won’t mark a file playable or allow removal.</p>
+        {data.review.map(row=><div className="migration-report" key={row.id}>
+          <strong style={{overflowWrap:"anywhere"}}>{row.label}</strong>
+          {row.size===null ? <p>Waiting for file information. Scan again later.</p> :
+            <div className="migration-actions"><span>{row.torrent?"Torrent":"File"} · {metricBytes(row.size)}</span>
+              {selected!==row.id ? <button type="button" className="secondary" disabled={busy}
+                onClick={()=>{setSelected(row.id); setQuery("");}}>Match to title</button> :
+              <><input aria-label="Search library titles" placeholder="Search library titles" value={query}
+                onChange={e=>setQuery(e.currentTarget.value)} />
+                {query && !data.items.length && <span>No matching library items</span>}
+                {data.items.map(item=><button key={item.id} type="button" className="secondary" disabled={busy}
+                  onClick={()=>{scan.reset(); confirm.mutate({id:row.id,evidence:row.evidence,item:item.id});}}>Confirm {item.title}</button>)}</>}
+            </div>}
+        </div>)}
+        {offset>0 && <button type="button" className="secondary" onClick={()=>setOffset(offset-25)}>Previous</button>}
+        {offset+25<data.unresolved && <button type="button" className="secondary" onClick={()=>setOffset(offset+25)}>Next</button>}
+      </details>}</>}
+  </section>;
+}
+
 function SourceReport({ result }: { result: MigrationPlan["sources"][number] }) {
   const source = names[result.source];
   if (result.state !== "scanned") return <section className="migration-report" aria-label={source}>
@@ -152,6 +202,7 @@ export function LibraryMigration({ openIntegrations }: { openIntegrations: () =>
         <span aria-hidden="true">{index + 1}</span>{steps[key]}
       </button>)}
     </nav>
+    {step === "sources" && <Inventory />}
     {step === "sources" && <section className="migration-section" aria-label="Scan your libraries">
       <div className="migration-section-heading"><h3>Scan your libraries</h3>
         <p>Use the Sonarr and Radarr connections already saved in Settings. This scan only reads their title and file-count summaries.</p></div>
@@ -190,7 +241,7 @@ export function LibraryMigration({ openIntegrations }: { openIntegrations: () =>
       <ol className="migration-checklist">
         <li><strong>Stage and check files.</strong> Verify exact movie versions and episode coverage, then hardlink or copy into the managed library with room for rollback.</li>
         <li><strong>Carry over monitoring and quality rules.</strong> Preserve wanted titles without starting a library-wide search.</li>
-        <li><strong>Preserve torrents and cross-seeds.</strong> Match the existing client registrations and their files, keep all tracker copies, and leave unverified or active jobs where they are. The torrent client is not scanned by this preview.</li>
+        <li><strong>Preserve torrents and cross-seeds.</strong> Match the existing client registrations and their files, keep all tracker copies, and leave unverified or active jobs where they are. Use Import inventory on the Sources tab to record existing torrents.</li>
         <li><strong>Switch and verify.</strong> Save a final inventory, pause the old writers, verify playback in the existing Plex sections and check seeding. Keep original paths for rollback.</li>
       </ol>
       <aside className="migration-note" data-attention><strong>Do not stop Sonarr or Radarr based on this plan.</strong>

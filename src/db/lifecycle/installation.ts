@@ -2,7 +2,7 @@ import type { Database } from "bun:sqlite";
 import { installCatalogSuspensions } from "./catalog";
 import { installHandoffs } from "./job-links";
 
-export const revision = 37;
+export const revision = 38;
 
 export function markInstalled(db: Database) {
   if (!db.inTransaction) throw new Error("Lifecycle installation must be atomic");
@@ -20,7 +20,7 @@ export function requireCurrentInstallation(db: Database) {
   const versions = db.query<{ revision: number }, []>("SELECT revision FROM lifecycle_installation LIMIT 2").all();
   if (versions.length !== 1 || versions[0]?.revision !== revision)
     throw new Error("Unsupported lifecycle installation. Prepare a copy before upgrading.");
-  const required = ["operation_cutover","lifecycle_requests","lifecycle_job_handoffs","book_import_outputs",
+  const required = ["lifecycle_imports","operation_cutover","lifecycle_requests","lifecycle_job_handoffs","book_import_outputs",
     "lifecycle_choices","lifecycle_choice_parts","lifecycle_choice_recovery","lifecycle_writer_destinations","lifecycle_source_pairs"];
   const origins = ["lifecycle_version_transfers","lifecycle_version_releases","lifecycle_file_sources"];
   if (tables.has("tv_retention_evictions") || !tables.has("retention_evictions") ||
