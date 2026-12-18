@@ -92,7 +92,7 @@ try {
   const meter = stages.getByRole("progressbar", { name: "Download progress", exact: true });
   await meter.waitFor();
   assert.equal(await meter.getAttribute("aria-valuenow"), "0");
-  await stages.getByText("(0% · 8 GiB)", { exact: true }).waitFor();
+  await stages.getByText("(0% · 8 GiB · 0 B/s)", { exact: true }).waitFor();
   assert.equal(await page.getByRole("progressbar", { name: "Season 2 downloads progress" }).count(),0);
   let detailReads = 0;
   page.on("request", req => { if (new URL(req.url()).pathname.includes("catalog.tvEntry")) detailReads++; });
