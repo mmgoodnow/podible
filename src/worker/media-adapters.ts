@@ -69,11 +69,11 @@ function television(afterBatch?: TvInspectionStore["afterBatch"]): AcquisitionAd
       });
       return {load: () => tvInputs(ctx,job,ctx.tvServices,{
         ...progress,
-        verifiedPrefill(downloadId,localBytes) {
+        prefill(downloadId,state) {
           const attachment = progress.attachment;
           if (!attachment || attachment.downloadId !== downloadId || attachment.shared)
             throw new Error("Season pack prefill requires a private attachment");
-          progress.bind({...attachment,localBytes});
+          progress.bind({...attachment,...state});
         },
         afterBatch,
       })};

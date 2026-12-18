@@ -317,7 +317,7 @@ const services: MovieServices = {
   },
   fetchMetainfo: fetchReleaseMetainfo,
   probe: probeVideo,
-  timing: { pollMs: 250, stallMs: 2000, plexRetryMs: 1000, plexAttempts: 300 },
+  timing: { stallMs: 2000, plexRetryMs: 1000, plexAttempts: 300 },
 };
 const pendingModels = new Map<
   number,

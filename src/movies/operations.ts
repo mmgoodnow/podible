@@ -46,7 +46,6 @@ export type MovieServices = {
   fetchMetainfo: MetainfoFetcher;
   probe(file: string): Promise<VideoProbe>;
   timing?: {
-    pollMs?: number;
     stallMs?: number;
     plexAttempts?: number;
     plexRetryMs?: number;

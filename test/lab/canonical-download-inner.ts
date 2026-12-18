@@ -10,7 +10,7 @@ import { initializeManagedContent } from "../../src/media/library-view";
 import { prepareCanonicalDownload, readCanonicalDownload, sealCanonicalDownload, finalizeCanonicalDownloadFile, type CanonicalDownload } from "../../src/media/canonical-download";
 import { readSeedOnlyIntent, seedOnlyIntentDirectory } from "../../src/media/seed-only-state";
 import { captureReuseFile, captureReuseRoot } from "../../src/media/reuse-layout";
-import { hasVerifiedLocalSeasonPackPrefill } from "../../src/tv/season-pack-reuse";
+import { verifiedLocalBytes } from "@podible/engine/observation";
 import { executionDiagnostics, withExecutionEffects } from "../../src/runtime/execution-effects";
 
 assert.equal(process.platform, "linux", "Run in the disposable Linux Transmission lab image");
@@ -288,10 +288,10 @@ try {
   const seasonRef = await client.ensureAdded({ metainfo: seasonMeta, location: { rootId: "movies", relativePath: "season" } });
   if ((await client.inspect(seasonRef)).state === "inactive") await client.recheck(seasonRef);
   const checking = await client.inspect(seasonRef);
-  assert.ok(checking.state === "checking" || hasVerifiedLocalSeasonPackPrefill(checking, seasonPayload.length));
+  assert.ok(checking.state === "checking" || verifiedLocalBytes(checking, seasonPayload.length, Math.ceil(seasonPayload.length/2)) > 0);
   await until(async () => {
     const seen = await client.inspect(seasonRef);
-    return hasVerifiedLocalSeasonPackPrefill(seen, seasonPayload.length);
+    return verifiedLocalBytes(seen, seasonPayload.length, Math.ceil(seasonPayload.length/2)) > 0;
   }, "paused season pack reuse verification");
   const prefilled = await snapshot(seasonRef.nativeId);
   assert.equal(prefilled.downloadedEver, 0, "No network transfer is permitted during preflight");

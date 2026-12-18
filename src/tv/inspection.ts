@@ -18,6 +18,7 @@ export const tvAttachment = inspectionSchema.pick({
   v: true, revision: true, acquisitionId: true, downloadId: true, configuration: true, episodeIds: true, attempt: true,
 }).extend({ source: tvSourceSchema, shared: z.boolean(), reason: z.string(),
   coverageVerified: z.literal(true).optional(),
+  prefillDeadline: z.number().int().positive().optional(),
   localBytes: z.number().int().positive().optional() }).strict();
 export type TvAttachment = z.infer<typeof tvAttachment>;
 
@@ -38,7 +39,7 @@ export type TvInspectionStore = {
   beforeAdd(value: TvRegistration): void;
   clearRegistration(nextStage: string): void;
   bind(value: TvAttachment): void;
-  verifiedPrefill(downloadId: number, bytes: number): void;
+  prefill(downloadId: number, state: {localBytes:number} | {prefillDeadline:number}): void;
   save(value: TvInspection): void;
   afterBatch?: (phase: "probes" | "adopt") => Promise<void>;
 };

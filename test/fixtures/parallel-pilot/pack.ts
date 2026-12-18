@@ -190,6 +190,6 @@ export function packServices(lab: Lab): TvServices {
         return true;
       },
     },
-    timing: { pollMs: 1, plexAttempts: 2, plexRetryMs: 1 },
+    timing: { plexAttempts: 2, plexRetryMs: 1 },
   };
 }

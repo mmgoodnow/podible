@@ -447,6 +447,7 @@ export interface DB {
     "root_token": string | null;
     "ownership_tag": string | null;
     "stewardship_binding_json": string | null;
+    "layout_json": string | null;
   };
 
   "lifecycle_tv_items": {

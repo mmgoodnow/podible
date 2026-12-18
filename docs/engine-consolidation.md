@@ -72,6 +72,8 @@ Check the ledger against the diff and the independent review.
 
 | Before | Replacement | Deletion commit |
 | --- | --- | --- |
+| Test-only timer loops, direct movie and TV adapter execution and unscoped TV checkpoint | Durable observation, worker leases and request-scoped restart | `3c892afc` |
+| Download layouts in generic settings | Immutable transfer layout persisted at reservation | `854151cc` |
 | Unlocked registration helper that resumed before a worker committed | Tests enter the production lock and explicitly start transfers when needed | `8785b270` |
 | Separate seed activation and receipt writers | Shared admission and recording with the original attempt and registration time | `631e211a`, `cb379cdc` |
 | TV-only disk pressure job, child executor and restart marker | One job per removal, resumed by reservation across books, films and seasons | `e0d17b08` |

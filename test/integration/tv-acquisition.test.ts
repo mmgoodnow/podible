@@ -670,7 +670,7 @@ test("saved alternatives cannot widen a feed after an unsupported release", asyn
     const job = s.repo.getJob(a.job_id!)!;
     const unexpected = () => { throw Error("Reading search inputs should not change the acquisition"); };
     const run = (await prepareTv(s.context,job,s.fixture.services,{
-      beforeAdd:unexpected, clearRegistration:unexpected, bind:unexpected, verifiedPrefill:unexpected, save:unexpected,
+      beforeAdd:unexpected, clearRegistration:unexpected, bind:unexpected, prefill:unexpected, save:unexpected,
     }))!;
     const rules = [s.repo.jobExecutionGeneration(job.id),run.expected,run.snapshot.episodeIds,run.policy,undefined,[first.key]];
     const review = {reason:"Review"};
@@ -1316,6 +1316,21 @@ for (const variant of ["default-off", "malformed-pilot", "revoked-before-snatch"
       }
       expect(matcherCalls).toBe(1);
       if (!upgrade) throw new Error("Expected opted-in season-pack acquisition");
+      if (variant === "partial-reuse") {
+        const id = s.repo.getJobExecution(upgrade.job_id!)!.run_id;
+        await until(runtime, () => pilot.rechecks.length === 1, () => "waiting for the local file check");
+        const parked = s.repo.operations.get(id)!;
+        expect(parked).toMatchObject({stage:"observe-transfer", status:"waiting", lease:null});
+        expect(JSON.parse(parked.state_json!).attachment.prefillDeadline).toBeGreaterThan(Date.now());
+        expect(pilot.resumes).toHaveLength(0);
+        expect(pilot.writes).toHaveLength(0);
+        s.reopen();
+        const tick = operationDispatcher(s.context);
+        runtime = {
+          async reconcile() { s.repo.operations.signalTransfers(); await tick(); },
+          async stop() {},
+        };
+      }
       expect(JSON.parse(upgrade.decision_json!).batchEpisodeIds).toEqual(s.request.episodeIds);
       const dispatchId = copyId(JSON.stringify({ scope, acquisitionId: upgrade.id, selectedKey: pack.key }));
       let addAttempts = 0, addChecks = 0;

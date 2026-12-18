@@ -206,7 +206,7 @@ export function fixtureServices(root: string) {
       }
       return base.services.probe(file);
     },
-    timing: { pollMs: 1, stallMs: 1500, plexAttempts: 2, plexRetryMs: 1 },
+    timing: { stallMs: 1500, plexAttempts: 2, plexRetryMs: 1 },
     decider: () => ({
       matchPack: async ({ title, episodes }) => {
         const pack = [...packs.values()].find(pack => pack.offer.title === title);

@@ -262,7 +262,7 @@ export function createFixtureMovieServices(root: string) {
         format: { duration: "12" },
       };
     },
-    timing: { pollMs: 1, stallMs: 1500, plexAttempts: 2, plexRetryMs: 1 },
+    timing: { stallMs: 1500, plexAttempts: 2, plexRetryMs: 1 },
   };
   return {
     services,

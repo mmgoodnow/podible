@@ -155,7 +155,6 @@ async function main(root: string) {
     return accepted;
   };
   fixture.services.timing = {
-    pollMs: 1,
     stallMs: 1500,
     plexAttempts: Number(process.argv[4] ?? 3),
     plexRetryMs: 1,

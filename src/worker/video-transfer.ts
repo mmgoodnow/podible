@@ -11,7 +11,8 @@ import path from "node:path";
 import { TvPromotionRejected } from "../tv/publication";
 import { completeTvSource, tvSourceFiles, tvSourceSchema, type TvSource } from "../tv/source-reuse";
 import { readCanonicalDownload } from "../media/canonical-download";
-import { verifySeasonPackPrefill, retainsSeasonPackPrefill, planSeasonPackPrefill } from "../tv/season-pack-reuse";
+import { advanceDownloadProgress, retainsPrefill, verifyPrefill } from "@podible/engine/observation";
+import { planSeasonPackPrefill, seasonPackReuseRatio } from "../tv/season-pack-reuse";
 import { tvMetainfoBlockers } from "../tv/metainfo";
 import type { TvRun } from "../tv/acquisition-input";
 import type { Attempt, movieSelection, tvSelection } from "./video-selection";
@@ -382,15 +383,26 @@ async function promotionResume(run: TvRun, source: PackDownload, inspect: () => 
     return stopPromotion("TV season pack is no longer in scope or lacks a private download layout; existing episodes retained");
   const { downloadId } = control;
   const priorBytes = pending?.downloadId === downloadId ? pending.localBytes : undefined;
-  const interval = services.timing?.pollMs ?? 5000;
-  const verified = await verifySeasonPackPrefill({
-    size, priorBytes, allowed: promotionAllowed, observe: inspect,
-    verifyLocalPieces: async () => {
+  const wait = run.ctx.transferWait;
+  if (!wait) throw Error("Prefill requires a transfer subscription");
+  const subscribe = () => wait.begin(prefix + ":prefill",ref,source.location);
+  if (priorBytes === undefined) subscribe();
+  const verified = await verifyPrefill({
+    size, minimum:Math.ceil(size * seasonPackReuseRatio), priorBytes, allowed:promotionAllowed, observe:inspect,
+    deadline:pending?.downloadId === downloadId ? pending.prefillDeadline : undefined,
+    pin(prefillDeadline) {
+      inspections.prefill(downloadId,{prefillDeadline});
+      subscribe();
+    },
+    async verifyLocalPieces() {
       if (promotionScope()) await recheckDownload(services.client, control);
     },
-    wait: async () => { await Bun.sleep(interval); active(); },
+    park(seen,delay) {
+      if (priorBytes !== undefined) subscribe();
+      return wait.park({progress:advanceDownloadProgress(seen),offline:false},delay);
+    },
   });
-  if (verified && priorBytes === undefined) inspections.verifiedPrefill(downloadId, verified);
+  if (verified && priorBytes === undefined) inspections.prefill(downloadId,{localBytes:verified});
   if (!promotionScope()) return stopPromotion("TV season pack is no longer in scope; existing episodes retained");
   if (!verified) {
     emit(`${prefix}:prefill-rejected`, "retained", "Transmission could not verify at least half of this season pack locally; download not started");
@@ -400,7 +412,7 @@ async function promotionResume(run: TvRun, source: PackDownload, inspect: () => 
   return async () => {
     active();
     const seen = await inspect();
-    if (!retainsSeasonPackPrefill(seen, size, verified) || !promotionScope())
+    if (!retainsPrefill(seen, size, verified) || !promotionScope())
       throw new TvPromotionRejected("TV season pack can no longer resume safely with local reuse");
     if (seen.state !== "downloading" && seen.state !== "seeding" && !seen.complete)
       return resumeDownload(services.client, control, seen);

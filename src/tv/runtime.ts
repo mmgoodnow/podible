@@ -20,7 +20,7 @@ export type TvServices = {
   fetchMetainfo: MetainfoFetcher;
   probe: typeof probeVideo;
   seasonCatalog?: Pick<TvCatalog, "resolve">;
-  timing?: { pollMs?: number; stallMs?: number; plexAttempts?: number; plexRetryMs?: number };
+  timing?: { stallMs?: number; plexAttempts?: number; plexRetryMs?: number };
 };
 export function configuredTvServices(settings: AppSettings, modelProvider: ModelProvider | undefined, repo: BooksRepo): TvServices {
   return {

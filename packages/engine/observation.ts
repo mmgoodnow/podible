@@ -11,6 +11,59 @@ export type TransferObservation = {
   observedAt: string;
 };
 
+type Prefill = TransferObservation & {
+  sizeBytes:number|null; verifiedBytes?:number; uncheckedBytes?:number;
+  seedOnly?:boolean; downloadedEver?:number;
+};
+
+export function retainsPrefill(seen: Prefill, size: number, minimum: number) {
+  return Number.isSafeInteger(minimum) && minimum > 0 && size >= minimum &&
+    seen.sizeBytes === size && seen.uncheckedBytes === 0 && Number.isSafeInteger(seen.verifiedBytes) &&
+    seen.verifiedBytes! <= size && seen.verifiedBytes! >= minimum && !seen.seedOnly &&
+    !seen.integrityError && (!seen.errorKind || seen.errorKind === "tracker") && seen.state !== "checking";
+}
+
+export function verifiedLocalBytes(seen: Prefill, size: number, minimum: number) {
+  return seen.state === "inactive" && seen.downloadedEver === 0 && retainsPrefill(seen,size,minimum)
+    ? seen.verifiedBytes! : 0;
+}
+
+// A completed download cannot establish how many bytes were present before
+// we started. Only the original, persisted lower bound survives a resume.
+export async function verifyPrefill(input: {
+  size:number; minimum:number; priorBytes?:number; deadline?:number;
+  allowed():boolean;
+  observe():Promise<Prefill>;
+  pin(deadline:number):void;
+  verifyLocalPieces():Promise<void>;
+  park(seen:Prefill,delay:number):never;
+}) {
+  const {size,minimum,priorBytes} = input;
+  let seen = await input.observe();
+  if (!input.allowed()) return 0;
+  const deadline = input.deadline ?? Date.now() + 30 * 60_000;
+  if (priorBytes === undefined && !input.deadline) {
+    const local = verifiedLocalBytes(seen,size,minimum);
+    if (local) return local;
+    if (seen.state !== "checking" && (seen.state !== "inactive" || seen.downloadedEver !== 0 ||
+        seen.seedOnly || seen.integrityError || seen.errorKind === "storage")) return 0;
+    input.pin(deadline);
+    if (seen.state !== "checking") {
+      await input.verifyLocalPieces();
+      seen = await input.observe();
+      if (!input.allowed()) return 0;
+    }
+  }
+  if (seen.state === "checking") {
+    const remaining = deadline-Date.now();
+    if (remaining <= 0) return 0;
+    return input.park(seen,Math.min(5000,remaining));
+  }
+  if (priorBytes !== undefined)
+    return priorBytes >= minimum && retainsPrefill(seen,size,priorBytes) ? priorBytes : 0;
+  return verifiedLocalBytes(seen,size,minimum);
+}
+
 export const DOWNLOAD_STALL_MS = 10 * 60_000;
 const DOWNLOAD_LIMIT_MS = 24 * 60 * 60_000;
 

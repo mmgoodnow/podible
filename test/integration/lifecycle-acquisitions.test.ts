@@ -47,7 +47,7 @@ test("book attempts preserve distinct releases, format, and orphaned transfer hi
     { id: "book:2", provider: "index", external_id: "guid" },
     { id: "book:3", provider: "index", external_id: null },
   ]);
-  const unclaimed = {backend:null,root_path:null,root_token:null,ownership_tag:null,stewardship_binding_json:null};
+  const unclaimed = {backend:null,root_path:null,root_token:null,ownership_tag:null,stewardship_binding_json:null,layout_json:null};
   expect(db.query("SELECT * FROM lifecycle_transfers ORDER BY id").all()).toEqual([
     {id:"torrent:4",client_id:"client",native_id:"aa",consumer_manifest:'["book:1"]',...unclaimed},
     {id:"torrent:5",client_id:"old",native_id:"cc",consumer_manifest:"[]",...unclaimed},
