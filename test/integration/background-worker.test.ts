@@ -277,7 +277,7 @@ test("converted API and worker restart without a journal even with the periodic 
     await until(() => !!repo.operations.get("periodic:transfer-metrics"));
     await worker.restart();
     const second = new BooksRepo(db);
-    const pressure = second.createJob({ type: "tv_retention_pressure" });
+    const pressure = second.createJob({ type: "retention_cleanup" });
     await until(() => repo.getJobStatus(pressure.id) === "succeeded");
     expect(second.getJobStatus(job.id)).toBe("succeeded");
     await worker.stop();

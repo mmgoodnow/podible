@@ -30,7 +30,7 @@ async function fixture() {
   for (let number = 1; number <= 4; number++) {
     pressureSeason(repo, user, number);
   }
-  const job = repo.createJob({ type: "tv_retention_pressure" });
+  const job = repo.createJob({ type: "retention_cleanup" });
   const ctx = claimMaintenance(repo, job.id)();
   const disk = (available: number | null): RetentionDisk => ({ state: available === null ? "unknown" : "known", filesystem: "fixture", device: "1",
     totalBytes: 100 * 1024 ** 3, availableBytes: available, observedAt: new Date().toISOString(), reason: "Fixture space" });

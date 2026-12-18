@@ -244,7 +244,7 @@ export class TvRetentionService {
     return result;
   }
 
-  async evict(input: z.input<typeof tvRetentionEvictParamsSchema>, stillNeeded?: (device: string) => Promise<boolean>) {
+  async evict(input: z.input<typeof tvRetentionEvictParamsSchema>, stillNeeded?: (device: string) => Promise<boolean>, pressureJob?:number) {
     const params = tvRetentionEvictParamsSchema.parse(input), repository = this.repository();
     const commandHash = hash(params);
     const prior = repository.eviction(params.operationId);
@@ -289,7 +289,7 @@ export class TvRetentionService {
       episodes: frozen.inventory.episodes, selected: frozen.selected, files, downloads: frozen.inventory.downloads, seedProofs: frozen.seedProofs,
       views: rendered.map((entry) => ({ relativePath: entry.relativePath, contentRelativePath: path.relative(mount.contentRoot, entry.contentPath) })),
     });
-    const queued = repository.queue(plan, (id) => this.repo.createJob({ type: "tv_retention_cleanup" as import("../app-types").JobType,
+    const queued = repository.queue(plan, (id) => pressureJob ?? this.repo.createJob({ type: "retention_cleanup",
       payload: { evictionId: id }, idempotencyKey: `tv-retention:${id}`, maxAttempts: 5 }).id);
     return { status: "queued" as const, evictionId: queued.plan.id, jobId: queued.jobId, blockers: [] };
   }

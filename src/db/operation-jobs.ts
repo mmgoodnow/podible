@@ -46,7 +46,8 @@ export function operationJobs(db: Database, ops: JobOperations, extra: readonly 
     .leftJoin("job_executions as e","e.job_id","j.id").leftJoin("operations as o","o.id","e.run_id")
     .select("j.id")
     .where(eb => eb.or([
-      eb("o.kind", "not in", JOB_TYPES),
+      // A completed job needs a valid identity, not an executable handler.
+      eb.and([eb("o.status","!=","done"),eb("o.kind","not in",JOB_TYPES)]),
       sql<boolean>`NOT ${sql.raw(validExecutionLink(!!archive))}`,
     ])).limit(1));
   // A format can supply independent work, but never take over a job or reserved lane.

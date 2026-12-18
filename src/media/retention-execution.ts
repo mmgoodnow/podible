@@ -7,6 +7,7 @@ import { RetentionService } from "./retention-service";
 import { executeFileEviction, videoMount, type EvictionPolicy } from "./eviction";
 import { prepareMovieEviction, retentionAdapters, retentionConfiguration, type RetentionAdapters } from "./retention-policy";
 import { runLibraryPressure } from "./library-pressure";
+import { seasonPolicy } from "./season-policy";
 import { bookPolicy } from "./book-pressure";
 
 const freshWatch = createPlexWatchHistoryReader({ cacheTtlMs: 0 });
@@ -62,9 +63,13 @@ function moviePolicy(ctx: WorkerContext, id: string, adapters: RetentionAdapters
 }
 
 export function runRetentionCleanup(ctx: WorkerContext, job: JobRow, adapters: RetentionAdapters = {}) {
-  const movie = (id: string) => moviePolicy(ctx, id, adapters);
-  return executeFileEviction(ctx, job, movie, {
-    sources: { "movie-target": movie, item: id => bookPolicy(ctx, id, adapters) },
+  const season = (id:string) => seasonPolicy(ctx,id,ctx.tvRetentionAdapters);
+  return executeFileEviction(ctx, job, {
+    sources: new Map<string,(id:string)=>EvictionPolicy>([
+      ["movie-target", id => moviePolicy(ctx,id,adapters)],
+      ["item", id => bookPolicy(ctx,id,adapters)],
+      ["tv-season", season], ["tv-target", season],
+    ]),
     afterCheckpoint: adapters.afterCheckpoint,
     reserve: () => runLibraryPressure(ctx, job.id, adapters, async (candidate, stillNeeded) => {
       const plan = await prepareMovieEviction(ctx.repo, { targetId: candidate.targetId, expectedRevision: candidate.revision,

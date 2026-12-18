@@ -176,7 +176,7 @@ export class RetentionRepo implements TransactionalRepository {
   }
 
   evictions(jobId: number): RetentionEviction[] {
-    return this.removals.forJob("movie-target",jobId)
+    return this.removals.forJob(jobId).filter(row => row.namespace === "movie-target")
       .map((row) => this.eviction(row.id)!);
   }
 

@@ -16,7 +16,6 @@ import { syncTvRequests } from "../tv/sync";
 import { reconcileTv } from "../tv/maintenance";
 import { runRetentionCleanup } from "../media/retention-execution";
 import { processStewardshipCollection } from "../media/torrent-stewardship-worker";
-import { runTvRetentionCleanup } from "../media/tv-retention-execution";
 import { discoverCrossSeeds } from "../media/cross-seed-feed";
 import { processTransferMetrics } from "../media/transfer-metrics-collect";
 
@@ -30,9 +29,6 @@ export const handlers: Record<Exclude<JobType,MachineJob>, Handler> = {
   screen_issue_diagnosis: processScreenIssueDiagnosisJob,
   torrent_metrics_collect: processTransferMetrics,
   torrent_reuse_feed: discoverCrossSeeds,
-  tv_retention_cleanup: (ctx, job) => runTvRetentionCleanup(ctx, job, ctx.tvRetentionAdapters),
-  // Old pressure jobs drain through the same allocator as new ones.
-  tv_retention_pressure: (ctx, job) => runRetentionCleanup(ctx, job, ctx.retentionAdapters),
   torrent_stewardship_collect: (ctx, job) => processStewardshipCollection(ctx, job, ctx.stewardshipAdapters),
   retention_cleanup: (ctx, job) => runRetentionCleanup(ctx, job, ctx.retentionAdapters),
   tv_sync: syncTvRequests,

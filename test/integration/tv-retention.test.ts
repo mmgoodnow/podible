@@ -31,25 +31,32 @@ test("a lost TV cleanup enqueue reply cannot spend a second volume's budget on r
   };
   const ctx = {repo:f.repo,getSettings:()=>f.repo.getSettings(),tvRetentionAdapters:f.adapters,onLog(){}};
   const parent = f.repo.createJob({type:"retention_cleanup",maxAttempts:1});
+  const interruptedQueue = operationDispatcher({...ctx,retentionAdapters:{
+    async afterCheckpoint(stage) {
+      if (stage === "intent-committed") throw new Error("Lost cleanup enqueue reply");
+    },
+  }});
+  await expect(interruptedQueue()).rejects.toThrow("Lost cleanup enqueue reply");
+  const [reservation] = f.repo.retention.removals.forJob(parent.id);
+  expect(reservation?.namespace).toBe("tv-season");
+  expect(f.repo.tvRetention.eviction(reservation!.id)?.finishedAt).toBeNull();
+  f.repo.retryJob(parent.id);
   const interrupted = operationDispatcher(ctx,{async processJob(scope,job) {
     expect(job.id).toBe(parent.id);
     await processJob(scope,job);
     throw new Error("Lost cleanup acknowledgment");
   }});
   await expect(interrupted()).rejects.toThrow("Lost cleanup acknowledgment");
-  const [child] = f.repo.listJobsByType("tv_retention_cleanup");
-  expect(child).toBeDefined();
+  expect(f.repo.retention.removals.forJob(parent.id)).toEqual([reservation!]);
   const tick = operationDispatcher(ctx);
-  expect(await tick()).toBe(true);
-  expect(f.repo.getJobStatus(child!.id)).toBe("succeeded");
-  const eviction = f.repo.tvRetention.eviction(JSON.parse(child!.payload_json!).evictionId);
+  const eviction = f.repo.tvRetention.eviction(reservation!.id);
   expect(eviction?.result).toMatchObject({observedAvailableDeltaBytes:0,attributedFreedBytes:null});
   f.repo.retryJob(parent.id);
   reads = 0;
   expect(await tick()).toBe(true);
   expect(f.repo.getJobStatus(parent.id)).toBe("succeeded");
   expect(reads).toBe(0);
-  expect(f.repo.listJobsByType("tv_retention_cleanup")).toHaveLength(1);
+  expect(f.repo.listJobsByType("retention_cleanup")).toHaveLength(1);
 });
 
 for (const revision of [36,38]) {
@@ -317,7 +324,7 @@ for (const mode of ["watched-subset", "wrong-episode-ids", "playback", "bad-seed
     expect(result.eligible).toBe(false);
     const evicted = await f.service().evict({ ...f.scope, operationId: randomUUID(), expectedRevision: result.revision, reason: "Must be blocked" });
     expect(evicted.status).toBe("blocked"); expect(f.repo.tv.activeEpisodes(f.scope.targetId)).toEqual(selected); expect(f.repo.retention.get(f.key)).toEqual(before);
-    expect(f.repo.listJobsByType("tv_retention_cleanup")).toHaveLength(0);
+    expect(f.repo.listJobsByType("retention_cleanup")).toHaveLength(0);
     for (const file of f.files) expect(await fs.readFile(file.canonical)).toEqual(file.bytes);
     if (mode === "watched-subset") expect(codes(result)).toContain("whole-season-watch-unverified");
     if (mode === "partial-request") expect(codes(result)).toContain("partial-or-absent-season-demand");
@@ -333,11 +340,11 @@ test("durable TV queue rolls back intent, selection, job/outbox and plan atomica
   f.db.exec("CREATE TRIGGER reject_tv_eviction BEFORE INSERT ON job_executions BEGIN SELECT RAISE(ABORT,'injected TV outbox outage'); END");
   await expect(f.service().evict(command)).rejects.toThrow("injected TV outbox outage");
   expect(f.repo.tv.activeEpisodes(f.scope.targetId)).toEqual(selected); expect(f.repo.retention.get(f.key)).toEqual(intent);
-  expect(f.repo.tvRetention.eviction(command.operationId)).toBeNull(); expect(f.repo.listJobsByType("tv_retention_cleanup")).toHaveLength(0);
+  expect(f.repo.tvRetention.eviction(command.operationId)).toBeNull(); expect(f.repo.listJobsByType("retention_cleanup")).toHaveLength(0);
   f.db.exec("DROP TRIGGER reject_tv_eviction");
   const queued = await f.service().evict(command);
   expect(queued.status).toBe("queued"); expect(await f.service().evict(command)).toEqual(queued);
-  expect(f.repo.listJobsByType("tv_retention_cleanup")).toHaveLength(1); expect(f.repo.pendingJobs()).toHaveLength(1);
+  expect(f.repo.listJobsByType("retention_cleanup")).toHaveLength(1); expect(f.repo.pendingJobs()).toHaveLength(1);
   expect(f.repo.retention.get(f.key)!.desiredPresence).toBe("present");
   expect(f.repo.retention.get(preview.key)!.desiredPresence).toBe("evicted"); expect(f.repo.tv.activeEpisodes(f.scope.targetId)).toEqual([]);
 });
@@ -358,7 +365,7 @@ for (const checkpoint of ["audit-complete", "queue-file-inspected"] as const) {
       const result = await f.service().evict({ ...f.scope, expectedRevision: preview.revision, operationId: randomUUID(), reason: "Stale audit must not retire new demand" });
       expect(changed).toBe(true); expect(result.status).toBe("blocked"); expect(result.blockers.map((blocker) => blocker.code)).toContain("stale-revision");
       expect(f.repo.retention.get(f.key)).toMatchObject({ desiredPresence: "present", revision: desiredRevision });
-      expect(f.repo.tv.activeEpisodes(f.scope.targetId)).toEqual(selection); expect(f.repo.listJobsByType("tv_retention_cleanup")).toHaveLength(0);
+      expect(f.repo.tv.activeEpisodes(f.scope.targetId)).toEqual(selection); expect(f.repo.listJobsByType("retention_cleanup")).toHaveLength(0);
       for (const file of f.files) expect(await fs.readFile(file.canonical)).toEqual(file.bytes);
     });
   }
@@ -413,7 +420,7 @@ for (const checkpoint of ["view-retired", "staging-created", "file-staged", "fil
     await f.wait(queued.jobId!, "succeeded");
     expect(f.repo.getJobExecution(queued.jobId!)!.run_id).toBe(runId); expect(f.repo.tvRetention.eviction(queued.evictionId!)!.finishedAt).not.toBeNull();
     for (const file of f.files) { await expect(fs.lstat(file.canonical)).rejects.toMatchObject({ code: "ENOENT" }); expect(await fs.readFile(file.seed)).toEqual(file.bytes); }
-    expect(f.repo.listJobsByType("tv_retention_cleanup")).toHaveLength(1);
+    expect(f.repo.listJobsByType("retention_cleanup")).toHaveLength(1);
   }, integrationTimeoutMs + jobWaitMs);
 }
 

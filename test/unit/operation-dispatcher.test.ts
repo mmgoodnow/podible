@@ -261,7 +261,7 @@ test("pressure and stewardship finish on an isolated worker with no configured c
   using db = new Database(":memory:");
   const { repo, ctx } = setup(db);
   const tick = operationDispatcher({ ...ctx, onLog() {}, stewardshipAdapters: { connection: null, retirement: { daemon: null } } });
-  for (const type of ["tv_retention_pressure", "torrent_stewardship_collect"] as const) {
+  for (const type of ["retention_cleanup", "torrent_stewardship_collect"] as const) {
     const job = repo.createJob({ type, payload: {} });
     expect(await tick()).toBe(true);
     expect(repo.getJob(job.id)?.status).toBe("succeeded");
@@ -337,6 +337,25 @@ test("requested recovery alerts fire only after terminal failure and honor dry r
   expect(await tick()).toBe(false);
   expect(alerts()).toHaveLength(1);
   expect(logs.join(" ")).not.toContain("Book request changed");
+});
+
+test("retiring a job handler preserves completed history but cannot hide unfinished or misbound work", () => {
+  using db = new Database(":memory:");
+  const {repo} = setup(db);
+  const job = repo.createJob({type:"retention_cleanup"});
+  const original = repo.getJobExecution(job.id)!.run_id!;
+  const retired = original.replace("retention_cleanup","retired");
+  db.transaction(() => {
+    db.exec("PRAGMA defer_foreign_keys=ON");
+    db.run("UPDATE jobs SET type='retired' WHERE id=?", [job.id]);
+    db.run("UPDATE operations SET kind='retired', id=? WHERE id=?", [retired,original]);
+    db.run("UPDATE job_executions SET run_id=? WHERE job_id=?", [retired,job.id]);
+  })();
+  expect(() => new BooksRepo(db)).toThrow("Unconverted");
+  db.run("UPDATE operations SET status='done' WHERE id=?", [retired]);
+  expect(new BooksRepo(db).getJobStatus(job.id)).toBe("succeeded");
+  db.run("UPDATE operations SET input_json=json_set(input_json,'$.jobId',-1) WHERE id=?", [retired]);
+  expect(() => new BooksRepo(db)).toThrow("Unconverted");
 });
 
 test.each(["unknown", "renamed", "wrong-input", "wrong-stage"])(

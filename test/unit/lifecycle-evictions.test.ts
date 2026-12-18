@@ -14,7 +14,7 @@ test("cleanup reservations require no application tables and finish only once", 
   db.transaction(()=>store.reserve(key,plan,1))();
   expect(store.pending("disk")).toBe(true);
   expect(store.pending("other")).toBe(false);
-  expect(store.forJob(key.namespace,1)).toEqual([{id:plan.id}]);
+  expect(store.forJob(1)).toEqual([{id:plan.id,namespace:key.namespace}]);
   expect(()=>db.run("UPDATE lifecycle_evictions SET job_id=2")).toThrow("immutable");
   expect(()=>store.read(plan.id,{parse:()=>plan},()=>({...key,id:"two"}))).toThrow("does not match");
   const finish = db.transaction(()=>store.finish(plan.id,{absent:true}));

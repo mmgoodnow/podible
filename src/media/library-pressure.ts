@@ -14,7 +14,7 @@ function cursor(value: unknown) {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
 }
 
-function seasons(ctx: WorkerContext): PressureSource {
+function seasons(ctx: WorkerContext, job:number): PressureSource {
   const { repo, tvRetentionAdapters: adapters = {} } = ctx;
   const service = new TvRetentionService(repo, adapters);
   return {
@@ -40,9 +40,9 @@ function seasons(ctx: WorkerContext): PressureSource {
           reclaimableBytes: audit.planReclaimableBytes, history: audit.watch.episodes,
           async commit(stillNeeded: PressureGuard) {
             const operationId = ctx.maintenance!.id("pressure");
-            if (!await stillNeeded(device) || repo.tvRetention.eviction(operationId)) return;
+            if (!await stillNeeded(device)) return;
             await service.evict({ ...scope, expectedRevision: audit.revision, operationId,
-              reason: "Free disk space by removing a watched season" }, stillNeeded);
+              reason: "Free disk space by removing a watched season" }, stillNeeded,job);
           },
         });
       }
@@ -77,14 +77,10 @@ function films(ctx: WorkerContext, adapters: RetentionAdapters, remove: RemoveMo
 }
 
 export async function runLibraryPressure(ctx: WorkerContext, job:number, movies: RetentionAdapters, removeMovie: RemoveMovie) {
-  // TV queues its own executor. If this turn already committed its plan,
-  // even a finished executor must prevent a second selection on restart.
-  const queued = ctx.maintenance?.savedId("pressure");
-  if (queued && ctx.repo.tvRetention.eviction(queued)) return;
   const settings = ctx.repo.readSettings();
   if (!settings) return;
   const snapshot = JSON.stringify(settings);
-  await relievePressure([seasons(ctx), films(ctx, movies, removeMovie), books(ctx,job,movies)], settings.retention.minimumFreeBytes, () => {
+  await relievePressure([seasons(ctx,job), films(ctx, movies, removeMovie), books(ctx,job,movies)], settings.retention.minimumFreeBytes, () => {
     assertWorkerActive(ctx);
     return JSON.stringify(ctx.repo.readSettings()) === snapshot;
   },device => ctx.repo.retention.unfinishedOn(device), () => ctx.repo.transferMetrics.pressureEvidence());

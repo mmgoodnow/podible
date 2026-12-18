@@ -93,32 +93,32 @@ export function videoMount(ctx: WorkerContext, root:string, view:"movies"|"tv") 
 }
 
 type Load = (id: string) => EvictionPolicy;
-type Pressure = {
-  sources: Record<string, Load>;
+type Allocation = {
+  sources: ReadonlyMap<string, Load>;
   reserve(): Promise<void>;
   afterCheckpoint?: EvictionPolicy["afterCheckpoint"];
 };
 
-// Explicit jobs require their own reservation. Pressure jobs may discover work
-// only before the first commit; finished rows also suppress a second selection.
-export async function executeFileEviction(ctx: WorkerContext, job: JobRow, explicit: Load, pressure?: Pressure): Promise<"done"> {
+// An explicit removal must match its reservation. A pressure job can choose
+// only once, even after losing acknowledgement of a completed removal.
+export async function executeFileEviction(ctx: WorkerContext, job: JobRow, allocation: Allocation): Promise<"done"> {
   if (!ownsMaintenance(ctx)) throw new Error("Retention cleanup requires durable execution");
   const {evictionId} = z.object({evictionId:z.string().uuid().optional()}).strict().parse(JSON.parse(job.payload_json ?? "{}"));
-  const pending = () => Object.entries(pressure?.sources ?? {}).flatMap(([namespace, load]) =>
-    ctx.repo.retention.removals.forJob(namespace, job.id).map(({id}) => ({id, load})));
-  if (!evictionId && !pressure) throw new Error("Missing retention execution intent");
-  let rows = evictionId ? [{id:evictionId, load:explicit}] : pending();
-  if (!rows.length && pressure) {
-    await pressure.reserve();
-    rows = pending();
-    if (rows.length) await pressure.afterCheckpoint?.("intent-committed");
+  const reservations = () => ctx.repo.retention.removals.forJob(job.id);
+  let rows = reservations();
+  if (!evictionId && !rows.length) {
+    await allocation.reserve();
+    rows = reservations();
+    if (!rows.length) return "done";
+    await allocation.afterCheckpoint?.("intent-committed");
   }
-  for (const {id, load} of rows) {
-    const policy = load(id);
-    if (policy.reservation.jobId !== job.id || policy.reservation.plan.id !== id)
-      throw new Error("Unknown retention execution intent");
-    await executeReservation(ctx, policy);
-  }
+  const [row] = rows;
+  if (!row || rows.length !== 1 || (evictionId && row.id !== evictionId))
+    throw new Error("Missing or ambiguous retention execution intent");
+  const policy = allocation.sources.get(row.namespace)?.(row.id);
+  if (!policy || policy.reservation.jobId !== job.id || policy.reservation.plan.id !== row.id)
+    throw new Error("Unknown retention execution intent");
+  await executeReservation(ctx, policy);
   return "done";
 }
 

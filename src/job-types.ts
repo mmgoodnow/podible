@@ -58,8 +58,6 @@ export const jobPolicy = {
   book_feed_match: job("handler", "match", 1, "none"),
   torrent_reuse_feed: job("handler", "match", 1, "none"),
   retention_cleanup: job("maintenance", "maintain", 16, "exclusive", { periodic: ["retention-pressure:"] }),
-  tv_retention_cleanup: job("maintenance", "maintain", 16, "exclusive"),
-  tv_retention_pressure: job("maintenance", "maintain", 16, "exclusive", { periodic: ["tv-retention-pressure:"] }),
   torrent_stewardship_collect: job("maintenance", "maintain", 1, "stewardship", { periodic: ["torrent-stewardship:"] }),
   metadata_hydration: job("handler", "hydrate", 16, "none"),
 };

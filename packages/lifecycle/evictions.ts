@@ -31,9 +31,9 @@ export function installEvictions(db:Database) {
 export class EvictionStore {
   constructor(private db:Database) {}
 
-  forJob(namespace:string,job:number) {
-    return this.db.query<{id:string},[string,number]>(
-      "SELECT id FROM lifecycle_evictions WHERE namespace=? AND job_id=? ORDER BY created_at,id").all(namespace,job);
+  forJob(job:number) {
+    return this.db.query<Pick<EvictionRow,"id"|"namespace">,[number]>(
+      "SELECT id,namespace FROM lifecycle_evictions WHERE job_id=? ORDER BY created_at,id").all(job);
   }
 
   completed(key:Resource) {

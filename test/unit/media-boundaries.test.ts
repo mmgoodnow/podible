@@ -123,9 +123,9 @@ test("media workflows share the attempt loop and screen registration checkpoints
 });
 
 test("eviction policies cannot stage, remove or restore canonical media on their own", async () => {
-  for (const file of ["retention-execution", "tv-retention-execution"]) {
+  for (const file of ["retention-execution", "season-policy", "book-pressure"]) {
     const source = await Bun.file(path.join(src, "media", file + ".ts")).text();
-    expect(source).toContain("executeFileEviction(ctx,");
+    expect(source.includes("executeFileEviction(ctx,")).toBe(file === "retention-execution");
     expect(source).not.toMatch(/\b(?:stagingDirectory|evictionFiles|retentionProof|renameSync|linkSync)\s*\(/);
   }
   const callers: string[] = [];

@@ -26,9 +26,6 @@ export function maintenanceReceipts(store: OperationStore, claim: Claim, active:
   }
   return {
     key: claim.id,
-    savedId(name: string) {
-      return Object.hasOwn(state.ids,name) ? state.ids[name] : undefined;
-    },
     id(name: string) {
       active();
       if (!Object.hasOwn(state.ids, name)) {
