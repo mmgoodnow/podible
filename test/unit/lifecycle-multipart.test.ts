@@ -99,7 +99,7 @@ test("pending registration authenticates exactly the attached prefix without ano
   jobs.store.attach({acquisitionId,...parts[1]!});
   expect(() => jobs.assertPartPrefix(acquisitionId,parts,0)).toThrow("Mismatched selection checkpoint");
   jobs.assertPartPrefix(acquisitionId,parts,1);
-  expect(jobs.store.lastDecision(acquisitionId)).toBeUndefined();
+  expect(new AttemptStore(db).decisions(acquisitionId)).toEqual([]);
 });
 
 test.each([0,1])("an attached alternative cannot donate its release to part %i", index => {
@@ -114,7 +114,7 @@ test.each([0,1])("an attached alternative cannot donate its release to part %i",
     .toThrow("Unrelated staged source");
   expect(() => store.stage({...stage,releaseId:crossed[0]!.releaseId,sources:crossed})).toThrow("Unrelated staged source");
   expect(store.item("track").staged).toBeNull();
-  expect(store.lastDecision(acquisitionId)).toBeUndefined();
+  expect(new AttemptStore(db).decisions(acquisitionId)).toEqual([]);
   expect(db.query("SELECT count(*) FROM lifecycle_source_pairs").values()).toEqual([[3]]);
   stageChoice(db);
 });

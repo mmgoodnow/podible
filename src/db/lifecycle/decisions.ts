@@ -117,15 +117,17 @@ export function decisionCounts(db: Database, now: number): DecisionCount[] {
   });
 }
 
-const rejected = z.object({
-  releaseId: z.string().startsWith("offer:"),
+const identity = z.object({
+  releaseId:z.string().min(1),transferId:z.string().min(1).optional(),
+  choiceId:z.string().min(1).optional(),part:z.number().int().nonnegative().optional(),
+});
+const rejected = identity.extend({
   hash: z.string().min(1).optional(),
   reason: z.enum(rejectionReasons),
   action: z.enum(["next","stop"]),
 });
 
-const selected = z.object({
-  releaseId: z.string().startsWith("offer:").min(7),
+const selected = identity.extend({
   position: z.number().int().nonnegative(),
   baseline: z.string().regex(/^[0-9a-f]{64}$/),
   cursor: z.string().regex(/^[0-9a-f]{64}$/),
@@ -142,12 +144,20 @@ export function candidateHistory(db: Database, beforeWrite: () => void, jobId: n
   const previous: CommittedRejection[] = [];
   let latest: Choice | undefined;
   for (const {event,reference} of attempts.decisions(id,item)) {
-    if (event === "candidate-selected") {
-      const {releaseId,...row} = selected.parse(JSON.parse(reference));
-      latest = {key:releaseId.slice("offer:".length),...row};
-    } else {
-      const row = rejected.parse(JSON.parse(reference));
-      previous.push({offer:new RejectedRelease(row.reason,row.releaseId.slice("offer:".length),row.hash),action:row.action});
+    const value = JSON.parse(reference);
+    const {releaseId,transferId} = identity.parse(value);
+    // A bound member names its exact catalog release. Unbound candidates
+    // use the offer namespace until a transfer is reserved.
+    if (!transferId && (!releaseId.startsWith("offer:") || releaseId.length === 6))
+      throw new Error("Mismatched selection checkpoint");
+    const key = transferId ? releaseId : releaseId.slice(6);
+    if (event === "candidate-selected" || transferId) {
+      const {releaseId:_,...row} = selected.parse(value);
+      latest = {key,...row};
+    }
+    if (event === "candidate-rejected") {
+      const row = rejected.parse(value);
+      previous.push({offer:new RejectedRelease(row.reason,key,row.hash),action:row.action});
     }
   }
   const write = (row: z.infer<typeof selected> | z.infer<typeof rejected>) => {
@@ -158,9 +168,11 @@ export function candidateHistory(db: Database, beforeWrite: () => void, jobId: n
     }).immediate();
   };
   return new CandidateHistory(previous,latest,{
-    select: ({key,...choice}) => write(selected.parse({releaseId:"offer:"+key,...choice})),
-    reject: (offer,action) => write(rejected.parse({
-      releaseId:"offer:"+offer.key,hash:offer.hash?.toLowerCase(),reason:offer.reason,action,
-    })),
+    select: ({key,...choice}) => write(selected.parse({releaseId:choice.transferId ? key : "offer:"+key,...choice})),
+    reject: (offer,action,choice) => {
+      const releaseId = choice?.transferId ? offer.key : "offer:"+offer.key;
+      const cursor = choice && selected.parse({...choice,releaseId});
+      write({...cursor,...rejected.parse({releaseId,hash:offer.hash?.toLowerCase(),reason:offer.reason,action})});
+    },
   });
 }

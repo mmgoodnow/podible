@@ -25,7 +25,7 @@ import { queueTvAcquisition, queueTvSeasons } from "../../src/tv/acquisition-inp
 import { album, albumClients, itemIds, tracks, workId } from "../fixtures/album";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 import * as pressure from "../fixtures/pressure";
-import { albumJourney, bookJourney, movieJourney, tvJourney } from "../fixtures/journeys";
+import { albumJourney, bookJourney, movieJourney, recoveryOffers, tvJourney } from "../fixtures/journeys";
 
 const journeys = [
   { family:"book", run:bookJourney },
@@ -35,6 +35,100 @@ const journeys = [
 ] as const;
 
 type Host = Awaited<ReturnType<typeof pressure.fixture>>;
+
+// Restart during the first download, then again after the client accepts the alternate.
+
+for (const { family } of journeys) test(family + ": recover a stalled offer and reconcile the alternate after restart", async () => {
+  await using f = await pressure.fixture();
+  const { services:ports, failed, alternate, items, root, bytes } = await recoveryOffers(f, family);
+  const services: Partial<WorkerContext> = ports;
+  const client = services.bookTorrentClient ?? services.movieServices?.client ?? services.tvServices?.client;
+  const disc = services.itemServices;
+  const adds: string[] = [];
+  function accepted(id:string) {
+    adds.push(id);
+    if (id === alternate) throw Error("Lost alternate reply");
+  }
+  let at = Date.now();
+  function stall<T extends observation.TransferObservation>(row:T) {
+    at += 11 * 60_000;
+    return { ...row, complete:false, state:"downloading" as const, bytesDone:0,
+      downloadBytesPerSecond:0, observedAt:new Date(at).toISOString() };
+  }
+  if (client) {
+    // Video fixtures already advance their own stall clocks.
+    if (services.bookTorrentClient) {
+      const inspect = client.inspect.bind(client);
+      client.inspect = async ref => {
+        const row = await inspect(ref);
+        return ref.nativeId === failed && row.state !== "inactive" ? stall(row) : row;
+      };
+    }
+    const add = client.ensureAdded.bind(client);
+    client.ensureAdded = async input => {
+      const ref = await add(input);
+      accepted(ref.nativeId);
+      return ref;
+    };
+  } else if (disc) {
+    const observe = disc.observe.bind(disc);
+    disc.observe = async ref => {
+      const row = await observe(ref);
+      return row && ref.nativeId === failed ? stall(row) : row;
+    };
+    const add = disc.register.bind(disc);
+    disc.register = async (selection,intent) => {
+      const ref = await add(selection,intent);
+      accepted(ref.nativeId);
+      return ref;
+    };
+  }
+  using removal = client ? spyOn(client,"removeRecord") : spyOn(disc!,"removeRecord");
+  const video = services.movieServices?.client ?? services.tvServices?.client;
+  using pause = video ? spyOn(video,"quiesce") : undefined;
+  const waiting = () => f.db.query(`SELECT state_json FROM operations
+    WHERE status='waiting' AND stage='observe-transfer'
+      AND json_extract(state_json,'$.members[0].nativeId')=?`).values(failed);
+  await dispatchUntil(f,services,() => waiting().length === 1);
+  const first = waiting();
+  expect(adds).toEqual([failed]);
+  expect(inventory(f).files).toEqual([]);
+  await f.reopen();
+  expect(waiting()).toEqual(first);
+
+  const run = () => dispatchUntil(f,services,() => inventory(f).files.length === items.length);
+  await expect(run()).rejects.toThrow("Lost alternate reply");
+  expect(adds).toEqual([failed,alternate]);
+  const pending = inventory(f);
+  expect(pending.files).toEqual([]);
+  const rejected = () => f.db.query(`SELECT item_id, reference ->> '$.reason', reference ->> '$.action'
+    FROM lifecycle_events WHERE event='candidate-rejected' ORDER BY item_id`).values();
+  const decisions = [...items].sort().map(id => [id,"stalled","next"]);
+  expect(rejected()).toEqual(decisions);
+  expect(f.db.query("SELECT item_id FROM lifecycle_publications").values()).toEqual([]);
+  await f.reopen();
+  expect(inventory(f)).toEqual(pending);
+  await run();
+  await f.reopen();
+  expect(adds).toEqual([failed,alternate]);
+  expect(removal).not.toHaveBeenCalled();
+  if (pause) expect(pause.mock.calls.map(([ref]) => ref.nativeId)).toEqual([failed]);
+  expect(rejected()).toEqual(decisions);
+  expect(f.db.query("SELECT native_id FROM lifecycle_transfers ORDER BY native_id").values().flat())
+    .toEqual([failed,alternate].sort());
+  expect(f.db.query("SELECT DISTINCT version_id FROM lifecycle_publications").values()).toHaveLength(1);
+  expect(f.db.query("SELECT item_id FROM lifecycle_publications WHERE status='staged'").values()).toEqual([]);
+  expect(f.db.query(`SELECT p.item_id,t.native_id FROM lifecycle_publications p
+    JOIN lifecycle_version_transfers v USING(version_id)
+    JOIN lifecycle_transfers t ON t.id=v.transfer_id WHERE p.status='active' ORDER BY p.item_id`).values())
+    .toEqual([...items].sort().map(id => [id,alternate]));
+  const after = inventory(f);
+  expect(after.files.map(row => row[0])).toEqual([...items].sort());
+  for (const [item,,file] of after.files) {
+    const row = f.db.query<{path:string}, [string]>("SELECT path FROM lifecycle_files WHERE id=?").get(String(file))!;
+    expect(readFileSync(resolve(root,row.path))).toEqual(bytes[items.indexOf(String(item))]!);
+  }
+}, 15000);
 
 // Submit known catalog identities. The public TV selector rejects whole
 // available seasons, so exercise admission below that catalog check.

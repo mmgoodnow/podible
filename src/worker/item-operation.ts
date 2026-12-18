@@ -355,10 +355,9 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
             if (through >= 0) jobs.assertPartPrefix(acquisitionId,parts,through,plan.ordered);
           }
           const choiceId = orderedChoice(job.id,plan.position).id;
-          const committed = history.record(failed,action);
-          const receipt = saveItemPlan(repo,acquisitionId,plan,{choiceId,part,reason:failed.reason,action:committed});
+          const receipt = saveItemPlan(repo,acquisitionId,plan,{choiceId,part,offer:failed,action});
           repo.operations.checkpoint(claim,receipt,"discover");
-          return committed;
+          return action;
         },
       },
       async select(position) {

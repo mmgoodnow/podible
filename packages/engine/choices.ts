@@ -159,7 +159,9 @@ export async function discover<Batch extends { offers: readonly unknown[] }, Fai
   }
 }
 
-export type Choice = { key: string; position: number; baseline: string; cursor: string; rankingId?: string };
+export type Choice = { key: string; position: number; baseline: string; cursor: string; rankingId?: string;
+  transferId?:string; choiceId?:string; part?:number;
+};
 
 export type SearchInput<T> =
   | {kind:"search"}
@@ -190,7 +192,7 @@ export function rankedWindow<T>(plan: {
 export type CommittedRejection = { offer: RejectedRelease; action: RecoveryAction };
 type Records = {
   select(choice: Choice): void;
-  reject(offer: RejectedRelease, action: "next" | "stop"): void;
+  reject(offer: RejectedRelease, action: "next" | "stop", choice?:Choice): void;
 };
 
 // The same torrent can be advertised by multiple indexers. Remember both
@@ -237,6 +239,8 @@ export class CandidateHistory {
       throw new Error("Mismatched selection checkpoint");
   }
 
+  get checkpoint() { return this.latest; }
+
   get entries() { return [...this.keys.values()].map(row => row.offer); }
 
   // Derive recovery from the same committed evidence on first execution
@@ -281,10 +285,12 @@ export class CandidateHistory {
     this.latest = choice;
   }
 
-  record(offer: RejectedRelease, action: RecoveryAction) {
+  record(offer: RejectedRelease, action: RecoveryAction, choice?:Choice) {
     const prior = this.keys.get(offer.key);
     if (prior) return prior.action;
-    this.records?.reject(offer, action);
+    if (choice && choice.key !== offer.key) throw new Error("Mismatched selection checkpoint");
+    this.records?.reject(offer, action, choice);
+    if (choice) this.latest = choice;
     this.remember(offer,action);
     return action;
   }

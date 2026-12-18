@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { beginRetirementPass, MINIMUM_SEED_SECONDS, retireRecord } from "@podible/engine/retirement";
+import { beginRetirementPass, executeRetirement, MINIMUM_SEED_SECONDS, type RemovalProof,
+  type RetirementPhase } from "@podible/engine/retirement";
 import { removalPhases, removalTransition } from "@podible/lifecycle/registration";
 
 test("retirement needs a dispatch before confirmation and never reopens a terminal receipt", () => {
@@ -31,43 +32,74 @@ test("pending removal has priority even if rediscovered; a different client is i
   expect(calls).toEqual(["pending","other client"]);
 });
 
+type Intent = {phase:RetirementPhase; removalProof:RemovalProof};
+
 test("confirmed absence can only settle a previous dispatch", async () => {
-  let finished = 0;
-  const absent = {active(){},record:null,finish() { finished++; }};
-  expect(await retireRecord({...absent,dispatchedBefore:false})).toEqual({status:"defer"});
-  expect(finished).toBe(0);
-  expect(await retireRecord({...absent,dispatchedBefore:true})).toEqual({status:"retired"});
-  expect(finished).toBe(1);
+  const writes:RetirementPhase[] = [];
+  for (const phase of [null,"planned","dispatching","uncertain"] as const) {
+    const result = await executeRetirement<{phase:RetirementPhase}>({
+      prior:phase && {phase},active(){},
+      async observe() { return {kind:"absent"}; },
+      advance(_,next) { writes.push(next); return {phase:next}; },
+    });
+    expect(result.status).toBe(!phase || phase === "planned" ? "blocked" : "retired");
+    if (!phase || phase === "planned") expect(writes).toEqual([]);
+  }
+  expect(writes).toEqual(["retired","retired"]);
 });
 
-test.each(["unknown","not claimed","unverified","lost lease","regressed","repeated","expired"] as const)(
+test.each(["unknown","not claimed","unverified","lost lease","regressed","repeated","expired",
+  "replacement","stale receipt","revoked","still present","replay revoked","replay floor"] as const)(
   "a client reply cannot complete an unsafe retirement: %s", async fault => {
-    const observed = {registration:"a".repeat(64),trackers:"b".repeat(64),announcedAt:[300],seedSeconds:MINIMUM_SEED_SECONDS};
-    let active = true, sent = 0, finished = 0;
+    const observed = {registration:"a".repeat(64),trackers:"b".repeat(64),announcedAt:[300],seedSeconds:MINIMUM_SEED_SECONDS+1};
+    let active = true, eligible = true, sent = 0, confirmed = 0;
+    const writes:RetirementPhase[] = [];
     let send = () => {};
-    const run = retireRecord({
+    const run = executeRetirement<Intent>({
       active() { if (!active) throw new Error("Lease lost"); },
-      dispatchedBefore:false,
-      record:{
-        observed,obligation:"minimum",seedFloor:()=>0,
-        claim:authorize => fault === "unverified" || (fault !== "not claimed" &&
-          !!authorize(fault === "regressed" ? {...observed,seedSeconds:MINIMUM_SEED_SECONDS+1} : null)),
-        async remove(authorize) {
-          send = () => { if (authorize(observed)) sent++; };
-          if (fault !== "expired") send();
-          if (fault === "repeated") send();
-        },
-        async confirmAbsent() {
-          if (fault === "lost lease") active = false;
-          if (fault === "unknown") throw new Error("Client unavailable");
-          return true;
-        },
+      prior:fault.startsWith("replay") ? {phase:"uncertain",removalProof:observed} : null,
+      advance(intent,phase,_,proof) {
+        writes.push(phase);
+        const removalProof = fault === "stale receipt" ? {...observed,seedSeconds:observed.seedSeconds+1}
+          : proof ?? intent.removalProof;
+        return {phase,removalProof};
       },
-      finish() { finished++; },
+      async observe() {
+        return {
+          kind:"present",observed,obligation:"minimum",
+          seedFloor:()=>fault === "replay floor" && writes.length ? observed.seedSeconds+1 : 0,
+          plan:proof => fault === "not claimed" ? null : {phase:"planned",removalProof:proof},
+          eligible:() => eligible,
+          async remove(_,authorize) {
+            eligible = fault !== "revoked" && fault !== "replay revoked";
+            const fresh = fault === "replacement" ? {...observed,registration:"c".repeat(64)}
+              : fault === "regressed" ? {...observed,seedSeconds:MINIMUM_SEED_SECONDS}
+              : fault === "unverified" ? null : observed;
+            send = () => { if (authorize(fresh)) sent++; };
+            if (fault !== "expired") send();
+            if (fault === "repeated") send();
+          },
+          async confirmAbsent() {
+            confirmed++;
+            if (fault === "lost lease") active = false;
+            if (fault === "unknown") throw new Error("Client unavailable");
+            return fault !== "still present";
+          },
+        };
+      },
     });
-    if (fault === "lost lease" || fault === "unknown") await expect(run).rejects.toThrow();
-    else expect((await run).status).toBe(["expired","repeated"].includes(fault) ? "interrupted" : "defer");
-    if (fault === "expired") expect(send).toThrow("Expired");
-    expect(sent).toBe(["repeated","unknown","lost lease"].includes(fault) ? 1 : 0);
-    expect(finished).toBe(0);
+    const confirm = ["unknown","lost lease","still present"].includes(fault);
+    if (fault === "lost lease" || fault === "unknown")
+      await expect(run).rejects.toThrow(fault === "unknown" ? "Client unavailable" : "Lease lost");
+    else if (fault === "expired" || fault === "repeated") {
+      expect(await run).toMatchObject({status:"pending",intent:{phase:"uncertain"},
+        interruption:{status:"interrupted",authorized:fault === "repeated"}});
+      if (fault === "expired") expect(send).toThrow("Expired");
+    } else if (fault === "still present" || fault.startsWith("replay"))
+      expect(await run).toMatchObject({status:"pending",intent:{phase:"uncertain"}});
+    else expect((await run).status).toBe(fault === "not claimed" ? "blocked" : "aborted");
+    expect(sent).toBe(confirm || fault === "repeated" ? 1 : 0);
+    expect(confirmed).toBe(confirm ? 1 : 0);
+    expect(writes.filter(phase => phase === "dispatching")).toHaveLength(fault === "not claimed" ? 0 : 1+sent);
+    expect(writes).not.toContain("retired");
   });

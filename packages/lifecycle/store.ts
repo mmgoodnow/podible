@@ -195,22 +195,6 @@ export class LifecycleStore {
     });
   }
 
-  decision(acquisitionId: string, choice: {
-    releaseId: string; transferId: string; cursor: string; reason?: string; action?: "next" | "stop";
-    rankingId?: string; position?: number;
-  }) {
-    this.transaction(at => {
-      this.open(acquisitionId);
-      new AttemptStore(this.db).decision(acquisitionId,choice,at);
-    });
-  }
-
-  // Releases and transfers are independently many-to-many. Their separate
-  // presence in an attempt cannot prove which two were selected together.
-  lastDecision(acquisitionId: string) {
-    return new AttemptStore(this.db).decisions(acquisitionId).at(-1);
-  }
-
   exhausted(acquisitionId: string) {
     this.transaction(at => {
       this.record(this.open(acquisitionId),"exhausted",acquisitionId,at);

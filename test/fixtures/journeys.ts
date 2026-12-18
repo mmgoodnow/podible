@@ -4,6 +4,7 @@ import { join, relative } from "node:path";
 import { hashSessionToken } from "../../src/auth";
 import { streamAudioManifestation } from "../../src/library/media";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
+import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
 import type { TorrentClient } from "../../src/media/torrent-client";
 import { bookWebRouter } from "../../src/rpc/book-web-router";
 import { executeMethod } from "../../src/rpc/framework";
@@ -24,6 +25,77 @@ import { fixtureTvCatalog } from "./tv-catalog";
 import { fixtureServices } from "./tv-services";
 
 type Host = Awaited<ReturnType<typeof fixture>>;
+
+export async function recoveryOffers(f: Host, family: "book" | "movie" | "TV pack" | "synthetic album") {
+  const { repo, settings } = f;
+  switch (family) {
+    case "movie": {
+      const movie = createFixtureMovieServices(settings.movies.managedRoot);
+      const failed = movie.addOffer("stalled", 1920, true).infoHash!;
+      const alternate = movie.addOffer("backup", 1280).infoHash!;
+      const services = { movieServices:movie.services };
+      const { request } = await executeMethod(moviesRouter.routes.request, { ...caller(f), ...services }, { tmdbId:fixtureMovie.tmdbId });
+      return { services, failed, alternate, items:["movie:" + request.targetId], root:f.contentRoot,
+        bytes:[Buffer.from("synthetic movie bytes backup")] };
+    }
+    case "TV pack": {
+      const root = settings.tv.managedRoot = join(f.root, "tv");
+      settings.tv.plexViewPath = "/fixture/tv";
+      repo.updateSettings(settings);
+      const catalog = fixtureTvCatalog();
+      const entry = catalog.entry();
+      entry.episodes = entry.episodes.filter(ep => ["tvdb:7001","tvdb:7002"].includes(ep.key)).map(ep => ({ ...ep, airDate:"2020-01-01" }));
+      catalog.setEntry(entry);
+      const keys = entry.episodes.map(ep => ep.key);
+      const tv = fixtureServices(root);
+      const failed = tv.addRelease("stalled", keys, { stalled:true }).infoHash!;
+      const bytes = keys.map(key => Buffer.from("backup episode " + key));
+      const alternate = tv.addPack("backup", keys, { bytes }).infoHash;
+      const { request } = await executeMethod(createTvRouter(catalog).routes.request, caller(f), { tmdbId:70, seasonNumbers:[1] });
+      const items = repo.tv.wantedEpisodeIds(request.requestId).map(id => "tv:" + request.targetId + ":" + id);
+      expect(items).toHaveLength(2);
+      return { services:{ tvServices:tv.services }, failed, alternate, items, root:join(root,"objects"), bytes };
+    }
+    case "synthetic album": {
+      const disc = albumClients(f.root);
+      const first = offer("stalled");
+      first.release.externalId = "original";
+      first.release.provider = "other";
+      disc.services.discover = async () => [first, offer("original")];
+      const services = { itemServices:disc.services };
+      await executeMethod(itemsRouter.routes.request, { ...caller(f), ...services }, album);
+      return { services, failed:"stalled", alternate:"original", items:itemIds, root:f.root,
+        bytes:itemIds.map(() => Buffer.alloc(disc.disc("original").sizeBytes,"original")) };
+    }
+    case "book": {
+      settings.libraryRoot = join(f.root,"books");
+      settings.agents.apiKey = "fixture";
+      repo.updateSettings(settings);
+      const bookId = repo.catalog.createBook({ title:"Piranesi", author:"Susanna Clarke", addedByUserId:f.user.id }).id;
+      const contents: Record<string, Record<string, Buffer>> = {};
+      const now = new Date().toISOString();
+      repo.releaseInbox.ensureFeed("books","Fixture","ebook",now);
+      const offers = ["first","backup"].map((guid,i) => {
+        const name = guid + ".pdf";
+        const bytes = Buffer.from("%PDF-1.4\nPiranesi " + guid);
+        const torrentBytes = bookTorrentMetainfo(name, bytes);
+        const infoHash = infoHashFromTorrentBytes(torrentBytes);
+        contents[infoHash] = { [name]:bytes };
+        const source = { provider:"Fixture", providerGuid:guid, url:"https://fixture.invalid/" + guid, infoHash };
+        repo.registrationCache.put({ ...source, key:torrentCacheKeyFor(source), torrentBytes });
+        const offer = { ...source, guid, title:"Piranesi Susanna Clarke English " + guid + " PDF",
+          mediaType:"ebook" as const, sizeBytes:bytes.length, seeders:5-i, leechers:0, raw:{} };
+        return { infoHash, bytes, ids:repo.releaseInbox.ingest("books",[offer],now) };
+      });
+      const services = { bookTorrentClient:new FakeBookTorrentClient(settings.libraryRoot,{ contents, completeAfterPolls:1 }),
+        modelProvider:model([{ selections:[{ parts:[0] },{ parts:[1] }], confidence:1, reason:"Complete editions" },
+          { selectedIndices:[0], confidence:1, reason:"Complete PDF" }]).provider };
+      repo.createJob({ type:"acquire", bookId, payload:{ bookId, media:["ebook"], feedCandidateIds:offers.flatMap(o => o.ids) } });
+      return { services, failed:offers[0]!.infoHash, alternate:offers[1]!.infoHash, items:["ebook:"+bookId],
+        root:settings.libraryRoot, bytes:[offers[1]!.bytes] };
+    }
+  }
+}
 
 function caller(f: Host) {
   const token = hashSessionToken("journey");

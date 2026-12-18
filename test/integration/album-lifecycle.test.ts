@@ -1214,6 +1214,10 @@ test.each(["fresh","converted"] as const)("an upgrade resumes its ranked choices
     .toEqual([["release:equal","not-improved",0],["release:inferior","not-improved",1]]);
   interrupt = false;
   const resumed = f.restart();
+  const decisionOwner = JSON.parse(resumed.repo.getJob(upgrade)!.payload_json!).id;
+  const history = resumed.repo.candidateHistory(upgrade,decisionOwner);
+  expect(history.entries.map(entry => entry.key)).toEqual(["release:equal","release:inferior"]);
+  expect(history.checkpoint).toMatchObject({key:"release:inferior",position:1,part:0,transferId:"transfer:inferior"});
   await resumed.run(upgrade);
   expect(new Set(keys).size).toBe(2);
   expect(f.registrations).toEqual(["original","inferior","remaster"]);

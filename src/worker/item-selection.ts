@@ -1,7 +1,7 @@
 import { rankingId, rankings } from "../media/ranking";
 import type { BooksRepo } from "../repo";
-import { CandidateHistory, rankedGroups } from "@podible/engine/choices";
-import { RejectedRelease, rejectionReasons } from "@podible/engine/acquisition";
+import { type CandidateHistory, rankedGroups } from "@podible/engine/choices";
+import { type RejectedRelease, rejectionReasons } from "@podible/engine/acquisition";
 import { selectionCheckpoint, selectionReceipt } from "./selection";
 import { z } from "zod";
 import { resolveReleaseIndexes } from "@podible/engine/rules";
@@ -23,19 +23,20 @@ const rejection = z.strictObject({
   choiceId:z.string(), part:z.number().int().nonnegative(),
   reason:z.enum(rejectionReasons), action:z.enum(["next","stop"]),
 });
-export type ItemRejection = z.infer<typeof rejection>;
 const plans = rankings(releaseChoice,z.strictObject({baseline,choiceId:z.string().optional(),rejection:rejection.optional()}));
 
-export function saveItemPlan(repo:BooksRepo, acquisitionId:string, plan:Plan, rejected?:ItemRejection) {
+export function saveItemPlan(repo:BooksRepo, acquisitionId:string, plan:Plan, failure?:{
+  offer:RejectedRelease; action:"next"|"stop"; choiceId:string; part:number;
+}) {
+  const rejected = failure && {choiceId:failure.choiceId,part:failure.part,reason:failure.offer.reason,action:failure.action};
   const {history,baseline,position,attempts} = plan;
   const checkpoint = selectionCheckpoint(history,baseline);
   const id = plans.save(repo.rankings,{acquisitionId,baseline:checkpoint.baseline,first:0,position,attempts,
     context:{baseline,choiceId:rejected ? undefined : plan.ordered?.id,rejection:rejected}});
   const member = attempts[position]!.parts[rejected?.part ?? 0]!;
-  const choice = selectionReceipt(checkpoint.baseline,position,member.release.id,id,id);
-  if (!rejected) history.select(choice);
-  const {key,...row} = choice;
-  repo.itemJobs.store.decision(acquisitionId,{...row,releaseId:key,transferId:member.transfer.id,...rejected});
+  const choice = {...selectionReceipt(checkpoint.baseline,position,member.release.id,id,id),transferId:member.transfer.id};
+  if (failure) history.record(failure.offer,failure.action,{...choice,choiceId:failure.choiceId,part:failure.part});
+  else history.select(choice);
   return {v:3,rankingId:id};
 }
 
@@ -53,8 +54,9 @@ type Checkpoint = {stage:string; state_json:string|null};
 
 export async function selectionPlan(repo: BooksRepo, jobs: ItemJobs, command: ItemCommand, scope: ItemScope, family: ItemFamily,
   services: ItemServices, claim: Checkpoint, jobId:number): Promise<Plan> {
-  if (claim.stage !== "discover" || claim.state_json !== null || jobs.store.lastDecision(command.id))
-    return restorePlan(repo,jobs,command,scope,claim,jobId);
+  const history = repo.candidateHistory(jobId,command.id);
+  if (claim.stage !== "discover" || claim.state_json !== null || history.checkpoint || history.entries.length)
+    return restorePlan(repo,jobs,command,scope,claim,jobId,history);
   const offers = selection.array().parse(await services.discover(scope));
   const claimed = new Set<number>();
   const listings = offers.map(({release}) => Object.freeze(release));
@@ -65,18 +67,17 @@ export async function selectionPlan(repo: BooksRepo, jobs: ItemJobs, command: It
   });
   const attempts = rankedGroups(ranked, ({parts}) => parts.map(({release,transfer}) =>
     ({key:release.id,id:transfer.id,transfer:JSON.stringify([transfer.clientId,transfer.nativeId.toLowerCase()])})));
-  return { history:new CandidateHistory([]), baseline:incumbents(scope), attempts, position:0 };
+  return { history, baseline:incumbents(scope), attempts, position:0 };
 }
 
 export function restorePlan(repo: BooksRepo, jobs: ItemJobs, command: ItemCommand, scope: ItemScope, claim: Checkpoint,
-  jobId:number): Plan {
-  const row = jobs.store.lastDecision(command.id);
+  jobId:number, history = repo.candidateHistory(jobId,command.id)): Plan {
+  const last = history.checkpoint;
   const discovering = claim.stage === "discover";
   const ref = reference.safeParse(JSON.parse(claim.state_json ?? "null")).data;
-  if (!row || !ref || row.event !== (discovering ? "candidate-rejected" : "candidate-selected"))
+  if (!last || !ref || discovering !== !!history.find(last.key))
     throw new Error("Mismatched selection checkpoint");
   const {rankingId:id,part} = ref;
-  const last = JSON.parse(row.reference);
   const {context,current,attempts,position,first,baseline:rules} = plans.read(repo.rankings,id,command.id,
     {position:last.position,baseline:last.baseline});
   const {parts} = current;
@@ -87,15 +88,12 @@ export function restorePlan(repo: BooksRepo, jobs: ItemJobs, command: ItemComman
   if (first || !member || !parts[part ?? 0] || discovering !== !!rejected ||
       context.choiceId !== group?.id ||
       (rejected && (part !== undefined || rejected.choiceId !== ordered.id)) ||
-      last.releaseId !== member.release.id || last.transferId !== member.transfer.id ||
+      last.key !== member.release.id || last.transferId !== member.transfer.id ||
       last.position !== position || last.rankingId !== id ||
-      (["choiceId","reason","action","part"] as const).some(key => last[key] !== rejected?.[key]))
+      last.choiceId !== rejected?.choiceId || last.part !== rejected?.part || history.find(last.key)?.reason !== rejected?.reason)
     throw new Error("Mismatched selection checkpoint");
 
   // The receipt names the deciding member, not necessarily the group head.
-  const history = new CandidateHistory(rejected ? [{
-    offer:new RejectedRelease(rejected.reason,last.releaseId),action:rejected.action,
-  }] : [],{...last,key:last.releaseId});
   const checkpoint = selectionCheckpoint(history,context.baseline);
   const firstAttempt = position + Number(discovering);
   if (rules !== checkpoint.baseline || checkpoint.restoreChoice(firstAttempt,() => id,discovering) !== id)

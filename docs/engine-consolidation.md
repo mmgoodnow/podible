@@ -104,6 +104,9 @@ Check the ledger against the diff and the independent review.
 | Numeric torrent table plus trigger deleting the corresponding transfer | One transfer row contains registration, location, observation and authority. Only the issued ID counter survives deletion. | `5249d53c` |
 | Cancellation disguised as a book failure and progress inferred from enrollment | Explicit cancellation and progress based on confirmed observations | `24fd1182` |
 | Timer-only seed admission | Subscribe to the exact transfer before reading the client. The old checkpoint is still readable until rollout. | `65c7d123` (partial) |
+| Two retirement dispatch state machines | One engine dispatches and reconciles record-only removal. Candidate discovery still differs. | `b087a180` |
+| Disc seed fixture accepted file IDs alone | The real metadata parser and layout planner now run before registration. Registration interfaces still differ. | `b087a180` (partial) |
+| Independent stall replacement decisions | Shared attempt budget, disjoint transfer and coverage checks. Discovery of alternatives still differs. | `b1e83562` (partial) |
 
 At `4e092b3`, all 22 architecture checks and all 51 behavior requirements
 passed together for the first time. The app still had 83,535 lines (+114).
@@ -168,6 +171,12 @@ table and its delete trigger are progress on ownership, not a substantial
 reduction in size. The isolated upgrade from revision 38 to 45 compared
 registrations both ways, preserved the ID sequence and both TV references,
 reopened the worker, and restored the old database on the original image.
+
+At `b1e83562`, 83,316 app lines remained, down 105 from baseline.
+The local recovery journeys exercise a stalled transfer and worker restart,
+then lose the reply to the replacement add and restart again. They check
+the published bytes and their transfer of origin, and require exactly one
+add for each offer. The external clients are substitutes, not Cyprus.
 
 ## Production evidence required after rollout
 
