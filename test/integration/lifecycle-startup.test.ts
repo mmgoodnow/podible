@@ -74,7 +74,13 @@ test.each([5, 20, 30, 31, 32, 33, 34, revision + 1])("rejects revision %i before
 test.each(["lifecycle_file_sources","lifecycle_version_transfers","lifecycle_version_releases"])("the revision marker cannot conceal a missing part column on %s", table => {
   using f = fixture();
   using db = openDatabase(f.file);
-  db.exec(`ALTER TABLE ${table} RENAME COLUMN part TO lost_part`);
+  // Some SQLite builds reject the rename while a view joins USING(part).
+  // Preserve the original view and damage only the underlying column.
+  const view = db.query<{sql:string},[]>("SELECT sql FROM sqlite_schema WHERE type='view' AND name='lifecycle_transfer_files'").get()!;
+  db.exec(`DROP VIEW lifecycle_transfer_files;
+    ALTER TABLE ${table} RENAME COLUMN part TO lost_part;
+    ${view.sql}`);
+  expect(db.query("SELECT name FROM pragma_table_info(?) WHERE name='part'").get(table)).toBeNull();
   expect(()=>initializeApplication(db)).toThrow("Incomplete lifecycle installation");
 });
 
