@@ -609,7 +609,7 @@ test("movie restart consumes an absent add rejected for capacity before searchin
     client.inspect = async ref => { observed.push(ref.nativeId); throw new TorrentNotFoundError(); };
     services.search = async () => { throw new Error("Interrupted fallback search"); };
     const disk = await fs.statfs(s.root, { bigint: true });
-    const space = spyOn(fs, "statfs").mockResolvedValue({ ...disk, bavail: 0n });
+    const space = spyOn(fs, "statfs").mockResolvedValue({ ...disk, blocks:1n, bavail: 0n });
     try {
       s.db.exec(`CREATE TEMP TRIGGER fail_clear BEFORE UPDATE OF decision_json ON movie_attempt_keys
         WHEN OLD.decision_json -> '$.adding' IS NOT NULL AND NEW.decision_json -> '$.adding' IS NULL

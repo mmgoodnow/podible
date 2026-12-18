@@ -1,10 +1,53 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import { promises as fs } from "node:fs";
 import { rename } from "node:fs/promises";
 import { join } from "node:path";
 import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { movieLibrary } from "../fixtures/movie-library";
+
+test("full storage before and after torrent admission preserves the same selected release", async () => {
+  const s = await movieLibrary();
+  try {
+    const only = s.fixture.addOffer("only",1920);
+    const acquisition = s.enqueue();
+    const run = s.repo.getJobExecution(acquisition.job_id!)!.run_id;
+    const {client} = s.fixture.services;
+    const add = client.ensureAdded;
+    let calls = 0;
+    client.ensureAdded = async input => {
+      calls++;
+      await add(input);
+      throw Object.assign(new Error("Cannot save response"),{code:"ENOSPC"});
+    };
+    const turn = async () => {
+      using db = openDatabase(join(s.root,"app.sqlite"));
+      const repo = new BooksRepo(db);
+      db.run("UPDATE operations SET due_ms=0 WHERE id=?",[run]);
+      expect(await operationDispatcher({...s.context,repo,getSettings:()=>repo.getSettings()})()).toBe(true);
+      expect(repo.operations.get(run)?.failures).toBe(0);
+      expect(db.query("SELECT * FROM lifecycle_events WHERE event='candidate-rejected'").all()).toEqual([]);
+    };
+    const volume = await fs.statfs(s.root,{bigint:true});
+    const full = spyOn(fs,"statfs").mockResolvedValue({...volume,bavail:0n});
+    try {
+      await turn();
+      await turn();
+      expect(s.repo.operations.get(run)?.status).toBe("waiting");
+      expect(calls).toBe(0);
+    } finally { full.mockRestore(); }
+    await turn();
+    expect(calls).toBe(1);
+    expect(s.repo.operations.get(run)?.status).toBe("waiting");
+    expect(s.fixture.downloads.has(only.infoHash!)).toBe(true);
+    await turn();
+    await turn();
+    expect(calls).toBe(1);
+    expect(s.fixture.stats.searches).toBe(1);
+    expect(s.repo.movies.target(s.request.targetId)?.active_version_id).toBeGreaterThan(0);
+  } finally { await s.close(); }
+});
 
 test("a missed wake during a move survives storage pressure, verification and worker restarts", async () => {
   const s = await movieLibrary();

@@ -312,7 +312,9 @@
       "integration/movie-acquisition.test.ts#a capacity rejection before restart leaves the movie blocked, not waiting for a new release",
       "integration/movie-acquisition.test.ts#partial provider deferrals survive replay and do not consume acquisition attempts or become no-results"
     ],
-    "proof": []
+    "proof": [
+      "acceptance/observation.test.ts#full storage before and after torrent admission preserves the same selected release"
+    ]
   },
   {
     "id": "T06",

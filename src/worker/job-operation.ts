@@ -6,6 +6,7 @@ import type { JobRow } from "../app-types";
 import { jobOperationInput, operationId } from "../db/operation-jobs";
 import type { Claim, Transition } from "../db/operations";
 import { LostLease } from "../runtime/lease";
+import { storagePressure } from "../media/download-capacity";
 
 type Handler = (scoped: BooksRepo, job: JobRow, active: () => void) =>
   Promise<Transition | "parked" | (() => Transition)>;
@@ -83,6 +84,17 @@ export async function runJobOperation(repo: BooksRepo, claim: JobClaim, reason: 
   } catch (error) {
     if (controller.signal.aborted) throw lost;
     if (error instanceof LostLease) throw error;
+    if (storagePressure(error)) {
+      // A registration may have been pinned since the initial claim. Keep
+      // the latest checkpoint so the next turn reconciles that exact add.
+      ops.advance(claim, () => {
+        assertOwned();
+        const current = ops.get(claim.id)!;
+        return { to:"waiting",stage:current.stage,deadline:Date.now()+60_000,
+          state:current.state_json === null ? undefined : JSON.parse(current.state_json) };
+      });
+      return;
+    }
     const code = error instanceof StepDeadlineError ? "operation-stalled"
       : typeof reason === "string" ? operationFailure(error, reason) : reason(error);
     const status = ops.advance(claim, () => {
