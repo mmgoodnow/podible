@@ -1,10 +1,11 @@
+import { createHash } from "node:crypto";
 import { videoMembers } from "../db/lifecycle/video-members";
 import { publicationSql } from "../db/lifecycle/publication-reads";
 import { requestReads } from "../db/lifecycle/request-reads";
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import type { JobRow } from "../app-types";
 import { immediateTransaction } from "../db-transaction";
-import { screenIssueAssessmentSchema, screenIssueEvidenceSchema, type CreateScreenIssue, type ListScreenIssues,
+import { issueCopy, screenIssueAssessmentSchema, screenIssueEvidenceSchema, type CreateScreenIssue, type ListScreenIssues,
   type ScreenIssue, type ScreenIssueAssessment, type ScreenIssueFinding, type ScreenIssueInboxPage, type ScreenIssuePage } from "./contracts";
 
 type SubjectRow = { id: number; title: string; visible: 0 | 1 };
@@ -13,8 +14,15 @@ type ReportRow = {
   title: string; episodeTitle: string | null; category: ScreenIssue["category"];
   description: string; finding: ScreenIssueFinding; createdAt: string;
   assessmentJson?: string | null;
+  copyJson: string | null;
 };
 const assessmentPrefix = "screen-issue-assessment:v1:";
+const copyPrefix = "screen-issue-copy:v1:";
+
+function reference(media:"movie"|"tv",versionId:number,label:string) {
+  const key=createHash("sha256").update(media+":"+versionId).digest("hex").slice(0,32);
+  return {versionId,key,label:label+" #"+key.slice(0,6)};
+}
 
 function publishedMovie() {
   return "t.active_version_id IS NOT NULL";
@@ -31,12 +39,29 @@ function view(row: ReportRow): ScreenIssue {
     id: row.id, subject: row.entryId === null ? { media: "movie", tmdbId: row.tmdbId! }
       : { media: "tv", entryId: row.entryId, ...(row.episodeId === null ? {} : { episodeId: row.episodeId }) },
     title: row.title, episodeTitle: row.episodeTitle, category: row.category, description: row.description,
+    ...(row.copyJson && {copy:issueCopy.parse(JSON.parse(row.copyJson))}),
     status: "open", createdAt: row.createdAt, triage: { finding: row.finding, checkedAt: row.createdAt },
   };
 }
 
 export class ScreenIssuesRepo {
   constructor(private readonly db: Database, private readonly beforeWrite: () => void) {}
+
+  private copies(subject: CreateScreenIssue["subject"]) {
+    const {movies,episodes}=publicationSql();
+    if (subject.media==="movie") {
+      return this.db.query<{versionId:number;height:number|null;cut:string|null},[number]>(`
+        SELECT DISTINCT v.id AS versionId,json_extract(v.facts_json,'$.height') AS height,
+          json_extract(v.facts_json,'$.cut') AS cut
+        FROM ${movies} t JOIN movies m ON m.id=t.movie_id JOIN movie_version_keys v ON v.id=t.active_version_id
+        WHERE m.tmdb_id=? ORDER BY versionId`).all(subject.tmdbId)
+        .map(({versionId,height,cut})=>reference("movie",versionId,[height && height+"p",cut].filter(Boolean).join(" ") || "Copy"));
+    }
+    if (!subject.episodeId) return [];
+    return this.db.query<{versionId:number},[number,number]>(`
+      SELECT DISTINCT version_id AS versionId FROM ${episodes} WHERE entry_id=? AND episode_id=? ORDER BY versionId`)
+      .all(subject.entryId,subject.episodeId).map(({versionId})=>reference("tv",versionId,"Copy"));
+  }
 
   create(userId: number, input: CreateScreenIssue, enqueueDiagnosis: (reportId: number) => JobRow): ScreenIssue | null {
     return immediateTransaction(this.db, this.beforeWrite, () => {
@@ -54,6 +79,10 @@ export class ScreenIssuesRepo {
       ).get(title.id, episodeId);
       if (episodeId !== null && !episode) return null;
 
+      const copies=this.copies(subject);
+      const copy=input.copyKey===undefined ? copies[0] : copies.find(c=>c.key===input.copyKey);
+      if (input.copyKey===undefined ? copies.length>1 : !copy) return null;
+
       const finding = this.triage(userId, subject.media, title.id, episodeId, history);
       const createdAt = new Date().toISOString();
       const { id } = this.db.query<{ id: number }, SQLQueryBindings[]>(`
@@ -61,8 +90,10 @@ export class ScreenIssuesRepo {
         VALUES(?,?,?,?,?,?,?,?,?,?) RETURNING id`
       ).get(userId, subject.media === "movie" ? title.id : null, subject.media === "tv" ? title.id : null,
         episodeId, title.title, episode?.title ?? null, category, description, finding, createdAt)!;
+      if (copy) this.db.query("INSERT INTO app_state(key,value_json,updated_at) VALUES(?,?,?)")
+        .run(copyPrefix+id,JSON.stringify(copy),createdAt);
       enqueueDiagnosis(id);
-      return { id, subject, title: title.title, episodeTitle: episode?.title ?? null, category, description,
+      return { id, subject, ...(copy && {copy:issueCopy.parse(copy)}), title: title.title, episodeTitle: episode?.title ?? null, category, description,
         status: "open", createdAt, triage: { finding, checkedAt: createdAt } };
     });
   }
@@ -75,7 +106,8 @@ export class ScreenIssuesRepo {
       bindings.push(title.media === "movie" ? title.tmdbId : title.entryId);
     }
     const { rows, nextBeforeId } = this.page(filters, bindings, beforeId, limit, false);
-    return { reports: rows.map(view), nextBeforeId };
+    const copies=title ? this.copies(title) : [];
+    return { reports: rows.map(view), nextBeforeId, ...(copies.length && {copies:copies.map(c=>issueCopy.parse(c))}) };
   }
 
   inbox({ beforeId, limit }: Omit<ListScreenIssues, "title">): ScreenIssueInboxPage {
@@ -88,9 +120,11 @@ export class ScreenIssuesRepo {
     const where = filters.length ? ` WHERE ${filters.join(" AND ")}` : "";
     const rows = this.db.query<ReportRow, SQLQueryBindings[]>(`
       SELECT i.id,m.tmdb_id AS tmdbId,i.tv_entry_id AS entryId,i.tv_episode_id AS episodeId,
+        c.value_json AS copyJson,
         i.title,i.episode_title AS episodeTitle,i.category,i.description,i.triage_finding AS finding,i.created_at AS createdAt
         ${inbox ? ",s.value_json AS assessmentJson" : ""}
       FROM screen_issues i LEFT JOIN movies m ON m.id=i.movie_id
+      LEFT JOIN app_state c ON c.key='${copyPrefix}' || i.id
       ${inbox ? `LEFT JOIN app_state s ON s.key='${assessmentPrefix}' || i.id` : ""}
       ${where} ORDER BY i.id DESC LIMIT ?`)
       .all(...bindings, limit + 1);

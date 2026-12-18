@@ -173,6 +173,15 @@ export function evaluateVideoQuality(
   };
 }
 
+type Rating = Pick<QualityEvaluation, "tier" | "preferenceScore">;
+
+export function compareVideoQuality(from: Rating, to: Rating, minimumGain: number) {
+  if (from.tier === null || to.tier === null) return "unknown";
+  if (to.tier !== from.tier) return to.tier > from.tier ? "better" : "worse";
+  const gain = to.preferenceScore - from.preferenceScore;
+  return gain < 0 ? "worse" : gain >= minimumGain ? "better" : "equal";
+}
+
 export function assessVideoUpgrade(
   policy: VideoQualityPolicy,
   current: VideoFacts,
@@ -181,15 +190,19 @@ export function assessVideoUpgrade(
   const from = evaluateVideoQuality(policy, current);
   const to = evaluateVideoQuality(policy, candidate);
   const tierGain = to.tier !== null && from.tier !== null ? to.tier - from.tier : 0;
-  const preferenceGain = to.preferenceScore - from.preferenceScore;
+  // A demonstrated policy violation warrants replacement; missing evidence does not.
+  const improvement = from.eligibility === "ineligible" ? "better" :
+    from.eligibility === "needs-verification" ? "unknown" :
+    compareVideoQuality(from, to, policy.minimumPreferenceGain);
   const { upgrade } = assessCompatibleUpgrade({
     compatible: to.eligibility === "eligible", verified: to.eligibility === "eligible",
-    improvement: from.eligibility !== "eligible" || tierGain > 0 ||
-      (tierGain === 0 && preferenceGain >= policy.minimumPreferenceGain) ? "better" : tierGain < 0 ? "worse" : "equal",
+    improvement,
   });
   if (to.eligibility !== "eligible")
     return { upgrade: false, reason: to.eligibility, from, to };
-  if (from.eligibility !== "eligible")
+  if (improvement === "unknown")
+    return { upgrade: false, reason: "unverified current quality", from, to };
+  if (from.eligibility === "ineligible")
     return { upgrade, reason: "replace noncompliant version", from, to };
   if (tierGain > 0)
     return { upgrade, reason: "higher quality tier", from, to };

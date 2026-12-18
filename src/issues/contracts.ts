@@ -11,16 +11,19 @@ const finding = z.enum(["content-loss-recorded", "publication-recorded", "no-pub
 export const MAX_SCREEN_ISSUE_DESCRIPTION = 1000;
 const description = z.string().max(MAX_SCREEN_ISSUE_DESCRIPTION).trim().min(1)
   .refine(value => !/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/.test(value), "Description contains unsupported control characters");
-export const createScreenIssueSchema = z.strictObject({ subject, category, description });
+const copyKey = z.string().regex(/^[a-f0-9]{32}$/);
+export const issueCopy = z.object({key:copyKey, label:z.string()});
+export const createScreenIssueSchema = z.strictObject({ subject, category, description, copyKey:copyKey.optional() });
 const page = { beforeId: id.optional(), limit: z.number().int().min(1).max(50).default(20) };
-export const listScreenIssuesSchema = z.strictObject({ ...page, title: screenIssueTitleSchema.optional() });
+export const listScreenIssuesSchema = z.strictObject({ ...page, title: subject.optional() });
 export const screenIssueInboxSchema = z.strictObject(page);
 export const screenIssueSchema = z.object({
   id, subject, title: z.string(), episodeTitle: z.string().nullable(), category, description,
+  copy: issueCopy.optional(),
   status: z.literal("open"), createdAt: z.iso.datetime(),
   triage: z.object({ finding, checkedAt: z.iso.datetime() }),
 });
-export const screenIssuePageSchema = z.object({ reports: z.array(screenIssueSchema), nextBeforeId: id.nullable() });
+export const screenIssuePageSchema = z.object({ reports: z.array(screenIssueSchema), nextBeforeId: id.nullable(), copies:z.array(issueCopy).optional() });
 
 export const screenIssueEvidenceSchema = z.strictObject({
   scope: z.enum(["movie", "tv-show", "tv-episode"]),

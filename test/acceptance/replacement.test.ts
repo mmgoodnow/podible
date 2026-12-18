@@ -2,6 +2,60 @@ import { expect, test } from "bun:test";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { movieLibrary } from "../fixtures/movie-library";
+import { fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
+import { defaultVideoQualityPolicy, assessVideoUpgrade } from "@podible/video/quality";
+import { diagnoseScreenIssue } from "../../src/issues/diagnosis";
+import { queueScreenIssueDiagnosis } from "../../src/issues/diagnosis-job";
+import { reportConfirmedReleaseNuke } from "../../src/media/release-health";
+import { randomUUID } from "node:crypto";
+
+test("diagnosis leaves the reported copy alone; only confirmation permits an equal replacement",async()=>{
+  const s=await movieLibrary();
+  try {
+    const {repo,fixture,user,request:{targetId}}=s;
+    const admin=repo.identity.upsertUser({provider:"local",providerUserId:"admin",username:"admin",isAdmin:true});
+    const tick=operationDispatcher(s.context);
+    const first=fixture.addOffer("original",1920);
+    s.enqueue();
+    await tick();
+    repo.operations.signalTransfers("torrent:"+first.infoHash);
+    await tick();
+    const selected=()=>repo.movies.target(targetId)!.active_version_id;
+    const original=selected();
+    const source=repo.movies.downloads(targetId)[0]!;
+    const subject={media:"movie" as const,tmdbId:fixtureMovie.tmdbId};
+    const copies=()=>repo.screenIssues.listMine(user.id,{title:subject,limit:10}).copies!;
+    const copy=copies()[0]!;
+    expect(copy.label).toContain("1080p");
+    const file=()=>repo.screenIssues.create(user.id,{subject,copyKey:copy.key,category:"wrong-content",description:"Wrong ending"},
+      id=>queueScreenIssueDiagnosis(repo,id));
+    const report=file()!;
+    expect(await diagnoseScreenIssue(repo,report.id,async()=>({focus:"identity-unverified"}))).toMatchObject({status:"assessed"});
+    await tick();
+    expect(selected()).toBe(original);
+    expect(repo.releaseHealth.evidence(source.id)).toBeNull();
+    expect(repo.listJobsByType("movie_acquire")).toHaveLength(1);
+    const second=fixture.addOffer("replacement",1920);
+    expect(assessVideoUpgrade(defaultVideoQualityPolicy,{...fixtureFacts(),width:null,height:null},fixtureFacts(1920)).upgrade).toBe(false);
+    s.enqueue("upgrade");
+    await tick();
+    expect(fixture.stats.snatches).toBe(1);
+    const command={reportId:randomUUID(),sourceTorrentId:source.id,reason:"Wrong ending confirmed by operator"};
+    reportConfirmedReleaseNuke(repo,command,admin.id);
+    await tick();
+    repo.operations.signalTransfers("torrent:"+second.infoHash);
+    await tick();
+    const repaired=selected();
+    expect(repaired).toBeGreaterThan(original!);
+    expect(fixture.stats.snatches).toBe(2);
+    expect(copies()[0]?.key).not.toBe(copy.key);
+    expect(file()).toBeNull();
+    expect(repo.screenIssues.inbox({limit:10}).reports[0]?.copy).toEqual(copy);
+    expect(reportConfirmedReleaseNuke(repo,command,admin.id).idempotent).toBe(true);
+    expect(selected()).toBe(repaired);
+    expect(repo.releaseHealth.currentMovieNuke(targetId)).toBeNull();
+  } finally {await s.close();}
+});
 
 test("a choice changed during metadata retrieval cannot start the previously reviewed download",async()=>{
   const s=await movieLibrary();

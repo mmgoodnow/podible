@@ -23,7 +23,12 @@ export function ScreenIssuePanel({ title, episodeGroups = [] }: { title: ScreenI
   const [category, setCategory] = useState<ScreenIssueCategory>("playback");
   const [episode, setEpisode] = useState("");
   const [beforeId, setBeforeId] = useState<number>();
-  const history = useQuery(trpc.issues.listMine.queryOptions({ title, beforeId }, { enabled: open }));
+  const subject = title.media === "tv" && episode ? { ...title, episodeId: Number(episode) } : title;
+  const history = useQuery(trpc.issues.listMine.queryOptions({ title:subject, beforeId }, {
+    enabled: open, refetchOnWindowFocus:false, refetchOnReconnect:false,
+  }));
+  const copies = history.data?.copies ?? [];
+  const [choice,setChoice] = useState("");
   const submit = useMutation(trpc.issues.create.mutationOptions({ onSuccess: () => {
     setDescription("");
     setBeforeId(undefined);
@@ -40,8 +45,8 @@ export function ScreenIssuePanel({ title, episodeGroups = [] }: { title: ScreenI
         <form onSubmit={event => {
           event.preventDefault();
           if (!description.trim() || submit.isPending) return;
-          const subject = title.media === "tv" && episode ? { ...title, episodeId: Number(episode) } : title;
-          submit.mutate({ subject, category, description });
+          const copyKey = copies.length > 1 ? choice : copies[0]?.key;
+          submit.mutate({ subject, category, description, copyKey });
         }}>
           <fieldset disabled={submit.isPending}>
             <label>Issue type
@@ -60,16 +65,23 @@ export function ScreenIssuePanel({ title, episodeGroups = [] }: { title: ScreenI
                 </optgroup>)}
               </select>
             </label>}
+            {copies.length > 1 && <label>Which copy?
+              <select required value={choice} onChange={event=>setChoice(event.target.value)}>
+                <option value="">Choose a copy</option>
+                {copies.map(copy=><option key={copy.key} value={copy.key}>{copy.label}</option>)}
+              </select>
+            </label>}
             <label>Description
               <textarea required rows={4} maxLength={MAX_SCREEN_ISSUE_DESCRIPTION} value={description}
                 onChange={event => setDescription(event.target.value)} />
             </label>
             <small>{description.length} / {MAX_SCREEN_ISSUE_DESCRIPTION} characters. Do not include passwords or access tokens.</small>
-            <button type="submit" disabled={!description.trim()}>{submit.isPending ? "Sending..." : "Send report"}</button>
+            {copies.length === 1 && <small>Reporting {copies[0]!.label}</small>}
+            <button type="submit" disabled={!description.trim() || history.isFetching}>{submit.isPending ? "Sending..." : "Send report"}</button>
           </fieldset>
         </form>
         {submit.isError && <p role="alert" className="notice error">{submit.error.data?.code === "NOT_FOUND"
-          ? "Podible could not verify that title or episode for reporting. For TV, try reporting the whole show."
+          ? "This title or copy may have changed. Refresh and check which copy you watched."
           : "Could not save the report. Your description is still here."}</p>}
         {submit.isSuccess && <p role="status">Report #{submit.data.id} saved. No repair was attempted.</p>}
         <h3>Your reports for this title</h3>
@@ -78,6 +90,7 @@ export function ScreenIssuePanel({ title, episodeGroups = [] }: { title: ScreenI
           : history.data.reports.length ? <ul className="screen-issue-history">{history.data.reports.map(report => <li key={report.id}>
             <strong>#{report.id} {categories[report.category]}{report.episodeTitle ? `: ${report.episodeTitle}` : ""}</strong>
             <span>Open · <time dateTime={report.createdAt}>{new Date(report.createdAt).toLocaleString()}</time></span>
+            {report.copy && <small>{report.copy.label}</small>}
             <p className="screen-issue-description">{report.description}</p>
             <small>Initial check: {findings[report.triage.finding]} No repair was attempted.</small>
           </li>)}</ul> : <p>No reports filed.</p>}

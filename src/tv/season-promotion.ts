@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import { factsFromVideoProbe, videoProbeSchema } from "@podible/video/probe";
-import { evaluateVideoQuality, videoQualityPolicySchema, type VideoQualityPolicy } from "@podible/video/quality";
+import { compareVideoQuality, evaluateVideoQuality, videoQualityPolicySchema, type VideoQualityPolicy } from "@podible/video/quality";
 import { tvImportPlanSchema, type TvFileCandidate, type TvImportPlan } from "./agents";
 import { canonicalTvSeasons, type TvCatalog } from "./catalog";
 import { airedNumber, maxEpisodes } from "@podible/tv/episodes";
@@ -106,7 +106,11 @@ export async function matchesTvSeasonRoster(catalog: Pick<TvCatalog, "resolve">,
 }
 
 function nonRegressing(from: Quality | undefined, to: Quality | null) {
-  return !!from && !!to && (to.tier > from.tier || (to.tier === from.tier && to.preference >= from.preference));
+  if (!from || !to) return false;
+  // Consolidation into a complete pack is the gain; no episode may regress.
+  const score = (row: Quality) => ({tier: row.tier, preferenceScore: row.preference});
+  const change = compareVideoQuality(score(from), score(to), 1);
+  return change === "better" || change === "equal";
 }
 
 export function eligibleTvSeasonPlan(selection: TvSeasonSelection, plan: TvImportPlan, files: TvFileCandidate[], memberCount: number) {

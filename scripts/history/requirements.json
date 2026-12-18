@@ -246,13 +246,16 @@
     "id": "S06",
     "title": "Upgrade only when better",
     "requirement": "Replace a working copy only when the new one is clearly better under the current preferences. If the comparison is a tie or uncertain, keep what you have. A confirmed wrong copy can be replaced even if the replacement isn’t higher quality.",
-    "remaining": "Use a shared comparison path for ties, stale evidence and confirmed repairs.",
+    "remaining": "",
     "checks": [
       "integration/movie-acquisition.test.ts#movie acquisition publishes, upgrades without losing old bytes, and retains equal-quality versions",
       "integration/book-quality.test.ts#book upgrades require every semantic requirement; format preference cannot override uncertainty or equal quality",
       "integration/book-quality.test.ts#user-reported wrong-file repair can replace a held manual edition without equating it to the invalid original"
     ],
-    "proof": []
+    "proof": [
+      "acceptance/replacement.test.ts#diagnosis leaves the reported copy alone; only confirmation permits an equal replacement",
+      "acceptance/replacement.test.ts#concurrent upgrades join one publication and a manual choice cannot displace its winner"
+    ]
   },
   {
     "id": "S07",
@@ -272,13 +275,16 @@
     "id": "S08",
     "title": "Scope defect reports",
     "requirement": "A report should identify the exact copy and what went wrong. Don’t replace it on suspicion alone. If one part is confirmed bad, don’t reject unrelated parts or a newer copy that fixed the problem.",
-    "remaining": "File a report and verify diagnosis alone changes no copy, then confirm one bad contribution.",
+    "remaining": "",
     "checks": [
       "integration/decision-history.test.ts#wrong-file review follows the asset producer across jobs on the same acquisition",
       "integration/book-quality.test.ts#a manual part cannot promote an earlier defective contribution",
       "integration/book-quality.test.ts#defective earlier part reported during review prevents upgrade"
     ],
-    "proof": []
+    "proof": [
+      "acceptance/replacement.test.ts#diagnosis leaves the reported copy alone; only confirmation permits an equal replacement",
+      "acceptance/seeding.test.ts#restart reconciles a lost seed add before rejecting a newly confirmed bad release"
+    ]
   },
   {
     "id": "T01",

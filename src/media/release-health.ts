@@ -12,7 +12,8 @@ import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import type { ReleaseOffer } from "../media/offers";
 import { queueMovieAcquisition } from "../movies/service";
-import { evaluateVideoQuality, videoFactsSchema, videoQualityPolicySchema,
+import { assessCompatibleUpgrade } from "@podible/policy/quality";
+import { compareVideoQuality, evaluateVideoQuality, videoFactsSchema, videoQualityPolicySchema,
   type VideoFacts, type VideoQualityPolicy } from "@podible/video/quality";
 
 const id = z.number().int().positive().safe();
@@ -202,11 +203,11 @@ export function reportConfirmedReleaseNuke(repo: BooksRepo, raw: ConfirmedReleas
 export function assessConfirmedNukeReplacement(policy: VideoQualityPolicy, current: VideoFacts, candidate: VideoFacts) {
   const from = evaluateVideoQuality(policy, current), to = evaluateVideoQuality(policy, candidate);
   if (to.eligibility !== "eligible") return { allowed: false, reason: "Replacement does not satisfy identity/cut/language/quality policy" };
-  if (from.tier === null || to.tier === null || to.tier < from.tier)
-    return { allowed: false, reason: "Replacement would downgrade the current quality tier or its tier is unknown" };
-  if (to.tier === from.tier && to.preferenceScore < from.preferenceScore)
-    return { allowed: false, reason: "Replacement would downgrade same-tier quality preferences" };
-  return { allowed: true, reason: "Eligible non-downgrading replacement for a confirmed defective release" };
+  const result = assessCompatibleUpgrade({
+    compatible: true, verified: from.eligibility !== "needs-verification", confirmedDefect: true,
+    improvement: compareVideoQuality(from, to, policy.minimumPreferenceGain),
+  });
+  return { allowed: result.upgrade, reason: result.reason };
 }
 
 /** Publication gate: normal upgrades remain normal; equal-tier replacement needs current nuke evidence. */
