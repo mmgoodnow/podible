@@ -13,11 +13,6 @@ function reviewOf(review:Omit<z.infer<typeof decision>,"selections">,
   });
 }
 
-const remaining = reviewedBooks.extend({
-  v:z.literal(1), sourceJob:z.number().int().positive(), position:z.number().int().nonnegative(),
-  rules:z.string().length(64),
-}).strict();
-
 export function rankingDigest(plan: unknown, rules: string, backup: boolean) {
   return fingerprint([rules, backup, reviewedBooks.parse(plan)]);
 }
@@ -41,17 +36,10 @@ export function restoreBookRanking(repo:BooksRepo, sourceJob:number, id:string, 
 }
 
 export function readBookChoices(repo:BooksRepo, id:string, rules?:string) {
-  if (repo.rankings.has(id)) {
-    const plan = plans.read(repo.rankings,id);
-    const sourceJob = Number(plan.acquisitionId.slice("discovery:".length));
-    if (!Number.isSafeInteger(sourceJob) || sourceJob <= 0 || plan.acquisitionId !== "discovery:"+sourceJob)
-      throw new Error("Missing source of saved choices");
-    return { sourceJob, first:plan.position + 1, review:plan.baseline === rules && plan.remaining.length
-      ? reviewOf(plan.context.review,plan.remaining) : undefined };
-  }
-  // A transfer already running before shared rankings can still fail.
-  const next = remaining.parse(repo.rankings.read(id));
-  if (fingerprint(next) !== id) throw new Error("Mismatched book alternatives");
-  return { sourceJob:next.sourceJob, first:next.position + 1, review:rules === next.rules && next.decision.selections.length
-    ? reviewedBooks.parse(next) : undefined };
+  const plan = plans.read(repo.rankings,id);
+  const sourceJob = Number(plan.acquisitionId.slice("discovery:".length));
+  if (!Number.isSafeInteger(sourceJob) || sourceJob <= 0 || plan.acquisitionId !== "discovery:"+sourceJob)
+    throw new Error("Missing source of saved choices");
+  return { sourceJob, first:plan.position + 1, review:plan.baseline === rules && plan.remaining.length
+    ? reviewOf(plan.context.review,plan.remaining) : undefined };
 }

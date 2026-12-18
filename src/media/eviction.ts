@@ -1,7 +1,9 @@
 import { lstatSync, readFileSync, unlinkSync, readlinkSync as readFileLink, openSync, fsyncSync, closeSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import { evict, type EvictionOutcome, type Restoration } from "@podible/engine/eviction";
+import { evict, type EvictionOutcome, type RemovalSafety, type Restoration } from "@podible/engine/eviction";
+import type { JobRow } from "../app-types";
+import type { PhysicalFile } from "./retention-service";
 import { assertWorkerActive, type WorkerContext } from "../worker/context";
 import { ownsMaintenance } from "../worker/maintenance-operation";
 import { evictionFiles, originalProof } from "./eviction-files";
@@ -28,12 +30,15 @@ function removalReceipt(before: ReturnType<typeof measurement>, after: ReturnTyp
 }
 
 type Reservation = {
+  jobId: number;
   plan: { id: string; contentId: string; device: string; files: File[] };
   finishedAt: string | null;
   result: unknown;
 };
 type Fence = (effect: () => void) => void;
-type Policy = Pick<Parameters<typeof evictionFiles>[0], "directory" | "reclaimableAllocation" | "afterCheckpoint"> & {
+export type EvictionPolicy = Pick<Parameters<typeof evictionFiles>[0], "directory" | "reclaimableAllocation" | "afterCheckpoint"> & {
+  reservation: Reservation;
+  safety: RemovalSafety<PhysicalFile & {id:string}>;
   mount(): RecoveryMount;
   checkpoint: string;
   observeDisk?: typeof observeRetentionDisk;
@@ -41,12 +46,13 @@ type Policy = Pick<Parameters<typeof evictionFiles>[0], "directory" | "reclaimab
   checkProof?(file: File, sha256: string): void;
   assertCurrent(): void;
   removalFence: Fence;
-  supersedingRevision(): number | null;
+  intentRevision: number;
+  intent(): {desiredPresence:string; revision:number} | null | undefined;
+  demandChanged?(): boolean;
   retireView(fence: Fence, active: () => void): void | Promise<void>;
-  revalidate(file: File, proofs: ReadonlyMap<string, string>): Promise<void>;
   finish(absent: string[], receipt: ReturnType<typeof removalReceipt>): void;
   supersede(evidence: Restoration): void;
-  restoredIds(result: unknown): string[];
+  presentField: "present" | "verifiedPresentObjectIds" | "verifiedPresentFileIds";
   selectedEntries(): LibraryViewEntry[];
 };
 
@@ -86,7 +92,38 @@ export function videoMount(ctx: WorkerContext, root:string, view:"movies"|"tv") 
   };
 }
 
-export async function executeFileEviction(ctx: WorkerContext, reservation: Reservation, policy: Policy) {
+type Load = (id: string) => EvictionPolicy;
+type Pressure = {
+  sources: Record<string, Load>;
+  reserve(): Promise<void>;
+  afterCheckpoint?: EvictionPolicy["afterCheckpoint"];
+};
+
+// Explicit jobs require their own reservation. Pressure jobs may discover work
+// only before the first commit; finished rows also suppress a second selection.
+export async function executeFileEviction(ctx: WorkerContext, job: JobRow, explicit: Load, pressure?: Pressure): Promise<"done"> {
+  if (!ownsMaintenance(ctx)) throw new Error("Retention cleanup requires durable execution");
+  const {evictionId} = z.object({evictionId:z.string().uuid().optional()}).strict().parse(JSON.parse(job.payload_json ?? "{}"));
+  const pending = () => Object.entries(pressure?.sources ?? {}).flatMap(([namespace, load]) =>
+    ctx.repo.retention.removals.forJob(namespace, job.id).map(({id}) => ({id, load})));
+  if (!evictionId && !pressure) throw new Error("Missing retention execution intent");
+  let rows = evictionId ? [{id:evictionId, load:explicit}] : pending();
+  if (!rows.length && pressure) {
+    await pressure.reserve();
+    rows = pending();
+    if (rows.length) await pressure.afterCheckpoint?.("intent-committed");
+  }
+  for (const {id, load} of rows) {
+    const policy = load(id);
+    if (policy.reservation.jobId !== job.id || policy.reservation.plan.id !== id)
+      throw new Error("Unknown retention execution intent");
+    await executeReservation(ctx, policy);
+  }
+  return "done";
+}
+
+async function executeReservation(ctx: WorkerContext, policy: EvictionPolicy) {
+  const {reservation, safety} = policy;
   if (!ownsMaintenance(ctx)) throw new Error("Retention deletion requires durable execution");
   const { plan } = reservation;
   const { directory, afterCheckpoint, digest = retentionDigest } = policy;
@@ -106,7 +143,12 @@ export async function executeFileEviction(ctx: WorkerContext, reservation: Reser
     return current;
   };
   const active = () => { mount(); policy.assertCurrent(); };
-  const revision = () => { mount(); return policy.supersedingRevision(); };
+  const revision = () => {
+    mount();
+    const intent = policy.intent();
+    if (intent?.desiredPresence === "present" && intent.revision > policy.intentRevision) return intent.revision;
+    return policy.demandChanged?.() ? policy.intentRevision : null;
+  };
   const removeFence: Fence = effect => policy.removalFence(() => { mount(); effect(); });
   const restoreFence = (expected: number, effect: () => void) => ctx.repo.transaction(() => {
     if (revision() !== expected) throw new Error("Recovery demand changed");
@@ -144,7 +186,7 @@ export async function executeFileEviction(ctx: WorkerContext, reservation: Reser
     const { result } = reservation;
     if (!result || typeof result !== "object" || !("outcome" in result) || result.outcome !== "superseded")
       return reconcile("evicted");
-    const present = policy.restoredIds(result);
+    const present = z.array(z.string().uuid()).parse(Reflect.get(result, policy.presentField));
     const files = plan.files.filter(file => present.includes(file.id));
     if (files.length !== present.length) throw new Error("Invalid restoration membership");
     for (const file of files) {
@@ -167,12 +209,15 @@ export async function executeFileEviction(ctx: WorkerContext, reservation: Reser
       await policy.retireView(removeFence, active);
       await afterCheckpoint?.("view-retired");
     },
-    async revalidate(file) {
-      active();
-      await policy.revalidate(file, proofs);
-      await observe();
-      active();
+    safety: safety.kind === "exclusive" ? safety : {
+      ...safety,
+      seeds(members, file) {
+        const object = (member: File) => ({ ...member, linkCount: 1,
+          canonicalPath: path.join(contentRoot, member.relativePath), sha256: proofs.get(member.id)! });
+        return safety.seeds(members.map(object), object(file));
+      },
     },
+    async revalidate() { await observe(); },
     async finish(absent) {
       active();
       const after = await observe();

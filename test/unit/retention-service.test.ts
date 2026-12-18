@@ -12,6 +12,7 @@ import {
   RetentionService, allowRecovery, ensurePresentIntent,
   retentionResourceDetailSchema, type RetentionServiceAdapters,
 } from "../../src/media/retention-service";
+import { movieSeeds, observeIndependentSeeds } from "../../src/media/retention-seeds";
 import { createRetentionRouter } from "../../src/rpc/retention-router";
 import { executeMethod } from "../../src/rpc/framework";
 import type { RpcContext } from "../../src/rpc/shared";
@@ -376,6 +377,37 @@ describe("retention service conservative storage evidence", () => {
     expect(result.seeding.state).toBe("last-copy-or-unknown");
     expect(result.seeding.obligations[0]!.remainingSeedableCopies).toBeNull();
     expect(result.audit.eligible).toBe(false);
+  });
+
+  test("the right bytes in the wrong binding do not prove independent copies", async () => {
+    await using f = await fixture();
+    const seed = await bindSeed(f);
+    const stat = await fs.stat(f.objectPath, { bigint: true });
+    const other = randomUUID(), second = "b".repeat(40);
+    const directory = path.join(path.dirname(seed.seedDirectory), second);
+    await fs.mkdir(directory);
+    await fs.writeFile(path.join(directory, "movie.mkv"), Buffer.alloc(8192, 66));
+    const objects = [f.fileId, other].map((id, i) => ({
+      id, canonicalPath: f.objectPath, device: String(stat.dev), inode: String(stat.ino), sizeBytes: 8192,
+      allocatedBytes: Number(stat.blocks * 512n), linkCount: 1, ctimeNs: String(stat.ctimeNs), mtimeNs: String(stat.mtimeNs),
+      sha256: createHash("sha256").update(Buffer.alloc(8192, 65 + i)).digest("hex"),
+    }));
+    const downloads = [hash, second].map((nativeId, i) => ({
+      id: i + 1, clientId, nativeId, fileIds: [objects[i]!.id],
+      locationJson: JSON.stringify({ rootId: "movies", relativePath: nativeId }),
+    }));
+    f.adapters.transmission!.rpc.call = async () => ({ torrents: [hash, second].map((hashString, i) => ({
+      hashString, downloadDir: i ? directory : seed.seedDirectory, labels: ["Podible Movies"],
+      files: [{ name: "movie.mkv", length: 8192, bytesCompleted: 8192 }],
+      leftUntilDone: 0, error: 0, status: 6,
+    })) });
+    const evidence = () => observeIndependentSeeds(movieSeeds, {
+      root: f.settings.movies.managedRoot, objects, transmission: f.adapters.transmission, downloads,
+    });
+    expect((await evidence()).state).toBe("verified-independent-seed-store");
+    downloads[0]!.fileIds = [other];
+    downloads[1]!.fileIds = [f.fileId];
+    expect((await evidence()).state).toBe("last-copy-or-unknown");
   });
 
   test("durable canonical SHA evidence revalidates staged-path recovery against fresh seed bytes", async () => {

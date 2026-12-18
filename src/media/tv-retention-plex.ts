@@ -1,16 +1,11 @@
 import { z } from "zod";
-import { TV_RETENTION_MAX_EPISODES } from "./tv-retention-types";
+import { TV_RETENTION_MAX_EPISODES, type TvRetentionAudit } from "./tv-retention-types";
 
 export type TvRetentionWatchInput = {
   tvdbId: number; episodes: { id: number; key: string; providerId: string }[];
   plexUrl: string; plexToken: string; plexSectionId: string;
 };
-export type TvRetentionWatch = {
-  state: "watched" | "unwatched" | "unknown"; coverage: "global-all-users" | "unknown";
-  activePlayback: "active" | "none" | "unknown";
-  episodes: { episodeId: number; episodeKey: string; state: "watched" | "unwatched" | "unknown";
-    playCount: number | null; lastViewedAt: string | null }[];
-};
+export type TvRetentionWatch = TvRetentionAudit["watch"];
 export const unknownTvRetentionWatch = (input: Pick<TvRetentionWatchInput, "episodes">): TvRetentionWatch => ({
   state: "unknown", coverage: "unknown", activePlayback: "unknown",
   episodes: input.episodes.map((episode) => ({ episodeId: episode.id, episodeKey: episode.key, state: "unknown", playCount: null, lastViewedAt: null })),

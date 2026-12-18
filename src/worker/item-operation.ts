@@ -18,6 +18,7 @@ import { transferAttachment, transferStage } from "./transfer-wait";
 import { checkBaseline, restorePlan, saveItemPlan, selectionPlan, type ItemRejection } from "./item-selection";
 import { publicationSnapshot, reconcilePublication } from "./item-publication";
 import { verificationStage } from "../media/publication-cursor";
+import { admission } from "./selection";
 
 // The engine must reconcile the pinned call, even when a different part
 // disqualified the group. The decision belongs to the failing member.
@@ -253,6 +254,7 @@ async function itemInputs({ctx,claim,job,active}: Parameters<AcquisitionAdapter[
     };
     return prepared({
       ...adapter,
+      admission:admission(repo),
       discovery:{
         first:plan.position, end:plan.attempts.length, attempt:position => plan.attempts[position]!,
       },
@@ -288,14 +290,18 @@ async function itemInputs({ctx,claim,job,active}: Parameters<AcquisitionAdapter[
         checkCurrent();
         const rejection = assess(choice);
         if (rejection) return rejection;
-        repo.transaction(() => {
-          const parts = choiceParts(choice);
-          if (parts.length > 1) plan.ordered = orderedChoice(job.id,plan.position);
-          jobs.attachPart(acquisitionId,parts,0,plan.ordered);
-          decision();
-          repo.operations.checkpoint(claim,state,"register");
-        });
-        return choice;
+        const parts = choiceParts(choice);
+        return {
+          release:choice,
+          parts:parts.map(({release,transfer}) => ({key:release.id,infoHash:transfer.nativeId})),
+          commit() {
+            checkCurrent();
+            if (parts.length > 1) plan.ordered = orderedChoice(job.id,plan.position);
+            jobs.attachPart(acquisitionId,parts,0,plan.ordered);
+            decision();
+            repo.operations.checkpoint(claim,state,"register");
+          },
+        };
       },
       async exhausted() {
         commit = () => {

@@ -31,7 +31,7 @@ const offer = reviewedBooks.extend({
   ranking: z.strictObject({
     rules: z.string().length(64), backup: z.boolean(), digest: z.string().length(64),
     first:z.number().int().nonnegative().optional(),
-  }).optional(),
+  }),
   adding: z.strictObject({
     part:z.number().int().nonnegative(), key:z.string().min(1), cache:registrationCacheRef,
     clientId:z.string().min(1), rootToken:z.string().min(1), rootPath:z.string().min(1),
@@ -50,7 +50,7 @@ const offer = reviewedBooks.extend({
 });
 const format = z.union([offer, z.literal("queued")]);
 const pinned = offer.omit({ranking:true,decision:true,partIds:true}).extend({rankingId}).strict();
-const stored = z.union([pinned,format]);
+const stored = z.union([pinned,z.literal("queued")]);
 const selection = z.object({ v: z.literal(1), book: z.number().int().positive(),
   waiting: z.array(z.enum(["audio","ebook"])).max(2).optional(),
   audio: stored.optional(), ebook: stored.optional() }).strict();
@@ -64,7 +64,7 @@ export interface BookProgress {
 
 function readSelection(repo:Parameters<typeof restoreBookRanking>[0], jobId:number, media:MediaType,
   saved:z.infer<typeof stored> | undefined) {
-  if (!saved || saved === "queued" || !("rankingId" in saved)) return saved;
+  if (!saved || saved === "queued") return saved;
   const position = saved.approved?.position ?? 0;
   const plan = restoreBookRanking(repo,jobId,saved.rankingId,position);
   if (plan.decision.selections.some(group => group.parts.some(p => p.mediaType !== media)))
@@ -130,9 +130,9 @@ export const bookAcquisition: AcquisitionAdapter = {
         if (selected !== "queued" && selected.decision.selections.some(group =>
           group.parts.some(p => p.mediaType !== media))) throw new Error("Wrong format selected");
         return repo.transaction(() => {
-          let receipt: z.infer<typeof stored> = selected;
+          let receipt: z.infer<typeof stored> = "queued";
           let id: string | undefined;
-          if (selected !== "queued" && selected.ranking) {
+          if (selected !== "queued") {
             const {ranking, approved, adding} = selected;
             id = saveBookRanking(repo,job.id,ranking.rules,approved?.position ?? 0,selected,ranking.backup,ranking.first);
             // Every child must use the same recovery budget, even for an empty tail.
@@ -282,7 +282,7 @@ async function bookTransferInputs(scope:Parameters<AcquisitionAdapter["plan"]>[0
         ref,location,assertCurrent:current,canReplace:stages.recovery.canReplace,
         observe:observeEdition(scope,release) ?? (() => client.inspect(hash)),
         initialProgress:seen => initialDownloadProgress(job,seen),
-        control:{whenStable:true,resume:() => client.resumeDownload(hash,() => {
+        control:{whenStable:true,resumeDownload:() => client.resumeDownload(hash,() => {
           assertWorkerActive(ctx);
           current();
         })},

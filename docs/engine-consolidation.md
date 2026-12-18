@@ -72,7 +72,10 @@ Check the ledger against the diff and the independent review.
 
 | Before | Replacement | Deletion commit |
 | --- | --- | --- |
-| Book selection, registration, download and standalone orchestration | Pending | Open |
+| Book selection, registration and recovery | Pending | Open |
+| Book download controller and standalone import loop | Shared attached transfer and inspection/claim, including manual repairs | `83b17483` |
+| Worker replay journal and alternate execution mode | SQLite operation checkpoints only | `cc59edec` |
+| Independent polling decisions and eager cross-seed hashing | Shared observation; seed-only registration without payload reads | `8ad9bb52` |
 | Movie search, transfer, import and publication controller | Shared video selection, attachment, inspection and publication | `0c8529ef` |
 | TV pack, transfer, import and publication controller | Same video pipeline; pack coverage and prefill remain inputs | `0c8529ef` |
 | Synthetic-only item controller and service composition | Pending | Open |
@@ -97,6 +100,12 @@ Ten movie and TV modules were removed. The app still had 84,153 lines
 (+732). The video pipeline still contains format-specific choices. The
 execution probes show a common program at entry, not full end-to-end parity.
 The two remaining controller checks cover books and the synthetic family.
+
+At `83b17483`, all 51 behaviors passed. Architecture remained 20/22, with
+five flagged controllers instead of seven. The app measured 83,644 lines
+(+223). Removing the standalone download runner does not eliminate book
+coordination: delegating a multipart transfer still has a separate path.
+The album still has separate selection and registration checkpoints.
 
 Isolated Cyprus rehearsal: the revision 38 snapshot upgraded to 39 and
 reopened successfully. A separate snapshot went directly from 38 to 40.

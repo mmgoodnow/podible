@@ -1,5 +1,15 @@
 import { z } from "zod";
-import { videoQualityPolicySchema, type VideoQualityPolicy } from "@podible/video/quality";
+import { evaluateVideoQuality, videoQualityPolicySchema, type VideoFacts, type VideoQualityPolicy } from "@podible/video/quality";
+
+export function assessMovieFile(policy: VideoQualityPolicy, facts: VideoFacts) {
+  const quality = evaluateVideoQuality(policy, facts);
+  const nextAction = {
+    eligible: "import",
+    ineligible: "try-another-release",
+    "needs-verification": "investigate-required-facts-or-try-another-release",
+  } as const;
+  return { ...quality, nextAction: nextAction[quality.eligibility] };
+}
 
 const languageNames = new Intl.DisplayNames(["en"], { type: "language", fallback: "none" });
 const language = z.string().trim().min(2).max(35).transform((value, ctx) => {

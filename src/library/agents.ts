@@ -1,3 +1,5 @@
+import { agreesWithAdvertisedPart, bestBookOffer, bookManifestation, clamp01, editionCandidates, plainBookName,
+  preferredBookFiles, singleBookFile, singleBookOffer, supportsFormat } from "@podible/books/selection";
 import { resolveMatchingCopies, resolveReleaseIndexes } from "@podible/engine/rules";
 import { Agent, OpenAIProvider, Runner, tool } from "@openai/agents";
 import type { ModelProvider } from "@openai/agents-core";
@@ -8,7 +10,6 @@ import { meterAgentProvider } from "../agent-usage";
 import type { ImportInspectionFile } from "./importer";
 import type { BooksRepo } from "../repo";
 import { rankSearchResults } from "./service";
-import { inferLanguageFromReleaseTitles, normalizeLanguageCode } from "@podible/policy/language";
 import type { TorznabResult } from "./torznab";
 import { getOrFetchCachedTorrentBytes } from "../media/torrent-cache";
 import { retainedRegistration } from "./book-releases";
@@ -130,13 +131,6 @@ function samePathSet(a: string[], b: string[]): boolean {
     if (!aSet.has(item)) return false;
   }
   return true;
-}
-
-function clamp01(value: number): number {
-  if (!Number.isFinite(value)) return 0;
-  if (value < 0) return 0;
-  if (value > 1) return 1;
-  return value;
 }
 
 function humanSize(value: number | null | undefined): string | null {
@@ -269,25 +263,6 @@ function isRejectedCandidate(
   return true;
 }
 
-function searchSelectionFromIndex(result: TorznabResult): SearchSelection {
-  return {
-    manifestation: { label: null, editionNote: null, language: inferLanguageFromReleaseTitles([result.title]) },
-    parts: [result],
-  };
-}
-
-function plainBookName(title: string, book: NonNullable<SearchSelectionInput["book"]>, formats: string[]): boolean {
-  if (!book.title.trim() || !book.author.trim() || modelEvidenceText(title) !== title) return false;
-  const normalize = (text: string) => text.normalize("NFC").toLowerCase().replace(/[ ._()[\]-]+/g, " ").trim();
-  const identity = [`${book.title} ${book.author}`, `${book.title} by ${book.author}`, `${book.author} ${book.title}`];
-  return identity.some(name => formats.some(format => normalize(title) === normalize(`${name} ${format}`)));
-}
-
-function agreesWithAdvertisedPart({ title }: TorznabResult, index: number, parts: TorznabResult[]): boolean {
-  const numbered = /\b(?:part|pt)[ ._-]*(\d+)[ ._-]+of[ ._-]+(\d+)\b/i.exec(title);
-  return !numbered || (Number(numbered[1]) === index + 1 && Number(numbered[2]) === parts.length);
-}
-
 function parseSearchAgentSelections(output: SearchAgentOutput, ranked: ReturnType<typeof rankSearchResults>): SearchSelection[] {
   if (!Array.isArray(output.selections)) {
     throw new Error("Agent returned invalid selections");
@@ -304,29 +279,17 @@ function parseSearchAgentSelections(output: SearchAgentOutput, ranked: ReturnTyp
     const matchingCopies = selection.matchingIndexes === undefined ? undefined :
       resolveMatchingCopies(ranked, parts, selection.matchingIndexes).map(group => group.map(candidate => candidate.result));
     const manifestation = selection?.manifestation ?? null;
-    const label = typeof manifestation?.label === "string" && manifestation.label.trim() ? manifestation.label.trim() : null;
-    const rawEditionNote = manifestation?.editionNote ?? manifestation?.edition_note;
-    const editionNote = typeof rawEditionNote === "string" && rawEditionNote.trim() ? rawEditionNote.trim() : null;
-    const language =
-      normalizeLanguageCode(manifestation?.language) ??
-      inferLanguageFromReleaseTitles(selectedParts.map((part) => part.title));
     selections.push({
-      manifestation: { label, editionNote, language },
+      manifestation: bookManifestation(selectedParts, {
+        label: manifestation?.label, editionNote: manifestation?.editionNote ?? manifestation?.edition_note,
+        language: manifestation?.language,
+      }),
       parts: selectedParts,
       ...(matchingCopies ? { matchingCopies } : {}),
     });
   }
 
   return selections;
-}
-
-function deterministicMediaCompatible(media: MediaType, title: string): boolean {
-  const words = new Set(title.toLowerCase().replaceAll("e-book", "ebook").split(/[^a-z0-9]+/));
-  const audio = ["m4b", "m4a", "mp3", "aac", "flac", "opus", "ogg", "wav", "audiobook", "audio"]
-    .some((word) => words.has(word));
-  const ebook = ["epub", "pdf", "mobi", "azw", "ebook", "djvu", "cbz", "cbr"]
-    .some((word) => words.has(word));
-  return media === "audio" ? !ebook || audio : !audio || ebook;
 }
 
 export function rejectedBookOffer(
@@ -342,122 +305,6 @@ export function rejectedBookOffer(
   );
   return (candidate: TorznabResult) =>
     isRejectedCandidate(candidate, rejectedUrls, rejectedGuids, rejectedInfoHashes, knownFailedReleases);
-}
-
-function deterministicSearchSelection(input: SearchSelectionInput, knownFailedReleases: ReleaseRow[] = []): SearchSelectionResult {
-  const rejected = rejectedBookOffer(input, knownFailedReleases);
-  // Opposite-format title hints can constrain unattended fallback, never the
-  // agent's evidence: inspection may establish that the provider mislabeled it.
-  const ranked = rankSearchResults(input.query, input.media, input.results).filter(
-    (item) => !rejected(item.result) &&
-      deterministicMediaCompatible(input.media, item.result.title)
-  );
-  if (ranked.length === 0) {
-    return {
-      selections: [],
-      confidence: 0,
-      mode: "deterministic",
-      trigger: "none",
-      reason: "No matching search candidate",
-      error: null,
-    };
-  }
-  const top = ranked[0];
-  const second = ranked[1];
-  const words = input.query
-    .toLowerCase()
-    .split(/\s+/)
-    .filter(Boolean);
-  const title = top.result.title.toLowerCase();
-  const matched = words.length === 0 ? 1 : words.filter((word) => title.includes(word)).length / words.length;
-  const gap = second ? top.score - second.score : 40;
-  const gapNormalized = clamp01((gap + 20) / 120);
-  const confidence = clamp01(0.25 + matched * 0.45 + gapNormalized * 0.3);
-  return {
-    selections: [searchSelectionFromIndex(top.result)],
-    confidence,
-    mode: "deterministic",
-    trigger: "none",
-    reason: `Top deterministic score=${top.score} gap=${second ? top.score - second.score : "n/a"}`,
-    error: null,
-  };
-}
-
-function deterministicManualImportSelection(input: ManualImportSelectionInput): ManualImportSelectionResult {
-  const supported = input.files.filter((file) => (input.mediaType === "audio" ? file.supportedAudio : file.supportedEbook));
-  if (supported.length === 0) {
-    return {
-      selectedPaths: [],
-      confidence: 0,
-      mode: "deterministic",
-      trigger: "none",
-      reason: "No supported files for media type",
-      error: null,
-    };
-  }
-
-  if (input.mediaType === "ebook") {
-    const epub = supported.find((file) => file.ext === ".epub");
-    if (epub) {
-      return {
-        selectedPaths: [epub.sourcePath],
-        confidence: supported.length === 1 ? 0.95 : 0.45,
-        mode: "deterministic",
-        trigger: "none",
-        reason: "Prefer EPUB for ebook import",
-        error: null,
-      };
-    }
-    const pdf = supported.find((file) => file.ext === ".pdf");
-    if (pdf) {
-      return {
-        selectedPaths: [pdf.sourcePath],
-        confidence: supported.length === 1 ? 0.9 : 0.45,
-        mode: "deterministic",
-        trigger: "none",
-        reason: "Selected first PDF candidate",
-        error: null,
-      };
-    }
-  }
-
-  const m4 = supported.filter((file) => file.ext === ".m4b" || file.ext === ".m4a" || file.ext === ".mp4");
-  if (m4.length > 0) {
-    const largest = [...m4].sort((a, b) => b.size - a.size)[0];
-    return {
-      selectedPaths: [largest.sourcePath],
-      confidence: m4.length === 1 ? 0.9 : 0.5,
-      mode: "deterministic",
-      trigger: "none",
-      reason: "Prefer largest single-file m4* audio",
-      error: null,
-    };
-  }
-
-  const mp3 = supported.filter((file) => file.ext === ".mp3").sort((a, b) => a.sourcePath.localeCompare(b.sourcePath));
-  if (mp3.length > 0) {
-    return {
-      selectedPaths: mp3.map((file) => file.sourcePath),
-      confidence: mp3.length === 1 ? 0.85 : 0.45,
-      mode: "deterministic",
-      trigger: "none",
-      reason: mp3.length === 1 ? "Single MP3 file" : "Selected all MP3 parts",
-      error: null,
-    };
-  }
-
-  return {
-    selectedPaths: [supported[0].sourcePath],
-    confidence: 0.35,
-    mode: "deterministic",
-    trigger: "none",
-    reason: "Fallback to first supported file",
-    error: null,
-  };
-}
-
-function hasImportableFilesForMedia(input: ManualImportSelectionInput): boolean {
-  return input.files.some((file) => (input.mediaType === "audio" ? file.supportedAudio : file.supportedEbook));
 }
 
 function buildSearchAgentPrompt(trigger: DecisionTrigger, input: SearchSelectionInput, ranked: ReturnType<typeof rankSearchResults>): string {
@@ -637,7 +484,11 @@ export async function selectSearchCandidates(
   const noEditionMatch: SearchSelectionResult = {
     selections: [], confidence: 0, mode: "agent", trigger: "forced", reason: "No verified performance match", error: null,
   };
-  const deterministic = input.audioEdition ? noEditionMatch : deterministicSearchSelection(input, knownFailedReleases);
+  const rejected = rejectedBookOffer(input, knownFailedReleases);
+  const eligible = rankSearchResults(input.query, input.media, input.results).filter(({ result }) => !rejected(result));
+  const deterministic: SearchSelectionResult = input.audioEdition ? noEditionMatch : {
+    ...bestBookOffer(input.query, input.media, eligible), mode: "deterministic", trigger: "none", error: null,
+  };
   const agentConfig = configuredAgent(settings);
   const forceAgent = input.forceAgent || runtime.preferSearchAgent;
   const trigger = determineTrigger(deterministic.confidence, {
@@ -652,24 +503,14 @@ export async function selectSearchCandidates(
     !mediaReleases.length && input.results.length === 1 && deterministic.selections[0]?.parts[0] === candidate &&
     candidate.mediaType === input.media && [candidate].every(agreesWithAdvertisedPart) &&
     (input.media !== "audio" || !input.editionPreference?.trim()) &&
-    plainBookName(candidate.title, input.book, input.media === "ebook" ? ["epub", "pdf"] : ["audiobook m4b"]) &&
+    modelEvidenceText(candidate.title) === candidate.title && plainBookName(candidate.title, input.book, input.media) &&
     !runtime.repo.assets.listManifestationsByBook(input.book.id).some(row => row.kind === input.media)
     ? { candidate, book: input.book, pilot } : null;
   if (trigger === "none" && !fastPath) {
     return deterministic;
   }
 
-  const rejected = rejectedBookOffer(input, knownFailedReleases);
-  const dramatized = /\b(?:graphic[ ._-]*audio|dramati[sz](?:ed|ation)|audio[ ._-]*drama)\b/i;
-  const ranked = rankSearchResults(input.query, input.media, input.results)
-    .filter(({ result }) => !rejected(result) &&
-      (!input.audioEdition || (result.mediaType === "audio" && (input.audioEdition === "narrated"
-        ? !dramatized.test(result.title)
-        : dramatized.test(result.title) || !/\b(?:read|narrated)[ ._-]+by\b/i.test(result.title)))));
-  if (input.audioEdition === "dramatized") {
-    ranked.sort((a, b) => Number(dramatized.test(b.result.title)) - Number(dramatized.test(a.result.title)));
-  }
-  ranked.splice(12);
+  const ranked = editionCandidates(eligible, input.audioEdition).slice(0, 12);
   if (ranked.length === 0) return deterministic;
   if (!agentConfig) {
     if (!forceAgent && deterministic.selections.length === 0) return deterministic;
@@ -683,7 +524,7 @@ export async function selectSearchCandidates(
       candidates: [{ title: candidate.title }],
     }, pilot.fetch, { minConfidence: pilot.minConfidence, minMargin: pilot.minMargin });
     if (decision?.kind === "selected" && decision.candidateIndex === 0) {
-      return { selections: [searchSelectionFromIndex(candidate)], confidence: decision.confidence,
+      return { selections: [singleBookOffer(candidate)], confidence: decision.confidence,
         mode: "agent", trigger, reason: `Decisions matched the only eligible ${input.media} offer`, error: null };
     }
   }
@@ -741,27 +582,24 @@ type ManualImportSelectionRuntime = {
   freshImportDecisions?: DecisionsTransport;
 };
 
-function screenedBookImport(input: ManualImportSelectionInput): ImportInspectionFile | null {
-  const supported = input.files.filter(file => input.mediaType === "audio" ? file.supportedAudio : file.supportedEbook);
-  const [file] = supported;
-  if (!input.book || input.priorFailure || input.rejectedSourcePaths?.length || supported.length !== 1 || !file || file.size <= 0) return null;
-  if (!(input.mediaType === "ebook" ? [".epub", ".pdf"] : [".m4b"]).includes(file.ext)) return null;
-  if (input.releaseTitle && !plainBookName(input.releaseTitle, input.book, input.mediaType === "ebook" ? ["epub", "pdf"] : ["audiobook m4b"])) return null;
-  return plainBookName(file.relativePath, input.book, [file.ext.slice(1)]) ? file : null;
-}
-
 export async function selectManualImportPaths(
   settings: AppSettings,
   input: ManualImportSelectionInput,
   runtime: ManualImportSelectionRuntime = {}
 ): Promise<ManualImportSelectionResult> {
-  const deterministic = deterministicManualImportSelection(input);
-  const screened = runtime.freshImportDecisions && screenedBookImport(input);
+  const supported = input.files.filter(file => supportsFormat(file, input.mediaType));
+  const deterministic: ManualImportSelectionResult = {
+    ...preferredBookFiles(supported, input.mediaType), mode: "deterministic", trigger: "none", error: null,
+  };
+  const screened = runtime.freshImportDecisions && input.book && !input.priorFailure && !input.rejectedSourcePaths?.length &&
+    (!input.releaseTitle || modelEvidenceText(input.releaseTitle) === input.releaseTitle) &&
+    supported.length === 1 && modelEvidenceText(supported[0].relativePath) === supported[0].relativePath &&
+    singleBookFile(supported, input.mediaType, input.book, input.releaseTitle);
   const trigger = determineTrigger(deterministic.confidence, {
     forceAgent: input.forceAgent || Boolean(runtime.freshImportDecisions),
     priorFailure: input.priorFailure,
   });
-  if ((!screened && trigger === "none") || input.files.length === 0 || !hasImportableFilesForMedia(input)) {
+  if ((!screened && trigger === "none") || !supported.length) {
     return deterministic;
   }
 
@@ -815,12 +653,7 @@ export async function selectManualImportPaths(
         throw new Error("Agent selected out-of-range file index");
       }
       const selected = input.files[index];
-      if (input.mediaType === "audio" && !selected.supportedAudio) {
-        throw new Error("Agent selected unsupported audio file");
-      }
-      if (input.mediaType === "ebook" && !selected.supportedEbook) {
-        throw new Error("Agent selected unsupported ebook file");
-      }
+      if (!supportsFormat(selected, input.mediaType)) throw new Error(`Agent selected unsupported ${input.mediaType} file`);
       selectedPaths.push(selected.sourcePath);
     }
     const uniquePaths = Array.from(new Set(selectedPaths));

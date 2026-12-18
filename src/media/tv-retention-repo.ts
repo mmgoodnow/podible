@@ -1,15 +1,11 @@
 import { videoMembership } from "../db/lifecycle/video-members";
 import { assertPublicationLinks, publicationSql } from "../db/lifecycle/publication-reads";
-import { assertRetentionMembership, retentionFiles, retentionRelations, sharedVersionFiles } from "../db/retention-relations";
+import { assertRetentionMembership } from "../db/retention-relations";
 import { assertRetentionIdle } from "@podible/engine/retention";
-import { bookReferences } from "./file-inventory";
-import path from "node:path";
 import type { Database } from "bun:sqlite";
 import { advanceTv, deselectEpisode, selectEpisode } from "../db/lifecycle/publications";
 import { tvSeedBindings } from "../db/lifecycle/origins";
-import { createHash } from "node:crypto";
-import { parseSettings } from "../settings";
-import { RetentionRepo } from "./retention-repo";
+import { assertRemovalSet, RetentionRepo } from "./retention-repo";
 import { readTvRetentionInventory, tvRetentionDemandHash } from "./tv-retention-query";
 import { tvRetentionPlanSchema, tvSeasonKey, type TvRetentionPlan, type TvRetentionEviction } from "./tv-retention-types";
 
@@ -85,33 +81,16 @@ export class TvRetentionRepo {
     const members = videoMembership(this.db);
     if (retired) assertRetentionMembership(this.db,"tv",[...new Set(plan.selected.map(row => row.versionId))]);
     assertRetentionIdle(inventory.claims);
-    const settings = this.db.query("SELECT value_json FROM settings WHERE id=1").get() as { value_json: string } | null;
-    // The same parsed settings projection is hashed by the service; raw JSON order is not configuration identity.
-    if (!settings) throw new Error("TV storage configuration missing");
-    const configuration = parseSettings(settings.value_json);
-    if (createHash("sha256").update(JSON.stringify(configuration)).digest("hex") !== plan.settingsHash)
-      throw new Error("TV retention configuration changed");
-    const root = configuration.tv.managedRoot;
-    const ids = plan.files.map((file) => file.id), placeholders = ids.map(() => "?").join(",");
-    if (sharedVersionFiles(this.db, ids, { tv: plan.scope.targetId, episodes: plan.episodes.map(e => e.id) }).length)
-      throw new Error("TV object is shared outside the eviction set");
-    const currentBindings = tvSeedBindings(this.db, ids);
+    assertRemovalSet(this.db, plan, { tv: plan.scope.targetId, episodes: plan.episodes.map(e => e.id) },
+      ["tv_version_files", "tv_version_file_episodes", "media_content_losses", "movie_version_files"]);
+    const currentBindings = tvSeedBindings(this.db, plan.files.map(file => file.id));
     const expectedBindings = plan.downloads.flatMap((download) => download.fileIds.map((fileId) => ({ id: download.id,
       client_id: download.clientId, native_id: download.nativeId, location_json: download.locationJson, file_id: fileId })))
       .sort((a, b) => a.id - b.id || a.file_id.localeCompare(b.file_id));
     if (JSON.stringify(currentBindings) !== JSON.stringify(expectedBindings)) throw new Error("TV seed bindings changed");
-    for (const { name, quoted } of retentionRelations(this.db)) {
-      if (["tv_version_files", "tv_version_file_episodes", "media_content_losses", "movie_version_files"].includes(name)) continue;
-      if (this.db.query(`SELECT 1 FROM ${quoted} WHERE file_id IN (${placeholders}) LIMIT 1`).get(...ids))
-        throw new Error("TV object has another domain reference");
-    }
-    const files = this.db.query<{ relative_path: string; size_bytes: number }, [string]>(
-      `SELECT relative_path,size_bytes FROM ${retentionFiles()} WHERE id=?`);
     const versions = "tv_version_keys";
     for (const file of plan.files) {
-      const object = files.get(file.id);
-      if (object?.relative_path !== file.relativePath || object.size_bytes !== file.sizeBytes ||
-          this.db.query("SELECT 1 FROM media_content_losses WHERE file_id=?").get(file.id)) throw new Error("TV retained canonical identity changed or was lost");
+      if (this.db.query("SELECT 1 FROM media_content_losses WHERE file_id=?").get(file.id)) throw new Error("TV retained canonical identity changed or was lost");
       if (this.db.query(`SELECT 1 FROM ${members.tv} f JOIN ${versions} v ON v.id=f.version_id
           WHERE f.file_id=? AND v.target_id<>? LIMIT 1`)
         .get(file.id, plan.scope.targetId) || this.db.query(`SELECT 1 FROM ${members.movie} WHERE file_id=? LIMIT 1`).get(file.id))
@@ -120,8 +99,6 @@ export class TvRetentionRepo {
       if (!coverage.length || coverage.length > 50 || coverage.some((row) => !plan.episodes.some((episode) => episode.id === row.episode_id)))
         throw new Error("TV file crosses the whole-season boundary");
     }
-    if (bookReferences(this.db, plan.files.map(file => path.resolve(root, "objects", file.relativePath))).size)
-      throw new Error("TV object has a book reference");
   }
 
   queue(raw: TvRetentionPlan, enqueue: (id: string) => number): TvRetentionEviction {
@@ -158,13 +135,7 @@ export class TvRetentionRepo {
     return eviction;
   }
   withFence<T>(id: string, effect: () => T): T {
-    if (effect.constructor.name === "AsyncFunction") throw new Error("TV eviction fence must be synchronous");
-    return this.db.transaction(() => {
-      this.beforeWrite(); this.assert(id);
-      const result = effect();
-      if (result && typeof (result as { then?: unknown }).then === "function") throw new Error("TV fence cannot return a promise");
-      return result;
-    }).immediate();
+    return new RetentionRepo(this.db, this.beforeWrite).removalFence(() => this.assert(id), effect);
   }
   finish(id: string, result: unknown) {
     return this.db.transaction(() => {

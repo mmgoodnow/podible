@@ -1,3 +1,4 @@
+import type { z } from "zod";
 import { createHash, randomUUID } from "node:crypto";
 import { underPressure, rankForRemoval, pastRequestGrace } from "@podible/engine/retention";
 import { promises as fs } from "node:fs";
@@ -6,22 +7,15 @@ import type { BooksRepo } from "../repo";
 import { createPlexWatchHistoryReader, readPlexWatchHistory } from "./plex-watch-history";
 import { RetentionService, type RetentionServiceAdapters, type RetentionResourceDetail } from "./retention-service";
 import { ext4ReclaimableAllocation, freezeRetentionFile, observeRetentionDisk } from "./retention-filesystem";
-import { retentionEvictionPlanSchema, type RetentionDisk, type RetentionEvictionPlan } from "./retention-policy-types";
+import { retentionEvictionPlanSchema, type retentionPreviewSchema, type RetentionEvictionPlan } from "./retention-policy-types";
 
 export type RetentionAdapters = RetentionServiceAdapters & {
   observeDisk?: typeof observeRetentionDisk;
   now?: () => number;
   afterCheckpoint?: (name: string) => void | Promise<void>;
 };
-export type RetentionCandidate = {
-  targetId: number; title: string; eligible: boolean; blockers: string[];
-  expectedRevision: number | null; expectedTargetRevision: number;
-  reclaimableBytes: number | null; playCount: number | null; lastViewedAt: string | null;
-};
-export type RetentionPreview = {
-  mode: "pressure-preview"; disk: RetentionDisk; pressure: boolean | null;
-  candidates: RetentionCandidate[]; nextAfterTargetId: number | null;
-};
+export type RetentionPreview = z.infer<typeof retentionPreviewSchema>;
+export type RetentionCandidate = RetentionPreview["candidates"][number];
 const freshWatch = createPlexWatchHistoryReader({ cacheTtlMs: 0 });
 
 export function retentionConfiguration(repo: BooksRepo) {

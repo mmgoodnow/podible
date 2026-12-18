@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./anime": "./anime.ts",
     "./episodes": "./episodes.ts"
   },
   "dependencies": {

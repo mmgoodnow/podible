@@ -31,8 +31,6 @@ import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
 import { feedIdentity } from "../../src/media/release-inbox";
 import { processAcquireJob } from "../fixtures/acquisition-plans";
 import { bookRecovery } from "../../src/worker/book-recovery";
-import { restoreBookRanking } from "../../src/worker/book-selection";
-import { fingerprint } from "../../src/media/ranking";
 import { processDownloadJob } from "../fixtures/acquisition-plans";
 import { processImportJob } from "../../src/worker/imports";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
@@ -1961,8 +1959,8 @@ test("a stale explicit performance cannot start another search after an interrup
   } finally { search.mockRestore(); await f.close(); }
 });
 
-for (const scenario of [null, 0, 1, "multipart","multipart-only","imported-part","child-first","legacy-part","stalled","tampered","failed","exhausted","changed","blocked-backup"] as const) test(`book discovery queues one complete edition at a time (interrupt: ${scenario})`, async () => {
-  const multipart = scenario === "multipart" || scenario === "multipart-only" || scenario === "child-first" || scenario === "legacy-part" || scenario === "imported-part";
+for (const scenario of [null, 0, 1, "multipart","multipart-only","imported-part","child-first","changed-preference","stalled","tampered","failed","exhausted","changed","blocked-backup"] as const) test(`book discovery queues one complete edition at a time (interrupt: ${scenario})`, async () => {
+  const multipart = scenario === "multipart" || scenario === "multipart-only" || scenario === "child-first" || scenario === "changed-preference" || scenario === "imported-part";
   const interrupt = multipart && scenario !== "imported-part" ? 1 : scenario === "tampered" ? 0 : typeof scenario === "number" ? scenario : null;
   const firstRejected = scenario === 1 || scenario === "failed";
   const f = await fixture("ebook", scenario === "exhausted" || scenario === "blocked-backup");
@@ -2025,22 +2023,7 @@ for (const scenario of [null, 0, 1, "multipart","multipart-only","imported-part"
         expect(f.repo.listJobsByType("download")).toHaveLength(1);
         return;
       }
-      if (scenario === "legacy-part") {
-        // Part one predates private rankings. Its recovery key was the digest
-        // of the unused tail, not of the entire ranking.
-        const op = f.repo.operations.get(f.repo.getJobExecution(job.id)!.run_id)!;
-        const state = JSON.parse(op.state_json!);
-        const {rankingId,...receipt} = state.ebook;
-        const plan = restoreBookRanking(f.repo,job.id,rankingId,0);
-        const tail = {v:1,sourceJob:job.id,position:0,rules:plan.ranking.rules,partIds:plan.partIds!.slice(1),
-          decision:{...plan.decision,selections:plan.decision.selections.slice(1)}};
-        const id = fingerprint(tail);
-        f.db.run("INSERT INTO lifecycle_rankings(ranking_id,plan_json) VALUES(?,?)",[id,JSON.stringify(tail)]);
-        receipt.approved.remainingChoices = id;
-        f.db.run("UPDATE operations SET state_json=? WHERE id=?",[JSON.stringify({...state,ebook:{...receipt,...plan}}),op.id]);
-        f.db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.remainingChoices',?) WHERE type='download'",[id]);
-        f.db.exec("DROP TABLE lifecycle_choice_recovery");
-        f.db.transaction(() => { installRecovery(f.db); importRecovery(f.db); })();
+      if (scenario === "changed-preference") {
         f.settings.agents.editionPreference = "New preference";
       }
       if (scenario === "tampered") {
@@ -2072,16 +2055,12 @@ for (const scenario of [null, 0, 1, "multipart","multipart-only","imported-part"
     }
     const selected = multipart ? offers.slice(0,2) : [offers[firstRejected ? 1 : 0]!];
     expect(client.adds).toEqual(selected.map(offer => offer.infoHash));
-    if (scenario !== "legacy-part") expect(review.calls).toHaveLength(firstRejected ? 3 : 2);
+    expect(review.calls).toHaveLength(firstRejected ? 3 : 2);
     expect(f.repo.listJobsByType("download")).toHaveLength(selected.length);
     if (multipart) {
       const ids = f.repo.listJobsByType("download").map(job => JSON.parse(job.payload_json!).remainingChoices);
       expect(ids[0]).toMatch(/^[a-f0-9]{64}$/);
       expect(ids[0]).toEqual(ids[1]);
-      if (scenario === "legacy-part") {
-        expect(f.repo.rankings.read(ids[0]!)).toBeTruthy();
-        return;
-      }
       expect(f.db.query(`SELECT reference ->> '$.rankingId' FROM lifecycle_events WHERE
         event='candidate-selected' AND reference ->> '$.acquisitionId'=?`).values("discovery:"+job.id)).toEqual([[ids[0]]]);
       expect(f.db.query(`SELECT json_array_length(plan_json,'$.attempts[0].selection.parts'),

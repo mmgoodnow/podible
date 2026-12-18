@@ -1,3 +1,4 @@
+import { contradictsSeason, episodeFileSchema } from "@podible/tv/episodes";
 import { playableVideoMember } from "@podible/video/containers";
 import { fileClaims } from "@podible/engine/rules";
 import { Agent, OpenAIProvider, Runner, tool } from "@openai/agents";
@@ -20,7 +21,7 @@ import { tvMetainfoBlockers } from "./metainfo";
 
 const claimsSchema = videoFactsSchema.pick({ identityVerified: true, cut: true, source: true, proper: true });
 export const tvImportPlanSchema = z.object({
-  files: z.array(z.object({ fileIndex: z.number().int().nonnegative(), episodeIds: z.array(z.number().int().positive()).min(1),
+  files: z.array(episodeFileSchema.extend({
     facts: claimsSchema, reason: z.string().min(1).max(2000) })),
   reason: z.string().min(1).max(2000),
 });
@@ -45,27 +46,10 @@ const episodeTool = (episodes: TvEpisode[]) => tool({ name: "getRequestedEpisode
   description: "Page through target episode identities, titles, runtimes and sourced alternative numbering. Only this task's requested batch is returned.",
   parameters: z.object(pageParams), execute: async ({ offset, limit }) => evidencePage(episodes,offset,limit,tvEpisodeEvidence) });
 
-// An ordinal alone is ambiguous across providers. Only veto a mapping when
-// both the file's coordinate and its year identify another season of this work.
-function contradictsSeason(name: string, assigned: TvEpisode[], entry: TvEntry): boolean {
-  const basename = name.split(/[\\/]/).at(-1)!;
-  const markers = [...basename.matchAll(/\bS(\d{1,3})E(\d{1,4})(?!\d)/gi)];
-  const years = new Set(basename.match(/\b(?:19|20)\d{2}\b/g));
-  if (markers.length !== 1 || years.size !== 1) return false;
-  const season = Number(markers[0]![1]), episode = Number(markers[0]![2]);
-  const year = [...years][0]!;
-  if (!season || !episode || Number(year) === entry.year) return false;
-  if (assigned.some(ep => !ep.airDate || ep.airDate.startsWith(year) ||
-      !ep.numbering.some(n => n.scheme === "tvdb:aired" && n.season !== null) ||
-      ep.numbering.some(n => n.season === season) || ep.correspondences?.some(n => n.season === season))) return false;
-  return entry.episodes.some(ep => ep.airDate?.startsWith(year) &&
-    ep.numbering.some(n => n.scheme === "tvdb:aired" && n.season === season && n.episode === episode));
-}
-
 function episodeClaims<F extends { index: number }>(episodes: TvEpisode[], files: F[]) {
   const item = (id: number) => ({ media: "tv", id });
   const claim = fileClaims(episodes.map(ep => item(ep.id)), files, file => file.index, { itemLabel: "episode" });
-  return ({ fileIndex, episodeIds }: { fileIndex: number; episodeIds: number[] }) => claim(fileIndex, episodeIds.map(item));
+  return ({ fileIndex, episodeIds }: z.infer<typeof episodeFileSchema>) => claim(fileIndex, episodeIds.map(item));
 }
 
 /** Validate identities independently of the model, including multi-episode files and partial packs. */
@@ -188,9 +172,7 @@ Omit previously-attempted or release-size-limit copies; optional copies can't ju
       const playable = files.flatMap((file, index) => file.size > 0 && playableVideoMember(file.path)
         ? [{ index, name: modelEvidenceText(file.path, 240), sizeBytes: file.size }] : []);
       if (!playable.length || !episodes.length) return [];
-      const mappings = z.object({ files: z.array(z.object({
-        fileIndex: z.number().int().nonnegative(), episodeIds: z.array(z.number().int().positive()).min(1),
-      })) });
+      const mappings = z.object({ files: z.array(episodeFileSchema) });
       const list = (offset: number, limit: number) => evidencePage(playable, offset, limit, file => file);
       const result = await run("TvPackCoverage", mappings,
         "Predict coverage of the registered torrent, not import eligibility. Use both tools to map requested IDs from playable metainfo filenames and catalog titles/numbering. Pack title, season, file count or range alone isn't proof. Omit ambiguous files.",

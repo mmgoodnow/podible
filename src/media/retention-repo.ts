@@ -55,7 +55,35 @@ function resource(row: ResourceRow): RetentionResource {
   };
 }
 
-/** Intent/observations only. Caller owns the connection, migrations, and external effects. */
+// Run inside both reservation and deletion transactions. Scope-specific
+// coverage is additional evidence, never a substitute for physical ownership.
+export function assertRemovalSet(db: Database, plan: Pick<RetentionEvictionPlan, "settingsHash" | "files">,
+  scope: Parameters<typeof sharedVersionFiles>[2], ownedRelations: readonly string[]) {
+  const row = db.query("SELECT value_json FROM settings WHERE id=1").get() as { value_json: string } | null;
+  const settings = row && parseSettings(row.value_json);
+  const movie = "movie" in scope;
+  if (!settings || createHash("sha256").update(JSON.stringify(settings)).digest("hex") !== plan.settingsHash)
+    throw new Error(movie ? "Retention configuration changed" : "TV retention configuration changed");
+  const ids = plan.files.map(file => file.id);
+  if (!ids.length || new Set(ids).size !== ids.length || sharedVersionFiles(db, ids, scope).length)
+    throw new Error("Invalid removal membership or object shared outside the eviction set");
+  for (const { name, quoted } of retentionRelations(db)) {
+    if (!ownedRelations.includes(name) &&
+        db.query(`SELECT 1 FROM ${quoted} WHERE file_id IN (SELECT value FROM json_each(?)) LIMIT 1`).get(JSON.stringify(ids)))
+      throw new Error("Object is referenced by another media domain");
+  }
+  const files = db.query<{relative_path:string; size_bytes:number}, [string]>(
+    `SELECT relative_path,size_bytes FROM ${retentionFiles()} WHERE id=?`);
+  for (const file of plan.files) {
+    const object = files.get(file.id);
+    if (object?.relative_path !== file.relativePath || object.size_bytes !== file.sizeBytes)
+      throw new Error("Canonical object identity changed");
+  }
+  const root = (movie ? settings.movies : settings.tv).managedRoot;
+  if (bookReferences(db, plan.files.map(file => path.resolve(root, "objects", file.relativePath))).size)
+    throw new Error("Object is referenced by book content");
+}
+
 export class RetentionRepo implements TransactionalRepository {
   constructor(
     private readonly db: Database,
@@ -192,7 +220,13 @@ export class RetentionRepo implements TransactionalRepository {
 
   seedDownloads(targetId: number, fileIds: string[]) {
     const downloads = fileOrigins(this.db,fileIds,"movie:" + targetId);
-    return [...new Map(downloads.map((download) => [download.id, download])).values()];
+    const bindings = new Map<number, typeof downloads[number] & { fileIds: string[] }>();
+    for (const row of downloads) {
+      const binding = bindings.get(row.id);
+      if (!binding) bindings.set(row.id, { ...row, fileIds: [row.file_id] });
+      else if (!binding.fileIds.includes(row.file_id)) binding.fileIds.push(row.file_id);
+    }
+    return [...bindings.values()];
   }
 
   queueEviction(raw: RetentionEvictionPlan, enqueue: (id: string) => number): RetentionEviction {
@@ -203,7 +237,6 @@ export class RetentionRepo implements TransactionalRepository {
       const key = { namespace: "movie-target", id: String(plan.targetId) };
       const resource = this.get(key);
       if (!resource || resource.revision !== plan.expectedRevision) throw new Error("Retention intent changed before eviction");
-      this.guardSettings(plan);
       const members = videoMembership(this.db);
       const target = retentionMovieTarget(this.db, plan.targetId);
       if (target.revision !== plan.expectedTargetRevision || target.active_version_id !== plan.activeVersionId)
@@ -228,17 +261,20 @@ export class RetentionRepo implements TransactionalRepository {
       const target = retentionMovieTarget(this.db, plan.targetId);
       if (resource?.desiredPresence !== "evicted" || resource.revision !== plan.intentRevision ||
           target.active_version_id !== null || target.revision !== plan.targetRevision) throw new Error("Eviction superseded by newer demand or selection");
-      this.guardSettings(plan);
       this.guardMovieReferences(plan, members);
       return eviction;
     });
   }
 
   withEvictionFence<T>(id: string, effect: () => T): T {
+    return this.removalFence(() => this.assertEviction(id), effect);
+  }
+
+  removalFence<T>(assertCurrent: () => void, effect: () => T): T {
     if (effect.constructor.name === "AsyncFunction") throw new TypeError("Eviction effects must be short synchronous filesystem operations");
     return this.db.transaction(() => {
       this.beforeWrite();
-      this.assertEviction(id);
+      assertCurrent();
       const result = effect();
       if (result && typeof (result as { then?: unknown }).then === "function")
         throw new TypeError("Eviction fence callbacks must not return a thenable");
@@ -291,12 +327,6 @@ export class RetentionRepo implements TransactionalRepository {
     });
   }
 
-  private guardSettings(plan: RetentionEvictionPlan) {
-    const settings = this.db.query("SELECT value_json FROM settings WHERE id=1").get() as { value_json: string } | null;
-    if (!settings || createHash("sha256").update(JSON.stringify(parseSettings(settings.value_json))).digest("hex") !== plan.settingsHash)
-      throw new Error("Retention configuration changed");
-  }
-
   private guardMovieReferences(plan: RetentionEvictionPlan, members: ReturnType<typeof videoMembership>) {
     if (!pastRequestGrace([this.lastRequestAt(plan.targetId)], Math.min(Date.now(), Date.parse(plan.createdAt))))
       throw new Error("Fresh or unknown movie demand protects this resource");
@@ -311,24 +341,11 @@ export class RetentionRepo implements TransactionalRepository {
     const actual = references.map(row => row.file_id).filter(id => !retired.has(id) || plan.files.some(file => file.id === id)).sort();
     const expected = plan.files.map(file => file.id).sort();
     if (JSON.stringify(actual) !== JSON.stringify(expected)) throw new Error("Movie file inventory changed");
-    if (sharedVersionFiles(this.db, expected, { movie: plan.targetId, ownedVersionIds }).length)
-      throw new Error("Movie object is shared outside the eviction set");
-    const settings = parseSettings((this.db.query("SELECT value_json FROM settings WHERE id=1").get() as { value_json: string }).value_json);
-    const files = this.db.query<{ relative_path: string; size_bytes: number }, [string]>(
-      `SELECT relative_path,size_bytes FROM ${retentionFiles()} WHERE id=?`);
-    for (const { name, quoted } of retentionRelations(this.db)) {
-      if (name === "movie_version_files") continue;
-      if (this.db.query(`SELECT 1 FROM ${quoted} WHERE file_id IN (SELECT value FROM json_each(?)) LIMIT 1`).get(JSON.stringify(expected)))
-        throw new Error("Movie object is referenced by another media domain");
-    }
+    assertRemovalSet(this.db, plan, { movie: plan.targetId, ownedVersionIds }, ["movie_version_files"]);
     for (const file of plan.files) {
-      const row = files.get(file.id);
-      if (row?.relative_path !== file.relativePath || row.size_bytes !== file.sizeBytes) throw new Error("Canonical movie identity changed");
       const links = this.db.query(`SELECT version_id FROM ${members.movie} WHERE file_id=?`).all(file.id) as { version_id: number }[];
       if (links.some((link) => !ownedVersionIds.includes(link.version_id))) throw new Error("Movie object is shared outside the eviction set");
     }
-    if (bookReferences(this.db, plan.files.map(file => path.join(settings.movies.managedRoot, "objects", file.relativePath))).size)
-      throw new Error("Movie object is referenced by book content");
   }
 
   private change(

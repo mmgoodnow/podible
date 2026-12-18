@@ -1,5 +1,12 @@
 import type { CandidateHistory, Choice } from "@podible/engine/choices";
 import { fingerprint } from "../media/ranking";
+import type { Admission } from "@podible/engine/acquisition";
+import type { BooksRepo } from "../repo";
+
+export function admission(repo:BooksRepo): Admission {
+  return {transaction:write => repo.transaction(write),
+    blocked:part => repo.releaseHealth.isOfferBlocked({key:part.key,infoHash:part.infoHash ?? null})};
+}
 
 export function selectionReceipt(baseline:string, position:number, key:string, evidence:unknown, rankingId?:string): Choice {
   return {baseline,position,key,rankingId,cursor:fingerprint([baseline,position,key,evidence])};

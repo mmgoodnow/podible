@@ -1,17 +1,16 @@
 import { isVideoExtension } from "@podible/video/containers";
-import { constants, type BigIntStats } from "node:fs";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import { assertVideoStorage } from "../media/video-storage";
 import { defaultMovieSettings } from "../movies/settings";
-import { observeSeedRecords, seedReader, type SeedReader } from "./retention-seeds";
-import { retentionDigest } from "./retention-filesystem";
+import { observeIndependentSeeds, movieSeeds, type SeedReader } from "./retention-seeds";
+import { inspectRetentionFile } from "./retention-filesystem";
 import {
   auditDeletion, recoveryDecision, validateResourceKey,
   type ActualPresence, type DeletionFileEvidence, type ResourceKey,
-  type RetentionResource, type SeedObligation,
+  type RetentionResource,
 } from "./retention";
 
 type IntentRepo = Pick<BooksRepo, "retention" | "transaction">;
@@ -110,42 +109,6 @@ function movieSettings(repo: BooksRepo) {
   return repo.readSettings()?.movies ?? defaultMovieSettings();
 }
 
-function contained(root: string, relative: string): string {
-  if (!relative || path.isAbsolute(relative) || /[\x00-\x1f\\]/.test(relative) ||
-      relative.split("/").some((part) => !part || part === "." || part === ".."))
-    throw new Error("Unsafe persisted managed path");
-  const file = path.resolve(root, relative);
-  if (!file.startsWith(root + path.sep)) throw new Error("Managed path escaped root");
-  return file;
-}
-
-/** Validate ancestors even when a later component is missing; never follow a symlink. */
-async function physicalFile(root: string, relative: string): Promise<{ stat: BigIntStats; canonicalPath: string } | null> {
-  const canonicalPath = contained(root, relative);
-  const parts = relative.split("/");
-  let current = root;
-  for (const [index, part] of parts.entries()) {
-    current = path.join(current, part);
-    let stat: BigIntStats;
-    try { stat = await fs.lstat(current, { bigint: true }); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
-    if (stat.isSymbolicLink() || (index < parts.length - 1 && !stat.isDirectory()))
-      throw new Error("Managed path is not canonical");
-    if (index === parts.length - 1) {
-      if (!stat.isFile()) throw new Error("Managed object is not a regular file");
-      const handle = await fs.open(current, constants.O_RDONLY | constants.O_NOFOLLOW);
-      try {
-        const opened = await handle.stat({ bigint: true });
-        if (!opened.isFile() || opened.dev !== stat.dev || opened.ino !== stat.ino ||
-            opened.size !== stat.size || opened.ctimeNs !== stat.ctimeNs)
-          throw new Error("Managed file changed during inspection");
-        return { stat: opened, canonicalPath };
-      } finally { await handle.close(); }
-    }
-  }
-  throw new Error("Invalid managed path");
-}
-
 async function viewReferences(root: string, contentId: string): Promise<Set<string>> {
   const references = new Set<string>();
   let existing;
@@ -154,11 +117,11 @@ async function viewReferences(root: string, contentId: string): Promise<Set<stri
   if (!existing.isDirectory() || (await fs.realpath(root)) !== root) throw new Error("View root is not canonical");
   let manifests = 0;
   for (const name of [".podible-view.json", ".podible-view-pending.json"]) {
-    const file = await physicalFile(root, name);
+    const file = await inspectRetentionFile(root, { relativePath: name });
     if (!file) continue;
     if (file.stat.size > 1024n * 1024n) throw new Error("View inventory exceeds read budget");
     const manifest = z.object({ contentId: z.string().uuid(), files: z.record(z.string(), z.array(z.string())) })
-      .parse(JSON.parse(await fs.readFile(file.canonicalPath, "utf8")));
+      .parse(JSON.parse(await fs.readFile(file.path, "utf8")));
     if (manifest.contentId !== contentId) throw new Error("View mount identity does not match");
     for (const paths of Object.values(manifest.files)) for (const relative of paths) references.add(relative);
     manifests++;
@@ -243,12 +206,12 @@ export class RetentionService {
         detail.reasons.push("Database path does not match the owned canonical object layout; no filesystem lookup was attempted."); continue;
       }
       try {
-        const found = await physicalFile(contentRoot, file.relative_path);
+        const found = await inspectRetentionFile(contentRoot, { relativePath: file.relative_path });
         detail.ownership = "verified-owned";
         if (!found) { detail.presence = "missing"; detail.reasons.push("Pinned mount is present but the expected canonical object is missing."); continue; }
         if (found.stat.size !== BigInt(file.size_bytes)) throw new Error("Canonical size changed");
         const actual: PhysicalFile = {
-          id: file.id, canonicalPath: found.canonicalPath, device: String(found.stat.dev), inode: String(found.stat.ino),
+          id: file.id, canonicalPath: found.path, device: String(found.stat.dev), inode: String(found.stat.ino),
           sizeBytes: file.size_bytes, allocatedBytes: Number(found.stat.blocks * 512n), linkCount: Number(found.stat.nlink),
           ctimeNs: String(found.stat.ctimeNs), mtimeNs: String(found.stat.mtimeNs),
         };
@@ -336,7 +299,7 @@ export class RetentionService {
       await assertVideoStorage(this.repo, contentRoot);
       for (const file of files) {
         if (file.ownership !== "verified-owned") continue;
-        const current = await physicalFile(contentRoot, file.relativePath);
+        const current = await inspectRetentionFile(contentRoot, file);
         const expected = physical.get(file.id);
         if (file.presence === "missing" ? current !== null : !current || !expected ||
             String(current.stat.dev) !== expected.device || String(current.stat.ino) !== expected.inode ||
@@ -381,65 +344,23 @@ export class RetentionService {
     };
   }
 
-  async seedEvidence(targetId: number, root: string, objects: PhysicalFile[]): Promise<RetentionResourceDetail["seeding"]> {
-    const obligations: SeedObligation[] = [];
-    const objectHashes = new Set<string>(), covered = new Set<string>();
+  async seedEvidence(targetId: number, root: string, objects: readonly PhysicalFile[]): Promise<RetentionResourceDetail["seeding"]> {
+    const files = objects.map(object => ({ ...object,
+      id: object.id ?? path.basename(object.canonicalPath, path.extname(object.canonicalPath)) }));
+    let downloads: ReturnType<BooksRepo["retention"]["seedDownloads"]> = [];
     try {
-      const reader = seedReader(this.adapters.transmission);
-      const fileIds = objects.map((object) => object.id ?? path.basename(object.canonicalPath, path.extname(object.canonicalPath)));
-      if (fileIds.some((id) => !z.string().uuid().safeParse(id).success)) throw new Error("Canonical object identities are unknown");
-      const downloads = this.repo.retention.seedDownloads(targetId, fileIds);
-      if (!downloads.length || downloads.length > 100) throw new Error("Seed bindings unknown");
-      const downloadsRoot = path.join(root, "downloads");
-      if ((await fs.realpath(downloadsRoot)) !== downloadsRoot) throw new Error("Noncanonical seed store");
-      for (const object of objects) {
-        const hash = object.sha256 ?? await retentionDigest(object.canonicalPath);
-        if (!/^[a-f0-9]{64}$/.test(hash)) throw new Error("Canonical byte proof is unknown");
-        objectHashes.add(hash);
-      }
-      for (const download of downloads) obligations.push({
-        id: `${download.client_id}:${download.native_id}`, remainingSeedableCopies: null,
-        verifiedSecondsSeeded: null, requiredSecondsSeeded: null, otherRequirements: "unknown",
-      });
-      const ids = downloads.filter((d) => d.client_id === reader.clientId && /^[a-f0-9]{40}$/.test(d.native_id)).map((d) => d.native_id);
-      const lookup = await observeSeedRecords(reader, ids);
-      for (const [index, download] of downloads.entries()) {
-        const obligation = obligations[index]!;
-        try {
-          if (download.client_id !== reader.clientId || !/^[a-f0-9]{40}$/.test(download.native_id)) throw new Error("Wrong client identity");
-          const location = z.object({ rootId: z.literal("movies"), relativePath: z.string() }).strict().parse(JSON.parse(download.location_json));
-          const directory = contained(downloadsRoot, location.relativePath);
-          if (await fs.realpath(directory) !== directory) throw new Error("Unowned seed store");
-          const torrent = lookup(download.native_id, directory, "Podible Movies");
-          obligation.verifiedSecondsSeeded = torrent.secondsSeeding ?? null;
-          let independent = true;
-          const byteMatches = new Set<string>();
-          for (const file of torrent.files) {
-            const found = await physicalFile(downloadsRoot, `${location.relativePath}/${file.name}`);
-            if (!found || found.stat.size !== BigInt(file.length)) { independent = false; break; }
-            if (objects.some((object) => object.device === String(found.stat.dev) && object.inode === String(found.stat.ino))) independent = false;
-            if (objects.some((object) => object.sizeBytes === file.length)) {
-              const hash = await retentionDigest(found.canonicalPath);
-              const after = await physicalFile(downloadsRoot, `${location.relativePath}/${file.name}`);
-              if (!after || after.stat.dev !== found.stat.dev || after.stat.ino !== found.stat.ino || after.stat.ctimeNs !== found.stat.ctimeNs || after.stat.mtimeNs !== found.stat.mtimeNs)
-                throw new Error("Seed copy changed during byte verification");
-              if (objectHashes.has(hash)) byteMatches.add(hash);
-            }
-          }
-          obligation.remainingSeedableCopies = independent && byteMatches.size > 0 ? 1 : 0;
-          if (obligation.remainingSeedableCopies === 1) for (const hash of byteMatches) covered.add(hash);
-        } catch { /* Unknown ownership, layout, history or files must not become a surviving-copy claim. */ }
-      }
-    } catch { /* Unavailable private identity/store leaves last-copy safety unverified. */ }
-    if (!objectHashes.size || [...objectHashes].some((hash) => !covered.has(hash)))
-      for (const obligation of obligations) if (obligation.remainingSeedableCopies === 1) obligation.remainingSeedableCopies = null;
-    const independent = obligations.length > 0 && obligations.every((obligation) => obligation.remainingSeedableCopies === 1);
+      const ids = z.array(z.string().uuid()).parse(files.map(file => file.id));
+      downloads = this.repo.retention.seedDownloads(targetId, ids);
+    } catch { /* Unknown inventory cannot establish an independent copy. */ }
+    const {state, obligations} = await observeIndependentSeeds(movieSeeds, {
+      root, objects: files, transmission: this.adapters.transmission,
+      downloads: downloads.map(d => ({id:d.id, clientId:d.client_id, nativeId:d.native_id, locationJson:d.location_json, fileIds:d.fileIds})),
+    });
     return {
-      state: independent ? "verified-independent-seed-store" : "last-copy-or-unknown",
-      reason: independent
+      state, obligations,
+      reason: state === "verified-independent-seed-store"
         ? "Every canonical byte proof matches a fresh independently stored file in exact owned complete Transmission bindings. No seed-store files or registrations would be removed."
         : "Seed-store ownership, surviving independent copies, or history is unknown. Last-copy deletion remains blocked; tracker requirements are not inferred.",
-      obligations: obligations.map((o) => ({ ...o, otherRequirements: "unknown" })),
     };
   }
 }

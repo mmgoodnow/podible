@@ -1,5 +1,10 @@
 import { z } from "zod";
 
+export const episodeFileSchema = z.object({
+  fileIndex: z.number().int().nonnegative(),
+  episodeIds: z.array(z.number().int().positive()).min(1),
+});
+
 export const tvNumberingSchema = z.object({
   scheme: z.string().min(1),
   season: z.number().int().nonnegative().nullable(),
@@ -61,4 +66,27 @@ export function plausibleEpisodes(title: string, wanted: readonly Episode[]) {
   const matched = wanted.filter(item => item.numbering.some(n =>
     n.season === season && (!hint[2] || n.episode === Number(hint[2]))));
   return matched.length ? new Set(matched.map(item => item.id)) : null;
+}
+
+type DatedEpisode = Episode & {
+  airDate: string | null;
+  correspondences?: readonly { season: number }[];
+};
+
+// An ordinal alone is ambiguous across providers. Only veto a mapping when
+// both the file's coordinate and its year identify another season of this work.
+export function contradictsSeason(name: string, assigned: readonly DatedEpisode[],
+  entry: { year: number | null; episodes: readonly DatedEpisode[] }): boolean {
+  const basename = name.split(/[\\/]/).at(-1)!;
+  const markers = [...basename.matchAll(/\bS(\d{1,3})E(\d{1,4})(?!\d)/gi)];
+  const years = new Set(basename.match(/\b(?:19|20)\d{2}\b/g));
+  if (markers.length !== 1 || years.size !== 1) return false;
+  const season = Number(markers[0]![1]), episode = Number(markers[0]![2]);
+  const year = [...years][0]!;
+  if (!season || !episode || Number(year) === entry.year) return false;
+  if (assigned.some(ep => !ep.airDate || ep.airDate.startsWith(year) ||
+      !ep.numbering.some(n => n.scheme === "tvdb:aired" && n.season !== null) ||
+      ep.numbering.some(n => n.season === season) || ep.correspondences?.some(n => n.season === season))) return false;
+  return entry.episodes.some(ep => ep.airDate?.startsWith(year) &&
+    ep.numbering.some(n => n.scheme === "tvdb:aired" && n.season === season && n.episode === episode));
 }

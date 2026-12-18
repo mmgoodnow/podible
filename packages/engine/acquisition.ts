@@ -144,9 +144,38 @@ export type Alternatives<A> = {
   insertRetained(...attempts: A[]): void;
 };
 
+type Offer = {key:string;infoHash?:string|null};
+export type Proposal<R> = {
+  release:R;
+  parts:readonly Offer[];
+  commit?():void;
+};
+export type Admission = {
+  transaction(write:()=>RejectedRelease|undefined):RejectedRelease|undefined;
+  blocked(part:Offer):boolean;
+};
+
+// Selection may span provider calls. No client effect may start on stale
+// evidence. An interrupted registration instead reconciles its original pin.
+function approve<R>(scope: Scope & {admission:Admission}, proposal:Proposal<R>) {
+  const rejection = scope.admission.transaction(() => {
+    scope.assertActive();
+    if (!proposal.parts.length) throw new Error("Missing proposed release");
+    for (const part of proposal.parts) {
+      if (!part.key.trim()) throw new Error("Missing release identity");
+      if (scope.admission.blocked(part)) return new RejectedRelease("blocked",part.key,part.infoHash ?? undefined);
+    }
+    const committed = proposal.commit?.();
+    if (committed !== undefined) throw new Error("Approval must commit synchronously");
+    return undefined;
+  });
+  return rejection ?? proposal.release;
+}
+
 export type MediaAdapter<A, R, D, S, I, V> = Registration<R, D, S, I, V> & {
+  admission: Admission;
   discovery: Discovery<A>;
-  select(attempt: A, alternatives: Alternatives<A>): Selection<R | RejectedRelease>;
+  select(attempt: A, alternatives: Alternatives<A>): Selection<Proposal<R> | RejectedRelease>;
   exhausted(): Promise<"done">;
   checkpoints?: Checkpoints<A,R,D,S>;
 };
@@ -427,11 +456,12 @@ async function* candidates<A,R,D,S,I,V>(adapter:MediaAdapter<A,R,D,S,I,V>): Prog
     adapter.assertActive();
     yield "select";
     adapter.assertActive();
-    const release = await adapter.select(queue[position]!, {
+    const selected = await adapter.select(queue[position]!, {
       insertRetained: (...entries) => { queue.splice(position + 1, 0, ...entries); },
     });
-    if (release === "done") return "done";
-    if (release === "retry") continue;
+    if (selected === "done") return "done";
+    if (selected === "retry") continue;
+    const release = selected instanceof RejectedRelease ? selected : approve(adapter,selected);
     if (release instanceof RejectedRelease) {
       if (await recover(adapter,release) === "done") return "done";
       continue;

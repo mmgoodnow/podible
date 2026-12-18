@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { independent, prepared, rankedUnit, RejectedRelease, type Evidence } from "@podible/engine/acquisition";
 import type { BookProgress } from "./book-operation";
 import { fingerprint } from "../media/ranking";
-import { selectionCheckpoint } from "./selection";
+import { admission, selectionCheckpoint } from "./selection";
 import { rankingDigest, readBookChoices } from "./book-selection";
 import { rankedChoices } from "@podible/engine/choices";
 import { bookRegistration, reconcileBookRegistration } from "./book-registration";
@@ -167,8 +167,6 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
 
       let saved = progress.read(media);
       if (saved === "queued") return {result:{...result,snatchSucceeded:true}};
-      if (saved?.ranking && rankingDigest(saved, saved.ranking.rules, saved.ranking.backup) !== saved.ranking.digest)
-        throw new Error("Mismatched book ranking");
       if (!saved?.adding && !wanted(media)) return {result};
       if (!saved && requiresDemand && !directedSearch(payload) && !payload.feedCandidateIds &&
           !payload.remainingChoices && !payload.considerUpgrade && !audioEdition && !payload.repairReviewJobId) {
@@ -227,7 +225,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
       if (reconciled && reconciled !== "queued") saved = reconciled;
       // Finish an already submitted edition under its original identity.
       // A stale review can be replaced only for an unrestricted request.
-      if (saved?.ranking && saved.ranking.rules !== rules &&
+      if (saved && saved.ranking.rules !== rules &&
           !saved.approved?.submitted?.length && !stopped && !saved.adding) {
         if (audioEdition) return {result};
         saved = undefined;
@@ -324,9 +322,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
         let exhausted = false;
         const plan = progress.read(media);
         if (!plan || plan === "queued") throw new Error("Book discovery already queued");
-        const checkpoint = plan.ranking
-          ? selectionCheckpoint(rejected,[registration.baseline,plan.ranking.rules,backup]) : registration;
-        // Older workers wrote an intermediate receipt before releasing the reservation.
+        const checkpoint = selectionCheckpoint(rejected,[registration.baseline,plan.ranking.rules,backup]);
         const selectGroup = async (selectionIndex: number) => {
           if (delegated()) return "done" as const;
           const selection = decision.selections[selectionIndex]!;
@@ -393,18 +389,18 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
             }
             bookUpgrade = { baseline, preflight: assessment };
           }
-          if (!approved) ctx.repo.transaction(() => {
+          const commit = approved ? undefined : () => {
             const assessment = bookUpgrade?.preflight ?? null;
             const submitted = plan.approved?.position === selectionIndex ? plan.approved.submitted ?? [] : [];
             const remainingChoices = submitted.length ? plan.approved?.remainingChoices : undefined;
             const id = progress.save(media, {decision:plan.decision, partIds:plan.partIds,
-              ranking:plan.ranking ?? {rules,backup,digest:rankingDigest(plan,rules,backup),first},
+              ranking:plan.ranking,
               approved:{position:selectionIndex, assessment,...(remainingChoices && {remainingChoices}),submitted}});
             checkpoint.save(first + selectionIndex, key, evidence(assessment,submitted.length ? remainingChoices : id),id);
-          });
-          return { selectionIndex, selection, parts, bookUpgrade };
+          };
+          return { release:{ selectionIndex, selection, parts, bookUpgrade }, parts:parts.map(releaseOfferFromResult),commit };
         };
-        const attach = async (release: Evidence<typeof selectGroup>) => {
+        const attach = async (release: Evidence<typeof selectGroup>["release"]) => {
           if (!allowed()) return "done" as const;
           const { selectionIndex, selection, parts, bookUpgrade } = release;
           const {group,assertAssigned} = await dispatchSnatchGroup(
@@ -469,6 +465,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
           return {assertAssigned};
         };
         const selection = prepared({
+          admission:admission(ctx.repo),
           items: [{ media, id: book.id }], assertActive: () => assertWorkerActive(ctx),
           discovery: {
             first: first + (plan.approved?.position ?? 0), end: first + decision.selections.length,

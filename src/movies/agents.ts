@@ -8,7 +8,9 @@ import { feedEvidenceTable } from "../media/agent-tables";
 import type { IdentityAdapter } from "../media/feed-identity";
 import { inspectMetainfo, METAINFO_INSPECTION_FAILED } from "../media/metainfo";
 import { alternativeSchema, reviewedAlternatives, createCrossSeedabilityTool, matchingIndexesSchema, matchingSelectionOffers, releaseSelectionInstructions } from "../media/release-selection";
-import { videoFactsSchema, evaluateVideoQuality } from "@podible/video/quality";
+import { videoFactsSchema } from "@podible/video/quality";
+import { assessMovieFile } from "@podible/movies/versions";
+import { filmFields, filmAttributes } from "@podible/movies/identity";
 import { factsFromVideoProbe } from "@podible/video/probe";
 import { fetchReleaseMetainfo } from "../media/offers";
 import type { MovieDecider } from "./operations";
@@ -182,19 +184,7 @@ ${releaseSelectionInstructions}`,
         async execute({ fileIndex, facts }) {
           const file = input.files.find((f) => f.index === fileIndex);
           if (!file) return { error: "Unknown file index" };
-          const quality = evaluateVideoQuality(
-            input.policy,
-            factsFromVideoProbe(file.probe, facts),
-          );
-          return {
-            ...quality,
-            nextAction:
-              quality.eligibility === "eligible"
-                ? "import"
-                : quality.eligibility === "ineligible"
-                  ? "try-another-release"
-                  : "investigate-required-facts-or-try-another-release",
-          };
+          return assessMovieFile(input.policy, factsFromVideoProbe(file.probe, facts));
         },
       });
       const result = await run(
@@ -243,12 +233,10 @@ export type MovieFeedMatcher = (input: {
 
 export const filmIdentity = {
   reference: ({ targetId }) => ({ media: "movie", id: targetId }),
-  fields: ({ movie }) => ({
+  fields: ({ movie }) => filmFields({
+    ...movie,
     title: modelEvidenceText(movie.title),
     originalTitle: modelEvidenceText(movie.originalTitle),
-    year: movie.year,
-    tmdbId: movie.tmdbId,
-    imdbId: movie.imdbId?.slice(0, 80) ?? null,
   }),
   restore: ({ targetId }, releaseIndexes) => ({ targetId, releaseIndexes, reason: "Shared film identity" }),
 } satisfies IdentityAdapter<MovieFeedTarget, MovieFeedMatch>;
@@ -273,25 +261,8 @@ export function createMovieFeedMatcher(
       fields: {
         title: modelEvidenceText(offer.title),
         provider: modelEvidenceText(offer.provider, 120),
-        attributes: (Array.isArray(offer.attributes.attr)
-          ? offer.attributes.attr
-          : offer.attributes.attr
-            ? [offer.attributes.attr]
-            : []
-        )
-          .filter((attr): attr is Record<string, unknown> =>
-            Boolean(attr && typeof attr === "object"),
-          )
-          .filter((attr) =>
-            ["imdb", "imdbid", "tmdb", "tmdbid", "year", "category"].includes(
-              String(attr.name).toLowerCase(),
-            ),
-          )
-          .slice(0, 20)
-          .map((attr) => ({
-            name: String(attr.name).slice(0, 80),
-            value: modelEvidenceText(String(attr.value), 120),
-          })),
+        attributes: filmAttributes(offer.attributes.attr).map(({ name, value }) =>
+          ({ name, value: modelEvidenceText(value, 120) })),
       },
     }));
     const matches = new Map<

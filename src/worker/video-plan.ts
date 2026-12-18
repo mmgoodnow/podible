@@ -4,6 +4,7 @@ import { movieImport, tvImport } from "./video-import";
 import { moviePublication, tvPublication } from "./publish-versions";
 import { prepared, type Checkpoints, type Evidence, type MediaAdapter } from "@podible/engine/acquisition";
 import { restoreDownload } from "./attach-download";
+import { admission } from "./selection";
 import { type WorkerContext } from "./context";
 import type { InspectionProgress } from "./transfer-wait";
 import type { JobRow } from "../app-types";
@@ -95,6 +96,7 @@ export async function movieInputs(ctx:WorkerContext, job:JobRow, services:MovieS
     return {...attachment,attempt,metadata,selection,offer,prefix:"movie:attempt:"+attempt};
   }
   return videoPlan(run,{
+    admission:admission(ctx.repo),
     items:[{media:"movie",id:target.id}], assertActive:active, discovery,exhausted,
     select,attach,download,...movieImport(run,inspections),...moviePublication(run),
   },{
@@ -136,6 +138,7 @@ export async function tvInputs(ctx: WorkerContext, job: JobRow, services: TvServ
   const {inspect,claim,checkBinding} = tvImport(run);
   type Source = Evidence<typeof download> & {inspection?:NonNullable<typeof resumeInspection>};
   return videoPlan(run,{
+    admission:admission(ctx.repo),
     items:episodes.map(ep => ({media:"tv" as const,id:ep.id})), assertActive:active,
     discovery,select,exhausted,attach,download,inspect:(input:Source) => inspect(input,input.inspection),
     claim,...tvPublication(run,choices.readRanking),

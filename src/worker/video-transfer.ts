@@ -29,8 +29,8 @@ type Metadata = Registration["metadata"];
 
 type MovieChoices = ReturnType<typeof movieSelection>;
 type Packs = ReturnType<typeof tvSelection>;
-type MovieRelease = Evidence<MovieChoices["select"]> | (ReturnType<typeof addIntent.parse> & { prefix: string });
-type PackRelease = Evidence<Packs["select"]> | (TvRegistration & { kind: "new"; plan: Attempt });
+type MovieRelease = Evidence<MovieChoices["select"]>["release"] | (ReturnType<typeof addIntent.parse> & { prefix: string });
+type PackRelease = Evidence<Packs["select"]>["release"] | (TvRegistration & { kind: "new"; plan: Attempt });
 type Bound = Evidence<typeof attachDownload> & { metadata: Metadata };
 export type MovieDownload = Bound & Pick<MovieRelease, "attempt" | "prefix" | "selection"> & {
   offer: Pick<ReleaseOffer, "key" | "title">;

@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import path from "node:path";
+import { createScanner, SyntaxKind } from "typescript/unstable/ast";
 
 const root = path.resolve(import.meta.dir, "../..");
 
@@ -40,12 +41,36 @@ const edges: Record<string, string[]> = {
   video: ["@podible/policy", "zod"],
 };
 
+const ts = new Bun.Transpiler({loader:"ts"});
+const tsx = new Bun.Transpiler({loader:"tsx"});
+function dependencies(file:string, source:string) {
+  const parser = file.endsWith("x") ? tsx : ts;
+  const names = new Set(parser.scanImports(source).map(edge => edge.path));
+  // Bun erases type imports. Read their module specifiers as tokens, not
+  // raw characters inside messages, paths or documentation.
+  const scanner = createScanner(true,undefined,source);
+  let prev = "", before = "";
+  while (scanner.scan() !== SyntaxKind.EndOfFile) {
+    // Without parser-driven template rescanning a bare '#' in template
+    // text can produce a zero-width token. Always advance past it.
+    if (scanner.getTokenEnd() === scanner.getTokenStart()) {
+      scanner.resetTokenState(scanner.getTokenStart()+1);
+      continue;
+    }
+    const token = scanner.getToken();
+    if ((token === SyntaxKind.StringLiteral || token === SyntaxKind.NoSubstitutionTemplateLiteral) &&
+        (prev === "from" || prev === "import" || (prev === "(" && (before === "import" || before === "require"))))
+      names.add(scanner.getTokenValue());
+    before = prev;
+    prev = scanner.getTokenText();
+  }
+  return names;
+}
+
 function violations(file: string, source: string) {
   const owner = file.startsWith("packages/") ? file.split("/")[1] : undefined;
   const errors: string[] = [];
-  // Include type-only imports, which are erased by the bundler.
-  for (const match of source.matchAll(/(?:\bfrom\s*|\bimport\s*|\b(?:import|require)\s*\(\s*)["']([^"']+)["']/gu)) {
-    const name = match[1]!;
+  for (const name of dependencies(file,source)) {
     const local = name.startsWith(".");
     const dest = local ? path.posix.normalize(path.posix.join(path.posix.dirname(file), name)) : name;
     const adapter = /^src\/(tv|movies|library)\//;
@@ -87,6 +112,9 @@ test("package dependencies are explicit and only point toward shared policy", as
 });
 
 test("guards reject cross-format, deep relative, undeclared and reverse dependencies", () => {
+  expect(violations("packages/books/x.ts", 'const message = "Unable to import"; // from "unrelated"')).toEqual([]);
+  expect(violations("packages/books/x.ts", 'const msg = `head ${n} # comment`; import "bun:sqlite"')).toEqual(["bun:sqlite"]);
+  expect(violations("packages/books/x.ts", 'export type { Item } from /* comment */ "@podible/tv/episodes"')).toHaveLength(1);
   expect(violations("packages/engine/item.ts", 'import "../../src/repo"')).toHaveLength(1);
   expect(violations("packages/engine/item.ts", 'import "bun:sqlite"')).toHaveLength(1);
   expect(violations("packages/lifecycle/store.ts", 'import "../../src/repo"')).toHaveLength(1);

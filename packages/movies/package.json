@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./identity": "./identity.ts",
     "./versions": "./versions.ts"
   },
   "dependencies": {

@@ -10,7 +10,7 @@ function fixture(first: Location = "original", second: Location = "original") {
   const finished: string[][] = [];
   const superseded: { revision: number; evidence: Restoration }[] = [];
   const job: Eviction<Entry, Entry> = {
-    files,
+    files, safety: {kind: "exclusive"},
     assertCurrent() {
       if (job.supersedingRevision() !== null) throw new Error("Demand returned");
     },
@@ -93,4 +93,27 @@ test("unknown eviction permission leaves the view and storage untouched", async 
   expect(f.locations()).toEqual(["original", "original"]);
   expect(f.finished).toEqual([]);
   expect(f.superseded).toEqual([]);
+});
+
+test.each(["set", "member"] as const)("independent %s proof precedes fresh playback at both fences", async scope => {
+  const f = fixture();
+  const observations: string[] = [];
+  f.job.safety = {
+    kind: "independent", scope,
+    async inventory() { observations.push("inventory"); },
+    async seeds(members, current) {
+      expect(current.id).toBe("a");
+      expect(members.map(m => m.id)).toEqual(scope === "set" ? ["a", "b"] : ["a"]);
+      observations.push("seeds");
+      return {state: "verified-independent-seed-store"};
+    },
+    async playback() {
+      observations.push("playback");
+      return f.locations()[0] === "original";
+    },
+  };
+  await expect(evict(f.job)).rejects.toThrow("post-hash");
+  expect(observations).toEqual(["inventory", "seeds", "playback", "inventory", "seeds", "playback"]);
+  expect(f.locations()).toEqual(["staged", "original"]);
+  expect(f.finished).toEqual([]);
 });

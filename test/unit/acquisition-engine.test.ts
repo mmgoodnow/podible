@@ -50,7 +50,8 @@ function example(media: LibraryFormat, events: string[]) {
     items: [{ media, id: 1 }], assertActive() {},
     recovery: { transaction, substitution: "allowed" as const, record(_:RejectedRelease, action:"next"|"stop") { return action; } },
     discovery:{attempt:(position:number) => position+1},
-    async select(id: number) { events.push("select" + id); return { id }; },
+    admission:{transaction,blocked:() => false},
+    async select(id: number) { events.push("select" + id); return {release:{id},parts:[{key:String(id)}]}; },
     attach: phase("attach"),
     download: phase("download"),
     inspect: phase("inspect"),
@@ -123,11 +124,11 @@ for (const stage of ["select","attach"] as const) test("a fixed choice cannot su
   const events:string[] = [];
   const adapter = example("audio",events);
   await acquire({
-    items:adapter.items,assertActive:adapter.assertActive,discovery:adapter.discovery,
+    items:adapter.items,assertActive:adapter.assertActive,discovery:adapter.discovery,admission:adapter.admission,
     recovery:{...adapter.recovery,substitution:"fixed"},
     async select(id) {
       events.push("select"+id);
-      return stage === "select" && id === 1 ? "retry" as const : {id};
+      return stage === "select" && id === 1 ? "retry" as const : {release:{id},parts:[{key:String(id)}]};
     },
     async attach({id}) {
       events.push("submit"+id);
@@ -193,6 +194,23 @@ test("the absolute budget excludes retained material and bounds the end of a rev
     async select(id:number) { events.push("check"+id); return "retry" as const; },
   });
   expect(events).toEqual(["check-1","check1","check2","exhausted"]);
+});
+
+test("a part blocked during selection cannot be approved or submitted", async () => {
+  const events:string[] = [];
+  const adapter = example("ebook",events);
+  await acquire({
+    ...adapter,
+    admission:{transaction,blocked:part => part.key === "tail"},
+    async select(id) {
+      return {release:{id},parts:[{key:"head"},{key:"tail"}],commit(){events.push("approved");}};
+    },
+    recovery:{transaction,substitution:"fixed",record(rejected,action) {
+      events.push(rejected.key+":"+action);
+      return action;
+    }},
+  });
+  expect(events).toEqual(["tail:stop"]);
 });
 
 test("a newly available pack gets priority without spending another search position", async () => {
@@ -351,9 +369,9 @@ test("publication failure propagates without selecting another release", async (
 
 test("delegating observation cannot bypass the original registration or hand off under a lost lease", async () => {
   const events:string[] = [];
-  const {items,assertActive,discovery,select,exhausted,recovery} = example("audio",events);
+  const {items,assertActive,discovery,select,exhausted,recovery,admission} = example("audio",events);
   const adapter = {
-    items,assertActive,discovery,select,exhausted,recovery,
+    items,assertActive,discovery,select,exhausted,recovery,admission,
     checkpoints:{...eligible,registration:receipt(1)},
     handoff({id}:{id:number}) { events.push("handoff" + id); },
   };
@@ -371,10 +389,10 @@ test("delegating observation cannot bypass the original registration or hand off
 
 test("independent book jobs resume without running earlier phases or exhausting a queued request", async () => {
   const events: string[] = [];
-  const { items, assertActive, discovery, select, exhausted, download, inspect, claim, publish } = example("audio", events);
+  const { items, assertActive, discovery, select, exhausted, download, inspect, claim, publish, admission } = example("audio", events);
   const scope = { items, assertActive };
   await acquire({
-    ...scope, discovery, select, exhausted,
+    ...scope, discovery, select, exhausted, admission,
     async attach(input) { return input; },
     handoff({id}) {
       events.push("queue" + id);

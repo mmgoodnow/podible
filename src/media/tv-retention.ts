@@ -11,7 +11,7 @@ import type { PhysicalFile } from "./retention-service";
 import { auditDeletion } from "./retention";
 import { pastRequestGrace } from "@podible/engine/retention";
 import { createTvRetentionPlexReader, unknownTvRetentionWatch, type TvRetentionWatchInput, type TvRetentionWatch } from "./tv-retention-plex";
-import { observeTvRetentionSeeds, type TvRetentionTransmission } from "./tv-retention-seeds";
+import { observeIndependentSeeds, type SeedReader } from "./retention-seeds";
 import {
   tvSeasonKey, tvRetentionSeasonSchema, tvRetentionPreviewParamsSchema, TV_RETENTION_MAX_EPISODES, TV_RETENTION_MAX_FILES,
   tvRetentionEvictParamsSchema, tvRetentionPlanSchema, type TvRetentionSeason, type TvRetentionInventory, type TvRetentionAudit,
@@ -29,13 +29,39 @@ export type TvRetentionAdapters = {
   catalog?: Pick<TvCatalog, "resolve"> | null;
   watchHistory?: (input: TvRetentionWatchInput) => Promise<TvRetentionWatch>;
   reclaimableAllocation?: (file: PhysicalFile) => Promise<number | null>;
-  transmission?: TvRetentionTransmission | null;
+  transmission?: SeedReader | null;
   maxHashBytes?: number; timeoutMs?: number; now?: () => number;
   repository?: TvRetentionRepo;
   afterCheckpoint?: (name: string) => void | Promise<void>;
   onHashBytes?: (file: string, bytes: number) => void;
 };
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+export const seasonSeeds = {
+  rootId: "tv", label: "Podible TV", maxBindings: 20, maxObjects: TV_RETENTION_MAX_FILES,
+  obligationId: (d: TvRetentionInventory["downloads"][number]) => hash([d.id, d.clientId, d.nativeId]),
+} as const;
+
+export function seasonBudget(adapters: TvRetentionAdapters) {
+  return {
+    remainingBytes: Math.max(0, Math.min(TV_RETENTION_DEFAULT_HASH_BYTES, adapters.maxHashBytes ?? TV_RETENTION_DEFAULT_HASH_BYTES)),
+    deadline: performance.now() + Math.max(1, Math.min(120_000, adapters.timeoutMs ?? TV_RETENTION_DEFAULT_TIMEOUT_MS)),
+    onBytesRead: adapters.onHashBytes,
+  };
+}
+
+export function verifiedEpisodeHistory(watch: TvRetentionWatch, episodes: readonly {id:number; key:string}[], now:number) {
+  return watch.coverage === "global-all-users" && watch.episodes.length === episodes.length &&
+    new Set(watch.episodes.map(episode => episode.episodeId)).size === episodes.length &&
+    episodes.every(episode => watch.episodes.some(watched => watched.episodeId === episode.id && watched.episodeKey === episode.key &&
+      watched.state === "watched" && Number.isSafeInteger(watched.playCount) && (watched.playCount ?? 0) > 0 &&
+      Number.isFinite(Date.parse(watched.lastViewedAt ?? "")) && Date.parse(watched.lastViewedAt!) <= now + 300_000));
+}
+
+export function exactSeason(membership: TvRetentionMembership, workKey:string, episodes: readonly {key:string}[]) {
+  return membership.complete && membership.workKey === workKey && membership.episodeKeys.length === episodes.length &&
+    new Set(membership.episodeKeys).size === episodes.length && episodes.every(episode => membership.episodeKeys.includes(episode.key));
+}
+
 const readPlex = createTvRetentionPlexReader();
 const executionBlockers = [
   { code: "season-audit-incomplete", message: "Could not verify all requests for this season. No files will be removed." },
@@ -121,8 +147,7 @@ export class TvRetentionService {
       try {
         membership = await this.membership(inventory.work, season);
         result.membership.expectedEpisodeCount = membership.episodeKeys.length;
-        if (!membership.complete || membership.workKey !== inventory.work.key || membership.episodeKeys.length !== episodes.length ||
-            new Set(membership.episodeKeys).size !== membership.episodeKeys.length || episodes.some((episode) => !membership!.episodeKeys.includes(episode.key)))
+        if (!exactSeason(membership, inventory.work.key, episodes))
           block("season-membership-incomplete", "The entire current canonical season is not represented by exact persisted episode IDs; a subset is not a whole-season candidate.");
         else { result.membership.state = "complete"; result.membership.source = membership.source; }
         if (!membership.fullyAired || episodes.some((episode) => !episode.airDate || !Number.isFinite(Date.parse(episode.airDate)) || Date.parse(episode.airDate) > now))
@@ -167,10 +192,9 @@ export class TvRetentionService {
       if ([...members].some((id) => !covered.has(id))) block("partial-season-files", "The selected files do not cover every canonical season episode.");
       const noPriorBlockers = result.blockers.length === 0 && !retentionBlockers(inventory.claims).length;
       let seedProofs: TvRetentionSeedProof[] = [];
-      if (noPriorBlockers) result.seeding = await observeTvRetentionSeeds({ root: mount.root, objects: physical, downloads: inventory.downloads,
+      if (noPriorBlockers) result.seeding = await observeIndependentSeeds(seasonSeeds, { root: mount.root, objects: physical, downloads: inventory.downloads,
         transmission: this.adapters.transmission, onVerifiedMembers: (proofs) => { seedProofs = proofs; },
-        budget: { remainingBytes: Math.max(0, Math.min(TV_RETENTION_DEFAULT_HASH_BYTES, this.adapters.maxHashBytes ?? TV_RETENTION_DEFAULT_HASH_BYTES)),
-          deadline: performance.now() + Math.max(1, Math.min(120_000, this.adapters.timeoutMs ?? TV_RETENTION_DEFAULT_TIMEOUT_MS)), onBytesRead: this.adapters.onHashBytes } });
+        budget: seasonBudget(this.adapters) });
       const watchEpisodes = episodes.map((episode) => ({ id: episode.id, key: episode.key, providerId: /^tvdb:([1-9]\d*)$/.exec(episode.key)?.[1] ?? "" }));
       const watchInput = { tvdbId: inventory.work.tvdbId ?? 0, episodes: watchEpisodes, plexUrl: settings?.movies.plexUrl ?? "",
         plexToken: settings?.movies.plexToken ?? "", plexSectionId: settings?.tv.plexSectionId ?? "" };
@@ -180,11 +204,7 @@ export class TvRetentionService {
         try { result.watch = await (this.adapters.watchHistory ?? readPlex)(watchInput); }
         catch { /* An upstream response body/cause is never returned as an audit fact. */ }
       }
-      if (result.watch.coverage !== "global-all-users" || result.watch.episodes.length !== episodes.length ||
-          new Set(result.watch.episodes.map((episode) => episode.episodeId)).size !== episodes.length || episodes.some((episode) =>
-            !result.watch.episodes.some((watched) => watched.episodeId === episode.id && watched.episodeKey === episode.key &&
-              watched.state === "watched" && Number.isSafeInteger(watched.playCount) && (watched.playCount ?? 0) > 0 &&
-              watched.lastViewedAt !== null && Number.isFinite(Date.parse(watched.lastViewedAt)) && Date.parse(watched.lastViewedAt) <= now + 300_000)))
+      if (!verifiedEpisodeHistory(result.watch, episodes, now))
         block("whole-season-watch-unverified", "Every exact canonical episode needs retained global Plex history; owner counters or a watched subset cannot authorize the whole season.");
       if (result.watch.state !== "watched" || result.watch.activePlayback !== "none") block("playback-active-or-unknown", "Global playback must be freshly verified inactive for every season member and duplicate copy.");
       if (result.seeding.state !== "verified-independent-seed-store") block("seed-safety-unverified", "Exact owned seed bindings and independent matching bytes for every object are unverified or exceed the proof budget; last-copy deletion remains blocked.");

@@ -203,7 +203,7 @@ export async function completeAttachment<T>(ctx: CompletionContext, name: string
   input: Omit<DownloadWatch,"onObservation" | "resume" | "resumeWhenStable"> & {
     assertCurrent(): void;
     record(seen: TorrentSnapshot): void;
-    control?: { resume(): Promise<unknown>; whenStable: boolean };
+    control?: { resumeDownload(): Promise<unknown>; whenStable: boolean };
     pause?(seen: TorrentSnapshot): Promise<unknown>;
     seal?(): Promise<unknown>;
     inspection(): T;
@@ -213,9 +213,10 @@ export async function completeAttachment<T>(ctx: CompletionContext, name: string
     assertWorkerActive(ctx);
     input.assertCurrent();
   };
-  const resume = input.control && (() => {
+  const {control} = input;
+  const resume = control && (() => {
     current();
-    return input.control!.resume();
+    return control.resumeDownload();
   });
   const {complete,seen} = await waitForTorrentCompletion({...ctx,assertOperationActive:current},name,{
     ...input, resume, resumeWhenStable:input.control?.whenStable ? resume : undefined,
@@ -282,7 +283,7 @@ export async function finishAttachedDownload(
       return plan.sealed;
     } : undefined,
     record: seen => claim.records.observeDownload(claim.downloadId, seen),
-    control: resume ? { resume, whenStable: !input.guardedResume && !!client.resumeWhenStable } : undefined,
+    control: resume ? { resumeDownload:resume, whenStable: !input.guardedResume && !!client.resumeWhenStable } : undefined,
     pause: shared ? undefined : observed => pauseIfUnneeded(client, { ...claim, observed }),
     seal: shared ? undefined : () => sealCanonicalDownload(input.contentRoot, input.sourceRoot, client, ref, assertActive),
     stalled: () => false,

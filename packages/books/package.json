@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./selection": "./selection.ts",
     "./files": "./files.ts",
     "./performance": "./performance.ts"
   },

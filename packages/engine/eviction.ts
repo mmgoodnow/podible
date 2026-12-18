@@ -12,7 +12,16 @@ export interface EvictionStorage<File, Witness> {
   restore(file: File, revision: number): Promise<"present" | "absent">;
 }
 
+export type RemovalSafety<File> = { kind: "exclusive" } | {
+  kind: "independent";
+  scope: "set" | "member";
+  inventory(): Promise<void>;
+  seeds(members: readonly File[], current: File): Promise<{ state: "verified-independent-seed-store" | "last-copy-or-unknown" }>;
+  playback(): Promise<boolean>;
+};
+
 export interface Eviction<File, Witness> {
+  safety: RemovalSafety<File>;
   files: readonly File[];
   storage: EvictionStorage<File, Witness>;
   assertCurrent(): void;
@@ -29,6 +38,19 @@ export async function evict<File extends { id: string }, Witness>(job: Eviction<
   const { files, storage } = job;
   const ids = files.map(file => file.id);
   if (!ids.length || new Set(ids).size !== ids.length) throw new Error("Invalid eviction membership");
+  async function revalidate(file: File) {
+    job.assertCurrent();
+    const { safety } = job;
+    if (safety.kind === "independent") {
+      await safety.inventory();
+      const seeds = await safety.seeds(safety.scope === "set" ? files : [file], file);
+      if (seeds.state !== "verified-independent-seed-store") throw new Error("Independent seed-store evidence is no longer verified");
+      // Hashing may take minutes. Never authorize deletion from pre-hash playback.
+      if (!await safety.playback()) throw new Error("Fresh post-hash watch or playback evidence is no longer eligible");
+    }
+    await job.revalidate(file);
+    job.assertCurrent();
+  }
   let revision: number | null;
   try {
     job.assertCurrent();
@@ -39,12 +61,12 @@ export async function evict<File extends { id: string }, Witness>(job: Eviction<
       job.assertCurrent();
       const location = await storage.location(file);
       if (location === "absent") continue;
-      await job.revalidate(file);
+      await revalidate(file);
       if (location === "original") await storage.stage(file);
       const witness = await storage.verifyStaged(file);
       // Inspection can be slow. Re-read seed and playback evidence, then
       // compare the same physical object inside the final write fence.
-      await job.revalidate(file);
+      await revalidate(file);
       await storage.remove(file, witness);
     }
     job.assertCurrent();

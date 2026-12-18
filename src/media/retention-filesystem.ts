@@ -44,18 +44,21 @@ export async function inspectRetentionFile(root: string, file: Pick<RetentionFil
   if (path.isAbsolute(relative) || /[\\\x00-\x1f]/.test(relative) || relative.split("/").some((part) => !part || part === "." || part === ".."))
     throw new Error("Unsafe retention path");
   let current = root;
-  for (const [index, part] of relative.split("/").entries()) {
+  let observed: BigIntStats | undefined;
+  const parts = relative.split("/");
+  for (const [index, part] of parts.entries()) {
     current = path.join(current, part);
     let stat;
     try { stat = await fs.lstat(current, { bigint: true }); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
-    if (stat.isSymbolicLink() || (index < relative.split("/").length - 1 ? !stat.isDirectory() : !stat.isFile()))
+    if (stat.isSymbolicLink() || (index < parts.length - 1 ? !stat.isDirectory() : !stat.isFile()))
       throw new Error("Retention path is not a canonical regular file");
+    observed = stat;
   }
-  const handle = await fs.open(current, constants.O_RDONLY | constants.O_NOFOLLOW);
+  const handle = await fs.open(current, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = await handle.stat({ bigint: true });
-    if (await fs.realpath(current) !== current || !stat.isFile()) throw new Error("Retention object changed during inspection");
+    if (await fs.realpath(current) !== current || !observed || !sameRetentionDigestFile(observed, stat)) throw new Error("Retention object changed during inspection");
     return { path: current, stat };
   } finally { await handle.close(); }
 }

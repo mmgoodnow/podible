@@ -323,6 +323,18 @@ test("scope changes are semantically rechecked before dispatch and retain reques
   expect(f.acquisitions()).toHaveLength(2);
 }));
 
+test("a transient scope rematch failure defers without consuming the original route", () => fixture(async f => {
+  const ctx = { ...f.ctx, deferProvider(ms: number): never { throw new Error("deferred:" + ms); } };
+  let calls = 0;
+  await expect(matchTvFeed(ctx, f.job(), async input => {
+    if (++calls === 2) throw new DOMException("matcher timeout", "TimeoutError");
+    f.repo.tv.request(f.users[1]!.id, f.input, f.settings.movies.qualityPolicy, ["tvdb:102"]);
+    return f.matches(input);
+  })).rejects.toThrow("deferred:60000");
+  expect(f.acquisitions()).toEqual([]);
+  expect(f.receipts()).toEqual([]);
+}));
+
 test("source-job receipts survive revision changes and prevent replay into a later target state", () => fixture(async f => {
   const job = f.job();
   await matchTvFeed(f.ctx, job, f.matches);

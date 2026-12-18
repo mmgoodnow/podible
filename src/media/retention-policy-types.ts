@@ -35,10 +35,7 @@ export type RetentionFilePlan = z.infer<typeof retentionFilePlanSchema>;
 export type RetentionEviction = {
   id: string; jobId: number; plan: RetentionEvictionPlan; finishedAt: string | null; result: unknown;
 };
-export type RetentionDisk = {
-  state: "known" | "unknown"; filesystem: string | null; device: string | null;
-  totalBytes: number | null; availableBytes: number | null; observedAt: string; reason: string;
-};
+export type RetentionDisk = z.infer<typeof retentionDiskSchema>;
 export const retentionDiskSchema = z.object({
   state: z.enum(["known", "unknown"]), filesystem: z.string().nullable(), device: z.string().nullable(),
   totalBytes: count.nullable(), availableBytes: count.nullable(), observedAt: z.string().datetime(), reason: z.string(),

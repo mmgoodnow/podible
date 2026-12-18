@@ -1,10 +1,9 @@
 import { admitItem } from "@podible/engine/rules";
 import { createHash } from "node:crypto";
-import { matchFeedItems, readFeed } from "../worker/feed-matching";
+import { matchFeedItems, readVideoFeed } from "../worker/feed-matching";
 import type { JobRow } from "../app-types";
 import type { WorkerContext } from "../worker/context";
 import { createMovieFeedMatcher, filmIdentity } from "./agents";
-import { releaseOfferFromResult } from "../media/offers";
 import { queueMovieAcquisition } from "./service";
 
 function revision(policy: string, version: number, nukedSourceId?: number) {
@@ -17,8 +16,7 @@ export async function matchMovieFeed(
   ctx: WorkerContext,
   job: JobRow,
 ): Promise<"done"> {
-  const feed = readFeed(ctx, job, ["movie"], "movie");
-  const offers = feed.entries.map(entry => ({ ...releaseOfferFromResult(entry.result), inboxId: entry.id }));
+  const feed = readVideoFeed(ctx, job, "movie");
   const demand = (row: { id: number; movie_id: number; active_version_id: number | null }) =>
     admitItem(ctx.repo.movies.demand(row), {
       available: row.active_version_id !== null, allowReplacement: () => true,
@@ -33,7 +31,7 @@ export async function matchMovieFeed(
   const matcher = ctx.movieFeedMatcher ?? createMovieFeedMatcher(ctx.getSettings(), ctx.modelProvider);
   return matchFeedItems(ctx, {
     ...feed, decisionScope: "rss:match:", items: targets, adapter: filmIdentity, kind: () => "movie",
-    match: batch => matcher({ targets: batch, offers: structuredClone(offers) }),
+    match: batch => matcher({ targets: batch, offers: structuredClone(feed.offers) }),
     current({ targetId }) {
       const target = ctx.repo.movies.target(targetId);
       const admitted = target && demand(target);
@@ -42,16 +40,10 @@ export async function matchMovieFeed(
       return { targetId, revision: revision(target.policy_json, target.revision, nuke?.evidence.source.id),
         upgrade: admitted.purpose === "replacement" && !nuke };
     },
-    plan({ targetId, upgrade }, indexes) {
-      return { batches: [{
-        indexes, busy: !!ctx.repo.movies.currentAcquisition(targetId),
-        enqueue() {
-          const queued = queueMovieAcquisition(ctx.repo, targetId, upgrade ? "upgrade" : "recovery",
-            undefined, indexes.map(index => offers[index]!));
-          if (queued.shared) throw new Error("Movie acquisition became active before RSS dispatch");
-          return queued.acquisition.job_id!;
-        },
-      }] };
-    },
+    batches: current => [current],
+    busy: ({ targetId }) => !!ctx.repo.movies.currentAcquisition(targetId),
+    store: ctx.repo.movies,
+    upgrade: batch => batch.upgrade,
+    queue: ({ targetId }, reason) => queueMovieAcquisition(ctx.repo, targetId, reason),
   });
 }

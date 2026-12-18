@@ -9,7 +9,7 @@ import { observeRecoveryView, recoveryDirectory, recoveryJson, type RecoveryMoun
 import { ext4ReclaimableAllocation, inspectRetentionFile, observeRetentionDisk } from "./retention-filesystem";
 import { physicalRemovalFile } from "./retention-policy-types";
 import type { RetentionAdapters } from "./retention-policy";
-import { executeFileEviction, retireLinks } from "./eviction";
+import { type EvictionPolicy, retireLinks } from "./eviction";
 import { withPublicationLock } from "./publication";
 
 const schema = z.object({
@@ -51,7 +51,7 @@ function current(ctx:WorkerContext,plan:Plan,root:string) {
       })) throw new Error("Book removal evidence changed");
 }
 
-export async function executeBookRemoval(ctx:WorkerContext,id:string,adapters:RetentionAdapters) {
+export function bookPolicy(ctx:WorkerContext,id:string,adapters:RetentionAdapters): EvictionPolicy {
   const {repo} = ctx, journal = repo.retention.journal;
   const reservation = repo.retention.removals.read(id,schema,key);
   if (!reservation) throw new Error("Missing book removal");
@@ -64,16 +64,12 @@ export async function executeBookRemoval(ctx:WorkerContext,id:string,adapters:Re
         repo.retention.removals.read(id,schema,key)?.finishedAt!==null) throw new Error("Book selection changed");
     current(ctx,plan,contentRoot);
   };
-  await executeFileEviction(ctx,reservation,{
+  return {
+    reservation, safety:{kind:"exclusive"}, intent, intentRevision:plan.revision,
     mount:()=>mount(ctx), directory:".podible-retention", checkpoint:"item-retention",
     observeDisk:adapters.observeDisk, reclaimableAllocation:adapters.reclaimableAllocation, afterCheckpoint:adapters.afterCheckpoint,
-    assertCurrent, removalFence:effect=>repo.transaction(()=>{ assertCurrent(); effect(); }),
-    supersedingRevision() {
-      const state = intent();
-      return state?.desiredPresence==="present" && state.revision>plan.revision ? state.revision : null;
-    },
+    assertCurrent, removalFence:effect=>repo.retention.removalFence(assertCurrent, effect),
     retireView:fence=>withPublicationLock(viewRoot,async()=>retireLinks(plan,contentRoot,viewRoot,fence)),
-    async revalidate() { assertCurrent(); },
     finish(absent,receipt) {
       repo.retention.observe(resource,{expectedRevision:plan.revision,actualPresence:"missing",reason:"Released book files"});
       repo.retention.removals.finish(id,{...receipt,absent});
@@ -85,9 +81,9 @@ export async function executeBookRemoval(ctx:WorkerContext,id:string,adapters:Re
       repo.retention.observe(resource,{expectedRevision:intent()!.revision,
         actualPresence:restored?"present":"unknown",reason:"New book request during cleanup"});
     },
-    restoredIds:result=>z.object({present:z.array(z.string().uuid())}).parse(result).present,
+    presentField:"present",
     selectedEntries:()=>bookViewEntries(repo,viewRoot),
-  });
+  };
 }
 
 export function books(ctx:WorkerContext,job:number,adapters:RetentionAdapters):PressureSource {
@@ -150,8 +146,6 @@ export function books(ctx:WorkerContext,job:number,adapters:RetentionAdapters):P
               journal.select(item,null);
               repo.retention.removals.reserve(resource,plan,job);
             });
-            await adapters.afterCheckpoint?.("intent-committed");
-            await executeBookRemoval(ctx,plan.id,adapters);
           },
         });
       }

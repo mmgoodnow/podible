@@ -104,13 +104,14 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
     // Older rankings can include researched backups from outside the feed.
     // A saved alternative must pass the same scope check as a fresh choice.
     let saved = checkpoint.restoreChoice(position,load);
+    let commit: (() => void) | undefined;
     if (!saved && position > 0) {
       const previous = checkpoint.restoreChoice(position,load,true);
       if (previous && previous !== "skip" && !fixed && input.kind !== "feed-only") {
         const [next,...rest] = (previous.alternatives ?? []).filter(({offer}) =>
           eligible(offer) && (inScope(offer) || sources[0]?.kind === "search"));
         if (next) {
-          save(position,next.offer,next.review,[],rest);
+          commit = () => { save(position,next.offer,next.review,[],rest); };
           saved = next;
         }
       }
@@ -121,7 +122,7 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
       const reason = !inScope(offer) && !sources.some(source => source.kind === "search") ? "coverage" :
         repo.releaseHealth.isOfferBlocked(offer) ? "blocked" : !withinLimit(offer) ? "oversize" : null;
       if (reason) return new RejectedRelease(reason,offer.key,offer.infoHash ?? undefined);
-      return {offer,review:saved.review,restored:true};
+      return {offer,review:saved.review,restored:true,commit};
     }
     const options = spec.query(position,false);
     for (const [index,source] of sources.entries()) {
@@ -160,15 +161,16 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
           const alternatives = fixed || promotion ? [] :
             (picked.alternatives ?? []).flatMap(alt => optional(alt.offer).map(offer => ({...alt,offer})));
           const result = {offer,review,matchingOffers:copies,deferred:picked.deferred};
-          repo.transaction(() => {
+          const persist = () => {
             active();
             const id = !offer ? undefined : promotion
               ? save(position,offer,promotion.defer(review,copies),"defer")
               : save(position,offer,review,copies,alternatives);
             run.repo.decision(acquisitionId,{...spec.decision(result,id),attempt:position});
-          });
+          };
+          if (!offer) repo.transaction(persist);
           const invalidated = !result.offer && repair === null && spec.repair?.() != null;
-          return {result,picked:!!result.offer,invalidated,deferred:result.deferred};
+          return {result:{...result,commit:persist},picked:!!result.offer,invalidated,deferred:result.deferred};
         },
         async wait(deferred,wave) {
           active();
@@ -178,7 +180,7 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
       });
       if (choice.offer && repo.releaseHealth.isOfferBlocked(choice.offer))
         return new RejectedRelease("blocked",choice.offer.key,choice.offer.infoHash ?? undefined);
-      if (choice.offer || index === sources.length-1) return {offer:choice.offer,review:choice.review,restored:false};
+      if (choice.offer || index === sources.length-1) return {...choice,restored:false};
     }
     throw new Error("Missing search scope");
   }
@@ -253,7 +255,8 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
   async function select(plan:P, alternatives:Alternatives<P>) {
     if (promotion && !promotion.valid()) return promotion.stop(promotion.stale);
     const source = packs?.source(plan);
-    if (packs && source) return history.excludes(source.offerKey,source.ref.nativeId) ? "retry" as const : packs.retained(plan,source);
+    if (packs && source) return history.excludes(source.offerKey,source.ref.nativeId) ? "retry" as const :
+      {release:packs.retained(plan,source),parts:[{key:source.offerKey,infoHash:source.ref.nativeId}]};
     const position = spec.position(plan);
     const choice = await choose(position);
     if (choice === "retry") return choice;
@@ -265,7 +268,7 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
     const {offer,review} = choice;
     if (offer) {
       const rejection = spec.reject?.(review);
-      if (!rejection) return spec.release(plan,offer,review,choice.restored);
+      if (!rejection) return {release:spec.release(plan,offer,review,choice.restored),parts:[offer],commit:choice.commit};
       emit(position+":reject","retained",rejection);
       return new RejectedRelease("not-improved",offer.key,offer.infoHash ?? undefined);
     }
@@ -278,7 +281,8 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
       const live = await packs.candidates();
       for (const row of live) {
         if (!packs.blocked(row.source) && (await packs.coverPack(row.source)).length === packs.count)
-          return packs.sibling(plan,row,review.reason);
+          return {release:packs.sibling(plan,row,review.reason),
+            parts:[{key:row.source.offerKey,infoHash:row.source.ref.nativeId}]};
       }
       if ((!position && packs.scopedRetry) || position+1 < (discovery.end ?? 0)) return "retry" as const;
     }

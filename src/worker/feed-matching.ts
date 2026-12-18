@@ -3,7 +3,9 @@ import { z } from "zod";
 import { itemKey } from "@podible/engine/item";
 import { APIConnectionError, APIError, APIUserAbortError } from "openai";
 import { isExecutionInterruption } from "../runtime/execution-control";
-import { dispatchFeed, type FeedPlan } from "@podible/engine/feed";
+import { dispatchFeed, type FeedCoverage } from "@podible/engine/feed";
+import { refreshFeedOffers } from "../media/feed-offers";
+import { releaseOfferFromResult } from "../media/release-offer";
 import type { JobRow } from "../app-types";
 import { assertWorkerActive, type WorkerContext } from "./context";
 import {
@@ -82,33 +84,58 @@ export function readFeed(ctx: WorkerContext, job: JobRow, formats: readonly stri
   return { entries, shareIdentity, jobId: job.id };
 }
 
-export async function matchFeedItems<T, M extends FeedMatch, S extends { revision: string }>(
+export function readVideoFeed(ctx: WorkerContext, job: JobRow, media: "movie" | "tv") {
+  const feed = readFeed(ctx, job, [media], media === "tv" ? "TV" : media);
+  const offers = feed.entries.map(entry => ({ ...releaseOfferFromResult(entry.result), inboxId: entry.id }));
+  return { ...feed, media, offers };
+}
+
+type Repo = WorkerContext["repo"];
+type Intake<S, B> = {
+  job(batch: B, ids: number[], reasons: string[]): Parameters<Repo["createJob"]>[0];
+} | (ReturnType<typeof readVideoFeed> & {
+  store: Pick<Repo["movies"], "decision">;
+  upgrade(batch: B): boolean;
+  queue(batch: B, reason: "upgrade" | "recovery"): {
+    shared: boolean;
+    acquisition: { id: number; job_id: number | null; decision_json: string | null };
+  };
+  evidence?(batch: B, current: S, indexes: number[], reasons: string[]): object;
+});
+
+export async function matchFeedItems<T, M extends FeedMatch, S extends { revision: string }, B>(
   ctx: WorkerContext,
-  input: {
+  input: FeedCoverage<S, B> & Intake<S, B> & {
     jobId: number;
     kind: (item: T) => string;
     current(item: T): S | null | undefined;
-    refresh?(item: T, current: S): Promise<M[] | undefined>;
-    plan(current: S, indexes: number[], reasons: string[]): FeedPlan;
+    snapshot?(item: T): string;
+    retarget?(current: S): T;
     shareIdentity?: 1;
     decisionScope: string;
     entries: FeedEntry[];
     items: T[];
     adapter: IdentityAdapter<T, M>;
-    match: (batch: T[]) => Promise<M[]>;
+    match: (batch: T[], joint: boolean) => Promise<M[]>;
   },
 ) {
-  const { items, entries, shareIdentity } = input;
+  const { entries, shareIdentity, adapter, snapshot, retarget } = input;
+  const { releaseInbox } = ctx.repo, { reference } = adapter;
+  function considered(item: T, revision: string, index: number) {
+    const release = entries[index]!.id, kind = input.kind(item), { id } = reference(item);
+    return !!(releaseInbox.considered(release, kind, id, revision) ||
+      releaseInbox.consideredForDispatch(release, kind, id, input.jobId));
+  }
+  const items = snapshot ? input.items.filter(item =>
+    entries.some((_, i) => !considered(item, snapshot(item), i))) : input.items;
+  const routeBatch = (batch: T[], name: string, joint: boolean) =>
+    rememberFeedMatch(ctx.feedDecisions, name, entries, batch, adapter, () =>
+      matchWithRetry(ctx, () => input.match(structuredClone(batch), joint)));
   const matches: M[] = [];
   const evidence = shareIdentity && feedEvidence(entries);
   for (let start = 0; start < items.length; start += 100) {
     const batch = items.slice(start, start + 100);
-    const name = input.decisionScope + start;
-    // The matcher must never be able to rewrite the evidence validating its answer.
-    const match = () => input.match(structuredClone(batch));
-    const result = await rememberFeedMatch(ctx.feedDecisions, name, entries, batch, input.adapter, () =>
-      matchWithRetry(ctx, match));
-    matches.push(...result);
+    matches.push(...await routeBatch(batch, input.decisionScope + start, !!shareIdentity));
   }
   if (evidence) {
     // Persist the independent consumer before waiting on busy acquisition items.
@@ -122,19 +149,29 @@ export async function matchFeedItems<T, M extends FeedMatch, S extends { revisio
     });
   }
   assertWorkerActive(ctx);
-  const { releaseInbox } = ctx.repo, { reference } = input.adapter;
-  return dispatchFeed<T, S, M>({
-    items, matches, reference, current: input.current, refresh: input.refresh, plan: input.plan,
+  return dispatchFeed<T, S, M, B>({
+    ...input, items, matches, reference, considered,
+    refresh: snapshot && retarget ? async (item, current) => {
+      if (current.revision !== snapshot(item))
+        return routeBatch([retarget(current)], input.decisionScope + "refresh", false);
+    } : undefined,
     transaction: commit => ctx.repo.transaction(() => { assertWorkerActive(ctx); return commit(); }),
-    considered(item, revision, index) {
-      const release = entries[index]!.id, kind = input.kind(item), { id } = reference(item);
-      return !!(releaseInbox.considered(release, kind, id, revision) ||
-        releaseInbox.consideredForDispatch(release, kind, id, input.jobId));
+    enqueue(batch, current, indexes, reasons) {
+      if ("job" in input)
+        return ctx.repo.createJob(input.job(batch, indexes.map(i => entries[i]!.id), reasons)).id;
+      const feedOffers = refreshFeedOffers(ctx.repo, input.media, indexes.map(i => input.offers[i]!));
+      const { shared, acquisition } = input.queue(batch, input.upgrade(batch) ? "upgrade" : "recovery");
+      if (shared || acquisition.job_id === null) throw new Error("Acquisition became active before RSS dispatch");
+      input.store.decision(acquisition.id, {
+        ...(acquisition.decision_json ? JSON.parse(acquisition.decision_json) : {}),
+        ...input.evidence?.(batch, current, indexes, reasons), feedOffers,
+      });
+      return acquisition.job_id;
     },
     record(item, revision, index, job, note) {
       releaseInbox.consider(entries[index]!.id, input.kind(item), reference(item).id, revision, job, note, input.jobId);
     },
-    async wait() {
+    defer() {
       assertWorkerActive(ctx);
       ctx.deferProvider?.(60_000);
       throw new Error("Active acquisition requires a scheduled retry");
