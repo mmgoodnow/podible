@@ -716,7 +716,7 @@
     "id": "O05",
     "title": "Restore the previous system",
     "requirement": "Run one service with one SQLite database. Build media support into the app rather than loading plugins. The new system must restart without the old workers. Keep the previous app and its original database together so we can restore them as a pair.",
-    "remaining": "Rehearse isolated conversion, restart and restore with the previous binary and its original database.",
+    "remaining": "",
     "checks": [
       "integration/lifecycle-startup.test.ts#first boot and offline conversion install identical application objects and job constraints",
       "integration/tv-retention.test.ts#the shared removal journal preserves a queued season and its exact episode links",
@@ -724,6 +724,8 @@
       "integration/lifecycle-startup.test.ts#startup refuses a pre-cutover database without changing even its journal mode",
       "integration/lifecycle-startup.test.ts#offline conversion resumes a lost book add without duplicating either search"
     ],
-    "proof": []
+    "proof": [
+      "acceptance/restore.test.ts#convert the previous worker backup, restart and restore the old worker independently"
+    ]
   }
 ]

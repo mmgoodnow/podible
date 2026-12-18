@@ -69,8 +69,8 @@ mode. Tests use an [empty schema 74 fixture](../test/fixtures/pre-cutover.sql)
 instead of shipping the historical installer. Use the pinned old image with the original closed database
 for rollback rehearsal, not the new binary on unconverted storage.
 
-**Revision 35: local only, coordinated cutover required before pushing.**
-Cyprus is the only deployment. New installations start at 35. The old
+**Revision 38: local only, coordinated cutover required before pushing.**
+Cyprus is the only deployment. New installations start at 38. The old
 primary key could only represent one transfer per acquisition per version.
 The file, transfer and release now carry a part number. Staging two parts
 records one acquisition, not a second synthetic acquisition just to store
@@ -82,7 +82,7 @@ Do not send this build through CD against an unprepared database. With
 explicit approval, drain and stop writes, keep the prior image and closed
 original, and use a self-contained SQLite backup (`VACUUM INTO`).
 `bun run scripts/prepare-multipart.ts BACKUP NEW_FILE` accepts revisions
-31 through 34, expands the keys only on a private copy, checks the rows,
+31 through 37, expands the keys only on a private copy, checks the rows,
 integrity and foreign keys, checkpoints it and refuses to overwrite a file.
 Compare with the original and rehearse the previous image before switching
 the database and releasing via CD. Before new writes roll back by pairing
@@ -103,7 +103,18 @@ to create a mixed library. It compares the prior rows after upgrade, exercises
 a queued book writer and reopens a separate restore with that same build.
 It also tests four interruptions with the previous dual worker. This replaces
 the old Reflow database-pair rehearsal and the matrix of development builds;
-it is not evidence of a second live cutover.
+the [revision 34 rollback test](../test/acceptance/restore.test.ts) is also
+part of normal acceptance.
+
+On December 18 the staged revision 38 tree f0d08b27c659 converted an
+online backup of Cyprus (3c88b816, revision 34) in a network-isolated
+container. Two independent candidate opens and an independent restore
+using the previous image passed SQLite checks and returned the same
+137 requests, 2,673 items, 483 transfers, 665 seed links, 27,115
+operations and 356,627 jobs. This exercised database startup and reads,
+not live workers or a deployment. Repeat on the final candidate before
+cutover. Passing the product matrix does not prove deletion of the old
+worker paths.
 
 - Restored a closed backup using the previous `0876077b` image twice in
   isolation. Compared book selections, users, sessions and operation states
