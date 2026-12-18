@@ -28,7 +28,7 @@ function Inventory() {
   const [query,setQuery]=useState("");
   const [selected,setSelected]=useState("");
   const options=trpc.adminWeb.importReview.queryOptions({offset,query});
-  const {data,isError}=useQuery(options);
+  const {data,isError,isFetching}=useQuery({...options,placeholderData:previous=>previous});
   async function refresh() {
     setOffset(0); setQuery(""); setSelected("");
     await cache.invalidateQueries({queryKey:trpc.adminWeb.importReview.queryKey()});
@@ -59,8 +59,8 @@ function Inventory() {
                 onClick={()=>{setSelected(row.id); setQuery("");}}>Match to title</button> :
               <><input aria-label="Search library titles" placeholder="Search library titles" value={query}
                 onChange={e=>setQuery(e.currentTarget.value)} />
-                {query && !data.items.length && <span>No matching library items</span>}
-                {data.items.map(item=><button key={item.id} type="button" className="secondary" disabled={busy}
+                {query && !isFetching && !data.items.length && <span>No matching library items</span>}
+                {!isFetching && data.items.map(item=><button key={item.id} type="button" className="secondary" disabled={busy}
                   onClick={()=>{scan.reset(); confirm.mutate({id:row.id,evidence:row.evidence,item:item.id});}}>Confirm {item.title}</button>)}</>}
             </div>}
         </div>)}

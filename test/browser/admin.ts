@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { realpath, writeFile, mkdir, mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { chromium } from "playwright";
@@ -117,6 +117,18 @@ async function verify() {
   await openSettings("Storage");
   await openSettings("Integrations");
   await page.getByRole("button", { name: "Plan a library migration", exact: true }).click();
+  const intake=page.getByRole("region",{name:"Existing files and seeds"});
+  const legacy=path.join(await realpath(tlsRoot),"legacy");
+  await mkdir(legacy);
+  await writeFile(path.join(legacy,"unknown.mkv"),"fixture");
+  await intake.getByLabel("Include Transmission").uncheck();
+  await intake.getByLabel("Library directory").fill(legacy);
+  await intake.getByRole("button",{name:"Import inventory"}).click();
+  await intake.getByText("Needs review · 1").waitFor();
+  await intake.getByRole("button",{name:"Match to title"}).click();
+  await intake.getByLabel("Search library titles").pressSequentially("Waiting For Offers");
+  await intake.getByRole("button",{name:/Confirm Fixture Waiting For Offers/}).first().click();
+  await intake.getByText("Needs review · 1").waitFor({state:"hidden"});
   const migration = page.getByRole("region", { name: "Scan your libraries" });
   await migration.getByRole("checkbox", { name: /Radarr/ }).waitFor();
   assert.equal(migrationRequests, 0, "Opening settings must not scan either source");

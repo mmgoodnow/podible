@@ -151,7 +151,7 @@ export function RetentionAudit() {
     <h1>Free up space</h1>
     <section className="panel" aria-label="Disk-pressure management">
       <h2>Automatic cleanup</h2>
-      <p>When storage runs low, Podible can remove eligible movie and complete-season library copies. Recent requests, protected titles, active playback, and torrent data stay protected. Limits are configured in Settings.</p>
+      <p>When storage runs low, Podible can remove library copies of previously accessed books, watched movies and watched seasons. Recent requests, protected titles, active playback, and torrent data stay protected. Limits are configured in Settings.</p>
       <button type="button" disabled={pressure.isFetching} onClick={() => { void pressure.refetch(); }}>
         {pressure.isFetching ? "Checking disk..." : "Check storage"}
       </button>

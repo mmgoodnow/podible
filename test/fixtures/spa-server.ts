@@ -54,6 +54,7 @@ if (process.env.ADMIN_FIXTURE) {
   settings.movies.shadow.radarrUrl = "https://radarr-fixture.invalid/radarr";
   settings.movies.shadow.radarrApiKey = "admin-fixture-provider-secret";
   await fs.mkdir(settings.libraryRoot);
+  await fs.mkdir(path.join(settings.movies.managedRoot,"objects"),{recursive:true});
   repo.updateSettings(settings);
   const servers = [
     { machineId: "fixture-mendel", name: "Mendel", product: "Plex Media Server", owned: true, sourceTitle: null },
