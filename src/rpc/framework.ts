@@ -4,6 +4,17 @@ import { RpcError, type RpcAuthLevel, type RpcContext } from "./shared";
 
 type MaybePromise<T> = T | Promise<T>;
 
+// The proxy must overwrite the protocol and preserve Host. Native clients
+// may omit Origin, but conflicting browser evidence always fails closed.
+export function validMutationOrigin(request: Request) {
+  const external = new URL(request.url);
+  const proto = request.headers.get("x-forwarded-proto");
+  if (proto === "https" || proto === "http") external.protocol = proto+":";
+  else if (proto !== null) return false;
+  const origin = request.headers.get("origin");
+  return (origin === null || origin === external.origin) && request.headers.get("sec-fetch-site") !== "cross-site";
+}
+
 export type RpcMethodDefinition<TParams = unknown, TResult = unknown> = {
   kind: "method";
   auth: RpcAuthLevel;

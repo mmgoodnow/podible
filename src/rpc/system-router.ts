@@ -6,18 +6,18 @@ export const systemRouter = defineRouter({
   health: defineMethod({
     auth: "public",
     readOnly: true,
-    summary: "Service health summary (job/release counts and queue size).",
+    summary: "Service health; administrators also see queue and release counts.",
     paramsSchema: emptyParamsSchema,
     resultSchema: z.object({
       ok: z.literal(true),
-      jobs: countMapSchema,
-      releases: countMapSchema,
-      queueSize: z.number().int().nonnegative(),
+      jobs: countMapSchema.optional(),
+      releases: countMapSchema.optional(),
+      queueSize: z.number().int().nonnegative().optional(),
     }),
     async handler(ctx) {
       return {
         ok: true,
-        ...ctx.repo.getHealthSummary(),
+        ...(ctx.session?.is_admin===1 && ctx.repo.getHealthSummary()),
       };
     },
   }),

@@ -80,14 +80,18 @@
     "id": "D07",
     "title": "Enforce permissions",
     "requirement": "All library information and actions are private. Check what the signed-in person or connected service may see and do. A viewer may withdraw their own request, not somebody else’s. Reject unknown or outdated item identifiers.",
-    "remaining": "Exercise each write as owner, unrelated viewer and service, including unknown item identities.",
+    "remaining": "",
     "checks": [
       "integration/library-bootstrap.test.ts#missing, expired or revoked actors cannot bootstrap or execute Library reads; input remains bounded",
       "integration/tv-native.test.ts#USER TV catalog/request methods authenticate before provider access and leave administrative audit methods unchanged",
       "integration/tv-native.test.ts#own request RPC hides other users' scope and diagnostics; withdrawal preserves shared demand and durable cancellation",
-      "integration/cross-seed-backfill.test.ts#backfill RPCs require admin and never accept client-authored download URLs"
+      "integration/cross-seed-backfill.test.ts#backfill RPCs require admin and never accept client-authored download URLs",
+      "integration/transfer-metrics-http.test.ts#scrape token grants only metrics access and can be rotated without restarting",
+      "integration/autobrr.test.ts#release webhook authenticates, deduplicates deliveries and schedules both matchers without moving RSS"
     ],
-    "proof": []
+    "proof": [
+      "acceptance/access.test.ts#private requests reject unrelated viewers, stale ids and cross-site writes on the live HTTP router"
+    ]
   },
   {
     "id": "F01",

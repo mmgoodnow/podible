@@ -2,7 +2,7 @@ import { adminRouter } from "./rpc/admin-router";
 import { agentRouter } from "./rpc/agent-router";
 import { authRouter, createHelpMethod } from "./rpc/auth-router";
 import { downloadsRouter } from "./rpc/downloads-router";
-import { defineRouter, executeMethod, flattenRouter, type RpcMethodDefinition } from "./rpc/framework";
+import { defineRouter, executeMethod, flattenRouter, validMutationOrigin, type RpcMethodDefinition } from "./rpc/framework";
 import { importRouter } from "./rpc/import-router";
 import { issuesRouter } from "./rpc/issues-router";
 import { jobsRouter } from "./rpc/jobs-router";
@@ -125,6 +125,8 @@ async function dispatchRpcMethod(
     if (!hasRpcAccess(method.auth, ctx.session)) {
       throw new RpcError(ctx.session ? -32003 : -32001, ctx.session ? "Forbidden" : "Unauthorized");
     }
+    if (!method.readOnly && !validMutationOrigin(ctx.request))
+      throw new RpcError(-32003, "Cross-origin mutation rejected");
     const result = await executeMethod(method, ctx, params);
     return success(id, result);
   } catch (error) {
