@@ -1646,8 +1646,6 @@ test("simultaneous TV batches with stale directory intents register one canonica
     const add = s.fixture.services.client.ensureAdded;
     s.fixture.services.client.ensureAdded = async input => {
       locations.push(input.location);
-      if (locations.length > 1 && JSON.stringify(locations[0]) !== JSON.stringify(input.location))
-        throw new Error("Existing torrent uses another layout");
       await Bun.sleep(20); // Let the sibling save its different early directory intent.
       return add(input);
     };
@@ -1660,8 +1658,7 @@ test("simultaneous TV batches with stale directory intents register one canonica
     const queued = queueTvSeasons(s.repo, s.request.requestId);
     const results = await Promise.allSettled(queued.map(q => acquireTv(s.context, s.repo.getJob(q.acquisition.job_id!)!, s.fixture.services)));
     expect(results.every(r => r.status === "rejected" && r.reason.message === "Fixture stop after registration")).toBe(true);
-    expect(locations).toHaveLength(2);
-    expect(locations[1]).toEqual(locations[0]);
+    expect(locations).toHaveLength(1);
     expect(s.fixture.stats.snatches).toBe(1);
     const downloads = queued.map(q => s.repo.tv.acquisitionDownloads(q.acquisition.id));
     expect(downloads.map(rows => rows.length)).toEqual([1, 1]);

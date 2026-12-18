@@ -57,6 +57,31 @@ test("concurrent registrations resolve a stale location inside the lock and shar
     .rejects.toThrow("ownership conflicts");
 });
 
+test("joining a paused transfer only reads the client and refuses a changed binding", async () => {
+  await using f = await fixture();
+  const { client, intent } = f.input;
+  await registerLibraryDownload(f.repo, f.input);
+  let adds = 0, reads = 0, moved = false, picked = 0;
+  const join = () => registerLibraryDownload(f.repo, {
+    ...f.input,
+    recordPick() { picked++; },
+    client: {
+      ...client,
+      async inspect(ref) {
+        reads++;
+        const seen = await client.inspect(ref);
+        expect(seen.state).toBe("inactive");
+        return moved ? {...seen,location:{...intent.location,relativePath:"moved"}} : seen;
+      },
+      async ensureAdded() { adds++; throw new Error("Unexpected add"); },
+    },
+  });
+  expect(await join()).toMatchObject({ location:intent.location });
+  moved = true;
+  await expect(join()).rejects.toThrow("changed identity or layout");
+  expect({adds,reads,picked}).toEqual({adds:0,reads:2,picked:1});
+});
+
 test("a failed pick rolls back the binding; replay adopts the client's existing transfer", async () => {
   await using f = await fixture();
   const { client, metadata } = f.input;

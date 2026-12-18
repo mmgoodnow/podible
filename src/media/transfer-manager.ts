@@ -1,12 +1,12 @@
 import { promises as fs } from "node:fs";
 import { ensureRegistration, settleObservedAdd } from "@podible/engine/parts";
 import path from "node:path";
-import { prepareCanonicalDownload } from "./canonical-download";
+import { prepareCanonicalDownload, inspectCanonicalDownload } from "./canonical-download";
 import { downloadCapacityProblem } from "./download-capacity";
 import { inspectMetainfo } from "./metainfo";
 import type { ReuseSourceFile } from "./reuse-plan";
 import { TorrentNotFoundError, type DownloadLocation, type TorrentClient, type TorrentManifest, type TorrentRef } from "./torrent-client";
-import { matchesTorrent } from "./download-lifecycle";
+import { matchesTorrent, downloadComplete } from "./download-lifecycle";
 import { torrentLocation, type TorrentRecord } from "./torrent-records-schema";
 import { beginDownloadAdd, checkDownloadAdmission, settleDownloadAdd, withRegistrationLock } from "./torrent-use";
 
@@ -30,6 +30,20 @@ export async function observePinnedDownload(...args: Parameters<typeof observePi
   if (seen !== "absent" && seen.seedOnly) throw new Error("Interrupted registration changed identity or layout");
   return seen;
 }
+// Joining is read-only. A finished download may now be seed-only, but a
+// seed by itself does not establish that the library owns complete files.
+export async function inspectJoin(client: Pick<TorrentClient,"inspect">, ref:TorrentRef,
+  location:DownloadLocation, contentRoot:string, sourceRoot:string, metadata:Download["metadata"], active:()=>void) {
+  const plan = await inspectCanonicalDownload({contentRoot,sourceRoot,clientId:ref.clientId,metadata,assertActive:active});
+  const seen = await observePinnedTransfer(client,ref,location,active,metadata.files);
+  if (seen === "absent") throw new TorrentNotFoundError();
+  if (seen.seedOnly) {
+    if (!downloadComplete(seen) || !plan?.ready || !plan.sealed || plan.clientId !== ref.clientId || plan.infoHash !== ref.nativeId)
+      throw new Error("Cannot join a seed-only registration without a sealed download");
+  }
+  return ref;
+}
+
 type Registration = {
   mode: "download" | "seed-only";
   infoHash: string;
@@ -166,8 +180,22 @@ export function registerLibraryDownload(
     if (requireReuse && (!requireReuse.eligible() || existing && !requireReuse.mayRejoin(existing.id)))
       return skipPromotion();
     const sourceRoot = downloadDirectory(layout, location);
-    if (existing && requireReuse && !pinned)
-      return { ref: { clientId: existing.client_id, nativeId: existing.native_id }, location, existingId: existing.id };
+    // A different consumer can already own a paused transfer. Never use
+    // ensureAdded as a read: some clients resume a duplicate on add.
+    if (existing && !pinned) {
+      if (await fs.realpath(sourceRoot) !== sourceRoot) throw new Error("Transfer directory changed");
+      const ref = await inspectJoin(client,{clientId:client.id,nativeId:infoHash},location,
+        layout.contentRoot,sourceRoot,input.metadata,assertActive);
+      assertActive();
+      const fresh = records.torrent(client.id,infoHash);
+      if (fresh?.id !== existing.id || fresh.ownership_tag !== layout.owner || fresh.location_json !== existing.location_json)
+        throw new Error("Transfer changed during inspection");
+      checkDownloadAdmission(store,identity);
+      if (input.blocked()) return rejected();
+      if (requireReuse && (!requireReuse.eligible() || !requireReuse.mayRejoin(existing.id))) return skipPromotion();
+      if (!requireReuse) settle(ref,location,() => {});
+      return { ref, location, existingId:existing.id };
+    }
 
     assertActive();
     if (!pinned) await fs.mkdir(sourceRoot, { recursive: true });

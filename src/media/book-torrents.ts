@@ -11,7 +11,7 @@ import { dbSql, typedGet } from "../db/typed";
 import { bookReleaseRows } from "../db/lifecycle/book-attempts";
 import { initializeManagedContent } from "./library-view";
 import { resumeDownload } from "./transfer-controls";
-import { observePinnedDownload, registerTransfer } from "./transfer-manager";
+import { inspectJoin, observePinnedDownload, registerTransfer } from "./transfer-manager";
 import type { AppSettings, MediaType } from "../app-types";
 import type { BooksRepo } from "../repo";
 import { inspectMetainfo } from "./metainfo";
@@ -504,10 +504,8 @@ export async function registerBookDownload<T>(
       // The sibling already owns this transfer. Joining is observation-only:
       // never re-add or resume a paused transfer to create another consumer.
       const directory = await validateDirectory(binding);
-      const seen = await client.inspect(refFor(binding));
-      validateSnapshot(binding,seen);
-      if (seen.seedOnly && (!downloadComplete(seen) || !await sealedBundle(binding,directory)))
-        throw new Error("Cannot join a seed-only registration without a sealed download");
+      await inspectJoin(client,refFor(binding),locationFor(binding),
+        bookContentRoot(path.resolve(binding.root_path,"../..")),directory,metadata,assertActive);
       assertActive();
       const fresh = repo.bookTorrents.get(metadata.infoHash);
       if (!fresh || fresh.book_id !== bookId || fresh.client_id !== client.id ||

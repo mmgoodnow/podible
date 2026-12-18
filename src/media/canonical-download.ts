@@ -94,11 +94,18 @@ async function serialized<T>(key: string, action: () => Promise<T>): Promise<T> 
 export function prepareCanonicalDownload(input: PrepareInput): Promise<CanonicalDownload | null> {
   return serialized(input.sourceRoot, () => prepare(input));
 }
-async function prepare(input: PrepareInput): Promise<CanonicalDownload | null> {
-  const { contentRoot, sourceRoot } = input, metadata = inspectMetainfo(input.metainfo);
+type Inspection = Omit<PrepareInput,"allowCreate"|"prefill"|"metainfo"> & {metadata:ReturnType<typeof inspectMetainfo>};
+export function inspectCanonicalDownload(input: Inspection) {
+  return serialized(input.sourceRoot, () => prepare({...input,allowCreate:false}));
+}
+async function prepare(input: PrepareInput | (Inspection & {allowCreate:false; prefill?:never})): Promise<CanonicalDownload | null> {
+  const { contentRoot, sourceRoot } = input;
+  const readOnly = "metadata" in input;
+  const metadata = readOnly ? input.metadata : inspectMetainfo(input.metainfo);
   const active = input.assertActive ?? (() => {});
   let plan = await readCanonicalDownload(contentRoot, sourceRoot);
   if (!plan && !input.allowCreate) return null;
+  if (readOnly && !plan?.ready) throw new Error("Shared download is not prepared");
   await directory(sourceRoot); await directory(contentRoot);
   if (sourceRoot === contentRoot || sourceRoot.startsWith(contentRoot + path.sep) || contentRoot.startsWith(sourceRoot + path.sep))
     throw new Error("Torrent view and canonical bytes must be separate");
@@ -124,7 +131,7 @@ async function prepare(input: PrepareInput): Promise<CanonicalDownload | null> {
     throw new Error("Canonical download intent differs from metainfo/client");
   for (const file of plan.files) {
     active();
-    await directory(sourceRoot, path.posix.dirname(file.path) === "." ? "" : path.posix.dirname(file.path), true);
+    await directory(sourceRoot, path.posix.dirname(file.path) === "." ? "" : path.posix.dirname(file.path), !readOnly);
     const view = path.join(sourceRoot, file.path);
     if (!file.relativePath) {
       const existing = await stat(view);
@@ -153,6 +160,7 @@ async function prepare(input: PrepareInput): Promise<CanonicalDownload | null> {
       throw new Error("Canonical reservation is missing or was replaced");
     file.device = String(existing.dev); file.inode = String(existing.ino);
     const link = await stat(view);
+    if (!link && readOnly) throw new Error("Missing shared download link");
     if (!link) { await fs.symlink(canonical, view); await sync(path.dirname(view)); }
     else if (!link?.isSymbolicLink() || await fs.readlink(view) !== canonical)
       throw new Error("Torrent view no longer points to its reserved canonical object");

@@ -5,8 +5,9 @@ import os from "node:os";
 import { createHash, randomUUID } from "node:crypto";
 import { Worker } from "node:worker_threads";
 import bencode from "bencode";
+import { inspectMetainfo } from "../../src/media/metainfo";
 import { initializeManagedContent } from "../../src/media/library-view";
-import { prepareCanonicalDownload, readCanonicalDownload, resolveDownloadFile, sealCanonicalDownload,
+import { inspectCanonicalDownload, prepareCanonicalDownload, readCanonicalDownload, resolveDownloadFile, sealCanonicalDownload,
   finalizeCanonicalDownloadFile, finalizedCanonicalObject } from "../../src/media/canonical-download";
 import { adoptContentFile } from "../../src/media/content-store";
 import { adoptBookContent, prepareBookStorage } from "../../src/library/book-storage";
@@ -264,6 +265,20 @@ test("portable finalization still rejects foreign ownership and mismatched objec
     await expect(finalizedCanonicalObject(f.contentRoot, canonical)).rejects.toThrow("object identity");
     await fs.writeFile(proofPath, JSON.stringify({ ...proof, relativePath: f.plan.files[1]!.relativePath }));
     await expect(finalizedCanonicalObject(f.contentRoot, canonical)).rejects.toThrow("object identity");
+  } finally { await f.close(); }
+});
+
+test("a joining reader cannot repair another writer's missing link", async () => {
+  const f = await fixture();
+  try {
+    const view = path.join(f.sourceRoot,f.plan.files[0]!.path);
+    const request = {...f.input,metadata:inspectMetainfo(f.input.metainfo)};
+    expect(await inspectCanonicalDownload(request)).toEqual(f.plan);
+    await fs.unlink(view);
+    await expect(inspectCanonicalDownload(request)).rejects.toThrow("Missing shared download link");
+    await expect(fs.lstat(view)).rejects.toMatchObject({code:"ENOENT"});
+    await prepareCanonicalDownload(f.input);
+    expect((await fs.lstat(view)).isSymbolicLink()).toBe(true);
   } finally { await f.close(); }
 });
 
