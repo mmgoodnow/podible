@@ -1122,13 +1122,24 @@ export function hasStoredManifestationTranscriptPayload(repo: BooksRepo, manifes
   return Boolean(row && row.status === "succeeded" && row.transcript_path);
 }
 
+// Listing a library must not stat every recording. Verify at the point of use,
+// including a previously issued URL, even when the title and edition haven't changed.
+export async function currentTranscriptPath(repo: BooksRepo, manifestationId: number) {
+  const row = repo.chapters.transcript(manifestationId);
+  if (row?.status !== "succeeded" || !row.transcript_path) return null;
+  const audio = repo.assets.getManifestationWithContainers(manifestationId);
+  if (audio?.manifestation.kind !== "audio" || !audio.containers.length) return null;
+  const fingerprint = await computeManifestationFingerprint(audio.containers).catch(() => null);
+  return fingerprint && fingerprint === row.fingerprint ? row.transcript_path : null;
+}
+
 export async function loadStoredManifestationTranscriptPayload(
   repo: BooksRepo,
   manifestationId: number
 ): Promise<StoredTranscriptPayload | null> {
-  const row = repo.chapters.transcript(manifestationId);
-  if (!row || row.status !== "succeeded" || !row.transcript_path) return null;
-  const file = Bun.file(row.transcript_path);
+  const current = await currentTranscriptPath(repo, manifestationId);
+  if (!current) return null;
+  const file = Bun.file(current);
   if (!(await file.exists())) return null;
   try {
     const parsed = JSON.parse(await file.text()) as StoredTranscriptPayload;
@@ -1336,7 +1347,8 @@ async function transcribeAssetWithDeps(
           );
           return persisted;
         } finally {
-          if (clipPath) await rm(clipPath, { force: true }).catch(() => undefined);
+          if (clipPath && path.dirname(path.resolve(clipPath)) === path.resolve(workDir))
+            await rm(clipPath, { force: true }).catch(() => undefined);
         }
       }))
     );
@@ -1813,6 +1825,8 @@ export async function processChapterAnalysisJob(
       const published = await durableStep(ctx, "chapter:publish-transcript", async () => {
         assertChapterActive(ctx);
         const newTranscriptPath = await persistTranscriptArtifact(manifestationId, combinedFingerprint, transcriptJson);
+        if (await computeManifestationFingerprint(audioContainers) !== combinedFingerprint)
+          throw new Error("Audio changed before transcript publication");
         assertChapterActive(ctx);
         ctx.repo.chapters.saveTranscript({
           manifestationId,

@@ -418,12 +418,15 @@
     "id": "P04",
     "title": "Preserve reader assets",
     "requirement": "Preserve stable links and paid work for unchanged content. Never attach an old transcript to different audio. Run independent covers, thumbnails, chapters and analysis off the readiness path.",
-    "remaining": "Replace audio with changed bytes and verify stale transcripts are not attached; delay thumbnails separately.",
+    "remaining": "",
     "checks": [
       "integration/book-storage-publication.test.ts#legacy books become rebuildable views without changing IDs, bytes, or paid transcript identity",
       "integration/chapter-execution.test.ts#worker transcribes a requested alternate with the active EPUB at execution"
     ],
-    "proof": []
+    "proof": [
+      "acceptance/availability.test.ts#the same reader URL keeps paid work through a move but never serves it for replacement audio",
+      "acceptance/availability.test.ts#Plex finding the old path cannot publish a new copy before or after restart"
+    ]
   },
   {
     "id": "P05",
@@ -445,13 +448,17 @@
     "id": "P06",
     "title": "Repair missing views",
     "requirement": "A missing view with intact files is rebuilt locally. If content is lost, identify all affected versions, suppress false readiness and repair only where authorized. A transient mount outage cannot authorize destructive cleanup.",
-    "remaining": "Restore a view without downloading; distinguish missing content from an unavailable mount.",
+    "remaining": "",
     "checks": [
       "integration/movie-acquisition.test.ts#lost acknowledgement of a reused movie repairs the missing target view without republishing",
       "integration/library-inventory.test.ts#an unavailable content root is unknown storage, not confirmed individual file loss",
       "unit/media-publication.test.ts#repair needs surviving bytes and replacement needs independent evidence of missing demand"
     ],
-    "proof": []
+    "proof": [
+      "acceptance/repair.test.ts#repair rebuilds a view without downloading and only invalidates on confirmed file loss",
+      "acceptance/episodes.test.ts#overlap during the first add fills gaps once and keeps the shared double episode",
+      "acceptance/availability.test.ts#the same reader URL keeps paid work through a move but never serves it for replacement audio"
+    ]
   },
   {
     "id": "X01",

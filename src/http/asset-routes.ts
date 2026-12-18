@@ -1,6 +1,7 @@
 import { Hono } from "hono";
 import { createHash } from "node:crypto";
 import { stat } from "node:fs/promises";
+import { currentTranscriptPath } from "../library/chapter-analysis";
 
 import {
   buildManifestationChapters,
@@ -76,14 +77,9 @@ export function createTranscriptsRoutes(repo: BooksRepo): Hono<HttpEnv> {
   app.use("*", requireAuthenticatedRequest);
   app.get("/m/:idPart", async (c) => {
     const manifestationId = parseId(c.req.param("idPart").replace(/\.json$/i, ""));
-    if (!repo.assets.getManifestationWithContainers(manifestationId)) {
-      return c.json({ error: "not_found" }, 404);
-    }
-    const row = repo.chapters.transcript(manifestationId);
-    if (!row || row.status !== "succeeded" || !row.transcript_path) {
-      return c.json({ error: "not_found" }, 404);
-    }
-    const file = Bun.file(row.transcript_path);
+    const current = await currentTranscriptPath(repo, manifestationId);
+    if (!current) return c.json({ error: "not_found" }, 404);
+    const file = Bun.file(current);
     if (!(await file.exists())) {
       return c.json({ error: "not_found" }, 404);
     }

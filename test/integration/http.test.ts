@@ -23,6 +23,14 @@ const { hashSessionToken } = await import("../../src/auth");
 const TINY_PNG_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+XGfQAAAAASUVORK5CYII=";
 
+import { getBookTranscriptStatus } from "../../src/library/chapter-analysis";
+
+async function recordingFingerprint(repo: InstanceType<typeof BooksRepo>, manifestationId: number) {
+  const {manifestation,containers} = repo.assets.getManifestationWithContainers(manifestationId)!;
+  for (const {files} of containers) for (const file of files) await Bun.write(file.path, Buffer.alloc(file.size));
+  return (await getBookTranscriptStatus(repo, manifestation.book_id, {apiKeyConfigured:true,manifestationId})).currentFingerprint!;
+}
+
 function createBrowserSessionCookie(
   repo: InstanceType<typeof BooksRepo>,
   options: { provider?: "plex" | "local"; username?: string; displayName?: string; isAdmin?: boolean } = {}
@@ -407,7 +415,7 @@ describe("podible http", () => {
       status: "succeeded",
       source: "whisper_transcript",
       algorithmVersion: "test",
-      fingerprint: "test",
+      fingerprint: await recordingFingerprint(repo,standardManifestation.id),
       transcriptPath,
     });
     const graphicAudio = repo.assets.addManifestation({
@@ -2254,7 +2262,7 @@ describe("podible http", () => {
       status: "succeeded",
       source: "full_transcript_epub",
       algorithmVersion: "test",
-      fingerprint: "fp",
+      fingerprint: await recordingFingerprint(repo,manifestation.id),
       transcriptPath: transcriptFilePath,
     });
 
@@ -2353,7 +2361,7 @@ describe("podible http", () => {
       status: "succeeded",
       source: "whisper_transcript",
       algorithmVersion: "test",
-      fingerprint: "combined",
+      fingerprint: await recordingFingerprint(repo,manifestation.id),
       transcriptPath: manifestationTranscriptPath,
     });
 
@@ -2430,7 +2438,7 @@ describe("podible http", () => {
       status: "succeeded",
       source: "full_transcript_epub",
       algorithmVersion: "test",
-      fingerprint: "fp-br",
+      fingerprint: await recordingFingerprint(repo,manifestation.id),
       transcriptPath: transcriptFilePath2,
     });
 

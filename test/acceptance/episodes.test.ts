@@ -4,7 +4,10 @@ import { requestTvSelection, withdrawTvRequest } from "../../src/tv/service";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { queueTvSeasons } from "../../src/tv/acquisition";
 import { tvRoots, tvViewEntries } from "../../src/tv/publication";
-import { realpath } from "node:fs/promises";
+import { realpath, unlink } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { RecoveryService } from "../../src/media/recovery";
+import { ensurePresentIntent } from "../../src/media/retention-service";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { releaseOfferFromResult } from "../../src/media/release-offer";
 import { fixture } from "../fixtures/pressure";
@@ -62,6 +65,7 @@ test("overlap during the first add fills gaps once and keeps the shared double e
   const bob=f.repo.identity.upsertUser({provider:"local",providerUserId:"bob",username:"bob",isAdmin:false});
   function request(viewer:number,episodes:string[]) {
     const result=f.repo.tv.request(viewer,entry,defaultVideoQualityPolicy,episodes);
+    ensurePresentIntent(f.repo,{namespace:"tv-target",id:String(result.targetId)},"Viewer requested episodes");
     queueTvSeasons(f.repo,result.requestId);
     return result;
   }
@@ -101,4 +105,14 @@ test("overlap during the first add fills gaps once and keeps the shared double e
   expect(await realpath(join(roots.viewRoot,double.relativePath))).toBe(double.contentPath);
   expect(f.repo.tv.missingEpisodes(second!.requestId)).toEqual([]);
   expect(tv.stats.removals).toBe(0);
+
+  await unlink(double.contentPath);
+  const key={namespace:"tv-target" as const,id:String(alice.targetId)};
+  const repair=new RecoveryService(f.repo);
+  const before=repair.preview({targets:[key]}).resources[0]!;
+  expect(before.action,JSON.stringify(before.reasons)).toBe("queue-acquisition");
+  const recovered=repair.recover({operationId:randomUUID(),targets:[{key,expectedRevision:before.revision,action:"queue-acquisition"}]});
+  expect(recovered.results[0]!.status).toBe("queued");
+  expect(active().map(ep=>ep.episode_id).sort()).toEqual(second!.episodeIds.slice(1));
+  expect(f.repo.tv.missingEpisodes(second!.requestId).map(ep=>ep.key)).toEqual([keys[1]!]);
 });

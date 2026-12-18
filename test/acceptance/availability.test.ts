@@ -11,6 +11,43 @@ import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { fixture } from "../fixtures/pressure";
 import { createFixtureMovieServices,fixtureMovie } from "../fixtures/movie-services";
 import { catalog,fixtureServices } from "../fixtures/tv-services";
+import { getBookTranscriptStatus, loadStoredManifestationTranscriptPayload } from "../../src/library/chapter-analysis";
+import { reconcileBookStorage } from "../../src/library/book-publication";
+import { createPodibleFetchHandler } from "../../src/http";
+import { hashSessionToken } from "../../src/auth";
+
+test("the same reader URL keeps paid work through a move but never serves it for replacement audio",async()=>{
+  using f=threeVolumes();
+  const {repo,book}=f;
+  const source=join(f.root,"original.m4b");
+  const transcript=join(f.root,"paid.json");
+  await fs.writeFile(source,"original");
+  await fs.utimes(source,1,1);
+  const {id}=repo.assets.addManifestation({bookId:book.id,kind:"audio"});
+  const asset=repo.assets.addAsset({bookId:book.id,manifestationId:id,kind:"single",mime:"audio/mp4",totalSize:8,durationMs:1000,
+    files:[{path:source,size:8,start:0,end:7,durationMs:1000}]});
+  const {currentFingerprint}=await getBookTranscriptStatus(repo,book.id,{apiKeyConfigured:true,manifestationId:id});
+  expect(currentFingerprint).toBeTruthy();
+  await fs.writeFile(transcript,JSON.stringify({text:"original transcript",words:[]}));
+  repo.chapters.saveTranscript({manifestationId:id,source:"whisper_transcript",status:"succeeded",algorithmVersion:"fixture",
+    fingerprint:currentFingerprint!,transcriptPath:transcript});
+  repo.identity.createSession(f.reader.id,hashSessionToken("reader"),new Date(Date.now()+60000).toISOString());
+  const read=()=>createPodibleFetchHandler(f.repo,Date.now())(new Request("http://localhost/transcripts/m/"+id+".json",
+    {headers:{cookie:"podible_session=reader"}}));
+  expect((await read()).status).toBe(200);
+  expect((await reconcileBookStorage(repo,f.root)).adopted).toBe(1);
+  f.reopen();
+  expect(await (await read()).json()).toMatchObject({text:"original transcript"});
+  const file=f.repo.assets.getAssetFiles(asset.id)[0]!;
+  expect(file.path).not.toBe(source);
+  const other=join(f.root,"other.m4b");
+  await fs.writeFile(other,"replaced");
+  await fs.rename(other,file.path);
+  expect((await read()).status).toBe(404);
+  expect(await loadStoredManifestationTranscriptPayload(f.repo,id)).toBeNull();
+  expect(f.repo.listJobsByType("chapter_analysis")).toHaveLength(0);
+  expect(await fs.readFile(transcript,"utf8")).toContain("original transcript");
+});
 
 test("a busy reader waits for the same file across restart without spending a download retry",async()=>{
   using f=threeVolumes();
@@ -65,7 +102,8 @@ test("Plex finding the old path cannot publish a new copy before or after restar
     if(path.endsWith("/refresh")){scans++;return new Response();}
     if(!path.endsWith("/all")) return new Response(null,{status:404});
     reads++;
-    return Response.json({MediaContainer:{Metadata:[{Guid:[{id:"tmdb://"+fixtureMovie.tmdbId}],
+    // The file is indexed while Plex is still generating thumbnails.
+    return Response.json({MediaContainer:{refreshing:true,Metadata:[{Guid:[{id:"tmdb://"+fixtureMovie.tmdbId}],
       Media:[{Part:visible.map(file=>({file}))}]}]}});
   }});
   try {
