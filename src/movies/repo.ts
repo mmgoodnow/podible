@@ -1,30 +1,22 @@
-import { assertPublicationLinks, checkSharedLinks, publicationSql, publishedItems } from "../db/lifecycle/publication-reads";
+import { assertPublicationLinks, checkSharedLinks, publicationSql } from "../db/lifecycle/publication-reads";
 import { videoMembers, videoFiles, verifyRecordedVersion } from "../db/lifecycle/video-members";
 import { claimColumns, requestReads } from "../db/lifecycle/request-reads";
-import { canInterruptDownload, sharedVideoTransfers } from "../db/lifecycle/transfer-links";
-import { torrentRecords } from "../db/lifecycle/transfers";
 import { requests } from "../db/lifecycle/demand";
-import { versionDownloads } from "../db/lifecycle/origins";
-import { pendingPublications, publicationScope, selectMovie, stagePublication, clearPublication, publicationOwner, publicationRecovery, type PendingPublication } from "../db/lifecycle/publications";
+import { publicationScope, selectMovie, stagePublication, clearPublication } from "../db/lifecycle/publications";
 import { attributedVideoVersions, recordMovieVersion, versionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
-import { allocateVideo, finishVideoAttempt, openVideoJobs, recordVideoDecision, startVideoAttempt, videoAttempts, type ResumeVideo } from "../db/lifecycle/video-attempts";
+import { allocateVideo, recordVideoDecision, startVideoAttempt, videoAttempts, type ResumeVideo } from "../db/lifecycle/video-attempts";
 import type { VideoAttempt } from "../media/video-attempt";
-import { bindTransfer } from "../db/lifecycle/bindings";
+import { VideoRepo } from "../db/lifecycle/video-repo";
 import type { ItemDemand, RequestClaim } from "@podible/engine/demand";
 import { releaseOfferSchema } from "../media/release-offer";
 import { claimManagedFile } from "../media/file-inventory";
 import { keepRequestedItem } from "@podible/lifecycle/test-demands";
 import type { Database } from "bun:sqlite";
-import { immediateTransaction, type SyncTransactionCallback } from "../db-transaction";
 import { createHash, randomUUID } from "node:crypto";
 import type { ReleaseOffer } from "../media/offers";
-import type {
-  DownloadLocation,
-  TorrentRef,
-  TorrentSnapshot,
-} from "../media/torrent-client";
 import {
   catalogMovieSchema,
+  movieStages,
   type CatalogMovie,
   type Movie,
   type MovieStage,
@@ -38,7 +30,6 @@ import {
 import { assessVideoUpgrade, evaluateVideoQuality } from "@podible/video/quality";
 import { RetentionRepo } from "../media/retention-repo";
 import { assertVersionContentAvailable } from "../media/content-loss";
-import { TorrentRecordsRepo, type TorrentRecord } from "../media/torrent-records";
 import { canReplaceConfirmedNuke } from "../media/release-health";
 import { NotificationsRepo } from "../notifications/repo";
 
@@ -50,13 +41,9 @@ export type MovieTarget = {
   revision: number;
 };
 export type MovieAcquisition = VideoAttempt<"movie">;
-export class MovieRepo {
-  constructor(
-    private db: Database,
-    private beforeWrite: () => void,
-  ) {}
-  transaction<T>(fn: SyncTransactionCallback<T>): T {
-    return immediateTransaction(this.db, this.beforeWrite, fn);
+export class MovieRepo extends VideoRepo<"movie", MovieStage> {
+  constructor(db: Database, beforeWrite: () => void) {
+    super(db, beforeWrite, "movie", "movie", "Podible Movies", movieStages);
   }
   upsertMovie(input: CatalogMovie): Movie {
     const metadata = catalogMovieSchema.parse(input);
@@ -249,37 +236,6 @@ export class MovieRepo {
     if (!Array.isArray(offers)) return null;
     return releaseOfferSchema.safeParse(offers[index]).data ?? null;
   }
-  bindDownload(
-    acquisitionId: number,
-    ref: TorrentRef,
-    location: DownloadLocation,
-    offerKey: string,
-  ): number {
-    return this.transaction(() => {
-      if (!this.acquisition(acquisitionId)) throw new Error("Unknown movie acquisition");
-      const { id } = new TorrentRecordsRepo(this.db, this.beforeWrite).reserve(ref, location, offerKey, { ownership_tag: "Podible Movies" });
-      bindTransfer(this.db, "movie", acquisitionId, id);
-      return id;
-    });
-  }
-  observeDownload(id: number, snapshot: TorrentSnapshot): void {
-    new TorrentRecordsRepo(this.db, this.beforeWrite).observe(id, snapshot);
-  }
-  canInterruptDownload(torrentId: number, acquisitionId: number): boolean {
-    return canInterruptDownload(this.db, "movie", torrentId, acquisitionId);
-  }
-  downloads(targetId: number, acquisitionId?: number) {
-    return this.db
-      .query(
-        `SELECT t.* FROM ${torrentRecords} t JOIN ${sharedVideoTransfers("movie")} d ON d.torrent_id=t.id
-      WHERE d.target_id=? ${acquisitionId === undefined ? "" : "AND d.acquisition_id=?"}
-      ORDER BY d.acquisition_id DESC,t.id DESC`,
-      )
-      .all(...(acquisitionId === undefined ? [targetId] : [targetId, acquisitionId])) as TorrentRecord[];
-  }
-  torrent(clientId: string, nativeId: string) {
-    return new TorrentRecordsRepo(this.db, this.beforeWrite).get(clientId, nativeId);
-  }
   abortPublication(targetId: number, versionId: number): void {
     this.transaction(() => {
       if (this.target(targetId)?.active_version_id === versionId)
@@ -287,22 +243,13 @@ export class MovieRepo {
       clearPublication(this.db, "movie", targetId, versionId);
     });
   }
-  acquisition(id: number): MovieAcquisition | null {
-    return videoAttempts(this.db,"movie",{id})[0] ?? null;
-  }
   importedVersion(acquisitionId: number) {
     return this.db.query<{ version_id: number }, [number]>(
       `SELECT version_id FROM ${versionHistory("movie")} WHERE acquisition_id=?`,
     ).get(acquisitionId)?.version_id ?? null;
   }
-  acquisitions(targetId: number): MovieAcquisition[] {
-    return videoAttempts(this.db,"movie",{targetId});
-  }
   latestAcquisition(targetId: number): MovieAcquisition | null {
     return videoAttempts(this.db,"movie",{targetId,latest:true})[0] ?? null;
-  }
-  openJobs(targetId: number) {
-    return openVideoJobs(this.db,"movie",targetId);
   }
   currentAcquisition(targetId: number, exclude?: number, resume?: ResumeVideo) {
     return allocateVideo(this.db, "movie", targetId, [targetId],
@@ -330,42 +277,6 @@ export class MovieRepo {
   }
   decision(id: number, value: unknown): void {
     this.transaction(() => recordVideoDecision(this.db, "movie", id, JSON.stringify(value)));
-  }
-  event(
-    targetId: number,
-    acquisitionId: number | null,
-    key: string,
-    stage: MovieStage,
-    message: string,
-  ): void {
-    this.transaction(() =>
-      this.db
-        .query(
-          `INSERT INTO movie_events(target_id,acquisition_id,event_key,stage,message,created_at)
-      VALUES(?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING`,
-        )
-        .run(
-          targetId,
-          acquisitionId,
-          key,
-          stage,
-          message,
-          new Date().toISOString(),
-        ),
-    );
-  }
-  events(targetId: number) {
-    return this.db
-      .query(
-        "SELECT id,acquisition_id AS acquisitionId,stage,message,created_at AS createdAt FROM movie_events WHERE target_id=? ORDER BY id",
-      )
-      .all(targetId) as {
-      id: number;
-      acquisitionId: number | null;
-      stage: MovieStage;
-      message: string;
-      createdAt: string;
-    }[];
   }
   version(id: number): {
     id: number;
@@ -438,33 +349,6 @@ export class MovieRepo {
         new NotificationsRepo(this.db, this.beforeWrite).moviePublished(targetId, expectedRevision + 1);
     });
   }
-  finishAcquisition(id: number, status: "finished" | "cancelled" = "finished"): void {
-    this.transaction(() => finishVideoAttempt(this.db, "movie", id, status));
-  }
-  publications() {
-    return this.db
-      .query(
-        `SELECT target_id,version_id,expected_revision FROM ${pendingPublications(this.db,"movie")} ORDER BY target_id`,
-      )
-      .all() as {
-      target_id: number;
-      version_id: number;
-      expected_revision: number;
-    }[];
-  }
-  versionDownloads(versionId: number) {
-    return versionDownloads(this.db, "movie:" + versionId);
-  }
-
-  publicationAcquisitionId(targetId: number) {
-    return publicationOwner(this.db,"movie",targetId);
-  }
-  publishedItems(attempt: MovieAcquisition) {
-    return publishedItems(this.db,"movie",attempt);
-  }
-  publicationRecovery(row: PendingPublication) {
-    return publicationRecovery(this.db,"movie",row);
-  }
   stagePublication(targetId: number, versionId: number, publisherId?: number): void {
     this.transaction(() => {
       assertPublicationLinks(this.db,"movie",targetId);
@@ -486,14 +370,7 @@ export class MovieRepo {
         if (!assessVideoUpgrade(policy, current.facts, version.facts).upgrade && !nukeReplacement)
           throw new Error("Replacement is not an upgrade");
       }
-      const prior = this.publications().find(
-        (entry) => entry.target_id === targetId,
-      );
-      if (prior && (prior.version_id !== versionId ||
-          (publisherId !== undefined && this.publicationAcquisitionId(targetId) !== publisherId)))
-        throw new Error("Another publication is pending");
-      if (!prior)
-        stagePublication(this.db, "movie", targetId, versionId, target.revision, undefined, publisherId);
+      stagePublication(this.db, "movie", targetId, versionId, target.revision, undefined, publisherId);
     });
   }
   clearPublication(targetId: number, versionId: number): void {

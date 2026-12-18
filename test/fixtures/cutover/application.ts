@@ -22,6 +22,7 @@ import { torrentRecords } from "../../../src/db/lifecycle/transfers";
 import { bookReleaseRows } from "../../../src/db/lifecycle/book-attempts";
 import { dbSql } from "../../../src/db/typed";
 import { markInstalled } from "../../../src/db/lifecycle/installation";
+import { migrateRegistrationJournal } from "@podible/lifecycle/registration";
 import { migrateMovieCheckpoints } from "../../../src/db/operations";
 import { importSourcePairs, importDestinations, separateMovieRequests, mergeEvictions } from "../../../scripts/prepare-multipart";
 import { videoHistory } from "../../../src/db/lifecycle/video-attempts";
@@ -116,6 +117,7 @@ export function convertApplication(db: Database) {
     migrateRegistrations(db);
     mergeEvictions(db);
     migrateEvictions(db);
+    migrateRegistrationJournal(db);
     markInstalled(db);
     importSourcePairs(db);
     importBookOutputs(db);

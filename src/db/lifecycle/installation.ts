@@ -41,7 +41,7 @@ export function upgradeInventory(db: Database, prior: number) {
   }
   migrateRegistrations(db);
   if (prior < 46) AttemptStore.migrateRetainedRegistrations(db);
-  migrateMovieCheckpoints(db);
+  if (prior < 44) migrateMovieCheckpoints(db);
   if (prior < 40) {
     installCheckpoints(db);
     migrateCheckpoints(db);
@@ -56,7 +56,6 @@ export function markInstalled(db: Database) {
   if (!db.inTransaction) throw new Error("Lifecycle installation must be atomic");
   installCatalogSuspensions(db);
   installHandoffs(db);
-  migrateRegistrationJournal(db);
   installTestDemands(db);
   db.exec("CREATE TABLE lifecycle_installation(revision INTEGER NOT NULL) STRICT");
   db.run("INSERT INTO lifecycle_installation VALUES (?)",[revision]);

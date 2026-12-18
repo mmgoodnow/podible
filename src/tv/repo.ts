@@ -1,21 +1,20 @@
-import { assertPublicationLinks, checkSharedLinks, publicationSql, publishedItems } from "../db/lifecycle/publication-reads";
+import { assertPublicationLinks, checkSharedLinks, publicationSql } from "../db/lifecycle/publication-reads";
 import { videoFileMembers, videoMembership, videoMembers, videoFiles, verifyRecordedVersion } from "../db/lifecycle/video-members";
-import { canInterruptDownload, sharedVideoTransfers } from "../db/lifecycle/transfer-links";
+import { sharedVideoTransfers } from "../db/lifecycle/transfer-links";
 import { torrentRecords } from "../db/lifecycle/transfers";
 import { claimManagedFile } from "../media/file-inventory";
 import { claimColumns, requestReads } from "../db/lifecycle/request-reads";
 import type { RequestClaim } from "@podible/engine/demand";
 import type { Database } from "bun:sqlite";
 import { requests } from "../db/lifecycle/demand";
-import { pendingPublications, promoteEpisodes, publicationScope, stagePublication, clearPublication, stagedEpisodes, publicationOwner, publicationRecovery, type PendingPublication } from "../db/lifecycle/publications";
+import { promoteEpisodes, publicationScope, stagePublication, clearPublication, stagedEpisodes } from "../db/lifecycle/publications";
 import { attributedVideoVersions, recordTvVersion, versionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
 import { recordTvRejectionRelease, recordTvVersionReleases } from "../db/lifecycle/releases";
-import { allocateVideo, finishVideoAttempt, latestTvJob, openVideoJobs, recordVideoDecision, sharedVideoHistory, startVideoAttempt, tvAttemptDemand, videoAttempts, videoHistory, type ResumeVideo } from "../db/lifecycle/video-attempts";
-import { bindTransfer } from "../db/lifecycle/bindings";
+import { allocateVideo, latestTvJob, recordVideoDecision, sharedVideoHistory, startVideoAttempt, tvAttemptDemand, videoHistory, type ResumeVideo } from "../db/lifecycle/video-attempts";
+import { VideoRepo } from "../db/lifecycle/video-repo";
 import { bindTvSource } from "../db/lifecycle/file-proofs";
-import { originColumns, versionDownloads, videoOrigins } from "../db/lifecycle/origins";
+import { originColumns, videoOrigins } from "../db/lifecycle/origins";
 import { decisionEpisodes } from "./decision";
-import { immediateTransaction, type SyncTransactionCallback } from "../db-transaction";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { assertVersionContentAvailable } from "../media/content-loss";
@@ -23,15 +22,14 @@ import { ReleaseHealthRepo } from "../media/release-health";
 import { backdropUrlSchema } from "../media/tmdb-artwork";
 import { NotificationsRepo } from "../notifications/repo";
 import { TV_SEASON_PACK_PROMOTION_MAX_TARGETS, TV_SEASON_PACK_PROMOTION_PILOT } from "./season-promotion-pilot";
-import { TorrentRecordsRepo, type TorrentRecord } from "../media/torrent-records";
+import type { TorrentRecord } from "../media/torrent-records";
 import { tvSeasonPromotionSchema } from "./season-promotion";
 import { readTvNominationJson, tvPackRetirementNominationKey, tvPackRetirementNominationSchema, tvPackRetirementSource } from "./pack-retirement-nominations";
-import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "../media/torrent-client";
 import {
   tvCatalogEntrySchema, tvContentFileSchema, tvPosterUrlSchema, tvStages,
   type TvAcquisition, type TvActiveEpisode, type TvCatalogEntry,
   type TvContentFile, type TvEntry, type TvEpisode, type TvEvent,
-  type TvExternalRef, type TvPolicy, type TvPublication, type TvRequest,
+  type TvExternalRef, type TvPolicy, type TvRequest,
   type TvRequestOrigin, type TvRequestResult, type TvStage, type TvTarget,
   type TvVersion,
 } from "./types";
@@ -85,14 +83,9 @@ export type TvFeedInventory = {
   retention: { desiredPresence: "present" | "evicted"; revision: number } | null;
 };
 
-export class TvRepo {
-  constructor(
-    private db: Database,
-    private beforeWrite: () => void,
-  ) {}
-
-  transaction<T>(fn: SyncTransactionCallback<T>): T {
-    return immediateTransaction(this.db, this.beforeWrite, fn);
+export class TvRepo extends VideoRepo<"tv", TvStage> {
+  constructor(db: Database, beforeWrite: () => void) {
+    super(db, beforeWrite, "tv", "TV", "Podible TV", tvStages);
   }
 
   upsertEntry(input: TvCatalogEntry): TvEntry {
@@ -358,28 +351,6 @@ export class TvRepo {
     return (this.db.query(`SELECT COUNT(DISTINCT user_id) AS n FROM ${requestReads.tv} WHERE target_id=? AND withdrawn_at IS NULL`).get(targetId) as { n: number }).n;
   }
 
-  torrent(clientId: string, nativeId: string) {
-    return new TorrentRecordsRepo(this.db, this.beforeWrite).get(clientId, nativeId);
-  }
-
-  bindDownload(acquisitionId: number, ref: TorrentRef, location: DownloadLocation, offerKey: string): number {
-    return this.transaction(() => {
-      if (!this.acquisition(acquisitionId)) throw new Error("Unknown TV acquisition");
-      const { id } = new TorrentRecordsRepo(this.db, this.beforeWrite).reserve(ref, location, offerKey, { ownership_tag: "Podible TV" });
-      bindTransfer(this.db, "tv", acquisitionId, id);
-      return id;
-    });
-  }
-
-  observeDownload(id: number, snapshot: TorrentSnapshot): void {
-    new TorrentRecordsRepo(this.db, this.beforeWrite).observe(id, snapshot);
-  }
-
-  downloads(targetId: number) {
-    return this.db.query(`SELECT t.* FROM ${torrentRecords} t JOIN ${sharedVideoTransfers("tv")} d ON d.torrent_id=t.id
-      WHERE d.target_id=? ORDER BY d.acquisition_id DESC,t.id DESC`).all(targetId) as TorrentRecord[];
-  }
-
   acquisitionDownloads(acquisitionId: number) {
     return this.db.query(`SELECT t.* FROM ${torrentRecords} t JOIN ${sharedVideoTransfers("tv")} d ON d.torrent_id=t.id
       WHERE d.acquisition_id=? ORDER BY t.id`).all(acquisitionId) as TorrentRecord[];
@@ -408,9 +379,6 @@ export class TvRepo {
       .run(torrentId, json(source));
   }
 
-  canInterruptDownload(torrentId: number, acquisitionId: number): boolean {
-    return canInterruptDownload(this.db, "tv", torrentId, acquisitionId);
-  }
   siblingPackEvidence(targetId: number, acquisitionId: number) {
     return this.db.query<{ torrent_id: number; source_json: string; job_ids_json: string }, [number, number]>(`
       SELECT e.torrent_id,e.source_json,json_group_array(DISTINCT a.job_id) AS job_ids_json
@@ -658,19 +626,6 @@ export class TvRepo {
     return this.wantedEpisodeIds(requestId).filter(id => !available.has(id)).map(id => this.episode(id, entryId)!);
   }
 
-  acquisition(id: number): TvAcquisition | null {
-    return videoAttempts(this.db,"tv",{id})[0] ?? null;
-  }
-
-  acquisitions(targetId: number): TvAcquisition[] {
-    return videoAttempts(this.db,"tv",{targetId});
-  }
-
-  openJobs(targetId: number) {
-    return openVideoJobs(this.db,"tv",targetId);
-  }
-
-
   batchDemand(a: Pick<TvAcquisition,"id" | "reason" | "target_id">) {
     // Season promotion requires a specific, still-authorized roster.
     if (a.reason === "upgrade") return null;
@@ -739,13 +694,6 @@ export class TvRepo {
     this.transaction(() => recordVideoDecision(this.db, "tv", id, json(value), decisionEpisodes(value)));
   }
 
-  finishAcquisition(id: number, status: "finished" | "cancelled" = "finished"): void {
-    this.transaction(() => {
-      if (!this.acquisition(id)) throw new Error("Unknown TV acquisition");
-      finishVideoAttempt(this.db, "tv", id, status);
-    });
-  }
-
   version(id: number): TvVersion | null {
     return this.versionsBy("id", id)[0] ?? null;
   }
@@ -763,10 +711,6 @@ export class TvRepo {
     });
   }
 
-  versionDownloads(versionId: number) {
-    return versionDownloads(this.db, "tv:" + versionId);
-  }
-
   versionSources(targetId: number) {
     return this.versionsBy("target_id", targetId).map(version => ({
       version, acquisition: this.acquisition(version.acquisitionId)!,
@@ -778,9 +722,6 @@ export class TvRepo {
     return this.db.query<{ version_id: number }, [number]>(
       `SELECT version_id FROM ${versionHistory("tv")} WHERE acquisition_id=?`,
     ).get(acquisitionId)?.version_id;
-  }
-  publishedItems(attempt: TvAcquisition) {
-    return publishedItems(this.db,"tv",attempt);
   }
 
   recordVersion(acquisitionId: number, facts: unknown, rawFiles: TvContentFile[]): number {
@@ -816,10 +757,6 @@ export class TvRepo {
 
   activeEpisodes(targetId: number): TvActiveEpisode[] {
     return this.db.query(`SELECT episode_id,version_id FROM ${publicationSql().episodes} WHERE target_id=? ORDER BY episode_id`).all(targetId) as TvActiveEpisode[];
-  }
-
-  publications(): TvPublication[] {
-    return this.db.query(`SELECT * FROM ${pendingPublications(this.db,"tv")} ORDER BY target_id`).all() as TvPublication[];
   }
 
   publicationViewRows(targetId?: number, includeStaged = true) {
@@ -864,14 +801,6 @@ export class TvRepo {
     `).all(targetId ?? null, includeStaged ? 1 : 0);
   }
 
-  publicationAcquisitionId(targetId: number) {
-    return publicationOwner(this.db,"tv",targetId);
-  }
-
-  publicationRecovery(row: PendingPublication) {
-    return publicationRecovery(this.db,"tv",row);
-  }
-
   private ownedVersion(targetId: number, versionId: number): { target: TvTarget; version: TvVersion } {
     const target = this.target(targetId);
     const version = this.version(versionId);
@@ -896,16 +825,8 @@ export class TvRepo {
       const { target, version } = this.ownedVersion(targetId, versionId);
       this.assertHealthyFiles(version);
       if (selected) selectVersionFiles(version,selected);
-      const prior = this.publications().find((p) => p.target_id === targetId);
-      if (prior) {
-        if (prior.version_id !== versionId) throw new Error("Another TV publication is pending");
-        if (expectedRevision !== undefined && prior.expected_revision !== expectedRevision)
-          throw new Error("TV publication revision conflicts with staged intent");
-        return;
-      }
-      const revision = expectedRevision ?? target.revision;
-      if (target.revision !== revision) throw new Error("TV target changed during publication");
-      stagePublication(this.db, "tv", targetId, versionId, revision, selected?.map(id => `tv:${targetId}:${id}`), version.acquisitionId);
+      stagePublication(this.db, "tv", targetId, versionId, target.revision,
+        selected?.map(id => `tv:${targetId}:${id}`), version.acquisitionId, expectedRevision);
     });
   }
 
@@ -1052,22 +973,5 @@ export class TvRepo {
         throw new Error("Cannot abort an active TV version");
       clearPublication(this.db, "tv", targetId, versionId);
     });
-  }
-
-  event(targetId: number, acquisitionId: number | null, key: string, stage: TvStage, message: string): void {
-    z.enum(tvStages).parse(stage);
-    this.transaction(() => {
-      const prior = this.db.query("SELECT target_id,acquisition_id FROM tv_events WHERE event_key=?").get(key) as {
-        target_id: number; acquisition_id: number | null;
-      } | null;
-      if (prior && (prior.target_id !== targetId || prior.acquisition_id !== acquisitionId))
-        throw new Error("TV event key is owned by another target or acquisition");
-      this.db.query(`INSERT INTO tv_events(target_id,acquisition_id,event_key,stage,message,created_at) VALUES(?,?,?,?,?,?)
-        ON CONFLICT(event_key) DO NOTHING`).run(targetId, acquisitionId, key, stage, message, new Date().toISOString());
-    });
-  }
-
-  events(targetId: number): TvEvent[] {
-    return this.db.query("SELECT id,acquisition_id AS acquisitionId,stage,message,created_at AS createdAt FROM tv_events WHERE target_id=? ORDER BY id").all(targetId) as TvEvent[];
   }
 }

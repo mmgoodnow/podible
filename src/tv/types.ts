@@ -147,12 +147,6 @@ export type TvVersion = {
   files: TvContentFile[];
   episodeIds: number[];
 };
-export type TvPublication = {
-  target_id: number;
-  version_id: number;
-  expected_revision: number;
-  created_at: string;
-};
 export type TvActiveEpisode = { episode_id: number; version_id: number };
 export const tvStages = [
   "requested", "searching", "selecting", "downloading", "verifying",

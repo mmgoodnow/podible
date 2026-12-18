@@ -73,6 +73,20 @@ test.each([{adding:{attempt:0}}, {transfer:{metadata:{}}}])("old movie effects c
   expect(original.query("SELECT decision_json FROM lifecycle_acquisitions").values()).toEqual([[JSON.stringify(decision)]]);
 });
 
+test.each([44,45])("revision %i already moved the movie transfer checkpoint into the operation", prior => {
+  using f = fixture();
+  const decision = JSON.stringify({transfer:{downloadId:7}});
+  {
+    using db = openDatabase(f.file);
+    db.run("UPDATE lifecycle_installation SET revision=?",[prior]);
+    db.run(`INSERT INTO lifecycle_acquisitions(id,reason,status,created_at,decision_json)
+      VALUES('movie:1','initial','open','now',?)`,[decision]);
+  }
+  using upgraded = openDatabase(f.file);
+  expect(upgraded.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[revision]]);
+  expect(upgraded.query("SELECT decision_json FROM lifecycle_acquisitions").values()).toEqual([[decision]]);
+});
+
 test("upgrade preserves an interrupted removal and refuses a contradictory binding", () => {
   using f = fixture();
   const operationId = crypto.randomUUID(), id = crypto.randomUUID(), at = new Date().toISOString();

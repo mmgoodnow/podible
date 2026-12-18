@@ -87,7 +87,18 @@ function publicationItems(db: Database, family: Family, target: number, version:
 }
 
 export function stagePublication(db: Database, family: Family, target: number, id: number, revision: number,
-  selected?: readonly string[], publisherId?: number) {
+  selected?: readonly string[], publisherId?: number, expectedRevision?: number) {
+  const prior = db.query<PendingPublication,[number]>(`
+    SELECT * FROM ${pendingPublications(db,family)} WHERE target_id=?`).get(target);
+  if (prior) {
+    if (prior.version_id !== id || (publisherId !== undefined && publicationOwner(db,family,target) !== publisherId))
+      throw new Error("Another publication is pending");
+    if (expectedRevision !== undefined && prior.expected_revision !== expectedRevision)
+      throw new Error("Publication revision conflicts with staged intent");
+    return;
+  }
+  if (expectedRevision !== undefined && revision !== expectedRevision)
+    throw new Error("Selection changed during publication");
   const at = new Date().toISOString();
 
   const table = family + ("_attempt_keys");
