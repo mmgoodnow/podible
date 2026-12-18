@@ -181,26 +181,32 @@
     "id": "S02",
     "title": "Recognize repeat offers",
     "requirement": "The same discovery system handles search, RSS, rescans and existing files for every media type. Remember where each offer came from. A changed download link shouldn’t start another download, and a link that now points at different content must not silently replace what we selected.",
-    "remaining": "Send the same torrent through every discovery route in both orders and observe one client add.",
+    "remaining": "",
     "checks": [
       "integration/cross-seed-backfill.test.ts#explicit backfill reconsiders terminal attempts but skips pending and currently registered seeds",
       "integration/movie-acquisition.test.ts#a movie cannot select a changed torrent under an existing cross-seed source key",
       "integration/tv-acquisition.test.ts#TV fetch resolves the current inbox URL even when it rotates after selection",
       "integration/cross-seed.test.ts#selection-discovered copies use the same verified executor without an RSS entry or duplicate jobs"
     ],
-    "proof": []
+    "proof": [
+      "acceptance/seeding.test.ts#saved search, RSS and rescan share one live add in either order",
+      "acceptance/seeding.test.ts#a changed torrent behind a discovery link never replaces the selected offer",
+      "acceptance/discovery.test.ts#local fulfillment skips search but an upgrade still downloads and reuses saved matches"
+    ]
   },
   {
     "id": "S03",
     "title": "Prefer existing files",
     "requirement": "If the actual media files already meet the request, use them instead of downloading them again. A better release may still qualify as an upgrade. An RSS miss doesn’t trigger a full search. After download, use saved alternatives for cross-seeding without searching again.",
-    "remaining": "Verify local fulfillment, better-copy upgrade and saved alternatives without a redundant search.",
+    "remaining": "",
     "checks": [
       "integration/transfer-manager.test.ts#an upgrade requiring local reuse never falls back to a full download",
       "integration/tv-acquisition.test.ts#rejected local pack files cannot authorize a title search on a feed miss",
       "integration/movie-acquisition.test.ts#movie completion queues selected tracker copies before Plex, without duplicate dispatch"
     ],
-    "proof": []
+    "proof": [
+      "acceptance/discovery.test.ts#local fulfillment skips search but an upgrade still downloads and reuses saved matches"
+    ]
   },
   {
     "id": "S04",
@@ -338,13 +344,15 @@
     "id": "T06",
     "title": "Protect shared torrents",
     "requirement": "Before controlling a torrent, check that Podible manages it and what else relies on it. Don’t pause a season pack to fix one episode while another viewer still needs the rest. If the torrent or its file links can’t be identified, leave it running and flag it for review.",
-    "remaining": "Change consumers during a pending client action and prove no unrelated transfer is changed.",
+    "remaining": "",
     "checks": [
       "integration/transfer-manager.test.ts#a late join, resumed progress or loss of ownership revokes a stale pause",
       "integration/transfer-manager.test.ts#a replayed resume reads current state and cannot start a seed-only or damaged download",
       "integration/transfer-group.test.ts#withdrawal during a group read cannot start sibling imports or resume a torrent"
     ],
-    "proof": []
+    "proof": [
+      "acceptance/discovery.test.ts#a second acquisition joining during the last stall check keeps the original transfer running"
+    ]
   },
   {
     "id": "T07",

@@ -57,6 +57,7 @@ export const crossSeedOriginSchema = z.enum(crossSeedOrigins);
 export type CrossSeedOrigin = z.infer<typeof crossSeedOriginSchema>;
 export type CrossSeedReceipt = { command: CrossSeedCommand; commandHash: string; jobId: number; createdAt: string;
   offerKey?: string; inventoryRevision?: string;
+  advertisedHash?: string; origins?: CrossSeedOrigin[];
   origin?: CrossSeedOrigin; feedReleaseId?: number; outcome?: CrossSeedOutcome };
 export function crossSeedOrigin(receipt: CrossSeedReceipt): CrossSeedOrigin | "unknown" {
   const origin = crossSeedOriginSchema.safeParse(receipt.origin);
@@ -230,13 +231,13 @@ export class CrossSeedRepo {
     const row = this.db.query("SELECT value_json FROM app_state WHERE key=?").get(crossSeedStateKey(operationId)) as { value_json: string } | null;
     return row ? JSON.parse(row.value_json) : null;
   }
-  attemptsForOffer(scope: CrossSeedScope, offerKey: string): CrossSeedReceipt[] {
-    return this.db.query<{ value_json:string },[string,string,number]>(`SELECT value_json FROM app_state
+  attemptsForOffer(scope: CrossSeedScope, offerKey: string, hash?: string): CrossSeedReceipt[] {
+    return this.db.query<{ value_json:string },[string,string|null,string,number]>(`SELECT value_json FROM app_state
       WHERE key>='cross-seed:operation:' AND key<'cross-seed:operation:~'
-      AND json_extract(value_json,'$.offerKey')=?
+      AND (json_extract(value_json,'$.offerKey')=? OR json_extract(value_json,'$.advertisedHash')=?)
       AND json_extract(value_json,'$.command.scope.media')=?
       AND json_extract(value_json,'$.command.scope.targetId')=?
-      ORDER BY json_extract(value_json,'$.jobId') DESC`).all(offerKey, scope.media, scope.targetId)
+      ORDER BY json_extract(value_json,'$.jobId') DESC`).all(offerKey, hash ?? null, scope.media, scope.targetId)
       .map(row => JSON.parse(row.value_json));
   }
   hasRegistration(receipt: CrossSeedReceipt): boolean {

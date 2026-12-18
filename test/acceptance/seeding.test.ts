@@ -1,8 +1,6 @@
 import { test, expect } from "bun:test";
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import os from "node:os";
-import bencode from "bencode";
 import { randomUUID } from "node:crypto";
 import { openDatabase } from "../../src/db";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
@@ -50,7 +48,7 @@ test("saved search, RSS and rescan share one live add in either order", async ()
     try {
       await fs.utimes(f.canonical, 1, 1);
       const { scope, releaseId } = f.command;
-      const copy = crossSeedOffer(f.repo, f.command);
+      const copy = {...crossSeedOffer(f.repo, f.command), key:"search-alias", url:"https://fixture.invalid/rotated"};
       const primary = { ...copy, key: "primary", provider: "Primary", infoHash: null };
       rememberSelectedCopies(f.repo, scope, 1, primary, [copy]);
       const routes = [
@@ -70,10 +68,27 @@ test("saved search, RSS and rescan share one live add in either order", async ()
       f.command = receipt.command;
       expect((await execute(f, receipt)).outcome?.kind).toBe("seeding");
       expect(jobs).toEqual([receipt.jobId, receipt.jobId]);
+      const saved = new BooksRepo(f.db).crossSeed.receipt(receipt.command.operationId)!;
+      expect(saved.origins?.sort()).toEqual(["acquisition-search","backfill-search","rss"]);
+      expect(saved.origin).toBe(reverse ? "backfill-search" : "acquisition-search");
+      expect(saved.command).toEqual(receipt.command);
       expect(f.counts().adds).toBe(1);
       expect(f.repo.movies.target(scope.targetId)!.active_version_id).toBe(f.version);
     } finally { await f.cleanup(); }
   }
+});
+
+test("a changed torrent behind a discovery link never replaces the selected offer", async () => {
+  const f = await fixture(undefined, undefined, "", true);
+  const impostor = await fixture("abcdefgh", "abcdefgX", "", true);
+  try {
+    const receipt = queueCrossSeed(f.repo, f.command);
+    f.adapters.fetchMetainfo = async () => impostor.metainfo;
+    await expect(operationDispatcher(f.ctx)()).rejects.toThrow("does not match its advertised identity");
+    expect(f.repo.crossSeed.receipt(receipt.command.operationId)?.command).toEqual(f.command);
+    expect(f.counts().adds).toBe(0);
+    expect(f.repo.movies.target(f.command.scope.targetId)?.active_version_id).toBe(f.version);
+  } finally { await f.cleanup(); await impostor.cleanup(); }
 });
 
 test("ambiguous renamed files are skipped with a reason instead of reading both", async () => {

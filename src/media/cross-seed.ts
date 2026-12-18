@@ -72,6 +72,8 @@ export function crossSeedOffer(repo: ReuseOffers, command: Pick<CrossSeedCommand
   return releaseOfferFromResult(entry.result);
 }
 
+const advertisedIdentity = (hash: string | null) => hash && /^[a-f0-9]{40}$/i.test(hash) ? hash.toLowerCase() : undefined;
+
 export function queueCrossSeed(repo: ReuseQueue, raw: z.input<typeof crossSeedCommandSchema>, origin?: CrossSeedOrigin, inventoryRevision?: string) {
   const command = crossSeedCommandSchema.parse(raw), commandHash = crossSeedCommandHash(command);
   return repo.transaction(() => {
@@ -91,7 +93,7 @@ export function queueCrossSeed(repo: ReuseQueue, raw: z.input<typeof crossSeedCo
     const job = repo.createJob({ type: "torrent_reuse", payload: { operationId: command.operationId },
       idempotencyKey: `torrent-reuse:${command.operationId}`, maxAttempts: 3 });
     const receipt: CrossSeedReceipt = { command, commandHash, jobId: job.id, createdAt: new Date().toISOString(),
-      offerKey: offer.key, inventoryRevision,
+      offerKey: offer.key, inventoryRevision, advertisedHash: advertisedIdentity(offer.infoHash),
       ...(offer.inboxId ? { feedReleaseId: offer.inboxId } : {}),
       origin: origin ?? (command.selectionCopyId ? "acquisition-search" : "manual") };
     repo.setJsonState(crossSeedStateKey(command.operationId), receipt);
@@ -122,12 +124,15 @@ export function queueMatchedReuse(repo: ReuseQueue, scope: CrossSeedScope, match
       const releaseId = source.releaseId ?? offer.inboxId;
       // A new explicit scan can retry a terminal result. An in-flight operation
       // or a live layout always wins, even when more files have arrived.
-      const attempts = repo.crossSeed.attemptsForOffer(scope, offer.key);
+      const attempts = repo.crossSeed.attemptsForOffer(scope, offer.key, advertisedIdentity(offer.infoHash));
       const previous = attempts.find(row => stillOwnsReuse(repo, row)) ??
         attempts.find(row => row.command.operationId === operationId || (!rescan && row.inventoryRevision === revision));
       if (previous) {
-        if (releaseId && previous.command.selectionCopyId && !previous.feedReleaseId) {
-          const linked = { ...previous, feedReleaseId: releaseId };
+        const origins = previous.origins ?? (previous.origin ? [previous.origin] : []);
+        const link = releaseId && previous.command.selectionCopyId && !previous.feedReleaseId;
+        if (link || !origins.includes(match.origin)) {
+          const linked = { ...previous, ...(link ? { feedReleaseId: releaseId } : {}),
+            origins: [...new Set([...origins, match.origin])] };
           repo.setJsonState(crossSeedStateKey(previous.command.operationId), linked);
           return { receipt: linked, queued: false };
         }
@@ -281,7 +286,7 @@ export async function stepSeed(ctx: WorkerContext, job: JobRow, stage: string, s
     return observe(registered);
   }
   if (resume?.poll) throw new Error("Missing seed registration");
-  const advertisedHash = /^[a-f0-9]{40}$/i.test(offer.infoHash ?? "") ? offer.infoHash!.toLowerCase() : null;
+  const advertisedHash = advertisedIdentity(offer.infoHash);
   const prefetchedSkip = ctx.repo.releaseHealth.isOfferBlocked(offer) ? "Candidate is a confirmed nuked release" :
     advertisedHash && ctx.repo.crossSeed.owns(command.scope, client.id, advertisedHash) ? "Target already owns this torrent identity" :
     advertisedHash && ctx.repo.reuseTorrent({ clientId: client.id, nativeId: advertisedHash }) &&
