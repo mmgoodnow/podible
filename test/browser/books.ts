@@ -473,7 +473,16 @@ try {
     true,
   );
 
-  await context.clearCookies();
+  // An in-flight library response can refresh the browser cookie. End
+  // the server session before switching roles or reloading as a guest.
+  async function signOut() {
+    const response = await context.request.post(new URL("/logout",fixture.url).href, {
+      headers: { Origin: new URL(fixture.url).origin }, maxRedirects: 0,
+    });
+    assert.equal(response.status(),303);
+    await context.clearCookies();
+  }
+  await signOut();
   await context.addCookies([
     {
       name: "podible_session",
@@ -502,7 +511,7 @@ try {
     new URL(`/api/trpc/book.diagnostics?input=${encodeURIComponent(JSON.stringify({ bookId: fixture.bookId }))}`, fixture.url).href,
   );
   assert.equal(forbiddenDiagnostics.status(), 403);
-  await context.clearCookies();
+  await signOut();
   await page.reload();
   await page.getByRole("link", { name: "Sign in", exact: true }).waitFor();
   assert.deepEqual(errors, [], "No uncaught browser errors");
