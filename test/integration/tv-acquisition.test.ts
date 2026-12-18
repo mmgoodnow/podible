@@ -785,7 +785,10 @@ test("TV completion retains researched copies and queues them before publication
     const decider = s.fixture.services.decider;
     s.fixture.services.decider = entry => {
       const original = decider(entry);
-      return { ...original, select: async input => ({ ...await original.select(input), matchingOffers: [copy] }) };
+      return { ...original, select: async input => {
+        input.discovered?.([copy]);
+        return { ...await original.select(input), matchingOffers: [copy] };
+      } };
     };
     s.fixture.setPlexVerified(false);
     const acquisition = s.enqueue();
@@ -1917,7 +1920,10 @@ test("large-series execution is bounded by season without truncating durable req
     const decider = s.fixture.services.decider;
     s.fixture.services.decider = entry => {
       const original = decider(entry);
-      return { ...original, select: async input => ({ ...await original.select(input), matchingOffers: [copy] }) };
+      return { ...original, select: async input => {
+        input.discovered?.([copy]);
+        return { ...await original.select(input), matchingOffers: [copy] };
+      } };
     };
     const batches = queueTvSeasons(s.repo, s.request.requestId);
     expect(batches.map(({ acquisition }) => JSON.parse(acquisition.decision_json!).batchEpisodeIds)).toEqual([

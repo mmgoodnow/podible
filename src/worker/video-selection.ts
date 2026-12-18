@@ -31,7 +31,7 @@ type Search<T> = {
   maximumBytes?: number | null;
   active():void;
   search(wave:number):Promise<ReleaseSearch>;
-  review(offers:ReleaseOffer[], options:{allowDecisions:boolean; limited:boolean; repair:number|null}):Promise<Picked<T>>;
+  review(offers:ReleaseOffer[], options:{allowDecisions:boolean; limited:boolean; repair:number|null; discovered?(offers:ReleaseOffer[]):void}):Promise<Picked<T>>;
   record(result:Picked<T>,rankingId?:string):void;
   starting?(source:SearchInput<ReleaseOffer>["kind"]):void;
   waiting?(providers:string[],wave:number):void;
@@ -125,7 +125,13 @@ export function reviewedSelection<T extends object>(repo: BooksRepo, history: Ca
           const key = phase(wave)+":select"+(repair === null ? "" : ":nuke:"+repair);
           const result = await durableStep(ctx,key,async () => {
             active();
+            // Alias searches may expand the inventory. Only the provider's
+            // response can add a listing, never a recommendation itself.
+            const inventory = new Map(offers.map(o => [o.key,o]));
             const picked = await options.review(offers,{
+              discovered: source.kind === "search" ? found => {
+                for (const row of found) if (!inventory.has(row.key) && eligible(row)) inventory.set(row.key,row);
+              } : undefined,
               limited:source.kind !== "search",repair,
               allowDecisions:position === 0 && !wave && input.kind === "search" && repair === null &&
                 offers.length === batch.offers.length && !batch.deferred?.length && !batch.warnings.length,
@@ -133,18 +139,17 @@ export function reviewedSelection<T extends object>(repo: BooksRepo, history: Ca
             if (input.kind === "fixed" && picked.offer?.key !== input.offer.key)
               throw new Error("The selected manual release did not pass semantic review");
             // A review chooses a key. The provider owns the download identity.
-            const listing = (candidate:ReleaseOffer) => {
-              const known = offers.find(o => o.key === candidate.key);
-              if (known) return known;
-              if (source.kind === "search") return candidate;
-              throw new Error("Selection references an unknown release");
-            };
             const {review} = picked;
-            const offer = picked.offer && listing(picked.offer);
+            const offer = picked.offer && inventory.get(picked.offer.key);
+            if (offer === undefined) throw new Error("Selection references an unknown release");
             if (offer && history.excludes(offer.key,offer.infoHash)) throw new Error("Selection repeated a retained failed release");
-            const copies = (picked.matchingOffers ?? []).map(listing).filter(eligible);
+            const optional = (candidate:ReleaseOffer) => {
+              const known = inventory.get(candidate.key);
+              return known && known.key !== offer?.key && eligible(known) ? [known] : [];
+            };
+            const copies = (picked.matchingOffers ?? []).flatMap(optional);
             const alternatives = fixed || options.deferCopies ? [] :
-              (picked.alternatives ?? []).map(alt => ({...alt,offer:listing(alt.offer)})).filter(alt => eligible(alt.offer));
+              (picked.alternatives ?? []).flatMap(alt => optional(alt.offer).map(offer => ({...alt,offer})));
             const selection = {offer,review,matchingOffers:copies,deferred:picked.deferred};
             repo.transaction(() => {
               active();

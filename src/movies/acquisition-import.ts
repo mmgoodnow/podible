@@ -107,6 +107,7 @@ export function importStages(run: MovieRun, inspections?: InspectionProgress<Mov
       active();
       return ctx.repo.transaction(() => {
         validate();
+        run.assertChoice();
         const versionId = repo.recordVersion(acquisition.id, facts, [content]);
         if (!repo.version(versionId)?.files.some((file) => file.id === content.id))
           throw new Error("Movie version belongs to another import attempt; source identity was not changed");

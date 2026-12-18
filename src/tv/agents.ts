@@ -28,6 +28,7 @@ export type TvFileCandidate = { index: number; name: string; sizeBytes: number; 
 export type TvImportPlan = z.infer<typeof tvImportPlanSchema>;
 export interface TvDecider {
   select(input: { entry: TvEntry; episodes: TvEpisode[]; policy: VideoQualityPolicy; offers: ReleaseOffer[];
+    discovered?(offers: ReleaseOffer[]): void;
     excludedOfferKeys?: string[]; excludedHashes?: string[]; maximumReleaseBytes?: number; allowDecisions?: boolean }): Promise<{
       offer: ReleaseOffer | null; reason: string; matchingOffers?: ReleaseOffer[]; deferred?: ReleaseSearch["deferred"];
       alternatives?: {offer:ReleaseOffer;review:{reason:string}}[];
@@ -153,6 +154,7 @@ export function createTvDecider(settings: AppSettings, modelProvider?: ModelProv
         parameters: z.object({ query: z.string().trim().min(1).max(250) }), async execute({ query }) {
           if (!search || ++searches > 3 || modelEvidenceText(query) !== query) return { error: "Additional search is unavailable or its query is outside the evidence budget" };
           const found = await search(query);
+          input.discovered?.(found.offers);
           deferred.push(...found.deferred ?? []);
           const firstNewIndex=offers.length;
           for (const offer of found.offers) if (!attempted(offer) && !offers.some((known) => known.key === offer.key)) offers.push(offer);

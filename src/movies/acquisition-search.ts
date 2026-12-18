@@ -50,11 +50,12 @@ export function search(run: MovieRun) {
         return {
           offer:selected.offerKey ? known(selected.offerKey) : null,
           review:{facts:selected.facts,reason:selected.reason},
-          matchingOffers:selected.matchingOffers?.map(o => known(o.key)),
-          alternatives:selected.alternatives?.map(({offer,review}) => ({offer:known(offer.key),review})),
+          matchingOffers:selected.matchingOffers,
+          alternatives:selected.alternatives,
         };
       },
       record({offer,review,matchingOffers}) {
+        run.assertChoice();
         repo.decision(acquisition.id,{ ...manual,selection:{...review,offerKey:offer?.key ?? null,matchingOffers},attempt });
       },
     };

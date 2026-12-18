@@ -44,6 +44,7 @@ export function transfer(run: MovieRun, canReplace:ReturnType<typeof search>["ca
       beforeAdd: location => {
         active();
         pinRegistration(ctx.repo, release, location, metainfo, metadata.infoHash, cache => {
+          run.assertChoice();
           const adding = addIntent.parse({ v: 1, jobId: job.id, acquisitionId: acquisition.id, targetId: target.id,
             revision: target.revision, configuration, clientId: services.client.id, location, cache,
             attempt, offer, selection: release.selection });

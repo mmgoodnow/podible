@@ -154,7 +154,7 @@ export function packServices(lab: Lab): TvServices {
     decider: () => ({
       async select({ offers }) {
         trace("select");
-        return { offer: offers[0]!, reason: "Season pack" };
+        return { offer: offers[0] ?? null, reason: "Season pack" };
       },
       async inspect({ episodes, files }) {
         trace("map");

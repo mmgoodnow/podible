@@ -121,13 +121,13 @@ export function search(run: TvRun) {
       input:intake.feedOffers?.length ? {kind:promotion ? "feed-only" : "feed",offers:intake.feedOffers} : {kind:"search"},
       starting:() => emit(`${attempt}:searching`, "searching", `Searching releases for ${entry.title}`),
       search:wave => sharedSearch(wave ? `${attempt}:retry:${wave-1}` : `${attempt}:initial`, replacing || attempt > 0, searchEpisodes),
-      async review(offers,{allowDecisions,limited}) {
+      async review(offers,{allowDecisions,limited,discovered}) {
         if (promotion) {
           const result = await reviewPromotion(offers);
           return {...result,review:{reason:result.reason}};
         }
         const result = await services.decider(entry,limited ? "feed-only" : undefined).select({
-          entry,episodes:wanted,policy,offers,allowDecisions,excludedOfferKeys:history.excludedOfferKeys,
+          entry,episodes:wanted,policy,offers,allowDecisions,discovered,excludedOfferKeys:history.excludedOfferKeys,
           excludedHashes:history.excludedTransfers,maximumReleaseBytes:settings.tv.maximumReleaseBytes ?? undefined,
         });
         return {...result,review:{reason:result.reason}};

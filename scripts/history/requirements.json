@@ -212,26 +212,35 @@
     "id": "S04",
     "title": "Reject unacceptable releases",
     "requirement": "First rule out releases that are wrong, incompatible, known bad, too large for available space or missing required approval. Rank the rest. An AI recommendation can’t waive those checks. If an extra tracker offers the wrong file, keep the good original download.",
-    "remaining": "Run the same bad recommendations and approval restrictions across all family adapters.",
+    "remaining": "",
     "checks": [
       "unit/movie-quality.test.ts#wrong identity/cut/language, unknown facts and device incompatibility cannot be scored into an upgrade",
       "unit/tv-agents.test.ts#ineligible optional copies cannot poison a valid TV primary selection",
-      "integration/book-feeds.test.ts#book routing rejects invented targets, category crossover and missing evidence before creating work"
+      "integration/book-feeds.test.ts#book routing rejects invented targets, category crossover and missing evidence before creating work",
+      "integration/movie-dual-write.test.ts#Seerr activation never backfills history; later approvals of new pending requests are imported once",
+      "integration/tv-sync.test.ts#one unresolved approved season cannot silently truncate a partially matching Seerr approval"
     ],
-    "proof": []
+    "proof": [
+      "acceptance/selection.test.ts#invented primary releases cannot download and bad optional copies never veto a real release",
+      "acceptance/selection.test.ts#automatic alternatives stop at three across restart while manual selection never substitutes",
+      "acceptance/observation.test.ts#full storage before and after torrent admission preserves the same selected release"
+    ]
   },
   {
     "id": "S05",
     "title": "Respect explicit selections",
     "requirement": "If you pick a specific release or recording and Podible can’t use it, it should tell you why instead of silently picking another. For automatic requests, try a limited number of alternatives. Remember failed attempts after restart and explain why the search stopped.",
-    "remaining": "Exhaust automatic alternatives across restart and expose the reason without substituting fixed choices.",
+    "remaining": "",
     "checks": [
       "integration/movie-acquisition.test.ts#a stalled manual movie selection never authorizes an automatic replacement",
       "integration/movie-acquisition.test.ts#a new automatic search excludes prior movie transfers even under another listing",
       "unit/acquisition-engine.test.ts#reviewed backups can hand off only the unspent budget, never repeat the search",
       "integration/book-audio-editions.test.ts#targeted download failure cannot enqueue generic recovery or leak private provider errors"
     ],
-    "proof": []
+    "proof": [
+      "acceptance/selection.test.ts#automatic alternatives stop at three across restart while manual selection never substitutes",
+      "acceptance/performances.test.ts#two languages and performances stay independently playable without substituting the narrator"
+    ]
   },
   {
     "id": "S06",
@@ -249,12 +258,15 @@
     "id": "S07",
     "title": "Recheck user intent",
     "requirement": "Before starting a download or replacing a copy, check that the request, manual selection and current best copy haven’t changed since the search or review began. If two upgrades finish together, compare the second with the new winner.",
-    "remaining": "Race two upgrades and a manual selection across the same publication boundary.",
+    "remaining": "",
     "checks": [
       "integration/book-quality.test.ts#manual choices and concurrent incumbent changes fence both staging and promotion",
       "integration/album-lifecycle.test.ts#a changed incumbent invalidates an upgrade across restart without publishing it"
     ],
-    "proof": []
+    "proof": [
+      "acceptance/replacement.test.ts#concurrent upgrades join one publication and a manual choice cannot displace its winner",
+      "acceptance/replacement.test.ts#a choice changed during metadata retrieval cannot start the previously reviewed download"
+    ]
   },
   {
     "id": "S08",

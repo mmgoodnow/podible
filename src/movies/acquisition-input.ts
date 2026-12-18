@@ -106,6 +106,19 @@ export async function prepareMovie(
     lossRecoveryKeys: [...retry],
   }; });
   const policy = videoQualityPolicySchema.parse(initial.policy);
+  // Compare inside the transaction that commits a new choice. Do not
+  // prevent reconciliation of an add the client may have accepted already.
+  const assertChoice = () => {
+    active();
+    const latest = repo.target(target.id);
+    const row = repo.acquisition(acquisition.id);
+    const selected = row && readMovieIntake(row.decision_json)?.manualOffer;
+    if (!row || row.finished_at || row.job_id !== job.id ||
+        selected?.key !== manualOffer?.key || selected?.infoHash !== manualOffer?.infoHash ||
+        latest?.revision !== target.revision || latest.active_version_id !== initial.currentVersionId ||
+        latest.policy_json !== target.policy_json)
+      throw new Error("Movie selection changed during review");
+  };
   const current = initial.current;
   const replacingNukedCurrent = () => Boolean(current &&
     ctx.repo.releaseHealth.currentMovieNuke(target.id)?.versionId ===
@@ -139,7 +152,7 @@ export async function prepareMovie(
     manual.manualOffer ? [] : initial.priorHashes);
   return {
     ctx, job, services, repo, acquisition, target, movie, settings, roots, configuration,
-    active, manual, pinned, initial, policy, current, replacingNukedCurrent, improvesOrRepairs, emit,
+    active, assertChoice, manual, pinned, initial, policy, current, replacingNukedCurrent, improvesOrRepairs, emit,
     history,
   };
 }
