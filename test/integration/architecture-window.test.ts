@@ -43,7 +43,7 @@ test("soak counters use deltas, pending is not rejection and the end is exclusiv
     `);
     for (const [id, kind, createdAt] of [["1", "seeding", start], ["2", "skipped", start],
       ["3", null, start], ["4", "seeding", end]] as const) {
-      state(db, "cross-seed:operation:" + id, { createdAt, outcome: kind ? { kind } : null });
+      state(db, "cross-seed:operation:" + id, { command: {operationId:id}, createdAt, outcome: kind ? { kind } : null });
     }
   }
   const original = readFileSync(f.b);

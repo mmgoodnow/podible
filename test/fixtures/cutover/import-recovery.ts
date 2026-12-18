@@ -2,6 +2,7 @@ import { decisionEvents, decisionOwner } from "@podible/lifecycle/schema";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { cancelledExecution, executionJoin, liveExecution } from "../../../src/db/execution-link";
+import { migrateRankingStore, RankingStore } from "@podible/lifecycle/rankings";
 import { bookRankings } from "../../../src/media/book-ranking";
 import { rankingId as ranking } from "../../../src/media/ranking";
 import { releaseOfferFromResult } from "../../../src/media/release-offer";
@@ -57,7 +58,7 @@ function* pendingChoices(db: Database) {
       AND m.item_id=s.key || ':' || j.book_id
     WHERE j.type='acquire' AND a.id='discovery:' || j.id AND o.state_json ->> '$.book'=j.book_id
       AND (${liveExecution(db)}) IS NOT NULL AND o.status IN ('ready','running','waiting','failed')`);
-  const read = db.query<{value_json:string},[string]>("SELECT value_json FROM app_state WHERE key='acquisition:ranking:' || ?");
+  const rankings = new RankingStore(db);
   const pending = z.object({
     rankingId:ranking, approved:z.object({position:z.number().int().nonnegative(),remainingChoices:ranking}),
     adding:z.object({part:z.number().int().nonnegative(),key:z.string(),cache:z.object({infoHash:z.string()})}),
@@ -67,9 +68,8 @@ function* pendingChoices(db: Database) {
     if (!receipt) continue;
     const {rankingId:id,approved,adding} = receipt;
     if (id !== approved.remainingChoices || (row.selected !== null && row.selected !== id)) continue;
-    const raw = read.get(id);
-    if (!raw) continue;
-    const plan = bookRankings.decode(JSON.parse(raw.value_json),id,"discovery:"+row.parent);
+    if (!rankings.has(id)) continue;
+    const plan = bookRankings.read(rankings,id,"discovery:"+row.parent);
     if (!plan.current || plan.position !== plan.first + approved.position) continue;
     const {selection} = plan.current;
     if (selection.parts.length < 2 || selection.parts.some(part => part.mediaType !== row.media)) continue;
@@ -83,6 +83,7 @@ function* pendingChoices(db: Database) {
 
 export function importRecovery(db: Database) {
   if (!db.inTransaction) throw new Error("Recovery import requires a transaction");
+  migrateRankingStore(db);
   importDecisions(db);
 
   // Scope selection evidence to the exact format and handoff. A subsequent
@@ -101,12 +102,13 @@ export function importRecovery(db: Database) {
   // rankings identify their discovery job, even when the saved tail is empty.
   const source = db.query<{id:number; cancelled:number; legacy:number},[string,number,number|null]>(`
     SELECT j.id,${cancelledExecution(db)} AS cancelled,
-      EXISTS(SELECT 1 FROM app_state WHERE key='release-selection:book:' || ?1) AS legacy
+      json_type(r.plan_json,'$.sourceJob') IS NOT NULL AS legacy
     FROM jobs j ${executionJoin}
+    LEFT JOIN lifecycle_rankings r ON r.ranking_id=?1
     WHERE j.type='acquire' AND j.book_id=?2 AND j.acquisition_id='discovery:' || j.id
       AND j.acquisition_id=coalesce(
-        (SELECT value_json ->> '$.acquisitionId' FROM app_state WHERE key='acquisition:ranking:' || ?1),
-        (SELECT 'discovery:' || (value_json ->> '$.sourceJob') FROM app_state WHERE key='release-selection:book:' || ?1),
+        r.plan_json ->> '$.acquisitionId',
+        'discovery:' || (r.plan_json ->> '$.sourceJob'),
         'discovery:' || ?3)`);
   const decided = db.query("SELECT 1 FROM lifecycle_choice_recovery WHERE ranking_id=?");
   // A survivor could already have queued the replacement using its old

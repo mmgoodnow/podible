@@ -10,7 +10,6 @@ import { indexerFailure } from "../../src/media/indexer-errors";
 import type { IndexerMedia } from "../../src/media/indexer-gateway";
 import { indexerFeedsRouter } from "../../src/rpc/indexer-feeds-router";
 import { audioReleases, makeReleaseFeedFixture, seedReceipt, stamp } from "../fixtures/release-feed";
-import { crossSeedStateKey } from "../../src/media/cross-seed-state";
 
 test("RSS controls and coverage are admin-only and never expose feed credentials or payloads", async () => {
   using db = new Database(":memory:");
@@ -190,7 +189,7 @@ function historicalFeed(db: Database) {
   function receipt(releaseId: number, torrentId?: number) {
     const entry = seedReceipt(book, releaseId);
     const outcome = torrentId === undefined ? undefined : { kind: "seeding", at: stamp, torrentId, reason: "Fixture seed" };
-    state(crossSeedStateKey(entry.command.operationId), { ...entry, outcome });
+    state("cross-seed:operation:" + entry.command.operationId, { ...entry, outcome });
     return entry.command.operationId;
   }
   return { book, releases, receipt, state };

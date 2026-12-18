@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
-import { fingerprint, rankingId } from "../media/ranking";
+import { fingerprint } from "../media/ranking";
 import { reviewedBooks, bookRankings as plans } from "../media/book-ranking";
 
 const decision = reviewedBooks.shape.decision;
@@ -18,8 +18,6 @@ const remaining = reviewedBooks.extend({
   rules:z.string().length(64),
 }).strict();
 
-const key = (id:string) => "release-selection:book:" + rankingId.parse(id);
-
 export function rankingDigest(plan: unknown, rules: string, backup: boolean) {
   return fingerprint([rules, backup, reviewedBooks.parse(plan)]);
 }
@@ -30,13 +28,13 @@ export function saveBookRanking(repo:BooksRepo, sourceJob:number, baseline:strin
   if (!selections[position] || (plan.partIds && (plan.partIds.length !== selections.length ||
       selections.some((s,i) => s.parts.length !== plan.partIds![i]?.length))))
     throw new Error("Mismatched book ranking");
-  return plans.save(repo,{acquisitionId:"discovery:"+sourceJob,baseline,first,position:first+position,
+  return plans.save(repo.rankings,{acquisitionId:"discovery:"+sourceJob,baseline,first,position:first+position,
     attempts:selections.map((selection,i) => ({selection,ids:plan.partIds?.[i] ?? null})),
     context:{review,backup}});
 }
 
 export function restoreBookRanking(repo:BooksRepo, sourceJob:number, id:string, position:number) {
-  const plan = plans.read(repo,id,"discovery:"+sourceJob);
+  const plan = plans.read(repo.rankings,id,"discovery:"+sourceJob);
   if (!plan.current || plan.position !== plan.first+position) throw new Error("Mismatched book ranking");
   const review = reviewOf(plan.context.review,plan.attempts);
   const rules = plan.baseline, backup = plan.context.backup;
@@ -44,8 +42,8 @@ export function restoreBookRanking(repo:BooksRepo, sourceJob:number, id:string, 
 }
 
 export function readBookChoices(repo:BooksRepo, id:string, rules?:string) {
-  if (plans.has(repo,id)) {
-    const plan = plans.read(repo,id);
+  if (repo.rankings.has(id)) {
+    const plan = plans.read(repo.rankings,id);
     const sourceJob = Number(plan.acquisitionId.slice("discovery:".length));
     if (!Number.isSafeInteger(sourceJob) || sourceJob <= 0 || plan.acquisitionId !== "discovery:"+sourceJob)
       throw new Error("Missing source of saved choices");
@@ -53,7 +51,7 @@ export function readBookChoices(repo:BooksRepo, id:string, rules?:string) {
       ? reviewOf(plan.context.review,plan.remaining) : undefined };
   }
   // A transfer already running before shared rankings can still fail.
-  const next = remaining.parse(repo.getJsonState(key(id)));
+  const next = remaining.parse(repo.rankings.read(id));
   if (fingerprint(next) !== id) throw new Error("Mismatched book alternatives");
   return { sourceJob:next.sourceJob, first:next.position + 1, review:rules === next.rules && next.decision.selections.length
     ? reviewedBooks.parse(next) : undefined };

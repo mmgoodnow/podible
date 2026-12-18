@@ -5,7 +5,6 @@ import { indexDecisions, installLifecycle } from "@podible/lifecycle/schema";
 import { InventoryStore } from "@podible/lifecycle/store";
 import { installEvictions } from "@podible/lifecycle/evictions";
 import { markInstalled, requireCurrentInstallation } from "./db/lifecycle/installation";
-import { indexReuseOffers } from "./db/reuse-offers";
 
 export function nowIso(): string {
   return new Date().toISOString();
@@ -48,5 +47,4 @@ export function initializeApplication(db: Database) {
     requireCurrentInstallation(db);
   }
   indexDecisions(db);
-  indexReuseOffers(db);
 }

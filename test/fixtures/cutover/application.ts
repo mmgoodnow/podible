@@ -4,7 +4,7 @@ import { migrateVideoAttemptKeys } from "./jobs";
 import { migrateFiles, migrateTransfers, migrateBindings } from "./files";
 import { importTransferFiles } from "./origins";
 import type { Database } from "bun:sqlite";
-import { installLifecycle } from "@podible/lifecycle/schema";
+import { installLifecycle, migrateCheckpoints } from "@podible/lifecycle/schema";
 import { installEvictions } from "@podible/lifecycle/evictions";
 import { InventoryStore, migrateDecisions } from "@podible/lifecycle/store";
 import { migrateEvictions } from "../../../src/db/lifecycle/evictions";
@@ -118,6 +118,7 @@ export function convertApplication(db: Database) {
     importBookOutputs(db);
     importParts(db);
     importRecovery(db);
+    migrateCheckpoints(db);
     const history = requestReads;
     const selections = publicationSql();
     const offers = dbSql.selectFrom(bookReleaseRows(db)).selectAll().compile();

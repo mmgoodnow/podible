@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { Database } from "bun:sqlite";
 import bencode from "bencode";
 import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
+import { TorrentRecordsRepo } from "../../src/media/torrent-records";
+import { managedRoots } from "../../src/media/formats";
 import { managedTransmission, managedTvTransmission, managedBookTransmission, prepareTransmission } from "../../src/media/managed-transmission";
 import { TransmissionRpc } from "../../src/media/transmission-client";
 import { collectTransferMetrics } from "../../src/media/transfer-metrics-collect";
@@ -50,8 +52,9 @@ try {
   const movieLocation = { rootId: "movies", relativePath: "fixture" }, tvLocation = { rootId: "tv", relativePath: "fixture" };
   const movieRef = await movie.ensureAdded({ metainfo: metainfo("fixture.mkv", 10), location: movieLocation });
   const tvRef = await tv.ensureAdded({ metainfo: metainfo("episode.mkv", 20), location: tvLocation });
-  repo.reserveReuseTorrent(movieRef, movieLocation, "movie-offer", { media: "movie", targetId: 1 }, randomUUID());
-  repo.reserveReuseTorrent(tvRef, tvLocation, "tv-offer", { media: "tv", targetId: 1 }, randomUUID());
+  const records = new TorrentRecordsRepo(db);
+  records.reserve(movieRef, movieLocation, "movie-offer", { ownership_tag: managedRoots.movies.label });
+  records.reserve(tvRef, tvLocation, "tv-offer", { ownership_tag: managedRoots.tv.label });
   await movie.resume(movieRef); await tv.resume(tvRef);
   metainfo("fixture.pdf", 30);
   const bookRow = repo.catalog.createBook({ title: "Telemetry fixture", author: "Synthetic" });

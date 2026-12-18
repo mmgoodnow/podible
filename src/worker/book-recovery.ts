@@ -28,8 +28,8 @@ export function bookRecovery(ctx: WorkerContext, job: JobRow, release: ReleaseRo
   return {
     canReplace() {
       const id = currentChoice()?.ranking;
-      if (replacement() !== "allowed" || !id || !bookRankings.has(repo,id)) return false;
-      const plan = bookRankings.read(repo,id);
+      if (replacement() !== "allowed" || !id || !repo.rankings.has(id)) return false;
+      const plan = bookRankings.read(repo.rankings,id);
       return plan.remaining.slice(0,remainingPositions(plan.position+1)).some(({selection}) =>
         selection.parts.every(part => part.mediaType === release.media_type &&
           part.infoHash?.toLowerCase() !== release.info_hash.toLowerCase() &&

@@ -47,7 +47,7 @@ export function reviewedSelection<T extends object>(repo: BooksRepo, history: Ca
   const entry = z.strictObject({offer:releaseOfferSchema,review:schema});
   const plans = rankings(entry,z.null());
   function readRanking(key: string, id: string, baseline?: string) {
-    const saved = plans.read(repo, id, owner);
+    const saved = plans.read(repo.rankings, id, owner);
     if ((baseline !== undefined && saved.baseline !== baseline) || saved.current?.offer.key !== key)
       throw new Error("Mismatched selection checkpoint");
     return { ...saved.current, alternatives: saved.remaining, rankingId: id };
@@ -64,7 +64,7 @@ export function reviewedSelection<T extends object>(repo: BooksRepo, history: Ca
       choice => ({key:choice.offer.key,transfer:choice.offer.infoHash?.toLowerCase()}),position);
     return repo.transaction(() => {
       if (copies !== "defer") rememberSelectedCopies(repo, scope, acquisitionId, offer, copies);
-      const id = plans.save(repo,{acquisitionId:owner,baseline:checkpoint.baseline,first:position,
+      const id = plans.save(repo.rankings,{acquisitionId:owner,baseline:checkpoint.baseline,first:position,
         position,attempts,context:null});
       checkpoint.save(position, offer.key, load(offer.key,id),id);
       return id;

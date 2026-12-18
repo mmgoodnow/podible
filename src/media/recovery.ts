@@ -12,7 +12,7 @@ import {
   type RecoveryMount, type RecoveryView,
 } from "./recovery-filesystem";
 import {
-  RECOVERY_FILE_LIMIT, RECOVERY_OPERATION_LIMIT, recoveryInventoryParamsSchema, recoveryOperationParamsSchema,
+  RECOVERY_FILE_LIMIT, recoveryInventoryParamsSchema, recoveryOperationParamsSchema,
   recoveryOperationSchema, recoveryPreviewParamsSchema,
   recoveryRecoverParamsSchema, recoveryResultSchema,
   type RecoveryKey, type RecoveryResource, type RecoveryResult,
@@ -26,11 +26,6 @@ type Snapshot = {
 };
 const keyString = (key: RecoveryKey) => `${key.namespace}:${key.id}`;
 const reason = (code: string, message: string) => ({ code, message });
-const bindingKey = (operationId: string) => `recovery-operation:${operationId}`;
-const operationIndexKey = "recovery-operation-index";
-const bindingSchema = z.object({ descriptor: z.string().regex(/^[a-f0-9]{64}$/),
-  targets: recoveryRecoverParamsSchema.shape.targets.optional() }).strict();
-const operationIndexSchema = z.array(recoveryRecoverParamsSchema.shape.operationId).max(RECOVERY_OPERATION_LIMIT);
 
 /** Use the domain's actual declarative renderer, scoped to exactly one target. */
 function scoped<T extends object>(repo: T, overrides: Partial<T>): T {
@@ -59,59 +54,18 @@ export class RecoveryService {
   /** Read back the submitted command, not a new preview or an authorization to skip its fences. */
   operation(input: z.input<typeof recoveryOperationParamsSchema>): z.output<typeof recoveryOperationSchema> {
     const { operationId: requested } = recoveryOperationParamsSchema.parse(input);
-    const operationId = requested ?? this.operationIndex().at(-1) ?? null;
-    const binding = operationId === null ? null : this.readBinding(bindingKey(operationId));
-    if (operationId === null || !binding) return { status: "not-found", operationId };
-    if (!binding.targets) return { status: "legacy", operationId };
-    const command = { operationId, targets: binding.targets };
-    const receipts = command.targets.flatMap(target => this.readReceipt(bindingKey(operationId), target) ?? []);
-    return { status: "recorded", command, receipts };
-  }
-
-  private operationIndex() {
-    return operationIndexSchema.parse(this.repo.getJsonState(operationIndexKey) ?? []);
-  }
-
-  private readBinding(key: string) {
-    const raw = this.repo.getJsonState(key);
-    if (raw === null) return null;
-    const binding = bindingSchema.parse(raw);
-    if (binding.targets && recoveryDigest(binding.targets) !== binding.descriptor)
-      throw new Error("Recovery command does not match its stored binding");
-    return binding;
-  }
-
-  private readReceipt(operationKey: string, target: z.output<typeof recoveryRecoverParamsSchema>["targets"][number]) {
-    const raw = this.repo.getJsonState(`${operationKey}:${keyString(target.key)}`);
-    if (raw === null) return null;
-    const receipt = recoveryResultSchema.parse(raw);
-    if (receipt.status === "blocked" || keyString(receipt.key) !== keyString(target.key) || receipt.revision !== target.expectedRevision)
-      throw new Error("Recovery receipt does not match its stored command");
-    return receipt;
+    return recoveryOperationSchema.parse(this.repo.recoveryCommands.operation(requested));
   }
 
   recover(input: z.input<typeof recoveryRecoverParamsSchema>) {
     const params = recoveryRecoverParamsSchema.parse(input);
-    const operationKey = bindingKey(params.operationId);
-    const binding = { descriptor: recoveryDigest(params.targets), targets: params.targets };
-    const accepted = this.repo.transaction(() => {
-      const prior = this.readBinding(operationKey);
-      if (prior) {
-        if (prior.descriptor !== binding.descriptor) return false;
-        if (!prior.targets) this.repo.setJsonState(operationKey, binding);
-        return true;
-      }
-      const index = this.operationIndex();
-      if (index.length >= RECOVERY_OPERATION_LIMIT) return "limit" as const;
-      this.repo.setJsonState(operationIndexKey, [...index, params.operationId]);
-      this.repo.setJsonState(operationKey, binding);
-      return true;
-    });
+    const { operationId } = params;
+    const store = this.repo.recoveryCommands;
+    const accepted = this.repo.transaction(() => store.bind(params));
     const results = params.targets.map((command): RecoveryResult => {
-      const receiptKey = `${operationKey}:${keyString(command.key)}`;
       if (accepted === true) {
-        const saved = this.readReceipt(operationKey, command);
-        if (saved) return saved;
+        const saved = store.receipt(operationId, command);
+        if (saved) return recoveryResultSchema.parse(saved);
       }
       const current = this.inspect(command.key);
       const blocked = (code: string, message: string): RecoveryResult => ({
@@ -121,23 +75,21 @@ export class RecoveryService {
         ? blocked("operation-budget", "Durable recovery operation budget is full. Existing operations remain retryable; receipts are never silently forgotten.")
         : blocked("operation-conflict", "Operation ID is already bound to a different exact batch. Preview and use a new ID.");
       return this.repo.transaction(() => {
-        const saved = this.readReceipt(operationKey, command);
-        if (saved) return saved;
+        const saved = store.receipt(operationId, command);
+        if (saved) return recoveryResultSchema.parse(saved);
         const fresh = current;
         if (fresh.resource.revision !== command.expectedRevision)
           return { ...blocked("stale-revision", "Recovery evidence or intent changed. Preview again; no action was taken."),
             reasons: [reason("stale-revision", "Recovery evidence or intent changed. Preview again; no action was taken."), ...fresh.resource.reasons] };
         if (fresh.resource.action === "blocked") return { ...blocked("blocked", "Recovery is blocked."), reasons: fresh.resource.reasons };
         if (fresh.resource.action === "none") {
-          const result: RecoveryResult = { key: command.key, status: "unchanged", revision: fresh.resource.revision, jobIds: [], reasons: fresh.resource.reasons };
-          this.repo.setJsonState(receiptKey, result);
+          const result = { key: command.key, status: "unchanged", revision: fresh.resource.revision, jobIds: [], reasons: fresh.resource.reasons } satisfies RecoveryResult;
+          store.record(operationId, result);
           return result;
         }
         if (fresh.resource.action !== command.action)
           return blocked("action-mismatch", "Command does not match the current preview action; no fallback/download was attempted.");
-        // Take the application writer before filesystem effects (also in WAL mode).
-        // A deferred read transaction alone would allow a concurrent intent commit.
-        this.repo.setJsonState(operationKey, binding);
+        // BooksRepo.transaction already holds the immediate writer before filesystem effects.
         // Full inventory/rendering is outside the writer. This fence is target-scoped,
         // <=20 exact canonical/view paths, and does not hash media or call the network.
         if (this.quickFence(fresh) !== fresh.fence)
@@ -169,13 +121,13 @@ export class RecoveryService {
         const mount = observeRecoveryMount(this.repo, fresh.mount.root, command.key.namespace === "movie-target" ? "movies" : "tv");
         if (mount.state !== "verified" || JSON.stringify(mount.evidence) !== JSON.stringify(fresh.mount.evidence))
           throw new Error("Recovery mount changed before acknowledgement");
-        const result: RecoveryResult = {
+        const result = {
           key: command.key, status: command.action === "repair-view" ? "repaired" : "queued", revision: fresh.resource.revision, jobIds,
           reasons: [reason(command.action === "repair-view" ? "view-repaired" : "acquisition-queued",
             command.action === "repair-view" ? "Missing declarative links repaired using surviving selected owned content; Plex indexing was not verified."
               : "Existing requests retained; recovery acquisition and job command committed together. No network/download was performed by this command.")],
-        };
-        this.repo.setJsonState(receiptKey, result);
+        } satisfies RecoveryResult;
+        store.record(operationId, result);
         return result;
       });
     });

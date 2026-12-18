@@ -111,15 +111,18 @@ test("optimistic removal respects other acquisitions and anonymous seed links in
   const repo = new BooksRepo(db);
   const operationId = randomUUID(), planId = "b".repeat(64);
   const command = crossSeedCommandSchema.parse({ operationId, scope: { media: "movie", targetId: 1 }, releaseId: 1 });
+  const receipt = { command, commandHash: "hash", jobId: 1, createdAt: "now" };
+  repo.crossSeed.saveReceipt(receipt);
   const { id: torrentId } = repo.reserveReuseTorrent(ref, location, "offer", command.scope, operationId);
   const transferId = "torrent:" + torrentId;
-  repo.setJsonState("cross-seed:optimistic:" + operationId, { operationId, planId, ref, location, torrentId, status: "monitoring",
-    plan: { files:[{role:"content",source:{id:"source"}}] } });
-  const finish = (ids: string[]) => repo.crossSeed.recordOutcome({ command, commandHash: "hash", jobId: 1, createdAt: "now" },
+  db.run("INSERT INTO lifecycle_reuse_plans(operation_id,value_json,updated_at) VALUES(?,?,?)",
+    [operationId, JSON.stringify({ operationId, planId, ref, location, torrentId, status: "monitoring",
+      plan: { files:[{role:"content",source:{id:"source"}}] } }), "now"]);
+  const finish = (ids: string[]) => repo.crossSeed.recordOutcome(receipt,
     { kind: "seeding", reason: "reuse", at: "now", torrentId }, ids);
   const links = () => db.query("SELECT * FROM lifecycle_transfer_files").values();
   expect(() => finish(["unplanned"])).toThrow("changed its registration or files");
-  db.exec(`CREATE TRIGGER abort_receipt BEFORE INSERT ON app_state WHEN NEW.key GLOB 'cross-seed:operation:*'
+  db.exec(`CREATE TRIGGER abort_receipt BEFORE INSERT ON lifecycle_reuse_operations
     BEGIN SELECT RAISE(ABORT,'stop receipt'); END`);
   expect(() => finish(["source"])).toThrow("stop receipt");
   expect(links()).toEqual([]);

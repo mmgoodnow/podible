@@ -85,7 +85,7 @@ export class TransferMetricsRepo {
       .run(record.id, metricDigest(expected), record.observedAt, JSON.stringify(record));
   }
   receipts(): CrossSeedReceipt[] {
-    return (this.db.query("SELECT value_json FROM app_state WHERE key>='cross-seed:operation:' AND key<'cross-seed:operation:~'")
+    return (this.db.query("SELECT value_json FROM lifecycle_reuse_operations")
       .all() as { value_json: string }[]).map(row => JSON.parse(row.value_json));
   }
   // A collector reuses this repo for its entire inventory page.

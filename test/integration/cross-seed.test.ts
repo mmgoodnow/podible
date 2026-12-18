@@ -14,7 +14,6 @@ import { MetainfoHttpError } from "../../src/media/offers";
 import { createFixtureMovieServices, fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
 import { testWorker } from "../fixtures/native-worker";
 import { crossSeedCommandSchema, crossSeedCommandHash } from "../../src/media/cross-seed-state";
-import { crossSeedStateKey } from "../../src/media/cross-seed-state";
 import { queueCrossSeed, crossSeedPlan, crossSeedOffer, queueSelectedCrossSeeds, reuseCandidate } from "../../src/media/cross-seed";
 import { indexerTrafficPrometheus } from "../../src/media/indexer-traffic";
 import { rememberSelectedCopies, selectedCopyOffer } from "../../src/media/selected-copies";
@@ -314,8 +313,8 @@ test("later imports inherit source copies and reconsider a skipped reuse plan on
     const thirdAcquisition = f.repo.movies.startAcquisition(f.command.scope.targetId, "upgrade", () => f.repo.createJob({ type: "movie_acquire" }).id).acquisition;
     // Model a post-registration failure; the registered layout must keep its original owner.
     const registered = f.repo.crossSeed.receipt(second!.command.operationId)!;
-    f.repo.setJsonState(crossSeedStateKey(registered.command.operationId), { ...registered,
-      outcome: { ...registered.outcome, kind: "stalled", reason: "Registered transfer timed out" } });
+    f.repo.crossSeed.saveReceipt({ ...registered,
+      outcome: { ...registered.outcome!, kind: "stalled", reason: "Registered transfer timed out" } });
     const more = randomUUID();
     f.repo.movies.recordVersion(thirdAcquisition.id, fixtureFacts(), [{ id: more, relativePath: `files/${more.slice(0, 2)}/${more}.mkv`, sizeBytes: 20, probe: {} }]);
     expect(f.repo.crossSeed.contentRevision(f.command.scope)).not.toBe(previousRevision);
@@ -440,7 +439,10 @@ test("reuse does not snatch a release with an already-registered advertised iden
   const f = await fixture();
   try {
     const ref = { clientId: f.adapters.client!(f.command.scope).id, nativeId: f.metadata.infoHash };
-    f.repo.reserveReuseTorrent(ref, { rootId: "movies", relativePath: "existing" }, "existing", f.command.scope, randomUUID());
+    const command = { ...f.command, operationId: randomUUID() };
+    const job = f.repo.createJob({ type: "torrent_reuse" });
+    f.repo.crossSeed.saveReceipt({ command, commandHash: crossSeedCommandHash(command), jobId: job.id, createdAt: job.created_at });
+    f.repo.reserveReuseTorrent(ref, { rootId: "movies", relativePath: "existing" }, "existing", f.command.scope, command.operationId);
     f.adapters.fetchMetainfo = async () => { throw new Error("Unexpected upstream fetch"); };
     expect((await execute(f)).outcome).toMatchObject({ kind: "skipped", infoHash: ref.nativeId });
     expect(indexerTrafficPrometheus(f.repo)).toContain('purpose="reuse",event="metainfo_prefiltered"} 1');
@@ -497,8 +499,7 @@ test("a lost add checkpoint reconciles the same owned record and never repeats p
   const f = await fixture();
   try {
     const receipt = queueCrossSeed(f.repo, f.command);
-    f.db.exec(`CREATE TEMP TRIGGER lose_registration BEFORE INSERT ON app_state
-      WHEN NEW.key LIKE 'cross-seed:optimistic:%'
+    f.db.exec(`CREATE TEMP TRIGGER lose_registration BEFORE INSERT ON lifecycle_reuse_plans
       BEGIN SELECT RAISE(ABORT, 'lost add checkpoint'); END`);
     await execute(f, receipt, true);
     expect(f.repo.getJobStatus(receipt.jobId)).toBe("failed");
@@ -575,7 +576,7 @@ test("TV reuse has an independent per-target lane while retention and unknown sc
   try {
     const command = crossSeedCommandSchema.parse({ ...f.command, scope: { media: "tv", targetId: 123 } });
     const job = f.repo.createJob({ type: "torrent_reuse", payload: { operationId: command.operationId } });
-    f.repo.setJsonState(crossSeedStateKey(command.operationId), { command, jobId: job.id });
+    f.repo.crossSeed.saveReceipt({ command, commandHash: crossSeedCommandHash(command), jobId: job.id, createdAt: job.created_at });
     const keys = jobLockKeys(f.repo, f.repo.getJob(job.id)!);
     expect(keys).toEqual(["reuse:tv:123"]);
     expect(lockSetsConflict(new Set(keys), ["tv-target:123"])).toBe(false);
@@ -863,10 +864,15 @@ test("an old operation receipt does not permanently own a registry identity afte
       new InventoryStore(f.db).retractSeed("torrent:" + retired.id, f.command.operationId);
       expect(f.db.run("DELETE FROM torrent_keys WHERE id=?", [retired.id]).changes).toBe(1);
     })();
-    const operationId = randomUUID();
+    const operationId = randomUUID(), otherId = randomUUID();
+    for (const id of [operationId, otherId]) {
+      const command = { ...f.command, operationId: id };
+      const job = f.repo.createJob({ type: "torrent_reuse" });
+      f.repo.crossSeed.saveReceipt({ command, commandHash: crossSeedCommandHash(command), jobId: job.id, createdAt: job.created_at });
+    }
     f.repo.reserveReuseTorrent(ref, JSON.parse(retired.location_json), "fresh-retained-offer", f.command.scope, operationId);
     expect(f.repo.crossSeed.registrationOwner(ref)).toBe(operationId);
-    expect(() => f.repo.reserveReuseTorrent(ref, JSON.parse(retired.location_json), "other", f.command.scope, randomUUID())).toThrow("another operation");
+    expect(() => f.repo.reserveReuseTorrent(ref, JSON.parse(retired.location_json), "other", f.command.scope, otherId)).toThrow("another operation");
   } finally { await f.cleanup(); }
 });
 

@@ -14,7 +14,7 @@ export type ReleaseAction = {
 };
 
 // Keep the expression identical in the page/read queries so SQLite can seek the indexes.
-export const crossSeedFeedReleaseId = "coalesce(json_extract(op.value_json,'$.command.releaseId'),json_extract(op.value_json,'$.feedReleaseId'))";
+export const crossSeedFeedReleaseId = "op.release_id";
 
 export function releaseActions(db: Database, ids: number[]) {
   const { moviePolicies, tvPolicies } = publicationSql();
@@ -43,8 +43,8 @@ export function releaseActions(db: Database, ids: number[]) {
           WHEN json_extract(op.value_json,'$.outcome.kind') IS NULL THEN 'candidate' ELSE 'not-seeded' END,
         CASE WHEN json_extract(op.value_json,'$.outcome.kind')='seeding'
           THEN json_extract(op.value_json,'$.command.operationId') END
-      FROM ids CROSS JOIN app_state op ON ${crossSeedFeedReleaseId}=ids.id
-      WHERE op.key >= 'cross-seed:operation:' AND op.key < 'cross-seed:operation:~'
+      FROM ids CROSS JOIN lifecycle_reuse_operations op ON ${crossSeedFeedReleaseId}=ids.id
+
     ), deduped AS (
       SELECT release_id,replace(target_kind,'book:','') AS kind,target_id,purpose,status,operation_id
       FROM activities GROUP BY release_id,kind,target_id,purpose,status,operation_id

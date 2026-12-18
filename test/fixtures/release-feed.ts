@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { BooksRepo } from "../../src/repo";
-import { crossSeedCommandHash, crossSeedCommandSchema, crossSeedStateKey } from "../../src/media/cross-seed-state";
+import { crossSeedCommandHash, crossSeedCommandSchema } from "../../src/media/cross-seed-state";
 
 export const stamp = "2026-11-14T20:00:00.000Z";
 export const audioReleases = [
@@ -23,7 +23,7 @@ export function makeReleaseFeedFixture(repo: BooksRepo) {
   const recordSeed = (releaseId: number, sourceIds: string[], at?: string) => {
     const receipt = seedReceipt(book, releaseId);
     const { operationId, scope } = receipt.command;
-    repo.setJsonState(crossSeedStateKey(operationId), receipt);
+    repo.crossSeed.saveReceipt(receipt);
     if (at) {
       const ref = { clientId: "transmission:release-feed", nativeId: releaseId.toString(16).padStart(40, "0") };
       const location = { rootId: "books", relativePath: ref.nativeId };

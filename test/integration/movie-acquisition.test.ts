@@ -531,11 +531,11 @@ for (const change of ["review", "limit"] as const) {
         throw new Error("Interrupted after selection");
       };
       await expect(operationDispatcher(s.context)()).rejects.toThrow("Interrupted after selection");
-      expect(s.db.query(`SELECT json_type(value_json,'$.review') IS NULL FROM app_state
-        WHERE key GLOB 'release-selection:movie:*'`).values()).toEqual([[1]]);
+      expect(s.db.query(`SELECT review_json IS NULL FROM lifecycle_selections
+        WHERE media='movie'`).values()).toEqual([[1]]);
       if (change === "review") {
-        expect(s.db.query(`UPDATE app_state SET value_json=json_set(value_json,'$.attempts[0].review.reason','altered')
-          WHERE key GLOB 'acquisition:ranking:*'`).run().changes).toBe(1);
+        expect(s.db.query(`UPDATE lifecycle_rankings SET plan_json=json_set(plan_json,
+          '$.attempts[0].review.reason','altered')`).run().changes).toBe(1);
       } else {
         const settings = s.repo.getSettings();
         settings.movies.maximumReleaseBytes = offer.sizeBytes! - 1;

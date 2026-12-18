@@ -60,7 +60,10 @@ function storage(db: Database, name: string): string {
     lines.push(`  ${JSON.stringify(table.name)}: {`);
     for (const column of columns) {
       const declared = column.type.trim().toUpperCase();
-      const identity = column.hidden === 2 && declared === "TEXT" && identities.has(table.name + "." + column.name);
+      const identity = column.hidden === 2 && (
+        (declared === "TEXT" && identities.has(table.name + "." + column.name)) ||
+        ["lifecycle_reuse_operations","lifecycle_selected_copies","lifecycle_selections"].includes(table.name)
+      );
       if (column.hidden !== 0 && !identity) throw new Error(`Unsupported hidden/generated column ${table.name}.${column.name}`);
       let scalar: string;
       switch (declared) {

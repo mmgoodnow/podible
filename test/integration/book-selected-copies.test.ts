@@ -68,7 +68,7 @@ test("book snatch publishes retained copies atomically before its download job; 
     const options = { bookTorrentClient: f.client, selectedCopies: { selected: f.primary, alternatives: [f.copy] } };
     await expect(runSnatch(f.repo, f.settings, f.request(), options)).rejects.toThrow("publication failed");
     expect(f.repo.bookReleases.forBook(f.book.id)).toHaveLength(0);
-    expect(f.db.query("SELECT key FROM app_state WHERE key LIKE 'book-release-selection:%'").all()).toHaveLength(0);
+    expect(f.db.query("SELECT selected_key FROM lifecycle_selections").all()).toHaveLength(0);
     f.db.exec("DROP TRIGGER fail_copy_download");
     // Simulate an internal caller retrying without its lost in-memory evidence.
     await runSnatch(f.repo, f.settings, f.request(), { bookTorrentClient: f.client });
@@ -139,7 +139,7 @@ test("ordered book parts retain only their own equivalent candidates; manual sna
     }
     const manual = f.result("manual");
     const snatch = await runSnatch(f.repo, f.settings, f.request(manual), { bookTorrentClient: f.client });
-    expect(f.repo.getJsonState(`book-release-selection:${snatch.release.id}`)).toBeNull();
+    expect(f.repo.selections.keys(snatch.release.media_type,snatch.release.id)).toEqual([]);
     expect(f.repo.listJobsByType("torrent_reuse")).toHaveLength(0);
   } finally { await f.close(); }
 });
@@ -165,7 +165,7 @@ for (const mode of ["search", "rss"] as const) test(`automatic ${mode} selection
     const [release] = f.repo.bookReleases.forBook(f.book.id);
     expect(release).toBeDefined();
     // Search normalizes GUIDs; the persisted association is deliberately the authoritative key.
-    const keys = f.repo.getJsonState<string[]>(`book-release-selection:${release!.id}`)!;
+    const keys = f.repo.selections.keys(release!.media_type,release!.id);
     expect(keys).toHaveLength(1);
     expect(selectedCopies(f.repo, { media: "ebook", targetId: f.book.id }, release!.id, keys[0]!).map(copy => copy.offer.url)).toEqual([f.copy.url]);
   } finally { await f.close(); }

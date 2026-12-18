@@ -20,8 +20,7 @@ test("restart reconciles a lost seed add before rejecting a newly confirmed bad 
     const { jobId } = queueCrossSeed(f.repo, f.command);
     const tick = operationDispatcher(f.ctx);
     expect(await tick()).toBe(true);
-    f.db.exec(`CREATE TEMP TRIGGER lose_checkpoint BEFORE INSERT ON app_state
-      WHEN NEW.key LIKE 'cross-seed:optimistic:%'
+    f.db.exec(`CREATE TEMP TRIGGER lose_checkpoint BEFORE INSERT ON lifecycle_reuse_plans
       BEGIN SELECT RAISE(ABORT, 'lost checkpoint'); END`);
     await expect(tick()).rejects.toThrow("lost checkpoint");
     const ref = { clientId: client.id, nativeId: f.metadata.infoHash };

@@ -1,3 +1,6 @@
+import { RankingStore } from "@podible/lifecycle/rankings";
+import { RecoveryStore } from "@podible/lifecycle/recoveries";
+import { SelectionStore } from "@podible/lifecycle/selections";
 import { LibraryIntake } from "./media/library-intake";
 import { retentionInventory } from "./db/retention-inventory";
 import { BookCatalog } from "./library/book-catalog";
@@ -16,7 +19,7 @@ import { ScreenIssuesRepo } from "./issues/repo";
 import { MovieShadowRepo } from "./movies/shadow-repo";
 import { MovieSeerrRepo } from "./movies/seerr-repo";
 import { ReleaseInboxRepo } from "./media/release-inbox";
-import { CrossSeedRepo, crossSeedRegistrationKey } from "./media/cross-seed-state";
+import { CrossSeedRepo } from "./media/cross-seed-state";
 import { formatJobs, managedRoots } from "./media/formats";
 import { TransferMetricsRepo } from "./media/transfer-metrics";
 import { TrackerAnnounceState } from "./media/tracker-announce-state";
@@ -51,6 +54,9 @@ export class BooksRepo extends JobStore {
   get intake() { return new LibraryIntake(this.db,this.beforeWrite); }
   get registrations() { return new RegistrationJournal(this.db,this.beforeWrite); }
   get itemJobs() { return new ItemJobs(this.db,this,this.beforeWrite,this.retention); }
+  readonly rankings: RankingStore;
+  readonly recoveryCommands: RecoveryStore;
+  readonly selections: SelectionStore;
   readonly identity: IdentityStore;
   readonly catalog: BookCatalog;
   readonly assets: BookAssets;
@@ -72,7 +78,7 @@ export class BooksRepo extends JobStore {
       if (owner && owner !== operationId && this.reuseTorrent(ref)) throw new Error("Reuse registration belongs to another operation");
       const record = new TorrentRecordsRepo(this.db, this.beforeWrite).reserve(ref, location, offerKey,
         { ownership_tag: managedRoots[rootId].label });
-      this.setJsonState(crossSeedRegistrationKey(ref), { operationId });
+      this.crossSeed.bind(ref,operationId);
       return record;
     });
   }
@@ -116,6 +122,9 @@ export class BooksRepo extends JobStore {
     lifecycle?: ConstructorParameters<typeof JobStore>[2], private readonly scoped = false) {
     db.exec("PRAGMA foreign_keys = ON;");
     super(db, beforeWrite, lifecycle);
+    this.rankings = this.scope(new RankingStore(db));
+    this.recoveryCommands = this.scope(new RecoveryStore(db));
+    this.selections = this.scope(new SelectionStore(db));
     this.identity = this.scope(new IdentityStore(db));
     this.assets = this.scope(new BookAssets(db, beforeWrite, id => this.hasEditionWork(id)));
     this.catalog = this.scope(new BookCatalog(db, beforeWrite, this.bookReleases, this.assets, this.identity,

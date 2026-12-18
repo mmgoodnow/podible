@@ -4,7 +4,6 @@ import { streamAudioManifestation } from "../../src/library/media";
 import { bookManualSelectionKey } from "../../src/library/quality-state";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 import { crossSeedOffer } from "../../src/media/cross-seed";
-import { bookSelectionKey } from "../../src/media/reuse-dispatch";
 import { readSelection } from "../../src/media/selected-copies";
 import { rm } from "node:fs/promises";
 import { fixture, matching, releases } from "../fixtures/audio-editions";
@@ -107,8 +106,8 @@ test("explicit performance keeps only the matched part's reuse evidence and disp
     const rows = f.repo.bookReleases.forBook(f.book.id);
     expect(rows).toHaveLength(2);
     const part = (i: number) => rows.find(row => row.title === releases[i]!.title)!;
-    expect(f.repo.getJsonState(bookSelectionKey(part(0).id))).toBeNull();
-    const keys = f.repo.getJsonState<string[]>(bookSelectionKey(part(1).id))!;
+    expect(f.repo.selections.keys("audio",part(0).id)).toEqual([]);
+    const keys = f.repo.selections.keys("audio",part(1).id);
     expect(keys).toHaveLength(1);
     const group = readSelection(f.repo, scope, part(1).id, keys[0]!);
     expect(group.selected.title).toBe(releases[1]!.title);
@@ -197,7 +196,7 @@ test("targeted download failure cannot enqueue generic recovery or leak private 
       const op = f.repo.operations.get(f.repo.getJobExecution(job.id)!.run_id);
       return op?.status === "waiting" && !!JSON.parse(op.state_json!).members?.[0]?.saved?.reconsiderAt;
     });
-    expect(f.repo.getJsonState(bookSelectionKey(f.repo.bookReleases.forBook(f.book.id)[0]!.id))).toHaveLength(1);
+    expect(f.repo.selections.keys("audio",f.repo.bookReleases.forBook(f.book.id)[0]!.id)).toHaveLength(1);
     expect(f.repo.crossSeed.receipts()).toEqual([]);
     expect(f.torrentClient.adds).toHaveLength(1);
     expect(f.repo.listJobsByType("acquire").map((job) => job.id)).toEqual([request.jobId!]);

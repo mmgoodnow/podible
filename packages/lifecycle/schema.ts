@@ -1,3 +1,7 @@
+import { rankingsSchema, migrateRankingStore } from "./rankings";
+import { recoveriesSchema, migrateRecoveryStore } from "./recoveries";
+import { selectionsSchema, migrateSelectionStore } from "./selections";
+import { reuseSchema, migrateReuse } from "./reuse";
 import type { Database } from "bun:sqlite";
 import { indexRegistrationClaims } from "./registration";
 
@@ -224,7 +228,20 @@ export function installImports(db:Database) {
   CREATE INDEX IF NOT EXISTS lifecycle_import_transfer ON lifecycle_imports(transfer_id);`);
 }
 
+export function installCheckpoints(db: Database) {
+  db.exec(rankingsSchema + recoveriesSchema + selectionsSchema + reuseSchema);
+}
+
+export function migrateCheckpoints(db: Database) {
+  if (!db.inTransaction) throw Error("Checkpoint conversion must be atomic");
+  migrateRankingStore(db);
+  migrateRecoveryStore(db);
+  migrateSelectionStore(db);
+  migrateReuse(db);
+}
+
 export function installLifecycle(db: Database) {
+  installCheckpoints(db);
   installImports(db);
   createDemand(db);
   installAttempts(db);

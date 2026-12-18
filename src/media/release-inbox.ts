@@ -182,11 +182,11 @@ export class ReleaseInboxRepo {
           WHERE 1=1 ${cursor === undefined ? sql`` : sql`AND p.release_id < ${cursor}`} ${matchMedia}
           GROUP BY p.release_id ORDER BY p.release_id DESC LIMIT ${pageSize}
         ), seeded AS (
-          SELECT ${seededReleaseId} AS id FROM app_state op
+          SELECT ${seededReleaseId} AS id FROM lifecycle_reuse_operations op
           CROSS JOIN release_inbox inbox ON inbox.id=${seededReleaseId}
           CROSS JOIN indexer_feeds feed ON feed.id=inbox.feed_id
-          WHERE op.key >= 'cross-seed:operation:' AND op.key < 'cross-seed:operation:~'
-            AND json_extract(op.value_json,'$.outcome.kind')='seeding'
+
+            WHERE op.outcome_kind='seeding'
             AND ${seededReleaseId} > 0
             ${cursor === undefined ? sql`` : sql`AND ${seededReleaseId} < ${cursor}`} ${matchMedia}
           GROUP BY ${seededReleaseId} ORDER BY id DESC LIMIT ${pageSize}

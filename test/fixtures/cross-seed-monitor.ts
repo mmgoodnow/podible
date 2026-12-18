@@ -7,7 +7,7 @@ import path from "node:path";
 import { InventoryStore } from "@podible/lifecycle/store";
 import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { crossSeedCommandSchema, crossSeedCommandHash, crossSeedStateKey } from "../../src/media/cross-seed-state";
+import { crossSeedCommandSchema, crossSeedCommandHash } from "../../src/media/cross-seed-state";
 import { planContentReuse, reuseDigest } from "../../src/media/reuse-plan";
 import { captureReuseFile, captureReuseRoot, materializeReuseLayout, prepareReuseLayoutRoot } from "../../src/media/reuse-layout";
 import { prepareVideoStorage } from "../../src/media/video-storage";
@@ -55,14 +55,14 @@ export async function fixture(mode: "optimistic" | "verified" | "clone" = "optim
   const job = seedJob(repo, { type: "torrent_reuse", status: "succeeded", payload: { operationId: command.operationId } });
   const ref = { clientId, nativeId: hash };
   const receipt = { command, commandHash: crossSeedCommandHash(command), jobId: job.id, createdAt: new Date().toISOString() };
-  repo.setJsonState(crossSeedStateKey(command.operationId), receipt);
+  repo.crossSeed.saveReceipt(receipt);
   const record = repo.reserveReuseTorrent(ref, location, "fixture", command.scope, command.operationId);
   db.transaction(() => {
     new InventoryStore(db).claim({ id: "managed:source", path: "source.mkv", sizeBytes: bytes.length });
     db.exec("INSERT INTO managed_content_file_keys(id,probe_json,created_at) VALUES('source','{}','now')");
   })();
   repo.crossSeed.recordOptimistic(command.operationId, { planId: plan.id, ref, location, plan });
-  repo.setJsonState(crossSeedStateKey(command.operationId), { ...receipt, outcome: { kind: "seeding", at: new Date().toISOString(),
+  repo.crossSeed.saveReceipt({ ...receipt, outcome: { kind: "seeding", at: new Date().toISOString(),
     reason: "Assumed candidate", torrentId: record.id, infoHash: hash, planId: plan.id, verification: "assumed" } });
   let removed = false, removals = 0, stops = 0, mismatch = true, tracker = false, lostAck = false;
   const client: TorrentClient = { id: clientId, capabilities: { pausedAdd: true, recheck: true, derivedLayouts: true,
@@ -100,7 +100,7 @@ export async function fixture(mode: "optimistic" | "verified" | "clone" = "optim
     tracker: () => { tracker = true; }, loseAck: () => { lostAck = true; },
     inFlight: () => {
       inFlightJobId = repo.createJob({ type: "torrent_reuse", nextRunAt: new Date(Date.now()+3600000).toISOString(), payload: { operationId: command.operationId } }).id;
-      repo.setJsonState(crossSeedStateKey(command.operationId), { ...repo.crossSeed.receipt(command.operationId)!, jobId: inFlightJobId });
+      repo.crossSeed.saveReceipt({ ...repo.crossSeed.receipt(command.operationId)!, jobId: inFlightJobId });
     },
     restart: async () => { await runtime?.stop(); runtime = undefined; db.close(); db = openDatabase(app); repo = new BooksRepo(db); },
     close: async () => { await runtime?.stop(); db.close(); await fs.rm(root, { recursive: true, force: true }); } };

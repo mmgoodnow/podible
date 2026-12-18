@@ -588,11 +588,6 @@ CREATE UNIQUE INDEX book_release_owner ON lifecycle_acquisition_releases(release
 CREATE UNIQUE INDEX book_transfer_per_attempt ON lifecycle_acquisition_transfers(acquisition_id)
       WHERE acquisition_id GLOB 'book:*';
 
-CREATE INDEX cross_seed_operations_by_show ON app_state(
-      json_extract(value_json,'$.command.scope.targetId'),updated_at DESC,key
-    ) WHERE key>='cross-seed:operation:' AND key<'cross-seed:operation:~'
-      AND json_extract(value_json,'$.command.scope.media')='tv';
-
 CREATE INDEX idx_app_login_attempts_expires_at ON app_login_attempts(expires_at);
 
 CREATE INDEX idx_asset_files_asset_start ON "asset_file_keys"(asset_id, start);
@@ -673,13 +668,6 @@ CREATE UNIQUE INDEX movie_key_by_attempt ON movie_attempt_keys('movie:' || id);
 CREATE INDEX operations_due ON operations(kind, status, due_ms);
 
 CREATE INDEX operations_history ON operations(status, updated_ms);
-
-CREATE INDEX release_feed_picked_seeds ON app_state(coalesce(json_extract(value_json,'$.command.releaseId'),json_extract(value_json,'$.feedReleaseId')))
-  WHERE key >= 'cross-seed:operation:' AND key < 'cross-seed:operation:~'
-    AND json_extract(value_json,'$.outcome.kind')='seeding';
-
-CREATE INDEX release_feed_seed_operations ON app_state(coalesce(json_extract(value_json,'$.command.releaseId'),json_extract(value_json,'$.feedReleaseId')))
-  WHERE key >= 'cross-seed:operation:' AND key < 'cross-seed:operation:~';
 
 CREATE INDEX release_inbox_feed ON release_inbox(feed_id,id);
 

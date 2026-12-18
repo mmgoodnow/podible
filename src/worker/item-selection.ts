@@ -35,7 +35,7 @@ const plans = rankings(releaseChoice,z.union([
 export function saveItemPlan(repo:BooksRepo, acquisitionId:string, plan:Plan, rejected?:ItemRejection) {
   const context = rejected ? {baseline:plan.baseline,rejection:rejected} :
     plan.ordered ? {baseline:plan.baseline,choiceId:plan.ordered.id} : plan.baseline;
-  const id = plans.save(repo,{acquisitionId,baseline:fingerprint(plan.baseline),first:0,
+  const id = plans.save(repo.rankings,{acquisitionId,baseline:fingerprint(plan.baseline),first:0,
     position:plan.position,attempts:plan.attempts,context});
   return {v:3,rankingId:id};
 }
@@ -91,7 +91,7 @@ export function restorePlan(repo: BooksRepo, jobs: ItemJobs, command: ItemComman
   let rejected: ItemRejection | undefined;
   if (raw?.v === 3) {
     const {rankingId:id,part} = reference.parse(raw);
-    const saved = plans.read(repo,id,command.id);
+    const saved = plans.read(repo.rankings,id,command.id);
     const baseline = Array.isArray(saved.context) ? saved.context : saved.context.baseline;
     if (last.cursor !== id || last.rankingId !== id || saved.first !== 0 || saved.baseline !== fingerprint(baseline))
       throw new Error("Mismatched selection checkpoint");

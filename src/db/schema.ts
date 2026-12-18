@@ -314,6 +314,27 @@ export interface DB {
     "publisher_id": string | null;
   };
 
+  "lifecycle_rankings": {
+    "ranking_id": string;
+    "plan_json": string;
+  };
+
+  "lifecycle_recovery_operations": {
+    "sequence": Generated<number>;
+    "operation_id": string;
+    "descriptor": string;
+  };
+
+  "lifecycle_recovery_targets": {
+    "operation_id": string;
+    "namespace": string;
+    "resource_id": string;
+    "revision": string;
+    "position": number | null;
+    "action": string | null;
+    "receipt_json": string | null;
+  };
+
   "lifecycle_releases": {
     "id": string;
     "provider": string;
@@ -333,6 +354,47 @@ export interface DB {
     "withdrawn_at": string | null;
   };
 
+  "lifecycle_reuse_defects": {
+    "candidate_hash": string;
+    "plan_id": string;
+    "reason": string;
+    "observed_at": string;
+  };
+
+  "lifecycle_reuse_layouts": {
+    "operation_id": string;
+    "value_json": string;
+  };
+
+  "lifecycle_reuse_operations": {
+    "operation_id": string;
+    "value_json": string;
+    "updated_at": string;
+    "job_id": GeneratedAlways<number | null>;
+    "offer_key": GeneratedAlways<string | null>;
+    "advertised_hash": GeneratedAlways<string | null>;
+    "outcome_kind": GeneratedAlways<string | null>;
+    "media": GeneratedAlways<string | null>;
+    "scope_id": GeneratedAlways<number | null>;
+    "release_id": GeneratedAlways<number | null>;
+  };
+
+  "lifecycle_reuse_owners": {
+    "registration_digest": string;
+    "operation_id": string;
+  };
+
+  "lifecycle_reuse_pending": {
+    "operation_id": string;
+    "value_json": string;
+  };
+
+  "lifecycle_reuse_plans": {
+    "operation_id": string;
+    "value_json": string;
+    "updated_at": string;
+  };
+
   "lifecycle_seed_files": {
     "transfer_id": string | null;
     "file_id": string | null;
@@ -342,6 +404,25 @@ export interface DB {
     "source_key": string | null;
     "registration_no": number | null;
     "pending_file": string | null;
+  };
+
+  "lifecycle_selected_copies": {
+    "sequence": Generated<number>;
+    "copy_json": string;
+    "id": GeneratedAlways<string>;
+    "media": GeneratedAlways<string>;
+    "target_id": GeneratedAlways<number>;
+    "acquisition_id": GeneratedAlways<number>;
+    "selected_key": GeneratedAlways<string>;
+    "offer_key": GeneratedAlways<string>;
+  };
+
+  "lifecycle_selections": {
+    "media": string;
+    "acquisition_id": number;
+    "selected_json": string;
+    "selected_key": GeneratedAlways<string>;
+    "review_json": string | null;
   };
 
   "lifecycle_source_pairs": {

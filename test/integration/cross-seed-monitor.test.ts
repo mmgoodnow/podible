@@ -3,7 +3,6 @@ import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { crossSeedRegistrationKey } from "../../src/media/cross-seed-state";
 import { fixture } from "../fixtures/cross-seed-monitor";
 
 test("scheduled monitoring blacklists an exact candidate/plan before record-only removal and preserves sources", async () => {
@@ -141,7 +140,12 @@ test("restart reconciles a lost remove acknowledgement without another removal",
 test.each(["foreign-owner", "changed-source", "primary-binding", "active-job"])("monitor refuses unsafe control: %s", async failure => {
   const f = await fixture();
   try {
-    if (failure === "foreign-owner") f.repo.setJsonState(crossSeedRegistrationKey(f.ref), { operationId: randomUUID() });
+    if (failure === "foreign-owner") {
+      const operationId = randomUUID();
+      const prior = f.repo.crossSeed.receipt(f.command.operationId)!;
+      f.repo.crossSeed.saveReceipt({...prior,command:{...f.command,operationId}});
+      f.repo.crossSeed.bind(f.ref,operationId);
+    }
     if (failure === "changed-source") await fs.chmod(f.source, 0o644);
     if (failure === "active-job") f.inFlight();
     if (failure === "primary-binding") {

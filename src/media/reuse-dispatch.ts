@@ -7,7 +7,6 @@ import { isBookCrossSeedScope, type CrossSeedScope } from "./cross-seed-state";
 import { queueSelectedCrossSeeds, type ReuseQueue } from "./cross-seed";
 
 type DispatchRepo = ReuseQueue & Pick<BooksRepo, "operations"> & { assets: Pick<BooksRepo["assets"], "listAssetsByBook"> };
-export const bookSelectionKey = (releaseId: number) => `book-release-selection:${releaseId}`;
 
 export const copyDispatchId = z.string().regex(/^dispatch-selected-copies:[a-f0-9]{64}$/);
 
@@ -49,7 +48,7 @@ export function dispatchVideoCopies(repo: DispatchRepo, scope: CrossSeedScope, a
 function selectedKeys(repo: DispatchRepo, { scope, acquisitionId, selectedKey }: z.infer<typeof input>) {
   if (!isBookCrossSeedScope(scope)) return [z.string().min(1).parse(selectedKey)];
   if (!repo.assets.listAssetsByBook(scope.targetId).some(asset => asset.source_release_id === acquisitionId)) return [];
-  return z.array(z.string().min(1)).parse(repo.getJsonState(bookSelectionKey(acquisitionId)) ?? []);
+  return repo.selections.keys(scope.media,acquisitionId);
 }
 
 export function runCopyDispatch(repo: DispatchRepo, id?: string) {

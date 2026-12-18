@@ -76,8 +76,24 @@ Check the ledger against the diff and the independent review.
 | Movie search, transfer, import and publication controller | Pending | Open |
 | TV pack, transfer, import and publication controller | Pending | Open |
 | Synthetic-only item controller and service composition | Pending | Open |
-| Parallel lifecycle and execution writers | Pending | Open |
+| Job execution, publication inventory and separate attempt coordination writes | Shared job, inventory and attempt stores | `aaae8707`, `cb43de71` |
+| Per-family decision columns, book torrent owners, separate eviction plans | Acquisition decisions, transfer permissions and custody, and one eviction journal | `5293da15` |
+| Settings-backed selections, recovery commands and reuse registrations | Shared checkpoint tables | Open |
 | Family-specific feed, cleanup and recovery orchestration | Pending | Open |
+
+At `5293da15`, 51/51 behaviors and 17/22 architecture checks passed.
+The four acquisition paths enter the same program, but substantial control
+flow still lives in the callbacks. Moving movie and TV code to ports in
+`a7b5805e` and routing books through the program in `1cccfa7b` did not retire
+those controllers. App size was 83,872 lines (+451).
+
+Isolated Cyprus rehearsal: the revision 38 snapshot upgraded to 39 and
+reopened successfully. A separate snapshot went directly from 38 to 40.
+Both restored the original database under the old image. For 40 the snapshot
+contained 605 attempts, 486 transfers, 2,616 files, 379 versions, 1,966
+publications and 140 requests. Counts, foreign keys, integrity, and comparison
+of custody, decisions, cleanup plans, saved copies and seed receipts passed.
+These are rehearsals, not evidence of deployment.
 
 ## Production evidence required after rollout
 

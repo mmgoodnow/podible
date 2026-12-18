@@ -1071,12 +1071,11 @@ test.each(["fresh","converted"] as const)("a lost registration reply cannot rest
   const {db,operation,run} = f.restart();
   const receipt = JSON.parse(operation(jobId!).state_json!);
   expect(receipt).toEqual({v:3,rankingId:expect.stringMatching(/^[a-f0-9]{64}$/)});
-  const key = "acquisition:ranking:" + receipt.rankingId;
   expect(db.query(`SELECT DISTINCT reference ->> '$.rankingId' FROM lifecycle_events
     WHERE event='candidate-selected'`).values()).toEqual([[receipt.rankingId]]);
-  expect(db.run("UPDATE app_state SET value_json=json_set(value_json,'$.position',1) WHERE key=?",[key]).changes).toBe(1);
+  expect(db.run("UPDATE lifecycle_rankings SET plan_json=json_set(plan_json,'$.position',1) WHERE ranking_id=?",[receipt.rankingId]).changes).toBe(1);
   await expect(run(jobId!)).rejects.toThrow("Mismatched selection checkpoint");
-  expect(db.run("DELETE FROM app_state WHERE key=?",[key]).changes).toBe(1);
+  expect(db.run("DELETE FROM lifecycle_rankings WHERE ranking_id=?",[receipt.rankingId]).changes).toBe(1);
   await expect(f.restart().run(jobId!)).rejects.toThrow("Mismatched selection checkpoint");
   expect(f.registrations).toEqual(["original"]);
   expect(f.published.size).toBe(0);
@@ -1114,8 +1113,8 @@ test.each(["fresh","converted"] as const)("an upgrade resumes its ranked choices
   f.state.interrupt = true;
   await expect(f.app.run(upgrade)).rejects.toThrow("Lost register response");
   const rank = JSON.parse(f.app.operation(upgrade).state_json!).rankingId;
-  expect(f.app.db.query(`SELECT json_array_length(value_json,'$.attempts') FROM app_state
-    WHERE key=?`).values("acquisition:ranking:"+rank)).toEqual([[3]]);
+  expect(f.app.db.query(`SELECT json_array_length(plan_json,'$.attempts') FROM lifecycle_rankings
+    WHERE ranking_id=?`).values(rank)).toEqual([[3]]);
   f.services.discover = async () => { throw new Error("Unexpected rediscovery"); };
   const again = f.restart();
   await expect(again.run(upgrade)).rejects.toThrow("Interrupted before second add");

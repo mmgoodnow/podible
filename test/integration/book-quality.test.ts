@@ -1696,7 +1696,7 @@ test.each(["same", "reversed", "changed", "changed-later", "lost-add", "absent-a
         owner:expect.any(Number),slots:[{offer:expect.any(String),writer:expect.any(Number)},
           {offer:expect.any(String),writer:null}],
       });
-      expect(f.db.run("DELETE FROM app_state WHERE key GLOB 'acquisition:ranking:*'").changes).toBeGreaterThan(0);
+      expect(f.db.run("DELETE FROM lifecycle_rankings").changes).toBeGreaterThan(0);
     }
     if (scenario === "different-offer") {
       const other = bencode.encode({ info: { name: "other.pdf", length: bytes.length,
@@ -2035,7 +2035,7 @@ for (const scenario of [null, 0, 1, "multipart","multipart-only","imported-part"
         const tail = {v:1,sourceJob:job.id,position:0,rules:plan.ranking.rules,partIds:plan.partIds!.slice(1),
           decision:{...plan.decision,selections:plan.decision.selections.slice(1)}};
         const id = fingerprint(tail);
-        f.repo.setJsonState("release-selection:book:"+id,tail);
+        f.db.run("INSERT INTO lifecycle_rankings(ranking_id,plan_json) VALUES(?,?)",[id,JSON.stringify(tail)]);
         receipt.approved.remainingChoices = id;
         f.db.run("UPDATE operations SET state_json=? WHERE id=?",[JSON.stringify({...state,ebook:{...receipt,...plan}}),op.id]);
         f.db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.remainingChoices',?) WHERE type='download'",[id]);
@@ -2044,9 +2044,9 @@ for (const scenario of [null, 0, 1, "multipart","multipart-only","imported-part"
         f.settings.agents.editionPreference = "New preference";
       }
       if (scenario === "tampered") {
-        expect(f.db.run(`UPDATE app_state SET value_json=json_set(value_json,
+        expect(f.db.run(`UPDATE lifecycle_rankings SET plan_json=json_set(plan_json,
           '$.attempts[1].selection.parts[0].url','https://fixture.invalid/changed')
-          WHERE key='acquisition:ranking:' || (SELECT state_json ->> '$.ebook.rankingId' FROM operations WHERE kind='acquire')`).changes).toBe(1);
+          WHERE ranking_id=(SELECT state_json ->> '$.ebook.rankingId' FROM operations WHERE kind='acquire')`).changes).toBe(1);
         await expect(operationDispatcher(ctx)()).rejects.toThrow("Mismatched selection checkpoint");
         expect(client.adds).toHaveLength(0);
         return;
@@ -2079,14 +2079,14 @@ for (const scenario of [null, 0, 1, "multipart","multipart-only","imported-part"
       expect(ids[0]).toMatch(/^[a-f0-9]{64}$/);
       expect(ids[0]).toEqual(ids[1]);
       if (scenario === "legacy-part") {
-        expect(f.repo.getJsonState("release-selection:book:"+ids[0])).toBeTruthy();
+        expect(f.repo.rankings.read(ids[0]!)).toBeTruthy();
         return;
       }
       expect(f.db.query(`SELECT reference ->> '$.rankingId' FROM lifecycle_events WHERE
         event='candidate-selected' AND reference ->> '$.acquisitionId'=?`).values("discovery:"+job.id)).toEqual([[ids[0]]]);
-      expect(f.db.query(`SELECT json_array_length(value_json,'$.attempts[0].selection.parts'),
-        json_array_length(value_json,'$.attempts') FROM app_state WHERE key=?`)
-        .values("acquisition:ranking:"+ids[0])).toEqual([[2,scenario === "multipart-only" ? 1 : 2]]);
+      expect(f.db.query(`SELECT json_array_length(plan_json,'$.attempts[0].selection.parts'),
+        json_array_length(plan_json,'$.attempts') FROM lifecycle_rankings WHERE ranking_id=?`)
+        .values(ids[0]!)).toEqual([[2,scenario === "multipart-only" ? 1 : 2]]);
       for (const child of f.repo.listJobsByType("download")) {
         const release = f.repo.bookReleases.get(child.release_id!)!;
         const policy = bookRecovery(ctx,child,release,{});

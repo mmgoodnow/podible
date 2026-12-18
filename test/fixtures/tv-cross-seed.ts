@@ -1,22 +1,28 @@
 import { createHash, randomUUID } from "node:crypto";
-import { crossSeedCommandSchema, crossSeedStateKey } from "../../src/media/cross-seed-state";
+import { crossSeedCommandSchema, crossSeedCommandHash } from "../../src/media/cross-seed-state";
 import { planContentReuse } from "../../src/media/reuse-plan";
+import { rememberSelectedCopies } from "../../src/media/selected-copies";
 import type { BooksRepo } from "../../src/repo";
 
 export function seedTvCrossSeed(repo: BooksRepo, targetId: number, title: string, fileIds: string[] = [], relativePath = "private-path") {
-  const operationId = randomUUID(), selectionCopyId = randomUUID();
+  const operationId = randomUUID();
   const infoHash = createHash("sha1").update(operationId).digest("hex");
   const scope = { media: "tv", targetId } as const;
+  const primary = { key: operationId, title, provider: "Primary", url: "https://private.invalid/primary",
+    infoHash, sizeBytes: 42, seeders: 1, attributes: {} };
+  const selectionCopyId = rememberSelectedCopies(repo, scope, targetId, primary, [{
+    ...primary, key: randomUUID(), title: title + " https://tracker.invalid/private-token",
+    provider: "Fixture Indexer", url: "https://private.invalid/download",
+  }]).copies[0]!.id;
   const command = crossSeedCommandSchema.parse({ operationId, selectionCopyId, scope });
   const job = repo.createJob({ type: "torrent_reuse" });
   const ref = { clientId: "transmission:fixture", nativeId: infoHash };
   const location = { rootId: "tv", relativePath };
+  const receipt = { command, commandHash: crossSeedCommandHash(command), jobId: job.id, createdAt: job.created_at };
+  repo.crossSeed.saveReceipt(receipt);
   const record = repo.reserveReuseTorrent(ref, location, "selected-copy", scope, operationId);
-  repo.setJsonState(`cross-seed:selected-copy:${selectionCopyId}`, { offer: {
-    title: title + " https://tracker.invalid/private-token", provider: "Fixture Indexer", url: "https://private.invalid/download",
-  } });
-  repo.setJsonState(crossSeedStateKey(operationId), { command, jobId: job.id, outcome: {
-    kind: "seeding", torrentId: record.id, reusedBytes: 42, infoHash, reason: "private diagnostic",
+  repo.crossSeed.saveReceipt({ ...receipt, outcome: {
+    kind: "seeding", at: job.created_at, torrentId: record.id, reusedBytes: 42, infoHash, reason: "private diagnostic",
   } });
   if (fileIds.length) {
     const plan = planContentReuse({

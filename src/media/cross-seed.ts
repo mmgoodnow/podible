@@ -27,7 +27,7 @@ import { validateSeedLayout } from "./cross-seed-monitor";
 import type { TorrentClient } from "./torrent-client";
 import { withRegistrationLock, withTorrentUse } from "./torrent-use";
 import { observePinnedTransfer, registerTransfer } from "./transfer-manager";
-import { crossSeedCommandSchema, crossSeedCommandHash, crossSeedStateKey, isBookCrossSeedScope, optimisticRegistrationFits,
+import { crossSeedCommandSchema, crossSeedCommandHash, isBookCrossSeedScope, optimisticRegistrationFits,
   type OptimisticRegistration, type CrossSeedCommand, type CrossSeedReceipt, type CrossSeedScope, type CrossSeedOutcome, type CrossSeedOrigin } from "./cross-seed-state";
 import { planContentReuse, reuseDigest, type ReuseCandidateManifest, type ReusePlan, type ReuseSourceFile } from "./reuse-plan";
 import { captureReuseFile, captureReuseRoot, materializeReuseLayout, prepareReuseLayoutRoot, publishedReuseLayoutCapabilities } from "./reuse-layout";
@@ -52,11 +52,11 @@ const configuredClient = async (settings: AppSettings, scope: CrossSeedScope) =>
 const configuration = (settings: AppSettings, scope: CrossSeedScope) => createHash("sha256")
   .update(JSON.stringify([root(settings, scope), settings.prowlarr, settings.torznab])).digest("hex");
 
-type ReuseOffers = Pick<BooksRepo, "getJsonState"> & {
+type ReuseOffers = Pick<BooksRepo, "selections"> & {
   releaseInbox: Pick<BooksRepo["releaseInbox"], "entries">;
 };
-export type ReuseQueue = ReuseDemand & ReuseOffers & Pick<BooksRepo, "transaction" | "createJob" | "setJsonState" | "getJobStatus"> & {
-  crossSeed: Pick<BooksRepo["crossSeed"], "contentRevision" | "receipt" | "hasFiles" | "hasRegistration" | "optimisticRegistration" | "attemptsForOffer">;
+export type ReuseQueue = ReuseDemand & ReuseOffers & Pick<BooksRepo, "transaction" | "createJob" | "getJobStatus"> & {
+  crossSeed: Pick<BooksRepo["crossSeed"], "saveReceipt" | "contentRevision" | "receipt" | "hasFiles" | "hasRegistration" | "optimisticRegistration" | "attemptsForOffer">;
 };
 
 export function assertCrossSeedDemand(repo: ReuseDemand, scope: CrossSeedScope) {
@@ -96,7 +96,7 @@ export function queueCrossSeed(repo: ReuseQueue, raw: z.input<typeof crossSeedCo
       offerKey: offer.key, inventoryRevision, advertisedHash: advertisedIdentity(offer.infoHash),
       ...(offer.inboxId ? { feedReleaseId: offer.inboxId } : {}),
       origin: origin ?? (command.selectionCopyId ? "acquisition-search" : "manual") };
-    repo.setJsonState(crossSeedStateKey(command.operationId), receipt);
+    repo.crossSeed.saveReceipt(receipt);
     return receipt;
   });
 }
@@ -133,7 +133,7 @@ export function queueMatchedReuse(repo: ReuseQueue, scope: CrossSeedScope, match
         if (link || !origins.includes(match.origin)) {
           const linked = { ...previous, ...(link ? { feedReleaseId: releaseId } : {}),
             origins: [...new Set([...origins, match.origin])] };
-          repo.setJsonState(crossSeedStateKey(previous.command.operationId), linked);
+          repo.crossSeed.saveReceipt(linked);
           return { receipt: linked, queued: false };
         }
         return { receipt: previous, queued: false };

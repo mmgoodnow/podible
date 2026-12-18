@@ -1,10 +1,11 @@
+import { installCheckpoints, migrateCheckpoints } from "@podible/lifecycle/schema";
 import type { Database } from "bun:sqlite";
 import { InventoryStore, migrateDecisions } from "@podible/lifecycle/store";
 import { migrateEvictions } from "./evictions";
 import { installCatalogSuspensions } from "./catalog";
 import { installHandoffs } from "./job-links";
 
-export const revision = 39;
+export const revision = 40;
 
 export function upgradeInventory(db: Database) {
   if (!db.inTransaction) throw new Error("Inventory upgrade requires a transaction");
@@ -28,12 +29,16 @@ export function requireCurrentInstallation(db: Database) {
   if (!tables.has("lifecycle_installation"))
     throw new Error("Missing lifecycle installation. Use the matching Podible build for this database.");
   const versions = db.query<{ revision: number }, []>("SELECT revision FROM lifecycle_installation LIMIT 2").all();
-  if (versions.length === 1 && versions[0]?.revision === 38 && !db.inTransaction) {
-    // The worker and HTTP server may both see 38. Re-read under the writer lock.
+  if (versions.length === 1 && [38,39].includes(versions[0]!.revision) && !db.inTransaction) {
+    // The worker and HTTP server may both see the old revision. Re-read under the writer lock.
     db.transaction(() => {
-      if (db.query("SELECT 1 FROM lifecycle_installation WHERE revision=38").get()) {
-        upgradeInventory(db);
-        db.run("UPDATE lifecycle_installation SET revision=? WHERE revision=38",[revision]);
+      const prior = db.query<{revision:number},[]>("SELECT revision FROM lifecycle_installation").get()?.revision;
+      if (prior === 38 || prior === 39) {
+        if (prior === 38) upgradeInventory(db);
+        installCheckpoints(db);
+        migrateCheckpoints(db);
+        if (db.query("PRAGMA foreign_key_check").get()) throw Error("Broken checkpoint reference");
+        db.run("UPDATE lifecycle_installation SET revision=? WHERE revision=?",[revision,prior]);
       }
       requireCurrentInstallation(db);
     }).immediate();
@@ -41,7 +46,9 @@ export function requireCurrentInstallation(db: Database) {
   }
   if (versions.length !== 1 || versions[0]?.revision !== revision)
     throw new Error("Unsupported lifecycle installation. Prepare a copy before upgrading.");
-  const required = ["lifecycle_transfer_custody","lifecycle_evictions","lifecycle_imports","operation_cutover","lifecycle_requests","lifecycle_job_handoffs","book_import_outputs",
+  const required = ["lifecycle_rankings","lifecycle_recovery_operations","lifecycle_recovery_targets","lifecycle_selected_copies","lifecycle_selections",
+    "lifecycle_reuse_operations","lifecycle_reuse_pending","lifecycle_reuse_layouts","lifecycle_reuse_plans","lifecycle_reuse_owners","lifecycle_reuse_defects",
+    "lifecycle_transfer_custody","lifecycle_evictions","lifecycle_imports","operation_cutover","lifecycle_requests","lifecycle_job_handoffs","book_import_outputs",
     "lifecycle_choices","lifecycle_choice_parts","lifecycle_choice_recovery","lifecycle_writer_destinations","lifecycle_source_pairs"];
   const origins = ["lifecycle_version_transfers","lifecycle_version_releases","lifecycle_file_sources"];
   if (tables.has("tv_retention_evictions") || tables.has("retention_evictions") || tables.has("book_torrent_owners") ||

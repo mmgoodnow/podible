@@ -58,11 +58,13 @@ function pack(db: Database) {
   function seed(sourceId: string) {
     const scope = { media: "tv" as const, targetId };
     const operationId = crypto.randomUUID();
-    const record = repo.reserveReuseTorrent({ ...ref, nativeId: "b".repeat(40) },
-      { rootId: "tv", relativePath: crypto.randomUUID() }, "mirror", scope, operationId);
     const command = crossSeedCommandSchema.parse({ scope, operationId, releaseId: 1 });
     const job = seedJob(repo, { type: "torrent_reuse", payload: { operationId }, status: "succeeded" });
-    repo.crossSeed.recordOutcome({ command, commandHash: crossSeedCommandHash(command), jobId: job.id, createdAt: job.created_at },
+    const receipt = { command, commandHash: crossSeedCommandHash(command), jobId: job.id, createdAt: job.created_at };
+    repo.crossSeed.saveReceipt(receipt);
+    const record = repo.reserveReuseTorrent({ ...ref, nativeId: "b".repeat(40) },
+      { rootId: "tv", relativePath: crypto.randomUUID() }, "mirror", scope, operationId);
+    repo.crossSeed.recordOutcome(receipt,
       { kind: "seeding", reason: "Fixture mirror", torrentId: record.id, at: job.created_at }, [sourceId]);
     return record.id;
   }

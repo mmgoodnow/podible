@@ -22,7 +22,6 @@ import { queueCrossSeed, queueSelectedCrossSeeds } from "../../src/media/cross-s
 import { discoverCrossSeeds } from "../../src/media/cross-seed-feed";
 import { releaseOfferFromResult } from "../../src/media/release-offer";
 import { rememberSelectedCopies } from "../../src/media/selected-copies";
-import { crossSeedStateKey } from "../../src/media/cross-seed-state";
 import { feedIdentity } from "../../src/media/release-inbox";
 
 const source = { name: "Fixture tracker", baseUrl: "https://fixture.invalid/1/api", apiKey: "private-secret" };
@@ -150,10 +149,19 @@ for (const first of ["rss", "acquisition-search"] as const) {
       if (first === "rss") await rss();
       else selected();
       const [receipt] = f.repo.crossSeed.receipts();
-      // Simulate upgrading an installation with only the original command
-      // reference. The next discovery comes through the opposite path.
-      f.db.query(`UPDATE app_state SET value_json=json_remove(value_json,'$.offerKey','$.inventoryRevision')
-        WHERE key=?`).run(crossSeedStateKey(receipt!.command.operationId));
+      // Hand off a queued operation in the revision 39 layout before the
+      // opposite discovery path sees it. Nothing has been sent to the client.
+      f.db.exec(`
+        INSERT INTO app_state(key,value_json,updated_at)
+          SELECT 'cross-seed:operation:' || operation_id,value_json,updated_at FROM lifecycle_reuse_operations;
+        DROP TABLE lifecycle_reuse_pending;
+        DROP TABLE lifecycle_reuse_owners;
+        DROP TABLE lifecycle_reuse_plans;
+        DROP TABLE lifecycle_reuse_layouts;
+        DROP TABLE lifecycle_reuse_defects;
+        DROP TABLE lifecycle_reuse_operations;
+        UPDATE lifecycle_installation SET revision=39;
+      `);
       const reopened = openDatabase(path.join(f.root, "app.sqlite"));
       reopened.close();
       expect(f.repo.crossSeed.receipt(receipt!.command.operationId)).toMatchObject({
@@ -232,7 +240,7 @@ test("explicit backfill reconsiders terminal attempts but skips pending and curr
           "fixture", receipt.command.scope, receipt.command.operationId);
         receipt.outcome.torrentId = torrent.id;
       }
-      f.repo.setJsonState(crossSeedStateKey(receipt.command.operationId), receipt);
+      f.repo.crossSeed.saveReceipt(receipt);
     }
     const requestId = randomUUID();
     await f.run(requestId, { sources: async () => [source], gateway: gateway(async () => ({ results: [], failures: [] })) });

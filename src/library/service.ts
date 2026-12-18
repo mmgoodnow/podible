@@ -17,7 +17,7 @@ import { releaseOfferFromResult, type ReleaseOffer } from "../media/release-offe
 import { inspectMetainfo } from "../media/metainfo";
 import { retainedRegistration } from "./book-releases";
 import { rememberSelectedCopies } from "../media/selected-copies";
-import { bookSelectionKey, scheduleBookCopies } from "../media/reuse-dispatch";
+import { scheduleBookCopies } from "../media/reuse-dispatch";
 import { z } from "zod";
 import { bookAutomaticUpgradeAllowed, bookManualSelectionKey, pendingBookReview, stageBookUpgrade, stageBookRepair, type BookUpgradeBaseline } from "./quality-state";
 import type { BookQualityAssessment } from "./quality";
@@ -157,8 +157,6 @@ function retainBookSelectedCopies(repo: BooksRepo, release: ReleaseRow, evidence
   const offer = releaseOfferFromResult(selected);
   rememberSelectedCopies(repo, { media: release.media_type, targetId: release.book_id }, release.id,
     offer, evidence.alternatives.map(copy => releaseOfferFromResult(copy)));
-  const keys = z.array(z.string().min(1)).parse(repo.getJsonState(bookSelectionKey(release.id)) ?? []);
-  repo.setJsonState(bookSelectionKey(release.id), [...new Set([...keys, offer.key])]);
 }
 
 type RankedSearchResult = {

@@ -90,10 +90,13 @@ export function measureWindow(first: string, last: string, start: string, end: s
   }
   const outcome = sql<string>`json_extract(value_json,'$.outcome.kind')`;
   const created = sql<string>`json_extract(value_json,'$.createdAt')`;
-  const reuse = typedGet(after, dbSql.selectFrom("app_state").select([
+  const receipts = after.query("SELECT 1 FROM sqlite_schema WHERE name='lifecycle_reuse_operations'").get()
+    ? sql<{value_json:string}>`lifecycle_reuse_operations`
+    : sql<{value_json:string}>`(SELECT value_json FROM app_state WHERE key GLOB 'cross-seed:operation:*')`;
+  const reuse = typedGet(after, dbSql.selectFrom(receipts.as("receipts")).select([
     sql<number>`count(*)`.as("candidates"), sql<number>`count(${outcome})`.as("decided"),
     sql<number>`count(*) filter (where ${outcome}='seeding')`.as("seeding"),
-  ]).where(sql<boolean>`key GLOB 'cross-seed:operation:*'`).where(created, ">=", start).where(created, "<", end))!;
+  ]).where(created, ">=", start).where(created, "<", end))!;
   const report = { start, end, cost, movie: screen("movie"), tv: screen("tv"), audio: book("audio"), ebook: book("ebook"),
     reuse: { ...reuse, pending: reuse.candidates - reuse.decided, yield: reuse.decided ? reuse.seeding / reuse.decided : null } };
   if (a !== stamp(first) || b !== stamp(last)) throw new Error("Capture changed");

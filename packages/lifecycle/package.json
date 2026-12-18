@@ -4,6 +4,10 @@
   "type": "module",
   "exports": {
     "./coordination": "./coordination.ts",
+    "./rankings": "./rankings.ts",
+    "./recoveries": "./recoveries.ts",
+    "./selections": "./selections.ts",
+    "./reuse": "./reuse.ts",
     "./evictions": "./evictions.ts",
     "./registration": "./registration.ts",
     "./retirement": "./retirement.ts",

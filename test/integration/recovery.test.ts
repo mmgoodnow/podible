@@ -11,6 +11,7 @@ import { stagePublication } from "../../src/db/lifecycle/publications";
 import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { convertApplication } from "../fixtures/cutover/application";
 import { VersionStore } from "@podible/lifecycle/store";
+import { migrateRecoveryStore } from "@podible/lifecycle/recoveries";
 import { RecoveryService } from "../../src/media/recovery";
 import { readMigrationCoverage } from "../../src/media/library-migration";
 import { recoveryDigest } from "../../src/media/recovery-filesystem";
@@ -330,14 +331,33 @@ test("legacy digest-only bindings are hydrated only by the original exact comman
   await using f = await fixture();
   expect(f.service.operation({})).toEqual({ status: "not-found", operationId: null });
   const command = f.command(f.keys[0]!, "queue-acquisition"), key = `recovery-operation:${command.operationId}`;
-  const result = f.service.recover(command);
-  f.repo.setJsonState(key, { descriptor: recoveryDigest(command.targets) });
+  const previous = f.command(f.keys[1]!, "queue-acquisition");
+  const result = { operationId: command.operationId, results: [{
+    key: f.keys[0]!, revision: command.targets[0]!.expectedRevision, status: "queued" as const, jobIds: [42], reasons: [],
+  }] };
+  const seed = (key:string, value:unknown) => f.db.run(
+    "INSERT INTO app_state(key,value_json,updated_at) VALUES(?,?,'fixture')", [key,JSON.stringify(value)]);
+  seed("recovery-operation-index", [previous.operationId, command.operationId]);
+  seed(key, { descriptor: recoveryDigest(command.targets) });
+  seed(`${key}:movie-target:${f.keys[0]!.id}`, result.results[0]);
+  seed(`recovery-operation:${previous.operationId}`, {descriptor:recoveryDigest(previous.targets), targets:previous.targets});
+  const previousKey = `recovery-operation:${previous.operationId}:tv-target:${f.keys[1]!.id}`;
+  const previousReceipt = {key:f.keys[1]!, revision:previous.targets[0]!.expectedRevision, status:"queued" as const, jobIds:[41], reasons:[]};
+  seed(previousKey, {...previousReceipt, revision:"f".repeat(64)});
+  expect(() => migrateRecoveryStore(f.db)).toThrow("Missing, mismatched or completed recovery target");
+  expect(f.service.operation({})).toEqual({ status: "not-found", operationId: null });
+  expect(f.db.run("UPDATE app_state SET value_json=? WHERE key=?", [JSON.stringify(previousReceipt),previousKey]).changes).toBe(1);
+  migrateRecoveryStore(f.db);
+  expect(f.db.query("SELECT key FROM app_state WHERE key GLOB 'recovery-operation*'").all()).toEqual([]);
+  expect(f.service.operation({operationId:previous.operationId})).toEqual({status:"recorded",command:previous,receipts:[previousReceipt]});
+  expect(f.service.recover(previous).results).toEqual([previousReceipt]);
   expect(f.service.operation({})).toEqual({ status: "legacy", operationId: command.operationId });
   const wrong = { ...command, targets: [{ ...command.targets[0]!, expectedRevision: "f".repeat(64) }] };
   expect(codes(f.service.recover(wrong).results[0]!)).toContain("operation-conflict");
   expect(f.service.operation({})).toEqual({ status: "legacy", operationId: command.operationId });
   expect(f.service.recover(command)).toEqual(result);
   expect(f.service.operation({})).toEqual({ status: "recorded", command, receipts: result.results });
+  expect(f.repo.pendingJobs()).toHaveLength(0);
 });
 
 test("outbox failure rolls back acquisition, job, and success receipt; exact operation retry remains usable", async () => {
@@ -348,7 +368,7 @@ test("outbox failure rolls back acquisition, job, and success receipt; exact ope
   expect(f.repo.movies.acquisitions(f.requestedMovie.targetId)).toHaveLength(0);
   expect(f.repo.listJobsByType("movie_acquire")).toHaveLength(0);
   expect(f.repo.pendingJobs()).toHaveLength(0);
-  expect(f.repo.getJsonState(`recovery-operation:${command.operationId}:movie-target:${f.requestedMovie.targetId}`)).toBeNull();
+  expect(f.service.operation({})).toEqual({ status: "recorded", command, receipts: [] });
   f.db.exec("DROP TRIGGER reject_recovery_command");
   expect(f.service.recover(command).results[0]!.status).toBe("queued");
   expect(f.repo.pendingJobs()).toHaveLength(1);
@@ -604,9 +624,16 @@ test("writer fence never performs full inspection and has one targeted read, no 
 
 test("durable receipt storage has a hard operation budget and never forgets receipts to admit new commands", async () => {
   await using f = await fixture();
-  f.repo.setJsonState("recovery-operation-index", Array.from({ length: RECOVERY_OPERATION_LIMIT }, () => randomUUID()));
+  const first = f.command(f.keys[1]!, "queue-acquisition");
+  const queued = f.service.recover(first);
+  expect(queued.results[0]!.status).toBe("queued");
+  f.repo.transaction(() => {
+    for (let i = 1; i < RECOVERY_OPERATION_LIMIT; i++)
+      expect(f.repo.recoveryCommands.bind({...first,operationId:randomUUID()})).toBe(true);
+  });
   const result = f.service.recover(f.command(f.keys[0]!, "queue-acquisition"));
   expect(codes(result.results[0]!)).toContain("operation-budget");
+  expect(f.service.recover(first)).toEqual(queued);
   expect(f.repo.movies.acquisitions(f.requestedMovie.targetId)).toHaveLength(0);
 });
 

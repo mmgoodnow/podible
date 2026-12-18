@@ -1378,7 +1378,7 @@ for (const variant of ["default-off", "malformed-pilot", "revoked-before-snatch"
       expect(metainfoReads).toBe(1);
       if (reviewCopies) {
         const { promotionRankingId } = JSON.parse(s.repo.tv.acquisition(upgrade.id)!.decision_json!);
-        const ranking = s.repo.getJsonState("acquisition:ranking:" + promotionRankingId);
+        const ranking = s.repo.rankings.read(promotionRankingId);
         expect(ranking).toMatchObject({ acquisitionId: "tv:" + upgrade.id, attempts: [{
           offer: { key: pack.key }, review: { matchingOffers: variant === "equivalent" ? [] : [{ inboxId: releaseIds[1] }] },
         }] });
@@ -1831,8 +1831,8 @@ test.each(["resume","tamper"] as const)("TV uses only reviewed fallback download
     services.search = async () => { throw new Error("Repeated search"); };
     services.decider = entry => ({...decider(entry),select:async () => { throw new Error("Repeated selection"); }});
     const tick = operationDispatcher(s.context);
-    if (scenario === "tamper") expect(s.db.query(`UPDATE app_state SET value_json=json_set(value_json,
-      '$.attempts[1].offer.url','https://changed.invalid/') WHERE key GLOB 'acquisition:ranking:*'`).run().changes).toBe(1);
+    if (scenario === "tamper") expect(s.db.query(`UPDATE lifecycle_rankings SET plan_json=json_set(plan_json,
+      '$.attempts[1].offer.url','https://changed.invalid/')`).run().changes).toBe(1);
     const finish = async () => {
       for (let i=0; i<10 && s.repo.getJobStatus(job)==="queued"; i++) {
         s.repo.operations.signalTransfers();

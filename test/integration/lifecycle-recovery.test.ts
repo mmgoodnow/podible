@@ -102,6 +102,10 @@ function convertOffline(file: string) {
   const rows = decisions.map(decision => seedOffline(db, decision))
     .sort((a, b) => a.ranking_id.localeCompare(b.ranking_id));
   convertApplication(db);
+  expect(db.query(`SELECT key FROM app_state WHERE key GLOB 'acquisition:ranking:*'
+    OR key GLOB 'release-selection:book:*'`).all()).toEqual([]);
+  const { rankings } = new BooksRepo(db);
+  for (const row of rows) expect(fingerprint(rankings.read(row.ranking_id))).toBe(row.ranking_id);
   // Conversion must install the decisions before any subsequent startup.
   checkIntegrity(db);
   expect(recoveries(db)).toEqual(rows);

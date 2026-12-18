@@ -8,8 +8,9 @@ import path from "node:path";
 import os from "node:os";
 import { randomUUID } from "node:crypto";
 import { BooksRepo } from "../../src/repo";
+import { TorrentRecordsRepo } from "../../src/media/torrent-records";
 import { collectTransferMetrics } from "../../src/media/transfer-metrics-collect";
-import { crossSeedCommandSchema, crossSeedStateKey } from "../../src/media/cross-seed-state";
+import { crossSeedCommandSchema } from "../../src/media/cross-seed-state";
 import { prepareReuseLayoutRoot } from "../../src/media/reuse-layout";
 import { testWorker } from "../fixtures/native-worker";
 import { processJob } from "../../src/worker/dispatcher";
@@ -36,14 +37,20 @@ async function fixture() {
     const bookRow = book ? repo.catalog.createBook({ title: "Owned audiobook", author: "Writer" }) : null;
     const scope = { media: book ? "audio" as const : "movie" as const, targetId: bookRow?.id ?? n };
     const ref = { clientId, nativeId: hash }, location = { rootId: book ? "books" : "movies", relativePath };
-    const operationId = randomUUID();
-    const record = repo.reserveReuseTorrent(ref, location, `offer-${n}`, scope, operationId);
+    let record;
     if (crossSeed) {
+      const operationId = randomUUID();
       const command = crossSeedCommandSchema.parse({ operationId, scope, releaseId: 1 });
       const job = repo.createJob({ type: "torrent_reuse" });
-      repo.setJsonState(crossSeedStateKey(operationId), { command, jobId: job.id, commandHash: "fixture", createdAt: new Date(now).toISOString(),
-        outcome: { kind: "seeding", at: new Date(now).toISOString(), torrentId: record.id, infoHash: hash,
+      const receipt = { command, jobId: job.id, commandHash: "fixture", createdAt: new Date(now).toISOString() };
+      repo.crossSeed.saveReceipt(receipt);
+      record = repo.reserveReuseTorrent(ref, location, `offer-${n}`, scope, operationId);
+      repo.crossSeed.saveReceipt({ ...receipt,
+        outcome: { kind: "seeding", reason: "registered", at: new Date(now).toISOString(), torrentId: record.id, infoHash: hash,
           reusedBytes: 96, downloadedBytes: 4, totalBytes: 100, accountingVersion: 1, sidecarDownloadBytes: 2, contentRepairBytes: 2, contentFileCount: 1 } });
+    } else {
+      record = new TorrentRecordsRepo(db).reserve(ref, location, `offer-${n}`,
+        { ownership_tag: book ? "Podible Books" : "Podible Movies" });
     }
     const row = { hashString: hash, downloadDir: path.join(downloads, relativePath), labels: [book ? "Podible Books" : "Podible Movies"],
       status: 6, totalSize: 100, haveValid: 100, haveUnchecked: 0, uploadedEver: 1000, downloadedEver: 100,
@@ -62,6 +69,9 @@ test("an unregistered format or mismatched storage root cannot acquire a reuse r
   try {
     const ref = { clientId: f.adapters.connection.clientId, nativeId: "a".repeat(40) }, operationId = randomUUID();
     expect(crossSeedCommandSchema.safeParse({ operationId, scope: { media: "music", targetId: 1 }, releaseId: 1 }).success).toBe(false);
+    const command = crossSeedCommandSchema.parse({ operationId, scope: { media: "movie", targetId: 1 }, releaseId: 1 });
+    const job = f.repo.createJob({ type: "torrent_reuse" });
+    f.repo.crossSeed.saveReceipt({ command, jobId: job.id, commandHash: "fixture", createdAt: job.created_at });
     expect(() => f.repo.reserveReuseTorrent(ref, { rootId: "tv", relativePath: "reuse/data" }, "fixture",
       { media: "movie", targetId: 1 }, operationId)).toThrow("another media root");
     expect(f.repo.reuseTorrent(ref)).toBeFalsy();
@@ -324,7 +334,7 @@ test("old reuse receipts retain verified payload but cannot claim unknown sideca
     await f.add(1, ["tracker.example"], true);
     const receipt = f.repo.transferMetrics.receipts()[0]!;
     delete receipt.outcome!.accountingVersion; delete receipt.outcome!.sidecarDownloadBytes;
-    f.repo.setJsonState(crossSeedStateKey(receipt.command.operationId), receipt);
+    f.repo.crossSeed.saveReceipt(receipt);
     await collectTransferMetrics(f.repo, f.adapters);
     const status = f.repo.transferMetrics.status({}, f.now());
     expect(status.reuse.verifiedReusedBytes).toBe(96);

@@ -1,3 +1,4 @@
+import { ReuseStore } from "@podible/lifecycle/reuse";
 import { videoMembership } from "../db/lifecycle/video-members";
 import { publicationSql } from "../db/lifecycle/publication-reads";
 import { bookEdges, sharedVideoTransfers, hasOtherOwner } from "../db/lifecycle/transfer-links";
@@ -63,9 +64,6 @@ export function crossSeedOrigin(receipt: CrossSeedReceipt): CrossSeedOrigin | "u
   const origin = crossSeedOriginSchema.safeParse(receipt.origin);
   return origin.success ? origin.data : receipt.command.selectionCopyId ? "acquisition-search" : "unknown";
 }
-const prefix = "cross-seed:operation:";
-const optimisticPrefix = "cross-seed:optimistic:";
-const layoutCoveragePrefix = "cross-seed:layout-coverage:";
 const hashSchema = z.string().regex(/^[a-f0-9]{40}$/), planIdSchema = z.string().regex(/^[a-f0-9]{64}$/);
 export type OptimisticRegistration = {
   operationId: string; planId: string; ref: TorrentRef; location: DownloadLocation; plan: ReusePlan;
@@ -73,8 +71,7 @@ export type OptimisticRegistration = {
 };
 export const optimisticRegistrationFits = (input: { planId: string; ref: TorrentRef; location: DownloadLocation; plan: ReusePlan }) =>
   Buffer.byteLength(JSON.stringify(input)) <= 32 * 1024 * 1024;
-export const crossSeedStateKey = (id: string) => prefix + z.string().uuid().parse(id);
-export const crossSeedRegistrationKey = (ref: TorrentRef) => "cross-seed:registration:" + createHash("sha256").update(JSON.stringify([ref.clientId, ref.nativeId])).digest("hex");
+const digest = (ref: TorrentRef) => createHash("sha256").update(JSON.stringify([ref.clientId, ref.nativeId])).digest("hex");
 export const crossSeedCommandHash = (command: CrossSeedCommand) => createHash("sha256").update(JSON.stringify(crossSeedCommandSchema.parse(command))).digest("hex");
 
 export type TvLayoutCoverageCandidate = { operationId: string; torrentId: number; clientId: string; nativeId: string; locationJson: string };
@@ -89,11 +86,12 @@ const seedFiles = (ids: Iterable<string>) => Array.from(ids,key => key.startsWit
 /** Domain intent/results only. Attempts, sleeps and leases belong to operations. */
 export class CrossSeedRepo {
   constructor(private db: Database, private beforeWrite: () => void = () => {}) {}
-  private save(key: string, value: unknown) {
-    this.db.query(`INSERT INTO app_state(key,value_json,updated_at) VALUES(?,?,?)
-      ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at`)
-      .run(key, JSON.stringify(value), new Date().toISOString());
+  private get writes() { return new ReuseStore(this.db,this.beforeWrite); }
+  saveReceipt(receipt:CrossSeedReceipt) {
+    z.string().uuid().parse(receipt.command.operationId);
+    this.writes.receipt(receipt);
   }
+  bind(ref:TorrentRef,operationId:string) { this.writes.bind(digest(ref),operationId); }
   recordOutcome(receipt: CrossSeedReceipt, outcome: CrossSeedOutcome, sourceIds: string[]) {
     immediateTransaction(this.db, this.beforeWrite, () => {
       if (outcome.kind === "seeding") {
@@ -113,13 +111,12 @@ export class CrossSeedRepo {
       }
       // A feed may have identified a saved search copy while the worker was busy.
       const current = this.receipt(receipt.command.operationId);
-      this.save(crossSeedStateKey(receipt.command.operationId), { ...(current ?? receipt), outcome });
+      this.saveReceipt({ ...(current ?? receipt), outcome });
     });
   }
   isIncompatible(candidateHash: string, planId: string): boolean {
     hashSchema.parse(candidateHash); planIdSchema.parse(planId);
-    return !!this.db.query("SELECT 1 FROM app_state WHERE key=?")
-      .get("cross-seed:incompatible:" + reuseDigest([candidateHash, planId]));
+    return !!this.db.query("SELECT 1 FROM lifecycle_reuse_defects WHERE candidate_hash=? AND plan_id=?").get(candidateHash,planId);
   }
   markIncompatible(candidateHash: string, planId: string, reason: string, operationId: string): void {
     hashSchema.parse(candidateHash); planIdSchema.parse(planId); z.string().trim().min(1).max(500).parse(reason);
@@ -130,28 +127,27 @@ export class CrossSeedRepo {
       new RegistrationJournal(this.db).beginSeedRemoval(seedRef(registration.ref),operationId);
       if (registration.status==="removing" && this.isIncompatible(candidateHash,planId)) return;
       const at = new Date().toISOString();
-      this.save("cross-seed:incompatible:" + reuseDigest([candidateHash, planId]), { candidateHash, planId, reason, at });
-      this.save(optimisticPrefix + operationId, { ...registration, status: "removing" });
+      this.writes.reject(candidateHash,planId,reason,at);
+      this.writes.plan(operationId, { ...registration, status: "removing" });
       const receipt = this.receipt(operationId)!;
-      this.save(crossSeedStateKey(operationId), { ...receipt, outcome: {
+      this.saveReceipt({ ...receipt, outcome: {
         ...receipt.outcome, kind: "incompatible", reason, at, planId, verification: "assumed",
         torrentId: registration.torrentId, infoHash: candidateHash
       } });
     });
   }
   pendingAdd(operationId: string) {
-    const row = this.db.query("SELECT value_json FROM app_state WHERE key=?").get("cross-seed:adding:" + operationId) as { value_json: string } | null;
+    const row = this.db.query("SELECT value_json FROM lifecycle_reuse_pending WHERE operation_id=?").get(operationId) as { value_json: string } | null;
     return row ? JSON.parse(row.value_json) as Pick<OptimisticRegistration, "planId" | "ref" | "location" | "plan"> : null;
   }
   prepareAdd(operationId: string, input: NonNullable<ReturnType<CrossSeedRepo["pendingAdd"]>>) {
     immediateTransaction(this.db, this.beforeWrite, () => {
       if (this.pendingAdd(operationId)) throw new Error("Unresolved seed add");
-      this.save("cross-seed:adding:" + operationId, input);
+      this.writes.pending(operationId, input);
     });
   }
   clearAdd(operationId: string) {
-    this.beforeWrite();
-    this.db.query("DELETE FROM app_state WHERE key=?").run("cross-seed:adding:" + operationId);
+    this.writes.clear(operationId);
   }
   recordOptimistic(operationId: string, input: { planId: string; ref: TorrentRef; location: DownloadLocation; plan: ReusePlan }): void {
     z.string().uuid().parse(operationId); planIdSchema.parse(input.planId); hashSchema.parse(input.ref.nativeId);
@@ -175,21 +171,21 @@ export class CrossSeedRepo {
       // Protect adopted bytes during the wait for the first client observation.
       new InventoryStore(this.db).recordSeed("torrent:" + record.id,record.id,
         operationId,null,seedFiles(sourceFiles(input.plan)));
-      this.save(optimisticPrefix + operationId, { ...input, operationId, torrentId: record.id,
+      this.writes.plan(operationId, { ...input, operationId, torrentId: record.id,
         status: this.isIncompatible(input.ref.nativeId, input.planId) ? "removing" : "monitoring", recordedAt: new Date().toISOString() });
     });
   }
   optimisticRegistration(operationId: string): OptimisticRegistration | null {
     z.string().uuid().parse(operationId);
-    const row = this.db.query("SELECT value_json FROM app_state WHERE key=?").get(optimisticPrefix + operationId) as { value_json: string } | null;
+    const row = this.db.query("SELECT value_json FROM lifecycle_reuse_plans WHERE operation_id=?").get(operationId) as { value_json: string } | null;
     return row ? JSON.parse(row.value_json) : null;
   }
   optimisticRegistrations(limit = 25, afterOperationId = ""): OptimisticRegistration[] {
     z.number().int().min(1).max(25).parse(limit);
     if (afterOperationId) z.string().uuid().parse(afterOperationId);
-    return (this.db.query(`SELECT value_json FROM app_state WHERE key>? AND key<?
-      AND json_extract(value_json,'$.status')!='removed' ORDER BY key LIMIT ?`)
-      .all(optimisticPrefix + afterOperationId, optimisticPrefix + "~", limit) as { value_json: string }[]).map(row => JSON.parse(row.value_json));
+    return (this.db.query(`SELECT value_json FROM lifecycle_reuse_plans WHERE operation_id>?
+      AND json_extract(value_json,'$.status')!='removed' ORDER BY operation_id LIMIT ?`)
+      .all(afterOperationId, limit) as { value_json: string }[]).map(row => JSON.parse(row.value_json));
   }
   ownsOptimisticRegistration(operationId: string): boolean {
     const registration = this.optimisticRegistration(operationId);
@@ -218,25 +214,20 @@ export class CrossSeedRepo {
       new RegistrationJournal(this.db).finishSeedRemoval(seedRef(registration.ref),operationId);
       new InventoryStore(this.db).retractSeed("torrent:" + registration.torrentId,operationId);
       removeRetractedSeed(this.db, row);
-      this.db.query("DELETE FROM app_state WHERE key=?").run(crossSeedRegistrationKey(registration.ref));
-      this.save(optimisticPrefix + operationId, { ...registration, status: "removed" });
+      this.writes.release(digest(registration.ref),operationId);
+      this.writes.plan(operationId, { ...registration, status: "removed" });
     });
   }
   registrationOwner(ref: TorrentRef): string | null {
-    const row = this.db.query("SELECT value_json FROM app_state WHERE key=?").get(crossSeedRegistrationKey(ref)) as { value_json: string } | null;
-    return row ? z.object({ operationId: z.string().uuid() }).parse(JSON.parse(row.value_json)).operationId : null;
+    return this.db.query<{operation_id:string},[string]>("SELECT operation_id FROM lifecycle_reuse_owners WHERE registration_digest=?").get(digest(ref))?.operation_id ?? null;
   }
   receipt(operationId: string): CrossSeedReceipt | null {
-    const row = this.db.query("SELECT value_json FROM app_state WHERE key=?").get(crossSeedStateKey(operationId)) as { value_json: string } | null;
+    const row = this.db.query("SELECT value_json FROM lifecycle_reuse_operations WHERE operation_id=?").get(z.string().uuid().parse(operationId)) as { value_json: string } | null;
     return row ? JSON.parse(row.value_json) : null;
   }
   attemptsForOffer(scope: CrossSeedScope, offerKey: string, hash?: string): CrossSeedReceipt[] {
-    return this.db.query<{ value_json:string },[string,string|null,string,number]>(`SELECT value_json FROM app_state
-      WHERE key>='cross-seed:operation:' AND key<'cross-seed:operation:~'
-      AND (json_extract(value_json,'$.offerKey')=? OR json_extract(value_json,'$.advertisedHash')=?)
-      AND json_extract(value_json,'$.command.scope.media')=?
-      AND json_extract(value_json,'$.command.scope.targetId')=?
-      ORDER BY json_extract(value_json,'$.jobId') DESC`).all(offerKey, hash ?? null, scope.media, scope.targetId)
+    return this.db.query<{ value_json:string },[string,string|null,string,number]>(`SELECT value_json FROM lifecycle_reuse_operations
+      WHERE (offer_key=? OR advertised_hash=?) AND media=? AND scope_id=? ORDER BY job_id DESC`).all(offerKey, hash ?? null, scope.media, scope.targetId)
       .map(row => JSON.parse(row.value_json));
   }
   hasRegistration(receipt: CrossSeedReceipt): boolean {
@@ -246,22 +237,22 @@ export class CrossSeedRepo {
   }
   receipts(limit = 25): CrossSeedReceipt[] {
     z.number().int().min(1).max(100).parse(limit);
-    return (this.db.query("SELECT value_json FROM app_state WHERE key>=? AND key<? ORDER BY updated_at DESC,key LIMIT ?")
-      .all(prefix, prefix + "~", limit) as { value_json: string }[]).map(row => JSON.parse(row.value_json));
+    return (this.db.query("SELECT value_json FROM lifecycle_reuse_operations ORDER BY updated_at DESC,operation_id LIMIT ?")
+      .all(limit) as { value_json: string }[]).map(row => JSON.parse(row.value_json));
   }
   tvLayoutCoverageCandidates(after: string, limit: number) {
     return this.db.query<TvLayoutCoverageCandidate, [string, number]>(`
       SELECT json_extract(op.value_json,'$.command.operationId') AS operationId,t.id AS torrentId,
         t.client_id AS clientId,t.native_id AS nativeId,t.location_json AS locationJson
-      FROM app_state op
+      FROM lifecycle_reuse_operations op
       JOIN ${torrentSql().records} t ON t.id=json_extract(op.value_json,'$.outcome.torrentId') AND t.ownership_tag='Podible TV'
-      LEFT JOIN app_state p ON p.key='cross-seed:optimistic:' || json_extract(op.value_json,'$.command.operationId')
-      LEFT JOIN app_state c ON c.key='cross-seed:layout-coverage:' || json_extract(op.value_json,'$.command.operationId')
+      LEFT JOIN lifecycle_reuse_plans p ON p.operation_id=op.operation_id
+      LEFT JOIN lifecycle_reuse_layouts c ON c.operation_id=op.operation_id
         AND json_extract(c.value_json,'$.torrentId')=t.id AND json_extract(c.value_json,'$.locationJson')=t.location_json
-      WHERE op.key>? AND op.key<'cross-seed:operation:~'
-        AND json_extract(op.value_json,'$.command.scope.media')='tv'
-        AND json_extract(op.value_json,'$.outcome.kind')='seeding' AND p.key IS NULL AND c.key IS NULL
-      ORDER BY op.key LIMIT ?`).all(prefix + after, limit);
+      WHERE op.operation_id>?
+        AND op.media='tv'
+        AND op.outcome_kind='seeding' AND p.operation_id IS NULL AND c.operation_id IS NULL
+      ORDER BY op.operation_id LIMIT ?`).all(after, limit);
   }
   recordTvLayoutCoverage(candidate: TvLayoutCoverageCandidate, relativePaths: string[]) {
     const { operationId, torrentId, clientId, nativeId, locationJson } = candidate;
@@ -272,7 +263,7 @@ export class CrossSeedRepo {
         receipt.outcome.torrentId !== torrentId || record?.ownership_tag !== "Podible TV" ||
         record.client_id !== clientId || record.native_id !== nativeId || record.location_json !== locationJson ||
         this.registrationOwner({ clientId, nativeId }) !== operationId) return;
-      this.save(layoutCoveragePrefix + operationId, { torrentId, locationJson, relativePaths });
+      this.writes.layout(operationId, { torrentId, locationJson, relativePaths });
     });
   }
   showRegistrations(entryId: number) {
@@ -284,48 +275,47 @@ export class CrossSeedRepo {
     }, { $entryId: number }>(`
       WITH operations AS MATERIALIZED (
         SELECT op.*,t.id AS torrent_id,t.location_json,
-          row_number() OVER (PARTITION BY t.id IS NOT NULL ORDER BY op.updated_at DESC,op.key) AS position
-        FROM app_state op
+          row_number() OVER (PARTITION BY t.id IS NOT NULL ORDER BY op.updated_at DESC,op.operation_id) AS position
+        FROM lifecycle_reuse_operations op
         LEFT JOIN ${torrentSql().records} t ON t.id=json_extract(op.value_json,'$.outcome.torrentId')
           AND t.ownership_tag='Podible TV'
-        WHERE op.key>='cross-seed:operation:' AND op.key<'cross-seed:operation:~'
-          AND json_extract(op.value_json,'$.command.scope.media')='tv'
-          AND json_extract(op.value_json,'$.command.scope.targetId') IN (SELECT id FROM ${tvPolicies} WHERE entry_id=$entryId)
-          AND (json_extract(op.value_json,'$.outcome.kind') IS NULL
-            OR (json_extract(op.value_json,'$.outcome.kind')='seeding' AND t.id IS NOT NULL))
+        WHERE op.media='tv'
+          AND op.scope_id IN (SELECT id FROM ${tvPolicies} WHERE entry_id=$entryId)
+          AND (op.outcome_kind IS NULL
+            OR (op.outcome_kind='seeding' AND t.id IS NOT NULL))
       ), show_files AS MATERIALIZED (
         SELECT DISTINCT m.file_id,m.episode_id,m.relative_path
         FROM ${members.files("tv")} m WHERE m.entry_id=$entryId
       ), members AS (
-        SELECT op.key,m.episode_id
+        SELECT op.operation_id,m.episode_id
         FROM operations op
-        JOIN app_state plan ON plan.key='cross-seed:optimistic:' || json_extract(op.value_json,'$.command.operationId')
+        JOIN lifecycle_reuse_plans plan ON plan.operation_id=op.operation_id
           AND json_extract(plan.value_json,'$.torrentId')=op.torrent_id
           AND json_extract(plan.value_json,'$.status')='monitoring'
         CROSS JOIN json_each(plan.value_json,'$.plan.files') file
         CROSS JOIN show_files m ON m.file_id=json_extract(file.value,'$.source.id')
         WHERE op.torrent_id IS NOT NULL AND json_extract(file.value,'$.role')='content'
         UNION ALL
-        SELECT op.key,m.episode_id
+        SELECT op.operation_id,m.episode_id
         FROM operations op
-        JOIN app_state c ON c.key='cross-seed:layout-coverage:' || json_extract(op.value_json,'$.command.operationId')
+        JOIN lifecycle_reuse_layouts c ON c.operation_id=op.operation_id
           AND json_extract(c.value_json,'$.torrentId')=op.torrent_id
           AND json_extract(c.value_json,'$.locationJson')=op.location_json
         CROSS JOIN json_each(c.value_json,'$.relativePaths') member
         CROSS JOIN show_files m ON m.relative_path=member.value
       ), coverage AS (
-        SELECT key,json_group_array(DISTINCT episode_id ORDER BY episode_id) AS episode_ids FROM members GROUP BY key
+        SELECT operation_id,json_group_array(DISTINCT episode_id ORDER BY episode_id) AS episode_ids FROM members GROUP BY operation_id
       )
-      SELECT COALESCE(json_extract(copy.value_json,'$.offer.title'),json_extract(release.payload_json,'$.title')) AS title,
-        COALESCE(json_extract(copy.value_json,'$.offer.provider'),json_extract(release.payload_json,'$.provider')) AS provider,
+      SELECT COALESCE(json_extract(copy.copy_json,'$.offer.title'),json_extract(release.payload_json,'$.title')) AS title,
+        COALESCE(json_extract(copy.copy_json,'$.offer.provider'),json_extract(release.payload_json,'$.provider')) AS provider,
         json_extract(op.value_json,'$.jobId') AS jobId,op.torrent_id IS NOT NULL AS registered,
         json_extract(op.value_json,'$.outcome.reusedBytes') AS reusedBytes,coverage.episode_ids AS episodeIds
       FROM operations op
-      LEFT JOIN coverage ON coverage.key=op.key
+      LEFT JOIN coverage ON coverage.operation_id=op.operation_id
       LEFT JOIN release_inbox release ON release.id=json_extract(op.value_json,'$.command.releaseId')
-      LEFT JOIN app_state copy ON copy.key='cross-seed:selected-copy:' || json_extract(op.value_json,'$.command.selectionCopyId')
+      LEFT JOIN lifecycle_selected_copies copy ON copy.id=json_extract(op.value_json,'$.command.selectionCopyId')
       WHERE op.torrent_id IS NOT NULL OR op.position <= 50
-      ORDER BY op.updated_at DESC,op.key`).all({ $entryId: entryId });
+      ORDER BY op.updated_at DESC,op.operation_id`).all({ $entryId: entryId });
     return rows.map(row => ({ ...row, episodeIds: row.episodeIds ? JSON.parse(row.episodeIds) as number[] : [] }));
   }
   owns(scope: CrossSeedScope, clientId: string, nativeId: string): boolean {
