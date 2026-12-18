@@ -339,6 +339,41 @@ test("returning demand can publish before a withdrawn registration settles", asy
   expect(f.published.size).toBe(1);
 });
 
+test.each(["inactive","replaced"] as const)("a complete but %s seed must not count as active", async scenario => {
+  using f = fixture("fresh");
+  const {command,run,step,db} = f.app;
+  const first = await command("first");
+  await run(first.jobId!);
+  const owner = {requestId:first.requestId};
+  await run((await command("first","upgrade",owner)).jobId!);
+  const {register,controlSeed} = f.services;
+  const id = offer("mirror-a").transfer.id;
+  f.services.register = async (...args) => {
+    await register(...args);
+    f.records.get(id)!.state = "inactive";
+  };
+  f.services.controlSeed = async (row,action,guard) => {
+    expect(action).toBe("start");
+    if (scenario === "replaced") f.records.get(id)!.registrationDigest = "b".repeat(64);
+    await controlSeed(row,action,guard);
+  };
+  const job = (await command("first","reuse",owner)).jobId!;
+  const seeds = () => db.query("SELECT transfer_id FROM lifecycle_seed_files").values();
+  if (scenario === "replaced") {
+    await expect(step(job)).rejects.toThrow("Seed changed before control");
+    expect(f.records.get(id)?.state).toBe("inactive");
+    expect(seeds()).toEqual([]);
+    return;
+  }
+  await step(job);
+  expect(seeds()).toEqual([]);
+  expect(f.app.operation(job).status).toBe("waiting");
+  const resumed = f.restart();
+  await resumed.run(job);
+  expect(resumed.db.query("SELECT transfer_id FROM lifecycle_seed_files").values()).toEqual([[id]]);
+  expect(f.registrations).toEqual(["original","remaster","mirror-a"]);
+});
+
 test.each(["before","during","unrelated"])("reuse checks the actual file source, not only the mirror: %s", async phase => {
   using f = fixture("fresh");
   const {command,run,repo,db} = f.app;

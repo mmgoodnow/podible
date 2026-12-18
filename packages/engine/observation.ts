@@ -62,17 +62,45 @@ function progressWindow(seen:TransferObservation, previous:DownloadProgress|unde
 
 const parkDelay = (remaining:number, complete=false) => Math.min(complete ? 1000 : 60_000,remaining);
 
-export type SavedProgress = {progress:DownloadProgress; offline:boolean; storageBlocked?:boolean; reconsiderAt?:number};
+export type SavedProgress = {progress:DownloadProgress; offline:boolean; seedPoll?:number; storageBlocked?:boolean; reconsiderAt?:number};
 
 // One connectivity check for the whole snapshot, but each transfer keeps
 // its own clock. Never let a busy sibling renew another member's deadline.
 export type Replacement = boolean | {retryInMs:number};
 type Observed = TransferObservation & {seedOnly?:boolean};
+// A complete, stopped download is readable. It is not an active cross-seed.
+// A seed-only attachment must never fall through to normal download recovery.
+export async function admitSeed<T extends Observed>(port:{
+  poll:number;
+  limit?:number;
+  read():Promise<T>;
+  pause(seen:T):Promise<void>;
+  start(seen:T):Promise<void>;
+  mismatch(seen:T):Promise<void>;
+}) {
+  const seen = await port.read();
+  if (!seen.seedOnly) throw new Error("Lost seed-only protection");
+  if (seen.integrityError === "piece-mismatch") {
+    await port.mismatch(seen);
+    return {kind:"incompatible", reason:"Client reported a piece mismatch"} as const;
+  }
+  const failure = seen.state === "checking" ? "Client attempted a bulk check instead of optimistic seeding"
+    : seen.errorKind === "storage" || seen.errorKind === "unknown" ? "Local engine error while admitting optimistic seed"
+    : port.poll >= (port.limit ?? 1200) ? "Client did not admit the optimistic seed within its bounded window" : null;
+  if (failure) {
+    await port.pause(seen);
+    return {kind:"stalled", reason:failure + "; registration paused"} as const;
+  }
+  if (seen.complete && seen.state === "seeding")
+    return {kind:"seeding",reason:"Seeding without a bulk hash scan; client checks requested pieces lazily"} as const;
+  if (seen.complete && seen.state === "inactive") await port.start(seen);
+  return {kind:"wait",poll:port.poll+1,seen} as const;
+}
+
 type ObservationPolicy<T> = {
   online?: () => Promise<boolean>;
   assertActive(): void;
   stallMs?: number;
-  seedOnly?: boolean;
   isComplete?: (seen:T) => boolean;
   canWait?: (seen:T) => boolean;
   readyForInspection?: () => Promise<boolean>;
@@ -135,7 +163,7 @@ export async function scheduleObservation<T extends Observed>(
     if (ready) return {kind:"complete",rows} as const;
   }
   const rejected = rows.findIndex((seen,i) => !complete[i] && (seen.integrityError ||
-    (seen.errorKind !== "storage" && ((seen.seedOnly && !options.seedOnly) || options.canWait?.(seen) === false))));
+    (seen.errorKind !== "storage" && (seen.seedOnly || options.canWait?.(seen) === false))));
   if (rejected !== -1) return {kind:"stalled",index:rejected} as const;
   const stallMs = options.stallMs ?? DOWNLOAD_STALL_MS;
   const clocks = rows.map((seen,i) => {

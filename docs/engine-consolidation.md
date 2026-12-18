@@ -72,6 +72,11 @@ Check the ledger against the diff and the independent review.
 
 | Before | Replacement | Deletion commit |
 | --- | --- | --- |
+| TV-only disk pressure job, child executor and restart marker | One job per removal, resumed by reservation across books, films and seasons | `e0d17b08` |
+| Separate cached progress per movie request | One live movie snapshot; a late queue response cannot overwrite a worker update | `b6bac8cc` |
+| Staging-only claim followed by a second turn for the fourth family | Checkpoint the files and continue through the common publication phase | `a4e42e06` |
+| Standalone repair handler and per-adapter program factories | Dispatcher constructs the program; repairs enter at inspection | `48e35a89` |
+| Offline seeding proof of concept | Removed; registration and removal order exercised through the live code path in isolation | `4415628f` |
 | Book selection loop and repeated private ranking writes | Engine advances a ranked list and reconciles submitted parts; book dispatch still assembles its own registration and handoff | `1d16392`, `4e092b3` (partial) |
 | Pre-ranking video recovery via the cross-seed inventory | One immutable ranking checked against selection history | `1d16392` |
 | Publication-only bypass after restart | Same engine publication transition as a fresh import | `33de06e` |
@@ -125,6 +130,16 @@ of custody, decisions, cleanup plans, saved copies and seed receipts passed.
 These are rehearsals, not evidence of deployment.
 
 ## Production evidence required after rollout
+
+At `e0d17b08`, the 51 behavior and 22 architecture checks pass. The
+82,788 app lines are down only 633 from baseline, not a material reduction.
+All four local journeys now exercise duplicate demand and a second person
+sharing the published files. The TV test uses request admission below the
+catalog selector; it does not prove a second viewer can use the public UI.
+The fourth family still has separate service composition and registration
+storage. A clean Cyprus snapshot upgraded to 40, initialized the dispatcher
+including historical jobs, then rolled back to 38. No live rollout is
+implied: the CI receiver DNS check failed after all test jobs on `b6bac8cc`.
 
 Record revision, safe request identifier, verified outcome and cleanup state.
 Count each scenario once. An external outage or unavailable source is not a pass.

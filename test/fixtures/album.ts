@@ -66,6 +66,15 @@ export function albumClients(root: string) {
         throw new Error("Lost register response");
       }
     },
+    async controlSeed(seen,action,beforeSend) {
+      const current = records.get(seen.transfer.id)!;
+      beforeSend(current);
+      assert(current.seedOnly);
+      if (action === "reject-mismatch") {
+        assert.equal(current.integrityError,"piece-mismatch");
+        records.delete(current.transfer.id);
+      } else current.state = action === "start" ? "seeding" : "inactive";
+    },
     async publish(version, coverage) {
       const prior = published.get(version) ?? [];
       assert(!coverage.some(row => prior.some(old => old.itemId === row.itemId)));

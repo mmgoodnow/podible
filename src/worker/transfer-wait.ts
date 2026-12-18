@@ -7,6 +7,7 @@ import { publicationWait, type PublicationWait } from "./publication-wait";
 
 const progress = z.object({
   offline: z.boolean(),
+  seedPoll: z.number().int().nonnegative().optional(),
   storageBlocked: z.boolean().optional(),
   reconsiderAt: z.number().int().optional(),
   progress: z.object({

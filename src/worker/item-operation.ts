@@ -1,9 +1,9 @@
 import { prepared, resumePublication, ReconciledRejection, RejectedRelease } from "@podible/engine/acquisition";
-import { observeTransfers } from "@podible/engine/observation";
+import { admitSeed, advanceDownloadProgress, observeTransfers } from "@podible/engine/observation";
 import { ensureRegistration, submitParts } from "@podible/engine/parts";
 import { beginRetirementPass } from "@podible/engine/retirement";
 import { candidateRejection, fileClaims } from "@podible/engine/rules";
-import { observedRegistration, ownedRegistration, retireRegistration, sameFiles } from "../media/transfer-controls";
+import { registrationIdentity, observedRegistration, ownedRegistration, retireRegistration, sameFiles } from "../media/transfer-controls";
 import { withRegistrationLock } from "../media/torrent-use";
 import type { ItemJobs } from "../db/lifecycle/item-jobs";
 import type { Transition } from "../db/operations";
@@ -168,7 +168,8 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
               assertActive();
               checkCurrent();
               assertCurrent();
-              if (prior) ownedRegistration(prior,part.transfer,seedOnly);
+              if (prior && seedOnly) registrationIdentity(prior,part.transfer,true);
+              else if (prior) ownedRegistration(prior,part.transfer,false);
               const failure = blocked(choice);
               if (failure) return new BlockedRegistration(parts[start]!,prior || index > start ? "bound" : "absent",failure,index);
               await ensureRegistration({
@@ -195,33 +196,59 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
         const prior = blocked(choice);
         if (prior) return prior;
         const transfers = parts.map(part => part.transfer);
-        const next = await observeTransfers({
-          parts,wait:waits.group(transfers,registration()),
-          read:async () => parts.length === 1
-            ? [await services.observe(parts[0].transfer)] : services.observeGroup(transfers),
-          validate:(part,row) => observedRegistration(row,part.transfer,seedOnly),
-          blocked:() => { checkCurrent(); return blocked(choice); },
-          online:ctx.downloadNetworkAvailable,assertActive,seedOnly,
-          canReplace:() => seedOnly || attempts.slice(plan.position+1).some(candidate => !assess(candidate)),
-        });
-        if (next instanceof RejectedRelease) return next;
-        if (next.kind !== "complete") {
-          const {part} = next;
-          return new RejectedRelease(next.kind,part.release.id,part.transfer.nativeId);
-        }
-        const {rows} = next;
+        const wait = waits.group(transfers,registration());
         if (seedOnly) {
-          if (!sameFiles(rows[0]!.files,files)) throw new Error("Reuse requires the exact active files");
+          const {release,transfer} = parts[0];
+          const [saved] = wait.subscribe();
+          const validate = (row:Registration) => {
+            assertActive();
+            checkCurrent();
+            repo.releaseHealth.assertEligible(release.id,transfer.nativeId);
+            registrationIdentity(row,transfer,true);
+            if (!sameFiles(row.files,files)) throw new Error("Reuse requires the exact active files");
+          };
+          const control = (action:Parameters<ItemServices["controlSeed"]>[1]) => (row:Registration) =>
+            withRegistrationLock({clientId:transfer.clientId,infoHash:transfer.nativeId},() =>
+              services.controlSeed(row,action,current => {
+                validate(current);
+                if (!row.registrationDigest || row.registrationDigest !== current.registrationDigest ||
+                    current.state !== row.state || current.integrityError !== row.integrityError ||
+                    current.errorKind !== row.errorKind || current.complete !== row.complete)
+                  throw new Error("Seed changed before control");
+              }));
+          const next = await admitSeed({
+            poll:saved?.seedPoll ?? 0, start:control("start"), pause:control("pause"), mismatch:control("reject-mismatch"),
+            async read() {
+              const row = await services.observe(transfer);
+              if (!row) throw new Error("Seed registration disappeared");
+              validate(row);
+              return row;
+            },
+          });
+          if (next.kind === "wait")
+            return wait.park([{progress:advanceDownloadProgress(next.seen,saved?.progress),offline:false,seedPoll:next.poll}],500);
+          if (next.kind !== "seeding") return new RejectedRelease("stalled",release.id,transfer.nativeId,next.reason);
           commit = () => {
             checkCurrent();
-            const {release,transfer} = parts[0];
             repo.releaseHealth.assertEligible(release.id,transfer.nativeId);
             store.reuse(acquisitionId,transfer.id,files.map(f => f.id));
             return {to:"done"};
           };
           return "done" as const;
         }
-        return { choice,rows };
+        const next = await observeTransfers({
+          parts,wait,
+          read:async () => parts.length === 1
+            ? [await services.observe(parts[0].transfer)] : services.observeGroup(transfers),
+          validate:(part,row) => observedRegistration(row,part.transfer,false),
+          blocked:() => { checkCurrent(); return blocked(choice); },
+          online:ctx.downloadNetworkAvailable,assertActive,
+          canReplace:() => attempts.slice(plan.position+1).some(candidate => !assess(candidate)),
+        });
+        if (next instanceof RejectedRelease) return next;
+        if (next.kind !== "complete")
+          return new RejectedRelease(next.kind,next.part.release.id,next.part.transfer.nativeId);
+        return {choice,rows:next.rows};
       },
       async inspect({choice,rows}: {choice: ReleaseChoice; rows: Registration[]}) {
         const files = rows.flatMap(row => row.files);

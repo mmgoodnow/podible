@@ -1,3 +1,4 @@
+import { admitSeed } from "@podible/engine/observation";
 import { readRelease, retrieveRelease } from "./release-retrieval";
 import { ReuseStepFailure } from "./reuse-failure";
 import { MetainfoHold } from "./metainfo-client";
@@ -427,40 +428,23 @@ export async function stepSeed(ctx: WorkerContext, job: JobRow, stage: string, s
       return observation;
     };
     try {
-      const poll = resume?.poll ?? 0;
-      if (poll < (adapters.maxPolls ?? 1200)) {
-        const observed = await check();
-        if (observed.integrityError === "piece-mismatch") {
-          await withRegistrationLock({ clientId: ref.clientId, infoHash: ref.nativeId }, async () => {
-            await controls.reconcileMismatch(() => validateSeedLayout(ctx, registration), observed);
-          });
-          return finish({ kind: "incompatible", reason: "Client reported a piece mismatch; only the incompatible registration was removed",
-            infoHash: metadata.infoHash, torrentId: torrent.id, planId: plan.id, verification: "assumed" });
-        }
-        if (observed.state === "checking") {
-          await controls.pause(observed);
-          return finish({ kind: "stalled", reason: "Client attempted a bulk check instead of optimistic seeding; registration paused",
-            infoHash: metadata.infoHash, torrentId: torrent.id, planId: plan.id, verification: "assumed" });
-        }
-        if (observed.complete && observed.state === "seeding")
-          return finish({ kind: "seeding", reason: "Seeding without a bulk hash scan; client checks requested pieces lazily",
-            infoHash: metadata.infoHash, torrentId: torrent.id, planId: plan.id, verification: "assumed", totalBytes: metadata.size,
-            reusedBytes: metadata.size, downloadedBytes: 0 },
-            plan.files.flatMap(file => file.role === "content" && file.source ? [file.source.id] : []));
-        if (observed.complete && observed.state === "inactive" && observed.errorKind !== "storage" && observed.errorKind !== "unknown") {
+      const outcome = await admitSeed({
+        poll:resume?.poll ?? 0, limit:adapters.maxPolls, read:check, pause:controls.pause,
+        async start() {
           await validateSeedLayout(ctx, registration);
           await controls.startSeeding(await check());
-        } else if (observed.errorKind === "storage" || observed.errorKind === "unknown") {
-          await controls.pause(observed);
-          return finish({ kind: "stalled", reason: "Local engine error while admitting optimistic seed; registration paused",
-            infoHash: metadata.infoHash, torrentId: torrent.id, planId: plan.id, verification: "assumed" });
-        }
-        return { to: "waiting", stage: "observe-seed", deadline: Date.now() + (adapters.pollMs ?? 500),
-          state: { ...cursor, layout: signature, poll: poll + 1 } };
-      }
-      await controls.pause(await check());
-      return finish({ kind: "stalled", reason: "Client did not admit the optimistic seed within its bounded window",
-        infoHash: metadata.infoHash, torrentId: torrent.id, planId: plan.id, verification: "assumed" });
+        },
+        mismatch: observed => withRegistrationLock({clientId:ref.clientId,infoHash:ref.nativeId}, async () => {
+          await controls.reconcileMismatch(() => validateSeedLayout(ctx,registration),observed);
+        }),
+      });
+      if (outcome.kind === "wait")
+        return {to:"waiting",stage:"observe-seed",deadline:Date.now() + (adapters.pollMs ?? 500),
+          state:{...cursor,layout:signature,poll:outcome.poll}};
+      const evidence = {...outcome,infoHash:metadata.infoHash,torrentId:torrent.id,planId:plan.id,verification:"assumed" as const};
+      if (outcome.kind !== "seeding") return finish(evidence);
+      return finish({...evidence,totalBytes:metadata.size,reusedBytes:metadata.size,downloadedBytes:0},
+        plan.files.flatMap(file => file.role === "content" && file.source ? [file.source.id] : []));
     } catch (error) {
       try { await controls.pause(await check(false)); } catch { /* Keep the original identity/cancellation failure. */ }
       throw error;
