@@ -1,4 +1,4 @@
-import { drive, type Program } from "@podible/engine/acquisition";
+import { drive, fulfill, type Program, type Unit } from "@podible/engine/acquisition";
 import type { JobRow } from "../app-types";
 import type { Transition } from "../db/operations";
 import type { MachineJob } from "../job-types";
@@ -15,6 +15,8 @@ type Scope = {
   active(): void;
 };
 
+type Outcome = "done" | "cancelled-by-recovery" | Transition | (() => Transition);
+
 export type AcquisitionAdapter = {
   failure: string | ((ctx: WorkerContext, claim: JobClaim, error: unknown) => string);
   recoverySource?(scope:Scope, ranking:string): {
@@ -22,13 +24,32 @@ export type AcquisitionAdapter = {
     pending(checkpoint:string):boolean;
   };
   settlement?(scope: Scope): RegistrationCheck;
-  plan(scope: Scope, waits: AcquisitionWaits): Program<"done" | "cancelled-by-recovery" | Transition | (() => Transition)>;
+  prepare(scope: Scope, waits: AcquisitionWaits): {
+    load(): Promise<Unit<Outcome> | {result: () => Transition} | null>;
+    complete?(): Outcome;
+    failed?(error:unknown): Outcome;
+  };
 };
+
+export function acquisitionPlan({prepare,...policy}: AcquisitionAdapter) {
+  return {
+    ...policy,
+    plan(scope:Scope, waits:AcquisitionWaits): Program<Outcome> {
+      const {transferWait,publicationWait,deferProvider} = waits;
+      const {load,complete,failed} = prepare({
+        ...scope,ctx:{...scope.ctx,transferWait,publicationWait,deferProvider},
+      },waits);
+      return fulfill(load,complete,failed);
+    },
+  };
+}
+
+type Runnable = ReturnType<typeof acquisitionPlan>;
 
 // A part may fail before its coordinator has settled another client add.
 // Only the original writer can reconcile that effect. Once a successor
 // checkpoints its own work it must settle its own effects first.
-function waitForOwner(scope:Scope, adapter:AcquisitionAdapter): Transition | undefined {
+function waitForOwner(scope:Scope, adapter: Runnable): Transition | undefined {
   const {ctx:{repo},claim,job} = scope;
   if (claim.state_json !== null) return;
   const owner = repo.recoveries.successor(job.id);
@@ -48,7 +69,7 @@ function waitForOwner(scope:Scope, adapter:AcquisitionAdapter): Transition | und
 
 // The claim owns suspension, not the adapter. A withdrawn add has its own
 // read-only capability: it must never fall through to selection or registration.
-export async function advanceAcquisition(ctx: WorkerContext, claim: JobClaim, kind: MachineJob, adapter: AcquisitionAdapter) {
+export async function advanceAcquisition(ctx: WorkerContext, claim: JobClaim, kind: MachineJob, adapter: Runnable) {
   if (claim.kind !== kind) throw new Error("Acquisition claim does not match its handler");
   const { failure } = adapter;
   return runJobOperation(ctx.repo,claim,typeof failure === "string" ? failure : error => failure(ctx,claim,error),

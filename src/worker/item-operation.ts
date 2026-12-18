@@ -1,4 +1,4 @@
-import { fulfill, prepared, ReconciledRejection, RejectedRelease } from "@podible/engine/acquisition";
+import { prepared, ReconciledRejection, RejectedRelease } from "@podible/engine/acquisition";
 import { observeTransfers } from "@podible/engine/observation";
 import { ensureRegistration, submitParts } from "@podible/engine/parts";
 import { beginRetirementPass } from "@podible/engine/retirement";
@@ -47,7 +47,7 @@ async function retire(jobs: ItemJobs, command: ItemCommand, services: ItemServic
   return pass.deadline === null ? {to:"done"} : {to:"waiting",stage:"retire",deadline:pass.deadline};
 }
 
-type Turn = Parameters<AcquisitionAdapter["plan"]>[0];
+type Turn = Parameters<AcquisitionAdapter["prepare"]>[0];
 function authorize({ctx:{repo,itemServices:services},job,active:lease}:Turn) {
   if (!services) throw new Error("Unconfigured item job");
   const jobs = repo.itemJobs;
@@ -79,10 +79,10 @@ export const itemAcquisition: AcquisitionAdapter = {
       },
     };
   },
-  plan(scope,waits) { return fulfill(() => itemInputs(scope,waits)); },
+  prepare(scope,waits) { return {load: () => itemInputs(scope,waits)}; },
 };
 
-async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["plan"]>[1]) {
+async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepare"]>[1]) {
     const {ctx,claim,job} = turn;
     const { repo } = ctx;
     const { jobs,command,family,services,active } = authorize(turn);

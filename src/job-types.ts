@@ -35,7 +35,7 @@ export const jobPolicy = {
     resume: ["wait-provider", "attached", "observe-transfer", "inspect", "verify-publication"] }),
   acquire: job("machine", "select", writers, "book", { registration:"parts", resume: ["wait-provider"], activity: "acquisition" }),
   download: job("machine", "download", writers, "release", { resume: ["observe-transfer", "inspect"], activity: "download", completionEvents: true, refreshLibrary: true }),
-  import: job("handler", "import", writers, "release", { activity: "acquisition" }),
+  import: job("machine", "import", writers, "release", { activity: "acquisition" }),
   torrent_reuse_backfill: job("machine", "inventory", 1, "none", { resume: ["providers"] }),
   torrent_reuse: job("machine", "plan", 2, "reuse", { resume: ["cooldown", "register", "observe-seed"], refreshLibrary: true }),
   chapter_analysis: job("machine", "identify", 2, "chapters", { resume: ["transcribe", "curate"] }),

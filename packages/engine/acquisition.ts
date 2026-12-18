@@ -322,7 +322,7 @@ export function acquire<A,R,D,S,I,V>(adapter: MediaAdapter<A,R,D,S,I,V>) {
 // Only the engine constructs executable units. Independent units can run in
 // parallel, while a release covering many items still has one ordered writer.
 const unit = Symbol("unit");
-type Unit<T> = { [unit](): Program<T> };
+export type Unit<T> = { [unit](): Program<T> };
 
 type Publisher<V,T> = Scope & { publish(version:V): Promise<T> };
 

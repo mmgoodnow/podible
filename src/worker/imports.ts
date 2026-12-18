@@ -1,4 +1,4 @@
-import { drive, fulfill, resume, RejectedRelease, type Evidence } from "@podible/engine/acquisition";
+import { RejectedRelease, type Evidence } from "@podible/engine/acquisition";
 import { bookRecovery } from "./book-recovery";
 import { selectManualImportPaths } from "../library/agents";
 import { ImportSelectionError, importReleaseFromPath, inspectImportPath } from "../library/importer";
@@ -130,17 +130,6 @@ async function selectFiles(ctx: WorkerContext, job: JobRow, release: ReleaseRow,
   const review = repair ? "wrong_file_review" : first ? "agent_first" : "agent_recovery";
   return { settings, importSource:{...importSource,selectedPaths:decision.selectedPaths},
     review, note:importNote(review,decision), failure };
-}
-
-export async function processImportJob(ctx: WorkerContext, job: JobRow): Promise<"done"> {
-  if (!job.release_id) throw new Error("Import job missing release_id");
-  const release = ctx.repo.bookReleases.get(job.release_id);
-  if (!release) throw new Error(`Release ${job.release_id} not found`);
-  if (job.book_id !== release.book_id) throw new Error("Import job does not own this book");
-  const ports = bookImportStages(ctx, job, release, {
-    ...JSON.parse(job.payload_json ?? "{}"), ...ctx.repo.acquisitionParts.requireDestination(job),
-  });
-  return drive(fulfill(async () => resume({stage:"inspect",ports,source:release})));
 }
 
 export function bookImportStages(ctx: WorkerContext, job: JobRow, release: ReleaseRow, payload: ImportJobPayload,

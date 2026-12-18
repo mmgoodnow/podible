@@ -32,7 +32,7 @@ import { feedIdentity } from "../../src/media/release-inbox";
 import { processAcquireJob } from "../fixtures/acquisition-plans";
 import { bookRecovery } from "../../src/worker/book-recovery";
 import { processDownloadJob } from "../fixtures/acquisition-plans";
-import { processImportJob } from "../../src/worker/imports";
+import { processImportJob } from "../fixtures/acquisition-plans";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
 import { machineHandlers, operationDispatcher } from "../../src/worker/operation-dispatcher";
 import type { MediaType } from "../../src/app-types";

@@ -1,9 +1,7 @@
 import { movieInputs, tvInputs } from "./video-plan";
-import { fulfill } from "@podible/engine/acquisition";
 import type { JobRow } from "../app-types";
 import { bookJobs, formatJobs } from "../media/formats";
 import type { WorkerContext } from "./context";
-import { processImportJob } from "./imports";
 import { configuredMovieServices } from "../movies/runtime";
 import { matchMovieFeed } from "../movies/feed";
 import { matchBookFeed } from "./book-feeds";
@@ -15,23 +13,20 @@ import { configuredTvServices } from "../tv/runtime";
 import { assertTvRegistration } from "../tv/acquisition-input";
 import { withdrawnRegistration } from "./settle-add";
 import { acquisitionProgress, inspectionProgress } from "./transfer-wait";
-import { advanceAcquisition, type AcquisitionAdapter } from "./acquisition-operation";
-import { bookAcquisition, bookDownload } from "./book-operation";
+import { acquisitionPlan, advanceAcquisition, type AcquisitionAdapter } from "./acquisition-operation";
+import { bookAcquisition, bookWriter } from "./book-operation";
 import { itemAcquisition } from "./item-operation";
 import type { JobClaim } from "./job-operation";
 
 type Route = (typeof formatJobs)[keyof typeof formatJobs];
-type AcquisitionKind = Route["acquire"] | typeof bookJobs.download | "item_lifecycle";
-type MediaJob = Route["feed"] | typeof bookJobs.import;
+type AcquisitionKind = Route["acquire"] | typeof bookJobs.download | typeof bookJobs.import | "item_lifecycle";
+type MediaJob = Route["feed"];
 type Handler = (ctx: WorkerContext, job: JobRow) => Promise<"done">;
 
-// Each transfer owns its inspection. Standalone import also serves repairs
-// and jobs that had already been queued before the phases were combined.
 export const mediaJobs = {
   [formatJobs.movie.feed]: matchMovieFeed,
   [formatJobs.tv.feed]: matchTvFeed,
   [bookJobs.feed]: matchBookFeed,
-  [bookJobs.import]: processImportJob,
 } satisfies Record<MediaJob, Handler>;
 
 const movie: AcquisitionAdapter = {
@@ -49,10 +44,10 @@ const movie: AcquisitionAdapter = {
       },
     });
   },
-  plan({ctx,job,claim}, {transferWait,publicationWait,deferProvider}) {
-    return fulfill(() => movieInputs({...ctx,transferWait,publicationWait,deferProvider},job,
+  prepare({ctx,job,claim}) {
+    return {load: () => movieInputs(ctx,job,
       ctx.movieServices ?? configuredMovieServices(ctx.getSettings(),ctx.modelProvider,ctx.repo),
-      inspectionProgress(ctx.repo.operations,claim,movieInspection)));
+      inspectionProgress(ctx.repo.operations,claim,movieInspection))};
   },
 };
 
@@ -68,11 +63,11 @@ function television(afterBatch?: TvInspectionStore["afterBatch"]): AcquisitionAd
         validate() { assertTvRegistration(ctx,services,pin); },
       });
     },
-    plan({ctx,job,claim}, waits) {
+    prepare({ctx,job,claim}, waits) {
       const progress = acquisitionProgress(ctx.repo.operations,claim,waits,{
         registration:tvRegistration, attachment:tvAttachment, inspection:inspectionSchema,
       });
-      return fulfill(() => tvInputs({...ctx,transferWait:waits.transferWait,publicationWait:waits.publicationWait,deferProvider:waits.deferProvider},job,ctx.tvServices,{
+      return {load: () => tvInputs(ctx,job,ctx.tvServices,{
         ...progress,
         verifiedPrefill(downloadId,localBytes) {
           const attachment = progress.attachment;
@@ -81,7 +76,7 @@ function television(afterBatch?: TvInspectionStore["afterBatch"]): AcquisitionAd
           progress.bind({...attachment,localBytes});
         },
         afterBatch,
-      }));
+      })};
     },
   };
 }
@@ -92,10 +87,13 @@ export function mediaOperations(ctx: WorkerContext, afterBatch?: TvInspectionSto
     [formatJobs.movie.acquire]: movie,
     [formatJobs.tv.acquire]: television(afterBatch),
     [bookJobs.acquire]: bookAcquisition,
-    [bookJobs.download]: bookDownload,
+    [bookJobs.download]: bookWriter,
+    [bookJobs.import]: bookWriter,
   };
   const handlers = {} as Record<AcquisitionKind,(claim:JobClaim) => Promise<void>>;
-  for (const kind of Object.keys(adapters) as AcquisitionKind[])
-    handlers[kind] = claim => advanceAcquisition(ctx,claim,kind,adapters[kind]);
+  for (const kind of Object.keys(adapters) as AcquisitionKind[]) {
+    const adapter = acquisitionPlan(adapters[kind]);
+    handlers[kind] = claim => advanceAcquisition(ctx,claim,kind,adapter);
+  }
   return handlers;
 }

@@ -21,7 +21,7 @@ import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { createTvDecider } from "../../src/tv/agents";
 import type { TvEntry, TvEpisode } from "../../src/tv/types";
-import { processImportJob } from "../../src/worker/imports";
+import { processImportJob } from "../fixtures/acquisition-plans";
 import { fixtureFacts, fixtureMovie } from "../fixtures/movie-services";
 
 const settings = defaultSettings({ agents: { apiKey: "test-only-key" } });

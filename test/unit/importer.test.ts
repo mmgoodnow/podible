@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { openDatabase } from "../../src/db";
-import { processImportJob } from "../../src/worker/imports";
+import { processImportJob } from "../fixtures/acquisition-plans";
 import { processReconcileJob } from "../../src/worker/maintenance";
 import { defaultSettings } from "../../src/settings";
 import { ImportSelectionError, importReleaseFromPath } from "../../src/library/importer";
@@ -131,7 +131,7 @@ test("import status and file ownership commit together and replay without source
   const { id: bookId } = repo.catalog.createBook({ title: "Test", author: "Author" });
   const release = repo.bookReleases.create({ bookId, provider: "fixture", title: "Test PDF",
     mediaType: "ebook", infoHash: "a".repeat(40), url: "https://example.test", status: "downloaded" });
-  const job = repo.createJob({ type: "import", bookId, releaseId: release.id,
+  const job = repo.createJob({ type: "import", bookId, releaseId: release.id, maxAttempts:1,
     payload: { basePath: source, selectedPaths: [source] } });
   db.exec(`CREATE TEMP TRIGGER stop_import BEFORE UPDATE OF phase ON lifecycle_acquisitions
     WHEN NEW.phase='imported' BEGIN SELECT RAISE(ABORT,'completion blocked'); END;`);
@@ -142,19 +142,17 @@ test("import status and file ownership commit together and replay without source
   expect(repo.listJobsByType("acquire")).toHaveLength(0);
   expect(db.query("SELECT * FROM lifecycle_publications").all()).toEqual([]);
   db.exec("DROP TRIGGER stop_import");
-  const run = repo.getJobExecution(job.id)!.run_id;
-  const claim = repo.operations.claim("import", { id: run, concurrency: 1, leaseMs: 10000 })!;
-  repo.operations.advance(claim, () => ({ to: "retry", reason: "fixture", limit: 1, at: Date.now() }));
   expect(repo.getJob(job.id)?.status).toBe("failed");
   await processReconcileJob(context(repo), repo.createJob({ type: "reconcile" }));
   expect(repo.listJobsByType("import").map(row => row.id)).toEqual([job.id]);
-  repo.bookReleases.setStatus(release.id, "failed", "previous failure");
-  await expect(processImportJob(context(repo), job)).rejects.toThrow("Book release changed");
+  const resumedImport = repo.retryJob(job.id);
+  repo.bookReleases.setStatus(release.id, "failed", "changed after retry");
+  await expect(processImportJob(context(repo), resumedImport)).rejects.toThrow("Book release changed");
   expect(repo.assets.listAssetsByBook(bookId)).toHaveLength(0);
   const retry = repo.retryJob(job.id);
   expect(retry.payload_json).toBe(job.payload_json);
   // Commit the import but close the database before the worker acknowledges it.
-  await processImportJob(context(repo), retry);
+  await processImportJob(context(repo), retry, "before-completion");
   expect(repo.getJobStatus(job.id)).toBe("queued");
   expect(repo.bookReleases.get(release.id)?.status).toBe("imported");
   const asset = repo.assets.findAssetByImportKey(`import:${job.id}`)!;

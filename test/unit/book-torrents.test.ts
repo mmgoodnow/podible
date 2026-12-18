@@ -26,7 +26,7 @@ import {
 import { TorrentNotFoundError } from "../../src/media/torrent-client";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
 import { testWorker } from "../fixtures/native-worker";
-import { processImportJob } from "../../src/worker/imports";
+import { processImportJob } from "../fixtures/acquisition-plans";
 import { bookContentRoot } from "../../src/library/book-storage";
 import { readCanonicalDownload } from "../../src/media/canonical-download";
 import {

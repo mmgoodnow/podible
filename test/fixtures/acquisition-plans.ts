@@ -10,25 +10,31 @@ import type { JobRow } from "../../src/app-types";
 export const acquireMovie = (...args: Parameters<typeof movieInputs>) => drive(fulfill(() => movieInputs(...args)));
 export const acquireTv = (...args: Parameters<typeof tvInputs>) => drive(fulfill(() => tvInputs(...args)));
 export async function processAcquireJob(ctx: WorkerContext, job: JobRow, interrupt?: "before-completion") {
+  return runWriter(ctx,job,"acquire",interrupt);
+}
+export async function processImportJob(ctx: WorkerContext, job: JobRow, interrupt?: "before-completion") {
+  await runWriter(ctx,job,"import",interrupt);
+  return "done" as const;
+}
+async function runWriter(ctx:WorkerContext, job:JobRow, kind:"acquire"|"import", interrupt?:"before-completion") {
   const id = ctx.repo.getJobExecution(job.id)?.run_id;
-  const claim = id && ctx.repo.operations.claim("acquire",{id,leaseMs:90_000,concurrency:1});
+  const claim = id && ctx.repo.operations.claim(kind,{id,leaseMs:90_000,concurrency:1});
   if (!claim) throw new Error("Expected a runnable acquisition");
-  const run = mediaOperations(ctx).acquire;
+  const run = mediaOperations(ctx)[kind];
   if (!interrupt) return run(claim);
-  const ops = ctx.repo.operations;
-  const advance = ops.advance.bind(ops);
+  const advance = OperationStore.prototype.advance;
   // Model lease loss after the last checkpoint, before the terminal write.
-  using last = spyOn(OperationStore.prototype,"advance").mockImplementationOnce((owner,apply) => {
-    if (owner.id !== id) throw new Error("Interrupted an unrelated job");
-    const saved = ops.get(owner.id)!;
-    return advance(owner,() => {
+  using last = spyOn(OperationStore.prototype,"advance").mockImplementation(function(this:OperationStore,owner,apply) {
+    if (owner.id !== id) return advance.call(this,owner,apply);
+    const saved = this.get(owner.id)!;
+    return advance.call(this,owner,() => {
       const step = apply();
       if (step.to !== "done") throw new Error("Expected a successful handoff");
       return {to:"ready",stage:saved.stage,state:saved.state_json === null ? undefined : JSON.parse(saved.state_json)};
     });
   });
   await run(claim);
-  if (!last.mock.calls.length) throw new Error("Worker did not reach completion");
+  if (!last.mock.calls.some(([owner]) => owner.id === id)) throw new Error("Worker did not reach completion");
 }
 export async function processDownloadJob(ctx:WorkerContext, job:JobRow) {
   const ops = ctx.repo.operations;

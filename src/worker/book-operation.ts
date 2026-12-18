@@ -6,7 +6,6 @@ import type { MediaType, ReleaseRow } from "../app-types";
 import { IndexerSearchError } from "../media/indexer-errors";
 import { bookQualityAssessmentSchema } from "../library/quality";
 import { registrationCacheRef } from "../db/registration-cache";
-import { fulfill } from "@podible/engine/acquisition";
 import { bookInputs } from "./acquire";
 import { readBookChoices, restoreBookRanking, saveBookRanking } from "./book-selection";
 import { reviewedBooks } from "../media/book-ranking";
@@ -113,7 +112,7 @@ export const bookAcquisition: AcquisitionAdapter = {
     delete state[media];
     return rest.length ? {...check,remaining:z.json().parse(state)} : check;
   },
-  plan({ctx,claim,job,active}, waitsFor) {
+  prepare({ctx,claim,job,active}, waitsFor) {
     const {repo} = ctx;
     const state = checkpoint(job,claim.state_json);
     repo.assertBookReservation(job);
@@ -150,7 +149,7 @@ export const bookAcquisition: AcquisitionAdapter = {
         });
       },
     };
-    return fulfill(() => bookInputs(ctx,job,progress), () => {
+    return {load: () => bookInputs(ctx,job,progress), complete() {
       if (pending(state).length) throw new Error("Unsettled book registration");
       // A new request can join right up to the terminal write. Recheck under
       // the operation's write lock and preserve the same approved selections.
@@ -160,11 +159,11 @@ export const bookAcquisition: AcquisitionAdapter = {
         if (cancelled) return { to:"cancelled" };
         return { to:"done" };
       };
-    }, error => {
+    }, failed(error) {
       if (!(error instanceof IndexerSearchError) || error.retryAfterMs === null) throw error;
       state.waiting = [...waits.keys()];
       return waitsFor.deferProvider(Math.max(1000,error.retryAfterMs,...waits.values()),z.json().parse(state));
-    });
+    }};
   },
 };
 
@@ -197,7 +196,7 @@ function inspectionReceipt(release:ReleaseRow, row:BookTorrentBinding|null) {
   }};
 }
 
-function observeEdition({ctx,job,claim,active}:Parameters<AcquisitionAdapter["plan"]>[0], release:ReleaseRow,
+function observeEdition({ctx,job,claim,active}:Parameters<AcquisitionAdapter["prepare"]>[0], release:ReleaseRow,
   owner:ReturnType<typeof bookTransfer>, wanted:()=>void) {
   const {repo} = ctx;
   if (!repo.bookChoice(job)) return;
@@ -236,11 +235,16 @@ function observeEdition({ctx,job,claim,active}:Parameters<AcquisitionAdapter["pl
   });
 }
 
-async function bookTransferInputs(scope:Parameters<AcquisitionAdapter["plan"]>[0],
+async function bookTransferInputs(scope:Parameters<AcquisitionAdapter["prepare"]>[0],
   release:ReleaseRow, cancelled:()=>void) {
   const {ctx,job} = scope;
   const {repo} = ctx;
   const destination = repo.acquisitionParts.requireDestination(job);
+  if (job.book_id !== release.book_id) throw new Error("Import job does not own this book");
+  if (job.type === "import") {
+    const payload = {...JSON.parse(job.payload_json ?? "{}"),...destination};
+    return resume({stage:"inspect",source:release,ports:bookImportStages(ctx,job,release,payload,cancelled)});
+  }
   const hash = release.info_hash;
   if (destination.infoHash !== hash) throw new Error("Download identity changed");
   repo.bookChoice(job);
@@ -308,17 +312,17 @@ async function bookTransferInputs(scope:Parameters<AcquisitionAdapter["plan"]>[0
   }});
 }
 
-export const bookDownload: AcquisitionAdapter = {
+export const bookWriter: AcquisitionAdapter = {
   failure: (ctx,claim,error) => operationFailure(error,
-    ctx.repo.operations.get(claim.id)?.stage === "inspect" ? "import-failed" : "book-transfer-failed"),
-  plan(scope, {transferWait}) {
+    claim.kind === "import" || ctx.repo.operations.get(claim.id)?.stage === "inspect" ? "import-failed" : "book-transfer-failed"),
+  prepare(scope) {
     const {ctx,claim,job} = scope;
     const {repo} = ctx;
     const release = job.release_id && repo.bookReleases.get(job.release_id);
     if (!release) throw new Error("Missing book transfer");
     let cancelled = false;
-    return fulfill(() => bookTransferInputs({...scope,ctx:{...ctx,transferWait}},release,() => { cancelled = true; }),
-      () => cancelled ? "cancelled-by-recovery" as const : "done" as const, error => {
+    return {load: () => bookTransferInputs(scope,release,() => { cancelled = true; }),
+      complete: () => cancelled ? "cancelled-by-recovery" : "done", failed(error) {
       if (!(error instanceof DownloadNotWanted)) throw error;
       return (): Transition => {
         const decision = bookDownloadAction(repo,job,release);
@@ -342,6 +346,6 @@ export const bookDownload: AcquisitionAdapter = {
         repo.bookReleases.setStatus(release.id,"failed",registrationOnly);
         return { to:"cancelled" };
       };
-    });
+    }};
   },
 };

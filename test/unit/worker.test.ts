@@ -18,7 +18,7 @@ import { runWorker } from "../../src/worker";
 import { downloadPollDecision } from "../../src/media/download-lifecycle";
 import { processAcquireJob } from "../fixtures/acquisition-plans";
 import { processDownloadJob } from "../fixtures/acquisition-plans";
-import { processImportJob } from "../../src/worker/imports";
+import { processImportJob } from "../fixtures/acquisition-plans";
 import { startMockRtorrent } from "../mocks/rtorrent";
 import { startMockTorznab } from "../mocks/torznab";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
