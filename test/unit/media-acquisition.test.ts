@@ -140,6 +140,7 @@ test("compare the former feed admission rules across presence, demand and manual
         ebookStatus: media === "ebook" && imported ? "imported" : "wanted",
       } as const;
       const admitted = bookDemand({ getJsonState: <T>() => manual ? 1 as T : null,
+        retention:{ suspended:()=>false },
         catalog: { claims: () => [{ source: "library", userId: null, createdAt: book.addedAt }] } }, book, media, canReview);
       expect(!!admitted).toBe(!imported || (canReview && !manual));
     }

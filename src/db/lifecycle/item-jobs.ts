@@ -19,7 +19,7 @@ export class ItemJobs {
   readonly store: LifecycleStore;
   readonly retirement: RetirementStore;
   constructor(private db: Database, private jobs: Jobs, guard: () => void,
-    private retention: Pick<RetentionRepo,"get" | "request">) {
+    private retention: Pick<RetentionRepo,"restoreRequestedItems">) {
     this.store = new LifecycleStore(db);
     this.retirement = new RetirementStore(db,guard);
   }
@@ -100,14 +100,7 @@ export class ItemJobs {
       if (!prior) this.store.request({ ...work, family, id: requestId, userId });
       if (this.family(work.workId) !== family || this.owned(requestId,userId).workId !== work.workId)
         throw new Error("Conflicting work identity");
-      // An explicit request restores presence even when claim membership
-      // was already current. Passive extensions must never do this.
-      for (const id of itemIds) {
-        const key = { namespace: "item", id };
-        const intent = this.retention.get(key);
-        if (intent?.desiredPresence === "evicted")
-          this.retention.request(key, { expectedRevision: intent.revision, reason: "Explicit item request" });
-      }
+      this.retention.restoreRequestedItems(itemIds);
       const missing = itemIds.filter(id => !this.store.item(id).active);
       const { needed, joined } = this.admit(this.open(itemIds).filter(row => row.reason !== "reuse"),missing);
       const jobId = needed.length ? this.enqueue(work.workId,"initial",needed) : joined[0] ?? null;

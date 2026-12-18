@@ -123,7 +123,7 @@ export class BooksRepo extends JobStore {
       id => this.jobRows("WHERE j.book_id = ?", [id]).some(job =>
         ["queued", "running"].includes(job.status) && ["acquire", "download", "import", "reconcile"].includes(job.type)),
       id => this.retireBookJobs(id),
-      this));
+      this,this.retention));
   }
 
   forExecution(beforeWrite: () => void): BooksRepo {

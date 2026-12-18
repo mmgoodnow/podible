@@ -58,6 +58,24 @@ test("last withdrawal stops discovery without losing the book, even across offli
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
+test("evicting audio suppresses only audio until a repeat request, without losing membership", () => {
+  using db = new Database(":memory:");
+  const {repo,reader} = fixture(db);
+  const {id} = repo.catalog.createBook({title:"Atlas",author:"A",addedByUserId:reader.id});
+  const book = repo.catalog.getBook(id)!;
+  const claims = repo.catalog.claims(book);
+  const key = {namespace:"item",id:"audio:"+id};
+  repo.retention.evict(key,{expectedRevision:0,reason:"Storage pressure"});
+  const reopened = new BooksRepo(db);
+  expect(bookDemand(reopened,book,"audio",true)).toBeFalsy();
+  expect(bookDemand(reopened,book,"ebook",true)).toBeTruthy();
+  expect(reopened.catalog.claims(book)).toEqual(claims);
+  reopened.catalog.recordRequest(id,reader.id);
+  expect(bookDemand(reopened,book,"audio",true)).toBeTruthy();
+  expect(reopened.catalog.claims(book)).toEqual(claims);
+  expect(reopened.retention.events(key).map(event=>event.action)).toEqual(["evicted","requested"]);
+});
+
 test("missing imported book membership is not an implicit withdrawal", () => {
   using db = new Database(":memory:");
   const {repo} = fixture(db);

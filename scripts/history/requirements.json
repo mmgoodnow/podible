@@ -53,6 +53,8 @@
     "checks": [
       "integration/retention-execution.test.ts#a stale cleanup cannot outlive newer shared demand across restart",
       "integration/shared-demand-movies.test.ts#movie eviction and repeat request change shared presence without changing membership",
+      "integration/shared-demand-books.test.ts#evicting audio suppresses only audio until a repeat request, without losing membership",
+      "integration/lifecycle-versions.test.ts#use belongs to the served edition and counts days rather than range requests",
       "integration/album-lifecycle.test.ts#demand returning during grace prevents the queued retirement even after the old withdrawal expires"
     ],
     "proof": []

@@ -7,10 +7,11 @@ export function requestedForJob(repo: BooksRepo, jobId: number, bookId: number, 
   return repo.reservationWanted(jobId, media + ":" + bookId);
 }
 
-export function bookDemand(repo: Pick<BooksRepo, "getJsonState"> & { catalog: Pick<BooksRepo["catalog"], "claims"> },
+export function bookDemand(repo: Pick<BooksRepo, "getJsonState"> & {
+  catalog: Pick<BooksRepo["catalog"], "claims">; retention: Pick<BooksRepo["retention"],"suspended"> },
   book: Pick<LibraryBook, "id" | "audioStatus" | "ebookStatus" | "addedAt">, media: MediaType, canReview: boolean) {
   return admitItem({
-    item: { media, id: book.id }, evicted: false,
+    item: { media, id: book.id }, evicted: repo.retention.suspended(media+":"+book.id),
     claims: repo.catalog.claims(book),
   }, {
     available: (media === "audio" ? book.audioStatus : book.ebookStatus) === "imported",

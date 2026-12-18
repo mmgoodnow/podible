@@ -3,6 +3,8 @@ import { requests } from "../db/lifecycle/demand";
 import { bookTransferObservers, bookWithdrawalOwners } from "../db/lifecycle/discovery";
 import type { JobStore } from "../db/job-store";
 import { keepRequestedItem } from "../media/test-requests";
+import { bookFormats } from "../media/formats";
+import type { RetentionRepo } from "../media/retention-repo";
 import { bookPathClaims } from "../db/lifecycle/files";
 import { bookClaims, requestReads } from "../db/lifecycle/request-reads";
 import { immediateTransaction } from "../db-transaction";
@@ -116,7 +118,8 @@ export class BookCatalog {
     private readonly identity: Pick<IdentityStore, "getUserById">,
     private readonly activeWork: (bookId: number) => boolean,
     private readonly retireJobs: (bookId: number) => void,
-    private readonly jobs: Pick<JobStore,"withdrawWork" | "resumeWriters">) {}
+    private readonly jobs: Pick<JobStore,"withdrawWork" | "resumeWriters">,
+    private readonly retention: Pick<RetentionRepo,"restoreRequestedItems">) {}
 
   createReleaseSearch(input: CreateReleaseSearchInput): ReleaseSearchRow {
     assertPositiveInt(input.bookId);
@@ -154,6 +157,7 @@ export class BookCatalog {
     immediateTransaction(this.db, this.beforeWrite, () => {
       keepRequestedItem(this.db, "book", bookId);
       this.writeRequest(bookId, userId, now);
+      this.retention.restoreRequestedItems(bookFormats.map(media => media+":"+bookId));
       this.jobs.resumeWriters(bookTransferObservers(this.db,bookId).map(id => ({id,action:"wake"})));
     });
   }

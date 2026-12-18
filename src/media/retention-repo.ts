@@ -96,6 +96,22 @@ export class RetentionRepo implements TransactionalRepository {
     return this.change(key, change, "requested", "present");
   }
 
+  // Only an explicit request can reverse an eviction. The request need
+  // not add a new claimant; repeat requests must also restore presence.
+  restoreRequestedItems(ids: readonly string[]) {
+    if (!this.db.inTransaction) throw new Error("Item restoration must commit with demand");
+    for (const id of ids) {
+      const key = { namespace:"item", id };
+      const intent = this.get(key);
+      if (intent?.desiredPresence === "evicted")
+        this.request(key, { expectedRevision:intent.revision, reason:"Explicit item request" });
+    }
+  }
+
+  suspended(id: string) {
+    return !!this.db.query("SELECT 1 FROM lifecycle_suspensions WHERE item_id=? LIMIT 1").get(id);
+  }
+
   evict(key: ResourceKey, change: RetentionChange): RetentionResource {
     return this.change(key, change, "evicted", "evicted");
   }
