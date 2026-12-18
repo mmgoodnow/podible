@@ -38,8 +38,7 @@ export type TvRetentionAdapters = {
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const readPlex = createTvRetentionPlexReader();
 const executionBlockers = [
-  { code: "durable-repository-unsupported", message: "Season cleanup storage is unavailable. Removal is disabled." },
-  { code: "season-eviction-executor-unsupported", message: "Podible cannot safely resume season cleanup after an interruption. No files or requests will be changed." },
+  { code: "season-audit-incomplete", message: "Could not verify all requests for this season. No files will be removed." },
 ];
 
 /** Explicit, bounded read-only audit. Passing evidence is never represented as removal permission. */
@@ -130,7 +129,7 @@ export class TvRetentionService {
           block("season-not-fully-aired", "Future or unknown air dates protect the whole season.");
       } catch { block("season-membership-unknown", "Fresh authoritative whole-season membership is unavailable; persisted requested episodes alone are not completeness proof."); }
       result.membership.episodeIds = episodes.map((episode) => episode.id);
-      if (this.repository().available() && inventory.requests.length <= 20) {
+      if (inventory.requests.length <= 20) {
         result.removalSupported = true; result.executionBlockers = [];
       }
       const activeRequests = inventory.requests.filter((request) => request.withdrawnAt === null);
@@ -228,7 +227,6 @@ export class TvRetentionService {
   async evict(input: z.input<typeof tvRetentionEvictParamsSchema>, stillNeeded?: (device: string) => Promise<boolean>) {
     const params = tvRetentionEvictParamsSchema.parse(input), repository = this.repository();
     const commandHash = hash(params);
-    if (!repository.available()) return { status: "blocked" as const, evictionId: null, jobId: null, blockers: executionBlockers };
     const prior = repository.eviction(params.operationId);
     if (prior) {
       if (prior.plan.commandHash !== commandHash) throw new Error("TV eviction operation conflict");

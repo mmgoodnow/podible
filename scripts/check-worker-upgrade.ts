@@ -127,9 +127,17 @@ async function checkMixedLibrary() {
         }
         return expanded ? JSON.stringify([...JSON.parse(row),0]) : row;
       });
-      assert.deepEqual(rows(db),expected.sort(),table);
+      if (table==="tv_retention_evictions") {
+        const actual = db.query(`SELECT id,plan_json ->> '$.scope.targetId',plan_json ->> '$.commandHash',
+          plan_json,job_id,created_at,finished_at,result_json FROM retention_evictions
+          WHERE namespace IN ('tv-target','tv-season')`).values();
+        assert.deepEqual(actual.map(row=>JSON.stringify(row)).sort(),expected.sort(),table);
+      } else if (table==="retention_evictions") {
+        const actual = db.query("SELECT * FROM retention_evictions WHERE namespace NOT IN ('tv-target','tv-season')").values();
+        assert.deepEqual(actual.map(row=>JSON.stringify(row)).sort(),expected.sort(),table);
+      } else assert.deepEqual(rows(db),expected.sort(),table);
     }
-    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[36]]);
+    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[37]]);
     assert.deepEqual(db.query("SELECT request_id FROM movie_request_origins ORDER BY external_request_id").values(),[[2],[2]]);
     assert.deepEqual(db.query(`SELECT p.acquisition_id,p.release_id,t.client_id,t.native_id
       FROM lifecycle_source_pairs p JOIN lifecycle_transfers t ON t.id=p.transfer_id ORDER BY p.acquisition_id`).values(),

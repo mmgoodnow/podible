@@ -8,6 +8,7 @@ import { revision, requireCurrentInstallation } from "../src/db/lifecycle/instal
 import { PENDING_EDITION_SCORE } from "../src/library/asset-selection";
 import { assignDestination, splitDestination, type writerDestination } from "../src/db/lifecycle/writer-destinations";
 import { initializeApplication } from "../src/db";
+import { tvRetentionPlanSchema, tvSeasonKey } from "../src/media/tv-retention-types";
 
 type Writer = Parameters<typeof writerDestination>[1];
 type Destination = Parameters<typeof assignDestination>[2];
@@ -84,7 +85,7 @@ const cutoverRevision = 31;
 function installedRevision(db: Database) {
   const rows = db.query<{ revision: number }, []>("SELECT revision FROM lifecycle_installation LIMIT 2").all();
   const value = rows[0]?.revision;
-  if (rows.length !== 1 || (value !== cutoverRevision && value !== 32 && value !== 33 && value !== 34 && value !== 35 && value !== revision))
+  if (rows.length !== 1 || !value || value < cutoverRevision || value > revision || !Number.isSafeInteger(value))
     throw new Error("Unsupported lifecycle installation");
   const required = ["operation_cutover","lifecycle_requests","lifecycle_job_handoffs","book_import_outputs",
     "lifecycle_choices","lifecycle_choice_parts","lifecycle_choice_recovery"];
@@ -164,10 +165,45 @@ export function separateMovieRequests(db: Database) {
     DROP TABLE prior_movie_keys;`);
 }
 
+export function mergeEvictions(db:Database) {
+  if (!db.inTransaction) throw new Error("Cleanup conversion requires a transaction");
+  if (!db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='tv_retention_evictions'").get()) return;
+  const catalog = readFileSync(new URL("../src/db/catalog.sql",import.meta.url),"utf8");
+  const table = catalog.match(/CREATE TABLE tv_episode_absences [^;]+;/)?.[0];
+  const index = catalog.match(/CREATE UNIQUE INDEX retention_tv_job [^;]+;/)?.[0];
+  const absences = catalog.match(/CREATE INDEX tv_absences_by_eviction [^;]+;/)?.[0];
+  if (!table || !index || !absences) throw new Error("Missing cleanup schema");
+  const plans = db.query<{id:string;target_id:number;command_hash:string;plan_json:string;created_at:string},[]>(
+    "SELECT id,target_id,command_hash,plan_json,created_at FROM tv_retention_evictions").all();
+  for (const row of plans) {
+    const plan = tvRetentionPlanSchema.parse(JSON.parse(row.plan_json));
+    if (row.id!==plan.id || row.target_id!==plan.scope.targetId || row.command_hash!==plan.commandHash ||
+        row.created_at!==plan.createdAt || db.query(`SELECT 1 FROM tv_episode_absences WHERE eviction_id=?
+          AND (target_id<>? OR episode_id NOT IN (SELECT value FROM json_each(?)))`)
+          .get(row.id,row.target_id,JSON.stringify(plan.episodes.map(ep=>ep.id))))
+      throw new Error("Inconsistent TV cleanup identity");
+    const key = plan.seasonOnly ? tvSeasonKey(plan.scope) : {namespace:"tv-target",id:String(row.target_id)};
+    db.run(`INSERT INTO retention_evictions(id,namespace,resource_id,plan_json,job_id,created_at,finished_at,result_json)
+      SELECT id,?,?,plan_json,job_id,created_at,finished_at,result_json FROM tv_retention_evictions WHERE id=?`,
+      [key.namespace,key.id,row.id]);
+  }
+  db.exec(`CREATE TEMP TABLE previous_absences AS SELECT * FROM tv_episode_absences;
+    DROP TABLE tv_episode_absences;
+    ${table}
+    ${absences}
+    INSERT INTO tv_episode_absences SELECT * FROM previous_absences;
+    DROP TABLE previous_absences;
+    DROP TABLE tv_retention_evictions;
+    ${index}`);
+  if (db.query("PRAGMA foreign_key_check(tv_episode_absences)").get() ||
+      db.query("PRAGMA foreign_key_check(retention_evictions)").get()) throw new Error("Invalid cleanup references");
+}
+
 export function upgradeInstallation(db: Database) {
   db.transaction(() => {
     const prior = installedRevision(db);
     if (prior === revision) throw new Error("Already prepared");
+    mergeEvictions(db);
     separateMovieRequests(db);
     widenOrigins(db);
     if (prior < 34) {

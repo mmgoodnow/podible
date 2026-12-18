@@ -635,6 +635,8 @@
     "remaining": "Rehearse isolated conversion, restart and restore with the previous binary and its original database.",
     "checks": [
       "integration/lifecycle-startup.test.ts#first boot and offline conversion install identical application objects and job constraints",
+      "integration/tv-retention.test.ts#the shared removal journal preserves a queued season and its exact episode links",
+      "integration/tv-retention.test.ts#the shared removal journal preserves a finished season and its exact episode links",
       "integration/lifecycle-startup.test.ts#startup refuses a pre-cutover database without changing even its journal mode",
       "integration/lifecycle-startup.test.ts#offline conversion resumes a lost book add without duplicating either search"
     ],

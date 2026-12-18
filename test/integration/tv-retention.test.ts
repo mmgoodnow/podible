@@ -8,6 +8,7 @@ import path from "node:path";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { processJob } from "../../src/worker/dispatcher";
 import { observeRetentionDisk } from "../../src/media/retention-filesystem";
+import { upgradeInstallation } from "../../scripts/prepare-multipart";
 import { openDatabase } from "../../src/db";
 import { publishSharedVersion, requestSharedItem } from "../fixtures/shared-version";
 import { BooksRepo } from "../../src/repo";
@@ -160,6 +161,45 @@ test("a lost TV cleanup enqueue reply cannot spend a second volume's budget on r
   expect(f.repo.getJobStatus(parent.id)).toBe("succeeded");
   expect(reads).toBe(0);
   expect(f.repo.listJobsByType("tv_retention_cleanup")).toHaveLength(1);
+});
+
+test.each(["queued","finished"])("the shared removal journal preserves a %s season and its exact episode links", async phase => {
+  await using f = await fixture();
+  const queued = await f.queue();
+  const tick = operationDispatcher({repo:f.repo,getSettings:()=>f.repo.getSettings(),tvRetentionAdapters:f.adapters,onLog(){}});
+  if (phase==="finished") expect(await tick()).toBe(true);
+  const id = queued.evictionId!;
+  const expected = f.repo.tvRetention.eviction(id)!;
+  const links = () => f.db.query("SELECT * FROM tv_episode_absences ORDER BY episode_id").values();
+  const original = links();
+  expect(original).toHaveLength(3);
+  // Recreate the previous installation around a real, immutable plan.
+  f.db.exec(`DROP INDEX retention_tv_job;
+    CREATE TABLE tv_retention_evictions AS
+      SELECT id,plan_json ->> '$.scope.targetId' target_id,plan_json ->> '$.commandHash' command_hash,
+        plan_json,job_id,created_at,finished_at,result_json FROM retention_evictions;
+    CREATE UNIQUE INDEX prior_plan ON tv_retention_evictions(id);
+    CREATE TEMP TABLE old_links AS SELECT * FROM tv_episode_absences;
+    DROP TABLE tv_episode_absences;
+    CREATE TABLE tv_episode_absences(target_id INTEGER,episode_id INTEGER,
+      eviction_id TEXT REFERENCES tv_retention_evictions(id),PRIMARY KEY(target_id,episode_id));
+    INSERT INTO tv_episode_absences SELECT * FROM old_links;
+    DELETE FROM retention_evictions;
+    UPDATE lifecycle_installation SET revision=36;
+    UPDATE tv_retention_evictions SET command_hash='wrong'`);
+  expect(()=>upgradeInstallation(f.db)).toThrow("Inconsistent TV cleanup identity");
+  expect(links()).toEqual(original);
+  expect(f.db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[36]]);
+  f.db.run("UPDATE tv_retention_evictions SET command_hash=?",[expected.plan.commandHash]);
+  upgradeInstallation(f.db);
+  expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  expect(links()).toEqual(original);
+  expect(f.repo.tvRetention.eviction(id)).toEqual(expected);
+  expect(f.repo.retention.unfinishedOn(expected.plan.device)).toBe(phase==="queued");
+  if (phase==="queued") expect(await tick()).toBe(true);
+  expect(f.repo.getJobStatus(queued.jobId!)).toBe("succeeded");
+  expect(f.repo.retention.unfinishedOn(expected.plan.device)).toBe(false);
+  expect(await tick()).toBe(false);
 });
 
 test("whole-season audit uses exact global episode history and real independent seed bytes without writing", async () => {
@@ -656,7 +696,7 @@ for (const checkpoint of ["before-start", "file-staged", "file-unlinked"] as con
     await f.wait(queued.jobId!, "succeeded");
     const eviction = f.repo.tvRetention.eviction(queued.evictionId!)!;
     expect(eviction.result).toMatchObject({ outcome: "superseded" });
-    expect(f.repo.tvRetention.unfinishedOn(eviction.plan.device)).toBe(false);
+    expect(f.repo.retention.unfinishedOn(eviction.plan.device)).toBe(false);
     expect(f.repo.tv.activeRequestCount(f.scope.targetId)).toBe(0);
     expect(f.repo.retention.events(tvSeasonKey(f.scope)).map(event => event.action)).toEqual(["evicted", "observed"]);
     const surviving = checkpoint === "file-unlinked" ? 2 : 3;

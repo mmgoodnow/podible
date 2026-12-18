@@ -12,7 +12,7 @@ import { observeTvRetentionSeeds } from "./tv-retention-seeds";
 import { createTvRetentionPlexReader } from "./tv-retention-plex";
 import type { TvRetentionPlan } from "./tv-retention-types";
 import { TV_RETENTION_DEFAULT_HASH_BYTES, TV_RETENTION_DEFAULT_TIMEOUT_MS } from "./tv-retention-types";
-import { tvEvictionKey, type TvRetentionRepo } from "./tv-retention-repo";
+import { tvEvictionKey } from "./tv-retention-repo";
 import { tvRoots, tvViewEntries } from "../tv/publication";
 
 const plex = createTvRetentionPlexReader();
@@ -48,8 +48,7 @@ function retireView(plan: TvRetentionPlan, root: string, fence: (action: () => v
 /** Parent dispatches this job under the same global '*' resource lane as movie retention. */
 export async function runTvRetentionCleanup(ctx: WorkerContext, job: JobRow, adapters: TvRetentionAdapters = {}): Promise<"done"> {
   if (!ownsMaintenance(ctx)) throw new Error("TV retention requires durable execution");
-  const repository = adapters.repository ?? (ctx.repo as WorkerContext["repo"] & { tvRetention?: TvRetentionRepo }).tvRetention;
-  if (!repository?.available()) throw new Error("TV retention repository is not integrated");
+  const repository = adapters.repository ?? ctx.repo.tvRetention;
   const { evictionId } = z.object({ evictionId: z.string().uuid() }).strict().parse(JSON.parse(job.payload_json ?? "{}"));
   const eviction = repository.eviction(evictionId);
   if (!eviction || eviction.jobId !== job.id) throw new Error("TV eviction does not belong to this durable job");

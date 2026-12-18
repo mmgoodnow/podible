@@ -499,7 +499,7 @@ CREATE TABLE tv_entry_relations (
 CREATE TABLE tv_episode_absences (
       target_id INTEGER NOT NULL REFERENCES "tv_target_keys"(id),
       episode_id INTEGER NOT NULL REFERENCES tv_episodes(id),
-      eviction_id TEXT NOT NULL REFERENCES tv_retention_evictions(id),
+      eviction_id TEXT NOT NULL REFERENCES retention_evictions(id),
       PRIMARY KEY(target_id,episode_id)
     ) WITHOUT ROWID;
 
@@ -559,17 +559,6 @@ CREATE TABLE tv_request_origins (
   source_json TEXT NOT NULL,
   created_at TEXT NOT NULL,
   PRIMARY KEY(instance,external_request_id,entry_id)
-);
-
-CREATE TABLE tv_retention_evictions (
-  id TEXT PRIMARY KEY NOT NULL,
-  target_id INTEGER NOT NULL REFERENCES "tv_target_keys"(id),
-  command_hash TEXT NOT NULL,
-  plan_json TEXT NOT NULL,
-  job_id INTEGER NOT NULL UNIQUE REFERENCES jobs(id),
-  created_at TEXT NOT NULL,
-  finished_at TEXT,
-  result_json TEXT
 );
 
 CREATE TABLE tv_shadow_cases (
@@ -720,6 +709,7 @@ CREATE INDEX release_feed_seed_operations ON app_state(coalesce(json_extract(val
 CREATE INDEX release_inbox_feed ON release_inbox(feed_id,id);
 
 CREATE INDEX retention_evictions_job ON retention_evictions(job_id,id);
+CREATE UNIQUE INDEX retention_tv_job ON retention_evictions(job_id) WHERE namespace IN ('tv-season','tv-target');
 
 CREATE INDEX retention_evictions_resource ON retention_evictions(namespace,resource_id,finished_at);
 

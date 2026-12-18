@@ -91,14 +91,14 @@ type AuditedRemoval = Omit<RemovalOption, "device"> & {
 };
 
 export type PressureSource = {
-  pending(device: string): boolean;
   observe(): Promise<{ state: "known" | "unknown"; device: string | null; availableBytes: number | null } | null>;
   audit(device: string): Promise<AuditedRemoval[]>;
 };
 
 /** A source opts into removal only when it can audit and retire a complete
  * set. All sources sharing a volume share one budget, including pending work. */
-export async function relievePressure(sources: readonly PressureSource[], reserve: number, current: () => boolean) {
+export async function relievePressure(sources: readonly PressureSource[], reserve: number, current: () => boolean,
+  pending:(device:string)=>boolean) {
   if (!Number.isSafeInteger(reserve) || reserve <= 0) return;
   const options: (AuditedRemoval & { device: string; source: PressureSource })[] = [];
   const available = new Map<string, number>();
@@ -109,7 +109,7 @@ export async function relievePressure(sources: readonly PressureSource[], reserv
         !underPressure(disk.availableBytes, reserve)) return null;
     const { device } = disk;
     available.set(device, disk.availableBytes);
-    return sources.some(other => other.pending(device)) ? null : device;
+    return pending(device) ? null : device;
   }
   for (const source of sources) {
     const device = await pressuredDevice(source);

@@ -25,7 +25,6 @@ test("one turn only removes from the most constrained eligible device and never 
   const removed:string[] = [];
   const available = new Map([["a",30],["b",5],["c",1]]);
   const sources = Array.from(available.keys(),(device):PressureSource=>({
-    pending:()=>false,
     async observe(){return {device,state:"known",availableBytes:available.get(device)!};},
     async audit(){return [{
       key:device,eligible:device!=="c",requests:1,reclaimableBytes:1000,
@@ -33,10 +32,10 @@ test("one turn only removes from the most constrained eligible device and never 
       async commit(guard){if(await guard(device)) removed.push(device);},
     }];},
   }));
-  await relievePressure(sources,100,()=>true);
+  await relievePressure(sources,100,()=>true,()=>false);
   expect(removed).toEqual(["b"]);
   available.set("b",120);
-  await relievePressure(sources,100,()=>true);
+  await relievePressure(sources,100,()=>true,()=>false);
   expect(removed).toEqual(["b","a"]);
 });
 
@@ -46,7 +45,6 @@ test("a new removal capability competes on the same volume and must recheck it b
   const removed: string[] = [];
   let availableBytes = 0, pending = false, recoverSpace = false;
   const source = (key: string, plays: number): PressureSource => ({
-    pending: () => pending,
     async observe() { return { state: "known", device: "shared", availableBytes }; },
     async audit() {
       return [{ key, eligible: true, requests: requesterCount(claims), reclaimableBytes: 100,
@@ -60,12 +58,12 @@ test("a new removal capability competes on the same volume and must recheck it b
     },
   });
   const sources = [source("movie", 4), source("album", 1)];
-  await relievePressure(sources, 100, () => true);
+  await relievePressure(sources, 100, () => true, () => pending);
   pending = true;
-  await relievePressure(sources, 100, () => true);
+  await relievePressure(sources, 100, () => true, () => pending);
   pending = false;
   recoverSpace = true;
-  await relievePressure(sources, 100, () => true);
+  await relievePressure(sources, 100, () => true, () => pending);
   expect(removed).toEqual(["album"]);
   for (const item of tracks) expect(admitItem({ item, claims, evicted: true },
     { available: false, allowReplacement: () => true })).toBeNull();

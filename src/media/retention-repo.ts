@@ -3,6 +3,7 @@ import { latestRetentionRequest, requestReads } from "../db/lifecycle/request-re
 import { moviePublicationConflict, movieVersionsForTarget, retentionFiles, retentionMovieTarget, retentionRelations, sharedVersionFiles } from "../db/retention-relations";
 import { bookReferences } from "./file-inventory";
 import type { Database } from "bun:sqlite";
+import { EvictionJournal } from "../db/lifecycle/evictions";
 import { pendingPublications, selectMovie } from "../db/lifecycle/publications";
 import { retentionClaims } from "../db/lifecycle/retention-claims";
 import { assertRetentionIdle, pastRequestGrace } from "@podible/engine/retention";
@@ -134,20 +135,16 @@ export class RetentionRepo implements TransactionalRepository {
   }
 
   unfinishedOn(device: string) {
-    return !!this.db.query(`SELECT 1 FROM retention_evictions
-      WHERE finished_at IS NULL AND json_extract(plan_json, '$.device')=? LIMIT 1`).get(device);
+    return new EvictionJournal(this.db).pending(device);
   }
 
   eviction(id: string): RetentionEviction | null {
-    const row = this.db.query("SELECT * FROM retention_evictions WHERE id=?").get(id) as {
-      id: string; plan_json: string; job_id: number; finished_at: string | null; result_json: string | null;
-    } | null;
-    return row ? { id: row.id, jobId: row.job_id, plan: retentionEvictionPlanSchema.parse(JSON.parse(row.plan_json)),
-      finishedAt: row.finished_at, result: row.result_json === null ? null : JSON.parse(row.result_json) } : null;
+    return new EvictionJournal(this.db).read(id,retentionEvictionPlanSchema,
+      plan => ({namespace:"movie-target",id:String(plan.targetId)}));
   }
 
   evictions(jobId: number): RetentionEviction[] {
-    return (this.db.query("SELECT id FROM retention_evictions WHERE job_id=? ORDER BY created_at,id").all(jobId) as { id: string }[])
+    return (this.db.query("SELECT id FROM retention_evictions WHERE namespace='movie-target' AND job_id=? ORDER BY created_at,id").all(jobId) as { id: string }[])
       .map((row) => this.eviction(row.id)!);
   }
 
@@ -214,8 +211,7 @@ export class RetentionRepo implements TransactionalRepository {
       selectMovie(this.db, plan.targetId, null, plan.expectedTargetRevision);
       const jobId = enqueue(plan.id);
       if (!Number.isSafeInteger(jobId) || jobId < 1) throw new Error("Invalid eviction job identity");
-      this.db.query(`INSERT INTO retention_evictions(id,namespace,resource_id,plan_json,job_id,created_at)
-        VALUES(?,'movie-target',?,?,?,?)`).run(plan.id, String(plan.targetId), JSON.stringify(plan), jobId, plan.createdAt);
+      new EvictionJournal(this.db).reserve(key,plan,jobId);
       return this.eviction(plan.id)!;
     });
   }
@@ -255,8 +251,7 @@ export class RetentionRepo implements TransactionalRepository {
       this.observe({ namespace: "movie-target", id: String(eviction.plan.targetId) }, {
         expectedRevision: eviction.plan.intentRevision, reason: "Canonical movie objects and owned presentation verified absent; seed store retained", actualPresence: "missing",
       });
-      this.db.query("UPDATE retention_evictions SET finished_at=?,result_json=? WHERE id=? AND finished_at IS NULL")
-        .run(new Date().toISOString(), JSON.stringify(result), id);
+      new EvictionJournal(this.db).finish(id,result);
       return this.eviction(id)!;
     });
   }
@@ -287,9 +282,8 @@ export class RetentionRepo implements TransactionalRepository {
         this.observe(key, { expectedRevision: current.revision, actualPresence: available ? "present" : "missing",
           reason: "Newer explicit request superseded eviction; canonical availability revalidated without changing desired presence" });
       }
-      this.db.query("UPDATE retention_evictions SET finished_at=?,result_json=? WHERE id=? AND finished_at IS NULL")
-        .run(new Date().toISOString(), JSON.stringify({ outcome: "superseded", ...evidence, selectionRestored,
-          reason: "Preserved newer present intent; restored proven staging bytes where available, absent identities retained for recovery" }), id);
+      new EvictionJournal(this.db).finish(id,{ outcome: "superseded", ...evidence, selectionRestored,
+        reason: "Preserved newer present intent; restored proven staging bytes where available, absent identities retained for recovery" });
       return this.eviction(id)!;
     });
   }

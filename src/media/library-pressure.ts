@@ -18,7 +18,6 @@ function seasons(ctx: WorkerContext): PressureSource {
   const { repo, tvRetentionAdapters: adapters = {} } = ctx;
   const service = new TvRetentionService(repo, adapters);
   return {
-    pending: device => repo.tvRetention.unfinishedOn(device),
     async observe() {
       const tv = repo.readSettings()?.tv;
       if (!tv?.managedRoot || !tv.plexViewPath || !tv.plexSectionId || !repo.tv.hasTargets() ||
@@ -57,7 +56,6 @@ function seasons(ctx: WorkerContext): PressureSource {
 function films(ctx: WorkerContext, adapters: RetentionAdapters, remove: RemoveMovie): PressureSource {
   const { repo } = ctx;
   return {
-    pending: device => repo.retention.unfinishedOn(device),
     async observe() {
       const movies = repo.readSettings()?.movies;
       if (!movies?.managedRoot || !movies.plexViewPath || !repo.movies.hasTargets()) return null;
@@ -92,5 +90,5 @@ export async function runLibraryPressure(ctx: WorkerContext, movies: RetentionAd
   await relievePressure([seasons(ctx), films(ctx, movies, removeMovie)], settings.retention.minimumFreeBytes, () => {
     assertWorkerActive(ctx);
     return JSON.stringify(ctx.repo.readSettings()) === snapshot;
-  });
+  },device => ctx.repo.retention.unfinishedOn(device));
 }
