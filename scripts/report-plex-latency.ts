@@ -1,5 +1,4 @@
 import { snapshotVideo } from "./snapshot-video";
-import { torrentSql } from "../src/db/lifecycle/transfers";
 import { versionHistory } from "../src/db/lifecycle/video-versions";
 import { Database, constants } from "bun:sqlite";
 import { pathToFileURL } from "node:url";
@@ -77,19 +76,24 @@ function readTimeline(job: number, complete: number, ready: number) {
 
 const report = db.transaction(() => (["movie", "tv"] as const).map(media => {
   const { attempts, transfers, shared } = snapshotVideo(db,media);
-  const torrents = shared ? torrentSql().keys : "media_torrents";
   // Immutable snapshots may predate the writable installation revision.
+  const revision = shared ? db.query<{revision:number},[]>("SELECT revision FROM lifecycle_installation").get()!.revision : 0;
+  const attachment = revision >= 9
+    ? "JOIN lifecycle_acquisition_transfers d ON d.acquisition_id=origin.acquisition_id AND d.transfer_id=origin.transfer_id"
+    : `JOIN ${transfers} d ON d.acquisition_id=a.id AND d.torrent_id=t.id`;
   const { keys, source } = shared ? {
     keys: `${media}_version_keys`,
     source: `JOIN lifecycle_version_transfers origin
         ON origin.version_id=?1||':'||v.id AND origin.acquisition_id=?1||':'||a.id
         AND NOT EXISTS (SELECT 1 FROM lifecycle_origin_holds hold WHERE hold.version_id=origin.version_id)
-      JOIN ${torrents} t ON t.transfer_id=origin.transfer_id`,
+      ${revision >= 45
+        ? "JOIN lifecycle_transfers t ON t.id=origin.transfer_id AND t.registration_id IS NOT NULL"
+        : "JOIN torrent_keys t ON t.transfer_id=origin.transfer_id"}`,
   } : {
     keys: `${media}_versions`,
     source: media === "movie" ? `JOIN app_state pin ON pin.key='release-health:movie-version-source:'||v.id
-      JOIN ${torrents} t ON t.id=json_extract(pin.value_json,'$.id')`
-      : `JOIN ${torrents} t ON t.client_id=json_extract(v.facts_json,'$.source.ref.clientId')
+      JOIN media_torrents t ON t.id=json_extract(pin.value_json,'$.id')`
+      : `JOIN media_torrents t ON t.client_id=json_extract(v.facts_json,'$.source.ref.clientId')
         AND t.native_id=json_extract(v.facts_json,'$.source.ref.nativeId')`,
   };
   const prefix = media === "movie" ? "published:" : "tv-published:";
@@ -108,7 +112,7 @@ const report = db.transaction(() => (["movie", "tv"] as const).map(media => {
     JOIN acquisition_latency_receipts r ON r.media=?1 AND r.acquisition_id=a.id
     JOIN ${media}_events ready ON ready.event_key=?2||a.target_id||':'||v.id AND ready.stage='available'
     ${source}
-    JOIN ${transfers} d ON d.acquisition_id=a.id AND d.torrent_id=t.id
+    ${attachment}
     WHERE (?3 IS NULL OR ready.created_at>=?3)
     ORDER BY ready.created_at DESC,ready.id DESC LIMIT ?4
   `).all(media, prefix, since === null ? null : new Date(since).toISOString(), limit * 10);

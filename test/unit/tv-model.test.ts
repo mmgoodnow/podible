@@ -371,7 +371,7 @@ test("TV torrent bindings share the neutral client table and preserve immutable 
     ctx.repo.observeDownload(id, snapshot);
     expect(JSON.parse(ctx.repo.torrent(ref.clientId, ref.nativeId)!.observation_json!)).toEqual(snapshot);
     expect(ctx.repo.downloads(request.targetId)).toHaveLength(1);
-    expect(ctx.db.query("SELECT COUNT(*) AS n FROM torrent_keys").get()).toEqual({ n: 1 });
+    expect(ctx.db.query("SELECT COUNT(*) AS n FROM lifecycle_transfers WHERE registration_id IS NOT NULL").get()).toEqual({ n: 1 });
     expect(ctx.db.query("SELECT COUNT(*) AS n FROM lifecycle_acquisition_transfers").get()).toEqual({ n: 1 });
   } finally { ctx.db.close(); }
 });

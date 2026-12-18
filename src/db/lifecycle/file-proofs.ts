@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { InventoryStore } from "@podible/lifecycle/store";
 
-import { torrentSql } from "./transfers";
+import { torrentRecords } from "./transfers";
 
 export const tvIdentity = `json_type(v.facts_json,'$.source.ref.clientId')='text' AND v.facts_json ->> '$.source.ref.clientId'=t.client_id
       AND json_type(v.facts_json,'$.source.ref.nativeId')='text' AND v.facts_json ->> '$.source.ref.nativeId'=t.native_id
@@ -33,9 +33,8 @@ export function bindBookSources(db: Database, scope: {version:string} | {acquisi
     FROM lifecycle_file_sources s JOIN manifestation_keys v ON v.version_id=s.version_id
     JOIN book_offers b ON 'book:' || b.id=+s.acquisition_id AND b.book_id=v.book_id AND b.media_type=v.kind
     JOIN lifecycle_acquisition_transfers d ON d.acquisition_id=s.acquisition_id
-    JOIN torrent_keys k ON k.transfer_id=d.transfer_id
-    JOIN lifecycle_transfer_custody owner ON owner.transfer_id=k.transfer_id AND owner.work_id='book:' || b.book_id
-    JOIN lifecycle_transfers t ON t.id=d.transfer_id AND t.native_id=lower(b.info_hash)
+    JOIN lifecycle_transfer_custody owner ON owner.transfer_id=d.transfer_id AND owner.work_id='book:' || b.book_id
+    JOIN lifecycle_transfers t ON t.id=d.transfer_id AND t.registration_id IS NOT NULL AND t.native_id=lower(b.info_hash)
     WHERE ${"version" in scope ? "s.version_id" : "s.acquisition_id"}=?`).all("version" in scope ? scope.version : scope.acquisition);
   for (const row of sources)
     inventory.source(row.version_id,row.acquisition_id,row.transfer_id,row.acquisition_id);
@@ -52,7 +51,7 @@ export function bindTvSource(db: Database, id: number, attempt: number, facts: s
       'torrent:' || t.id AS transfer,'offer:' || coalesce(v.facts_json ->> '$.source.offerKey',t.offer_key) AS release,
       EXISTS (SELECT 1 FROM lifecycle_acquisition_transfers d
         WHERE d.acquisition_id=?2 AND d.transfer_id='torrent:' || t.id) AS bound
-    FROM v LEFT JOIN ${torrentSql().records} t ON ${tvIdentity}`).get(facts,acquisition)!;
+    FROM v LEFT JOIN ${torrentRecords} t ON ${tvIdentity}`).get(facts,acquisition)!;
   if (row.bound && row.transfer && row.release) {
     inventory.pair(acquisition,row.transfer,row.release);
     inventory.source(version,acquisition,row.transfer,row.release);

@@ -69,7 +69,7 @@ test("book facade writes only the common identity and association, preserving pi
     expect(f.repo.bookTorrents.reserve(f.reserve)).toEqual({ ...binding, releaseIds: [f.release.id] });
     expect(() => f.repo.bookTorrents.reserve({ ...f.reserve, rootPath: "/replacement" })).toThrow("root_path");
     expect(() => f.repo.bookTorrents.reserve({ ...f.reserve, rootToken: randomUUID() })).toThrow("root_token");
-    expect(f.db.query("SELECT COUNT(*) AS n FROM torrent_keys").get()).toEqual({ n: 1 });
+    expect(f.db.query("SELECT COUNT(*) AS n FROM lifecycle_transfers WHERE registration_id IS NOT NULL").get()).toEqual({ n: 1 });
     expect(f.db.query("SELECT work_id FROM lifecycle_transfer_custody").values()).toEqual([["book:" + f.book.id]]);
     f.repo.catalog.deleteBook(f.book.id);
     expect(f.repo.bookTorrents.get(hash)).toEqual({ ...binding, releaseIds: [] });
@@ -95,7 +95,7 @@ test("all domain writers share ownership checks and keep conflicting acquisition
     expect(() => f.repo.tv.bindDownload(acq.tv.id,ref,location,"offer")).toThrow("ownership_tag");
     expect(() => f.repo.movies.bindDownload(999,ref,location,"offer")).toThrow("Unknown movie acquisition");
     expect(() => f.repo.tv.bindDownload(999,ref,location,"offer")).toThrow("Unknown TV acquisition");
-    expect(f.db.query("SELECT COUNT(*) AS n FROM torrent_keys").get()).toEqual({ n: 2 });
+    expect(f.db.query("SELECT COUNT(*) AS n FROM lifecycle_transfers WHERE registration_id IS NOT NULL").get()).toEqual({ n: 2 });
   } finally { f.db.close(); }
 });
 
@@ -132,7 +132,7 @@ test("retired tombstones and execution fencing protect every shared/domain bindi
     const fenced = f.repo.forExecution(() => { throw new Error("stale execution"); });
     expect(() => fenced.bookTorrents.reserve({ ...f.reserve, infoHash: "b".repeat(40) })).toThrow("stale execution");
     expect(() => fenced.movies.bindDownload(acq.movie.id,{ clientId, nativeId: "b".repeat(40) },{ rootId: "movies", relativePath: hash },"offer")).toThrow("stale execution");
-    expect(f.db.query("SELECT COUNT(*) AS n FROM torrent_keys").get()).toEqual({ n: 0 });
+    expect(f.db.query("SELECT COUNT(*) AS n FROM lifecycle_transfers WHERE registration_id IS NOT NULL").get()).toEqual({ n: 0 });
     expect(f.db.query("SELECT COUNT(*) AS n FROM lifecycle_transfer_custody").get()).toEqual({ n: 0 });
   } finally { f.db.close(); }
 });
@@ -147,6 +147,6 @@ test("common identity is client-scoped; ambiguous hash-only book associations fa
     f.db.query("INSERT INTO lifecycle_transfer_custody(transfer_id,work_id,created_at) VALUES('torrent:'||?,'book:'||?,?)")
       .run(other.id,f.book.id,new Date().toISOString());
     expect(() => f.repo.bookTorrents.get(hash)).toThrow("ambiguous client");
-    expect(f.db.query("SELECT COUNT(*) AS n FROM torrent_keys").get()).toEqual({ n: 2 });
+    expect(f.db.query("SELECT COUNT(*) AS n FROM lifecycle_transfers WHERE registration_id IS NOT NULL").get()).toEqual({ n: 2 });
   } finally { f.db.close(); }
 });

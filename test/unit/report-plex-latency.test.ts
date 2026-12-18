@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { revision } from "../../src/db/lifecycle/installation";
 
-test.each(["legacy","revision 8","current"])("the read-only Plex timing report requires a completed download and its exact publication (%s)", layout => {
+test.each(["legacy","revision 8","revision 44","current"])("the read-only Plex timing report requires a completed download and its exact publication (%s)", layout => {
   const dir = mkdtempSync(path.join(tmpdir(), "plex-latency-report-"));
   const filename = path.join(dir, "podible.sqlite");
   const execution = path.join(dir, "execution.sqlite");
@@ -46,15 +46,18 @@ test.each(["legacy","revision 8","current"])("the read-only Plex timing report r
       fixture("movie", 3, 1, 19); // Reused bytes.
       fixture("movie", 4, 4, 20); // Publishing attempt is ambiguous.
       fixture("tv", 5, 4, 21, false); // No recorded acquisition sample.
+      if (layout === "current") fixture("movie", 6, 4, 22); // Transfer without a registration.
       if (layout !== "legacy") {
         db.exec(`CREATE TABLE lifecycle_installation(revision INTEGER);
-          INSERT INTO lifecycle_installation VALUES(${layout === "revision 8" ? 8 : revision});
+          INSERT INTO lifecycle_installation VALUES(${layout === "current" ? revision : Number(layout.split(" ")[1])});
           CREATE TABLE lifecycle_requests(id TEXT);
           CREATE TABLE lifecycle_versions(id TEXT, acquisition_id TEXT, created_at);
           CREATE TABLE lifecycle_acquisitions(id TEXT, reason, created_at, finished_at, decision_json TEXT);
           CREATE TABLE lifecycle_acquisition_transfers(acquisition_id TEXT, transfer_id TEXT);
           CREATE TABLE jobs(id, acquisition_id TEXT);
-          CREATE TABLE torrent_keys AS SELECT id,'torrent:'||id AS transfer_id,observation_json FROM media_torrents;
+          ${layout === "current"
+            ? "CREATE TABLE lifecycle_transfers AS SELECT 'torrent:'||id AS id,nullif(id,6) AS registration_id,observation_json FROM media_torrents"
+            : "CREATE TABLE torrent_keys AS SELECT id,'torrent:'||id AS transfer_id,observation_json FROM media_torrents"};
           DROP TABLE media_torrents;
           CREATE TABLE lifecycle_version_transfers(version_id,acquisition_id,transfer_id);
           CREATE TABLE lifecycle_origin_holds(version_id);

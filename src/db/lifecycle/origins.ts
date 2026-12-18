@@ -6,13 +6,12 @@ import type { TorrentRecord } from "../../media/torrent-records-schema";
 // not necessarily the one that supplied this version.
 function videoSources(origins:string) {
   return `(
-  SELECT o.*,k.id,k.location_json,
-    substr(o.release_id,length('offer:')+1) AS offer_key,k.observation_json,
+  SELECT o.*,t.registration_id AS id,t.location_json,
+    substr(o.release_id,length('offer:')+1) AS offer_key,t.observation_json,
     t.backend,t.root_path,t.root_token,t.ownership_tag,t.stewardship_binding_json
   FROM (${origins}) o
-  JOIN torrent_keys k ON k.transfer_id=o.transfer_id
   JOIN lifecycle_transfers t ON t.id=o.transfer_id
-  WHERE o.release_id GLOB 'offer:?*'
+  WHERE t.registration_id IS NOT NULL AND o.release_id GLOB 'offer:?*'
 )`;
 }
 
@@ -27,7 +26,7 @@ export const originColumns = `o.id,o.client_id,o.native_id,o.location_json,o.off
 // authorize replacement, retirement, or control of a registration.
 export function defectCandidates(db: Database, scope: { fileId: string } | { versionId: string }) {
   return db.query<{ key: string; infoHash: string; heldHash: string | null }, [string]>(`
-    SELECT DISTINCT coalesce(substr(r.release_id,length('offer:')+1),k.offer_key,'') AS key,
+    SELECT DISTINCT coalesce(substr(r.release_id,length('offer:')+1),t.offer_key,'') AS key,
       coalesce(t.native_id,'') AS infoHash,h.native_id AS heldHash
     FROM lifecycle_versions v
     LEFT JOIN lifecycle_version_files f ON f.version_id=v.id
@@ -40,7 +39,6 @@ export function defectCandidates(db: Database, scope: { fileId: string } | { ver
     LEFT JOIN lifecycle_acquisition_transfers a ON a.acquisition_id=coalesce(s.acquisition_id,v.acquisition_id)
       AND (o.transfer_id IS NULL OR a.transfer_id=o.transfer_id)
     LEFT JOIN lifecycle_transfers t ON t.id=a.transfer_id
-    LEFT JOIN torrent_keys k ON k.transfer_id=a.transfer_id
     WHERE ${"fileId" in scope ? "f.file_id" : "v.id"}=?`).all("fileId" in scope ? scope.fileId : scope.versionId);
 }
 

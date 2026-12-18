@@ -94,7 +94,7 @@ test("a second TV offer for the same registration retains its own source and los
   const first = f.adopt(0, "first");
   const second = f.adopt(1, "second");
   expect(second.torrentId).toBe(first.torrentId);
-  expect(db.query("SELECT offer_key FROM torrent_keys").values()).toEqual([["first"]]);
+  expect(db.query("SELECT offer_key FROM lifecycle_transfers WHERE registration_id IS NOT NULL").values()).toEqual([["first"]]);
   expect(db.query("SELECT * FROM lifecycle_origin_holds").all()).toEqual([]);
   expect(f.repo.tv.versionSources(f.targetId).map(row => row.downloads.map(d => d.offer_key)))
     .toEqual([["second"], ["first"]]);

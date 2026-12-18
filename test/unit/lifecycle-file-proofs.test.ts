@@ -80,7 +80,7 @@ test("the movie import pins the selected offer even when the registration starte
   })();
   expect(repo.versionSources(5)).toMatchObject([{id:1,offerKey:"second"}]);
   expect(fileOrigins(db,["film"])).toMatchObject([{id:1,offer_key:"second"}]);
-  expect(db.query("SELECT offer_key FROM torrent_keys WHERE id=1").values()).toEqual([["key"]]);
+  expect(db.query("SELECT offer_key FROM lifecycle_transfers WHERE registration_id=1").values()).toEqual([["key"]]);
 });
 
 test("late binding uses the exact converted claim, never a mutable movie receipt", () => {

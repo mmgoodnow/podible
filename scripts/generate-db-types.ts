@@ -36,7 +36,7 @@ const views = new Set([
 ]);
 const identities = new Set([
   "asset_file_keys.inventory_id", "managed_content_file_keys.inventory_id", "manifestation_keys.version_id",
-  "movie_target_keys.scope", "movie_version_keys.version_id", "torrent_keys.transfer_id",
+  "movie_target_keys.scope", "movie_version_keys.version_id",
   "tv_target_keys.scope", "tv_version_keys.version_id",
 ]);
 

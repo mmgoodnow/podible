@@ -400,11 +400,6 @@ CREATE TABLE torrent_cache (
   updated_at TEXT NOT NULL
 );
 
-CREATE TABLE "torrent_keys" (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      transfer_id TEXT AS ('torrent:' || id) UNIQUE REFERENCES lifecycle_transfers(id) DEFERRABLE INITIALLY DEFERRED,
-      location_json TEXT NOT NULL, offer_key TEXT NOT NULL, observation_json TEXT);
-
 CREATE TABLE transfer_metric_records (
   torrent_id INTEGER PRIMARY KEY, binding_digest TEXT NOT NULL,
   observed_at TEXT NOT NULL, snapshot_json TEXT NOT NULL
@@ -422,14 +417,14 @@ CREATE TABLE transfer_tracker_mappings (
 );
 
 CREATE TABLE tv_acquisition_pack_evidence (
-      torrent_id INTEGER PRIMARY KEY REFERENCES "torrent_keys"(id),
+      torrent_id INTEGER PRIMARY KEY REFERENCES lifecycle_transfers(registration_id),
       source_json TEXT NOT NULL
     );
 
 CREATE TABLE tv_acquisition_rejections (
       acquisition_id INTEGER NOT NULL REFERENCES "tv_attempt_keys"(id),
       attempt_key TEXT NOT NULL,
-      torrent_id INTEGER NOT NULL REFERENCES "torrent_keys"(id),
+      torrent_id INTEGER NOT NULL REFERENCES lifecycle_transfers(registration_id),
       offer_key TEXT NOT NULL,
       episode_ids_json TEXT NOT NULL,
       PRIMARY KEY(acquisition_id,attempt_key)

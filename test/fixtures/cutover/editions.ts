@@ -53,7 +53,6 @@ export function hidePendingEditions(db:Database) {
       AND j.acquisition_id='book:' || b.id
     LEFT JOIN lifecycle_acquisition_transfers x ON x.acquisition_id=j.acquisition_id
     LEFT JOIN lifecycle_transfers t ON t.id=x.transfer_id
-    LEFT JOIN torrent_keys k ON k.transfer_id=t.id
     LEFT JOIN app_state marker ON marker.key='canonical-book-download:' || t.client_id || ':' || t.native_id
     WHERE plan.key='book-quality-repair:' || m.id AND m.preferred_score=?
       AND CASE WHEN json_valid(plan.value_json) AND json_valid(j.payload_json) THEN
@@ -63,8 +62,8 @@ export function hidePendingEditions(db:Database) {
       AND CASE WHEN x.transfer_id IS NULL THEN
         NOT EXISTS (SELECT 1 FROM lifecycle_transfers WHERE native_id=b.info_hash)
       ELSE t.native_id=b.info_hash AND t.client_id<>'' AND (
-        CASE WHEN json_valid(k.observation_json) THEN k.observation_json ->> '$.ref.clientId'=t.client_id
-          AND k.observation_json ->> '$.ref.nativeId'=t.native_id END
+        CASE WHEN json_valid(t.observation_json) THEN t.observation_json ->> '$.ref.clientId'=t.client_id
+          AND t.observation_json ->> '$.ref.nativeId'=t.native_id END
         OR CASE WHEN json_valid(marker.value_json) THEN marker.value_json ->> '$.rootToken'=t.root_token END
       ) END`,[PENDING_EDITION_SCORE]);
 }

@@ -1,3 +1,4 @@
+import { migrateRegistrations } from "../../../src/db/lifecycle/installation";
 import { importCatalog, migrateBookAttempts, migrateVideoVersions } from "./catalog";
 import { migrateBookVersions, hidePendingEditions, importBookOutputs } from "./editions";
 import { migrateVideoAttemptKeys } from "./jobs";
@@ -17,7 +18,7 @@ import { importRecovery } from "./import-recovery";
 import { bindActivePublishers, preparePublications } from "./publishers";
 import { pendingPublications } from "../../../src/db/lifecycle/publications";
 import { publicationSql } from "../../../src/db/lifecycle/publication-reads";
-import { torrentSql } from "../../../src/db/lifecycle/transfers";
+import { torrentRecords } from "../../../src/db/lifecycle/transfers";
 import { bookReleaseRows } from "../../../src/db/lifecycle/book-attempts";
 import { dbSql } from "../../../src/db/typed";
 import { markInstalled } from "../../../src/db/lifecycle/installation";
@@ -112,6 +113,7 @@ export function convertApplication(db: Database) {
     migrateVideoVersions(db);
     migrateBindings(db);
     InventoryStore.migrateCustody(db);
+    migrateRegistrations(db);
     mergeEvictions(db);
     migrateEvictions(db);
     markInstalled(db);
@@ -126,7 +128,7 @@ export function convertApplication(db: Database) {
     const offers = dbSql.selectFrom(bookReleaseRows(db)).selectAll().compile();
     if (offers.parameters.length) throw new Error("Conversion requires a complete book release inventory");
     const replacements = new Map<string,string>([
-      ["media_torrents", torrentSql().records],
+      ["media_torrents", torrentRecords],
       ["movie_targets",selections.movies], ["tv_targets",selections.tv], ["tv_active_episodes",selections.episodes],
       ["releases",`(${offers.sql})`],
       ["managed_content_files",`(SELECT k.id,f.path AS relative_path,f.size_bytes,k.probe_json,k.created_at

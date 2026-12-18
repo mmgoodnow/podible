@@ -458,6 +458,10 @@ export interface DB {
     "created_at": string;
   };
 
+  "lifecycle_transfer_sequence": {
+    "issued": number;
+  };
+
   "lifecycle_transfers": {
     "id": string;
     "client_id": string;
@@ -469,6 +473,10 @@ export interface DB {
     "ownership_tag": string | null;
     "stewardship_binding_json": string | null;
     "layout_json": string | null;
+    "location_json": string | null;
+    "offer_key": string | null;
+    "observation_json": string | null;
+    "registration_id": number | null;
   };
 
   "lifecycle_tv_items": {
@@ -776,14 +784,6 @@ export interface DB {
     "torrent_bytes": Uint8Array;
     "created_at": string;
     "updated_at": string;
-  };
-
-  "torrent_keys": {
-    "id": Generated<number>;
-    "transfer_id": GeneratedAlways<string | null>;
-    "location_json": string;
-    "offer_key": string;
-    "observation_json": string | null;
   };
 
   "transfer_metric_records": {

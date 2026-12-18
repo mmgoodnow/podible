@@ -265,7 +265,7 @@ test("one show exposes exact Plex coverage and safe cross-seeds, not another vie
     seedTvCrossSeed(s.repo, request.targetId, "Legacy Fixture S02", [], generation + "/data");
     const removed = seedTvCrossSeed(s.repo, request.targetId, "Removed Fixture S02", [files[0]!.id]);
     s.db.run("DELETE FROM lifecycle_seed_files WHERE transfer_id=?", ["torrent:" + removed.torrentId]);
-    s.db.query("DELETE FROM torrent_keys WHERE id=?").run(removed.torrentId);
+    s.db.query("DELETE FROM lifecycle_transfers WHERE registration_id=?").run(removed.torrentId);
     expect((await show()).crossSeeds.find(seed => seed.title === "Legacy Fixture S02")?.episodeIds).toEqual([]);
     const [candidate, ...rest] = s.repo.crossSeed.tvLayoutCoverageCandidates("", 10);
     expect(rest).toEqual([]);

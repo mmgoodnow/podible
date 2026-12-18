@@ -417,7 +417,7 @@ test("unregistered tracker telemetry is not a confirmed nuke or an equal-tier pu
   const s = await setup();
   try {
     const old = await s.initial();
-    s.db.query("UPDATE torrent_keys SET observation_json=? WHERE id=?")
+    s.db.query("UPDATE lifecycle_transfers SET observation_json=? WHERE registration_id=?")
       .run(JSON.stringify({ state: "seeding", message: "Unregistered torrent" }), old.source.id);
     expect(s.repo.releaseHealth.currentMovieNuke(s.request.targetId)).toBeNull();
     expect(s.repo.releaseHealth.isOfferBlocked(old.offer)).toBe(false);

@@ -2,7 +2,7 @@ import { assertPublicationLinks, checkSharedLinks, publicationSql, publishedItem
 import { videoMembers, videoFiles, verifyRecordedVersion } from "../db/lifecycle/video-members";
 import { claimColumns, requestReads } from "../db/lifecycle/request-reads";
 import { canInterruptDownload, sharedVideoTransfers } from "../db/lifecycle/transfer-links";
-import { torrentSql } from "../db/lifecycle/transfers";
+import { torrentRecords } from "../db/lifecycle/transfers";
 import { requests } from "../db/lifecycle/demand";
 import { versionDownloads } from "../db/lifecycle/origins";
 import { pendingPublications, publicationScope, selectMovie, stagePublication, clearPublication, publicationOwner, publicationRecovery, type PendingPublication } from "../db/lifecycle/publications";
@@ -269,10 +269,9 @@ export class MovieRepo {
     return canInterruptDownload(this.db, "movie", torrentId, acquisitionId);
   }
   downloads(targetId: number, acquisitionId?: number) {
-    const { records } = torrentSql();
     return this.db
       .query(
-        `SELECT t.* FROM ${records} t JOIN ${sharedVideoTransfers("movie")} d ON d.torrent_id=t.id
+        `SELECT t.* FROM ${torrentRecords} t JOIN ${sharedVideoTransfers("movie")} d ON d.torrent_id=t.id
       WHERE d.target_id=? ${acquisitionId === undefined ? "" : "AND d.acquisition_id=?"}
       ORDER BY d.acquisition_id DESC,t.id DESC`,
       )

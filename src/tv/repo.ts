@@ -1,7 +1,7 @@
 import { assertPublicationLinks, checkSharedLinks, publicationSql, publishedItems } from "../db/lifecycle/publication-reads";
 import { videoFileMembers, videoMembership, videoMembers, videoFiles, verifyRecordedVersion } from "../db/lifecycle/video-members";
 import { canInterruptDownload, sharedVideoTransfers } from "../db/lifecycle/transfer-links";
-import { torrentSql } from "../db/lifecycle/transfers";
+import { torrentRecords } from "../db/lifecycle/transfers";
 import { claimManagedFile } from "../media/file-inventory";
 import { claimColumns, requestReads } from "../db/lifecycle/request-reads";
 import type { RequestClaim } from "@podible/engine/demand";
@@ -376,14 +376,12 @@ export class TvRepo {
   }
 
   downloads(targetId: number) {
-    const { records } = torrentSql();
-    return this.db.query(`SELECT t.* FROM ${records} t JOIN ${sharedVideoTransfers("tv")} d ON d.torrent_id=t.id
+    return this.db.query(`SELECT t.* FROM ${torrentRecords} t JOIN ${sharedVideoTransfers("tv")} d ON d.torrent_id=t.id
       WHERE d.target_id=? ORDER BY d.acquisition_id DESC,t.id DESC`).all(targetId) as TorrentRecord[];
   }
 
   acquisitionDownloads(acquisitionId: number) {
-    const { records } = torrentSql();
-    return this.db.query(`SELECT t.* FROM ${records} t JOIN ${sharedVideoTransfers("tv")} d ON d.torrent_id=t.id
+    return this.db.query(`SELECT t.* FROM ${torrentRecords} t JOIN ${sharedVideoTransfers("tv")} d ON d.torrent_id=t.id
       WHERE d.acquisition_id=? ORDER BY t.id`).all(acquisitionId) as TorrentRecord[];
   }
 
@@ -392,16 +390,15 @@ export class TvRepo {
   }
 
   downloadBindings(acquisitionIds: number[]) {
-    const { records } = torrentSql();
     return this.db.query<{ acquisitionId: number; torrentId: number; observation: string | null;
       client_id: string; native_id: string; location_json: string }, [string]>(`
-      SELECT d.acquisition_id AS acquisitionId,t.id AS torrentId,t.observation_json AS observation,
+      SELECT d.acquisition_id AS acquisitionId,t.registration_id AS torrentId,t.observation_json AS observation,
         t.client_id,t.native_id,t.location_json
       FROM json_each(?) ids JOIN ${sharedVideoTransfers("tv")} d ON d.acquisition_id=ids.value
-      JOIN ${records} t ON t.id=d.torrent_id
+      JOIN lifecycle_transfers t ON t.registration_id=d.torrent_id
       WHERE t.ownership_tag='Podible TV'
       AND NOT EXISTS (SELECT 1 FROM tv_acquisition_rejections r
-        WHERE r.acquisition_id=d.acquisition_id AND r.torrent_id=t.id)
+        WHERE r.acquisition_id=d.acquisition_id AND r.torrent_id=t.registration_id)
     `).all(JSON.stringify(acquisitionIds));
   }
 
@@ -415,12 +412,11 @@ export class TvRepo {
     return canInterruptDownload(this.db, "tv", torrentId, acquisitionId);
   }
   siblingPackEvidence(targetId: number, acquisitionId: number) {
-    const { records } = torrentSql();
     return this.db.query<{ torrent_id: number; source_json: string; job_ids_json: string }, [number, number]>(`
       SELECT e.torrent_id,e.source_json,json_group_array(DISTINCT a.job_id) AS job_ids_json
       FROM ${sharedVideoHistory("tv")} a JOIN ${sharedVideoTransfers("tv")} d ON d.acquisition_id=a.id
       JOIN tv_acquisition_pack_evidence e ON e.torrent_id=d.torrent_id
-      JOIN ${records} t ON t.id=d.torrent_id AND t.ownership_tag='Podible TV'
+      JOIN lifecycle_transfers t ON t.registration_id=d.torrent_id AND t.ownership_tag='Podible TV'
       WHERE a.target_id=? AND a.id<>? AND a.finished_at IS NULL AND a.job_id IS NOT NULL
         AND NOT EXISTS (SELECT 1 FROM job_commands c JOIN jobs j ON j.id=c.job_id AND j.execution_generation=c.generation
           WHERE c.job_id=a.job_id AND c.kind='cancel')
@@ -439,10 +435,9 @@ export class TvRepo {
   episodeRejections(targetId: number, episodeIds: number[]) {
     if (!episodeIds.length) return [];
 
-    const identity = "lifecycle_transfers t ON t.id='torrent:' || r.torrent_id";
     return this.db.query<{ offer_key: string; native_id: string }, [number, string]>(`SELECT DISTINCT r.offer_key,t.native_id
       FROM tv_attempt_keys a JOIN tv_acquisition_rejections r ON r.acquisition_id=a.id
-      JOIN ${identity} WHERE a.target_id=?
+      JOIN lifecycle_transfers t ON t.registration_id=r.torrent_id WHERE a.target_id=?
       AND NOT EXISTS (SELECT 1 FROM json_each(?) wanted
         WHERE wanted.value NOT IN (SELECT value FROM json_each(r.episode_ids_json)))`).all(targetId, json(episodeIds));
   }

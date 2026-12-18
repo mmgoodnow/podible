@@ -29,9 +29,11 @@ test("a test book cannot retire a partial inventory when an owner lacks a transf
     const inventory = requests.inventory(book)!;
     expect(inventory).toHaveLength(1);
     f.db.exec("PRAGMA foreign_keys=OFF");
-    const key = f.db.run("INSERT INTO torrent_keys(location_json,offer_key) VALUES('{}','missing')");
-    f.db.run("INSERT INTO lifecycle_transfer_custody(transfer_id,work_id,created_at) VALUES('torrent:'||?,'book:'||?,?)",
-      [key.lastInsertRowid, book.itemId, book.createdAt]);
+    f.db.run("INSERT INTO lifecycle_transfer_custody(transfer_id,work_id,created_at) VALUES('torrent:999999','book:'||?,?)",
+      [book.itemId, book.createdAt]);
+    f.db.exec("PRAGMA foreign_keys=ON");
+    expect(f.db.query("PRAGMA foreign_key_check(lifecycle_transfer_custody)").all())
+      .toMatchObject([{ parent: "lifecycle_transfers" }]);
     expect(requests.inventory(book)).toBeNull();
     expect(() => requests.withdraw(f.repo, book, inventory)).toThrow("Test ownership changed");
     expect(f.repo.catalog.getBookRow(book.itemId)).not.toBeNull();

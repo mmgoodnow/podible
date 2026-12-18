@@ -89,8 +89,8 @@ export class ReleaseHealthRepo {
       SELECT v.id AS version,v.acquisition_id AS attempt,d.transfer_id AS transfer,'offer:' || t.offer_key AS release
       FROM movie_version_keys k JOIN lifecycle_versions v ON v.id=k.version_id
       JOIN lifecycle_acquisition_transfers d ON d.acquisition_id=v.acquisition_id
-      JOIN torrent_keys t ON t.transfer_id=d.transfer_id
-      WHERE k.id=? AND t.id=?`).get(id.parse(versionId),id.parse(sourceTorrentId));
+      JOIN lifecycle_transfers t ON t.id=d.transfer_id
+      WHERE k.id=? AND t.registration_id=?`).get(id.parse(versionId),id.parse(sourceTorrentId));
     if (!origin) throw new Error("Movie source does not belong to the version acquisition");
     this.beforeWrite();
     const release = importedOffer === undefined ? origin.release : "offer:" + importedOffer;

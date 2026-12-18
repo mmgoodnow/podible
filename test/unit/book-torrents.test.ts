@@ -198,8 +198,8 @@ test.each(["removed", "client", "root token", "root path", "unchanged", "legacy 
       }
       if (change === "removed") f.db.exec("DELETE FROM lifecycle_transfer_custody WHERE work_id GLOB 'book:*'");
       if (change === "client") f.db.exec("UPDATE lifecycle_transfers SET client_id='transmission:replacement'");
-      if (change === "root token") f.db.run("UPDATE lifecycle_transfers SET root_token=? WHERE id IN (SELECT transfer_id FROM torrent_keys)", [randomUUID()]);
-      if (change === "root path") f.db.exec("UPDATE lifecycle_transfers SET root_path=root_path || '/other' WHERE id IN (SELECT transfer_id FROM torrent_keys)");
+      if (change === "root token") f.db.run("UPDATE lifecycle_transfers SET root_token=? WHERE registration_id IS NOT NULL", [randomUUID()]);
+      if (change === "root path") f.db.exec("UPDATE lifecycle_transfers SET root_path=root_path || '/other' WHERE registration_id IS NOT NULL");
       const inspect = spyOn(f.client, "inspect");
       await expect(step()).rejects.toThrow("Book inspection binding changed");
       expect(inspect).not.toHaveBeenCalled();

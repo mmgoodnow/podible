@@ -162,7 +162,7 @@ test("three distinct consistent spaced announcements establish repeated unregist
     s.advance(); s.rows[0]!.trackerStats = [tracker(s.now(), "Torrent not found", false)];
     await s.collectBooks(); expect(s.bookObservation()).toMatchObject({ consistentUnregisteredAnnouncements: 3, repeatedUnregistered: true, seedProtection: "minimum-met" });
     expect(s.service.status().items[0]!.retirementAllowed).toBe(false);
-    expect(s.db.query("SELECT * FROM torrent_keys").all()).toHaveLength(3);
+    expect(s.db.query("SELECT * FROM lifecycle_transfers WHERE registration_id IS NOT NULL").all()).toHaveLength(3);
     expect(await fs.stat(path.join(s.bookRoot, hashes.books))).toBeDefined();
     s.rows[0]!.secondsSeeding = 1;
     s.advance(); s.rows[0]!.trackerStats = [tracker(s.now(), "Unregistered torrent", false)];
@@ -271,7 +271,7 @@ test("routine acquisition telemetry updates do not invalidate the binding, while
   try {
     await s.collect(); await s.collect();
     const before = s.service.status({ source: "screen" }).items[0]!.observation;
-    s.db.query("UPDATE torrent_keys SET observation_json=? WHERE transfer_id IN (SELECT id FROM lifecycle_transfers WHERE native_id=?)").run(JSON.stringify({ complete: true }), hashes.movies);
+    s.db.query("UPDATE lifecycle_transfers SET observation_json=? WHERE registration_id IS NOT NULL AND native_id=?").run(JSON.stringify({ complete: true }), hashes.movies);
     expect(s.service.status({ source: "screen" }).items[0]!.observation).toEqual(before);
     s.rows[0]!.error = 3;
     await s.collectBooks();
@@ -358,7 +358,7 @@ test("real Reflow cancellation during daemon I/O fences all observation/receipt 
     await Bun.sleep(30);
     expect(s.db.query("SELECT * FROM app_state WHERE key LIKE 'torrent-stewardship:%'").all()).toEqual([]);
     expect(s.db.query("SELECT * FROM lifecycle_transfer_custody WHERE work_id GLOB 'book:*'").all()).toHaveLength(1);
-    expect(s.db.query("SELECT * FROM torrent_keys").all()).toHaveLength(3);
+    expect(s.db.query("SELECT * FROM lifecycle_transfers WHERE registration_id IS NOT NULL").all()).toHaveLength(3);
     expect(s.service.status().items[0]!.observation).toBeNull();
   } finally { release(); await runtime?.stop(); await s.close(); }
 }, 15_000);
@@ -366,7 +366,7 @@ test("real Reflow cancellation during daemon I/O fences all observation/receipt 
 test("scheduler eligibility retains orphaned book seed bindings instead of depending on current books or request targets", async () => {
   const s = await setup();
   try {
-    s.db.query("DELETE FROM books").run(); s.db.query("DELETE FROM torrent_keys WHERE transfer_id NOT IN (SELECT transfer_id FROM lifecycle_transfer_custody WHERE work_id GLOB 'book:*')").run();
+    s.db.query("DELETE FROM books").run(); s.db.query("DELETE FROM lifecycle_transfers WHERE registration_id IS NOT NULL AND id NOT IN (SELECT transfer_id FROM lifecycle_transfer_custody WHERE work_id GLOB 'book:*')").run();
     expect(s.repo.catalog.hasBooks()).toBe(false); expect(s.repo.movies.hasTargets()).toBe(false); expect(s.repo.tv.hasTargets()).toBe(false);
     expect(hasTorrentStewardshipBindings(s.repo)).toBe(true);
     s.db.query("DELETE FROM lifecycle_transfer_custody WHERE work_id GLOB 'book:*'").run();

@@ -76,6 +76,8 @@ async function checkMixedLibrary() {
         [{ ...file("pack"),episodeIds:tv.episodeIds }]));
       repo.movies.bindDownload(film.id,{clientId:"fixture",nativeId:"a".repeat(40)},
         {rootId:"movies",relativePath:"a".repeat(40)},"fixture:film");
+      // Simulate retired registrations above the last surviving row.
+      db.run("UPDATE sqlite_sequence SET seq=seq+10 WHERE name='torrent_keys'");
       repo.movies.selectVersion(1,1,0);
       repo.tv.promotePublication(1,1,0);
       for (const store of [repo.movies,repo.tv]) {
@@ -127,6 +129,10 @@ async function checkMixedLibrary() {
       ["book_torrent_owners","SELECT 'torrent:'||torrent_id,'book:'||book_id,created_at FROM book_torrent_owners"],
     ]);
     const destinations = new Map([
+      ["torrent_keys",`SELECT registration_id,id,location_json,offer_key,observation_json
+        FROM lifecycle_transfers WHERE registration_id IS NOT NULL`],
+      ["lifecycle_transfers",`SELECT id,client_id,native_id,consumer_manifest,backend,root_path,root_token,
+        ownership_tag,stewardship_binding_json,layout_json FROM lifecycle_transfers`],
       ["book_torrent_owners","SELECT * FROM lifecycle_transfer_custody"],
       ["tv_retention_evictions",`SELECT id,plan_json ->> '$.scope.targetId',plan_json ->> '$.commandHash',
         plan_json,job_id,created_at,finished_at,result_json FROM lifecycle_evictions
@@ -149,7 +155,10 @@ async function checkMixedLibrary() {
       });
       assert.deepEqual(rows(db,destinations.get(table) ?? sql).sort(),expected.sort(),table);
     }
-    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[44]]);
+    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[45]]);
+    assert.deepEqual(db.query("SELECT issued FROM lifecycle_transfer_sequence").values(),
+      original.query("SELECT seq FROM sqlite_sequence WHERE name='torrent_keys'").values());
+    assert.deepEqual(db.query("SELECT name FROM sqlite_schema WHERE name='torrent_keys'").all(),[]);
     assert.deepEqual(db.query("SELECT request_id FROM movie_request_origins ORDER BY external_request_id").values(),[[2],[2]]);
     assert.deepEqual(db.query(`SELECT p.acquisition_id,p.release_id,t.client_id,t.native_id
       FROM lifecycle_source_pairs p JOIN lifecycle_transfers t ON t.id=p.transfer_id ORDER BY p.acquisition_id`).values(),

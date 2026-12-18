@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
-import { transferCustodySchema } from "./schema";
+import { installRegistrations, transferCustodySchema } from "./schema";
 import { reservationManifest } from "./attempts";
 import { RegistrationJournal } from "./registration";
 import { assertVersionMembership, fileManifest } from "./versions";
@@ -192,6 +192,39 @@ export class InventoryStore {
     for (const field of fields) db.exec("ALTER TABLE torrent_keys DROP COLUMN " + field);
   }
 
+  static migrateRegistrations(db: Database) {
+    if (!db.inTransaction) throw new Error("Transfer migration requires a transaction");
+    if (!db.query("SELECT 1 FROM sqlite_schema WHERE name='lifecycle_transfer_sequence'").get())
+      installRegistrations(db);
+    db.exec(`UPDATE lifecycle_transfers AS t SET registration_id=k.id,location_json=k.location_json,
+        offer_key=k.offer_key,observation_json=k.observation_json FROM torrent_keys k WHERE k.transfer_id=t.id`);
+    if (db.query(`SELECT id,transfer_id,location_json,offer_key,observation_json FROM torrent_keys
+      EXCEPT SELECT registration_id,id,location_json,offer_key,observation_json FROM lifecycle_transfers`).get())
+      throw new Error("Unmatched transfer registration");
+    db.exec(`INSERT INTO lifecycle_transfer_sequence SELECT max(
+      coalesce((SELECT seq FROM sqlite_sequence WHERE name='torrent_keys'),0),
+      coalesce((SELECT max(registration_id) FROM lifecycle_transfers),0))`);
+  }
+
+  reserveRegistration(clientId: string, nativeId: string, location: string, offer: string) {
+    const row = this.db.query<{issued:number},[]>(
+      "UPDATE lifecycle_transfer_sequence SET issued=issued+1 RETURNING issued").get();
+    if (!row) throw new Error("Missing transfer sequence");
+    const id = "torrent:" + row.issued;
+    if (!this.db.run(`INSERT INTO lifecycle_transfers(id,client_id,native_id,consumer_manifest,registration_id,location_json,offer_key)
+      VALUES(?,?,?,'[]',?,?,?) ON CONFLICT DO NOTHING`,[id,clientId,nativeId,row.issued,location,offer]).changes)
+      throw new Error("Transfer identity conflict");
+    return id;
+  }
+
+  retractRegistration(id: number) {
+    this.db.run("DELETE FROM lifecycle_transfers WHERE registration_id=?", [id]);
+  }
+
+  observeRegistration(id: number, snapshot: string) {
+    this.db.run("UPDATE lifecycle_transfers SET observation_json=? WHERE registration_id=?", [snapshot,id]);
+  }
+
   claimCustody(transfer: string, work: string, previous?: string) {
     if (previous !== undefined) {
       if (!this.db.run("UPDATE lifecycle_transfer_custody SET work_id=? WHERE transfer_id=? AND work_id=?",
@@ -220,6 +253,7 @@ export class InventoryStore {
 
   // Install after the catalog tables, in the same transaction as the inventory.
   static installCleanup(db: Database) {
+    db.exec("INSERT INTO lifecycle_transfer_sequence VALUES(0)");
     db.exec(`
     CREATE TRIGGER delete_asset_file AFTER DELETE ON asset_file_keys BEGIN
       DELETE FROM lifecycle_files WHERE id=OLD.inventory_id;
@@ -229,10 +263,7 @@ export class InventoryStore {
       DELETE FROM lifecycle_files WHERE id=OLD.inventory_id;
     END;
 
-    CREATE TRIGGER delete_torrent_transfer AFTER DELETE ON torrent_keys BEGIN
-      DELETE FROM lifecycle_transfers WHERE id=OLD.transfer_id;
-    END;
-    `);
+`);
   }
 
   constructor(private readonly db: Database) {

@@ -3,7 +3,6 @@ import { decisionCounts, jobDecisions, recentStopIds } from "./db/lifecycle/deci
 import { publicationSql } from "./db/lifecycle/publication-reads";
 import { publishedBooks } from "./db/lifecycle/book-editions";
 import { sharedVideoTransfers } from "./db/lifecycle/transfer-links";
-import { torrentSql } from "./db/lifecycle/transfers";
 import { requestReads } from "./db/lifecycle/request-reads";
 import { sharedVideoHistory, videoHistory } from "./db/lifecycle/video-attempts";
 import { versionHistory } from "./db/lifecycle/video-versions";
@@ -109,13 +108,12 @@ export class ActivityReads {
 
   acquisitionTorrents(media: "movie" | "tv", jobIds: number[]) {
     if (!jobIds.length) return [];
-    const { records } = torrentSql();
     const attempts = sharedVideoHistory(media);
     return this.db.query<{ id: number; client_id: string; native_id: string; location_json: string; job_id: number }, [string]>(
-      `SELECT t.id,t.client_id,t.native_id,t.location_json,a.job_id
+      `SELECT t.registration_id AS id,t.client_id,t.native_id,t.location_json,a.job_id
       FROM ${attempts} a JOIN ${sharedVideoTransfers(media)} d ON d.acquisition_id=a.id
-      JOIN ${records} t ON t.id=d.torrent_id
-      WHERE a.job_id IN (SELECT value FROM json_each(?)) ORDER BY a.id,t.id DESC`).all(JSON.stringify(jobIds));
+      JOIN lifecycle_transfers t ON t.registration_id=d.torrent_id
+      WHERE a.job_id IN (SELECT value FROM json_each(?)) ORDER BY a.id,t.registration_id DESC`).all(JSON.stringify(jobIds));
   }
 
   tvTitle(entryId: number) {

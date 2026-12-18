@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { installCheckpoints, migrateCheckpoints } from "@podible/lifecycle/schema";
 import type { Database } from "bun:sqlite";
 import { InventoryStore, migrateDecisions } from "@podible/lifecycle/store";
@@ -10,7 +11,26 @@ import { installTestDemands } from "@podible/lifecycle/test-demands";
 
 import { migrateRegistrationJournal } from "@podible/lifecycle/registration";
 
-export const revision = 44;
+export const revision = 45;
+
+export function migrateRegistrations(db: Database) {
+  if (!db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='torrent_keys'").get()) return;
+  InventoryStore.migrateRegistrations(db);
+  const catalog = readFileSync(new URL("../catalog.sql", import.meta.url), "utf8");
+  const pack = catalog.match(/CREATE TABLE tv_acquisition_pack_evidence [^;]+;/)?.[0];
+  const rejections = catalog.match(/CREATE TABLE tv_acquisition_rejections [^;]+;/)?.[0];
+  if (!pack || !rejections) throw new Error("Missing registration schema");
+  db.exec(`ALTER TABLE tv_acquisition_pack_evidence RENAME TO old_pack_evidence;
+    ALTER TABLE tv_acquisition_rejections RENAME TO old_rejections;
+    ${pack}
+    ${rejections}
+    INSERT INTO tv_acquisition_pack_evidence SELECT torrent_id,source_json FROM old_pack_evidence;
+    INSERT INTO tv_acquisition_rejections
+      SELECT acquisition_id,attempt_key,torrent_id,offer_key,episode_ids_json FROM old_rejections;
+    DROP TABLE old_pack_evidence;
+    DROP TABLE old_rejections;`);
+  db.exec("DROP TRIGGER IF EXISTS delete_torrent_transfer; DROP TABLE torrent_keys");
+}
 
 export function upgradeInventory(db: Database, prior: number) {
   if (!db.inTransaction) throw new Error("Inventory upgrade requires a transaction");
@@ -19,6 +39,7 @@ export function upgradeInventory(db: Database, prior: number) {
     InventoryStore.migrateCustody(db);
     migrateEvictions(db);
   }
+  migrateRegistrations(db);
   migrateMovieCheckpoints(db);
   if (prior < 40) {
     installCheckpoints(db);
@@ -66,7 +87,10 @@ export function requireCurrentInstallation(db: Database) {
     "lifecycle_transfer_custody","lifecycle_evictions","lifecycle_imports","operation_cutover","lifecycle_requests","lifecycle_job_handoffs","book_import_outputs",
     "lifecycle_choices","lifecycle_choice_parts","lifecycle_choice_recovery","lifecycle_writer_destinations","lifecycle_source_pairs"];
   const origins = ["lifecycle_version_transfers","lifecycle_version_releases","lifecycle_file_sources"];
-  if (tables.has("tv_retention_evictions") || tables.has("retention_evictions") || tables.has("book_torrent_owners") ||
+  if (tables.has("torrent_keys") || !tables.has("lifecycle_transfer_sequence") ||
+      !db.query("SELECT 1 FROM pragma_index_list('lifecycle_transfers') WHERE name='lifecycle_registration' AND \"unique\"=1").get() ||
+      !db.query("SELECT 1 FROM lifecycle_transfer_sequence WHERE issued>=coalesce((SELECT max(registration_id) FROM lifecycle_transfers),0)").get() ||
+      tables.has("tv_retention_evictions") || tables.has("retention_evictions") || tables.has("book_torrent_owners") ||
       !db.query("SELECT 1 FROM pragma_table_info('lifecycle_acquisitions') WHERE name='decision_json'").get() ||
       !db.query("SELECT 1 FROM pragma_table_info('lifecycle_transfers') WHERE name='ownership_tag'").get() ||
       !db.query("SELECT 1 FROM pragma_table_info('lifecycle_transfers') WHERE name='layout_json'").get() ||

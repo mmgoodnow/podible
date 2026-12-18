@@ -1,5 +1,4 @@
 import { bookRegistrationSql } from "../db/lifecycle/transfer-links";
-import { torrentSql } from "../db/lifecycle/transfers";
 import { bookFilesUnder } from "./file-inventory";
 import { executionJoin, liveExecution } from "../db/execution-link";
 import { maintenanceCandidate, retainedHistory, type WithdrawalHistory } from "@podible/lifecycle/retirement";
@@ -23,11 +22,10 @@ export function readConsumerCount(db: Database, binding: RetirementBinding, with
       return { complete:false, count, jobIds, activePublications };
     if (withdrawal && (!withdrawal.withdrawn || binding.packHistory || binding.media === "books"))
       return { complete:false, count, jobIds, activePublications };
-    const { records } = torrentSql();
     count += bookFilesUnder(db, binding.directory);
     if (binding.media === "books") {
       const row = get(`SELECT b.book_id,json_array_length(b.release_ids) AS consumers FROM ${bookRegistrationSql()} b
-        JOIN ${records} t ON t.id=b.torrent_id WHERE b.consumers_complete AND t.client_id=? AND t.native_id=?`, binding.clientId, binding.hash);
+        JOIN lifecycle_transfers t ON t.registration_id=b.torrent_id WHERE b.consumers_complete AND t.client_id=? AND t.native_id=?`, binding.clientId, binding.hash);
       if (!row) return { complete: false, count, jobIds, activePublications };
       count += number("SELECT EXISTS(SELECT 1 FROM books WHERE id=?) AS n", Number(row.book_id));
       count += Number(row.consumers);
@@ -37,7 +35,8 @@ export function readConsumerCount(db: Database, binding: RetirementBinding, with
       jobIds = ids(`SELECT id AS job_id FROM jobs WHERE book_id=? OR release_id IN
         (SELECT id FROM book_offers WHERE info_hash=?) ORDER BY id LIMIT 101`, Number(row.book_id), binding.hash);
     } else {
-      const row = get(`SELECT id, location_json FROM ${records} WHERE client_id=? AND native_id=?`, binding.clientId, binding.hash);
+      const row = get(`SELECT registration_id AS id, location_json FROM lifecycle_transfers
+        WHERE registration_id IS NOT NULL AND client_id=? AND native_id=?`, binding.clientId, binding.hash);
       if (!row) return { complete: false, count, jobIds, activePublications };
       const id = Number(row.id);
       if (binding.packHistory) {
@@ -51,8 +50,8 @@ export function readConsumerCount(db: Database, binding: RetirementBinding, with
             WHERE f.version_id IN (?,?) LIMIT 1`,"tv:" + candidateVersionId,"tv:" + packVersionId);
         const conflict = fileConflict || get(`SELECT 1 FROM ${bookRegistrationSql()} WHERE torrent_id=?
           UNION ALL SELECT 1 FROM book_offers WHERE info_hash=?
-          UNION ALL SELECT 1 FROM ${records} t JOIN ${records} owned ON owned.id=?
-            WHERE t.id<>owned.id AND CASE WHEN json_valid(t.location_json) THEN
+          UNION ALL SELECT 1 FROM lifecycle_transfers t
+            WHERE t.registration_id<>? AND CASE WHEN json_valid(t.location_json) THEN
               json_extract(t.location_json,'$.rootId') IN ('tv','movies') AND (
                 json_extract(t.location_json,'$.relativePath')=? OR
                 instr(json_extract(t.location_json,'$.relativePath'), ? || '/')=1 OR

@@ -42,8 +42,8 @@ export function bindRelease(db: Database, family: "movie" | "tv" | "book", attem
   const store = new ReleaseStore(db);
   const acquisition = family + ":" + attemptId;
   const row = db.query<{ offer_key: string }, [string, number]>(`
-    SELECT t.offer_key FROM torrent_keys t JOIN lifecycle_acquisition_transfers x ON x.transfer_id=t.transfer_id
-    WHERE x.acquisition_id=? AND t.id=?`).get(acquisition, torrentId);
+    SELECT t.offer_key FROM lifecycle_transfers t JOIN lifecycle_acquisition_transfers x ON x.transfer_id=t.id
+    WHERE x.acquisition_id=? AND t.registration_id=?`).get(acquisition, torrentId);
   if (!row) throw new Error("Missing release transfer binding");
   attachOffer(store, acquisition, row.offer_key);
   return family === "book" ? acquisition : row.offer_key ? "offer:" + row.offer_key : null;
@@ -88,7 +88,7 @@ export function recordDecisionReleases(db: Database, kind: "movie" | "tv", id: n
   for (const { release_id } of links) {
     if (!keys.some(({ key }) => release_id === "offer:" + key)) {
       const reservation = db.query<{bound:number|null},[string,string]>(`SELECT max(x.acquisition_id=?1) AS bound
-        FROM torrent_keys t LEFT JOIN lifecycle_acquisition_transfers x ON t.transfer_id=x.transfer_id
+        FROM lifecycle_transfers t LEFT JOIN lifecycle_acquisition_transfers x ON t.id=x.transfer_id
         WHERE 'offer:' || t.offer_key=?2 GROUP BY t.offer_key`).get(acquisition,release_id);
       if (!reservation?.bound) store.retractSelection(acquisition,release_id,!!reservation);
     }

@@ -292,7 +292,7 @@ test("tracker changes lose traffic attribution, retirement preserves totals, and
     torrent.row.trackerStats = [{ ...torrent.row.trackerStats[0]!, announce: "https://different.example/private" }];
     torrent.row.uploadedEver = 1100; f.advance(); await collectTransferMetrics(f.repo, f.adapters);
     expect(f.repo.transferMetrics.status({}, f.now()).trackers.find(t => t.host === "different.example")!.uploadedBytes).toBeNull();
-    f.db.query("DELETE FROM torrent_keys WHERE id=?").run(torrent.record.id);
+    f.db.query("DELETE FROM lifecycle_transfers WHERE registration_id=?").run(torrent.record.id);
     f.advance(); await collectTransferMetrics(f.repo, f.adapters);
     const retired = f.repo.transferMetrics.status({}, f.now());
     expect(retired.summary!.seedingTorrents).toBe(0); expect(retired.summary!.uploadedBytes).toBe(1100);
@@ -323,7 +323,7 @@ test("paused copies do not inflate seeding coverage; seed time survives resets, 
     const missing = f.repo.transferMetrics.status({}, f.now());
     expect(missing.summary!.seedSeconds).toBe(270);
     expect(missing.history.at(-1)!.trackers).toEqual([]);
-    f.db.query("DELETE FROM torrent_keys WHERE id=?").run(book.record.id);
+    f.db.query("DELETE FROM lifecycle_transfers WHERE registration_id=?").run(book.record.id);
     f.advance(); await collectTransferMetrics(f.repo, f.adapters);
     const retired = f.repo.transferMetrics.status({}, f.now());
     expect(retired.summary!.seedSeconds).toBe(270); expect(retired.summary!.seedingTorrents).toBe(0);

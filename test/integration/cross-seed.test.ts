@@ -510,7 +510,7 @@ test("a lost add checkpoint reconciles the same owned record and never repeats p
     const result = await execute(f, receipt);
     expect(result.outcome?.kind).toBe("seeding");
     expect(f.counts()).toEqual({ adds: 1, resumes: 1, stops: 0 });
-    expect(f.db.query(`SELECT COUNT(*) FROM torrent_keys`).values()).toEqual([[1]]);
+    expect(f.db.query(`SELECT COUNT(*) FROM lifecycle_transfers WHERE registration_id IS NOT NULL`).values()).toEqual([[1]]);
     expect(f.repo.movies.target(f.command.scope.targetId)!.active_version_id).toBe(f.version);
     expect(await fs.readFile(f.canonical, "utf8")).toBe("abcdefgh");
   } finally { await f.cleanup(); }
@@ -862,7 +862,7 @@ test("an old operation receipt does not permanently own a registry identity afte
     const retired = f.repo.reuseTorrent(ref)!;
     f.db.transaction(() => {
       new InventoryStore(f.db).retractSeed("torrent:" + retired.id, f.command.operationId);
-      expect(f.db.run("DELETE FROM torrent_keys WHERE id=?", [retired.id]).changes).toBe(1);
+      expect(f.db.run("DELETE FROM lifecycle_transfers WHERE registration_id=?", [retired.id]).changes).toBe(1);
     })();
     const operationId = randomUUID(), otherId = randomUUID();
     for (const id of [operationId, otherId]) {

@@ -165,8 +165,8 @@ function importGroups(db: Database, mode:"groups"|"singles") {
         JOIN lifecycle_version_items v ON v.version_id=m.version_id AND v.item_id=a.item_id
         JOIN lifecycle_acquisition_transfers x ON x.acquisition_id=r.acquisition_id
         JOIN lifecycle_transfers t ON t.id=x.transfer_id AND t.native_id=b.info_hash
-        JOIN torrent_keys k ON k.transfer_id=t.id
-        JOIN lifecycle_transfer_custody owner ON owner.transfer_id=k.transfer_id AND owner.work_id='book:' || m.book_id
+        AND t.registration_id IS NOT NULL
+        JOIN lifecycle_transfer_custody owner ON owner.transfer_id=t.id AND owner.work_id='book:' || m.book_id
         WHERE b.id=j.release_id AND j.acquisition_id='book:' || b.id AND j.book_id=m.book_id
           AND b.book_id=m.book_id AND b.media_type=m.kind AND b.info_hash=(j.payload_json ->> '$.infoHash')
           AND length(b.info_hash)=40 AND b.info_hash NOT GLOB '*[^0-9a-f]*'

@@ -156,7 +156,7 @@ test("invalid legacy source receipts and bindings do not block playback promotio
   const s = await fixture();
   try {
     const old = await s.previous();
-    s.db.query("UPDATE torrent_keys SET location_json=? WHERE id=?").run("{invalid", old[0]!.torrentId);
+    s.db.query("UPDATE lifecycle_transfers SET location_json=? WHERE registration_id=?").run("{invalid", old[0]!.torrentId);
     s.db.query("UPDATE tv_version_keys SET facts_json=json_set(facts_json,'$.source.manifest.files',NULL) WHERE id=?").run(old[1]!.versionId);
     const pack = await s.makeVersion(s.episodeIds.slice(0, 3).map(id => [id]), { pack: true });
     await expect(s.publish(pack.versionId, { guard: s.guard() })).resolves.toBe(true);

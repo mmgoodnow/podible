@@ -104,17 +104,17 @@ export function importSourcePairs(db:Database) {
   db.exec(`INSERT INTO lifecycle_source_pairs
     SELECT x.acquisition_id,x.transfer_id,r.release_id
     FROM lifecycle_acquisition_transfers x
-    JOIN torrent_keys k USING(transfer_id)
+    JOIN lifecycle_transfers t ON t.id=x.transfer_id AND t.registration_id IS NOT NULL
     JOIN lifecycle_acquisition_releases r ON r.acquisition_id=x.acquisition_id
-      AND r.release_id='offer:'||k.offer_key
-    WHERE k.offer_key<>'' AND (x.acquisition_id GLOB 'movie:*' OR x.acquisition_id GLOB 'tv:*')
+      AND r.release_id='offer:'||t.offer_key
+    WHERE t.offer_key<>'' AND (x.acquisition_id GLOB 'movie:*' OR x.acquisition_id GLOB 'tv:*')
     UNION
     SELECT x.acquisition_id,x.transfer_id,x.acquisition_id
     FROM book_offers b JOIN lifecycle_acquisition_transfers x ON x.acquisition_id='book:'||b.id
     JOIN lifecycle_acquisition_releases r ON r.acquisition_id=x.acquisition_id AND r.release_id=x.acquisition_id
     JOIN lifecycle_transfers t ON t.id=x.transfer_id AND t.native_id=lower(b.info_hash)
-    JOIN torrent_keys k USING(transfer_id)
-    JOIN lifecycle_transfer_custody h ON h.transfer_id=k.transfer_id AND h.work_id='book:' || b.book_id
+      AND t.registration_id IS NOT NULL
+    JOIN lifecycle_transfer_custody h ON h.transfer_id=t.id AND h.work_id='book:' || b.book_id
     UNION
     SELECT o.acquisition_id,o.transfer_id,r.release_id
     FROM lifecycle_version_transfers o JOIN lifecycle_version_releases r USING(version_id,acquisition_id,part)

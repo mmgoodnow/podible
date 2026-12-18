@@ -491,7 +491,7 @@ describe("operational facts from the execution authority", () => {
       if (failure === "directory") rows[0]!.downloadDir = path.join(f.settings.movies.managedRoot, "downloads", "another");
       if (failure === "duplicate") rows.push({ ...rows[0]! });
       if (failure === "root" || failure === "traversal")
-        f.db.query("UPDATE torrent_keys SET location_json=? WHERE id=?")
+        f.db.query("UPDATE lifecycle_transfers SET location_json=? WHERE registration_id=?")
           .run(JSON.stringify(failure === "root" ? { rootId: "tv", relativePath: "guarded" } : { rootId: "movies", relativePath: "../guarded" }), source.id);
       if (failure === "symlink") {
         await fs.rename(source.directory, `${source.directory}-real`);

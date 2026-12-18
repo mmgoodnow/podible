@@ -198,7 +198,7 @@ test("incomplete or unsealed canonical downloads cannot enter the source pool", 
   const complete = await fixture();
   try {
     const snapshot = { ...complete.source, state: "downloading", complete: false, bytesDone: 3, sizeBytes: 15, message: null };
-    complete.db.query(`UPDATE torrent_keys SET observation_json=? WHERE id=?`).run(JSON.stringify(snapshot), complete.torrentId);
+    complete.db.query(`UPDATE lifecycle_transfers SET observation_json=? WHERE registration_id=?`).run(JSON.stringify(snapshot), complete.torrentId);
     expect(await complete.inventory()).toHaveLength(0);
   } finally { await complete.close(); }
 });
@@ -227,7 +227,7 @@ test("foreign ownership, other targets, changed client identities and escaped ro
     setClient(`transmission:${randomUUID()}`);
     expect(await f.inventory()).toHaveLength(0);
     setClient(f.source.ref.clientId);
-    f.db.query(`UPDATE torrent_keys SET location_json=? WHERE id=?`)
+    f.db.query(`UPDATE lifecycle_transfers SET location_json=? WHERE registration_id=?`)
       .run(JSON.stringify({ rootId: "tv", relativePath: "../foreign" }), f.torrentId);
     await expect(f.inventory()).rejects.toThrow("escaped");
     expect(f.repo.crossSeed.sourceDownloads({ media: "tv", targetId: f.scope.targetId + 1 })).toEqual([]);

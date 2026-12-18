@@ -115,13 +115,35 @@ function installAttempts(db: Database) {
   `);
 }
 
+const registrationColumns = [
+  "location_json TEXT", "offer_key TEXT", "observation_json TEXT",
+  `registration_id INTEGER CHECK(
+    (registration_id IS NULL AND location_json IS NULL AND offer_key IS NULL AND observation_json IS NULL)
+    OR (registration_id IS NOT NULL AND registration_id>0 AND id='torrent:'||registration_id
+      AND location_json IS NOT NULL AND offer_key IS NOT NULL))`,
+];
+const registrationSchema = `
+    CREATE UNIQUE INDEX lifecycle_registration ON lifecycle_transfers(registration_id);
+    CREATE INDEX torrent_by_offer ON lifecycle_transfers(offer_key);
+    CREATE TABLE lifecycle_transfer_sequence(issued INTEGER NOT NULL CHECK(issued>=0)) STRICT;
+    CREATE UNIQUE INDEX lifecycle_single_sequence ON lifecycle_transfer_sequence((1));
+  `;
+
+export function installRegistrations(db: Database) {
+  for (const column of registrationColumns)
+    db.exec("ALTER TABLE lifecycle_transfers ADD COLUMN " + column);
+  db.exec(registrationSchema);
+}
+
 function installInventory(db: Database) {
   db.exec(`
     CREATE TABLE lifecycle_transfers(
       id TEXT PRIMARY KEY, client_id TEXT NOT NULL, native_id TEXT NOT NULL, consumer_manifest TEXT,
       backend TEXT, root_path TEXT, root_token TEXT, ownership_tag TEXT, stewardship_binding_json TEXT,
-      layout_json TEXT CHECK(layout_json IS NULL OR json_valid(layout_json))
+      layout_json TEXT CHECK(layout_json IS NULL OR json_valid(layout_json)),
+      ${registrationColumns.join(", ")}
     ) STRICT;
+    ${registrationSchema}
     ${transferCustodySchema}
     CREATE UNIQUE INDEX lifecycle_transfer_identity ON lifecycle_transfers(client_id,native_id);
     CREATE TABLE lifecycle_acquisition_transfers(

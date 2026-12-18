@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { bookRegistrationSql } from "../db/lifecycle/transfer-links";
-import { setStewardshipBindingProof, torrentSql } from "../db/lifecycle/transfers";
+import { setStewardshipBindingProof, torrentRecords } from "../db/lifecycle/transfers";
 import { bookContext } from "./stewardship-attention-query";
 import { parseSettings } from "../settings";
 import type { AppSettings } from "../app-types";
@@ -26,7 +26,7 @@ export function backfillStewardshipStatusIndex(db: Database) {
   const read = db.query(`SELECT t.*,b.torrent_id,b.book_id,${bookContext} AS release_context,
     CASE WHEN json_valid(t.location_json) THEN json_extract(t.location_json,'$.rootId') END AS root_id,
     CASE WHEN json_valid(t.location_json) THEN json_extract(t.location_json,'$.relativePath') END AS relative_path
-    FROM ${torrentSql().records} t LEFT JOIN ${bookRegistrationSql()} b ON b.torrent_id=t.id WHERE t.id>? ORDER BY t.id LIMIT 100`);
+    FROM ${torrentRecords} t LEFT JOIN ${bookRegistrationSql()} b ON b.torrent_id=t.id WHERE t.id>? ORDER BY t.id LIMIT 100`);
   const observation = db.query("SELECT value_json FROM app_state WHERE key=?");
   const write = db.query(`INSERT INTO app_state(key,value_json,updated_at) VALUES(?,?,?)
     ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at`);

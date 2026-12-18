@@ -579,15 +579,15 @@ test("targeted orphan consumer SQL ignores more than 2000 unrelated links/assets
     const target = s.repo.movies.request(user.id, { tmdbId: 99001, title: "Movie", originalTitle: "Movie", year: 2024,
       overview: "", originalLanguage: "en", posterUrl: null, imdbId: null }, defaultVideoQualityPolicy);
     const acquisition = s.repo.movies.startAcquisition(target.targetId, "initial", () => s.repo.createJob({ type: "reconcile" }).id).acquisition;
-    const torrent = s.db.query("INSERT INTO torrent_keys(location_json,offer_key) VALUES('{}','fixture') RETURNING transfer_id");
-    const transfer = s.db.query("INSERT INTO lifecycle_transfers(id,client_id,native_id) VALUES(?,'fixture:unrelated',?)");
+    const records = new TorrentRecordsRepo(s.db);
     const link = s.db.query("INSERT INTO lifecycle_acquisition_transfers(acquisition_id,transfer_id) VALUES(?,?)");
     s.db.transaction(() => {
       for (let index = 0; index < 2005; index++) {
         insertFile(`/unrelated/content/${index}`, `/unrelated/source/${index}`);
-        const key = torrent.get() as { transfer_id: string };
-        transfer.run(key.transfer_id, index.toString(16).padStart(40, "0"));
-        link.run("movie:" + acquisition.id, key.transfer_id);
+        const nativeId = index.toString(16).padStart(40, "0");
+        const record = records.reserve({ clientId: "fixture:unrelated", nativeId },
+          { rootId: "movies", relativePath: nativeId }, "fixture");
+        link.run("movie:" + acquisition.id, "torrent:" + record.id);
       }
     })();
     expect(readConsumerCount(s.db, s.binding)).toMatchObject({ complete: true, count: 0, activePublications: 0 });

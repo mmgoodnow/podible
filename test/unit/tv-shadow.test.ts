@@ -106,7 +106,7 @@ describe("TV immutable audit capture", () => {
     expect(f.repo.tv.targets()).toEqual([]);
     expect(f.repo.movies.targets()).toEqual([]);
     expect(f.db.query("SELECT COUNT(*) AS n FROM lifecycle_acquisition_transfers").get()).toEqual({ n: 0 });
-    expect(f.db.query("SELECT COUNT(*) AS n FROM torrent_keys").get()).toEqual({ n: 0 });
+    expect(f.db.query("SELECT COUNT(*) AS n FROM lifecycle_transfers WHERE registration_id IS NOT NULL").get()).toEqual({ n: 0 });
     expect(f.db.query("SELECT COUNT(*) AS n FROM job_executions WHERE job_id=?").get(captured.jobId!)).toEqual({ n: 1 });
     expect(f.repo.getJob(captured.jobId!)?.status).toBe("queued");
   });

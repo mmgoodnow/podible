@@ -36,17 +36,17 @@ export function bookRegistrationSql() {
 // which transfers an attempt tried, not which one supplied a version.
 // Start with every consumer, not the subset visible in a catalog. An
 // unrecognized edge must veto control even if the client tag still matches.
-const intactConsumers = `EXISTS (SELECT 1 FROM lifecycle_transfers t JOIN torrent_keys k ON k.transfer_id=t.id
-  WHERE k.id=?1 AND t.consumer_manifest=${consumerManifest})`;
+const intactConsumers = `EXISTS (SELECT 1 FROM lifecycle_transfers t
+  WHERE t.registration_id=?1 AND t.consumer_manifest=${consumerManifest})`;
 
 function controlEvidence(db: Database, kind: Video) {
   return `WITH consumers AS (
-    SELECT k.id,k.target_id,a.finished_at FROM torrent_keys t
-    JOIN lifecycle_acquisition_transfers x USING(transfer_id)
+    SELECT k.id,k.target_id,a.finished_at FROM lifecycle_transfers t
+    JOIN lifecycle_acquisition_transfers x ON x.transfer_id=t.id
     LEFT JOIN lifecycle_acquisitions a ON a.id=x.acquisition_id
-    LEFT JOIN ${kind}_attempt_keys k ON '${kind}:' || k.id=a.id WHERE t.id=?1
+    LEFT JOIN ${kind}_attempt_keys k ON '${kind}:' || k.id=a.id WHERE t.registration_id=?1
   ) SELECT 1 WHERE ${intactConsumers} AND NOT EXISTS (SELECT 1 FROM lifecycle_transfer_custody WHERE transfer_id='torrent:' || ?1)
-    AND NOT EXISTS (SELECT 1 FROM torrent_keys t JOIN lifecycle_seed_files s USING(transfer_id) WHERE t.id=?1)`;
+    AND NOT EXISTS (SELECT 1 FROM lifecycle_transfers t JOIN lifecycle_seed_files s ON s.transfer_id=t.id WHERE t.registration_id=?1)`;
 }
 
 export function canInterruptDownload(db: Database, kind: Video, torrent: number, attempt: number) {
@@ -57,10 +57,10 @@ export function canInterruptDownload(db: Database, kind: Video, torrent: number,
 }
 
 export function sharedVideoTransfers(kind: Video) {
-  return `(SELECT k.id AS acquisition_id,t.id AS torrent_id,k.target_id
+  return `(SELECT k.id AS acquisition_id,t.registration_id AS torrent_id,k.target_id
     FROM lifecycle_acquisition_transfers x
     JOIN ${kind}_attempt_keys k ON '${kind}:' || k.id=x.acquisition_id
-    JOIN torrent_keys t ON t.transfer_id=x.transfer_id)`;
+    JOIN lifecycle_transfers t ON t.id=x.transfer_id AND t.registration_id IS NOT NULL)`;
 }
 
 // A standalone seed must never remove a primary registration. Include
@@ -71,13 +71,13 @@ export function hasOtherOwner(db: Database, torrent: number, operation: string) 
     UNION ALL SELECT 1 FROM lifecycle_origin_holds h JOIN lifecycle_transfers t ON t.id='torrent:' || ?1
       WHERE h.client_id IS NULL OR h.native_id IS NULL OR h.expected_transfer=t.id
         OR (h.client_id=t.client_id AND h.native_id=t.native_id)
-    UNION ALL SELECT 1 FROM lifecycle_acquisition_transfers x JOIN torrent_keys t USING(transfer_id)
-    WHERE t.id=?1
+    UNION ALL SELECT 1 FROM lifecycle_acquisition_transfers x JOIN lifecycle_transfers t ON t.id=x.transfer_id
+    WHERE t.registration_id=?1
     UNION ALL SELECT 1 FROM lifecycle_seed_files s WHERE s.transfer_id='torrent:' || ?1
       AND (s.operation_id IS NOT ?2 OR s.acquisition_id IS NOT NULL) LIMIT 1`).get(torrent,operation);
 }
 
 export function screenRegistrations(db: Database) {
-  return `SELECT t.id FROM lifecycle_acquisition_transfers x JOIN torrent_keys t USING(transfer_id)
+  return `SELECT t.registration_id AS id FROM lifecycle_acquisition_transfers x JOIN lifecycle_transfers t ON t.id=x.transfer_id AND t.registration_id IS NOT NULL
     WHERE x.acquisition_id GLOB 'movie:*' OR x.acquisition_id GLOB 'tv:*'`;
 }

@@ -15,7 +15,7 @@ import type { DownloadLocation } from "./torrent-client";
 import { immediateTransaction } from "../db-transaction";
 import { InventoryStore, unprovenSources } from "@podible/lifecycle/store";
 import { RegistrationJournal } from "@podible/lifecycle/registration";
-import { removeRetractedSeed, torrentSql } from "../db/lifecycle/transfers";
+import { removeRetractedSeed, torrentRecords } from "../db/lifecycle/transfers";
 import { TorrentRecordsRepo } from "./torrent-records";
 import { reuseDigest, type ReusePlan } from "./reuse-plan";
 
@@ -242,13 +242,13 @@ export class CrossSeedRepo {
   }
   tvLayoutCoverageCandidates(after: string, limit: number) {
     return this.db.query<TvLayoutCoverageCandidate, [string, number]>(`
-      SELECT json_extract(op.value_json,'$.command.operationId') AS operationId,t.id AS torrentId,
+      SELECT json_extract(op.value_json,'$.command.operationId') AS operationId,t.registration_id AS torrentId,
         t.client_id AS clientId,t.native_id AS nativeId,t.location_json AS locationJson
       FROM lifecycle_reuse_operations op
-      JOIN ${torrentSql().records} t ON t.id=json_extract(op.value_json,'$.outcome.torrentId') AND t.ownership_tag='Podible TV'
+      JOIN lifecycle_transfers t ON t.registration_id=json_extract(op.value_json,'$.outcome.torrentId') AND t.ownership_tag='Podible TV'
       LEFT JOIN lifecycle_reuse_plans p ON p.operation_id=op.operation_id
       LEFT JOIN lifecycle_reuse_layouts c ON c.operation_id=op.operation_id
-        AND json_extract(c.value_json,'$.torrentId')=t.id AND json_extract(c.value_json,'$.locationJson')=t.location_json
+        AND json_extract(c.value_json,'$.torrentId')=t.registration_id AND json_extract(c.value_json,'$.locationJson')=t.location_json
       WHERE op.operation_id>?
         AND op.media='tv'
         AND op.outcome_kind='seeding' AND p.operation_id IS NULL AND c.operation_id IS NULL
@@ -274,15 +274,15 @@ export class CrossSeedRepo {
       reusedBytes: number | null; episodeIds: string | null;
     }, { $entryId: number }>(`
       WITH operations AS MATERIALIZED (
-        SELECT op.*,t.id AS torrent_id,t.location_json,
-          row_number() OVER (PARTITION BY t.id IS NOT NULL ORDER BY op.updated_at DESC,op.operation_id) AS position
+        SELECT op.*,t.registration_id AS torrent_id,t.location_json,
+          row_number() OVER (PARTITION BY t.registration_id IS NOT NULL ORDER BY op.updated_at DESC,op.operation_id) AS position
         FROM lifecycle_reuse_operations op
-        LEFT JOIN ${torrentSql().records} t ON t.id=json_extract(op.value_json,'$.outcome.torrentId')
+        LEFT JOIN lifecycle_transfers t ON t.registration_id=json_extract(op.value_json,'$.outcome.torrentId')
           AND t.ownership_tag='Podible TV'
         WHERE op.media='tv'
           AND op.scope_id IN (SELECT id FROM ${tvPolicies} WHERE entry_id=$entryId)
           AND (op.outcome_kind IS NULL
-            OR (op.outcome_kind='seeding' AND t.id IS NOT NULL))
+            OR (op.outcome_kind='seeding' AND t.registration_id IS NOT NULL))
       ), show_files AS MATERIALIZED (
         SELECT DISTINCT m.file_id,m.episode_id,m.relative_path
         FROM ${members.files("tv")} m WHERE m.entry_id=$entryId
@@ -320,9 +320,8 @@ export class CrossSeedRepo {
   }
   owns(scope: CrossSeedScope, clientId: string, nativeId: string): boolean {
     crossSeedScopeSchema.parse(scope);
-    const { records } = torrentSql();
-    if (isBookFormat(scope.media)) return !!this.db.query(`SELECT 1 FROM ${records} t
-      JOIN ${bookEdges} b ON b.torrent_id=t.id JOIN book_offers r ON r.id=b.release_id
+    if (isBookFormat(scope.media)) return !!this.db.query(`SELECT 1 FROM lifecycle_transfers t
+      JOIN ${bookEdges} b ON b.torrent_id=t.registration_id JOIN book_offers r ON r.id=b.release_id
       WHERE b.book_id=? AND r.book_id=b.book_id AND r.media_type=? AND t.client_id=? AND t.native_id=? LIMIT 1`)
       .get(scope.targetId, scope.media, clientId, nativeId);
     return !!this.db.query(`SELECT 1 FROM lifecycle_transfers t
@@ -350,13 +349,12 @@ export class CrossSeedRepo {
     crossSeedScopeSchema.parse(scope);
     const media = scope.media;
     const book = isBookFormat(media);
-    const { records } = torrentSql();
     const owners = book ? `JOIN ${bookEdges} b ON b.torrent_id=t.id JOIN book_offers r ON r.id=b.release_id
       WHERE b.book_id=? AND r.book_id=b.book_id AND r.media_type=?`
       : `JOIN ${sharedVideoTransfers(media)} d ON d.torrent_id=t.id WHERE d.target_id=?`;
-    const query = this.db.query<TorrentRecord, (number | string)[]>(`SELECT DISTINCT t.* FROM ${records} t
-      JOIN torrent_keys k ON k.id=t.id ${owners}
-      AND t.id>? AND NOT EXISTS (SELECT 1 FROM (${unprovenSources}) u WHERE u.transfer_id=k.transfer_id)
+    const query = this.db.query<TorrentRecord, (number | string)[]>(`SELECT DISTINCT t.* FROM ${torrentRecords} t
+      JOIN lifecycle_transfers tr ON tr.registration_id=t.id ${owners}
+      AND t.id>? AND NOT EXISTS (SELECT 1 FROM (${unprovenSources}) u WHERE u.transfer_id=tr.id)
       ORDER BY t.id LIMIT 128`);
     let cursor = 0;
     for (;;) {
@@ -373,11 +371,10 @@ export class CrossSeedRepo {
     if (!/^tv:(attempt|reuse):\d+$/.test(attempt) || source.ref.nativeId !== source.manifest.infoHash)
       throw new Error("Invalid TV source identity");
     immediateTransaction(this.db, this.beforeWrite, () => {
-      const { records } = torrentSql();
       const owner = this.db.query<{ id: number; generation: number }, [number, number, string, string, string]>(`
-        SELECT t.id,j.execution_generation generation FROM jobs j
+        SELECT t.registration_id AS id,j.execution_generation generation FROM jobs j
         JOIN ${videoHistory(this.db,"tv").attempts} a ON a.job_id=j.id JOIN ${sharedVideoTransfers("tv")} d ON d.acquisition_id=a.id
-        JOIN ${records} t ON d.torrent_id=t.id WHERE j.id=? AND j.type='tv_acquire' AND a.id=?
+        JOIN lifecycle_transfers t ON d.torrent_id=t.registration_id WHERE j.id=? AND j.type='tv_acquire' AND a.id=?
         AND t.client_id=? AND t.native_id=? AND t.ownership_tag='Podible TV'
         AND json_extract(t.location_json,'$.rootId')='tv' AND json_extract(t.location_json,'$.relativePath')=?`)
         .get(jobId, acquisitionId, source.ref.clientId, source.ref.nativeId, source.location.relativePath);

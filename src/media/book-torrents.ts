@@ -5,7 +5,6 @@ import { promises as fs } from "node:fs";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { bookRegistrationSql } from "../db/lifecycle/transfer-links";
-import { torrentSql } from "../db/lifecycle/transfers";
 import { dbSql, typedGet } from "../db/typed";
 import { bookReleaseRows } from "../db/lifecycle/book-attempts";
 import { initializeManagedContent } from "./library-view";
@@ -46,7 +45,7 @@ const releaseIds = z.array(z.number().int().positive().safe());
 const bindingSelect = () => `SELECT t.native_id AS info_hash,b.book_id,b.release_ids,b.consumers_complete,
   t.backend,t.client_id,t.root_path,t.root_token,json_extract(t.location_json,'$.rootId') AS root_id,
   json_extract(t.location_json,'$.relativePath') AS relative_path,b.created_at
-  FROM ${bookRegistrationSql()} b JOIN ${torrentSql().records} t ON t.id=b.torrent_id`;
+  FROM ${bookRegistrationSql()} b JOIN lifecycle_transfers t ON t.registration_id=b.torrent_id`;
 
 /** Durable ownership, not execution state. Tombstones survive deletion of a book/release. */
 export class BookTorrentsRepo {

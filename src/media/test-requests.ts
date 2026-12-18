@@ -1,7 +1,6 @@
 import { requestReads } from "../db/lifecycle/request-reads";
 import { DemandStore } from "@podible/lifecycle/store";
 import { bookRegistrationSql, sharedVideoTransfers } from "../db/lifecycle/transfer-links";
-import { torrentSql } from "../db/lifecycle/transfers";
 import { videoHistory } from "../db/lifecycle/video-attempts";
 import { versionHistory } from "../db/lifecycle/video-versions";
 import type { Database } from "bun:sqlite";
@@ -26,8 +25,9 @@ export class TestRequests {
   mark(type: Kind, itemId: number, requestId: number, userId: number) {
     if (!this.db.inTransaction || !this.db.query("SELECT 1 FROM users WHERE id=? AND is_admin=1").get(userId))
       throw new Error("Test requests require an administrator and atomic creation");
-    const { n } = this.db.query(`SELECT coalesce(max(id),0) n FROM ${torrentSql().keys}`).get() as { n: number };
-    saveTestDemand(this.db,{ kind: type, itemId, requestId, userId, afterTorrent: n, createdAt: new Date().toISOString(),
+    const sequence = this.db.query<{issued:number},[]>("SELECT issued FROM lifecycle_transfer_sequence").get();
+    if (!sequence) throw new Error("Missing transfer sequence");
+    saveTestDemand(this.db,{ kind: type, itemId, requestId, userId, afterTorrent: sequence.issued, createdAt: new Date().toISOString(),
       phase: "testing", registrations: [] });
   }
   get(type: Kind, itemId: number) { return testDemands(this.db,type,itemId).map(supported)[0] ?? null; }
@@ -99,11 +99,10 @@ export class TestRequests {
     // Preserve unmapped edges as nulls so validation rejects even a partially missing inventory.
     const owner = type === "book" ? "work_id='book:' || ?" : "target_id=?";
     const links = type === "book"
-      ? "lifecycle_transfer_custody d LEFT JOIN torrent_keys k ON k.transfer_id=d.transfer_id"
+      ? "lifecycle_transfer_custody d LEFT JOIN lifecycle_transfers t ON t.id=d.transfer_id"
       : `${type}_attempt_keys d JOIN lifecycle_acquisition_transfers x ON x.acquisition_id='${type}:' || d.id
-          LEFT JOIN torrent_keys k ON k.transfer_id=x.transfer_id`;
-    const inventory = `SELECT DISTINCT k.id,t.client_id clientId,t.native_id hash FROM ${links}
-          LEFT JOIN lifecycle_transfers t ON t.id=k.transfer_id`;
+          LEFT JOIN lifecycle_transfers t ON t.id=x.transfer_id`;
+    const inventory = `SELECT DISTINCT t.registration_id AS id,t.client_id clientId,t.native_id hash,t.id AS transferId FROM ${links}`;
     const rows = this.db.query(`${inventory} WHERE d.${owner} ORDER BY 1 LIMIT 65`).all(itemId);
     const offers = "book_offers";
     // No result is also a test outcome. Never infer "nothing downloaded" from
@@ -112,13 +111,15 @@ export class TestRequests {
       ? exists(`SELECT 1 FROM ${offers} WHERE book_id=? UNION ALL SELECT 1 FROM manifestation_keys WHERE book_id=?`, itemId, itemId)
       : exists(`SELECT 1 FROM ${versionHistory(type)} h
           JOIN ${videoHistory(this.db,type).keys} a ON a.id=h.acquisition_id WHERE a.target_id=?`, itemId))) return null;
-    const parsed = z.array(registration).max(64).safeParse(rows);
-    if (!parsed.success || (done && JSON.stringify(parsed.data) !== JSON.stringify(test.registrations))) return null;
-    if (claim && !exclusiveRequestInventory(this.db,claim,parsed.data.map(row => "torrent:" + row.id))) return null;
+    const parsed = z.array(registration.extend({ transferId: z.string().min(1) })).max(64).safeParse(rows);
+    if (!parsed.success) return null;
+    const registrations = parsed.data.map(({ id, clientId, hash }) => ({ id, clientId, hash }));
+    if (done && JSON.stringify(registrations) !== JSON.stringify(test.registrations)) return null;
+    if (claim && !exclusiveRequestInventory(this.db,claim,parsed.data.map(row => row.transferId))) return null;
     for (const row of parsed.data) {
       if (claim) {
         const history = this.history(test,row.id,claim,source);
-        if (!history || !retainedHistory(this.db, "torrent:" + row.id, history)) return null;
+        if (!history || !retainedHistory(this.db, row.transferId, history)) return null;
       }
       if (row.id <= test.afterTorrent || exists(`SELECT 1 FROM ${books} WHERE torrent_id=? AND book_id<>?`, row.id, type === "book" ? itemId : -1)
         || exists(`SELECT 1 FROM ${offers} WHERE info_hash=? AND book_id<>?`, row.hash, type === "book" ? itemId : -1)) return null;
@@ -127,7 +128,7 @@ export class TestRequests {
           WHERE d.torrent_id=? AND d.target_id<>?`, row.id, format === type ? itemId : -1)) return null;
       }
     }
-    return parsed.data;
+    return registrations;
   }
   // Demand controls new work. Releasing it grants no authority over files or transfers.
   release(test: TestRequest) {
