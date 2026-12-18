@@ -546,13 +546,13 @@
     "id": "R05",
     "title": "Retire replaced episodes",
     "requirement": "When a verified season pack replaces a single episode, keep the old torrent until it has actually seeded for at least 30 days. Time spent paused doesn’t count. Before removing just that torrent from the client, confirm the pack still supplies the episode and nothing else needs the old torrent. Keep the files.",
-    "remaining": "Exercise both sides of the 30 actual seed-day boundary through normal maintenance.",
+    "remaining": "",
     "checks": [
       "integration/tv-pack-retirement.test.ts#at 30 actual seed days, retire only the exact displaced daemon record and retain files, selected views and history",
       "integration/tv-pack-retirement.test.ts#a live writer after a long job history blocks pack retirement only until it finishes",
       "integration/tv-pack-retirement.test.ts#post-intent Plex loss and final Transmission seed regression are both blocked"
     ],
-    "proof": []
+    "proof": ["acceptance/retirement.test.ts#maintenance retires only a displaced episode after 30 actual seed days"]
   },
   {
     "id": "R06",
@@ -571,13 +571,13 @@
     "id": "R07",
     "title": "Remove confirmed orphans",
     "requirement": "If a tracker repeatedly confirms it no longer lists a torrent, Podible may remove that torrent from Transmission when policy allows. Leave its files alone. A timeout or a missing label isn’t enough. If the removal reply gets lost, check the client before trying again.",
-    "remaining": "Lose the client removal reply after repeated tracker confirmation and prove files remain intact.",
+    "remaining": "",
     "checks": [
       "unit/torrent-retirement.test.ts#default orphan fence retires only the daemon record, with durable intent before I/O and a non-expiring re-add tombstone",
       "integration/cross-seed-monitor.test.ts#restart reconciles a lost remove acknowledgement without another removal",
       "integration/cross-seed-monitor.test.ts#tracker errors never blacklist or remove optimistic candidates"
     ],
-    "proof": []
+    "proof": ["acceptance/retirement.test.ts#maintenance reconciles lost orphan removal after independent tracker observations"]
   },
   {
     "id": "O01",
