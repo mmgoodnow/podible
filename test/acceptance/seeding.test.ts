@@ -1,0 +1,130 @@
+import { test, expect } from "bun:test";
+import { promises as fs } from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import bencode from "bencode";
+import { randomUUID } from "node:crypto";
+import { openDatabase } from "../../src/db";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
+import { BooksRepo } from "../../src/repo";
+import { fixtureFacts } from "../fixtures/movie-services";
+import { queueCrossSeed, crossSeedOffer, queueSelectedCrossSeeds } from "../../src/media/cross-seed";
+import { rememberSelectedCopies } from "../../src/media/selected-copies";
+import { queueMatchedReuse } from "../../src/media/cross-seed";
+import { fixture, execute } from "../fixtures/cross-seed";
+
+test("restart reconciles a lost seed add before rejecting a newly confirmed bad release", async () => {
+  const f = await fixture(undefined, undefined, "", true);
+  try {
+    await fs.utimes(f.canonical, 1, 1);
+    const client = f.adapters.client!(f.command.scope);
+    const admin = f.repo.identity.upsertUser({ provider: "local", providerUserId: "admin", username: "admin", isAdmin: true });
+    const { jobId } = queueCrossSeed(f.repo, f.command);
+    const tick = operationDispatcher(f.ctx);
+    expect(await tick()).toBe(true);
+    f.db.exec(`CREATE TEMP TRIGGER lose_checkpoint BEFORE INSERT ON app_state
+      WHEN NEW.key LIKE 'cross-seed:optimistic:%'
+      BEGIN SELECT RAISE(ABORT, 'lost checkpoint'); END`);
+    await expect(tick()).rejects.toThrow("lost checkpoint");
+    const ref = { clientId: client.id, nativeId: f.metadata.infoHash };
+    const db = openDatabase(path.join(f.root, "app.sqlite"));
+    try {
+      const repo = new BooksRepo(db);
+      const source = repo.reuseTorrent(ref)!;
+      repo.releaseHealth.recordConfirmedNuke({ reportId: randomUUID(), sourceTorrentId: source.id, reason: "Bad copy" }, admin.id);
+      f.adapters.fetchMetainfo = async () => { throw new Error("Should not fetch again"); };
+      db.query("UPDATE operations SET due_ms=0 WHERE id=?").run(repo.getJobExecution(jobId)!.run_id);
+      await expect(operationDispatcher({ ...f.ctx, repo })()).rejects.toThrow("no longer eligible");
+      expect(repo.crossSeed.optimisticRegistration(f.command.operationId)).toMatchObject({ ref, torrentId: source.id });
+      expect(repo.crossSeed.pendingAdd(f.command.operationId)).toBeNull();
+      expect(f.counts()).toEqual({ adds: 1, resumes: 0, stops: 1 });
+      expect((await client.inspect(ref)).state).toBe("inactive");
+      expect(await fs.readFile(f.canonical, "utf8")).toBe("abcdefgh");
+    } finally { db.close(); }
+  } finally { await f.cleanup(); }
+});
+
+test("saved search, RSS and rescan share one live add in either order", async () => {
+  for (const reverse of [false,true]) {
+    const f = await fixture(undefined, undefined, "", true);
+    try {
+      await fs.utimes(f.canonical, 1, 1);
+      const { scope, releaseId } = f.command;
+      const copy = crossSeedOffer(f.repo, f.command);
+      const primary = { ...copy, key: "primary", provider: "Primary", infoHash: null };
+      rememberSelectedCopies(f.repo, scope, 1, primary, [copy]);
+      const routes = [
+        () => queueSelectedCrossSeeds(f.repo, scope, 1, primary.key)[0]!,
+        () => queueMatchedReuse(f.repo, scope, [{ releaseId: releaseId!, origin: "rss" }])[0]!.receipt,
+        () => queueMatchedReuse(f.repo, scope, [{ releaseId: releaseId!, origin: "backfill-search", backfillId: randomUUID() }])[0]!.receipt,
+      ];
+      const [first,...rest] = reverse ? routes.reverse() : routes;
+      const receipt = first!();
+      const client = f.adapters.client!(scope), add = client.ensureAdded.bind(client);
+      const jobs: number[] = [];
+      client.ensureAdded = async input => {
+        const responses = await Promise.all(rest.map(action => Promise.resolve().then(action)));
+        jobs.push(...responses.map(r => r.jobId));
+        return add(input);
+      };
+      f.command = receipt.command;
+      expect((await execute(f, receipt)).outcome?.kind).toBe("seeding");
+      expect(jobs).toEqual([receipt.jobId, receipt.jobId]);
+      expect(f.counts().adds).toBe(1);
+      expect(f.repo.movies.target(scope.targetId)!.active_version_id).toBe(f.version);
+    } finally { await f.cleanup(); }
+  }
+});
+
+test("ambiguous renamed files are skipped with a reason instead of reading both", async () => {
+  const f = await fixture(undefined, undefined, "", true);
+  try {
+    const a = f.repo.movies.startAcquisition(f.command.scope.targetId, "upgrade", () => f.repo.createJob({ type: "movie_acquire" }).id).acquisition;
+    const id = randomUUID(), relativePath = `files/${id.slice(0,2)}/${id}.mkv`;
+    const filename = path.join(f.root, "objects", relativePath);
+    await fs.mkdir(path.dirname(filename), {recursive:true});
+    await fs.writeFile(filename,"12345678");
+    f.repo.movies.recordVersion(a.id, fixtureFacts(), [{id, relativePath,sizeBytes:8,probe:{}}]);
+    f.repo.movies.finishAcquisition(a.id);
+    f.repo.markJobCancelled(a.job_id!);
+    const result = await execute(f);
+    expect(result.outcome?.kind).toBe("skipped");
+    expect(result.outcome?.reason).toContain("same size");
+    expect(f.counts().adds).toBe(0);
+  } finally { await f.cleanup(); }
+});
+
+test("a client mismatch removes one of two seeds without disturbing the other", async () => {
+  const f = await fixture(undefined, undefined, "", true);
+  const second = await fixture("abcdefgh","abcdefgX","",true);
+  try {
+    await fs.utimes(f.canonical,1,1);
+    const first = await execute(f);
+    expect(first.outcome?.kind).toBe("seeding");
+    const firstClient = f.adapters.client!(f.command.scope);
+    const firstRef = {clientId:firstClient.id, nativeId:f.metadata.infoHash};
+    const client = second.adapters.client!(f.command.scope);
+    Object.assign(client,{id:firstClient.id});
+    const entry = f.repo.releaseInbox.entries([f.command.releaseId!])[0]!;
+    const feed = f.repo.releaseInbox.ensureFeed("second", "Second", "movie", new Date().toISOString());
+    const [releaseId] = f.repo.releaseInbox.ingest(feed.id,[{...entry.result,provider:"Second",guid:"second",infoHash:second.metadata.infoHash}],new Date().toISOString());
+    f.command = {...f.command, operationId:randomUUID(),releaseId};
+    f.adapters.client = () => client;
+    f.adapters.fetchMetainfo = async () => second.metainfo;
+    const inspect = client.inspect.bind(client);
+    let shared = false;
+    client.inspect = async ref => {
+      const seen = await inspect(ref);
+      if (!second.counts().resumes) return seen;
+      shared = f.db.query("SELECT * FROM lifecycle_transfer_files").all().length === 2;
+      return {...seen,integrityError:"piece-mismatch"};
+    };
+    expect((await execute(f)).outcome?.kind).toBe("incompatible");
+    expect(shared).toBe(true);
+    expect(f.db.query("SELECT * FROM lifecycle_transfer_files").all()).toHaveLength(1);
+    expect(f.repo.crossSeed.hasRegistration(first)).toBe(true);
+    expect((await firstClient.inspect(firstRef)).state).toBe("seeding");
+    expect(await fs.readFile((await firstClient.files(firstRef))[0]!.path,"utf8")).toBe("abcdefgh");
+    expect(f.counts().stops).toBe(0);
+  } finally { await f.cleanup(); await second.cleanup(); }
+});

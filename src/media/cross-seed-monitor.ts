@@ -168,7 +168,11 @@ export async function processOptimisticCrossSeeds(ctx: WorkerContext, adapters: 
           if (client.id !== current.ref.clientId || !client.capabilities.optimisticSeeding || !client.capabilities.readOnlySeeding)
             throw new Error("Optimistic engine identity or capability changed");
           await seedControls(client, ctx.repo.crossSeed, current, active)
-            .reconcileMismatch(() => validateSeedLayout(ctx, current));
+            .reconcileMismatch(() => validateSeedLayout(ctx, current), undefined, () => {
+              const torrent = ctx.repo.reuseTorrent(current.ref);
+              return !torrent || ctx.repo.releaseHealth.isOfferBlocked({ key: torrent.offer_key, infoHash: torrent.native_id }) ||
+                current.plan.files.some(({ source }) => source && ctx.repo.releaseHealth.isContentFileBlocked(source.id, source.sourceTorrentId));
+            });
         } catch {
           active(); workerLog(ctx, `[cross-seed-monitor] operation=${registration.operationId} retained for ownership/layout/removal reconciliation`);
         }

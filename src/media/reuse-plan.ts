@@ -252,6 +252,8 @@ function finishPlan(plan: ReusePlan): ReusePlan {
     missingFileBytes: plan.files.filter((file) => !file.source).reduce((sum, file) => sum + file.size, 0) };
   const available = plan.verification === "pending" ? likely : verified;
   plan.reasons = [];
+  if (plan.files.some(file => !file.source && file.role === "content" && file.alternatives.length > 1))
+    plan.reasons.push("Several files have the same size and no unique name matches");
   if ((total ? available / total : 1) < plan.policy.minReuseRatio)
     plan.reasons.push("Reuse ratio is below policy minimum");
   if (total - available > plan.policy.maxExtraDownloadBytes)

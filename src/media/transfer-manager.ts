@@ -13,7 +13,7 @@ import { beginDownloadAdd, checkDownloadAdmission, settleDownloadAdd, withRegist
 type Client = Pick<TorrentClient, "id" | "ensureAdded">;
 
 // Only an explicit not-found response proves an interrupted add did not land.
-export async function observePinnedDownload(client: Pick<TorrentClient,"inspect">, ref: TorrentRef,
+export async function observePinnedTransfer(client: Pick<TorrentClient,"inspect">, ref: TorrentRef,
   location: DownloadLocation, assertActive: () => void, files?: TorrentManifest) {
   assertActive();
   const seen = await client.inspect(ref,files).catch(error => {
@@ -21,8 +21,13 @@ export async function observePinnedDownload(client: Pick<TorrentClient,"inspect"
     throw error;
   });
   assertActive();
-  if (seen !== "absent" && (!seen || seen.seedOnly || !matchesTorrent(seen,ref,location)))
+  if (seen !== "absent" && (!seen || !matchesTorrent(seen,ref,location)))
     throw new Error("Interrupted registration changed identity or layout");
+  return seen;
+}
+export async function observePinnedDownload(...args: Parameters<typeof observePinnedTransfer>) {
+  const seen = await observePinnedTransfer(...args);
+  if (seen !== "absent" && seen.seedOnly) throw new Error("Interrupted registration changed identity or layout");
   return seen;
 }
 type Registration = {

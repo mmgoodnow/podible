@@ -447,62 +447,72 @@
     "id": "X01",
     "title": "Register each match once",
     "requirement": "Cross-seeding means using files we already have to seed another torrent without changing the edition people see. Find matches from saved search results, RSS or rescans. Add each matching torrent to the client only once.",
-    "remaining": "Discover one offer by search, feed and rescan concurrently, with no selection changes.",
+    "remaining": "",
     "checks": [
       "integration/cross-seed-backfill.test.ts#explicit backfill reconsiders terminal attempts but skips pending and currently registered seeds",
       "integration/cross-seed.test.ts#selection-discovered copies use the same verified executor without an RSS entry or duplicate jobs",
       "integration/cross-seed.test.ts#reuse does not snatch a release with an already-registered advertised identity"
     ],
-    "proof": []
+    "proof": [
+      "acceptance/seeding.test.ts#saved search, RSS and rescan share one live add in either order"
+    ]
   },
   {
     "id": "X02",
     "title": "Match without eager hashing",
     "requirement": "Match using existing file names, sizes, layout and known sources within reuse and download limits. Use one matcher across media types. It should recognize renamed files and reorganized folders, explain uncertain matches and leave them out rather than guess. Keep matching separate from searching, adding torrents and monitoring them. Do not reread or hash the files before or after adding a torrent. Only investigate the affected data if Transmission actually tries to transfer it and reports a mismatch.",
-    "remaining": "Verify the shared matcher handles ambiguous layouts and waits for a real client mismatch before reading bytes.",
+    "remaining": "",
     "checks": [
       "integration/cross-seed.test.ts#optimistic seed-only symlinks avoid CoW and recover a lost layout checkpoint without hashing",
       "integration/cross-seed.test.ts#cross-seed durable pipeline reuses renamed media without a full scan or changing library selection",
       "integration/cross-seed.test.ts#a 400 GiB reusable source is admitted without reading its payload; extra downloads remain bounded",
       "integration/cross-seed.test.ts#same-length tail mismatch removes only its incompatible registration when the client detects it"
     ],
-    "proof": []
+    "proof": [
+      "acceptance/seeding.test.ts#ambiguous renamed files are skipped with a reason instead of reading both"
+    ]
   },
   {
     "id": "X03",
     "title": "Keep seeds read-only",
     "requirement": "Never download repair pieces into shared files for a seed-only torrent. If that protection disappears or Transmission reports bad data, stop only the affected managed torrent. Keep the originals. A tracker outage is not evidence of bad data.",
-    "remaining": "Simulate loss of seed-only protection and observe no writes to shared bytes.",
+    "remaining": "",
     "checks": [
       "integration/cross-seed.test.ts#lost seed-only flags after resume still quiesce the exact owned symlink torrent",
       "integration/cross-seed.test.ts#tail differences do not trigger an up-front hash or repair of shared files",
       "integration/cross-seed-monitor.test.ts#tracker errors never blacklist or remove optimistic candidates"
     ],
-    "proof": []
+    "proof": [
+      "acceptance/seed-monitor.test.ts#monitor stops an unprotected seed after restart without touching the shared file"
+    ]
   },
   {
     "id": "X04",
     "title": "Track late defects",
     "requirement": "Keep track of every torrent Transmission accepts, even if Podible crashes before saving the reply. If a source is later confirmed wrong or corrupt, stop relying on that source and account for affected torrents. Don’t kick off a full disk check.",
-    "remaining": "Crash after client acceptance, confirm a bad source and reconcile the exact client record.",
+    "remaining": "",
     "checks": [
       "integration/cross-seed.test.ts#a defect confirmed during seed admission prevents resume of the registered layout",
       "integration/cross-seed.test.ts#a lost add checkpoint reconciles the same owned record and never repeats publication",
       "integration/cross-seed-monitor.test.ts#a seed-only record that loses protection while stopping is retained for reconciliation"
     ],
-    "proof": []
+    "proof": [
+      "acceptance/seeding.test.ts#restart reconciles a lost seed add before rejecting a newly confirmed bad release"
+    ]
   },
   {
     "id": "X05",
     "title": "Keep independent seeds",
     "requirement": "Several torrents can seed the same files. Count torrents actually added to the client, not possible matches. Removing one must leave the others working.",
-    "remaining": "Remove one of two trackers sharing files and verify the other remains usable.",
+    "remaining": "",
     "checks": [
       "integration/retention-execution.test.ts#retention protects a movie used by an additional seed",
       "integration/cross-seed.test.ts#same-length tail mismatch removes only its incompatible registration when the client detects it",
       "integration/lifecycle-provenance.test.ts#offline conversion preserves a pack's offer aliases and independent seed history"
     ],
-    "proof": []
+    "proof": [
+      "acceptance/seeding.test.ts#a client mismatch removes one of two seeds without disturbing the other"
+    ]
   },
   {
     "id": "R01",

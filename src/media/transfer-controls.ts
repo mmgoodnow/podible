@@ -178,7 +178,7 @@ export function seedControls(client: TorrentClient, records: Pick<CrossSeedRepo,
         seen.errorKind !== "storage" && seen.errorKind !== "unknown") await client.resumeSeedOnly(ref);
     },
     /** Caller holds the registration lock. Only a proven mismatch authorizes record-only removal. */
-    async reconcileMismatch(validateLayout: () => Promise<unknown>, mismatch?: TorrentSnapshot) {
+    async reconcileMismatch(validateLayout: () => Promise<unknown>, mismatch?: TorrentSnapshot, blocked?: () => boolean) {
       const pending = registration.status === "removing" && records.isIncompatible(ref.nativeId, planId);
       const claim = () => {
         owned();
@@ -186,7 +186,16 @@ export function seedControls(client: TorrentClient, records: Pick<CrossSeedRepo,
       };
       if (pending) claim();
       let seen;
-      try { seen = await inspect(); }
+      try {
+        owned();
+        seen = await client.inspect(ref);
+        validate(seen, false);
+        if (!seen.seedOnly || (!pending && blocked?.())) {
+          owned();
+          if (seen.state !== "inactive") await client.quiesce(ref);
+          return;
+        }
+      }
       catch (error) {
         if (!pending || !(error instanceof TorrentNotFoundError)) throw error;
         return confirmAbsent();

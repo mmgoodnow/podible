@@ -138,6 +138,20 @@ export class CrossSeedRepo {
       } });
     });
   }
+  pendingAdd(operationId: string) {
+    const row = this.db.query("SELECT value_json FROM app_state WHERE key=?").get("cross-seed:adding:" + operationId) as { value_json: string } | null;
+    return row ? JSON.parse(row.value_json) as Pick<OptimisticRegistration, "planId" | "ref" | "location" | "plan"> : null;
+  }
+  prepareAdd(operationId: string, input: NonNullable<ReturnType<CrossSeedRepo["pendingAdd"]>>) {
+    immediateTransaction(this.db, this.beforeWrite, () => {
+      if (this.pendingAdd(operationId)) throw new Error("Unresolved seed add");
+      this.save("cross-seed:adding:" + operationId, input);
+    });
+  }
+  clearAdd(operationId: string) {
+    this.beforeWrite();
+    this.db.query("DELETE FROM app_state WHERE key=?").run("cross-seed:adding:" + operationId);
+  }
   recordOptimistic(operationId: string, input: { planId: string; ref: TorrentRef; location: DownloadLocation; plan: ReusePlan }): void {
     z.string().uuid().parse(operationId); planIdSchema.parse(input.planId); hashSchema.parse(input.ref.nativeId);
     if (input.planId !== input.plan.id || input.plan.candidate.identity.v1 !== input.ref.nativeId ||
@@ -151,6 +165,7 @@ export class CrossSeedRepo {
       if (!receipt || !record || this.registrationOwner(input.ref) !== operationId || this.owns(receipt.command.scope, input.ref.clientId, input.ref.nativeId) ||
         reuseDigest(JSON.parse(record.location_json)) !== reuseDigest(input.location)) throw new Error("Optimistic registration is not exclusively owned");
       const previous = this.optimisticRegistration(operationId);
+      this.clearAdd(operationId);
       if (previous) {
         if (reuseDigest({ ...previous, status: "monitoring", recordedAt: "" }) !== reuseDigest({ ...input,
           operationId, torrentId: record.id, status: "monitoring", recordedAt: "" })) throw new Error("Optimistic registration intent changed");
