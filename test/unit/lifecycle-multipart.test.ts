@@ -1,4 +1,4 @@
-import { drive, fulfill } from "@podible/engine/acquisition";
+import { drive, fulfill, resumePublication } from "@podible/engine/acquisition";
 import { upgradeInstallation } from "../../scripts/prepare-multipart";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
@@ -165,7 +165,11 @@ async function resume(repo:BooksRepo, seal:string | null, services:Partial<ItemS
   const receipt = seal === null ? {v:2,versionId,baseline} : {v:4,versionId,baseline,seal};
   const claim = {stage:"verify",state_json:JSON.stringify(receipt)} as JobClaim;
   const wait = publicationWait({checkpoint() {},wake:() => true},claim,() => {throw new Error("Unexpected wait");});
-  const commit = await drive(fulfill(async () => reconcilePublication(repo,writer,command,services as ItemServices,claim,() => {},wait)));
+  const publisher = {
+    items:baseline.map(item => item.id), assertActive() {},
+    publish:(raw:unknown) => reconcilePublication(repo,writer,command,services as ItemServices,raw,() => {},wait),
+  };
+  const commit = await drive(fulfill(async () => resumePublication(publisher,receipt)));
   if (commit === "done") throw new Error("Expected a publication commit");
   return commit;
 }

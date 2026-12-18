@@ -93,7 +93,6 @@ export async function recover(scope: Scope, rejection: RejectedRelease): Promise
 
 type Import<S, I, V> = {
   inspect(source: S): Outcome<I>;
-} & ({
   // Both paths return evidence for the same publisher used after import.
   // Only the staged version can take precedence over an in-flight transfer.
   stagedVersion?(): Promise<V | undefined>;
@@ -104,12 +103,7 @@ type Import<S, I, V> = {
   };
   claim(inspection: I): Outcome<V>;
   publish(version: V): Promise<"done">;
-} | {
-  // The worker commits the staged version and moves to verification in one
-  // transaction. The verifier may run in another process after a restart.
-  claim(inspection: I): Promise<"done">;
-  fileReview?: never;
-});
+};
 
 type Transfer<D, S, I, V> = {
   download(attachment: D): Outcome<S>;
@@ -276,7 +270,7 @@ async function* execute<R,D,S,I,V>(entry:Phase<R,D,S,I,V>): Program<"done" | "re
         const evidence = await ports.inspect(source);
         if (evidence instanceof RejectedRelease) return recover(ports,evidence);
         if (evidence === "done") return "done";
-        const review = "fileReview" in ports && ports.fileReview;
+        const review = ports.fileReview;
         const policy = review ? review.policy(evidence) : undefined;
         if (review && policy && policy.initial !== "none") {
           ports.assertActive();
@@ -308,7 +302,6 @@ async function* execute<R,D,S,I,V>(entry:Phase<R,D,S,I,V>): Program<"done" | "re
         }
         if (version instanceof RejectedRelease) return recover(ports,version);
         if (version === "done") return "done";
-        if (!("publish" in ports)) throw new Error("Uncommitted publication");
         return yield* publish(ports,version);
       }
     }

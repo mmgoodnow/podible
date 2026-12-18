@@ -1,0 +1,34 @@
+import type { FileRecord, ItemFamily, ItemScope, Listing } from "@podible/engine/item";
+
+export const album = { family: "album", catalogId: "live-set" };
+export const workId = "album:live-set";
+export const tracks = ["opening", "encore"].map(name => ({
+  id: `${workId}:track:${name}`, format: "album-track", policyKey: "lossless",
+}));
+export const itemIds = tracks.map(track => track.id).sort();
+
+export const position: NonNullable<ItemFamily["position"]> = id => tracks.findIndex(track => track.id === id);
+
+export const resolve: ItemFamily["resolve"] = async catalogId => {
+  if (catalogId !== album.catalogId) throw new Error("Unknown album");
+  return { workId, items: tracks };
+};
+
+export function rank(mirror: string, scope: ItemScope, offers: readonly Listing[]) {
+  const wanted = { initial: "original", upgrade: "remaster", reuse: mirror }[scope.action];
+  return offers.flatMap((candidate, i) => candidate.externalId === wanted ? [[i]] : []);
+}
+
+export const assess: ItemFamily["assess"] = (item, choice, evidence) => {
+  const original = item.files[0]?.id === "disc:original";
+  const remaster = evidence.phase === "release" ? choice[0]!.externalId === "remaster"
+    : evidence.files[0]?.id === "disc:remaster";
+  return { eligibility: "eligible", improvement: original && remaster ? "better" : "unknown" };
+};
+
+// Both cue points are on the same continuous recording.
+export function coverage(complete: boolean, scope: ItemScope, files: readonly FileRecord[]) {
+  if (files.length !== 1) throw new Error("Expected one continuous recording");
+  const covered = complete ? scope.items : scope.items.slice(0, 1);
+  return covered.map(item => ({ itemId: item.id, fileIds: [files[0]!.id] }));
+}

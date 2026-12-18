@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { TransferObservation } from "@podible/engine/observation";
-import type { CandidateEvidence } from "@podible/engine/rules";
+import type { Coverage, FileRecord, ItemFamily, ItemScope, Listing, Work } from "@podible/engine/item";
+export type { Coverage, FileRecord, ItemFamily, ItemScope, Work } from "@podible/engine/item";
 
 // Only opaque identifiers cross checkpoints. Provider credentials, paths and
 // release bodies are never part of the job or supplied by the requesting user.
@@ -8,14 +9,13 @@ const key = z.string().trim().min(1).max(512);
 export const catalogWork = z.strictObject({
   workId: key, items: z.array(z.strictObject({ id: key, format: key, policyKey: key })).min(1)
     .refine(items => new Set(items.map(item => item.id)).size === items.length, "Duplicate catalog item"),
-});
+}) satisfies z.ZodType<Work>;
 const transfer = z.strictObject({ id: key, clientId: key, nativeId: key });
 export const selection = z.strictObject({
-  release: z.strictObject({ id: key, provider: key, externalId: key }), transfer,
+  release: z.strictObject({ id: key, provider: key, externalId: key }) satisfies z.ZodType<Listing>, transfer,
 });
 export const releaseChoice = z.strictObject({parts:z.tuple([selection]).rest(selection)});
 export type ReleaseChoice = z.infer<typeof releaseChoice>;
-type Listing = Readonly<Selection["release"]>;
 export function orderedChoice(writer:number, position:number) {
   return {id:"choice:"+writer+":"+position,writer};
 }
@@ -23,29 +23,8 @@ export const itemCommand = z.strictObject({
   v: z.literal(1), workId: key, id: z.string().uuid(), action: z.enum(["initial","upgrade","reuse","retire"]),
 });
 export type ItemCommand = z.infer<typeof itemCommand>;
-export type Work = z.infer<typeof catalogWork>;
 export type Selection = z.infer<typeof selection>;
 export type Transfer = Selection["transfer"];
-export type FileRecord = { id: string; path: string; sizeBytes: number };
-export type Coverage = { itemId: string; files: FileRecord[] }[];
-export type ItemScope = {
-  workId: string;
-  action: Exclude<ItemCommand["action"],"retire">;
-  items: { id: string; format: string; policyKey: string; wanted: boolean; active: string | null; files: FileRecord[] }[];
-};
-
-/** Family code interprets catalog and release facts, never jobs or database state. */
-export type ItemFamily = {
-  family: string;
-  /** Stable catalog position within a work, independent of request or file order. */
-  position?(itemId:string):number;
-  resolve(catalogId: string): Promise<Work>;
-  // Each alternative is an ordered list of indexes into the discovery batch.
-  rank(scope: ItemScope, offers: readonly Listing[]): readonly (readonly number[])[];
-  assess(item: ItemScope["items"][number], parts: readonly Listing[], evidence:
-    { phase: "release" } | { phase: "imported"; files: readonly FileRecord[] }): CandidateEvidence;
-  coverage(scope: ItemScope, files: readonly FileRecord[]): readonly { itemId: string; fileIds: readonly string[] }[];
-};
 
 export function familyFor(families: readonly ItemFamily[] | undefined, key: string) {
   const matches = families?.filter(entry => entry.family === key);

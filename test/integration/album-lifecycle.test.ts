@@ -61,7 +61,18 @@ function host(db: Database, {services,state}: ReturnType<typeof albumClients>) {
       FROM lifecycle_items i WHERE work_id=? ORDER BY i.id`).all(workId))
       .toEqual(itemIds.map(id => ({ id, claims, active, staged })));
   }
-  return { db, repo, rpc, command, operation, tick, step, run, expectTracks };
+  return { db, repo, services, rpc, command, operation, tick, step, run, expectTracks };
+}
+
+async function interruptAfterStage(app: ReturnType<typeof host>, job:number) {
+  const {submitted} = app.services;
+  app.services.submitted = async () => { throw new Error("Publisher unavailable before submission"); };
+  try {
+    await expect(app.step(job)).rejects.toThrow("Publisher unavailable before submission");
+    expect(app.operation(job).stage).toBe("verify");
+  } finally {
+    app.services.submitted = submitted;
+  }
 }
 
 function fixture(storage: "fresh" | "converted" = "converted") {
@@ -409,8 +420,6 @@ test.each(["fresh","converted"] as const)("a completion signal racing an album r
   expect(f.app.operation(jobId!).due_ms).toBeLessThanOrEqual(Date.now());
   const resumed = f.restart();
   expect(await resumed.tick()).toBe(true);
-  expect(resumed.operation(jobId!)).toMatchObject({status:"ready",stage:"verify"});
-  expect(await resumed.tick()).toBe(true);
   expect(resumed.operation(jobId!).status).toBe("done");
   expect(f.registrations).toEqual(["original"]);
   expect(f.observations).toEqual(["original","original","original"]);
@@ -611,7 +620,7 @@ test.each(["choice deleted", "slot deleted", "role replaced during verification"
     using f = fixture();
     const { job } = await startMultipart(f, "waiting");
     Object.assign(f.records.get("transfer:part-2")!,{complete:true,state:"seeding"});
-    await f.app.step(job);
+    await interruptAfterStage(f.app,job);
     const staged = f.app.operation(job);
     expect(staged.stage).toBe("verify");
     const { versionId } = JSON.parse(staged.state_json!);
@@ -647,7 +656,7 @@ test.each(["publish", "verify"])("multipart album cannot swap track bindings dur
   using f = fixture();
   const { job } = await startMultipart(f, "lost");
   const app = f.restart();
-  await app.step(job);
+  await interruptAfterStage(app,job);
   const { versionId } = JSON.parse(app.operation(job).state_json!);
   const { publish, verify } = f.services;
   const swap = (coverage: Coverage) => {
@@ -957,7 +966,7 @@ test.each(["waiting","absent","conflict"] as const)("a blocked album resumes onl
     return;
   }
   await app.step(job);
-  expect(app.operation(job)).toMatchObject({stage:"verify",status:"ready",failures:0});
+  expect(app.operation(job)).toMatchObject({status:"done",failures:0});
   expect(f.observations).toEqual(scenario === "absent" ? ["original","remaster","remaster"] : ["remaster","remaster"]);
   expect(app.db.query(`SELECT item_id,reference ->> '$.releaseId',reference ->> '$.reason'
     FROM lifecycle_events WHERE event='candidate-rejected' ORDER BY item_id`).values())
@@ -1171,11 +1180,11 @@ test("an unverified upgrade finishes without publishing, leaving room for a futu
 
 test("a changed incumbent invalidates an upgrade across restart without publishing it", async () => {
   using f = fixture();
-  const {command,run,step,db} = f.app;
+  const {command,run,db} = f.app;
   const first = await command("first");
   await run(first.jobId!);
   const upgrade = (await command("first","upgrade",{requestId:first.requestId})).jobId!;
-  await step(upgrade);
+  await interruptAfterStage(f.app,upgrade);
   expect(f.app.operation(upgrade).stage).toBe("verify");
   db.run("DELETE FROM lifecycle_publications WHERE item_id=? AND status='active'", [itemIds[0]!]);
   await expect(f.restart().run(upgrade)).rejects.toThrow("Candidate comparison baseline changed");
@@ -1238,7 +1247,6 @@ test("lost publish reply and partial withdrawal reconcile just the abandoned tra
     await f.app.command("first","withdraw",{requestId:first.requestId});
     throw new Error("Lost publication response");
   };
-  await f.app.step(first.jobId!);
   await f.app.step(first.jobId!);
   expect(f.app.operation(first.jobId!)).toMatchObject({ status: "ready", failures: 0 });
   const [staged] = f.published.keys();
@@ -1332,7 +1340,6 @@ test("indexing an album parks until the publisher confirms the remaining track a
   const verify = f.services.verify;
   f.services.verify = async () => "pending" as const;
   await f.app.step(job);
-  await f.app.step(job);
   const parked = f.app.operation(job);
   expect(parked).toMatchObject({stage:"verify-publication", status:"waiting", lease:null, failures:0});
   const [staged] = f.published.keys();
@@ -1406,9 +1413,9 @@ test("a confirmed defect during verification prevents activation but does not bl
 
 test("a shared pack survives partial withdrawal and publishes only the remaining listener's track", async () => {
   using f = fixture();
-  const { command, run, db, step } = f.app;
+  const { command, run, db } = f.app;
   const first = await command("first");
-  await step(first.jobId!);
+  await interruptAfterStage(f.app,first.jobId!);
   f.services.families[0]!.resolve = async () => ({ workId,items:[tracks[0]!] });
   const second = await command("second");
   expect(second.jobId).toBe(first.jobId);
@@ -1439,7 +1446,6 @@ test("demand returning during publication adds only the newly wanted track", asy
     if (sent.length === 1) expect((await command("first")).jobId).toBe(first.jobId);
   };
   await step(first.jobId!);
-  await step(first.jobId!);
   expect(f.app.operation(first.jobId!)).toMatchObject({ status: "ready", failures: 0 });
   expect(sent).toEqual([[tracks[0]!.id]]);
   expect(f.app.db.query("SELECT status FROM lifecycle_publications").values()).toEqual([["staged"], ["staged"]]);
@@ -1458,7 +1464,6 @@ test("a stale album index cannot promote a retracted track and retry submits onl
     await publish(version, coverage);
   };
   f.services.verify = async () => "pending" as const;
-  await f.app.step(job);
   await f.app.step(job);
   const [staged] = f.published.keys();
   expect(f.app.operation(job)).toMatchObject({ stage: "verify-publication", status: "waiting" });
@@ -1864,7 +1869,6 @@ test.each([1, 2])("a staged album cannot retract after losing %i live request me
   const verify = f.services.verify;
   f.services.verify = async () => "pending" as const;
   await f.app.step(job);
-  await f.app.step(job);
   expect(f.app.operation(job)).toMatchObject({ stage: "verify-publication", status: "waiting" });
   const [staged] = f.published.keys();
   await f.app.command("first", "withdraw", { requestId: first.requestId });
@@ -1927,7 +1931,6 @@ test("last withdrawal during album verification survives restart without spendin
     await f.app.command("first", "withdraw", { requestId: first.requestId });
     return visible;
   };
-  await f.app.step(job);
   await f.app.step(job);
   f.services.verify = verify;
   expect(f.app.operation(job)).toMatchObject({ status: "ready", failures: 0 });

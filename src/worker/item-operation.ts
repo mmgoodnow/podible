@@ -1,4 +1,4 @@
-import { prepared, ReconciledRejection, RejectedRelease } from "@podible/engine/acquisition";
+import { prepared, resumePublication, ReconciledRejection, RejectedRelease } from "@podible/engine/acquisition";
 import { observeTransfers } from "@podible/engine/observation";
 import { ensureRegistration, submitParts } from "@podible/engine/parts";
 import { beginRetirementPass } from "@podible/engine/retirement";
@@ -90,8 +90,12 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
       const result = await retire(jobs,command,services,active);
       return {result: () => result};
     }
-    if (claim.stage === "verify" || claim.stage === verificationStage)
-      return reconcilePublication(repo,job.id,command,services,claim,active,waits.publicationWait,family.position);
+    const publish = (receipt:unknown) =>
+      reconcilePublication(repo,job.id,command,services,receipt,active,waits.publicationWait,family.position);
+    if (claim.stage === "verify" || claim.stage === verificationStage) {
+      const items = jobs.scope(command,"reconcile",family.position).items.map(item => item.id);
+      return resumePublication({items,assertActive:active,publish}, waits.publicationWait.pending ?? JSON.parse(claim.state_json ?? "null"));
+    }
     const scope = jobs.scope(command,"acquire",family.position);
     const items = scope.items.map(item => item.id);
     const store = jobs.store;
@@ -233,7 +237,7 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
         };
       },
       async claim(evidence: Omit<Parameters<typeof store.stage>[0],"versionId"|"acquisitionId">) {
-        commit = () => {
+        return repo.transaction(() => {
           checkCurrent();
           const parts = currentParts();
           if (parts.length > 1) jobs.assertPartPrefix(acquisitionId,parts,parts.length - 1,plan.ordered);
@@ -242,8 +246,13 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
           store.stage({acquisitionId,versionId,...evidence});
           if (plan.ordered) repo.acquisitionParts.linkVersion(plan.ordered.id,job.id,versionId);
           const {seal} = publicationSnapshot(repo,job.id,acquisitionId,versionId,items);
-          return {to:"ready",stage:"verify",state:{v:4,versionId,baseline,seal}};
-        };
+          const receipt = {v:4,versionId,baseline,seal};
+          repo.operations.checkpoint(claim,receipt,"verify");
+          return receipt;
+        });
+      },
+      async publish(receipt:unknown) {
+        commit = await publish(receipt);
         return "done" as const;
       },
     };

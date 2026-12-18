@@ -2,13 +2,9 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { writeFileSync } from "node:fs";
 import type { Coverage, ItemServices, Registration, Selection } from "../../src/media/item-family";
+import { album, assess, coverage, rank, resolve } from "./album-family";
 
-export const album = { family: "album", catalogId: "live-set" };
-export const workId = "album:live-set";
-export const tracks = ["opening", "encore"].map(name => ({
-  id: `${workId}:track:${name}`, format: "album-track", policyKey: "lossless",
-}));
-export const itemIds = tracks.map(track => track.id).sort();
+export { album, itemIds, tracks, workId } from "./album-family";
 export const day = 86_400;
 
 export function offer(name: string): Selection {
@@ -29,25 +25,10 @@ export function albumClients(root: string) {
   const services: ItemServices = {
     families: [{
       family: album.family,
-      async resolve(catalogId) {
-        assert.equal(catalogId,album.catalogId);
-        return { workId, items: tracks };
-      },
-      rank(scope, offers) {
-        const wanted = { initial: "original", upgrade: "remaster", reuse: state.mirror }[scope.action];
-        return offers.flatMap((candidate,i) => candidate.externalId === wanted ? [[i]] : []);
-      },
-      assess(item, choice, evidence) {
-        const original = item.files[0]?.id === "disc:original";
-        const remaster = evidence.phase === "release" ? choice[0]!.externalId === "remaster"
-          : evidence.files[0]?.id === "disc:remaster";
-        return { eligibility: "eligible", improvement: original && remaster ? "better" : "unknown" };
-      },
-      coverage(scope, files) {
-        // Both cue points are on the same continuous recording.
-        assert.equal(files.length,1);
-        return scope.items.map(item => ({ itemId: item.id, fileIds: [files[0]!.id] }));
-      },
+      resolve,
+      rank: (scope, offers) => rank(state.mirror, scope, offers),
+      assess,
+      coverage: (scope, files) => coverage(true, scope, files),
     }],
     async discover() {
       return ["unrelated", "original", "remaster", "mirror-a", "mirror-b"].map(offer);

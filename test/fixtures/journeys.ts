@@ -18,7 +18,7 @@ import { album, albumClients, itemIds, offer } from "./album";
 import { matching, query, releases } from "./audio-editions";
 import { model } from "./model";
 import { createFixtureMovieServices, fixtureMovie } from "./movie-services";
-import { fixture } from "./pressure";
+import type { fixture } from "./pressure";
 import { fixtureTvCatalog } from "./tv-catalog";
 import { fixtureServices } from "./tv-services";
 
@@ -65,8 +65,7 @@ async function recover(f: Host, job: number, services: Partial<WorkerContext>, i
   return sent;
 }
 
-export async function bookJourney() {
-  await using f = await fixture();
+export async function bookJourney(f: Host) {
   const { stdout:bytes, exitCode } = Bun.spawnSync(["ffmpeg", "-loglevel", "error", "-f", "lavfi",
     "-i", "sine=frequency=220:duration=0.3", "-c:a", "libmp3lame", "-f", "mp3", "pipe:1"]);
   expect(exitCode).toBe(0);
@@ -111,8 +110,7 @@ function plexFile(root: string, section: string, serverPath: string) {
   return readFile(join(root, "views", "plex", section, path), "utf8");
 }
 
-export async function movieJourney() {
-  await using f = await fixture();
+export async function movieJourney(f: Host) {
   const root = f.settings.movies.managedRoot;
   const movie = createFixtureMovieServices(root);
   const nativeId = movie.addOffer("film", 1920).infoHash!;
@@ -130,8 +128,7 @@ export async function movieJourney() {
   return { nativeId, items };
 }
 
-export async function tvJourney() {
-  await using f = await fixture();
+export async function tvJourney(f: Host) {
   const root = f.settings.tv.managedRoot = join(f.root, "tv");
   f.settings.tv.plexViewPath = "/fixture/tv";
   f.repo.updateSettings(f.settings);
@@ -157,8 +154,7 @@ export async function tvJourney() {
   return { nativeId, items };
 }
 
-export async function albumJourney() {
-  await using f = await fixture();
+export async function albumJourney(f: Host) {
   const disc = albumClients(f.root);
   const services = { itemServices:disc.services };
   const request = await executeMethod(itemsRouter.routes.request, { ...caller(f), ...services }, album);
