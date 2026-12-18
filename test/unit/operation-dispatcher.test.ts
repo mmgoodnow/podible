@@ -103,9 +103,10 @@ test("independent books can use all four writer slots without double-counting th
     return repo.createJob({ type: "acquire", bookId: book.id, payload: { bookId: book.id } });
   });
   const io = Promise.withResolvers<void>();
-  const tick = operationDispatcher(ctx, { async processJob() {
+  const tick = operationDispatcher(ctx, { async observeDisk() {
     await io.promise;
-    return "done";
+    return {state:"known", device:"1", filesystem:"fixture", availableBytes:0, totalBytes:100,
+      observedAt:new Date().toISOString(), reason:"Test admission"};
   } });
   const runs = jobs.map(() => tick());
   try {
@@ -117,7 +118,7 @@ test("independent books can use all four writer slots without double-counting th
     await Promise.all(runs);
   }
   expect(await tick()).toBe(true);
-  expect(jobs.every(job => repo.getJobStatus(job.id) === "succeeded")).toBe(true);
+  expect(jobs.every(job => repo.operations.get(repo.getJobExecution(job.id)!.run_id)?.status === "waiting")).toBe(true);
 });
 
 test("maintenance waits for jobs without named resources too", () => {

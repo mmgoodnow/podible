@@ -990,19 +990,14 @@ test("RSS routes an upgrade through SQLite without searches, keeps old content u
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    await s.start({
-      onCheckpoint: async (jobId, name) => {
-        const job = s.repo.getJob(jobId)!;
-        if (job.type !== "movie_acquire" || name !== "movie:attempt:0:version")
-          return;
-        const { acquisitionId } = JSON.parse(job.payload_json!);
-        if (s.repo.movies.acquisition(acquisitionId)?.reason !== "upgrade")
-          return;
-        paused = true;
-        await gate;
-      },
-    });
+    await s.start();
     await s.done(first.job_id!);
+    const verify = s.fixture.services.library.verify;
+    s.fixture.services.library.verify = async (...args) => {
+      paused = true;
+      await gate;
+      return verify(...args);
+    };
     const oldId = s.repo.movies.target(request.targetId)!.active_version_id!;
     const oldFile = path.join(
       s.root,

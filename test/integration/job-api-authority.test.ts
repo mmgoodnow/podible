@@ -21,13 +21,11 @@ test("job RPC reads operation failures and cancellation without a reconciliation
   const release = repo.bookReleases.create({ bookId: book.id, title: book.title, mediaType: "ebook", provider: "fixture", infoHash: "a".repeat(40), url: "https://fixture.invalid", status: "downloaded" });
   const failed = repo.createJob({ type: "download",bookId:book.id,releaseId: release.id, maxAttempts: 1 });
   const cancelled = repo.createJob({ type: "cover_generation", bookId:book.id, maxAttempts: 1 });
+  let handledDownload = false;
   const runtime = await testWorker({ repo, getSettings: () => repo.getSettings(), onLog() {} }, {
     processJob: async (ctx, job) => {
-      if (job.id === failed.id) {
-        throw new Error("fixture failure");
-      } else {
-        ctx.deferProvider!(60_000);
-      }
+      if (job.id === failed.id) handledDownload = true;
+      ctx.deferProvider!(60_000);
       return "done";
     },
   });
@@ -55,6 +53,7 @@ test("job RPC reads operation failures and cancellation without a reconciliation
     repo.markJobCancelled(cancelled.id);
     const failedResult = await rpc("jobs.get", { jobId: failed.id });
     expect(failedResult.job.status).toBe("failed");
+    expect(handledDownload).toBe(false);
     expect(failedResult.job.error).toBe(repo.getJob(failed.id)!.error);
     expect(failedResult.job.attempt_count).toBe(1);
     const cancelledResult = await rpc("jobs.get", { jobId: cancelled.id });

@@ -10,7 +10,7 @@ import type { WorkerContext } from "./context";
 import { createAdmission } from "./operation-admission";
 import { runJobOperation, type JobClaim } from "./job-operation";
 import { mediaOperations } from "./media-adapters";
-import { handlers, processJob } from "./dispatcher";
+import { processJob } from "./dispatcher";
 import { feedDecisions } from "./feed-matching";
 import { periodicPrefix } from "./periodic";
 import { z } from "zod";
@@ -118,8 +118,7 @@ export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
   const machines = machineHandlers(ctx,options);
   const routes = new Map<JobName, Handler>();
   for (const kind of JOB_TYPES) {
-    // A one-step override cannot drive a child that requires a durable cursor.
-    if (isMachineJob(kind) && !(options.processJob && handlers[kind])) routes.set(kind, machines[kind]);
+    if (isMachineJob(kind)) routes.set(kind, machines[kind]);
     else routes.set(kind, jobPolicy[kind].mode === "maintenance" ? maintain(kind) : run(kind));
   }
   return async () => {

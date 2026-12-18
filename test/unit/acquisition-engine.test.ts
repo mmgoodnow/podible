@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { discover, reviewSequence } from "@podible/engine/choices";
 import { acquire, importVersion, receiveDownload, registerRelease, ReconciledRejection, RejectedRelease, type Alternatives } from "@podible/engine/acquisition";
 import { acquisitionRoot, formatJobs, libraryFormats, managedRoots, type LibraryFormat } from "../../src/media/formats";
-import { isMediaJob } from "../../src/worker/media-adapters";
+import { isMachineJob } from "../../src/job-types";
 import { managedPaths } from "../../src/media/managed-storage";
 
 const transaction = <T>(decide: () => T) => decide();
@@ -62,8 +62,7 @@ function example(media: LibraryFormat, events: string[]) {
 
 for (const media of libraryFormats) {
   test(media + ": only a successful inspection can advance to a version", async () => {
-    expect(isMediaJob(formatJobs[media].feed)).toBe(true);
-    expect(isMediaJob(formatJobs[media].acquire)).toBe(true);
+    expect(isMachineJob(formatJobs[media].acquire)).toBe(true);
     expect(acquisitionRoot(formatJobs[media].acquire)).toBe(managedRoots[formatJobs[media].rootId].storageRoot);
     expect(acquisitionRoot(formatJobs[media].feed)).toBeUndefined();
     const events: string[] = [];

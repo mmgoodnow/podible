@@ -36,6 +36,7 @@ test("job definitions have handlers, real limits and unambiguous periodic keys",
   const machines = machineHandlers({repo,getSettings:() => repo.ensureSettings()});
   expect(Object.keys(machines).sort()).toEqual(JOB_TYPES.filter(isMachineJob).sort());
   expect(Object.keys({...handlers,...machines}).sort()).toEqual([...JOB_TYPES].sort());
+  expect(Object.keys(machines).filter(kind => Object.hasOwn(handlers,kind))).toEqual([]);
   const periodic = new Set<string>();
   for (const type of JOB_TYPES) {
     const policy = jobPolicy[type];
