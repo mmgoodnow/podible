@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { recover, RejectedRelease } from "@podible/engine/acquisition";
-import { Usage, type ModelProvider, type ModelRequest } from "@openai/agents-core";
+import { model } from "../fixtures/model";
 import { promises as fs } from "node:fs";
 import { writeFileSync, renameSync } from "node:fs";
 import { randomUUID } from "node:crypto";
@@ -47,18 +47,6 @@ const good: BookQualityAssessment = {
   requirements: { work: "compatible", language: "compatible", translation: "compatible", narration: "compatible", abridgement: "compatible", edition: "compatible" },
   improvement: "better", reason: "Same complete English edition and performance, better useful presentation.",
 };
-function model(replies: unknown[] | ((request: ModelRequest) => unknown)) {
-  const calls: ModelRequest[] = [];
-  const provider: ModelProvider = { getModel: () => ({
-    async getResponse(request) {
-      calls.push(request);
-      const reply = typeof replies === "function" ? await replies(request) : replies.shift();
-      if (!reply) throw new Error("Unexpected reviewer call");
-      return { usage: new Usage(), output: [{ type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: JSON.stringify(reply) }] }] };
-    }, async *getStreamedResponse() { throw new Error("No streaming"); },
-  }) };
-  return { provider, calls };
-}
 async function fixture(media: MediaType = "audio", fileBacked = false) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "book-quality-")));
   const file = path.join(root, "app.sqlite");

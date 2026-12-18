@@ -3,13 +3,13 @@ import { z } from "zod";
 import { reservationAction } from "@podible/engine/demand";
 import { DemandStore } from "./demand";
 import { AttemptStore } from "./attempts";
-import { InventoryStore, provenOrigins, reservedOrigins } from "./inventory";
+import { InventoryStore, provenFiles, reservedOrigins } from "./inventory";
 import { VersionStore } from "./versions";
 import { ReleaseStore } from "./releases";
 import { assertEligible, hasDefects } from "./defects";
 export { assertEligible, blockedOffer, hasDefects, evidenceSchema, sourceSchema, stateKey } from "./defects";
 export { ReleaseStore };
-export { choiceSlots, consumerManifest, provenConsumers, provenOrigins, unprovenSources, versionsWithOrigins } from "./inventory";
+export { choiceSlots, consumerManifest, provenConsumers, provenFiles, provenOrigins, unprovenSources, versionsWithOrigins } from "./inventory";
 export { attemptDemand, transferClaims, reservationManifest, type Authority } from "./attempts";
 export { IncompletePublication } from "./versions";
 export { DemandStore, AttemptStore, InventoryStore, VersionStore };
@@ -210,15 +210,13 @@ export class LifecycleStore {
     type Origin = { key:string; infoHash:string; transferId:string; clientId:string };
     const rows = this.db.query<Origin & { files:string },[string,string]>(`
       SELECT o.release_id AS key,o.native_id AS infoHash,o.transfer_id AS transferId,o.client_id AS clientId,
-        json_group_array(DISTINCT s.file_id ORDER BY s.file_id) AS files
-      FROM (${provenOrigins}) o
-      JOIN lifecycle_file_sources s USING(version_id,acquisition_id,part)
-      LEFT JOIN lifecycle_choice_parts p ON p.choice_id=o.choice_id AND p.transfer_id=o.transfer_id
+        json_group_array(DISTINCT o.file_id ORDER BY o.file_id) AS files
+      FROM (${provenFiles}) o
       WHERE o.version_id=?1 AND o.version_acquisition_id=?2 AND (
-        p.role='inline' OR (o.choice_id IS NULL AND o.acquisition_id=?2 AND EXISTS (
+        o.role='inline' OR (o.choice_id IS NULL AND o.acquisition_id=?2 AND EXISTS (
           SELECT 1 FROM (${reservedOrigins}) WHERE version_id=?1 AND acquisition_id=?2))
       )
-      GROUP BY o.acquisition_id,o.part ORDER BY p.position`).all(version,parent);
+      GROUP BY o.acquisition_id,o.part ORDER BY o.position`).all(version,parent);
     if (!rows.length) throw new Error("Unrelated staged source");
     return rows.map(({files,...source}) => ({source,fileIds:sourceFiles.parse(JSON.parse(files))}));
   }
@@ -246,12 +244,10 @@ export class LifecycleStore {
     const files = new Map(members.map(item => [item,[] as File[]]));
     const rows = this.db.query<File & {item_id:string;release_id:string;native_id:string},[string]>(`
       SELECT p.item_id,f.id,f.path,f.size_bytes AS sizeBytes,o.release_id,o.native_id FROM lifecycle_publications p
-      JOIN lifecycle_version_files m USING(version_id,item_id)
-      JOIN lifecycle_file_sources s USING(version_id,item_id,file_id)
-      JOIN (${provenOrigins}) o USING(version_id,acquisition_id,part)
-      JOIN lifecycle_files f ON f.id=m.file_id
+      JOIN (${provenFiles}) o USING(version_id,item_id)
+      JOIN lifecycle_files f ON f.id=o.file_id
       WHERE p.status='active' AND p.item_id IN (SELECT value FROM json_each(?))
-      ORDER BY p.item_id,m.sequence,m.file_id`).all(JSON.stringify(members));
+      ORDER BY p.item_id,o.sequence,o.file_id`).all(JSON.stringify(members));
     // A mirror can be healthy while its source bytes are not. Check the
     // actual contribution again under the same transaction as the seed.
     const checked = hasDefects(this.db) ? new Set<string>() : null;

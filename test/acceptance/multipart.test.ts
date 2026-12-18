@@ -1,0 +1,107 @@
+import { expect, spyOn, test } from "bun:test";
+import { join } from "node:path";
+import { readFile } from "node:fs/promises";
+import { provenFiles } from "@podible/lifecycle/store";
+import { defaultVideoQualityPolicy } from "@podible/video/quality";
+import * as service from "../../src/library/service";
+import { queueTvSeasons } from "../../src/tv/acquisition";
+import { tvRoots, tvViewEntries } from "../../src/tv/publication";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
+import { threeVolumes } from "../fixtures/three-volumes";
+import { catalog, fixtureServices } from "../fixtures/tv-services";
+import { model } from "../fixtures/model";
+
+test("three torrents supply one edition while one pack supplies ten episodes across restart", async () => {
+  using f = threeVolumes();
+  const root = join(f.root,"tv");
+  const tv = fixtureServices(root);
+  f.settings.tv = {...f.settings.tv,managedRoot:root,plexViewPath:"/data/views/plex/tv"};
+  f.settings.agents.apiKey = "fixture";
+  f.repo.updateSettings(f.settings);
+  const entry = catalog();
+  entry.episodes = Array.from({length:10},(_,i)=>({
+    key:"tvdb:"+(201+i),title:"Episode "+(i+1),airDate:"2019-01-01",runtimeMinutes:24,
+    numbering:[{scheme:"tvdb:aired",season:2,episode:i+1,absolute:13+i,source:"fixture"}],
+  }));
+  const keys = entry.episodes.map(ep=>ep.key);
+  const pack = tv.addPack("season",keys);
+  const review = model([
+    {primaryQuery:"Three volumes An Author",alternateQuery:null},
+    {selections:[{parts:[0,1,2]}],confidence:1,reason:"Three volumes in reading order"},
+    ...f.parts.map(()=>({selectedIndices:[0],confidence:1,reason:"Single PDF"})),
+  ]);
+  const search = spyOn(service,"runSearchBatch").mockResolvedValue({
+    results:f.parts.map(({torrentBytes,...part},i)=>({...part,guid:part.providerGuid,
+      title:"Three volumes An Author English "+part.title+" PDF",mediaType:"ebook" as const,
+      sizeBytes:100,seeders:10-i,leechers:0,raw:{}})),failures:[],
+  });
+  const tick = () => operationDispatcher({repo:f.repo,getSettings:()=>f.settings,
+    tvServices:tv.services,bookTorrentClient:f.client,modelProvider:review.provider,
+    downloadNetworkAvailable:async()=>true,onLog(){}})();
+  const drain = async () => {
+    for (let i=0;i<30;i++) if (!await tick()) return;
+    throw new Error("Unexpected repeated dispatch");
+  };
+  try {
+    const owner = service.triggerAutoAcquire(f.repo,f.book.id,["ebook"]);
+    const submitted:string[] = [];
+    f.client.beforeAdd = hash => {
+      submitted.push(hash);
+      if (hash === f.hashes[1]) f.client.failAddReplyOnce = true;
+    };
+    await expect(tick()).rejects.toThrow("Lost add acknowledgment");
+    expect(submitted).toEqual(f.hashes.slice(0,2));
+    f.reopen();
+    f.db.run("UPDATE operations SET due_ms=0 WHERE id=?",[f.repo.getJobExecution(owner)!.run_id]);
+    const request = f.repo.tv.request(f.reader.id,entry,defaultVideoQualityPolicy,keys);
+    const batches = queueTvSeasons(f.repo,request.requestId);
+    expect(batches).toHaveLength(1);
+    await drain();
+    expect(f.client.adds).toEqual(f.hashes);
+    expect(tv.sourceAdds).toBe(1);
+    f.reopen();
+    for (const i of [2,0,1]) {
+      expect(f.repo.assets.editions(f.book.id).ebook).toBeNull();
+      f.complete(i);
+      expect(f.signal(i)).toBe(1);
+      await drain();
+      f.reopen();
+      expect(f.job(i).status).toBe("succeeded");
+    }
+    const edition = f.repo.assets.editions(f.book.id).ebook!;
+    expect(edition.containers).toHaveLength(3);
+    const version = "book:"+edition.manifestation.id;
+    expect(f.db.query(`SELECT c.owner_job_id,r.coordinator_job_id,r.successor_job_id IS NULL
+      FROM lifecycle_choices c JOIN lifecycle_choice_recovery r ON r.choice_id=c.id
+      WHERE c.version_id=?`).values(version)).toEqual([[owner,owner,1]]);
+    expect(f.db.query("SELECT publisher_id FROM lifecycle_publications WHERE version_id=? AND status='active'")
+      .values(version)).toEqual([["discovery:"+owner]]);
+    const origins = () => f.db.query(`SELECT item_id,file_id,native_id FROM (${provenFiles})
+      WHERE version_id=? ORDER BY position`).values(version);
+    expect(origins()).toEqual(edition.containers.map((asset,i) => [
+      "ebook:"+f.book.id,"asset:"+f.repo.assets.getAssetFiles(asset.id)[0]!.id,f.hashes[i]!,
+    ]));
+    const episodes = f.repo.tv.activeEpisodes(request.targetId);
+    expect(episodes).toHaveLength(10);
+    const mappings = f.db.query(`SELECT item_id,file_id,native_id FROM (${provenFiles})
+      WHERE version_acquisition_id=? ORDER BY item_id`).values("tv:"+batches[0]!.acquisition.id);
+    expect(mappings).toHaveLength(10);
+    expect(new Set(mappings.map(row=>row[1])).size).toBe(10);
+    expect(mappings.map(row=>[row[0],row[2]])).toEqual(request.episodeIds
+      .map(id=>"tv:"+request.targetId+":"+id).sort().map(item=>[item,pack.infoHash]));
+    const roots = tvRoots(root,f.settings.tv.plexViewPath);
+    const views = tvViewEntries(f.repo.tv,roots);
+    expect(views).toHaveLength(keys.length);
+    for (const [i,id] of request.episodeIds.entries()) {
+      const view = views.find(v=>v.itemIds.includes("tv:"+request.targetId+":"+id))!;
+      expect(await readFile(join(roots.viewRoot,view.relativePath),"utf8")).toBe("synthetic whole episode "+keys[i]);
+    }
+    expect(submitted).toEqual(f.hashes);
+    expect(search).toHaveBeenCalledTimes(1);
+    expect(f.client.adds).toEqual(f.hashes);
+    expect(tv.sourceAdds).toBe(1);
+    expect(f.db.run("DELETE FROM lifecycle_file_sources WHERE version_id=? AND file_id=?",
+      [version,origins()[1]![1]!]).changes).toBe(1);
+    expect(origins()).toEqual([]);
+  } finally {search.mockRestore();}
+});

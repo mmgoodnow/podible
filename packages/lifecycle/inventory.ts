@@ -95,6 +95,15 @@ export const provenOrigins = `
   JOIN lifecycle_version_releases r ON r.version_id=o.version_id AND r.acquisition_id=o.acquisition_id AND r.part=o.part
   JOIN lifecycle_transfers t ON t.id=o.transfer_id`;
 
+// Keep the item sequence and the transfer position distinct. One pack
+// can supply many items and one item can draw files from several parts.
+export const provenFiles = `
+  SELECT o.*,f.item_id,f.file_id,f.sequence,p.position,p.role
+  FROM (${provenOrigins}) o
+  JOIN lifecycle_file_sources s USING(version_id,acquisition_id,part)
+  JOIN lifecycle_version_files f USING(version_id,item_id,file_id)
+  LEFT JOIN lifecycle_choice_parts p ON p.choice_id=o.choice_id AND p.transfer_id=o.transfer_id`;
+
 // A claimed source is not proof, but it prevents a damaged publication
 // from being offered as a local import or a never-published download.
 export const unprovenSources = `

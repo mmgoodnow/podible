@@ -269,14 +269,16 @@
     "id": "T02",
     "title": "Coordinate multipart downloads",
     "requirement": "One requested edition can require three torrents. One season torrent can satisfy ten episode requests. Remember exactly which files and torrents supply each item, and coordinate retries so they don’t start competing downloads.",
-    "remaining": "Resume many-to-many item and torrent assignments using a single durable acquisition owner.",
+    "remaining": "",
     "checks": [
       "integration/book-quality.test.ts#multipart book recovery has one owner after a lost add reply: interrupted-handoff",
       "integration/album-lifecycle.test.ts#multipart album reconciles the second add after restart and retires only its exact file origins",
       "integration/transfer-group.test.ts#one dispatcher turn observes three transfers and routes completed siblings to their original importers",
       "integration/transfer-group.test.ts#a misdirected last member rejects the whole response before any inspection handoff"
     ],
-    "proof": []
+    "proof": [
+      "acceptance/multipart.test.ts#three torrents supply one edition while one pack supplies ten episodes across restart"
+    ]
   },
   {
     "id": "T03",
