@@ -83,9 +83,13 @@ export class BookVersions {
   }
 
   sourceChanged(item: Item, releaseId: number, failed: boolean) {
-    if (failed) this.db.run(`DELETE FROM lifecycle_publications WHERE status='active' AND item_id<>?
-      AND version_id IN (SELECT 'book:' || manifestation_id FROM assets WHERE source_release_id=?)`,
-      [itemId(item),releaseId]);
+    if (failed) {
+      const shared = this.db.query<{item_id:string;version_id:string},[string,number]>(`
+        SELECT item_id,version_id FROM lifecycle_publications WHERE status='active' AND item_id<>?
+        AND version_id IN (SELECT 'book:' || manifestation_id FROM assets WHERE source_release_id=?)`)
+        .all(itemId(item),releaseId);
+      for (const row of shared) this.store.unpublish(row.item_id,row.version_id);
+    }
     // A change to an alternate must not silently override a saved selection.
     const affected = this.db.query(`
       SELECT 1 FROM assets a LEFT JOIN lifecycle_publications p ON p.item_id=? AND p.status='active'

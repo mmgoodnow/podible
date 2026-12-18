@@ -1,6 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { DemandStore, InventoryStore } from "@podible/lifecycle/store";
-import { removeBookReleases } from "./releases";
+import { DemandStore, LifecycleStore } from "@podible/lifecycle/store";
 import { requestReads } from "./request-reads";
 
 type Family = "books" | "movies" | "tv";
@@ -62,11 +61,7 @@ class CatalogDemand {
       if (input.family === "books" && input.performance)
         scope.items.push({id:"audio:"+scopeId+":"+input.performance,format:"audio",policyKey:input.performance});
       this.store.request({ id, family, userId, source, ...scope },at,mode);
-      if (family === "books") {
-        this.store.withdraw("library:" + scopeId,null,at);
-        if (source === "direct") this.db.run(`UPDATE lifecycle_requests SET source='direct',created_at=?
-          WHERE id=? AND source='adopted'`,[at,id]);
-      }
+      if (family === "books") this.store.withdraw("library:" + scopeId,null,at);
       if (family === "tv") {
         for (const [index, item] of scope.items.entries()) this.db.run(`
           INSERT INTO lifecycle_tv_items(item_id,target_id,entry_id,episode_id)
@@ -100,26 +95,14 @@ class CatalogDemand {
   }
 
   removeBook(bookId: number) {
-    const work = "book:" + bookId;
-    if (this.db.query(`SELECT 1 FROM lifecycle_version_items m JOIN lifecycle_items i ON i.id=m.item_id
-      JOIN lifecycle_version_items sibling USING(version_id) JOIN lifecycle_items other ON other.id=sibling.item_id
-      WHERE i.work_id=? AND other.work_id<>i.work_id LIMIT 1`).get(work))
-      throw new Error("Cannot remove a version shared with another work");
-    const attempts = `SELECT 'book:' || id FROM book_offers WHERE book_id=?1
-      UNION SELECT acquisition_id FROM jobs WHERE type='acquire' AND book_id=?1 AND release_id IS NULL`;
-    this.db.run(`DELETE FROM lifecycle_versions WHERE id IN (
-      SELECT v.version_id FROM lifecycle_version_items v JOIN lifecycle_items i ON i.id=v.item_id WHERE i.work_id=?)`,[work]);
-    removeBookReleases(this.db, bookId);
-    const inventory = new InventoryStore(this.db);
-    for (const {id} of this.db.query<{id:string},[number]>(
-      `SELECT id FROM lifecycle_acquisitions WHERE id IN (${attempts})`).all(bookId)) inventory.detach(id);
-    this.db.run(`DELETE FROM lifecycle_acquisition_items WHERE acquisition_id IN (${attempts})`,[bookId]);
-    this.db.run(`DELETE FROM lifecycle_acquisitions WHERE id IN (${attempts})`,[bookId]);
-    this.db.run(`DELETE FROM lifecycle_requests WHERE id=? OR id IN
-      (SELECT 'book:' || id FROM book_request_keys WHERE book_id=?)`, ["library:" + bookId,bookId]);
-    this.db.run("DELETE FROM lifecycle_events WHERE item_id IN (SELECT id FROM lifecycle_items WHERE work_id=?)",[work]);
-    this.db.run("DELETE FROM lifecycle_items WHERE work_id=?",[work]);
-    this.db.run("DELETE FROM lifecycle_works WHERE id=?",[work]);
+    const ids = (sql: string) => this.db.query<{id:string},[number]>(sql).all(bookId).map(row => row.id);
+    const privateReleases = ids("SELECT 'book:' || id AS id FROM book_offers WHERE book_id=?");
+    new LifecycleStore(this.db).forgetWork("book:" + bookId,{
+      attempts: [...privateReleases, ...ids(`SELECT DISTINCT acquisition_id AS id FROM jobs
+        WHERE type='acquire' AND book_id=? AND release_id IS NULL AND acquisition_id IS NOT NULL`)],
+      requests: ["library:" + bookId, ...ids("SELECT 'book:' || id AS id FROM book_request_keys WHERE book_id=?")],
+      privateReleases,
+    });
   }
 }
 

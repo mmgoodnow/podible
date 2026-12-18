@@ -7,7 +7,7 @@ import { movieRequestViewSchema } from "../movies/contracts";
 import { movieCatalog, searchMovieReleases } from "../movies/runtime";
 import { movieRequestView, queueMovieAcquisition } from "../movies/service";
 import { withdrawMediaRequest } from "../media/request-lifecycle";
-import { movieVersionSpecSchema, policyForMovieVersion } from "../movies/version-target";
+import { movieVersionSpecSchema, policyForMovieVersion } from "@podible/movies/versions";
 
 function owned(ctx: RpcContext, requestId: number) {
   const request = ctx.repo.movies.requestById(requestId);

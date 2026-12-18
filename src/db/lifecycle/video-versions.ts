@@ -1,4 +1,4 @@
-import { VersionStore } from "@podible/lifecycle/store";
+import { DemandStore, VersionStore } from "@podible/lifecycle/store";
 import type { Database } from "bun:sqlite";
 import type { TvContentFile, TvTarget } from "../../tv/types";
 
@@ -66,11 +66,13 @@ export function recordTvVersion(db: Database, target: TvTarget, acquisitionId: n
 
   // A pack can include catalog episodes outside the request. Register their
   // identity without adding claims or changing existing eviction state.
+  const demand = new DemandStore(db);
+  const owner = db.query<{policy_key:string},[number,number]>(
+    "SELECT policy_key FROM tv_target_keys WHERE id=? AND entry_id=?").get(target.id,target.entry_id);
+  if (!owner) throw new Error("TV version identity changed");
   const items = Array.from(coverage, ([episode, members]) => {
     const itemId = `tv:${target.id}:${episode}`;
-    db.query(`INSERT INTO lifecycle_items(id,work_id,format,policy_key)
-      SELECT ?,'tv:' || entry_id,'tv',policy_key FROM tv_target_keys WHERE id=?
-      ON CONFLICT(id) DO NOTHING`).run(itemId, target.id);
+    demand.identify("tv:" + target.entry_id,{id:itemId, format:"tv", policyKey:owner.policy_key});
     db.query(`INSERT INTO lifecycle_tv_items(item_id,target_id,entry_id,episode_id)
       VALUES(?,?,?,?) ON CONFLICT(item_id) DO NOTHING`).run(itemId, target.id, target.entry_id, episode);
     return { itemId, files: members };

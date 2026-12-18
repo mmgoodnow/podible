@@ -56,8 +56,8 @@ export function recordTvRejectionRelease(db: Database, acquisitionId: number, of
 
 // Re-read only the attempts linked to this key. 'unknown' may mean no
 // provider or conflicting providers; a retry must not break a tie.
-function refreshProvider(db: Database, id: string) {
-  db.run(`WITH linked AS (
+function refreshProvider(db: Database, store: ReleaseStore, id: string) {
+  const row = db.query<{provider:string},[string]>(`WITH linked AS (
       SELECT acquisition_id FROM lifecycle_acquisition_releases WHERE release_id=?1
     ), movie_decisions(acquisition_id,body) AS (
       SELECT x.acquisition_id,m.decision_json FROM linked x
@@ -68,9 +68,8 @@ function refreshProvider(db: Database, id: string) {
       JOIN tv_version_keys v ON v.version_id=version.id
       WHERE version.acquisition_id GLOB 'tv:*'
     ), evidence AS (${movieEvidence} UNION ALL ${tvEvidence})
-    UPDATE lifecycle_releases SET provider=(
-      SELECT ${supportedProvider} FROM evidence WHERE 'offer:' || key=?1
-    ) WHERE id=?1`, [id]);
+    SELECT ${supportedProvider} AS provider FROM evidence WHERE 'offer:' || key=?1`).get(id)!;
+  store.updateProvider(id,row.provider);
 }
 
 export function recordDecisionReleases(db: Database, kind: "movie" | "tv", id: number, decisionJson: string) {
@@ -88,15 +87,12 @@ export function recordDecisionReleases(db: Database, kind: "movie" | "tv", id: n
     WHERE acquisition_id=? AND release_id GLOB 'offer:*'`).all(acquisition);
   for (const { release_id } of links) {
     if (!keys.some(({ key }) => release_id === "offer:" + key)) {
-      db.run(`DELETE FROM lifecycle_acquisition_releases WHERE acquisition_id=?1 AND release_id=?2
-        AND NOT EXISTS (SELECT 1 FROM lifecycle_version_releases WHERE acquisition_id=?1 AND release_id=?2)
-        AND NOT EXISTS (SELECT 1 FROM lifecycle_acquisition_transfers x JOIN torrent_keys t ON t.transfer_id=x.transfer_id
-          WHERE x.acquisition_id=?1 AND 'offer:' || t.offer_key=?2)`, [acquisition, release_id]);
-      db.run(`DELETE FROM lifecycle_releases WHERE id=?1
-        AND NOT EXISTS (SELECT 1 FROM lifecycle_acquisition_releases WHERE release_id=?1)
-        AND NOT EXISTS (SELECT 1 FROM torrent_keys WHERE 'offer:' || offer_key=?1)`, [release_id]);
+      const reservation = db.query<{bound:number|null},[string,string]>(`SELECT max(x.acquisition_id=?1) AS bound
+        FROM torrent_keys t LEFT JOIN lifecycle_acquisition_transfers x ON t.transfer_id=x.transfer_id
+        WHERE 'offer:' || t.offer_key=?2 GROUP BY t.offer_key`).get(acquisition,release_id);
+      if (!reservation?.bound) store.retractSelection(acquisition,release_id,!!reservation);
     }
-    refreshProvider(db, release_id);
+    refreshProvider(db, store, release_id);
   }
 }
 
@@ -109,15 +105,6 @@ export function recordTvVersionReleases(db: Database, acquisitionId: number, fac
     SELECT DISTINCT key FROM evidence WHERE key IS NOT NULL`).all(acquisition, factsJson);
   for (const { key } of keys) {
     attachOffer(store, acquisition, key);
-    refreshProvider(db, "offer:" + key);
+    refreshProvider(db, store, "offer:" + key);
   }
-}
-
-export function removeBookReleases(db: Database, bookId: number) {
-
-  if (!db.inTransaction) throw new Error("Removing book releases requires a transaction");
-  const attempts = "SELECT 'book:' || id FROM book_offers WHERE book_id=?";
-  db.run(`DELETE FROM lifecycle_acquisition_releases WHERE acquisition_id IN (${attempts})`, [bookId]);
-  // Torrent reservations can outlive their owner, even with no other links.
-  db.run(`DELETE FROM lifecycle_releases WHERE id IN (${attempts})`, [bookId]);
 }

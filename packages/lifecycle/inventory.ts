@@ -138,10 +138,18 @@ export class InventoryStore {
     new RegistrationJournal(this.db).assertWritable(ref);
   }
 
-  register({ id, clientId, nativeId }: { id: string; clientId: string; nativeId: string }) {
-    this.db.run("INSERT INTO lifecycle_transfers(id,client_id,native_id,consumer_manifest) VALUES(?,?,?,'[]') ON CONFLICT DO NOTHING", [id,clientId,nativeId]);
+  register({ id, clientId, nativeId }: { id: string; clientId: string; nativeId: string }, mode: "managed" | "external" = "managed") {
+    if (mode === "external") {
+      // Never reclassify a managed job or grant control over an observed transfer.
+      if (this.db.query("SELECT 1 FROM lifecycle_transfers WHERE client_id=? AND native_id=? AND id<>?")
+        .get(clientId,nativeId,id)) return false;
+      new RegistrationJournal(this.db).assertWritable({clientId,infoHash:nativeId});
+    }
+    this.db.run("INSERT INTO lifecycle_transfers(id,client_id,native_id,consumer_manifest) VALUES(?,?,?,?) ON CONFLICT DO NOTHING",
+      [id,clientId,nativeId,mode === "managed" ? "[]" : null]);
     if (!this.db.query("SELECT 1 FROM lifecycle_transfers WHERE id=? AND client_id=? AND native_id=?")
       .get(id,clientId,nativeId)) throw new Error("Transfer identity conflict");
+    return true;
   }
 
   attach(acquisitionId: string, transferId: string, at: string) {
@@ -179,6 +187,18 @@ export class InventoryStore {
     this.db.run("DELETE FROM lifecycle_acquisition_transfers WHERE acquisition_id=?",[acquisitionId]);
     for (const row of affected)
       this.db.run(`UPDATE lifecycle_transfers AS t SET consumer_manifest=${row.intact ? consumerManifest : "NULL"} WHERE id=?`,[row.id]);
+  }
+
+  pruneSources(version: string) {
+    this.db.run(`DELETE FROM lifecycle_version_transfers AS o WHERE version_id=?
+      AND NOT EXISTS (SELECT 1 FROM lifecycle_file_sources s
+        WHERE s.version_id=o.version_id AND s.acquisition_id=o.acquisition_id AND s.part=o.part)`,[version]);
+  }
+
+  holdSource(version: string, ref: {client:string|null;native:string|null;transfer:string|null;release:string|null}) {
+    if (ref.client === null && ref.native === null) return;
+    this.db.run(`INSERT INTO lifecycle_origin_holds(version_id,client_id,native_id,expected_transfer,expected_release)
+      VALUES(?,?,?,?,?)`,[version,ref.client,ref.native,ref.transfer,ref.transfer ? ref.release : null]);
   }
 
   source(version: string, acquisition: string, transfer: string, release: string, part=0) {
@@ -223,7 +243,7 @@ export class InventoryStore {
     for (const row of pending) this.source(row.version_id,acquisition,transfer,row.expected_release);
   }
 
-  seed(acquisition: string, transfer: string, file: string) {
+  seed(acquisition: string | null, transfer: string, file: string) {
     this.writable(transfer);
     this.db.run("INSERT INTO lifecycle_seed_files(transfer_id,file_id,acquisition_id) VALUES(?,?,?) ON CONFLICT DO NOTHING",
       [transfer,file,acquisition]);

@@ -1,37 +1,17 @@
 import { activateSelection } from "@podible/engine/activation";
-import { createHash } from "node:crypto";
-import { inferLanguageFromReleaseTitles } from "@podible/policy/language";
+import {
+  audioEditionLabels, audioEditionSchema, performancePolicy as policy, performanceSchema as constraints,
+  type AudioEdition, type PerformanceConstraints as Constraints,
+} from "@podible/books/performance";
 import { physicalFileProof } from "../media/file-inventory";
 import { bookPartWriters } from "./book-parts";
 import { bookJobs } from "../media/formats";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
 
-export const audioEditionSchema = z.enum(["dramatized", "narrated"]);
-export type AudioEdition = z.infer<typeof audioEditionSchema>;
-export const audioEditionLabels: Record<AudioEdition, string> = {
-  dramatized: "Dramatized / GraphicAudio",
-  narrated: "Narrated audiobook",
-};
+export { audioEditionLabels, audioEditionSchema, type AudioEdition };
+export { matchesPerformance, performanceFields } from "@podible/books/performance";
 
-export const performanceFields = {
-  language:z.string().trim().toLowerCase().regex(/^[a-z]{2}$/).optional(),
-  narrator:z.string().trim().min(1).max(120).regex(/^[^\p{C}]+$/u).optional(),
-};
-const constraints = z.strictObject(performanceFields);
-type Constraints = z.infer<typeof constraints>;
-function policy(edition:AudioEdition, {language,narrator}:Constraints) {
-  if (!language && !narrator) return edition;
-  const digest = createHash("sha256").update(JSON.stringify([language,narrator?.normalize().toLowerCase()])).digest("hex");
-  return edition+":"+digest;
-}
-export function matchesPerformance(title:string, requested:Constraints) {
-  if (requested.language && inferLanguageFromReleaseTitles([title]) !== requested.language) return false;
-  if (!requested.narrator) return true;
-  const words = (text:string) => text.normalize().toLowerCase().replace(/[^\p{L}\p{N}]+/gu," ").trim();
-  const name = words(requested.narrator);
-  return !!name && (" "+words(title)+" ").includes(" "+name+" ");
-}
 const latestKey = (bookId: number, edition: AudioEdition, spec:Constraints = {}) => `book-audio-edition:${bookId}:${policy(edition,spec)}`;
 const requestKey = (jobId: number) => `book-audio-edition-request:${jobId}`;
 type Part = { releaseId: number; downloadJobId: number; importJobId?: number };

@@ -158,8 +158,7 @@ export function selectEpisode(db: Database, target: number, entry: number, episo
 }
 
 export function deselectEpisode(db: Database, target: number, episode: number, version: number) {
-  return db.run("DELETE FROM lifecycle_publications WHERE item_id=? AND version_id=? AND status='active'",
-    [`tv:${target}:${episode}`,"tv:" + version]);
+  return new VersionStore(db).unpublish(`tv:${target}:${episode}`,"tv:" + version);
 }
 
 export function clearEpisodes(db: Database, target: number, file?: string) {

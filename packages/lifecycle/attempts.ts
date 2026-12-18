@@ -58,6 +58,16 @@ export const attemptDemand = `
 export class AttemptStore {
   constructor(private readonly db: Database) {}
 
+  removeForWork(work: string, ids: readonly string[]) {
+    if (!this.db.inTransaction) throw new Error("Attempt removal requires a transaction");
+    const selected = JSON.stringify(ids);
+    if (this.db.query(`SELECT 1 FROM lifecycle_acquisition_items m JOIN lifecycle_items i ON i.id=m.item_id
+      WHERE m.acquisition_id IN (SELECT value FROM json_each(?)) AND i.work_id<>? LIMIT 1`).get(selected,work))
+      throw new Error("Cannot remove an acquisition shared with another work");
+    this.db.run("DELETE FROM lifecycle_acquisition_items WHERE acquisition_id IN (SELECT value FROM json_each(?))",[selected]);
+    this.db.run("DELETE FROM lifecycle_acquisitions WHERE id IN (SELECT value FROM json_each(?))",[selected]);
+  }
+
   private sealReservation(id:string) {
     if (!this.db.inTransaction) throw new Error("Expected reservation transaction");
     this.db.run(`UPDATE lifecycle_acquisitions AS a SET reservation_manifest=${reservationManifest} WHERE id=?`,[id]);

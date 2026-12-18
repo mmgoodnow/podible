@@ -1,6 +1,8 @@
 import { live, Operations, type OperationPolicy, type OperationRows } from "@podible/operations/store";
 import type { Attempt, Reservation } from "@podible/operations/admission";
-import { isJobStage, JOB_TYPES, jobPolicy } from "../job-types";
+import { isJobStage } from "../job-types";
+import { bookReleaseRows } from "./lifecycle/book-attempts";
+import { retireSyncJobs } from "./job-records";
 import { sql } from "kysely";
 import { LostLease } from "../runtime/lease";
 import type { Database } from "bun:sqlite";
@@ -157,35 +159,31 @@ export class OperationStore extends Operations {
       .where("kind", "=", kind).where("status", "=", "failed").orderBy("updated_ms", "desc").limit(101));
   }
 
-  /** Only disposable scheduler ticks. Actual sync results live in domain
-   * tables. Never prune an archived generation, an evaluation or user work. */
+  // Deleting a book cascades through releases and execution links, but not
+  // operations. Fence the whole set before SQLite removes those links.
+  retireBookJobs(bookId: number) {
+    if (!this.db.inTransaction) throw new Error("Book removal requires a transaction");
+    this.guard();
+    const runs = dbSql.selectFrom("job_executions as e")
+      .innerJoin("jobs as j", "j.id", "e.job_id")
+      .leftJoin(bookReleaseRows(this.db), "r.id", "j.release_id")
+      .select("e.run_id")
+      .where(eb => eb.or([eb("j.book_id", "=", bookId), eb("r.book_id", "=", bookId)]));
+    if (typedGet(this.db, dbSql.selectFrom("operations").select("id").where("id", "in", runs)
+      .where("status", "=", "running").limit(1)))
+      throw new Error("A worker is still updating this book. Wait for it to stop before removing the book.");
+    typedRun(this.db, dbSql.updateTable("operations").set({ status: "cancelled", updated_ms: this.clock() })
+      .where("id", "in", runs).where("status", "in", ["ready", "waiting", "failed"]));
+  }
+
   pruneSyncHistory(before: number) {
-    const routine = JOB_TYPES.filter(kind => jobPolicy[kind].expireRoutineSuccess);
     return immediateTransaction(this.db, this.guard, () => {
-      if (!this.db.query<{ foreign_keys: number }, []>("PRAGMA foreign_keys").get()?.foreign_keys)
-        throw new Error("Sync cleanup requires foreign keys");
-      const rows = typedAll(this.db, dbSql.selectFrom("operations as o")
-        .innerJoin("job_executions as e", "o.id", "e.run_id")
-        .innerJoin("jobs as j", "e.job_id", "j.id")
-        .select(["o.id", "e.job_id"])
-        .where("o.status", "=", "done").where("o.updated_ms", "<", before)
-        .where("o.stage", "=", "sync").where("o.kind", "in", routine)
-        .whereRef("o.kind", "=", "j.type").where("e.owner_token", "is", null)
-        .where("j.book_id", "is", null).where("j.release_id", "is", null)
-        .where("j.payload_json", "is", null).where("j.execution_generation", "=", 0)
-        .where(sql<boolean>`o.id = 'job:' || j.type || ':' || j.id || ':0'`)
-        .where(eb => eb.not(eb.exists(eb.selectFrom("job_commands").select("id").whereRef("job_id", "=", "j.id"))))
-        .where(eb => eb.or(routine.flatMap(kind => (jobPolicy[kind].periodic ?? []).map(prefix =>
-          eb.and([eb("j.type", "=", kind), sql<boolean>`substr(j.dedupe_key,1,${prefix.length}) = ${prefix}
-            AND substr(j.dedupe_key,-1) GLOB '[0-9]'`])))))
-        .orderBy("o.updated_ms").limit(20));
-      if (!rows.length) return 0;
-      // Foreign keys protect domain references and cascade only the execution
-      // link. A conflict rolls back the operation deletion as well.
-      const removed = typedRun(this.db, dbSql.deleteFrom("operations").where("id", "in", rows.map(row => row.id)));
-      const jobs = typedRun(this.db, dbSql.deleteFrom("jobs").where("id", "in", rows.map(row => row.job_id)));
-      if (removed.changes !== rows.length || jobs.changes !== rows.length) throw new Error("Sync history changed");
-      return jobs.changes;
+      const runs = retireSyncJobs(this.db, before);
+      if (!runs.length) return 0;
+      const removed = typedRun(this.db, dbSql.deleteFrom("operations")
+        .where("id", "in", runs).where("status", "=", "done").where("updated_ms", "<", before));
+      if (removed.changes !== runs.length) throw new Error("Sync history changed");
+      return removed.changes;
     });
   }
 

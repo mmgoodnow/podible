@@ -28,6 +28,7 @@
     "@podible/books": "workspace:*",
     "@podible/engine": "workspace:*",
     "@podible/lifecycle": "workspace:*",
+    "@podible/movies": "workspace:*",
     "@podible/operations": "workspace:*",
     "@podible/policy": "workspace:*",
     "@podible/tv": "workspace:*",

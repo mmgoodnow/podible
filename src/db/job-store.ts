@@ -2,15 +2,16 @@ import type { Database } from "bun:sqlite";
 import { reservationAction, type Resume, type WithdrawalPlan } from "@podible/engine/demand";
 import { AttemptStore } from "@podible/lifecycle/store";
 import { assertPositiveInt } from "./positive-id";
-import { dbSql, typedGet, typedRun } from "./typed";
+import { dbSql, typedGet } from "./typed";
+import { ensureJob, linkJob } from "./job-records";
 import { operationId, operationJobs } from "./operation-jobs";
 import { z } from "zod";
-import { handoff, linkJob, pendingRegistration } from "./lifecycle/job-links";
+import { handoff, pendingRegistration } from "./lifecycle/job-links";
 import { AcquisitionParts } from "./lifecycle/parts";
 import { assignDestination, splitDestination } from "./lifecycle/writer-destinations";
 import { applyWithdrawal, type WithdrawalService } from "./lifecycle/withdrawal";
 import { ChoiceRecovery } from "./lifecycle/recovery";
-import { bookReleaseRows, reviewProducer } from "./lifecycle/book-attempts";
+import { reviewProducer } from "./lifecycle/book-attempts";
 import { assertDiscovery, bookChoice, bookWriters, linkDiscovery, retryReservation } from "./lifecycle/discovery";
 import { bookJobs, type BookFormat } from "../media/formats";
 import { candidateHistory } from "./lifecycle/decisions";
@@ -80,20 +81,8 @@ export class JobStore {
     attempts.rejectAttached(id,{releaseId:id,jobId:job.id,reason,action},nowIso(),itemId);
   }
 
-  // Deleting a book cascades through releases and execution links, but not
-  // operations. Fence the whole set before SQLite removes those links.
   protected retireBookJobs(bookId: number) {
-    if (!this.db.inTransaction) throw new Error("Book removal requires a transaction");
-    const runs = dbSql.selectFrom("job_executions as e")
-      .innerJoin("jobs as j", "j.id", "e.job_id")
-      .leftJoin(bookReleaseRows(this.db), "r.id", "j.release_id")
-      .select("e.run_id")
-      .where(eb => eb.or([eb("j.book_id", "=", bookId), eb("r.book_id", "=", bookId)]));
-    if (typedGet(this.db, dbSql.selectFrom("operations").select("id").where("id", "in", runs)
-      .where("status", "=", "running").limit(1)))
-      throw new Error("A worker is still updating this book. Wait for it to stop before removing the book.");
-    typedRun(this.db, dbSql.updateTable("operations").set({ status: "cancelled", updated_ms: Date.now() })
-      .where("id", "in", runs).where("status", "in", ["ready", "waiting", "failed"]));
+    new OperationStore(this.db, this.beforeWrite).retireBookJobs(bookId);
   }
 
   pendingJobs() {
@@ -159,26 +148,7 @@ export class JobStore {
       const payload = destination?.options ?? input.payload;
       if (input.status && input.status !== "queued")
         throw new Error("New jobs must be enqueued, not assigned an execution status");
-      const row = (this.db
-            .query(
-              `INSERT INTO jobs(type,book_id,release_id,payload_json,max_attempts,created_at,dedupe_key)
-            VALUES(?,?,?,?,?,?,?) ON CONFLICT(dedupe_key) DO UPDATE SET dedupe_key=excluded.dedupe_key RETURNING *`
-            )
-            .get(
-              input.type,
-              input.bookId ?? null,
-              input.releaseId ?? null,
-              payload === undefined ? null : JSON.stringify(payload),
-              input.maxAttempts ?? jobPolicy[input.type]?.attempts ?? 5,
-              now,
-              input.idempotencyKey ?? null
-            ) as JobRow);
-      if (
-        row.type !== input.type ||
-        row.book_id !== (input.bookId ?? null) ||
-        row.release_id !== (input.releaseId ?? null)
-      )
-        throw new Error("Job identity reused for another operation");
+      const row = ensureJob(this.db, input, payload, now);
       if (input.releaseId != null) {
         const id = "book:" + input.releaseId;
         linkJob(this.db,row.id,id);

@@ -27,9 +27,7 @@ export const tvIdentity = `json_type(v.facts_json,'$.source.ref.clientId')='text
 // no contributor; editing an edition can remove a contribution, not reassign it.
 export function bindBookSources(db: Database, scope: {version:string} | {acquisition:string}) {
   const inventory = new InventoryStore(db);
-  if ("version" in scope) db.run(`DELETE FROM lifecycle_version_transfers AS o WHERE version_id=?
-    AND NOT EXISTS (SELECT 1 FROM lifecycle_file_sources s
-      WHERE s.version_id=o.version_id AND s.acquisition_id=o.acquisition_id AND s.part=o.part)`,[scope.version]);
+  if ("version" in scope) inventory.pruneSources(scope.version);
   const sources = db.query<{version_id:string;acquisition_id:string;transfer_id:string},[string]>(`
     SELECT DISTINCT s.version_id,s.acquisition_id,d.transfer_id
     FROM lifecycle_file_sources s JOIN manifestation_keys v ON v.version_id=s.version_id
@@ -55,12 +53,10 @@ export function bindTvSource(db: Database, id: number, attempt: number, facts: s
       EXISTS (SELECT 1 FROM lifecycle_acquisition_transfers d
         WHERE d.acquisition_id=?2 AND d.transfer_id='torrent:' || t.id) AS bound
     FROM v LEFT JOIN ${torrentSql().records} t ON ${tvIdentity}`).get(facts,acquisition)!;
-  if (row.client===null && row.native===null) return;
   if (row.bound && row.transfer && row.release) {
     inventory.pair(acquisition,row.transfer,row.release);
     inventory.source(version,acquisition,row.transfer,row.release);
     return;
   }
-  db.run(`INSERT INTO lifecycle_origin_holds(version_id,client_id,native_id,expected_transfer,expected_release)
-    VALUES(?,?,?,?,?)`,[version,row.client,row.native,row.transfer,row.transfer ? row.release : null]);
+  inventory.holdSource(version,row);
 }

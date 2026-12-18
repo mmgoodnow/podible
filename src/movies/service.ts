@@ -5,7 +5,7 @@ import type { BooksRepo } from "../repo";
 import type { MovieAcquisition } from "./repo";
 import type { ReleaseOffer } from "../media/offers";
 import { evaluateVideoQuality, videoQualityPolicySchema } from "@podible/video/quality";
-import { movieVersionLabel } from "./version-target";
+import { movieVersionLabel } from "@podible/movies/versions";
 
 export function queueMovieAcquisition(
   repo: BooksRepo,

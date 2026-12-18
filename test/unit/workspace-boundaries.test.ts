@@ -30,12 +30,13 @@ test("runtime modules form an acyclic graph after TypeScript erasure", async () 
   for (const file of files) visit(file);
 });
 const edges: Record<string, string[]> = {
-  books: [],
+  books: ["@podible/policy", "zod"],
   engine: [],
   lifecycle: ["@podible/engine", "zod"],
+  movies: ["@podible/video", "zod"],
   operations: [],
   policy: [],
-  tv: [],
+  tv: ["zod"],
   video: ["@podible/policy", "zod"],
 };
 
@@ -55,7 +56,8 @@ function violations(file: string, source: string) {
       errors.push(name);
     if (local && (owner || dest.startsWith("packages/")) && (!owner || !dest.startsWith("packages/" + owner + "/")))
       errors.push(name);
-    const builtin = owner === "lifecycle" && name === "bun:sqlite";
+    const builtin = (owner === "lifecycle" && name === "bun:sqlite") ||
+      (file === "packages/books/performance.ts" && name === "node:crypto");
     if (owner === "lifecycle" && name.startsWith("@podible/engine") && name !== "@podible/engine/demand")
       errors.push(name);
     if (owner && !local && !builtin && !edges[owner]?.some(dep => name === dep || name.startsWith(dep + "/")))
@@ -99,5 +101,11 @@ test("guards reject cross-format, deep relative, undeclared and reverse dependen
   expect(violations("src/media/torrent-cache.ts", 'import "../library/torrent"')).toHaveLength(1);
   expect(violations("src/a.ts", 'export * from "../packages/video/probe"')).toHaveLength(1);
   expect(violations("packages/policy/a.ts", 'import "@podible/video/quality"')).toHaveLength(1);
+  for (const owner of ["books", "tv", "movies"]) {
+    for (const other of ["books", "tv", "movies"]) {
+      if (owner !== other) expect(violations(`packages/${owner}/rules.ts`,
+        `import type { Item } from "@podible/${other}/item"`)).toHaveLength(1);
+    }
+  }
   expect(violations("packages/video/a.ts", 'require("../../src/repo")')).toHaveLength(1);
 });

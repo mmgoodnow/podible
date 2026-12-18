@@ -86,11 +86,4 @@ export function reservationWriter(db: Database, id: number, attempt: string, evi
     : row.status === "done" ? "complete" : row.status === "cancelled" ? "cancelled" : "archived" };
 }
 
-/** Several jobs (e.g. download and import) can advance one acquisition.
- * Never parse payloads or idempotency keys to discover ownership. */
-export function linkJob(db: Database, jobId: number, acquisitionId: string) {
-  if (!db.inTransaction) throw new Error("Job attachment requires a transaction");
-  if (!db.run(`UPDATE jobs SET acquisition_id=?1 WHERE id=?2
-    AND (acquisition_id IS NULL OR acquisition_id=?1)`,[acquisitionId,jobId]).changes)
-    throw new Error("Job is missing or belongs to another acquisition");
-}
+export { linkJob } from "../job-records";

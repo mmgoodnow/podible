@@ -19,6 +19,18 @@ export type ClaimInput = {
 export class DemandStore {
   constructor(private readonly db: Database) {}
 
+  removeWork(work: string, requestIds: readonly string[]) {
+    if (!this.db.inTransaction) throw new Error("Demand removal requires a transaction");
+    const selected = JSON.stringify(requestIds);
+    if (this.db.query(`SELECT 1 FROM lifecycle_request_items m JOIN lifecycle_items i ON i.id=m.item_id
+      WHERE m.id IN (SELECT value FROM json_each(?)) AND i.work_id<>? LIMIT 1`).get(selected,work))
+      throw new Error("Cannot remove a request shared with another work");
+    this.db.run("DELETE FROM lifecycle_requests WHERE id IN (SELECT value FROM json_each(?))",[selected]);
+    this.db.run("DELETE FROM lifecycle_events WHERE item_id IN (SELECT id FROM lifecycle_items WHERE work_id=?)",[work]);
+    this.db.run("DELETE FROM lifecycle_items WHERE work_id=?",[work]);
+    this.db.run("DELETE FROM lifecycle_works WHERE id=?",[work]);
+  }
+
   // An extension adds membership without renewing every other item in
   // the request. New claims and renewals update the request itself.
   latestRequestAt(itemIds: readonly string[]): string | null {
@@ -39,6 +51,15 @@ export class DemandStore {
 
   private event(item: string, event: string, id: string, at: string) {
     this.db.run("INSERT INTO lifecycle_events(item_id,event,reference,occurred_at) VALUES(?,?,?,?)", [item,event,id,at]);
+  }
+
+  // A pack may contain additional items. Identity alone creates no demand.
+  identify(workId: string, item: Item) {
+    if (!this.db.inTransaction) throw new Error("Item writes require a transaction");
+    this.db.run("INSERT INTO lifecycle_items(id,work_id,format,policy_key) VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING",
+      [item.id,workId,item.format,item.policyKey]);
+    if (!this.db.query("SELECT 1 FROM lifecycle_items WHERE id=? AND work_id=? AND format=? AND policy_key=?")
+      .get(item.id,workId,item.format,item.policyKey)) throw new Error("Item identity conflict");
   }
 
   request(input: ClaimInput, at: string, mode: "new" | "renew" | "extend" = "new") {
@@ -66,13 +87,12 @@ export class DemandStore {
       this.db.run("INSERT INTO lifecycle_works(id,family) VALUES(?,?) ON CONFLICT(id) DO NOTHING", [input.workId,input.family]);
       if (!this.db.query("SELECT 1 FROM lifecycle_works WHERE id=? AND family=?").get(input.workId,input.family))
         throw new Error("Work identity conflict");
+      if (prior && mode === "renew" && input.source === "direct")
+        this.db.run("UPDATE lifecycle_requests SET source='direct',created_at=? WHERE id=? AND source='adopted'",[at,input.id]);
       if (prior && this.db.query(`SELECT 1 FROM lifecycle_request_items m JOIN lifecycle_items i ON i.id=m.item_id
         WHERE m.id=? AND i.work_id<>? LIMIT 1`).get(input.id,input.workId)) throw new Error("Request work changed");
       for (const item of input.items) {
-        this.db.run("INSERT INTO lifecycle_items(id,work_id,format,policy_key) VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING",
-          [item.id,input.workId,item.format,item.policyKey]);
-        if (!this.db.query("SELECT 1 FROM lifecycle_items WHERE id=? AND work_id=? AND format=? AND policy_key=?")
-          .get(item.id,input.workId,item.format,item.policyKey)) throw new Error("Item identity conflict");
+        this.identify(input.workId,item);
         const inserted = this.db.run("INSERT INTO lifecycle_request_items VALUES(?,?) ON CONFLICT DO NOTHING", [input.id,item.id]);
         if (!inserted.changes) continue;
         this.event(item.id,mode === "extend" ? "extended" : "requested",input.id,at);

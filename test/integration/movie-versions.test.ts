@@ -12,7 +12,7 @@ import { acquireMovie } from "../fixtures/acquisition-plans";
 import { movieRoots } from "../../src/movies/acquisition";
 import { movieViewEntries } from "../../src/movies/publication";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
-import { movieVersionSpecSchema, policyForMovieVersion } from "../../src/movies/version-target";
+import { movieVersionSpecSchema, policyForMovieVersion } from "@podible/movies/versions";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 
 test("independent 1080p and 4K movie targets publish together; compatible requests reuse canonical bytes without snatching", async () => {

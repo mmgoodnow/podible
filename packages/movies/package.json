@@ -1,0 +1,12 @@
+{
+  "name": "@podible/movies",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./versions": "./versions.ts"
+  },
+  "dependencies": {
+    "@podible/video": "workspace:*",
+    "zod": "^4.3.6"
+  }
+}

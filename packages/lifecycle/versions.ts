@@ -137,7 +137,11 @@ export class VersionStore {
     // The attempt selecting a reused version need not have supplied its files.
     const publisher = "publisher" in publication ? publication.publisher : batch!.publisher;
     for (const item of verified) this.publishItem(item,version,publisher);
-    if (!fence) this.db.run("DELETE FROM lifecycle_publications WHERE version_id=? AND status='staged' AND scope IS NULL",[version]);
+    if (!fence) this.clearUnscoped(version);
+  }
+
+  clearUnscoped(version: string) {
+    this.db.run("DELETE FROM lifecycle_publications WHERE version_id=? AND status='staged' AND scope IS NULL",[version]);
   }
 
   record(input: { id: string; acquisitionId: string | null; createdAt: string; items: readonly Coverage[] }) {
@@ -225,11 +229,13 @@ export class VersionStore {
     this.db.run("INSERT INTO lifecycle_publications(item_id,version_id,status,scope) VALUES(?,?,'staged',?)",[item,version,scope]);
   }
 
+  unpublish(item: string, expected: string | null = null) {
+    return this.db.run(`DELETE FROM lifecycle_publications WHERE item_id=?1 AND status='active'
+      AND (?2 IS NULL OR version_id=?2)`,[item,expected]);
+  }
+
   publish(item: string, version: string | null, publisher: string | null = null) {
-    if (version === null) {
-      this.db.run("DELETE FROM lifecycle_publications WHERE item_id=? AND status='active'",[item]);
-      return;
-    }
+    if (version === null) return void this.unpublish(item);
     assertVersionMembership(this.db,version);
     this.publishItem(item,version,publisher);
   }
@@ -239,6 +245,26 @@ export class VersionStore {
     this.db.run(`INSERT INTO lifecycle_publications(item_id,version_id,status,publisher_id) VALUES(?,?,'active',?)
       ON CONFLICT(item_id,status) DO UPDATE SET version_id=excluded.version_id,publisher_id=excluded.publisher_id`,
       [item,version,publisher]);
+  }
+
+  // A later request can supply another part but cannot reparent the choice.
+  pinCoordinator(version:string, parent:number, writer:number) {
+    const result = this.db.run(`UPDATE lifecycle_versions AS v SET coordinator_id=j.acquisition_id
+      FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
+      WHERE v.id=?1 AND j.id=?2 AND a.status='open' AND v.coordinator_id IS NULL
+        AND NOT EXISTS (SELECT 1 FROM lifecycle_publications WHERE version_id=v.id)
+        AND EXISTS (SELECT 1 FROM lifecycle_version_items i JOIN lifecycle_job_handoffs h USING(item_id)
+          WHERE i.version_id=v.id AND h.previous_job_id=j.id AND h.job_id=?3)`,[version,parent,writer]);
+    if (!result.changes) throw new Error("Invalid publication coordinator");
+  }
+
+  removeWork(workId: string) {
+    if (this.db.query(`SELECT 1 FROM lifecycle_version_items m JOIN lifecycle_items i ON i.id=m.item_id
+      JOIN lifecycle_version_items sibling USING(version_id) JOIN lifecycle_items other ON other.id=sibling.item_id
+      WHERE i.work_id=? AND other.work_id<>i.work_id LIMIT 1`).get(workId))
+      throw new Error("Cannot remove a version shared with another work");
+    this.db.run(`DELETE FROM lifecycle_versions WHERE id IN (
+      SELECT v.version_id FROM lifecycle_version_items v JOIN lifecycle_items i ON i.id=v.item_id WHERE i.work_id=?)`,[workId]);
   }
 
   remove(version: string) {

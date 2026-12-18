@@ -63,6 +63,19 @@ export class LifecycleStore {
     return this.db.transaction(() => fn(this.now())).immediate();
   }
 
+  // Forget catalog history only after the caller has retired outstanding work.
+  // A work may have many attempts; none can take another work's bindings with it.
+  forgetWork(work: string, scope: { attempts: string[]; requests: string[]; privateReleases: string[] }) {
+    this.transaction(() => {
+      new VersionStore(this.db).removeWork(work);
+      const inventory = new InventoryStore(this.db);
+      for (const id of scope.attempts) inventory.detach(id);
+      new AttemptStore(this.db).removeForWork(work,scope.attempts);
+      new ReleaseStore(this.db).removePrivate(scope.privateReleases);
+      new DemandStore(this.db).removeWork(work,scope.requests);
+    });
+  }
+
   item(id: string) {
     const state = this.db.query<{ claims: number; evicted: number; active: string | null; staged: string | null }, [string]>(`
       SELECT EXISTS(SELECT 1 FROM lifecycle_suspensions WHERE item_id=i.id) AS evicted,
@@ -126,7 +139,7 @@ export class LifecycleStore {
       this.assertStaged(id,versionId);
       if (reservationAction(attempts.reservation(id)) !== "settle")
         throw new Error("Publication cancellation no longer authorized");
-      this.db.run("DELETE FROM lifecycle_publications WHERE status='staged' AND scope IS NULL AND version_id=?",[versionId]);
+      new VersionStore(this.db).clearUnscoped(versionId);
       attempts.finish(id,at,"cancelled");
     });
   }

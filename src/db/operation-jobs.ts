@@ -10,7 +10,8 @@ import { metricsId } from "./operations";
 import type { Database } from "bun:sqlite";
 import type { JobStatus } from "../app-types";
 import type { JobReader, JobLifecycle } from "./job-status";
-import { dbSql, typedAll, typedRun, typedGet } from "./typed";
+import { dbSql, typedAll, typedGet } from "./typed";
+import { bindExecution } from "./job-records";
 
 // A linked operation is the job's lifecycle. It is never also an outbox job.
 // Waiting is queued with a deadline, not a worker holding a concurrency slot.
@@ -69,6 +70,7 @@ export function operationJobs(db: Database, ops: JobOperations, extra: readonly 
     throw new Error("Unconverted jobs or commands prevent SQLite worker startup");
 
   function control(jobId: number, command: "enqueue" | "cancel" | "retry", nextRunAt?: string | null) {
+    if (!db.inTransaction) throw new Error("Job control requires a transaction");
     const job = typedGet(db, dbSql.selectFrom("jobs as j").leftJoin("job_executions as e","e.job_id","j.id")
       .select(["j.type","j.execution_generation","e.run_id","e.owner_token"])
       .where("j.id","=",jobId).where(eb => eb.not(eb.exists(
@@ -93,15 +95,14 @@ export function operationJobs(db: Database, ops: JobOperations, extra: readonly 
         if (ops.retryFailed(kind, id)) return;
         if (ops.get(id)?.status !== "cancelled") throw new Error("Operation not retryable");
       }
-      typedRun(db, dbSql.deleteFrom("job_executions").where("job_id", "=", jobId));
-      typedRun(db, dbSql.updateTable("jobs").set({ execution_generation: ++generation }).where("id", "=", jobId));
+      generation++;
     } else if (job.run_id !== null) throw new Error("Job already scheduled");
     const id = operationId(kind, jobId, generation);
     const { stage } = jobPolicy[kind];
     const notBefore = nextRunAt == null ? undefined : Date.parse(nextRunAt);
     if (!ops.enqueue(id, kind, stage, jobOperationInput.parse({ v: 1, jobId, generation }), { notBefore }))
       throw new Error("Job already scheduled");
-    typedRun(db, dbSql.insertInto("job_executions").values({ job_id: jobId, run_id: id }));
+    bindExecution(db, jobId, job.execution_generation, job.run_id, id);
   }
   return { control, reader: operationJobReader(db, archive) };
 }

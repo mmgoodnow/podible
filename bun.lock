@@ -13,6 +13,7 @@
         "@podible/books": "workspace:*",
         "@podible/engine": "workspace:*",
         "@podible/lifecycle": "workspace:*",
+        "@podible/movies": "workspace:*",
         "@podible/operations": "workspace:*",
         "@podible/policy": "workspace:*",
         "@podible/tv": "workspace:*",
@@ -45,6 +46,10 @@
     },
     "packages/books": {
       "name": "@podible/books",
+      "dependencies": {
+        "@podible/policy": "workspace:*",
+        "zod": "^4.3.6",
+      },
     },
     "packages/engine": {
       "name": "@podible/engine",
@@ -56,6 +61,13 @@
         "zod": "^4.3.6",
       },
     },
+    "packages/movies": {
+      "name": "@podible/movies",
+      "dependencies": {
+        "@podible/video": "workspace:*",
+        "zod": "^4.3.6",
+      },
+    },
     "packages/operations": {
       "name": "@podible/operations",
     },
@@ -64,6 +76,9 @@
     },
     "packages/tv": {
       "name": "@podible/tv",
+      "dependencies": {
+        "zod": "^4.3.6",
+      },
     },
     "packages/video": {
       "name": "@podible/video",
@@ -99,6 +114,8 @@
     "@podible/engine": ["@podible/engine@workspace:packages/engine"],
 
     "@podible/lifecycle": ["@podible/lifecycle@workspace:packages/lifecycle"],
+
+    "@podible/movies": ["@podible/movies@workspace:packages/movies"],
 
     "@podible/operations": ["@podible/operations@workspace:packages/operations"],
 
