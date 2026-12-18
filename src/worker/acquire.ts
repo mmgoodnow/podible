@@ -484,7 +484,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
             recovery: {
               transaction: decide => ctx.repo.transaction(() => delegated() ? "done" : decide()),
               substitution,
-              coordination(r) {
+              coordinator(r) {
                 const current = progress?.read(media);
                 const approval = current && current !== "queued" ? current.approved : undefined;
                 // A writer inherited from an earlier request won't appear in
@@ -492,7 +492,7 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
                 if (current && current !== "queued" && approval?.remainingChoices) {
                   const parts = current.decision.selections[approval.position]!.parts;
                   if (parts.length > 1 && editionIdentity(parts).key === r.key)
-                    return { actor:"parent", reservation:ctx.repo.recoveries.forRanking(approval.remainingChoices).reservation };
+                    return ctx.repo.recoveries.forRanking(approval.remainingChoices).reservation;
                 }
               },
               record: (r,action) => rejected.record(r,action),

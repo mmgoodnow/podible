@@ -67,6 +67,19 @@ function readSelection(repo:Parameters<typeof restoreBookRanking>[0], jobId:numb
 
 export const bookAcquisition: AcquisitionAdapter = {
   failure:"book-acquisition-failed",
+  recoverySource({ctx,job},ranking) {
+    return {
+      writer:readBookChoices(ctx.repo,ranking).sourceJob,
+      pending(checkpoint) {
+        const prior = selection.parse(JSON.parse(checkpoint));
+        if (prior.book !== job.book_id) throw new Error("Registration owner changed");
+        return bookFormats.some(format => {
+          const plan = prior[format];
+          return !!plan && plan !== "queued" && !!plan.adding && plan.approved?.remainingChoices === ranking;
+        });
+      },
+    };
+  },
   settlement({ctx,claim,job}) {
     const state = selection.parse(JSON.parse(claim.state_json ?? "null"));
     const payload = JSON.parse(job.payload_json!);
@@ -89,27 +102,6 @@ export const bookAcquisition: AcquisitionAdapter = {
     if (state.book !== job.book_id || state.book !== JSON.parse(job.payload_json!).bookId)
       throw new Error("Book request changed");
     repo.assertBookReservation(job);
-    // A child can win recovery while a sibling's add is still in flight.
-    // Only the original operation can settle it under the registration lock.
-    const recovery = claim.state_json === null && repo.recoveries.successor(job.id);
-    if (recovery) {
-      const {sourceJob} = readBookChoices(repo,recovery.ranking);
-      if (recovery.coordinator !== null && recovery.coordinator !== sourceJob)
-        throw new Error("Registration owner changed");
-      const link = repo.getJobExecution(sourceJob);
-      const parent = link && repo.operations.get(link.run_id);
-      if (!parent || parent.kind !== claim.kind || parent.id === claim.id)
-        throw new Error("Missing registration owner");
-      if (parent.state_json) {
-        const prior = selection.parse(JSON.parse(parent.state_json));
-        if (prior.book !== state.book) throw new Error("Registration owner changed");
-        if ([prior.audio,prior.ebook].some(plan => plan && plan !== "queued" &&
-            plan.adding && plan.approved?.remainingChoices === recovery.ranking)) {
-          if (!["ready","running","waiting"].includes(parent.status)) throw new Error("Unresolved registration requires retry");
-          return {to:"waiting",stage:claim.stage,deadline:Date.now()+5000};
-        }
-      }
-    }
     delete state.waiting;
     const waits = new Map<MediaType, number>();
     let skipped: MediaType[] = [], cancelled = false;

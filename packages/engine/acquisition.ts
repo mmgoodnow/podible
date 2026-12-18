@@ -29,18 +29,31 @@ type Selection<T> = Promise<T | "retry" | "done">;
 export type Evidence<F extends (...args: never[]) => unknown> = Exclude<Awaited<ReturnType<F>>, string | RejectedRelease>;
 
 export type RecoveryAction = "next" | "stop";
+type Reservation = ReturnType<typeof recoveryReservation>;
+type RecoveryRoute = {
+  coordinator?(rejection:RejectedRelease): Reservation | undefined;
+  continuation?: never;
+} | {
+  // A part can report failure but cannot advance the selection itself.
+  coordinator?: never;
+  continuation: {
+    writer:number;
+    owner(): {
+      reservation:Reservation;
+      ranking?:string;
+      bind(previous:number,next:number):void;
+    } | undefined;
+    enqueue(rejection:RejectedRelease,ranking?:string):number;
+    finish(action:RecoveryAction,ranking?:string):void;
+  };
+};
+
 export type RejectionPolicy = {
   transaction(decide: () => "done" | "retry"): "done" | "retry";
   substitution: "fixed" | "allowed";
-  // A single operation is already fenced by its lease. Separate writers
-  // must agree on one outcome before any of them advances the selection.
-  coordination?(rejection: RejectedRelease): {
-    actor: "parent" | "child";
-    reservation: ReturnType<typeof recoveryReservation>;
-  } | undefined;
   clearAbsentRegistration?(): void;
   record(rejection: RejectedRelease, action: RecoveryAction): RecoveryAction;
-};
+} & RecoveryRoute;
 
 type Scope = {
   items: readonly (LibraryItemRef | string)[];
@@ -56,15 +69,25 @@ export async function recover(scope: Scope, rejection: RejectedRelease): Promise
   return policy.transaction(() => {
     scope.assertActive();
     const permission = policy.substitution === "allowed" ? "next" : "stop";
-    const group = policy.coordination?.(rejection);
-    const action = group ? group.reservation.claim(group.actor, permission) : permission;
-    const committed = policy.record(rejection, action);
+    const continuation = policy.continuation;
+    const group = continuation?.owner();
+    const reservation = group?.reservation ?? policy.coordinator?.(rejection);
+    const action = reservation?.claim(continuation ? "child" : "parent",permission) ?? permission;
+    const committed = policy.record(rejection,action);
+    if (committed === "next" && action !== "next") throw new Error("Unauthorized acquisition replacement");
     // Once the client proves absence, consume the pending add with the
     // rejection. A restart must not treat it as another instruction to add.
     if (rejection instanceof ReconciledRejection && rejection.reconciliation === "absent")
       policy.clearAbsentRegistration?.();
-    // A delegated winner queues a continuation, never an inline retry too.
-    return action === "next" && committed === "next" && group?.actor !== "child" ? "retry" : "done";
+    if (!continuation) return committed === "next" ? "retry" : "done";
+    if (committed !== action) throw new Error("Inconsistent part recovery");
+    if (action === "next") {
+      const next = continuation.enqueue(rejection,group?.ranking);
+      if (!Number.isSafeInteger(next) || next <= continuation.writer) throw new Error("Invalid recovery successor");
+      group?.bind(continuation.writer,next);
+    }
+    continuation.finish(action,group?.ranking);
+    return "done";
   });
 }
 

@@ -39,12 +39,6 @@ export function bookRecovery(ctx: WorkerContext, job: JobRow, release: ReleaseRo
     get substitution(): RejectionPolicy["substitution"] {
       return replacement() === "allowed" ? "allowed" : "fixed";
     },
-    coordination() {
-      // Without demand the failing writer stops, but doesn't close the
-      // selection. A reader may still rejoin before the parent finishes.
-      const group = currentChoice();
-      if (group && replacement() !== "withdrawn") return {actor:"child", reservation:group.reservation};
-    },
     record({ key, reason, detail }, action) {
       assertWorkerActive(ctx);
       const current = repo.bookReleases.get(release.id);
@@ -60,30 +54,35 @@ export function bookRecovery(ctx: WorkerContext, job: JobRow, release: ReleaseRo
       if (owner.payload_json !== job.payload_json) throw new Error("Book recovery changed parts");
       repo.recordTransferRejection(owner,release.media_type+":"+release.book_id,reason,action);
       repo.bookReleases.setStatus(release.id, "failed", detail ?? reason);
-      const group = currentChoice();
-      const ranking = group?.ranking;
-      const remainingChoices = reason !== "wrong-file" ? ranking : undefined;
-      const successor = action === "next" && repo.createJob({
-        type: bookJobs.acquire, bookId: release.book_id, previousJobId: owner.id,
-        idempotencyKey: group?.key ??
-          `${job.type}:${job.id}:${repo.jobExecutionGeneration(job.id)}:recover`,
-        payload: {
-          remainingChoices,
-          bookId: release.book_id, media: [release.media_type], priorFailure: true, forceAgent: true,
-          repairReviewJobId: reason === "wrong-file" ? job.id : payload.repairReviewJobId,
-          requireResult: true, notifyOnFailure: true,
-          failureContext: `Auto-reacquire after ${reason === "stalled" ? "stalled torrent" : "unusable files"} for release ${release.id}`,
-          rejectedUrls: [release.url],
-          rejectedGuids: release.provider_guid ? [release.provider_guid] : [],
-          rejectedInfoHashes: release.info_hash ? [release.info_hash] : [],
-        },
-      });
-      if (successor) group?.bind?.(owner.id,successor.id);
-      repo.markJobCancelled(job.id);
-      onCancelled?.();
-      workerLog(ctx, `[${job.type}] job=${job.id} release=${release.id} ` +
-        (action === "stop" ? "action=retain" : remainingChoices ? "action=recover ranked_backups=1" : "action=recover queued_acquire_forced_agent=1"));
       return action;
+    },
+    continuation: {
+      writer:job.id,
+      // Loss of demand stops this writer, not the whole selection: a
+      // reader can still return before registration has settled.
+      owner: () => replacement() === "withdrawn" ? undefined : currentChoice(),
+      enqueue({reason},ranking) {
+        return repo.createJob({
+          type:bookJobs.acquire,bookId:release.book_id,previousJobId:job.id,
+          idempotencyKey:`${job.type}:${job.id}:${repo.jobExecutionGeneration(job.id)}:recover`,
+          payload: {
+            remainingChoices:reason !== "wrong-file" ? ranking : undefined,
+            bookId:release.book_id,media:[release.media_type],priorFailure:true,forceAgent:true,
+            repairReviewJobId:reason === "wrong-file" ? job.id : payload.repairReviewJobId,
+            requireResult:true,notifyOnFailure:true,
+            failureContext:`Auto-reacquire after ${reason === "stalled" ? "stalled torrent" : "unusable files"} for release ${release.id}`,
+            rejectedUrls:[release.url],
+            rejectedGuids:release.provider_guid ? [release.provider_guid] : [],
+            rejectedInfoHashes:release.info_hash ? [release.info_hash] : [],
+          },
+        }).id;
+      },
+      finish(action,ranking) {
+        repo.markJobCancelled(job.id);
+        onCancelled?.();
+        workerLog(ctx, `[${job.type}] job=${job.id} release=${release.id} ` +
+          (action === "stop" ? "action=retain" : ranking ? "action=recover ranked_backups=1" : "action=recover queued_acquire_forced_agent=1"));
+      },
     },
   };
 }

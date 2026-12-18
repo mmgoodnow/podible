@@ -83,12 +83,17 @@ export class ChoiceRecovery {
       } else if (!this.db.run("UPDATE lifecycle_choice_recovery SET decision=? WHERE id=? AND decision IS NULL",
         [decision,current.id]).changes) throw new Error("Recovery already decided");
     });
-    return { ranking, reservation, key:undefined, bind:(previous:number,next:number) => {
+    return { ranking, reservation, bind:(previous:number,next:number) => {
       this.writing();
       const current = row();
       if (!current || !this.db.run(`UPDATE lifecycle_choice_recovery SET successor_job_id=?1
         WHERE id=?2 AND decision='child' AND successor_job_id IS NULL AND EXISTS (
-          SELECT 1 FROM lifecycle_job_handoffs WHERE job_id=?1 AND previous_job_id=?3)`,
+          SELECT 1 FROM lifecycle_job_handoffs h WHERE h.job_id=?1 AND h.previous_job_id=?3
+            AND (lifecycle_choice_recovery.choice_id IS NULL OR EXISTS (
+              SELECT 1 FROM lifecycle_choice_parts p JOIN lifecycle_choices c ON c.id=p.choice_id
+              JOIN lifecycle_version_items i ON i.version_id=c.version_id
+              WHERE p.choice_id=lifecycle_choice_recovery.choice_id AND p.writer_job_id=?3
+                AND p.role='delegate' AND i.item_id=h.item_id)))`,
         [next,current.id,previous]).changes) throw new Error("Unbound recovery successor");
     } };
   }

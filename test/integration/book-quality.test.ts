@@ -1817,7 +1817,7 @@ test("a finishing multipart sibling cannot publish the incomplete upgrade or dis
   } finally { search.mockRestore(); await f.close(); }
 });
 
-for (const outcome of ["parent-first", "child-first", "withdrawn", "withdrawn-during-inspection", "renewed", "explicit"] as const) {
+for (const outcome of ["parent-first", "child-first", "interrupted-handoff", "withdrawn", "withdrawn-during-inspection", "renewed", "explicit"] as const) {
   test(`multipart book recovery has one owner after a lost add reply: ${outcome}`, async () => {
     const explicit = outcome === "explicit";
     const renewed = outcome === "renewed";
@@ -1881,6 +1881,21 @@ for (const outcome of ["parent-first", "child-first", "withdrawn", "withdrawn-du
         };
       }
       expect(f.repo.operations.signalTransfers("torrent:" + first!.infoHash)).toBe(1);
+      if (outcome === "interrupted-handoff") {
+        // Lose the writer between creating the successor and assigning it.
+        // A handoff on the same item alone is insufficient authority.
+        f.db.exec(`CREATE TEMP TRIGGER lose_writer AFTER INSERT ON lifecycle_job_handoffs
+          BEGIN UPDATE lifecycle_choice_parts SET role='replaced' WHERE writer_job_id=NEW.previous_job_id; END`);
+        await expect(tick()).rejects.toThrow("Unbound recovery successor");
+        f.reopen();
+        expect(f.db.query("SELECT decision,successor_job_id FROM lifecycle_choice_recovery").all())
+          .toEqual([{decision:null,successor_job_id:null}]);
+        expect(f.repo.listJobsByType("acquire").map(job => job.id)).toEqual([parent]);
+        expect(f.repo.bookReleases.byInfoHash(first!.infoHash)?.status).toBe("downloading");
+        expect(client.adds).toEqual([first!.infoHash,lost.infoHash]);
+        const child = f.repo.listJobsByType("download")[0]!;
+        f.db.run("UPDATE operations SET due_ms=0 WHERE id=?",[f.repo.getJobExecution(child.id)!.run_id]);
+      }
       expect(await tick()).toBe(true);
       expect(f.repo.bookReleases.byInfoHash(first!.infoHash)?.status).toBe("failed");
       expect(f.repo.listJobsByType("acquire")).toHaveLength(parentFirst || explicit || withdrawDuringInspection ? 1 : 2);
@@ -1913,7 +1928,7 @@ for (const outcome of ["parent-first", "child-first", "withdrawn", "withdrawn-du
         f.db.run("UPDATE operations SET due_ms=0 WHERE id=?", [f.repo.getJobExecution(recovery.id)!.run_id]);
         expect(await tick()).toBe(true);
       }
-      const replaced = parentFirst || outcome === "child-first" || renewed;
+      const replaced = parentFirst || outcome === "child-first" || outcome === "interrupted-handoff" || renewed;
       expect(client.adds).toEqual([first!.infoHash, lost.infoHash, ...(replaced && !parentFirst ? [backup!.infoHash] : [])]);
       expect(f.repo.listJobsByType("download")).toHaveLength(replaced ? 2 : 1);
       if (withdrawDuringInspection) expect(f.repo.getJobStatus(parent)).toBe(renewed ? "succeeded" : "cancelled");
