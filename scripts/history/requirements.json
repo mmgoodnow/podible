@@ -561,14 +561,17 @@
     "id": "R06",
     "title": "Retire test requests",
     "requirement": "Test requests follow the normal download and publication process. Once the test finishes or is abandoned, release its temporary request. Ordinary cleanup handles the files and torrents, respecting actual seed time and other requests. A real request keeps the item. Never turn existing holdings into test data.",
-    "remaining": "Release temporary demand after success or abandonment and run ordinary cleanup with returning real demand.",
+    "remaining": "",
     "checks": [
       "integration/test-request-retirement.test.ts#TV metadata refresh preserves the marker; an explicit re-request adopts the season",
       "integration/test-request-retirement.test.ts#withdrawn requests finish after restart without a secondary index for the settled removal",
       "integration/test-request-retirement.test.ts#a second item's binding blocks retirement even after 30 seed days",
       "integration/test-request-retirement.test.ts#test cleanup and direct book deletion both preserve a shared publication without a torrent origin"
     ],
-    "proof": []
+    "proof": [
+      "acceptance/retirement.test.ts#a finished test drops demand before seed time and a real request adopts its copy",
+      "acceptance/retirement.test.ts#abandoning a test book releases the claim but cleanup waits for actual seeding"
+    ]
   },
   {
     "id": "R07",

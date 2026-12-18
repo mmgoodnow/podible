@@ -26,8 +26,14 @@ function registrationReview(repo:WorkerContext["repo"], pass:Awaited<ReturnType<
 /** Bounded discovery and reconciliation; all claims occur within globally locked durable steps. */
 export async function processTorrentRetirements(ctx: WorkerContext, job: JobRow,
   batch: { source: "books" | "screen"; offset: number }, adapters: TorrentRetirementAdapters = {}): Promise<void> {
-  if (!ownsMaintenance(ctx) || adapters.daemon === null) return;
+  if (!ownsMaintenance(ctx)) return;
   assertWorkerActive(ctx);
+  if (ctx.activeLocks?.has("*")) for (const test of ctx.repo.testRequests?.pending() ?? []) {
+    if (test.phase !== "testing") continue;
+    assertWorkerActive(ctx);
+    ctx.repo.testRequests.release(test);
+  }
+  if (adapters.daemon === null) return;
   const fence = adapters.fence ?? createOrphanRetirementFence(ctx.repo, { globalMaintenanceHeld: () => ctx.activeLocks?.has("*") === true,
     readIdentityDigest: adapters.readIdentityDigest });
   let daemon;
@@ -51,7 +57,7 @@ export async function processTorrentRetirements(ctx: WorkerContext, job: JobRow,
   })),adapters.now);
   const review = registrationReview(ctx.repo,pass);
   for (const test of ctx.repo.testRequests?.pending() ?? []) {
-    // Age only avoids needless reads; it never authorizes withdrawal.
+    // Age only avoids needless reads; it never authorizes record removal.
     if ((adapters.now ?? Date.now)() - Date.parse(test.createdAt) < MINIMUM_SEED_SECONDS * 1000) continue;
     try {
       await durableStep(ctx, `retirement:test:${test.kind}:${test.itemId}`, () =>

@@ -1,4 +1,5 @@
 import { requestReads } from "../db/lifecycle/request-reads";
+import { DemandStore } from "@podible/lifecycle/store";
 import { bookRegistrationSql, sharedVideoTransfers } from "../db/lifecycle/transfer-links";
 import { torrentSql } from "../db/lifecycle/transfers";
 import { videoHistory } from "../db/lifecycle/video-attempts";
@@ -19,7 +20,7 @@ type Kind = z.infer<typeof kind>;
 const registration = z.strictObject({ id, clientId: z.string(), hash: z.string().regex(/^[a-f0-9]{40}$/) });
 const marker = z.strictObject({
   kind, itemId: id, userId: id, requestId: id, afterTorrent: id.or(z.literal(0)), createdAt: z.iso.datetime(),
-  phase: z.enum(["testing", "withdrawn", "retired"]), registrations: z.array(registration).max(64),
+  phase: z.enum(["testing", "released", "withdrawn", "retired"]), registrations: z.array(registration).max(64),
 });
 export type TestRequest = z.infer<typeof marker>;
 const key = (type: Kind, itemId: number) => prefix + type + ":" + itemId;
@@ -72,7 +73,7 @@ export class TestRequests {
       SELECT 1 WHERE EXISTS (SELECT 1 FROM members)
         AND NOT EXISTS (SELECT 1 FROM members m WHERE NOT EXISTS (
           SELECT 1 FROM lifecycle_demands d WHERE d.item_id=m.id AND d.id=?2 AND d.user_id=?3
-            AND d.withdrawn_at IS ${test.phase === "withdrawn" ? "NOT " : ""}NULL))
+            AND d.withdrawn_at IS ${test.phase === "testing" ? "" : "NOT "}NULL))
         AND NOT EXISTS (SELECT 1 FROM lifecycle_demands WHERE item_id IN members AND id<>?2 AND withdrawn_at IS NULL)
         AND NOT EXISTS (SELECT 1 FROM lifecycle_acquisition_items a JOIN jobs j USING(acquisition_id)
           ${executionJoin} WHERE a.item_id IN members AND (${liveExecution(this.db)}) IS NOT 0)
@@ -112,7 +113,7 @@ export class TestRequests {
       catch { return null; }
       const parent = type === "movie" ? "movie_id" : "entry_id";
       const policies = type === "movie" ? reads.moviePolicies : reads.tvPolicies;
-      if (!exists(`SELECT 1 FROM ${history[type]} WHERE id=? AND user_id=? AND target_id=? AND withdrawn_at IS ${done ? "NOT " : ""}NULL`, requestId, userId, itemId)
+      if (!exists(`SELECT 1 FROM ${history[type]} WHERE id=? AND user_id=? AND target_id=? AND withdrawn_at IS ${test.phase === "testing" ? "" : "NOT "}NULL`, requestId, userId, itemId)
         || exists(`SELECT 1 FROM ${history[type]} WHERE target_id=? AND id<>?`, itemId, requestId)
         || exists(`SELECT 1 FROM ${policies} WHERE ${parent}=(SELECT ${parent} FROM ${policies} WHERE id=?) AND id<>?`, itemId, itemId)
         || exists(`SELECT 1 FROM ${videoHistory(this.db,type).attempts} WHERE target_id=? AND finished_at IS NULL`, itemId)
@@ -154,10 +155,34 @@ export class TestRequests {
     }
     return parsed.data;
   }
+  // Demand controls new work. Releasing it grants no authority over files or transfers.
+  release(test: TestRequest) {
+    if (test.phase !== "testing") return;
+    this.db.transaction(() => {
+      if (JSON.stringify(this.get(test.kind,test.itemId)) !== JSON.stringify(test)) return;
+      const released:TestRequest={...test,phase:"released"};
+      const claim=this.claim(test);
+      if (!claim && !this.claim(released)) return;
+      if (test.kind==="book" && this.busy(test.itemId)) return;
+      if (claim) {
+        // An unaired episode or an incomplete batch is not a finished test.
+        // Book intake asks for both formats even when only one is offered.
+        const coverage=this.db.query<{total:number;ready:number},[string]>(`
+          SELECT count(*) total,count(p.version_id) ready FROM lifecycle_request_items m
+          LEFT JOIN lifecycle_publications p ON p.item_id=m.item_id AND p.status='active' WHERE m.id=?`).get(claim)!;
+        if (!coverage.ready || (test.kind!=="book" && coverage.ready!==coverage.total)) return;
+        if (this.db.query(`SELECT 1 FROM lifecycle_request_items m JOIN lifecycle_acquisition_items a USING(item_id)
+          JOIN lifecycle_acquisitions x ON x.id=a.acquisition_id WHERE m.id=? AND x.status='open'`).get(claim)) return;
+        if (!new DemandStore(this.db).withdraw(claim,test.userId,new Date().toISOString()))
+          throw new Error("Test request changed");
+      }
+      this.save(released);
+    }).immediate();
+  }
   withdraw(repo: BooksRepo, test: TestRequest, registrations: TestRequest["registrations"]) {
     repo.transaction(() => {
       const { kind: type, itemId, requestId } = test;
-      if (test.phase !== "testing" || JSON.stringify(this.inventory(test)) !== JSON.stringify(registrations))
+      if ((test.phase !== "testing" && test.phase !== "released") || JSON.stringify(this.inventory(test)) !== JSON.stringify(registrations))
         throw new Error("Test ownership changed");
       if (type === "book") {
         if (!repo.catalog.deleteBook(itemId)) throw new Error("Test book missing");

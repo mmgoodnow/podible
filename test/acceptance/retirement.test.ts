@@ -6,13 +6,75 @@ import { readRetirementEvidence } from "../../src/media/torrent-retirement-evide
 import { retirementFixture } from "../fixtures/torrent-retirement";
 import { packFixture } from "../fixtures/pack-retirement";
 import { publishSharedVersion } from "../fixtures/shared-version";
+import { fixture } from "../fixtures/pressure";
+import { fixtureMovie,createFixtureMovieServices } from "../fixtures/movie-services";
+import { queueMovieAcquisition } from "../../src/movies/service";
 
 function maintenance(repo:WorkerContext["repo"],adapters:WorkerContext["stewardshipAdapters"]) {
   return async (job=repo.createJob({type:"torrent_stewardship_collect",maxAttempts:1}))=>{
-    await operationDispatcher({repo,getSettings:()=>repo.getSettings(),stewardshipAdapters:adapters})();
+    const tick=operationDispatcher({repo,getSettings:()=>repo.getSettings(),stewardshipAdapters:adapters});
+    for(let i=0;i<5 && repo.getJobStatus(job.id)==="queued";i++) await tick();
     expect(repo.getJob(job.id)?.status).toBe("succeeded");
   };
 }
+
+test("a finished test drops demand before seed time and a real request adopts its copy",async()=>{
+  await using f=await fixture();
+  const {services,stats,addOffer}=createFixtureMovieServices(f.settings.movies.managedRoot);
+  const offer=addOffer("temporary",1920);
+  const request=()=>f.repo.movies.request(f.user.id,fixtureMovie,f.settings.movies.qualityPolicy);
+  const first=f.repo.transaction(()=>{
+    const item=request();
+    f.repo.testRequests.mark("movie",item.targetId,item.requestId,f.user.id);
+    queueMovieAcquisition(f.repo,item.targetId,"initial");
+    return item;
+  });
+  const tick=operationDispatcher({...f.context,movieServices:services});
+  const active=()=>f.repo.movies.target(first.targetId)?.active_version_id;
+  for(let i=0;i<20&&!active();i++){
+    f.repo.operations.signalTransfers("torrent:"+offer.infoHash);
+    await tick();
+  }
+  const version=active();
+  expect(version).toBeTruthy();
+  const sweep=()=>maintenance(f.repo,{connection:null,retirement:{daemon:null}})();
+  await sweep();
+  expect(f.repo.movies.requestById(first.requestId)?.withdrawn_at).toBeTruthy();
+  expect(f.repo.testRequests.get("movie",first.targetId)?.phase).toBe("released");
+  expect(active()).toBe(version);
+  await f.reopen();
+  const real=request();
+  expect(real.targetId).toBe(first.targetId);
+  await sweep();
+  expect(f.repo.testRequests.pending()).toEqual([]);
+  expect(f.repo.movies.requestById(real.requestId)?.withdrawn_at).toBeNull();
+  expect(active()).toBe(version);
+  expect(stats.snatches).toBe(1);
+  expect(stats.removals).toBe(0);
+});
+
+test("abandoning a test book releases the claim but cleanup waits for actual seeding",async()=>{
+  const f=await retirementFixture({testBook:true,frozenSeedSeconds:1});
+  try {
+    const test=f.repo.testRequests.pending()[0]!;
+    expect(f.repo.catalog.withdrawRequest(test.itemId,test.userId)).toBe(true);
+    const sweep=maintenance(f.repo,{connection:null,retirement:f.adapters});
+    f.setNow(Date.now()+40*86400_000);
+    await sweep(f.job);
+    expect(f.repo.testRequests.pending()[0]?.phase).toBe("released");
+    expect(f.repo.catalog.getBookRow(test.itemId)).not.toBeNull();
+    expect(f.removeCount()).toBe(0);
+    f.record()!.secondsSeeding=30*86400;
+    f.record()!.error=0;
+    const tracker=(f.record()!.trackerStats as Record<string,unknown>[])[0]!;
+    Object.assign(tracker,{lastAnnounceTime:Math.floor(f.now()/1000),lastAnnounceSucceeded:true,lastAnnounceResult:"Success"});
+    await sweep();
+    expect(f.repo.catalog.getBookRow(test.itemId)).toBeNull();
+    await sweep();
+    expect(f.removeCount()).toBe(1);
+    expect(await readFile(f.retainedFile,"utf8")).toBe("seed data must survive");
+  } finally {await f.close();}
+});
 
 test("maintenance retires only a displaced episode after 30 actual seed days",async()=>{
   const f = await packFixture();
