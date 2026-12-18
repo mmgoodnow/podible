@@ -54,15 +54,15 @@ export type SnatchGroupRequest = {
     selectionNote?: string | null;
     language?: string | null;
   };
-  parts: Array<{
-    provider: string;
-    providerGuid?: string | null;
-    title: string;
-    url: string;
-    infoHash?: string | null;
-    sizeBytes?: number | null;
-  }>;
+  parts: SnatchPart[];
 };
+
+type SnatchPart = Pick<SnatchRequest,"provider" | "providerGuid" | "title" | "url" | "infoHash" | "sizeBytes">;
+
+export function snatchPart({provider,guid,title,url,infoHash,sizeBytes}: Omit<SnatchPart,"providerGuid"> & {guid?:string|null}):SnatchPart {
+  return {provider,providerGuid:guid ?? null,title,url,infoHash:infoHash ?? null,
+    sizeBytes:Number.isFinite(sizeBytes) ? sizeBytes : null};
+}
 
 export type SnatchResult = { release: ReleaseRow; jobId: number | null; idempotent: boolean; conflict?: "other-edition" };
 

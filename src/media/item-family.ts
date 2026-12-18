@@ -13,11 +13,9 @@ const transfer = z.strictObject({ id: key, clientId: key, nativeId: key });
 export const selection = z.strictObject({
   release: z.strictObject({ id: key, provider: key, externalId: key }), transfer,
 });
-export const releaseChoice = selection.extend({additional:selection.array().min(1).optional()});
+export const releaseChoice = z.strictObject({parts:z.tuple([selection]).rest(selection)});
 export type ReleaseChoice = z.infer<typeof releaseChoice>;
-export function choiceParts({release,transfer,additional}: ReleaseChoice): Selection[] {
-  return [{release,transfer}, ...additional ?? []];
-}
+type Listing = Readonly<Selection["release"]>;
 export function orderedChoice(writer:number, position:number) {
   return {id:"choice:"+writer+":"+position,writer};
 }
@@ -42,8 +40,9 @@ export type ItemFamily = {
   /** Stable catalog position within a work, independent of request or file order. */
   position?(itemId:string):number;
   resolve(catalogId: string): Promise<Work>;
-  rank(scope: ItemScope, offers: readonly Selection[]): readonly (Selection | readonly Selection[])[];
-  assess(item: ItemScope["items"][number], choice: ReleaseChoice, evidence:
+  // Each alternative is an ordered list of indexes into the discovery batch.
+  rank(scope: ItemScope, offers: readonly Listing[]): readonly (readonly number[])[];
+  assess(item: ItemScope["items"][number], parts: readonly Listing[], evidence:
     { phase: "release" } | { phase: "imported"; files: readonly FileRecord[] }): CandidateEvidence;
   coverage(scope: ItemScope, files: readonly FileRecord[]): readonly { itemId: string; fileIds: readonly string[] }[];
 };

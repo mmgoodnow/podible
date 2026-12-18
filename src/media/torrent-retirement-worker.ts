@@ -11,15 +11,18 @@ import { MINIMUM_SEED_SECONDS } from "./torrent-stewardship-types";
 import type { TestRequest } from "./test-requests";
 import { nextPackRetirementCandidate } from "../tv/pack-retirement-discovery";
 
-type Review = (ref:{clientId:string;infoHash:string}, run:()=>Promise<{status:string}>)=>Promise<void>;
-const settled = ({status}:{status:string}) => status === "retired" || status === "aborted";
+type Operation = Parameters<TorrentRetirement["execute"]>[2];
 
-function registrationReview(repo:WorkerContext["repo"], pass:Awaited<ReturnType<typeof beginRetirementPass>>):Review {
-  return ({clientId,infoHash},run) => pass.consider({
+function registrationReview(ctx:WorkerContext, job:JobRow, service:TorrentRetirement, operation:Operation) {
+  const {clientId,infoHash} = operation;
+  return {
     clientId,nativeId:infoHash,
-    busy:() => idleTorrentUseRevision(repo,{clientId,infoHash}) === null,
-    run:async () => settled(await run()),
-  });
+    busy:() => idleTorrentUseRevision(ctx.repo,{clientId,infoHash}) === null,
+    async run() {
+      const {status} = await service.execute(ctx,job,operation);
+      return status === "retired" || status === "aborted";
+    },
+  };
 }
 
 /** Bounded discovery and reconciliation; all claims occur within the global maintenance lock. */
@@ -35,68 +38,68 @@ export async function processTorrentRetirements(ctx: WorkerContext, job: JobRow,
   if (adapters.daemon === null) return;
   const fence = adapters.fence ?? createOrphanRetirementFence(ctx.repo, { globalMaintenanceHeld: () => ctx.activeLocks?.has("*") === true,
     readIdentityDigest: adapters.readIdentityDigest });
-  let daemon;
+  let daemon: RetirementDaemon;
   try { daemon = adapters.daemon ?? privateRetirementDaemon(); } catch { return; }
   const service = new TorrentRetirement(ctx.repo, { ...adapters, fence, daemon });
-  const pass = await beginRetirementPass(service.pending().map(pending => ({
-    clientId:pending.clientId,nativeId:pending.infoHash,
-    async run() {
-      try {
-        return settled(await service.execute(ctx, job, {
-          operationId: pending.operationId, source: pending.source, clientId: pending.clientId, infoHash: pending.infoHash,
-          ...(pending.testItem && { testItem: pending.testItem }),
-          ...(pending.packNomination && { packNomination: pending.packNomination }),
-        }));
-      } catch {
-        assertWorkerActive(ctx);
-        workerLog(ctx, `[stewardship] Retirement ${pending.operationId} could not be reconciled; its admission fence remains closed.`);
-        return false;
+  const review = (operation:Operation) => registrationReview(ctx,job,service,operation);
+  const deferred = (message:string) => () => {
+    assertWorkerActive(ctx);
+    workerLog(ctx, `[stewardship] ${message}`);
+  };
+  const now = adapters.now ?? Date.now;
+  let attempts = 0;
+  await beginRetirementPass(service.pending().map(({operationId,source,clientId,infoHash,testItem,packNomination}) => ({
+    ...review({operationId,source,clientId,infoHash,...(testItem && {testItem}),...(packNomination && {packNomination})}),
+    deferred:deferred(`Retirement ${operationId} could not be reconciled; its admission fence remains closed.`),
+  })),now,[
+    async function* tests() {
+      for (const test of ctx.repo.testRequests?.pending() ?? []) {
+        if (now() - Date.parse(test.createdAt) < MINIMUM_SEED_SECONDS * 1000) continue;
+        const failed = deferred(`Test retirement deferred for ${test.kind} #${test.itemId}.`);
+        const candidate = await testCandidate(ctx,job,test,service,daemon).catch(failed);
+        if (candidate) yield {...candidate,deferred:failed};
       }
     },
-  })),adapters.now);
-  const review = registrationReview(ctx.repo,pass);
-  for (const test of ctx.repo.testRequests?.pending() ?? []) {
-    // Age only avoids needless reads; it never authorizes record removal.
-    if ((adapters.now ?? Date.now)() - Date.parse(test.createdAt) < MINIMUM_SEED_SECONDS * 1000) continue;
-    try {
-      await retireTestRequest(ctx, job, test, service, daemon, review);
-    } catch {
-      assertWorkerActive(ctx);
-      workerLog(ctx, `[stewardship] Test retirement deferred for ${test.kind} #${test.itemId}.`);
-    }
-  }
-  const pending = service.pending();
-  const candidate = pending.length < 5 && pending.filter(intent => intent.packNomination).length < 2
-    ? nextPackRetirementCandidate(ctx.repo, daemon.clientId) : null;
-  const reserved = candidate && ctx.maintenance.reserve("pack:" + candidate.infoHash, 2);
-  const pack = candidate && reserved ? { ...candidate, operationId: reserved } : null;
-  if (pack) {
-    try { await review(pack, () => service.execute(ctx, job, pack)); }
-    catch {
-      assertWorkerActive(ctx);
-      workerLog(ctx, `[stewardship] Pack retirement ${pack.operationId} was deferred; no broader removal will be attempted.`);
-    }
-  }
-  const current = stewardshipBindingPage(ctx.repo, batch.source, batch.offset, 50, daemon.clientId);
-  const eligible = new Set<string>();
-  for (let offset = 0; offset < current.scannedCount; offset += 20) {
-    for (const item of service.preview({ source: batch.source, offset: batch.offset + offset, limit: Math.min(20, current.scannedCount - offset) }).items)
-      if (item.eligible) eligible.add(item.bindingKey);
-  }
-  let attempts = pack ? 1 : 0;
-  for (const binding of current.bindings) {
-    if (attempts >= 2 || service.pending().length >= 5) break;
-    if (!eligible.has(binding.key)) continue;
-    const operationId = ctx.maintenance.reserve("binding:" + binding.key, 2);
-    if (!operationId) break;
-    const locator = { operationId, source:batch.source,clientId:binding.clientId,infoHash:binding.hash };
-    await review(locator, () => service.execute(ctx, job, locator));
-    attempts++;
-  }
+    () => {
+      const pending = service.pending();
+      if (pending.length >= 5 || pending.filter(intent => intent.packNomination).length >= 2) return [];
+      const candidate = nextPackRetirementCandidate(ctx.repo,daemon.clientId);
+      if (!candidate) return [];
+      const operationId = ctx.maintenance.reserve("pack:" + candidate.infoHash,2);
+      if (!operationId) return [];
+      attempts++;
+      return [{
+        ...review({...candidate,operationId}),
+        deferred:deferred(`Pack retirement ${operationId} was deferred; no broader removal will be attempted.`),
+      }];
+    },
+    function* bindings() {
+      const current = stewardshipBindingPage(ctx.repo, batch.source, batch.offset, 50, daemon.clientId);
+      const eligible = new Set<string>();
+      for (let offset = 0; offset < current.scannedCount; offset += 20) {
+        for (const item of service.preview({ source: batch.source, offset: batch.offset + offset, limit: Math.min(20, current.scannedCount - offset) }).items)
+          if (item.eligible) eligible.add(item.bindingKey);
+      }
+      for (const binding of current.bindings) {
+        if (attempts >= 2 || service.pending().length >= 5) break;
+        if (!eligible.has(binding.key)) continue;
+        const operationId = ctx.maintenance.reserve("binding:" + binding.key,2);
+        if (!operationId) break;
+        attempts++;
+        yield review({operationId,source:batch.source,clientId:binding.clientId,infoHash:binding.hash});
+      }
+    },
+  ]);
 }
 
 export async function retireTestRequest(ctx: WorkerContext, job: JobRow, test: TestRequest,
-  service: TorrentRetirement, daemon: RetirementDaemon, review?:Review) {
+  service: TorrentRetirement, daemon: RetirementDaemon) {
+  const candidate = await testCandidate(ctx,job,test,service,daemon);
+  if (candidate) await beginRetirementPass([],Date.now,[() => [candidate]]);
+}
+
+async function testCandidate(ctx: WorkerContext, job: JobRow, test: TestRequest,
+  service: TorrentRetirement, daemon: RetirementDaemon) {
   if (!ownsMaintenance(ctx) || !ctx.activeLocks?.has("*")) throw new Error("Test retirement requires exclusive maintenance");
   assertWorkerActive(ctx);
   const repo = ctx.repo, registrations = repo.testRequests.inventory(test);
@@ -111,9 +114,8 @@ export async function retireTestRequest(ctx: WorkerContext, job: JobRow, test: T
       const registration = repo.registrations.review(locator);
       if (registration.status === "retired") continue;
       if (registration.status !== "idle") return;
-      review ??= registrationReview(repo,await beginRetirementPass([]));
       const operationId = ctx.maintenance.reserve("test:" + binding.key, 2);
-      if (operationId) await review(locator, () => service.execute(ctx, job, { ...locator, operationId, testItem }));
+      if (operationId) return registrationReview(ctx,job,service,{ ...locator, operationId, testItem });
       return;
     }
     await verifyStewardshipDirectory(repo, binding);

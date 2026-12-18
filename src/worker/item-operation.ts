@@ -5,14 +5,12 @@ import { beginRetirementPass } from "@podible/engine/retirement";
 import { candidateRejection, fileClaims } from "@podible/engine/rules";
 import { observedRegistration, ownedRegistration, retireRegistration, sameFiles } from "../media/transfer-controls";
 import { withRegistrationLock } from "../media/torrent-use";
-import { jobKey, type ItemJobs } from "../db/lifecycle/item-jobs";
+import type { ItemJobs } from "../db/lifecycle/item-jobs";
 import type { Transition } from "../db/operations";
 import {
-  choiceParts, orderedChoice, familyFor, itemCommand, type ReleaseChoice, type Coverage, type ItemCommand,
+  orderedChoice, familyFor, type ReleaseChoice, type Coverage, type ItemCommand,
   type ItemServices, type Registration, type Selection, type Transfer,
 } from "../media/item-family";
-import type { JobRow } from "../app-types";
-import type { WorkerContext } from "./context";
 import type { AcquisitionAdapter } from "./acquisition-operation";
 import { transferAttachment, transferStage } from "./transfer-wait";
 import { checkBaseline, restorePlan, saveItemPlan, selectionPlan } from "./item-selection";
@@ -31,9 +29,10 @@ class BlockedRegistration extends ReconciledRejection {
 async function retire(jobs: ItemJobs, command: ItemCommand, services: ItemServices, active: () => void): Promise<Transition> {
   const { workId,id } = command;
   const store = jobs.retirement;
-  const review = (transfer:Transfer,pending:boolean) => ({
-    clientId:transfer.clientId,nativeId:transfer.nativeId,
-    run:() => retireRegistration(services,{
+  const review = (transfer:Transfer,due?:number) => ({
+    clientId:transfer.clientId,nativeId:transfer.nativeId,due,
+    busy:() => store.busy(transfer),
+    run:(pending:boolean) => retireRegistration(services,{
       transfer,operationId:id,pending,assertActive:active,
       seedOnly:() => store.seedOnly(transfer.id),
       files:() => jobs.registrationFiles(transfer.id),
@@ -41,33 +40,33 @@ async function retire(jobs: ItemJobs, command: ItemCommand, services: ItemServic
       finish:() => store.finish(workId,transfer.id,id,new Date().toISOString()),
     }),
   });
-  const pass = await beginRetirementPass(store.pending(workId,id).map(transfer => review(transfer,true)));
-  active();
-  for (const {transfer,due} of store.reviews(workId))
-    await pass.consider({...review(transfer,false),due,busy:() => store.busy(transfer)});
+  const pass = await beginRetirementPass(store.pending(workId,id).map(t => review(t)), Date.now, [() => {
+    active();
+    return store.reviews(workId).map(({transfer,due}) => review(transfer,due));
+  }]);
   return pass.deadline === null ? {to:"done"} : {to:"waiting",stage:"retire",deadline:pass.deadline};
 }
 
-function authorize({repo,itemServices:services}: WorkerContext, job: JobRow) {
-  const command = itemCommand.parse(JSON.parse(job.payload_json ?? "null"));
-  if (!services || repo.jobDedupeKey(job.id) !== jobKey(command.id)) throw new Error("Unconfigured item job");
+type Turn = Parameters<AcquisitionAdapter["plan"]>[0];
+function authorize({ctx:{repo,itemServices:services},job,active:lease}:Turn) {
+  if (!services) throw new Error("Unconfigured item job");
   const jobs = repo.itemJobs;
-  jobs.assertJob(job.id,command);
+  const {command,active} = jobs.authorize(job.id,job.payload_json,lease);
   const family = familyFor(services.families,jobs.family(command.workId));
-  return {command,jobs,family,services};
+  return {command,jobs,family,services,active};
 }
 
 export const itemAcquisition: AcquisitionAdapter = {
   failure:"item-lifecycle-failed",
-  settlement({ctx,claim,job,active}) {
-    const { jobs, command, services, family } = authorize(ctx,job);
+  settlement(turn) {
+    const {ctx,claim,job} = turn;
+    const { jobs, command, services, family, active } = authorize(turn);
     // New demand may already have published a replacement. The old call still needs an answer.
     const validate = () => {
       active();
-      jobs.assertJob(job.id,command);
       const scope = jobs.scope(command,"settle-add",family.position);
       const plan = restorePlan(ctx.repo,jobs,command,scope,claim,job.id);
-      return choiceParts(plan.attempts[plan.position]!)[plan.part ?? 0]!.transfer;
+      return plan.attempts[plan.position]!.parts[plan.part ?? 0]!.transfer;
     };
     const transfer = validate();
     return {
@@ -83,9 +82,10 @@ export const itemAcquisition: AcquisitionAdapter = {
   plan(scope,waits) { return fulfill(() => itemInputs(scope,waits)); },
 };
 
-async function itemInputs({ctx,claim,job,active}: Parameters<AcquisitionAdapter["plan"]>[0], waits: Parameters<AcquisitionAdapter["plan"]>[1]) {
+async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["plan"]>[1]) {
+    const {ctx,claim,job} = turn;
     const { repo } = ctx;
-    const { jobs,command,family,services } = authorize(ctx,job);
+    const { jobs,command,family,services,active } = authorize(turn);
     if (command.action === "retire") {
       const result = await retire(jobs,command,services,active);
       return {result: () => result};
@@ -112,10 +112,10 @@ async function itemInputs({ctx,claim,job,active}: Parameters<AcquisitionAdapter[
       if (!plan.rankingId) throw new Error("Missing selection checkpoint");
       return {v:3,rankingId:plan.rankingId};
     };
-    const currentParts = () => choiceParts(attempts[plan.position]!);
+    const currentParts = () => attempts[plan.position]!.parts;
     const pinned = claim.stage !== "discover" && currentParts()[plan.part ?? 0]!;
     const blocked = (choice: ReleaseChoice) => {
-      const part = choiceParts(choice).find(({release,transfer}) =>
+      const part = choice.parts.find(({release,transfer}) =>
         repo.releaseHealth.isOfferBlocked({key:release.id,infoHash:transfer.nativeId}));
       return part && new RejectedRelease("blocked",part.release.id,part.transfer.nativeId);
     };
@@ -123,12 +123,13 @@ async function itemInputs({ctx,claim,job,active}: Parameters<AcquisitionAdapter[
       const failure = blocked(choice);
       if (failure) return failure;
       if (seedOnly) return;
+      const listings = choice.parts.map(({release}) => Object.freeze(release));
       for (const item of scope.items) {
         const evidence = coverage
           ? { phase:"imported" as const,files:coverage.find(row => row.itemId === item.id)!.files }
           : { phase:"release" as const };
-        const reason = candidateRejection(evidence.phase,scope.action === "upgrade",family.assess(item,choice,evidence));
-        if (reason) return new RejectedRelease(reason,choice.release.id);
+        const reason = candidateRejection(evidence.phase,scope.action === "upgrade",family.assess(item,listings,evidence));
+        if (reason) return new RejectedRelease(reason,choice.parts[0].release.id);
       }
     };
     const files = [...new Map(scope.items.flatMap(item => item.files).map(file => [file.id,file])).values()];
@@ -136,7 +137,7 @@ async function itemInputs({ctx,claim,job,active}: Parameters<AcquisitionAdapter[
     const adapter = {
       items,assertActive,
       async attach(choice: ReleaseChoice) {
-        const parts = choiceParts(choice);
+        const {parts} = choice;
         const start = plan.part ?? 0;
         const key = plan.position === 0 ? acquisitionId : acquisitionId + ":" + plan.position;
         const ordered = plan.ordered;
@@ -186,14 +187,14 @@ async function itemInputs({ctx,claim,job,active}: Parameters<AcquisitionAdapter[
         return choice;
       },
       async download(choice: ReleaseChoice) {
-        const parts = choiceParts(choice);
+        const {parts} = choice;
         const prior = blocked(choice);
         if (prior) return prior;
         const transfers = parts.map(part => part.transfer);
         const next = await observeTransfers({
           parts,wait:waits.group(transfers,registration()),
           read:async () => parts.length === 1
-            ? [await services.observe(choice.transfer)] : services.observeGroup(transfers),
+            ? [await services.observe(parts[0].transfer)] : services.observeGroup(transfers),
           validate:(part,row) => observedRegistration(row,part.transfer,seedOnly),
           blocked:() => { checkCurrent(); return blocked(choice); },
           online:ctx.downloadNetworkAvailable,assertActive,seedOnly,
@@ -209,8 +210,9 @@ async function itemInputs({ctx,claim,job,active}: Parameters<AcquisitionAdapter[
           if (!sameFiles(rows[0]!.files,files)) throw new Error("Reuse requires the exact active files");
           commit = () => {
             checkCurrent();
-            repo.releaseHealth.assertEligible(choice.release.id,choice.transfer.nativeId);
-            store.reuse(acquisitionId,choice.transfer.id,files.map(f => f.id));
+            const {release,transfer} = parts[0];
+            repo.releaseHealth.assertEligible(release.id,transfer.nativeId);
+            store.reuse(acquisitionId,transfer.id,files.map(f => f.id));
             return {to:"done"};
           };
           return "done" as const;
@@ -221,12 +223,12 @@ async function itemInputs({ctx,claim,job,active}: Parameters<AcquisitionAdapter[
         const files = rows.flatMap(row => row.files);
         const claim = fileClaims(items, files, file => file.id, { multipart: true });
         const coverage = claim.complete(family.coverage(scope, files));
-        const { sources, unused } = claim.sources(choiceParts(choice).map(({release,transfer},index) => ({
+        const { sources, unused } = claim.sources(choice.parts.map(({release,transfer},index) => ({
           transferId: transfer.id, releaseId: release.id, files: rows[index]!.files,
         })));
         if (unused) return new RejectedRelease("coverage",unused.releaseId);
         return assess(choice,coverage) ?? {
-          transferId:choice.transfer.id,releaseId:choice.release.id,items:coverage,
+          transferId:choice.parts[0].transfer.id,releaseId:choice.parts[0].release.id,items:coverage,
           sources:sources.length > 1 ? sources : undefined,
         };
       },

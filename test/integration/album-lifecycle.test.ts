@@ -430,7 +430,7 @@ const parts = ["part-1", "part-2"];
 async function startMultipart(f: ReturnType<typeof fixture>, second: "lost" | "waiting") {
   const family = f.services.families[0]!;
   f.services.discover = async () => [...parts, "replacement"].map(offer);
-  family.rank = (_, offers) => [[offers[0]!, offers[1]!], offers[2]!];
+  family.rank = () => [[0,1],[2]];
   const single = family.coverage;
   family.coverage = (scope, files) => {
     if (files[0]?.id === "disc:replacement") return single(scope, files);
@@ -807,7 +807,7 @@ test.each(["intact", "member", "choice", "stop"] as const)("multipart rejection 
   const family = f.services.families[0]!;
   const assess = family.assess;
   family.assess = (_, choice) => {
-    expect(choice.release.id).toBe("release:replacement");
+    expect(choice[0]!.id).toBe("release:replacement");
     throw new Error("Interrupted before replacement");
   };
   const app = f.restart();
@@ -912,10 +912,21 @@ test.each(["intact", "rewound"])("multipart album withdrawal settles only the pe
   expect(f.removals).toEqual([]);
 });
 
+test("a ranking cannot supply a transfer outside discovery", async () => {
+  using f = fixture("fresh");
+  f.services.families[0]!.rank = (_,offers) => {
+    expect(offers.every(row => !("transfer" in row) && Object.isFrozen(row))).toBe(true);
+    return [[0,offers.length]];
+  };
+  const {jobId} = await f.app.command("first");
+  await expect(f.app.step(jobId!)).rejects.toThrow("unknown index");
+  expect(f.registrations).toEqual([]);
+});
+
 test.each(["waiting","absent","conflict"] as const)("a blocked album resumes only from its original checkpoint (%s)", async scenario => {
   using f = fixture("fresh");
   f.services.discover = async () => ["original","remaster"].map(offer);
-  f.services.families[0]!.rank = (_,offers) => offers;
+  f.services.families[0]!.rank = (_,offers) => offers.map((_,i) => [i]);
   const job = (await f.app.command("first")).jobId!;
   if (scenario === "absent") {
     f.state.interrupt = true;
@@ -1095,11 +1106,11 @@ test.each(["fresh","converted"] as const)("an upgrade resumes its ranked choices
     if (name === "alias") entry.transfer = offer("inferior").transfer;
     return entry;
   });
-  family.rank = (_,offers) => offers;
+  family.rank = (_,offers) => offers.map((_,i) => [i]);
   let interrupt = true;
   family.assess = (item, choice, evidence) => {
     expect(item.active).toBe(original!);
-    const name = choice.release.externalId;
+    const name = choice[0]!.externalId;
     if (name === "equal") return {eligibility:"eligible",improvement:"equal"};
     if (name === "remaster" && interrupt) throw new Error("Interrupted before second add");
     if (evidence.phase === "release") return {eligibility:"needs-verification",improvement:"unknown"};
@@ -1519,6 +1530,18 @@ test("lost publish response and partial visibility reconcile across restart with
   app.expectTracks(1,[...f.published.keys()][0]!);
 });
 
+test("a changed command while observing a transfer cannot authorize registration", async () => {
+  using f = fixture();
+  const {jobId} = await f.app.command("first");
+  f.services.observe = async () => {
+    f.app.db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.action','reuse') WHERE id=?", [jobId]);
+    return null;
+  };
+  await expect(f.app.run(jobId!)).rejects.toThrow("Mismatched job acquisition");
+  expect(f.registrations).toEqual([]);
+  expect(f.published.size).toBe(0);
+});
+
 test("a mismatched job link or checkpoint cannot register a different transfer", async () => {
   using f = fixture();
   const { db, command, run, operation } = f.app;
@@ -1543,8 +1566,8 @@ test.each(["still wanted", "opening returns", "encore withdrawn later"])(
     const { command, run, operation, db, repo } = f.app;
     const family = f.services.families[0]!;
     family.resolve = async catalogId => ({ workId, items: tracks.filter(track => track.id === workId + ":track:" + catalogId) });
-    family.rank = (scope, offers) => offers.filter(candidate =>
-      candidate.release.externalId === (scope.items[0]!.id === tracks[0]!.id ? "original" : "remaster"));
+    family.rank = (scope, offers) => offers.flatMap((candidate,i) =>
+      candidate.externalId === (scope.items[0]!.id === tracks[0]!.id ? "original" : "remaster") ? [[i]] : []);
     const opening = { ...album, catalogId: "opening" };
     const first = await command("first", "request", opening);
     await run(first.jobId!);

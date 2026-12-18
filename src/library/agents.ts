@@ -1,12 +1,12 @@
 import { agreesWithAdvertisedPart, bestBookOffer, bookManifestation, clamp01, editionCandidates, plainBookName,
-  preferredBookFiles, singleBookFile, singleBookOffer, supportsFormat } from "@podible/books/selection";
+  preferredBookFiles, singleBookFile, supportsFormat } from "@podible/books/selection";
 import { resolveMatchingCopies, resolveReleaseIndexes } from "@podible/engine/rules";
-import { Agent, OpenAIProvider, Runner, tool } from "@openai/agents";
+import { Agent, tool } from "@openai/agents";
 import type { ModelProvider } from "@openai/agents-core";
 import { z } from "zod";
 
 import { TEXT_AGENT_MODEL } from "../ai-models";
-import { meterAgentProvider } from "../agent-usage";
+import { runBookAgent } from "./quality-agent";
 import type { ImportInspectionFile } from "./importer";
 import type { BooksRepo } from "../repo";
 import { rankSearchResults } from "./service";
@@ -30,14 +30,16 @@ import { tryAcquisitionDecision, type DecisionOptions, type DecisionsTransport }
 type DecisionMode = "deterministic" | "agent";
 type DecisionTrigger = "none" | "forced" | "prior_failure" | "low_confidence";
 
-type SearchSelectionResult = {
-  selections: SearchSelection[];
+type Decision = {
   confidence: number;
   mode: DecisionMode;
   trigger: DecisionTrigger;
   reason: string;
   error: string | null;
 };
+
+type SearchSelectionResult = Decision & { selections: SearchSelection[] };
+type ManualImportSelectionResult = Decision & { selectedPaths: string[] };
 
 type SearchSelection = {
   manifestation: {
@@ -49,46 +51,29 @@ type SearchSelection = {
   matchingCopies?: TorznabResult[][];
 };
 
-type ManualImportSelectionResult = {
-  selectedPaths: string[];
-  confidence: number;
-  mode: DecisionMode;
-  trigger: DecisionTrigger;
-  reason: string;
-  error: string | null;
+type SelectionRequest = {
+  forceAgent?: boolean;
+  priorFailure?: boolean;
+  book?: { id: number; title: string; author: string } | null;
 };
 
-type SearchSelectionInput = {
+type SearchSelectionInput = SelectionRequest & {
   query: string;
   media: MediaType;
   results: TorznabResult[];
   rejectedUrls?: string[];
   rejectedGuids?: string[];
   rejectedInfoHashes?: string[];
-  forceAgent?: boolean;
-  priorFailure?: boolean;
   editionPreference?: string;
   audioEdition?: AudioEdition;
   performance?: { language?:string; narrator?:string };
-  book?: {
-    id: number;
-    title: string;
-    author: string;
-  } | null;
 };
 
-type ManualImportSelectionInput = {
+type ManualImportSelectionInput = SelectionRequest & {
   mediaType: MediaType;
   files: ImportInspectionFile[];
   releaseTitle?: string;
   rejectedSourcePaths?: string[];
-  forceAgent?: boolean;
-  priorFailure?: boolean;
-  book?: {
-    id: number;
-    title: string;
-    author: string;
-  } | null;
 };
 
 type SearchAgentOutput = {
@@ -123,16 +108,6 @@ type ManualImportAgentOutput = {
   reason: string;
 };
 
-function samePathSet(a: string[], b: string[]): boolean {
-  if (a.length !== b.length) return false;
-  const aSet = new Set(a);
-  if (aSet.size !== b.length) return false;
-  for (const item of b) {
-    if (!aSet.has(item)) return false;
-  }
-  return true;
-}
-
 function humanSize(value: number | null | undefined): string | null {
   if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return null;
   const units = ["B", "KB", "MB", "GB", "TB"];
@@ -155,18 +130,13 @@ function mdTableCell(value: unknown): string {
   return text.replace(/\|/g, "\\|").replace(/\n/g, " ");
 }
 
-function formatTargetMedia(media: MediaType): string {
-  return media === "ebook" ? "ebook (not audio)" : "audio (not ebook)";
-}
-
-function configuredAgent(settings: AppSettings) {
-  const apiKey = settings.agents.apiKey?.trim();
-  if (!apiKey) return null;
-  return {
-    apiKey,
-    model: TEXT_AGENT_MODEL,
-    timeoutMs: Math.max(1000, Math.trunc(settings.agents.timeoutMs || 30000)),
-  };
+function bookContext(media: MediaType, book: SelectionRequest["book"], query?: string) {
+  const lines = ["# Context"];
+  if (query !== undefined) lines.push(`- Query: \`${mdInline(query)}\``);
+  const target = media === "ebook" ? "ebook (not audio)" : "audio (not ebook)";
+  lines.push(`- Target media: **${target}**`);
+  lines.push(book ? `- Book: **${mdTableCell(book.title)}** by **${mdTableCell(book.author)}**` : "- Book: unknown");
+  return lines;
 }
 
 const LOW_CONFIDENCE_THRESHOLD = 0.45;
@@ -181,45 +151,24 @@ function determineTrigger(
   return "none";
 }
 
-function makeRunner(apiKey: string, workflow: "book-selection" | "book-import", overrideProvider?: ModelProvider): { provider: OpenAIProvider | null; runner: Runner } {
-  if (overrideProvider) {
-    const runner = new Runner({
-      modelProvider: overrideProvider,
-      tracingDisabled: true,
-      traceIncludeSensitiveData: false,
+async function selectionOutput<T extends { confidence: number; reason: string }>(
+  settings: AppSettings, modelProvider: ModelProvider | undefined,
+  workflow: "book-selection" | "book-import", agent: Agent, prompt: string, trigger: DecisionTrigger,
+) {
+  const output = await runBookAgent(settings, workflow, modelProvider, async (runner, signal) => {
+    const result = await runner.run(agent, prompt, {
+      maxTurns: 6, signal, toolExecution: { maxFunctionToolConcurrency: 1 },
     });
-    return { provider: null, runner };
-  }
-  const provider = new OpenAIProvider({ apiKey, useResponses: true });
-  const runner = new Runner({
-    modelProvider: meterAgentProvider(provider, workflow),
-    tracingDisabled: true,
-    traceIncludeSensitiveData: false,
+    const text = String(result.finalOutput ?? "").trim();
+    if (!text) throw new Error("Agent response text was empty");
+    const parsed = JSON.parse(text);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Expected JSON object");
+    return parsed as T;
   });
-  return { provider, runner };
-}
-
-async function runAgentWithTimeout<T>(
-  provider: OpenAIProvider | null,
-  timeoutMs: number,
-  fn: (signal: AbortSignal) => Promise<T>
-): Promise<T> {
-  const abort = new AbortController();
-  const timer = setTimeout(() => abort.abort(), timeoutMs);
-  try {
-    return await fn(abort.signal);
-  } finally {
-    clearTimeout(timer);
-    if (provider) await provider.close().catch(() => undefined);
-  }
-}
-
-function parseJsonObject(text: string): Record<string, unknown> {
-  const parsed = JSON.parse(text) as unknown;
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error("Expected JSON object");
-  }
-  return parsed as Record<string, unknown>;
+  const decision = (fallback: string): Decision => ({
+    confidence: clamp01(output.confidence), mode: "agent", trigger, reason: output.reason || fallback, error: null,
+  });
+  return { output, decision };
 }
 
 function normalizeRejectedUrl(value: string): string {
@@ -308,15 +257,7 @@ export function rejectedBookOffer(
 }
 
 function buildSearchAgentPrompt(trigger: DecisionTrigger, input: SearchSelectionInput, ranked: ReturnType<typeof rankSearchResults>): string {
-  const lines: string[] = [];
-  lines.push("# Context");
-  lines.push(`- Query: \`${mdInline(input.query)}\``);
-  lines.push(`- Target media: **${formatTargetMedia(input.media)}**`);
-  if (input.book) {
-    lines.push(`- Book: **${mdTableCell(input.book.title)}** by **${mdTableCell(input.book.author)}**`);
-  } else {
-    lines.push("- Book: unknown");
-  }
+  const lines = bookContext(input.media, input.book, input.query);
   const editionPreference = input.media === "audio" && !input.audioEdition ? input.editionPreference?.trim() : "";
   if (editionPreference) {
     lines.push(`- Global audio edition preference: ${mdTableCell(editionPreference)}`);
@@ -344,27 +285,14 @@ function buildSearchAgentPrompt(trigger: DecisionTrigger, input: SearchSelection
   return lines.join("\n");
 }
 
-function bookFileEvidence(input: ManualImportSelectionInput) {
-  return input.files.flatMap((file, index) => (input.mediaType === "audio" ? file.supportedAudio : file.supportedEbook)
-    ? [{ index, path: modelEvidenceText(file.relativePath, 240), size: humanSize(file.size) ?? file.size }] : []);
-}
-
-function buildManualImportAgentPrompt(trigger: DecisionTrigger, input: ManualImportSelectionInput, files: ReturnType<typeof bookFileEvidence>): string {
-  const lines: string[] = [];
-  lines.push("# Context");
-  lines.push(`- Target media: **${formatTargetMedia(input.mediaType)}**`);
-  if (input.book) {
-    lines.push(`- Book: **${mdTableCell(input.book.title)}** by **${mdTableCell(input.book.author)}**`);
-  } else {
-    lines.push("- Book: unknown");
-  }
+type FileEvidence = { index: number; path: string; size: string | number };
+function buildManualImportAgentPrompt(trigger: DecisionTrigger, input: ManualImportSelectionInput, files: FileEvidence[], rejected: Set<string>): string {
+  const lines = bookContext(input.mediaType, input.book);
   if (trigger !== "none" && trigger !== "forced") {
     lines.push(`- Context: ${trigger === "prior_failure" ? "this follows a prior import failure" : "deterministic confidence was low"}`);
   }
-  const rejected = Array.isArray(input.rejectedSourcePaths) ? input.rejectedSourcePaths.filter(Boolean) : [];
-  if (rejected.length > 0) {
-    const rejectedSet = new Set(rejected);
-    const indexes = files.filter(file => rejectedSet.has(input.files[file.index]!.sourcePath)).map(file => file.index);
+  if (rejected.size) {
+    const indexes = files.filter(file => rejected.has(input.files[file.index]!.sourcePath)).map(file => file.index);
     lines.push(`- Previously rejected import set (file indexes): ${JSON.stringify(indexes.slice(0, 100))}`);
   }
   lines.push(`- ${files.length} compatible files. Use listImportFiles to page beyond the first 12 or inspect alternatives.`);
@@ -391,7 +319,6 @@ const manualImportAgentSystemInstructions = [
 ].join(" ");
 
 function createSearchAgent(
-  agentConfig: { model: string },
   ranked: ReturnType<typeof rankSearchResults>,
   repo: BooksRepo | undefined,
   audioEdition?: AudioEdition,
@@ -452,7 +379,7 @@ function createSearchAgent(
 
   return new Agent({
     name: "SearchCandidateSelector",
-    model: agentConfig.model,
+    model: TEXT_AGENT_MODEL,
     instructions: searchAgentSystemInstructions + (audioEdition
       ? " The required audiobook performance overrides default prose and collection guidance."
       : ""),
@@ -460,10 +387,10 @@ function createSearchAgent(
   });
 }
 
-function createManualImportAgent(agentConfig: { model: string }, files: ReturnType<typeof bookFileEvidence>): Agent {
+function createManualImportAgent(files: FileEvidence[]): Agent {
   return new Agent({
     name: "ManualImportSelector",
-    model: agentConfig.model,
+    model: TEXT_AGENT_MODEL,
     instructions: manualImportAgentSystemInstructions,
     tools: [tool({ name: "listImportFiles", description: "Page through supported files using server-assigned indexes; no filesystem access.",
       parameters: z.object({ offset: z.number().int().nonnegative().default(0), limit: z.number().int().min(1).max(24).default(12) }),
@@ -471,36 +398,48 @@ function createManualImportAgent(agentConfig: { model: string }, files: ReturnTy
   });
 }
 
+async function confirmOnlyCandidate(
+  settings: AppSettings, question: "book_release" | "book_import", book: NonNullable<SelectionRequest["book"]>,
+  media: MediaType, title: string, transport: DecisionsTransport,
+  options?: Pick<DecisionOptions, "minConfidence" | "minMargin">,
+) {
+  const decision = await tryAcquisitionDecision(settings, question, {
+    target: { title: book.title, author: book.author, media }, candidates: [{ title }],
+  }, transport, options);
+  return decision?.kind === "selected" && decision.candidateIndex === 0 ? decision.confidence : null;
+}
+
+export function bookOfferHistory(releases: ReleaseRow[], media: MediaType, input: Parameters<typeof rejectedBookOffer>[0]) {
+  const current = releases.filter(release => release.media_type === media && !retainedRegistration(release));
+  return { hasHistory: current.length > 0, rejected: rejectedBookOffer(input, current.filter(r => r.status === "failed")) };
+}
+
 export async function selectSearchCandidates(
   settings: AppSettings,
   input: SearchSelectionInput,
   runtime: SearchSelectionRuntime = {}
 ): Promise<SearchSelectionResult> {
-  const mediaReleases = runtime.repo && input.book
-    ? runtime.repo.bookReleases.forBook(input.book.id).filter(release =>
-        release.media_type === input.media && !retainedRegistration(release))
-    : [];
-  const knownFailedReleases = mediaReleases.filter(release => release.status === "failed");
+  const releases = runtime.repo && input.book ? runtime.repo.bookReleases.forBook(input.book.id) : [];
+  const { hasHistory, rejected } = bookOfferHistory(releases, input.media, input);
   const noEditionMatch: SearchSelectionResult = {
     selections: [], confidence: 0, mode: "agent", trigger: "forced", reason: "No verified performance match", error: null,
   };
-  const rejected = rejectedBookOffer(input, knownFailedReleases);
   const eligible = rankSearchResults(input.query, input.media, input.results).filter(({ result }) => !rejected(result));
   const deterministic: SearchSelectionResult = input.audioEdition ? noEditionMatch : {
     ...bestBookOffer(input.query, input.media, eligible), mode: "deterministic", trigger: "none", error: null,
   };
-  const agentConfig = configuredAgent(settings);
+  const configured = settings.agents.apiKey?.trim();
   const forceAgent = input.forceAgent || runtime.preferSearchAgent;
   const trigger = determineTrigger(deterministic.confidence, {
-    forceAgent: Boolean(input.audioEdition) || forceAgent || Boolean(agentConfig && deterministic.selections.length === 0),
+    forceAgent: Boolean(input.audioEdition) || forceAgent || Boolean(configured && deterministic.selections.length === 0),
     priorFailure: input.priorFailure,
   });
-  const pilot = agentConfig && runtime.freshAcquisitionDecisions;
+  const pilot = configured && runtime.freshAcquisitionDecisions;
   const [candidate] = input.results;
   // Use the original offer count: filtering must not hide another edition, part, or copy.
   const fastPath = pilot && candidate && input.book && runtime.repo && !input.audioEdition &&
     !input.forceAgent && !input.priorFailure && !input.rejectedUrls?.length && !input.rejectedGuids?.length && !input.rejectedInfoHashes?.length &&
-    !mediaReleases.length && input.results.length === 1 && deterministic.selections[0]?.parts[0] === candidate &&
+    !hasHistory && input.results.length === 1 && deterministic.selections[0]?.parts[0] === candidate &&
     candidate.mediaType === input.media && [candidate].every(agreesWithAdvertisedPart) &&
     (input.media !== "audio" || !input.editionPreference?.trim()) &&
     modelEvidenceText(candidate.title) === candidate.title && plainBookName(candidate.title, input.book, input.media) &&
@@ -512,37 +451,25 @@ export async function selectSearchCandidates(
 
   const ranked = editionCandidates(eligible, input.audioEdition).slice(0, 12);
   if (ranked.length === 0) return deterministic;
-  if (!agentConfig) {
+  if (!configured) {
     if (!forceAgent && deterministic.selections.length === 0) return deterministic;
     throw new Error("OpenAI agent not configured");
   }
 
   if (fastPath) {
     const { candidate, book, pilot } = fastPath;
-    const decision = await tryAcquisitionDecision(settings, "book_release", {
-      target: { title: book.title, author: book.author, media: input.media },
-      candidates: [{ title: candidate.title }],
-    }, pilot.fetch, { minConfidence: pilot.minConfidence, minMargin: pilot.minMargin });
-    if (decision?.kind === "selected" && decision.candidateIndex === 0) {
-      return { selections: [singleBookOffer(candidate)], confidence: decision.confidence,
+    const confidence = await confirmOnlyCandidate(settings, "book_release", book, input.media, candidate.title, pilot.fetch, pilot);
+    if (confidence !== null) {
+      return { ...deterministic, confidence,
         mode: "agent", trigger, reason: `Decisions matched the only eligible ${input.media} offer`, error: null };
     }
   }
 
   try {
-    const userPrompt = buildSearchAgentPrompt(trigger, input, ranked);
-    const agent = createSearchAgent(agentConfig, ranked, runtime.repo, input.audioEdition);
-    const { provider, runner } = makeRunner(agentConfig.apiKey, "book-selection", runtime.modelProvider);
-    const output = await runAgentWithTimeout(provider, agentConfig.timeoutMs, async (signal) => {
-      const result = await runner.run(agent, userPrompt, {
-        maxTurns: 6,
-        signal,
-        toolExecution: { maxFunctionToolConcurrency: 1 },
-      });
-      const text = String(result.finalOutput ?? "").trim();
-      if (!text) throw new Error("Agent response text was empty");
-      return parseJsonObject(text) as unknown as SearchAgentOutput;
-    });
+    const { output, decision } = await selectionOutput<SearchAgentOutput>(
+      settings, runtime.modelProvider, "book-selection", createSearchAgent(ranked, runtime.repo, input.audioEdition),
+      buildSearchAgentPrompt(trigger, input, ranked), trigger,
+    );
     const selections = parseSearchAgentSelections(output, ranked);
     if (input.audioEdition) {
       const [selection] = selections;
@@ -552,24 +479,7 @@ export async function selectSearchCandidates(
       if (selection.matchingCopies) selection.matchingCopies = selection.matchingCopies.map((copies, index) =>
         copies.filter(copy => agreesWithAdvertisedPart(copy, index, selection.parts)));
     }
-    if (selections.length === 0) {
-      return {
-        selections: [],
-        confidence: clamp01(output.confidence),
-        mode: "agent",
-        trigger,
-        reason: output.reason || "Agent chose no candidate",
-        error: null,
-      };
-    }
-    return {
-      selections,
-      confidence: clamp01(output.confidence),
-      mode: "agent",
-      trigger,
-      reason: output.reason || "Agent selected candidates",
-      error: null,
-    };
+    return { selections, ...decision(selections.length ? "Agent selected candidates" : "Agent chose no candidate") };
   } catch (error) {
     const message = (error as Error).message || "unknown agent error";
     throw new Error(`Agent search selection failed (trigger=${trigger}): ${message}`);
@@ -587,7 +497,11 @@ export async function selectManualImportPaths(
   input: ManualImportSelectionInput,
   runtime: ManualImportSelectionRuntime = {}
 ): Promise<ManualImportSelectionResult> {
-  const supported = input.files.filter(file => supportsFormat(file, input.mediaType));
+  const indexed = new Map<number, ImportInspectionFile>();
+  input.files.forEach((file, index) => {
+    if (supportsFormat(file, input.mediaType)) indexed.set(index, file);
+  });
+  const supported = [...indexed.values()];
   const deterministic: ManualImportSelectionResult = {
     ...preferredBookFiles(supported, input.mediaType), mode: "deterministic", trigger: "none", error: null,
   };
@@ -599,86 +513,44 @@ export async function selectManualImportPaths(
     forceAgent: input.forceAgent || Boolean(runtime.freshImportDecisions),
     priorFailure: input.priorFailure,
   });
-  if ((!screened && trigger === "none") || !supported.length) {
+  if (trigger === "none" || !supported.length) {
     return deterministic;
   }
 
-  const agentConfig = configuredAgent(settings);
-  if (!agentConfig) {
-    throw new Error("OpenAI agent not configured");
-  }
+  if (!settings.agents.apiKey?.trim()) throw new Error("OpenAI agent not configured");
 
-  if (screened && input.book) {
-    const decision = await tryAcquisitionDecision(settings, "book_import", {
-      target: { title: input.book.title, author: input.book.author, media: input.mediaType },
-      candidates: [{ title: screened.relativePath }],
-    }, runtime.freshImportDecisions);
-    if (decision?.kind === "selected" && decision.candidateIndex === 0) return {
-      selectedPaths: [screened.sourcePath], confidence: decision.confidence, mode: "agent", trigger,
-      reason: "Decisions confirmed the only screened book file", error: null,
+  if (screened && input.book && runtime.freshImportDecisions) {
+    const confidence = await confirmOnlyCandidate(settings, "book_import", input.book,
+      input.mediaType, screened.relativePath, runtime.freshImportDecisions);
+    if (confidence !== null) return {
+      ...deterministic, confidence, mode: "agent", trigger, reason: "Decisions confirmed the only screened book file",
     };
   }
 
   try {
-    const files = bookFileEvidence(input);
-    const userPrompt = buildManualImportAgentPrompt(trigger, input, files);
-    const agent = createManualImportAgent(agentConfig, files);
-    const { provider, runner } = makeRunner(agentConfig.apiKey, "book-import", runtime.modelProvider);
-    const output = await runAgentWithTimeout(provider, agentConfig.timeoutMs, async (signal) => {
-      const result = await runner.run(agent, userPrompt, {
-        maxTurns: 6,
-        signal,
-        toolExecution: { maxFunctionToolConcurrency: 1 },
-      });
-      const text = String(result.finalOutput ?? "").trim();
-      if (!text) throw new Error("Agent response text was empty");
-      return parseJsonObject(text) as unknown as ManualImportAgentOutput;
-    });
-    if (!Array.isArray(output.selectedIndices)) {
-      throw new Error("Agent returned invalid selectedIndices");
-    }
-    if (output.selectedIndices.length === 0) {
-      return {
-        selectedPaths: [],
-        confidence: clamp01(output.confidence),
-        mode: "agent",
-        trigger,
-        reason: output.reason || "Agent found no alternative importable files",
-        error: null,
-      };
-    }
-    const selectedPaths: string[] = [];
+    const rejected = new Set(Array.isArray(input.rejectedSourcePaths) ? input.rejectedSourcePaths.filter(Boolean) : []);
+    const files = Array.from(indexed, ([index, file]) => ({
+      index, path: modelEvidenceText(file.relativePath, 240), size: humanSize(file.size) ?? file.size,
+    }));
+    const { output, decision } = await selectionOutput<ManualImportAgentOutput>(
+      settings, runtime.modelProvider, "book-import", createManualImportAgent(files),
+      buildManualImportAgentPrompt(trigger, input, files, rejected), trigger,
+    );
+    if (!Array.isArray(output.selectedIndices)) throw new Error("Agent returned invalid selectedIndices");
+    const selectedPaths = new Set<string>();
     for (const index of output.selectedIndices) {
       if (!Number.isInteger(index) || index < 0 || index >= input.files.length) {
         throw new Error("Agent selected out-of-range file index");
       }
-      const selected = input.files[index];
-      if (!supportsFormat(selected, input.mediaType)) throw new Error(`Agent selected unsupported ${input.mediaType} file`);
-      selectedPaths.push(selected.sourcePath);
+      const selected = indexed.get(index);
+      if (!selected) throw new Error(`Agent selected unsupported ${input.mediaType} file`);
+      selectedPaths.add(selected.sourcePath);
     }
-    const uniquePaths = Array.from(new Set(selectedPaths));
-    const rejectedPaths = Array.isArray(input.rejectedSourcePaths)
-      ? Array.from(new Set(input.rejectedSourcePaths.filter(Boolean)))
-      : [];
-    if (rejectedPaths.length > 0 && samePathSet(uniquePaths, rejectedPaths)) {
-      return {
-        selectedPaths: [],
-        confidence: clamp01(output.confidence),
-        mode: "agent",
-        trigger,
-        reason:
-          output.reason || "Agent selected the previously reported wrong file set; treating as no alternative importable files",
-        error: null,
-      };
+    if (!selectedPaths.size) return { selectedPaths: [], ...decision("Agent found no alternative importable files") };
+    if (selectedPaths.size === rejected.size && [...selectedPaths].every(path => rejected.has(path))) {
+      return { selectedPaths: [], ...decision("Agent selected the previously reported wrong file set; treating as no alternative importable files") };
     }
-    return {
-      selectedPaths: uniquePaths,
-      confidence: clamp01(output.confidence),
-      mode: "agent",
-      trigger,
-      reason: output.reason || "Agent selected import files",
-      error: null,
-    };
+    return { selectedPaths: [...selectedPaths], ...decision("Agent selected import files") };
   } catch (error) {
     const message = (error as Error).message || "unknown agent error";
     throw new Error(`Agent manual-import selection failed (trigger=${trigger}): ${message}`);

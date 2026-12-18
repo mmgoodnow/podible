@@ -22,34 +22,47 @@ export type ClaimRemoval = (authorize:(previous:RemovalProof|null)=>RemovalProof
 type Review = {
   clientId:string;
   nativeId:string;
-  run():Promise<boolean>;
+  run(pending:boolean):Promise<boolean>;
+  deferred?():void;
 };
 
 // The same registration can surface through several inventories. Reconcile
 // a prior dispatch before discovery; never spend a second send in this pass.
-export async function beginRetirementPass(pending:readonly Review[], now:()=>number = Date.now) {
+export async function beginRetirementPass(pending:readonly Review[], now:()=>number = Date.now,
+  inventories: readonly (() => Iterable<Candidate> | AsyncIterable<Candidate>)[] = []) {
   const seen = new Set<string>();
   let next = Infinity;
-  async function review(row:Review & {due?:number;busy?():boolean}) {
+  async function review(row:Review & {due?:number;busy?():boolean},pending:boolean) {
     if (!row.clientId || !row.nativeId) throw new Error("Missing retirement identity");
     const key = JSON.stringify([row.clientId,row.nativeId]);
     if (seen.has(key)) return;
     seen.add(key);
-    if (row.due !== undefined) {
+    if (!pending && row.due !== undefined) {
       if (!Number.isFinite(row.due)) throw new Error("Invalid retirement deadline");
       if (row.due > now()) {
         next = Math.min(next,row.due);
         return;
       }
     }
-    if (row.busy?.() || !await row.run()) next = Math.min(next,now()+3_600_000);
+    try {
+      if ((pending || !row.busy?.()) && await row.run(pending)) return;
+    } catch (error) {
+      if (!row.deferred) throw error;
+      row.deferred();
+    }
+    next = Math.min(next,now()+3_600_000);
   }
-  for (const row of pending) await review(row);
+  for (const row of pending) await review(row,true);
+  // Read lazily: a preceding removal may change custody or exhaust reservations.
+  for (const inventory of inventories)
+    for await (const candidate of inventory()) await review(candidate,false);
   return {
-    consider:(row:Review & {due?:number;busy():boolean}) => review(row),
+    consider:(row:Candidate) => review(row,false),
     get deadline() { return Number.isFinite(next) ? next : null; },
   };
 }
+
+type Candidate = Review & {due?:number;busy():boolean};
 
 export function permitsRemoval(
   current: RemovalProof | null,

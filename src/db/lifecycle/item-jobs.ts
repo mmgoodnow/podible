@@ -11,7 +11,7 @@ import { itemCommand } from "../../media/item-family";
 type Jobs = Pick<JobStore,"transaction" | "createJob" | "withdrawWork" | "resumeWriters" | "acquisitionParts">;
 type OrderedChoice = {id:string; writer:number};
 type Action = ItemCommand["action"];
-export const jobKey = (id: string) => "item-job:" + id;
+const jobKey = (id: string) => "item-job:" + id;
 
 /** Job identity and request membership are committed with the lifecycle
  * command. A caller cannot supply a user, file, transfer or attempt ID. */
@@ -149,10 +149,17 @@ export class ItemJobs {
       JOIN lifecycle_files f ON f.id=x.file_id WHERE x.transfer_id=?`).all(transferId);
   }
 
-  assertJob(jobId: number, command: ItemCommand) {
+  authorize(jobId:number, payload:string|null, active:()=>void) {
+    const command = itemCommand.parse(JSON.parse(payload ?? "null"));
     const attempt = command.action === "retire" ? null : command.id;
-    if (!this.db.query("SELECT 1 FROM jobs WHERE id=? AND type='item_lifecycle' AND acquisition_id IS ?")
-      .get(jobId,attempt)) throw new Error("Mismatched job acquisition");
+    const guard = () => {
+      active();
+      if (!this.db.query(`SELECT 1 FROM jobs WHERE id=? AND type='item_lifecycle'
+        AND acquisition_id IS ? AND payload_json=? AND dedupe_key=?`)
+        .get(jobId,attempt,payload,jobKey(command.id))) throw new Error("Mismatched job acquisition");
+    };
+    guard();
+    return {command,active:guard};
   }
 
   assertSelection(id: string, {release,transfer}: Selection) {

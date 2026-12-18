@@ -1,4 +1,3 @@
-import { acceptCandidate } from "@podible/engine/rules";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import path from "node:path";
@@ -9,7 +8,7 @@ import type { BooksRepo } from "../repo";
 import type { AppSettings, MediaType, ManifestationRow } from "../app-types";
 import type { ModelProvider } from "@openai/agents-core";
 import { assessBookQuality, bookQualityAssessmentSchema, type BookQualityAssessment } from "./quality";
-import { assessBookUpgrade } from "./quality-agent";
+import { reviewBookCandidate } from "./quality-agent";
 import { bookPartWriters } from "./book-parts";
 import { PENDING_EDITION_SCORE } from "./asset-selection";
 
@@ -266,14 +265,10 @@ export async function finalizeBookUpgrade(repo: BookQualityStore, settings: AppS
         return reject("Existing or manual selection changed");
       const book = repo.catalog.getBookRow(bookId);
       if (!book) return reject("Book no longer exists");
-      const review = await assessBookUpgrade(settings, {
-        title: book.title, author: book.author, description: book.description?.slice(0, 8000) ?? null,
-        media, editionPreference: settings.agents.editionPreference, phase: "imported",
-        current: baseline.facts, candidate: facts,
-      }, modelProvider);
-      assessment = review;
-      if (!review || !acceptCandidate("imported", { eligibility: "eligible", improvesOrRepairs: () => assessBookQuality(review).upgrade }))
-        return reject(review?.reason ?? "No quality reviewer available");
+      const review = await reviewBookCandidate(settings, modelProvider, book,
+        { phase: "imported", media, current: baseline.facts, candidate: facts });
+      assessment = review.assessment;
+      if (!review.accepted) return reject(assessment?.reason ?? "No quality reviewer available");
       return await physicalProof() === proof || reject("Imported bytes changed while reviewing upgrade");
     },
     unverified: () => finish(reason),

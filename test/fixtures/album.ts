@@ -35,11 +35,11 @@ export function albumClients(root: string) {
       },
       rank(scope, offers) {
         const wanted = { initial: "original", upgrade: "remaster", reuse: state.mirror }[scope.action];
-        return offers.filter(candidate => candidate.release.externalId === wanted);
+        return offers.flatMap((candidate,i) => candidate.externalId === wanted ? [[i]] : []);
       },
       assess(item, choice, evidence) {
         const original = item.files[0]?.id === "disc:original";
-        const remaster = evidence.phase === "release" ? choice.release.externalId === "remaster"
+        const remaster = evidence.phase === "release" ? choice[0]!.externalId === "remaster"
           : evidence.files[0]?.id === "disc:remaster";
         return { eligibility: "eligible", improvement: original && remaster ? "better" : "unknown" };
       },

@@ -7,7 +7,7 @@ import { getBookTranscriptStatus, requestBookTranscription } from "../library/ch
 import { hydrateBookFromOpenLibrary } from "../library/hydration";
 import { searchOpenLibraryAuthor, searchOpenLibrarySeries } from "../library/openlibrary";
 import { bookDownloadClient } from "../media/book-torrents";
-import { runSearch, runSnatchGroup, triggerAutoAcquire } from "../library/service";
+import { runSearch, runSnatchGroup, triggerAutoAcquire, snatchPart } from "../library/service";
 
 import { defineMethod, defineRouter } from "./framework";
 import { authRouter } from "./auth-router";
@@ -450,14 +450,7 @@ export const libraryRouter = defineRouter({
           editionNote: params.manifestation.editionNote?.trim() || null,
           selectionNote: `Manual selection from library release search ${params.searchId}: ${params.indexes.length} ordered ${params.mediaType} release${params.indexes.length === 1 ? "" : "s"}.`,
         },
-        parts: selected.map((release) => ({
-          provider: release.provider,
-          providerGuid: release.guid ?? null,
-          title: release.title,
-          url: release.url,
-          infoHash: release.infoHash ?? null,
-          sizeBytes: release.sizeBytes,
-        })),
+        parts: selected.map(snatchPart),
       }, { bookTorrentClient: ctx.bookTorrentClient });
     },
   }),

@@ -1,4 +1,4 @@
-import { runSearch, runSnatch, runSnatchGroup } from "../library/service";
+import { runSearch, runSnatch, runSnatchGroup, snatchPart } from "../library/service";
 import { z } from "zod";
 
 import { defineMethod, defineRouter } from "./framework";
@@ -70,13 +70,8 @@ export const snatchRouter = defineRouter({
     async handler(ctx, params) {
       return runSnatch(ctx.repo, ctx.repo.getSettings(), {
         bookId: params.bookId,
-        provider: params.provider,
-        providerGuid: params.guid ?? null,
-        title: params.title,
+        ...snatchPart(params),
         mediaType: params.mediaType,
-        url: params.url,
-        infoHash: params.infoHash,
-        sizeBytes: Number.isFinite(params.sizeBytes) ? params.sizeBytes : null,
         manifestationId: params.manifestationId,
         sequenceInManifestation: params.sequenceInManifestation,
       }, { bookTorrentClient: ctx.bookTorrentClient });
@@ -113,14 +108,7 @@ export const snatchRouter = defineRouter({
           label: params.manifestation.label?.trim() || null,
           editionNote: params.manifestation.editionNote?.trim() || null,
         },
-        parts: params.releases.map((release) => ({
-          provider: release.provider,
-          providerGuid: release.guid ?? null,
-          title: release.title,
-          url: release.url,
-          infoHash: release.infoHash ?? null,
-          sizeBytes: release.sizeBytes,
-        })),
+        parts: params.releases.map(snatchPart),
       }, { bookTorrentClient: ctx.bookTorrentClient });
     },
   }),
