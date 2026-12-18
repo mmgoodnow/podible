@@ -165,7 +165,7 @@ export class RegistrationJournal {
 
   // Both creation and transition run under the same admission claim.
   // A terminal write must precede releasing it in the caller's transaction.
-  saveIntent<T extends Intent>(contract: IntentContract<T>, value: T, prior: T | null) {
+  private saveIntent<T extends Intent>(contract: IntentContract<T>, value: T, prior: T | null) {
     const next = contract.schema.parse(value);
     const saved = this.intent(next.operationId,contract);
     if (journalDigest(saved) !== journalDigest(prior) || !removalTransition(saved?.phase ?? null,next.phase))
@@ -175,6 +175,32 @@ export class RegistrationJournal {
       throw new Error("Retirement intent changed");
     this.write("lifecycle_removals",next.operationId,next);
     return next;
+  }
+
+  plan<T extends Intent>(contract:IntentContract<T>, proof:z.infer<typeof removalProofSchema>,
+    reserve:()=>Omit<T,"phase"|"removalProof">|null) {
+    return this.db.transaction(() => {
+      const fields = reserve();
+      if (!fields) return null;
+      return this.saveIntent(contract,contract.schema.parse({...fields,phase:"planned",removalProof:proof}),null);
+    }).immediate();
+  }
+
+  // Compare the receipt and fence in the same transaction as terminal
+  // events and admission release. A stale observer cannot settle a retry.
+  advance<T extends Intent>(contract:IntentContract<T>, prior:T, phase:Exclude<RemovalPhase,"planned">,
+    updatedAt:string, reason:string, proof:z.infer<typeof removalProofSchema>|undefined,
+    guard:()=>void, settled?:(value:T)=>void) {
+    return this.db.transaction(() => {
+      guard();
+      const next = this.saveIntent(contract,{...prior,phase,updatedAt,
+        ...("reason" in prior && {reason}),...(proof && {removalProof:proof})},prior);
+      if (terminal(next)) {
+        this.finish(next,next.operationId,{id:next.fenceId,generation:next.fenceGeneration},phase==="retired");
+        settled?.(next);
+      }
+      return next;
+    }).immediate();
   }
 
   state(ref: RegistrationRef): State {

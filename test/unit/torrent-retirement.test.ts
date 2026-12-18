@@ -39,15 +39,19 @@ test("an item removal and a producer cannot both own a client registration acros
     const store = new RetirementStore(s.db);
     const authorize = () => ({registration:"a".repeat(64),trackers:"b".repeat(64),seedSeconds:30*86400,announcedAt:[100]});
     const token = admitTorrentUse(s.repo,s.ref,randomUUID());
-    expect(store.claim("album",transfer.id,"op","1",authorize)).toBe(false);
+    expect(store.removal("album",transfer,"op").plan(authorize())).toBeNull();
     finishTorrentUse(s.repo,s.ref,token);
-    expect(store.claim("album",transfer.id,"op","2",authorize)).toBe(true);
+    const turn = store.removal("album",transfer,"op");
+    const planned = turn.plan(authorize());
+    expect(planned?.phase).toBe("planned");
+    turn.advance(planned!,"dispatching","send",authorize());
     using reopened = openDatabase(s.db.filename);
     const repo = new BooksRepo(reopened);
     expect(() => assertNoPendingTorrentRetirements(repo)).toThrow("unresolved");
     expect(() => admitTorrentUse(repo,s.ref,randomUUID())).toThrow("retiring");
     expect(() => assertTorrentDatabaseWritable(reopened,s.ref)).toThrow("retiring");
-    new RetirementStore(reopened).finish("album",transfer.id,"op","3");
+    const resumed = new RetirementStore(reopened).removal("album",transfer,"op");
+    resumed.advance(resumed.prior!,"retired","absent");
     expect(() => assertNoPendingTorrentRetirements(s.repo)).not.toThrow();
     expect(() => admitTorrentUse(s.repo,s.ref,randomUUID())).toThrow("retired");
   } finally { await s.close(); }

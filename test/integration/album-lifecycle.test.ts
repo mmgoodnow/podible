@@ -341,6 +341,29 @@ test("returning demand can publish before a withdrawn registration settles", asy
   expect(f.published.size).toBe(1);
 });
 
+test.each(["manifest","directory"] as const)("a changed seed %s cannot credit a different transfer", async change => {
+  using f = fixture("fresh");
+  const {command,run,db} = f.app;
+  const first = await command("first");
+  await run(first.jobId!);
+  const owner = {requestId:first.requestId};
+  await run((await command("first","upgrade",owner)).jobId!);
+  const job = (await command("first","reuse",owner)).jobId!;
+  const {metainfo,register} = f.services;
+  if (change === "manifest") {
+    f.services.metainfo = () => metainfo(offer("mirror-b"));
+  } else {
+    f.services.register = async (...args) => {
+      const transfer = await register(...args);
+      f.records.get(transfer.id)!.dataPath = f.services.storage.contentRoot;
+      return transfer;
+    };
+  }
+  await expect(run(job)).rejects.toThrow(change === "manifest" ? "advertised identity" : "exact active files");
+  expect(f.registrations.includes("mirror-a")).toBe(change === "directory");
+  expect(db.query("SELECT * FROM lifecycle_seed_files").all()).toEqual([]);
+});
+
 test.each(["inactive","replaced"] as const)("a complete but %s seed must not count as active", async scenario => {
   using f = fixture("fresh");
   const {command,run,step,db} = f.app;

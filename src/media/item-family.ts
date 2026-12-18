@@ -34,6 +34,7 @@ export function familyFor(families: readonly ItemFamily[] | undefined, key: stri
 
 export type Registration = TransferObservation & {
   transfer: Transfer; owned: boolean; seedOnly: boolean;
+  dataPath?:string;
   files: FileRecord[]; seedSeconds: number | null;
   // Stable only for this exact client session and record. No raw credentials.
   registrationDigest: string;
@@ -46,6 +47,8 @@ export type Registration = TransferObservation & {
  * the client may have completed an earlier call without acknowledging it. */
 export type ItemServices = {
   families: readonly ItemFamily[];
+  storage: {contentRoot:string; downloadRoot:string};
+  metainfo(selection: Selection): Promise<Uint8Array>;
   discover(scope: ItemScope): Promise<Selection[]>;
   // Null means definitely absent. Throw if the client cannot confirm.
   observe(transfer: Transfer): Promise<Registration | null>;
@@ -53,7 +56,7 @@ export type ItemServices = {
   // independent reads as proof of a complete group. Throw if unsupported.
   observeGroup(transfers: readonly Transfer[]): Promise<readonly (Registration | null)[]>;
   register(selection: Selection, intent: { key: string; mode: "download" } |
-    { key: string; mode: "seed-only"; files: readonly FileRecord[] }): Promise<Transfer>;
+    { key: string; mode: "seed-only"; dataPath:string; metainfo:Uint8Array; files: readonly FileRecord[] }): Promise<Transfer>;
   // Compare the pinned client record immediately before a seed-only mutation.
   controlSeed(seen:Registration, action:"pause"|"start"|"reject-mismatch", beforeSend:(current:Registration)=>void):Promise<void>;
   // Idempotent per (version, item): a crash can hide both the acknowledgement

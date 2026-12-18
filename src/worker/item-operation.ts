@@ -1,3 +1,5 @@
+import { captureReuseFile, captureReuseRoot, reuseCandidate, stageSeedLayout } from "../media/reuse-layout";
+import { planContentReuse } from "../media/reuse-plan";
 import { prepared, resumePublication, ReconciledRejection, RejectedRelease } from "@podible/engine/acquisition";
 import { admitSeed, observeTransfers } from "@podible/engine/observation";
 import { ensureRegistration, submitParts } from "@podible/engine/parts";
@@ -32,12 +34,10 @@ async function retire(jobs: ItemJobs, command: ItemCommand, services: ItemServic
   const review = (transfer:Transfer,due?:number) => ({
     clientId:transfer.clientId,nativeId:transfer.nativeId,due,
     busy:() => store.busy(transfer),
-    run:(pending:boolean) => retireRegistration(services,{
-      transfer,operationId:id,pending,assertActive:active,
+    run:() => retireRegistration(services,{
+      transfer,operationId:id,store,workId,assertActive:active,
       seedOnly:() => store.seedOnly(transfer.id),
       files:() => jobs.registrationFiles(transfer.id),
-      claim:authorize => store.claim(workId,transfer.id,id,new Date().toISOString(),authorize),
-      finish:() => store.finish(workId,transfer.id,id,new Date().toISOString()),
     }),
   });
   const pass = await beginRetirementPass(store.pending(workId,id).map(t => review(t)), Date.now, [() => {
@@ -142,6 +142,27 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
       }
     };
     const files = [...new Map(scope.items.flatMap(item => item.files).map(file => [file.id,file])).values()];
+    async function layout(part:Selection) {
+      const {contentRoot,downloadRoot} = services.storage;
+      const metainfo = await services.metainfo(part);
+      const candidate = reuseCandidate(metainfo,part.transfer.nativeId);
+      const root = await captureReuseRoot({rootPath:contentRoot,markerName:".podible-content.json"});
+      const sources = [];
+      for (const file of files) {
+        assertActive();
+        const source = await captureReuseFile({root,sourceId:file.id,sourcePath:file.path});
+        if (source.size !== file.sizeBytes) throw new Error("Seed source changed size");
+        sources.push(source);
+      }
+      const match = planContentReuse({candidate,sources,policy:{version:1,minReuseRatio:1,maxExtraDownloadBytes:0}});
+      const used = new Set(match.bindings.map(binding => binding.sourceId));
+      if (files.some(file => !used.has(file.id))) throw new Error("Reuse requires the exact active files");
+      const staged = await stageSeedLayout(match,downloadRoot,part.transfer.clientId,assertActive);
+      if (staged.kind !== "ready") throw new Error(staged.reason);
+      checkCurrent();
+      return {metainfo,dataPath:staged.dataPath,wait:staged.wait};
+    }
+    let seed:Awaited<ReturnType<typeof layout>> | undefined;
     let commit: (() => Transition) | undefined;
     const adapter = {
       items,assertActive,
@@ -157,6 +178,10 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
             receipt:part => ({writer:ordered.writer,release:part.release.id,transfer:part.transfer.id}),
           },
           async submit(part,index,assertCurrent) {
+            if (seedOnly) {
+              seed = await layout(part);
+              if (seed.wait > 0) waits.deferRegistration(seed.wait,registration());
+            }
             const {clientId,nativeId} = part.transfer;
             return withRegistrationLock({clientId,infoHash:nativeId},async () => {
               assertActive();
@@ -183,8 +208,8 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
                 identity:part.transfer,assertActive,prior:prior?.transfer ?? null,
                 async add() {
                   const effect = index ? key + ":part:" + index : key;
-                  return services.register(part,seedOnly
-                    ? {key:effect,mode:"seed-only",files} : {key:effect,mode:"download"});
+                  return services.register(part,seed
+                    ? {key:effect,mode:"seed-only",files,dataPath:seed.dataPath,metainfo:seed.metainfo} : {key:effect,mode:"download"});
                 },
               });
               confirm();
@@ -206,12 +231,13 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
         const wait = waits.group(transfers,registration());
         if (seedOnly) {
           const {release,transfer} = parts[0];
+          const {dataPath} = seed ?? await layout(parts[0]);
           const validate = (row:Registration) => {
             assertActive();
             checkCurrent();
             repo.releaseHealth.assertEligible(release.id,transfer.nativeId);
             registrationIdentity(row,transfer,true);
-            if (!sameFiles(row.files,files)) throw new Error("Reuse requires the exact active files");
+            if (row.dataPath !== dataPath || !sameFiles(row.files,files)) throw new Error("Reuse requires the exact active files");
           };
           const control = (action:Parameters<ItemServices["controlSeed"]>[1]) => (row:Registration) =>
             withRegistrationLock({clientId:transfer.clientId,infoHash:transfer.nativeId},() =>

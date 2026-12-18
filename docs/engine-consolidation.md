@@ -102,6 +102,8 @@ Check the ledger against the diff and the independent review.
 | Settings-based admission and removal records, redundant binding index | Lifecycle journal with a unique binding constraint | `b244494e` |
 | Movie-only registration and transfer checkpoints in selection decisions | Shared worker checkpoint and atomic cancellation of a rejected subscription | `59ed0be0` |
 | Numeric torrent table plus trigger deleting the corresponding transfer | One transfer row contains registration, location, observation and authority. Only the issued ID counter survives deletion. | `5249d53c` |
+| Cancellation disguised as a book failure and progress inferred from enrollment | Explicit cancellation and progress based on confirmed observations | `24fd1182` |
+| Timer-only seed admission | Subscribe to the exact transfer before reading the client. The old checkpoint is still readable until rollout. | `65c7d123` (partial) |
 
 At `4e092b3`, all 22 architecture checks and all 51 behavior requirements
 passed together for the first time. The app still had 83,535 lines (+114).

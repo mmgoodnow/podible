@@ -1,7 +1,7 @@
 import { ownsMaintenance } from "../worker/maintenance-operation";
 import { testItemSchema, type TestItem } from "./torrent-retirement-types";
 import { completeDaemonRecord, daemonRemovalProof, RemovalNotSent } from "./torrent-retirement-transmission";
-import { permitsRemoval, retireRecord, unusedRegistration } from "@podible/engine/retirement";
+import { permitsRemoval, executeRetirement, type RetirementEvidence, unusedRegistration } from "@podible/engine/retirement";
 import { assertWorkerActive } from "../worker/context";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
@@ -107,7 +107,7 @@ export class TorrentRetirement {
     const input = locatorSchema.parse(raw);
     if (!ownsMaintenance(ctx) || ctx.repo !== this.repo || !ctx.activeLocks?.has("*")) throw new Error("Record retirement requires owned durable execution in the global maintenance lane");
     const active = () => assertWorkerActive(ctx); active();
-    let intent = this.intent(input.operationId);
+    const intent = this.intent(input.operationId);
     const { packNomination, testItem } = input;
     if (intent && retirementDigest(intent.testItem ?? null) !== retirementDigest(testItem ?? null))
       throw new Error("Test retirement identity changed");
@@ -140,196 +140,128 @@ export class TorrentRetirement {
       if (retirementDigest(consumer.revision) !== value.consumerRevision || consumer.configurationDigest !== value.configurationDigest) throw new Error("Retirement consumer/configuration revision changed");
       fence.assert(binding, value.operationId, { id: value.fenceId, generation: value.fenceGeneration }, consumer);
     };
-    const transition = (value: RetirementIntent, phase: RetirementIntent["phase"], reason: string,
-      reconciliationOnly = false, removalProof = value.removalProof) => this.repo.transaction(() => {
-      if (reconciliationOnly) active(); else assertIntent(value);
-      return this.repo.registrations.saveIntent(maintenanceContract,
-        { ...value, phase, removalProof, updatedAt: new Date(now()).toISOString(), reason },value);
-    });
-    const finish = (value: RetirementIntent, phase: "retired" | "aborted", reason: string) => this.repo.transaction(() => {
-      const next = transition(value, phase, reason, !!packNomination || !!testItem);
-      fence.finish(binding, next.operationId, { id: next.fenceId, generation: next.fenceGeneration }, phase === "retired" ? "retired" : "aborted-before-dispatch");
-      return next;
-    });
-    if (intent?.phase === "planned" && originCancelled(intent)) {
-      intent = finish(intent, "aborted", "Origin execution cancelled before any remove dispatch.");
-      return { status: "aborted", intent: view(intent), blockers: [] };
-    }
-    // A dispatched removal can reconcile confirmed absence on the same daemon after a restart.
-    // A present record after a session change is never a replay target.
-    active();
-    if (!packNomination) { await verifyStewardshipDirectory(this.repo, binding); active(); }
-    const snapshot = await daemon.read(binding, !!packNomination); active();
-    if (intent) {
-      if (snapshot.record === null && intent.phase !== "planned" &&
-          snapshot.clientId === intent.clientId && snapshot.identityDigest === intent.daemonIdentityDigest) {
-        await retireRecord({active,record:null,dispatchedBefore:true,finish:() => {
-          intent = finish(intent!, "retired", "Exact record is absent after record-only dispatch; files and bindings were retained.");
-        }});
-        return { status: "retired", intent: view(intent), blockers: [] };
+    const observe = async ():Promise<RetirementEvidence<RetirementIntent>> => {
+      if (intent?.phase === "planned" && originCancelled(intent)) {
+        return {kind:"abort",reason:"Origin execution cancelled before any remove dispatch."};
       }
-      if (testItem && intent.phase === "planned") {
-        try { assertIntent(intent); } catch {
-          intent = finish(intent, "aborted", "Test request ownership changed before dispatch.");
-          return { status: "aborted", intent: view(intent), blockers: [] };
+      // A dispatched removal can reconcile confirmed absence on the same daemon after a restart.
+      // A present record after a session change is never a replay target.
+      active();
+      if (!packNomination) { await verifyStewardshipDirectory(this.repo, binding); active(); }
+      const snapshot = await daemon.read(binding, !!packNomination); active();
+      if (intent) {
+        if (snapshot.record === null && intent.phase !== "planned" &&
+            snapshot.clientId === intent.clientId && snapshot.identityDigest === intent.daemonIdentityDigest) {
+          return {kind:"absent"};
         }
-      } else if (!packNomination && !testItem) assertIntent(intent);
-      if (intent.phase === "planned" && intent.clientId === snapshot.clientId && intent.daemonIdentityDigest === snapshot.identityDigest &&
-          (intent.daemonSessionDigest !== snapshot.sessionDigest || (!!packNomination && snapshot.record?.id !== intent.daemonRecordId))) {
-        intent = finish(intent, "aborted", "Private daemon session changed before any remove dispatch; original record and files were not changed.");
-        return { status: "aborted", intent: view(intent), blockers: [] };
+        if (testItem && intent.phase === "planned") {
+          try { assertIntent(intent); } catch {
+            return {kind:"abort",reason:"Test request ownership changed before dispatch."};
+          }
+        } else if (!packNomination && !testItem) assertIntent(intent);
+        if (intent.phase === "planned" && intent.clientId === snapshot.clientId && intent.daemonIdentityDigest === snapshot.identityDigest &&
+            (intent.daemonSessionDigest !== snapshot.sessionDigest || (!!packNomination && snapshot.record?.id !== intent.daemonRecordId))) {
+          return {kind:"abort",reason:"Private daemon session changed before any remove dispatch; original record and files were not changed."};
+        }
+        assertSameDaemon(intent, snapshot);
+        if (originCancelled(intent)) return {kind:"blocked",blocker:"cancelled-dispatch-reconciliation-only"};
       }
-      assertSameDaemon(intent, snapshot);
-      if (originCancelled(intent)) return { status: "pending", intent: view(intent), blockers: ["cancelled-dispatch-reconciliation-only"] };
-    }
-    const evidence = readRetirementEvidence(this.repo, binding.key);
-    let row, packProof: RetirementIntent["packProof"], consumer: RetirementConsumerSnapshot;
-    const packCheck = packNomination && (() => inspectTvPackRetirement(this.repo, packNomination, binding));
-    const seedFloor = Math.max(intent?.packProof?.seedSeconds ?? 0, intent?.testSeedSeconds ?? 0,
-      observedSeedFloor(this.repo, binding), evidence?.bindingDigest === binding.bindingDigest ? evidence.actualSeedSeconds ?? 0 : 0);
-    if (testItem) {
-      row = completeDaemonRecord(binding,snapshot);
-      consumer = inspectConsumers();
-    } else if (packCheck) {
-      try {
-        // Check cheap use/seed gates before contacting Plex or inspecting files.
+      const evidence = readRetirementEvidence(this.repo, binding.key);
+      let row: NonNullable<RetirementDaemonSnapshot["record"]>, packProof: RetirementIntent["packProof"], consumer: RetirementConsumerSnapshot;
+      const packCheck = packNomination && (() => inspectTvPackRetirement(this.repo, packNomination, binding));
+      const seedFloor = Math.max(intent?.packProof?.seedSeconds ?? 0, intent?.testSeedSeconds ?? 0,
+        observedSeedFloor(this.repo, binding), evidence?.bindingDigest === binding.bindingDigest ? evidence.actualSeedSeconds ?? 0 : 0);
+      if (testItem) {
+        row = completeDaemonRecord(binding,snapshot);
         consumer = inspectConsumers();
-        if (intent) assertIntent(intent);
-        const pack = packCheck();
-        row = verifyPackCandidate(pack, snapshot, seedFloor);
-        const anchorDigest = await verifyTvPackRetirement(this.repo, pack, snapshot, daemon, active, this.adapters.packLibrary);
-        if ((!intent && retirementDigest(inspectConsumers()) !== retirementDigest(consumer)) ||
-            (intent?.packProof && intent.packProof.anchorDigest !== anchorDigest)) throw new Error("Pack proof changed");
-        packProof = { anchorDigest, seedSeconds: row.secondsSeeding };
-        if (intent) assertIntent(intent);
-      } catch {
-        active();
-        if (intent?.phase === "planned") {
-          intent = finish(intent, "aborted", "Pack proof no longer qualifies before dispatch; no remove was sent.");
-          return { status: "aborted", intent: view(intent), blockers: [] };
-        }
-        return { status: "blocked", intent: intent ? view(intent) : null, blockers: ["current-pack-proof-unavailable"] };
-      }
-    } else {
-      if (!qualifiedRetirementEvidence(evidence, binding.bindingDigest, now()))
-        return { status: "blocked", intent: intent ? view(intent) : null, blockers: ["all-tracker-evidence-not-qualified"] };
-      const proof = eligibleDaemonRecord(binding, snapshot, now());
-      if (proof.trackers.trackerSetDigest !== evidence!.trackerSetDigest || proof.row.secondsSeeding < evidence!.actualSeedSeconds! ||
-          proof.trackers.trackers.some((tracker, index) => tracker.announcedAt < evidence!.samples.at(-1)!.trackers[index]!.announcedAt))
-        return { status: "blocked", intent: intent ? view(intent) : null, blockers: ["current-daemon-evidence-changed"] };
-      row = proof.row;
-      consumer = inspectConsumers();
-    }
-    const obligation = packCheck || testItem ? "minimum" : "confirmed-unregistered-orphan";
-    const proof = daemonRemovalProof(binding,snapshot,now());
-    // An older dispatch without pinned evidence can reconcile absence above,
-    // but cannot adopt a record that happens to have the same hash.
-    if ((intent && !intent.removalProof) || !permitsRemoval(proof,intent?.removalProof ?? null,seedFloor,obligation)) {
-      if (intent?.phase === "planned") {
-        intent = finish(intent,"aborted","Removal evidence changed before dispatch.");
-        return { status:"aborted",intent:view(intent),blockers:[] };
-      }
-      return { status:intent ? "pending" : "blocked",intent:intent ? view(intent) : null,blockers:["registration-proof-unavailable"] };
-    }
-    if (!intent) {
-      intent = this.repo.transaction(() => {
-        active(); const current = findBinding(this.repo, input);
-        if (!current || current.bindingDigest !== binding.bindingDigest || this.repo.registrations.bindingOperation(binding.key))
-          throw new Error("Binding changed or retirement already claimed");
-        const fresh = inspectConsumers();
-        if (retirementDigest(fresh) !== retirementDigest(consumer)) throw new Error("Consumer proof changed before retirement claim");
-        const pending = this.pending();
-        if (pending.length >= 5) throw new Error("Outstanding retirement reconciliation budget exhausted");
-        const claim = fence.claim(binding, input.operationId, fresh);
-        const value = retirementIntentSchema.parse({ ...input, bindingKey: binding.key, bindingDigest: binding.bindingDigest,
-          phase: "planned", removalProof:proof, createdAt: new Date(now()).toISOString(), updatedAt: new Date(now()).toISOString(),
-          daemonSessionDigest: snapshot.sessionDigest, daemonIdentityDigest: snapshot.identityDigest, daemonRecordId: row.id,
-          proofDigest: retirementDigest([evidence, snapshot, fresh, packProof]), consumerRevision: retirementDigest(fresh.revision), configurationDigest: fresh.configurationDigest,
-          fenceId: claim.id, fenceGeneration: claim.generation, jobId: job.id, executionKey: ctx.maintenance.key,
-          ...(testItem && { testSeedSeconds: row.secondsSeeding }),
-          ...(packProof && { packProof }),
-          reason: testItem ? "Withdrawn test request met its seed minimum; record only."
-            : packProof ? "Exact single episode displaced by a verified selected season pack; files must not be deleted."
-            : "Durable orphan-only record retirement intent; files must not be deleted." });
-        this.repo.registrations.saveIntent(maintenanceContract,value,null);
-        return value;
-      });
-      await this.adapters.afterCheckpoint?.("intent-committed");
-    }
-    const firstDispatch = intent.phase === "planned";
-    if (firstDispatch && packCheck) {
-      try { assertIntent(intent); }
-      catch {
-        active();
-        intent = finish(intent, "aborted", "Pack proof changed before dispatch; no remove was sent.");
-        return { status: "aborted", intent: view(intent), blockers: [] };
-      }
-    } else assertIntent(intent);
-    intent = transition(intent, "dispatching", "Record-only remove may be in flight; writer fence must remain closed until absence is confirmed.",false,proof);
-    await this.adapters.afterCheckpoint?.("dispatch-committed");
-    if (packCheck) {
-      try {
-        assertIntent(intent);
-        const anchor = await verifyTvPackRetirement(this.repo, packCheck(), snapshot, daemon, active, this.adapters.packLibrary);
-        if (anchor !== intent.packProof!.anchorDigest || originCancelled(intent)) throw new Error("Pack dispatch proof changed");
-        assertIntent(intent);
-      } catch {
-        active();
-        if (firstDispatch) {
-          intent = finish(intent, "aborted", "Pack verification was lost before any remove was sent.");
-          return { status: "aborted", intent: view(intent), blockers: [] };
-        }
-        return { status: "pending", intent: view(intent), blockers: ["current-pack-proof-unavailable"] };
-      }
-    } else assertIntent(intent);
-    const result = await retireRecord({
-      active,dispatchedBefore:!firstDispatch,
-      record:{
-        observed:proof,obligation,seedFloor:() => Math.max(seedFloor,observedSeedFloor(this.repo,binding)),
-        claim:authorize => this.repo.transaction(() => {
-          if (originCancelled(intent!)) throw new Error("Dispatch origin cancelled");
-          const checked = authorize(intent!.removalProof ?? null);
-          if (!checked) return false;
-          // The client read can race a new receipt even when its counters
-          // are unchanged. Compare and commit at every dispatch.
-          intent = transition(intent!, "dispatching", intent!.reason, false, checked);
-          return true;
-        }),
-        remove:authorize => daemon.removeRecord(binding,snapshot,obligation,checked => {
-          if (!authorize(checked)) throw new Error("Final registration evidence changed");
-        }, packCheck ? async fresh => {
+      } else if (packCheck) {
+        try {
+          // Check cheap use/seed gates before contacting Plex or inspecting files.
+          consumer = inspectConsumers();
+          if (intent) assertIntent(intent);
           const pack = packCheck();
-          verifyPackCandidate(pack, fresh, Math.max(seedFloor, row.secondsSeeding));
-          if (await verifyPackAnchor(pack, fresh, daemon, active) !== intent!.packProof!.anchorDigest)
+          row = verifyPackCandidate(pack, snapshot, seedFloor);
+          const anchorDigest = await verifyTvPackRetirement(this.repo, pack, snapshot, daemon, active, this.adapters.packLibrary);
+          if ((!intent && retirementDigest(inspectConsumers()) !== retirementDigest(consumer)) ||
+              (intent?.packProof && intent.packProof.anchorDigest !== anchorDigest)) throw new Error("Pack proof changed");
+          packProof = { anchorDigest, seedSeconds: row.secondsSeeding };
+          if (intent) assertIntent(intent);
+        } catch {
+          active();
+          if (intent?.phase === "planned") {
+            return {kind:"abort",reason:"Pack proof no longer qualifies before dispatch; no remove was sent."};
+          }
+          return {kind:"blocked",blocker:"current-pack-proof-unavailable"};
+        }
+      } else {
+        if (!qualifiedRetirementEvidence(evidence, binding.bindingDigest, now()))
+          return {kind:"blocked",blocker:"all-tracker-evidence-not-qualified"};
+        const proof = eligibleDaemonRecord(binding, snapshot, now());
+        if (proof.trackers.trackerSetDigest !== evidence!.trackerSetDigest || proof.row.secondsSeeding < evidence!.actualSeedSeconds! ||
+            proof.trackers.trackers.some((tracker, index) => tracker.announcedAt < evidence!.samples.at(-1)!.trackers[index]!.announcedAt))
+          return {kind:"blocked",blocker:"current-daemon-evidence-changed"};
+        row = proof.row;
+        consumer = inspectConsumers();
+      }
+      const obligation = packCheck || testItem ? "minimum" : "confirmed-unregistered-orphan";
+      return {
+        kind:"present",observed:daemonRemovalProof(binding,snapshot,now()),obligation,
+        seedFloor:() => Math.max(seedFloor,observedSeedFloor(this.repo,binding)),
+        plan:proof => this.repo.registrations.plan(maintenanceContract,proof,() => {
+          active(); const current = findBinding(this.repo, input);
+          if (!current || current.bindingDigest !== binding.bindingDigest || this.repo.registrations.bindingOperation(binding.key))
+            throw new Error("Binding changed or retirement already claimed");
+          const fresh = inspectConsumers();
+          if (retirementDigest(fresh) !== retirementDigest(consumer)) throw new Error("Consumer proof changed before retirement claim");
+          const pending = this.pending();
+          if (pending.length >= 5) throw new Error("Outstanding retirement reconciliation budget exhausted");
+          const claim = fence.claim(binding, input.operationId, fresh);
+          return { ...input, bindingKey: binding.key, bindingDigest: binding.bindingDigest,
+            createdAt: new Date(now()).toISOString(), updatedAt: new Date(now()).toISOString(),
+            daemonSessionDigest: snapshot.sessionDigest, daemonIdentityDigest: snapshot.identityDigest, daemonRecordId: row.id,
+            proofDigest: retirementDigest([evidence, snapshot, fresh, packProof]), consumerRevision: retirementDigest(fresh.revision), configurationDigest: fresh.configurationDigest,
+            fenceId: claim.id, fenceGeneration: claim.generation, jobId: job.id, executionKey: ctx.maintenance.key,
+            ...(testItem && { testSeedSeconds: row.secondsSeeding }),
+            ...(packProof && { packProof }),
+            reason: testItem ? "Withdrawn test request met its seed minimum; record only."
+              : packProof ? "Exact single episode displaced by a verified selected season pack; files must not be deleted."
+              : "Durable orphan-only record retirement intent; files must not be deleted." };
+        }),
+        verify:async value => {
+          if (!packCheck) { assertIntent(value); return true; }
+          try {
+            assertIntent(value);
+            const anchor = await verifyTvPackRetirement(this.repo,packCheck(),snapshot,daemon,active,this.adapters.packLibrary);
+            assertIntent(value);
+            return anchor === value.packProof!.anchorDigest && !originCancelled(value);
+          } catch { active(); return false; }
+        },
+        notSent:error => error instanceof RemovalNotSent,
+        remove:(value,authorize) => daemon.removeRecord(binding,snapshot,obligation,checked => {
+          if (!authorize(checked)) throw new Error("Final registration evidence changed");
+        },packCheck ? async fresh => {
+          const pack = packCheck();
+          verifyPackCandidate(pack,fresh,Math.max(seedFloor,row.secondsSeeding));
+          if (await verifyPackAnchor(pack,fresh,daemon,active) !== value.packProof!.anchorDigest)
             throw new Error("Pack daemon record changed immediately before dispatch");
         } : undefined),
-        confirmAbsent: async () => {
-          await this.adapters.afterCheckpoint?.("remove-returned"); active();
+        confirmAbsent:async value => {
           const after = await daemon.read(binding); active();
-          if (!packCheck || after.record || after.clientId !== intent!.clientId || after.identityDigest !== intent!.daemonIdentityDigest)
-            assertSameDaemon(intent!, after);
+          if (!packCheck || after.record || after.clientId !== value.clientId || after.identityDigest !== value.daemonIdentityDigest)
+            assertSameDaemon(value,after);
           return after.record === null;
         },
-      },
-      finish:() => {
-        intent = finish(intent!, "retired", packCheck
-          ? "Exact superseded single-episode record is absent; files, original bindings and observation history were retained."
-          : "Exact record absence confirmed; files, original bindings and observation history were retained.");
-      },
+      };
+    };
+    const result = await executeRetirement<RetirementIntent>({
+      prior:intent,active,observe,checkpoint:this.adapters.afterCheckpoint,
+      advance:(value,phase,reason,proof) => this.repo.registrations.advance(maintenanceContract,value,phase,
+        new Date(now()).toISOString(),reason,proof,() => {
+          active();
+          if (phase === "dispatching" || (!packNomination && !testItem)) assertIntent(value);
+          if (phase === "dispatching" && originCancelled(value)) throw new Error("Dispatch origin cancelled");
+        }),
     });
-    if (result.status === "interrupted") {
-      if (firstDispatch && !result.authorized && result.error instanceof RemovalNotSent) {
-        intent = finish(intent,"aborted","Client verification failed before any remove was sent.");
-        return {status:"aborted",intent:view(intent),blockers:[]};
-      }
-      intent = transition(intent, "uncertain", "Remove acknowledgement unavailable; retain the durable fence and reconcile the exact record before replay.", !!packCheck || !!testItem);
-      return { status: "pending", intent: view(intent), blockers: [] };
-    }
-    if (result.status !== "retired") {
-      intent = transition(intent, "uncertain", result.status === "defer" ? "Removal proof changed; reconcile before retrying."
-        : "Record remains present after remove acknowledgement; reconcile before retrying.");
-      return { status: "pending", intent: view(intent), blockers: [] };
-    }
-    return { status: "retired", intent: view(intent), blockers: [] };
+    return {status:result.status,intent:result.intent ? view(result.intent) : null,blockers:result.blockers};
   }
 }

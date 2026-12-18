@@ -16,7 +16,7 @@ const reference = (t: Registration) => ({clientId:t.clientId,infoHash:t.nativeId
 const itemOperation = z.string().regex(/^item:[a-f0-9]{64}$/);
 const itemIntent = removalIntent.extend({
   operationId:itemOperation, command:commandSchema, itemIds:z.array(z.string()).min(1),
-  phase:z.enum(["dispatching","retired"]), removalProof:removalProofSchema.nullable(),
+  removalProof:removalProofSchema.nullable(),
 }).refine(row => identity(row.command) === row.operationId,"Retirement command changed identity");
 type ItemIntent = z.infer<typeof itemIntent>;
 function revisions({clientId,infoHash,command,itemIds}: RegistrationRef & {command:Command;itemIds:string[]}) {
@@ -268,59 +268,48 @@ export class RetirementStore {
       .sort((a,b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
   }
 
-  private record(items: string[], event: "retiring" | "retired", command: Command, at: string) {
+  private record(items: string[], event: "removal-planned" | "retiring" | "retired", command: Command, at: string) {
     for (const item of items) this.db.run(
       "INSERT INTO lifecycle_events(item_id,event,reference,occurred_at) VALUES(?,?,?,?)",[item,event,JSON.stringify(command),at]);
   }
 
-  claim(workId: string, transferId: string, operationId: string, at: string,
-    authorize: (prior: Proof | null) => Proof | null): boolean {
-    return this.db.transaction(() => {
-      this.beforeWrite();
-      const rows = this.coverage(workId,transferId);
-      if (!rows.length) return false;
-      const command = {workId,transferId,operationId}, id = identity(command);
-      const ref = reference(rows[0]!), items = rows.map(row => row.item_id);
-      // A request may have returned and been withdrawn again during the
-      // client read. The new grace period also fences retries of a removal.
+  removal(workId:string, transfer:Registration, operationId:string, now = () => new Date().toISOString()) {
+    const command = {workId,transferId:transfer.id,operationId}, id = identity(command);
+    const ref = reference(transfer);
+    const journal = new RegistrationJournal(this.db,this.beforeWrite);
+    const prior = journal.intent(id,itemContract);
+    if (prior && (prior.clientId !== ref.clientId || prior.infoHash !== ref.infoHash))
+      throw new Error("Retirement registration changed");
+    const eligibleItems = () => {
+      const rows = this.coverage(workId,transfer.id);
+      if (!rows.length || rows[0]!.clientId !== ref.clientId || rows[0]!.nativeId !== ref.infoHash) return null;
+      const items = rows.map(row => row.item_id);
       const due = registrationGraceEnd(claimHistory(this.db,items));
-      if (due === null || due > Date.now()) return false;
-      const journal = new RegistrationJournal(this.db);
-      const current = journal.state(ref);
-      if (current.retired || current.users.length || (current.claim && current.claim.operationId!==id)) return false;
-      const prior = journal.intent(id,itemContract);
-      if (current.claim && (!prior?.removalProof || current.claim.consumerRevision!==journalDigest(items))) return false;
-      const proof = authorize(prior?.removalProof ?? null);
-      if (!proof) return false;
-      claimItems(journal,ref,command,items,proof,at,prior);
-      if (!prior) this.record(items,"retiring",command,at);
-      return true;
-    }).immediate();
+      return due === null || due > Date.now() ? null : items;
+    };
+    const eligible = (intent:ItemIntent) => journalDigest(eligibleItems()) === journalDigest(intent.itemIds);
+    return {
+      prior,eligible,
+      plan:(proof:Proof) => journal.plan(itemContract,proof,() => {
+        this.beforeWrite();
+        const itemIds = eligibleItems();
+        if (!itemIds || journal.review(ref).status !== "idle") return null;
+        const claim = journal.claim(ref,{operationId:id,...revisions({...ref,command,itemIds})});
+        const at = now();
+        this.record(itemIds,"removal-planned",command,at);
+        return {operationId:id,command,...ref,itemIds,createdAt:at,updatedAt:at,
+          fenceId:claim.id,fenceGeneration:claim.generation};
+      }),
+      advance:(intent:ItemIntent,phase:Exclude<ItemIntent["phase"],"planned">,reason:string,proof?:Proof,firstSend = false) =>
+        journal.advance(itemContract,intent,phase,now(),reason,proof,() => {
+          this.beforeWrite();
+          if (intent.operationId !== id) throw new Error("Retirement command changed identity");
+          if (phase === "dispatching" && !eligible(intent))
+            throw new Error("Retirement consumer inventory changed");
+          if (firstSend) this.record(intent.itemIds,"retiring",command,now());
+        },next => {
+          if (next.phase === "retired") this.record(next.itemIds,"retired",command,next.updatedAt);
+        }),
+    };
   }
-
-  finish(workId: string, transferId: string, operationId: string, at: string): void {
-    this.db.transaction(() => {
-      this.beforeWrite();
-      const command = {workId,transferId,operationId}, id = identity(command);
-      const journal = new RegistrationJournal(this.db);
-      const prior = journal.intent(id,itemContract);
-      if (!prior) throw new Error("No matching retirement claim");
-      if (prior.phase==="retired") return;
-      finishItems(journal,prior,at);
-      this.record(prior.itemIds,"retired",command,at);
-    }).immediate();
-  }
-}
-
-function claimItems(journal: RegistrationJournal, ref: RegistrationRef, command: Command, itemIds: string[],
-  removalProof: Proof | null, updatedAt: string, prior: ItemIntent | null) {
-  const operationId = identity(command);
-  const claim = journal.claim(ref,{operationId,...revisions({...ref,command,itemIds})});
-  return journal.saveIntent(itemContract,{operationId,command,...ref,itemIds,removalProof,
-    createdAt:prior?.createdAt ?? updatedAt,updatedAt,phase:"dispatching",fenceId:claim.id,fenceGeneration:claim.generation},prior);
-}
-
-function finishItems(journal: RegistrationJournal, intent: ItemIntent, updatedAt: string) {
-  journal.saveIntent(itemContract,{...intent,phase:"retired",updatedAt},intent);
-  journal.finish(intent,intent.operationId,{id:intent.fenceId,generation:intent.fenceGeneration},true);
 }

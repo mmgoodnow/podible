@@ -140,6 +140,96 @@ export async function retireRecord(input:{
   return {status:"retired"} as const;
 }
 
+export type RetirementPhase = "planned" | "dispatching" | "uncertain" | "retired" | "aborted";
+type Receipt = {phase:RetirementPhase; removalProof?:RemovalProof|null};
+export type RetirementEvidence<T extends Receipt> =
+  | {kind:"absent"}
+  | {kind:"blocked"; blocker:string}
+  | {kind:"abort"; reason:string}
+  | (Omit<PresentRecord,"claim"|"remove"|"confirmAbsent"> & {
+      kind:"present";
+      plan(proof:RemovalProof):T|null;
+      eligible?(intent:T):boolean;
+      verify?(intent:T):Promise<boolean>;
+      remove(intent:T, authorize:(fresh:RemovalProof|null)=>boolean):Promise<void>;
+      confirmAbsent(intent:T):Promise<boolean>;
+      notSent?(error:unknown):boolean;
+    });
+
+// Only the saved send boundary can explain absence. A failed verification
+// on replay cannot prove that the original command was never sent.
+export async function executeRetirement<T extends Receipt>(input:{
+  prior:T|null;
+  active():void;
+  observe():Promise<RetirementEvidence<T>>;
+  advance(intent:T,phase:Exclude<RetirementPhase,"planned">,reason:string,proof?:RemovalProof,firstSend?:boolean):T;
+  checkpoint?(stage:"intent-committed"|"dispatch-committed"|"remove-returned"):Promise<void>;
+}) {
+  const {active,advance} = input;
+  let intent = input.prior;
+  const result = (status:"blocked"|"pending"|"retired"|"aborted",...blockers:string[]) => ({status,intent,blockers});
+  active();
+  if (intent?.phase === "retired" || intent?.phase === "aborted") return result(intent.phase);
+  const dispatched = intent?.phase === "dispatching" || intent?.phase === "uncertain";
+  const abort = (reason:string) => {
+    if (!intent || dispatched) return result(intent ? "pending" : "blocked",reason);
+    intent = advance(intent,"aborted",reason);
+    return result("aborted");
+  };
+  const evidence = await input.observe();
+  active();
+  if (evidence.kind === "blocked") return result(dispatched ? "pending" : "blocked",evidence.blocker);
+  if (evidence.kind === "abort") return abort(evidence.reason);
+  if (evidence.kind === "absent") {
+    if (!intent || !dispatched) return result("blocked","missing-dispatch");
+    intent = advance(intent,"retired","Exact record is absent after record-only dispatch; files and bindings were retained.");
+    return result("retired");
+  }
+  const {observed,obligation,seedFloor} = evidence;
+  if ((intent && !intent.removalProof) || !permitsRemoval(observed,intent?.removalProof ?? null,seedFloor(),obligation))
+    return intent?.phase === "planned" ? abort("Removal evidence changed before dispatch.")
+      : result(intent ? "pending" : "blocked","registration-proof-unavailable");
+  if (!intent) {
+    intent = evidence.plan(observed);
+    if (!intent) return result("blocked","registration-in-use");
+    await input.checkpoint?.("intent-committed");
+    active();
+  }
+  if (evidence.eligible && !evidence.eligible(intent))
+    return dispatched ? result("pending","registration-in-use") : abort("Consumers changed before dispatch.");
+  intent = advance(intent,"dispatching","Record-only remove may be in flight; retain the writer fence.",observed);
+  await input.checkpoint?.("dispatch-committed");
+  active();
+  if (evidence.verify && !await evidence.verify(intent)) return abort("Dispatch verification failed before removal.");
+  const sent = await retireRecord({
+    active,dispatchedBefore:dispatched,
+    record:{
+      observed,obligation,seedFloor,
+      claim:authorize => {
+        const checked = authorize(intent!.removalProof ?? null);
+        if (!checked || (evidence.eligible && !evidence.eligible(intent!))) return false;
+        intent = advance(intent!,"dispatching","Final registration evidence verified for record-only removal.",checked,!dispatched);
+        return true;
+      },
+      remove:authorize => evidence.remove(intent!,authorize),
+      confirmAbsent:async () => {
+        await input.checkpoint?.("remove-returned");
+        active();
+        return evidence.confirmAbsent(intent!);
+      },
+    },
+    finish:() => {
+      intent = advance(intent!,"retired","Exact record absence confirmed; files, original bindings and observation history were retained.");
+    },
+  });
+  if (sent.status === "retired") return result("retired");
+  if (sent.status === "defer" && !dispatched) return abort("Final registration evidence changed before any remove was sent.");
+  if (sent.status === "interrupted" && !sent.authorized && !dispatched && evidence.notSent?.(sent.error))
+    return abort("Client verification failed before any remove was sent.");
+  intent = advance(intent,"uncertain","Removal unconfirmed; retain the fence and reconcile the exact record before replay.");
+  return {...result("pending"),interruption:sent.status === "interrupted" ? sent : undefined};
+}
+
 export interface UseInventory {
   completeInventory: boolean;
   bindingDigest: string;

@@ -1,6 +1,6 @@
 import { expect,test } from "bun:test";
 import { z } from "zod";
-import { mkdtemp,rm,writeFile } from "node:fs/promises";
+import { mkdtemp,realpath,rm,writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { hashSessionToken } from "../../src/auth";
@@ -12,7 +12,7 @@ import { album,tracks } from "../fixtures/album";
 import { orderedAlbum } from "../fixtures/ordered-album";
 
 test("HTTP and the background worker hold an incomplete disc then publish both tracks in catalog order",async()=>{
-  const root=await mkdtemp(join(tmpdir(),"composition-"));
+  const root=await realpath(await mkdtemp(join(tmpdir(),"composition-")));
   const databasePath=join(root,"app.sqlite");
   const db=openDatabase(databasePath);
   const repo=new BooksRepo(db);
@@ -40,11 +40,11 @@ test("HTTP and the background worker hold an incomplete disc then publish both t
     await until(()=>repo.getJob(id)!.attempt_count>0 && repo.getJobStatus(id)==="queued");
     expect(await Bun.file(published).exists()).toBe(false);
     expect(db.query("SELECT * FROM lifecycle_publications").all()).toEqual([]);
-    expect(await Bun.file(join(root,"original.flac")).exists()).toBe(true);
+    expect(await Bun.file(join(root,"disc-files","original.flac")).exists()).toBe(true);
     await writeFile(join(root,"complete.cue"),"");
     await until(()=>repo.getJobStatus(id)==="succeeded");
     expect(await Bun.file(published).json()).toEqual(tracks.map(track=>({itemId:track.id,
-      files:[{id:"disc:original",path:join(root,"original.flac"),sizeBytes:4096}]})));
+      files:[{id:"disc:original",path:join(root,"disc-files","original.flac"),sizeBytes:4096}]})));
     expect(db.query("SELECT count(*),count(DISTINCT version_id) FROM lifecycle_publications WHERE status='active'").values()).toEqual([[2,1]]);
     expect(db.query("SELECT count(*) FROM lifecycle_files").values()).toEqual([[1]]);
   } finally {

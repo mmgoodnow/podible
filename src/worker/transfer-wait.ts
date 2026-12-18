@@ -75,6 +75,7 @@ export function transferAttachment(claim: Claim) {
 export type AcquisitionWaits = {
   transferWait: TransferWait;
   publicationWait: PublicationWait;
+  deferRegistration(delay:number, state:Json):never;
   deferProvider(delay: number, state?: Json): never;
   carry(attachment: Json): void;
   // Registrations without a filesystem location carry an exact transfer ID.
@@ -200,6 +201,9 @@ export async function acquisitionTurn<T>(ops: Pick<OperationStore,"checkpoint" |
       transferWait,
       publicationWait: publicationWait(ops, claim, suspend),
       carry(value) { attachment = value; },
+      deferRegistration(delay,state) {
+        return suspend({to:"waiting",stage:"register",deadline:deadline(delay),state});
+      },
       deferProvider(delay,state) {
         return suspend({to:"waiting",stage:"wait-provider",deadline:deadline(delay),state});
       },

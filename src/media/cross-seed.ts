@@ -3,14 +3,11 @@ import { readRelease, retrieveRelease } from "./release-retrieval";
 import { ReuseStepFailure } from "./reuse-failure";
 import { MetainfoHold } from "./metainfo-client";
 import path from "node:path";
-import { promises as fs } from "node:fs";
-import bencode from "bencode";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import type { AppSettings, JobRow } from "../app-types";
 import type { WorkerContext } from "../worker/context";
-import { inspectMetainfo } from "./metainfo";
 import { managedClient } from "./managed-transmission";
 import { formatJobs, managedRoots } from "./formats";
 import { canReuse, reusePolicy, type ReuseDemand } from "./reuse-policy";
@@ -18,7 +15,6 @@ import { storagePaths } from "./managed-storage";
 import { adoptBookContent } from "../library/book-storage";
 import { finalizedCanonicalObject } from "./canonical-download";
 import { cachedReleaseMetainfo, MetainfoHttpError } from "../media/offers";
-import { torrentFileRole } from "./content-file-role";
 import { recordIndexerTraffic } from "./indexer-traffic";
 import { matchesTorrent } from "./download-lifecycle";
 import { releaseOfferFromResult, type ReleaseOffer } from "./release-offer";
@@ -30,8 +26,8 @@ import { withRegistrationLock, withTorrentUse } from "./torrent-use";
 import { observePinnedTransfer, registerTransfer } from "./transfer-manager";
 import { crossSeedCommandSchema, crossSeedCommandHash, isBookCrossSeedScope, optimisticRegistrationFits,
   type OptimisticRegistration, type CrossSeedCommand, type CrossSeedReceipt, type CrossSeedScope, type CrossSeedOutcome, type CrossSeedOrigin } from "./cross-seed-state";
-import { planContentReuse, reuseDigest, type ReuseCandidateManifest, type ReusePlan, type ReuseSourceFile } from "./reuse-plan";
-import { captureReuseFile, captureReuseRoot, materializeReuseLayout, prepareReuseLayoutRoot, publishedReuseLayoutCapabilities } from "./reuse-layout";
+import { planContentReuse, reuseDigest, type ReusePlan, type ReuseSourceFile } from "./reuse-plan";
+import { captureReuseFile, captureReuseRoot, materializeReuseLayout, reuseCandidate, stageSeedLayout } from "./reuse-layout";
 import { selectedCopies, selectedCopyOffer, selectedCopyId } from "./selected-copies";
 import { completedCanonicalReuseSources } from "./reuse-source-inventory";
 import { effectCheckpoint } from "../runtime/execution-effects";
@@ -151,15 +147,7 @@ export function queueSelectedCrossSeeds(repo: ReuseQueue, scope: CrossSeedScope,
     .map(copy => ({ selectionCopyId: copy.id, origin: "acquisition-search" }))).map(row => row.receipt));
 }
 
-export function reuseCandidate(bytes: Uint8Array): ReuseCandidateManifest {
-  const meta = inspectMetainfo(bytes);
-  const decoded = bencode.decode(Buffer.from(bytes)) as { info: { "piece length": number; pieces: Uint8Array } };
-  const pieces = Buffer.from(decoded.info.pieces), pieceHashes: string[] = [];
-  for (let i = 0; i < pieces.length; i += 20) pieceHashes.push(pieces.subarray(i, i + 20).toString("hex"));
-  return { identity: { v1: meta.infoHash }, files: meta.files.map(file => ({ ...file,
-    role: torrentFileRole(file.path) })),
-    v1: { pieceLength: decoded.info["piece length"], pieceHashes } };
-}
+export { reuseCandidate } from "./reuse-layout";
 
 /** Read a bounded pool of exact registered objects, not a synthetic season/torrent. */
 export async function crossSeedPlan(repo: BooksRepo, settings: AppSettings, command: CrossSeedCommand,
@@ -334,44 +322,22 @@ export async function stepSeed(ctx: WorkerContext, job: JobRow, stage: string, s
   if (blocked(plan)) return finish({ kind: "skipped", reason: "Reuse source was confirmed nuked after planning" });
   if (plan.status === "rejected" || !plan.summary.likelyReuseBytes) return finish({ kind: "skipped", reason: plan.reasons.join("; ") || "No reusable registered files" });
   const { downloadRoot, contentRoot } = await storageRoots(settings, command.scope);
-  const destination = path.join(downloadRoot, "reuse");
   active();
   if (isBookCrossSeedScope(command.scope)) {
     await captureReuseRoot({ rootPath: contentRoot, markerName: ".podible-content.json" });
   } else await assertVideoStorage(ctx.repo, contentRoot);
-  await fs.mkdir(downloadRoot, { recursive: true });
-  if (await fs.realpath(downloadRoot) !== downloadRoot) throw new Error("Reuse download root traverses a symlink");
-  await prepareReuseLayoutRoot({ rootPath: destination, ownerId: client.id });
-  // Revalidate layout receipts on every retry, including a lost stage checkpoint.
-  active();
-  const destinationRoot = await captureReuseRoot({ rootPath: destination, markerName: ".podible-reuse-root.json", ownerId: client.id });
   if (client.capabilities.optimisticSeeding) {
     if (!client.capabilities.readOnlySeeding || !client.resumeSeedOnly)
       return finish({ kind: "unsupported", reason: "Optimistic reuse requires persistent no-download protection" });
     if (ctx.repo.crossSeed.isIncompatible(metadata.infoHash, plan.id))
       return finish({ kind: "incompatible", reason: "This candidate and source layout previously failed a client piece check", planId: plan.id });
-    if (plan.files.some(file => !file.source || file.source.size !== file.size))
-      return finish({ kind: "unsupported", reason: "Client cannot seed an incomplete layout without a bulk check; no hash scan was requested" });
-    const staged = await (adapters.materialize ?? materializeReuseLayout)({ plan, root: destinationRoot,
-      capabilities: await publishedReuseLayoutCapabilities(destinationRoot, plan) ?? { cow: "unavailable", symlinkMode: "optimistic-read-only" },
-      verification: "optimistic" });
-    if (staged.status !== "ready") return finish({ kind: staged.status === "unsupported" ? "unsupported" : "skipped", reason: staged.reason });
-    const dataPath = await fs.realpath(staged.dataPath);
-    if (!dataPath.startsWith(destination + path.sep)) throw new Error("Optimistic reuse escaped its pinned root");
+    const staged = await stageSeedLayout(plan,downloadRoot,client.id,active,adapters.materialize);
+    if (staged.kind !== "ready") return finish(staged);
+    const {dataPath,wait} = staged;
     const location = { rootId: formatJobs[command.scope.media].rootId,
       relativePath: path.relative(downloadRoot, dataPath) };
     if (!optimisticRegistrationFits({ planId: plan.id, ref: identity, location, plan }))
       return finish({ kind: "unsupported", reason: "Reuse plan exceeds the 32 MiB ownership record limit", planId: plan.id });
-    // Transmission's native fast-add requires file mtimes strictly older than its second-resolution added date.
-    let latestMtime = -Infinity;
-    for (let start = 0; start < plan.files.length; start += 32) {
-      active();
-      const times = await Promise.all(plan.files.slice(start, start + 32).map(async file =>
-        Number((await fs.stat(path.join(dataPath, file.candidatePath), { bigint: true })).mtimeNs / 1_000_000n)));
-      latestMtime = Math.max(latestMtime, ...times);
-    }
-    const wait = Math.ceil(latestMtime / 1000) * 1000 + 1000 - Date.now();
-    if (wait > 60_000) return finish({ kind: "unsupported", reason: "Source modification time is in the future; refused a bulk client check" });
     const layout = signatureOf({ ref: identity, location, planId: plan.id });
     if (resume?.layout && resume.layout !== layout) throw new Error("Seed identity or layout changed before registration");
     if (!resume?.layout || wait > 0) {

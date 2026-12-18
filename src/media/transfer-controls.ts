@@ -4,7 +4,8 @@ import { torrentLocation, type TorrentRecord } from "./torrent-records-schema";
 import type { CrossSeedRepo, OptimisticRegistration } from "./cross-seed-state";
 import { TorrentNotFoundError, type DownloadLocation, type TorrentClient, type TorrentRef, type TorrentSnapshot } from "./torrent-client";
 import { withRegistrationLock } from "./torrent-use";
-import { retireRecord, type ClaimRemoval, type RemovalProof } from "@podible/engine/retirement";
+import type { RetirementStore } from "@podible/lifecycle/retirement";
+import { executeRetirement, type RemovalProof } from "@podible/engine/retirement";
 import type { FileRecord, ItemServices, Registration, Transfer } from "./item-family";
 
 export function registrationIdentity(registration: Registration, expected: Transfer, seedOnly: boolean) {
@@ -36,14 +37,13 @@ export function sameFiles(files: FileRecord[], expected: FileRecord[]) {
 /** Null is confirmed absence, not a transport failure. Only an earlier
  * committed intent allows absence to stand in for an acknowledgement. */
 export function retireRegistration(client: Pick<ItemServices,"observe"|"removeRecord">, input: {
-  transfer: Transfer; operationId: string; pending: boolean; files(): FileRecord[]; seedOnly(): boolean;
-  assertActive(): void; claim: ClaimRemoval; finish(): void;
+  transfer: Transfer; operationId: string; store: RetirementStore; workId:string; files(): FileRecord[]; seedOnly(): boolean;
+  assertActive(): void;
 }) {
   const {transfer,operationId} = input;
   return withRegistrationLock({clientId:transfer.clientId,infoHash:transfer.nativeId}, async () => {
     input.assertActive();
-    const current = await client.observe(transfer);
-    input.assertActive();
+    const removal = input.store.removal(input.workId,transfer,operationId);
     const evidence = (row: Registration): RemovalProof | null => {
       ownedRegistration(row,transfer,input.seedOnly());
       if (!settledSeed(row.state,row.complete) || !sameFiles(row.files,input.files()) ||
@@ -51,16 +51,22 @@ export function retireRegistration(client: Pick<ItemServices,"observe"|"removeRe
       return { registration:row.registrationDigest, trackers:row.trackerSetDigest,
         announcedAt:[...row.announcedAt], seedSeconds:row.seedSeconds };
     };
-    const result = await retireRecord({
-      dispatchedBefore:input.pending,active:input.assertActive,finish:input.finish,
-      record:current === null ? null : {
-        observed:evidence(current),obligation:"minimum",seedFloor:() => 0,claim:input.claim,
-        remove:authorize => client.removeRecord(transfer,operationId + ":" + transfer.id,fresh => authorize(evidence(fresh))),
-        confirmAbsent:async () => await client.observe(transfer) === null,
+    const result = await executeRetirement({
+      prior:removal.prior, advance:removal.advance, active:input.assertActive,
+      async observe() {
+        const current = await client.observe(transfer);
+        input.assertActive();
+        if (current === null) return {kind:"absent"};
+        return {
+          kind:"present",observed:evidence(current),obligation:"minimum",seedFloor:() => 0,
+          plan:removal.plan,eligible:removal.eligible,
+          remove:(_,authorize) => client.removeRecord(transfer,operationId + ":" + transfer.id,fresh => authorize(evidence(fresh))),
+          confirmAbsent:async () => await client.observe(transfer) === null,
+        };
       },
     });
-    if (result.status === "interrupted") throw result.error;
-    return result.status === "retired";
+    if ("interruption" in result && result.interruption) throw result.interruption.error;
+    return result.status === "retired" || result.status === "aborted";
   });
 }
 

@@ -1,3 +1,7 @@
+import bencode from "bencode";
+import { inspectMetainfo } from "./metainfo";
+import { torrentFileRole } from "./content-file-role";
+import type { ReuseCandidateManifest } from "./reuse-plan";
 import { constants, promises as fs } from "node:fs";
 import type { BigIntStats } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
@@ -395,4 +399,47 @@ async function syncTree(root: string): Promise<void> {
   for (const entry of await fs.readdir(root, { withFileTypes: true }))
     if (entry.isDirectory()) await syncTree(path.join(root, entry.name));
   await syncDirectory(root);
+}
+
+export function reuseCandidate(bytes: Uint8Array, expectedHash?: string): ReuseCandidateManifest {
+  const meta = inspectMetainfo(bytes, expectedHash);
+  const decoded = bencode.decode(Buffer.from(bytes)) as { info: { "piece length": number; pieces: Uint8Array } };
+  const pieces = Buffer.from(decoded.info.pieces), pieceHashes: string[] = [];
+  for (let i = 0; i < pieces.length; i += 20) pieceHashes.push(pieces.subarray(i, i + 20).toString("hex"));
+  return { identity: { v1: meta.infoHash }, files: meta.files.map(file => ({ ...file,
+    role: torrentFileRole(file.path) })),
+    v1: { pieceLength: decoded.info["piece length"], pieceHashes } };
+}
+
+export async function stageSeedLayout(plan:ReusePlan, downloadRoot:string, ownerId:string, active:()=>void,
+  materialize = materializeReuseLayout):Promise<
+  {kind:"ready";dataPath:string;wait:number} | {kind:"unsupported"|"skipped";reason:string}
+> {
+  if (plan.status === "rejected" || !plan.summary.likelyReuseBytes)
+    return {kind:"skipped",reason:plan.reasons.join("; ") || "No reusable registered files"};
+  const destination = path.join(downloadRoot, "reuse");
+  active();
+  await fs.mkdir(downloadRoot, { recursive: true });
+  if (await fs.realpath(downloadRoot) !== downloadRoot) throw new Error("Reuse download root traverses a symlink");
+  const destinationRoot = await prepareReuseLayoutRoot({rootPath:destination,ownerId});
+  active();
+  if (plan.files.some(file => !file.source || file.source.size !== file.size))
+    return { kind: "unsupported", reason: "Client cannot seed an incomplete layout without a bulk check; no hash scan was requested" };
+  const staged = await materialize({ plan, root: destinationRoot,
+    capabilities: await publishedReuseLayoutCapabilities(destinationRoot, plan) ?? { cow: "unavailable", symlinkMode: "optimistic-read-only" },
+    verification: "optimistic" });
+  if (staged.status !== "ready") return { kind: staged.status === "unsupported" ? "unsupported" : "skipped", reason: staged.reason };
+  const dataPath = await fs.realpath(staged.dataPath);
+  if (!dataPath.startsWith(destination + path.sep)) throw new Error("Optimistic reuse escaped its pinned root");
+  // Transmission's native fast-add requires file mtimes strictly older than its second-resolution added date.
+  let latestMtime = -Infinity;
+  for (let start = 0; start < plan.files.length; start += 32) {
+    active();
+    const times = await Promise.all(plan.files.slice(start, start + 32).map(async file =>
+      Number((await fs.stat(path.join(dataPath, file.candidatePath), { bigint: true })).mtimeNs / 1_000_000n)));
+    latestMtime = Math.max(latestMtime, ...times);
+  }
+  const wait = Math.ceil(latestMtime / 1000) * 1000 + 1000 - Date.now();
+  if (wait > 60_000) return { kind: "unsupported", reason: "Source modification time is in the future; refused a bulk client check" };
+  return {kind:"ready",dataPath,wait};
 }
