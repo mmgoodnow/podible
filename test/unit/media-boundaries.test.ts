@@ -97,7 +97,7 @@ test("media workflows share the attempt loop and screen registration checkpoints
     expect(search).not.toMatch(/\b(discover|waitForIndexers|restoreChoice|searchSources)\s*\(/);
   }
   const downloads = await Bun.file(path.join(src, "worker/downloads.ts")).text();
-  expect(downloads).toContain('yield* resume({stage:"resume"');
+  expect(downloads).toContain('return resume({stage:"resume"');
   expect(downloads).not.toMatch(/\b(?:drive|advance)\s*\(/);
   expect(downloads).toContain("bookImportStages(");
   expect(downloads).not.toContain("createJob(");

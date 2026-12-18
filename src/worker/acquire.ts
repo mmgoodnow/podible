@@ -1,11 +1,11 @@
 import { bookFormats } from "../media/formats";
 import { createHash } from "node:crypto";
-import { fulfill, prepared, drive, type Program, RejectedRelease, type Evidence } from "@podible/engine/acquisition";
+import { independent, prepared, rankedUnit, RejectedRelease, type Evidence } from "@podible/engine/acquisition";
 import type { BookProgress } from "./book-operation";
 import { fingerprint } from "../media/ranking";
 import { selectionCheckpoint } from "./selection";
 import { rankingDigest, readBookChoices, saveBookRanking } from "./book-selection";
-import { rankedChoices, reviewSequence } from "@podible/engine/choices";
+import { rankedChoices } from "@podible/engine/choices";
 import { bookRegistration, reconcileBookRegistration } from "./book-registration";
 import { bookDemand, requestedForJob } from "./book-demand";
 import { acceptCandidate } from "@podible/engine/rules";
@@ -111,7 +111,7 @@ function selectionNote(media: MediaType, decision: { mode: string; trigger: stri
   return `${prefix} this ${media} manifestation (confidence ${decision.confidence.toFixed(2)}, trigger ${decision.trigger}): ${decision.reason}`;
 }
 
-export async function* planBook(ctx: WorkerContext, job: JobRow, progress?: BookProgress): Program {
+export async function bookInputs(ctx: WorkerContext, job: JobRow, progress?: BookProgress) {
   const settings = ctx.getSettings();
   const payload = job.payload_json ? (JSON.parse(job.payload_json) as AcquirePayload) : {};
   const audioEdition = payload.audioEdition === undefined ? undefined : audioEditionSchema.parse(payload.audioEdition);
@@ -127,11 +127,11 @@ export async function* planBook(ctx: WorkerContext, job: JobRow, progress?: Book
       throw new Error("Book RSS acquisition requires exactly one media type");
   }
   if (!payload.bookId) {
-    return "done";
+    return null;
   }
   const book = await durableStep(ctx, "book", () => ctx.repo.catalog.getBookRow(payload.bookId!));
   if (!book) {
-    return "done";
+    return null;
   }
   const mediaList: MediaType[] = payload.media?.length ? [...new Set(payload.media)] : [...bookFormats];
   if (payload.publicationOnly !== undefined) {
@@ -142,7 +142,7 @@ export async function* planBook(ctx: WorkerContext, job: JobRow, progress?: Book
     await resumeBookReview(ctx,book.id,media,() => true,selected);
     if (pendingBookReview(ctx.repo,book.id,media,selected.edition))
       throw new Error("Cannot prove ownership of the selected edition");
-    return "done";
+    return null;
   }
   const skipped = new Set<MediaType>();
   const held = new Set<MediaType>();
@@ -154,7 +154,7 @@ export async function* planBook(ctx: WorkerContext, job: JobRow, progress?: Book
     skipped.add(media);
     return false;
   };
-  const pending = mediaList.map(async function* (media) {
+  const pending = mediaList.map(media => async () => {
       const result: {
         snatchSucceeded: boolean;
         snatchError: string | null;
@@ -166,17 +166,17 @@ export async function* planBook(ctx: WorkerContext, job: JobRow, progress?: Book
       };
 
       let saved = progress?.read(media);
-      if (saved === "queued") return { ...result, snatchSucceeded: true };
+      if (saved === "queued") return {result:{...result,snatchSucceeded:true}};
       if (saved?.ranking && rankingDigest(saved, saved.ranking.rules, saved.ranking.backup) !== saved.ranking.digest)
         throw new Error("Mismatched book ranking");
-      if (!saved?.adding && !wanted(media)) return result;
+      if (!saved?.adding && !wanted(media)) return {result};
       if (!saved && requiresDemand && !directedSearch(payload) && !payload.feedCandidateIds &&
           !payload.remainingChoices && !payload.considerUpgrade && !audioEdition && !payload.repairReviewJobId) {
         if (await resumeBookReview(ctx,book.id,media,() => wanted(media))) {
           progress?.save(media,"queued");
-          return {...result,snatchSucceeded:true};
+          return {result:{...result,snatchSucceeded:true}};
         }
-        if (!wanted(media)) return result;
+        if (!wanted(media)) return {result};
       }
       const feedEligible = payload.feedCandidateIds
         ? await durableStep(ctx, `${media}:feed-eligibility`, () => feedNeedsBook(ctx, book.id, media, payload.considerUpgrade))
@@ -220,16 +220,16 @@ export async function* planBook(ctx: WorkerContext, job: JobRow, progress?: Book
       const stopped = await reconcile();
       if (delegated()) {
         progress?.save(media,"queued");
-        return {...result,snatchSucceeded:true};
+        return {result:{...result,snatchSucceeded:true}};
       }
-      if (!allowed()) return result;
+      if (!allowed()) return {result};
       const reconciled = progress?.read(media);
       if (reconciled && reconciled !== "queued") saved = reconciled;
       // Finish an already submitted edition under its original identity.
       // A stale review can be replaced only for an unrestricted request.
       if (saved?.ranking && saved.ranking.rules !== rules &&
           !saved.approved?.submitted?.length && !stopped && !saved.adding) {
-        if (audioEdition) return result;
+        if (audioEdition) return {result};
         saved = undefined;
       }
 
@@ -283,10 +283,9 @@ export async function* planBook(ctx: WorkerContext, job: JobRow, progress?: Book
         ctx.repo.bookReleases.forBook(book.id).filter(release =>
           release.media_type === media && release.status === "failed" && !retainedRegistration(release)));
       const substitution = audioEdition ? "fixed" : "allowed";
-      for (const batch of reviewSequence({
+      return rankedUnit({
         first: initialPosition, saved: saved ?? retained, continuation: !!(saved?.ranking?.backup ?? retained), substitution,
-      })) {
-        const { ranking, backup, position: first } = batch;
+      }, result, async ({ranking, backup, position:first}) => {
         const feedSelection = ranking?.partIds ? { partIds: ranking.partIds, decision: ranking.decision } : payload.feedCandidateIds
           ? await durableStep(ctx, `${media}:feed-selection`, async () => {
               const candidates = currentFeedCandidates(ctx, payload.feedCandidateIds!, media);
@@ -303,7 +302,7 @@ export async function* planBook(ctx: WorkerContext, job: JobRow, progress?: Book
           ctx, { query, media, jobId: job.id, bookId: book.id },
           (results, stepName, completeFreshBatch) => durableStep(ctx, stepName, () => select(results, first, completeFreshBatch)),
         );
-        if (!allowed()) return result;
+        if (!allowed()) return null;
         if (progress && (!ranking || !saved) && decision.selections.length) {
           const review = { decision, partIds: feedSelection?.partIds ?? null };
           progress.save(media, { ...review, ranking: { rules, backup, digest:rankingDigest(review,rules,backup),...(first && {first}) } });
@@ -320,240 +319,237 @@ export async function* planBook(ctx: WorkerContext, job: JobRow, progress?: Book
             `[acquire] job=${job.id} book=${book.id} media=${media} no_result mode=${decision.mode} trigger=${decision.trigger} reason=${JSON.stringify(decision.reason)}`
           );
           result.noResultReason = `${media}: ${decision.reason ?? "no candidate selected"}`;
-          return result;
+          return null;
         }
         let exhausted = false;
-        try {
-          const plan = progress?.read(media);
-          if (plan === "queued") throw new Error("Book discovery already queued");
-          const checkpoint = plan?.ranking
-            ? selectionCheckpoint(rejected,[registration.baseline,plan.ranking.rules,backup]) : registration;
-          // Older workers wrote an intermediate receipt before releasing the reservation.
-          const selectGroup = async (selectionIndex: number) => {
-            if (delegated()) return "done" as const;
-            const selection = decision.selections[selectionIndex]!;
-            const groupEligible = payload.feedCandidateIds
-              ? await durableStep(ctx, `${media}:feed-group:${selectionIndex}:eligibility`, () => feedNeedsBook(ctx, book.id, media, payload.considerUpgrade))
-              : true;
-            if (!groupEligible) return "done" as const;
-            // Resolve server-owned IDs again after agent work/replay: feed polling may
-            // have refreshed expiring URLs while this acquisition was pending.
-            const pinned = plan?.approved?.position === selectionIndex &&
-              (plan.adding || plan.approved.submitted?.length);
-            const parts = feedSelection && !pinned
-              ? feedSelection.partIds[selectionIndex].map((id) =>
-                  currentFeedCandidates(ctx, [id], media)[0].result)
-              : selection.parts;
-            const {key,hash} = editionIdentity(parts);
-            // A fresh ranking reuses local indices, not the reconciled add.
-            if (ranking && stopped?.position === selectionIndex) return new RejectedRelease("blocked",key,stopped.infoHash);
-            if (feedSelection && (parts.length !== selection.parts.length || parts.some((part, i) =>
-              releaseOfferFromResult(part).key !== releaseOfferFromResult(selection.parts[i]!).key)))
-              throw new Error("Book RSS candidate changed its immutable identity");
-            const previous = rejected.find(key,hash);
-            if (previous) return previous;
-            if (!pinned && previouslyRejected && parts.some(previouslyRejected))
-              return new RejectedRelease("blocked",key,hash);
-            if (parts.some(blocked)) return new RejectedRelease("blocked",key,hash);
+        const plan = progress?.read(media);
+        if (plan === "queued") throw new Error("Book discovery already queued");
+        const checkpoint = plan?.ranking
+          ? selectionCheckpoint(rejected,[registration.baseline,plan.ranking.rules,backup]) : registration;
+        // Older workers wrote an intermediate receipt before releasing the reservation.
+        const selectGroup = async (selectionIndex: number) => {
+          if (delegated()) return "done" as const;
+          const selection = decision.selections[selectionIndex]!;
+          const groupEligible = payload.feedCandidateIds
+            ? await durableStep(ctx, `${media}:feed-group:${selectionIndex}:eligibility`, () => feedNeedsBook(ctx, book.id, media, payload.considerUpgrade))
+            : true;
+          if (!groupEligible) return "done" as const;
+          // Resolve server-owned IDs again after agent work/replay: feed polling may
+          // have refreshed expiring URLs while this acquisition was pending.
+          const pinned = plan?.approved?.position === selectionIndex &&
+            (plan.adding || plan.approved.submitted?.length);
+          const parts = feedSelection && !pinned
+            ? feedSelection.partIds[selectionIndex].map((id) =>
+                currentFeedCandidates(ctx, [id], media)[0].result)
+            : selection.parts;
+          const {key,hash} = editionIdentity(parts);
+          // A fresh ranking reuses local indices, not the reconciled add.
+          if (ranking && stopped?.position === selectionIndex) return new RejectedRelease("blocked",key,stopped.infoHash);
+          if (feedSelection && (parts.length !== selection.parts.length || parts.some((part, i) =>
+            releaseOfferFromResult(part).key !== releaseOfferFromResult(selection.parts[i]!).key)))
+            throw new Error("Book RSS candidate changed its immutable identity");
+          const previous = rejected.find(key,hash);
+          if (previous) return previous;
+          if (!pinned && previouslyRejected && parts.some(previouslyRejected))
+            return new RejectedRelease("blocked",key,hash);
+          if (parts.some(blocked)) return new RejectedRelease("blocked",key,hash);
+          workerLog(
+            ctx,
+            `[acquire] job=${job.id} book=${book.id} media=${media} selection=${selectionIndex} mode=${decision.mode} confidence=${decision.confidence.toFixed(
+              2
+            )} trigger=${decision.trigger} parts=${selection.parts.length} reason=${JSON.stringify(decision.reason)}`
+          );
+
+          const evidence = (assessment: BookQualityAssessment | null, remainingChoices?: string) =>
+            ({ selection: plan?.decision.selections[selectionIndex], ids: plan?.partIds?.[selectionIndex], assessment,
+              ranking:plan?.ranking, remainingChoices });
+          const restored = plan && checkpoint.restoreChoice(first + selectionIndex, selectedKey => {
+            if (selectedKey !== key || plan.approved?.position !== selectionIndex)
+              throw new Error("Mismatched book selection checkpoint");
+            return evidence(plan.approved.assessment,plan.approved.remainingChoices);
+          });
+          if (restored === "skip") return "retry" as const;
+          // A reconciled add has already passed review under this baseline,
+          // even on a database without a separate public choice history.
+          const approved = restored ?? (pinned ? plan.approved : undefined);
+          let bookUpgrade: { baseline: NonNullable<typeof baseline>; preflight: BookQualityAssessment } | undefined;
+          if (baseline) {
+            const currentReleases = ctx.repo.assets.listAssetsByManifestation(baseline.id)
+              .flatMap(asset => asset.source_release_id === null ? [] : [ctx.repo.bookReleases.get(asset.source_release_id)])
+              .filter(release => release !== null);
+            if (parts.some(part => currentReleases.some(release =>
+              (part.infoHash && part.infoHash.toLowerCase() === release.info_hash.toLowerCase()) || part.url === release.url)))
+              return new RejectedRelease("not-improved",key,hash);
+            const assessment = approved?.assessment ?? await durableStep(ctx, `${media}:selection:${selectionIndex}:quality`, () => assessBookUpgrade(settings, {
+              title: book.title, author: book.author, description: book.description?.slice(0, 8000) ?? null,
+              media, editionPreference: settings.agents.editionPreference, phase: "release", current: baseline.facts,
+              candidate: { manifestation: selection.manifestation, parts: parts.map(part => ({
+                title: part.title, provider: part.provider, sizeBytes: part.sizeBytes,
+              })) },
+            }, ctx.modelProvider));
+            if (!assessment || !acceptCandidate("release", { eligibility: "eligible", improvesOrRepairs: () => assessBookQuality(assessment).upgrade })) {
+              result.noResultReason = assessment?.reason ?? "No book quality reviewer configured";
+              return assessment ? new RejectedRelease("not-improved",key,hash) : "retry" as const;
+            }
+            bookUpgrade = { baseline, preflight: assessment };
+          }
+          if (progress && plan && !approved) ctx.repo.transaction(() => {
+            const assessment = bookUpgrade?.preflight ?? null;
+            const id = saveBookRanking(ctx.repo,job.id,plan.ranking?.rules ?? rules,selectionIndex,plan,backup,first);
+            // An empty tail still carries the attempt budget. All parts of
+            // a single edition must continue with the first child's key.
+            const submitted = plan.approved?.position === selectionIndex ? plan.approved.submitted ?? [] : [];
+            const remainingChoices = submitted.length ? plan.approved?.remainingChoices : id;
+            checkpoint.save(first + selectionIndex, key, evidence(assessment,remainingChoices),id);
+            progress.save(media, {decision:plan.decision, partIds:plan.partIds, ...(plan.ranking && {ranking:plan.ranking}),
+              approved:{position:selectionIndex, assessment,
+                ...(remainingChoices && {remainingChoices}),
+                submitted}});
+          });
+          return { selectionIndex, selection, parts, bookUpgrade };
+        };
+        const attach = async (release: Evidence<typeof selectGroup>) => {
+          if (!allowed()) return "done" as const;
+          const { selectionIndex, selection, parts, bookUpgrade } = release;
+          const {group,assertAssigned} = await dispatchSnatchGroup(
+            ctx.repo,
+            settings,
+            {
+              bookId: book.id,
+              mediaType: media,
+              manifestation: {
+                ...selection.manifestation,
+                ...(audioEdition ? {
+                  label: [audioEditionLabels[audioEdition],spec?.language,spec?.narrator].filter(Boolean).join(" / "),
+                  language:spec?.language ?? selection.manifestation.language, editionNote:null,
+                } : {}),
+                selectionNote: [
+                  payload.feedRoutingNote?.slice(0, 4000),
+                  selectionNote(media, decision),
+                ].filter(Boolean).join("\n"),
+              },
+              parts: parts.map((part) => ({
+                provider: part.provider,
+                providerGuid: part.guid ?? null,
+                title: part.title,
+                url: part.url,
+                sizeBytes: part.sizeBytes,
+                infoHash: part.infoHash ?? null,
+              })),
+            },
+            {
+              automatic: true,
+              requiresDemand,
+              assertWanted() {
+                if (!allowed()) throw new DemandEnded();
+              },
+              registration: progress && bookRegistration(ctx,job.id,progress,media,registration.baseline),
+              bookUpgrade,
+              bookRepair: repair ? { reviewJobId: payload.repairReviewJobId! } : undefined,
+              audioEditionRequestId: audioEdition ? job.id : undefined,
+              onLog: (line) => workerLog(ctx, `[acquire] job=${job.id} book=${book.id} media=${media} ${line}`),
+              preferAgentImport: !audioEdition && decision.mode === "agent",
+              bookTorrentClient: ctx.bookTorrentClient,
+              execution: ctx.execution,
+              assertActive: ctx.assertOperationActive,
+              operationKey: `acquire:${audioEdition ? job.id : ctx.execution?.key ?? job.id}:${media}:${selectionIndex}`,
+              stepPrefix: `${media}:selection:${selectionIndex}`,
+              feedReleaseIdsByPart: feedSelection?.partIds[selectionIndex],
+              selectedCopiesByPart: parts.map((part, index) => ({
+                selected: part,
+                alternatives: selection.matchingCopies?.[index] ?? [],
+              })),
+            }
+          );
+          for (const [partIndex, snatch] of group.results.entries()) {
             workerLog(
               ctx,
-              `[acquire] job=${job.id} book=${book.id} media=${media} selection=${selectionIndex} mode=${decision.mode} confidence=${decision.confidence.toFixed(
-                2
-              )} trigger=${decision.trigger} parts=${selection.parts.length} reason=${JSON.stringify(decision.reason)}`
+              `[acquire] job=${job.id} book=${book.id} media=${media} selection=${selectionIndex} part=${partIndex} manifestation=${group.manifestationId ?? "auto"} snatch_release=${snatch.release.id} download_job=${snatch.jobId} idempotent=${snatch.idempotent}`
             );
-
-            const evidence = (assessment: BookQualityAssessment | null, remainingChoices?: string) =>
-              ({ selection: plan?.decision.selections[selectionIndex], ids: plan?.partIds?.[selectionIndex], assessment,
-                ranking:plan?.ranking, remainingChoices });
-            const restored = plan && checkpoint.restoreChoice(first + selectionIndex, selectedKey => {
-              if (selectedKey !== key || plan.approved?.position !== selectionIndex)
-                throw new Error("Mismatched book selection checkpoint");
-              return evidence(plan.approved.assessment,plan.approved.remainingChoices);
-            });
-            if (restored === "skip") return "retry" as const;
-            // A reconciled add has already passed review under this baseline,
-            // even on a database without a separate public choice history.
-            const approved = restored ?? (pinned ? plan.approved : undefined);
-            let bookUpgrade: { baseline: NonNullable<typeof baseline>; preflight: BookQualityAssessment } | undefined;
-            if (baseline) {
-              const currentReleases = ctx.repo.assets.listAssetsByManifestation(baseline.id)
-                .flatMap(asset => asset.source_release_id === null ? [] : [ctx.repo.bookReleases.get(asset.source_release_id)])
-                .filter(release => release !== null);
-              if (parts.some(part => currentReleases.some(release =>
-                (part.infoHash && part.infoHash.toLowerCase() === release.info_hash.toLowerCase()) || part.url === release.url)))
-                return new RejectedRelease("not-improved",key,hash);
-              const assessment = approved?.assessment ?? await durableStep(ctx, `${media}:selection:${selectionIndex}:quality`, () => assessBookUpgrade(settings, {
-                title: book.title, author: book.author, description: book.description?.slice(0, 8000) ?? null,
-                media, editionPreference: settings.agents.editionPreference, phase: "release", current: baseline.facts,
-                candidate: { manifestation: selection.manifestation, parts: parts.map(part => ({
-                  title: part.title, provider: part.provider, sizeBytes: part.sizeBytes,
-                })) },
-              }, ctx.modelProvider));
-              if (!assessment || !acceptCandidate("release", { eligibility: "eligible", improvesOrRepairs: () => assessBookQuality(assessment).upgrade })) {
-                result.noResultReason = assessment?.reason ?? "No book quality reviewer configured";
-                return assessment ? new RejectedRelease("not-improved",key,hash) : "retry" as const;
-              }
-              bookUpgrade = { baseline, preflight: assessment };
-            }
-            if (progress && plan && !approved) ctx.repo.transaction(() => {
-              const assessment = bookUpgrade?.preflight ?? null;
-              const id = saveBookRanking(ctx.repo,job.id,plan.ranking?.rules ?? rules,selectionIndex,plan,backup,first);
-              // An empty tail still carries the attempt budget. All parts of
-              // a single edition must continue with the first child's key.
-              const submitted = plan.approved?.position === selectionIndex ? plan.approved.submitted ?? [] : [];
-              const remainingChoices = submitted.length ? plan.approved?.remainingChoices : id;
-              checkpoint.save(first + selectionIndex, key, evidence(assessment,remainingChoices),id);
-              progress.save(media, {decision:plan.decision, partIds:plan.partIds, ...(plan.ranking && {ranking:plan.ranking}),
-                approved:{position:selectionIndex, assessment,
-                  ...(remainingChoices && {remainingChoices}),
-                  submitted}});
-            });
-            return { selectionIndex, selection, parts, bookUpgrade };
-          };
-          const attach = async (release: Evidence<typeof selectGroup>) => {
-            if (!allowed()) return "done" as const;
-            const { selectionIndex, selection, parts, bookUpgrade } = release;
-            const {group,assertAssigned} = await dispatchSnatchGroup(
-              ctx.repo,
-              settings,
-              {
-                bookId: book.id,
-                mediaType: media,
-                manifestation: {
-                  ...selection.manifestation,
-                  ...(audioEdition ? {
-                    label: [audioEditionLabels[audioEdition],spec?.language,spec?.narrator].filter(Boolean).join(" / "),
-                    language:spec?.language ?? selection.manifestation.language, editionNote:null,
-                  } : {}),
-                  selectionNote: [
-                    payload.feedRoutingNote?.slice(0, 4000),
-                    selectionNote(media, decision),
-                  ].filter(Boolean).join("\n"),
-                },
-                parts: parts.map((part) => ({
-                  provider: part.provider,
-                  providerGuid: part.guid ?? null,
-                  title: part.title,
-                  url: part.url,
-                  sizeBytes: part.sizeBytes,
-                  infoHash: part.infoHash ?? null,
-                })),
-              },
-              {
-                automatic: true,
-                requiresDemand,
-                assertWanted() {
-                  if (!allowed()) throw new DemandEnded();
-                },
-                registration: progress && bookRegistration(ctx,job.id,progress,media,registration.baseline),
-                bookUpgrade,
-                bookRepair: repair ? { reviewJobId: payload.repairReviewJobId! } : undefined,
-                audioEditionRequestId: audioEdition ? job.id : undefined,
-                onLog: (line) => workerLog(ctx, `[acquire] job=${job.id} book=${book.id} media=${media} ${line}`),
-                preferAgentImport: !audioEdition && decision.mode === "agent",
-                bookTorrentClient: ctx.bookTorrentClient,
-                execution: ctx.execution,
-                assertActive: ctx.assertOperationActive,
-                operationKey: `acquire:${audioEdition ? job.id : ctx.execution?.key ?? job.id}:${media}:${selectionIndex}`,
-                stepPrefix: `${media}:selection:${selectionIndex}`,
-                feedReleaseIdsByPart: feedSelection?.partIds[selectionIndex],
-                selectedCopiesByPart: parts.map((part, index) => ({
-                  selected: part,
-                  alternatives: selection.matchingCopies?.[index] ?? [],
-                })),
-              }
-            );
-            for (const [partIndex, snatch] of group.results.entries()) {
-              workerLog(
-                ctx,
-                `[acquire] job=${job.id} book=${book.id} media=${media} selection=${selectionIndex} part=${partIndex} manifestation=${group.manifestationId ?? "auto"} snatch_release=${snatch.release.id} download_job=${snatch.jobId} idempotent=${snatch.idempotent}`
-              );
-            }
-            const failed = group.results.find(rejectedSnatch);
-            if (failed) {
-              const {key,hash} = editionIdentity(parts);
-              return new RejectedRelease(failed.conflict ? "coverage" : "blocked",key,hash ?? (parts.length === 1 ? failed.release.info_hash : undefined));
-            }
-            return {assertAssigned};
-          };
-          yield* fulfill(async () => prepared({
-            items: [{ media, id: book.id }], assertActive: ctx.assertOperationActive ?? (() => ctx.execution?.assertActive()),
-            discovery: {
-              first: first + (plan?.approved?.position ?? 0), end: first + decision.selections.length,
-              attempt: (position: number) => position - first,
-            },
-            recovery: {
-              transaction: decide => ctx.repo.transaction(() => delegated() ? "done" : decide()),
-              substitution,
-              coordinator(r) {
-                const current = progress?.read(media);
-                const approval = current && current !== "queued" ? current.approved : undefined;
-                // A writer inherited from an earlier request won't appear in
-                // this job's submitted list, but still shares its recovery.
-                if (current && current !== "queued" && approval?.remainingChoices) {
-                  const parts = current.decision.selections[approval.position]!.parts;
-                  if (parts.length > 1 && editionIdentity(parts).key === r.key)
-                    return ctx.repo.recoveries.forRanking(approval.remainingChoices).reservation;
-                }
-              },
-              record: (r,action) => rejected.record(r,action),
-            },
-            select: selectGroup, attach,
-            handoff({assertAssigned}) {
-              ctx.repo.transaction(() => {
-                assertAssigned();
-                progress?.save(media,"queued");
-              });
-              result.snatchSucceeded = true;
-            },
-            exhausted: async () => { exhausted = true; return "done" as const; },
-          }));
-        } catch (error) {
-          if (isExecutionInterruption(error)) throw error;
-          if (error instanceof DemandEnded) {
-            await reconcile();
-            return result;
           }
-          const message = (error as Error).message;
-          workerLog(ctx, `[acquire] job=${job.id} book=${book.id} media=${media} snatch_error=${JSON.stringify(message)}`);
-          result.snatchError = `${media}: ${message}`;
-          return result;
-        }
-        if (!exhausted || !allowed()) return result;
-        batch.rejected(decision.selections.length);
-      }
-      return result;
+          const failed = group.results.find(rejectedSnatch);
+          if (failed) {
+            const {key,hash} = editionIdentity(parts);
+            return new RejectedRelease(failed.conflict ? "coverage" : "blocked",key,hash ?? (parts.length === 1 ? failed.release.info_hash : undefined));
+          }
+          return {assertAssigned};
+        };
+        const selection = prepared({
+          items: [{ media, id: book.id }], assertActive: ctx.assertOperationActive ?? (() => ctx.execution?.assertActive()),
+          discovery: {
+            first: first + (plan?.approved?.position ?? 0), end: first + decision.selections.length,
+            attempt: (position: number) => position - first,
+          },
+          recovery: {
+            transaction: decide => ctx.repo.transaction(() => delegated() ? "done" : decide()),
+            substitution,
+            coordinator(r) {
+              const current = progress?.read(media);
+              const approval = current && current !== "queued" ? current.approved : undefined;
+              // A writer inherited from an earlier request won't appear in
+              // this job's submitted list, but still shares its recovery.
+              if (current && current !== "queued" && approval?.remainingChoices) {
+                const parts = current.decision.selections[approval.position]!.parts;
+                if (parts.length > 1 && editionIdentity(parts).key === r.key)
+                  return ctx.repo.recoveries.forRanking(approval.remainingChoices).reservation;
+              }
+            },
+            record: (r,action) => rejected.record(r,action),
+          },
+          select: selectGroup, attach,
+          handoff({assertAssigned}) {
+            ctx.repo.transaction(() => {
+              assertAssigned();
+              progress?.save(media,"queued");
+            });
+            result.snatchSucceeded = true;
+          },
+          exhausted: async () => { exhausted = true; return "done" as const; },
+        });
+        return { selection, count:decision.selections.length, exhausted:() => exhausted && allowed(),
+          async failed(error) {
+            if (isExecutionInterruption(error)) throw error;
+            if (error instanceof DemandEnded) {
+              await reconcile();
+              return;
+            }
+            const message = (error as Error).message;
+            workerLog(ctx, `[acquire] job=${job.id} book=${book.id} media=${media} snatch_error=${JSON.stringify(message)}`);
+            result.snatchError = `${media}: ${message}`;
+          },
+        };
+      });
     });
-  // Do not release the lease while a sibling can still write.
-  const results = await Promise.allSettled(pending.map(program => drive(program)));
-  results.forEach((result, i) => {
-    if (result.status === "rejected") progress?.failed(mediaList[i]!, result.reason);
+  return independent(pending, async results => {
+    results.forEach((result, i) => {
+      if (result.status === "rejected") progress?.failed(mediaList[i]!, result.reason);
+    });
+    const mediaResults = results.map(result => {
+      if (result.status === "rejected") throw result.reason;
+      return result.value;
+    });
+
+    const snatchErrors = mediaResults.flatMap((result) => (result.snatchError ? [result.snatchError] : []));
+    const noResultReasons = mediaResults.flatMap((result) => (result.noResultReason ? [result.noResultReason] : []));
+    const snatchSucceeded = mediaResults.some((result) => result.snatchSucceeded);
+
+    if (snatchErrors.length > 0) {
+      const prefix = snatchSucceeded ? "Auto-acquire partially failed" : "Auto-acquire failed";
+      throw new Error(`${prefix} for book ${book.id}; ${snatchErrors.join(" | ")}`);
+    }
+
+    if (skipped.size || held.size) {
+      // Only withdrawn requests can rejoin. A manual choice supersedes this operation.
+      progress?.withdrawn([...skipped], !snatchSucceeded && mediaList.every(m => skipped.has(m) || held.has(m)));
+      return "done" as const;
+    }
+    if (!snatchSucceeded && payload.requireResult === true) {
+      const detail = noResultReasons.length > 0 ? noResultReasons.join(" | ") : "no candidate selected";
+      throw new Error(`Auto-acquire found no usable release for book ${book.id}; ${detail}`);
+    }
+    if (audioEdition && !snatchSucceeded) await durableStep(ctx, "audio:edition:no-match", () =>
+      ctx.repo.transaction(() => markAudioEditionNoMatch(ctx.repo, job.id)));
+
+    return "done" as const;
   });
-  const mediaResults = results.map(result => {
-    if (result.status === "rejected") throw result.reason;
-    return result.value;
-  });
-
-  const snatchErrors = mediaResults.flatMap((result) => (result.snatchError ? [result.snatchError] : []));
-  const noResultReasons = mediaResults.flatMap((result) => (result.noResultReason ? [result.noResultReason] : []));
-  const snatchSucceeded = mediaResults.some((result) => result.snatchSucceeded);
-
-  if (snatchErrors.length > 0) {
-    const prefix = snatchSucceeded ? "Auto-acquire partially failed" : "Auto-acquire failed";
-    throw new Error(`${prefix} for book ${book.id}; ${snatchErrors.join(" | ")}`);
-  }
-
-  if (skipped.size || held.size) {
-    // Only withdrawn requests can rejoin. A manual choice supersedes this operation.
-    progress?.withdrawn([...skipped], !snatchSucceeded && mediaList.every(m => skipped.has(m) || held.has(m)));
-    return "done";
-  }
-  if (!snatchSucceeded && payload.requireResult === true) {
-    const detail = noResultReasons.length > 0 ? noResultReasons.join(" | ") : "no candidate selected";
-    throw new Error(`Auto-acquire found no usable release for book ${book.id}; ${detail}`);
-  }
-  if (audioEdition && !snatchSucceeded) await durableStep(ctx, "audio:edition:no-match", () =>
-    ctx.repo.transaction(() => markAudioEditionNoMatch(ctx.repo, job.id)));
-
-  return "done";
 }

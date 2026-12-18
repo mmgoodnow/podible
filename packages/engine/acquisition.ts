@@ -1,5 +1,5 @@
 import { itemKey, type LibraryItemRef } from "./item";
-import { searchWindow, type CandidateHistory, type Discovery } from "./choices";
+import { reviewSequence, searchWindow, type CandidateHistory, type Discovery } from "./choices";
 import type { recoveryReservation } from "./parts";
 
 // These are in-memory transitions, not new journal entries. An exception (including
@@ -182,7 +182,11 @@ export async function drive<T>(program: Program<T>, observe?: (stage:Stage) => v
 }
 
 export function resume<D,S,I,V>(entry:Exclude<Entry<never,D,S,I,V>,{stage:"register"}>) {
-  return execute<never,D,S,I,V>(entry);
+  return { [unit]: async function* (): Program {
+    if ((yield* execute<never,D,S,I,V>(entry)) === "retry")
+      throw new Error("A delegated writer cannot select a replacement");
+    return "done";
+  }};
 }
 
 export function advance<R,D,S,I,V>(entry:Entry<R,D,S,I,V>) {
@@ -257,21 +261,77 @@ async function* execute<R,D,S,I,V>(entry:Phase<R,D,S,I,V>): Program<"done" | "re
 }
 
 export function acquire<A,R,D,S,I,V>(adapter: MediaAdapter<A,R,D,S,I,V>) {
-  return drive(fulfill(async () => ({adapter})));
+  return drive(fulfill(async () => prepared(adapter)));
 }
 
-export function prepared<A,R,D,S,I,V,T = never>(adapter: MediaAdapter<A,R,D,S,I,V>, finish?: () => T) {
-  return { adapter, finish };
+// Only the engine constructs executable units. Independent units can run in
+// parallel, while a release covering many items still has one ordered writer.
+const unit = Symbol("unit");
+type Unit<T> = { [unit](): Program<T> };
+
+export function prepared<A,R,D,S,I,V,T = never>(adapter: MediaAdapter<A,R,D,S,I,V>, finish?: () => T): Unit<T | "done"> {
+  return { [unit]: async function* () {
+    yield* candidates(adapter);
+    return finish ? finish() : "done" as const;
+  }};
 }
 
-export async function* fulfill<A,R,D,S,I,V,T = never,U = never>(
-  load: () => Promise<{adapter: MediaAdapter<A,R,D,S,I,V>; finish?: () => T} | {result:U} | null>,
-): Program<T | U | "done"> {
-  const input = await load();
-  if (!input) return "done";
-  if ("result" in input) return input.result;
-  const {adapter,finish} = input;
-  const completed = () => finish ? finish() : "done" as const;
+type Review<R> = { ranking: R | undefined; backup: boolean; position: number };
+
+export function rankedUnit<R,T>(input: Parameters<typeof reviewSequence<R>>[0], result:T,
+  review:(batch: Review<R>) => Promise<{
+      selection: Unit<"done">; count: number; failed(error:unknown):Promise<void>;
+      exhausted(): boolean;
+    } | null>): Unit<T> {
+  return { [unit]: async function* () {
+    for (const batch of reviewSequence(input)) {
+      const page = await review(batch);
+      if (!page) break;
+      try {
+        yield* page.selection[unit]();
+      } catch (error) {
+        await page.failed(error);
+        break;
+      }
+      if (!page.exhausted()) break;
+      batch.rejected(page.count);
+    }
+    return result;
+  }};
+}
+
+export function independent<T,U>(
+  children: readonly (() => Promise<Unit<T> | {result:T}>)[],
+  settle: (results: PromiseSettledResult<T>[]) => Promise<U>,
+): Unit<U> {
+  return { [unit]: async function* () {
+    if (!children.length) throw new Error("Empty acquisition group");
+    // Never release a lease while another child is still writing.
+    const results = await Promise.allSettled(children.map(async load => {
+      const child = await load();
+      return "result" in child ? child.result : drive(child[unit]());
+    }));
+    return settle(results);
+  }};
+}
+
+export async function* fulfill<T,U = never,V = never,E = never>(
+  load: () => Promise<Unit<T> | {result:U} | null>,
+  complete?: () => V, failed?: (error:unknown) => E,
+): Program<T | U | V | E | "done"> {
+  try {
+    const input = await load();
+    if (!input) return complete ? complete() : "done";
+    if ("result" in input) return input.result;
+    const result = yield* input[unit]();
+    return complete ? complete() : result;
+  } catch (error) {
+    if (failed) return failed(error);
+    throw error;
+  }
+}
+
+async function* candidates<A,R,D,S,I,V>(adapter:MediaAdapter<A,R,D,S,I,V>): Program {
   checkScope(adapter);
   const substitution = adapter.recovery?.substitution ?? "allowed";
   const {checkpoints} = adapter;
@@ -285,14 +345,14 @@ export async function* fulfill<A,R,D,S,I,V,T = never,U = never>(
     if (staged !== undefined) {
       if (registration) throw new Error("Publication conflicts with a pending registration");
       yield* execute({stage:"publish",ports:adapter,version:staged});
-      return completed();
+      return "done";
     }
     if (!saved && adapter.reusableVersion) {
       const reusable = await adapter.reusableVersion();
       adapter.assertActive();
       if (reusable !== undefined) {
         yield* execute({stage:"publish",ports:adapter,version:reusable});
-        return completed();
+        return "done";
       }
     }
   }
@@ -330,7 +390,7 @@ export async function* fulfill<A,R,D,S,I,V,T = never,U = never>(
     } else {
       throw new Error("Missing acquisition checkpoint");
     }
-    if (outcome === "done") return completed();
+    if (outcome === "done") return "done";
   }
   adapter.assertActive();
   const queue = attempts.slice(start);
@@ -342,15 +402,15 @@ export async function* fulfill<A,R,D,S,I,V,T = never,U = never>(
     const release = await adapter.select(queue[position]!, {
       insertRetained: (...entries) => { queue.splice(position + 1, 0, ...entries); },
     });
-    if (release === "done") return completed();
+    if (release === "done") return "done";
     if (release === "retry") continue;
     if (release instanceof RejectedRelease) {
-      if (await recover(adapter,release) === "done") return completed();
+      if (await recover(adapter,release) === "done") return "done";
       continue;
     }
-    if ((yield* execute({stage:"register",ports:adapter,release})) === "done") return completed();
+    if ((yield* execute({stage:"register",ports:adapter,release})) === "done") return "done";
   }
   adapter.assertActive();
   await adapter.exhausted();
-  return completed();
+  return "done";
 }

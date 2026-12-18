@@ -1,18 +1,20 @@
 import { operationFailure } from "../job-outcome";
+import type { Transition } from "../db/operations";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { MediaType, ReleaseRow } from "../app-types";
 import { IndexerSearchError } from "../media/indexer-errors";
 import { bookQualityAssessmentSchema } from "../library/quality";
 import { registrationCacheRef } from "../db/registration-cache";
-import { planBook } from "./acquire";
+import { fulfill } from "@podible/engine/acquisition";
+import { bookInputs } from "./acquire";
 import { readBookChoices, restoreBookRanking, saveBookRanking } from "./book-selection";
 import { reviewedBooks } from "../media/book-ranking";
 import { rankingId } from "../media/ranking";
 import { requestedForJob } from "./book-demand";
 import { registrationOnly, retainedRegistration } from "../library/book-releases";
 import type { AcquisitionAdapter } from "./acquisition-operation";
-import { bookDownloadAction, DownloadNotWanted, initialDownloadProgress, planDownload } from "./downloads";
+import { bookDownloadAction, DownloadNotWanted, initialDownloadProgress, downloadInputs } from "./downloads";
 import { bookTransfer, bookGroupReader, type BookTorrentBinding } from "../media/book-torrents";
 import { groupObservation } from "./transfer-group";
 import { inspectionProgress } from "./transfer-wait";
@@ -95,7 +97,7 @@ export const bookAcquisition: AcquisitionAdapter = {
     delete state[media];
     return pins.length > 1 ? {...check,remaining:z.json().parse(state)} : check;
   },
-  async *plan({ctx,claim,job,active}, waitsFor) {
+  plan({ctx,claim,job,active}, waitsFor) {
     const {repo} = ctx;
     const state = selection.parse(claim.state_json ? JSON.parse(claim.state_json) : { v: 1, book: job.book_id });
     if (state.book !== job.book_id || state.book !== JSON.parse(job.payload_json!).bookId)
@@ -133,8 +135,7 @@ export const bookAcquisition: AcquisitionAdapter = {
         });
       },
     };
-    try {
-      yield* planBook(ctx, job, progress);
+    return fulfill(() => bookInputs(ctx,job,progress), () => {
       for (const media of ["audio","ebook"] as const) {
         const plan = state[media];
         if (plan && plan !== "queued" && plan.adding) throw new Error("Unsettled book registration");
@@ -147,11 +148,11 @@ export const bookAcquisition: AcquisitionAdapter = {
         if (cancelled) return { to:"cancelled" };
         return { to:"done" };
       };
-    } catch (error) {
+    }, error => {
       if (!(error instanceof IndexerSearchError) || error.retryAfterMs === null) throw error;
       state.waiting = [...waits.keys()];
       return waitsFor.deferProvider(Math.max(1000,error.retryAfterMs,...waits.values()),z.json().parse(state));
-    }
+    });
   },
 };
 
@@ -213,7 +214,7 @@ function observeEdition({ctx,job,claim,active}:Parameters<AcquisitionAdapter["pl
 export const bookDownload: AcquisitionAdapter = {
   failure: (ctx,claim,error) => operationFailure(error,
     ctx.repo.operations.get(claim.id)?.stage === "inspect" ? "import-failed" : "book-transfer-failed"),
-  async *plan(scope, {transferWait}) {
+  plan(scope, {transferWait}) {
     const {ctx,claim,job,active} = scope;
     const {repo} = ctx;
     const release = job.release_id && repo.bookReleases.get(job.release_id);
@@ -234,9 +235,8 @@ export const bookDownload: AcquisitionAdapter = {
     // Old receipts did not say whether this was a managed or legacy transfer.
     if (progress.resume?.v === 2 && !committed()) assertBinding(progress.resume.binding);
     const action = () => bookDownloadAction(repo,job,release);
-    try {
-      let cancelled = false;
-      yield* planDownload({...ctx,transferWait},job,{
+    let cancelled = false;
+    return fulfill(() => downloadInputs({...ctx,transferWait},job,{
         inspecting,
         observe: inspecting || committed() ? undefined : observeEdition(scope,release),
         inspect(observed) {
@@ -245,11 +245,9 @@ export const bookDownload: AcquisitionAdapter = {
           progress.save(inspectionReceipt(release,binding));
         },
         cancelled() { cancelled = true; },
-      });
-      return cancelled ? "cancelled-by-recovery" : "done";
-    } catch (error) {
+      }), () => cancelled ? "cancelled-by-recovery" as const : "done" as const, error => {
       if (!(error instanceof DownloadNotWanted)) throw error;
-      return () => {
+      return (): Transition => {
         const decision = action();
         // Inspection can have been checkpointed in this very turn. Never
         // rewind to observation if a reader returned or authority is unclear.
@@ -269,6 +267,6 @@ export const bookDownload: AcquisitionAdapter = {
         repo.bookReleases.setStatus(release.id,"failed",registrationOnly);
         return { to:"cancelled" };
       };
-    }
+    });
   },
 };

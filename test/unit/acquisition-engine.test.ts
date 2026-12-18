@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { discover, reviewSequence } from "@podible/engine/choices";
-import { acquire, advance, drive, fulfill, ReconciledRejection, RejectedRelease, type Alternatives } from "@podible/engine/acquisition";
+import { acquire, advance, drive, fulfill, independent, prepared, ReconciledRejection, RejectedRelease, type Alternatives } from "@podible/engine/acquisition";
 import { acquisitionRoot, formatJobs, libraryFormats, managedRoots, type LibraryFormat } from "../../src/media/formats";
 import { isMachineJob } from "../../src/job-types";
 import { managedPaths } from "../../src/media/managed-storage";
@@ -60,6 +60,21 @@ function example(media: LibraryFormat, events: string[]) {
   };
 }
 
+test("a failed sibling cannot end the lease before an independent publication finishes", async () => {
+  const events: string[] = [];
+  const failed = new Error("recording unavailable");
+  const job = independent([
+    async () => { throw failed; },
+    async () => prepared(example("ebook",events)),
+  ], async results => {
+    expect(results).toEqual([{status:"rejected",reason:failed},{status:"fulfilled",value:"done"}]);
+    events.push("settled");
+    return "done" as const;
+  });
+  await drive(fulfill(async () => job));
+  expect(events).toEqual(["select1","attach1","download1","inspect1","claim1","publish1","settled"]);
+});
+
 for (const media of libraryFormats) {
   test(media + ": only a successful inspection can advance to a version", async () => {
     expect(isMachineJob(formatJobs[media].acquire)).toBe(true);
@@ -68,13 +83,13 @@ for (const media of libraryFormats) {
     const events: string[] = [];
     const adapter = example(media, events);
     const stages: string[] = [];
-    await drive(fulfill(async () => ({adapter:{
+    await drive(fulfill(async () => prepared({
       ...adapter,
       async inspect(input: {id:number}) {
         const inspected = await adapter.inspect(input);
         return input.id === 1 ? new RejectedRelease("invalid-files", "first") : inspected;
       },
-    }})), stage => stages.push(stage));
+    })), stage => stages.push(stage));
     expect(stages).toEqual([
       "select", "register", "observe", "inspect",
       "select", "register", "observe", "inspect", "claim", "publish",
