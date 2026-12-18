@@ -36,6 +36,7 @@ function seasons(ctx: WorkerContext): PressureSource {
         assertWorkerActive(ctx);
         plans.push({
           key: `tv:${scope.targetId}:${scope.seasonNumber}`, eligible: audit.eligible,
+          items: audit.membership.episodeIds.map(id=>`tv:${scope.targetId}:${id}`),
           requests: requesterCount(repo.tv.episodeClaims(scope.targetId, audit.membership.episodeIds)),
           reclaimableBytes: audit.planReclaimableBytes, history: audit.watch.episodes,
           async commit(stillNeeded: PressureGuard) {
@@ -89,5 +90,5 @@ export async function runLibraryPressure(ctx: WorkerContext, job:number, movies:
   await relievePressure([seasons(ctx), films(ctx, movies, removeMovie), books(ctx,job,movies)], settings.retention.minimumFreeBytes, () => {
     assertWorkerActive(ctx);
     return JSON.stringify(ctx.repo.readSettings()) === snapshot;
-  },device => ctx.repo.retention.unfinishedOn(device));
+  },device => ctx.repo.retention.unfinishedOn(device), () => ctx.repo.transferMetrics.pressureEvidence());
 }

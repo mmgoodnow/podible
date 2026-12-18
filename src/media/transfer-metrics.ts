@@ -12,6 +12,8 @@ import { crossSeedOrigin, crossSeedOrigins, type CrossSeedReceipt } from "./cros
 
 export type MetricContent = { media: "audio" | "ebook" | "movie" | "tv"; targetId: number; title: string; href: string };
 export type MetricRecord = {
+  device?: string;
+  swarm?: {copies:number;waiting:number};
   id: number; observedAt: string; verified: boolean; state: string; sizeBytes: number | null; bytesDone: number | null;
   uploadedEver: number | null; downloadedEver: number | null; uploadedBytes: number | null; downloadedBytes: number | null;
   uploadBytesPerSecond: number | null; downloadBytesPerSecond: number | null; seedSeconds: number | null;
@@ -225,10 +227,7 @@ export class TransferMetricsRepo {
         WHERE n.scheme='tvdb:aired' AND n.season IS NOT NULL)) AS seasons,
       (SELECT count(DISTINCT episode_id) FROM published_episodes) AS episodes`).get() as Record<string, number>;
   }
-  status(input: { hours?: 24 | 168 | 720 | 2160 } = {}, now = Date.now()): TransferMetricsStatus {
-    const { hours } = transferMetricsStatusParamsSchema.parse(input);
-    const saved = this.db.query("SELECT value_json FROM app_state WHERE key='transfer-metrics:collection'").get() as { value_json: string } | null;
-    const collection = saved ? JSON.parse(saved.value_json) as { at: string; since: string; unavailableReason: string | null } : null;
+  private samples(now:number) {
     const { records, registrations } = this.sources;
     const all = (this.db.query(`SELECT r.snapshot_json,t.id AS live_id,r.binding_digest,t.client_id,t.native_id,t.location_json,t.ownership_tag,
       t.root_path,t.root_token,t.offer_key,b.book_id,b.release_ids FROM transfer_metric_records r LEFT JOIN ${records} t ON t.id=r.torrent_id AND ${liveTorrent}
@@ -238,6 +237,34 @@ export class TransferMetricsRepo {
         location_json: row.location_json, ownership_tag: row.ownership_tag, root_path: row.root_path, root_token: row.root_token,
         offer_key: row.offer_key, book_id: row.book_id, release_ids: row.release_ids }) }));
     const fresh = current.filter(({ record, matches }) => matches && record.verified && now >= Date.parse(record.observedAt) && now - Date.parse(record.observedAt) <= 180_000).map(row => row.record);
+    return {all,current,fresh};
+  }
+
+  pressureEvidence(now=Date.now()) {
+    const {fresh} = this.samples(now);
+    const samples = new Map(fresh.map(row=>[row.id,row]));
+    const copies = new Map<string,number>();
+    const bindings = this.db.query(`SELECT p.item_id,k.id FROM lifecycle_publications p
+      JOIN lifecycle_version_transfers v USING(version_id)
+      LEFT JOIN torrent_keys k ON k.transfer_id=v.transfer_id WHERE p.status='active'`)
+      .all() as {item_id:string;id:number|null}[];
+    for (const {item_id,id} of bindings) {
+      const sample = id === null ? undefined : samples.get(id);
+      const count = sample?.complete ? sample.swarm?.copies : undefined;
+      copies.set(item_id, Math.min(copies.get(item_id) ?? Infinity,count ?? 0));
+    }
+    const downloads = fresh.flatMap(row=>row.device && row.swarm?.waiting && !row.complete &&
+      !row.crossSeed && ["downloading","download-queued"].includes(row.state) &&
+      row.sizeBytes !== null && row.bytesDone !== null && row.sizeBytes>row.bytesDone
+      ? [{device:row.device,remaining:row.sizeBytes-row.bytesDone,waiting:row.swarm.waiting}] : []);
+    return {copies,downloads};
+  }
+
+  status(input: { hours?: 24 | 168 | 720 | 2160 } = {}, now = Date.now()): TransferMetricsStatus {
+    const { hours } = transferMetricsStatusParamsSchema.parse(input);
+    const saved = this.db.query("SELECT value_json FROM app_state WHERE key='transfer-metrics:collection'").get() as { value_json: string } | null;
+    const collection = saved ? JSON.parse(saved.value_json) as { at: string; since: string; unavailableReason: string | null } : null;
+    const {all,current,fresh} = this.samples(now);
     const total = this.inventoryCount(), stale = !collection || !!collection.unavailableReason || fresh.length !== total || now - Date.parse(collection.at) > 180_000;
     const completeSample = !stale;
     const seeding = fresh.filter(row => row.state === "seeding" && row.complete);

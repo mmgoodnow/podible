@@ -45,6 +45,9 @@ export function requestGraceEnd(dates: readonly (string | null)[]) {
 
 export type RemovalOption = {
   key: string;
+  items?: readonly string[];
+  supply?: number;
+  opportunity?: number;
   device: string;
   eligible: boolean;
   requests: number;
@@ -74,6 +77,8 @@ export function rankForRemoval<T extends RemovalOption>(options: readonly T[]) {
   return options.map(option => ({ option, rank: removalPriority(option) })).sort((a, b) => {
     if (!a.rank || !b.rank) return Number(!!b.rank) - Number(!!a.rank);
     return a.rank.requests - b.rank.requests || a.rank.plays - b.rank.plays ||
+      (b.option.supply ?? 0) - (a.option.supply ?? 0) ||
+      (b.option.opportunity ?? 0) - (a.option.opportunity ?? 0) ||
       a.rank.latest - b.rank.latest || b.rank.bytes - a.rank.bytes || a.option.key.localeCompare(b.option.key);
   });
 }
@@ -98,7 +103,10 @@ export type PressureSource = {
 /** A source opts into removal only when it can audit and retire a complete
  * set. All sources sharing a volume share one budget, including pending work. */
 export async function relievePressure(sources: readonly PressureSource[], reserve: number, current: () => boolean,
-  pending:(device:string)=>boolean) {
+  pending:(device:string)=>boolean, evidence?: () => {
+    copies: ReadonlyMap<string,number>;
+    downloads: readonly {device:string; remaining:number; waiting:number}[];
+  }) {
   if (!Number.isSafeInteger(reserve) || reserve <= 0) return;
   const options: (AuditedRemoval & { device: string; source: PressureSource })[] = [];
   const available = new Map<string, number>();
@@ -118,6 +126,19 @@ export async function relievePressure(sources: readonly PressureSource[], reserv
   }
   // A maintenance turn owns one removal, even when several volumes are
   // low. Re-audit after its effects instead of spending a stale estimate.
+  if (options.length && evidence) {
+    const {copies, downloads} = evidence();
+    for (const option of options) {
+      const items = option.items?.length ? option.items : [option.key];
+      // Protect the hardest member to replace. No scrape is not proof of supply.
+      option.supply = items.reduce((min,item)=>Math.min(min,copies.get(item) ?? 0),Infinity);
+      const budget = available.get(option.device)! + (option.reclaimableBytes ?? 0) - reserve;
+      // Count the best single swarm we could join, not many downloads
+      // each spending the same bytes. This never authorizes a download.
+      option.opportunity = downloads.reduce((best,d)=>d.device === option.device && d.remaining <= budget
+        ? Math.max(best,d.waiting) : best,0);
+    }
+  }
   for (const [device] of [...available].sort((a,b) => a[1]-b[1] || a[0].localeCompare(b[0]))) {
     const winner = chooseRemoval(device, options);
     if (!winner) continue;

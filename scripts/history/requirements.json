@@ -605,12 +605,14 @@
     "id": "R04",
     "title": "Rank across media types",
     "requirement": "All media types participate in automatic cleanup. Each reports use, such as a watch or book download. When space is tight, one collector compares eligible items on the same device by distinct requesters, frequency and recency of use, bytes actually freed, difficulty of replacing the copy and what else we could seed with that space. Keep request history after removal. Only an explicit new request brings the item back.",
-    "remaining": "Rank books, movies and episodes together by use, demand, scarcity, freed bytes and seeding opportunity.",
+    "remaining": "",
     "checks": [
       "integration/shared-demand-movies.test.ts#movie eviction and repeat request change shared presence without changing membership",
       "integration/tv-retention-pressure.test.ts#TV pressure scans bounded whole targets, ranks low plays/old watch, and rechecks space before queueing"
     ],
-    "proof": ["acceptance/pressure.test.ts#pressure compares a book and a watched movie without dropping requests or seed files"]
+    "proof": ["acceptance/pressure.test.ts#pressure compares a book and a watched movie without dropping requests or seed files",
+      "acceptance/ranking.test.ts#one collector protects a scarce season and a book before an abundant movie",
+      "acceptance/ranking.test.ts#a waiting swarm favors a larger removal only if it can finish above reserve"]
   },
   {
     "id": "R05",

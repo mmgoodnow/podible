@@ -42,9 +42,24 @@ export function sanitizedMetricTrackers(raw: unknown, now: number): MetricRecord
   }
   return [...trackers].map(([host, state]) => ({ host, state }));
 }
+function swarm(raw:unknown, now:number, complete:boolean) {
+  if (!Array.isArray(raw) || raw.length>100) return;
+  let copies = -1, waiting = 0;
+  for (const entry of raw) {
+    if (entry?.lastScrapeSucceeded !== true || !count.safeParse(entry.lastScrapeTime).success ||
+        !count.safeParse(entry.seederCount).success || !count.safeParse(entry.leecherCount).success) continue;
+    const age = now-entry.lastScrapeTime*1000;
+    if (age<0 || age>3600_000) continue;
+    copies = Math.max(copies,entry.seederCount);
+    waiting = Math.max(waiting,entry.leecherCount);
+  }
+  // A scrape may include us. Don't add overlapping tracker populations.
+  if (copies>=0) return {copies:Math.max(0,copies-Number(complete)),waiting:Math.max(0,waiting-Number(!complete))};
+}
 async function directory(value: string) {
   const stat = await fs.lstat(value);
   if (!stat.isDirectory() || stat.isSymbolicLink() || await fs.realpath(value) !== value) throw new Error("Unverified torrent directory");
+  return String(stat.dev);
 }
 async function ownedDirectory(repo: BooksRepo, record: MetricInventory, clientId: string, actual: z.infer<typeof rowSchema>) {
   if (record.client_id !== clientId || actual.hashString.toLowerCase() !== record.native_id || !/^[a-f0-9]{40}$/.test(record.native_id))
@@ -59,7 +74,7 @@ async function ownedDirectory(repo: BooksRepo, record: MetricInventory, clientId
   const { downloadRoot: managed } = await storagePaths(settings, location.rootId);
   const expected = path.join(managed, location.relativePath);
   if (actual.downloadDir !== expected) throw new Error("Torrent layout mismatch");
-  await directory(managed); await directory(expected);
+  await directory(managed); const device = await directory(expected);
   if (record.book_id !== null) {
     const binding = stewardshipBinding(repo, "books", { ...record, info_hash: record.native_id, backend: "transmission",
       root_id: location.rootId, relative_path: location.relativePath }, clientId);
@@ -72,6 +87,7 @@ async function ownedDirectory(repo: BooksRepo, record: MetricInventory, clientId
     const ownedRoot = await captureReuseRoot({ rootPath: path.join(managed, "reuse"), markerName: ".podible-reuse-root.json", ownerId: clientId });
     if (!expected.startsWith(ownedRoot.path + path.sep)) throw new Error("Book reuse escaped its root");
   }
+  return device;
 }
 
 /** Bounded batches of every registered identity, independent of domain acquisition tables. No controls. */
@@ -114,10 +130,11 @@ export async function collectTransferMetrics(repo: BooksRepo, adapters: Transfer
         const matches = rows.filter(row => row.hashString.toLowerCase() === record.native_id);
         if (!connection || matches.length !== 1) throw new Error("Missing exact owned telemetry");
         const row = matches[0]!;
-        await ownedDirectory(repo, record, connection.clientId, row);
+        const device = await ownedDirectory(repo, record, connection.clientId, row);
         const complete = row.totalSize !== null && row.haveValid === row.totalSize && row.haveUnchecked === 0 && row.error !== 3;
         const trackers = sanitizedMetricTrackers(row.trackerStats, now);
         metric = { ...metric, verified: true, state: ["paused", "checking", "checking", "download-queued", "downloading", "seed-queued", "seeding"][row.status]!,
+          device, swarm: row.error === 0 ? swarm(row.trackerStats,now,complete) : undefined,
           complete, sizeBytes: row.totalSize, bytesDone: row.haveValid, uploadBytesPerSecond: row.rateUpload, downloadBytesPerSecond: row.rateDownload,
           uploadedBytes: advanceTransferCounter(previous?.uploadedEver ?? null, previous?.uploadedBytes ?? null, row.uploadedEver),
           downloadedBytes: advanceTransferCounter(previous?.downloadedEver ?? null, previous?.downloadedBytes ?? null, row.downloadedEver),
