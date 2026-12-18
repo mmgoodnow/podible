@@ -57,6 +57,32 @@ hr { border:none; border-top:1px solid #e4e8e6; margin:23px 0 16px }
 .bar { height:5px; background:#eaf0ee; border-radius:3px }
 .bar div { height:100%; background:#21847f; border-radius:3px }
 footer { text-align:center }
+#arch-link { color:#14665d; font-weight:600 }
+#architecture h3 { margin:18px 0 0 }
+#architecture details { font-size:13px; cursor:pointer; margin-top:16px }
+#revision { overflow-wrap:anywhere; min-height:44px }
+#trends { display:grid; grid-template-columns:repeat(3,1fr); gap:8px }
+#trends button { text-align:left; background:#f2f6f4; min-width:0; padding:10px }
+#trends button[aria-pressed=true], #matrix button[aria-pressed=true] { outline:2px solid #165a53; color:#165a53 }
+#trends strong { display:block; font:24px Georgia,serif; margin:6px 0 }
+#trends svg { display:block; width:100%; height:52px; margin-top:10px }
+#revision-range { width:100%; margin:14px 0 2px; accent-color:#14766b }
+#arch-body { display:grid; grid-template-columns:1.15fr 1fr; gap:22px; font-size:13px }
+#arch-body>div { min-width:0 }
+#matrix { display:grid; grid-template-columns:54px repeat(8,1fr); gap:3px; align-items:center }
+#matrix span { font-size:11px; color:#496164; font-weight:600 }
+#matrix button { height:30px; padding:0; font-size:12px; color:#173e40; border-radius:3px }
+#matrix button:hover { outline:1px solid #204b4a }
+#arch-list { max-height:300px; overflow:auto }
+#arch-list code { display:block; border-bottom:1px solid #edf1ef; padding:6px 0; overflow-wrap:anywhere }
+@media(max-width:1000px){ #arch-body { display:block } }
+@media(max-width:550px){
+ #matrix {grid-template-columns:48px repeat(8,1fr)}
+ #matrix span:not(:nth-child(9n + 1)) { writing-mode:vertical-rl }
+ #matrix button { font-size:10px }
+ #trends button { padding:6px; font-size:11px }
+ #trends strong { font-size:19px }
+}
 @media(max-width:900px) { .grid {display:block} }
 @media(max-width:620px) {
  #scope { width:100%; display:grid; grid-template-columns:1fr 1fr }
@@ -76,10 +102,29 @@ footer { text-align:center }
       <path d="M6 25V22H14V18H21V14H26V25" fill="#6fc8bb"/>
     </svg>
     <h1>Podible <span>/ History</span></h1>
+    <a href="#architecture" id="arch-link">Architecture</a>
   </div>
   <div class="row"><code id="meta"></code><div id="status" role="status">Connecting</div></div>
 </header>
 <main hidden>
+  <section id="architecture" hidden>
+    <div class="title"><h2>Backend architecture</h2>
+      <div class="row"><button id="earlier">Previous</button><button id="later">Next</button><button id="latest">Latest</button></div>
+    </div>
+    <p id="revision"></p>
+    <div id="trends"></div>
+    <input id="revision-range" type="range" min="0" aria-label="Select main commit">
+    <div class="row"><code id="first-date"></code><code id="position"></code><code id="last-date"></code></div>
+    <div id="arch-body">
+      <div><h3>Imports by area</h3><p>Rows import columns. Select a count to see the files.</p><div id="matrix"></div></div>
+      <div><h3 id="group-title"></h3><p id="group-info"></p><div id="arch-list"></div></div>
+    </div>
+    <details><summary>What counts?</summary>
+      <p>One step per first-parent commit since Dec 1. Code uses cloc for src and packages, excluding tests, web and tooling. The 55,000 line goal is a planning target, not a quality score.</p>
+      <p>Links count distinct pairs of files in different areas connected by static imports or re-exports found by Bun. Type-only imports, dynamic imports and external dependencies are excluded. A cycle means a path back to the same file through at least one other file. Amber cells show areas importing each other, not necessarily file cycles.</p>
+      <p>Books = src/library. Database includes db and repo. Core = workspace packages. App = remaining backend. Moving files can change these counts without changing behavior.</p>
+    </details>
+  </section>
   <nav id="scope" aria-label="Code selection">
     <button data-scope="split" aria-pressed="true">App vs tests</button>
     <button data-scope="app" aria-pressed="false">App only</button>

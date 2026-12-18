@@ -11,6 +11,7 @@
 import argparse
 import io
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -78,6 +79,18 @@ def analyze(sha):
     reader = ProtobufReader()
     reader.read(io.BytesIO(run(7, "--burndown-files")))
     report["files"] = file_burndown(report["days"], reader.get_files_burndown())
+    # launchd starts with the system PATH, without Bun or Homebrew.
+    env = os.environ.copy()
+    env["PATH"] = os.pathsep.join([env.get("PATH", os.defpath),
+                                  str(Path.home() / ".bun/bin"), "/opt/homebrew/bin", "/usr/local/bin"])
+    try:
+        report["architecture"] = json.loads(subprocess.check_output(
+            ["bun", str(HERE / "architecture.cjs"), sha, str(TOOLS / "imports-v1.json")],
+            timeout=120, env=env,
+        ))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        # An optional cloc installation should not break the original charts.
+        traceback.print_exc()
     return report
 
 

@@ -332,6 +332,7 @@ function chooseFile() {
   if (path) scope = match ? "file" : "split";
 }
 window.onhashchange = () => {
+  if (location.hash === "#architecture") return;
   if (!report) return;
   if (!location.hash) scope = "split";
   chooseFile();
@@ -341,6 +342,125 @@ window.onhashchange = () => {
 $("#releases").onchange = timeline;
 window.onresize = () => { if (report) render(); };
 
+function renderArchitecture(report) {
+  if (!report) {
+    $("#architecture").hidden = true;
+    $("#arch-link").hidden = true;
+    return;
+  }
+  $("#arch-link").hidden = false;
+  $("#architecture").hidden = false;
+  const { names, links, data } = report;
+  const slider = $("#revision-range");
+  const saved = data.findIndex(d => d.commit[0] === slider.dataset.pinned);
+  slider.max = data.length - 1;
+  slider.value = saved < 0 ? slider.max : saved;
+  const edges = new Set(), cycles = new Set();
+  for (const d of data) {
+    d.added.forEach(k => edges.add(k));
+    d.gone.forEach(k => edges.delete(k));
+    d.entered.forEach(k => cycles.add(k));
+    d.left.forEach(k => cycles.delete(k));
+    d.metrics = [d.loc.reduce((a,b) => a+b), edges.size, cycles.size];
+  }
+  const labels = ["Backend lines", "Cross-area links", "Files in cycles"];
+  const plots = labels.map((_, k) => {
+    const series = data.map(d => d.metrics[k]);
+    const lo = Math.min(...series), scale = Math.max(1, Math.max(...series) - lo);
+    return series.map((v,j) => j + "," + (48 - 44*(v-lo)/scale)).join(" ");
+  });
+  const signed = n => (n > 0 ? "+" : "") + number(n);
+  const last = data.length - 1;
+  $("#first-date").textContent = date(data[0].commit[1]);
+  $("#last-date").textContent = date(data[last].commit[1]);
+  let mode = 0, pair = null;
+  function draw() {
+    const i = Number(slider.value), d = data[i], [sha, day, title] = d.commit;
+    slider.dataset.pinned = i === last ? "" : sha;
+    $("#revision").textContent = date(day) + " · " + sha.slice(0,8) + " · " + title;
+    $("#position").textContent = (i+1) + " / " + data.length;
+    $("#earlier").disabled = !i;
+    $("#later").disabled = $("#latest").disabled = i === last;
+    $("#trends").replaceChildren(...labels.map((label,k) => {
+      const b = document.createElement("button");
+      const delta = d.metrics[k] - (data[i-1] || d).metrics[k];
+      b.setAttribute("aria-pressed", String(!pair && mode === k));
+      b.innerHTML = label + "<strong>" + number(d.metrics[k]) + "</strong>" +
+        (i ? signed(delta) + " this commit" : "Baseline") +
+        '<svg viewBox="0 0 '+Math.max(last,1)+' 52" preserveAspectRatio="none" aria-hidden="true">' +
+        '<polyline fill="none" stroke="#188473" stroke-width="2" vector-effect="non-scaling-stroke" points="'+plots[k]+'"/>' +
+        '<path stroke="#be601c" stroke-width="3" vector-effect="non-scaling-stroke" d="M'+i+' 0V52"/></svg>';
+      b.onclick = () => { mode=k; pair=null; draw(); };
+      return b;
+    }));
+    edges.clear(); cycles.clear();
+    for (const step of data.slice(0,i+1)) {
+      step.added.forEach(k => edges.add(k));
+      step.gone.forEach(k => edges.delete(k));
+      step.entered.forEach(k => cycles.add(k));
+      step.left.forEach(k => cycles.delete(k));
+    }
+    const matrix = names.map(() => names.map(() => []));
+    for (const k of edges) matrix[links[k][0]][links[k][1]].push(k);
+    const grid = $("#matrix");
+    grid.replaceChildren();
+    const caption = s => {
+      const el = document.createElement("span");
+      el.textContent = s;
+      grid.append(el);
+    };
+    caption("From"); names.forEach(caption);
+    names.forEach((name,a) => {
+      caption(name);
+      names.forEach((dest,b) => {
+        const cell = document.createElement("button"), n = matrix[a][b].length;
+        cell.textContent = n || (a===b ? "·" : "");
+        cell.disabled = !n;
+        cell.title = name + " imports " + dest + ": " + n;
+        cell.setAttribute("aria-pressed", String(pair?.[0]===a && pair[1]===b));
+        const color = matrix[b][a].length ? "237,174,75" : "57,178,160";
+        cell.style.background = n ? "rgba("+color+","+(0.14+Math.min(.6,Math.sqrt(n)/15))+")" : "#edf1ef";
+        cell.onclick = () => { pair=[a,b]; draw(); };
+        grid.append(cell);
+      });
+    });
+    const link = k => links[k].slice(2).join(" → ");
+    let heading, info, rows;
+    if (pair) {
+      const [a,b] = pair;
+      heading = names[a] + " → " + names[b];
+      info = matrix[a][b].length + " links · " + matrix[b][a].length + " in reverse";
+      rows = matrix[a][b].map(link).sort();
+    } else if (mode === 0) {
+      heading = i ? "Changed files" : "Baseline by area";
+      info = number(d.metrics[0]-55000) + " lines relative to the 55k target";
+      rows = i ? d.changes.map(([file,n]) => signed(n)+"  "+file) : names.map((name,k) => name+" "+number(d.loc[k]));
+    } else if (mode === 1) {
+      heading = i ? "Changed links" : "Baseline links";
+      info = d.added.length+" added · "+d.gone.length+" removed";
+      rows = [...d.gone.map(k => "− "+link(k)), ...d.added.map(k => "+ "+link(k))];
+    } else {
+      heading = "Files in import cycles";
+      info = d.entered.length+" entered · "+d.left.length+" left";
+      rows = [...d.left.map(f => "− "+f), ...cycles];
+    }
+    $("#group-title").textContent = heading;
+    $("#group-info").textContent = info;
+    if (!rows.length) rows.push(mode===2 && !pair ? "No cycles detected." : "No changes here. Select a matrix cell to explore imports.");
+    $("#arch-list").replaceChildren(...rows.map(s => {
+      const row = document.createElement("code");
+      row.textContent = s;
+      return row;
+    }));
+    $("#arch-list").scrollTop = 0;
+  }
+  slider.oninput = draw;
+  $("#earlier").onclick = () => { slider.stepDown(); draw(); };
+  $("#later").onclick = () => { slider.stepUp(); draw(); };
+  $("#latest").onclick = () => { slider.value = last; draw(); };
+  draw();
+}
+
 async function refresh() {
   const status = $("#status");
   try {
@@ -348,6 +468,7 @@ async function refresh() {
     const data = await response.json();
     if (data.report && report?.sha !== data.report.sha) {
       report = data.report;
+      renderArchitecture(report.architecture);
       files = indexFiles(report.files).sort((a, b) => b.drop - a.drop);
       chooseFile();
       render();

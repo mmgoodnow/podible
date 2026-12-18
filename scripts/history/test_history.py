@@ -1,6 +1,11 @@
 """Run with python3 -B -m unittest discover -s scripts/history."""
 
+import json
 import re
+import shutil
+import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from datetime import date, timedelta
 from unittest.mock import call, patch
@@ -38,6 +43,23 @@ class SourceSelectionTest(unittest.TestCase):
                 with self.subTest(path=path):
                     matches = [p for p in (server.APP, server.TESTS) if re.match(p, path)]
                     self.assertEqual(matches, [pattern] if pattern else [])
+
+
+class ArchitectureTest(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("cloc") and shutil.which("bun"), "needs cloc and Bun")
+    def test_first_parent_graph_and_cached_counts(self):
+        sha = "83b6bde0"
+        if subprocess.run(["git", "cat-file", "-e", sha + "^"], capture_output=True).returncode:
+            self.skipTest("requires the December history")
+        with TemporaryDirectory() as tmp:
+            cmd = ["bun", str(server.HERE / "architecture.cjs"), sha, str(Path(tmp) / "blobs.json")]
+            report = json.loads(subprocess.check_output(cmd))
+            self.assertEqual(report, json.loads(subprocess.check_output(cmd)))
+        first, = report["data"]
+        self.assertEqual(sum(first["loc"]), 57609)
+        self.assertEqual(len(first["entered"]), 2)
+        self.assertEqual(len(first["added"]), len(report["links"]))
+        self.assertTrue(all(a != b for a, b, *_ in report["links"]))
 
 
 class PollingTest(unittest.TestCase):
