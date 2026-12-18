@@ -1,0 +1,173 @@
+import { expect, spyOn } from "bun:test";
+import { readFile } from "node:fs/promises";
+import { join, relative } from "node:path";
+import { hashSessionToken } from "../../src/auth";
+import { streamAudioManifestation } from "../../src/library/media";
+import { infoHashFromTorrentBytes } from "../../src/media/torrent";
+import type { TorrentClient } from "../../src/media/torrent-client";
+import { bookWebRouter } from "../../src/rpc/book-web-router";
+import { executeMethod } from "../../src/rpc/framework";
+import { itemsRouter } from "../../src/rpc/items-router";
+import { movieRequestsRouter, moviesRouter } from "../../src/rpc/movies-router";
+import { createTvRouter } from "../../src/rpc/tv-router";
+import type { WorkerContext } from "../../src/worker/context";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
+import { bookTorrentMetainfo, FakeBookTorrentClient } from "../mocks/book-torrent";
+import { startMockTorznab } from "../mocks/torznab";
+import { album, albumClients, itemIds, offer } from "./album";
+import { matching, query, releases } from "./audio-editions";
+import { model } from "./model";
+import { createFixtureMovieServices, fixtureMovie } from "./movie-services";
+import { fixture } from "./pressure";
+import { fixtureTvCatalog } from "./tv-catalog";
+import { fixtureServices } from "./tv-services";
+
+type Host = Awaited<ReturnType<typeof fixture>>;
+
+function caller(f: Host) {
+  const token = hashSessionToken("journey");
+  if (!f.repo.identity.getSessionByTokenHash(token))
+    f.repo.identity.createSession(f.user.id, token, null, "browser");
+  return { repo:f.repo, request:new Request("http://localhost/rpc"), startTime:Date.now(),
+    session:f.repo.identity.getSessionByTokenHash(token) };
+}
+
+// Keep the external clients alive, but discard every worker and repository
+// reference after the client accepted the add and the reply was lost.
+async function recover(f: Host, job: number, services: Partial<WorkerContext>, items: string[],
+  client?: TorrentClient) {
+  const sent: string[] = [];
+  if (client) {
+    const add = client.ensureAdded.bind(client);
+    client.ensureAdded = async input => {
+      const ref = await add(input);
+      sent.push(ref.nativeId);
+      if (sent.length === 1) throw new Error("Lost register response");
+      return ref;
+    };
+  }
+  const active = () => f.db.query("SELECT item_id FROM lifecycle_publications WHERE status='active' ORDER BY item_id").values().flat();
+  async function run() {
+    const tick = operationDispatcher({ ...f.context, ...services, downloadNetworkAvailable:async () => true });
+    for (let turn = 0; turn < 40; turn++) {
+      f.repo.operations.signalTransfers();
+      f.db.run("UPDATE operations SET due_ms=0 WHERE status IN ('ready','waiting')");
+      if (f.repo.getJobStatus(job) === "succeeded" && active().length === items.length) return;
+      expect(await tick()).toBe(true);
+    }
+    throw new Error("Worker did not publish " + items.join(", "));
+  }
+  await expect(run()).rejects.toThrow("Lost register response");
+  expect(active()).toEqual([]);
+  await f.reopen();
+  await run();
+  expect(active()).toEqual([...items].sort());
+  return sent;
+}
+
+export async function bookJourney() {
+  await using f = await fixture();
+  const { stdout:bytes, exitCode } = Bun.spawnSync(["ffmpeg", "-loglevel", "error", "-f", "lavfi",
+    "-i", "sine=frequency=220:duration=0.3", "-c:a", "libmp3lame", "-f", "mp3", "pipe:1"]);
+  expect(exitCode).toBe(0);
+  const { name, title, id } = releases[2]!;
+  const torrent = bookTorrentMetainfo(name, bytes);
+  const nativeId = infoHashFromTorrentBytes(torrent);
+  const indexer = startMockTorznab({ results:[{ title, torrentId:id, size:bytes.length }], torrents:{ [id]:torrent } });
+  try {
+    f.settings.libraryRoot = join(f.root, "books");
+    f.settings.agents.apiKey = "fixture";
+    f.settings.torznab = [{ name:"fixture", baseUrl:indexer.baseUrl, apiKey:"fixture" }];
+    f.repo.updateSettings(f.settings);
+    const client = new FakeBookTorrentClient(f.settings.libraryRoot, {
+      contents:{ [nativeId]:{ [name]:bytes } }, completeAfterPolls:1,
+    });
+    const { provider } = model(request => {
+      const prompt = JSON.stringify(request.input).replaceAll("\\n", "\n");
+      return prompt.includes("Required audiobook performance") ? matching(prompt, "narrated", [title])
+        : { primaryQuery:query, alternateQuery:null };
+    });
+    const bookId = f.repo.catalog.createBook({ title:"Piranesi", author:"Susanna Clarke" }).id;
+    const routes = bookWebRouter.routes;
+    const request = await executeMethod(routes.requestAudioEdition, caller(f), { bookId, edition:"narrated" });
+    const items = ["audio:" + bookId, `audio:${bookId}:narrated`];
+    const sent = await recover(f, request.jobId!, { bookTorrentClient:client, modelProvider:provider }, items, client);
+    expect(sent).toEqual([nativeId]);
+    const result = await executeMethod(routes.audioEditionRequests, caller(f), { bookId });
+    const reading = result.requests.find(row => row.edition === "narrated")!;
+    expect(reading.status).toBe("ready");
+    const ready = f.repo.assets.getManifestationWithContainers(reading.manifestationId!)!;
+    const stream = await streamAudioManifestation(new Request("http://localhost/stream/m/" + reading.manifestationId + ".mp3",
+      { headers:{ range:"bytes=0-31" } }), f.repo, ready.manifestation, ready.containers);
+    expect(stream.status).toBe(206);
+    expect(Buffer.from(await stream.arrayBuffer())).toEqual(Buffer.from(bytes.subarray(0, 32)));
+    return { nativeId, items };
+  } finally { indexer.stop(); }
+}
+
+function plexFile(root: string, section: string, serverPath: string) {
+  const path = relative("/fixture/" + section, serverPath);
+  expect(path.startsWith("..")).toBe(false);
+  return readFile(join(root, "views", "plex", section, path), "utf8");
+}
+
+export async function movieJourney() {
+  await using f = await fixture();
+  const root = f.settings.movies.managedRoot;
+  const movie = createFixtureMovieServices(root);
+  const nativeId = movie.addOffer("film", 1920).infoHash!;
+  const services = { movieServices:movie.services };
+  using verified = spyOn(movie.services.library, "verify");
+  const { request } = await executeMethod(moviesRouter.routes.request, { ...caller(f), ...services }, { tmdbId:fixtureMovie.tmdbId });
+  const items = ["movie:" + request.targetId];
+  expect(await recover(f, request.job!.id, services, items, movie.services.client)).toEqual([nativeId]);
+  const result = await executeMethod(movieRequestsRouter.routes.get, caller(f), { requestId:request.id });
+  expect(result.request).toMatchObject({ available:true, movie:{ tmdbId:fixtureMovie.tmdbId } });
+  const [film, paths] = verified.mock.calls.at(-1)!;
+  expect(film.tmdbId).toBe(fixtureMovie.tmdbId);
+  expect(paths).toHaveLength(1);
+  expect(await plexFile(root, "movies", paths[0]!)).toBe("synthetic movie bytes film");
+  return { nativeId, items };
+}
+
+export async function tvJourney() {
+  await using f = await fixture();
+  const root = f.settings.tv.managedRoot = join(f.root, "tv");
+  f.settings.tv.plexViewPath = "/fixture/tv";
+  f.repo.updateSettings(f.settings);
+  const catalog = fixtureTvCatalog();
+  const entry = catalog.entry();
+  const keys = ["tvdb:7001", "tvdb:7002"];
+  entry.episodes = entry.episodes.filter(ep => keys.includes(ep.key)).map(ep => ({ ...ep, airDate:"2020-01-01" }));
+  catalog.setEntry(entry);
+  const routes = createTvRouter(catalog).routes;
+  const tv = fixtureServices(root);
+  const nativeId = tv.addPack("season", keys).infoHash;
+  using verified = spyOn(tv.services.library, "verify");
+  const { request } = await executeMethod(routes.request, caller(f), { tmdbId:70, seasonNumbers:[1] });
+  const items = f.repo.tv.wantedEpisodeIds(request.requestId).map(id => "tv:" + request.targetId + ":" + id);
+  expect(items).toHaveLength(2);
+  expect(await recover(f, request.acquisitions[0]!.jobId!, { tvServices:tv.services }, items, tv.services.client)).toEqual([nativeId]);
+  const result = await executeMethod(routes.myRequest, caller(f), { requestId:request.requestId });
+  expect(result.request).toMatchObject({ requestedEpisodes:2, availableEpisodes:2 });
+  const [, files] = verified.mock.calls.at(-1)!;
+  expect(files.flatMap(file => file.episodes.map(ep => ep.key)).sort()).toEqual(keys);
+  for (const file of files)
+    expect(await plexFile(root, "tv", file.serverPath)).toBe("synthetic whole episode " + file.episodes[0]!.key);
+  return { nativeId, items };
+}
+
+export async function albumJourney() {
+  await using f = await fixture();
+  const disc = albumClients(f.root);
+  const services = { itemServices:disc.services };
+  const request = await executeMethod(itemsRouter.routes.request, { ...caller(f), ...services }, album);
+  disc.state.interrupt = true;
+  await recover(f, request.jobId!, services, itemIds);
+  const { nativeId } = offer("original").transfer;
+  expect(disc.registrations).toEqual([nativeId]);
+  const file = disc.disc(nativeId);
+  expect([...disc.published.values()].flat()).toEqual(itemIds.map(itemId => ({ itemId, files:[file] })));
+  expect(await readFile(file.path)).toEqual(Buffer.alloc(file.sizeBytes, nativeId));
+  return { nativeId, items:itemIds };
+}

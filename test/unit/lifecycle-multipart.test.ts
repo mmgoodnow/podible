@@ -1,3 +1,4 @@
+import { drive, fulfill } from "@podible/engine/acquisition";
 import { upgradeInstallation } from "../../scripts/prepare-multipart";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
@@ -159,12 +160,14 @@ test("lost pairing evidence after staging blocks multipart recovery and activati
   expect(() => repo.itemJobs.store.activate(versionId,["track"])).toThrow("Unrelated staged source");
 });
 
-function resume(repo:BooksRepo, seal:string | null, services:Partial<ItemServices>) {
+async function resume(repo:BooksRepo, seal:string | null, services:Partial<ItemServices>) {
   const baseline = incumbents(repo.itemJobs.scope(command,"reconcile"));
   const receipt = seal === null ? {v:2,versionId,baseline} : {v:4,versionId,baseline,seal};
   const claim = {stage:"verify",state_json:JSON.stringify(receipt)} as JobClaim;
   const wait = publicationWait({checkpoint() {},wake:() => true},claim,() => {throw new Error("Unexpected wait");});
-  return reconcilePublication(repo,writer,command,services as ItemServices,claim,() => {},wait);
+  const commit = await drive(fulfill(async () => reconcilePublication(repo,writer,command,services as ItemServices,claim,() => {},wait)));
+  if (commit === "done") throw new Error("Expected a publication commit");
+  return commit;
 }
 
 test.each(["publish", "verify"])("in-place file mutation during %s cannot change the verified bindings", async phase => {

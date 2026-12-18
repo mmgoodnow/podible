@@ -264,7 +264,7 @@ test.each(["reuse", "capacity"] as const)("a pinned %s refusal reconciles fresh 
   const rejected: RejectedRelease[] = [];
   const unexpected = async (): Promise<never> => { throw new Error("Unexpected transfer"); };
   const retry = (pending = source) => withExecutionEffects(scope, () => advance({stage:"register",ports:{
-    items: ["item"], assertActive() {}, attach, download: unexpected, inspect: unexpected, stageForPublication: unexpected,
+    items: ["item"], assertActive() {}, attach, download: unexpected, inspect: unexpected, claim: unexpected,
     recovery: { substitution: "fixed", transaction: decide => decide(), record(rejection,action) { rejected.push(rejection); return action; } },
   }, release:true,pending}));
   expect(await retry()).toBe("done");

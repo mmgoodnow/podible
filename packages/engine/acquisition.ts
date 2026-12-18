@@ -107,7 +107,8 @@ type Import<S, I, V> = {
 } | {
   // The worker commits the staged version and moves to verification in one
   // transaction. The verifier may run in another process after a restart.
-  stageForPublication(inspection: I): Promise<"done">;
+  claim(inspection: I): Promise<"done">;
+  fileReview?: never;
 });
 
 type Transfer<D, S, I, V> = {
@@ -194,14 +195,13 @@ type Phase<R,D,S,I,V> =
   | {stage:"resume"; ports:Scope & Transfer<D,S,I,V>; saved:Resume<S,D>; eligibility:Eligibility}
   | {stage:"observe"; ports:Scope & Transfer<D,S,I,V>; attachment:D}
   | {stage:"inspect"; ports:Scope & Import<S,I,V>; source:S}
-  | {stage:"claim"; ports:Scope & Import<S,I,V>; evidence:I; reviewInvalid?:boolean}
-  | {stage:"publish"; ports:Scope & {publish(version:V):Promise<"done">}; version:V};
+  | {stage:"claim"; ports:Scope & Import<S,I,V>; evidence:I; reviewInvalid?:boolean};
 
 // Callers may start a transfer or resume durable work, never promote an
 // arbitrary version. Claim and publication are engine-internal transitions.
-type Entry<R,D,S,I,V> = Exclude<Phase<R,D,S,I,V>,{stage:"publish"|"claim"|"observe"}>;
+type Entry<R,D,S,I,V> = Exclude<Phase<R,D,S,I,V>,{stage:"claim"|"observe"}>;
 
-type Stage = Phase<never,never,never,never,never>["stage"] | "select";
+type Stage = Phase<never,never,never,never,never>["stage"] | "select" | "publish";
 export type Program<T = "done"> = AsyncGenerator<Stage,T,void>;
 
 // Yield the actual transitions, never executable callbacks supplied by a family.
@@ -293,7 +293,6 @@ async function* execute<R,D,S,I,V>(entry:Phase<R,D,S,I,V>): Program<"done" | "re
       }
       case "claim": {
         const {ports,evidence} = phase;
-        if ("stageForPublication" in ports) return ports.stageForPublication(evidence);
         const version = await ports.claim(evidence);
         // Only an unreviewed inventory can be reconsidered. A concrete
         // selection never silently falls back to a different set of files.
@@ -309,10 +308,9 @@ async function* execute<R,D,S,I,V>(entry:Phase<R,D,S,I,V>): Program<"done" | "re
         }
         if (version instanceof RejectedRelease) return recover(ports,version);
         if (version === "done") return "done";
-        phase = {stage:"publish",ports,version};
-        break;
+        if (!("publish" in ports)) throw new Error("Uncommitted publication");
+        return yield* publish(ports,version);
       }
-      case "publish": return phase.ports.publish(phase.version);
     }
   }
 }
@@ -325,6 +323,19 @@ export function acquire<A,R,D,S,I,V>(adapter: MediaAdapter<A,R,D,S,I,V>) {
 // parallel, while a release covering many items still has one ordered writer.
 const unit = Symbol("unit");
 type Unit<T> = { [unit](): Program<T> };
+
+type Publisher<V,T> = Scope & { publish(version:V): Promise<T> };
+
+async function* publish<V,T>(ports:Publisher<V,T>, version:V): Program<T> {
+  yield "publish";
+  checkScope(ports);
+  return ports.publish(version);
+}
+
+// A durable receipt can resume publication, but cannot restart discovery.
+export function resumePublication<V,T>(ports:Publisher<V,T>, version:V): Unit<T> {
+  return { [unit]: () => publish(ports,version) };
+}
 
 export function prepared<A,R,D,S,I,V,T = never>(adapter: MediaAdapter<A,R,D,S,I,V>, finish?: () => T): Unit<T | "done"> {
   return { [unit]: async function* () {
@@ -401,14 +412,14 @@ async function* candidates<A,R,D,S,I,V>(adapter:MediaAdapter<A,R,D,S,I,V>): Prog
     adapter.assertActive();
     if (staged !== undefined) {
       if (registration) throw new Error("Publication conflicts with a pending registration");
-      yield* execute({stage:"publish",ports:adapter,version:staged});
+      yield* publish(adapter,staged);
       return "done";
     }
     if (!saved && adapter.reusableVersion) {
       const reusable = await adapter.reusableVersion();
       adapter.assertActive();
       if (reusable !== undefined) {
-        yield* execute({stage:"publish",ports:adapter,version:reusable});
+        yield* publish(adapter,reusable);
         return "done";
       }
     }

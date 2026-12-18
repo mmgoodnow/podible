@@ -142,7 +142,11 @@ export async function finalizeAudioEdition(repo: BooksRepo, jobId: number, manif
     read() {
       const current = read();
       if (!current) return;
-      return {bindings:[{itemId:"audio:" + current.request.bookId,identity:current.identity}], evidence:current};
+      const {bookId, edition, spec} = current.request;
+      const item = "audio:" + bookId;
+      const bindings = [{itemId:item, identity:current.identity}];
+      if (spec) bindings.push({itemId:item + ":" + policy(edition,spec), identity:current.identity});
+      return {bindings, evidence:current};
     },
     verify:async selected => await physicalFileProof(selected.files) !== null,
     changed() { throw new Error("Publication changed during verification"); },

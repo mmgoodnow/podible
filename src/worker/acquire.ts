@@ -1,6 +1,6 @@
 import { bookFormats } from "../media/formats";
 import { createHash } from "node:crypto";
-import { independent, prepared, rankedUnit, RejectedRelease, type Evidence } from "@podible/engine/acquisition";
+import { independent, prepared, resumePublication, rankedUnit, RejectedRelease, type Evidence } from "@podible/engine/acquisition";
 import type { BookProgress } from "./book-operation";
 import { fingerprint } from "../media/ranking";
 import { admission, selectionCheckpoint } from "./selection";
@@ -139,10 +139,15 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
     if (!payload.oneShot || mediaList.length !== 1 || job.book_id !== book.id)
       throw new Error("Invalid book publication request");
     const media = mediaList[0]!;
-    await resumeBookReview(ctx,book.id,media,() => true,selected);
-    if (pendingBookReview(ctx.repo,book.id,media,selected.edition))
-      throw new Error("Cannot prove ownership of the selected edition");
-    return null;
+    return resumePublication({
+      items: [{ media, id: book.id }], assertActive: () => assertWorkerActive(ctx),
+      async publish(edition) {
+        await resumeBookReview(ctx,book.id,media,() => true,edition);
+        if (pendingBookReview(ctx.repo,book.id,media,edition.edition))
+          throw new Error("Cannot prove ownership of the selected edition");
+        return "done" as const;
+      },
+    },selected);
   }
   const skipped = new Set<MediaType>();
   const held = new Set<MediaType>();

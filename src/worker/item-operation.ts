@@ -91,7 +91,7 @@ async function itemInputs({ctx,claim,job,active}: Parameters<AcquisitionAdapter[
       return {result: () => result};
     }
     if (claim.stage === "verify" || claim.stage === verificationStage)
-      return {result: await reconcilePublication(repo,job.id,command,services,claim,active,waits.publicationWait,family.position)};
+      return reconcilePublication(repo,job.id,command,services,claim,active,waits.publicationWait,family.position);
     const scope = jobs.scope(command,"acquire",family.position);
     const items = scope.items.map(item => item.id);
     const store = jobs.store;
@@ -229,7 +229,7 @@ async function itemInputs({ctx,claim,job,active}: Parameters<AcquisitionAdapter[
           sources:sources.length > 1 ? sources : undefined,
         };
       },
-      async stageForPublication(evidence: Omit<Parameters<typeof store.stage>[0],"versionId"|"acquisitionId">) {
+      async claim(evidence: Omit<Parameters<typeof store.stage>[0],"versionId"|"acquisitionId">) {
         commit = () => {
           checkCurrent();
           const parts = choiceParts(plan.attempts[plan.position]!);
