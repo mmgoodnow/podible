@@ -3,13 +3,17 @@
     "id": "D01",
     "title": "Share a request",
     "requirement": "If two people request the same item, both can see their request, but Podible only needs to get one copy. Asking twice doesn’t start another download or send another notice.",
-    "remaining": "Two simultaneous requests produce one download and one notification per requester across all families.",
+    "remaining": "",
     "checks": [
       "integration/shared-demand-tv.test.ts#a second viewer joins a TV job and sees progress but not private decisions",
       "integration/shared-demand-books.test.ts#books keep other readers' demand, stop after the last withdrawal and can be requested again",
       "integration/album-lifecycle.test.ts#repeating an explicit request restores item intent once without replacing the claim or job"
     ],
-    "proof": []
+    "proof": [
+      "acceptance/sharing.test.ts#two readers and a simultaneous repeat share one recording and receive one notice each",
+      "acceptance/sharing.test.ts#movie viewers share a download and notices survive a lost completion",
+      "acceptance/sharing.test.ts#tv viewers share a download and notices survive a lost completion"
+    ]
   },
   {
     "id": "D02",
@@ -388,13 +392,17 @@
     "id": "P03",
     "title": "Keep the current copy",
     "requirement": "Keep the working copy available until the replacement is ready. Just before switching, confirm the files and request still match. If the destination accepted the new copy before Podible crashed, resume from there without publishing it twice.",
-    "remaining": "Interrupt each real publisher before and after its acknowledgment and recover without duplicate writes.",
+    "remaining": "",
     "checks": [
       "integration/album-lifecycle.test.ts#lost publish response and partial visibility reconcile across restart without republishing",
       "integration/album-lifecycle.test.ts#an unverified upgrade finishes without publishing, leaving room for a future attempt",
       "unit/media-publication.test.ts#losing ownership while verifying prevents selection"
     ],
-    "proof": []
+    "proof": [
+      "acceptance/sharing.test.ts#reader restart before and after publishing keeps one playable file and version",
+      "acceptance/sharing.test.ts#movie viewers share a download and notices survive a lost completion",
+      "acceptance/sharing.test.ts#tv viewers share a download and notices survive a lost completion"
+    ]
   },
   {
     "id": "P04",
