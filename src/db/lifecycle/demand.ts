@@ -10,7 +10,8 @@ export type Request = {
   at: string;
 } & (
   | { family: "tv"; source: "direct" | "seerr"; requestKey: string; episodeIds: readonly number[] }
-  | { family: "books" | "movies"; source: "direct"; requestKey?: never; episodeIds?: never }
+  | { family: "movies"; source: "direct" | "seerr"; requestKey: string; episodeIds?: never }
+  | { family: "books"; source: "direct"; requestKey?: never; episodeIds?: never }
 );
 const prefix = { books: "book:", movies: "movie:", tv: "tv:" };
 
@@ -19,16 +20,16 @@ class CatalogDemand {
   constructor(private readonly db: Database) { this.store = new DemandStore(db); }
 
   private key({ family, scopeId, userId, requestKey }: Request) {
-    if (family === "tv") {
-      if (!requestKey) throw new Error("Missing TV request key");
+    if (family !== "books") {
+      if (!requestKey) throw new Error("Missing request key");
+      const table = family === "tv" ? "tv_request_keys" : "movie_request_keys";
       return this.db.query<{ id: number }, [number,number,string]>(`
-        INSERT INTO tv_request_keys(user_id,target_id,request_key) VALUES(?,?,?)
+        INSERT INTO ${table}(user_id,target_id,request_key) VALUES(?,?,?)
         ON CONFLICT(user_id,target_id,request_key) DO UPDATE SET user_id=excluded.user_id RETURNING id`)
         .get(userId,scopeId,requestKey)!.id;
     }
-    const [table,column] = family === "books" ? ["book_request_keys","book_id"] : ["movie_request_keys","target_id"];
-    return this.db.query<{ id: number },[number,number]>(`INSERT INTO ${table}(user_id,${column}) VALUES(?,?)
-      ON CONFLICT(user_id,${column}) DO UPDATE SET user_id=excluded.user_id RETURNING id`).get(userId,scopeId)!.id;
+    return this.db.query<{ id: number },[number,number]>(`INSERT INTO book_request_keys(user_id,book_id) VALUES(?,?)
+      ON CONFLICT(user_id,book_id) DO UPDATE SET user_id=excluded.user_id RETURNING id`).get(userId,scopeId)!.id;
   }
 
   private scope(family: Family, scopeId: number, episodes?: readonly number[]) {
@@ -80,11 +81,6 @@ class CatalogDemand {
     if (!prior) throw new Error("Missing TV request");
     this.request({ family:"tv", userId:prior.user_id, scopeId:prior.target_id, requestKey:prior.request_key,
       source:"seerr", episodeIds, at:new Date().toISOString() }, "extend");
-  }
-
-  markSeerr(family: "movies" | "tv", requestId: number) {
-    const result = this.db.run("UPDATE lifecycle_requests SET source='seerr' WHERE id=?", [prefix[family] + requestId]);
-    if (!result.changes) throw new Error("Missing imported request");
   }
 
   withdraw(family: Family, requestId: number, at: string) {

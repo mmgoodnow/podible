@@ -191,8 +191,10 @@ test("origin instance and local principal scope prevent request hijacking but al
     expect(b.targetId).toBe(a.targetId);
     expect(b.requestId).not.toBe(a.requestId);
     expect(ctx.repo.canAccessTarget(ctx.users[1]!, a.targetId)).toBe(false);
-    expect(ctx.repo.activeRequestCount(a.targetId)).toBe(2);
+    expect(ctx.repo.requests(ctx.users[0]!)).toHaveLength(2);
+    expect(ctx.repo.activeRequestCount(a.targetId)).toBe(1);
     ctx.repo.withdrawRequest(a.requestId);
+    expect(ctx.repo.activeRequestCount(a.targetId)).toBe(1);
     ctx.repo.withdrawRequest(b.requestId);
     expect(ctx.repo.activeRequestCount(a.targetId)).toBe(0);
     expect(ctx.repo.canAccessTarget(ctx.users[0]!, a.targetId)).toBe(false);

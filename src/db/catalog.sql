@@ -234,7 +234,8 @@ CREATE TABLE "movie_request_keys" (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   user_id INTEGER NOT NULL REFERENCES users(id),
   target_id INTEGER NOT NULL REFERENCES "movie_target_keys"(id),
-  UNIQUE(user_id, target_id)
+  request_key TEXT NOT NULL,
+  UNIQUE(user_id, target_id, request_key)
 );
 
 CREATE TABLE movie_request_origins(

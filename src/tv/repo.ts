@@ -355,7 +355,7 @@ export class TvRepo {
   }
 
   activeRequestCount(targetId: number): number {
-    return (this.db.query(`SELECT COUNT(*) AS n FROM ${requestReads.tv} WHERE target_id=? AND withdrawn_at IS NULL`).get(targetId) as { n: number }).n;
+    return (this.db.query(`SELECT COUNT(DISTINCT user_id) AS n FROM ${requestReads.tv} WHERE target_id=? AND withdrawn_at IS NULL`).get(targetId) as { n: number }).n;
   }
 
   torrent(clientId: string, nativeId: string) {

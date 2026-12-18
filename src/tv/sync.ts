@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { createHash } from "node:crypto";
 import type { JobRow } from "../app-types";
-import { seerrInstance } from "../media/seerr";
+import { seerrDemand, seerrInstance } from "../media/seerr";
 import { ensurePresentIntent } from "../media/retention-service";
 import { assertWorkerActive, durableStep, workerLog, type WorkerContext } from "../worker/context";
 import { providerStep } from "../worker/provider-step";
@@ -283,16 +283,7 @@ export async function syncTvRequests(ctx: WorkerContext, job: JobRow,
       ? services.enrich(catalog) : Promise.resolve({ entries: [catalog], warnings: [], unmappedEpisodeKeys: [] }));
     await durableStep(ctx, `tv-seerr:import:${request.id}`, () => ctx.repo.transaction(() => {
       active();
-      const actor = request.requestedBy;
-      const principalId = `seerr:${instance}:${actor.id}`;
-      const user = (actor.plexId ? ctx.repo.identity.listUsers("plex").find((u) => u.provider_user_id === String(actor.plexId)) : null)
-        ?? ctx.repo.identity.listUsers("local").find((u) => u.provider_user_id === principalId)
-        ?? ctx.repo.identity.upsertUser({ provider: "local", providerUserId: principalId,
-          username: `Seerr: ${actor.displayName ?? actor.username ?? actor.id}`, isAdmin: false });
-      const base = settings.movies.qualityPolicy;
-      const defaultPolicy = request.is4k ? { ...base, tiers: base.tiers.some((tier) => tier.resolution === 2160)
-        ? base.tiers.filter((tier) => tier.resolution === 2160)
-        : [...new Map(base.tiers.map((tier) => [tier.source, { ...tier, resolution: 2160 as const }])).values()] } : base;
+      const {user,policy:defaultPolicy} = seerrDemand(ctx.repo.identity,instance,request,settings.movies.qualityPolicy);
       const covered = new Set<string>();
       for (const entry of projection.entries) {
         const episodeKeys = entry.episodes.filter((episode) => wantedKeys.has(episode.key)).map((episode) => episode.key);

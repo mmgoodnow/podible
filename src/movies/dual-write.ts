@@ -10,6 +10,7 @@ import {
   type SeerrRequest,
 } from "./seerr";
 import { queueMovieAcquisition } from "./service";
+import { seerrDemand } from "../media/seerr";
 
 export const dualWritePayloadSchema = z
   .object({
@@ -69,40 +70,8 @@ export async function syncSeerrRequests(
       ctx.repo.transaction(() => {
         active();
         if (ctx.repo.movieSeerr.origin(instance, request.id)) return;
-        const actor = request.requestedBy;
-        const plex = actor.plexId
-          ? ctx.repo
-              .identity.listUsers("plex")
-              .find((u) => u.provider_user_id === String(actor.plexId))
-          : undefined;
-        // External requesters are not provisioned as Plex logins or given sessions.
-        const principalId = `seerr:${instance}:${actor.id}`;
-        const user =
-          plex ??
-          ctx.repo
-            .identity.listUsers("local")
-            .find((u) => u.provider_user_id === principalId) ??
-          ctx.repo.identity.upsertUser({
-            provider: "local",
-            providerUserId: principalId,
-            username: `Seerr: ${actor.displayName ?? actor.username ?? actor.id}`,
-            isAdmin: false,
-          });
-        const basePolicy = snapshot.policy;
-        const policy = request.is4k
-          ? {
-              ...basePolicy,
-              tiers: basePolicy.tiers.some((t) => t.resolution === 2160)
-                ? basePolicy.tiers.filter((t) => t.resolution === 2160)
-                : basePolicy.tiers
-                    .map((t) => ({ ...t, resolution: 2160 as const }))
-                    .filter(
-                      (t, i, a) =>
-                        a.findIndex((x) => x.source === t.source) === i,
-                    ),
-            }
-          : basePolicy;
-        const native = ctx.repo.movies.request(user.id, movie, policy);
+        const {user,policy} = seerrDemand(ctx.repo.identity,instance,request,snapshot.policy);
+        const native = ctx.repo.movies.request(user.id, movie, policy,{instance,externalRequestId:request.id});
         ctx.repo.movieSeerr.attach(instance, request, native.requestId);
         queueMovieAcquisition(ctx.repo, native.targetId, "initial");
       }),

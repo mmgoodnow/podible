@@ -15,12 +15,12 @@
     "id": "D02",
     "title": "Keep independent requests",
     "requirement": "If you ask for a season in Podible and also through Seerr, either request keeps it wanted. Deleting one leaves the other intact. A Seerr outage never counts as a cancellation. Count one viewer, not two, when deciding what to keep.",
-    "remaining": "Simulate a partial Seerr sync and count one person once across both sources.",
+    "remaining": "",
     "checks": [
-      "integration/shared-demand-movies.test.ts#Seerr attaches to the owner's movie demand and replay does not revive a withdrawn request",
+      "integration/shared-demand-movies.test.ts#Seerr and direct movie requests withdraw independently and replay never restores withdrawn demand",
       "integration/shared-demand-tv.test.ts#Seerr extends the original TV demand without renewing a withdrawn request"
     ],
-    "proof": []
+    "proof": ["acceptance/demand.test.ts#Direct and synced seasons survive a partial sync and either withdrawal counts the viewer once"]
   },
   {
     "id": "D03",

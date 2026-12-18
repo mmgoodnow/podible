@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { readFileSync } from "node:fs";
 import { copyFileSync, constants, existsSync, linkSync, mkdtempSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { z } from "zod";
@@ -83,7 +84,7 @@ const cutoverRevision = 31;
 function installedRevision(db: Database) {
   const rows = db.query<{ revision: number }, []>("SELECT revision FROM lifecycle_installation LIMIT 2").all();
   const value = rows[0]?.revision;
-  if (rows.length !== 1 || (value !== cutoverRevision && value !== 32 && value !== 33 && value !== 34 && value !== revision))
+  if (rows.length !== 1 || (value !== cutoverRevision && value !== 32 && value !== 33 && value !== 34 && value !== 35 && value !== revision))
     throw new Error("Unsupported lifecycle installation");
   const required = ["operation_cutover","lifecycle_requests","lifecycle_job_handoffs","book_import_outputs",
     "lifecycle_choices","lifecycle_choice_parts","lifecycle_choice_recovery"];
@@ -138,10 +139,36 @@ export function importSourcePairs(db:Database) {
     ON CONFLICT DO NOTHING;`);
 }
 
+// A pre-cutover Seerr request may represent multiple origins. Preserve its
+// exact membership and withdrawal history rather than inventing new demand.
+export function separateMovieRequests(db: Database) {
+  if (!db.inTransaction) throw new Error("Request conversion requires a transaction");
+  if (db.query("SELECT 1 FROM pragma_table_info('movie_request_keys') WHERE name='request_key'").get()) return;
+  if (db.query(`SELECT 1 FROM sqlite_schema s JOIN pragma_foreign_key_list(s.name) f
+    WHERE s.type='table' AND (f."table"='movie_request_origins' OR
+      (f."table"='movie_request_keys' AND s.name<>'movie_request_origins'))`).get())
+    throw new Error("Unexpected movie request references");
+  const catalog = readFileSync(new URL("../src/db/catalog.sql", import.meta.url), "utf8");
+  const tables = catalog.match(/CREATE TABLE "movie_request_keys" [^;]+;\s*CREATE TABLE movie_request_origins[^;]+;/)?.[0];
+  if (!tables) throw new Error("Missing movie request schema");
+  db.exec(`ALTER TABLE movie_request_origins RENAME TO prior_movie_origins;
+    ALTER TABLE movie_request_keys RENAME TO prior_movie_keys;
+    ${tables}
+    INSERT INTO movie_request_keys
+      SELECT k.id,k.user_id,k.target_id,CASE WHEN r.source='seerr' THEN 'imported:'||k.id ELSE 'direct' END
+      FROM prior_movie_keys k LEFT JOIN lifecycle_requests r ON r.id='movie:'||k.id;
+    UPDATE sqlite_sequence SET seq=max(seq,coalesce((SELECT seq FROM sqlite_sequence WHERE name='prior_movie_keys'),0))
+      WHERE name='movie_request_keys';
+    INSERT INTO movie_request_origins SELECT * FROM prior_movie_origins;
+    DROP TABLE prior_movie_origins;
+    DROP TABLE prior_movie_keys;`);
+}
+
 export function upgradeInstallation(db: Database) {
   db.transaction(() => {
     const prior = installedRevision(db);
     if (prior === revision) throw new Error("Already prepared");
+    separateMovieRequests(db);
     widenOrigins(db);
     if (prior < 34) {
       db.exec(sourcePairSchema);

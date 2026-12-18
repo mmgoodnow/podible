@@ -1,5 +1,4 @@
 import type { Database } from "bun:sqlite";
-import { requests } from "../db/lifecycle/demand";
 import { immediateTransaction } from "../db-transaction";
 import type { SeerrRequest } from "./seerr";
 export class MovieSeerrRepo {
@@ -51,7 +50,6 @@ export class MovieSeerrRepo {
           JSON.stringify(source),
           new Date().toISOString(),
         );
-      requests(this.db).markSeerr("movies", requestId);
     });
   }
   list(limit = 50, instance?: string) {

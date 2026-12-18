@@ -169,19 +169,28 @@ test("last movie withdrawal commits demand, cancellation and reconciliation toge
   expect(f.repo.listJobsByType("movie_reconcile")).toHaveLength(1);
 });
 
-test("Seerr attaches to the owner's movie demand and replay does not revive a withdrawn request", async () => {
+test("Seerr and direct movie requests withdraw independently and replay never restores withdrawn demand", async () => {
   await using f = await setup();
   const first = await f.request();
   const sync = () => f.run(f.repo.createJob({
     type: "movie_dual_write_sync", payload: { backfillRequestIds: [f.external.id] },
   }).id);
   await sync();
-  expect(f.repo.movieSeerr.list()).toMatchObject([{ externalRequestId: f.external.id, requestId: first.id }]);
-  expect(f.claims()).toEqual([{
+  const imported = f.repo.movieSeerr.list()[0]!;
+  expect(imported.externalRequestId).toBe(f.external.id);
+  expect(imported.requestId).not.toBe(first.id);
+  expect(f.repo.movies.activeRequestCount(first.targetId)).toBe(1);
+  expect(f.claims()).toEqual(expect.arrayContaining([{
     id: `movie:${first.id}`, item_id: `movie:${first.targetId}`, user_id: f.owner.id,
-    source: "seerr", created_at: first.createdAt, withdrawn_at: null,
-  }]);
+    source: "direct", created_at: first.createdAt, withdrawn_at: null,
+  }, {
+    id: `movie:${imported.requestId}`, item_id: `movie:${first.targetId}`, user_id: f.owner.id,
+    source: "seerr", created_at: expect.any(String), withdrawn_at: null,
+  }]));
   await f.rpc("requests.withdraw", { requestId: first.id });
+  expect(f.repo.movies.activeRequestCount(first.targetId)).toBe(1);
+  expect(f.repo.movies.requestById(imported.requestId)?.withdrawn_at).toBeNull();
+  await f.rpc("requests.withdraw", { requestId: imported.requestId });
   const withdrawn = f.claims();
   expect(withdrawn[0]).toMatchObject({ withdrawn_at: expect.any(String) });
   await sync();

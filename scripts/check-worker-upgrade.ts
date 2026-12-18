@@ -59,6 +59,10 @@ async function checkMixedLibrary() {
         payload:{infoHash,manifestationId:pending.id,sequenceInManifestation:0}});
       const policy = repo.getSettings().movies.qualityPolicy;
       const movie = repo.movies.request(user.id,fixtureMovie,policy);
+      const viewer = repo.identity.upsertUser({provider:"local",providerUserId:"seerr-viewer",username:"viewer",isAdmin:false});
+      const external = repo.movies.request(viewer.id,fixtureMovie,policy);
+      repo.movieSeerr.start("fixture",0,new Date().toISOString());
+      for (const id of [11,12]) repo.movieSeerr.attach("fixture",{id},external.requestId);
       const episodes = [1,2].map(n => ({ key:"tvdb:" + n,title:"Part " + n,airDate:"2020-01-01",runtimeMinutes:20,
         numbering:[{scheme:"tvdb:aired",season:1,episode:n,absolute:n}] }));
       const tv = repo.tv.request(user.id,{ key:"tvdb:42",tvdbId:42,tmdbId:null,title:"Fixture",year:2020,
@@ -116,10 +120,17 @@ async function checkMixedLibrary() {
       const sql = 'SELECT * FROM "' + table.replaceAll('"','""') + '"';
       const rows = (source:Database) => source.query(sql).values().map(row => JSON.stringify(row)).sort();
       const expanded = ["lifecycle_file_sources","lifecycle_version_transfers","lifecycle_version_releases"].includes(table);
-      const expected = rows(original).map(row => expanded ? JSON.stringify([...JSON.parse(row),0]) : row);
+      const expected = rows(original).map(row => {
+        if (table === "movie_request_keys") {
+          const key = JSON.parse(row);
+          return JSON.stringify([...key,key[0] === 1 ? "direct" : "imported:2"]);
+        }
+        return expanded ? JSON.stringify([...JSON.parse(row),0]) : row;
+      });
       assert.deepEqual(rows(db),expected.sort(),table);
     }
-    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[35]]);
+    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[36]]);
+    assert.deepEqual(db.query("SELECT request_id FROM movie_request_origins ORDER BY external_request_id").values(),[[2],[2]]);
     assert.deepEqual(db.query(`SELECT p.acquisition_id,p.release_id,t.client_id,t.native_id
       FROM lifecycle_source_pairs p JOIN lifecycle_transfers t ON t.id=p.transfer_id ORDER BY p.acquisition_id`).values(),
       [["book:2","book:2","fixture-books","e".repeat(40)],["movie:1","offer:fixture:film","fixture","a".repeat(40)]]);

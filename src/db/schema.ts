@@ -475,6 +475,7 @@ export interface DB {
     "id": Generated<number>;
     "user_id": number;
     "target_id": number;
+    "request_key": string;
   };
 
   "movie_request_origins": {

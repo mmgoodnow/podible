@@ -127,7 +127,8 @@ export class MovieRepo {
       ORDER BY v.id`).all(movieId) as { id: number; facts_json: string }[])
       .map(row => ({ id: row.id, facts: videoFactsSchema.parse(JSON.parse(row.facts_json)) }));
   }
-  request(userId: number, movie: CatalogMovie, rawPolicy: VideoQualityPolicy) {
+  request(userId: number, movie: CatalogMovie, rawPolicy: VideoQualityPolicy,
+    origin?: {instance:string; externalRequestId:number}) {
     const policy = videoQualityPolicySchema.parse(rawPolicy);
     const policyJson = JSON.stringify(policy);
     const key = createHash("sha256").update(policyJson).digest("hex");
@@ -135,7 +136,8 @@ export class MovieRepo {
       const stored = this.upsertMovie(movie);
       const target = publicationScope(this.db, "movie", stored.id, key, policyJson, new Date().toISOString());
       const requestId = requests(this.db).request({ family: "movies", userId,
-        scopeId: target.id, source: "direct", at: new Date().toISOString() });
+        scopeId: target.id, source: origin ? "seerr" : "direct", at: new Date().toISOString(),
+        requestKey: origin ? JSON.stringify(["seerr",origin.instance,origin.externalRequestId]) : "direct" });
       keepRequestedItem(this.db, "movie", target.id);
       this.event(
         target.id,
@@ -196,7 +198,7 @@ export class MovieRepo {
     return (
       this.db
         .query(
-          `SELECT COUNT(*) AS n FROM ${requestReads.movie} WHERE target_id=? AND withdrawn_at IS NULL`,
+          `SELECT COUNT(DISTINCT user_id) AS n FROM ${requestReads.movie} WHERE target_id=? AND withdrawn_at IS NULL`,
         )
         .get(targetId) as { n: number }
     ).n;
