@@ -37,7 +37,7 @@ export const jobPolicy = {
   download: job("machine", "download", writers, "release", { resume: ["observe-transfer", "inspect"], activity: "download", completionEvents: true, refreshLibrary: true }),
   import: job("machine", "import", writers, "release", { activity: "acquisition" }),
   torrent_reuse_backfill: job("machine", "inventory", 1, "none", { resume: ["providers"] }),
-  torrent_reuse: job("machine", "plan", 2, "reuse", { resume: ["cooldown", "register", "observe-seed"], refreshLibrary: true }),
+  torrent_reuse: job("machine", "plan", 2, "reuse", { resume: ["cooldown", "register", "observe-transfer", "observe-seed"], completionEvents:true, refreshLibrary: true }),
   chapter_analysis: job("machine", "identify", 2, "chapters", { resume: ["transcribe", "curate"] }),
   movie_reconcile: job("handler", "repair", 1, "none", { exclusive: true, periodic: ["movie-maintenance:"] }),
   tv_reconcile: job("handler", "repair", 1, "none", { exclusive: true, periodic: ["tv-maintenance:"] }),

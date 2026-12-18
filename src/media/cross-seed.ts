@@ -1,4 +1,4 @@
-import { admitSeed } from "@podible/engine/observation";
+import { admitSeed, type ObservationWait } from "@podible/engine/observation";
 import { readRelease, retrieveRelease } from "./release-retrieval";
 import { ReuseStepFailure } from "./reuse-failure";
 import { MetainfoHold } from "./metainfo-client";
@@ -218,12 +218,14 @@ const continuation = z.object({
 type Cursor = z.infer<typeof continuation>;
 type Result = "done" | { to: "waiting"; stage: string; deadline: number; state: Cursor };
 
-export async function stepSeed(ctx: WorkerContext, job: JobRow, stage: string, state: string | null): Promise<Result> {
+export async function stepSeed(ctx: WorkerContext, job: JobRow, stage: string, state: unknown,
+  watch:(transfer:{id:string;clientId:string;nativeId:string},cursor:Cursor)=>ObservationWait): Promise<Result> {
   const guard = ctx.assertOperationActive;
   if (!guard) throw new Error("Missing application ownership");
   const adapters = ctx.crossSeedAdapters ?? {};
-  const resume = state === null ? undefined : continuation.parse(JSON.parse(state));
-  if (stage !== (!resume ? "plan" : !resume.layout ? "cooldown" : resume.poll ? "observe-seed" : "register"))
+  const resume = state === null ? undefined : continuation.parse(state);
+  const watching = stage === "observe-transfer";
+  if (watching ? !resume?.layout : stage !== (!resume ? "plan" : !resume.layout ? "cooldown" : resume.poll ? "observe-seed" : "register"))
     throw new Error("Invalid seed continuation");
   const { operationId } = z.object({ operationId: z.string().uuid() }).strict().parse(JSON.parse(job.payload_json ?? "{}"));
   const receipt = ctx.repo.crossSeed.receipt(operationId);
@@ -286,7 +288,7 @@ export async function stepSeed(ctx: WorkerContext, job: JobRow, stage: string, s
       throw new Error("Seed registration no longer matches its intent");
     return observe(registered);
   }
-  if (resume?.poll) throw new Error("Missing seed registration");
+  if (watching || resume?.poll) throw new Error("Missing seed registration");
   const advertisedHash = advertisedIdentity(offer.infoHash);
   const prefetchedSkip = ctx.repo.releaseHealth.isOfferBlocked(offer) ? "Candidate is a confirmed nuked release" :
     advertisedHash && ctx.repo.crossSeed.owns(command.scope, client.id, advertisedHash) ? "Target already owns this torrent identity" :
@@ -427,28 +429,22 @@ export async function stepSeed(ctx: WorkerContext, job: JobRow, stage: string, s
         throw new Error("Optimistic registration is no longer eligible");
       return observation;
     };
-    try {
-      const outcome = await admitSeed({
-        poll:resume?.poll ?? 0, limit:adapters.maxPolls, read:check, pause:controls.pause,
-        async start() {
-          await validateSeedLayout(ctx, registration);
-          await controls.startSeeding(await check());
-        },
-        mismatch: observed => withRegistrationLock({clientId:ref.clientId,infoHash:ref.nativeId}, async () => {
-          await controls.reconcileMismatch(() => validateSeedLayout(ctx,registration),observed);
-        }),
-      });
-      if (outcome.kind === "wait")
-        return {to:"waiting",stage:"observe-seed",deadline:Date.now() + (adapters.pollMs ?? 500),
-          state:{...cursor,layout:signature,poll:outcome.poll}};
-      const evidence = {...outcome,infoHash:metadata.infoHash,torrentId:torrent.id,planId:plan.id,verification:"assumed" as const};
-      if (outcome.kind !== "seeding") return finish(evidence);
-      return finish({...evidence,totalBytes:metadata.size,reusedBytes:metadata.size,downloadedBytes:0},
-        plan.files.flatMap(file => file.role === "content" && file.source ? [file.source.id] : []));
-    } catch (error) {
-      try { await controls.pause(await check(false)); } catch { /* Keep the original identity/cancellation failure. */ }
-      throw error;
-    }
+    const outcome = await admitSeed({
+      wait:watch({...ref,id:"torrent:" + torrent.id},{...cursor,layout:signature}),
+      priorPoll:resume?.poll, delay:adapters.pollMs, limit:adapters.maxPolls, read:check, pause:controls.pause,
+      protect:async () => controls.pause(await check(false)),
+      async start() {
+        await validateSeedLayout(ctx, registration);
+        await controls.startSeeding(await check());
+      },
+      mismatch: observed => withRegistrationLock({clientId:ref.clientId,infoHash:ref.nativeId}, async () => {
+        await controls.reconcileMismatch(() => validateSeedLayout(ctx,registration),observed);
+      }),
+    });
+    const evidence = {...outcome,infoHash:metadata.infoHash,torrentId:torrent.id,planId:plan.id,verification:"assumed" as const};
+    if (outcome.kind !== "seeding") return finish(evidence);
+    return finish({...evidence,totalBytes:metadata.size,reusedBytes:metadata.size,downloadedBytes:0},
+      plan.files.flatMap(file => file.role === "content" && file.source ? [file.source.id] : []));
   }
 }
 

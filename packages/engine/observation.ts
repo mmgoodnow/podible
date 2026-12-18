@@ -124,30 +124,43 @@ type Observed = TransferObservation & {seedOnly?:boolean};
 // A complete, stopped download is readable. It is not an active cross-seed.
 // A seed-only attachment must never fall through to normal download recovery.
 export async function admitSeed<T extends Observed>(port:{
-  poll:number;
+  wait:ObservationWait;
+  priorPoll?:number;
+  delay?:number;
   limit?:number;
+  protect?():Promise<void>;
   read():Promise<T>;
   pause(seen:T):Promise<void>;
   start(seen:T):Promise<void>;
   mismatch(seen:T):Promise<void>;
 }) {
-  const seen = await port.read();
-  if (!seen.seedOnly) throw new Error("Lost seed-only protection");
-  if (seen.integrityError === "piece-mismatch") {
-    await port.mismatch(seen);
-    return {kind:"incompatible", reason:"Client reported a piece mismatch"} as const;
+  const [saved] = port.wait.subscribe();
+  const poll = saved?.seedPoll ?? port.priorPoll ?? 0;
+  let seen:T;
+  try {
+    seen = await port.read();
+    if (!seen.seedOnly) throw new Error("Lost seed-only protection");
+    if (seen.integrityError === "piece-mismatch") {
+      await port.mismatch(seen);
+      return {kind:"incompatible", reason:"Client reported a piece mismatch"} as const;
+    }
+    const failure = seen.state === "checking" ? "Client attempted a bulk check instead of optimistic seeding"
+      : seen.errorKind === "storage" || seen.errorKind === "unknown" ? "Local engine error while admitting optimistic seed"
+      : poll >= (port.limit ?? 1200) ? "Client did not admit the optimistic seed within its bounded window" : null;
+    if (failure) {
+      await port.pause(seen);
+      return {kind:"stalled", reason:failure + "; registration paused"} as const;
+    }
+    if (seen.complete && seen.state === "seeding")
+      return {kind:"seeding",reason:"Seeding without a bulk hash scan; client checks requested pieces lazily"} as const;
+    if (seen.complete && seen.state === "inactive") await port.start(seen);
+  } catch (error) {
+    try { await port.protect?.(); } catch { /* Preserve the original ownership or client error. */ }
+    throw error;
   }
-  const failure = seen.state === "checking" ? "Client attempted a bulk check instead of optimistic seeding"
-    : seen.errorKind === "storage" || seen.errorKind === "unknown" ? "Local engine error while admitting optimistic seed"
-    : port.poll >= (port.limit ?? 1200) ? "Client did not admit the optimistic seed within its bounded window" : null;
-  if (failure) {
-    await port.pause(seen);
-    return {kind:"stalled", reason:failure + "; registration paused"} as const;
-  }
-  if (seen.complete && seen.state === "seeding")
-    return {kind:"seeding",reason:"Seeding without a bulk hash scan; client checks requested pieces lazily"} as const;
-  if (seen.complete && seen.state === "inactive") await port.start(seen);
-  return {kind:"wait",poll:port.poll+1,seen} as const;
+  // Suspension is control flow, not a client failure. Never pause a seed
+  // just because the operation yielded its lease.
+  return port.wait.park([{progress:advanceDownloadProgress(seen,saved?.progress),offline:false,seedPoll:poll+1}],port.delay ?? 500);
 }
 
 type ObservationPolicy<T> = {

@@ -1,5 +1,5 @@
 import { prepared, resumePublication, ReconciledRejection, RejectedRelease } from "@podible/engine/acquisition";
-import { admitSeed, advanceDownloadProgress, observeTransfers } from "@podible/engine/observation";
+import { admitSeed, observeTransfers } from "@podible/engine/observation";
 import { ensureRegistration, submitParts } from "@podible/engine/parts";
 import { beginRetirementPass } from "@podible/engine/retirement";
 import { candidateRejection, fileClaims } from "@podible/engine/rules";
@@ -206,7 +206,6 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
         const wait = waits.group(transfers,registration());
         if (seedOnly) {
           const {release,transfer} = parts[0];
-          const [saved] = wait.subscribe();
           const validate = (row:Registration) => {
             assertActive();
             checkCurrent();
@@ -224,7 +223,7 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
                   throw new Error("Seed changed before control");
               }));
           const next = await admitSeed({
-            poll:saved?.seedPoll ?? 0, start:control("start"), pause:control("pause"), mismatch:control("reject-mismatch"),
+            wait, start:control("start"), pause:control("pause"), mismatch:control("reject-mismatch"),
             async read() {
               const row = await services.observe(transfer);
               if (!row) throw new Error("Seed registration disappeared");
@@ -232,8 +231,6 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
               return row;
             },
           });
-          if (next.kind === "wait")
-            return wait.park([{progress:advanceDownloadProgress(next.seen,saved?.progress),offline:false,seedPoll:next.poll}],500);
           if (next.kind !== "seeding") return new RejectedRelease("stalled",release.id,transfer.nativeId,next.reason);
           commit = () => {
             checkCurrent();

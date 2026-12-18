@@ -137,9 +137,12 @@ test.each(["lost acknowledgement", "changed client", "cooldown", "hold then cool
       expire();
     }
     expect(await tick()).toBe(true);
-    expect(f.repo.operations.get(id)?.stage).toBe("observe-seed");
+    expect(f.repo.operations.get(id)?.stage).toBe("observe-transfer");
     f.adapters.fetchMetainfo = async () => { throw new Error("Must reuse the registered layout"); };
-    expire();
+    f.db.run("UPDATE operations SET due_ms=? WHERE id=?", [Date.now()+60_000,id]);
+    expect(f.repo.operations.signalTransfers("torrent:" + "0".repeat(40))).toBe(0);
+    expect(await tick()).toBe(false);
+    expect(f.repo.operations.signalTransfers("torrent:" + accepted!.nativeId)).toBe(1);
     expect(await tick()).toBe(true);
     expect(f.repo.getJobStatus(jobId)).toBe("succeeded");
     expect(f.counts()).toMatchObject({ adds: 1, resumes: 1 });

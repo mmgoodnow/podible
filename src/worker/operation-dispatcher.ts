@@ -1,3 +1,4 @@
+import { acquisitionTurn, transferAttachment, transferStage } from "./transfer-wait";
 import { withAgentUsageAccounting } from "../agent-usage";
 import { isExecutionInterruption } from "../runtime/execution-control";
 import { effectCheckpoint, validateStallMs } from "../runtime/execution-effects";
@@ -50,8 +51,15 @@ export function machineHandlers(ctx: WorkerContext, options: Options = {}): Reco
     torrent_reuse: claim => runJobOperation(ctx.repo, claim,
       error => error instanceof ReuseStepFailure ? error.code : "seed-failed",
       async (repo, job, active) => {
-        const result = await stepSeed({ ...ctx, repo, assertOperationActive: active }, job, claim.stage, claim.state_json);
-        return result === "done" ? { to: "done" } : result;
+        const watching = claim.stage === transferStage;
+        const receipt = watching ? transferAttachment(claim) : JSON.parse(claim.state_json ?? "null");
+        const turn = await acquisitionTurn(repo.operations,claim,waits =>
+          stepSeed({ ...ctx, repo, assertOperationActive:active },job,claim.stage,receipt,(transfer,cursor) => {
+            if (watching) waits.resumeGroup([transfer]);
+            return waits.group([transfer],cursor);
+          }));
+        if (turn.parked) return turn.next;
+        return turn.result === "done" ? { to:"done" } : turn.result;
       }),
     chapter_analysis: claim => advanceChapters(ctx, claim, options.chapterDeps),
   };
