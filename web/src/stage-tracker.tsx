@@ -26,17 +26,20 @@ function useTransfer({ media, id }: Scope, enabled: boolean) {
   return enabled && state?.media === media && state.id === id ? state.sample : undefined;
 }
 
-function DownloadStage({ scope }: { scope: Scope }) {
-  const sample = useTransfer(scope, true);
-  if (!sample) return <><span className="stage-marker" aria-hidden="true" />Download</>;
+export function DownloadStage({ scope }: { scope: Scope }) {
+  return <DownloadReading sample={useTransfer(scope,true)} hideUnknown={scope.media==="book"} />;
+}
+
+export function DownloadReading({sample,hideUnknown=false}:{sample?:Transfer|null;hideUnknown?:boolean}) {
+  if (!sample) return hideUnknown ? null : <><span className="stage-marker" aria-hidden="true" />Download</>;
   const percent = Math.min(99.9, 100 * sample.bytesDone / sample.sizeBytes);
-  const end = Math.min(99.9, 100 * (sample.bytesDone + transferIntervalMs / 1000 * sample.bytesPerSecond) / sample.sizeBytes);
+  const end = Math.min(99.9, 100 * (sample.bytesDone + transferIntervalMs / 1000 * (sample.bytesPerSecond ?? 0)) / sample.sizeBytes);
   const eta = sample.etaSeconds;
   const remaining = eta === null ? null : eta >= 3600
     ? `${Math.floor(eta / 3600)}h ${Math.floor((eta % 3600) / 60)}m`
     : eta >= 60 ? `${Math.ceil(eta / 60)} min` : `${eta}s`;
   const stats = [`${Math.floor(percent)}%`, metricBytes(sample.sizeBytes),
-    ...(sample.bytesPerSecond > 0 ? [`${metricBytes(sample.bytesPerSecond)}/s`] : []),
+    ...(sample.bytesPerSecond !== null ? [`${metricBytes(sample.bytesPerSecond)}/s`] : []),
     ...(remaining ? [`ETA ${remaining}`] : [])];
   return <>
     <div className="stage-download-meter" role="progressbar" aria-label="Download progress" aria-valuemin={0} aria-valuemax={100}

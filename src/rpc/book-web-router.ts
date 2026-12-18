@@ -6,6 +6,7 @@ import { performanceFields, audioEditionSchema, audioEditionStatusSchema, queueA
 import { defineMethod, defineRouter } from "./framework";
 import { positiveIntSchema } from "./schemas";
 import { RpcError } from "./shared";
+import { canWatchTransfer } from "../runtime/acquisition-transfer";
 
 const bookParams = z.object({ bookId: z.number().int().positive() });
 const analysisSchema = z.object({
@@ -187,6 +188,7 @@ export const bookWebRouter = defineRouter({
     paramsSchema: bookParams,
     resultSchema: z.object({
       activeAcquisition: z.boolean(),
+      watchDownload: z.boolean(),
       jobs: z.array(
         z.object({
           id: positiveIntSchema,
@@ -217,10 +219,11 @@ export const bookWebRouter = defineRouter({
     handler(ctx, { bookId }) {
       if (!ctx.repo.catalog.getBookRow(bookId))
         throw new RpcError(-32000, "Book not found", { error: "not_found" });
-      const { jobs, activeAcquisition } = ctx.repo.readBookActivity(bookId);
+      const { jobs, activeAcquisition,activeDownload } = ctx.repo.readBookActivity(bookId);
       const waits = ctx.repo.jobWaits(jobs.filter(job => job.type === "acquire" && jobActive(job.status)).map(job => job.id));
       return {
         activeAcquisition,
+        watchDownload:activeDownload && canWatchTransfer(ctx.repo,ctx.session!.user_id,{media:"book",id:bookId}),
         jobs: jobs.map((job) => {
           return {
             id: job.id,

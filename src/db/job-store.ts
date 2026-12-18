@@ -304,10 +304,13 @@ export class JobStore {
   listJobsByType(type: JobType): JobRow[] {
     return this.jobRows("WHERE j.type = ? ORDER BY j.id DESC", [type]);
   }
-  readBookActivity(bookId: number): { jobs: JobRow[]; activeAcquisition: boolean } {
+  readBookActivity(bookId: number) {
     const jobs = this.jobRows("WHERE j.book_id=? AND j.type IN ('acquire','download','import') ORDER BY j.id DESC LIMIT 12", [bookId]);
-    const ids = this.db.query<{ id: number }, [number]>("SELECT id FROM jobs WHERE book_id=? AND type='acquire'").all(bookId).map(row => row.id);
-    return { jobs, activeAcquisition: [...this.getJobStatuses(ids).values()].some(status => status === "queued" || status === "running") };
+    const ids = this.db.query<{id:number;type:string},[number]>(
+      "SELECT id,type FROM jobs WHERE book_id=? AND type IN ('acquire','download')").all(bookId);
+    const statuses=this.getJobStatuses(ids.map(row=>row.id));
+    const active=(type:string)=>ids.some(row=>row.type===type && ["queued","running"].includes(statuses.get(row.id)??""));
+    return { jobs, activeAcquisition:active("acquire"), activeDownload:active("download") };
   }
   listReleaseDownloadJobs(releaseId: number): JobRow[] {
     return this.jobRows("WHERE j.release_id=? AND j.type='download' ORDER BY j.id DESC", [releaseId]);

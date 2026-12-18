@@ -88,7 +88,7 @@ export const appRouter = t.router({
       const authorized = () => Boolean(ctx.repo.identity.getSessionByTokenHash(session.token_hash)) &&
         canWatchTransfer(ctx.repo, session.user_id, input);
       if (!authorized()) throw new TRPCError({ code: "FORBIDDEN" });
-      return transferSamples(ctx.repo, input, authorized, signal ?? ctx.request.signal, ctx.acquisitionTransmission);
+      return transferSamples(ctx.repo, input, authorized, signal ?? ctx.request.signal, ctx.acquisitionTransmission,ctx.bookTorrentClient);
     }),
   }),
   crossSeed: t.router({

@@ -1,9 +1,9 @@
 import { z } from "zod";
 
-export const transferScope = z.strictObject({ media: z.enum(["movie", "tv"]), id: z.number().int().positive().safe() });
+export const transferScope = z.strictObject({ media: z.enum(["movie", "tv","book"]), id: z.number().int().positive().safe() });
 const bytes = z.number().int().nonnegative().safe();
 export const transferEvent = z.object({ sample: z.object({
-  bytesDone: bytes, sizeBytes: bytes.positive(), bytesPerSecond: bytes,
+  bytesDone: bytes, sizeBytes: bytes.positive(), bytesPerSecond: bytes.nullable(),
   etaSeconds: bytes.nullable(),
 }).nullable() });
 export type AcquisitionTransferScope = z.infer<typeof transferScope>;

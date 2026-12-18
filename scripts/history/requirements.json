@@ -306,12 +306,12 @@
     "id": "T04",
     "title": "Show live progress",
     "requirement": "While viewed, show useful live progress, rate and ETA where known. Unknown is not zero. A progress estimate cannot declare completion. Keep waiting work cheap when nobody is watching.",
-    "remaining": "Exercise the displayed progress, unknown values, ETA and subscriber shutdown with a controlled clock.",
+    "remaining": "",
     "checks": [
       "integration/acquisition-transfer.test.ts#movie transfer samples stay scoped to an owned active download, dedupe subscribers, and stop on revocation",
       "integration/tv-native.test.ts#request detail distinguishes stale speed from last reported bytes and excludes earlier attempts"
     ],
-    "proof": []
+    "proof": ["acceptance/live-progress.test.tsx#live multipart progress shares reads, distinguishes missing values and stops with the viewer"]
   },
   {
     "id": "T05",
@@ -624,12 +624,12 @@
     "id": "O04",
     "title": "Measure time to availability",
     "requirement": "Start the clock when the download finishes. Stop when the requested copy is available, not when Podible asks Plex to scan. Aim for 12 seconds for a movie and 20 seconds for a batch of episodes. Don’t skip checks to hit those times.",
-    "remaining": "Record completion-to-verification elapsed time for a movie and TV batch; compare with 12 s and 20 s goals.",
+    "remaining": "",
     "checks": [
       "unit/acquisition-latency.test.ts#publication diagnostics time failed calls without swallowing the error",
       "unit/acquisition-latency.test.ts#publication latency is persisted once and reused torrents do not count as new downloads"
     ],
-    "proof": []
+    "proof": ["acceptance/availability.test.ts#movie and episode batch latency include Plex verification and survive restart"]
   },
   {
     "id": "O05",

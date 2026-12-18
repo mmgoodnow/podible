@@ -1057,7 +1057,8 @@ footer {
   background: var(--accent);
   animation: stage-transfer var(--transfer-interval) linear forwards;
 }
-.stage-tracker .stage-download-stats { display: inline; color: var(--muted); overflow-wrap: anywhere; }
+.acquisition-status .stage-download-meter { position: static; margin: .5rem 0; }
+.stage-download-stats { display: inline; color: var(--muted); overflow-wrap: anywhere; }
 @keyframes stage-transfer { to { width: var(--transfer-end); } }
 @media (prefers-reduced-motion: reduce) { .stage-download-meter span { animation: none; } }
 .actions {

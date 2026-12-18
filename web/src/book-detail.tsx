@@ -4,6 +4,7 @@ import { useTRPC } from "./rpc";
 import { Link, navigate, useLocation } from "./router";
 import { bytes, Failure, seriesHref } from "./books";
 import { BookAdmin } from "./book-admin";
+import { DownloadStage } from "./stage-tracker";
 
 function clock(seconds: number) {
   return `${Math.floor(seconds / 3600)}:${String(Math.floor(seconds / 60) % 60).padStart(2, "0")}:${String(Math.floor(seconds) % 60).padStart(2, "0")}`;
@@ -586,6 +587,7 @@ export function BookDetail({
                   </strong>
                 </p>
                 <p>{latest.message}</p>
+                {activity.data?.watchDownload && <DownloadStage scope={{media:"book",id:bookId}} />}
                 {latest.nextRunAt && latest.status === "queued" && (
                   <p>
                     Next attempt: {new Date(latest.nextRunAt).toLocaleString()}
