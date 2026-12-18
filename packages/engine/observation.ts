@@ -67,16 +67,18 @@ export function passiveWait(seen:TransferObservation & {seedOnly?:boolean}, prev
   if (remaining > 0) return {progress,delay:parkDelay(remaining)};
 }
 
-export type SavedProgress = {progress:DownloadProgress; offline:boolean; storageBlocked?:boolean};
+export type SavedProgress = {progress:DownloadProgress; offline:boolean; storageBlocked?:boolean; reconsiderAt?:number};
 type Pending = {seen:TransferObservation; previous?:SavedProgress; resumable?:boolean};
 
 // One connectivity check for the whole snapshot, but each transfer keeps
 // its own clock. Never let a busy sibling renew another member's deadline.
+export type Replacement = boolean | {retryInMs:number};
 export async function scheduleObservation(pending: readonly Pending[], options: {
   online?: () => Promise<boolean>;
   assertActive(): void;
   stallMs?: number;
   awaitingSeal?: boolean;
+  canReplace?: () => Replacement | Promise<Replacement>;
 }) {
   const stallMs = options.stallMs ?? DOWNLOAD_STALL_MS;
   // A full disk is not a failure of the selected release. Hold every member
@@ -85,7 +87,7 @@ export async function scheduleObservation(pending: readonly Pending[], options: 
     progressWindow(seen,previous?.storageBlocked ? undefined : previous?.progress,stallMs,!!resumable));
   if (pending.some(({seen}) => seen.errorKind === "storage" && !seen.integrityError)) {
     options.assertActive();
-    return {saved:clocks.map(({progress}):SavedProgress => ({progress,offline:false,storageBlocked:true})),
+    return {saved:clocks.map(({progress},i):SavedProgress => ({...pending[i]!.previous,progress,offline:false,storageBlocked:true})),
       delay:60_000,remaining:60_000};
   }
   const due = (clock:typeof clocks[number], i:number) => !pending[i]!.seen.complete &&
@@ -93,6 +95,7 @@ export async function scheduleObservation(pending: readonly Pending[], options: 
   const offline = clocks.some(due) && !!options.online && !await options.online();
   options.assertActive();
   const saved:SavedProgress[] = [];
+  let replacement:Replacement|undefined;
   let remaining = Infinity;
   for (const [i,clock] of clocks.entries()) {
     const {previous,resumable,seen} = pending[i]!;
@@ -101,13 +104,29 @@ export async function scheduleObservation(pending: readonly Pending[], options: 
     else if (due(clock,i)) {
       // Grant one guarded restart, or a fresh stall window on reconnect,
       // without extending the original hard deadline.
-      if (!previous?.offline && (!resumable || clock.progress.awaitingStart)) return {stalled:i};
-      clock.progress = {...clock.progress,progressedAt:clock.now,awaitingStart:!!resumable};
-      clock.remaining = downloadDeadline(clock.progress,stallMs) - clock.now;
-      if (clock.remaining <= 0) return {stalled:i};
+      if (previous?.offline || (resumable && !clock.progress.awaitingStart)) {
+        clock.progress = {...clock.progress,progressedAt:clock.now,awaitingStart:!!resumable};
+        clock.remaining = downloadDeadline(clock.progress,stallMs) - clock.now;
+      }
+      if (clock.remaining <= 0) {
+        // An elapsed deadline authorizes looking for a replacement, not
+        // losing the current transfer. Keep its actual last-progress time.
+        const review = previous?.reconsiderAt ?? 0;
+        if (clock.now >= review) {
+          replacement ??= options.canReplace ? await options.canReplace() : true;
+          options.assertActive();
+          if (replacement === true) return {stalled:i};
+        }
+        const delay = typeof replacement === "object" ? replacement.retryInMs : stallMs || DOWNLOAD_STALL_MS;
+        const reconsiderAt = review > clock.now ? review : clock.now + delay;
+        remaining = Math.min(remaining,reconsiderAt-clock.now);
+        saved.push({progress:clock.progress,offline:false,reconsiderAt});
+        continue;
+      }
     }
     remaining = Math.min(remaining,clock.remaining);
-    saved.push({progress:clock.progress,offline});
+    saved.push({progress:clock.progress,offline,...(previous?.reconsiderAt && previous.reconsiderAt > clock.now
+      ? {reconsiderAt:previous.reconsiderAt} : {})});
   }
   return {saved,remaining,delay:parkDelay(remaining,options.awaitingSeal)};
 }

@@ -1841,7 +1841,7 @@ for (const outcome of ["parent-first", "child-first", "withdrawn", "withdrawn-du
       f.repo.catalog.recordRequest(f.book.id, reader.id);
       const offers = ["first", "second", "third", "backup"].map((guid, index) => {
         const name = guid + (explicit ? ".m4b" : ".pdf");
-        const file = withdrawDuringInspection && index === 0 ? "readme.txt" : name;
+        const file = (withdrawDuringInspection || explicit) && index === 0 ? "readme.txt" : name;
         const torrentBytes = bencode.encode({info:{name:file,length:100,"piece length":16384,pieces:Buffer.alloc(20)}});
         const infoHash = inspectMetainfo(torrentBytes).infoHash;
         const source = { provider: "Fixture", providerGuid: guid, url: "https://fixture.invalid/" + guid, infoHash };
@@ -1875,9 +1875,11 @@ for (const outcome of ["parent-first", "child-first", "withdrawn", "withdrawn-du
       // The first part fails while the parent still owns an uncertain add.
       expect(await tick()).toBe(true);
       const { snapshot, files } = client.records.get(first!.infoHash)!;
-      if (withdrawDuringInspection) {
+      if (withdrawDuringInspection || explicit) {
         await fs.writeFile(files[0]!.path, Buffer.alloc(100));
         Object.assign(snapshot, { complete: true, state: "seeding", bytesDone: 100 });
+      } else snapshot.observedAt = new Date(Date.parse(snapshot.observedAt) + 11 * 60_000).toISOString();
+      if (withdrawDuringInspection) {
         const list = client.files.bind(client);
         client.files = async ref => {
           if (ref.nativeId === first!.infoHash) {
@@ -1887,7 +1889,7 @@ for (const outcome of ["parent-first", "child-first", "withdrawn", "withdrawn-du
           }
           return list(ref);
         };
-      } else snapshot.observedAt = new Date(Date.parse(snapshot.observedAt) + 11 * 60_000).toISOString();
+      }
       expect(f.repo.operations.signalTransfers("torrent:" + first!.infoHash)).toBe(1);
       expect(await tick()).toBe(true);
       expect(f.repo.bookReleases.byInfoHash(first!.infoHash)?.status).toBe("failed");
@@ -2179,11 +2181,11 @@ for (const scenario of [null, 0, 1, "multipart","multipart-only","imported-part"
         last.snapshot.observedAt = new Date(Date.parse(last.snapshot.observedAt)+11*60_000).toISOString();
         expect(f.repo.operations.signalTransfers("torrent:"+finalHash)).toBe(1);
         expect(await resume()).toBe(true);
-        expect(f.repo.bookReleases.byInfoHash(finalHash)?.status).toBe("failed");
+        expect(f.repo.bookReleases.byInfoHash(finalHash)?.status).toBe("downloading");
         expect(f.repo.listJobsByType("acquire")).toHaveLength(2);
         const tail = f.repo.listJobsByType("download")[0]!.id;
         expect(f.repo.activityReads.decisions([tail]).get(tail)?.map(d => [d.outcome,d.reason]))
-          .toEqual([["stop","stalled"],["selected",null],["next","not-improved"],["next","stalled"],["selected",null]]);
+          .toEqual([["selected",null],["next","not-improved"],["next","stalled"],["selected",null]]);
       }
     }
     expect(f.chosen()).toBe(old.id);

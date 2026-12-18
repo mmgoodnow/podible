@@ -26,8 +26,8 @@ export async function acquireMovie(
   if (!run) return "done";
   const { repo, acquisition, target, movie, configuration, active, pinned, current, emit, history } = run;
   const { publish, stagedVersion, reusableVersion } = publication(run);
-  const { select } = search(run);
-  const { layout, attach, download } = transfer(run);
+  const { select, canReplace } = search(run);
+  const { layout, attach, download } = transfer(run,canReplace);
   const { inspect, claim } = importStages(run, inspections);
 
   const stages = {

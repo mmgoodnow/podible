@@ -73,6 +73,7 @@ export async function processDownloadJob(ctx: WorkerContext, job: JobRow,
       const client = bookDownloadClient(ctx.repo, settings, ctx.bookTorrentClient, release.id);
       const resume = () => client.resumeDownload(hash, () => { active(); if (progress) assertWanted(); });
       const { complete, seen: state } = await waitForTorrentCompletion(ctx, "download", {
+        canReplace: stages.recovery.canReplace,
         ref: { clientId: binding?.client_id ?? "legacy-rtorrent", nativeId: binding?.info_hash ?? hash },
         location: { rootId: binding?.root_id ?? "legacy", relativePath: binding?.relative_path ?? hash },
         observe: progress?.observe ?? (() => client.inspect(hash)),

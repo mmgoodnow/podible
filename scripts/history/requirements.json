@@ -306,14 +306,17 @@
     "id": "T05",
     "title": "Wait through outages",
     "requirement": "When the internet is down, disk is full or an indexer asks us to wait, resume when conditions improve. Don’t mark the release bad or use up retries. If one torrent stops progressing while the connection works, try another eligible release if available. Keep the only viable download alive.",
-    "remaining": "Prove that the only viable stalled torrent is preserved, including during disk pressure.",
+    "remaining": "",
     "checks": [
+      "integration/tv-acquisition.test.ts#a stalled pack stays live when one episode has no other source",
+      "integration/tv-acquisition.test.ts#exhausted stalled packs hand off once to smaller missing-only searches",
       "integration/album-lifecycle.test.ts#progress on a sibling cannot hide a stalled part; restart and outage preserve the choice",
       "integration/movie-acquisition.test.ts#a capacity rejection before restart leaves the movie blocked, not waiting for a new release",
       "integration/movie-acquisition.test.ts#partial provider deferrals survive replay and do not consume acquisition attempts or become no-results"
     ],
     "proof": [
-      "acceptance/observation.test.ts#full storage before and after torrent admission preserves the same selected release"
+      "acceptance/observation.test.ts#full storage before and after torrent admission preserves the same selected release",
+      "acceptance/observation.test.ts#a stalled download survives outages and aliases, then finishes or yields to a reviewed backup"
     ]
   },
   {

@@ -10,6 +10,8 @@ import { readSelection, rememberSelectedCopies } from "../media/selected-copies"
 import type { BooksRepo } from "../repo";
 import { rankings } from "../media/ranking";
 import { selectionCheckpoint } from "./selection";
+import { ProviderFailure } from "../media/provider-failure";
+import { nextProviderDelay, providerDelay } from "../media/indexer-errors";
 
 export type Alternative<T> = { offer:ReleaseOffer; review:T };
 
@@ -171,5 +173,51 @@ export function reviewedSelection<T extends object>(repo: BooksRepo, history: Ca
     }
     throw new Error("Missing search scope");
   }
-  return {choose,readRanking};
+  // A stalled choice still owns its download. Do not advance the cursor,
+  // consume a position or quiesce the client just to find out what else exists.
+  async function canReplace(options:Search<T>, hash:string, acceptable:(review:T)=>boolean,
+    coverage?: (eligible:(offer:ReleaseOffer)=>boolean, proposed?:ReleaseOffer) => Promise<"full"|"split"|false>) {
+    const {position,input,active} = options;
+    if (input.kind === "fixed" || input.kind === "feed-only" || position+1 >= searchPositions.length) return false;
+    const current = checkpoint.restoreChoice(position,load);
+    if (!current || current === "skip") return false;
+    const eligible = (offer:ReleaseOffer) => offer.key !== current.offer.key &&
+      offer.infoHash?.toLowerCase() !== hash.toLowerCase() &&
+      (offer.sizeBytes ?? 0) <= (options.maximumBytes ?? Infinity) &&
+      !history.excludes(offer.key,offer.infoHash) && !repo.releaseHealth.isOfferBlocked(offer);
+    const backups = (current.alternatives ?? []).filter(candidate => eligible(candidate.offer) && acceptable(candidate.review));
+    if (!backups.length) {
+      try {
+        options.starting?.("search");
+        const batch = await options.search(0);
+        active();
+        const offers = refreshFeedOffers(repo,scope.media,batch.offers).filter(eligible);
+        if (offers.length) {
+          const pick = await options.review(offers,{allowDecisions:false,limited:false,repair:options.repair?.() ?? null});
+          active();
+          const offer = offers.find(candidate => candidate.key === pick.offer?.key);
+          if (offer && eligible(offer) && acceptable(pick.review)) backups.push({offer,review:pick.review});
+        }
+        if (!backups.length && batch.deferred?.length) return {retryInMs:nextProviderDelay(batch.deferred)!};
+      } catch (error) {
+        if (error instanceof ProviderFailure && error.retryable) return {retryInMs:providerDelay(error.retryAfterMs)};
+        throw error;
+      }
+    }
+    if (coverage) {
+      try {
+        const result = await coverage(eligible,backups[0]?.offer);
+        active();
+        if (result !== "full") return result === "split";
+      } catch (error) {
+        if (error instanceof ProviderFailure && error.retryable) return {retryInMs:providerDelay(error.retryAfterMs)};
+        throw error;
+      }
+    }
+    if (!backups.length) return false;
+    active();
+    save(position,current.offer,current.review,"defer",backups);
+    return true;
+  }
+  return {choose,readRanking,canReplace};
 }

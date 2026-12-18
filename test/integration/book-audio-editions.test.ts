@@ -277,7 +277,9 @@ test("targeted import failure does not fall back to another performance or publi
     await f.until(() => f.repo.getJobStatus(request.jobId!) === "succeeded");
     await f.complete("reading");
     await f.until(async () => (await f.status("narrated")).status === "failed");
-    expect(f.repo.listJobsByType("download").map((job) => job.status)).toEqual(["failed"]);
+    const [job] = f.repo.listJobsByType("download");
+    expect(f.repo.activityReads.decisions([job!.id]).get(job!.id)?.[0]).toMatchObject({outcome:"stop",reason:"invalid-files"});
+    expect(f.repo.bookReleases.forBook(f.book.id).map(row => row.status)).toEqual(["failed"]);
     expect(f.repo.listJobsByType("import")).toEqual([]);
     expect(f.repo.listJobsByType("acquire").map((job) => job.id)).toEqual([request.jobId!]);
     expect((await f.playback()).audioOptions).toEqual([]);
@@ -291,7 +293,11 @@ test("targeted download failure cannot enqueue generic recovery or leak private 
     const request = await f.queue("narrated");
     await f.until(() => f.repo.getJobStatus(request.jobId!) === "succeeded");
     await f.complete("reading");
-    await f.until(async () => (await f.status("narrated")).status === "failed");
+    await f.until(() => {
+      const job = f.repo.listJobsByType("download")[0]!;
+      const op = f.repo.operations.get(f.repo.getJobExecution(job.id)!.run_id);
+      return op?.status === "waiting" && !!JSON.parse(op.state_json!).members?.[0]?.saved?.reconsiderAt;
+    });
     expect(f.repo.getJsonState(bookSelectionKey(f.repo.bookReleases.forBook(f.book.id)[0]!.id))).toHaveLength(1);
     expect(f.repo.crossSeed.receipts()).toEqual([]);
     expect(f.torrentClient.adds).toHaveLength(1);

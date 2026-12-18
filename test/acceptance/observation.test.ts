@@ -7,6 +7,68 @@ import { BooksRepo } from "../../src/repo";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { movieLibrary } from "../fixtures/movie-library";
 
+test("a stalled download survives outages and aliases, then finishes or yields to a reviewed backup", async () => {
+  for (const backup of [false,true]) {
+    const s = await movieLibrary();
+    try {
+      const first = s.fixture.addOffer("original",1920,true);
+      const {services,stats} = s.fixture;
+      const job = s.enqueue().job_id!;
+      const run = s.repo.getJobExecution(job)!.run_id;
+      let online = true;
+      const turn = async () => {
+        using db = openDatabase(join(s.root,"app.sqlite"));
+        const repo = new BooksRepo(db);
+        db.run("UPDATE operations SET due_ms=0 WHERE id=?",[run]);
+        expect(await operationDispatcher({...s.context,repo,getSettings:()=>repo.getSettings(),
+          downloadNetworkAvailable:async()=>online})()).toBe(true);
+        expect(repo.operations.get(run)?.failures).toBe(0);
+      };
+      await turn();
+      const original = s.fixture.downloads.get(first.infoHash!)!;
+      const alias = s.fixture.addOffer("mirror",1920);
+      alias.infoHash = first.infoHash;
+      online = false;
+      original.polls += 600;
+      await turn();
+      expect(stats.searches).toBe(1);
+      online = true;
+      await turn();
+      original.polls += 600;
+      await turn();
+      expect(s.repo.operations.get(run)).toMatchObject({status:"waiting",stage:"observe-transfer"});
+      expect(s.db.query("SELECT 1 FROM lifecycle_events WHERE event='candidate-rejected'").all()).toEqual([]);
+      expect(original.resumed).toBe(true);
+      expect(stats).toMatchObject({quiesces:0,snatches:1,removals:0});
+
+      const search = services.search;
+      let requests = 0;
+      services.search = async () => {
+        requests++;
+        return {offers:[],warnings:[],deferred:[{provider:"fixture",retryAt:new Date(Date.now()+3600_000).toISOString()}]};
+      };
+      original.polls += 600;
+      await turn();
+      original.polls += 600;
+      await turn();
+      expect(requests).toBe(1);
+      services.search = search;
+      if (backup) {
+        s.fixture.addOffer("alternative",1280);
+        original.polls += 3600;
+        await turn();
+        expect(stats.quiesces).toBe(1);
+      } else {
+        s.fixture.addOffer("original",1920,false);
+      }
+      await turn();
+      expect(s.repo.movies.target(s.request.targetId)?.active_version_id).toBeGreaterThan(0);
+      expect(stats.snatches).toBe(backup ? 2 : 1);
+      expect(stats.removals).toBe(0);
+    } finally { await s.close(); }
+  }
+});
+
 test("full storage before and after torrent admission preserves the same selected release", async () => {
   const s = await movieLibrary();
   try {

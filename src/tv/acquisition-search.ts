@@ -113,27 +113,21 @@ export function search(run: TvRun) {
     }
   }
 
-  const select = async (plan: Attempt, alternatives: Alternatives<Attempt>) => {
-    const { source: reusable, attempt, prefix } = plan;
-    if (promotion && !promotionScope()) return stopPromotion("TV season pack is no longer opted in or in scope; existing episodes retained");
-    if (reusable) {
-      if (history.excludes(reusable.offerKey,reusable.ref.nativeId)) return "retry" as const;
-      return { kind: "reuse" as const, plan, reusable };
-    }
+  const options = ({attempt,prefix}:Attempt, replacing=false, wanted=episodes):Parameters<typeof choices.choose>[0] => {
     const probe = packProbes[attempt];
     const searchEpisodes = probe ? [probe] : episodes;
-    const choice = await choices.choose({
+    return {
       ctx, prefix, position:attempt, active, maximumBytes:settings.tv.maximumReleaseBytes,
       input:intake.feedOffers?.length ? {kind:promotion ? "feed-only" : "feed",offers:intake.feedOffers} : {kind:"search"},
       starting:() => emit(`${attempt}:searching`, "searching", `Searching releases for ${entry.title}`),
-      search:wave => sharedSearch(wave ? `${attempt}:retry:${wave-1}` : `${attempt}:initial`, attempt > 0, searchEpisodes),
+      search:wave => sharedSearch(wave ? `${attempt}:retry:${wave-1}` : `${attempt}:initial`, replacing || attempt > 0, searchEpisodes),
       async review(offers,{allowDecisions,limited}) {
         if (promotion) {
           const result = await reviewPromotion(offers);
           return {...result,review:{reason:result.reason}};
         }
         const result = await services.decider(entry,limited ? "feed-only" : undefined).select({
-          entry,episodes,policy,offers,allowDecisions,excludedOfferKeys:history.excludedOfferKeys,
+          entry,episodes:wanted,policy,offers,allowDecisions,excludedOfferKeys:history.excludedOfferKeys,
           excludedHashes:history.excludedTransfers,maximumReleaseBytes:settings.tv.maximumReleaseBytes ?? undefined,
         });
         return {...result,review:{reason:result.reason}};
@@ -146,7 +140,16 @@ export function search(run: TvRun) {
           title:offer?.title ?? null,provider:offer?.provider ?? null,reason:review.reason,
         },attempt});
       },
-    });
+    };
+  };
+  const select = async (plan: Attempt, alternatives: Alternatives<Attempt>) => {
+    const { source: reusable, attempt, prefix } = plan;
+    if (promotion && !promotionScope()) return stopPromotion("TV season pack is no longer opted in or in scope; existing episodes retained");
+    if (reusable) {
+      if (history.excludes(reusable.offerKey,reusable.ref.nativeId)) return "retry" as const;
+      return { kind: "reuse" as const, plan, reusable };
+    }
+    const choice = await choices.choose(options(plan));
     if (choice === "retry" || choice instanceof RejectedRelease) return choice;
     const {offer,review:selection} = choice;
     if (!offer) {
@@ -199,5 +202,26 @@ export function search(run: TvRun) {
     return { kind:"new" as const,plan,offer,reason:selection.reason,restored:choice.restored };
   };
 
-  return { discovery, select, exhausted, coverPack, canWaitForPack, stallDeadlineMs, livePacks, readRanking: choices.readRanking };
+  const canReplace = (plan:Attempt,hash:string) => plan.attempt+1 < (discovery.end ?? Infinity) &&
+    choices.canReplace(options(plan,true),hash,() => true,episodes.length < 2 ? undefined : async (eligible,proposed) => {
+      // Normal TV selection may fulfill just part of a request. Don't drop a
+      // live pack unless we have an alternative for each outstanding episode.
+      let full = !!proposed;
+      const missing = run.missing();
+      if (!missing.length) return false;
+      for (const episode of missing) {
+        const review = options(plan,true,[episode]).review;
+        const rules = {allowDecisions:false,limited:false,repair:null};
+        if (proposed && (await review([proposed],rules)).offer?.key === proposed.key) continue;
+        full = false;
+        if (intake.stalledPacks) return false;
+        const batch = await sharedSearch("stall",true,[episode]);
+        const offers = batch.offers.filter(eligible);
+        if (!offers.length) return false;
+        const pick = await review(offers,rules);
+        if (!offers.some(offer => offer.key === pick.offer?.key)) return false;
+      }
+      return full ? "full" : "split";
+    });
+  return { discovery, select, exhausted, coverPack, canWaitForPack, stallDeadlineMs, livePacks, readRanking: choices.readRanking, canReplace };
 }

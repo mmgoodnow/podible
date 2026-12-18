@@ -12,7 +12,7 @@ import { recoverMissingTorrentSource } from "../media/recovery-source";
 import type { MovieRun } from "./acquisition-input";
 import type { search } from "./acquisition-search";
 
-export function transfer(run: MovieRun) {
+export function transfer(run: MovieRun, canReplace:ReturnType<typeof search>["canReplace"]) {
   const {
     ctx, job, services, repo, acquisition, target, settings, roots, configuration, active,
     manual, initial, emit,
@@ -76,6 +76,7 @@ export function transfer(run: MovieRun) {
     const complete = await finishAttachedDownload(ctx, prefix, {
       client: services.client, claim: control, contentRoot: roots.contentRoot, sourceRoot,
       shared: attachment.shared, stallStep: "stall", stallMs: services.timing?.stallMs,
+      observation:{canReplace:() => canReplace(attempt,attachment.ref.nativeId)},
       pollMs: services.timing?.pollMs,
     });
     if (!complete) {

@@ -621,7 +621,7 @@ describe("worker import recovery", () => {
 });
 
 describe("worker stalled torrent recovery", () => {
-  test("queues forced agent reacquire when rTorrent has stalled past the shared deadline", async () => {
+  test("keeps the only rTorrent download past the shared stall deadline", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
     const repo = new BooksRepo(db);
@@ -698,44 +698,19 @@ describe("worker stalled torrent recovery", () => {
         repo,
         getSettings: () => repo.getSettings(),
         shouldStop: () => stopWorker,
-        onLog: (line) => logs.push(line)
-      },
-      {  }
-    );
+        onLog: (line) => logs.push(line),
+      downloadNetworkAvailable:async()=>true
+    });
 
     try {
+      const run = repo.getJobExecution(downloadJob.id)!.run_id;
       const started = Date.now();
-      for (;;) {
-        const current = repo.getJob(downloadJob.id);
-        if (current?.status === "cancelled") break;
-        if (Date.now() - started > 4000) {
-          throw new Error(
-            `Timed out waiting for stalled download recovery: ${JSON.stringify(current)} ${logs.join("\n")}`
-          );
-        }
+      while (repo.operations.get(run)?.status !== "waiting") {
+        if (Date.now()-started > 4000) throw new Error("Expected download to wait for progress");
         await sleep(50);
       }
-
-      const finalDownloadJob = repo.getJob(downloadJob.id);
-      expect(finalDownloadJob?.status).toBe("cancelled");
-      expect(repo.listJobsByType("acquire").some(j => j.book_id === downloadJob.book_id)).toBe(true);
-
-      const failedRelease = repo.bookReleases.get(release.id);
-      expect(failedRelease?.status).toBe("failed");
-      expect(failedRelease?.error).toContain("Torrent stopped making progress");
-
-      const acquireJobs = repo.listJobsByType("acquire").filter((job) => job.book_id === book.id);
-      expect(acquireJobs.length).toBe(1);
-      const payload = JSON.parse(acquireJobs[0]?.payload_json ?? "{}");
-      expect(payload.media).toEqual(["audio"]);
-      expect(payload.forceAgent).toBe(true);
-      expect(payload.priorFailure).toBe(true);
-      expect(payload.requireResult).toBe(true);
-      expect(payload.notifyOnFailure).toBe(true);
-      expect(payload.rejectedUrls).toEqual([release.url]);
-      expect(payload.rejectedGuids).toEqual(["guid-stalled"]);
-      expect(payload.rejectedInfoHashes).toEqual([release.info_hash]);
-      expect(logs.some((line) => line.includes("action=recover"))).toBe(true);
+      expect(repo.listJobsByType("acquire").filter(job=>job.book_id===book.id)).toHaveLength(0);
+      expect(repo.bookReleases.get(release.id)?.status).toBe("downloading");
     } finally {
       stopWorker = true;
       await Promise.race([worker, sleep(1000)]);
@@ -744,7 +719,7 @@ describe("worker stalled torrent recovery", () => {
     }
   });
 
-  test("after the stall window a tracker warning still allows recovery instead of notifying", async () => {
+  test("a tracker warning does not disqualify the only stalled torrent", async () => {
     const db = new Database(":memory:");
     initializeApplication(db);
     const repo = new BooksRepo(db);
@@ -818,28 +793,19 @@ describe("worker stalled torrent recovery", () => {
     const worker = runWorker({
       repo,
       getSettings: () => repo.getSettings(),
-      shouldStop: () => stopWorker
+      shouldStop: () => stopWorker,
+      downloadNetworkAvailable:async()=>true
     });
 
     try {
+      const run = repo.getJobExecution(downloadJob.id)!.run_id;
       const started = Date.now();
-      for (;;) {
-        const current = repo.getJob(downloadJob.id);
-        if (current?.status === "cancelled") break;
-        if (Date.now() - started > 4000) {
-          throw new Error("Timed out waiting for manual-attention reacquire");
-        }
+      while (repo.operations.get(run)?.status !== "waiting") {
+        if (Date.now()-started > 4000) throw new Error("Expected download to wait for progress");
         await sleep(50);
       }
-
-      const acquireJobs = repo.listJobsByType("acquire").filter((job) => job.book_id === book.id);
-      expect(acquireJobs).toHaveLength(1);
-      const payload = JSON.parse(acquireJobs[0]?.payload_json ?? "{}");
-      expect(payload.media).toEqual(["audio"]);
-      expect(payload.requireResult).toBe(true);
-      expect(payload.notifyOnFailure).toBe(true);
-      expect(repo.bookReleases.get(release.id)?.status).toBe("failed");
-      expect(repo.listJobsByType("acquire").some(j => j.book_id === downloadJob.book_id)).toBe(true);
+      expect(repo.listJobsByType("acquire").filter(job=>job.book_id===book.id)).toHaveLength(0);
+      expect(repo.bookReleases.get(release.id)?.status).toBe("downloading");
     } finally {
       stopWorker = true;
       await Promise.race([worker, sleep(1000)]);

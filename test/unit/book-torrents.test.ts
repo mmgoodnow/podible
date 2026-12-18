@@ -143,20 +143,10 @@ test.each(["complete", "ordinary stall", "explicit stall", "manual stall"])("app
     const step = () => operationDispatcher({ ...ctx, repo: new BooksRepo(f.db) })();
     expect(await step()).toBe(true);
     if (scenario !== "complete") {
-      expect(f.repo.getJobStatus(job.id)).toBe("cancelled");
-      const replacements = f.repo.listJobsByType("acquire").filter(j => j.id !== edition?.audioEditionRequestId);
-      expect(replacements).toHaveLength(scenario === "ordinary stall" ? 1 : 0);
+      expect(f.repo.operations.get(f.repo.getJobExecution(job.id)!.run_id)?.status).toBe("waiting");
+      expect(f.repo.listJobsByType("acquire").filter(j => j.id !== edition?.audioEditionRequestId)).toHaveLength(0);
       expect(f.client.controls).toHaveLength(0);
-      if (scenario === "ordinary stall") {
-        const first = f.repo.listJobsByType("acquire")[0]!;
-        f.repo.markJobCancelled(first.id);
-        f.repo.retryJob(job.id);
-        await step();
-        expect(f.repo.getJobStatus(job.id)).toBe("cancelled");
-        const replacement = f.repo.listJobsByType("acquire").filter(j => j.id !== first.id);
-        expect(replacement.map(j => j.status)).toEqual(["queued"]);
-      }
-      return;
+      if (edition) return;
     }
     expect(f.repo.listJobsByType("import")).toHaveLength(0);
     await fs.writeFile(record.files[0]!.path, "0123456789");
@@ -785,7 +775,7 @@ test("book recovery rechecks client state rather than trusting a saved stall", a
 });
 
 for (const demand of ["library", "withdrawn", "shared", "renewed"] as const)
-test(`stalled private downloads only replace a wanted item and never stop or delete the original: ${demand}`, async () => {
+test(`stalled private downloads without alternatives stay active and never stop or delete the original: ${demand}`, async () => {
   const f = await fixture();
   try {
     const { release, record } = await f.attach();
@@ -805,21 +795,10 @@ test(`stalled private downloads only replace a wanted item and never stop or del
       expect(f.repo.catalog.withdrawRequest(f.book.id,reader.id)).toBe(true);
       if (demand === "renewed") f.repo.catalog.recordRequest(f.book.id,reader.id);
     }
-    await processDownloadJob(
-      {
-        repo: f.repo,
-        getSettings: () => f.settings,
-        bookTorrentClient: f.client,
-        onLog() {},
-      },
-      job,
-    );
-    expect(
-      f.repo.getJobStatus(job.id) === "cancelled",
-    ).toBe(true);
-    const jobs = f.repo.listJobsByType("acquire");
-    expect(jobs).toHaveLength(demand === "withdrawn" ? 0 : 1);
-    if (jobs.length) expect(JSON.parse(jobs[0]!.payload_json!).rejectedInfoHashes).toEqual([release.info_hash]);
+    await operationDispatcher({repo:f.repo,getSettings:()=>f.settings,bookTorrentClient:f.client,
+      downloadNetworkAvailable:async()=>true})();
+    expect(f.repo.operations.get(f.repo.getJobExecution(job.id)!.run_id)?.status).toBe("waiting");
+    expect(f.repo.listJobsByType("acquire")).toHaveLength(0);
     expect(f.client.controls).toHaveLength(0);
     expect(record.snapshot.state).toBe("downloading");
   } finally {

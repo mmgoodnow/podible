@@ -258,7 +258,8 @@ export function transfer(run: TvRun, packs: ReturnType<typeof search>) {
       emit(`${attempt}:downloading`, "downloading", `Downloading ${offer.title}`);
       const complete = await finishAttachedDownload(ctx, pack ? `${prefix}:shared-pack` : prefix, {
         observation:pack ? {isComplete:seen => completeTvSource(pack,seen),
-          canWait:seen => coverageVerified && seen.sizeBytes === metadata.size && canWaitForPack(seen)} : undefined,
+          canWait:seen => coverageVerified && seen.sizeBytes === metadata.size && canWaitForPack(seen)}
+          : {canReplace:() => packs.canReplace(attachment.plan,ref.nativeId)},
         client: services.client, claim: control, contentRoot: roots.contentRoot, sourceRoot,
         stallStep: "retain-stalled", stallMs: stallDeadlineMs, pollMs: services.timing?.pollMs,
         shared, guardedResume: promotion ? resume : undefined,

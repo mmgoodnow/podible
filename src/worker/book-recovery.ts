@@ -1,6 +1,8 @@
 import type { RejectionPolicy } from "@podible/engine/acquisition";
 import { remainingPositions } from "@podible/engine/choices";
 import { readBookChoices } from "./book-selection";
+import { bookRankings } from "../media/book-ranking";
+import { releaseOfferFromResult } from "../media/release-offer";
 import type { JobRow, ReleaseRow } from "../app-types";
 import { bookJobs } from "../media/formats";
 import { bookTransferIntent } from "../media/book-search";
@@ -10,7 +12,7 @@ import { requestedForJob } from "./book-demand";
 
 export function bookRecovery(ctx: WorkerContext, job: JobRow, release: ReleaseRow,
   payload: { audioEditionRequestId?: number; repairReviewJobId?: number; userReportedIssue?: boolean },
-  onCancelled?: () => void): RejectionPolicy {
+  onCancelled?: () => void): RejectionPolicy & { canReplace():boolean } {
   const { repo } = ctx;
   const transfer = job.type === bookJobs.download ? bookTransferIntent.parse(JSON.parse(job.payload_json ?? "{}")) : undefined;
   const currentChoice = () => repo.recoveries.forPart(repo.bookChoice(job)?.id,transfer?.remainingChoices);
@@ -24,6 +26,15 @@ export function bookRecovery(ctx: WorkerContext, job: JobRow, release: ReleaseRo
     return requestedForJob(repo, job.id, release.book_id, release.media_type) ? "allowed" : "withdrawn";
   }
   return {
+    canReplace() {
+      const id = currentChoice()?.ranking;
+      if (replacement() !== "allowed" || !id || !bookRankings.has(repo,id)) return false;
+      const plan = bookRankings.read(repo,id);
+      return plan.remaining.slice(0,remainingPositions(plan.position+1)).some(({selection}) =>
+        selection.parts.every(part => part.mediaType === release.media_type &&
+          part.infoHash?.toLowerCase() !== release.info_hash.toLowerCase() &&
+          part.url !== release.url && !repo.releaseHealth.isOfferBlocked(releaseOfferFromResult(part))));
+    },
     transaction: decide => repo.transaction(decide),
     get substitution(): RejectionPolicy["substitution"] {
       return replacement() === "allowed" ? "allowed" : "fixed";

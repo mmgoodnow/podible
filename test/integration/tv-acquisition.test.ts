@@ -3031,36 +3031,46 @@ test("exhausted stalled packs hand off once to smaller missing-only searches", a
       .toEqual([{outcome:"next",reason:"stalled",count:1}]);
     await acquireTv(s.context, parentJob, s.fixture.services);
     expect(s.repo.tv.acquisitions(s.request.targetId).filter(row => !row.finished_at)).toEqual(children);
-    for (const child of children) await acquireTv(s.context, s.repo.getJob(child.job_id!)!, s.fixture.services);
+    const step = operationDispatcher({...s.context,downloadNetworkAvailable:async()=>true});
+    for (let i=0;i<10;i++) {
+      s.repo.operations.signalTransfers();
+      await step();
+    }
     expect(searches).toContainEqual(["tvdb:202"]);
     expect(searches).toContainEqual(["tvdb:203"]);
-    expect(s.repo.tv.acquisitions(s.request.targetId).filter(row => !row.finished_at)).toHaveLength(0);
+    const remaining = s.repo.tv.acquisitions(s.request.targetId).filter(row => !row.finished_at);
+    expect(remaining).toHaveLength(1);
+    expect(s.repo.operations.get(s.repo.getJobExecution(remaining[0]!.job_id!)!.run_id)?.status).toBe("waiting");
     expect(s.repo.tv.activeEpisodes(s.request.targetId)).toContainEqual(before[0]);
     expect(s.repo.tv.missingEpisodes(s.request.requestId).map(episode => episode.key)).toEqual(["tvdb:203", "tvdb:204"]);
-    expect(s.fixture.stats.quiesces).toBe(2);
+    expect(s.fixture.stats.quiesces).toBe(1);
     expect(s.fixture.stats.removals).toBe(0);
   } finally { await s.close(); }
 });
 
-test("multi-episode pack fallback probes distinct episode coordinates instead of repeating a season search", async () => {
+test("a stalled pack stays live when one episode has no other source", async () => {
   const input = catalog();
   input.episodes[3]!.airDate = "2019-01-01";
   const keys = input.episodes.map(episode => episode.key);
   const s = await setup(keys, input);
   try {
     const stalled = s.fixture.addRelease("stalled-large-pack", keys, { stalled: true });
+    const partial = s.fixture.addRelease("partial",keys.slice(0,-1));
     const probes: string[] = [];
     s.fixture.services.search = async (_entry, _query, episodes) => {
       if (episodes?.length === 1) probes.push(episodes[0]!.key);
-      return { warnings: [], offers: [stalled] };
+      return { warnings: [], offers: [stalled,partial] };
     };
-    await acquireTv(s.context, s.repo.getJob(s.enqueue().job_id!)!, s.fixture.services);
-    const children = s.repo.tv.acquisitions(s.request.targetId).filter(row => !row.finished_at);
-    expect(children).toHaveLength(2);
-    for (const child of children) await acquireTv(s.context, s.repo.getJob(child.job_id!)!, s.fixture.services);
-    expect(probes.sort()).toEqual(keys);
+    const parent = s.enqueue();
+    const step = operationDispatcher({...s.context,downloadNetworkAvailable:async()=>true});
+    for (let i=0;i<6 && !probes.length;i++) {
+      s.repo.operations.signalTransfers();
+      expect(await step()).toBe(true);
+    }
+    expect(probes).toContain(keys.at(-1)!);
     expect(s.fixture.sourceAdds).toBe(1);
-    expect(s.repo.tv.acquisitions(s.request.targetId).filter(row => !row.finished_at)).toHaveLength(0);
+    expect(s.fixture.stats.quiesces).toBe(0);
+    expect(s.repo.tv.acquisitions(s.request.targetId).filter(row => !row.finished_at).map(row=>row.id)).toEqual([parent.id]);
   } finally { await s.close(); }
 });
 

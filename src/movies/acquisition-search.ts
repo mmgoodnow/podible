@@ -18,18 +18,18 @@ export function search(run: MovieRun) {
   const choices = reviewedSelection(ctx.repo,history,{media:"movie",targetId:target.id},acquisition.id,
     [ctx.repo.jobExecutionGeneration(run.job.id),run.configuration,target.revision,initial.currentVersionId,policy,settings.movies.maximumReleaseBytes,
       manual.manualOffer?.key,manual.feedOffers?.map(o => o.key)],review);
-  const select = async (attempt: number) => {
+  const options = (attempt:number,replacing=false):Parameters<typeof choices.choose>[0] => {
     const prefix = `movie:attempt:${attempt}`;
-    const choice = await choices.choose({
+    return {
       ctx, prefix, position:attempt, active, maximumBytes:settings.movies.maximumReleaseBytes,
       input:manual.manualOffer ? {kind:"fixed",offer:manual.manualOffer} :
         manual.feedOffers ? {kind:"feed",offers:manual.feedOffers} : {kind:"search"},
       search:() => services.search(movie),
       starting(source) {
-        emit(`${attempt}:search`,source === "feed" ? "selecting" : "searching",
+        emit(`${attempt}:${replacing ? "backup" : "search"}`,source === "feed" ? "selecting" : "searching",
           source === "feed" ? "Considering releases received from indexer feeds" :
           manual.feedOffers ? "Searching for a replacement after a failed feed download" :
-          attempt ? "Searching for another release; previous downloads are retained" : "Searching movie releases");
+          attempt || replacing ? "Searching for another release; previous downloads are retained" : "Searching movie releases");
       },
       waiting(providers,wave) {
         emit(`${attempt}:waiting-indexers:${wave}`,"searching","Waiting for deferred indexers: "+providers.join(", "));
@@ -57,7 +57,15 @@ export function search(run: MovieRun) {
       record({offer,review,matchingOffers}) {
         repo.decision(acquisition.id,{ ...manual,selection:{...review,offerKey:offer?.key ?? null,matchingOffers},attempt });
       },
-    });
+    };
+  };
+  const eligible = ({facts}:z.infer<typeof review>) => acceptCandidate("release", {
+    eligibility:evaluateVideoQuality(policy,facts).eligibility, improvesOrRepairs:() => improvesOrRepairs(facts),
+  });
+  const select = async (attempt:number) => {
+    const request = options(attempt);
+    const {prefix} = request;
+    const choice = await choices.choose(request);
     if (choice === "retry") return choice;
     if (choice instanceof RejectedRelease) {
       if (choice.reason === "blocked")
@@ -76,11 +84,8 @@ export function search(run: MovieRun) {
       );
       return "done" as const;
     }
-    const provisional = evaluateVideoQuality(policy, selection.facts);
-    if (!acceptCandidate("release", {
-      eligibility: provisional.eligibility,
-      improvesOrRepairs: () => improvesOrRepairs(selection.facts),
-    })) {
+    if (!eligible(selection)) {
+      const provisional = evaluateVideoQuality(policy, selection.facts);
       emit(
         `${attempt}:reject`,
         "retained",
@@ -92,5 +97,5 @@ export function search(run: MovieRun) {
     return { attempt, prefix, offer, selection:{...selection,offerKey:offer.key}, restored:choice.restored };
   };
 
-  return { select };
+  return { select, canReplace:(attempt:number,hash:string) => choices.canReplace(options(attempt,true),hash,eligible) };
 }

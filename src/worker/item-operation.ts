@@ -205,7 +205,9 @@ export const itemAcquisition: AcquisitionAdapter = {
         const rows = snapshot.filter(row => row !== null);
         if (!rows.every(downloadComplete)) {
           const members = rows.map((seen,index) => ({seen,previous:saved[index]}));
-          const next = await scheduleObservation(members,{online:ctx.downloadNetworkAvailable,assertActive});
+          const next = await scheduleObservation(members,{online:ctx.downloadNetworkAvailable,assertActive,
+            canReplace:() => seedOnly || plan.attempts.slice(plan.position+1).some(candidate => !assess(candidate)),
+          });
           if (next.stalled !== undefined) {
             const part = parts[next.stalled]!;
             return new RejectedRelease("stalled",part.release.id,part.transfer.nativeId);

@@ -730,14 +730,21 @@ test("a stalled manual movie selection never authorizes an automatic replacement
     s.fixture.addOffer("working",1280);
     const acquisition = s.enqueue();
     s.repo.movies.decision(acquisition.id,{manualOffer});
-    await acquireMovie(s.context,s.repo.getJob(acquisition.job_id!)!,s.fixture.services);
-    expect(s.fixture.stats.snatches).toBe(1);
-    expect(s.fixture.stats.removals).toBe(0);
+    const run = s.repo.getJobExecution(acquisition.job_id!)!.run_id;
+    const tick = operationDispatcher({...s.context,downloadNetworkAvailable:async()=>true});
+    expect(await tick()).toBe(true);
+    s.fixture.downloads.get(manualOffer.infoHash!)!.polls += 600;
+    s.db.run("UPDATE operations SET due_ms=0 WHERE id=?",[run]);
+    expect(await tick()).toBe(true);
+    expect(s.repo.operations.get(run)?.status).toBe("waiting");
+    expect(s.fixture.stats).toMatchObject({snatches:1,removals:0,quiesces:0});
     expect(s.repo.movies.target(s.request.targetId)!.active_version_id).toBeNull();
-    expect(s.repo.movies.events(s.request.targetId).at(-1)?.stage).toBe("blocked");
-    expect(s.repo.movies.acquisition(acquisition.id)?.finished_at).toBeTruthy();
-    expect(s.db.query(`SELECT reference ->> '$.action' FROM lifecycle_events
-      WHERE event='candidate-rejected'`).values()).toEqual([["stop"]]);
+    expect(s.repo.movies.acquisition(acquisition.id)?.finished_at).toBeNull();
+    expect(s.db.query("SELECT 1 FROM lifecycle_events WHERE event='candidate-rejected'").values()).toEqual([]);
+    s.fixture.addOffer("stalled",1920,false);
+    s.repo.operations.signalTransfers("torrent:"+manualOffer.infoHash);
+    expect(await tick()).toBe(true);
+    expect(s.repo.movies.target(s.request.targetId)?.active_version_id).toBeGreaterThan(0);
   } finally { await s.close(); }
 });
 
@@ -844,7 +851,12 @@ test("a new automatic search excludes prior movie transfers even under another l
   const s = await setup();
   try {
     const {services,addOffer,stats} = s.fixture;
-    const prior = addOffer("previous-download",1920,true);
+    const prior = addOffer("previous-download",1920);
+    const probe = services.probe;
+    services.probe = async file => {
+      if (path.basename(file) === "previous-download.mkv") throw new Error("Unplayable video");
+      return probe(file);
+    };
     const first = s.enqueue();
     s.repo.movies.decision(first.id,{manualOffer:prior});
     await acquireMovie(s.context,s.repo.getJob(first.job_id!)!,services);
@@ -858,7 +870,7 @@ test("a new automatic search excludes prior movie transfers even under another l
     };
     await acquireMovie(s.context,s.repo.getJob(s.enqueue().job_id!)!,services);
     expect(stats.snatches).toBe(2);
-    expect(stats.quiesces).toBe(1);
+    expect(stats.quiesces).toBe(0);
     expect(s.repo.movies.target(s.request.targetId)!.active_version_id).not.toBeNull();
   } finally { await s.close(); }
 });

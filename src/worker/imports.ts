@@ -229,7 +229,9 @@ async function importBook(ctx: WorkerContext, job: JobRow, inspection: Evidence<
     });
     return "done";
   } catch (firstError) {
-    if (!(firstError instanceof ImportSelectionError) || payload.audioEditionRequestId !== undefined) throw firstError;
+    if (!(firstError instanceof ImportSelectionError)) throw firstError;
+    if (payload.audioEditionRequestId !== undefined)
+      return new RejectedRelease("invalid-files", String(release.id), release.info_hash, "No usable audio for the requested performance");
     const deterministicMessage = (firstError as Error).message || "deterministic import failed";
     workerLog(
       ctx,

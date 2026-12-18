@@ -2,7 +2,7 @@ import { pauseIfUnneeded, resumeDownload, type DownloadClaim } from "../media/tr
 import { readCanonicalDownload, sealCanonicalDownload } from "../media/canonical-download";
 import { TorrentNotFoundError, type TorrentClient } from "../media/torrent-client";
 import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "../media/torrent-client";
-import { downloadComplete, scheduleObservation, type DownloadProgress, type SavedProgress } from "@podible/engine/observation";
+import { downloadComplete, scheduleObservation, type DownloadProgress, type SavedProgress, type Replacement } from "@podible/engine/observation";
 import { assertDownloadIdentity, downloadPollDecision } from "../media/download-lifecycle";
 import { assertWorkerActive, durableStep, type WorkerContext } from "./context";
 import { assertVideoStorage } from "../media/video-storage";
@@ -79,6 +79,7 @@ type DownloadWatch = {
   isComplete?: (seen: TorrentSnapshot) => boolean;
   readyForInspection?: () => Promise<boolean>;
   canWait?: (seen: TorrentSnapshot) => boolean;
+  canReplace?: () => Replacement | Promise<Replacement>;
   resume?: () => Promise<unknown>;
   resumeWhenStable?: () => Promise<unknown>;
   stallMs?: number;
@@ -111,7 +112,7 @@ export async function waitForTorrentCompletion(ctx: Partial<Pick<WorkerContext,
     const next = await scheduleObservation([{
       seen,previous:initial ? {progress:initial,offline:false} : saved,
       resumable:!complete && seen.state === "inactive" && !!watch.resume,
-    }], {stallMs:watch.stallMs,online:ctx.downloadNetworkAvailable,awaitingSeal:complete,
+    }], {stallMs:watch.stallMs,online:ctx.downloadNetworkAvailable,awaitingSeal:complete,canReplace:watch.canReplace,
       assertActive:() => assertWorkerActive(ctx)});
     if (next.stalled !== undefined) return { complete:false, seen };
     saved = next.saved[0]!;
@@ -229,7 +230,7 @@ export async function finishAttachedDownload(
     stallMs?: number;
     pollMs?: number;
     shared?: boolean;
-    observation?: Pick<DownloadWatch,"isComplete" | "canWait">;
+    observation?: Pick<DownloadWatch,"isComplete" | "canWait" | "canReplace">;
     guardedResume?: () => Promise<unknown>;
   },
 ) {
