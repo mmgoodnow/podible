@@ -360,6 +360,34 @@ function acceptanceView(matrix, data, select) {
     node.textContent = text;
     return node;
   };
+  const audits = matrix.audits || {};
+  const auditRuns = $("#audit-runs");
+  auditRuns.replaceChildren();
+  data.forEach(({commit:[sha,,,tree]},i) => {
+    const a = audits[tree];
+    if (!a) return;
+    const b = el("button",sha.slice(0,8)+" · "+a.rows.filter(r=>r.pass).length+"/"+a.rows.length);
+    b.title = a.measured+" · checks "+a.contract;
+    b.dataset.tree = tree;
+    b.onclick = () => select(i);
+    auditRuns.append(b);
+  });
+  function audit([sha,,,tree]) {
+    const a = audits[tree], grid = $("#audit-grid");
+    grid.replaceChildren();
+    for (const b of auditRuns.children) b.setAttribute("aria-pressed",String(b.dataset.tree===tree));
+    $("#audit-summary").textContent = sha.slice(0,8)+" · "+(!a ? "Not measured. No result inferred." :
+      a.rows.filter(r=>r.pass).length+" / "+a.rows.length+" checks passed · "+number(a.sizes.app)+
+      " app lines ("+(a.sizes.app-83421).toLocaleString("en-US",{signDisplay:"always"})+
+      " vs baseline) · "+number(a.sizes.tests)+" test lines");
+    for (const row of a?.rows || []) {
+      const item = el("details","");
+      const title = el("summary",(row.pass ? "Pass" : "Fail")+" · "+row.id+" · "+row.label);
+      title.style.color = row.pass ? "#14665d" : "#a03927";
+      item.append(title,el("pre",row.detail));
+      grid.append(item);
+    }
+  }
   buttons.replaceChildren();
   for (const sample of samples) {
     const counts = states.map(state => sample.status.filter(s => s === state).length);
@@ -377,6 +405,7 @@ function acceptanceView(matrix, data, select) {
     buttons.append(b);
   }
   function show(i) {
+    audit(data[i].commit);
     const pos = samples.findIndex(s => s.i===i), run = samples[pos];
     const previous = samples[pos-1];
     const expanded = new Set([...grid.querySelectorAll("details[open]")].map(n=>n.dataset.id));
@@ -392,7 +421,7 @@ function acceptanceView(matrix, data, select) {
     const rows = contracts[run.contract], unique = new Set(rows.flatMap(r => [...r.checks,...r.proof]));
     const proven = run.status.filter(s=>s==="proven").length;
     const bad = Object.keys(run.exceptions).length;
-    summary.textContent = run.sha+" · "+proven+" / "+rows.length+" proven on the replacement · "+
+    summary.textContent = run.sha+" · "+proven+" / "+rows.length+" behaviors verified · "+
       (unique.size-bad)+" / "+unique.size+" individual checks passed";
     const changed = run.status.filter((s,k)=>previous && s!==previous.status[k]).length;
     caption.textContent = previous ? changed+" requirement statuses changed since "+previous.sha+

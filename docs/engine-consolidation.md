@@ -1,0 +1,100 @@
+# One lifecycle, four callers
+
+Baseline: `f005bc1c`. This supersedes the previous architecture completion
+assessment. A passing behavior suite does not prove shared execution.
+
+## Completion contract
+
+1. One production controller for demand, discovery, selection, acquisition,
+   upgrades, recovery, multipart, inspection, publication, reuse and retirement.
+   No second loop in adapter callbacks. Resume, wait and retry belong to the engine.
+2. Book, movie and TV knowledge lives in independently checked private packages.
+   Families return facts and decisions. No client control, writes, scheduling,
+   application imports or cross-family dependencies, including through types.
+3. One authoritative store per lifecycle relationship and transition. Family
+   metadata may describe an item but cannot decide its lifecycle state.
+4. Delete each displaced controller and obsolete compatibility path. Record
+   deletion commits below. Reduce 83,421 application lines materially; aim for
+   65-70k without formatting tricks or lost product behavior. Explain any excess.
+5. Record architecture evidence for each measured tree in History. Treat an
+   unmeasured revision as unknown, not as the last passing revision.
+6. All 51 reviewed behaviors pass. Exercise applicable cases through one harness
+   including partial, shared, multipart, restart, upgrade, cross-seed and cleanup.
+   Only external integrations are substituted for the synthetic album.
+7. Rehearse migration and rollback in isolation. Verify the deployed revision and
+   twelve completed lifecycle journeys on Cyprus. Confirm actual results, not
+   request submission. Use marked test requests and honor minimum seed times.
+8. Obtain an independent review without prior grades or conclusions. Resolve
+   material findings on execution, obsolete paths and fourth-family cost.
+
+## Execution design
+
+Separate three decisions: what is wanted, what an offer covers, and which
+effects are safe. Only the first two need family knowledge. The controller
+works with a set of concrete items, a ranked collection of offers with ordered
+parts and coverage, and a publication destination per item. An attempt is not
+the same as a transfer or a user request.
+
+Persist the selection and each part's intended registration before touching the
+client. Reconcile by client and transfer identity before repeating a call. A
+lease controls a turn, not the transfer's lifetime. On wake, load the committed
+state and observe before acting. Shared files, existing versions and unrelated
+demand remain protected. A successful ebook is not undone by an audio failure.
+Report success per verified item; a finished attempt is not proof of availability.
+
+Start with one production path across the existing book split, movie replacement
+and pack coverage. Use the existing attempt and activation primitives. Move
+durable decisions out of family implementations, not into differently named
+callbacks. Replace the synthetic implementation with the same controller.
+Remove old entry points and state readers in the same slices as their callers.
+
+## Evidence
+
+Run `bun run acceptance` on the staged tree. It records the existing behavioral
+gate and the separate architecture matrix. `python3 -B scripts/history/consolidation.py`
+returns nonzero until all architecture checks pass. See History at
+http://127.0.0.1:8765/#acceptance. The baseline is 6/22; 51/51 behavioral
+checks were green on that revision. Neither number alone proves completion.
+
+| Check | What would fail it |
+| --- | --- |
+| DL1-4 | Retained controller blocks, including moved copies. Review matches for legitimate extracted domain knowledge. |
+| BD01-08 | Missing packages, incomplete independent typechecking, forbidden dependencies or engine family dispatch. |
+| WR01-06 | Missing authority, competing writers, parallel state or unresolved writes. |
+| EX01-04 | Album publication fails or real request handlers instantiate a different acquisition program. |
+
+The runtime comparison checks program identity at entry. It does not rule out
+delegation after entry. Review downstream effects, not just the entry point.
+The deletion scanner detects substantial matching blocks, not semantic clones.
+Check the ledger against the diff and the independent review.
+
+## Retirement ledger
+
+| Before | Replacement | Deletion commit |
+| --- | --- | --- |
+| Book selection, registration, download and standalone orchestration | Pending | Open |
+| Movie search, transfer, import and publication controller | Pending | Open |
+| TV pack, transfer, import and publication controller | Pending | Open |
+| Synthetic-only item controller and service composition | Pending | Open |
+| Parallel lifecycle and execution writers | Pending | Open |
+| Family-specific feed, cleanup and recovery orchestration | Pending | Open |
+
+## Production evidence required after rollout
+
+Record revision, safe request identifier, verified outcome and cleanup state.
+Count each scenario once. An external outage or unavailable source is not a pass.
+
+| Journey | Required end state |
+| --- | --- |
+| Ebook | Imported file opens through the reader |
+| Audiobook | Playable audio bytes and correct requested recording |
+| Movie | Verified file in Plex and successful range read |
+| TV pack | Each requested episode verified against its file |
+| Partial fulfillment | Independent success retained; missing item still actionable |
+| Shared demand | Second request causes no redundant transfer |
+| Recovery | Interrupted operation resumes without a duplicate client effect |
+| Upgrade | Replacement verified before promotion; prior copy protected |
+| Local reuse | Existing version fulfills a new claim without downloading |
+| Cross-seed | Same content registered and observed seeding without repair downloads |
+| Seed protection | Ineligible test registration retained through a cleanup pass |
+| Retirement | Eligible test registration retired; unrelated content and claims intact |

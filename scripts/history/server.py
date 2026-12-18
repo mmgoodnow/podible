@@ -151,11 +151,20 @@ def summarize(raw):
 def matrix(architecture):
     # Share repeated contract text across the timeline. Never apply today's
     # requirements to a past run, or copy a score onto an unmeasured tree.
-    contracts, runs = {}, {}
+    contracts, runs, audits = {}, {}, {}
     for step in architecture["data"]:
         tree = step["commit"][3]
         if tree in runs:
             continue
+        try:
+            audit = json.loads((acceptance.STORE / (tree + ".architecture.json")).read_text())
+            if (audit["tree"] == tree and audit["rows"] and
+                    all(type(row["pass"]) is bool for row in audit["rows"])):
+                audits[tree] = audit
+        except FileNotFoundError:
+            pass
+        except (KeyError, TypeError, ValueError, OSError):
+            traceback.print_exc()
         try:
             record = json.loads((acceptance.STORE / (tree + ".json")).read_text())
             if record["tree"] != tree or [r["id"] for r in record["rows"]] != acceptance.IDS:
@@ -171,7 +180,7 @@ def matrix(architecture):
             continue
         except (KeyError, TypeError, ValueError, OSError):
             traceback.print_exc()
-    return dict(contracts=contracts, runs=runs)
+    return dict(contracts=contracts, runs=runs, audits=audits)
 
 
 class History:

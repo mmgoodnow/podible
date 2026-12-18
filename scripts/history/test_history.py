@@ -13,6 +13,7 @@ from unittest.mock import call, patch
 
 import server
 import acceptance
+import consolidation
 
 
 class AcceptanceTest(unittest.TestCase):
@@ -94,6 +95,28 @@ class SourceSelectionTest(unittest.TestCase):
 
 
 class ArchitectureTest(unittest.TestCase):
+    def test_independent_of_behavior_and_never_inherited(self):
+        with TemporaryDirectory() as tmp, patch.object(acceptance, "STORE", Path(tmp)):
+            audit = dict(tree="first",rows=[{"pass":False}])
+            for tree in ["first","second"]:
+                (Path(tmp) / (tree + ".architecture.json")).write_text(json.dumps(audit))
+            report = server.matrix({"data":[{"commit":["sha","date","title",tree]}
+                                             for tree in ("first","second","third")]})
+            self.assertEqual(report["runs"], {})
+            self.assertEqual(report["audits"], {"first":audit})
+
+    def test_retirement_detects_renamed_controller(self):
+        original = "async function run() {" + "".join(
+            "if (valid(item)) await start(item," + str(i) + ");" for i in range(40)) + "}"
+        moved = original.replace("item","work").replace("run","renamed")
+        self.assertGreaterEqual(len(consolidation.blocks(original) & consolidation.blocks(moved)), 3)
+
+    def test_baseline_must_fail_every_retirement(self):
+        if subprocess.run(["git","cat-file","-e",consolidation.BASE], capture_output=True).returncode:
+            self.skipTest("requires deployed baseline")
+        self.assertEqual(consolidation.sizes(consolidation.BASE), {"app":83421,"tests":86904})
+        self.assertEqual([r["pass"] for r in consolidation.retirements(consolidation.BASE)], [False]*4)
+
     @unittest.skipUnless(shutil.which("cloc") and shutil.which("bun"), "needs cloc and Bun")
     def test_first_parent_graph_and_cached_counts(self):
         sha = "83b6bde0"
