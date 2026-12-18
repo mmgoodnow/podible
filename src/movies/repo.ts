@@ -191,7 +191,7 @@ export class MovieRepo {
       SELECT ${claimColumns} FROM ${requestReads.movieClaims} r
       WHERE r.target_id=? ORDER BY r.id`).all(target.id);
     const evicted = !!this.db.query("SELECT 1 FROM retention_resources WHERE namespace='movie-target' AND resource_id=? AND desired_presence='evicted'").get(String(target.id));
-    return { item: { media: "movie", id: target.movie_id }, claims, evicted };
+    return { item: { media: "movie", id: target.id }, claims, evicted };
   }
 
   activeRequestCount(targetId: number): number {

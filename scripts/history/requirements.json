@@ -89,14 +89,14 @@
     "id": "F01",
     "title": "Keep alternate editions",
     "requirement": "Treat every copy someone wants to keep separately as its own item under the same work. Audio and ebook are independent. A GraphicAudio adaptation, a particular narrator or another language can be requested alongside the existing recording. Never silently substitute one for another.",
-    "remaining": "Request two languages and two performances together without substituting or replacing either.",
+    "remaining": "",
     "checks": [
       "integration/shared-demand-books.test.ts#a requested book keeps both format claims through download and ebook import",
       "integration/book-audio-editions.test.ts#only the fixed authenticated edition request is accepted; uncertain or mismatched selections never snatch",
       "integration/book-audio-editions.test.ts#targeted import failure does not fall back to another performance or publish audio",
       "integration/lifecycle-startup.test.ts#offline conversion preserves search identity and keeps specific performances separate"
     ],
-    "proof": []
+    "proof": ["acceptance/performances.test.ts#two languages and performances stay independently playable without substituting the narrator"]
   },
   {
     "id": "F02",
@@ -117,12 +117,12 @@
     "id": "F03",
     "title": "Keep separate movie copies",
     "requirement": "Use the same item model for movies. A request for an additional 4K copy leaves the normal 1080p copy in place. A separately requested cut also stays distinct. A better encode of the same requested copy is an upgrade, not another item. Apply quality preferences separately to each.",
-    "remaining": "Keep two cuts and two resolutions through an upgrade without replacing the other items.",
+    "remaining": "",
     "checks": [
       "integration/movie-versions.test.ts#independent 1080p and 4K movie targets publish together; compatible requests reuse canonical bytes without snatching",
       "integration/movie-dual-write.test.ts#4K Seerr intent creates a 2160-only target without dropping explicit cut/language/HDR constraints"
     ],
-    "proof": []
+    "proof": ["acceptance/editions.test.ts#four movie copies keep their own cut and resolution when one gets a proper encode"]
   },
   {
     "id": "F04",

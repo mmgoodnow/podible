@@ -184,6 +184,14 @@ export class BookAssets {
     return row && edition(row);
   }
 
+  publishPerformance(id:number, policy:string, publisher:EditionPublisher | null) {
+    this.writeManifestation(versions => {
+      const edition = this.getManifestation(id);
+      if (!edition || !publisher) throw new Error("Missing verified audiobook performance");
+      versions.publishPerformance(edition,policy,publisher);
+    });
+  }
+
   setManifestationPreference(manifestationId: number, score: number, publisher?: EditionPublisher | null): void {
     this.writeManifestation(versions => {
       assertPositiveInt(manifestationId);

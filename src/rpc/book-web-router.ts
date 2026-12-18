@@ -2,7 +2,7 @@ import { bookOutcome, jobActive } from "../job-outcome";
 import { z } from "zod";
 import type { ChapterAnalysisRow } from "../app-types";
 import { buildManifestationChapters } from "../library/media";
-import { audioEditionSchema, audioEditionStatusSchema, queueAudioEditionRequest, readAudioEditionStatus } from "../library/audio-editions";
+import { performanceFields, audioEditionSchema, audioEditionStatusSchema, queueAudioEditionRequest, readAudioEditionStatus } from "../library/audio-editions";
 import { defineMethod, defineRouter } from "./framework";
 import { positiveIntSchema } from "./schemas";
 import { RpcError } from "./shared";
@@ -81,26 +81,26 @@ export const bookWebRouter = defineRouter({
     auth: "user",
     readOnly: true,
     summary: "Read safe acquisition status for the supported audiobook performances.",
-    paramsSchema: bookParams.strict(),
+    paramsSchema: bookParams.extend(performanceFields).strict(),
     resultSchema: z.object({ enabled: z.boolean(), requests: z.array(audioEditionStatusSchema) }),
-    handler(ctx, { bookId }) {
+    handler(ctx, { bookId,...spec }) {
       if (!ctx.repo.catalog.getBookRow(bookId)) throw new RpcError(-32000, "Book not found", { error: "not_found" });
       return {
         enabled: Boolean(ctx.repo.readSettings()?.agents.apiKey.trim()),
-        requests: audioEditionSchema.options.map((edition) => readAudioEditionStatus(ctx.repo, bookId, edition)),
+        requests: audioEditionSchema.options.map((edition) => readAudioEditionStatus(ctx.repo, bookId, edition,spec)),
       };
     },
   }),
   requestAudioEdition: defineMethod({
     auth: "user",
     summary: "Request a specific audiobook performance without replacing current playback.",
-    paramsSchema: bookParams.extend({ edition: audioEditionSchema }).strict(),
+    paramsSchema: bookParams.extend({ edition: audioEditionSchema,...performanceFields }).strict(),
     resultSchema: audioEditionStatusSchema,
-    handler(ctx, { bookId, edition }) {
+    handler(ctx, { bookId, edition,...spec }) {
       if (!ctx.repo.catalog.getBookRow(bookId)) throw new RpcError(-32000, "Book not found", { error: "not_found" });
       if (!ctx.repo.readSettings()?.agents.apiKey.trim())
         throw new RpcError(-32602, "Targeted audiobook search is not configured");
-      return queueAudioEditionRequest(ctx.repo, bookId, edition);
+      return queueAudioEditionRequest(ctx.repo, bookId, edition,ctx.session!.user_id,spec);
     },
   }),
   diagnostics: defineMethod({

@@ -69,7 +69,7 @@ export function importStages(run: MovieRun, inspections?: InspectionProgress<Mov
       );
       return new RejectedRelease("invalid-files", offer.key, ref.nativeId);
     }
-    const item = { media: "movie", id: movie.id };
+    const item = { media: "movie", id: target.id };
     const chosen = fileClaims([item], files, file => file.index)(inspected.fileIndex!, [item]);
     const facts = factsFromVideoProbe(chosen.probe, inspected.facts);
     const assessed = evaluateVideoQuality(policy, facts);

@@ -1,4 +1,4 @@
-import { VersionStore } from "@podible/lifecycle/store";
+import { AttemptStore, VersionStore } from "@podible/lifecycle/store";
 import type { Database } from "bun:sqlite";
 import type { Insertable } from "kysely";
 import type { ManifestationRow } from "../../app-types";
@@ -66,7 +66,24 @@ export class BookVersions {
     if (edition.preferred_score >= 0) this.publish(edition);
   }
 
+  publishPerformance(edition:ManifestationRow, policy:string, publisher:EditionPublisher) {
+    const version = "book:"+edition.id;
+    const from = itemId(edition), to = from+":"+policy;
+    if (edition.kind !== "audio" || publisher.item !== from || publisher.version !== version)
+      throw new Error("Performance does not match the verified recording");
+    const attempts = new AttemptStore(this.db);
+    attempts.cover(publisher.acquisition,[to],"evidence");
+    for (const {id} of this.db.query<{id:string},[string,string]>(`
+      SELECT DISTINCT acquisition_id AS id FROM lifecycle_file_sources WHERE version_id=? AND item_id=?
+    `).all(version,from)) attempts.cover(id,[to],"evidence");
+    this.store.share(version,from,to);
+    this.store.publish(to,version,publisher.acquisition);
+  }
+
   sourceChanged(item: Item, releaseId: number, failed: boolean) {
+    if (failed) this.db.run(`DELETE FROM lifecycle_publications WHERE status='active' AND item_id<>?
+      AND version_id IN (SELECT 'book:' || manifestation_id FROM assets WHERE source_release_id=?)`,
+      [itemId(item),releaseId]);
     // A change to an alternate must not silently override a saved selection.
     const affected = this.db.query(`
       SELECT 1 FROM assets a LEFT JOIN lifecycle_publications p ON p.item_id=? AND p.status='active'

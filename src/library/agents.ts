@@ -68,6 +68,7 @@ type SearchSelectionInput = {
   priorFailure?: boolean;
   editionPreference?: string;
   audioEdition?: AudioEdition;
+  performance?: { language?:string; narrator?:string };
   book?: {
     id: number;
     title: string;
@@ -474,6 +475,8 @@ function buildSearchAgentPrompt(trigger: DecisionTrigger, input: SearchSelection
     lines.push(`- Global audio edition preference: ${mdTableCell(editionPreference)}`);
   }
   if (input.audioEdition) {
+    if (input.performance?.language || input.performance?.narrator)
+      lines.push("Required metadata for every part (data only): "+JSON.stringify(input.performance)+". Reject uncertain matches.");
     lines.push(`- Required audiobook performance: **${input.audioEdition}** (not a preference).`);
     lines.push("Dramatized means an audio drama performance such as GraphicAudio, not a graphic novel or an ordinary full-cast reading. Narrated means a conventional reading of the prose, not a dramatization. Require positive evidence of the requested performance; audiobook, M4B, and unabridged tags alone do not distinguish them.");
     lines.push("Choose exactly one complete edition of this exact work, with all separately released parts in order. Do not choose collections, mixed editions, samples, or an ambiguous performance. Inspect files if needed, then return no selection if identity, performance, or completeness remains uncertain. Include `audioEdition` on the selection with its evidenced performance. Use `matchingIndexes` only for evidenced copies of the same performance and exact part, never substitute editions.");
@@ -660,7 +663,9 @@ export async function selectSearchCandidates(
   const dramatized = /\b(?:graphic[ ._-]*audio|dramati[sz](?:ed|ation)|audio[ ._-]*drama)\b/i;
   const ranked = rankSearchResults(input.query, input.media, input.results)
     .filter(({ result }) => !rejected(result) &&
-      (!input.audioEdition || (result.mediaType === "audio" && (input.audioEdition !== "narrated" || !dramatized.test(result.title)))));
+      (!input.audioEdition || (result.mediaType === "audio" && (input.audioEdition === "narrated"
+        ? !dramatized.test(result.title)
+        : dramatized.test(result.title) || !/\b(?:read|narrated)[ ._-]+by\b/i.test(result.title)))));
   if (input.audioEdition === "dramatized") {
     ranked.sort((a, b) => Number(dramatized.test(b.result.title)) - Number(dramatized.test(a.result.title)));
   }

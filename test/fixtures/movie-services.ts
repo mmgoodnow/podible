@@ -66,7 +66,8 @@ export function createFixtureMovieServices(root: string) {
   >();
   let offers: ReleaseOffer[] = [];
   let verify = true;
-  function addOffer(key: string, width: number, stalled = false) {
+  const editions = new Map<string,Pick<VideoFacts,"cut"|"proper">>();
+  function addOffer(key: string, width: number, stalled = false, edition:Pick<VideoFacts,"cut"|"proper">={cut:"theatrical",proper:false}) {
     const bytes = Buffer.from(`synthetic movie bytes ${key}`);
     const metainfo = new Uint8Array(
       bencode.encode({
@@ -80,6 +81,7 @@ export function createFixtureMovieServices(root: string) {
     );
     const hash = inspectMetainfo(metainfo).infoHash;
     payloads.set(hash, { bytes, metainfo, width, stalled });
+    editions.set(`${key}.mkv`,edition);
     const offer: ReleaseOffer = {
       key,
       title: `A Fixture Film ${key}`,
@@ -119,7 +121,7 @@ export function createFixtureMovieServices(root: string) {
         const suitable = choices
           .map((offer) => ({
             offer,
-            facts: fixtureFacts(payloads.get(offer.infoHash!)!.width),
+            facts: {...fixtureFacts(payloads.get(offer.infoHash!)!.width),...editions.get(inspectMetainfo(payloads.get(offer.infoHash!)!.metainfo).name)},
           }))
           .filter(
             ({ facts }) =>
@@ -144,8 +146,7 @@ export function createFixtureMovieServices(root: string) {
         facts: {
           identityVerified: true,
           source: "web",
-          cut: "theatrical",
-          proper: false,
+          ...(editions.get(path.basename(files[0]?.name ?? "")) ?? {cut:"theatrical",proper:false}),
         },
         reason: "Verified synthetic fixture identity",
       }),
@@ -253,7 +254,7 @@ export function createFixtureMovieServices(root: string) {
             codec_type: "video",
             codec_name: "h264",
             width: payload.width,
-            height: payload.width === 1280 ? 720 : 1080,
+            height: fixtureFacts(payload.width).height!,
             color_transfer: "bt709",
           },
           { codec_type: "audio", codec_name: "aac", tags: { language: "eng" } },

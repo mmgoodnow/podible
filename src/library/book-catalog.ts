@@ -153,17 +153,17 @@ export class BookCatalog {
     });
   }
 
-  recordRequest(bookId: number, userId: number, now = nowIso()) {
+  recordRequest(bookId: number, userId: number, now = nowIso(), performance?: string) {
     immediateTransaction(this.db, this.beforeWrite, () => {
       keepRequestedItem(this.db, "book", bookId);
-      this.writeRequest(bookId, userId, now);
+      this.writeRequest(bookId, userId, now, performance);
       this.retention.restoreRequestedItems(bookFormats.map(media => media+":"+bookId));
       this.jobs.resumeWriters(bookTransferObservers(this.db,bookId).map(id => ({id,action:"wake"})));
     });
   }
 
-  private writeRequest(bookId: number, userId: number, now: string) {
-    requests(this.db).request({ family: "books", scopeId: bookId, userId, source: "direct", at: now });
+  private writeRequest(bookId: number, userId: number, now: string, performance?: string) {
+    requests(this.db).request({ family: "books", scopeId: bookId, userId, source: "direct", at: now, performance });
   }
 
   withdrawRequest(bookId: number, userId: number) {

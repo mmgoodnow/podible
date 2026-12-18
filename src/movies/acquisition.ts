@@ -24,14 +24,14 @@ export async function acquireMovie(
 ): Promise<"done"> {
   const run = await prepareMovie(ctx, job, services);
   if (!run) return "done";
-  const { repo, acquisition, target, movie, configuration, active, pinned, current, emit, history } = run;
+  const { repo, acquisition, target, configuration, active, pinned, current, emit, history } = run;
   const { publish, stagedVersion, reusableVersion } = publication(run);
   const { select, canReplace } = search(run);
   const { layout, attach, download } = transfer(run,canReplace);
   const { inspect, claim } = importStages(run, inspections);
 
   const stages = {
-    items: [{ media: "movie" as const, id: movie.id }], assertActive: active, download, inspect, claim,
+    items: [{ media: "movie" as const, id: target.id }], assertActive: active, download, inspect, claim,
     publish, stagedVersion, reusableVersion,
   };
   const { adding, transfer:pending } = pinned;

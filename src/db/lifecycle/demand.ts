@@ -11,7 +11,7 @@ export type Request = {
 } & (
   | { family: "tv"; source: "direct" | "seerr"; requestKey: string; episodeIds: readonly number[] }
   | { family: "movies"; source: "direct" | "seerr"; requestKey: string; episodeIds?: never }
-  | { family: "books"; source: "direct"; requestKey?: never; episodeIds?: never }
+  | { family: "books"; source: "direct"; requestKey?: never; episodeIds?: never; performance?: string }
 );
 const prefix = { books: "book:", movies: "movie:", tv: "tv:" };
 
@@ -59,6 +59,8 @@ class CatalogDemand {
       const { family, userId, scopeId, source, at, episodeIds } = input;
       const key = this.key(input), id = prefix[family] + key;
       const scope = this.scope(family,scopeId,episodeIds);
+      if (input.family === "books" && input.performance)
+        scope.items.push({id:"audio:"+scopeId+":"+input.performance,format:"audio",policyKey:input.performance});
       this.store.request({ id, family, userId, source, ...scope },at,mode);
       if (family === "books") {
         this.store.withdraw("library:" + scopeId,null,at);

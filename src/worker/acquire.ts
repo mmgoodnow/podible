@@ -23,7 +23,7 @@ import { isExecutionInterruption } from "../runtime/execution-control";
 import { selectWithIndexerRecovery } from "./indexer-search";
 import { z } from "zod";
 import type { TorznabResult } from "../library/torznab";
-import { audioEditionLabels, audioEditionSchema, markAudioEditionNoMatch, requireAudioEditionRequest, type AudioEdition } from "../library/audio-editions";
+import { audioEditionLabels, audioEditionSchema, markAudioEditionNoMatch, matchesPerformance, requireAudioEditionRequest, type AudioEdition } from "../library/audio-editions";
 import { normalizeInfoHash } from "../media/torrent";
 import { releaseOfferFromResult } from "../media/release-offer";
 
@@ -119,8 +119,8 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
     if (!payload.bookId || job.book_id !== payload.bookId || payload.media?.length !== 1 || payload.media[0] !== "audio" ||
         payload.feedCandidateIds !== undefined || payload.considerUpgrade || payload.repairReviewJobId !== undefined)
       throw new Error("Invalid targeted audiobook acquisition");
-    requireAudioEditionRequest(ctx.repo, job.id, payload.bookId, audioEdition);
   }
+  const spec = audioEdition ? requireAudioEditionRequest(ctx.repo, job.id, payload.bookId!, audioEdition) : undefined;
   if (payload.feedCandidateIds !== undefined) {
     feedCandidateSchema.parse(payload.feedCandidateIds);
     if (payload.media?.length !== 1 || !bookFormats.includes(payload.media[0]))
@@ -253,11 +253,13 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
           query,
           media,
           results: audioEdition ? results.filter((candidate) => {
+            if (spec && !matchesPerformance(candidate.title,spec)) return false;
             const hash = candidate.infoHash ? normalizeInfoHash(candidate.infoHash) : null;
             return !owned.some((release) => hash ? hash === release.info_hash : candidate.url === release.url);
           }) : results,
           editionPreference: media === "audio" && !audioEdition ? settings.agents.editionPreference : undefined,
           audioEdition,
+          performance:spec,
           forceAgent: payload.forceAgent === true,
           priorFailure: payload.priorFailure === true,
           rejectedUrls: Array.isArray(payload.rejectedUrls) ? payload.rejectedUrls : [],
@@ -423,7 +425,10 @@ export async function processAcquireJob(ctx: WorkerContext, job: JobRow, progres
                 mediaType: media,
                 manifestation: {
                   ...selection.manifestation,
-                  ...(audioEdition ? { label: audioEditionLabels[audioEdition], editionNote: null } : {}),
+                  ...(audioEdition ? {
+                    label: [audioEditionLabels[audioEdition],spec?.language,spec?.narrator].filter(Boolean).join(" / "),
+                    language:spec?.language ?? selection.manifestation.language, editionNote:null,
+                  } : {}),
                   selectionNote: [
                     payload.feedRoutingNote?.slice(0, 4000),
                     selectionNote(media, decision),

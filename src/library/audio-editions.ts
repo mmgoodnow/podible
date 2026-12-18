@@ -1,4 +1,6 @@
 import { activateSelection } from "@podible/engine/activation";
+import { createHash } from "node:crypto";
+import { inferLanguageFromReleaseTitles } from "@podible/policy/language";
 import { physicalFileProof } from "../media/file-inventory";
 import { bookPartWriters } from "./book-parts";
 import { bookJobs } from "../media/formats";
@@ -12,10 +14,29 @@ export const audioEditionLabels: Record<AudioEdition, string> = {
   narrated: "Narrated audiobook",
 };
 
-const latestKey = (bookId: number, edition: AudioEdition) => `book-audio-edition:${bookId}:${edition}`;
+export const performanceFields = {
+  language:z.string().trim().toLowerCase().regex(/^[a-z]{2}$/).optional(),
+  narrator:z.string().trim().min(1).max(120).regex(/^[^\p{C}]+$/u).optional(),
+};
+const constraints = z.strictObject(performanceFields);
+type Constraints = z.infer<typeof constraints>;
+function policy(edition:AudioEdition, {language,narrator}:Constraints) {
+  if (!language && !narrator) return edition;
+  const digest = createHash("sha256").update(JSON.stringify([language,narrator?.normalize().toLowerCase()])).digest("hex");
+  return edition+":"+digest;
+}
+export function matchesPerformance(title:string, requested:Constraints) {
+  if (requested.language && inferLanguageFromReleaseTitles([title]) !== requested.language) return false;
+  if (!requested.narrator) return true;
+  const words = (text:string) => text.normalize().toLowerCase().replace(/[^\p{L}\p{N}]+/gu," ").trim();
+  const name = words(requested.narrator);
+  return !!name && (" "+words(title)+" ").includes(" "+name+" ");
+}
+const latestKey = (bookId: number, edition: AudioEdition, spec:Constraints = {}) => `book-audio-edition:${bookId}:${policy(edition,spec)}`;
 const requestKey = (jobId: number) => `book-audio-edition-request:${jobId}`;
 type Part = { releaseId: number; downloadJobId: number; importJobId?: number };
 type EditionRequest = {
+  spec?: Constraints;
   bookId: number;
   edition: AudioEdition;
   noMatch?: true;
@@ -36,8 +57,8 @@ function getRequest(repo: BooksRepo, jobId: number): EditionRequest {
   return request;
 }
 
-export function readAudioEditionStatus(repo: BooksRepo, bookId: number, edition: AudioEdition): Status {
-  const jobId = repo.getJsonState<number>(latestKey(bookId, edition));
+export function readAudioEditionStatus(repo: BooksRepo, bookId: number, edition: AudioEdition, spec:Constraints={}): Status {
+  const jobId = repo.getJsonState<number>(latestKey(bookId, edition,spec));
   const status = (value: Status["status"], manifestationId: number | null = null): Status =>
     ({ edition, status: value, jobId, manifestationId });
   if (jobId === null) return status("idle");
@@ -57,21 +78,24 @@ export function readAudioEditionStatus(repo: BooksRepo, bookId: number, edition:
   return status(request.noMatch && parent === "succeeded" ? "no_match" : "failed");
 }
 
-export function queueAudioEditionRequest(repo: BooksRepo, bookId: number, edition: AudioEdition): Status {
+export function queueAudioEditionRequest(repo: BooksRepo, bookId: number, edition: AudioEdition, userId?:number, spec:Constraints={}): Status {
   return repo.transaction(() => {
-    const existing = readAudioEditionStatus(repo, bookId, edition);
+    if (userId != null) repo.catalog.recordRequest(bookId,userId,undefined,policy(edition,spec));
+    const existing = readAudioEditionStatus(repo, bookId, edition,spec);
     if (existing.status !== "idle" && existing.status !== "failed" && existing.status !== "no_match") return existing;
     const job = repo.createJob({ type: bookJobs.acquire, bookId, payload: { bookId, media: ["audio"], audioEdition: edition } });
-    repo.setJsonState(requestKey(job.id), { bookId, edition } satisfies EditionRequest);
-    repo.setJsonState(latestKey(bookId, edition), job.id);
+    repo.setJsonState(requestKey(job.id), { bookId, edition, spec:userId == null ? undefined : spec } satisfies EditionRequest);
+    repo.setJsonState(latestKey(bookId, edition,spec), job.id);
     return { edition, status: "queued", jobId: job.id, manifestationId: null };
   });
 }
 
-export function requireAudioEditionRequest(repo: BooksRepo, jobId: number, bookId: number, edition: AudioEdition): void {
+export function requireAudioEditionRequest(repo: BooksRepo, jobId: number, bookId: number, edition: AudioEdition) {
   const request = getRequest(repo, jobId);
-  if (request.bookId !== bookId || request.edition !== edition || repo.getJsonState(latestKey(bookId, edition)) !== jobId)
+  const spec = constraints.parse(request.spec ?? {});
+  if (request.bookId !== bookId || request.edition !== edition || repo.getJsonState(latestKey(bookId, edition,spec)) !== jobId)
     throw new Error("Audiobook edition request no longer matches this acquisition");
+  return spec;
 }
 
 export function markAudioEditionNoMatch(repo: BooksRepo, jobId: number): void {
@@ -111,7 +135,7 @@ export async function finalizeAudioEdition(repo: BooksRepo, jobId: number, manif
     const manifestation = repo.assets.getManifestation(manifestationId);
     if (!candidate || candidate.id !== manifestationId || manifestation?.book_id !== request.bookId || manifestation.kind !== "audio")
       throw new Error("Audiobook edition changed identity before publication");
-    if (candidate.ready || repo.getJsonState(latestKey(request.bookId, request.edition)) !== jobId ||
+    if (candidate.ready || repo.getJsonState(latestKey(request.bookId, request.edition,request.spec)) !== jobId ||
         repo.assets.isManifestationBlocked(manifestationId)) return;
     const assets = repo.assets.listAssetsByManifestation(manifestationId);
     if (assets.length < candidate.count) return;
@@ -146,6 +170,8 @@ export async function finalizeAudioEdition(repo: BooksRepo, jobId: number, manif
     promote(selected) {
       const incumbent = repo.assets.editions(selected.request.bookId).audio;
       repo.assets.setManifestationPreference(manifestationId, incumbent ? -1 : 0, incumbent ? null : selected.publisher);
+      const {spec,edition} = selected.request;
+      if (spec) repo.assets.publishPerformance(manifestationId,policy(edition,spec),selected.publisher);
       selected.candidate.ready = true;
       repo.setJsonState(requestKey(jobId), selected.request);
     },

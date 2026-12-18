@@ -172,7 +172,20 @@ export class VersionStore {
     if (!this.db.run(`UPDATE lifecycle_versions SET acquisition_id=? WHERE id=? AND
       (SELECT count(*) FROM lifecycle_version_items WHERE version_id=?)=1 AND
       EXISTS(SELECT 1 FROM lifecycle_version_items WHERE version_id=? AND item_id=?)`,
-      [acquisition,version,version,version,item]).changes) throw new Error("Unexpected version coverage");
+      [acquisition,version,version,version,item]).changes) {
+      // A shared edition may refresh its aggregates, not rewrite its members.
+      assertVersionMembership(this.db,version);
+      const prior = this.db.query(`SELECT f.file_id,f.sequence,s.acquisition_id,coalesce(s.part,0)
+        FROM lifecycle_version_files f JOIN lifecycle_versions v ON v.id=f.version_id
+        LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id)
+        WHERE f.version_id=? AND f.item_id=? AND v.acquisition_id IS ? ORDER BY f.sequence`).values(version,item,acquisition);
+      if (!prior.length || prior.length !== files.length || files.some((file,i) => {
+        const row = prior[i]!;
+        return row[0] !== file.id || row[1] !== file.sequence ||
+          row[2] !== (file.sourceId === undefined ? acquisition : file.sourceId) || row[3] !== (file.part ?? 0);
+      })) throw new Error("Unexpected version coverage");
+      return;
+    }
     this.db.run("DELETE FROM lifecycle_version_files WHERE version_id=?",[version]);
     this.link(version,item,files,acquisition);
     // Recomputing aggregates can replay the same file list. A real change
