@@ -81,8 +81,9 @@ export function restorePlan(repo: BooksRepo, jobs: ItemJobs, command: ItemComman
   if (!row || !ref || row.event !== (discovering ? "candidate-rejected" : "candidate-selected"))
     throw new Error("Mismatched selection checkpoint");
   const {rankingId:id,part} = ref;
-  const {context,current,attempts,position,first,baseline:rules} = plans.read(repo.rankings,id,command.id);
   const last = JSON.parse(row.reference);
+  const {context,current,attempts,position,first,baseline:rules} = plans.read(repo.rankings,id,command.id,
+    {position:last.position,baseline:last.baseline});
   const parts = choiceParts(current);
   const ordered = orderedChoice(jobId,position);
   const rejected = context.rejection;

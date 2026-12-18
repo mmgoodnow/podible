@@ -34,8 +34,7 @@ export function saveBookRanking(repo:BooksRepo, sourceJob:number, baseline:strin
 }
 
 export function restoreBookRanking(repo:BooksRepo, sourceJob:number, id:string, position:number) {
-  const plan = plans.read(repo.rankings,id,"discovery:"+sourceJob);
-  if (plan.position !== plan.first+position) throw new Error("Mismatched book ranking");
+  const plan = plans.read(repo.rankings,id,"discovery:"+sourceJob,{offset:position});
   const review = reviewOf(plan.context.review,plan.attempts);
   const rules = plan.baseline, backup = plan.context.backup;
   return {...review, ranking:{rules,backup,digest:rankingDigest(review,rules,backup),...(plan.first && {first:plan.first})}};

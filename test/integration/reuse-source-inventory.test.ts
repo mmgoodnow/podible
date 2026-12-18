@@ -12,7 +12,7 @@ import { crossSeedPlan } from "../../src/media/cross-seed";
 import { crossSeedCommandSchema } from "../../src/media/cross-seed-state";
 import { prepareCanonicalDownload, sealCanonicalDownload, finalizeCanonicalDownloadFile } from "../../src/media/canonical-download";
 import { completedCanonicalReuseSources } from "../../src/media/reuse-source-inventory";
-import { captureReuseRoot, verifyContentReuse } from "../../src/media/reuse-layout";
+import { captureReuseRoot } from "../../src/media/reuse-layout";
 import type { TorrentClient } from "../../src/media/torrent-client";
 import type { TvCatalogEntry } from "../../src/tv/types";
 import { fixtureFacts, fixtureMovie } from "../fixtures/movie-services";
@@ -69,13 +69,13 @@ async function fixture(options: { sealed?: boolean; published?: boolean; journal
   const scope = { media: "tv" as const, targetId: requested.targetId };
   const command = crossSeedCommandSchema.parse({ operationId: randomUUID(), scope, releaseId: 1,
     policy: { minimumReuseRatio: 1, maximumExtraBytes: 0 } });
-  return { root, db, repo, acquisition, contentRoot, downloadRoot, sourceRoot, source, plan, torrentId, metainfo, command, requested, scope,
+  return { data, root, db, repo, acquisition, contentRoot, downloadRoot, sourceRoot, source, plan, torrentId, metainfo, command, requested, scope,
     inventory: async () => completedCanonicalReuseSources({ repo, scope, root: await captureReuseRoot({ rootPath: contentRoot, markerName: ".podible-content.json" }),
       downloadRoot, sizes: payloads.map(bytes => bytes.length) }),
     close: async () => { db.close(); await fs.rm(root, { recursive: true, force: true }); } };
 }
 
-test("complete canonical pack with only one published episode supplies all members and passes exact piece verification", async () => {
+test("complete canonical pack with only one published episode supplies all members and matches original bytes without claiming verification", async () => {
   const f = await fixture();
   try {
     expect(f.repo.tv.activeEpisodes(f.scope.targetId)).toHaveLength(1);
@@ -84,8 +84,10 @@ test("complete canonical pack with only one published episode supplies all membe
     const plan = await crossSeedPlan(f.repo, f.repo.getSettings(), f.command, f.metainfo);
     expect(plan.summary.likelyReuseBytes).toBe(15);
     expect(plan.sources).toHaveLength(3);
-    const proof = await verifyContentReuse(plan);
-    expect(proof.status).toBe("ready"); expect(proof.summary.verifiedReuseBytes).toBe(15);
+    expect(plan.status).toBe("verification-required");
+    expect(plan.summary.verifiedReuseBytes).toBe(0);
+    const bytes = await Promise.all(plan.files.map(file => fs.readFile(file.source!.path)));
+    expect(Buffer.concat(bytes)).toEqual(f.data);
     expect(f.repo.crossSeed.files(f.scope, [4, 5, 6])).toHaveLength(1); // Inventory does not publish or adopt.
   } finally { await f.close(); }
 });

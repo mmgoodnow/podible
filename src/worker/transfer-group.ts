@@ -4,10 +4,10 @@ import { readPartSnapshot } from "@podible/engine/parts";
 import type { JobRow } from "../app-types";
 import type { AcquisitionParts } from "../db/lifecycle/parts";
 import type { Claim } from "../db/operations";
-import { matchesTorrent, downloadComplete, type DownloadProgress } from "../media/download-lifecycle";
+import { matchesTorrent, type DownloadProgress } from "../media/download-lifecycle";
 import { TorrentNotFoundError, type DownloadLocation, type TorrentRef, type TorrentSnapshot } from "../media/torrent-client";
 import type { BooksRepo } from "../repo";
-import { passiveWait } from "@podible/engine/observation";
+import { peerObservation } from "@podible/engine/observation";
 import { savedSubscription, transferStage, transferSubscription, waitingForTransfers } from "./transfer-wait";
 
 type Member = {ref:TorrentRef;location:DownloadLocation};
@@ -78,6 +78,8 @@ export function groupObservation(repo:Store, claim:Claim, input:{
       (part,seen) => {
         if (!matchesTorrent(seen,part.ref,part.location)) throw new Error("Transfer group changed identity or layout");
       });
+    const decisions = await Promise.all(peers.map(({member,previous},i) =>
+      peerObservation(snapshot[i+1]!,previous.members[0]!.saved,input.assertCurrent,member.initialProgress)));
     repo.transaction(() => {
       input.assertCurrent();
       if (!isDeepStrictEqual(input.choice(input.job),choice)) throw new Error("Ordered choice changed during observation");
@@ -86,12 +88,8 @@ export function groupObservation(repo:Store, claim:Claim, input:{
         const link = repo.getJobExecution(job.id);
         if (link?.run_id !== op.id || link.owner_token !== null ||
             !isDeepStrictEqual(live,job) || !member.current()) continue;
-        const seen = snapshot[i+1];
-        const complete = !!seen && downloadComplete(seen);
-        const watched = previous.members[0]!;
-        const wait = seen && !complete && !watched.saved?.offline && !watched.saved?.storageBlocked &&
-          passiveWait(seen,watched.saved?.progress ?? member.initialProgress?.(seen));
-        if (!complete && !wait) {
+        const next = decisions[i];
+        if (!next) {
           // A due action requires its own lease and a fresh read. Don't
           // have every paused part repeat the entire batch on startup.
           if (op.due_ms <= Date.now()) ops.shareObservation(claim,op,{
@@ -99,10 +97,10 @@ export function groupObservation(repo:Store, claim:Claim, input:{
           });
           continue;
         }
-        const applied = ops.shareObservation(claim,op,wait
-          ? waitingForTransfers(previous,[{progress:wait.progress,offline:false}],Date.now()+wait.delay)
+        const applied = ops.shareObservation(claim,op,next.kind === "wait"
+          ? waitingForTransfers(previous,next.saved,Date.now()+next.delay)
           : {to:"ready",stage:"inspect",state:member.inspection});
-        if (applied) member.observed(complete);
+        if (applied) member.observed(next.kind === "complete");
       }
     });
     if (!snapshot[0]) throw new TorrentNotFoundError();

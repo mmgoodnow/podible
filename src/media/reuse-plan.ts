@@ -46,14 +46,8 @@ export interface ReusePlanFile {
   offset: number;
   source?: ReuseSourceFile;
   alternatives: string[];
-  proof: "likely" | "verified-full" | "verified-partial" | "mismatch" | "missing";
+  proof: "likely" | "missing";
   verifiedBytes: number;
-}
-
-export interface ReusePieceEvidence {
-  index: number;
-  status: "verified" | "mismatch" | "unavailable";
-  actualSha1?: string;
 }
 
 export interface ReusePlan {
@@ -64,8 +58,7 @@ export interface ReusePlan {
   bindings: Array<{ candidatePath: string; sourceId: string }>;
   policy: ReusePolicy;
   files: ReusePlanFile[];
-  verification: "pending" | "v1-pieces" | "unavailable";
-  pieces: ReusePieceEvidence[];
+  verification: "pending";
   summary: {
     totalBytes: number;
     likelyReuseBytes: number;
@@ -74,7 +67,7 @@ export interface ReusePlan {
     extraDownloadBytesUpperBound: number;
     missingFileBytes: number;
   };
-  status: "verification-required" | "ready" | "rejected";
+  status: "verification-required" | "rejected";
   reasons: string[];
 }
 
@@ -199,65 +192,19 @@ export function planContentReuse(input: {
     candidatePath: file.candidatePath, sourceId: file.source!.id,
   }));
   const definition = { version: 1, candidate, sources, bindings, policy };
-  return finishPlan({
-    ...definition, version: 1, id: reuseDigest(definition), files,
-    verification: "pending", pieces: [],
-    summary: { totalBytes: offset, likelyReuseBytes: 0, verifiedReuseBytes: 0,
-      extraDownloadBytesUpperBound: offset, missingFileBytes: 0 },
-    status: "verification-required", reasons: [],
-  });
-}
-
-/** Used by the filesystem verifier; evidence is always recomputed before publication. */
-export function applyReusePieceEvidence(plan: ReusePlan, pieces: ReusePieceEvidence[]): ReusePlan {
-  const result = structuredClone(plan);
-  const manifest = result.candidate.v1;
-  if (!manifest) {
-    if (pieces.length) throw new Error("Piece evidence without a v1 manifest");
-    result.verification = "unavailable";
-    return finishPlan(result);
-  }
-  if (pieces.length !== manifest.pieceHashes.length || pieces.some((entry, index) =>
-    entry.index !== index || !["verified", "mismatch", "unavailable"].includes(entry.status) ||
-    (entry.status !== "unavailable" && !/^[a-f0-9]{40}$/.test(entry.actualSha1 ?? "")) ||
-    (entry.status === "verified" && entry.actualSha1 !== manifest.pieceHashes[index]) ||
-    (entry.status === "mismatch" && entry.actualSha1 === manifest.pieceHashes[index])))
-    throw new Error("Invalid piece evidence");
-  result.verification = "v1-pieces";
-  result.pieces = structuredClone(pieces);
-  for (const file of result.files) {
-    file.verifiedBytes = 0;
-    if (!file.source) continue;
-    const first = Math.floor(file.offset / manifest.pieceLength);
-    const end = Math.ceil((file.offset + file.size) / manifest.pieceLength);
-    let mismatch = false;
-    for (let index = first; index < end; index++) {
-      mismatch ||= pieces[index]?.status === "mismatch";
-      if (pieces[index]?.status !== "verified") continue;
-      file.verifiedBytes += Math.max(0, Math.min(file.offset + file.size, (index + 1) * manifest.pieceLength) -
-        Math.max(file.offset, index * manifest.pieceLength));
-    }
-    file.proof = file.verifiedBytes === file.size && file.source.size === file.size ? "verified-full" :
-      file.verifiedBytes > 0 ? "verified-partial" : mismatch ? "mismatch" : "likely";
-  }
-  return finishPlan(result);
-}
-
-function finishPlan(plan: ReusePlan): ReusePlan {
-  const total = plan.summary.totalBytes;
-  const likely = plan.files.reduce((sum, file) => sum + (file.source ? Math.min(file.size, file.source.size) : 0), 0);
-  const verified = plan.files.reduce((sum, file) => sum + file.verifiedBytes, 0);
-  plan.summary = { totalBytes: total, likelyReuseBytes: likely, verifiedReuseBytes: verified,
-    extraDownloadBytesUpperBound: total - verified,
-    missingFileBytes: plan.files.filter((file) => !file.source).reduce((sum, file) => sum + file.size, 0) };
-  const available = plan.verification === "pending" ? likely : verified;
-  plan.reasons = [];
-  if (plan.files.some(file => !file.source && file.role === "content" && file.alternatives.length > 1))
-    plan.reasons.push("Several files have the same size and no unique name matches");
-  if ((total ? available / total : 1) < plan.policy.minReuseRatio)
-    plan.reasons.push("Reuse ratio is below policy minimum");
-  if (total - available > plan.policy.maxExtraDownloadBytes)
-    plan.reasons.push("Extra download exceeds policy budget");
-  plan.status = plan.reasons.length ? "rejected" : plan.verification === "pending" ? "verification-required" : "ready";
-  return plan;
+  const likely = files.reduce((sum, file) => sum + (file.source ? Math.min(file.size, file.source.size) : 0), 0);
+  const reasons: string[] = [];
+  if (files.some(file => !file.source && file.role === "content" && file.alternatives.length > 1))
+    reasons.push("Several files have the same size and no unique name matches");
+  if ((offset ? likely / offset : 1) < policy.minReuseRatio)
+    reasons.push("Reuse ratio is below policy minimum");
+  if (offset - likely > policy.maxExtraDownloadBytes)
+    reasons.push("Extra download exceeds policy budget");
+  return {
+    ...definition, version: 1, id: reuseDigest(definition), files, verification: "pending",
+    summary: { totalBytes: offset, likelyReuseBytes: likely, verifiedReuseBytes: 0,
+      extraDownloadBytesUpperBound: offset,
+      missingFileBytes: files.reduce((sum, file) => sum + (file.source ? 0 : file.size), 0) },
+    status: reasons.length ? "rejected" : "verification-required", reasons,
+  };
 }

@@ -53,7 +53,7 @@ export interface BookProgress {
   withdrawn(formats: MediaType[], all: boolean): void;
   failed(media: MediaType, reason: unknown): void;
   read(media: MediaType): z.infer<typeof format> | undefined;
-  save(media: MediaType, value: unknown, settled?: z.infer<typeof offer>["adding"]): void;
+  save(media: MediaType, value: unknown, settled?: z.infer<typeof offer>["adding"]): string | undefined;
 }
 
 function readSelection(repo:Parameters<typeof restoreBookRanking>[0], jobId:number, media:MediaType,
@@ -123,15 +123,19 @@ export const bookAcquisition: AcquisitionAdapter = {
         if (!isDeepStrictEqual(pending,settled)) throw new Error("Unsettled book registration");
         if (selected !== "queued" && selected.decision.selections.some(group =>
           group.parts.some(p => p.mediaType !== media))) throw new Error("Wrong format selected");
-        repo.transaction(() => {
-          const receipt = selected !== "queued" && selected.ranking ? pinned.parse({
-            rankingId:saveBookRanking(repo,job.id,selected.ranking.rules,selected.approved?.position ?? 0,
-              selected,selected.ranking.backup,selected.ranking.first),
-            ...(selected.approved && {approved:selected.approved}),
-            ...(selected.adding && {adding:selected.adding}),
-          }) : selected;
+        return repo.transaction(() => {
+          let receipt: z.infer<typeof stored> = selected;
+          let id: string | undefined;
+          if (selected !== "queued" && selected.ranking) {
+            const {ranking, approved, adding} = selected;
+            id = saveBookRanking(repo,job.id,ranking.rules,approved?.position ?? 0,selected,ranking.backup,ranking.first);
+            // Every child must use the same recovery budget, even for an empty tail.
+            if (approved && !approved.submitted?.length) approved.remainingChoices = id;
+            receipt = pinned.parse({rankingId:id,...(approved && {approved}),...(adding && {adding})});
+          }
           repo.operations.checkpoint(claim, z.json().parse({...state, [media]: receipt}), "select");
           state[media] = receipt;
+          return id;
         });
       },
     };

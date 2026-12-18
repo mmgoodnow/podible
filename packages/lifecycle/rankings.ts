@@ -18,6 +18,7 @@ export class RankingStore {
   constructor(private readonly db: Database) {}
 
   save(plan: { acquisitionId: string }) {
+    if (!this.db.inTransaction) throw new Error("Ranking must be committed with its checkpoint");
     const id = fingerprint(plan);
     const inserted = this.db.query(`INSERT INTO lifecycle_rankings(ranking_id,plan_json)
       VALUES(?,?) ON CONFLICT(ranking_id) DO NOTHING`).run(id,JSON.stringify(plan));

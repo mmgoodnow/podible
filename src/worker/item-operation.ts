@@ -1,6 +1,6 @@
 import { fulfill, prepared, ReconciledRejection, RejectedRelease } from "@podible/engine/acquisition";
-import { scheduleObservation } from "@podible/engine/observation";
-import { ensureRegistration, readPartSnapshot, submitParts } from "@podible/engine/parts";
+import { observeTransfers } from "@podible/engine/observation";
+import { ensureRegistration, submitParts } from "@podible/engine/parts";
 import { beginRetirementPass } from "@podible/engine/retirement";
 import { exactCoverage } from "@podible/engine/activation";
 import { candidateRejection } from "@podible/engine/rules";
@@ -188,21 +188,18 @@ async function itemInputs({ctx,claim,job,active}: Parameters<AcquisitionAdapter[
         const prior = blocked(choice);
         if (prior) return prior;
         const transfers = parts.map(part => part.transfer);
-        const saved = waits.subscribeGroup(transfers,state);
-        const snapshot = await readPartSnapshot(parts,async () => parts.length === 1
-          ? [await services.observe(choice.transfer)] : services.observeGroup(transfers),
-          (part,row) => observedRegistration(row,part.transfer,seedOnly));
-        assertActive();
-        checkCurrent();
-        const failure = blocked(choice);
-        if (failure) return failure;
-        const next = await scheduleObservation(snapshot,saved,{
+        const next = await observeTransfers({
+          parts,wait:waits.group(transfers,state),
+          read:async () => parts.length === 1
+            ? [await services.observe(choice.transfer)] : services.observeGroup(transfers),
+          validate:(part,row) => observedRegistration(row,part.transfer,seedOnly),
+          blocked:() => { checkCurrent(); return blocked(choice); },
           online:ctx.downloadNetworkAvailable,assertActive,seedOnly,
           canReplace:() => seedOnly || plan.attempts.slice(plan.position+1).some(candidate => !assess(candidate)),
         });
-        if (next.kind === "wait") return waits.parkGroup(next.saved,next.delay);
+        if (next instanceof RejectedRelease) return next;
         if (next.kind !== "complete") {
-          const part = parts[next.index]!;
+          const {part} = next;
           return new RejectedRelease(next.kind,part.release.id,part.transfer.nativeId);
         }
         const {rows} = next;

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
-  applyReusePieceEvidence, planContentReuse,
+  planContentReuse,
   type ReuseCandidateManifest, type ReusePolicy, type ReuseSourceFile,
 } from "../../src/media/reuse-plan";
 
@@ -53,18 +53,13 @@ test("ambiguous size matches need explicit bindings, and a source may serve mult
   expect(() => planContentReuse({ ...input, bindings: [{ candidatePath: "../bad", sourceId: "2" }] })).toThrow("binding");
 });
 
-test("same-length changed-tail piece proof is partial, with a bounded repair budget", () => {
-  const plan = planContentReuse({ candidate: candidate([{ path: "E01.mkv", size: 8 }], [sha1("abcd"), sha1("efgh")]),
-    sources: [source("1", "old.mkv", 8)], policy: { ...policy, maxExtraDownloadBytes: 4 } });
-  const checked = applyReusePieceEvidence(plan, [
-    { index: 0, status: "verified", actualSha1: sha1("abcd") },
-    { index: 1, status: "mismatch", actualSha1: sha1("efgX") },
-  ]);
-  expect(checked.files[0]).toMatchObject({ proof: "verified-partial", verifiedBytes: 4 });
-  expect(checked.summary.extraDownloadBytesUpperBound).toBe(4);
-  expect(checked.status).toBe("ready");
-  expect(plan.files[0].proof).toBe("likely");
-  const rejected = applyReusePieceEvidence({ ...plan, policy: { ...policy, maxExtraDownloadBytes: 3 } }, checked.pieces);
+test("piece hashes alone cannot reduce repair exposure or bypass missing-byte policy", () => {
+  const input = { candidate: candidate([{ path: "E01.mkv", size: 8 }, { path: "extra", size: 4 }],
+    [sha1("abcd"), sha1("efgh"), sha1("ijkl")]), sources: [source("1", "old.mkv", 8)] };
+  const plan = planContentReuse({ ...input, policy: { ...policy, maxExtraDownloadBytes: 4 } });
+  expect(plan.status).toBe("verification-required");
+  expect(plan.summary.extraDownloadBytesUpperBound).toBe(12);
+  const rejected = planContentReuse({ ...input, policy: { ...policy, maxExtraDownloadBytes: 3 } });
   expect(rejected.status).toBe("rejected");
   expect(rejected.reasons).toContain("Extra download exceeds policy budget");
 });
@@ -73,38 +68,35 @@ test("a piece crossing an absent sidecar does not prove the adjoining media byte
   const plan = planContentReuse({ candidate: candidate([
     { path: "E01.mkv", size: 6 }, { path: "info.nfo", size: 2, role: "sidecar" },
   ], [sha1("abcd"), sha1("ef!!")]), sources: [source("1", "old.mkv", 6)], policy });
-  const checked = applyReusePieceEvidence(plan, [
-    { index: 0, status: "verified", actualSha1: sha1("abcd") }, { index: 1, status: "unavailable" },
-  ]);
-  expect(checked.files[0].proof).toBe("verified-partial");
-  expect(checked.summary.verifiedReuseBytes).toBe(4);
-  expect(checked.summary.extraDownloadBytesUpperBound).toBe(4);
+  expect(plan.files[0].proof).toBe("likely");
+  expect(plan.summary.verifiedReuseBytes).toBe(0);
+  expect(plan.summary.extraDownloadBytesUpperBound).toBe(plan.summary.totalBytes);
 });
 
 test("unavailable cross-file evidence is not reported as a detected mismatch", () => {
   const plan = planContentReuse({ candidate: candidate([
     { path: "E01.mkv", size: 2 }, { path: "info.nfo", size: 2, role: "sidecar" },
   ], [sha1("ab!!")]), sources: [source("1", "old.mkv", 2)], policy });
-  const checked = applyReusePieceEvidence(plan, [{ index: 0, status: "unavailable" }]);
-  expect(checked.files[0].proof).toBe("likely");
-  expect(checked.summary.verifiedReuseBytes).toBe(0);
+  expect(plan.files[0].proof).toBe("likely");
+  expect(plan.summary.verifiedReuseBytes).toBe(0);
+  expect(plan.summary.extraDownloadBytesUpperBound).toBe(plan.summary.totalBytes);
 });
 
 test("explicit shorter source supports writable prefix reuse without claiming a full file", () => {
   const plan = planContentReuse({ candidate: candidate([{ path: "E01.mkv", size: 8 }], [sha1("abcd"), sha1("efgh")]),
     sources: [source("1", "prefix.mkv", 4)], bindings: [{ candidatePath: "E01.mkv", sourceId: "1" }], policy });
   expect(plan.summary.likelyReuseBytes).toBe(4);
-  const checked = applyReusePieceEvidence(plan, [
-    { index: 0, status: "verified", actualSha1: sha1("abcd") }, { index: 1, status: "unavailable" },
-  ]);
-  expect(checked.files[0].proof).toBe("verified-partial");
+  expect(plan.files[0].proof).toBe("likely");
+  expect(plan.summary.verifiedReuseBytes).toBe(0);
+  expect(plan.summary.extraDownloadBytesUpperBound).toBe(plan.summary.totalBytes);
 });
 
 test("hybrid protocol identities are retained and metadata absence is explicit", () => {
   const manifest = { ...candidate([{ path: "E01.mkv", size: 8 }]), identity: { v1: "a".repeat(40), v2: "b".repeat(64) } };
   const plan = planContentReuse({ candidate: manifest, sources: [source("1", "old.mkv", 8)], policy });
   expect(plan.candidate.identity).toEqual(manifest.identity);
-  expect(applyReusePieceEvidence(plan, []).verification).toBe("unavailable");
+  expect(plan.candidate.v1).toBeUndefined();
+  expect(plan.verification).toBe("pending");
 });
 
 test("plan identity is deterministic, immutable and tied to inode, manifest and policy revision", () => {

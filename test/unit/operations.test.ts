@@ -1,3 +1,4 @@
+import { observeTransfers } from "@podible/engine/observation";
 import { providerStep } from "../../src/worker/provider-step";
 import { ProviderFailure } from "../../src/media/provider-failure";
 import { acquisitionTurn, transferAttachment } from "../../src/worker/transfer-wait";
@@ -202,6 +203,33 @@ test("domain writes roll back with failed or expired advances; retries respect t
   expect(f.a.get("one")).toMatchObject({ status: "failed", failures: 2, failure: "offline" });
   expect(f.b.claim(kind, limits)).toBeNull();
   expect(f.a.prune(200)).toBe(0);
+});
+
+test("ordered registrations subscribe before the batch read and park independent clocks without inspecting", async () => {
+  using f = fixture();
+  const parts = ["a","b"].map(id => ({id,clientId:"daemon",nativeId:id.repeat(40)}));
+  const claim = f.a.claim(kind,limits)!;
+  const outcome = await acquisitionTurn(f.a,claim,waits => observeTransfers({
+    parts,wait:waits.group(parts,{rankingId:42}),
+    assertActive() { expect(f.b.get(claim.id)?.status).toBe("running"); },
+    async read() {
+      for (const part of parts) expect(f.b.signalTransfers("torrent:"+part.nativeId)).toBe(1);
+      return parts.map(({id},i) => ({
+        id,state:i ? "downloading" as const : "seeding" as const,complete:i === 0,
+        bytesDone:20-i,downloadBytesPerSecond:0,observedAt:new Date(100+i).toISOString(),
+      }));
+    },
+    validate(part,row) { expect(part.id).toBe(row.id); },
+    async readyForInspection() { throw new Error("Incomplete group"); },
+  }),() => 100);
+  if (!outcome.parked) throw new Error("Expected suspension");
+  f.a.advance(claim,() => outcome.next);
+  const op = f.b.get(claim.id)!;
+  expect(op.due_ms).toBe(100);
+  expect(JSON.parse(op.state_json!)).toMatchObject({
+    attachment:{rankingId:42},
+    members:parts.map((part,i) => ({...part,saved:{progress:{startedAt:100+i,lastBytes:20-i}}})),
+  });
 });
 
 test("SQLite subscribes before reading and rechecks completion after a deferred start on another worker", async () => {

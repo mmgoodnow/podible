@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { OperationStore, Claim, Transition } from "../db/operations";
-import type { SavedProgress } from "@podible/engine/observation";
+import type { ObservationWait, SavedProgress } from "@podible/engine/observation";
 import type { TransferWait } from "./media-completion";
 import type { TorrentRef, DownloadLocation } from "../media/torrent-client";
 import { publicationWait, type PublicationWait } from "./publication-wait";
@@ -77,8 +77,7 @@ export type AcquisitionWaits = {
   carry(attachment: Json): void;
   // Registrations without a filesystem location carry an exact transfer ID.
   resumeGroup(transfers: Registration[]): void;
-  subscribeGroup(transfers: Registration[], attachment: Json): (SavedProgress | undefined)[];
-  parkGroup(saved: (SavedProgress | undefined)[], delay: number): never;
+  group(transfers: Registration[], attachment: Json): ObservationWait;
 };
 
 export type InspectionProgress<I> = {
@@ -184,11 +183,15 @@ export async function acquisitionTurn<T>(ops: Pick<OperationStore,"checkpoint" |
         // Authenticate the interrupted choice before recovery can replace it.
         current = savedSubscription(registered(transfers),claim.state_json);
       },
-      subscribeGroup(transfers,receipt) {
-        if (claim.stage === stage && !current) throw new Error("Unvalidated transfer subscription");
-        return subscribe(registered(transfers,receipt));
+      group(transfers,receipt) {
+        return {
+          subscribe() {
+            if (claim.stage === stage && !current) throw new Error("Unvalidated transfer subscription");
+            return subscribe(registered(transfers,receipt));
+          },
+          park:parkGroup,
+        };
       },
-      parkGroup,
     });
     if (next) throw new Error("Acquisition ignored a pending wait");
     return {parked:false,result};

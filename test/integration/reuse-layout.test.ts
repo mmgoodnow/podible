@@ -8,7 +8,7 @@ import { inspectMetainfo } from "../../src/media/metainfo";
 import { planContentReuse, type ReuseCandidateManifest, type ReuseSourceFile } from "../../src/media/reuse-plan";
 import {
   captureReuseFile, captureReuseRoot, materializeReuseLayout,
-  prepareReuseLayoutRoot, verifyContentReuse,
+  prepareReuseLayoutRoot,
 } from "../../src/media/reuse-layout";
 
 const temporary: string[] = [];
@@ -38,11 +38,11 @@ async function setup() {
   await fs.writeFile(path.join(sourcesPath, ".podible-content.json"), JSON.stringify({ id: "owned-content" }));
   const sourcesRoot = await captureReuseRoot({ rootPath: sourcesPath, markerName: ".podible-content.json", ownerId: "owned-content" });
   const root = await prepareReuseLayoutRoot({ rootPath: path.join(base, "reuse"), ownerId: "owned-reuse" });
-  async function source(id: string, name: string, text: string, hash = false) {
+  async function source(id: string, name: string, text: string) {
     const sourcePath = path.join(sourcesPath, name);
     await fs.mkdir(path.dirname(sourcePath), { recursive: true });
     await fs.writeFile(sourcePath, text, { mode: 0o444 });
-    return captureReuseFile({ root: sourcesRoot, sourceId: id, sourcePath, sourceTorrentId: `torrent-${id}`, hash });
+    return captureReuseFile({ root: sourcesRoot, sourceId: id, sourcePath, sourceTorrentId: `torrent-${id}` });
   }
   function plan(candidate: ReuseCandidateManifest, sources: ReuseSourceFile[], maxExtraDownloadBytes = 100) {
     return planContentReuse({ candidate, sources, policy: { version: 1, minReuseRatio: 0.5, maxExtraDownloadBytes } });
@@ -52,9 +52,10 @@ async function setup() {
 
 const writable = { symlinkMode: "never", cow: "clone-force" } as const;
 const readOnly = { symlinkMode: "verified-read-only", cow: "unavailable" } as const;
+const optimistic = { verification: "optimistic", capabilities: { symlinkMode: "optimistic-read-only", cow: "unavailable" } } as const;
 
 test("optimistic layouts never read payload bytes and do not label a same-size tail mismatch verified", async () => {
-  const f = await setup(), source = await f.source("one", "movie.mkv", "abcdefgX", true);
+  const f = await setup(), source = await f.source("one", "movie.mkv", "abcdefgX");
   const plan = f.plan(manifest([{ name: "movie.mkv", text: "abcdefgh" }]), [source], 0);
   const open = fs.open.bind(fs);
   const guard = spyOn(fs, "open").mockImplementation(async (...args: Parameters<typeof fs.open>) => {
@@ -78,18 +79,16 @@ test("optimistic layouts never read payload bytes and do not label a same-size t
   } finally { guard.mockRestore(); }
 });
 
-test("real original metainfo verifies renamed media and combines episodes across torrent sources", async () => {
+test("real original metainfo stages renamed media and combines episodes across torrent sources", async () => {
   const fixture = await setup();
   const first = await fixture.source("1", "release-one/old-name.mkv", "abcdefgh");
   const second = await fixture.source("2", "release-two/other.mkv", "ijklmnopqrstu");
   expect(first.identity.sha256).toBeUndefined();
   const candidate = manifest([{ name: "E01.mkv", text: "abcdefgh" }, { name: "E02.mkv", text: "ijklmnopqrstu" }]);
-  const checked = await verifyContentReuse(fixture.plan(candidate, [first, second], 0));
-  expect(checked.status).toBe("ready");
-  expect(checked.files.map((file) => file.proof)).toEqual(["verified-full", "verified-full"]);
-  expect(checked.summary.verifiedReuseBytes).toBe(21);
-  expect(checked.pieces.every((piece) => piece.status === "verified")).toBe(true);
-  const result = await materializeReuseLayout({ root: fixture.root, plan: checked, capabilities: readOnly });
+  const plan = fixture.plan(candidate, [first, second], 0);
+  expect(plan.files.map(file => file.proof)).toEqual(["likely", "likely"]);
+  expect(plan.summary.verifiedReuseBytes).toBe(0);
+  const result = await materializeReuseLayout({ root: fixture.root, plan, ...optimistic });
   expect(result.status).toBe("ready");
   if (result.status !== "ready") throw new Error("Expected read-only derived layout");
   expect((await fs.lstat(path.join(result.dataPath, "pack/E01.mkv"))).isSymbolicLink()).toBe(true);
@@ -97,16 +96,11 @@ test("real original metainfo verifies renamed media and combines episodes across
   expect(await fs.readFile(path.join(result.dataPath, "pack/E02.mkv"), "utf8")).toBe("ijklmnopqrstu");
 });
 
-test("an actual same-size changed tail detects the precise mismatching original piece", async () => {
+test("an actual same-size changed tail stays unverified and isolated from repairs", async () => {
   const fixture = await setup();
   const original = await fixture.source("1", "original.mkv", "abcdefgX");
   const plan = fixture.plan(manifest([{ name: "E01.mkv", text: "abcdefgh" }]), [original], 4);
-  const checked = await verifyContentReuse(plan);
-  expect(checked.files[0].proof).toBe("verified-partial");
-  expect(checked.pieces.map((piece) => piece.status)).toEqual(["verified", "mismatch"]);
-  expect(checked.summary.extraDownloadBytesUpperBound).toBe(4);
-  expect(checked.status).toBe("ready");
-  const result = await materializeReuseLayout({ root: fixture.root, plan, capabilities: writable, verification: "v1-pieces" });
+  const result = await materializeReuseLayout({ root: fixture.root, plan, capabilities: writable });
   if (result.status === "unsupported") {
     expect(result.reason).toContain("CoW");
     expect(await fs.readFile(original.path, "utf8")).toBe("abcdefgX");
@@ -115,6 +109,10 @@ test("an actual same-size changed tail detects the precise mismatching original 
   expect(result.status).toBe("ready");
   if (result.status !== "ready") throw new Error("Expected isolated partial clone");
   const destination = path.join(result.dataPath, "pack/E01.mkv");
+  expect(result.plan.summary.verifiedReuseBytes).toBe(0);
+  const bytes = await fs.readFile(destination);
+  expect([0, 4].map((offset, index) => createHash("sha1").update(bytes.subarray(offset, offset + 4)).digest("hex") ===
+    plan.candidate.v1!.pieceHashes[index])).toEqual([true, false]);
   expect((await fs.lstat(destination)).isFile()).toBe(true);
   expect((await fs.stat(destination)).ino).not.toBe((await fs.stat(original.path)).ino);
   await fs.writeFile(destination, "abcdefgh");
@@ -122,7 +120,7 @@ test("an actual same-size changed tail detects the precise mismatching original 
   expect(await fs.readFile(destination, "utf8")).toBe("abcdefgh");
 });
 
-test("large original pieces are read in bounded piece-sized chunks including a cross-file tail", async () => {
+test("large cross-file pieces require no payload reads", async () => {
   const fixture = await setup(), text = "x".repeat(17 * 1024 * 1024 + 13);
   const first = await fixture.source("large", "large.mkv", text);
   const tail = await fixture.source("tail", "tail.mkv", "end");
@@ -138,76 +136,35 @@ test("large original pieces are read in bounded piece-sized chunks including a c
     return handle;
   }) as typeof fs.open;
   try {
-    const proof = await verifyContentReuse(fixture.plan(candidate, [first, tail], 0));
-    expect(proof.summary.verifiedReuseBytes).toBe(text.length + 3);
-    expect(proof.pieces.every(piece => piece.status === "verified")).toBe(true);
-    expect(reads).toBe(3);
+    const result = await materializeReuseLayout({ root: fixture.root, plan: fixture.plan(candidate, [first, tail], 0), ...optimistic });
+    if (result.status !== "ready") throw new Error("Expected complete layout");
+    expect(result.plan.summary.likelyReuseBytes).toBe(text.length + 3);
+    expect(result.plan.summary.verifiedReuseBytes).toBe(0);
+    expect(reads).toBe(0);
   } finally { fs.open = open; }
 });
 
-test("adjacent pieces reuse one read handle per source and still handle short reads", async () => {
+test("source mutation during linking aborts publication and cleans up the generation", async () => {
   const fixture = await setup();
-  const first = await fixture.source("first", "first.mkv", "a".repeat(101));
-  const second = await fixture.source("second", "second.mkv", "b".repeat(99));
-  const candidate = manifest([{ name: "first.mkv", text: "a".repeat(101) }, { name: "second.mkv", text: "b".repeat(99) }]);
-  const open = fs.open.bind(fs), readHandles = new Set<unknown>();
-  let closedReadHandles = 0;
-  fs.open = (async (...args: Parameters<typeof fs.open>) => {
-    const handle = await open(...args);
-    if ([first.path, second.path].includes(String(args[0]))) {
-      const read = handle.read.bind(handle), close = handle.close.bind(handle);
-      handle.read = ((...readArgs: unknown[]) => {
-        readHandles.add(handle);
-        readArgs[2] = Math.min(Number(readArgs[2]), 2);
-        return Reflect.apply(read, handle, readArgs);
-      }) as typeof handle.read;
-      handle.close = async () => { if (readHandles.has(handle)) closedReadHandles++; await close(); };
+  const source = await fixture.source("first", "first.mkv", "abcdefgh");
+  const plan = fixture.plan(manifest([{ name: "first.mkv", text: "abcdefgh" }]), [source], 0);
+  const link = fs.symlink.bind(fs);
+  const guard = spyOn(fs, "symlink").mockImplementation(async (...args: Parameters<typeof fs.symlink>) => {
+    await link(...args);
+    if (args[0] === source.path) {
+      await fs.chmod(source.path, 0o600);
+      await fs.writeFile(source.path, "abcdefgX");
     }
-    return handle;
-  }) as typeof fs.open;
+  });
   try {
-    const proof = await verifyContentReuse(fixture.plan(candidate, [first, second], 0));
-    expect(proof.pieces).toHaveLength(50);
-    expect(proof.summary.verifiedReuseBytes).toBe(200);
-    expect(readHandles.size).toBe(2);
-    expect(closedReadHandles).toBe(2);
-  } finally { fs.open = open; }
+    await expect(materializeReuseLayout({ root: fixture.root, plan, ...optimistic })).rejects.toThrow("identity");
+    expect(await fs.readdir(fixture.root.path)).toEqual([".podible-reuse-root.json"]);
+  } finally { guard.mockRestore(); }
 });
 
-test("a source changed between pieces is rejected and its retained handle is closed", async () => {
+test("optimistic staging replays an exact seed-only layout without rereading payload, but rejects changed sources", async () => {
   const fixture = await setup();
-  const original = await fixture.source("first", "first.mkv", "abcdefgh");
-  await fs.chmod(original.path, 0o600);
-  const source = await captureReuseFile({ root: fixture.sourcesRoot, sourceId: original.id, sourcePath: original.path,
-    sourceTorrentId: original.sourceTorrentId });
-  const open = fs.open.bind(fs);
-  let reads = 0, closed = false;
-  fs.open = (async (...args: Parameters<typeof fs.open>) => {
-    const handle = await open(...args);
-    if (String(args[0]) === source.path) {
-      const read = handle.read.bind(handle), close = handle.close.bind(handle);
-      let used = false;
-      handle.read = (async (...readArgs: unknown[]) => {
-        used = true;
-        const result = await Reflect.apply(read, handle, readArgs);
-        if (++reads === 1) await fs.writeFile(source.path, "abcdefgh");
-        return result;
-      }) as typeof handle.read;
-      handle.close = async () => { if (used) closed = true; await close(); };
-    }
-    return handle;
-  }) as typeof fs.open;
-  try {
-    await expect(verifyContentReuse(fixture.plan(manifest([{ name: "first.mkv", text: "abcdefgh" }]), [source], 0)))
-      .rejects.toThrow("Reuse source changed during piece verification");
-    expect(reads).toBe(2);
-    expect(closed).toBe(true);
-  } finally { fs.open = open; }
-});
-
-test("journal proof replays an exact seed-only layout without rereading payload, but rejects changed sources", async () => {
-  const fixture = await setup();
-  const source = await fixture.source("1", "canonical.mkv", "abcdefgh", true);
+  const source = await fixture.source("1", "canonical.mkv", "abcdefgh");
   const plan = fixture.plan(manifest([{ name: "E01.mkv", text: "abcdefgh" }]), [source], 0);
   const open = fs.open.bind(fs);
   let payloadReads = 0;
@@ -223,35 +180,31 @@ test("journal proof replays an exact seed-only layout without rereading payload,
     return handle;
   }) as typeof fs.open;
   try {
-    const staged = await materializeReuseLayout({ root: fixture.root, plan, capabilities: readOnly });
+    const staged = await materializeReuseLayout({ root: fixture.root, plan, ...optimistic });
     if (staged.status !== "ready") throw new Error("Expected exact seed-only layout");
-    expect(payloadReads).toBeGreaterThan(0);
-    const initialReads = payloadReads;
-    const replay = await materializeReuseLayout({ root: fixture.root, plan: staged.plan, capabilities: readOnly,
-      verification: "journal-v1-pieces" });
+    expect(payloadReads).toBe(0);
+    const replay = await materializeReuseLayout({ root: fixture.root, plan: staged.plan, ...optimistic });
     expect(replay).toMatchObject({ status: "ready", replay: true, dataPath: staged.dataPath });
-    expect(payloadReads).toBe(initialReads);
-    const fabricated = structuredClone(staged.plan); fabricated.pieces[0]!.actualSha1 = "f".repeat(40);
-    await expect(materializeReuseLayout({ root: fixture.root, plan: fabricated, capabilities: readOnly,
-      verification: "journal-v1-pieces" })).rejects.toThrow("Invalid piece evidence");
+    expect(payloadReads).toBe(0);
+    const fabricated = structuredClone(staged.plan);
+    fabricated.candidate.v1!.pieceHashes[0] = "f".repeat(40);
+    await expect(materializeReuseLayout({ root: fixture.root, plan: fabricated, ...optimistic })).rejects.toThrow("identity");
     await fs.chmod(source.path, 0o600); await fs.writeFile(source.path, "abcdefgX");
-    await expect(materializeReuseLayout({ root: fixture.root, plan: staged.plan, capabilities: readOnly,
-      verification: "journal-v1-pieces" })).rejects.toThrow("identity or digest changed");
+    await expect(materializeReuseLayout({ root: fixture.root, plan: staged.plan, ...optimistic })).rejects.toThrow("identity or digest changed");
   } finally { fs.open = open; }
 });
 
-test("journal proof cannot create a replacement layout or accept a replaced symlink", async () => {
+test("obsolete proof cannot create a layout and optimistic replay rejects a replaced symlink", async () => {
   const fixture = await setup();
   const source = await fixture.source("1", "canonical.mkv", "abcdefgh");
-  const proof = await verifyContentReuse(fixture.plan(manifest([{ name: "E01.mkv", text: "abcdefgh" }]), [source], 0));
+  const proof = fixture.plan(manifest([{ name: "E01.mkv", text: "abcdefgh" }]), [source], 0);
   await expect(materializeReuseLayout({ root: fixture.root, plan: proof, capabilities: readOnly,
-    verification: "journal-v1-pieces" })).rejects.toThrow("existing published layout");
-  const staged = await materializeReuseLayout({ root: fixture.root, plan: proof, capabilities: readOnly });
+    verification: "journal-v1-pieces" as never })).rejects.toThrow("Unsupported");
+  const staged = await materializeReuseLayout({ root: fixture.root, plan: proof, ...optimistic });
   if (staged.status !== "ready") throw new Error("Expected seed-only layout");
   const view = path.join(staged.dataPath, "pack/E01.mkv");
   await fs.unlink(view); await fs.symlink(path.join(fixture.base, "foreign"), view);
-  await expect(materializeReuseLayout({ root: fixture.root, plan: staged.plan, capabilities: readOnly,
-    verification: "journal-v1-pieces" })).rejects.toThrow("Reuse symlink changed");
+  await expect(materializeReuseLayout({ root: fixture.root, plan: staged.plan, ...optimistic })).rejects.toThrow("Reuse symlink changed");
 });
 
 test("default likely staging skips target hashes, isolates client repair and keeps sidecars private", async () => {
@@ -310,34 +263,34 @@ test("caller-supplied proof flags cannot turn mismatching bytes into a verified 
   const fixture = await setup();
   const original = await fixture.source("1", "canonical.mkv", "abcdefgX");
   const plan = fixture.plan(manifest([{ name: "E01.mkv", text: "abcdefgh" }]), [original], 4);
-  plan.files[0].proof = "verified-full";
+  Object.assign(plan.files[0], { proof: "verified-full" });
   plan.files[0].verifiedBytes = 8;
-  plan.verification = "v1-pieces";
+  Object.assign(plan, { verification: "v1-pieces", status: "ready" });
   plan.summary.verifiedReuseBytes = 8;
-  plan.status = "ready";
   const result = await materializeReuseLayout({ root: fixture.root, plan, capabilities: readOnly });
   expect(result.status).toBe("unsupported");
   expect(await fs.readdir(fixture.root.path)).toEqual([".podible-reuse-root.json"]);
 });
 
-test("a supplied cached digest is checked rather than mistaken for current proof", async () => {
+test("a supplied cached digest cannot authorize an unchecked writable clone", async () => {
   const fixture = await setup();
   const original = await fixture.source("1", "canonical.mkv", "abcdefgh");
   const cached = await captureReuseFile({ root: fixture.sourcesRoot, sourceId: "cached", sourcePath: original.path,
     sha256: "0".repeat(64) });
   const plan = fixture.plan(manifest([{ name: "E01.mkv", text: "abcdefgh" }]), [cached]);
   await expect(materializeReuseLayout({ root: fixture.root, plan, capabilities: writable })).rejects.toThrow("digest");
+  await expect(materializeReuseLayout({ root: fixture.root, plan, capabilities: writable, verification: "optimistic" }))
+    .rejects.toThrow("digest");
   expect(await fs.readdir(fixture.root.path)).toEqual([".podible-reuse-root.json"]);
 });
 
-test("verified sidecar gaps count all cross-file pieces against the download budget", async () => {
+test("cross-file sidecar gaps block optimistic staging even within budget", async () => {
   const fixture = await setup();
   const original = await fixture.source("1", "canonical.mkv", "abcdef");
   const plan = fixture.plan(manifest([{ name: "E01.mkv", text: "abcdef" }, { name: "info.nfo", text: "!!", role: "sidecar" }]), [original], 2);
-  const result = await materializeReuseLayout({ root: fixture.root, plan, capabilities: writable, verification: "v1-pieces" });
-  expect(result.status).toBe("rejected");
-  if (result.status !== "rejected") throw new Error("Expected bounded repair rejection");
-  expect(result.plan.summary.extraDownloadBytesUpperBound).toBe(4);
+  const result = await materializeReuseLayout({ root: fixture.root, plan, ...optimistic });
+  expect(result.status).toBe("unsupported");
+  expect(plan.summary.extraDownloadBytesUpperBound).toBe(8);
   expect(await fs.readdir(fixture.root.path)).toEqual([".podible-reuse-root.json"]);
 });
 
@@ -346,8 +299,8 @@ test("read-only replay is idempotent and concurrent publications cannot overwrit
   const original = await fixture.source("1", "canonical.mkv", "abcdefgh");
   const plan = fixture.plan(manifest([{ name: "E01.mkv", text: "abcdefgh" }]), [original], 0);
   const results = await Promise.all([
-    materializeReuseLayout({ root: fixture.root, plan, capabilities: readOnly }),
-    materializeReuseLayout({ root: fixture.root, plan, capabilities: readOnly }),
+    materializeReuseLayout({ root: fixture.root, plan, ...optimistic }),
+    materializeReuseLayout({ root: fixture.root, plan, ...optimistic }),
   ]);
   expect(results.map((result) => result.status)).toEqual(["ready", "ready"]);
   const ready = results.filter((result) => result.status === "ready");
@@ -363,14 +316,14 @@ test("foreign destination collisions are not overwritten", async () => {
   const foreign = path.join(fixture.root.path, plan.id);
   await fs.mkdir(foreign);
   await fs.writeFile(path.join(foreign, "keep"), "operator data");
-  await expect(materializeReuseLayout({ root: fixture.root, plan, capabilities: readOnly })).rejects.toThrow("collision");
+  await expect(materializeReuseLayout({ root: fixture.root, plan, ...optimistic })).rejects.toThrow("collision");
   expect(await fs.readFile(path.join(foreign, "keep"), "utf8")).toBe("operator data");
 });
 
 test("source mutation, inode replacement and root marker replacement invalidate snapshots", async () => {
   for (const mutation of ["bytes", "inode", "marker", "root"] as const) {
     const fixture = await setup();
-    const original = await fixture.source("1", "canonical.mkv", "abcdefgh", true);
+    const original = await fixture.source("1", "canonical.mkv", "abcdefgh");
     const plan = fixture.plan(manifest([{ name: "E01.mkv", text: "abcdefgh" }]), [original]);
     if (mutation === "bytes") { await fs.chmod(original.path, 0o600); await fs.writeFile(original.path, "abcdefgX"); }
     if (mutation === "inode") { await fs.unlink(original.path); await fs.writeFile(original.path, "abcdefgh"); }
@@ -385,7 +338,7 @@ test("source mutation, inode replacement and root marker replacement invalidate 
       await fs.writeFile(path.join(fixture.sourcesRoot.path, ".podible-content.json"), JSON.stringify({ id: "owned-content" }));
       await fs.writeFile(original.path, "abcdefgh");
     }
-    await expect(materializeReuseLayout({ root: fixture.root, plan, capabilities: readOnly })).rejects.toThrow();
+    await expect(materializeReuseLayout({ root: fixture.root, plan, ...optimistic })).rejects.toThrow();
     expect(await fs.readdir(fixture.root.path)).toEqual([".podible-reuse-root.json"]);
   }
 });
@@ -457,7 +410,7 @@ test("interrupted unpublished generations are ignored and never treated as compl
   const abandoned = path.join(fixture.root.path, `.podible-reuse-${plan.id}-00000000-0000-0000-0000-000000000000`);
   await fs.mkdir(abandoned);
   await fs.writeFile(path.join(abandoned, "interrupted"), "not committed");
-  const result = await materializeReuseLayout({ root: fixture.root, plan, capabilities: readOnly });
+  const result = await materializeReuseLayout({ root: fixture.root, plan, ...optimistic });
   expect(result).toMatchObject({ status: "ready", replay: false });
   expect(await fs.readFile(path.join(abandoned, "interrupted"), "utf8")).toBe("not committed");
 });

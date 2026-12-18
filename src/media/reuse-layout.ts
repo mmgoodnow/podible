@@ -3,8 +3,8 @@ import type { BigIntStats } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import {
-  applyReusePieceEvidence, assertReusePath, planContentReuse, reuseDigest,
-  type ReuseFileIdentity, type ReusePieceEvidence, type ReusePlan, type ReusePlanFile,
+  assertReusePath, planContentReuse, reuseDigest,
+  type ReuseFileIdentity, type ReusePlan,
   type ReuseRootSnapshot, type ReuseSourceFile,
 } from "./reuse-plan";
 
@@ -25,27 +25,6 @@ async function directory(directoryPath: string) {
   const stat = await fs.lstat(directoryPath, { bigint: true });
   if (!stat.isDirectory()) throw new Error("Reuse root is not a directory");
   return stat;
-}
-
-async function fileDigest(filePath: string) {
-  const handle = await fs.open(filePath, READ);
-  try {
-    const before = statIdentity(await handle.stat({ bigint: true }));
-    const hash = createHash("sha256");
-    const buffer = Buffer.alloc(1024 * 1024);
-    for (;;) {
-      const { bytesRead } = await handle.read(buffer);
-      if (!bytesRead) break;
-      hash.update(buffer.subarray(0, bytesRead));
-    }
-    const after = statIdentity(await handle.stat({ bigint: true }));
-    const current = statIdentity(await fs.lstat(filePath, { bigint: true }));
-    if (reuseDigest(before) !== reuseDigest(after) || reuseDigest(before) !== reuseDigest(current))
-      throw new Error("Reuse source changed while hashing");
-    return { ...before, sha256: hash.digest("hex") } satisfies ReuseFileIdentity;
-  } finally {
-    await handle.close();
-  }
 }
 
 async function readOwnedJson(filePath: string, maxBytes: number): Promise<{ value: unknown; identity: ReuseFileIdentity & { sha256: string } }> {
@@ -118,8 +97,8 @@ export async function prepareReuseLayoutRoot(input: {
 
 export async function captureReuseFile(input: {
   root: ReuseRootSnapshot; sourceId: string; sourcePath: string; sourceTorrentId?: string;
-  /** Stat-only by default. A cached digest or explicit hash is optional evidence. */
-  sha256?: string | null; hash?: boolean;
+  /** Preserve recorded metadata for identity comparisons; never read the payload. */
+  sha256?: string | null; hash?: false;
 }): Promise<ReuseSourceFile> {
   await assertRoot(input.root);
   if (!input.sourceId || path.resolve(input.sourcePath) !== input.sourcePath ||
@@ -128,27 +107,25 @@ export async function captureReuseFile(input: {
     (await fs.realpath(input.sourcePath)) !== input.sourcePath)
     throw new Error("Reuse source escapes owned root or traverses a symlink");
   if (input.sha256 != null && !/^[a-f0-9]{64}$/.test(input.sha256)) throw new Error("Invalid cached source digest");
-  const identity: ReuseFileIdentity = input.hash ? await fileDigest(input.sourcePath) : {
+  const identity: ReuseFileIdentity = {
     ...await sourceStat(input.sourcePath), ...(input.sha256 !== undefined ? { sha256: input.sha256 } : {}),
   };
-  if (input.hash && input.sha256 != null && identity.sha256 !== input.sha256)
-    throw new Error("Cached reuse source digest differs from file");
   if (identity.device !== input.root.device) throw new Error("Reuse source is on a different mount");
   await assertRoot(input.root);
   return { id: input.sourceId, path: input.sourcePath, size: identity.size,
     sourceTorrentId: input.sourceTorrentId, root: structuredClone(input.root), identity };
 }
 
-async function assertSource(source: ReuseSourceFile, hash = true) {
+async function assertSource(source: ReuseSourceFile) {
   const current = await captureReuseFile({ root: source.root, sourceId: source.id,
     sourcePath: source.path, sourceTorrentId: source.sourceTorrentId,
-    sha256: source.identity.sha256, hash: hash && source.identity.sha256 != null });
+    sha256: source.identity.sha256 });
   if (reuseDigest(current) !== reuseDigest(source)) throw new Error("Owned reuse source identity or digest changed");
 }
 
 /** Prepopulate a private writable reservation; never give a downloader a shared inode. */
 export async function prefillReuseFile(source: ReuseSourceFile, destination: string, active: () => void) {
-  await assertSource(source, false);
+  await assertSource(source);
   const temporary = `${destination}.${randomUUID()}.prefill`;
   try {
     try { await fs.copyFile(source.path, temporary, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE_FORCE); }
@@ -156,7 +133,7 @@ export async function prefillReuseFile(source: ReuseSourceFile, destination: str
       if (!isCloneUnsupported(error)) throw error;
       await fs.copyFile(source.path, temporary, constants.COPYFILE_EXCL);
     }
-    await assertSource(source, false);
+    await assertSource(source);
     const handle = await fs.open(temporary, READ);
     try {
       const copy = statIdentity(await handle.stat({ bigint: true }));
@@ -187,69 +164,6 @@ function rebuildPlan(plan: ReusePlan) {
     bindings: plan.bindings, policy: plan.policy });
   if (rebuilt.id !== plan.id || plan.version !== 1) throw new Error("Reuse plan identity changed");
   return rebuilt;
-}
-
-/** Hashes original v1 pieces across real selected files, including cross-file pieces. */
-export async function verifyContentReuse(plan: ReusePlan): Promise<ReusePlan> {
-  const rebuilt = rebuildPlan(plan);
-  const selected = [...new Map(rebuilt.files.flatMap((file) => file.source ? [[file.source.id, file.source] as const] : [])).values()];
-  for (const source of selected) await assertSource(source);
-  const manifest = rebuilt.candidate.v1;
-  if (!manifest) return applyReusePieceEvidence(rebuilt, []);
-  const pieces: ReusePieceEvidence[] = [];
-  const buffer = Buffer.alloc(Math.min(16 * 1024 * 1024, manifest.pieceLength));
-  let opened: { source: ReuseSourceFile; handle: Awaited<ReturnType<typeof fs.open>> } | undefined;
-  const checkHandle = async (entry: NonNullable<typeof opened>) => {
-    const { sha256: _digest, ...expected } = entry.source.identity;
-    if (reuseDigest(statIdentity(await entry.handle.stat({ bigint: true }))) !== reuseDigest(expected))
-      throw new Error("Reuse source changed during piece verification");
-  };
-  const close = async () => {
-    if (!opened) return;
-    const entry = opened; opened = undefined;
-    try { await checkHandle(entry); } finally { await entry.handle.close(); }
-  };
-  const sourceHandle = async (source: ReuseSourceFile) => {
-    if (opened?.source.id !== source.id) {
-      await close();
-      opened = { source, handle: await fs.open(source.path, READ) };
-      await checkHandle(opened);
-    }
-    return opened!.handle;
-  };
-  let fileIndex = 0;
-  try {
-    for (let index = 0; index < manifest.pieceHashes.length; index++) {
-      const start = index * manifest.pieceLength;
-      const end = Math.min(rebuilt.summary.totalBytes, start + manifest.pieceLength);
-      const hash = createHash("sha1");
-      let available = true;
-      while (fileIndex < rebuilt.files.length &&
-        rebuilt.files[fileIndex].offset + rebuilt.files[fileIndex].size <= start) fileIndex++;
-      for (let i = fileIndex; i < rebuilt.files.length && rebuilt.files[i].offset < end; i++) {
-        const file = rebuilt.files[i];
-        const from = Math.max(start, file.offset) - file.offset;
-        const until = Math.min(end, file.offset + file.size) - file.offset;
-        if (until <= from) continue;
-        if (!file.source || file.source.size < until) { available = false; break; }
-        const handle = await sourceHandle(file.source);
-        let position = from;
-        while (position < until) {
-          const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, until - position), position);
-          if (!bytesRead) throw new Error("Reuse source truncated during verification");
-          hash.update(buffer.subarray(0, bytesRead));
-          position += bytesRead;
-        }
-      }
-      if (!available) pieces.push({ index, status: "unavailable" });
-      else {
-        const actualSha1 = hash.digest("hex");
-        pieces.push({ index, status: actualSha1 === manifest.pieceHashes[index] ? "verified" : "mismatch", actualSha1 });
-      }
-    }
-  } finally { await close(); }
-  for (const source of selected) await assertSource(source);
-  return applyReusePieceEvidence(rebuilt, pieces);
 }
 
 export interface ReuseLayoutCapabilities {
@@ -322,14 +236,12 @@ export async function publishedReuseLayoutCapabilities(root: ReuseRootSnapshot, 
 export async function materializeReuseLayout(input: {
   plan: ReusePlan; root: ReuseRootSnapshot; capabilities: ReuseLayoutCapabilities;
   /** Client mode stages likely bytes without pre-reading them; parent enforces the post-check budget. */
-  verification?: "client" | "v1-pieces" | "journal-v1-pieces" | "optimistic";
+  verification?: "optimistic";
 }): Promise<ReuseLayoutResult> {
   const { root, capabilities } = input;
-  // Only the server's persisted staging result may supply this proof. It is
-  // reusable while every captured source identity and the published layout agree.
-  const journalProof = input.verification === "journal-v1-pieces";
   const optimistic = input.verification === "optimistic";
-  const checkSource = (source: ReuseSourceFile) => assertSource(source, !journalProof && !optimistic);
+  if (input.verification !== undefined && !optimistic)
+    throw new Error("Unsupported reuse verification mode");
   if (!["never", "verified-read-only", "optimistic-read-only"].includes(capabilities.symlinkMode) ||
     !["clone-force", "unavailable"].includes(capabilities.cow)) throw new Error("Invalid reuse client capabilities");
   await assertRoot(root);
@@ -338,19 +250,15 @@ export async function materializeReuseLayout(input: {
       root.path.startsWith(`${source.root.path}${path.sep}`)) throw new Error("Reuse source and destination roots must be separate");
   if (capabilities.symlinkMode === "optimistic-read-only" && !optimistic)
     throw new Error("Optimistic links require the seed-only optimistic path");
-  const plan = optimistic ? rebuildPlan(input.plan) : journalProof ? applyReusePieceEvidence(rebuildPlan(input.plan), input.plan.pieces) :
-    input.verification === "v1-pieces" || capabilities.symlinkMode === "verified-read-only"
-      ? await verifyContentReuse(input.plan) : rebuildPlan(input.plan);
-  if (journalProof && (capabilities.symlinkMode !== "verified-read-only" || input.plan.verification !== "v1-pieces" ||
-    reuseDigest(plan) !== reuseDigest(input.plan) || plan.summary.verifiedReuseBytes !== plan.summary.totalBytes))
-    throw new Error("Journal reuse proof is not a complete verified staging result");
+  const plan = rebuildPlan(input.plan);
+  if (!optimistic && capabilities.symlinkMode === "verified-read-only")
+    return { status: "unsupported", reason: "Local piece verification is not supported" };
   if (plan.status === "rejected") return { status: "rejected", reason: plan.reasons.join("; "), plan };
   if (optimistic && plan.files.some(file => !file.source || file.source.size !== file.size))
     return { status: "unsupported", reason: "Optimistic seeding needs a complete exact-size layout; partial layouts require a client check" };
-  const canLink = (file: ReusePlanFile) => capabilities.symlinkMode === "optimistic-read-only" ||
-    (capabilities.symlinkMode === "verified-read-only" && (optimistic || file.proof === "verified-full"));
+  const canLink = optimistic && capabilities.symlinkMode !== "never";
   for (const source of new Map(plan.files.flatMap((file) => file.source ? [[file.source.id, file.source] as const] : [])).values())
-    await checkSource(source);
+    await assertSource(source);
   const layoutPath = path.join(root.path, plan.id);
   const definitionDigest = reuseDigest({ id: plan.id, root, capabilities });
 
@@ -380,7 +288,7 @@ export async function materializeReuseLayout(input: {
       if (recorded.kind === "missing" && !output) continue;
       if (!output) throw new Error("Reuse layout file disappeared");
       if (recorded.kind === "symlink") {
-        if (!canLink(file) ||
+        if (!canLink ||
           !output.isSymbolicLink() || (await fs.readlink(destination)) !== file.source?.path)
           throw new Error("Reuse symlink changed or is no longer verified");
       } else if ((recorded.kind !== "clone" && recorded.kind !== "missing") ||
@@ -394,9 +302,10 @@ export async function materializeReuseLayout(input: {
   }
 
   const existing = await replay();
+  if (!canLink && (!optimistic || !existing) && plan.files.some(file => file.source?.identity.sha256 != null))
+    throw new Error("Cannot validate cached source digest for writable reuse");
   if (existing) return existing;
-  if (journalProof) throw new Error("Journal reuse proof requires its existing published layout");
-  if (plan.files.some((file) => file.source && !canLink(file)) && capabilities.cow === "unavailable")
+  if (plan.files.some((file) => file.source && !canLink) && capabilities.cow === "unavailable")
     return { status: "unsupported", reason: "Writable reuse requires filesystem CoW cloning; full copies are not allowed" };
 
   const generation = path.join(root.path, `.podible-reuse-${plan.id}-${randomUUID()}`);
@@ -413,8 +322,8 @@ export async function materializeReuseLayout(input: {
       await regularDirectories(data, file.candidatePath);
       const destination = path.join(data, file.candidatePath);
       if (!file.source) { files.push({ path: file.candidatePath, kind: "missing" }); continue; }
-      await checkSource(file.source);
-      if (canLink(file)) {
+      await assertSource(file.source);
+      if (canLink) {
         await fs.symlink(file.source.path, destination);
         files.push({ path: file.candidatePath, kind: "symlink" });
         continue;
@@ -425,10 +334,9 @@ export async function materializeReuseLayout(input: {
         if (isCloneUnsupported(error)) return { status: "unsupported", reason: `Filesystem does not support forced CoW clone (${(error as NodeJS.ErrnoException).code})` };
         throw error;
       }
-      const clone: ReuseFileIdentity = file.source.identity.sha256 != null
-        ? await fileDigest(destination) : await sourceStat(destination);
+      const clone = await sourceStat(destination);
       if ((clone.device === file.source.identity.device && clone.inode === file.source.identity.inode) ||
-        (file.source.identity.sha256 != null && clone.sha256 !== file.source.identity.sha256) || clone.size !== file.source.size)
+        clone.size !== file.source.size)
         throw new Error("CoW clone aliases source or copied different bytes");
       const permissions = await fs.open(destination, READ);
       try {
@@ -448,7 +356,7 @@ export async function materializeReuseLayout(input: {
       } finally { await output.close(); }
       files.push({ path: file.candidatePath, kind: "clone", device: clone.device, inode: clone.inode });
     }
-    for (const file of plan.files) if (file.source) await checkSource(file.source);
+    for (const file of plan.files) if (file.source) await assertSource(file.source);
     const receipt: LayoutReceipt = { version: 1, planId: plan.id, definitionDigest, capabilities,
       generation: { device: String(generationStat.dev), inode: String(generationStat.ino) }, files };
     const marker = await fs.open(path.join(generation, LAYOUT_MARKER), "wx", 0o600);

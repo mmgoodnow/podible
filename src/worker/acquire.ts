@@ -4,7 +4,7 @@ import { independent, prepared, rankedUnit, RejectedRelease, type Evidence } fro
 import type { BookProgress } from "./book-operation";
 import { fingerprint } from "../media/ranking";
 import { selectionCheckpoint } from "./selection";
-import { rankingDigest, readBookChoices, saveBookRanking } from "./book-selection";
+import { rankingDigest, readBookChoices } from "./book-selection";
 import { rankedChoices } from "@podible/engine/choices";
 import { bookRegistration, reconcileBookRegistration } from "./book-registration";
 import { bookDemand, requestedForJob } from "./book-demand";
@@ -395,16 +395,12 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress?: Boo
           }
           if (progress && plan && !approved) ctx.repo.transaction(() => {
             const assessment = bookUpgrade?.preflight ?? null;
-            const id = saveBookRanking(ctx.repo,job.id,plan.ranking?.rules ?? rules,selectionIndex,plan,backup,first);
-            // An empty tail still carries the attempt budget. All parts of
-            // a single edition must continue with the first child's key.
             const submitted = plan.approved?.position === selectionIndex ? plan.approved.submitted ?? [] : [];
-            const remainingChoices = submitted.length ? plan.approved?.remainingChoices : id;
-            checkpoint.save(first + selectionIndex, key, evidence(assessment,remainingChoices),id);
-            progress.save(media, {decision:plan.decision, partIds:plan.partIds, ...(plan.ranking && {ranking:plan.ranking}),
-              approved:{position:selectionIndex, assessment,
-                ...(remainingChoices && {remainingChoices}),
-                submitted}});
+            const remainingChoices = submitted.length ? plan.approved?.remainingChoices : undefined;
+            const id = progress.save(media, {decision:plan.decision, partIds:plan.partIds,
+              ranking:plan.ranking ?? {rules,backup,digest:rankingDigest(plan,rules,backup),first},
+              approved:{position:selectionIndex, assessment,...(remainingChoices && {remainingChoices}),submitted}});
+            checkpoint.save(first + selectionIndex, key, evidence(assessment,submitted.length ? remainingChoices : id),id);
           });
           return { selectionIndex, selection, parts, bookUpgrade };
         };

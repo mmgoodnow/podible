@@ -14,10 +14,10 @@ export function selectionCheckpoint(history: CandidateHistory, rules: unknown) {
     save(position: number, key: string, evidence: unknown, rankingId?: string) {
       history.select(selectionReceipt(baseline,position,key,evidence,rankingId));
     },
-    restoreChoice<T extends object>(position: number, load: (key: string, rankingId?:string) => T, fromRejected = false): T | "skip" | undefined {
+    restoreChoice<T extends object>(position: number, load: (key: string, rankingId:string|undefined, position:number) => T, fromRejected = false): T | "skip" | undefined {
       const choice = fromRejected ? history.predecessor(position,baseline) : history.restoreChoice(position,baseline);
       if (!choice || choice === "skip") return choice;
-      const evidence = load(choice.key,choice.rankingId);
+      const evidence = load(choice.key,choice.rankingId,choice.position);
       if (selectionReceipt(baseline,choice.position,choice.key,evidence).cursor !== choice.cursor)
         throw new Error("Mismatched selection checkpoint");
       return evidence;

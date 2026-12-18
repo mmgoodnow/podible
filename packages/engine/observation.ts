@@ -1,3 +1,5 @@
+import { readPartSnapshot } from "./parts";
+
 export type TransferObservation = {
   state: "downloading" | "seeding" | "checking" | "inactive";
   complete: boolean;
@@ -60,20 +62,13 @@ function progressWindow(seen:TransferObservation, previous:DownloadProgress|unde
 
 const parkDelay = (remaining:number, complete=false) => Math.min(complete ? 1000 : 60_000,remaining);
 
-// A sibling may record progress, but not make restart or recovery decisions.
-export function passiveWait(seen:TransferObservation & {seedOnly?:boolean}, previous?:DownloadProgress) {
-  if (seen.state !== "downloading" || seen.complete || seen.seedOnly || seen.integrityError || seen.errorKind === "storage") return;
-  const {progress,remaining} = progressWindow(seen,previous,DOWNLOAD_STALL_MS,false);
-  if (remaining > 0) return {progress,delay:parkDelay(remaining)};
-}
-
 export type SavedProgress = {progress:DownloadProgress; offline:boolean; storageBlocked?:boolean; reconsiderAt?:number};
 
 // One connectivity check for the whole snapshot, but each transfer keeps
 // its own clock. Never let a busy sibling renew another member's deadline.
 export type Replacement = boolean | {retryInMs:number};
-export async function scheduleObservation<T extends TransferObservation & {seedOnly?:boolean}>(
-  snapshot: readonly (T|null)[], savedBefore: readonly (SavedProgress|undefined)[], options: {
+type Observed = TransferObservation & {seedOnly?:boolean};
+type ObservationPolicy<T> = {
   online?: () => Promise<boolean>;
   assertActive(): void;
   stallMs?: number;
@@ -85,7 +80,49 @@ export async function scheduleObservation<T extends TransferObservation & {seedO
   resume?: (index:number) => Promise<unknown>;
   resumeWhenStable?: (index:number) => Promise<unknown>;
   canReplace?: () => Replacement | Promise<Replacement>;
+};
+
+export type ObservationWait = {
+  subscribe(): readonly (SavedProgress|undefined)[];
+  park(saved:SavedProgress[],delay:number):never;
+};
+
+// Notifications invalidate a snapshot; they never stand in for a client read.
+// Only an in-process caller without a durable subscription polls in this turn.
+export async function observeTransfers<P,T extends Observed,F = never>(input:ObservationPolicy<T> & {
+  parts:readonly P[];
+  wait:ObservationWait | {interval(row:T):number; sleep(ms:number):Promise<void>};
+  read():Promise<readonly (T|null)[]>;
+  validate(part:P,row:T):void;
+  blocked?():F|undefined;
+  record?(row:T,index:number):void;
 }) {
+  const {parts,wait,assertActive} = input;
+  assertActive();
+  let saved = "subscribe" in wait ? wait.subscribe() : parts.map(() => undefined);
+  if (!parts.length || parts.length !== saved.length) throw new Error("Incomplete observation group");
+  for (;;) {
+    assertActive();
+    const snapshot = await readPartSnapshot(parts,input.read,input.validate);
+    assertActive();
+    const failure = input.blocked?.();
+    if (failure !== undefined) return failure;
+    snapshot.forEach((row,index) => { if (row) input.record?.(row,index); });
+    const next = await scheduleObservation(snapshot,saved,input);
+    assertActive();
+    if (next.kind === "complete") return next;
+    if (next.kind !== "wait")
+      return {kind:next.kind,part:parts[next.index]!,seen:snapshot[next.index] ?? null} as const;
+    if ("park" in wait) return wait.park(next.saved,next.delay);
+    saved = next.saved;
+    const delay = saved.some(s => s?.offline || s?.storageBlocked) ? next.remaining
+      : Math.min(next.remaining,...next.rows.map(row => wait.interval(row)));
+    await wait.sleep(delay);
+  }
+}
+
+export async function scheduleObservation<T extends Observed>(
+  snapshot: readonly (T|null)[], savedBefore: readonly (SavedProgress|undefined)[], options:ObservationPolicy<T>) {
   if (!snapshot.length || snapshot.length !== savedBefore.length) throw new Error("Incomplete observation group");
   const missing = snapshot.lastIndexOf(null);
   if (missing !== -1) return {kind:"missing-transfer",index:missing} as const;
@@ -161,4 +198,14 @@ export async function scheduleObservation<T extends TransferObservation & {seedO
     }
   }
   return {kind:"wait" as const,rows,saved,remaining,delay:parkDelay(remaining,awaitingSeal)};
+}
+
+// An unleased peer can advance on settled evidence or record ordinary
+// progress. Recovery, including reconnects, requires its own fresh read.
+export async function peerObservation<T extends Observed>(seen:T|null, saved:SavedProgress|undefined,
+  assertActive:()=>void, initialProgress?:ObservationPolicy<T>["initialProgress"]) {
+  if (!seen || (!downloadComplete(seen) && (seen.state !== "downloading" || seen.complete ||
+      seen.errorKind === "storage" || saved?.offline || saved?.storageBlocked))) return;
+  const next = await scheduleObservation([seen],[saved],{initialProgress,assertActive});
+  if (next.kind === "wait" || next.kind === "complete") return next;
 }
