@@ -132,11 +132,35 @@ export async function inspectPinnedDownload(
   return seen === "absent" ? null : ref;
 }
 
+type AdmissionStore = Parameters<typeof beginDownloadAdd>[0];
+
+// Under the registration lock, admit only a new send. Keep that hold through
+// any lost reply or failed verification. Binding and release commit together.
+export async function commitRegistration(store:AdmissionStore, input:Parameters<typeof ensureRegistration>[0] & {
+  admit():()=>void;
+  acknowledgeExisting():void;
+  verify?(ref:TorrentRef):Promise<void>;
+  bind(ref:TorrentRef):void;
+}) {
+  let acknowledge = input.acknowledgeExisting;
+  const {ref} = await ensureRegistration({...input, add() {
+    acknowledge = store.transaction(input.admit);
+    return input.add();
+  }});
+  if (input.verify) await input.verify(ref);
+  store.transaction(() => {
+    input.assertActive();
+    input.bind(ref);
+    acknowledge();
+  });
+  return ref;
+}
+
 type Registered = { ref: TorrentRef; location: DownloadLocation; existingId: number | null; reconciliation?: "bound" };
 
 /** Serialize the ownership check, layout, daemon add and binding, never the transfer itself. */
 export function registerLibraryDownload(
-  store: Parameters<typeof beginDownloadAdd>[0],
+  store: AdmissionStore,
   input: Download,
 ): Promise<Registered | { noSpace: string; reconciliation?: "absent" }
   | { skipped: true; reconciliation?: "bound" | "absent" } | BlockedRegistration> {
@@ -256,22 +280,22 @@ export function registerLibraryDownload(
         const noSpace = await capacity();
         if (noSpace) return { noSpace };
       }
-      let acknowledge = admitted ?? (() => settleDownloadAdd(store,identity,layout.owner,input.acquisitionId,location.relativePath,true));
-      const {ref} = await ensureRegistration({
+      const ref = await commitRegistration(store,{
         identity:{clientId:client.id,nativeId:infoHash},assertActive,
         prior:observed === undefined ? "fresh" : observed,
-        add() {
+        acknowledgeExisting:admitted ?? (() => settleDownloadAdd(store,identity,layout.owner,input.acquisitionId,location.relativePath,true)),
+        admit() {
           reservation?.assertWritable();
-          if (!admitted) acknowledge = store.transaction(() => {
-            pin();
-            return begin(location);
-          });
-          return registerTransfer(client, {mode:"download",infoHash,location,metainfo:input.currentMetainfo()});
+          if (admitted) return admitted;
+          pin();
+          return begin(location);
         },
+        add:()=>registerTransfer(client, {mode:"download",infoHash,location,metainfo:input.currentMetainfo()}),
+        verify:reservation && !observed ? async ref => {
+          if (await observePinnedDownload(client,ref,location,assertActive,files) === "absent") throw new TorrentNotFoundError();
+        } : undefined,
+        bind:ref=>input.recordPick(ref,location,records.bindDownload(input.acquisitionId,ref,location,input.offerKey)),
       });
-      if (reservation && !observed && await observePinnedDownload(client,ref,location,assertActive,files) === "absent")
-        throw new TorrentNotFoundError();
-      settle(ref,location,acknowledge);
       return { ref, location, existingId: existing?.id ?? null,
         ...(pinned && { reconciliation: "bound" as const }) };
     };

@@ -108,6 +108,7 @@ Check the ledger against the diff and the independent review.
 | Disc seed fixture accepted file IDs alone | The real metadata parser and layout planner now run before registration. Registration interfaces still differ. | `b087a180` (partial) |
 | Independent stall replacement decisions | Shared attempt budget, disjoint transfer and coverage checks. Discovery of alternatives still differs. | `b1e83562` (partial) |
 | Separate item decision history and record retirement | Full candidate history and the engine's registration journal replace both shortcuts. | `9469d090` |
+| Separate movie and TV Plex controllers | One lock, staging, verification, promotion, rollback and view cleanup sequence. Family packages name links. Scope-specific persistence still differs. | `68566edc` |
 
 At `4e092b3`, all 22 architecture checks and all 51 behavior requirements
 passed together for the first time. The app still had 83,535 lines (+114).

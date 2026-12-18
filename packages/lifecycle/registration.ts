@@ -281,6 +281,12 @@ export class RegistrationJournal {
     return token;
   }
 
+  settleAdd(ref: RegistrationRef, operationId: string | undefined, required: boolean) {
+    const hold = this.state(ref).users.find(user => user.operationId === operationId && !user.removing);
+    if (hold) this.release(ref,hold.token);
+    else if (required) throw new Error("Missing original download admission");
+  }
+
   release(ref: RegistrationRef, token: string) {
     const current = this.assertWritable(ref,token);
     current.users = current.users.filter(user => user.token!==token);

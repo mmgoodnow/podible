@@ -34,9 +34,7 @@ export function settleDownloadAdd(repo: Parameters<typeof admitTorrentUse>[0], r
   if (!privateRef(ref)) return;
   effectCheckpoint();
   const id = downloadAddId(ref,owner,acquisitionId,location);
-  const prior = repo.registrations.state(ref).users.find(user => user.operationId === id && !user.removing);
-  if (prior) finishTorrentUse(repo,ref,prior.token);
-  else if (present) throw new Error("Missing original download admission");
+  repo.transaction(()=>repo.registrations.settleAdd(ref,id,present));
 }
 
 export function beginDownloadAdd(repo: Parameters<typeof admitTorrentUse>[0], ref: TorrentRecordRef,

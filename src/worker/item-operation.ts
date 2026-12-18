@@ -3,7 +3,8 @@ import { captureReuseFile, captureReuseRoot, reuseCandidate, stageSeedLayout } f
 import { planContentReuse } from "../media/reuse-plan";
 import { prepared, resumePublication, ReconciledRejection, RejectedRelease } from "@podible/engine/acquisition";
 import { admitSeed, observeTransfers } from "@podible/engine/observation";
-import { ensureRegistration, submitParts } from "@podible/engine/parts";
+import { commitRegistration } from "../media/transfer-manager";
+import { submitParts } from "@podible/engine/parts";
 import { beginRetirementPass } from "@podible/engine/retirement";
 import { candidateRejection, fileClaims } from "@podible/engine/rules";
 import { registrationIdentity, observedRegistration, ownedRegistration, retireRegistration, sameFiles } from "../media/transfer-controls";
@@ -71,8 +72,10 @@ export const itemAcquisition: AcquisitionAdapter = {
       return {part:plan.attempts[plan.position]!.parts[index]!,index,ordered:plan.ordered};
     };
     const {transfer} = validate().part;
+    const identity = {clientId:transfer.clientId,infoHash:transfer.nativeId};
     return {
-      identity:{clientId:transfer.clientId,infoHash:transfer.nativeId},validate,
+      identity,validate,
+      acknowledge:()=>ctx.repo.registrations.settleAdd(identity,command.id,false),
       bind:() => {
         const {part,index,ordered} = validate();
         jobs.confirmPart(command.id,part,index,ordered,"settle-add");
@@ -184,8 +187,10 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
               if (seed.wait > 0) waits.deferRegistration(seed.wait,registration());
             }
             const {clientId,nativeId} = part.transfer;
-            return withRegistrationLock({clientId,infoHash:nativeId},async () => {
+            const identity = {clientId,infoHash:nativeId};
+            return withRegistrationLock(identity,async () => {
               assertActive();
+              repo.registrations.assertWritable(identity);
               const prior = await services.observe(part.transfer);
               assertActive();
               checkCurrent();
@@ -193,19 +198,28 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
               if (prior && seedOnly) registrationIdentity(prior,part.transfer,true);
               else if (prior) ownedRegistration(prior,part.transfer,false);
               const failure = blocked(choice);
-              const confirm = () => repo.transaction(() => {
+              const confirm = () => {
                 assertCurrent();
                 jobs.confirmPart(acquisitionId,part,index,ordered);
                 if (index + 1 < parts.length) {
                   jobs.reservePart(acquisitionId,parts,index+1,ordered);
                   repo.operations.checkpoint(claim,{...registration(),part:index+1},"register");
                 }
-              });
+              };
+              const settle = () => repo.registrations.settleAdd(identity,acquisitionId,false);
               if (failure) {
-                if (prior) confirm();
+                repo.transaction(() => {
+                  if (prior) confirm();
+                  settle();
+                });
                 return new BlockedRegistration(parts[start]!,prior || index > start ? "bound" : "absent",failure,prior ? index : index-1);
               }
-              await ensureRegistration({
+              await commitRegistration(repo,{
+                bind:confirm,acknowledgeExisting:settle,
+                admit() {
+                  const token = repo.registrations.admit(identity,acquisitionId);
+                  return () => repo.registrations.release(identity,token);
+                },
                 identity:part.transfer,assertActive,prior:prior?.transfer ?? null,
                 async add() {
                   const effect = index ? key + ":part:" + index : key;
@@ -213,7 +227,6 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
                     ? {key:effect,mode:"seed-only",files,dataPath:seed.dataPath,metainfo:seed.metainfo} : {key:effect,mode:"download"});
                 },
               });
-              confirm();
               return null;
             });
           },

@@ -298,6 +298,10 @@ test.each(["fresh","converted"] as const)("only the last withdrawal settles a lo
   await expect(f.app.step(job)).rejects.toThrow("Lost register response");
   const {id,state_json} = f.app.operation(job);
   const before = f.restart();
+  const ref = {clientId:"fixture",infoHash:"original"};
+  expect(before.repo.registrations.state(ref).users).toHaveLength(1);
+  const sibling = crypto.randomUUID();
+  const token = before.repo.transaction(()=>before.repo.registrations.admit(ref,sibling));
   await before.command("first","withdraw",{requestId:first.requestId});
   expect(before.operation(job)).toMatchObject({id,state_json,stage:"register",status:failed ? "failed" : "ready"});
   before.expectTracks(1,null);
@@ -308,6 +312,8 @@ test.each(["fresh","converted"] as const)("only the last withdrawal settles a lo
   if (failed) f.records.clear();
   else f.records.get(offer("original").transfer.id)!.complete = false;
   await app.step(job);
+  expect(app.repo.registrations.state(ref).users.map(user=>user.token)).toEqual([token]);
+  app.repo.transaction(()=>app.repo.registrations.release(ref,token));
   expect(app.operation(job)).toMatchObject({id,status:"cancelled"});
   expect(app.repo.getJobStatus(job)).toBe("cancelled");
   expect(f.observations).toEqual(["original","original"]);
