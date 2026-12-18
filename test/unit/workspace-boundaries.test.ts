@@ -81,7 +81,7 @@ test("package dependencies are explicit and only point toward shared policy", as
     for (const dependency of violations(file, await Bun.file(path.join(root, file)).text()))
       errors.push({ file, dependency });
   }
-  for (const file of ["src/tv/acquisition-ports.ts", "src/movies/acquisition-ports.ts", "packages/engine/acquisition.ts", "packages/video/probe.ts", "packages/books/files.ts", "packages/tv/episodes.ts", "web/src/main.tsx"])
+  for (const file of ["src/worker/video-plan.ts", "src/worker/video-attempt.ts", "packages/engine/acquisition.ts", "packages/video/probe.ts", "packages/books/files.ts", "packages/tv/episodes.ts", "web/src/main.tsx"])
     expect(scanned.has(file)).toBe(true);
   expect(errors).toEqual([]);
 });

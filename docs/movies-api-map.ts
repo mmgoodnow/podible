@@ -25,7 +25,7 @@ import type { inspectMetainfo } from "../src/media/metainfo";
 import type { probeVideo, factsFromVideoProbe } from "@podible/video/probe";
 import type { evaluateVideoQuality, assessVideoUpgrade } from "@podible/video/quality";
 import type { queueMovieAcquisition, movieRequestView } from "../src/movies/service";
-import type { movieInputs } from "../src/movies/acquisition-ports";
+import type { movieInputs } from "../src/worker/video-plan";
 import type { reconcileMovies } from "../src/movies/maintenance";
 import type { WorkerContext } from "../src/worker/context";
 import type { createOperationRuntime } from "../src/worker/operation-runtime";

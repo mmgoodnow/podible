@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { bestReusableVersion } from "../../src/movies/acquisition-publication";
+import { bestReusableVersion } from "../../src/worker/publish-versions";
 import { recoveryProbes } from "../../src/tv/acquisition-input";
 import { CandidateHistory } from "@podible/engine/choices";
 import { RejectedRelease } from "@podible/engine/acquisition";

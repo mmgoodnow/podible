@@ -99,9 +99,13 @@ test("media workflows share the attempt loop and screen registration checkpoints
       expect(source).not.toMatch(/\b(?:drive|acquire|advance|fulfill|registerLibraryDownload|attachDownload|downloadDescriptor)\s*\(/);
       expect(source).not.toContain("searchPositions");
     }
-    const search = await Bun.file(path.join(src, family, "acquisition-search.ts")).text();
-    expect(search).toContain("choices.choose(");
-    expect(search).not.toMatch(/\b(discover|waitForIndexers|restoreChoice|searchSources)\s*\(/);
+    for (const phase of ["search","ports","import","publication","transfer"]) {
+      expect(await Bun.file(path.join(src,family,"acquisition-"+phase+".ts")).exists()).toBe(false);
+    }
+  }
+  const selection = await Bun.file(path.join(src, "worker/video-selection.ts")).text();
+  for (const step of ["discover","searchSources","waitForIndexers"]) {
+    expect(selection.match(new RegExp("\\b"+step+"\\s*\\(","g"))).toHaveLength(1);
   }
   const downloads = await Bun.file(path.join(src, "worker/downloads.ts")).text();
   expect(downloads).toContain('return resume({stage:"resume"');

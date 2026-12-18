@@ -5,9 +5,9 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import bencode from "bencode";
-import { z } from "zod";
 import { RejectedRelease } from "@podible/engine/acquisition";
-import { reviewedSelection } from "../../src/worker/video-selection";
+import { selectionCheckpoint } from "../../src/worker/selection";
+import { prepareTv } from "../../src/tv/acquisition-input";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { createAdminWebRouter } from "../../src/rpc/admin-web-router";
 import { openDatabase } from "../../src/db";
@@ -30,7 +30,7 @@ import { testWorker } from "../fixtures/native-worker";
 import { RecoveryService } from "../../src/media/recovery";
 import { randomUUID } from "node:crypto";
 import { crossSeedOffer } from "../../src/media/cross-seed";
-import { readSelection, selectedCopies } from "../../src/media/selected-copies";
+import { readSelection, selectedCopies, rememberSelectedCopies } from "../../src/media/selected-copies";
 import { runCopyDispatch } from "../../src/media/reuse-dispatch";
 import { copyId } from "../../src/media/reuse-command";
 import { readCanonicalDownload } from "../../src/media/canonical-download";
@@ -664,24 +664,25 @@ test("old reviewed alternatives cannot widen a feed after an unsupported release
     const outside = s.fixture.addRelease("outside",["tvdb:201"]);
     const a = queueTvSeasons(s.repo,s.request.requestId)[0]!.acquisition;
     const history = () => s.repo.candidateHistory(a.job_id!,"tv:"+a.id);
-    const choices = () => reviewedSelection(s.repo,history(),{media:"tv",targetId:s.request.targetId},a.id,
-      [first.key],z.object({reason:z.string()}));
-    const common = {ctx:s.context,active() {},record() {},prefix:"tv:attempt:0"};
+    const scope = {media:"tv" as const,targetId:s.request.targetId};
+    s.repo.tv.decision(a.id,{feedOffers:[first]});
+    const job = s.repo.getJob(a.job_id!)!;
+    const run = (await prepareTv(s.context,job,s.fixture.services))!;
+    const rules = [s.repo.jobExecutionGeneration(job.id),run.expected,run.snapshot.episodeIds,run.policy,undefined,[first.key]];
     const review = {reason:"Review"};
     // Older feed reviews could research a backup outside their original batch.
-    await choices().choose({...common,position:0,input:{kind:"search"},
-      search:async () => ({offers:[first,outside],warnings:[]}),
-      review:async () => ({offer:first,review,alternatives:[{offer:outside,review}]}),
-    });
+    const alternatives = [{offer:outside,review}];
+    const group = rememberSelectedCopies(s.repo,scope,a.id,first,[],{...review,alternatives});
+    selectionCheckpoint(history(),[scope,a.id,rules]).save(0,first.key,{offer:group.selected,review,alternatives});
     history().record(new RejectedRelease("unsupported",first.key,first.infoHash ?? undefined),"next");
     s.reopen();
     expect(history().find(first.key)?.reason).toBe("unsupported");
     expect(history().downloadFailed(first.key)).toBe(false);
-    const choice = await choices().choose({...common,prefix:"tv:attempt:1",position:1,input:{kind:"feed",offers:[first]},
-      search:async () => { throw new Error("Unexpected title search"); },
-      review:async () => ({offer:null,review}),
-    });
-    expect(choice !== "retry" && !(choice instanceof RejectedRelease) && choice.offer === null).toBe(true);
+    const searches = s.fixture.stats.searches;
+    await acquireTv(s.context,job,s.fixture.services);
+    expect(s.fixture.stats.searches).toBe(searches);
+    expect(s.repo.tv.acquisitionDownloads(a.id)).toHaveLength(0);
+    expect(s.repo.tv.acquisition(a.id)?.finished_at).toBeTruthy();
     expect(s.db.query("SELECT count(*) FROM lifecycle_events WHERE event='candidate-selected'").values()).toEqual([[1]]);
   } finally { await s.close(); }
 });

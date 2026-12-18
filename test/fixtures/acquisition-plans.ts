@@ -1,6 +1,5 @@
+import { movieInputs, tvInputs } from "../../src/worker/video-plan";
 import { drive, fulfill } from "@podible/engine/acquisition";
-import { movieInputs } from "../../src/movies/acquisition-ports";
-import { tvInputs } from "../../src/tv/acquisition-ports";
 import { bookInputs } from "../../src/worker/acquire";
 import { downloadInputs } from "../../src/worker/downloads";
 

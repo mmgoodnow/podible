@@ -1,15 +1,14 @@
 import { readMovieIntake } from "./acquisition-state";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { videoAcquisitionCommand } from "../media/video-attempt";
+import { openVideoAttempt, startReview } from "../worker/video-attempt";
 import type { JobRow } from "../app-types";
 import { durableStep, type WorkerContext } from "../worker/context";
-import { assertVideoStorage, prepareVideoStorage } from "../media/video-storage";
 import { assessVideoUpgrade, evaluateVideoQuality, videoQualityPolicySchema } from "@podible/video/quality";
 import type { MovieServices } from "./operations";
 import { assessConfirmedNukeReplacement } from "../media/release-health";
 import { movieViewEntries } from "./publication";
-import { pendingProjection, recoverPublishedView } from "../worker/media-completion";
+import { pendingProjection } from "../worker/media-completion";
 
 export function movieRoots(root: string, serverViewRoot: string) {
   if (!path.isAbsolute(root) || !path.isAbsolute(serverViewRoot))
@@ -40,26 +39,14 @@ export async function prepareMovie(
   job: JobRow,
   services: MovieServices,
 ) {
-  const payload = videoAcquisitionCommand.parse(
-    JSON.parse(job.payload_json ?? "{}"),
-  );
   const repo = ctx.repo.movies;
-  const acquisition = repo.acquisition(payload.acquisitionId);
-  const target = acquisition && repo.target(acquisition.target_id);
-  const movie = target && repo.movie(target.movie_id);
-  if (!acquisition || !target || !movie || acquisition.job_id !== job.id)
-    throw new Error("Invalid movie acquisition identity");
   const settings = ctx.getSettings();
   const configuredRoots = () => movieRoots(settings.movies.managedRoot, settings.movies.plexViewPath);
-  if (acquisition.finished_at) {
-    await recoverPublishedView(ctx, {
-      roots: configuredRoots,
-      selected: () => repo.publishedItems(acquisition),
-      files: id => repo.version(id)?.files ?? [],
-      view: roots => movieViewEntries(repo, roots),
-    });
-    return null;
-  }
+  const acquisition = await openVideoAttempt(ctx,job,repo,configuredRoots,roots => movieViewEntries(repo,roots));
+  if (!acquisition) return null;
+  const target = repo.target(acquisition.target_id);
+  const movie = target && repo.movie(target.movie_id);
+  if (!target || !movie) throw Error("Invalid movie acquisition identity");
   const roots = configuredRoots();
   const configuration = await durableStep(ctx, "movie:configuration", () =>
     movieConfigurationIdentity(ctx,services),
@@ -127,11 +114,7 @@ export async function prepareMovie(
     (replacingNukedCurrent()
       ? assessConfirmedNukeReplacement(policy, current, facts).allowed
       : assessVideoUpgrade(policy, current, facts).upgrade);
-  await durableStep(ctx, "movie:storage", async () => {
-    active();
-    await prepareVideoStorage(ctx.repo, roots.contentRoot);
-  });
-  await assertVideoStorage(ctx.repo, roots.contentRoot);
+  const history = await startReview(ctx,job,"movie",acquisition.id,roots,active,initial,manualOffer?.key);
   const emit = (
     key: string,
     stage: Parameters<typeof repo.event>[3],
@@ -147,9 +130,6 @@ export async function prepareMovie(
     );
     ctx.onAcquisitionChange?.();
   };
-  const history = ctx.repo.candidateHistory(job.id,"movie:"+acquisition.id);
-  history.exclude(initial.priorKeys.filter(key => manual.manualOffer?.key !== key),
-    manual.manualOffer ? [] : initial.priorHashes);
   return {
     ctx, job, services, repo, acquisition, target, movie, settings, roots, configuration,
     active, assertChoice, manual, pinned, initial, policy, current, replacingNukedCurrent, improvesOrRepairs, emit,

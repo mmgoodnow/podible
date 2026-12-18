@@ -78,7 +78,7 @@ Check the ledger against the diff and the independent review.
 | Synthetic-only item controller and service composition | Pending | Open |
 | Job execution, publication inventory and separate attempt coordination writes | Shared job, inventory and attempt stores | `aaae8707`, `cb43de71` |
 | Per-family decision columns, book torrent owners, separate eviction plans | Acquisition decisions, transfer permissions and custody, and one eviction journal | `5293da15` |
-| Settings-backed selections, recovery commands and reuse registrations | Shared checkpoint tables | Open |
+| Settings-backed selections, recovery commands and reuse registrations | Shared checkpoint tables | `202b06e1` |
 | Family-specific feed, cleanup and recovery orchestration | Pending | Open |
 
 At `5293da15`, 51/51 behaviors and 17/22 architecture checks passed.
@@ -86,6 +86,11 @@ The four acquisition paths enter the same program, but substantial control
 flow still lives in the callbacks. Moving movie and TV code to ports in
 `a7b5805e` and routing books through the program in `1cccfa7b` did not retire
 those controllers. App size was 83,872 lines (+451).
+
+At `202b06e1` all six writer checks passed, moving architecture to 18/22.
+All 51 behavior checks passed. Checkpoint schema, generated types and the
+conversion from settings storage raised app size to 84,260 (+839). This is
+not a retirement of the controllers or of all conversion code.
 
 Isolated Cyprus rehearsal: the revision 38 snapshot upgraded to 39 and
 reopened successfully. A separate snapshot went directly from 38 to 40.

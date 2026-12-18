@@ -1,13 +1,12 @@
+import { movieInputs, tvInputs } from "./video-plan";
 import { fulfill } from "@podible/engine/acquisition";
 import type { JobRow } from "../app-types";
 import { bookJobs, formatJobs } from "../media/formats";
 import type { WorkerContext } from "./context";
 import { processImportJob } from "./imports";
-import { movieInputs } from "../movies/acquisition-ports";
 import { configuredMovieServices } from "../movies/runtime";
 import { matchMovieFeed } from "../movies/feed";
 import { matchBookFeed } from "./book-feeds";
-import { tvInputs } from "../tv/acquisition-ports";
 import { matchTvFeed } from "../tv/feed";
 import { addIntent, movieInspection } from "../movies/acquisition-state";
 import { movieConfigurationIdentity } from "../movies/acquisition-input";

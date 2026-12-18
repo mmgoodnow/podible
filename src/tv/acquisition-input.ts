@@ -1,14 +1,13 @@
 import type { TvInspectionStore } from "./inspection";
 import { formatJobs } from "../media/formats";
-import { videoAcquisitionCommand } from "../media/video-attempt";
+import { openVideoAttempt, startReview } from "../worker/video-attempt";
 import { createHash, randomUUID } from "node:crypto";
 import type { JobRow } from "../app-types";
 import type { BooksRepo } from "../repo";
 import { durableStep, type WorkerContext } from "../worker/context";
-import { assertVideoStorage, prepareVideoStorage } from "../media/video-storage";
 import { videoQualityPolicySchema } from "@podible/video/quality";
 import { tvRoots, tvViewEntries } from "./publication";
-import { pendingProjection, recoverPublishedView } from "../worker/media-completion";
+import { pendingProjection } from "../worker/media-completion";
 import { type TvServices } from "./runtime";
 import type { TvEpisode } from "./types";
 import { tvIntakeSchema } from "./decision";
@@ -89,21 +88,12 @@ export function assertTvRegistration(ctx: Pick<WorkerContext,"repo"|"getSettings
 
 export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvServices,
   inspections?: TvInspectionStore) {
-  const { acquisitionId } = videoAcquisitionCommand.parse(JSON.parse(job.payload_json ?? "{}"));
-  const acquisition = ctx.repo.tv.acquisition(acquisitionId);
-  if (!acquisition?.request_id || acquisition.job_id !== job.id) throw new Error("Unknown TV acquisition execution");
   const repo = ctx.repo.tv;
   const settings = ctx.getSettings();
   const configuredRoots = () => tvRoots(settings.tv.managedRoot, settings.tv.plexViewPath);
-  if (acquisition.finished_at) {
-    await recoverPublishedView(ctx, {
-      roots: configuredRoots,
-      selected: () => repo.publishedItems(acquisition),
-      files: id => repo.version(id)?.files ?? [],
-      view: roots => tvViewEntries(repo, roots),
-    });
-    return null;
-  }
+  const acquisition = await openVideoAttempt(ctx,job,repo,configuredRoots,roots => tvViewEntries(repo,roots));
+  if (!acquisition) return null;
+  if (!acquisition.request_id) throw Error("Unknown TV acquisition execution");
   const target = repo.target(acquisition.target_id)!;
   const entry = repo.entry(target.entry_id)!;
   const requestId = acquisition.request_id;
@@ -272,9 +262,7 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
     emit("waiting", "retained", missing().length ? "Waiting for requested episodes to air and arrive in indexer feeds" : "All requested episodes are already available");
     repo.finishAcquisition(acquisition.id); return null;
   }
-  await durableStep(ctx, "tv:storage", () => { active(); return prepareVideoStorage(ctx.repo, roots.contentRoot); });
-  await assertVideoStorage(ctx.repo, roots.contentRoot);
-  const history = ctx.repo.candidateHistory(job.id,"tv:"+acquisition.id);
+  const history = await startReview(ctx,job,"tv",acquisition.id,roots,active,snapshot);
   if (promotion && !recordedVersion) {
     const selection = promotionSelection();
     // A resumed transfer passed admission. Publication still checks the
@@ -284,7 +272,6 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
       return null;
     }
   }
-  history.exclude(snapshot.priorKeys,snapshot.priorHashes);
   for (const row of [...intake.unsupported ?? [],...intake.stalledPacks ?? []])
     history.exclude([row.key],[row.hash]);
   return {
