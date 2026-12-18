@@ -48,15 +48,13 @@ are unchanged. This change does not rewrite any production settings or torrents.
 docker build --build-arg TRANSMISSION_BUILD_JOBS=4 -t podible-transmission-stable .
 docker run --rm --network none --entrypoint transmission-daemon podible-transmission-stable --version
 docker run --rm --network none -v "$PWD/test:/app/test:ro" --entrypoint bun podible-transmission-stable run test/lab/transmission-inner.ts
-docker run --rm --network none -v "$PWD/test:/app/test:ro" --entrypoint bun podible-transmission-stable run test/lab/book-migration-inner.ts
 bun test test/unit/transmission-packaging.test.ts
 ```
 
 The real-daemon labs use loopback webseed fixtures and temporary container-local
 state, with external networking disabled. They exercise paused adds, exact bytes,
 multi-file paths, restart persistence, book import/hardlinks, TV ownership and
-non-destructive removal, supervisor restart/authentication, and legacy-book
-migration with piece verification and corrupt-source rejection. They do not
+non-destructive removal and supervisor restart/authentication. They do not
 announce to BTN or AlphaRatio and cannot prove either tracker's whitelist policy.
 
 Local validation of this change passed on native Linux arm64 (Docker Desktop):

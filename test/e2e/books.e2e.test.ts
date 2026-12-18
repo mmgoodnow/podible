@@ -15,7 +15,7 @@ import { defaultSettings } from "../../src/settings";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 import { runWorker } from "../../src/worker";
 import { testWorker } from "../fixtures/native-worker";
-import { startMockRtorrent } from "../mocks/rtorrent";
+import { ensureBookTorrentAdded } from "../../src/media/book-torrents";
 import { startMockTorznab } from "../mocks/torznab";
 import { FakeBookTorrentClient, bookTorrentMetainfo } from "../mocks/book-torrent";
 
@@ -146,21 +146,11 @@ describe("books e2e", () => {
       }
     });
 
-    const rtorrent = startMockRtorrent({
-      byHash: {
-        [reconcileHash]: {
-          name: "Dune Recon",
-          basePath: downloadRecon,
-          sizeBytes: 222,
-          completeAfterPolls: 1
-        }
-      },
-      preloaded: [reconcileHash]
-    });
     const bookTorrentClient = new FakeBookTorrentClient(libraryRoot, {
       contents: {
         [audioHash]: { "book.mp3": audioBytes },
         [ebookHash]: { "book.epub": ebookBytes },
+        [reconcileHash]: { "other.epub": await readFile(reconcileFile) },
       },
       completeAfterPolls: 1,
     });
@@ -178,12 +168,6 @@ describe("books e2e", () => {
             categories: { audio: "audio", ebook: "book" }
           }
         ],
-        rtorrent: {
-          transport: "http-xmlrpc",
-          url: rtorrent.url,
-          username: "",
-          password: ""
-        },
         libraryRoot,
         polling: { rtorrentMs: 50 }
       })
@@ -331,7 +315,9 @@ describe("books e2e", () => {
       expect(feedXml.includes(`/stream/m/${manifestation!.id}.`)).toBe(true);
 
       const book2 = repo.catalog.createBook({ title: "Dune 2", author: "Frank Herbert" });
-      repo.bookReleases.create({
+      await ensureBookTorrentAdded(repo,repo.getSettings(),book2.id,reconcileTorrent,{bookTorrentClient});
+      await bookTorrentClient.resume({clientId:bookTorrentClient.id,nativeId:reconcileHash});
+      const completed=repo.bookReleases.create({
         bookId: book2.id,
         provider: "mock",
         title: "Dune 2 recon",
@@ -342,6 +328,8 @@ describe("books e2e", () => {
         status: "downloaded"
       });
 
+      repo.bookTorrents.attach(reconcileHash,completed.id);
+      const priorAdds=[...bookTorrentClient.adds];
       const reconcileRes = await rpc(fetchHandler, "import.reconcile", {}, 5, {
         cookie: adminCookie
       });
@@ -352,9 +340,8 @@ describe("books e2e", () => {
         (assets) => assets.some((asset) => isEbookMime(asset.mime)),
         "reconcile import"
       );
-      expect([...bookTorrentClient.adds].sort()).toEqual([audioHash, ebookHash].sort());
-      expect(rtorrent.loadCalls).toEqual([]);
-      expect(repo.bookTorrents.get(reconcileHash)).toBeNull();
+      expect(bookTorrentClient.adds).toEqual(priorAdds);
+      expect(repo.bookTorrents.get(reconcileHash)?.book_id).toBe(book2.id);
       for (const hash of [audioHash, ebookHash]) {
         expect(repo.bookTorrents.get(hash)).toMatchObject({ book_id: book.id, client_id: bookTorrentClient.id });
         const binding = repo.bookTorrents.get(hash)!;
@@ -366,7 +353,6 @@ describe("books e2e", () => {
       await sleep(400);
       await Promise.race([worker, sleep(1500)]);
       torznab.stop();
-      rtorrent.stop();
       db.close();
       await rm(tempRoot, { recursive: true, force: true });
     }

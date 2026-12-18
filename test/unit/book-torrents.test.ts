@@ -108,7 +108,7 @@ test("a confirmed book defect blocks advertised and derived aliases, resume and 
         .rejects.toThrow("confirmed defective");
     }
     await expect(f.reserve()).rejects.toThrow("confirmed defective");
-    const downloads = bookDownloadClient(f.repo, f.settings, f.client);
+    const downloads = bookDownloadClient(f.repo, f.client);
     await expect(downloads.resumeDownload(binding.info_hash, () => {})).rejects.toThrow("confirmed defective");
     await expect(downloads.getImportSource(binding.info_hash)).rejects.toThrow("confirmed defective");
   } finally { await f.close(); }
@@ -247,7 +247,7 @@ test("new managed book torrents reserve canonical bytes before add and import wi
     const canonical = await fs.realpath(file), before = await fs.stat(canonical);
     await fs.writeFile(file, "0123456789");
     record.snapshot.complete = true; record.snapshot.bytesDone = 10; record.snapshot.state = "seeding";
-    const downloads = bookDownloadClient(f.repo, f.settings, f.client);
+    const downloads = bookDownloadClient(f.repo, f.client);
     await expect(downloads.getImportSource(binding.info_hash, () => { throw new Error("lost lease"); }))
       .rejects.toThrow("lost lease");
     expect(sealed).toBe(0);
@@ -374,7 +374,7 @@ test("book deletion retains an ownership tombstone and never removes a seeding t
     expect(record.snapshot.state).toBe("seeding");
     expect(f.client.controls).toHaveLength(0);
     await expect(
-      bookDownloadClient(f.repo, f.settings, f.client).inspect(
+      bookDownloadClient(f.repo, f.client).inspect(
         binding.info_hash,
       ),
     ).rejects.toThrow("binding");
@@ -466,7 +466,7 @@ test("delete and re-add reclaims only an orphaned owned torrent without another 
     f.repo.bookTorrents.attach(binding.info_hash, release.id);
     expect(
       (
-        await bookDownloadClient(f.repo, f.settings, f.client).inspect(
+        await bookDownloadClient(f.repo, f.client).inspect(
           binding.info_hash,
         )
       ).complete,
@@ -584,7 +584,7 @@ test("managed progress remains backend aware and checking is not import-ready", 
   try {
     const { binding, record } = await f.attach();
     Object.assign(record.snapshot, { bytesDone: 4, downloadBytesPerSecond: 2 });
-    const downloads = bookDownloadClient(f.repo, f.settings, f.client);
+    const downloads = bookDownloadClient(f.repo, f.client);
     expect(await downloads.inspect(binding.info_hash)).toMatchObject({
       bytesDone: 4,
       sizeBytes: 10,
@@ -616,7 +616,7 @@ test("import sources are resolved from owned files and reject outside paths and 
     });
     const file = record.files[0]!.path;
     await fs.writeFile(file, "ID3fixture");
-    const downloads = bookDownloadClient(f.repo, f.settings, f.client);
+    const downloads = bookDownloadClient(f.repo, f.client);
     expect(await downloads.getImportSource(binding.info_hash)).toEqual({
       basePath: path.dirname(file),
       selectedPaths: [file],
@@ -639,7 +639,7 @@ test("import sources are resolved from owned files and reject outside paths and 
   }
 });
 
-test("legacy releases continue to use rTorrent even with a private client available", async () => {
+test("a missing binding never redirects the worker to another torrent client", async () => {
   const f = await fixture();
   const hash = "b".repeat(40);
   const source = {
@@ -660,12 +660,10 @@ test("legacy releases continue to use rTorrent even with a private client availa
       url: "https://fixture.invalid/legacy",
       status: "downloaded",
     });
-    expect(
-      await bookDownloadClient(f.repo, f.settings, f.client).getImportSource(
-        hash,
-      ),
-    ).toEqual(source);
-    expect(legacy).toHaveBeenCalledWith(hash);
+    const client=bookDownloadClient(f.repo,f.client);
+    await expect(client.getImportSource(hash)).rejects.toThrow("binding");
+    await expect(client.inspect(hash)).rejects.toThrow("binding");
+    expect(legacy).not.toHaveBeenCalled();
     expect(f.repo.bookTorrents.get(hash)).toBeNull();
     expect(f.client.adds).toHaveLength(0);
   } finally {
@@ -688,7 +686,7 @@ test("managed progress reaches both download and library views", async () => {
       releaseId: release.id,
       bookId: f.book.id,
     });
-    const client = bookDownloadClient(f.repo, f.settings, f.client);
+    const client = bookDownloadClient(f.repo, f.client);
     const download = await enrichDownload(f.repo.getDownload(job.id)!, client);
     expect(download.downloadProgress).toMatchObject({
       bytesDone: 4,

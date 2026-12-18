@@ -75,17 +75,6 @@ Sources: [Docker registry/max-mode cache](https://docs.docker.com/build/ci/githu
 [Buildx load/path-context inputs](https://github.com/docker/build-push-action),
 [Playwright CI guidance](https://playwright.dev/docs/ci#caching-browsers).
 
-## Migration Lab
-
-`test/lab/book-migration-inner.ts` is no longer a per-push gate. Its source and
-unit tests remain. Run the workflow manually with `book_migration_lab: true` to
-exercise it alongside all normal gates, or run locally against a built image:
-
-```sh
-docker run --rm --network none -v "$PWD/test:/app/test:ro" \
-  --entrypoint bun podible-transmission-test:ci run test/lab/book-migration-inner.ts
-```
-
 ## Test Evidence Audit
 
 Keep distinct evidence levels rather than dropping mocks indiscriminately:
@@ -156,7 +145,7 @@ mock's configured response, not the presence of mocks or the directory name.
 | Real-handler crash/replay and command outbox | Keep | Domain/filesystem effects, durable ownership, cancellation and transactional receipts across process boundaries |
 | Client protocol fault injection | Keep | Uncertain add acknowledgments, authentication/session challenges and stop/resume races are difficult to reproduce reliably with a live daemon |
 | Real Transmission/image labs | Keep on normal CI | Actual daemon compatibility, transfer/restart, canonical inode/layout and packaging behavior; mocked HTTP cannot replace them |
-| Migration-only daemon lab | Keep opt-in | The one-off migration is complete; it does not justify repeating an expensive migration rehearsal on unrelated pushes |
+| One-time book migration | Retired | The operator tool and lab remain in Git history. |an expensive migration rehearsal on unrelated pushes |
 | Workflow/toolchain assertions | Keep as narrow configuration contracts | Version alignment, required gates and exhaustive suite assignment; do not claim these prove deployment or rendered UI |
 | Browser acceptance | Keep the three isolated CI groups | Real rendered actions and fixture API/auth boundaries; remove assertions for obsolete copy, not meaningful user flows |
 

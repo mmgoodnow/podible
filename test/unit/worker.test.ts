@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdtempDisposable, mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -492,18 +492,8 @@ describe("worker import recovery", () => {
     await writeFile(path.join(downloadDir, "unrelated.txt"), Buffer.from("not-a-book"));
 
     const infoHash = infoHashFromTorrentBytes(makeTorrentBytes("import-recovery"));
-    const rtorrentUrl = "http://rtorrent.mock/RPC2";
-
-    repo.updateSettings(
-      defaultSettings({
-        auth: { mode: "plex" },
-        libraryRoot,
-        rtorrent: {
-          transport: "http-xmlrpc",
-          url: rtorrentUrl,
-          username: "",
-          password: ""
-        },
+    repo.updateSettings(defaultSettings({
+        auth: { mode:"plex" }, libraryRoot,
         agents: {
           ...defaultSettings().agents,
           apiKey: ""
@@ -526,43 +516,8 @@ describe("worker import recovery", () => {
       type: "import",
       bookId: book.id,
       releaseId: release.id,
-      payload: { reason: "test-import-recovery" }
+      payload: { reason: "test-import-recovery", basePath:downloadDir }
     });
-
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
-      const url = String(input);
-      if (url !== rtorrentUrl) {
-        throw new Error(`Unexpected fetch url: ${url}`);
-      }
-      const body = String(init?.body ?? "");
-      const method = /<methodName>([^<]+)<\/methodName>/.exec(body)?.[1] ?? "";
-      const xmlValue = (() => {
-        if (method === "d.name") return "<string>Dune Wrong Payload</string>";
-        if (method === "d.hash") return `<string>${infoHash.toUpperCase()}</string>`;
-        if (method === "d.complete") return "<i8>1</i8>";
-        if (method === "d.is_active") return "<i8>0</i8>";
-        if (method === "d.base_path") return `<string>${downloadDir}</string>`;
-        if (method === "d.directory") return `<string>${downloadDir}</string>`;
-        if (method === "d.is_multi_file") return "<i8>0</i8>";
-        if (method === "f.multicall") {
-          return "<array><data><value><array><data><value><string>unrelated.txt</string></value></data></array></value></data></array>";
-        }
-        if (method === "d.bytes_done") return "<i8>100</i8>";
-        if (method === "d.size_bytes") return "<i8>100</i8>";
-        if (method === "d.left_bytes") return "<i8>0</i8>";
-        if (method === "d.down.rate") return "<i8>0</i8>";
-        if (method === "d.message") return "<string></string>";
-        throw new Error(`Unexpected rTorrent method in test: ${method}`);
-      })();
-      return new Response(
-        `<?xml version="1.0"?><methodResponse><params><param><value>${xmlValue}</value></param></params></methodResponse>`,
-        {
-          status: 200,
-          headers: { "Content-Type": "text/xml" }
-        }
-      );
-    }) as unknown as typeof fetch;
 
     let stopWorker = false;
     const logs: string[] = [];
@@ -614,94 +569,35 @@ describe("worker import recovery", () => {
     } finally {
       stopWorker = true;
       await Promise.race([worker, sleep(1000)]);
-      globalThis.fetch = originalFetch;
+      await rm(root,{recursive:true,force:true});
       db.close();
     }
   });
 });
 
 describe("worker stalled torrent recovery", () => {
-  test("keeps the only rTorrent download past the shared stall deadline", async () => {
-    const db = new Database(":memory:");
+  for (const warning of ["","tracker status: torrent no longer registered"]) test(
+    warning ? "a tracker warning does not disqualify the only stalled torrent" : "keeps the only download past the shared stall deadline",async()=>{
+    const db=new Database(":memory:");
     initializeApplication(db);
-    const repo = new BooksRepo(db);
-    const infoHash = infoHashFromTorrentBytes(makeTorrentBytes("stalled-download"));
-    const rtorrentUrl = "http://rtorrent.mock/RPC2";
-
-    repo.updateSettings(
-      defaultSettings({
-        auth: { mode: "plex" },
-        rtorrent: {
-          transport: "http-xmlrpc",
-          url: rtorrentUrl,
-          username: "",
-          password: ""
-        }
-      })
-    );
-
-    const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
-    const release = repo.bookReleases.create({
-      bookId: book.id,
-      provider: "mock",
-      providerGuid: "guid-stalled",
-      title: "Dune Audio",
-      mediaType: "audio",
-      infoHash,
-      url: "https://example.com/dune-audio.torrent",
-      status: "downloading"
-    });
-    const downloadJob = repo.createJob({
-      type: "download",
-      bookId: book.id,
-      releaseId: release.id,
-      payload: { infoHash, telemetry: { stagnantSince: new Date(Date.now() - 660_000).toISOString(), lastBytesDone: 10 } }
-    });
-
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
-      const url = String(input);
-      if (url !== rtorrentUrl) {
-        throw new Error(`Unexpected fetch url: ${url}`);
-      }
-      const body = String(init?.body ?? "");
-      const method = /<methodName>([^<]+)<\/methodName>/.exec(body)?.[1] ?? "";
-      const xmlValue = (() => {
-        if (method === "d.name") return "<string>Dune Audio</string>";
-        if (method === "d.hash") return `<string>${infoHash.toUpperCase()}</string>`;
-        if (method === "d.complete") return "<i8>0</i8>";
-        if (method === "d.is_active") return "<i8>0</i8>";
-        if (method === "d.base_path") return "<string>/downloads/dune</string>";
-        if (method === "d.directory") return "<string>/downloads</string>";
-        if (method === "d.is_multi_file") return "<i8>0</i8>";
-        if (method === "f.multicall") return "<array><data></data></array>";
-        if (method === "d.bytes_done") return "<i8>10</i8>";
-        if (method === "d.size_bytes") return "<i8>100</i8>";
-        if (method === "d.left_bytes") return "<i8>90</i8>";
-        if (method === "d.down.rate") return "<i8>0</i8>";
-        if (method === "d.message") return "<string>tracker status: torrent no longer registered</string>";
-        throw new Error(`Unexpected rTorrent method in test: ${method}`);
-      })();
-      return new Response(
-        `<?xml version="1.0"?><methodResponse><params><param><value>${xmlValue}</value></param></params></methodResponse>`,
-        {
-          status: 200,
-          headers: { "Content-Type": "text/xml" }
-        }
-      );
-    }) as unknown as typeof fetch;
-
-    let stopWorker = false;
-    const logs: string[] = [];
-    const worker = runWorker(
-      {
-        repo,
-        getSettings: () => repo.getSettings(),
-        shouldStop: () => stopWorker,
-        onLog: (line) => logs.push(line),
-      downloadNetworkAvailable:async()=>true
-    });
-
+    const repo=new BooksRepo(db);
+    await using root=await mkdtempDisposable(path.join(os.tmpdir(),"managed-stall-"));
+    const libraryRoot=await realpath(root.path);
+    const bookTorrentClient=new MockBookTorrentClient(path.join(libraryRoot,".podible","downloads"));
+    repo.updateSettings(defaultSettings({libraryRoot}));
+    const book=repo.catalog.createBook({title:"Dune",author:"Frank Herbert"});
+    const torrent=makeTorrentBytes("stalled.m4b"), infoHash=infoHashFromTorrentBytes(torrent);
+    await ensureBookTorrentAdded(repo,repo.getSettings(),book.id,torrent,{bookTorrentClient});
+    const release=repo.bookReleases.create({bookId:book.id,provider:"mock",title:"Dune Audio",mediaType:"audio",
+      infoHash,url:"https://example.com/dune-audio.torrent",status:"downloading"});
+    repo.bookTorrents.attach(infoHash,release.id);
+    Object.assign(bookTorrentClient.records.get(infoHash)!.snapshot,{state:"downloading",complete:false,
+      bytesDone:1,sizeBytes:10,downloadBytesPerSecond:0,message:warning});
+    const downloadJob=repo.createJob({type:"download",bookId:book.id,releaseId:release.id,
+      payload:{infoHash,telemetry:{stagnantSince:new Date(Date.now()-660_000).toISOString(),lastBytesDone:1}}});
+    let stopWorker=false;
+    const worker=runWorker({repo,bookTorrentClient,getSettings:()=>repo.getSettings(),shouldStop:()=>stopWorker,
+      downloadNetworkAvailable:async()=>true});
     try {
       const run = repo.getJobExecution(downloadJob.id)!.run_id;
       const started = Date.now();
@@ -714,102 +610,6 @@ describe("worker stalled torrent recovery", () => {
     } finally {
       stopWorker = true;
       await Promise.race([worker, sleep(1000)]);
-      globalThis.fetch = originalFetch;
-      db.close();
-    }
-  });
-
-  test("a tracker warning does not disqualify the only stalled torrent", async () => {
-    const db = new Database(":memory:");
-    initializeApplication(db);
-    const repo = new BooksRepo(db);
-    const infoHash = infoHashFromTorrentBytes(makeTorrentBytes("manual-attention"));
-    const rtorrentUrl = "http://rtorrent.mock/RPC2";
-
-    repo.updateSettings(
-      defaultSettings({
-        auth: { mode: "plex" },
-        rtorrent: {
-          transport: "http-xmlrpc",
-          url: rtorrentUrl,
-          username: "",
-          password: ""
-        }
-      })
-    );
-
-    const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
-    const release = repo.bookReleases.create({
-      bookId: book.id,
-      provider: "mock",
-      providerGuid: "guid-manual",
-      title: "Dune Audio",
-      mediaType: "audio",
-      infoHash,
-      url: "https://example.com/dune-audio.torrent",
-      status: "downloading"
-    });
-    const downloadJob = repo.createJob({
-      type: "download",
-      bookId: book.id,
-      releaseId: release.id,
-      payload: { infoHash, telemetry: { stagnantSince: new Date(Date.now() - 660_000).toISOString(), lastBytesDone: 10 } }
-    });
-
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
-      const url = String(input);
-      if (url === rtorrentUrl) {
-        const body = String(init?.body ?? "");
-        const method = /<methodName>([^<]+)<\/methodName>/.exec(body)?.[1] ?? "";
-        const xmlValue = (() => {
-          if (method === "d.name") return "<string>Dune Audio</string>";
-          if (method === "d.hash") return `<string>${infoHash.toUpperCase()}</string>`;
-          if (method === "d.complete") return "<i8>0</i8>";
-          if (method === "d.is_active") return "<i8>0</i8>";
-          if (method === "d.base_path") return "<string>/downloads/dune</string>";
-          if (method === "d.directory") return "<string>/downloads</string>";
-          if (method === "d.is_multi_file") return "<i8>0</i8>";
-          if (method === "f.multicall") return "<array><data></data></array>";
-          if (method === "d.bytes_done") return "<i8>10</i8>";
-          if (method === "d.size_bytes") return "<i8>100</i8>";
-          if (method === "d.left_bytes") return "<i8>90</i8>";
-          if (method === "d.down.rate") return "<i8>0</i8>";
-          if (method === "d.message") return "<string>tracker requires bonus credits before download</string>";
-          throw new Error(`Unexpected rTorrent method in test: ${method}`);
-        })();
-        return new Response(
-          `<?xml version="1.0"?><methodResponse><params><param><value>${xmlValue}</value></param></params></methodResponse>`,
-          {
-            status: 200,
-            headers: { "Content-Type": "text/xml" }
-          }
-        );
-      }
-      throw new Error(`Unexpected fetch url: ${url}`);
-    }) as unknown as typeof fetch;
-
-    let stopWorker = false;
-    const worker = runWorker({
-      repo,
-      getSettings: () => repo.getSettings(),
-      shouldStop: () => stopWorker,
-      downloadNetworkAvailable:async()=>true
-    });
-
-    try {
-      const run = repo.getJobExecution(downloadJob.id)!.run_id;
-      const started = Date.now();
-      while (repo.operations.get(run)?.status !== "waiting") {
-        if (Date.now()-started > 4000) throw new Error("Expected download to wait for progress");
-        await sleep(50);
-      }
-      expect(repo.listJobsByType("acquire").filter(job=>job.book_id===book.id)).toHaveLength(0);
-      expect(repo.bookReleases.get(release.id)?.status).toBe("downloading");
-    } finally {
-      stopWorker = true;
-      await Promise.race([worker, sleep(1000)]);
-      globalThis.fetch = originalFetch;
       db.close();
     }
   });

@@ -606,9 +606,9 @@ describe("snatch transport", () => {
       for (const {release} of [a,b]) {
         expect((await f.snatch({url,mediaType:release.media_type})).release.id).toBe(release.id);
         expect(repo.crossSeed.owns({media:release.media_type,targetId:book.id},client.id,hash)).toBe(true);
-        expect((await bookDownloadClient(repo,f.settings,client,release.id).inspect(hash)).state).toBe("downloading");
+        expect((await bookDownloadClient(repo,client,release.id).inspect(hash)).state).toBe("downloading");
       }
-      await expect(bookDownloadClient(repo,f.settings,client,9999).inspect(hash)).rejects.toThrow("binding");
+      await expect(bookDownloadClient(repo,client,9999).inspect(hash)).rejects.toThrow("binding");
       const record = client.records.get(hash)!;
       for (const file of record.files) {
         await fs.mkdir(path.dirname(file.path), {recursive:true});

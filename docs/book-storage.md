@@ -51,19 +51,10 @@ make interrupted replacements recoverable.
 
 ## One-Off rTorrent Transfer
 
-`scripts/migrate-book-torrents.ts --help` describes the separate operator tool.
-It defaults to a read-only plan and only considers DB-linked releases tagged
-`Podible` or `LazyLibrarian`. Back up the application DB, execution DB, and torrent
-session configuration before applying. Workers must remain stopped during apply;
-the private Transmission daemon must remain available.
-
-The tool uses cached, hash-verified metainfo, stops the source, adds the target
-paused, hardlinks the original layout, and requests a complete piece recheck.
-Only fully verified bytes permit atomic DB backend/source-path cutover and
-resumption. Its durable report allows interrupted runs to be reconciled; report
-success never substitutes for a fresh verification. Failed verification cannot
-fall back to downloading. Original data and stopped rTorrent records are retained,
-not deleted. This command is not a background task or a new configuration surface.
+The transfer is complete. The one-time tool and its lab are preserved at
+`f022974` in Git, not shipped in the application. Unbound book downloads
+cannot fall back to another client. Use the library inventory to identify
+existing files and seeds.
 
 ### Production Preparation (2026-11-04 UTC)
 

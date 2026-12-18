@@ -65,7 +65,10 @@ async function inspectBookSource(ctx: WorkerContext, job: JobRow, payload: Impor
     else if (ctx.repo.releaseHealth.isOfferBlocked({key:"",infoHash:release.info_hash}))
       return new RejectedRelease("blocked",String(release.id),release.info_hash);
   }
-  const client = bookDownloadClient(ctx.repo, settings, ctx.bookTorrentClient, release.id);
+  // A report on an imported edition has no client to inspect for alternatives.
+  if (payload.userReportedIssue && !payload.basePath && !ctx.repo.bookTorrents.get(release.info_hash))
+    return new RejectedRelease("wrong-file",String(release.id),release.info_hash,"No attached transfer to review");
+  const client = bookDownloadClient(ctx.repo, ctx.bookTorrentClient, release.id);
   const importSource = await durableStep(ctx, "import:source", async () => {
     const managed = ctx.repo.bookTorrents.get(release.info_hash);
     const inspected = payload.userReportedIssue

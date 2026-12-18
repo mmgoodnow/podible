@@ -1,5 +1,7 @@
 import { setJob, seedJob } from "../fixtures/jobs";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { ensureBookTorrentAdded } from "../../src/media/book-torrents";
+import { bookTorrentMetainfo } from "../mocks/book-torrent";
+import { mkdir, mkdtempDisposable, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
@@ -1604,67 +1606,27 @@ describe("json-rpc handler", () => {
   });
 
   test("downloads.get returns live progress while downloading", async () => {
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
-      const body = String(init?.body ?? "");
-      const method = /<methodName>([^<]+)<\/methodName>/.exec(body)?.[1] ?? "";
-      const xml = (() => {
-        switch (method) {
-          case "d.name":
-            return '<?xml version="1.0"?><methodResponse><params><param><value><string>Dune</string></value></param></params></methodResponse>';
-          case "d.hash":
-            return '<?xml version="1.0"?><methodResponse><params><param><value><string>ABC</string></value></param></params></methodResponse>';
-          case "d.complete":
-            return '<?xml version="1.0"?><methodResponse><params><param><value><i8>0</i8></value></param></params></methodResponse>';
-          case "d.is_active":
-            return '<?xml version="1.0"?><methodResponse><params><param><value><i8>1</i8></value></param></params></methodResponse>';
-          case "d.base_path":
-            return '<?xml version="1.0"?><methodResponse><params><param><value><string>/downloads/dune</string></value></param></params></methodResponse>';
-          case "d.directory":
-            return '<?xml version="1.0"?><methodResponse><params><param><value><string>/downloads</string></value></param></params></methodResponse>';
-          case "d.is_multi_file":
-            return '<?xml version="1.0"?><methodResponse><params><param><value><i8>0</i8></value></param></params></methodResponse>';
-          case "d.bytes_done":
-            return '<?xml version="1.0"?><methodResponse><params><param><value><i8>500</i8></value></param></params></methodResponse>';
-          case "d.size_bytes":
-            return '<?xml version="1.0"?><methodResponse><params><param><value><i8>1000</i8></value></param></params></methodResponse>';
-          case "d.left_bytes":
-            return '<?xml version="1.0"?><methodResponse><params><param><value><i8>500</i8></value></param></params></methodResponse>';
-          case "d.down.rate":
-            return '<?xml version="1.0"?><methodResponse><params><param><value><i8>100</i8></value></param></params></methodResponse>';
-          default:
-            return '<?xml version="1.0"?><methodResponse><params><param><value><string></string></value></param></params></methodResponse>';
-        }
-      })();
-      return new Response(xml, { status: 200, headers: { "Content-Type": "text/xml" } });
-    }) as unknown as typeof fetch;
-
-    try {
-      const db = new Database(":memory:");
-      initializeApplication(db);
-      const repo = new BooksRepo(db);
-      repo.updateSettings(
-        defaultSettings({
-          auth: { mode: "plex" },
-          rtorrent: {
-            transport: "http-xmlrpc",
-            url: "http://mock.local/RPC2",
-            username: "",
-            password: "",
-          },
-        })
-      );
-
-      const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
-      const release = repo.bookReleases.create({
+    await using root=await mkdtempDisposable(path.join(os.tmpdir(),"rpc-progress-"));
+    using db=new Database(":memory:");
+    initializeApplication(db);
+    const repo=new BooksRepo(db);
+    const libraryRoot=await realpath(root.path);
+    const client=new MockBookTorrentClient(path.join(libraryRoot,".podible","downloads"));
+    repo.updateSettings(defaultSettings({libraryRoot}));
+    const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
+    const binding=await ensureBookTorrentAdded(repo,repo.getSettings(),book.id,
+      bookTorrentMetainfo("audio.mp3",Buffer.alloc(1000)),{bookTorrentClient:client});
+    Object.assign(client.records.get(binding.info_hash)!.snapshot,{state:"downloading",bytesDone:500,downloadBytesPerSecond:100});
+    const release = repo.bookReleases.create({
         bookId: book.id,
         provider: "test",
         title: "Dune Audio",
         mediaType: "audio",
-        infoHash: "abc123",
+        infoHash: binding.info_hash,
         url: "https://example.com/dune.torrent",
         status: "downloading",
       });
+    repo.bookTorrents.attach(binding.info_hash,release.id);
       const job = repo.createJob({ type: "download", releaseId: release.id, bookId: book.id });
 
       const result = await callRpc(repo, {
@@ -1672,7 +1634,7 @@ describe("json-rpc handler", () => {
         id: 1,
         method: "downloads.get",
         params: { jobId: job.id },
-      });
+      },"admin",client);
       expect(result.result.release_status).toBe("downloading");
       expect(result.result.downloadProgress.bytesDone).toBe(500);
       expect(result.result.downloadProgress.sizeBytes).toBe(1000);
@@ -1680,74 +1642,30 @@ describe("json-rpc handler", () => {
       expect(result.result.downloadProgress.percent).toBe(50);
       expect(result.result.fullPseudoProgress).toBe(55);
 
-      db.close();
-    } finally {
-      globalThis.fetch = originalFetch;
-    }
   });
 
   test("library.get and library.inProgress use live download fraction for book fullPseudoProgress", async () => {
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
-      const body = String(init?.body ?? "");
-      const method = /<methodName>([^<]+)<\/methodName>/.exec(body)?.[1] ?? "";
-      const xml = (() => {
-        switch (method) {
-          case "d.name":
-            return '<?xml version="1.0"?><methodResponse><params><param><value><string>Twilight Audio</string></value></param></params></methodResponse>';
-          case "d.hash":
-            return '<?xml version="1.0"?><methodResponse><params><param><value><string>ABC123ABC123ABC123ABC123ABC123ABC123ABCD</string></value></param></params></methodResponse>';
-          case "d.complete":
-            return '<?xml version="1.0"?><methodResponse><params><param><value><i8>0</i8></value></param></params></methodResponse>';
-          case "d.is_active":
-            return '<?xml version="1.0"?><methodResponse><params><param><value><i8>1</i8></value></param></params></methodResponse>';
-          case "d.base_path":
-            return '<?xml version="1.0"?><methodResponse><params><param><value><string>/downloads/twilight-audio</string></value></param></params></methodResponse>';
-          case "d.directory":
-            return '<?xml version="1.0"?><methodResponse><params><param><value><string>/downloads</string></value></param></params></methodResponse>';
-          case "d.is_multi_file":
-            return '<?xml version="1.0"?><methodResponse><params><param><value><i8>0</i8></value></param></params></methodResponse>';
-          case "d.bytes_done":
-            return '<?xml version="1.0"?><methodResponse><params><param><value><i8>500</i8></value></param></params></methodResponse>';
-          case "d.size_bytes":
-            return '<?xml version="1.0"?><methodResponse><params><param><value><i8>1000</i8></value></param></params></methodResponse>';
-          case "d.left_bytes":
-            return '<?xml version="1.0"?><methodResponse><params><param><value><i8>500</i8></value></param></params></methodResponse>';
-          case "d.down.rate":
-            return '<?xml version="1.0"?><methodResponse><params><param><value><i8>100</i8></value></param></params></methodResponse>';
-          default:
-            return '<?xml version="1.0"?><methodResponse><params><param><value><string></string></value></param></params></methodResponse>';
-        }
-      })();
-      return new Response(xml, { status: 200, headers: { "Content-Type": "text/xml" } });
-    }) as unknown as typeof fetch;
-
-    try {
-      const db = new Database(":memory:");
-      initializeApplication(db);
-      const repo = new BooksRepo(db);
-      repo.updateSettings(
-        defaultSettings({
-          auth: { mode: "plex" },
-          rtorrent: {
-            transport: "http-xmlrpc",
-            url: "http://mock.local/RPC2",
-            username: "",
-            password: "",
-          },
-        })
-      );
-
-      const book = repo.catalog.createBook({ title: "Twilight", author: "Stephenie Meyer" });
-      repo.bookReleases.create({
+    await using root=await mkdtempDisposable(path.join(os.tmpdir(),"rpc-progress-"));
+    using db=new Database(":memory:");
+    initializeApplication(db);
+    const repo=new BooksRepo(db);
+    const libraryRoot=await realpath(root.path);
+    const client=new MockBookTorrentClient(path.join(libraryRoot,".podible","downloads"));
+    repo.updateSettings(defaultSettings({libraryRoot}));
+    const book = repo.catalog.createBook({ title: "Twilight", author: "Stephenie Meyer" });
+    const binding=await ensureBookTorrentAdded(repo,repo.getSettings(),book.id,
+      bookTorrentMetainfo("audio.mp3",Buffer.alloc(1000)),{bookTorrentClient:client});
+    Object.assign(client.records.get(binding.info_hash)!.snapshot,{state:"downloading",bytesDone:500,downloadBytesPerSecond:100});
+    const release = repo.bookReleases.create({
         bookId: book.id,
         provider: "test",
         title: "Twilight Audio",
         mediaType: "audio",
-        infoHash: "abc123abc123abc123abc123abc123abc123abcd",
+        infoHash: binding.info_hash,
         url: "https://example.com/twilight-audio.torrent",
         status: "downloading",
       });
+    repo.bookTorrents.attach(binding.info_hash,release.id);
       const ebookRelease = repo.bookReleases.create({
         bookId: book.id,
         provider: "test",
@@ -1788,7 +1706,7 @@ describe("json-rpc handler", () => {
         id: 1,
         method: "library.get",
         params: { bookId: book.id },
-      });
+      },"admin",client);
       expect(getResult.result.book.status).toBe("partial");
       expect(getResult.result.book.audioStatus).toBe("downloading");
       expect(getResult.result.book.ebookStatus).toBe("imported");
@@ -1799,15 +1717,11 @@ describe("json-rpc handler", () => {
         id: 2,
         method: "library.inProgress",
         params: { bookIds: [book.id] },
-      });
+      },"admin",client);
       expect(inProgressResult.result.items.length).toBe(1);
       expect(inProgressResult.result.items[0].id).toBe(book.id);
       expect(inProgressResult.result.items[0].fullPseudoProgress).toBe(77.5);
 
-      db.close();
-    } finally {
-      globalThis.fetch = originalFetch;
-    }
   });
 
   test("import.manual queues folder repair without rejecting a committed import", async () => {

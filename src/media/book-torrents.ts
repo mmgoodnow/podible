@@ -13,11 +13,6 @@ import { resumeDownload } from "./transfer-controls";
 import { observePinnedDownload, registerTransfer } from "./transfer-manager";
 import type { AppSettings, MediaType } from "../app-types";
 import type { BooksRepo } from "../repo";
-import {
-  RtorrentClient,
-  type RtorrentDownloadState,
-  type RtorrentImportSource,
-} from "../rtorrent";
 import { inspectMetainfo } from "./metainfo";
 import { inspectDownloadMembers } from "./download-members";
 import { managedBookTransmission } from "./managed-transmission";
@@ -225,19 +220,7 @@ export class BookTorrentsRepo {
 export interface BookDownloadClient {
   inspect(infoHash: string): Promise<TorrentSnapshot>;
   resumeDownload(infoHash: string, assertActive: () => void): Promise<void>;
-  getImportSource(infoHash: string, assertActive?: () => void): Promise<RtorrentImportSource>;
-}
-
-/** Legacy transport and old durable checkpoints end at this boundary. */
-export function legacyBookSnapshot(state: RtorrentDownloadState, hash: string): TorrentSnapshot {
-  return {
-    ref: { clientId: "legacy-rtorrent", nativeId: hash },
-    location: { rootId: "legacy", relativePath: hash },
-    state: !state.isActive ? "inactive" : state.complete ? "seeding" : "downloading",
-    complete: state.complete, bytesDone: state.bytesDone, sizeBytes: state.sizeBytes,
-    downloadBytesPerSecond: state.downRate, message: state.message,
-    observedAt: new Date().toISOString(),
-  };
+  getImportSource(infoHash: string, assertActive?: () => void): Promise<{basePath:string;selectedPaths:string[]}>;
 }
 
 type BookRepo = Pick<BooksRepo, "bookReleases" | "releaseHealth"> & { catalog: Pick<BooksRepo["catalog"], "getBookRow"> } & {
@@ -596,8 +579,7 @@ export async function registerBookDownload<T>(
 
 function downloadBinding(repo:BookRepo, hash:string, releaseId?:number) {
   const binding = repo.bookTorrents.get(hash);
-  if (!binding) return null;
-  if (!binding.releaseIds.length || (releaseId !== undefined && !binding.releaseIds.includes(releaseId)) ||
+  if (!binding || !binding.releaseIds.length || (releaseId !== undefined && !binding.releaseIds.includes(releaseId)) ||
       binding.releaseIds.some(id => {
         const release = repo.bookReleases.get(id);
         return release?.book_id !== binding.book_id || release.info_hash.toLowerCase() !== binding.info_hash;
@@ -608,7 +590,6 @@ function downloadBinding(repo:BookRepo, hash:string, releaseId?:number) {
 
 export function bookTransfer(repo:BookRepo, release:{info_hash:string;id:number}) {
   const binding = downloadBinding(repo,release.info_hash,release.id);
-  if (!binding) throw new Error("Missing ordered transfer");
   return {binding,ref:refFor(binding),location:locationFor(binding)};
 }
 
@@ -617,19 +598,15 @@ export function bookGroupReader(binding:BookTorrentBinding, override?:TorrentCli
   return client.inspectGroup?.bind(client);
 }
 
-/** Missing binding means a pre-Transmission release. Never infer its backend from settings. */
 export function bookDownloadClient(
   repo: BookRepo,
-  settings: AppSettings,
   override?: TorrentClient,
   releaseId?: number,
 ): BookDownloadClient {
-  const legacy = new RtorrentClient(settings.rtorrent);
   const bindingFor = (hash:string) => downloadBinding(repo,hash,releaseId);
   return {
     async inspect(hash) {
       const binding = bindingFor(hash);
-      if (!binding) return legacyBookSnapshot(await legacy.getDownloadState(hash), hash);
       const snapshot = await clientFor(binding, override).inspect(
         refFor(binding),
       );
@@ -638,9 +615,7 @@ export function bookDownloadClient(
     },
     async resumeDownload(hash, assertActive) {
       const binding = bindingFor(hash);
-      // Historical rTorrent records remain read-only; never adopt/control them.
-      if (!binding) return;
-      const client = clientFor(binding, override);
+            const client = clientFor(binding, override);
       await withRegistrationLock({clientId:client.id, infoHash:hash}, async () => {
         const current = bindingFor(hash);
         if (!current || current.client_id !== client.id || current.root_token !== binding.root_token ||
@@ -654,8 +629,7 @@ export function bookDownloadClient(
     async getImportSource(hash, assertActive) {
       repo.releaseHealth.assertEligible("", hash);
       const binding = bindingFor(hash);
-      if (!binding) return legacy.getImportSource(hash);
-      const client = clientFor(binding, override);
+            const client = clientFor(binding, override);
       const snapshot = await client.inspect(refFor(binding));
       validateSnapshot(binding, snapshot);
       if (!downloadComplete(snapshot))

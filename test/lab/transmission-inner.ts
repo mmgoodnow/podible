@@ -254,7 +254,7 @@ try {
     },
     { bookTorrentClient: bookClient },
   );
-  const downloadClient = bookDownloadClient(bookRepo, settings, bookClient);
+  const downloadClient = bookDownloadClient(bookRepo, bookClient);
   const bookDeadline = Date.now() + 90_000;
   // The registration stays paused until its committed job holds the lease.
   const dispatch = operationDispatcher({
@@ -309,7 +309,6 @@ try {
     !(
       await bookDownloadClient(
         bookRepo,
-        settings,
         restartedBookClient,
       ).inspect(snatch.release.info_hash)
     ).complete

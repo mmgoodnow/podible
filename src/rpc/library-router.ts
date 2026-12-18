@@ -132,7 +132,7 @@ export const libraryRouter = defineRouter({
       }
       const bookClient =
         book.audioStatus === "downloading" || book.ebookStatus === "downloading"
-          ? bookDownloadClient(ctx.repo, ctx.repo.getSettings(), ctx.bookTorrentClient)
+          ? bookDownloadClient(ctx.repo, ctx.bookTorrentClient)
           : null;
       const enrichedBook = await enrichLibraryBookProgress(ctx.repo, book, bookClient);
       return {
@@ -233,7 +233,7 @@ export const libraryRouter = defineRouter({
     async handler(ctx, params) {
       const items = ctx.repo.catalog.listInProgressBooks(params.bookIds);
       const hasDownloading = items.some((book) => book.audioStatus === "downloading" || book.ebookStatus === "downloading");
-      const client = hasDownloading ? bookDownloadClient(ctx.repo, ctx.repo.getSettings(), ctx.bookTorrentClient) : null;
+      const client = hasDownloading ? bookDownloadClient(ctx.repo, ctx.bookTorrentClient) : null;
       return {
         items: (await Promise.all(items.map((book) => enrichLibraryBookProgress(ctx.repo, book, client)))).map((book) =>
           enrichLibraryBookPlayback(ctx.repo, ctx.request, book)

@@ -341,7 +341,6 @@ test("application workflows cannot bypass transfer controls", async () => {
   // Offline migration and repair require exclusive maintenance access. Retirement
   // has a separate daemon contract requiring its own durable deletion proof.
   const specialized = new Map([
-    ["media/book-torrent-migration.ts", ["quiesce", "recheck", "resume"]],
     ["media/torrent-resume-repair.ts", ["quiesce", "recheck", "resume"]],
     ["media/torrent-retirement.ts", ["removeRecord"]],
     ["media/canonical-download.ts", ["sealDownload"]],

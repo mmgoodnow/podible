@@ -1,6 +1,6 @@
 import { advance, RejectedRelease } from "@podible/engine/acquisition";
 import { bookImportStages } from "./imports";
-import { bookDownloadClient, type BookTorrentBinding } from "../media/book-torrents";
+import { bookTransfer, bookDownloadClient, type BookTorrentBinding } from "../media/book-torrents";
 import type { TorrentSnapshot } from "../media/torrent-client";
 import { downloadRemainingBytes } from "../media/download-lifecycle";
 import { waitForTorrentCompletion } from "./media-completion";
@@ -37,7 +37,7 @@ export function initialDownloadProgress(telemetry:DownloadJobPayload["telemetry"
 
 export async function processDownloadJob(ctx: WorkerContext, job: JobRow,
   progress?: { inspecting: boolean; observe?():Promise<TorrentSnapshot>;
-    inspect(binding: BookTorrentBinding | null): void; cancelled(): void }): Promise<"done"> {
+    inspect(binding: BookTorrentBinding): void; cancelled(): void }): Promise<"done"> {
   if (!job.release_id) {
     throw new Error("Download job missing release_id");
   }
@@ -46,7 +46,6 @@ export async function processDownloadJob(ctx: WorkerContext, job: JobRow,
     throw new Error(`Release ${job.release_id} not found`);
   }
 
-  const settings = ctx.getSettings();
   const payload:DownloadJobPayload = {
     ...JSON.parse(job.payload_json ?? "{}"), ...ctx.repo.acquisitionParts.requireDestination(job),
   };
@@ -70,12 +69,11 @@ export async function processDownloadJob(ctx: WorkerContext, job: JobRow,
   await advance({stage:"resume",ports:{
     ...stages,
     async download(binding) {
-      const client = bookDownloadClient(ctx.repo, settings, ctx.bookTorrentClient, release.id);
+      const client = bookDownloadClient(ctx.repo, ctx.bookTorrentClient, release.id);
       const resume = () => client.resumeDownload(hash, () => { active(); if (progress) assertWanted(); });
       const { complete, seen: state } = await waitForTorrentCompletion(ctx, "download", {
         canReplace: stages.recovery.canReplace,
-        ref: { clientId: binding?.client_id ?? "legacy-rtorrent", nativeId: binding?.info_hash ?? hash },
-        location: { rootId: binding?.root_id ?? "legacy", relativePath: binding?.relative_path ?? hash },
+        ref: binding.ref, location: binding.location,
         observe: progress?.observe ?? (() => client.inspect(hash)),
         onObservation: seen => {
           if (progress) assertWanted();
@@ -83,9 +81,7 @@ export async function processDownloadJob(ctx: WorkerContext, job: JobRow,
             ctx.repo.bookReleases.setStatus(release.id, "downloading");
           ctx.onAcquisitionChange?.();
         },
-        // Historical rTorrent records are observable but not restartable.
-        resume: binding ? resume : undefined,
-        resumeWhenStable: binding ? resume : undefined,
+        resume, resumeWhenStable: resume,
         initialProgress: seen => initialDownloadProgress(payload.telemetry,seen),
       });
       if (progress) assertWanted();
@@ -97,7 +93,7 @@ export async function processDownloadJob(ctx: WorkerContext, job: JobRow,
         const current = ctx.repo.bookReleases.get(release.id);
         if (!current || current.info_hash !== hash || current.status === "imported")
           throw new Error("Download changed before inspection");
-        progress?.inspect(binding);
+        progress?.inspect(binding.binding);
         return ctx.repo.bookReleases.setStatus(release.id, "downloaded");
       });
     },
@@ -107,6 +103,6 @@ export async function processDownloadJob(ctx: WorkerContext, job: JobRow,
     isBlocked: () => !committed && ctx.repo.releaseHealth.isOfferBlocked({key:"",infoHash:hash}),
   }, saved:committed || progress?.inspecting
     ? {...source,read:() => release}
-    : {...source,attachment:ctx.repo.bookTorrents.get(hash)}});
+    : {...source,attachment:bookTransfer(ctx.repo,release)}});
   return "done";
 }

@@ -39,7 +39,6 @@ import { MockBookTorrentClient } from "../mocks/book-torrents";
 import { machineHandlers, operationDispatcher } from "../../src/worker/operation-dispatcher";
 import type { MediaType } from "../../src/app-types";
 import { libraryRouter } from "../../src/rpc/library-router";
-import { RtorrentClient } from "../../src/rtorrent";
 import * as service from "../../src/library/service";
 import { OperationStore } from "../../src/db/operations";
 
@@ -566,16 +565,14 @@ test.each(["managed","historical","lost registration","moved client","revoked",
 
 test("a local report cannot switch to a newly attached client during file selection", async () => {
   const f = await fixture("ebook", true);
-  let source:ReturnType<typeof spyOn>|undefined;
   try {
     const old = f.manifestation(), asset = await f.add(old.id,"application/pdf");
     const repo = f.repo, bookId = f.book.id;
     const release = repo.bookReleases.get(asset.source_release_id!)!;
-    const job = repo.createJob({type:"import",bookId,releaseId:release.id,payload:{userReportedIssue:true}});
     const dir = path.join(f.root,"report");
     await fs.mkdir(dir);
     for (const name of ["first","second"]) await fs.writeFile(path.join(dir,name+".pdf"),"PDF "+name);
-    source = spyOn(RtorrentClient.prototype,"getImportSource").mockResolvedValue({basePath:dir,selectedPaths:[]});
+    const job = repo.createJob({type:"import",bookId,releaseId:release.id,payload:{userReportedIssue:true,basePath:dir}});
     const review = model(() => {
       repo.bookTorrents.reserve({infoHash:release.info_hash,bookId,clientId:"fixture",rootPath:f.root,rootToken:randomUUID()});
       repo.bookTorrents.attach(release.info_hash,release.id);
@@ -587,7 +584,7 @@ test("a local report cannot switch to a newly attached client during file select
     expect(f.chosen()).toBe(old.id);
     expect(f.repo.assets.findAssetByProducer(job.id)).toBeNull();
     expect(f.repo.assets.listManifestationsByBook(bookId)).toHaveLength(1);
-  } finally { source?.mockRestore(); await f.close(); }
+  } finally { await f.close(); }
 });
 
 test("overlapping book repairs commit the verified preference only once", async () => {
@@ -2223,14 +2220,12 @@ test("a rejected ebook upgrade survives replay without disqualifying a new searc
 
 test("user-reported wrong-file repair can replace a held manual edition without equating it to the invalid original", async () => {
   const f = await fixture("ebook");
-  let legacy: ReturnType<typeof spyOn> | undefined, search: ReturnType<typeof spyOn> | undefined;
+  let search: ReturnType<typeof spyOn> | undefined;
   try {
     const old = f.manifestation(), oldAsset = await f.add(old.id, "application/pdf");
     f.db.query("UPDATE manifestation_keys SET edition_note='Wrong translator and wrong language' WHERE id=?").run(old.id);
     const hold = { selectedAt: "original-manual-choice" };
     f.repo.setJsonState(bookManualSelectionKey(f.book.id, "ebook"), hold);
-    const file = f.repo.assets.getAssetFiles(oldAsset.id)[0]!;
-    legacy = spyOn(RtorrentClient.prototype, "getImportSource").mockResolvedValue({ basePath: file.source_path!, selectedPaths: [file.source_path!] });
     const report = await libraryRouter.routes.reportImportIssue.handler({ repo: f.repo, startTime: 0,
       request: new Request("http://fixture.invalid"), session: null }, {
       bookId: f.book.id, mediaType: "ebook", releaseId: oldAsset.source_release_id!, manifestationId: old.id,
@@ -2260,7 +2255,7 @@ test("user-reported wrong-file repair can replace a held manual edition without 
     expect(f.repo.listJobsByType("import").map(job => job.id)).toEqual([report.jobId]);
     expect(f.chosen()).not.toBe(old.id);
     expect(f.repo.assets.listAssetsByManifestation(old.id)).toHaveLength(1);
-    expect(await fs.readFile(file.path, "utf8")).toContain("Verified fixture bytes");
+    expect(await fs.readFile(f.repo.assets.getAssetFiles(oldAsset.id)[0]!.path, "utf8")).toContain("Verified fixture bytes");
     expect(f.repo.getJsonState<unknown>(bookManualSelectionKey(f.book.id, "ebook"))).toEqual(hold);
     expect(review.calls).toHaveLength(3); // Query plan, selection and import, never invalid-incumbent equivalence.
     const ordinaryRetry = f.repo.createJob({ type: "acquire", bookId: f.book.id, payload: { bookId: f.book.id, media: ["ebook"], priorFailure: true } });
@@ -2269,12 +2264,11 @@ test("user-reported wrong-file repair can replace a held manual edition without 
     const fakeRepair = f.repo.createJob({ type: "acquire", bookId: f.book.id,
       payload: { bookId: f.book.id, media: ["ebook"], repairReviewJobId: f.repo.listJobsByType("download")[0]!.id } });
     await expect(processAcquireJob(ctx, fakeRepair)).rejects.toThrow("repair provenance");
-  } finally { legacy?.mockRestore(); search?.mockRestore(); await f.close(); }
+  } finally { search?.mockRestore(); await f.close(); }
 });
 
 test("replaying a pre-staging wrong-file publication reuses its asset without creating or rewiring a manifestation", async () => {
   const f = await fixture("ebook", true);
-  let source: ReturnType<typeof spyOn> | undefined;
   try {
     const old = f.manifestation(), asset = await f.add(old.id, "application/pdf");
     const job = f.repo.createJob({ type: "import", bookId: f.book.id, releaseId: asset.source_release_id,
@@ -2284,10 +2278,6 @@ test("replaying a pre-staging wrong-file publication reuses its asset without cr
     f.db.transaction(() => { installBookOutputs(f.db); importBookOutputs(f.db); })();
     f.reopen();
     expect(f.repo.assets.findAssetByProducer(job.id)?.id).toBe(asset.id);
-    const directory = path.join(f.root, "old-review"); await fs.mkdir(directory);
-    await fs.writeFile(path.join(directory, "a.pdf"), "old review choice");
-    await fs.writeFile(path.join(directory, "b.pdf"), "other choice");
-    source = spyOn(RtorrentClient.prototype, "getImportSource").mockResolvedValue({ basePath: directory, selectedPaths: [path.join(directory, "a.pdf")] });
     const review = model([{ selectedIndices: [0], confidence: 1, reason: "Persisted alternative selection" }]);
     await processImportJob({ repo: f.repo, getSettings: () => f.settings, modelProvider: review.provider, onLog() {},
       execution: { key: "old-review", assertActive() {}, async sleep() {},
@@ -2298,5 +2288,5 @@ test("replaying a pre-staging wrong-file publication reuses its asset without cr
     expect(f.repo.assets.listManifestationsByBook(f.book.id)).toHaveLength(1);
     expect(f.repo.assets.findAssetByImportKey(`import:${job.id}`)?.manifestation_id).toBe(old.id);
     expect(f.repo.assets.getManifestation(old.id)?.preferred_score).toBe(0);
-  } finally { source?.mockRestore(); await f.close(); }
+  } finally { await f.close(); }
 });

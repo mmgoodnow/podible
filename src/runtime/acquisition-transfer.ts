@@ -42,9 +42,8 @@ export async function readTransfer(repo: BooksRepo, scope: Scope, transmission?:
     const releases=repo.bookReleases.forBook(scope.id).filter(r=>pending(r.status) && r.info_hash &&
       repo.listReleaseDownloadJobs(r.id).some(job=>job.status==="queued" || job.status==="running"));
     if (!releases.length) return null;
-    const settings=repo.getSettings();
     const readings=await Promise.all(releases.map(async r=>{
-      const snapshot=await bookDownloadClient(repo,settings,client,r.id).inspect(r.info_hash!);
+      const snapshot=await bookDownloadClient(repo,client,r.id).inspect(r.info_hash!);
       if (snapshot.seedOnly || !pending(repo.bookReleases.get(r.id)?.status)) return null;
       return {bytesDone:snapshot.bytesDone,sizeBytes:snapshot.sizeBytes,bytesPerSecond:snapshot.downloadBytesPerSecond};
     }));

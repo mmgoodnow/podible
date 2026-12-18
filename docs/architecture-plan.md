@@ -600,8 +600,8 @@ at execution, including [damage after queuing](../test/integration/tv-retention.
 Independent review reproduced three problems despite clean foreign keys.
 [TV checks](../test/unit/lifecycle-video-versions.test.ts) reject incomplete
 episode mappings and let a failed staged version be cancelled without
-mistaking a hidden active publication for an unused one. [Book transfer
-migration](../test/unit/book-torrent-migration.test.ts) requires the original
+mistaking a hidden active publication for an unused one. The retired book transfer
+migration required the original
 release link, including immediately before stopping the source and when
 committing the new binding.
 
