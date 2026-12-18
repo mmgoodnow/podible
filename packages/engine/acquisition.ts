@@ -97,7 +97,7 @@ type Import<S, I, V> = {
   // Both paths return evidence for the same publisher used after import.
   // Only the staged version can take precedence over an in-flight transfer.
   stagedVersion?(): Promise<V | undefined>;
-  reusableVersion?(): Promise<V | undefined>;
+  reusableVersions?(): Iterable<V>;
   fileReview?: {
     policy(inspection:I): { initial:"none"|"optional"|"required"; onInvalid:boolean };
     select(inspection:I, failure?:RejectedRelease): Promise<I | RejectedRelease | null>;
@@ -177,7 +177,7 @@ export type MediaAdapter<A, R, D, S, I, V> = Registration<R, D, S, I, V> & {
   admission: Admission;
   discovery: Discovery<A>;
   select(attempt: A, alternatives: Alternatives<A>): Selection<Proposal<R> | RejectedRelease>;
-  exhausted(): Promise<"done">;
+  exhausted?(): Promise<"done">;
   checkpoints?: Checkpoints<A,R,D,S>;
 };
 
@@ -337,6 +337,28 @@ export function resumePublication<V,T>(ports:Publisher<V,T>, version:V): Unit<T>
   return { [unit]: () => publish(ports,version) };
 }
 
+// A local version may lose review (quality, withdrawn demand, or missing
+// files). Only exhaust local holdings before fetching a new ranking.
+async function* localVersions<V,T>(ports:Publisher<V,T | undefined>, versions:Iterable<V>): Program<T | undefined> {
+  for (const version of versions) {
+    const outcome = yield* publish(ports,version);
+    if (outcome !== undefined) return outcome;
+  }
+}
+
+type Input<T> = Unit<T> | { result:T };
+
+export function preferLocal<V,T>(ports:Publisher<V,T | undefined>, versions:Iterable<V>,
+  discover:() => Promise<Input<T>>):Unit<T> {
+  return { [unit]: async function* () {
+    const local = yield* localVersions(ports,versions);
+    if (local !== undefined) return local;
+    ports.assertActive();
+    const next = await discover();
+    return "result" in next ? next.result : yield* next[unit]();
+  }};
+}
+
 export function prepared<A,R,D,S,I,V,T = never>(adapter: MediaAdapter<A,R,D,S,I,V>, finish?: () => T): Unit<T | "done"> {
   return { [unit]: async function* () {
     yield* candidates(adapter);
@@ -346,30 +368,31 @@ export function prepared<A,R,D,S,I,V,T = never>(adapter: MediaAdapter<A,R,D,S,I,
 
 type Review<R> = { ranking: R | undefined; backup: boolean; position: number };
 
-export function rankedUnit<R,T>(input: Parameters<typeof reviewSequence<R>>[0], result:T,
+export function rankedUnit<R,T,A,L,D,S,I,V>(input: Parameters<typeof reviewSequence<R>>[0], result:T,
   review:(batch: Review<R>) => Promise<{
-      selection: Unit<"done">; count: number; failed(error:unknown):Promise<void>;
-      exhausted(): boolean;
+      selection: MediaAdapter<A,L,D,S,I,V> & { discovery: {end:number} };
+      failed(error:unknown):Promise<void>;
+      eligible():boolean;
     } | null>): Unit<T> {
   return { [unit]: async function* () {
     for (const batch of reviewSequence(input)) {
       const page = await review(batch);
       if (!page) break;
       try {
-        yield* page.selection[unit]();
+        if ((yield* candidates(page.selection)) !== "exhausted") break;
       } catch (error) {
         await page.failed(error);
         break;
       }
-      if (!page.exhausted()) break;
-      batch.rejected(page.count);
+      if (!page.eligible()) break;
+      batch.rejected(page.selection.discovery.end - batch.position);
     }
     return result;
   }};
 }
 
 export function independent<T,U>(
-  children: readonly (() => Promise<Unit<T> | {result:T}>)[],
+  children: readonly (() => Promise<Input<T>>)[],
   settle: (results: PromiseSettledResult<T>[]) => Promise<U>,
 ): Unit<U> {
   return { [unit]: async function* () {
@@ -399,7 +422,7 @@ export async function* fulfill<T,U = never,V = never,E = never>(
   }
 }
 
-async function* candidates<A,R,D,S,I,V>(adapter:MediaAdapter<A,R,D,S,I,V>): Program {
+async function* candidates<A,R,D,S,I,V>(adapter:MediaAdapter<A,R,D,S,I,V>): Program<"done"|"exhausted"> {
   checkScope(adapter);
   const substitution = adapter.recovery?.substitution ?? "allowed";
   const {checkpoints} = adapter;
@@ -415,13 +438,9 @@ async function* candidates<A,R,D,S,I,V>(adapter:MediaAdapter<A,R,D,S,I,V>): Prog
       yield* publish(adapter,staged);
       return "done";
     }
-    if (!saved && adapter.reusableVersion) {
-      const reusable = await adapter.reusableVersion();
-      adapter.assertActive();
-      if (reusable !== undefined) {
-        yield* publish(adapter,reusable);
-        return "done";
-      }
+    if (!saved && adapter.reusableVersions) {
+      const outcome = yield* localVersions(adapter,adapter.reusableVersions());
+      if (outcome !== undefined) return outcome;
     }
   }
   const location = saved?.position;
@@ -480,6 +499,6 @@ async function* candidates<A,R,D,S,I,V>(adapter:MediaAdapter<A,R,D,S,I,V>): Prog
     if ((yield* execute({stage:"register",ports:adapter,release})) === "done") return "done";
   }
   adapter.assertActive();
-  await adapter.exhausted();
-  return "done";
+  await adapter.exhausted?.();
+  return "exhausted";
 }

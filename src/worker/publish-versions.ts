@@ -175,16 +175,16 @@ export function moviePublication(run: MovieRun) {
         source: { ref, offerKey, downloadId: intent?.downloadId }, copies: { key: offerKey } };
     },
   });
-  async function reusableVersion(): Promise<Single | undefined> {
+  function* reusableVersions(): Iterable<Single> {
     const versionId = current || manual.manualOffer || manual.feedOffers ? null : bestReusableVersion(
         repo.publishedVersionsForMovie(run.movie.id).map(({ id, facts }) => ({ id, quality: evaluateVideoQuality(run.policy, facts) })));
     if (versionId === null) return;
     run.active();
     repo.decision(acquisition.id, { reusedVersionId: versionId,
       importDecision: { reason: "An already published canonical version satisfies this target; no download needed" } });
-    return { versionId, reused: true };
+    yield { versionId, reused: true };
   }
-  return { ...stages, reusableVersion };
+  return { ...stages, reusableVersions };
 }
 
 function seasonGuard(run: TvRun, versionId: number, source: TvSource): TvPublicationGuard {

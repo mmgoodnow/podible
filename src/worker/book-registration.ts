@@ -1,3 +1,4 @@
+import { partRegistration } from "@podible/engine/parts";
 import type { MediaType } from "../app-types";
 import type { BookRegistration } from "../library/service";
 import { registrationOnly } from "../library/book-releases";
@@ -9,65 +10,48 @@ import { assertWorkerActive, type WorkerContext } from "./context";
 
 type Selection = Exclude<ReturnType<BookProgress["read"]>, undefined | "queued">;
 
-function recordBinding(progress:BookProgress, media:MediaType, plan:Selection, releaseId:number) {
-  const {adding,approved,...rest} = plan;
-  if (!adding || !approved) throw new Error("Missing pending registration approval");
-  const {part,key,cache} = adding;
-  const submitted = approved.submitted ?? [];
-  const prior = submitted.find(entry => entry.part === part);
-  if (prior && (prior.releaseId !== releaseId || prior.key !== key || prior.cache.infoHash !== cache.infoHash))
-    throw new Error("Submitted book part changed ownership");
-  progress.save(media,{...rest,approved:{...approved,
-    submitted:prior ? submitted : [...submitted,{part,key,cache,releaseId}]}},adding);
+function journal(progress:BookProgress, media:MediaType, plan = progress.read(media)) {
+  if (!plan || plan === "queued" || !plan.approved) throw new Error("Missing approved book selection");
+  const {adding,approved,...review} = plan;
+  const parts = partRegistration(adding,approved.submitted);
+  return {
+    ...parts, plan, remainingChoices:approved.remainingChoices,
+    bind(part:number, id:number|null, admission?:{baseline:string; eligible:boolean}) {
+      const next = parts.settle(part,id,admission);
+      if (!next) return;
+      progress.save(media,{...review,approved:{...approved,submitted:next.submitted}},adding);
+      if (next.stopped) return {position:approved.position, infoHash:adding!.cache.infoHash};
+    },
+  };
 }
 
-// Only one part per format can be between daemon submission and binding.
-// Keep that intent alongside the approved group, not in the public event.
-export function bookRegistration(ctx: WorkerContext, previousJobId: number, progress: BookProgress, media: MediaType,
+export function bookRegistration({repo}: WorkerContext, previousJobId: number, progress: BookProgress, media: MediaType,
   baseline: string): BookRegistration {
-  const plan = () => {
-    const current = progress.read(media);
-    if (!current || current === "queued" || !current.approved) throw new Error("Missing approved book selection");
-    return { ...current, approved: current.approved };
-  };
+  const current = () => journal(progress,media);
   return {
-    previousJobId,
-    remainingChoices: plan().approved.remainingChoices,
+    previousJobId, remainingChoices:current().remainingChoices,
     restore(part, offer) {
-      const { adding, approved } = plan();
-      const submitted = approved.submitted?.find(entry => entry.part === part);
-      if (submitted) {
-        const { releaseId, key, cache } = submitted;
-        const binding = ctx.repo.bookTorrents.get(cache.infoHash);
-        if (key !== offer.key || !binding?.releaseIds.includes(releaseId) ||
-            ctx.repo.bookReleases.get(releaseId)?.info_hash !== cache.infoHash)
-          throw new Error("Submitted book part changed ownership");
-        return ctx.repo.registrationCache.resolve(cache, offer.provider);
-      }
-      if (!adding || part < adding.part) return;
-      if (part !== adding.part || adding.key !== offer.key) throw new Error("Book registration changed parts");
-      return ctx.repo.registrationCache.resolve(adding.cache, offer.provider);
+      const pin = current().restore(part,offer.key);
+      if (!pin) return;
+      const {infoHash} = pin.cache;
+      if ("releaseId" in pin && (!repo.bookTorrents.get(infoHash)?.releaseIds.includes(pin.releaseId) ||
+          repo.bookReleases.get(pin.releaseId)?.info_hash !== infoHash))
+        throw new Error("Submitted book part changed ownership");
+      return repo.registrationCache.resolve(pin.cache,offer.provider);
     },
     pin(part, offer, binding, bytes) {
-      const current = plan();
-      if (current.adding) {
-        const saved = current.adding;
-        if (saved.part !== part || saved.key !== offer.key || saved.cache.infoHash !== binding.info_hash ||
-            saved.rootToken !== binding.root_token || saved.clientId !== binding.client_id || saved.rootPath !== binding.root_path)
-          throw new Error("Book registration moved before binding");
-        return;
-      }
-      ctx.repo.transaction(() => {
-        const cache = registrationReference(ctx.repo, offer, bytes, binding.info_hash);
+      const {plan,intent} = current();
+      const pin = intent(part,offer.key,binding.info_hash,{
+        baseline,clientId:binding.client_id,rootToken:binding.root_token,rootPath:binding.root_path,
+      });
+      if (!pin) return;
+      repo.transaction(() => {
+        const cache = registrationReference(repo, offer, bytes, binding.info_hash);
         if (!cache) throw new Error("Cannot pin book registration metadata");
-        progress.save(media, {...current, adding:{part, key:offer.key, cache, baseline, admissionFormat:media,
-          clientId:binding.client_id, rootToken:binding.root_token, rootPath:binding.root_path}});
+        progress.save(media,{...plan,adding:{...pin,cache,admissionFormat:media}});
       });
     },
-    bound(part, releaseId) {
-      const current = plan();
-      if (current.adding?.part === part) recordBinding(progress,media,current,releaseId);
-    },
+    bound(part, releaseId) { current().bind(part,releaseId); },
   };
 }
 
@@ -117,15 +101,11 @@ export async function reconcileBookRegistration(ctx: WorkerContext, progress: Bo
   media: MediaType, baseline: string, allowed: () => boolean, reason:Reason) {
   const plan = progress.read(media);
   if (!plan || plan === "queued" || !plan.adding) return;
-  const {adding, ...rest} = plan;
-  let stopped = false;
+  const {bind} = journal(progress,media,plan);
+  let stopped: ReturnType<typeof bind>;
   const check = pendingBookRegistration(ctx,bookId,media,plan,reason,(release,eligible) => {
-    if (release !== null) {
-      if (allowed() && adding.baseline === baseline && eligible) return recordBinding(progress,media,plan,release);
-      stopped = true;
-    }
-    progress.save(media, rest, adding);
+    stopped = bind(plan.adding!.part,release,{baseline,eligible:release !== null && allowed() && eligible});
   });
   await reconcileRegistration(ctx.repo,check);
-  return stopped ? {position:plan.approved!.position, infoHash:adding.cache.infoHash} : undefined;
+  return stopped;
 }

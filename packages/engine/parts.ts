@@ -2,6 +2,51 @@ import { resumeAction, type Writer } from "./demand";
 
 type RegistrationIdentity = {clientId:string; nativeId:string};
 
+function sameRegistration(expected:RegistrationIdentity, observed:RegistrationIdentity) {
+  return !!expected.clientId && !!expected.nativeId && observed.clientId === expected.clientId &&
+    observed.nativeId === expected.nativeId;
+}
+
+type Metadata = {infoHash:string};
+type Target = {clientId:string; rootToken:string; rootPath:string};
+type PartPin<C extends Metadata> = {part:number; key:string; cache:C};
+type Intent<C extends Metadata> = PartPin<C> & Target & {baseline:string};
+type Bound<C extends Metadata,R> = PartPin<C> & {releaseId:R};
+
+// Registration can precede writer assignment, and joined writers may need
+// no client call at all. Unlike reservation slots, these receipts are sparse.
+export function partRegistration<C extends Metadata,R extends string | number>(
+  adding:Intent<C> | undefined, submitted?:Bound<C,R>[]) {
+  const receipt = (part:number) => submitted?.find(entry => entry.part === part);
+  return {
+    restore(part:number, key:string) {
+      const pin = receipt(part) ?? (adding && part >= adding.part ? adding : undefined);
+      if (pin && (pin.part !== part || pin.key !== key)) throw new Error("Registration changed parts");
+      return pin;
+    },
+    intent(part:number, key:string, nativeId:string, target:Target & {baseline:string}) {
+      if (!adding) return {part,key,...target};
+      const expected = {clientId:adding.clientId,nativeId:adding.cache.infoHash};
+      if (adding.part !== part || adding.key !== key || !sameRegistration(expected,{clientId:target.clientId,nativeId}) ||
+          adding.rootToken !== target.rootToken || adding.rootPath !== target.rootPath)
+        throw new Error("Registration moved before binding");
+    },
+    // Absence permits retry. A real but no longer admissible binding must
+    // stay in inventory without becoming authority to continue this choice.
+    settle(part:number, releaseId:R|null, admission?:{baseline:string; eligible:boolean}) {
+      if (!adding || adding.part !== part) return;
+      const {key,cache} = adding;
+      if (releaseId === null) return {submitted, stopped:false};
+      if (admission && (!admission.eligible || admission.baseline !== adding.baseline))
+        return {submitted, stopped:true};
+      const prior = receipt(part);
+      if (prior && (prior.releaseId !== releaseId || prior.key !== key || prior.cache.infoHash !== cache.infoHash))
+        throw new Error("Submitted part changed ownership");
+      return {submitted:prior ? submitted : [...submitted ?? [],{part,key,cache,releaseId}], stopped:false};
+    },
+  };
+}
+
 // Run under the registration lock. A fresh intent may submit immediately;
 // an interrupted one requires explicit absence, never a timeout or missing reply.
 // Keep admission and dispatch synchronous with each other after the last read.
@@ -17,7 +62,7 @@ export async function ensureRegistration(input: {
   const existing = input.prior !== "fresh" && input.prior !== null;
   const ref = existing ? input.prior : await input.add();
   input.assertActive();
-  if (!ref || ref === "fresh" || ref.clientId !== clientId || ref.nativeId !== nativeId)
+  if (!ref || ref === "fresh" || !sameRegistration({clientId,nativeId},ref))
     throw new Error("Torrent client returned another torrent identity");
   return {ref,existing};
 }
@@ -31,8 +76,7 @@ export function settleObservedAdd<T>(intent:RegistrationIdentity, observed:Regis
     acknowledge({kind:"absent"});
     return "absent" as const;
   }
-  if (!observed || !intent.clientId || !intent.nativeId || intent.clientId !== observed.clientId ||
-      intent.nativeId !== observed.nativeId) throw new Error("Registration changed during settlement");
+  if (!observed || !sameRegistration(intent,observed)) throw new Error("Registration changed during settlement");
   const binding = bind(observed);
   if (binding instanceof Promise) throw new Error("Registration binding must be synchronous");
   acknowledge({kind:"bound",ref:observed,binding});

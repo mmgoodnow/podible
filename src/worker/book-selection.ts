@@ -17,15 +17,24 @@ export function rankingDigest(plan: unknown, rules: string, backup: boolean) {
   return fingerprint([rules, backup, reviewedBooks.parse(plan)]);
 }
 
-export function saveBookRanking(repo:BooksRepo, sourceJob:number, baseline:string, position:number,
-  plan:z.infer<typeof reviewedBooks>, backup:boolean, first = 0) {
+export function saveBookRanking(repo:BooksRepo, sourceJob:number, plan:z.infer<typeof reviewedBooks> & {
+  ranking:{rules:string; backup:boolean; first?:number}; approved?:{position:number};
+}, previous?:string) {
+  const {rules:baseline,backup,first = 0} = plan.ranking;
+  const position = plan.approved?.position ?? 0;
   const {selections,...review} = plan.decision;
   if (!selections[position] || (plan.partIds && (plan.partIds.length !== selections.length ||
       selections.some((s,i) => s.parts.length !== plan.partIds![i]?.length))))
     throw new Error("Mismatched book ranking");
-  return plans.save(repo.rankings,{acquisitionId:"discovery:"+sourceJob,baseline,first,position:first+position,
+  const input = {acquisitionId:"discovery:"+sourceJob,baseline,first,position:first+position,
     attempts:selections.map((selection,i) => ({selection,ids:plan.partIds?.[i] ?? null})),
-    context:{review,backup}});
+    context:{review,backup}};
+  // Approval and registration change the cursor, not the private offers.
+  if (previous && fingerprint({v:1,...input}) === previous) {
+    plans.read(repo.rankings,previous,input.acquisitionId,{offset:position});
+    return previous;
+  }
+  return plans.save(repo.rankings,input);
 }
 
 export function restoreBookRanking(repo:BooksRepo, sourceJob:number, id:string, position:number) {

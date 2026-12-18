@@ -48,7 +48,6 @@ const offer = reviewedBooks.extend({
     })).optional(),
   }).optional(),
 });
-const format = z.union([offer, z.literal("queued")]);
 const pinned = offer.omit({ranking:true,decision:true,partIds:true}).extend({rankingId}).strict();
 const stored = z.union([pinned,z.literal("queued")]);
 const selection = z.object({ v: z.literal(1), book: z.number().int().positive(),
@@ -58,18 +57,36 @@ const selection = z.object({ v: z.literal(1), book: z.number().int().positive(),
 export interface BookProgress {
   withdrawn(formats: MediaType[], all: boolean): void;
   failed(media: MediaType, reason: unknown): void;
-  read(media: MediaType): z.infer<typeof format> | undefined;
+  read(media: MediaType): z.infer<typeof offer> | "queued" | undefined;
   save(media: MediaType, value: unknown, settled?: z.infer<typeof offer>["adding"]): string | undefined;
 }
 
-function readSelection(repo:Parameters<typeof restoreBookRanking>[0], jobId:number, media:MediaType,
-  saved:z.infer<typeof stored> | undefined) {
-  if (!saved || saved === "queued") return saved;
-  const position = saved.approved?.position ?? 0;
-  const plan = restoreBookRanking(repo,jobId,saved.rankingId,position);
-  if (plan.decision.selections.some(group => group.parts.some(p => p.mediaType !== media)))
-    throw new Error("Wrong format selected");
-  return offer.parse({...saved,...plan});
+type Cursor = z.infer<typeof selection>;
+
+function checkpoint(job:JobRow, raw:string|null) {
+  const state = selection.parse(raw === null ? {v:1,book:job.book_id} : JSON.parse(raw));
+  if (state.book !== job.book_id || state.book !== JSON.parse(job.payload_json!).bookId)
+    throw new Error("Book request changed");
+  return state;
+}
+
+function pending(state:Cursor) {
+  return bookFormats.flatMap(media => {
+    const saved = state[media];
+    return saved && saved !== "queued" && saved.adding ? [{media,saved}] : [];
+  });
+}
+
+function checked(media:MediaType, value:unknown) {
+  const selected = offer.parse(value);
+  if (selected.decision.selections.some(group =>
+    group.parts.some(p => p.mediaType !== media))) throw new Error("Wrong format selected");
+  return selected;
+}
+
+function restore(repo:WorkerContext["repo"], job:JobRow, media:MediaType, saved:z.infer<typeof pinned>) {
+  const review = restoreBookRanking(repo,job.id,saved.rankingId,saved.approved?.position ?? 0);
+  return checked(media,{...saved,...review});
 }
 
 export const bookAcquisition: AcquisitionAdapter = {
@@ -77,37 +94,28 @@ export const bookAcquisition: AcquisitionAdapter = {
   recoverySource({ctx,job},ranking) {
     return {
       writer:readBookChoices(ctx.repo,ranking).sourceJob,
-      pending(checkpoint) {
-        const prior = selection.parse(JSON.parse(checkpoint));
+      pending(raw) {
+        const prior = selection.parse(JSON.parse(raw));
         if (prior.book !== job.book_id) throw new Error("Registration owner changed");
-        return bookFormats.some(format => {
-          const plan = prior[format];
-          return !!plan && plan !== "queued" && !!plan.adding && plan.approved?.remainingChoices === ranking;
-        });
+        return pending(prior).some(({saved}) => saved.approved?.remainingChoices === ranking);
       },
     };
   },
   settlement({ctx,claim,job}) {
-    const state = selection.parse(JSON.parse(claim.state_json ?? "null"));
-    const payload = JSON.parse(job.payload_json!);
-    if (state.book !== job.book_id || state.book !== payload.bookId) throw new Error("Book request changed");
-    const pins = bookFormats.filter(media => {
-      const plan = state[media];
-      return plan && plan !== "queued" && plan.adding;
-    });
-    const media = pins[0];
-    const plan = media && readSelection(ctx.repo,job.id,media,state[media]);
-    if (!media || !plan || plan === "queued") throw new Error("Missing pending registration");
-    const reason = payload.repairReviewJobId ? "recovery" : plan.approved?.assessment ? "upgrade" : "initial";
-    const check = pendingBookRegistration(ctx,state.book,media,plan,reason);
+    const state = checkpoint(job,claim.state_json);
+    const [first,...rest] = pending(state);
+    if (!first) throw new Error("Missing pending registration");
+    const {media,saved} = first;
+    const plan = restore(ctx.repo,job,media,saved);
+    const repair = JSON.parse(job.payload_json!).repairReviewJobId;
+    const check = pendingBookRegistration(ctx,state.book,media,plan,
+      repair ? "recovery" : saved.approved?.assessment ? "upgrade" : "initial");
     delete state[media];
-    return pins.length > 1 ? {...check,remaining:z.json().parse(state)} : check;
+    return rest.length ? {...check,remaining:z.json().parse(state)} : check;
   },
   plan({ctx,claim,job,active}, waitsFor) {
     const {repo} = ctx;
-    const state = selection.parse(claim.state_json ? JSON.parse(claim.state_json) : { v: 1, book: job.book_id });
-    if (state.book !== job.book_id || state.book !== JSON.parse(job.payload_json!).bookId)
-      throw new Error("Book request changed");
+    const state = checkpoint(job,claim.state_json);
     repo.assertBookReservation(job);
     delete state.waiting;
     const waits = new Map<MediaType, number>();
@@ -119,37 +127,31 @@ export const bookAcquisition: AcquisitionAdapter = {
         waits.set(media, reason.retryAfterMs);
       },
       read(media) {
-        return readSelection(repo,job.id,media,state[media]);
+        const saved = state[media];
+        return saved && saved !== "queued" ? restore(repo,job,media,saved) : saved;
       },
       save(media, value, settled) {
         active();
-        const selected = format.parse(value);
-        const prior = state[media];
-        const pending = prior && prior !== "queued" ? prior.adding : undefined;
-        if (!isDeepStrictEqual(pending,settled)) throw new Error("Unsettled book registration");
-        if (selected !== "queued" && selected.decision.selections.some(group =>
-          group.parts.some(p => p.mediaType !== media))) throw new Error("Wrong format selected");
+        const prior = state[media] === "queued" ? undefined : state[media];
+        if (!isDeepStrictEqual(prior?.adding,settled)) throw new Error("Unsettled book registration");
         return repo.transaction(() => {
           let receipt: z.infer<typeof stored> = "queued";
-          let id: string | undefined;
-          if (selected !== "queued") {
-            const {ranking, approved, adding} = selected;
-            id = saveBookRanking(repo,job.id,ranking.rules,approved?.position ?? 0,selected,ranking.backup,ranking.first);
+          if (value !== "queued") {
+            const selected = checked(media,value);
+            const {approved, adding} = selected;
+            const id = saveBookRanking(repo,job.id,selected,prior?.rankingId);
             // Every child must use the same recovery budget, even for an empty tail.
             if (approved && !approved.submitted?.length) approved.remainingChoices = id;
             receipt = pinned.parse({rankingId:id,...(approved && {approved}),...(adding && {adding})});
           }
           repo.operations.checkpoint(claim, z.json().parse({...state, [media]: receipt}), "select");
           state[media] = receipt;
-          return id;
+          return receipt === "queued" ? undefined : receipt.rankingId;
         });
       },
     };
     return fulfill(() => bookInputs(ctx,job,progress), () => {
-      for (const media of ["audio","ebook"] as const) {
-        const plan = state[media];
-        if (plan && plan !== "queued" && plan.adding) throw new Error("Unsettled book registration");
-      }
+      if (pending(state).length) throw new Error("Unsettled book registration");
       // A new request can join right up to the terminal write. Recheck under
       // the operation's write lock and preserve the same approved selections.
       return () => {
@@ -186,33 +188,31 @@ const inspectionBinding = z.strictObject({
   clientId: z.string(), rootId: z.string(), rootPath: z.string(), rootToken: z.string(), relativePath: z.string(),
 }).nullable();
 
-function identityOf(release:ReleaseRow, row:BookTorrentBinding|null) {
-  if (!row) return null;
-  if (row.book_id !== release.book_id || !row.releaseIds.includes(release.id))
+function inspectionReceipt(release:ReleaseRow, row:BookTorrentBinding|null) {
+  if (row && (row.book_id !== release.book_id || !row.releaseIds.includes(release.id)))
     throw new Error("Book inspection binding changed");
-  return { clientId:row.client_id,rootId:row.root_id,rootPath:row.root_path,
-    rootToken:row.root_token,relativePath:row.relative_path };
+  return {v:2 as const,release:release.id,hash:release.info_hash,binding:row && {
+    clientId:row.client_id,rootId:row.root_id,rootPath:row.root_path,
+    rootToken:row.root_token,relativePath:row.relative_path,
+  }};
 }
 
-function inspectionReceipt(release:ReleaseRow, binding:z.infer<typeof inspectionBinding>) {
-  return {v:2 as const,release:release.id,hash:release.info_hash,binding};
-}
-
-function observeEdition({ctx,job,claim,active}:Parameters<AcquisitionAdapter["plan"]>[0], release:ReleaseRow) {
+function observeEdition({ctx,job,claim,active}:Parameters<AcquisitionAdapter["plan"]>[0], release:ReleaseRow,
+  owner:ReturnType<typeof bookTransfer>, wanted:()=>void) {
   const {repo} = ctx;
-  if (!repo.bookChoice(job) || bookDownloadAction(repo,job,release) !== "keep") return;
-  const owner = bookTransfer(repo,release);
+  if (!repo.bookChoice(job)) return;
+  const unchanged = (part:ReleaseRow, expected:typeof owner) => isDeepStrictEqual(bookTransfer(repo,part),expected);
+  function assertCurrent() {
+    active();
+    if (!unchanged(release,owner)) throw new Error("Ordered transfer changed during observation");
+    wanted();
+  }
+  assertCurrent();
   const read = bookGroupReader(owner.binding,ctx.bookTorrentClient);
   if (!read) return;
   return groupObservation(repo,claim,{
-    name:"download",job,owner,read,
+    name:"download",job,owner,read,assertCurrent,
     choice: writer => repo.bookChoice(writer),
-    assertCurrent() {
-      active();
-      if (!isDeepStrictEqual(bookTransfer(repo,release),owner))
-        throw new Error("Ordered transfer changed during observation");
-      if (bookDownloadAction(repo,job,release) !== "keep") throw new DownloadNotWanted();
-    },
     subscriber(writer) {
       const part = writer.release_id && repo.bookReleases.get(writer.release_id);
       if (!part || !["snatched","downloading"].includes(part.status)) return;
@@ -220,13 +220,12 @@ function observeEdition({ctx,job,claim,active}:Parameters<AcquisitionAdapter["pl
       const {binding} = member;
       if (binding.client_id !== owner.binding.client_id || binding.root_token !== owner.binding.root_token ||
           binding.root_path !== owner.binding.root_path) return;
-      const identity = identityOf(part,binding);
       return {
-        ...member,inspection:inspectionReceipt(part,identity),
+        ...member,inspection:inspectionReceipt(part,binding),
         initialProgress: seen => initialDownloadProgress(writer,seen),
         current: () => repo.bookReleases.get(part.id)?.status === part.status &&
           !repo.assets.findAssetByProducer(writer.id) &&
-          isDeepStrictEqual(bookTransfer(repo,part),member) &&
+          unchanged(part,member) &&
           !repo.releaseHealth.isOfferBlocked({key:"",infoHash:part.info_hash}) &&
           bookDownloadAction(repo,writer,part) === "keep",
         observed(complete) {
@@ -254,13 +253,13 @@ async function bookTransferInputs(scope:Parameters<AcquisitionAdapter["plan"]>[0
     z.strictObject({v:z.literal(1),...identity}),
     z.strictObject({v:z.literal(2),...identity,binding:inspectionBinding}),
   ]));
-  const assertBinding = (expected:z.infer<typeof inspectionBinding>) => {
-    if (!isDeepStrictEqual(expected,identityOf(release,repo.bookTorrents.get(hash))))
+  const receipt = progress.resume;
+  const assertBinding = (expected:Extract<typeof receipt,{v:2}>) => {
+    if (!isDeepStrictEqual(expected,inspectionReceipt(release,repo.bookTorrents.get(hash))))
       throw new Error("Book inspection binding changed");
   };
-  const receipt = progress.resume;
   if (!committed) {
-    if (receipt?.v === 2) assertBinding(receipt.binding);
+    if (receipt?.v === 2) assertBinding(receipt);
     wanted();
   }
   const stages = bookImportStages(ctx,job,release,{
@@ -274,13 +273,13 @@ async function bookTransferInputs(scope:Parameters<AcquisitionAdapter["plan"]>[0
     isBlocked: () => !committed && repo.releaseHealth.isOfferBlocked({key:"",infoHash:hash}),
   }, saved: committed || receipt ? {...source,read:()=>release} : {...source,attachment:bookTransfer(repo,release)}, ports:{
     ...stages,
-    download({ref,location,binding}) {
+    download(attachment) {
       const client = bookDownloadClient(repo,ctx.bookTorrentClient,release.id);
-      const pinned = identityOf(release,binding);
+      const pinned = inspectionReceipt(release,attachment.binding);
       const current = () => { wanted(); assertBinding(pinned); };
       return completeAttachment<ReleaseRow | RejectedRelease>(ctx,"download",{
-        ref,location,assertCurrent:current,canReplace:stages.recovery.canReplace,
-        observe:observeEdition(scope,release) ?? (() => client.inspect(hash)),
+        ref:attachment.ref,location:attachment.location,assertCurrent:current,canReplace:stages.recovery.canReplace,
+        observe:observeEdition(scope,release,attachment,wanted) ?? (() => client.inspect(hash)),
         initialProgress:seen => initialDownloadProgress(job,seen),
         control:{whenStable:true,resumeDownload:() => client.resumeDownload(hash,() => {
           assertWorkerActive(ctx);
@@ -301,7 +300,7 @@ async function bookTransferInputs(scope:Parameters<AcquisitionAdapter["plan"]>[0
           const live = repo.bookReleases.get(release.id);
           if (!live || live.info_hash !== hash || live.status === "imported")
             throw new Error("Download changed before inspection");
-          progress.save(inspectionReceipt(release,pinned));
+          progress.save(pinned);
           return repo.bookReleases.setStatus(release.id,"downloaded");
         }),
       });
@@ -317,24 +316,24 @@ export const bookDownload: AcquisitionAdapter = {
     const {repo} = ctx;
     const release = job.release_id && repo.bookReleases.get(job.release_id);
     if (!release) throw new Error("Missing book transfer");
-    const committed = () => repo.assets.findAssetByProducer(job.id);
-    const action = () => bookDownloadAction(repo,job,release);
     let cancelled = false;
     return fulfill(() => bookTransferInputs({...scope,ctx:{...ctx,transferWait}},release,() => { cancelled = true; }),
       () => cancelled ? "cancelled-by-recovery" as const : "done" as const, error => {
       if (!(error instanceof DownloadNotWanted)) throw error;
       return (): Transition => {
-        const decision = action();
+        const decision = bookDownloadAction(repo,job,release);
         // Inspection can have been checkpointed in this very turn. Never
         // rewind to observation if a reader returned or authority is unclear.
         const saved = repo.operations.get(claim.id)!;
-        const cursor = { stage:saved.stage,
-          state:saved.state_json === null ? undefined : z.json().parse(JSON.parse(saved.state_json)) };
-        if (decision === "keep") return { to:"ready", ...cursor };
         // Quality review may outlive the request after the file import
         // committed. Acknowledge the import without promoting the edition.
-        if (decision !== "hold" && committed()) return { to:"done" };
-        if (decision !== "cancel") return { to:"waiting", ...cursor, deadline:Date.now()+60_000 };
+        if ((decision === "settle" || decision === "cancel") && repo.assets.findAssetByProducer(job.id))
+          return { to:"done" };
+        if (decision !== "cancel") {
+          const cursor = { stage:saved.stage,
+            state:saved.state_json === null ? undefined : z.json().parse(JSON.parse(saved.state_json)) };
+          return decision === "keep" ? {to:"ready",...cursor} : {to:"waiting",...cursor,deadline:Date.now()+60_000};
+        }
         const current = repo.bookReleases.get(release.id);
         const owned = saved.stage === "inspect" ? current?.status === "downloaded"
           : current?.status === "snatched" || current?.status === "downloading";

@@ -15,7 +15,7 @@ import type { JobRow } from "../app-types";
 import type { WorkerContext } from "./context";
 import type { AcquisitionAdapter } from "./acquisition-operation";
 import { transferAttachment, transferStage } from "./transfer-wait";
-import { checkBaseline, restorePlan, saveItemPlan, selectionPlan, type ItemRejection } from "./item-selection";
+import { checkBaseline, restorePlan, saveItemPlan, selectionPlan } from "./item-selection";
 import { publicationSnapshot, reconcilePublication } from "./item-publication";
 import { verificationStage } from "../media/publication-cursor";
 import { admission } from "./selection";
@@ -103,16 +103,17 @@ async function itemInputs({ctx,claim,job,active}: Parameters<AcquisitionAdapter[
     const seedOnly = scope.action === "reuse";
     const cursor = claim.stage === transferStage
       ? {stage:claim.stage,state_json:JSON.stringify(transferAttachment(claim))} : claim;
-    const plan = await selectionPlan(repo,jobs,command,scope,family,services,cursor,job.id);
+    let plan = await selectionPlan(repo,jobs,command,scope,family,services,cursor,job.id);
     assertActive();
-    const checkCurrent = () => checkBaseline(jobs.scope(command,"acquire",family.position),plan.baseline);
+    const {history,attempts,baseline} = plan;
+    const checkCurrent = () => checkBaseline(jobs.scope(command,"acquire",family.position),baseline);
     checkCurrent();
-    let state = plan.rankingId ? {v:3,rankingId:plan.rankingId} : plan;
-    const decision = (rejected?: ItemRejection) => {
-      state = saveItemPlan(repo,acquisitionId,plan,rejected);
+    const registration = () => {
+      if (!plan.rankingId) throw new Error("Missing selection checkpoint");
+      return {v:3,rankingId:plan.rankingId};
     };
-    const chosen = plan.attempts[plan.position];
-    const pinned = chosen && choiceParts(chosen)[plan.part ?? 0];
+    const currentParts = () => choiceParts(attempts[plan.position]!);
+    const pinned = claim.stage !== "discover" && currentParts()[plan.part ?? 0]!;
     const blocked = (choice: ReleaseChoice) => {
       const part = choiceParts(choice).find(({release,transfer}) =>
         repo.releaseHealth.isOfferBlocked({key:release.id,infoHash:transfer.nativeId}));
@@ -136,7 +137,7 @@ async function itemInputs({ctx,claim,job,active}: Parameters<AcquisitionAdapter[
       items,assertActive,
       async attach(choice: ReleaseChoice) {
         const parts = choiceParts(choice);
-        const start = choice === chosen && claim.stage === "register" ? plan.part ?? 0 : 0;
+        const start = plan.part ?? 0;
         const key = plan.position === 0 ? acquisitionId : acquisitionId + ":" + plan.position;
         const ordered = plan.ordered;
         const {results,assertAssigned} = await submitParts({
@@ -151,7 +152,7 @@ async function itemInputs({ctx,claim,job,active}: Parameters<AcquisitionAdapter[
               assertActive();
               checkCurrent();
               jobs.attachPart(acquisitionId,parts,index,plan.ordered);
-              repo.operations.checkpoint(claim,{...state,part:index},"register");
+              repo.operations.checkpoint(claim,{...registration(),part:index},"register");
             });
           },
           async submit(part,index,assertCurrent) {
@@ -190,13 +191,13 @@ async function itemInputs({ctx,claim,job,active}: Parameters<AcquisitionAdapter[
         if (prior) return prior;
         const transfers = parts.map(part => part.transfer);
         const next = await observeTransfers({
-          parts,wait:waits.group(transfers,state),
+          parts,wait:waits.group(transfers,registration()),
           read:async () => parts.length === 1
             ? [await services.observe(choice.transfer)] : services.observeGroup(transfers),
           validate:(part,row) => observedRegistration(row,part.transfer,seedOnly),
           blocked:() => { checkCurrent(); return blocked(choice); },
           online:ctx.downloadNetworkAvailable,assertActive,seedOnly,
-          canReplace:() => seedOnly || plan.attempts.slice(plan.position+1).some(candidate => !assess(candidate)),
+          canReplace:() => seedOnly || attempts.slice(plan.position+1).some(candidate => !assess(candidate)),
         });
         if (next instanceof RejectedRelease) return next;
         if (next.kind !== "complete") {
@@ -232,32 +233,30 @@ async function itemInputs({ctx,claim,job,active}: Parameters<AcquisitionAdapter[
       async claim(evidence: Omit<Parameters<typeof store.stage>[0],"versionId"|"acquisitionId">) {
         commit = () => {
           checkCurrent();
-          const parts = choiceParts(plan.attempts[plan.position]!);
+          const parts = currentParts();
           if (parts.length > 1) jobs.assertPartPrefix(acquisitionId,parts,parts.length - 1,plan.ordered);
           for (const {release,transfer} of parts)
             repo.releaseHealth.assertEligible(release.id,transfer.nativeId);
           store.stage({acquisitionId,versionId,...evidence});
           if (plan.ordered) repo.acquisitionParts.linkVersion(plan.ordered.id,job.id,versionId);
           const {seal} = publicationSnapshot(repo,job.id,acquisitionId,versionId,items);
-          return {to:"ready",stage:"verify",state:{v:4,versionId,baseline:plan.baseline,seal}};
+          return {to:"ready",stage:"verify",state:{v:4,versionId,baseline,seal}};
         };
         return "done" as const;
       },
     };
     if (!["discover","register",transferStage,"observe"].includes(claim.stage)) throw new Error("Unexpected item job stage");
-    const saved = chosen && pinned && {
+    const saved = pinned ? {
       key:pinned.release.id, infoHash:pinned.transfer.nativeId, position:plan.position,
-      read() {
-        if (claim.stage === transferStage) waits.resumeGroup(choiceParts(chosen).map(part => part.transfer));
-        return chosen;
+      read(position:number) {
+        if (claim.stage === transferStage) waits.resumeGroup(currentParts().map(part => part.transfer));
+        return attempts[position]!;
       },
-    };
+    } : undefined;
     return prepared({
       ...adapter,
       admission:admission(repo),
-      discovery:{
-        first:plan.position, end:plan.attempts.length, attempt:position => plan.attempts[position]!,
-      },
+      discovery:{first:plan.position,end:attempts.length,attempt:(position:number) => position},
       checkpoints:{
         isBlocked: source => repo.releaseHealth.isOfferBlocked(source),
         registration:claim.stage === "register" ? saved : undefined,
@@ -267,9 +266,8 @@ async function itemInputs({ctx,claim,job,active}: Parameters<AcquisitionAdapter[
         transaction: decide => repo.transaction(decide),
         substitution:"allowed",
         record(rejection,action) {
-          const choice = plan.attempts[plan.position];
           const failed = rejection instanceof BlockedRegistration ? rejection.failed : rejection;
-          const parts = choice ? choiceParts(choice) : [];
+          const parts = currentParts();
           const part = parts.findIndex(member => member.release.id === failed.key);
           const member = parts[part];
           if (!member || failed.hash !== undefined && failed.hash !== member.transfer.nativeId)
@@ -279,18 +277,19 @@ async function itemInputs({ctx,claim,job,active}: Parameters<AcquisitionAdapter[
           if (plan.ordered) jobs.assertPartPrefix(acquisitionId,parts,
             rejection instanceof BlockedRegistration ? rejection.through : parts.length - 1,plan.ordered);
           const choiceId = orderedChoice(job.id,plan.position).id;
-          plan.position++;
-          plan.ordered = undefined;
-          decision({choiceId,part,reason:failed.reason,action});
-          repo.operations.checkpoint(claim,state,"discover");
-          return action;
+          const committed = history.record(failed,action);
+          const receipt = saveItemPlan(repo,acquisitionId,plan,{choiceId,part,reason:failed.reason,action:committed});
+          repo.operations.checkpoint(claim,receipt,"discover");
+          return committed;
         },
       },
-      async select(choice) {
+      async select(position) {
+        plan = {history,attempts,baseline,position};
+        const choice = attempts[position]!;
         checkCurrent();
         const rejection = assess(choice);
         if (rejection) return rejection;
-        const parts = choiceParts(choice);
+        const parts = currentParts();
         return {
           release:choice,
           parts:parts.map(({release,transfer}) => ({key:release.id,infoHash:transfer.nativeId})),
@@ -298,8 +297,9 @@ async function itemInputs({ctx,claim,job,active}: Parameters<AcquisitionAdapter[
             checkCurrent();
             if (parts.length > 1) plan.ordered = orderedChoice(job.id,plan.position);
             jobs.attachPart(acquisitionId,parts,0,plan.ordered);
-            decision();
-            repo.operations.checkpoint(claim,state,"register");
+            const receipt = saveItemPlan(repo,acquisitionId,plan);
+            plan.rankingId = receipt.rankingId;
+            repo.operations.checkpoint(claim,receipt,"register");
           },
         };
       },

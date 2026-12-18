@@ -1,6 +1,7 @@
+import { feedInventory } from "../media/feed-offers";
 import { bookFormats } from "../media/formats";
 import { createHash } from "node:crypto";
-import { independent, prepared, resumePublication, rankedUnit, RejectedRelease, type Evidence } from "@podible/engine/acquisition";
+import { independent, preferLocal, resumePublication, rankedUnit, RejectedRelease, type Evidence } from "@podible/engine/acquisition";
 import type { BookProgress } from "./book-operation";
 import { fingerprint } from "../media/ranking";
 import { admission, selectionCheckpoint } from "./selection";
@@ -56,31 +57,20 @@ class DemandEnded extends Error {}
 
 // Import closes each transfer reservation before the edition review. If the
 // last reader left then, the next ordinary request owns the unfinished review.
-async function resumeBookReview(ctx: WorkerContext, bookId: number, media: MediaType, wanted: () => boolean,
-  selected?:AcquirePayload["publicationOnly"]) {
+function* pendingEditions(ctx:WorkerContext, bookId:number, media:MediaType, selected?:AcquirePayload["publicationOnly"]) {
   const {repo} = ctx;
-  if (!selected && !bookAutomaticUpgradeAllowed(repo,bookId,media)) return false;
-  for (const edition of repo.assets.listManifestationsByBook(bookId)) {
-    if (selected && selected.edition !== edition.id) continue;
-    if (edition.kind !== media || edition.preferred_score >= 0) continue;
-    const intent = pendingBookReview(repo,bookId,media,edition.id);
-    if (!intent) continue;
-    if (!selected && intent.baseline === null && repo.assets.editions(bookId)[media]) continue;
+  if (!selected && !bookAutomaticUpgradeAllowed(repo,bookId,media)) return;
+  const current = repo.assets.editions(bookId)[media];
+  for (const {id,kind,preferred_score} of repo.assets.listManifestationsByBook(bookId)) {
+    if (kind !== media || preferred_score >= 0 || (selected && selected.edition !== id)) continue;
+    const intent = pendingBookReview(repo,bookId,media,id);
+    if (!intent || (!selected && !intent.baseline && current)) continue;
     const writers = importedBookWriters(repo,intent);
     if (!writers?.every(writer => writer.status === "succeeded" && (selected || repo.requiresRequest(writer)))) continue;
-    if (selected && (intent.baseline !== null || intent.parts !== 1 || writers[0]?.release_id !== selected.release))
+    if (selected && (intent.baseline || intent.parts !== 1 || writers[0]?.release_id !== selected.release))
       throw new Error("Selected edition changed before review");
-    if (!wanted()) return false;
-    try {
-      const status = await finalizeBookUpgrade(repo,ctx.getSettings(),edition.id,ctx.modelProvider,
-        () => assertWorkerActive(ctx), () => { if (!wanted()) throw new DemandEnded(); });
-      if (status === "active") return true;
-    } catch (error) {
-      if (error instanceof DemandEnded) return false;
-      throw error;
-    }
+    yield id;
   }
-  return false;
 }
 
 // Quality applies to the whole edition. A part of a losing group can still
@@ -90,14 +80,6 @@ function editionIdentity(parts: TorznabResult[]) {
   if (offers.length === 1) return {key:offers[0]!.key,hash:offers[0]!.infoHash ?? undefined};
   const keys = offers.map(o => o.infoHash?.toLowerCase() ?? o.key);
   return {key:"group:"+createHash("sha256").update(JSON.stringify(keys)).digest("hex")};
-}
-
-function currentFeedCandidates(ctx: WorkerContext, ids: number[], media: MediaType) {
-  const entries = ctx.repo.releaseInbox.entries(ids);
-  if (entries.length !== new Set(ids).size) throw new Error("Book RSS inbox candidates are missing");
-  if (entries.some((entry) => entry.result.mediaType !== media))
-    throw new Error("Book RSS candidate has the wrong media type");
-  return entries.map((entry) => ({ id: entry.id, result: entry.result as TorznabResult }));
 }
 
 function feedNeedsBook(ctx: WorkerContext, bookId: number, media: MediaType, considerUpgrade = false) {
@@ -142,7 +124,9 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
     return resumePublication({
       items: [{ media, id: book.id }], assertActive: () => assertWorkerActive(ctx),
       async publish(edition) {
-        await resumeBookReview(ctx,book.id,media,() => true,edition);
+        const pending = pendingEditions(ctx,book.id,media,edition).next().value;
+        if (pending !== undefined)
+          await finalizeBookUpgrade(ctx.repo,settings,pending,ctx.modelProvider,() => assertWorkerActive(ctx));
         if (pendingBookReview(ctx.repo,book.id,media,edition.edition))
           throw new Error("Cannot prove ownership of the selected edition");
         return "done" as const;
@@ -160,27 +144,21 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
     return false;
   };
   const pending = mediaList.map(media => async () => {
-      const result: {
-        snatchSucceeded: boolean;
-        snatchError: string | null;
-        noResultReason: string | null;
-      } = {
-        snatchSucceeded: false,
-        snatchError: null,
-        noResultReason: null,
-      };
+    const result: {
+      snatchSucceeded: boolean;
+      snatchError: string | null;
+      noResultReason: string | null;
+    } = {
+      snatchSucceeded: false,
+      snatchError: null,
+      noResultReason: null,
+    };
 
-      let saved = progress.read(media);
-      if (saved === "queued") return {result:{...result,snatchSucceeded:true}};
+    const checkpoint = progress.read(media);
+    if (checkpoint === "queued") return {result:{...result,snatchSucceeded:true}};
+    const discover = async () => {
+      let saved = checkpoint;
       if (!saved?.adding && !wanted(media)) return {result};
-      if (!saved && requiresDemand && !directedSearch(payload) && !payload.feedCandidateIds &&
-          !payload.remainingChoices && !payload.considerUpgrade && !audioEdition && !payload.repairReviewJobId) {
-        if (await resumeBookReview(ctx,book.id,media,() => wanted(media))) {
-          progress.save(media,"queued");
-          return {result:{...result,snatchSucceeded:true}};
-        }
-        if (!wanted(media)) return {result};
-      }
       const feedEligible = payload.feedCandidateIds
         ? feedNeedsBook(ctx, book.id, media, payload.considerUpgrade)
         : true;
@@ -289,25 +267,22 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
       return rankedUnit({
         first: initialPosition, saved: saved ?? retained, continuation: !!(saved?.ranking?.backup ?? retained), substitution,
       }, result, async ({ranking, backup, position:first}) => {
-        const feedSelection = ranking?.partIds ? { partIds: ranking.partIds, decision: ranking.decision } : payload.feedCandidateIds
-          ? await (async () => {
-              const candidates = currentFeedCandidates(ctx, payload.feedCandidateIds!, media);
-              const decision = await select(candidates.map((candidate) => candidate.result), first);
-              const partIds = decision.selections.map((selection) => selection.parts.map((part) => {
-                const candidate = candidates.find((candidate) => candidate.result === part);
-                if (!candidate) throw new Error("Book selector returned a release outside its RSS evidence");
-                return candidate.id;
-              }));
-              return { decision, partIds };
-            })()
-          : null;
-        const decision = ranking?.decision ?? feedSelection?.decision ?? await selectWithIndexerRecovery(
-          ctx, { query, media, jobId: job.id, bookId: book.id },
-          (results, completeFreshBatch) => select(results, first, completeFreshBatch),
+        let partIds = ranking?.partIds ?? null;
+        const decision = ranking?.decision ?? await selectWithIndexerRecovery(
+          ctx, {query,media,jobId:job.id,bookId:book.id,feedCandidateIds:payload.feedCandidateIds},
+          async (results, fresh, inbox) => {
+            const review = await select(results,first,fresh);
+            if (inbox) partIds = review.selections.map(group => group.parts.map(part => {
+              const id = inbox.get(part);
+              if (id === undefined) throw new Error("Unknown release in RSS selection");
+              return id;
+            }));
+            return review;
+          },
         );
         if (!allowed()) return null;
         if ((!ranking || !saved) && decision.selections.length) {
-          const review = { decision, partIds: feedSelection?.partIds ?? null };
+          const review = { decision, partIds };
           progress.save(media, { ...review, ranking: { rules, backup, digest:rankingDigest(review,rules,backup),...(first && {first}) } });
         }
         if (decision.error) {
@@ -324,7 +299,6 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
           result.noResultReason = `${media}: ${decision.reason ?? "no candidate selected"}`;
           return null;
         }
-        let exhausted = false;
         const plan = progress.read(media);
         if (!plan || plan === "queued") throw new Error("Book discovery already queued");
         const checkpoint = selectionCheckpoint(rejected,[registration.baseline,plan.ranking.rules,backup]);
@@ -339,16 +313,13 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
           // have refreshed expiring URLs while this acquisition was pending.
           const pinned = plan.approved?.position === selectionIndex &&
             (plan.adding || plan.approved.submitted?.length);
-          const parts = feedSelection && !pinned
-            ? feedSelection.partIds[selectionIndex].map((id) =>
-                currentFeedCandidates(ctx, [id], media)[0].result)
-            : selection.parts;
+          const ids = plan.partIds?.[selectionIndex];
+          const lookup = ids && !pinned ? feedInventory(ctx.repo,media,ids) : undefined;
+          const parts = lookup && ids ? selection.parts.map((part,i) =>
+            lookup(ids[i]!,releaseOfferFromResult(part).key).result) : selection.parts;
           const {key,hash} = editionIdentity(parts);
           // A fresh ranking reuses local indices, not the reconciled add.
           if (ranking && stopped?.position === selectionIndex) return new RejectedRelease("blocked",key,stopped.infoHash);
-          if (feedSelection && (parts.length !== selection.parts.length || parts.some((part, i) =>
-            releaseOfferFromResult(part).key !== releaseOfferFromResult(selection.parts[i]!).key)))
-            throw new Error("Book RSS candidate changed its immutable identity");
           const previous = rejected.find(key,hash);
           if (previous) return previous;
           if (!pinned && previouslyRejected && parts.some(previouslyRejected))
@@ -449,7 +420,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
               bookTorrentClient: ctx.bookTorrentClient,
               assertActive: ctx.assertOperationActive,
               operationKey: `acquire:${job.id}:${media}:${selectionIndex}`,
-              feedReleaseIdsByPart: feedSelection?.partIds[selectionIndex],
+              feedReleaseIdsByPart: plan.partIds?.[selectionIndex],
               selectedCopiesByPart: parts.map((part, index) => ({
                 selected: part,
                 alternatives: selection.matchingCopies?.[index] ?? [],
@@ -469,7 +440,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
           }
           return {assertAssigned};
         };
-        const selection = prepared({
+        return { selection:{
           admission:admission(ctx.repo),
           items: [{ media, id: book.id }], assertActive: () => assertWorkerActive(ctx),
           discovery: {
@@ -500,9 +471,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
             });
             result.snatchSucceeded = true;
           },
-          exhausted: async () => { exhausted = true; return "done" as const; },
-        });
-        return { selection, count:decision.selections.length, exhausted:() => exhausted && allowed(),
+        }, eligible:allowed,
           async failed(error) {
             if (isExecutionInterruption(error)) throw error;
             if (error instanceof DemandEnded) {
@@ -515,7 +484,27 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
           },
         };
       });
-    });
+    };
+    if (checkpoint || !requiresDemand || directedSearch(payload) || payload.feedCandidateIds ||
+        payload.remainingChoices || payload.considerUpgrade || audioEdition || payload.repairReviewJobId)
+      return discover();
+    return preferLocal({
+      items:[{media,id:book.id}], assertActive:() => assertWorkerActive(ctx),
+      async publish(id:number) {
+        if (!wanted(media)) return result;
+        try {
+          const status = await finalizeBookUpgrade(ctx.repo,settings,id,ctx.modelProvider,
+            () => assertWorkerActive(ctx), () => { if (!wanted(media)) throw new DemandEnded(); });
+          if (status !== "active") return;
+          progress.save(media,"queued");
+          return {...result,snatchSucceeded:true};
+        } catch (error) {
+          if (error instanceof DemandEnded) return result;
+          throw error;
+        }
+      },
+    },pendingEditions(ctx,book.id,media),discover);
+  });
   return independent(pending, async results => {
     results.forEach((result, i) => {
       if (result.status === "rejected") progress.failed(mediaList[i]!, result.reason);

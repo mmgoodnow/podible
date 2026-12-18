@@ -21,7 +21,7 @@ export function selectionCheckpoint(history: CandidateHistory, rules: unknown) {
     save(position: number, key: string, evidence: unknown, rankingId?: string) {
       history.select(selectionReceipt(baseline,position,key,evidence,rankingId));
     },
-    restoreChoice<T extends object>(position: number, load: (key: string, rankingId:string|undefined, position:number) => T, fromRejected = false): T | "skip" | undefined {
+    restoreChoice<T extends object | string>(position: number, load: (key: string, rankingId:string|undefined, position:number) => T, fromRejected = false): T | "skip" | undefined {
       const choice = fromRejected ? history.predecessor(position,baseline) : history.restoreChoice(position,baseline);
       if (!choice || choice === "skip") return choice;
       const evidence = load(choice.key,choice.rankingId,choice.position);

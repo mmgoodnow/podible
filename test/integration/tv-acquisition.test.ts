@@ -30,7 +30,7 @@ import { testWorker } from "../fixtures/native-worker";
 import { RecoveryService } from "../../src/media/recovery";
 import { randomUUID } from "node:crypto";
 import { crossSeedOffer } from "../../src/media/cross-seed";
-import { readSelection, selectedCopies, rememberSelectedCopies } from "../../src/media/selected-copies";
+import { readSelection, selectedCopies } from "../../src/media/selected-copies";
 import { runCopyDispatch } from "../../src/media/reuse-dispatch";
 import { copyId } from "../../src/media/reuse-command";
 import { readCanonicalDownload } from "../../src/media/canonical-download";
@@ -657,7 +657,7 @@ test.each(["miss","invalid","remaining"] as const)("a TV feed %s searches only t
   } finally { await s.close(); }
 },publicationTestTimeoutMs);
 
-test("old reviewed alternatives cannot widen a feed after an unsupported release", async () => {
+test("saved alternatives cannot widen a feed after an unsupported release", async () => {
   const s = await setup(["tvdb:201"]);
   try {
     const first = s.fixture.addRelease("incoming",["tvdb:201"]);
@@ -670,10 +670,15 @@ test("old reviewed alternatives cannot widen a feed after an unsupported release
     const run = (await prepareTv(s.context,job,s.fixture.services))!;
     const rules = [s.repo.jobExecutionGeneration(job.id),run.expected,run.snapshot.episodeIds,run.policy,undefined,[first.key]];
     const review = {reason:"Review"};
-    // Older feed reviews could research a backup outside their original batch.
+    // Even a saved ranking is subordinate to the request's feed scope.
     const alternatives = [{offer:outside,review}];
-    const group = rememberSelectedCopies(s.repo,scope,a.id,first,[],{...review,alternatives});
-    selectionCheckpoint(history(),[scope,a.id,rules]).save(0,first.key,{offer:group.selected,review,alternatives});
+    const checkpoint = selectionCheckpoint(history(),[scope,a.id,rules]);
+    s.repo.transaction(() => {
+      const plan = {v:1, acquisitionId:"tv:"+a.id, baseline:checkpoint.baseline, first:0, position:0,
+        attempts:[{offer:first,review},...alternatives], context:null};
+      const rankingId = s.repo.rankings.save(plan);
+      checkpoint.save(0,first.key,{offer:first,review,alternatives,rankingId},rankingId);
+    });
     history().record(new RejectedRelease("unsupported",first.key,first.infoHash ?? undefined),"next");
     s.reopen();
     expect(history().find(first.key)?.reason).toBe("unsupported");

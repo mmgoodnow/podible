@@ -14,7 +14,7 @@ import { refreshFeedOffer, refreshFeedOffers } from "../media/feed-offers";
 import { releaseOfferSchema, type ReleaseOffer } from "../media/release-offer";
 import type { ReleaseSearch } from "../media/offers";
 import { providerStep, waitForIndexers } from "./provider-step";
-import { readSelection, rememberSelectedCopies } from "../media/selected-copies";
+import { rememberSelectedCopies } from "../media/selected-copies";
 import { rankings } from "../media/ranking";
 import { selectionCheckpoint } from "./selection";
 import { ProviderFailure } from "../media/provider-failure";
@@ -76,11 +76,8 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
     return { ...saved.current, alternatives: saved.remaining, rankingId: id };
   }
   const load = (key:string,id:string|undefined,position:number) => {
-    if (id) return readRanking(key, id, position);
-    // Already-submitted choices from before the shared ranking record.
-    const group = readSelection(repo,scope,acquisitionId,key);
-    const old = z.object({alternatives:entry.array().max(searchPositions.length-1).optional()});
-    return { offer:group.selected, review:schema.parse(group.review), ...old.parse(group.review) };
+    if (!id) throw new Error("Missing saved release ranking");
+    return readRanking(key,id,position);
   };
   function save(position:number, offer:ReleaseOffer, review:T, copies:ReleaseOffer[] | "defer", alternatives:Alternative<T>[] = []) {
     const attempts = rankedChoices([{offer,review},...alternatives],
@@ -103,7 +100,7 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
       (input.kind === "fixed" ? input.offer.key === offer.key : input.offers.some(o => o.key === offer.key));
     // Older rankings can include researched backups from outside the feed.
     // A saved alternative must pass the same scope check as a fresh choice.
-    let saved = checkpoint.restoreChoice(position,load);
+    let saved: Alternative<T> | "skip" | undefined = checkpoint.restoreChoice(position,load);
     let commit: (() => void) | undefined;
     if (!saved && position > 0) {
       const previous = checkpoint.restoreChoice(position,load,true);
