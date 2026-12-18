@@ -63,11 +63,13 @@ for (const mode of ["poll", "shared"] as const) {
     expect(run.delays).toEqual([10_000, 10_000]);
   });
   test(`${mode}: storage errors retain the download`, async () => {
-    const run = simulate([{ complete: true, errorKind: "storage" }], []);
-    await expect(run.result).rejects.toThrow("storage error");
+    const run = simulate([{ complete:true,errorKind:"storage" },{ state:"inactive",errorKind:"storage" },
+      {bytesDone:10},{state:"seeding",complete:true,bytesDone:100}], []);
+    expect((await run.result).complete).toBe(true);
+    expect(run.delays).toEqual([60_000,60_000,10_000]);
   });
   test(`${mode}: outages defer recovery and allow reconnection before another stall`, async () => {
-    const run = simulate([{}, {}, {}, {}, { complete: true, bytesDone: 100 }], [false, false, true]);
+    const run = simulate([{}, {}, {}, {}, { state:"seeding",complete: true, bytesDone: 100 }], [false, false, true]);
     expect((await run.result).complete).toBe(true);
     expect(run.delays).toEqual([10_000, 60_000, 60_000, 10_000]);
   });
@@ -119,7 +121,7 @@ test("a storage error retries the client read rather than persisting a failed sn
   let reads = 0;
   const saved = new Map<string, unknown>();
   const execution: NonNullable<WorkerContext["execution"]> = {
-    key: "test", assertActive() {}, async sleep() { throw new Error("Unexpected sleep"); },
+    key: "test", assertActive() {}, async sleep(_,delay) { expect(delay).toBe(60_000); },
     async run<T>(name: string, work: () => T | Promise<T>) {
       if (!saved.has(name)) saved.set(name, await work());
       return saved.get(name) as T;
@@ -127,9 +129,8 @@ test("a storage error retries the client read rather than persisting a failed sn
   };
   const run = () => waitForTorrentCompletion({ execution }, "retry", {
     ref: base.ref, location: base.location,
-    observe: async () => ++reads === 1 ? { ...base, errorKind: "storage" } : { ...base, complete: true },
+    observe: async () => ++reads === 1 ? { ...base, errorKind: "storage" } : { ...base, state:"seeding",complete: true },
   });
-  await expect(run()).rejects.toThrow("storage error");
   expect((await run()).complete).toBe(true);
   expect(reads).toBe(2);
 });

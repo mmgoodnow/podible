@@ -3,7 +3,7 @@ import { readCanonicalDownload, sealCanonicalDownload } from "../media/canonical
 import { TorrentNotFoundError, type TorrentClient } from "../media/torrent-client";
 import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "../media/torrent-client";
 import { downloadComplete, scheduleObservation, type DownloadProgress, type SavedProgress } from "@podible/engine/observation";
-import { assertDownloadObservation, downloadPollDecision } from "../media/download-lifecycle";
+import { assertDownloadIdentity, downloadPollDecision } from "../media/download-lifecycle";
 import { assertWorkerActive, durableStep, type WorkerContext } from "./context";
 import { assertVideoStorage } from "../media/video-storage";
 import { currentEffects, effectPhaseReceipt } from "../runtime/execution-effects";
@@ -99,12 +99,12 @@ export async function waitForTorrentCompletion(ctx: Partial<Pick<WorkerContext,
     const seen = await watch.observe();
     assertWorkerActive(ctx);
     if (!seen) return { complete:false, seen };
-    assertDownloadObservation(seen, watch.ref, watch.location);
+    assertDownloadIdentity(seen, watch.ref, watch.location);
     watch.onObservation?.(seen);
     const complete = downloadComplete(seen) && (!watch.isComplete || watch.isComplete(seen));
     if (complete) {
       if (!watch.readyForInspection || await watch.readyForInspection()) return { complete, seen };
-    } else if (seen.seedOnly || seen.integrityError || (watch.canWait && !watch.canWait(seen))) {
+    } else if (seen.integrityError || (seen.errorKind !== "storage" && (seen.seedOnly || (watch.canWait && !watch.canWait(seen))))) {
       return { complete:false, seen };
     }
     const initial = !saved && watch.initialProgress?.(seen);
@@ -118,11 +118,11 @@ export async function waitForTorrentCompletion(ctx: Partial<Pick<WorkerContext,
     const {offline} = saved;
     const {remaining} = next;
     const start = seen.state === "inactive" ? watch.resume : seen.state === "checking" ? watch.resumeWhenStable : undefined;
-    if (start && !offline) await durableStep(ctx, `${name}:resume:${index}`, start);
+    if (start && !offline && !saved.storageBlocked) await durableStep(ctx, `${name}:resume:${index}`, start);
     // The writer's seal is local, so it won't trigger a daemon event.
     ctx.transferWait?.park(saved,next.delay);
     const interval = watch.pollMs ?? downloadPollDecision(seen, ctx.getSettings?.().polling.rtorrentMs ?? 5000).pollMs;
-    const delay = offline ? remaining : Math.min(interval, remaining);
+    const delay = offline || saved.storageBlocked ? remaining : Math.min(interval, remaining);
     if (execution) await execution.sleep(`${name}:wait:${index}`, delay);
     else await Bun.sleep(delay);
   }

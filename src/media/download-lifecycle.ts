@@ -8,9 +8,13 @@ export function matchesTorrent(snapshot: TorrentSnapshot, ref: TorrentRef, locat
     snapshot.location.rootId === location.rootId && snapshot.location.relativePath === location.relativePath;
 }
 
-export function assertDownloadObservation(snapshot: TorrentSnapshot, ref: TorrentRef, location: DownloadLocation) {
+export function assertDownloadIdentity(snapshot: TorrentSnapshot, ref: TorrentRef, location: DownloadLocation) {
   if (!matchesTorrent(snapshot, ref, location))
     throw new Error("Torrent observation changed identity or layout");
+}
+
+export function assertDownloadObservation(snapshot: TorrentSnapshot, ref: TorrentRef, location: DownloadLocation) {
+  assertDownloadIdentity(snapshot,ref,location);
   assertReadable(snapshot);
 }
 

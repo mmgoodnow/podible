@@ -7,13 +7,18 @@ import { withRegistrationLock } from "./torrent-use";
 import { retireRecord, type ClaimRemoval, type RemovalProof } from "@podible/engine/retirement";
 import type { FileRecord, ItemServices, Registration, Transfer } from "./item-family";
 
-export function ownedRegistration(registration: Registration, expected: Transfer, seedOnly: boolean) {
+export function observedRegistration(registration: Registration, expected: Transfer, seedOnly: boolean) {
   const actual = registration.transfer;
   if (registration.owned !== true || actual.id !== expected.id || actual.clientId !== expected.clientId ||
       actual.nativeId !== expected.nativeId) throw new Error("Unverified transfer ownership");
-  assertReadable(registration);
   if (registration.integrityError) throw new Error("Unverified registration files");
   if (registration.seedOnly !== seedOnly) throw new Error("Transfer mode changed");
+  return registration;
+}
+
+export function ownedRegistration(registration: Registration, expected: Transfer, seedOnly: boolean) {
+  observedRegistration(registration,expected,seedOnly);
+  assertReadable(registration);
   return registration;
 }
 

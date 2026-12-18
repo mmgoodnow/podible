@@ -4,7 +4,7 @@ import { readPartSnapshot, submitParts } from "@podible/engine/parts";
 import { beginRetirementPass } from "@podible/engine/retirement";
 import { exactCoverage } from "@podible/engine/activation";
 import { candidateRejection } from "@podible/engine/rules";
-import { ownedRegistration, retireRegistration, sameFiles } from "../media/transfer-controls";
+import { observedRegistration, ownedRegistration, retireRegistration, sameFiles } from "../media/transfer-controls";
 import { withRegistrationLock } from "../media/torrent-use";
 import { jobKey, type ItemJobs } from "../db/lifecycle/item-jobs";
 import type { Transition } from "../db/operations";
@@ -192,7 +192,7 @@ export const itemAcquisition: AcquisitionAdapter = {
         const saved = waits.subscribeGroup(transfers,state);
         const snapshot = await readPartSnapshot(parts,async () => parts.length === 1
           ? [await services.observe(choice.transfer)] : services.observeGroup(transfers),
-          (part,row) => ownedRegistration(row,part.transfer,seedOnly));
+          (part,row) => observedRegistration(row,part.transfer,seedOnly));
         assertActive();
         checkCurrent();
         const failure = blocked(choice);
@@ -203,15 +203,14 @@ export const itemAcquisition: AcquisitionAdapter = {
           return new RejectedRelease("missing-transfer",part.release.id,part.transfer.nativeId);
         }
         const rows = snapshot.filter(row => row !== null);
-        const pending = rows.flatMap((seen,index) => downloadComplete(seen) ? [] : [{seen,index,previous:saved[index]}]);
-        if (pending.length) {
-          const next = await scheduleObservation(pending,{online:ctx.downloadNetworkAvailable,assertActive});
+        if (!rows.every(downloadComplete)) {
+          const members = rows.map((seen,index) => ({seen,previous:saved[index]}));
+          const next = await scheduleObservation(members,{online:ctx.downloadNetworkAvailable,assertActive});
           if (next.stalled !== undefined) {
-            const part = parts[pending[next.stalled]!.index]!;
+            const part = parts[next.stalled]!;
             return new RejectedRelease("stalled",part.release.id,part.transfer.nativeId);
           }
-          pending.forEach(({index},i) => { saved[index] = next.saved[i]; });
-          return waits.parkGroup(saved,next.delay);
+          return waits.parkGroup(next.saved,next.delay);
         }
         if (seedOnly) {
           if (!sameFiles(rows[0]!.files,files)) throw new Error("Reuse requires the exact active files");

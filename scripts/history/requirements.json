@@ -281,13 +281,15 @@
     "id": "T03",
     "title": "Observe every transfer",
     "requirement": "Notice when a download finishes even if Podible missed the notification or restarted. Check where the files are, how much of each requested part arrived, when it last made progress and whether the client reported errors. Wait for checks and moves to finish. One active part must not hide another that’s stuck.",
-    "remaining": "Lose an event during a move and recover exact per-part progress after restart.",
+    "remaining": "",
     "checks": [
       "integration/album-lifecycle.test.ts#every part can wake the same writer during its first read, with no second snapshot",
       "integration/album-lifecycle.test.ts#progress on a sibling cannot hide a stalled part; restart and outage preserve the choice",
       "integration/album-lifecycle.test.ts#a complete but checking transfer waits; storage failure retains the choice"
     ],
-    "proof": []
+    "proof": [
+      "acceptance/observation.test.ts#a missed wake during a move survives storage pressure, verification and worker restarts"
+    ]
   },
   {
     "id": "T04",

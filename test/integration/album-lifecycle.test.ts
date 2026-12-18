@@ -598,7 +598,7 @@ test("every part can wake the same writer during its first read, with no second 
 test("progress on a sibling cannot hide a stalled part; restart and outage preserve the choice", async () => {
   using f = fixture();
   const {job} = await startMultipart(f,"waiting");
-  const app = f.restart();
+  let app = f.restart();
   const slow = f.records.get("transfer:part-2")!;
   const moving = f.records.get("transfer:part-1")!;
   moving.state = "downloading";
@@ -614,7 +614,12 @@ test("progress on a sibling cannot hide a stalled part; restart and outage prese
   expect(app.operation(job).status).toBe("waiting");
   f.state.online = true;
   await advance(20);
+  app = f.restart();
   await advance(29);
+  expect(JSON.parse(app.operation(job).state_json!).members).toMatchObject([
+    {nativeId:"part-1",saved:{progress:{lastBytes:29,progressedAt:start+29*60_000}}},
+    {nativeId:"part-2",saved:{progress:{lastBytes:0,progressedAt:start+20*60_000}}},
+  ]);
   expect(f.registrations).toEqual(parts);
   await advance(30);
   expect(f.registrations).toEqual([...parts,"replacement"]);
@@ -644,7 +649,13 @@ test("a complete but checking transfer waits; storage failure retains the choice
   expect(f.app.operation(job).status).toBe("waiting");
   row.state = "seeding";
   row.errorKind = "storage";
-  await expect(f.app.step(job)).rejects.toThrow("storage error");
+  for (let day=0; day<5; day++) {
+    row.observedAt = new Date(Date.parse(row.observedAt)+86_400_000).toISOString();
+    const restarted = f.restart();
+    await restarted.step(job);
+    expect(restarted.operation(job)).toMatchObject({status:"waiting",failures:0});
+    expect(f.registrations).toEqual(parts);
+  }
   expect(f.published.size).toBe(0);
   row.errorKind = null;
   await f.restart().run(job);

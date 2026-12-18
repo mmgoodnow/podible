@@ -89,7 +89,7 @@ export function groupObservation(repo:Store, claim:Claim, input:{
         const seen = snapshot[i+1];
         const complete = !!seen && downloadComplete(seen);
         const watched = previous.members[0]!;
-        const wait = seen && !complete && !watched.saved?.offline &&
+        const wait = seen && !complete && !watched.saved?.offline && !watched.saved?.storageBlocked &&
           passiveWait(seen,watched.saved?.progress ?? member.initialProgress?.(seen));
         if (!complete && !wait) {
           // A due action requires its own lease and a fresh read. Don't
