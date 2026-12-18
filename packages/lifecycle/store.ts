@@ -6,6 +6,7 @@ import { AttemptStore } from "./attempts";
 import { InventoryStore, provenFiles, reservedOrigins } from "./inventory";
 import { VersionStore } from "./versions";
 import { ReleaseStore } from "./releases";
+import { RegistrationJournal } from "./registration";
 import { assertEligible, hasDefects } from "./defects";
 export { assertEligible, blockedOffer, hasDefects, evidenceSchema, sourceSchema, stateKey } from "./defects";
 export { ReleaseStore };
@@ -171,14 +172,24 @@ export class LifecycleStore {
       new AttemptStore(this.db).start({ ...input, createdAt: at });
     });
   }
-  attach({ acquisitionId, release, transfer }: Attachment) {
-    this.transaction(at => {
+  // Reserve identities before dispatch, but never report an unconfirmed add as a consumer.
+  reserveSource({ acquisitionId, release, transfer }: Attachment) {
+    this.transaction(() => {
       this.open(acquisitionId);
-      const releases = new ReleaseStore(this.db);
-      releases.register(release);
+      new RegistrationJournal(this.db).assertWritable({clientId:transfer.clientId,infoHash:transfer.nativeId});
+      new ReleaseStore(this.db).register(release);
+      new InventoryStore(this.db).register(transfer);
+    });
+  }
+
+  attach(input: Attachment, phase: "active" | "settle-add" = "active") {
+    const { acquisitionId, release, transfer } = input;
+    this.transaction(at => {
+      if (phase === "active") this.reserveSource(input);
+      else if (!this.row("SELECT 1 FROM lifecycle_acquisitions WHERE id=? AND status='cancelled'",acquisitionId))
+        throw new Error("Expected cancelled registration");
       const inventory = new InventoryStore(this.db);
-      inventory.register(transfer);
-      releases.attach(acquisitionId,release.id);
+      new ReleaseStore(this.db).attach(acquisitionId,release.id);
       inventory.attach(acquisitionId,transfer.id,at);
       inventory.pair(acquisitionId,transfer.id,release.id);
     });

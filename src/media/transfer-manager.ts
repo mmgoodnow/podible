@@ -8,7 +8,8 @@ import type { ReuseSourceFile } from "./reuse-plan";
 import { TorrentNotFoundError, type DownloadLocation, type TorrentClient, type TorrentManifest, type TorrentRef } from "./torrent-client";
 import { matchesTorrent, downloadComplete } from "./download-lifecycle";
 import { torrentLocation, type TorrentRecord } from "./torrent-records-schema";
-import { beginDownloadAdd, checkDownloadAdmission, settleDownloadAdd, withRegistrationLock } from "./torrent-use";
+import { beginDownloadAdd, checkDownloadAdmission, settleDownloadAdd, withRegistrationLock, withTorrentUse } from "./torrent-use";
+import { manualEffectId, runEffectId } from "../runtime/execution-effects";
 
 type Client = Pick<TorrentClient, "id" | "ensureAdded">;
 
@@ -93,6 +94,14 @@ type Download = {
   currentMetainfo(): Uint8Array;
   assertActive(): void;
   checkStorage(): Promise<void>;
+  // Custody can be reserved before the first daemon call. The row alone
+  // then proves neither a live transfer nor permission to replace one.
+  reservation?: {
+    admission: string;
+    assertWritable(): void;
+    state(): "fresh" | "retry" | "join" | "reclaim";
+    validateTree(): Promise<void>;
+  };
   beforeAdd?(location: DownloadLocation): void;
   recordPick(ref: TorrentRef, location: DownloadLocation, downloadId: number): void;
   // An upgrade built from existing files must never silently become a full download.
@@ -162,16 +171,22 @@ export function registerLibraryDownload(
     await input.checkStorage();
     assertActive();
     // A retry is a read until the client proves the pinned add did not land.
-    const landed = pinned && await inspectPinnedDownload(input, pinned, input.metadata);
+    const reservation = input.reservation;
+    const state = reservation?.state();
+    const prior = pinned ?? (state === "reclaim" ? intent.location : undefined);
+    const landed = prior && await inspectPinnedDownload(input, prior, input.metadata);
+    if (state === "reclaim" && !landed) throw new TorrentNotFoundError();
     if (input.blocked()) return rejected(landed);
     // The saved intent may predate another request registering this same torrent.
     const existing = records.torrent(client.id, infoHash);
+    if (reservation && !existing) throw new Error("Missing reserved transfer");
     if (existing && existing.ownership_tag !== layout.owner) {
       if (requireReuse && !pinned) return { skipped: true } as const;
       throw new Error("Torrent ownership conflicts with another domain");
     }
     const location = existing ? torrentLocation(JSON.parse(existing.location_json)) : intent.location;
-    if (pinned && (location.rootId !== pinned.rootId || location.relativePath !== pinned.relativePath))
+    const expected = reservation ? intent.location : pinned;
+    if (expected && (location.rootId !== expected.rootId || location.relativePath !== expected.relativePath))
       throw new Error("Registration moved before reconciliation");
     const skipPromotion = () => {
       if (!pinned || landed === undefined) return { skipped: true } as const;
@@ -182,7 +197,7 @@ export function registerLibraryDownload(
     const sourceRoot = downloadDirectory(layout, location);
     // A different consumer can already own a paused transfer. Never use
     // ensureAdded as a read: some clients resume a duplicate on add.
-    if (existing && !pinned) {
+    if (existing && (reservation ? state === "join" : !pinned)) {
       if (await fs.realpath(sourceRoot) !== sourceRoot) throw new Error("Transfer directory changed");
       const ref = await inspectJoin(client,{clientId:client.id,nativeId:infoHash},location,
         layout.contentRoot,sourceRoot,input.metadata,assertActive);
@@ -198,10 +213,10 @@ export function registerLibraryDownload(
     }
 
     assertActive();
-    if (!pinned) await fs.mkdir(sourceRoot, { recursive: true });
+    if (!pinned && !reservation) await fs.mkdir(sourceRoot, { recursive: true });
     if (await fs.realpath(sourceRoot) !== sourceRoot)
       throw new Error("Download layout traverses a symlink");
-    const canonical = !existing && Boolean(intent.canonicalDownload);
+    const canonical = (!existing || !!reservation) && Boolean(intent.canonicalDownload);
     let prefill: ReadonlyMap<string, ReuseSourceFile> | undefined;
     if (requireReuse && !landed) {
       if (!canonical || !client.capabilities.pausedAdd || !client.capabilities.recheck)
@@ -210,8 +225,9 @@ export function registerLibraryDownload(
       if (!prefill?.size) return skipPromotion();
     }
     const { contentRoot } = layout;
-    if (!existing && !landed) {
-      const noSpace = await downloadCapacityProblem({ contentRoot, sourceRoot, canonical, files });
+    const capacity = () => downloadCapacityProblem({ contentRoot, sourceRoot, canonical, files });
+    if ((!existing || state === "fresh") && !landed) {
+      const noSpace = await capacity();
       if (noSpace) {
         if (!pinned || landed !== null) return { noSpace };
         reconcile(null, pinned);
@@ -224,24 +240,43 @@ export function registerLibraryDownload(
     const plan = await prepareCanonicalDownload({ contentRoot, sourceRoot, clientId: client.id, metainfo: input.metainfo,
       allowCreate: canonical && !landed, prefill, assertActive: requireReuse?.assertActive ?? assertActive });
     if (canonical && !plan) throw new Error("Missing canonical download reservation");
+    if (reservation) await reservation.validateTree();
     assertActive();
     if (requireReuse && !requireReuse.eligible()) return skipPromotion();
     if (input.blocked()) return rejected();
-    let acknowledge: () => void = () => settleDownloadAdd(store,identity,layout.owner,input.acquisitionId,location.relativePath,true);
-    const {ref} = await ensureRegistration({
-      identity:{clientId:client.id,nativeId:infoHash},assertActive,
-      prior:pinned ? landed! : "fresh",
-      add() {
-        acknowledge = store.transaction(() => {
-          assertActive();
-          input.beforeAdd?.(location);
-          return begin(location);
-        });
-        return registerTransfer(client, {mode:"download",infoHash,location,metainfo:input.currentMetainfo()});
-      },
-    });
-    settle(ref,location,acknowledge);
-    return { ref, location, existingId: existing?.id ?? null,
-      ...(pinned && { reconciliation: "bound" as const }) };
+    const pin = () => {
+      assertActive();
+      input.beforeAdd?.(location);
+    };
+    const submit = async (admitted?: () => void) => {
+      // A reservation retry must hold its own retirement admission during
+      // observation, independently of any other run's unresolved add.
+      const observed = state === "retry" ? await inspectPinnedDownload(input, location, input.metadata) : landed;
+      if (state === "retry" && observed === null) {
+        const noSpace = await capacity();
+        if (noSpace) return { noSpace };
+      }
+      let acknowledge = admitted ?? (() => settleDownloadAdd(store,identity,layout.owner,input.acquisitionId,location.relativePath,true));
+      const {ref} = await ensureRegistration({
+        identity:{clientId:client.id,nativeId:infoHash},assertActive,
+        prior:observed === undefined ? "fresh" : observed,
+        add() {
+          reservation?.assertWritable();
+          if (!admitted) acknowledge = store.transaction(() => {
+            pin();
+            return begin(location);
+          });
+          return registerTransfer(client, {mode:"download",infoHash,location,metainfo:input.currentMetainfo()});
+        },
+      });
+      if (reservation && !observed && await observePinnedDownload(client,ref,location,assertActive,files) === "absent")
+        throw new TorrentNotFoundError();
+      settle(ref,location,acknowledge);
+      return { ref, location, existingId: existing?.id ?? null,
+        ...(pinned && { reconciliation: "bound" as const }) };
+    };
+    if (!reservation) return submit();
+    const key = [reservation.admission,client.id,infoHash];
+    return withTorrentUse(store,identity,submit,runEffectId(key) ?? manualEffectId(key),pin);
   });
 }

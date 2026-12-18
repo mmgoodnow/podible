@@ -133,6 +133,7 @@ test.each(["fresh", "converted"] as const)("listeners share a disc through resta
   await expect(f.app.run(first.jobId!)).rejects.toThrow("Lost register response");
   expect(f.app.operation(first.jobId!)).toMatchObject({ stage: "register", failures: 1 });
   expect(f.records.size).toBe(1);
+  expect(f.app.db.query("SELECT transfer_id FROM lifecycle_acquisition_transfers").values()).toEqual([]);
   f.app.expectTracks(2, null);
 
   const app = f.restart();
@@ -142,6 +143,7 @@ test.each(["fresh", "converted"] as const)("listeners share a disc through resta
   configureDelivery(app.repo,listeners);
   await run(first.jobId!);
   expect(f.registrations).toEqual(["original"]);
+  expect(db.query("SELECT transfer_id FROM lifecycle_acquisition_transfers").values()).toEqual([[...f.records.keys()]]);
   const [original] = f.published.keys();
   expect(f.published.get(original!)).toEqual(itemIds.map(itemId => ({ itemId, files: [f.disc("original")] })));
   expectTracks(2, original!);
@@ -349,8 +351,9 @@ test.each(["inactive","replaced"] as const)("a complete but %s seed must not cou
   const {register,controlSeed} = f.services;
   const id = offer("mirror-a").transfer.id;
   f.services.register = async (...args) => {
-    await register(...args);
+    const ref = await register(...args);
     f.records.get(id)!.state = "inactive";
+    return ref;
   };
   f.services.controlSeed = async (row,action,guard) => {
     expect(action).toBe("start");
@@ -385,8 +388,9 @@ test.each(["before","during","unrelated"])("reuse checks the actual file source,
   if (phase === "during") {
     const register = f.services.register;
     f.services.register = async (...args) => {
-      await register(...args);
+      const ref = await register(...args);
       blockRelease(repo,"remaster");
+      return ref;
     };
   } else blockRelease(repo,phase === "before" ? "remaster" : "original");
   if (phase === "unrelated") {
@@ -414,7 +418,7 @@ test("withdrawal fences in-flight reuse and settlement waits for the registratio
   f.services.register = async (...args) => {
     entered.resolve();
     await release.promise;
-    await register(...args);
+    return register(...args);
   };
   const pending = step(job);
   await entered.promise;
@@ -488,8 +492,9 @@ async function startMultipart(f: ReturnType<typeof fixture>, second: "lost" | "w
     keys.add(intent.key);
     const isSecond = choice.transfer.nativeId === "part-2";
     f.state.interrupt = isSecond && second === "lost";
-    await register(choice, intent);
+    const ref = await register(choice, intent);
     if (isSecond) Object.assign(f.records.get(choice.transfer.id)!,{complete:false,state:"downloading"});
+    return ref;
   };
   const first = await f.app.command("first");
   const job = first.jobId!;
@@ -771,11 +776,17 @@ test("a lost multipart writer cannot use a missing sibling to start a replacemen
   app.expectTracks(1,null);
 });
 
-test("a changed writer slot stops multipart recovery before another client call", async () => {
+test.each(["lost","invented"])("a %s writer stops multipart recovery before another client call", async change => {
   using f = fixture();
   const { job } = await startMultipart(f, "lost");
   const app = f.restart();
-  expect(app.db.run("UPDATE lifecycle_choice_parts SET writer_job_id=NULL WHERE position=1").changes).toBe(1);
+  expect(app.db.query<{writer:number|null},[]>("SELECT writer_job_id AS writer FROM lifecycle_choice_parts ORDER BY position").all())
+    .toEqual([{writer:job},{writer:null}]);
+  const result = change === "lost"
+    ? app.db.run("UPDATE lifecycle_choice_parts SET writer_job_id=NULL WHERE position=0")
+    : app.db.run(`UPDATE lifecycle_choice_parts SET writer_job_id=?,role='inline',release_id=offer,
+        transfer_id='transfer:part-2' WHERE position=1`,[job]);
+  expect(result.changes).toBe(1);
   await expect(app.step(job)).rejects.toThrow("Incomplete ordered choice ownership");
   expect(f.observations).toEqual([]);
   expect(f.registrations).toEqual(parts);
@@ -1058,8 +1069,9 @@ test("withdrawal before selection or while waiting for progress cancels without 
   const next = await command("second");
   const register = f.services.register;
   f.services.register = async (choice,intent) => {
-    await register(choice,intent);
+    const ref = await register(choice,intent);
     f.records.get(choice.transfer.id)!.complete = false;
+    return ref;
   };
   await step(next.jobId!);
   expect(operation(next.jobId!)).toMatchObject({stage:"observe-transfer",status:"waiting"});

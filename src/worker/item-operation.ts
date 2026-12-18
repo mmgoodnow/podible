@@ -66,12 +66,17 @@ export const itemAcquisition: AcquisitionAdapter = {
       active();
       const scope = jobs.scope(command,"settle-add",family.position);
       const plan = restorePlan(ctx.repo,jobs,command,scope,claim,job.id);
-      return plan.attempts[plan.position]!.parts[plan.part ?? 0]!.transfer;
+      const index = plan.part ?? 0;
+      return {part:plan.attempts[plan.position]!.parts[index]!,index,ordered:plan.ordered};
     };
-    const transfer = validate();
+    const {transfer} = validate().part;
     return {
       identity:{clientId:transfer.clientId,infoHash:transfer.nativeId},validate,
-      bind:() => transfer.id,
+      bind:() => {
+        const {part,index,ordered} = validate();
+        jobs.confirmPart(command.id,part,index,ordered,"settle-add");
+        return transfer.id;
+      },
       async observe(commit) {
         const row = await services.observe(transfer);
         if (row !== null) ownedRegistration(row,transfer,command.action === "reuse");
@@ -151,15 +156,6 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
             role:"inline",read:() => repo.acquisitionParts.get(ordered.id),
             receipt:part => ({writer:ordered.writer,release:part.release.id,transfer:part.transfer.id}),
           },
-          before(_part,index) {
-            if (index === start) return; // Already pinned by select or the interrupted call.
-            repo.transaction(() => {
-              assertActive();
-              checkCurrent();
-              jobs.attachPart(acquisitionId,parts,index,plan.ordered);
-              repo.operations.checkpoint(claim,{...registration(),part:index},"register");
-            });
-          },
           async submit(part,index,assertCurrent) {
             const {clientId,nativeId} = part.transfer;
             return withRegistrationLock({clientId,infoHash:nativeId},async () => {
@@ -171,16 +167,27 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
               if (prior && seedOnly) registrationIdentity(prior,part.transfer,true);
               else if (prior) ownedRegistration(prior,part.transfer,false);
               const failure = blocked(choice);
-              if (failure) return new BlockedRegistration(parts[start]!,prior || index > start ? "bound" : "absent",failure,index);
+              const confirm = () => repo.transaction(() => {
+                assertCurrent();
+                jobs.confirmPart(acquisitionId,part,index,ordered);
+                if (index + 1 < parts.length) {
+                  jobs.reservePart(acquisitionId,parts,index+1,ordered);
+                  repo.operations.checkpoint(claim,{...registration(),part:index+1},"register");
+                }
+              });
+              if (failure) {
+                if (prior) confirm();
+                return new BlockedRegistration(parts[start]!,prior || index > start ? "bound" : "absent",failure,prior ? index : index-1);
+              }
               await ensureRegistration({
                 identity:part.transfer,assertActive,prior:prior?.transfer ?? null,
                 async add() {
                   const effect = index ? key + ":part:" + index : key;
-                  await services.register(part,seedOnly
+                  return services.register(part,seedOnly
                     ? {key:effect,mode:"seed-only",files} : {key:effect,mode:"download"});
-                  return part.transfer;
                 },
               });
+              confirm();
               return null;
             });
           },
@@ -312,8 +319,10 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
             throw new Error("Mismatched candidate rejection");
           // An interrupted add only owns a prefix. After registration the
           // whole group must still belong to us, even to reject one member.
-          if (plan.ordered) jobs.assertPartPrefix(acquisitionId,parts,
-            rejection instanceof BlockedRegistration ? rejection.through : parts.length - 1,plan.ordered);
+          if (plan.ordered) {
+            const through = rejection instanceof BlockedRegistration ? rejection.through : parts.length-1;
+            if (through >= 0) jobs.assertPartPrefix(acquisitionId,parts,through,plan.ordered);
+          }
           const choiceId = orderedChoice(job.id,plan.position).id;
           const committed = history.record(failed,action);
           const receipt = saveItemPlan(repo,acquisitionId,plan,{choiceId,part,reason:failed.reason,action:committed});
@@ -334,7 +343,7 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
           commit() {
             checkCurrent();
             if (parts.length > 1) plan.ordered = orderedChoice(job.id,plan.position);
-            jobs.attachPart(acquisitionId,parts,0,plan.ordered);
+            jobs.reservePart(acquisitionId,parts,0,plan.ordered);
             const receipt = saveItemPlan(repo,acquisitionId,plan);
             plan.rankingId = receipt.rankingId;
             repo.operations.checkpoint(claim,receipt,"register");

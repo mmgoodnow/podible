@@ -174,7 +174,7 @@ async function dispatchUntil(f: Host, services: Partial<WorkerContext>, done: ()
   if (!done()) throw Error(JSON.stringify(f.db.query("SELECT * FROM jobs").all()));
 }
 
-async function prepareUpgrade(f: Host, family: typeof journeys[number]["family"]) {
+async function prepareUpgrade(f: Host, family: typeof journeys[number]["family"], interruptPublication = true) {
   const { repo, settings } = f;
   const token = hashSessionToken(crypto.randomUUID());
   repo.identity.createSession(f.user.id, token, null, "browser");
@@ -274,7 +274,7 @@ async function prepareUpgrade(f: Host, family: typeof journeys[number]["family"]
         narration:"compatible", abridgement:"compatible", edition:"compatible" },
         improvement:"better", reason:"Same text with illustrations" };
       const services = { bookTorrentClient:new FakeBookTorrentClient(settings.libraryRoot,{ contents, completeAfterPolls:1 }),
-        modelProvider:model([selection,inspect,selection,better,inspect,inspect,better]).provider };
+        modelProvider:model([selection,inspect,selection,better,inspect,...(interruptPublication ? [inspect] : []),better]).provider };
       const enqueue = (index:number) => repo.createJob({ type:"acquire", bookId, payload:{ bookId,
         media:["ebook"], feedCandidateIds:releases[index]!.ids, considerUpgrade:index === 1 } }).id;
       const first = enqueue(0);
@@ -284,6 +284,75 @@ async function prepareUpgrade(f: Host, family: typeof journeys[number]["family"]
     }
   }
 }
+
+for (const { family } of journeys) test(family + ": resume a partial upgrade across restarts without replacing the transfer", async () => {
+  await using f = await pressure.fixture();
+  const upgrade = await prepareUpgrade(f, family, false);
+  const { job, nativeId, items, root, replacement } = upgrade;
+  const services: Partial<WorkerContext> = upgrade.services;
+  const before = inventory(f);
+  let bytes = 7;
+  const partial = (row: observation.TransferObservation) => ({
+    state:"downloading" as const, complete:false, downloadBytesPerSecond:1, bytesDone:bytes,
+    observedAt:new Date(Date.parse(row.observedAt) + bytes).toISOString(),
+  });
+  // Change only the external client's report. Registration, parking and
+  // resumption all run through the dispatcher, including after database reopen.
+  const client = services.bookTorrentClient ?? services.movieServices?.client ?? services.tvServices?.client;
+  const disc = services.itemServices;
+  if (client) {
+    const inspect = client.inspect.bind(client);
+    client.inspect = async ref => {
+      const row = await inspect(ref);
+      return bytes && ref.nativeId === nativeId && row.complete ? { ...row, ...partial(row) } : row;
+    };
+  } else if (disc) {
+    const observe = disc.observe.bind(disc);
+    disc.observe = async ref => {
+      const row = await observe(ref);
+      return bytes && ref.nativeId === nativeId && row?.complete ? { ...row, ...partial(row) } : row;
+    };
+  } else throw Error("Missing transfer client");
+  using add = client ? spyOn(client,"ensureAdded") : spyOn(disc!,"register");
+  using observe = spyOn(observation,"observeTransfers");
+  const progress = () => f.db.query<{ started:number; done:number }, [string]>(`
+    SELECT json_extract(m.value,'$.saved.progress.startedAt') started,
+           json_extract(m.value,'$.saved.progress.lastBytes') done
+    FROM operations o, json_each(o.state_json,'$.members') m
+    WHERE o.status='waiting' AND o.stage='observe-transfer' AND json_extract(m.value,'$.nativeId')=?`).get(nativeId);
+  const advance = () => dispatchUntil(f,services,() => progress()?.done === bytes);
+  await advance();
+  const first = progress()!;
+  expect(first.started).toBeInteger();
+  const pending = inventory(f);
+  expect(pending.files).toEqual(before.files);
+  expect(pending.transfers).toEqual([...before.transfers,[nativeId]]);
+  await f.reopen();
+  expect(progress()).toEqual(first);
+  observe.mockClear();
+  bytes = 14;
+  await advance();
+  expect(observe).toHaveBeenCalled();
+  await f.reopen();
+  expect(progress()).toEqual({ started:first.started, done:bytes });
+  expect(inventory(f)).toEqual(pending);
+  observe.mockClear();
+  bytes = 0;
+  await dispatchUntil(f,services,() => f.repo.getJobStatus(job) === "succeeded" &&
+    inventory(f).files.every(row => !before.files.some(old => old[1] === row[1])));
+  await f.reopen();
+  expect(progress()).toBeNull();
+  expect(observe).toHaveBeenCalled();
+  expect(add.mock.calls).toHaveLength(1);
+  const after = inventory(f);
+  expect(after.attempts).toEqual(pending.attempts);
+  expect(after.transfers).toEqual(pending.transfers);
+  expect(after.files.map(row => row[0])).toEqual([...items].sort());
+  for (const [item,,file] of after.files) {
+    const row = f.db.query<{path:string}, [string]>("SELECT path FROM lifecycle_files WHERE id=?").get(String(file))!;
+    expect(readFileSync(resolve(root,row.path))).toEqual(replacement[items.indexOf(String(item))]!);
+  }
+}, 15000);
 
 for (const { family } of journeys) test(family + ": keep the original through interrupted upgrade verification and promote only verified coverage", async () => {
   await using f = await pressure.fixture();

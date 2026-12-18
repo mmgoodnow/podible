@@ -173,20 +173,36 @@ export class ItemJobs {
       throw new Error("Mismatched selection checkpoint");
   }
 
-  attachPart(acquisitionId: string, parts: readonly Selection[], position: number, ordered?: OrderedChoice) {
+  reservePart(acquisitionId: string, parts: readonly Selection[], position: number, ordered?: OrderedChoice) {
     const {release,transfer} = parts[position]!;
     if (ordered && position === 0) this.jobs.acquisitionParts.start({
       id:ordered.id, owner:ordered.writer, offers:parts.map(part => part.release.id),
     });
-    this.store.attach({acquisitionId,release,transfer});
+    this.store.reserveSource({acquisitionId,release,transfer});
+  }
+
+  confirmPart(acquisitionId:string, {release,transfer}:Selection, position:number, ordered?:OrderedChoice, phase?:"settle-add") {
+    this.store.attach({acquisitionId,release,transfer},phase);
     if (ordered) this.jobs.acquisitionParts.bind({
       ...ordered, position, offer:release.id, release:release.id, transfer:transfer.id,
     });
   }
 
-  assertPartPrefix(id: string, parts: readonly Selection[], through: number, ordered?: OrderedChoice) {
+  assertPartPrefix(id: string, parts: readonly Selection[], through: number, ordered?: OrderedChoice, pending = false) {
     if (!Number.isSafeInteger(through) || through < 0 || through >= parts.length)
       throw new Error("Mismatched selection checkpoint");
+    if (pending) {
+      const {release,transfer} = parts[through]!;
+      if (!this.db.query(`SELECT 1 FROM lifecycle_transfers t, lifecycle_releases r
+        WHERE t.id=? AND t.client_id=? AND t.native_id=? AND r.id=? AND r.provider=? AND r.external_id=?`)
+        .get(transfer.id,transfer.clientId,transfer.nativeId,release.id,release.provider,release.externalId))
+        throw new Error("Mismatched selection checkpoint");
+      // Confirmation advances the cursor atomically except on the final part,
+      // where the next checkpoint is the download observation.
+      const confirmed = through === parts.length - 1 && this.db.query(`SELECT 1 FROM lifecycle_acquisition_transfers
+        WHERE acquisition_id=? AND transfer_id=?`).get(id,transfer.id);
+      if (!confirmed) through--;
+    }
     for (let index = 0; index <= through; index++) this.assertSelection(id,parts[index]!);
     const later = parts.slice(through + 1).map(part => part.transfer.id);
     if (later.length && this.db.query(`SELECT 1 FROM lifecycle_acquisition_transfers

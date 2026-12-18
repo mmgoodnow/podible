@@ -102,7 +102,7 @@ export function restorePlan(repo: BooksRepo, jobs: ItemJobs, command: ItemComman
     throw new Error("Mismatched selection checkpoint");
   if (!discovering) {
     const registering = claim.stage === "register" || claim.stage === "settle-add";
-    jobs.assertPartPrefix(command.id,parts,registering ? part ?? 0 : parts.length - 1,group);
+    jobs.assertPartPrefix(command.id,parts,registering ? part ?? 0 : parts.length - 1,group,registering);
   }
   return {history,baseline:context.baseline,attempts,position:firstAttempt,rankingId:id,part,ordered:group};
 }

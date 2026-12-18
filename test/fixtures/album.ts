@@ -65,6 +65,7 @@ export function albumClients(root: string) {
         state.interrupt = false;
         throw new Error("Lost register response");
       }
+      return transfer;
     },
     async controlSeed(seen,action,beforeSend) {
       const current = records.get(seen.transfer.id)!;

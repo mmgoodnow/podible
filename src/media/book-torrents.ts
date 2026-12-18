@@ -1,4 +1,3 @@
-import { ensureRegistration } from "@podible/engine/parts";
 import path from "node:path";
 import { isBookBundle } from "@podible/books/files";
 import { InventoryStore, provenConsumers } from "@podible/lifecycle/store";
@@ -11,14 +10,14 @@ import { dbSql, typedGet } from "../db/typed";
 import { bookReleaseRows } from "../db/lifecycle/book-attempts";
 import { initializeManagedContent } from "./library-view";
 import { resumeDownload } from "./transfer-controls";
-import { inspectJoin, observePinnedDownload, registerTransfer } from "./transfer-manager";
+import { observePinnedDownload, registerLibraryDownload } from "./transfer-manager";
 import type { AppSettings, MediaType } from "../app-types";
 import type { BooksRepo } from "../repo";
 import { inspectMetainfo } from "./metainfo";
 import { inspectDownloadMembers } from "./download-members";
 import { managedBookTransmission } from "./managed-transmission";
 import { bookContentRoot, prepareBookStorage } from "../library/book-storage";
-import { prepareCanonicalDownload, resolveDownloadFile, sealCanonicalDownload, finalizeCanonicalDownloadFile, readCanonicalDownload } from "./canonical-download";
+import { resolveDownloadFile, sealCanonicalDownload, finalizeCanonicalDownloadFile, readCanonicalDownload } from "./canonical-download";
 import { assertTorrentUseWritable, withDatabaseTorrentUse, withRegistrationLock } from "./torrent-use";
 import { TorrentRecordsRepo } from "./torrent-records";
 import { bindTransfer } from "../db/lifecycle/bindings";
@@ -431,7 +430,7 @@ type AddOptions = {
 };
 
 export async function registerBookDownload<T>(
-  repo: BookRepo,
+  repo: BookRepo & Pick<BooksRepo, "transaction" | "registrations" | "reuseTorrent">,
   settings: AppSettings,
   bookId: number,
   metainfo: Uint8Array,
@@ -474,91 +473,87 @@ export async function registerBookDownload<T>(
     });
   }
   const reserved = binding;
-  const register = async () => {
-    assertActive();
-    options.assertWanted?.();
-    const binding = repo.bookTorrents.get(metadata.infoHash);
-    if (!binding || binding.client_id !== reserved.client_id || binding.root_token !== reserved.root_token ||
-        binding.root_path !== reserved.root_path) throw new Error("Book torrent ownership changed");
+  const client = clientFor(reserved, options.bookTorrentClient);
+  const canonical = repo.bookTorrents.layout(reserved) === "canonical";
+  const libraryRoot = path.resolve(reserved.root_path, "../..");
+  const contentRoot = bookContentRoot(libraryRoot);
+  const location = locationFor(reserved);
+  const current = () => {
+    const row = repo.bookTorrents.get(metadata.infoHash);
+    if (!row || row.client_id !== reserved.client_id || row.root_token !== reserved.root_token ||
+        row.root_path !== reserved.root_path) throw new Error("Book torrent ownership changed");
+    return row;
+  };
+  let owner = reserved;
+  const shared = () => owner.releaseIds.some(id => id !== options.retainedReleaseId);
+  const validateConsumers = () => {
     const siblings = repo.bookReleases.forHash(metadata.infoHash);
     if (siblings.some(row => row.book_id !== bookId)) throw new Error("Book torrent belongs to another book");
     if (siblings.some(row => row.media_type !== media)) {
       if (!isBookBundle(metadata.files.map(file => path.extname(file.path).toLowerCase())))
         throw new Error("Infohash belongs to another book format");
-      if (siblings.length !== binding.releaseIds.length || siblings.some(row => !binding.releaseIds.includes(row.id)))
+      if (siblings.length !== owner.releaseIds.length || siblings.some(row => !owner.releaseIds.includes(row.id)))
         throw new Error("Cannot share a book transfer without an exact binding");
     }
-    const reclaim = binding.book_id !== bookId;
-    if (
-      reclaim &&
-      (binding.releaseIds.length !== 0 || repo.catalog.getBookRow(binding.book_id))
-    )
-      throw new Error(
-        `Torrent intent already belongs to book ${binding.book_id}`,
-      );
-    const client = clientFor(binding, options.bookTorrentClient);
-    const canonical = repo.bookTorrents.layout(binding) === "canonical";
-    if (options.retainedReleaseId !== undefined && !binding.releaseIds.includes(options.retainedReleaseId))
+    if (owner.book_id !== bookId && (owner.releaseIds.length || repo.catalog.getBookRow(owner.book_id)))
+      throw new Error(`Torrent intent already belongs to book ${owner.book_id}`);
+    if (options.retainedReleaseId !== undefined && !owner.releaseIds.includes(options.retainedReleaseId))
       throw new Error("Retained book registration changed ownership");
-    if (binding.releaseIds.some(id => id !== options.retainedReleaseId)) {
-      // The sibling already owns this transfer. Joining is observation-only:
-      // never re-add or resume a paused transfer to create another consumer.
-      const directory = await validateDirectory(binding);
-      await inspectJoin(client,refFor(binding),locationFor(binding),
-        bookContentRoot(path.resolve(binding.root_path,"../..")),directory,metadata,assertActive);
-      assertActive();
-      const fresh = repo.bookTorrents.get(metadata.infoHash);
-      if (!fresh || fresh.book_id !== bookId || fresh.client_id !== client.id ||
-          fresh.root_token !== binding.root_token || fresh.root_path !== binding.root_path ||
-          binding.releaseIds.some(id => !fresh.releaseIds.includes(id)))
-        throw new Error("Shared book registration changed during inspection");
-      return commit(fresh);
-    }
-    const directory = await validateDirectory(binding, !reclaim);
-    const originalLibraryRoot = path.resolve(binding.root_path, "../..");
-    const contentRoot = canonical
-      ? await prepareBookStorage(originalLibraryRoot) : bookContentRoot(originalLibraryRoot);
-    await prepareCanonicalDownload({ contentRoot, sourceRoot: directory, clientId: client.id, metainfo,
-      allowCreate: canonical, assertActive: options.assertActive });
-    await validateDownloadTree(directory, metadata, contentRoot);
-    assertActive();
-    if (reclaim) {
-      const snapshot = await client.inspect(refFor(binding));
-      validateSnapshot(binding, snapshot);
-      assertActive();
-      options.assertWanted?.();
-    }
-    const owner = reclaim ? repo.bookTorrents.reclaimOrphan(binding, bookId) : binding;
-    return repo.bookTorrents.use(owner, async () => {
-      // A binding proves ownership, not that the torrent still exists.
-      // Only an explicit not-found under this lock permits another add.
-      const seen = priorReservation
-        ? await observePinnedDownload(client,refFor(owner),locationFor(owner),assertActive,metadata.files) : "absent";
-      const {ref} = await ensureRegistration({
-        identity:refFor(owner),assertActive,
-        prior:seen !== "absent" ? refFor(owner) : priorReservation ? null : "fresh",
-        add() {
-          options.assertWanted?.();
-          return registerTransfer(client,{
-            mode:"download",infoHash:owner.info_hash,location:locationFor(owner),
-            metainfo:options.currentMetainfo?.() ?? metainfo,
-          });
-        },
-      });
-      const snapshot = seen === "absent" ? await client.inspect(ref) : seen;
-      validateSnapshot(owner, snapshot);
-      if (snapshot.seedOnly) throw new Error("Cannot resume a seed-only registration as a book download");
-      return () => commit(owner);
-    }, "book-add:" + media, () => {
-      options.assertWanted?.();
-      const fresh = repo.bookTorrents.get(metadata.infoHash);
-      if (!fresh || fresh.book_id !== bookId || fresh.client_id !== client.id ||
-          fresh.root_token !== owner.root_token || fresh.root_path !== owner.root_path)
-        throw new Error("Book registration changed before admission");
-      options.beforeAdd?.(fresh);
-    });
   };
-  return withRegistrationLock({clientId:reserved.client_id,infoHash:metadata.infoHash}, register);
+  const unchanged = () => {
+    const fresh = current();
+    if (fresh.book_id !== owner.book_id || fresh.releaseIds.length !== owner.releaseIds.length ||
+        owner.releaseIds.some(id => !fresh.releaseIds.includes(id)))
+      throw new Error("Shared book registration changed during inspection");
+    validateConsumers();
+    return fresh;
+  };
+  let result: T;
+  const receipt = await registerLibraryDownload(repo, {
+    client, metadata, metainfo, assertActive, acquisitionId: bookId, offerKey: options.offerKey ?? "",
+    currentMetainfo: options.currentMetainfo ?? (() => metainfo),
+    blocked: () => repo.releaseHealth.isOfferBlocked({key:options.offerKey ?? "",infoHash:metadata.infoHash}),
+    intent: { location, canonicalDownload: canonical },
+    layout: { rootId: location.rootId, downloadRoot: reserved.root_path, contentRoot, owner: "Podible Books" },
+    async checkStorage() {
+      options.assertWanted?.();
+      owner = current();
+      validateConsumers();
+      await validateDirectory(owner, !shared() && owner.book_id === bookId);
+      if (canonical && !shared()) await prepareBookStorage(libraryRoot);
+    },
+    reservation: {
+      admission: "book-add:" + media,
+      assertWritable() {
+        options.assertWanted?.();
+        unchanged();
+      },
+      state: () => shared() ? "join" : owner.book_id !== bookId ? "reclaim" : priorReservation ? "retry" : "fresh",
+      validateTree: () => validateDownloadTree(directoryFor(owner), metadata, contentRoot),
+    },
+    beforeAdd() {
+      options.assertWanted?.();
+      owner = unchanged();
+      if (owner.book_id !== bookId) owner = repo.bookTorrents.reclaimOrphan(owner, bookId);
+      options.beforeAdd?.(owner);
+    },
+    records: {
+      torrent: (clientId,nativeId) => repo.reuseTorrent({clientId,nativeId}),
+      bindDownload(id,ref) {
+        const row = repo.reuseTorrent(ref);
+        if (!row || row.ownership_tag !== "Podible Books" || unchanged().book_id !== id)
+          throw new Error("Missing book transfer");
+        return row.id;
+      },
+    },
+    recordPick() { result = commit(owner); },
+  });
+  if ("noSpace" in receipt) throw new Error(receipt.noSpace);
+  if (!("ref" in receipt)) {
+    assertActive();
+    throw new Error("Book registration rejected");
+  }
+  return result!;
 }
 
 function downloadBinding(repo:BookRepo, hash:string, releaseId?:number) {

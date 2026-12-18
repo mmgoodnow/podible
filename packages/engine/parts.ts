@@ -191,7 +191,7 @@ function registrationGuard({read,role}: RegistrationReader, size:number, index:n
   const expected = read();
   const assigned = expected && assignedParts(expected,role);
   if (!expected || expected.slots.length !== size || assigned == null ||
-      (role === "inline" ? assigned !== index + 1 : assigned < index)) throw new Error("Ordered choice changed");
+      (role === "inline" ? assigned !== index && assigned !== index + 1 : assigned < index)) throw new Error("Ordered choice changed");
   const verify = (current:Reservation|null, plan:Reservation) => {
     if (!current || current.owner !== plan.owner || current.version !== plan.version || current.slots.length !== size ||
         current.slots.some(({offer,writer,release,transfer,role},i) => {
@@ -244,7 +244,7 @@ export function resumeParts(choice:Reservation, evidence:readonly PartEvidence[]
   const inline = "through" in authority;
   const role = inline ? "inline" : "delegate";
   const assigned = assignedParts(choice,role);
-  if (!assigned) return;
+  if (assigned === undefined || (!assigned && !inline)) return;
   if (inline) {
     if (authority.writer !== choice.owner || authority.through !== assigned - 1) return;
   } else if (assigned < evidence.length && (!choice.owner || authority.releasedOwner !== choice.owner)) return;

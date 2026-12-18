@@ -53,7 +53,7 @@ export type ItemServices = {
   // independent reads as proof of a complete group. Throw if unsupported.
   observeGroup(transfers: readonly Transfer[]): Promise<readonly (Registration | null)[]>;
   register(selection: Selection, intent: { key: string; mode: "download" } |
-    { key: string; mode: "seed-only"; files: readonly FileRecord[] }): Promise<void>;
+    { key: string; mode: "seed-only"; files: readonly FileRecord[] }): Promise<Transfer>;
   // Compare the pinned client record immediately before a seed-only mutation.
   controlSeed(seen:Registration, action:"pause"|"start"|"reject-mismatch", beforeSend:(current:Registration)=>void):Promise<void>;
   // Idempotent per (version, item): a crash can hide both the acknowledgement
