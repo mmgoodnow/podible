@@ -12,7 +12,6 @@ import type { BooksRepo } from "../repo";
 import { rankSearchResults } from "./service";
 import type { TorznabResult } from "./torznab";
 import { getOrFetchCachedTorrentBytes } from "../media/torrent-cache";
-import { retainedRegistration } from "./book-releases";
 import { normalizeInfoHash } from "../media/torrent";
 import { type inspectMetainfo, METAINFO_INSPECTION_FAILED } from "../media/metainfo";
 import type { AppSettings, MediaType, ReleaseRow } from "../app-types";
@@ -410,7 +409,7 @@ async function confirmOnlyCandidate(
 }
 
 export function bookOfferHistory(releases: ReleaseRow[], media: MediaType, input: Parameters<typeof rejectedBookOffer>[0]) {
-  const current = releases.filter(release => release.media_type === media && !retainedRegistration(release));
+  const current = releases.filter(release => release.media_type === media && release.status !== "cancelled");
   return { hasHistory: current.length > 0, rejected: rejectedBookOffer(input, current.filter(r => r.status === "failed")) };
 }
 

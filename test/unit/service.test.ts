@@ -412,7 +412,7 @@ describe("snatch transport", () => {
     expect(await tick()).toBe(true);
     const stopped = group.results.find(part => repo.getJobStatus(part.jobId!) === "cancelled")!;
     const live = group.results.find(part => repo.getJobStatus(part.jobId!) === "queued")!;
-    expect(repo.bookReleases.get(stopped.release.id)?.status).toBe("failed");
+    expect(repo.bookReleases.get(stopped.release.id)).toMatchObject({status:"cancelled",error:null});
     expect(repo.bookReservations(book.id, [mediaType])!.map(row => row.job)).toEqual([live.jobId!]);
     return { stopped, live, reader };
   }

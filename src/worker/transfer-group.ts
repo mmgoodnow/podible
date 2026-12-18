@@ -12,12 +12,12 @@ import { savedSubscription, transferStage, transferSubscription, waitingForTrans
 
 type Member = {ref:TorrentRef;location:DownloadLocation};
 type Subscriber = Member & {
+  registrationId:number;
   current():boolean;
   initialProgress?(seen:TorrentSnapshot):DownloadProgress|undefined;
-  observed(complete:boolean):void;
   inspection:z.infer<ReturnType<typeof z.json>>;
 };
-type Store = Pick<BooksRepo,"operations"|"getJob"|"getJobExecution"|"transaction">;
+type Store = Pick<BooksRepo,"operations"|"getJob"|"getJobExecution"|"transaction"|"transfers">;
 
 // Keep per-transfer subscriptions (independent wakeups and deadlines), but
 // let any admitted writer read for the group. Only the original writer can
@@ -100,7 +100,7 @@ export function groupObservation(repo:Store, claim:Claim, input:{
         const applied = ops.shareObservation(claim,op,next.kind === "wait"
           ? waitingForTransfers(previous,next.saved,Date.now()+next.delay)
           : {to:"ready",stage:"inspect",state:member.inspection});
-        if (applied) member.observed(next.kind === "complete");
+        if (applied) repo.transfers.observe(member.registrationId,snapshot[i+1]!);
       }
     });
     if (!snapshot[0]) throw new TorrentNotFoundError();

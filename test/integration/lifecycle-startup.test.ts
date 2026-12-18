@@ -294,6 +294,25 @@ test("a checkpointed format is not reserved by its waiting sibling, even across 
   expect(next.getJob(search)?.status).toBe("cancelled");
 });
 
+test("upgrade distinguishes retained registrations from rejected releases", () => {
+  using db = openDatabase(":memory:");
+  const {repo,id} = readers(db);
+  const release = (digit:string, message:string) => {
+    const row = repo.bookReleases.create({bookId:id,mediaType:"audio",title:"Atlas",provider:"fixture",
+      infoHash:digit.repeat(40),url:"fixture"});
+    repo.bookReleases.setStatus(row.id,"failed",message);
+    return row.id;
+  };
+  const held = release("a","Registration retained without a download");
+  const rejected = release("b","Wrong edition");
+  db.exec("UPDATE lifecycle_installation SET revision=45");
+  initializeApplication(db);
+  expect(repo.bookReleases.get(held)).toMatchObject({status:"cancelled",error:null});
+  expect(repo.bookReleases.get(rejected)).toMatchObject({status:"failed",error:"Wrong edition"});
+  expect(db.query("SELECT status FROM lifecycle_acquisitions WHERE id=?").get("book:" + held))
+    .toEqual({status:"cancelled"});
+});
+
 test("transfer retries reserve a failed release and exclude a competing search retry", () => {
   using f = fixture();
   using db = openDatabase(f.file);

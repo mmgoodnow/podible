@@ -6,7 +6,6 @@ import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../../src/db";
-import { retainedRegistration } from "../../src/library/book-releases";
 import { adoptBookContent } from "../../src/library/book-storage";
 import * as service from "../../src/library/service";
 import { inspectMetainfo } from "../../src/media/metainfo";
@@ -108,7 +107,7 @@ async function interruptedAdd(outcome: string) {
         expect(repo.getJobStatus(other.jobId!)).toBe("queued");
         expect(repo.getJobStatus(parent)).toBe("cancelled");
         const settled = repo.bookReleases.byInfoHash(second)!;
-        expect(retainedRegistration(settled)).toBe(true);
+        expect(settled).toMatchObject({status:"cancelled",error:null});
         expect(bindings()).toEqual([settled.id]);
         expect(users()).toEqual([]);
         expect(submissions).toEqual([second, backup]);
@@ -266,7 +265,7 @@ async function interruptedAdd(outcome: string) {
           expect(ids).toEqual([]);
         } else {
           expect(release).not.toBeNull();
-          expect(retainedRegistration(release!)).toBe(true);
+          expect(release!).toMatchObject({status:"cancelled",error:null});
           expect(ids).toEqual([release!.id]);
           expect(repo.listReleaseDownloadJobs(release!.id)).toEqual([]);
         }

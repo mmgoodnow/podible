@@ -14,7 +14,6 @@ import type { IndexerSearchBatch, TorznabResult } from "./torznab";
 import type { AppSettings, JobRow, MediaType, ReleaseRow } from "../app-types";
 import { releaseOfferFromResult, type ReleaseOffer } from "../media/release-offer";
 import { inspectMetainfo } from "../media/metainfo";
-import { retainedRegistration } from "./book-releases";
 import { rememberSelectedCopies } from "../media/selected-copies";
 import { scheduleBookCopies } from "../media/reuse-dispatch";
 import { z } from "zod";
@@ -199,7 +198,7 @@ function bookPartWriter(repo: BooksRepo, release: ReleaseRow, job: JobRow, editi
   }
   if (current) return current;
   if (job.status === "succeeded") throw new Error("Missing committed part");
-  if (job.status === "cancelled" && retainedRegistration(release))
+  if (job.status === "cancelled" && release.status === "cancelled")
     return {id,state:"cancelled",retained:true,outstanding:false};
   if (holdsPart(repo,release,job))
     return {id,state:job.status === "failed" ? "failed" : "live",outstanding:true};
@@ -430,7 +429,7 @@ export async function runSnatch(
   const held = (release: ReleaseRow) => {
     if (release.book_id !== request.bookId) throw new Error(`Infohash already linked to book ${release.book_id}`);
     if (release.media_type !== request.mediaType) throw new Error("Infohash belongs to another book format");
-    if (!retainedRegistration(release)) return false;
+    if (release.status !== "cancelled") return false;
     if (!repo.bookTorrents.get(derivedHash)?.releaseIds.includes(release.id) ||
         repo.listReleaseDownloadJobs(release.id).some(job => job.status !== "cancelled"))
       throw new Error("Retained book registration changed ownership");
@@ -591,7 +590,7 @@ function returningEdition(repo: BooksRepo, request: SnatchGroupRequest, runtime:
     if (!release || !job) {
       // A withdrawal can settle an add without ever handing it to a child.
       // Only the original ordered selection can prove an unqueued suffix.
-      if (!id || (release ? !retainedRegistration(release) : !hash)) return;
+      if (!id || (release ? release.status !== "cancelled" : !hash)) return;
       evidence.push({offer});
       matched.push(release ?? { id: undefined, info_hash: hash! });
       continue;
@@ -643,7 +642,7 @@ async function verifyReturningParts(repo: BooksRepo, request: SnatchGroupRequest
     repo.releaseHealth.assertEligible(offer.key, release.info_hash);
     // No later part can have a checkpoint beyond an unresolved registration.
     const pinned = pending ? undefined : runtime.registration?.restore(index, offer);
-    if (pinned && (release.id === undefined || retainedRegistration(release))) pending = true;
+    if (pinned && (release.id === undefined || release.status === "cancelled")) pending = true;
     const bytes = pinned ?? (await getOrFetchCachedTorrentBytes(repo, part, { revalidate: true })).bytes;
     if (inspectMetainfo(bytes).infoHash !== release.info_hash) throw new Error("Returning book part changed identity");
     verified.push({ releaseId: release.id, bytes });

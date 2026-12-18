@@ -22,13 +22,7 @@ type CreateReleaseInput = {
 };
 
 const format = z.enum(["audio", "ebook"]);
-export const registrationOnly = "Registration retained without a download";
-
-// Retention is an ownership fact, not a quality verdict or a failed search.
-export function retainedRegistration(row: Pick<ReleaseRow,"status"|"error">) {
-  return row.status === "failed" && row.error === registrationOnly;
-}
-const state = z.enum(["snatched", "downloading", "downloaded", "imported", "failed"]);
+const state = z.enum(["snatched", "downloading", "downloaded", "imported", "failed", "cancelled"]);
 const id = (value: number) => {
   if (!Number.isSafeInteger(value) || value <= 0) throw new Error("Expected positive integer id");
   return value;
@@ -104,7 +98,8 @@ export class BookReleases {
       const previous = this.requireRelease(releaseId);
       const publication = (previous.status === "failed") !== (phase === "failed")
         ? bookPublicationGuard(this.db, previous.book_id, previous.media_type) : null;
-      attempts.progress(id(releaseId), phase, error ?? null, now);
+      if (previous.status === "cancelled" && phase === "snatched") attempts.reopen(releaseId,now);
+      else attempts.progress(id(releaseId), phase, error ?? null, now);
       if (publication) {
         new BookVersions(this.db).sourceChanged({ book_id: previous.book_id, kind: previous.media_type },
           releaseId, phase === "failed");

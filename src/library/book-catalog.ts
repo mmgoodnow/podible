@@ -14,7 +14,7 @@ import { sql } from "kysely";
 import { z } from "zod";
 import type { IdentityStore } from "../db/identity-store";
 import type { BookAssets } from "./book-assets";
-import { BookReleases, retainedRegistration } from "./book-releases";
+import { BookReleases } from "./book-releases";
 import { Database } from "bun:sqlite";
 import path from "node:path";
 import { nowIso } from "../db";
@@ -391,7 +391,7 @@ export class BookCatalog {
   }
 
   private toLibraryBook(row: BookRow): LibraryBook {
-    const releases = this.bookReleases.forBook(row.id).filter(release => !retainedRegistration(release));
+    const releases = this.bookReleases.forBook(row.id).filter(release => release.status !== "cancelled");
     const addedByUser = row.added_by_user_id ? this.identity.getUserById(row.added_by_user_id) : null;
 
     const audioStatuses = releases.filter((release) => release.media_type === "audio").map((release) => release.status);

@@ -11,7 +11,6 @@ import { readBookChoices, restoreBookRanking, saveBookRanking } from "./book-sel
 import { reviewedBooks } from "../media/book-ranking";
 import { rankingId } from "../media/ranking";
 import { requestedForJob } from "./book-demand";
-import { registrationOnly, retainedRegistration } from "../library/book-releases";
 import type { AcquisitionAdapter } from "./acquisition-operation";
 import { resume, RejectedRelease } from "@podible/engine/acquisition";
 import type { JobRow } from "../app-types";
@@ -220,16 +219,13 @@ function observeEdition({ctx,job,claim,active}:Parameters<AcquisitionAdapter["pr
       if (binding.client_id !== owner.binding.client_id || binding.root_token !== owner.binding.root_token ||
           binding.root_path !== owner.binding.root_path) return;
       return {
-        ...member,inspection:inspectionReceipt(part,binding),
+        ...member,registrationId:binding.registrationId,inspection:inspectionReceipt(part,binding),
         initialProgress: seen => initialDownloadProgress(writer,seen),
         current: () => repo.bookReleases.get(part.id)?.status === part.status &&
           !repo.assets.findAssetByProducer(writer.id) &&
           unchanged(part,member) &&
           !repo.releaseHealth.isOfferBlocked({key:"",infoHash:part.info_hash}) &&
           bookDownloadAction(repo,writer,part) === "keep",
-        observed(complete) {
-          if (complete || part.status === "snatched") repo.bookReleases.setStatus(part.id,complete ? "downloaded" : "downloading");
-        },
       };
     },
   });
@@ -289,10 +285,7 @@ async function bookTransferInputs(scope:Parameters<AcquisitionAdapter["prepare"]
           assertWorkerActive(ctx);
           current();
         })},
-        record(seen) {
-          if (!seen.complete && repo.bookReleases.get(release.id)?.status === "snatched")
-            repo.bookReleases.setStatus(release.id,"downloading");
-        },
+        record: seen => repo.transfers.observe(attachment.binding.registrationId,seen),
         stalled(seen) {
           if (!seen) throw new Error("Missing book download observation");
           return new RejectedRelease("stalled",source.key,hash,
@@ -301,11 +294,11 @@ async function bookTransferInputs(scope:Parameters<AcquisitionAdapter["prepare"]
         inspection:() => repo.transaction(() => {
           assertWorkerActive(ctx);
           current();
+          progress.save(pinned);
           const live = repo.bookReleases.get(release.id);
           if (!live || live.info_hash !== hash || live.status === "imported")
             throw new Error("Download changed before inspection");
-          progress.save(pinned);
-          return repo.bookReleases.setStatus(release.id,"downloaded");
+          return live;
         }),
       });
     },
@@ -341,9 +334,9 @@ export const bookWriter: AcquisitionAdapter = {
         const current = repo.bookReleases.get(release.id);
         const owned = saved.stage === "inspect" ? current?.status === "downloaded"
           : current?.status === "snatched" || current?.status === "downloading";
-        if (!current || current.info_hash !== release.info_hash || (!owned && !retainedRegistration(current)))
+        if (!current || current.info_hash !== release.info_hash || (!owned && current.status !== "cancelled"))
           throw new Error("Download ownership changed before withdrawal");
-        repo.bookReleases.setStatus(release.id,"failed",registrationOnly);
+        repo.bookReleases.setStatus(release.id,"cancelled");
         return { to:"cancelled" };
       };
     }};

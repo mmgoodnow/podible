@@ -99,6 +99,9 @@ Check the ledger against the diff and the independent review.
 | Test cleanup shortcut and settings-based test markers | The maintenance sweep releases test demand and respects seed time. The lifecycle database owns the receipt. | `cf75bb98` |
 | In-process polling for a missing source | The worker saves the recheck deadline before calling the client, then resumes without repeating the check. | `cf75bb98` |
 | Separate book download registration | Books and video share registration, capacity checks, storage preparation and client confirmation. Book reservations and the fourth-family client still differ. | `967eff3d` (partial) |
+| Settings-based admission and removal records, redundant binding index | Lifecycle journal with a unique binding constraint | `b244494e` |
+| Movie-only registration and transfer checkpoints in selection decisions | Shared worker checkpoint and atomic cancellation of a rejected subscription | `59ed0be0` |
+| Numeric torrent table plus trigger deleting the corresponding transfer | One transfer row contains registration, location, observation and authority. Only the issued ID counter survives deletion. | `5249d53c` |
 
 At `4e092b3`, all 22 architecture checks and all 51 behavior requirements
 passed together for the first time. The app still had 83,535 lines (+114).
@@ -156,6 +159,13 @@ progress through two restarts, continued access to the previous version and
 the contents of the replacement. A selected disc is no longer counted as
 attached until the client confirms it. The fourth family still supplies its
 own client interface, selection and publication wiring.
+
+At `5249d53c`, all 51 behavior and 22 architecture checks passed.
+Application code measured 83,141 lines, just 280 below baseline. The missing
+table and its delete trigger are progress on ownership, not a substantial
+reduction in size. The isolated upgrade from revision 38 to 45 compared
+registrations both ways, preserved the ID sequence and both TV references,
+reopened the worker, and restored the old database on the original image.
 
 ## Production evidence required after rollout
 

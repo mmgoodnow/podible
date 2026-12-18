@@ -903,7 +903,7 @@ for (const at of ["queued", "search", "add", "lost-reply", "manual-after-lost", 
       }
       if (at === "add" || at === "lost-reply" || at === "manual-after-lost") {
         const release = repo.bookReleases.byInfoHash(infoHash)!;
-        expect(release.status).toBe("failed");
+        expect(release.status).toBe("cancelled");
         expect(repo.bookTorrents.get(infoHash)?.releaseIds).toEqual([release.id]);
         expect(f.db.query("SELECT json_array_length(value_json,'$.users') FROM lifecycle_admissions").values()).toEqual([[0]]);
       }
@@ -1071,7 +1071,7 @@ for (const outcome of ["blocked", "changed-location", "manual-hold", "listing-re
       } else {
         expect(await tick()).toBe(true);
         const record = f.repo.bookReleases.byInfoHash(infoHash);
-        expect(record).toMatchObject({status:"failed",book_id:f.book.id});
+        expect(record).toMatchObject({status:"cancelled",book_id:f.book.id});
         expect(f.repo.bookTorrents.get(infoHash)?.releaseIds).toEqual([record!.id]);
         expect(protections()).toEqual([[0]]);
         expect(f.repo.getJobStatus(job.id)).toBe("succeeded");
@@ -1478,7 +1478,7 @@ test.each(["same", "reversed", "changed", "changed-later", "lost-add", "absent-a
       expect(f.repo.getJobStatus(parent.id)).toBe("cancelled");
       expect(f.repo.getJobStatus(survivor.id)).toBe("queued");
       const retained = f.repo.bookReleases.byInfoHash(second!)!;
-      expect(retained.status).toBe("failed");
+      expect(retained.status).toBe("cancelled");
       expect(f.repo.listReleaseDownloadJobs(retained.id)).toHaveLength(0);
 
       f.reopen();
@@ -1668,7 +1668,7 @@ test.each(["same", "reversed", "changed", "changed-later", "lost-add", "absent-a
       expect(f.repo.listJobsByType("acquire")[0]!.status).toBe("cancelled");
       expect(f.repo.listJobsByType("download")).toHaveLength(1);
       const retained = f.repo.bookReleases.byInfoHash(second!);
-      if (lost) expect(retained?.status).toBe("failed");
+      if (lost) expect(retained?.status).toBe("cancelled");
       else expect(retained).toBeNull();
     } else {
       await turn(second!);
@@ -1708,7 +1708,7 @@ test.each(["same", "reversed", "changed", "changed-later", "lost-add", "absent-a
       expect(client.adds).toEqual([first,second]);
       expect(f.repo.assets.listAssetsByManifestation(original.manifestation_id!).map(asset => asset.id)).toEqual([original.id]);
       expect(f.repo.assets.editions(f.book.id).ebook).toBeNull();
-      expect(f.repo.bookReleases.byInfoHash(second!)?.status).toBe("failed");
+      expect(f.repo.bookReleases.byInfoHash(second!)?.status).toBe("cancelled");
       return;
     }
     if (scenario.startsWith("changed")) {
@@ -1873,7 +1873,12 @@ for (const outcome of ["parent-first", "child-first", "interrupted-handoff", "wi
         expect(f.db.query("SELECT decision,successor_job_id FROM lifecycle_choice_recovery").all())
           .toEqual([{decision:null,successor_job_id:null}]);
         expect(f.repo.listJobsByType("acquire").map(job => job.id)).toEqual([parent]);
-        expect(f.repo.bookReleases.byInfoHash(first!.infoHash)?.status).toBe("downloading");
+        const downloading = f.repo.bookReleases.byInfoHash(first!.infoHash)!;
+        expect(downloading.status).toBe("downloading");
+        expect(f.db.query(`SELECT a.phase,t.observation_json ->> '$.ref.nativeId' AS hash
+          FROM lifecycle_acquisitions a JOIN lifecycle_acquisition_transfers x ON x.acquisition_id=a.id
+          JOIN lifecycle_transfers t ON t.id=x.transfer_id WHERE a.id=?`).get("book:" + downloading.id))
+          .toEqual({phase:"snatched",hash:first!.infoHash});
         expect(client.adds).toEqual([first!.infoHash,lost.infoHash]);
         const child = f.repo.listJobsByType("download")[0]!;
         f.db.run("UPDATE operations SET due_ms=0 WHERE id=?",[f.repo.getJobExecution(child.id)!.run_id]);
@@ -1905,7 +1910,7 @@ for (const outcome of ["parent-first", "child-first", "interrupted-handoff", "wi
       expect(await tick()).toBe(true);
       const reconciled = f.repo.bookReleases.byInfoHash(lost.infoHash)!;
       expect(f.repo.bookTorrents.get(lost.infoHash)?.releaseIds).toEqual([reconciled.id]);
-      expect(reconciled.status).toBe(parentFirst ? "snatched" : "failed");
+      expect(reconciled.status).toBe(parentFirst ? "snatched" : "cancelled");
       if (recovery) {
         f.db.run("UPDATE operations SET due_ms=0 WHERE id=?", [f.repo.getJobExecution(recovery.id)!.run_id]);
         expect(await tick()).toBe(true);
@@ -2129,7 +2134,7 @@ for (const scenario of [null, 0, 1, "multipart","multipart-only","imported-part"
         // Both rankings start at local index zero, but only slot one was blocked.
         expect(client.adds).toEqual(offers.map(offer => offer.infoHash));
         expect(client.resumes).not.toContain(offers[1]!.infoHash);
-        expect(f.repo.bookReleases.byInfoHash(offers[1]!.infoHash)?.status).toBe("failed");
+        expect(f.repo.bookReleases.byInfoHash(offers[1]!.infoHash)?.status).toBe("cancelled");
         expect(f.db.query(`SELECT reference ->> '$.position' FROM lifecycle_events
           WHERE event='candidate-selected' ORDER BY sequence`).values()).toEqual([[0],[1],[2]]);
         expect(f.chosen()).toBe(old.id);

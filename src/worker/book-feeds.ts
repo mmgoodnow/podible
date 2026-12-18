@@ -12,7 +12,6 @@ import {
 import type { TorznabResult } from "../library/torznab";
 import type { WorkerContext } from "./context";
 import { bookDemand } from "./book-demand";
-import { retainedRegistration } from "../library/book-releases";
 
 export type BookFeedContext = WorkerContext & {
   bookFeedMatcher?: BookFeedMatcher;
@@ -67,7 +66,7 @@ export async function matchBookFeed(ctx: BookFeedContext, job: JobRow): Promise<
       // A prior poll may have seen only some parts of this edition.
       const prior = ctx.repo.releaseInbox.consideredEntries(kind(target), bookId);
       const pool = new Set([...ids, ...prior.map(entry => entry.id)]);
-      const rejected = target.releases.filter(row => row.status === "failed" && !retainedRegistration(row));
+      const rejected = target.releases.filter(row => row.status === "failed");
       return {
         type: bookJobs.acquire, bookId,
         payload: {

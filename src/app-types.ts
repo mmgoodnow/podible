@@ -1,6 +1,6 @@
 export type MediaType = import("./media/formats").BookFormat;
 
-export type ReleaseStatus = "snatched" | "downloading" | "downloaded" | "imported" | "failed";
+export type ReleaseStatus = "snatched" | "downloading" | "downloaded" | "imported" | "failed" | "cancelled";
 
 export type JobType = (typeof import("./job-types").JOB_TYPES)[number];
 

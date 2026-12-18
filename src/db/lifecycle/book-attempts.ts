@@ -23,6 +23,8 @@ export function reviewProducer(db: Database, reviewId: number, assets: number[])
 
 type BookOffer = Selectable<DB["book_offers"]> & { provider: string; provider_guid: string | null };
 
+// Transfer and inspection progress belongs to the current writer. Never
+// resurrect an older writer when its replacement has been cancelled.
 export function bookReleaseRows(db: Database) {
   return dbSql.selectFrom("book_offers as o")
     .innerJoin("lifecycle_acquisitions as a", join => join.on("a.id", "=", sql<string>`'book:' || o.id`))
@@ -31,7 +33,14 @@ export function bookReleaseRows(db: Database) {
     .innerJoin("lifecycle_releases as source", join => join.onRef("source.id", "=", "x.release_id")
       .on(sql<boolean>`+source.id='book:' || o.id`))
     .selectAll("o").select(["source.provider", "source.external_id as provider_guid", "a.created_at as snatched_at",
-      "a.phase as status", "a.error", "a.updated_at"]).as("r");
+      sql<string>`CASE WHEN a.status='cancelled' THEN 'cancelled' WHEN a.phase IN ('snatched','downloading') THEN coalesce((
+        SELECT CASE WHEN op.status='cancelled' THEN NULL
+          WHEN op.stage='inspect' THEN 'downloaded'
+          WHEN op.stage='observe-transfer' AND json_type(op.state_json,'$.members[0].saved')='object'
+            THEN 'downloading' END
+        FROM jobs j JOIN job_executions e ON e.job_id=j.id JOIN operations op ON op.id=e.run_id
+        WHERE j.type='download' AND j.release_id=o.id AND j.acquisition_id=a.id
+        ORDER BY j.id DESC LIMIT 1),a.phase) ELSE a.phase END`.as("status"), "a.error", "a.updated_at"]).as("r");
 }
 
 // Retry reopens the attempt, but the failed source must stay hidden until
@@ -55,11 +64,18 @@ class BookAttempts {
     const releases = new ReleaseStore(this.db);
     releases.register({ id, provider, externalId: provider_guid });
     releases.attach(id, id);
+    if (phase === "cancelled") this.progress(row.id,"snatched",null,createdAt);
     this.progress(row.id, phase, null, createdAt);
     return row.id;
   }
 
+  reopen(id:number, at:string) {
+    this.store.reopen("book:" + id,at);
+    this.progress(id,"snatched",null,at);
+  }
+
   progress(id: number, phase: ReleaseStatus, error: string | null, updatedAt: string) {
+    if (phase === "cancelled") return this.store.finish("book:" + id,updatedAt,"cancelled");
     this.store.progress("book:" + id, { phase, error, updatedAt, finished: phase === "imported" || phase === "failed" });
   }
 }

@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { installCheckpoints, migrateCheckpoints } from "@podible/lifecycle/schema";
 import type { Database } from "bun:sqlite";
-import { InventoryStore, migrateDecisions } from "@podible/lifecycle/store";
+import { AttemptStore, InventoryStore, migrateDecisions } from "@podible/lifecycle/store";
 import { migrateEvictions } from "./evictions";
 import { installCatalogSuspensions } from "./catalog";
 import { installHandoffs } from "./job-links";
@@ -11,7 +11,7 @@ import { installTestDemands } from "@podible/lifecycle/test-demands";
 
 import { migrateRegistrationJournal } from "@podible/lifecycle/registration";
 
-export const revision = 45;
+export const revision = 46;
 
 export function migrateRegistrations(db: Database) {
   if (!db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='torrent_keys'").get()) return;
@@ -40,6 +40,7 @@ export function upgradeInventory(db: Database, prior: number) {
     migrateEvictions(db);
   }
   migrateRegistrations(db);
+  if (prior < 46) AttemptStore.migrateRetainedRegistrations(db);
   migrateMovieCheckpoints(db);
   if (prior < 40) {
     installCheckpoints(db);

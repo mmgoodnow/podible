@@ -197,7 +197,7 @@ export const releaseRowSchema = z.object({
   size_bytes: z.number().int().nullable(),
   url: z.string(),
   snatched_at: z.string(),
-  status: z.enum(["snatched", "downloading", "downloaded", "imported", "failed"]),
+  status: z.enum(["snatched", "downloading", "downloaded", "imported", "failed", "cancelled"]),
   error: z.string().nullable(),
   updated_at: z.string(),
 });
@@ -335,7 +335,7 @@ export const downloadRpcViewSchema = z.object({
   job_status: z.enum(["queued", "running", "succeeded", "failed", "cancelled"]),
   job_error: z.string().nullable(),
   release_id: z.number().int().positive().nullable(),
-  release_status: z.enum(["snatched", "downloading", "downloaded", "imported", "failed"]).nullable(),
+  release_status: z.enum(["snatched", "downloading", "downloaded", "imported", "failed", "cancelled"]).nullable(),
   release_error: z.string().nullable(),
   media_type: mediaSchema.nullable(),
   info_hash: z.string().nullable(),

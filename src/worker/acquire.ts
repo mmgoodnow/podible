@@ -10,7 +10,6 @@ import { rankedChoices, type CandidateHistory } from "@podible/engine/choices";
 import { bookRegistration, reconcileBookRegistration } from "./book-registration";
 import { bookDemand, requestedForJob } from "./book-demand";
 import { bookOfferHistory, selectSearchCandidates } from "../library/agents";
-import { retainedRegistration } from "../library/book-releases";
 import { dispatchSnatchGroup, rejectedSnatch, snatchPart } from "../library/service";
 import { currentBookQualityBaseline, bookAutomaticUpgradeAllowed, pendingBookReview, finalizeBookUpgrade, validateBookRepair } from "../library/quality-state";
 import { importedBookWriters } from "../library/book-parts";
@@ -233,7 +232,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
         const part = ctx.repo.bookReleases.get(releaseId);
         if (!part || part.book_id !== book.id || part.media_type !== media || part.info_hash !== cache.infoHash)
           throw new Error("Submitted book part changed ownership");
-        return part.status === "failed" && !retainedRegistration(part);
+        return part.status === "failed";
       });
       // An explicit selection supersedes even a first download. A pending
       // add still needs observation, but must not acquire another writer.

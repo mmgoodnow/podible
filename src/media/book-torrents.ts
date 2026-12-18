@@ -29,6 +29,7 @@ import type {
 } from "./torrent-client";
 
 export type BookTorrentBinding = {
+  registrationId: number;
   info_hash: string;
   book_id: number;
   releaseIds: number[];
@@ -42,7 +43,7 @@ export type BookTorrentBinding = {
 };
 
 const releaseIds = z.array(z.number().int().positive().safe());
-const bindingSelect = () => `SELECT t.native_id AS info_hash,b.book_id,b.release_ids,b.consumers_complete,
+const bindingSelect = () => `SELECT t.registration_id AS registrationId,t.native_id AS info_hash,b.book_id,b.release_ids,b.consumers_complete,
   t.backend,t.client_id,t.root_path,t.root_token,json_extract(t.location_json,'$.rootId') AS root_id,
   json_extract(t.location_json,'$.relativePath') AS relative_path,b.created_at
   FROM ${bookRegistrationSql()} b JOIN lifecycle_transfers t ON t.registration_id=b.torrent_id`;
@@ -140,9 +141,7 @@ export class BookTorrentsRepo {
     )
       throw new Error("Release does not match its book torrent intent");
 
-    const torrent = new TorrentRecordsRepo(this.db).get(binding.client_id, binding.info_hash);
-    if (!torrent) throw new Error("Missing book transfer");
-    bindTransfer(this.db, "book", releaseId, torrent.id);
+    bindTransfer(this.db, "book", releaseId, binding.registrationId);
     }).immediate();
   }
 
@@ -157,6 +156,7 @@ export class BookTorrentsRepo {
       if (binding) assertTorrentUseWritable(this.db, { clientId: binding.client_id, infoHash: binding.info_hash });
       if (
         !binding ||
+        binding.registrationId !== expected.registrationId ||
         binding.client_id !== expected.client_id ||
         binding.root_path !== expected.root_path ||
         binding.root_token !== expected.root_token ||
@@ -184,9 +184,7 @@ export class BookTorrentsRepo {
         )
       )
         throw new Error("Cannot reclaim a torrent for a missing book");
-      const transfer = new TorrentRecordsRepo(this.db).get(binding.client_id,binding.info_hash);
-      if (!transfer) throw new Error("Missing transfer during reclamation");
-      new InventoryStore(this.db).claimCustody("torrent:" + transfer.id, "book:" + bookId, "book:" + binding.book_id);
+      new InventoryStore(this.db).claimCustody("torrent:" + binding.registrationId, "book:" + bookId, "book:" + binding.book_id);
       return this.get(binding.info_hash)!;
     }).immediate();
   }

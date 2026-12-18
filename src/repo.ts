@@ -69,7 +69,8 @@ export class BooksRepo extends JobStore {
   }
   get crossSeed() { return new CrossSeedRepo(this.db, this.beforeWrite); }
   get releaseHealth() { return new ReleaseHealthRepo(this.db, this.beforeWrite); }
-  reuseTorrent(ref: TorrentRef) { return new TorrentRecordsRepo(this.db, this.beforeWrite).get(ref.clientId, ref.nativeId); }
+  get transfers() { return new TorrentRecordsRepo(this.db, this.beforeWrite); }
+  reuseTorrent(ref: TorrentRef) { return this.transfers.get(ref.clientId, ref.nativeId); }
   reserveReuseTorrent(ref: TorrentRef, location: DownloadLocation, offerKey: string, scope: CrossSeedScope, operationId: string) {
     return this.transaction(() => {
       const { rootId } = formatJobs[scope.media];

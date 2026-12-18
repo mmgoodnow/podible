@@ -244,6 +244,13 @@ export class AttemptStore {
     }).immediate();
   }
 
+  static migrateRetainedRegistrations(db: Database) {
+    if (!db.inTransaction) throw new Error("Retained registration migration requires a transaction");
+    db.exec(`UPDATE lifecycle_acquisitions SET status='cancelled',phase='snatched',error=NULL
+      WHERE status='finished' AND phase='failed' AND error='Registration retained without a download'
+        AND id GLOB 'book:*'`);
+  }
+
   progress(id: string, state: { phase: string; error: string | null; updatedAt: string; finished: boolean }) {
     const result = this.db.run(`UPDATE lifecycle_acquisitions SET phase=?,error=?,updated_at=?,status=?,finished_at=?
       WHERE id=? AND status!='cancelled'`, [state.phase,state.error,state.updatedAt,

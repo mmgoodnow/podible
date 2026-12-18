@@ -1,7 +1,6 @@
 import { partRegistration } from "@podible/engine/parts";
 import type { MediaType } from "../app-types";
 import type { BookRegistration } from "../library/service";
-import { registrationOnly } from "../library/book-releases";
 import { reconcileBookAdd } from "../media/book-torrents";
 import { reconcileRegistration, type RegistrationCheck } from "./settle-add";
 import { registrationReference, releaseOfferFromResult } from "../media/offers";
@@ -83,10 +82,9 @@ export function pendingBookRegistration(ctx:WorkerContext, bookId:number, media:
         throw new Error("Book registration already belongs to another item");
       const release = existing ?? repo.bookReleases.create({
         reason, bookId, mediaType:media, infoHash, provider:part.provider, providerGuid:part.guid,
-        title:part.title, sizeBytes:part.sizeBytes, url:part.url, status:"failed",
+        title:part.title, sizeBytes:part.sizeBytes, url:part.url, status:"cancelled",
       });
       repo.bookTorrents.attach(infoHash, release.id);
-      if (!existing) repo.bookReleases.setStatus(release.id, "failed", registrationOnly);
       return release.id;
     },
     acknowledge(id) {
