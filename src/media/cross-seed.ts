@@ -1,4 +1,4 @@
-import type { ObservationWait } from "@podible/engine/observation";
+import type { AcquisitionWaits } from "../worker/transfer-wait";
 import { retrieveRelease } from "./release-retrieval";
 import { ReuseStepFailure } from "./reuse-failure";
 import { MetainfoHold } from "./metainfo-client";
@@ -156,19 +156,17 @@ async function availableSources(repo:BooksRepo,settings:AppSettings,command:Cros
 const continuation = z.object({
   v: z.literal(1), config: z.string(), offer: z.string(), client: z.string(),
   attempted: z.boolean().optional(), holds: z.number().int().min(0).max(3).optional(),
-  layout: z.string().nullable(), poll: z.number().int().nonnegative(),
+  layout: z.string().nullable(),
 }).strict();
 type Cursor = z.infer<typeof continuation>;
-type Result = "done" | { to: "waiting"; stage: string; deadline: number; state: Cursor };
-
 export async function stepSeed(ctx: WorkerContext, job: JobRow, stage: string, state: unknown,
-  watch:(transfer:{id:string;clientId:string;nativeId:string},cursor:Cursor)=>ObservationWait): Promise<Result> {
+  waits: Pick<AcquisitionWaits,"deferProvider"|"deferRegistration"|"resumeGroup"|"group">) {
   const guard = ctx.assertOperationActive;
   if (!guard) throw new Error("Missing application ownership");
   const adapters = ctx.crossSeedAdapters ?? {};
   const resume = state === null ? undefined : continuation.parse(state);
   const watching = stage === "observe-transfer";
-  if (watching ? !resume?.layout : stage !== (!resume ? "plan" : !resume.layout ? "cooldown" : resume.poll ? "observe-seed" : "register"))
+  if (watching ? !resume?.layout : stage !== (resume?.layout ? "register" : "plan"))
     throw new Error("Invalid seed continuation");
   const { operationId } = z.object({ operationId: z.string().uuid() }).strict().parse(JSON.parse(job.payload_json ?? "{}"));
   const receipt = ctx.repo.crossSeed.receipt(operationId);
@@ -191,7 +189,7 @@ export async function stepSeed(ctx: WorkerContext, job: JobRow, stage: string, s
   const offer = crossSeedOffer(ctx.repo, command);
   const client = adapters.client?.(command.scope) ?? services?.client ?? await configuredClient(settings, command.scope);
   const cursor: Cursor = {
-    v: 1, config: expected, client: client.id, offer: reuseDigest([offer.key, receipt.commandHash]), layout: null, poll: 0,
+    v: 1, config: expected, client: client.id, offer: reuseDigest([offer.key, receipt.commandHash]), layout: null,
   };
   if (resume && (cursor.config !== resume.config || cursor.client !== resume.client || cursor.offer !== resume.offer))
     throw new Error("Seed configuration or offer changed");
@@ -202,8 +200,8 @@ export async function stepSeed(ctx: WorkerContext, job: JobRow, stage: string, s
     if (!ctx.repo.reuseTorrent(input.ref))
       ctx.repo.reserveReuseTorrent(input.ref,input.location,offer.key,command.scope,operationId);
   }
-  return executeSeed<Result>({
-    repo:ctx.repo,receipt,client,active,bind,unavailable:finish,watching:watching || !!resume?.poll,
+  return executeSeed<"done">({
+    repo:ctx.repo,receipt,client,active,bind,unavailable:finish,watching,
     validate(intent) {
       if (resume?.layout !== signatureOf(intent)) throw Error("Seed registration no longer matches its intent");
     },
@@ -219,13 +217,11 @@ export async function stepSeed(ctx: WorkerContext, job: JobRow, stage: string, s
       // A proxy hold caused by another candidate doesn't spend this one's retry.
       if (error instanceof MetainfoHold) {
         if (holds >= 3 || resume?.layout) throw error;
-        return { to: "waiting", deadline: Date.now() + error.retryAfterMs, stage: "cooldown",
-          state: { ...cursor, attempted, holds: holds + 1 } };
+        return waits.deferProvider(error.retryAfterMs,{ ...cursor, attempted, holds: holds + 1 });
       }
       if (!(error instanceof MetainfoHttpError) || error.status !== 429 || attempted)
         return ReuseStepFailure.fail("metainfo", error);
-      return { to: "waiting", deadline: Date.now() + error.retryAfterMs, stage: "cooldown",
-        state: { ...cursor, holds, attempted: true } };
+      return waits.deferProvider(error.retryAfterMs,{ ...cursor, holds, attempted: true });
     },
     refresh:bytes => ctx.repo.trackerAnnounces.currentMetainfo(crossSeedOffer(ctx.repo,command).provider,bytes),
     async storage() {
@@ -240,13 +236,14 @@ export async function stepSeed(ctx: WorkerContext, job: JobRow, stage: string, s
       const layout = signatureOf(intent);
       if (resume?.layout && resume.layout !== layout) throw new Error("Seed identity or layout changed before registration");
       if (!resume?.layout || wait > 0)
-        return {to:"waiting",stage:"register",deadline:Date.now()+Math.max(0,wait),state:{...cursor,layout}};
+        waits.deferRegistration(Math.max(0,wait),{...cursor,layout});
     },
     layout:saved => validateSeedLayout(ctx,saved),
-    observation:(saved,id) => ({
-      wait:watch({...saved.ref,id},{...cursor,layout:signatureOf(saved)}),
-      priorPoll:resume?.poll, delay:adapters.pollMs, limit:adapters.maxPolls,
-    }),
+    observation(saved,id) {
+      const group = [{...saved.ref,id}];
+      if (watching) waits.resumeGroup(group);
+      return {wait:waits.group(group,{...cursor,layout:signatureOf(saved)}),delay:adapters.pollMs,limit:adapters.maxPolls};
+    },
     finish(_,record) { record(); return "done"; },
   });
 }

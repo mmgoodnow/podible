@@ -97,11 +97,8 @@ const reuse: AcquisitionAdapter = {
     return { async load() {
       const watching = claim.stage === transferStage;
       const receipt = watching ? transferAttachment(claim) : JSON.parse(claim.state_json ?? "null");
-      const next = await stepSeed(ctx,job,claim.stage,receipt,(transfer,cursor) => {
-        if (watching) waits.resumeGroup([transfer]);
-        return waits.group([transfer],cursor);
-      });
-      return next === "done" ? null : {result: () => next};
+      await stepSeed(ctx,job,claim.stage,receipt,waits);
+      return null;
     }};
   },
 };

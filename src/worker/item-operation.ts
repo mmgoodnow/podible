@@ -461,7 +461,7 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
         return "done" as const;
       },
     };
-    if (![discoveryStage(command),"register",transferStage,"observe"].includes(claim.stage)) throw new Error("Unexpected item job stage");
+    if (![discoveryStage(command),"register",transferStage].includes(claim.stage)) throw new Error("Unexpected item job stage");
     const saved = pinned ? {
       key:pinned.release.id, infoHash:pinned.transfer.nativeId, position:plan.position,
       read(position:number) {
@@ -507,7 +507,7 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
       },
     },{
       registration:claim.stage === "register" ? saved : undefined,
-      transfer:claim.stage === transferStage || claim.stage === "observe" ? saved : undefined,
+      transfer:claim.stage === transferStage ? saved : undefined,
     },{
       groupKey:pinned ? currentParts()[0].release.id : undefined,
       rejection(rejection) {

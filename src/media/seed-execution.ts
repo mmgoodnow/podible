@@ -52,7 +52,7 @@ export async function executeSeed<R>(input:{
   bind(intent:Intent):void;
   layout(saved:OptimisticRegistration):Promise<unknown>;
   sourceBlocked(id:string,torrent?:string):boolean;
-  observation(saved:OptimisticRegistration, transferId:string):Pick<Observation,"wait"|"priorPoll"|"limit"|"delay">;
+  observation(saved:OptimisticRegistration, transferId:string):Pick<Observation,"wait"|"limit"|"delay">;
   finish(result:Outcome,record:()=>void):R;
 }):Promise<R> {
   const {repo,receipt,client,active} = input;

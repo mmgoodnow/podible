@@ -217,6 +217,7 @@ export async function acquisitionTurn<T>(ops: Pick<OperationStore,"checkpoint" |
       publicationWait: publicationWait(ops, claim, suspend),
       carry(value) { attachment = value; },
       deferRegistration(delay,state) {
+        if (delay === 0) return suspend({to:"ready",stage:"register",state});
         return suspend({to:"waiting",stage:"register",deadline:deadline(delay),state});
       },
       deferProvider(delay,state) {

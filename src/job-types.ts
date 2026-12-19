@@ -30,14 +30,14 @@ const video = { registration:true, resume:["wait-provider","attached","observe-t
 // Declaration order is the worker's initial round-robin order.
 export const jobPolicy = {
   item_lifecycle: job("machine", "discover", writers, "work",
-    { registration:true, resume: ["wait-provider","observe","observe-transfer","verify","verify-publication","retire"], completionEvents:true, refreshLibrary: true }),
+    { registration:true, resume: ["wait-provider","observe-transfer","verify","verify-publication","retire"], completionEvents:true, refreshLibrary: true }),
   movie_acquire: job("machine", "acquire", writers, "movie", video),
   tv_acquire: job("machine", "acquire", writers, "tv", video),
   acquire: job("machine", "select", writers, "book", { registration:true, resume: ["wait-provider","attached","observe-transfer","inspect"], activity: "acquisition", completionEvents:true, refreshLibrary:true }),
   import: job("machine", "import", writers, "release", { activity: "acquisition" }),
   torrent_reuse_backfill: job("machine", "inventory", 1, "none", { resume: ["providers"] }),
   torrent_reuse: job("machine", "plan", 2, "reuse", { registration:true,
-    resume: ["wait-provider", "cooldown", "observe", "observe-transfer", "observe-seed"], completionEvents:true, refreshLibrary: true }),
+    resume: ["wait-provider", "observe-transfer"], completionEvents:true, refreshLibrary: true }),
   chapter_analysis: job("machine", "identify", 2, "chapters", { resume: ["transcribe", "curate"] }),
   movie_reconcile: job("handler", "repair", 1, "none", { exclusive: true, periodic: ["movie-maintenance:"] }),
   tv_reconcile: job("handler", "repair", 1, "none", { exclusive: true, periodic: ["tv-maintenance:"] }),

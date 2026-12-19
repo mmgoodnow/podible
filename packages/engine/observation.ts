@@ -127,7 +127,6 @@ export const seedMismatch = {kind:"incompatible", reason:"Client reported a piec
 
 export async function admitSeed<T extends Observed>(port:{
   wait:ObservationWait;
-  priorPoll?:number;
   delay?:number;
   limit?:number;
   protect?():Promise<void>;
@@ -137,7 +136,7 @@ export async function admitSeed<T extends Observed>(port:{
   mismatch(seen:T):Promise<void>;
 }) {
   const [saved] = port.wait.subscribe();
-  const poll = saved?.seedPoll ?? port.priorPoll ?? 0;
+  const poll = saved?.seedPoll ?? 0;
   let seen:T;
   try {
     seen = await port.read();

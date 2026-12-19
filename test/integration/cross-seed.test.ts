@@ -144,12 +144,12 @@ test.each(["lost acknowledgement", "changed client", "cooldown", "hold then cool
     const expire = () => f.db.query("UPDATE operations SET due_ms=0 WHERE id=?").run(id);
     expect(await tick()).toBe(true);
     if (scenario === "hold then cooldown") {
-      expect(f.repo.operations.get(id)).toMatchObject({ stage: "cooldown", failures: 0, lease: null });
+      expect(f.repo.operations.get(id)).toMatchObject({ stage: "wait-provider", failures: 0, lease: null });
       expire();
       await tick();
     }
     if (scenario.endsWith("cooldown")) {
-      expect(f.repo.operations.get(id)?.stage).toBe("cooldown");
+      expect(f.repo.operations.get(id)?.stage).toBe("wait-provider");
       expect(await tick()).toBe(false);
       expire();
       expect(await tick()).toBe(true);
