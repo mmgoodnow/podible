@@ -426,21 +426,23 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
           transfer:{key:pin.key,position:pin.position,infoHash:pin.parts[0]!.hash,read:()=>progress.restore(pin)}
         } : {},{
           fixed:substitution === "fixed",
-          reject(r,action) {
+          rejection(r) {
             const current = progress.attachment;
-            if (!current) return rejected.record(r,action);
-            const failed = current.parts.find(part=>String(part.release)===r.key || (r.key===current.key && r.hash===part.hash));
-            if (failed) {
-              if (ctx.repo.assets.findAssetByProducer(job.id,failed.part)) throw Error("Part already imported");
-              ctx.repo.bookReleases.setStatus(failed.release,"failed",r.detail ?? r.reason);
-            }
-            progress.clear();
-            if (refreshed && r.reason === "stalled" && action === "next") {
-              const {partIds,...decision} = refreshed;
-              progress.save({decision,partIds,ranking:{rules,first:current.position+1,backup:false}});
-              replacement = progress.read();
-            }
-            return rejected.record(new RejectedRelease(r.reason,current.key,current.parts.length===1?r.hash:undefined,r.detail),action);
+            if (!current) return {offer:r};
+            const offer = new RejectedRelease(r.reason,current.key,current.parts.length===1?r.hash:undefined,r.detail);
+            return {offer,save(action) {
+              const failed = current.parts.find(part=>String(part.release)===r.key || (r.key===current.key && r.hash===part.hash));
+              if (failed) {
+                if (ctx.repo.assets.findAssetByProducer(job.id,failed.part)) throw Error("Part already imported");
+                ctx.repo.bookReleases.setStatus(failed.release,"failed",r.detail ?? r.reason);
+              }
+              progress.clear();
+              if (refreshed && r.reason === "stalled" && action === "next") {
+                const {partIds,...decision} = refreshed;
+                progress.save({decision,partIds,ranking:{rules,first:current.position+1,backup:false}});
+                replacement = progress.read();
+              }
+            }};
           },
         });
       };

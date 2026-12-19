@@ -322,9 +322,11 @@ export class CandidateHistory {
     this.latest = choice;
   }
 
-  record(offer: RejectedRelease, action: RecoveryAction, choice?:Choice) {
+  record(offer: RejectedRelease, action: RecoveryAction, save?: (action:RecoveryAction) => Choice | void) {
     const prior = this.keys.get(offer.key);
     if (prior) return prior.action;
+    // A replay cannot discard the saved ranking or stage a different search.
+    const choice = save?.(action) ?? undefined;
     if (choice && choice.key !== offer.key) throw new Error("Mismatched selection checkpoint");
     this.records?.reject(offer, action, choice);
     if (choice) this.latest = choice;

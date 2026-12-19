@@ -71,9 +71,7 @@ export function selectionCheckpoint(history: CandidateHistory, rules: unknown) {
     save(member:Member, approval?:unknown) {
       history.select(receipt(member,approval));
     },
-    reject(member:Member, offer:RejectedRelease, action:"next"|"stop") {
-      history.record(offer,action,receipt(member,null));
-    },
+    receipt,
     cursor(approval?:unknown) {
       return history.cursor(baseline,choice => receipt(choice,approval).cursor === choice.cursor);
     },
@@ -123,8 +121,8 @@ export function saveItemPlan(repo:BooksRepo, acquisitionId:string, plan:Plan, fa
   const {rankingId:id,member} = itemRankings.save(repo,acquisitionId,{baseline:checkpoint.baseline,offset:position,attempts,
     context:{baseline,choiceId:rejected ? undefined : plan.ordered?.id,rejection:rejected}});
   const binding = {position,...member,rankingId:id};
-  if (failure) checkpoint.reject({...binding,choiceId:failure.choiceId,part:failure.part},failure.offer,failure.action);
-  return {v:3,rankingId:id};
+  const choice = failure && checkpoint.receipt({...binding,choiceId:failure.choiceId,part:failure.part},null);
+  return {receipt:{v:3,rankingId:id},choice};
 }
 
 export function incumbents(scope: ItemScope) {

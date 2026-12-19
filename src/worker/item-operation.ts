@@ -402,7 +402,7 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
               checkCurrent();
               if (parts.length > 1) plan.ordered = orderedChoice(job.id,plan.position);
               jobs.reservePart(acquisitionId,parts,0,plan.ordered);
-              const receipt = saveItemPlan(repo,acquisitionId,plan);
+              const {receipt} = saveItemPlan(repo,acquisitionId,plan);
               plan.rankingId = receipt.rankingId;
               repo.operations.checkpoint(claim,receipt,"register");
               if (seedOnly) queueSelectedSeed(repo,job.id,acquisitionId,receipt.rankingId,parts[0].transfer.id,
@@ -424,23 +424,25 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
       transfer:claim.stage === transferStage || claim.stage === "observe" ? saved : undefined,
     },{
       groupKey:pinned ? currentParts()[0].release.id : undefined,
-      reject(rejection,action) {
+      rejection(rejection) {
         const failed = rejection instanceof BlockedRegistration ? rejection.failed : rejection;
-        const parts = currentParts();
-        const part = parts.findIndex(member => member.release.id === failed.key);
-        const member = parts[part];
-        if (!member || failed.hash !== undefined && failed.hash !== member.transfer.nativeId)
-          throw new Error("Mismatched candidate rejection");
-        // An interrupted add only owns a prefix. After registration the
-        // whole group must still belong to us, even to reject one member.
-        if (plan.ordered) {
-          const through = rejection instanceof BlockedRegistration ? rejection.through : parts.length-1;
-          if (through >= 0) jobs.assertPartPrefix(acquisitionId,parts,through,plan.ordered);
-        }
-        const choiceId = orderedChoice(job.id,plan.position).id;
-        const receipt = saveItemPlan(repo,acquisitionId,plan,{choiceId,part,offer:failed,action});
-        repo.operations.checkpoint(claim,receipt,discoveryStage(command));
-        return action;
+        return {offer:failed,save(action) {
+          const parts = currentParts();
+          const part = parts.findIndex(member => member.release.id === failed.key);
+          const member = parts[part];
+          if (!member || failed.hash !== undefined && failed.hash !== member.transfer.nativeId)
+            throw new Error("Mismatched candidate rejection");
+          // An interrupted add only owns a prefix. After registration the
+          // whole group must still belong to us, even to reject one member.
+          if (plan.ordered) {
+            const through = rejection instanceof BlockedRegistration ? rejection.through : parts.length-1;
+            if (through >= 0) jobs.assertPartPrefix(acquisitionId,parts,through,plan.ordered);
+          }
+          const choiceId = orderedChoice(job.id,plan.position).id;
+          const {receipt,choice} = saveItemPlan(repo,acquisitionId,plan,{choiceId,part,offer:failed,action});
+          repo.operations.checkpoint(claim,receipt,discoveryStage(command));
+          return choice;
+        }};
       },
     }), () => {
       if (!commit) throw new Error("Missing lifecycle transition");

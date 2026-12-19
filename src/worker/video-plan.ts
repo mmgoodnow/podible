@@ -67,12 +67,10 @@ function videoPlan<A,R,D,S,I,V>(run: MovieRun | TvRun, ports:Omit<MediaAdapter<A
       state.clear();
       state.progress.clearRegistration("acquire");
     },
-    reject(rejection,action) {
-      state.progress.clear("acquire");
-      const committed = history.record(rejection,action);
-      if (committed === "stop") state.stop?.();
-      return committed;
+    rejection(offer) {
+      return {offer,save:() => state.progress.clear("acquire")};
     },
+    stopped:state.stop,
   }));
 }
 

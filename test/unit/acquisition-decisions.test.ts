@@ -286,6 +286,13 @@ test("stalled packs probe distinct boundaries and split only still missing reque
   expect(history.splitAfterStall("splittable",[2, 3, 4, 5],new Set([1, 2, 4, 5]))?.groups).toEqual([[2, 4], [5]]);
 });
 
+test("replaying a rejected choice keeps its original decision and leaves the next search intact", () => {
+  const release = new RejectedRelease("stalled","manual","ABC");
+  const history = new CandidateHistory([{offer:release,action:"stop"}]);
+  expect(history.record(release,"next",() => { throw Error("Overwrote the saved choice"); })).toBe("stop");
+  expect(history.entries).toEqual([release]);
+});
+
 test("prior exclusions do not manufacture failures and only one independent split is allowed", () => {
   const history = new CandidateHistory([]);
   history.exclude(["prior"],["ABC"]);
