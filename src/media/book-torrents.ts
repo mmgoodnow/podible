@@ -17,7 +17,7 @@ import { inspectDownloadMembers } from "./download-members";
 import { managedBookTransmission } from "./managed-transmission";
 import { bookContentRoot, prepareBookStorage } from "../library/book-storage";
 import { resolveDownloadFile, sealCanonicalDownload, finalizeCanonicalDownloadFile, readCanonicalDownload } from "./canonical-download";
-import { assertTorrentUseWritable, withDatabaseTorrentUse, withRegistrationLock } from "./torrent-use";
+import { assertTorrentUseWritable, withRegistrationLock } from "./torrent-use";
 import { TorrentRecordsRepo } from "./torrent-records";
 import { bindTransfer } from "../db/lifecycle/bindings";
 import { downloadComplete, matchesTorrent } from "./download-lifecycle";
@@ -192,20 +192,6 @@ export class BookTorrentsRepo {
     }).immediate();
   }
 
-  use<T>(binding: BookTorrentBinding, prepare: () => Promise<() => T>, identity?: string, pin?: () => void, after?:(result:T)=>void) {
-    return withDatabaseTorrentUse(this.db, this.beforeWrite, { clientId: binding.client_id, infoHash: binding.info_hash },
-      async settle => {
-        const bind = await prepare();
-        // A restart sees either the pending admission or the complete
-        // binding and child job, never a committed job with a leaked token.
-        return this.db.transaction(() => {
-          const result = bind();
-          settle();
-          after?.(result);
-          return result;
-        }).immediate();
-      }, identity, pin);
-  }
 }
 
 export interface BookDownloadClient {
@@ -397,9 +383,9 @@ async function sealedBundle(binding: BookTorrentBinding, directory: string) {
 }
 
 // The caller holds the registration lock until the observation commits.
-export function reconcileBookAdd(repo: BookRepo, client: TorrentClient | undefined, bookId: number,
+export function bookAddObservation(repo: BookRepo, client: TorrentClient | undefined, bookId: number,
   intent: { infoHash:string; clientId:string; rootToken:string; rootPath:string; admissionFormat?:MediaType },
-  active: () => void, files: import("./torrent-client").TorrentManifest, after:(observed:TorrentRef|null)=>void) {
+  active: () => void, files: () => import("./torrent-client").TorrentManifest) {
   const current = () => {
     active();
     const row = repo.bookTorrents.get(intent.infoHash);
@@ -408,15 +394,15 @@ export function reconcileBookAdd(repo: BookRepo, client: TorrentClient | undefin
       throw new Error("Interrupted book registration changed ownership");
     return row;
   };
-  const binding = current();
-  return repo.bookTorrents.use(binding, async () => {
-    await validateDirectory(binding);
-    const seen = await observePinnedDownload(clientFor(binding,client),refFor(binding),locationFor(binding),active,files);
-    return () => {
-      current();
+  return {
+    validate:current,
+    async observe() {
+      const binding = current();
+      await validateDirectory(binding);
+      const seen = await observePinnedDownload(clientFor(binding,client),refFor(binding),locationFor(binding),active,files());
       return seen === "absent" ? null : refFor(binding);
-    };
-  }, intent.admissionFormat ? "book-add:" + intent.admissionFormat : "book-add", undefined, after);
+    },
+  };
 }
 
 type AddOptions = {

@@ -5,7 +5,6 @@ import { journalDigest } from "@podible/lifecycle/registration";
 import { requireCurrentInstallation } from "../../src/db/lifecycle/installation";
 import { BooksRepo } from "../../src/repo";
 import { TorrentRecordsRepo } from "../../src/media/torrent-records";
-import { admitTorrentUse } from "../../src/media/torrent-retirement-admission";
 import type { TorrentSnapshot } from "../../src/media/torrent-client";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 
@@ -120,7 +119,7 @@ test("retired tombstones and execution fencing protect every shared/domain bindi
   const f = fixture();
   try {
     const acq = screenAcquisitions(f.repo), ref = { clientId, infoHash: hash };
-    admitTorrentUse(f.repo,ref,randomUUID());
+    f.repo.transaction(() => f.repo.registrations.admit(ref,randomUUID()));
     const key = journalDigest([clientId,hash]);
     const admission = f.db.query<{ value_json: string }, [string]>("SELECT value_json FROM lifecycle_admissions WHERE key=?");
     const before = { ...JSON.parse(admission.get(key)!.value_json), users: [], retired: true };

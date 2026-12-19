@@ -158,6 +158,8 @@ for (const { family } of journeys) test(family + ": recover a stalled offer and 
   await expect(run()).rejects.toThrow("Lost alternate reply");
   expect(adds).toEqual([failed,alternate]);
   const holds = () => f.repo.registrations.state({clientId:client.id,infoHash:alternate}).users;
+  const revision = () => f.repo.registrations.state({clientId:client.id,infoHash:alternate}).useRevision;
+  const pendingRevision = revision();
   const pendingHold = holds();
   expect(pendingHold).toHaveLength(1);
   const pending = inventory(f);
@@ -173,6 +175,7 @@ for (const { family } of journeys) test(family + ": recover a stalled offer and 
   await run();
   await f.reopen();
   expect(holds()).toEqual([]);
+  expect(revision()).toBe(pendingRevision + 1);
   expect(adds).toEqual([failed,alternate]);
   expect(removal).not.toHaveBeenCalled();
   if (pause) expect(pause.mock.calls.map(([ref]) => ref.nativeId)).toEqual([failed]);
@@ -571,6 +574,9 @@ for (const { family } of journeys) test(family + ": cross-seed exact published f
   const latest = Math.max(...files.map(path => statSync(path).mtimeMs));
   await Bun.sleep(Math.max(0,Math.ceil(latest / 1000) * 1000 + 1000 - Date.now()));
   await expect(run()).rejects.toThrow("Lost seed reply");
+  const journal = () => f.repo.registrations.state({clientId:seed.client.id,infoHash:seed.infoHash});
+  const held = journal();
+  expect(held.users).toHaveLength(1);
   const intent = f.db.query(`SELECT p.operation_id,p.value_json->>'$.ref.nativeId',p.value_json->>'$.planId'
     FROM lifecycle_reuse_pending p JOIN lifecycle_reuse_operations o USING(operation_id)
     WHERE o.job_id=?`).values(seed.jobId);
@@ -588,6 +594,7 @@ for (const { family } of journeys) test(family + ": cross-seed exact published f
   else throw Error("Missing fixture metadata provider");
   await run();
   expect(refetches).toBe(0);
+  expect(journal()).toMatchObject({users:[],useRevision:held.useRevision + 1});
   expect(f.db.query(`SELECT p.operation_id,t.native_id,p.value_json->>'$.planId'
     FROM lifecycle_reuse_plans p JOIN lifecycle_reuse_operations o USING(operation_id)
     JOIN lifecycle_transfers t ON t.registration_id=o.value_json->>'$.outcome.torrentId'

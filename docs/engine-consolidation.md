@@ -148,6 +148,7 @@ Check the ledger against the diff and the independent review.
 | Separate recovery for an interrupted client add | One registration stage records an uncertain add before proceeding. | `6ed9b217` |
 | Family-specific withdrawal decisions | One policy decides which acquisitions to stop and which to keep for other requests. | `db354d0b` |
 | Separate book acquisition for each release in a multipart download | Each new source belongs to the actual acquisition. Reusing it for another version preserves the original file and transfer links. Existing standalone imports keep their identities. | `094dcbfe` |
+| Parallel seed-only planning and execution | All four families use the same file and layout checks, client registration and recovery. The old receipt reader remains necessary for existing seeds. | `e8818552` |
 
 At `8a9b0edf`, the unchanged matrix passed 214 checks covering 51
 requirements and 22 architectural checks. The deletion mostly affected

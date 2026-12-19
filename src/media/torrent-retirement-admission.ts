@@ -11,13 +11,6 @@ import type { RetirementBinding, RetirementConsumerSnapshot, TorrentRetirementFe
 export type TorrentRecordRef = { clientId: string; infoHash: string };
 type AdmissionRepo = Pick<BooksRepo, "transaction" | "registrations">;
 const refSchema = z.object({ clientId: z.string().regex(/^transmission:[a-f0-9-]{36}$/), infoHash: z.string().regex(/^[a-f0-9]{40}$/) }).strict();
-/** Producer admission survives ambiguous client effects, including a lost add acknowledgement. */
-export function admitTorrentUse(repo: AdmissionRepo, ref: TorrentRecordRef, operationId: string): string {
-  return repo.transaction(() => repo.registrations.admit(refSchema.parse(ref),operationId));
-}
-export function assertTorrentBindingWritable(repo: AdmissionRepo, ref: TorrentRecordRef, token?: string): void {
-  repo.registrations.assertWritable(refSchema.parse(ref),token);
-}
 export function idleTorrentUseRevision(repo: AdmissionRepo, ref: TorrentRecordRef): number | null {
   const review = repo.registrations.review(refSchema.parse(ref));
   return review.status === "idle" ? review.revision : null;
@@ -27,9 +20,6 @@ export function assertTorrentDatabaseWritable(db: Database, ref: TorrentRecordRe
 }
 export function assertTorrentAdmitted(db: Database, clientId: string, infoHash: string): void {
   assertTorrentDatabaseWritable(db, { clientId, infoHash });
-}
-export function finishTorrentUse(repo: AdmissionRepo, ref: TorrentRecordRef, token: string): void {
-  repo.transaction(() => repo.registrations.release(refSchema.parse(ref),token));
 }
 export function assertNoPendingTorrentRetirements(repo: AdmissionRepo): void {
   if (repo.registrations.pending().length) throw new Error("Torrent record retirement is unresolved; configuration changes are fenced");

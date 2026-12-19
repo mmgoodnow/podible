@@ -1,17 +1,18 @@
 import path from "node:path";
-import { settleObservedAdd } from "@podible/engine/parts";
 import type { JobRow } from "../app-types";
 import type { Claim } from "../db/operations";
 import { inspectPinnedDownload } from "../media/transfer-manager";
 import type { DownloadLocation, TorrentClient, TorrentRef } from "../media/torrent-client";
-import { settleDownloadAdd, withRegistrationLock } from "../media/torrent-use";
+import { downloadAddId, settleRegistration, withRegistrationLock } from "../media/torrent-use";
 import { assertVideoStorage } from "../media/video-storage";
 import type { BooksRepo } from "../repo";
 
 export type RegistrationCheck = {
   identity: { clientId:string; infoHash:string };
   validate(): void;
-  observe(commit:(seen:TorrentRef|null) => void): Promise<void>;
+  operationId:string;
+  requirePriorHold?:boolean;
+  observe(): Promise<TorrentRef|null>;
   bind(ref:TorrentRef): number | string;
   acknowledge?(binding:number|string|null):void;
 };
@@ -19,8 +20,7 @@ export type RegistrationCheck = {
 // A definite absence is a result; a timeout is not. Bind and acknowledge
 // under the same lease and lock even when the request was withdrawn.
 export function reconcileRegistration(repo: BooksRepo, check:RegistrationCheck, claim?:Claim) {
-  const {identity,validate,observe,bind,acknowledge} = check;
-  const intent = {clientId:identity.clientId,nativeId:identity.infoHash};
+  const {identity,validate,observe} = check;
   function guard() {
     validate();
     if (!claim) return;
@@ -31,21 +31,16 @@ export function reconcileRegistration(repo: BooksRepo, check:RegistrationCheck, 
   }
   return withRegistrationLock(identity,async () => {
     guard();
-    let committed = false;
-    await observe(ref => {
-      const settle = () => {
-        if (committed) throw new Error("Duplicate registration observation");
-        guard();
-        settleObservedAdd(intent,ref,bind,result => acknowledge?.(result.kind === "bound" ? result.binding : null));
-        committed = true;
-      };
-      if (!claim) return repo.transaction(settle);
-      repo.operations.advance(claim,() => {
-        settle();
-        return { to:"cancelled" };
-      });
+    const ref = await observe();
+    const settle = () => {
+      guard();
+      settleRegistration(repo,identity,ref,{requirePriorHold:true,...check});
+    };
+    if (!claim) repo.transaction(settle);
+    else repo.operations.advance(claim,() => {
+      settle();
+      return { to:"cancelled" };
     });
-    if (!committed) throw new Error("Missing registration observation");
     return "parked" as const;
   });
 }
@@ -75,14 +70,13 @@ export function withdrawnRegistration(repo: BooksRepo, job: JobRow, active: () =
       throw new Error("Interrupted registration does not match the withdrawn acquisition");
     input.validate(attempt.target_id);
   }
-  const observe: RegistrationCheck["observe"] = async commit => {
+  const observe: RegistrationCheck["observe"] = async () => {
     const { metadata } = repo.registrationCache.pinned(cache,offer.provider);
     await assertVideoStorage(repo,layout.contentRoot);
-    const ref = await inspectPinnedDownload({ layout, client, records, assertActive: guard },location,metadata);
-    commit(ref);
+    return inspectPinnedDownload({ layout, client, records, assertActive: guard },location,metadata);
   };
   return {identity,validate:guard,observe,
     bind:seen => records.bindDownload(acquisitionId,seen,location,offer.key),
-    acknowledge:binding => settleDownloadAdd(repo,identity,owner,acquisitionId,location.relativePath,binding !== null),
+    operationId:downloadAddId(identity,owner,acquisitionId,location.relativePath),
   };
 }

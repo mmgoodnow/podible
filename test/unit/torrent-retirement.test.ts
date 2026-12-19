@@ -6,10 +6,9 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { retirementFixture, retirementFixtureClient, retirementFixtureHash, retirementFixtureSecret } from "../fixtures/torrent-retirement";
 import { TorrentRetirement } from "../../src/media/torrent-retirement";
-import { admitTorrentUse, assertTorrentDatabaseWritable, assertNoPendingTorrentRetirements, createOrphanRetirementFence, finishTorrentUse } from "../../src/media/torrent-retirement-admission";
+import { assertTorrentDatabaseWritable, assertNoPendingTorrentRetirements, createOrphanRetirementFence } from "../../src/media/torrent-retirement-admission";
 import { allTrackerRetirementEvidence, qualifiedRetirementEvidence, readRetirementEvidence, recordRetirementEvidence, retirementDigest } from "../../src/media/torrent-retirement-evidence";
 import { daemonRemovalProof, privateRetirementDaemon } from "../../src/media/torrent-retirement-transmission";
-import { withTorrentUse } from "../../src/media/torrent-use";
 import { testWorker } from "../fixtures/native-worker";
 import { createTorrentRetirementRouter } from "../../src/rpc/torrent-retirement-router";
 import { executeMethod } from "../../src/rpc/framework";
@@ -38,9 +37,9 @@ test("an item removal and a producer cannot both own a client registration acros
     lifecycle.withdraw("request",1);
     const store = new RetirementStore(s.db);
     const authorize = () => ({registration:"a".repeat(64),trackers:"b".repeat(64),seedSeconds:30*86400,announcedAt:[100]});
-    const token = admitTorrentUse(s.repo,s.ref,randomUUID());
+    const token = s.repo.transaction(() => s.repo.registrations.admit(s.ref,randomUUID()));
     expect(store.removal("album",transfer,"op").plan(authorize())).toBeNull();
-    finishTorrentUse(s.repo,s.ref,token);
+    s.repo.transaction(() => s.repo.registrations.release(s.ref,token));
     const turn = store.removal("album",transfer,"op");
     const planned = turn.plan(authorize());
     expect(planned?.phase).toBe("planned");
@@ -48,12 +47,12 @@ test("an item removal and a producer cannot both own a client registration acros
     using reopened = openDatabase(s.db.filename);
     const repo = new BooksRepo(reopened);
     expect(() => assertNoPendingTorrentRetirements(repo)).toThrow("unresolved");
-    expect(() => admitTorrentUse(repo,s.ref,randomUUID())).toThrow("retiring");
+    expect(() => repo.transaction(() => repo.registrations.admit(s.ref,randomUUID()))).toThrow("retiring");
     expect(() => assertTorrentDatabaseWritable(reopened,s.ref)).toThrow("retiring");
     const resumed = new RetirementStore(reopened).removal("album",transfer,"op");
     resumed.advance(resumed.prior!,"retired","absent");
     expect(() => assertNoPendingTorrentRetirements(s.repo)).not.toThrow();
-    expect(() => admitTorrentUse(s.repo,s.ref,randomUUID())).toThrow("retired");
+    expect(() => s.repo.transaction(() => s.repo.registrations.admit(s.ref,randomUUID()))).toThrow("retired");
   } finally { await s.close(); }
 });
 
@@ -200,7 +199,7 @@ test("default orphan fence retires only the daemon record, with durable intent b
     expect(s.removeCount()).toBe(1); expect(await fs.readFile(s.retainedFile, "utf8")).toBe("seed data must survive");
     expect(s.repo.bookTorrents.get(retirementFixtureHash)).not.toBeNull();
     expect(readRetirementEvidence(s.repo, s.binding.key)?.samples).toHaveLength(3);
-    expect(() => admitTorrentUse(s.repo, s.ref, randomUUID())).toThrow("retired");
+    expect(() => s.repo.transaction(() => s.repo.registrations.admit(s.ref,randomUUID()))).toThrow("retired");
     expect(() => assertTorrentDatabaseWritable(s.db, s.ref)).toThrow("retired");
     expect(() => assertNoPendingTorrentRetirements(s.repo)).not.toThrow();
     const reads = s.readCount();
@@ -263,10 +262,10 @@ test("orphan checks reject attached books, admitted async producers, source-file
     await expect(s.service.execute(s.ctx, s.job, { ...s.locator, operationId: randomUUID() })).rejects.toThrow("global maintenance");
     s.ctx.activeLocks!.add("*");
     const ref = { clientId: retirementFixtureClient, infoHash: retirementFixtureHash };
-    const token = admitTorrentUse(s.repo, ref, randomUUID());
+    const token = s.repo.transaction(() => s.repo.registrations.admit(ref,randomUUID()));
     expect(s.service.preview().items[0]!.eligible).toBe(false);
     await expect(s.service.execute(s.ctx, s.job, { ...s.locator, operationId: randomUUID() })).rejects.toThrow("consumer inventory");
-    finishTorrentUse(s.repo, ref, token);
+    s.repo.transaction(() => s.repo.registrations.release(ref,token));
     expect(s.service.preview().items[0]!.eligible).toBe(true);
     const book = s.repo.catalog.createBook({ title: "Current owner", author: "Fixture" });
     s.db.query("UPDATE lifecycle_transfer_custody SET work_id='book:'||? WHERE work_id GLOB 'book:*'").run(book.id);
@@ -275,13 +274,13 @@ test("orphan checks reject attached books, admitted async producers, source-file
   } finally { await s.close(); }
 });
 
-test("durable claim excludes the real producer wrapper and settings writer; safe pre-dispatch abort releases only the claim", async () => {
+test("durable claim blocks producer admission and settings writes; safe pre-dispatch abort releases only the claim", async () => {
   const s = await retirementFixture();
   try {
     const operationId = randomUUID();
     const service = new TorrentRetirement(s.repo, { ...s.adapters, afterCheckpoint: async stage => {
       if (stage !== "intent-committed") return;
-      await expect(withTorrentUse(s.repo, s.ref, async () => { throw new Error("Producer must never enter I/O"); })).rejects.toThrow("retiring");
+      expect(() => s.repo.transaction(() => s.repo.registrations.admit(s.ref,randomUUID()))).toThrow("retiring");
       expect(() => s.repo.updateSettings(s.repo.getSettings())).toThrow("retirement");
       throw new Error("Crash before dispatch");
     } });
@@ -373,7 +372,8 @@ test("a planned-only daemon restart safely aborts the claim; an uncertain dispat
       if (phase === "planned") {
         expect(await s.service.execute(s.ctx, s.job, { ...s.locator, operationId })).toMatchObject({ status: "aborted" });
         expect(() => assertTorrentDatabaseWritable(s.db, s.ref)).not.toThrow();
-        const token = admitTorrentUse(s.repo, s.ref, randomUUID()); finishTorrentUse(s.repo, s.ref, token);
+        const token = s.repo.transaction(() => s.repo.registrations.admit(s.ref,randomUUID()));
+        s.repo.transaction(() => s.repo.registrations.release(s.ref,token));
         expect(s.removeCount()).toBe(0);
       } else {
         await expect(s.service.execute(s.ctx, s.job, { ...s.locator, operationId })).rejects.toThrow("session/record changed");

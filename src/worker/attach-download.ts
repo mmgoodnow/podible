@@ -5,7 +5,7 @@ import { ReconciledRejection, RejectedRelease } from "@podible/engine/acquisitio
 import { downloadDirectory, registerLibraryDownload } from "../media/transfer-manager";
 import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "../media/torrent-client";
 import type { DownloadClaim } from "../media/transfer-controls";
-import { checkDownloadAdmission, withRegistrationLock } from "../media/torrent-use";
+import { withRegistrationLock } from "../media/torrent-use";
 
 type Registration = import("../media/transfer-manager").Download;
 type Attachment = Omit<Registration, "intent" | "records" | "blocked"> & {
@@ -76,7 +76,7 @@ export async function joinDownload(repo: BooksRepo, input: {
     return repo.transaction(() => {
       assertActive();
       if (!input.eligible()) return null;
-      checkDownloadAdmission(repo,identity);
+      repo.registrations.assertWritable(identity);
       repo.releaseHealth.assertEligible(offerKey,ref.nativeId);
       assertDownloadBinding({...input,owner:layout.owner,infoHash:ref.nativeId});
       if (records.bindDownload(acquisitionId,ref,location,offerKey) !== downloadId)

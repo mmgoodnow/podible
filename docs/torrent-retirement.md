@@ -37,34 +37,18 @@ not deleted. Never infer a removable record from a title, label or elapsed time.
 
 `createOrphanRetirementFence(repo, {globalMaintenanceHeld})` is the concrete default
 fence, not a caller-supplied eligibility boolean. Read-only `inspect` does not
-require a held global lane; `claim` and `assert` do. The dispatcher must give
-`torrent_stewardship_collect` the existing global `*` resource lane. The retirement
-hook is invoked **outside** the completed collection step, then each
-`retirement:execute` callback acquires its own global lane through Reflow. Checking
-`activeLocks` between steps would incorrectly disable the hook.
+require a held global lane; `claim` and `assert` do. Check that lane at the point of mutation.
 
-Parent producer integration must remain installed:
+Before sending a torrent to the client, Podible records a hold against the
+client, torrent hash and operation. Retirement waits for all holds to clear.
+A timeout leaves the original hold in place. On restart Podible inspects the
+client without creating another hold. A confirmed matching torrent is bound
+to its consumer; a confirmed absence permits a retry or cancellation. In both
+cases the decision and release of that operation's hold commit together.
+Another operation's success cannot release it, and holds never expire by age.
 
-- Before async daemon use, acquire `admitTorrentUse(repo, {clientId, infoHash},
-  operationId)`. The parent `withTorrentUse` / `withDatabaseTorrentUse` wrappers
-  hold this durable token across `ensureAdded` and binding commit. Success-only
-  `finishTorrentUse` releases it; ambiguous failures retain it for reconciliation.
-- Book reserve, attach and orphan reclaim, and movie/TV bindDownload call
-  `assertTorrentBindingWritable` or the raw DB guard
-  `assertTorrentDatabaseWritable(db, ref)` in their binding-write transaction.
-  `assertTorrentAdmitted(db, clientId, hash)` is the equivalent scalar helper.
-- Settings mutation calls `assertNoPendingTorrentRetirements(repo)` inside its
-  write transaction. Relevant private-engine identity mutations must honor the
-  same claim boundary. These guards perform no network I/O.
-
-The producer wrappers allocate a unique durable admission for **each invocation**,
-even when concurrent calls or retries have the same logical operation label.
-One success releases only its own admission, never another live call's token.
-Failed or ambiguous invocations retain their admission across successful retries;
-a later success alone does not prove that an earlier call has stopped or settled.
-This deliberately blocks orphan retirement until residual ambiguous admissions
-are explicitly reconciled. There is no automatic residual-token cleanup, TTL,
-or inference of safety from a matching operation label in this slice.
+Binding writes check for pending retirement in their write transaction.
+Settings changes also check for unresolved removals before changing identity.
 
 An orphan has no current book, attached release, or release referencing its hash;
 or, for screen media, no movie/TV acquisition-download binding. Asset-file source,

@@ -84,7 +84,7 @@ export const itemAcquisition: AcquisitionAdapter = {
     const {transfer} = selection;
     const identity = {clientId:transfer.clientId,infoHash:transfer.nativeId};
     return {
-      identity,validate,
+      identity,validate,operationId:command.id,requirePriorHold:false,
       acknowledge(binding) {
         if (command.action === "reuse") {
           const seeds = ctx.repo.crossSeed;
@@ -94,17 +94,16 @@ export const itemAcquisition: AcquisitionAdapter = {
           else if (pending) seeds.recordOptimistic(operationId,pending);
           else if (!seeds.optimisticRegistration(operationId)) throw Error("Missing seed intent");
         }
-        ctx.repo.registrations.settleAdd(identity,command.id,false);
       },
       bind:() => {
         const {part,index,ordered} = validate();
         jobs.confirmPart(command.id,part,index,ordered,"settle-add");
         return transfer.id;
       },
-      async observe(commit) {
+      async observe() {
         const row = await inspectIfPresent(services.client,transfer);
         if (row !== null) ownedRegistration(row,transfer,command.action === "reuse");
-        commit(row?.ref ?? null);
+        return row?.ref ?? null;
       },
     };
   },

@@ -1,5 +1,5 @@
 import { promises as fs } from "node:fs";
-import { ensureRegistration, settleObservedAdd } from "@podible/engine/parts";
+import { ensureRegistration } from "@podible/engine/parts";
 import path from "node:path";
 import { prepareCanonicalDownload, inspectCanonicalDownload } from "./canonical-download";
 import { downloadCapacityProblem } from "./download-capacity";
@@ -8,8 +8,8 @@ import type { ReuseSourceFile } from "./reuse-plan";
 import { inspectIfPresent, TorrentNotFoundError, type DownloadLocation, type TorrentClient, type TorrentManifest, type TorrentRef } from "./torrent-client";
 import { matchesTorrent, downloadComplete } from "./download-lifecycle";
 import { torrentLocation, type TorrentRecord } from "./torrent-records-schema";
-import { downloadAddId, checkDownloadAdmission, withRegistrationLock } from "./torrent-use";
-import { effectCheckpoint, manualEffectId, runEffectId } from "../runtime/execution-effects";
+import { downloadAddId, type AdmissionStore, reservedAddId, settleRegistration, withRegistrationLock } from "./torrent-use";
+import { effectCheckpoint } from "../runtime/execution-effects";
 
 type Client = Pick<TorrentClient, "id" | "ensureAdded">;
 
@@ -137,8 +137,6 @@ export async function inspectPinnedDownload(
   return seen === "absent" ? null : ref;
 }
 
-type AdmissionStore = Parameters<typeof checkDownloadAdmission>[0];
-
 // Pin and protect the same operation before dispatch or an uncertain retry.
 // A lost reply keeps that hold. Binding and release commit together.
 function holdRegistration(store:AdmissionStore, key:{clientId:string;infoHash:string}, operationId:string, pin?:()=>void) {
@@ -153,7 +151,6 @@ function holdRegistration(store:AdmissionStore, key:{clientId:string;infoHash:st
 export async function commitRegistration(store:AdmissionStore, input:Omit<Parameters<typeof ensureRegistration>[0],"add"> & {
   operationId:string;
   pin?():void;
-  token?:string;
   requirePriorHold?:boolean;
   client:Client;
   mode:"download"|"seed-only";
@@ -164,23 +161,19 @@ export async function commitRegistration(store:AdmissionStore, input:Omit<Parame
 }) {
   const key = {clientId:input.identity.clientId,infoHash:input.identity.nativeId};
   if (input.client.id !== key.clientId) throw Error("Registration client changed");
-  let token = input.token;
+  let token: string | undefined;
   const {ref} = await ensureRegistration({...input, add() {
     const metainfo = input.metainfo();
     if (inspectMetainfo(metainfo).infoHash !== key.infoHash)
       throw new Error("Torrent metadata changed identity before registration");
-    if (token) store.registrations.assertWritable(key,token);
-    else token = holdRegistration(store,key,input.operationId,input.pin);
+    token = holdRegistration(store,key,input.operationId,input.pin);
     // Never let a client-owned record mutate the location we verify against.
     return input.client.ensureAdded({location:{...input.location},metainfo,...(input.mode==="seed-only" && {seedOnly:true})});
   }});
   if (input.verify) await input.verify(ref);
-  store.transaction(() => {
-    input.assertActive();
-    input.bind(ref);
-    effectCheckpoint();
-    if (token) store.registrations.release(key,token);
-    else store.registrations.settleAdd(key,input.operationId,!!input.requirePriorHold);
+  settleRegistration(store,key,ref,{
+    operationId:input.operationId,token,requirePriorHold:input.requirePriorHold,
+    bind(seen) { input.assertActive(); return input.bind(seen); },
   });
   return ref;
 }
@@ -204,29 +197,27 @@ export function registerLibraryDownload(
   return withRegistrationLock({ clientId: client.id, infoHash }, async () => {
     assertActive();
     const identity = { clientId: client.id, infoHash };
-    checkDownloadAdmission(store, identity);
     store.registrations.assertWritable(identity);
     const reservation = library?.reservation;
     const operation = (location:DownloadLocation) => {
       if (reserved) return input.operationId;
       if (!reservation) return downloadAddId(identity,layout.owner,input.acquisitionId,location.relativePath);
-      const key = [reservation.admission,client.id,infoHash];
-      return runEffectId(key) ?? manualEffectId(key);
+      return reservedAddId(identity,reservation.admission);
     };
     const bind = (ref:TorrentRef,location:DownloadLocation) => {
       if (reserved) return input.bind(ref);
       const {records,acquisitionId,offerKey,recordPick} = input;
       recordPick(ref,location,records.bindDownload(acquisitionId,ref,location,offerKey));
     };
-    const settle = (ref: TorrentRef | null, location: DownloadLocation, acknowledge: () => void) => {
-      assertActive();
-      return store.transaction(() => settleObservedAdd({clientId:client.id,nativeId:infoHash},ref,
-        seen => bind(seen,location),acknowledge));
-    };
     // Eligibility gates new writes, not our responsibility for a previous
     // add. A pinned add can have succeeded even if its reply was lost.
-    const reconcile = (ref: TorrentRef | null, location: DownloadLocation) =>
-      settle(ref, location, () => store.registrations.settleAdd(identity,operation(location),!!ref && !reserved));
+    const reconcile = (ref: TorrentRef | null, location: DownloadLocation) => {
+      assertActive();
+      return settleRegistration(store,identity,ref,{
+        operationId:operation(location),requirePriorHold:!reserved,
+        bind:seen => bind(seen,location),
+      });
+    };
     const rejected = async (observed?: TorrentRef | null): Promise<BlockedRegistration> => {
       if (!pinned) return { blocked: true };
       const ref = observed === undefined ? await observe(pinned) : observed;
@@ -269,10 +260,10 @@ export function registerLibraryDownload(
       const fresh = library.records.torrent(client.id,infoHash);
       if (fresh?.id !== existing.id || fresh.ownership_tag !== layout.owner || fresh.location_json !== existing.location_json)
         throw new Error("Transfer changed during inspection");
-      checkDownloadAdmission(store,identity);
+      store.registrations.assertWritable(identity);
       if (input.blocked()) return rejected();
       if (requireReuse && (!requireReuse.eligible() || !requireReuse.mayRejoin(existing.id))) return skipPromotion();
-      if (!requireReuse) settle(ref,location,() => {});
+      if (!requireReuse) store.transaction(() => bind(ref,location));
       return { ref, location, existingId:existing.id };
     }
 
@@ -312,15 +303,13 @@ export function registerLibraryDownload(
       library?.beforeAdd?.(location);
     };
     const operationId = operation(location);
-    // A reserved directory can already have a writer. Protect it before
-    // inspection, not just at dispatch. Retain the hold on ambiguous replies.
-    const token = reservation && holdRegistration(store,identity,operationId,pin);
+    // A reserved directory does not imply a new dispatch. Inspect it first.
     const observed = state === "retry" ? await observe(location) : landed;
     if (state === "retry" && observed === null) {
       const noSpace = await capacity();
       if (noSpace) {
         assertActive();
-        store.transaction(() => store.registrations.release(identity,token!));
+        reconcile(null,location);
         return { noSpace };
       }
     }
@@ -328,7 +317,7 @@ export function registerLibraryDownload(
     const ref = await commitRegistration(store,{
       identity:{clientId:client.id,nativeId:infoHash},assertActive,
       prior:observed === undefined ? "fresh" : observed,
-      operationId,token,pin,requirePriorHold:!reserved,
+      operationId,pin,requirePriorHold:!reserved && !reservation,
       client, mode:"download", location, metainfo() {
         if (library) return library.currentMetainfo();
         if (!metainfo) throw Error("Missing download descriptor");
@@ -337,7 +326,12 @@ export function registerLibraryDownload(
       verify:library && reservation && !observed ? async ref => {
         if (await observePinnedDownload(library.client,ref,location,assertActive,files) === "absent") throw new TorrentNotFoundError();
       } : undefined,
-      bind:ref=>bind(ref,location),
+      bind(ref) {
+        // An existing reservation may still need a custody handoff. Commit
+        // it with the binding, never while inspecting an uncertain transfer.
+        if (reservation && observed) pin();
+        return bind(ref,location);
+      },
     });
     return { ref, location, existingId: existing?.id ?? null,
       ...(pinned && { reconciliation: "bound" as const }) };

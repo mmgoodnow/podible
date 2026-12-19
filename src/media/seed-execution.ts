@@ -9,7 +9,7 @@ import { planContentReuse, type ReusePlan, type ReuseCandidateManifest, type Reu
 import type { CrossSeedOutcome, CrossSeedPolicy } from "./cross-seed-state";
 import { recordIndexerTraffic } from "./indexer-traffic";
 import { commitRegistration, observePinnedTransfer } from "./transfer-manager";
-import { withRegistrationLock } from "./torrent-use";
+import { settleRegistration, withRegistrationLock } from "./torrent-use";
 import type { TorrentRef, TorrentSnapshot } from "./torrent-client";
 
 type Observation = Parameters<typeof admitSeed<TorrentSnapshot>>[0];
@@ -99,16 +99,16 @@ export async function executeSeed<R>(input:{
     if (ref.clientId !== client.id) throw Error("Pending seed changed identity");
     await withRegistrationLock(key(ref),async () => {
       const seen = await observePinnedTransfer(client,ref,location,active);
-      repo.transaction(() => {
-        active();
-        if (seen === "absent") {
+      active();
+      if (seen !== "absent" && seen.sizeBytes !== plan.summary.totalBytes) throw Error("Pending seed changed size");
+      settleRegistration(repo,key(ref),seen === "absent" ? null : seen.ref,{
+        operationId:admission,
+        bind:() => bind(pending),
+        acknowledge() {
+          if (seen !== "absent") return;
           if (repo.reuseTorrent(ref)) throw Error("Reserved torrent missing from client");
           repo.crossSeed.clearAdd(operationId);
-        } else {
-          if (seen.sizeBytes !== plan.summary.totalBytes) throw Error("Pending seed changed size");
-          bind(pending);
-        }
-        repo.registrations.settleAdd(key(ref),admission,false);
+        },
       });
     });
   }

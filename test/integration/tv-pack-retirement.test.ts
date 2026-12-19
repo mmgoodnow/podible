@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { admitTorrentUse, assertTorrentDatabaseWritable } from "../../src/media/torrent-retirement-admission";
+import { assertTorrentDatabaseWritable } from "../../src/media/torrent-retirement-admission";
 import { TorrentRetirement } from "../../src/media/torrent-retirement";
 import { MINIMUM_SEED_SECONDS } from "../../src/media/torrent-stewardship-types";
 import { processJob } from "../../src/worker/dispatcher";
@@ -105,7 +105,7 @@ test.each(["underage", "seed unknown", "candidate membership", "pack partial", "
       const link = path.join(one.record.downloadDir, one.record.files[0]!.name);
       await fs.unlink(link); await fs.symlink(path.join(s.roots.contentRoot, s.pack.files[0]!.relativePath), link);
     }
-    if (fault === "admission occupied") admitTorrentUse(s.repo, { clientId: one.ref.clientId, infoHash: one.ref.nativeId }, randomUUID());
+    if (fault === "admission occupied") s.repo.transaction(() => s.repo.registrations.admit({ clientId: one.ref.clientId, infoHash: one.ref.nativeId }, randomUUID()));
     if (fault === "other acquisition") s.repo.tv.bindDownload(s.pack.acquisitionId, one.ref, one.location, one.offerKey);
     if (fault === "album asset") s.db.query("INSERT INTO lifecycle_transfer_custody(transfer_id,work_id,created_at) VALUES('torrent:'||?,'book:'||?,?)")
       .run(one.torrentId, 123, new Date().toISOString());

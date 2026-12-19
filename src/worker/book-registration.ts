@@ -1,7 +1,8 @@
 import { partRegistration } from "@podible/engine/parts";
 import type { MediaType } from "../app-types";
 import type { BookRegistration } from "../library/service";
-import { reconcileBookAdd } from "../media/book-torrents";
+import { reservedAddId } from "../media/torrent-use";
+import { bookAddObservation } from "../media/book-torrents";
 import { reconcileRegistration, type RegistrationCheck } from "./settle-add";
 import { registrationReference, releaseOfferFromResult } from "../media/offers";
 import type { BookProgress } from "./book-operation";
@@ -69,13 +70,11 @@ export function pendingBookRegistration(ctx:WorkerContext, writer:number, bookId
     throw new Error("Book registration no longer matches selection");
   const {repo} = ctx;
   if (adding.admissionFormat && adding.admissionFormat !== media) throw new Error("Registration format changed");
-  const validate = () => assertWorkerActive(ctx);
+  const identity = {clientId:adding.clientId,infoHash};
   return {
-    identity:{clientId:adding.clientId,infoHash},validate,
-    async observe(commit) {
-      const {metadata} = repo.registrationCache.pinned(adding.cache,part.provider);
-      await reconcileBookAdd(repo,ctx.bookTorrentClient,bookId,{...adding,infoHash},validate,metadata.files,commit);
-    },
+    identity,operationId:reservedAddId(identity,adding.admissionFormat ? "book-add:" + media : "book-add"),
+    ...bookAddObservation(repo,ctx.bookTorrentClient,bookId,{...adding,infoHash},() => assertWorkerActive(ctx),
+      () => repo.registrationCache.pinned(adding.cache,part.provider).metadata.files),
     bind() {
       const existing = repo.bookReleases.byInfoHash(infoHash,media);
       if (existing && (existing.book_id !== bookId || existing.media_type !== media))

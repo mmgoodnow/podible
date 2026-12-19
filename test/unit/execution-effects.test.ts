@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { assertWorkflowBoundary, currentEffects, effectCheckpoint, effectPhase, effectOperationId, executionDiagnostics, withExecutionEffects } from "../../src/runtime/execution-effects";
+import { assertWorkflowBoundary, currentEffects, effectCheckpoint, effectPhase, runEffectId, executionDiagnostics, withExecutionEffects } from "../../src/runtime/execution-effects";
 
 const input = { jobId: 1, runId: "fixture", stepName: "work", signal: new AbortController().signal };
 test("effect scope rejects workflow nesting, propagates cancellation, and clears after exit", async () => {
@@ -12,11 +12,14 @@ test("effect scope rejects workflow nesting, propagates cancellation, and clears
   expect(currentEffects()).toBeUndefined(); expect(executionDiagnostics()).toEqual([]);
 });
 
-test("replayed steps keep operation identities but sibling invocations get distinct identities", async () => {
-  const get = () => withExecutionEffects(input, async () => [effectOperationId("use"), effectOperationId("use")]);
+test("named effects survive checkpoint changes but distinguish siblings and runs", async () => {
+  const get = (scope = input) => withExecutionEffects(scope, async () => [runEffectId(["use", 0]), runEffectId(["use", 1])]);
   const first = await get();
-  expect(first).toEqual(await get()); expect(first[0]).not.toBe(first[1]);
-  expect(effectOperationId("outside")).toBeUndefined();
+  expect(first).toEqual(await get());
+  expect(first).toEqual(await get({ ...input, stepName: "bind" }));
+  expect(first[0]).not.toBe(first[1]);
+  expect(first[0]).not.toBe((await get({ ...input, runId: "replacement" }))[0]);
+  expect(runEffectId(["outside"])).toBeUndefined();
 });
 
 test("deadline aborts cooperatively without settling a still-running callback", async () => {
