@@ -18,7 +18,6 @@ const booleanishSchema = z.union([
   z.enum(["true", "false"]).transform((value) => value === "true"),
 ]);
 
-export const anyParamsSchema = z.object({}).catchall(z.unknown());
 export const emptyParamsSchema = z.object({}).catchall(z.unknown());
 export const nonEmptyStringSchema = z.string().trim().min(1);
 export const optionalStringSchema = z.preprocess(emptyToUndefined, z.string().optional());

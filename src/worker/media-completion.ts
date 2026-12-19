@@ -6,8 +6,7 @@ import { observeTransfers, type DownloadProgress, type SavedProgress, type Repla
 import { assertDownloadIdentity } from "../media/download-lifecycle";
 import { assertWorkerActive, type WorkerContext } from "./context";
 import { assertVideoStorage } from "../media/video-storage";
-import { currentEffects } from "../runtime/execution-effects";
-import { recoverCommitted, verificationWindow, type PublicationBatch } from "@podible/engine/activation";
+import { recoverCommitted, verificationWindow } from "@podible/engine/activation";
 import { fingerprint } from "../media/ranking";
 import { physicalFileProof } from "../media/file-inventory";
 import { withPublicationLock } from "../media/publication";
@@ -120,6 +119,18 @@ export function pendingProjection(ctx: Pick<WorkerContext, "publicationWait">) {
   return projection.optional().parse(ctx.publicationWait?.pending);
 }
 
+export function plexSubscription(ctx: Pick<WorkerContext,"connectPublisher"|"onPlexChange">,
+  section:string, identity:z.infer<typeof projection>, timing?:{plexAttempts?:number;plexRetryMs?:number}) {
+  return {
+    source:"plex:" + section, identity:projection.parse(identity),
+    window:verificationWindow(Date.now(),timing?.plexAttempts,timing?.plexRetryMs),
+    listen(wake:()=>void) {
+      ctx.connectPublisher?.();
+      return ctx.onPlexChange?.(section,wake);
+    },
+  };
+}
+
 // Snapshot the imported version, not the mutable selection or daemon
 // telemetry. A second policy may publish the same movie without changing it.
 export async function videoPublicationInventory(ctx: Pick<WorkerContext,"publicationWait">,
@@ -151,34 +162,6 @@ export async function videoPublicationInventory(ctx: Pick<WorkerContext,"publica
       if (await physicalFileProof(files) !== proof) throw new Error("Publication files changed during verification");
     },
   };
-}
-
-export async function publishWhenVerified(ctx: Pick<WorkerContext, "onPlexChange" | "publicationWait" | "connectPublisher">, input: {
-  identity: z.infer<typeof projection>;
-  inventory: NonNullable<PublicationBatch["inventory"]>;
-  section: string; timing?: { plexAttempts?: number; plexRetryMs?: number };
-  attempt(scan: boolean, pendingIsExpected: boolean): Promise<boolean>;
-  assertActive(): void;
-  isStaged(): boolean;
-  failure: string;
-}) {
-  const wait = ctx.publicationWait;
-  if (!wait) throw Error("Publication requires a worker claim");
-  const signal = currentEffects()?.signal;
-  input.assertActive();
-  signal?.throwIfAborted();
-  const window = verificationWindow(Date.now(), input.timing?.plexAttempts, input.timing?.plexRetryMs);
-  const check = wait.begin("plex:" + input.section, projection.parse(input.identity), input.inventory.seal, window);
-  ctx.connectPublisher?.();
-  const unsubscribe = ctx.onPlexChange?.(input.section, check.wake);
-  try {
-    if (await input.attempt(check.scan, true)) return;
-    input.assertActive();
-    signal?.throwIfAborted();
-    return check.pending(input.failure, check.scan && input.isStaged());
-  } finally {
-    unsubscribe?.();
-  }
 }
 
 type CompletionContext = Pick<WorkerContext, "transferWait" | "downloadNetworkAvailable" | "onAcquisitionChange" | "assertOperationActive" | "getSettings">;

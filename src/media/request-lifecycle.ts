@@ -1,13 +1,5 @@
-import { transitionRequest } from "@podible/engine/demand";
 import type { BooksRepo } from "../repo";
 import { videoAcquisitionCommand } from "./video-attempt";
-
-type RequestRow = { created_at: string; withdrawn_at: string | null };
-
-export function requestLifetime(row: RequestRow | null, action: "request" | "withdraw") {
-  return transitionRequest(row && { createdAt: row.created_at, withdrawnAt: row.withdrawn_at },
-    action, new Date().toISOString());
-}
 
 /** Request, execution commands and attempt closure commit together. Never retire
  * downloads, versions or selections on the strength of a withdrawal. */

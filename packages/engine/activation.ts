@@ -113,10 +113,11 @@ export class DestinationPending extends Error {
 
 // Atomic views can attest to the whole projection. Independently submitted
 // items must return the exact IDs; never let one item's receipt cover another.
-export function destinationResult(bindings:readonly PublicationBinding[],
-  observed:boolean | readonly string[] | "pending"):DestinationResult {
+type Observation = boolean | readonly string[] | "pending";
+
+export function destinationResult(bindings:readonly PublicationBinding[], observed:Observation):DestinationResult {
   if (observed === "pending") return {status:"pending"};
-  if (observed === false || (observed !== true && !exactCoverage(bindings.map(b=>b.itemId),observed)))
+  if (observed !== true && (!Array.isArray(observed) || !exactCoverage(bindings.map(b=>b.itemId),observed)))
     return {status:"failed"};
   return {status:"ready",bindings};
 }
@@ -127,7 +128,9 @@ type Publication<T> = {
   assertActive?(): void;
   eligible?(): void;
   publisher?: Publisher<T>;
-  verify(expected: readonly PublicationBinding[]): Promise<DestinationResult>;
+  scan?(): Promise<void>;
+  verify(): Promise<Observation>;
+  confirm?(): Promise<void>;
   // A durable wait must park while the operation still owns its subscription.
   subscribe?(): () => never;
   demand?: { current(): readonly string[]; retry(): T };
@@ -235,7 +238,17 @@ async function observe<T>(input: Publication<T>, batch: PublicationBatch | undef
   const suspend = input.subscribe?.();
   let proof:DestinationResult;
   try {
-    proof = await input.verify(projection);
+    if (input.scan) {
+      await input.scan();
+      assertActive();
+    }
+    const observed = await input.verify();
+    // Independent writes cannot attest to a whole batch with a boolean.
+    proof = destinationResult(projection, receipts && observed !== "pending" && !Array.isArray(observed) ? false : observed);
+    if (proof.status === "ready" && input.confirm) {
+      assertActive();
+      await input.confirm();
+    }
   } catch (error) {
     // A busy destination is not a bad release. Retry the same selection;
     // access denial, a missing file or a failed identity check is not pending.
@@ -296,7 +309,7 @@ export async function activateSelection<E,T>(input: {
   const commit = await prepare<T>({
     assertActive: input.assertActive,
     bindings: () => input.read()?.bindings ?? [],
-    verify: async bindings => destinationResult(bindings,await input.verify(selected.evidence)),
+    verify: () => input.verify(selected.evidence),
     changed: input.changed,
     unverified: input.unverified,
     promote: () => input.promote(selected.evidence),

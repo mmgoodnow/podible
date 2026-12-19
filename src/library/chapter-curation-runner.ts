@@ -1141,11 +1141,6 @@ const getTranscriptWindowSchema = z.object({
   startTime: z.number(),
   radiusSeconds: z.number().positive().max(300).optional(),
 });
-const assignedSubmitFulcrumSplitSchema = z.object({
-  startTime: z.number().finite().nonnegative(),
-  evidence: z.string().trim().optional(),
-  notes: z.string().trim().optional(),
-});
 const assignedSubmitNodeBoundarySchema = z.object({
   startTime: z.number().finite().nonnegative(),
   evidence: z.string().trim().optional(),

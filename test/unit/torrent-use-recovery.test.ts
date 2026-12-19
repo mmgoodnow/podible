@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { beginDownloadAdd, withTorrentRegistration, withTorrentUse } from "../../src/media/torrent-use";
+import { downloadAddId, withTorrentRegistration, withTorrentUse } from "../../src/media/torrent-use";
 import { withExecutionEffects } from "../../src/runtime/execution-effects";
 
 function fixture() {
@@ -31,7 +31,11 @@ test("durable retries and a new repository instance reconcile the original admis
 test("an add can reconcile across checkpoints; a rolled-back binding or another generation cannot clear it", async () => {
   const f = fixture();
   try {
-    const begin = () => beginDownloadAdd(f.repo, f.ref, "TV", 17, "acquisition-17-1");
+    const begin = () => {
+      const id = downloadAddId(f.ref, "TV", 17, "acquisition-17-1");
+      const token = f.repo.transaction(() => f.repo.registrations.admit(f.ref,id));
+      return () => f.repo.transaction(() => f.repo.registrations.release(f.ref,token));
+    };
     await withExecutionEffects(f.scope, begin);
     await withExecutionEffects({ ...f.scope, runId: randomUUID() }, () => begin()());
     expect(f.users()).toHaveLength(1);

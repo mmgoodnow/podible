@@ -76,8 +76,3 @@ export function hasOtherOwner(db: Database, torrent: number, operation: string) 
     UNION ALL SELECT 1 FROM lifecycle_seed_files s WHERE s.transfer_id='torrent:' || ?1
       AND (s.operation_id IS NOT ?2 OR s.acquisition_id IS NOT NULL) LIMIT 1`).get(torrent,operation);
 }
-
-export function screenRegistrations(db: Database) {
-  return `SELECT t.registration_id AS id FROM lifecycle_acquisition_transfers x JOIN lifecycle_transfers t ON t.id=x.transfer_id AND t.registration_id IS NOT NULL
-    WHERE x.acquisition_id GLOB 'movie:*' OR x.acquisition_id GLOB 'tv:*'`;
-}

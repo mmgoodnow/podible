@@ -70,15 +70,6 @@ export function publishedBooks(db: Database) {
   return `SELECT DISTINCT book_id,kind FROM (${availableEditions()}) WHERE published`;
 }
 
-export function invalidActiveEditions(db: Database) {
-  return db.query<Pick<ManifestationRow, "book_id" | "kind">, []>(`
-    SELECT m.book_id,m.kind FROM lifecycle_publications p
-    JOIN manifestation_keys m ON m.version_id=p.version_id AND p.item_id=m.kind || ':' || m.book_id
-    WHERE p.status='active' AND NOT EXISTS (
-      SELECT 1 FROM (${availableEditions()}) valid WHERE valid.id=m.id AND valid.published
-    )`).all();
-}
-
 function editions(db: Database, bookId: number) {
   const rows = db.query<ManifestationRow & { published: number }, [number]>(`
     SELECT * FROM (${availableEditions()}) WHERE book_id=?

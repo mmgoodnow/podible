@@ -121,6 +121,7 @@ Check the ledger against the diff and the independent review.
 | Separate checks for joining an existing writer and resuming a selection | Both require a complete reservation and a saved ranking that identifies the exact release and part. | `78f1d8f6`, `c585d8bf` |
 | Rebuilding book file membership during reads; optional download approval | Removed. Publication reads ordered version files and new transfers require a saved approval. | `11afdfbc` |
 | Direct cross-seed execution outside the worker | Both on-demand and discovered matches use the same durable seed-only job. | `62df3545` |
+| Separate movie, episode and book removal transactions and completion formats | Shared reservation, exact file outcome check and completion transaction. Restoring a selection is still specific to the inventory. | `f07a67f2` |
 
 At `72f7f34b` the isolated Cyprus rehearsal upgraded revision 38 to 47,
 initialized the dispatcher and restored revision 38. The copy retained 605

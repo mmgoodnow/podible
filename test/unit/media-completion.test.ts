@@ -1,6 +1,8 @@
 import { expect, setSystemTime, test } from "bun:test";
 import type { TorrentSnapshot } from "../../src/media/torrent-client";
-import { completeAttachment, publishWhenVerified, waitForTorrentCompletion } from "../../src/worker/media-completion";
+import { completeAttachment, plexSubscription, waitForTorrentCompletion } from "../../src/worker/media-completion";
+import { activateVerified } from "@podible/engine/activation";
+import type { WorkerContext } from "../../src/worker/context";
 import { defaultSettings } from "../../src/settings";
 import { Database } from "bun:sqlite";
 import { initializeApplication } from "../../src/db";
@@ -12,7 +14,7 @@ import { publicationWait } from "../../src/worker/publication-wait";
 import { publicationCursor, verificationStage } from "../../src/media/publication-cursor";
 import type { Claim } from "../../src/db/operations";
 
-test("an unsealed wait upgrades once without renewing its deadline or losing the inventory on retry", () => {
+test("an unsealed wait upgrades once without renewing its deadline or losing the inventory on retry", async () => {
   const identity = { version: "import" };
   const window = { interval:100, deadline:Date.now()+1000, scanAt:0 };
   const seal = "a".repeat(64);
@@ -22,11 +24,12 @@ test("an unsealed wait upgrades once without renewing its deadline or losing the
   }, {stage:verificationStage,state_json:JSON.stringify(state)} as Claim, () => { throw new Error("unexpected wait"); });
   const old = resume();
   expect(old.sealed).toBe(false);
-  old.begin("library",identity,seal);
+  const input = {source:"library",identity,seal,assertActive() {},failure:"not ready"};
+  await old.verify(input, async subscribe => subscribe());
   expect(state).toMatchObject({v:2,seal,window:{deadline:window.deadline}});
   const sealed = resume();
   expect(sealed.sealed).toBe(true);
-  expect(() => sealed.begin("library",identity,"b".repeat(64))).toThrow("Publication changed since staging");
+  await expect(sealed.verify({...input,seal:"b".repeat(64)},async subscribe => subscribe())).rejects.toThrow("Publication changed since staging");
   expect(state).toMatchObject({seal});
   expect(publicationCursor.safeParse({v:2,source:"library",identity,window}).success).toBe(false);
 });
@@ -180,8 +183,10 @@ test("concurrent recovery checks share anonymous requests; either host respondin
   expect(await available()).toBe(false);
 });
 
-async function plexTurns(ctx: Pick<Parameters<typeof publishWhenVerified>[0], "onPlexChange">,
-  input: Omit<Parameters<typeof publishWhenVerified>[1], "identity" | "inventory">, expectedDelay?: number) {
+async function plexTurns(ctx: Pick<WorkerContext, "onPlexChange">, input: {
+  section:string; timing:{plexAttempts:number;plexRetryMs?:number}; failure:string;
+  assertActive():void; isStaged():boolean; attempt(scan:boolean):Promise<boolean>;
+}, expectedDelay?: number) {
   using db = new Database(":memory:");
   initializeApplication(db);
   const repo = new BooksRepo(db);
@@ -194,7 +199,19 @@ async function plexTurns(ctx: Pick<Parameters<typeof publishWhenVerified>[0], "o
   async function runTurn() {
     const claim = ops.claim(job.type, { id, concurrency: 1, leaseMs: 30_000 })!;
     const turn = await acquisitionTurn(ops, claim, ({publicationWait}) =>
-      publishWhenVerified({ ...ctx, publicationWait }, { ...input, identity, inventory: { seal, read: () => seal } }));
+      publicationWait.verify({
+        ...input, ...plexSubscription(ctx,input.section,identity,input.timing), seal,
+      }, subscribe => {
+        const {scan} = subscribe();
+        return activateVerified({
+          transaction:commit => repo.transaction(commit),
+          bindings:() => [{itemId:"tv:1:3",identity:seal}],
+          verify:async () => await input.attempt(scan) || "pending",
+          pending:() => false,
+          promote:() => true,
+          unverified() { throw new Error("unexpected rejection"); },
+        });
+      }));
     ops.advance(claim, () => turn.parked ? turn.next : {to:"done"});
     return turn.parked;
   }
@@ -237,8 +254,8 @@ for (const event of [true, false]) test("native publication rechecks the exact p
   } }, {
     section: "15", timing: { plexRetryMs: event ? 60_000 : 5, plexAttempts: 2 },
     assertActive() {}, isStaged: () => true, failure: "not verified",
-    async attempt(scan, pending) {
-      expect(pending).toBe(true);
+    async attempt(scan) {
+      expect(listener).toBeDefined();
       scans.push(scan);
       if (event) listener!();
       return scans.length === 2;

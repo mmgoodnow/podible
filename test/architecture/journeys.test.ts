@@ -138,6 +138,9 @@ for (const { family } of journeys) test(family + ": recover a stalled offer and 
   const run = () => dispatchUntil(f,services,() => inventory(f).files.length === items.length);
   await expect(run()).rejects.toThrow("Lost alternate reply");
   expect(adds).toEqual([failed,alternate]);
+  const holds = () => f.repo.registrations.state({clientId:client.id,infoHash:alternate}).users;
+  const pendingHold = holds();
+  expect(pendingHold).toHaveLength(1);
   const pending = inventory(f);
   expect(pending.files).toEqual([]);
   const rejected = () => f.db.query(`SELECT item_id, reference ->> '$.reason', reference ->> '$.action'
@@ -147,8 +150,10 @@ for (const { family } of journeys) test(family + ": recover a stalled offer and 
   expect(f.db.query("SELECT item_id FROM lifecycle_publications").values()).toEqual([]);
   await f.reopen();
   expect(inventory(f)).toEqual(pending);
+  expect(holds()).toEqual(pendingHold);
   await run();
   await f.reopen();
+  expect(holds()).toEqual([]);
   expect(adds).toEqual([failed,alternate]);
   expect(removal).not.toHaveBeenCalled();
   if (pause) expect(pause.mock.calls.map(([ref]) => ref.nativeId)).toEqual([failed]);

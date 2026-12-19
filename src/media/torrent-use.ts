@@ -25,28 +25,16 @@ export function checkDownloadAdmission(repo: Parameters<typeof admitTorrentUse>[
 
 /** Caller holds the registration mutex. Only the matching successful binding
  * transaction can release an add whose daemon acknowledgement may be lost. */
-function downloadAddId(ref: TorrentRecordRef, owner: string, acquisitionId: number, location: string) {
-  return runEffectId(["download-add", owner, acquisitionId, ref.clientId, ref.infoHash, location]);
+export function downloadAddId(ref: TorrentRecordRef, owner: string, acquisitionId: number, location: string) {
+  const key = ["download-add", owner, acquisitionId, ref.clientId, ref.infoHash, location];
+  return runEffectId(key) ?? manualEffectId(key);
 }
 
 export function settleDownloadAdd(repo: Parameters<typeof admitTorrentUse>[0], ref: TorrentRecordRef,
   owner: string, acquisitionId: number, location: string, present: boolean) {
-  if (!privateRef(ref)) return;
   effectCheckpoint();
   const id = downloadAddId(ref,owner,acquisitionId,location);
   repo.transaction(()=>repo.registrations.settleAdd(ref,id,present));
-}
-
-export function beginDownloadAdd(repo: Parameters<typeof admitTorrentUse>[0], ref: TorrentRecordRef,
-  owner: string, acquisitionId: number, location: string) {
-  if (!privateRef(ref)) return () => {};
-  effectCheckpoint();
-  const id = downloadAddId(ref,owner,acquisitionId,location);
-  const token = admitTorrentUse(repo, ref, id ?? randomUUID());
-  return () => {
-    effectCheckpoint();
-    finishTorrentUse(repo, ref, token);
-  };
 }
 
 /** Hold durable admission across async daemon I/O and binding acknowledgement. Unknown outcomes retain the token. */

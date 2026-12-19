@@ -204,17 +204,6 @@ export class RtorrentClient {
     return parseResponseValue(xml);
   }
 
-  async loadRawStart(
-    torrentBytes: Uint8Array,
-    commands: string[] = [],
-  ): Promise<void> {
-    await this.call("load.raw_start", [
-      xmlParamString(""),
-      xmlParamBase64(torrentBytes),
-      ...commands.map((command) => xmlParamString(command)),
-    ]);
-  }
-
   async loadRawPaused(
     torrentBytes: Uint8Array,
     directory: string,

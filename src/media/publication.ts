@@ -1,6 +1,6 @@
 import { isVideoExtension } from "@podible/video/containers";
 import { reconcileLibraryView, type PublishedViewEntry } from "./library-view";
-import { activateVerified, exactCoverage, destinationResult, reconcileBatch, type PublicationBatch, type PublicationBinding } from "@podible/engine/activation";
+import { activateVerified, exactCoverage, reconcileBatch, type PublicationBatch, type PublicationBinding } from "@podible/engine/activation";
 import { IncompletePublication } from "@podible/lifecycle/store";
 import type { SyncTransactionCallback } from "../db-transaction";
 import path from "node:path";
@@ -177,22 +177,22 @@ export function publishToPlex<E>(input:PublicationRequest & {
             effectPhase("publication:reconcile");
             return reconcile();
           } },
-          async verify(bindings) {
+          async scan() {
             verifying = true;
             effectPhase("publication:scan");
             if (input.scan !== false) await measurePublicationPhase(media,"scan_request",()=>input.requestScan(evidence));
-            active();
+          },
+          async verify() {
             effectPhase("publication:verify");
             const verified = await measurePublicationPhase(media,"verify_catalog",()=>input.verify(evidence));
-            if (verified && guard && !recovery) {
-              active();
-              try {
-                if (!await measurePublicationPhase(media,"verify_roster",()=>guard.verifyRoster()))
-                  throw new PromotionRejected("Authoritative roster changed before promotion");
-              } catch (error) { fenceFailed = true; throw error; }
-            }
-            return destinationResult(bindings,!verified && input.pendingIsExpected ? "pending" : verified);
+            return !verified && input.pendingIsExpected ? "pending" : verified;
           },
+          confirm: guard && !recovery ? async () => {
+            try {
+              if (!await measurePublicationPhase(media,"verify_roster",()=>guard.verifyRoster()))
+                throw new PromotionRejected("Authoritative roster changed before promotion");
+            } catch (error) { fenceFailed = true; throw error; }
+          } : undefined,
           pending:()=>false,
           unverified() { throw new Error(input.failure); },
           promote() {

@@ -224,19 +224,6 @@ export class JobStore {
     assertDiscovery(this.db, { ...job, book_id:job.book_id });
   }
 
-  findQueuedOrRunningJobByAsset(type: JobType, assetId: number): JobRow | null {
-    const rows = this.listJobsByType(type).filter((job) => job.status === "queued" || job.status === "running");
-    for (const row of rows) {
-      try {
-        const payload = row.payload_json ? (JSON.parse(row.payload_json) as Record<string, unknown>) : {};
-        if (Number(payload.assetId) === assetId) return row;
-      } catch {
-        // ignore malformed payloads
-      }
-    }
-    return null;
-  }
-
   findQueuedOrRunningJobByManifestation(type: JobType, manifestationId: number): JobRow | null {
     const rows = this.listJobsByType(type).filter((job) => job.status === "queued" || job.status === "running");
     for (const row of rows) {

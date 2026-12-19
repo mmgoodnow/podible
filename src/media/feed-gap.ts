@@ -21,10 +21,3 @@ export function readFeedGapDiagnostics(raw: string | null | undefined): FeedGapD
     return parsed.success ? parsed.data : null;
   } catch { return null; }
 }
-
-export const feedGapReasons: Record<FeedGapDiagnostics["reason"], string> = {
-  "history-exhausted": "The provider's available history ended before any saved checkpoint was found.",
-  "pagination-unsupported": "The provider does not support paging further back.",
-  "repeated-page": "The provider repeated a page's leading release before a saved checkpoint was found.",
-  "page-budget-exhausted": "The 10-page retrieval limit was reached before any saved checkpoint was found.",
-};

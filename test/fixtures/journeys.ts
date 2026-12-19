@@ -26,7 +26,7 @@ import { fixtureServices } from "./tv-services";
 
 type Host = Awaited<ReturnType<typeof fixture>>;
 
-export function journeyClient(services: Partial<WorkerContext>): Pick<TorrentClient,"inspect" | "ensureAdded"> {
+export function journeyClient(services: Partial<WorkerContext>): Pick<TorrentClient,"id" | "inspect" | "ensureAdded"> {
   const client = services.bookTorrentClient ?? services.movieServices?.client ?? services.tvServices?.client ?? services.itemServices?.client;
   if (!client) throw Error("Missing transfer client");
   return client;

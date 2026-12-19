@@ -5,7 +5,7 @@ import { isExecutionInterruption } from "../runtime/execution-control";
 
 import type { MediaType, TorznabSource } from "../app-types";
 import { normalizeInfoHash } from "./torrent";
-import { INDEXER_RETRY_MS, IndexerError, IndexerSearchError, indexerCooldown, indexerFailure, parseIndexerRetryAfter, type IndexerFailure } from "./indexer-errors";
+import { INDEXER_RETRY_MS, IndexerError, indexerCooldown, indexerFailure, parseIndexerRetryAfter, type IndexerFailure } from "./indexer-errors";
 
 export type IndexerMedia = import("./formats").LibraryFormat;
 export type SearchResult<TMedia extends string> = {
@@ -369,16 +369,6 @@ export class IndexerGateway {
 
 export { IndexerGateway as TorznabSearchClient };
 export const indexerGateway = new IndexerGateway();
-
-export function searchTorznabBatch(sources: SearchSource[], query: string, media: MediaType, options?: SearchOptions): Promise<IndexerSearchBatch> {
-  return indexerGateway.search(sources, query, media, options);
-}
-
-export async function searchTorznab(sources: TorznabSource[], query: string, mediaType: MediaType): Promise<TorznabResult[]> {
-  const batch = await searchTorznabBatch(sources, query, mediaType);
-  if (!batch.results.length && batch.failures.length) throw new IndexerSearchError(batch.failures);
-  return batch.results;
-}
 
 type TorznabResult = SearchResult<MediaType>;
 export type { TorznabResult };

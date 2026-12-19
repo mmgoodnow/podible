@@ -2,6 +2,7 @@ import type { z } from "zod";
 import { publicationCursor as cursor, verificationStage } from "../media/publication-cursor";
 import { verificationCheck, verificationWindow, type VerificationWindow } from "@podible/engine/activation";
 import type { Claim, OperationStore, Transition } from "../db/operations";
+import { currentEffects } from "../runtime/execution-effects";
 
 type Wait = Extract<Transition, {to:"waiting"|"ready"}>;
 
@@ -11,32 +12,52 @@ export function publicationWait(ops: Pick<OperationStore, "checkpoint" | "wake">
   const assertSeal = (seal: string) => {
     if (prior?.v === 2 && prior.seal !== seal) throw new Error("Publication changed since staging");
   };
-  return {
-    pending: prior?.identity,
-    sealed: prior?.v === 2,
-    assertSeal,
-    begin(source: string, identity: z.infer<typeof cursor>["identity"], seal: string, initial = verificationWindow(Date.now())) {
+  async function verify<T>(input: {
+    source:string; identity:z.infer<typeof cursor>["identity"]; seal:string; failure:string;
+    assertActive():void;
+    window?:VerificationWindow;
+    listen?(wake:()=>void): (()=>void) | undefined;
+    isStaged?():boolean;
+  }, attempt:(subscribe:()=>{scan:boolean; pending():never})=>Promise<T | false>):Promise<T> {
+    const {source,identity,seal} = input;
+    const signal = currentEffects()?.signal;
+    let unsubscribe:(()=>void)|undefined;
+    let pending:(()=>never)|undefined;
+    // Views subscribe before staging. Receipt publishers may first need to
+    // retract an obsolete projection without a usable seal.
+    function subscribe() {
+      input.assertActive();
+      signal?.throwIfAborted();
       if (prior && (prior.source !== source || JSON.stringify(prior.identity) !== JSON.stringify(identity)))
         throw new Error("Pending publication changed identity");
       assertSeal(seal);
-      const window = prior?.window ?? initial;
+      const window = prior?.window ?? input.window ?? verificationWindow(Date.now());
       const check = verificationCheck(window, Date.now());
       const state = (budget: VerificationWindow) => cursor.parse({v:2, source, identity, window:budget, seal});
       // Subscribe under the lease before reading the publisher. A concurrent
       // wake changes the sequence and prevents a stale sleep at commit.
       ops.checkpoint(claim, state(check.afterScan), verificationStage);
-      return {
-        scan: check.scan,
-        wake() { ops.wake(claim.id); },
-        pending(failure: string, scanned = false): never {
-          const budget = scanned ? check.afterScan : window;
-          if (check.final) throw new Error(failure);
-          return suspend({ to:"waiting", stage:verificationStage,
-            deadline:check.nextRead(Date.now()), state:state(budget) });
-        },
+      unsubscribe = input.listen?.(() => ops.wake(claim.id));
+      pending = (): never => {
+        input.assertActive();
+        signal?.throwIfAborted();
+        const budget = check.scan && input.isStaged?.() ? check.afterScan : window;
+        if (check.final) throw new Error(input.failure);
+        return suspend({ to:"waiting", stage:verificationStage,
+          deadline:check.nextRead(Date.now()), state:state(budget) });
       };
-    },
-  };
+      return {scan:check.scan,pending};
+    }
+    try {
+      const result = await attempt(subscribe);
+      if (result !== false) return result;
+      if (!pending) throw new Error("Missing publication subscription");
+      return pending();
+    } finally {
+      unsubscribe?.();
+    }
+  }
+  return { pending:prior?.identity, sealed:prior?.v === 2, assertSeal, verify };
 }
 
 export type PublicationWait = ReturnType<typeof publicationWait>;

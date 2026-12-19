@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
 import { downloadRemainingBytes } from "../media/download-lifecycle";
-import { rm } from "node:fs/promises";
 
 import { z } from "zod";
 
@@ -108,15 +107,6 @@ export type DownloadRpcView = ReturnType<BooksRepo["listDownloads"]>[number] & {
   fullPseudoProgress: number;
   downloadProgress?: DownloadProgress;
 };
-
-export async function removeFileIfPresent(filePath: string): Promise<boolean> {
-  try {
-    await rm(filePath, { force: true });
-    return true;
-  } catch (error) {
-    throw new Error(`Failed to remove file ${filePath}: ${(error as Error).message}`);
-  }
-}
 
 export async function enrichDownload(
   download: ReturnType<BooksRepo["listDownloads"]>[number],

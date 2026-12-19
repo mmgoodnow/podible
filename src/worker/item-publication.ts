@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
-import { destinationResult, activateVerified, publicationFiles } from "@podible/engine/activation";
+import { activateVerified, publicationFiles } from "@podible/engine/activation";
 import { fingerprint } from "../media/ranking";
 import type { Coverage, ItemCommand, ItemServices } from "../media/item-family";
 import type { PublicationWait } from "./publication-wait";
@@ -58,7 +58,10 @@ export function reconcilePublication(repo: BooksRepo, writer:number, command: It
   const done = {to:"done"} as const;
   const recheck = {to:"ready",stage:"verify",state:receipt} as const;
   type Result = typeof done | typeof recheck;
-  return activateVerified<Result, () => Result>({
+  const seal = "seal" in receipt ? receipt.seal : "";
+  return wait.verify({
+    source:"publication:" + versionId, identity:receipt, seal, assertActive:active, failure:"Publication not verified",
+  }, subscribe => activateVerified<Result, () => Result>({
     // Commit inside the worker's transaction with the final operation state.
     transaction: commit => commit,
     assertActive:active,
@@ -74,7 +77,7 @@ export function reconcilePublication(repo: BooksRepo, writer:number, command: It
     batch:{
       scope:wanted,
       inventory:{
-        seal: "seal" in receipt ? receipt.seal : "",
+        seal,
         read() {
           const staged = publicationSnapshot(repo,writer,command.id,versionId,items);
           wait.assertSeal(staged.seal);
@@ -105,14 +108,8 @@ export function reconcilePublication(repo: BooksRepo, writer:number, command: It
         },
       },
     },
-    subscribe() {
-      const check = wait.begin("publication:" + versionId, receipt, projection.seal);
-      return () => check.pending("Publication not verified");
-    },
-    async verify(bindings) {
-      const proof = await services.verify(versionId,projection.coverage);
-      return destinationResult(bindings,proof === "pending" || Array.isArray(proof) ? proof : false);
-    },
+    subscribe: () => subscribe().pending,
+    verify: () => services.verify(versionId,projection.coverage),
     unverified() { throw new Error("Publication not verified"); },
     promote(verified) {
       repo.transaction(() => {
@@ -124,5 +121,5 @@ export function reconcilePublication(repo: BooksRepo, writer:number, command: It
       });
       return done;
     },
-  });
+  }));
 }

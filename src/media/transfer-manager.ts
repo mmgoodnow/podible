@@ -8,8 +8,8 @@ import type { ReuseSourceFile } from "./reuse-plan";
 import { inspectIfPresent, TorrentNotFoundError, type DownloadLocation, type TorrentClient, type TorrentManifest, type TorrentRef } from "./torrent-client";
 import { matchesTorrent, downloadComplete } from "./download-lifecycle";
 import { torrentLocation, type TorrentRecord } from "./torrent-records-schema";
-import { beginDownloadAdd, checkDownloadAdmission, settleDownloadAdd, withRegistrationLock, withTorrentUse } from "./torrent-use";
-import { manualEffectId, runEffectId } from "../runtime/execution-effects";
+import { downloadAddId, checkDownloadAdmission, withRegistrationLock } from "./torrent-use";
+import { effectCheckpoint, manualEffectId, runEffectId } from "../runtime/execution-effects";
 
 type Client = Pick<TorrentClient, "id" | "ensureAdded">;
 
@@ -137,15 +137,24 @@ export async function inspectPinnedDownload(
   return seen === "absent" ? null : ref;
 }
 
-type AdmissionStore = Parameters<typeof beginDownloadAdd>[0];
+type AdmissionStore = Parameters<typeof checkDownloadAdmission>[0];
 
-// Under the registration lock, admit only a new send. Keep that hold through
-// any lost reply or failed verification. Binding and release commit together.
-type RegistrationHold = {operationId:string; pin?():void} | {
-  admit():()=>void;
-  acknowledgeExisting():void;
-};
-export async function commitRegistration(store:AdmissionStore, input:Omit<Parameters<typeof ensureRegistration>[0],"add"> & RegistrationHold & {
+// Pin and protect the same operation before dispatch or an uncertain retry.
+// A lost reply keeps that hold. Binding and release commit together.
+function holdRegistration(store:AdmissionStore, key:{clientId:string;infoHash:string}, operationId:string, pin?:()=>void) {
+  return store.transaction(() => {
+    effectCheckpoint();
+    const token = store.registrations.admit(key,operationId);
+    pin?.();
+    return token;
+  });
+}
+
+export async function commitRegistration(store:AdmissionStore, input:Omit<Parameters<typeof ensureRegistration>[0],"add"> & {
+  operationId:string;
+  pin?():void;
+  token?:string;
+  requirePriorHold?:boolean;
   client:Client;
   mode:"download"|"seed-only";
   location:DownloadLocation;
@@ -155,18 +164,13 @@ export async function commitRegistration(store:AdmissionStore, input:Omit<Parame
 }) {
   const key = {clientId:input.identity.clientId,infoHash:input.identity.nativeId};
   if (input.client.id !== key.clientId) throw Error("Registration client changed");
-  let acknowledge = "operationId" in input
-    ? () => store.registrations.settleAdd(key,input.operationId,false) : input.acknowledgeExisting;
+  let token = input.token;
   const {ref} = await ensureRegistration({...input, add() {
     const metainfo = input.metainfo();
     if (inspectMetainfo(metainfo).infoHash !== key.infoHash)
       throw new Error("Torrent metadata changed identity before registration");
-    acknowledge = store.transaction(() => {
-      if ("admit" in input) return input.admit();
-      const token = store.registrations.admit(key,input.operationId);
-      input.pin?.();
-      return () => store.registrations.release(key,token);
-    });
+    if (token) store.registrations.assertWritable(key,token);
+    else token = holdRegistration(store,key,input.operationId,input.pin);
     // Never let a client-owned record mutate the location we verify against.
     return input.client.ensureAdded({location:{...input.location},metainfo,...(input.mode==="seed-only" && {seedOnly:true})});
   }});
@@ -174,7 +178,9 @@ export async function commitRegistration(store:AdmissionStore, input:Omit<Parame
   store.transaction(() => {
     input.assertActive();
     input.bind(ref);
-    acknowledge();
+    effectCheckpoint();
+    if (token) store.registrations.release(key,token);
+    else store.registrations.settleAdd(key,input.operationId,!!input.requirePriorHold);
   });
   return ref;
 }
@@ -199,15 +205,14 @@ export function registerLibraryDownload(
     assertActive();
     const identity = { clientId: client.id, infoHash };
     checkDownloadAdmission(store, identity);
-    if (reserved) store.registrations.assertWritable(identity);
-    const begin = (location: DownloadLocation) => {
-      if (!reserved) return beginDownloadAdd(store,identity,layout.owner,input.acquisitionId,location.relativePath);
-      const token = store.registrations.admit(identity,input.operationId);
-      return () => store.registrations.release(identity,token);
+    store.registrations.assertWritable(identity);
+    const reservation = library?.reservation;
+    const operation = (location:DownloadLocation) => {
+      if (reserved) return input.operationId;
+      if (!reservation) return downloadAddId(identity,layout.owner,input.acquisitionId,location.relativePath);
+      const key = [reservation.admission,client.id,infoHash];
+      return runEffectId(key) ?? manualEffectId(key);
     };
-    const acknowledge = (location:DownloadLocation,present:boolean) => reserved
-      ? store.registrations.settleAdd(identity,input.operationId,false)
-      : settleDownloadAdd(store,identity,layout.owner,input.acquisitionId,location.relativePath,present);
     const bind = (ref:TorrentRef,location:DownloadLocation) => {
       if (reserved) return input.bind(ref);
       const {records,acquisitionId,offerKey,recordPick} = input;
@@ -221,7 +226,7 @@ export function registerLibraryDownload(
     // Eligibility gates new writes, not our responsibility for a previous
     // add. A pinned add can have succeeded even if its reply was lost.
     const reconcile = (ref: TorrentRef | null, location: DownloadLocation) =>
-      settle(ref, location, () => acknowledge(location,!!ref));
+      settle(ref, location, () => store.registrations.settleAdd(identity,operation(location),!!ref && !reserved));
     const rejected = async (observed?: TorrentRef | null): Promise<BlockedRegistration> => {
       if (!pinned) return { blocked: true };
       const ref = observed === undefined ? await observe(pinned) : observed;
@@ -231,7 +236,6 @@ export function registerLibraryDownload(
     await library?.checkStorage();
     assertActive();
     // A retry is a read until the client proves the pinned add did not land.
-    const reservation = library?.reservation;
     const state = reservation?.state();
     const prior = pinned ?? (state === "reclaim" ? intent.location : undefined);
     const landed = prior && await observe(prior);
@@ -307,39 +311,35 @@ export function registerLibraryDownload(
       assertActive();
       library?.beforeAdd?.(location);
     };
-    const submit = async (admitted?: () => void) => {
-      // A reservation retry must hold its own retirement admission during
-      // observation, independently of any other run's unresolved add.
-      const observed = state === "retry" ? await observe(location) : landed;
-      if (state === "retry" && observed === null) {
-        const noSpace = await capacity();
-        if (noSpace) return { noSpace };
+    const operationId = operation(location);
+    // A reserved directory can already have a writer. Protect it before
+    // inspection, not just at dispatch. Retain the hold on ambiguous replies.
+    const token = reservation && holdRegistration(store,identity,operationId,pin);
+    const observed = state === "retry" ? await observe(location) : landed;
+    if (state === "retry" && observed === null) {
+      const noSpace = await capacity();
+      if (noSpace) {
+        assertActive();
+        store.transaction(() => store.registrations.release(identity,token!));
+        return { noSpace };
       }
-      const ref = await commitRegistration(store,{
-        identity:{clientId:client.id,nativeId:infoHash},assertActive,
-        prior:observed === undefined ? "fresh" : observed,
-        acknowledgeExisting:admitted ?? (() => acknowledge(location,true)),
-        admit() {
-          reservation?.assertWritable();
-          if (admitted) return admitted;
-          pin();
-          return begin(location);
-        },
-        client, mode:"download", location, metainfo() {
-          if (library) return library.currentMetainfo();
-          if (!metainfo) throw Error("Missing download descriptor");
-          return metainfo;
-        },
-        verify:library && reservation && !observed ? async ref => {
-          if (await observePinnedDownload(library.client,ref,location,assertActive,files) === "absent") throw new TorrentNotFoundError();
-        } : undefined,
-        bind:ref=>bind(ref,location),
-      });
-      return { ref, location, existingId: existing?.id ?? null,
-        ...(pinned && { reconciliation: "bound" as const }) };
-    };
-    if (!reservation) return submit();
-    const key = [reservation.admission,client.id,infoHash];
-    return withTorrentUse(store,identity,submit,runEffectId(key) ?? manualEffectId(key),pin);
+    }
+    reservation?.assertWritable();
+    const ref = await commitRegistration(store,{
+      identity:{clientId:client.id,nativeId:infoHash},assertActive,
+      prior:observed === undefined ? "fresh" : observed,
+      operationId,token,pin,requirePriorHold:!reserved,
+      client, mode:"download", location, metainfo() {
+        if (library) return library.currentMetainfo();
+        if (!metainfo) throw Error("Missing download descriptor");
+        return metainfo;
+      },
+      verify:library && reservation && !observed ? async ref => {
+        if (await observePinnedDownload(library.client,ref,location,assertActive,files) === "absent") throw new TorrentNotFoundError();
+      } : undefined,
+      bind:ref=>bind(ref,location),
+    });
+    return { ref, location, existingId: existing?.id ?? null,
+      ...(pinned && { reconciliation: "bound" as const }) };
   });
 }

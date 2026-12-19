@@ -4,7 +4,7 @@ import { reportStalledOperations } from "./operation-metrics";
 
 type Effects = {
   jobId: number; runId: string; stepName: string; signal: AbortSignal;
-  check(): void; progress(): void; phase(name: string): void; phases(): Phase[]; sequence: number;
+  check(): void; progress(): void; phase(name: string): void; sequence: number;
 };
 type Phase = { name: string; startedAt: number; finishedAt?: number };
 const scope = new AsyncLocalStorage<Effects>();
@@ -27,14 +27,6 @@ export function effectCheckpoint() {
 export function effectPhase(name: string) {
   if (!/^[a-z][a-z0-9:-]{0,79}$/.test(name)) throw new Error("Invalid execution phase label");
   scope.getStore()?.phase(name);
-}
-
-/** Capture the current effect's code-defined intervals before its durable result is saved. */
-export function effectPhaseReceipt() {
-  const finishedAt = Date.now();
-  return scope.getStore()?.phases().map(phase => ({
-    name: phase.name, startedAt: phase.startedAt, finishedAt: phase.finishedAt ?? finishedAt,
-  })) ?? [];
 }
 
 /** Stable within a step replay, independent for siblings within the step. */
@@ -102,7 +94,6 @@ export async function withExecutionEffects<T>(input: {
       lastProgress = performance.now();
       record.progressAt = Date.now();
     },
-    phases: () => record.phases,
     phase: name => {
       effects.progress();
       const now = record.progressAt, previous = record.phases.at(-1);

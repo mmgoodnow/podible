@@ -16,11 +16,6 @@ export class LockOrderError extends Error {
   constructor(message: string) { super(message); this.name = "LockOrderError"; }
 }
 
-export function assertNoMutexHeld() {
-  if (held.getStore()?.some(lock => lock.active))
-    throw new LockOrderError("Workflow operations cannot wait while holding a mutex");
-}
-
 /** All callers share one order: registration -> storage -> publication, then key. */
 export async function withKeyedMutex<T>(resource: Resource, action: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   const effects = currentEffects();

@@ -1,6 +1,6 @@
 import { supportsAudio, supportsEbook } from "@podible/books/files";
 import { fileClaims } from "@podible/engine/rules";
-import { activateVerified, destinationResult, publicationFiles, recoverCommitted } from "@podible/engine/activation";
+import { activateVerified, publicationFiles, recoverCommitted } from "@podible/engine/activation";
 import { physicalFileProof } from "../media/file-inventory";
 import { constants, promises as fs } from "node:fs";
 import path from "node:path";
@@ -307,7 +307,7 @@ export async function importReleaseFromPath(
         options.manifestationId, options.sequenceInManifestation,
       ]) }]).bindings;
     },
-    verify: async bindings => destinationResult(bindings,await physicalFileProof(files) !== null),
+    verify: async () => await physicalFileProof(files) !== null,
     unverified() { throw new Error("Book files changed before import"); },
     promote() {
       if (committed()) throw new Error("Another import committed during verification; retry to verify its files");

@@ -492,10 +492,6 @@ export function createRootCurationSpan(ctx: Pick<ChapterCurationContext, "epubEn
   };
 }
 
-function spanEpubEntries(ctx: Pick<ChapterCurationContext, "epubEntries">, span: ChapterCurationSpan): EpubChapterEntry[] {
-  return ctx.epubEntries.slice(span.epubStartIndex, span.epubEndIndex + 1);
-}
-
 function spanContainsEpubIndex(span: ChapterCurationSpan, index: number): boolean {
   return index >= span.epubStartIndex && index <= span.epubEndIndex;
 }
@@ -780,11 +776,6 @@ export async function validateNodeBoundary(
     notes: boundary.notes ?? null,
     audit: audit!,
   };
-}
-
-function summarizeSubmittedChapters(chapters: SubmittedChapter[], limit = 12): string {
-  const shown = chapters.slice(0, limit).map((chapter) => `${Math.round(chapter.startTime)}s:${chapter.title}`).join(" | ");
-  return chapters.length > limit ? `${shown} | ... +${chapters.length - limit}` : shown;
 }
 
 export function summarizeSubmittedChapterObjects(chapters: SubmittedChapter[], limit = 24): Array<Pick<SubmittedChapter, "title" | "startTime" | "epubNodeId" | "source">> {
