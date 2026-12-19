@@ -1,4 +1,4 @@
-import { admitSeed, type ObservationWait } from "@podible/engine/observation";
+import type { ObservationWait } from "@podible/engine/observation";
 import { readRelease, retrieveRelease } from "./release-retrieval";
 import { ReuseStepFailure } from "./reuse-failure";
 import { MetainfoHold } from "./metainfo-client";
@@ -21,13 +21,14 @@ import { releaseOfferFromResult, type ReleaseOffer } from "./release-offer";
 import { assertVideoStorage } from "../media/video-storage";
 import { seedControls } from "./transfer-controls";
 import { validateSeedLayout } from "./cross-seed-monitor";
-import type { TorrentClient } from "./torrent-client";
+import type { TorrentClient, DownloadLocation, TorrentSnapshot, TorrentRef } from "./torrent-client";
 import { withRegistrationLock } from "./torrent-use";
-import { commitRegistration, observePinnedTransfer } from "./transfer-manager";
+import { executeSeed } from "./seed-execution";
+import { observePinnedTransfer } from "./transfer-manager";
 import { crossSeedCommandSchema, crossSeedCommandHash, isBookCrossSeedScope, optimisticRegistrationFits,
   type OptimisticRegistration, type CrossSeedCommand, type CrossSeedReceipt, type CrossSeedScope, type CrossSeedOutcome, type CrossSeedOrigin } from "./cross-seed-state";
 import { planContentReuse, reuseDigest, type ReusePlan, type ReuseSourceFile } from "./reuse-plan";
-import { captureReuseFile, captureReuseRoot, materializeReuseLayout, reuseCandidate, stageSeedLayout } from "./reuse-layout";
+import { captureReuseFile, captureReuseRoot, materializeReuseLayout, reuseCandidate } from "./reuse-layout";
 import { selectedCopies, selectedCopyOffer, selectedCopyId } from "./selected-copies";
 import { completedCanonicalReuseSources } from "./reuse-source-inventory";
 import { effectCheckpoint } from "../runtime/execution-effects";
@@ -275,7 +276,7 @@ export async function stepSeed(ctx: WorkerContext, job: JobRow, stage: string, s
   if (registered) {
     if (registered.status !== "monitoring" || resume?.layout !== signatureOf(registered))
       throw new Error("Seed registration no longer matches its intent");
-    return observe(registered);
+    return execute(registered.ref,registered.plan,registered);
   }
   if (watching || resume?.poll) throw new Error("Missing seed registration");
   const advertisedHash = advertisedIdentity(offer.infoHash);
@@ -336,82 +337,85 @@ export async function stepSeed(ctx: WorkerContext, job: JobRow, stage: string, s
       return finish({ kind: "unsupported", reason: "Optimistic reuse requires persistent no-download protection" });
     if (ctx.repo.crossSeed.isIncompatible(metadata.infoHash, plan.id))
       return finish({ kind: "incompatible", reason: "This candidate and source layout previously failed a client piece check", planId: plan.id });
-    const staged = await stageSeedLayout(plan,downloadRoot,client.id,active,adapters.materialize);
-    if (staged.kind !== "ready") return finish(staged);
-    const {dataPath,wait} = staged;
-    const location = { rootId: formatJobs[command.scope.media].rootId,
-      relativePath: path.relative(downloadRoot, dataPath) };
-    if (!optimisticRegistrationFits({ planId: plan.id, ref: identity, location, plan }))
-      return finish({ kind: "unsupported", reason: "Reuse plan exceeds the 32 MiB ownership record limit", planId: plan.id });
-    const layout = signatureOf({ ref: identity, location, planId: plan.id });
-    if (resume?.layout && resume.layout !== layout) throw new Error("Seed identity or layout changed before registration");
-    if (!resume?.layout || wait > 0) {
-      // Commit the exact intent before calling the client. A lost acknowledgement
-      // can then use the same idempotent, seed-only add, never a replacement.
-      return { to: "waiting", stage: "register", deadline: Date.now() + Math.max(0, wait), state: { ...cursor, layout } };
-    }
-    const seed = {ref:identity,location,planId:plan.id,plan};
-    const registered = await withRegistrationLock(key, async () => {
-      active();
-      if (claimed()) return false;
-      if (ctx.repo.crossSeed.isIncompatible(metadata.infoHash,plan.id) || blocked(plan))
-        throw new Error("Optimistic reuse source is no longer eligible");
-      if (ctx.repo.reuseTorrent(identity)) {
-        // A reserved record must be accompanied by the pending or confirmed
-        // intent already reconciled above. Never resend on a missing receipt.
-        throw new Error("Missing seed registration");
-      }
-      const metainfo = ctx.repo.trackerAnnounces.currentMetainfo(crossSeedOffer(ctx.repo, command).provider, bytes);
-      await commitRegistration(ctx.repo,{
-        identity, operationId, prior:"fresh", assertActive:guard,
-        pin:()=>ctx.repo.crossSeed.prepareAdd(operationId,seed),
-        client,mode:"seed-only",location,metainfo:()=>metainfo,
-        bind:()=>bind(seed),
-      });
-      return true;
-    });
-    if (!registered) return finish({ kind: "skipped", reason: "Torrent identity already belongs to another registered operation", infoHash: metadata.infoHash });
-    return observe(ctx.repo.crossSeed.optimisticRegistration(operationId)!);
-
+    return execute(identity,plan,{downloadRoot,bytes,claimed});
   }
   return finish({ kind: "unsupported", reason: "Client does not support optimistic seed-only admission; no bulk hash scan was requested" });
 
-  async function observe(registration: OptimisticRegistration): Promise<Result> {
-    await validateSeedLayout(ctx, registration);
-    const { ref, location, plan } = registration, signature = signatureOf(registration);
-    const metadata = { infoHash: ref.nativeId, size: plan.summary.totalBytes };
-    const torrent = ctx.repo.reuseTorrent(ref);
-    if (!torrent || torrent.id !== registration.torrentId || plan.id !== registration.planId ||
-        ref.clientId !== client.id || plan.candidate.identity.v1 !== ref.nativeId)
-      throw new Error("Seed registration changed");
-    const controls = seedControls(client, ctx.repo.crossSeed, registration, active);
-    const check = async (requireSeedOnly = true) => {
-      active();
-      if (ctx.repo.crossSeed.registrationOwner(ref) !== operationId) throw new Error("Optimistic registration ownership changed");
-      const observation = await client.inspect(ref);
-      if (!matchesTorrent(observation, ref, location) || observation.sizeBytes !== metadata.size)
-        throw new Error("Optimistic registration lost its identity or layout");
-      if (requireSeedOnly && observation.seedOnly !== true) throw new Error("Shared torrent lost its no-download file selection");
-      if (requireSeedOnly && (blocked(plan) || ctx.repo.crossSeed.isIncompatible(metadata.infoHash, plan.id)))
-        throw new Error("Optimistic registration is no longer eligible");
-      return observation;
-    };
-    const outcome = await admitSeed({
-      wait:watch({...ref,id:"torrent:" + torrent.id},{...cursor,layout:signature}),
-      priorPoll:resume?.poll, delay:adapters.pollMs, limit:adapters.maxPolls, read:check, pause:controls.pause,
-      protect:async () => controls.pause(await check(false)),
-      async start() {
-        await validateSeedLayout(ctx, registration);
-        await controls.startSeeding(await check());
+  function execute(ref:TorrentRef,plan:ReusePlan,source:OptimisticRegistration | {
+    downloadRoot:string; bytes:Uint8Array; claimed():boolean;
+  }) {
+    const metadata = {infoHash:ref.nativeId,size:plan.summary.totalBytes};
+    const key = {clientId:ref.clientId,infoHash:ref.nativeId};
+    const seed = (location:DownloadLocation) => ({ref,location,planId:plan.id,plan});
+    const fresh = "downloadRoot" in source ? source : undefined;
+    let registration = "location" in source ? source : undefined;
+    return executeSeed<Result,TorrentSnapshot>({
+      repo:ctx.repo,operationId,identity:ref,plan,client,active,unavailable:finish,
+      layout:"location" in source ? {location:source.location} : {
+        downloadRoot:source.downloadRoot,rootId:formatJobs[command.scope.media].rootId,materialize:adapters.materialize,
       },
-      mismatch: observed => withRegistrationLock({clientId:ref.clientId,infoHash:ref.nativeId}, async () => {
-        await controls.reconcileMismatch(() => validateSeedLayout(ctx,registration),observed);
-      }),
+      register:fresh && {
+        prepare(location,wait) {
+          if (!optimisticRegistrationFits(seed(location)))
+            return finish({kind:"unsupported",reason:"Reuse plan exceeds the 32 MiB ownership record limit",planId:plan.id});
+          const layout = signatureOf(seed(location));
+          if (resume?.layout && resume.layout !== layout) throw new Error("Seed identity or layout changed before registration");
+          if (!resume?.layout || wait > 0)
+            return {to:"waiting",stage:"register",deadline:Date.now()+Math.max(0,wait),state:{...cursor,layout}};
+        },
+        // Pending adds have already been reconciled before offer lookup.
+        async prior() { return "fresh"; },
+        decline() {
+          if (fresh.claimed()) return finish({kind:"skipped",reason:"Torrent identity already belongs to another registered operation",infoHash:ref.nativeId});
+          if (ctx.repo.crossSeed.isIncompatible(ref.nativeId,plan.id) || blocked(plan))
+            throw new Error("Optimistic reuse source is no longer eligible");
+          if (ctx.repo.reuseTorrent(ref)) throw new Error("Missing seed registration");
+        },
+        metainfo:() => ctx.repo.trackerAnnounces.currentMetainfo(crossSeedOffer(ctx.repo,command).provider,fresh.bytes),
+        pin:location => ctx.repo.crossSeed.prepareAdd(operationId,seed(location)),
+        bind:location => bind(seed(location)),
+      },
+      async monitor(location) {
+        const saved = registration ?? ctx.repo.crossSeed.optimisticRegistration(operationId);
+        if (!saved || signatureOf(saved) !== signatureOf(seed(location))) throw new Error("Seed registration changed");
+        registration = saved;
+        await validateSeedLayout(ctx,saved);
+        const signature = signatureOf(saved);
+        const torrent = ctx.repo.reuseTorrent(ref);
+        if (!torrent || torrent.id !== saved.torrentId || saved.plan.id !== saved.planId)
+          throw new Error("Seed registration changed");
+        const controls = seedControls(client, ctx.repo.crossSeed, saved, active);
+        const check = async (requireSeedOnly = true) => {
+          active();
+          if (ctx.repo.crossSeed.registrationOwner(ref) !== operationId) throw new Error("Optimistic registration ownership changed");
+          const observation = await client.inspect(ref);
+          if (!matchesTorrent(observation, ref, location) || observation.sizeBytes !== metadata.size)
+            throw new Error("Optimistic registration lost its identity or layout");
+          if (requireSeedOnly && observation.seedOnly !== true) throw new Error("Shared torrent lost its no-download file selection");
+          if (requireSeedOnly && (blocked(plan) || ctx.repo.crossSeed.isIncompatible(metadata.infoHash, plan.id)))
+            throw new Error("Optimistic registration is no longer eligible");
+          return observation;
+        };
+        return {
+          wait:watch({...ref,id:"torrent:" + torrent.id},{...cursor,layout:signature}),
+          priorPoll:resume?.poll, delay:adapters.pollMs, limit:adapters.maxPolls, read:check, pause:controls.pause,
+          protect:async () => controls.pause(await check(false)),
+          async start() {
+            await validateSeedLayout(ctx, saved);
+            await controls.startSeeding(await check());
+          },
+          mismatch: observed => withRegistrationLock({clientId:ref.clientId,infoHash:ref.nativeId}, async () => {
+            await controls.reconcileMismatch(() => validateSeedLayout(ctx,saved),observed);
+          }),
+        };
+      },
+      finish(outcome) {
+        const evidence = {...outcome,infoHash:ref.nativeId,torrentId:registration!.torrentId,planId:plan.id,verification:"assumed" as const};
+        if (outcome.kind !== "seeding") return finish(evidence);
+        return finish({...evidence,totalBytes:metadata.size,reusedBytes:metadata.size,downloadedBytes:0},
+          plan.files.flatMap(file => file.role === "content" && file.source ? [file.source.id] : []));
+      },
     });
-    const evidence = {...outcome,infoHash:metadata.infoHash,torrentId:torrent.id,planId:plan.id,verification:"assumed" as const};
-    if (outcome.kind !== "seeding") return finish(evidence);
-    return finish({...evidence,totalBytes:metadata.size,reusedBytes:metadata.size,downloadedBytes:0},
-      plan.files.flatMap(file => file.role === "content" && file.source ? [file.source.id] : []));
   }
 }
 

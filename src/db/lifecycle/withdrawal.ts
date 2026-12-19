@@ -7,7 +7,7 @@ import { executionJoin } from "../execution-link";
 import { reservationWriter, writerFields, type WriterEvidence } from "./job-links";
 
 type Binding = {
-  job: JobName;
+  job: JobName | ((reason: string) => JobName);
   matches: (attempt: string, command: unknown, reason: string, key: string | null) => boolean;
 };
 
@@ -30,7 +30,8 @@ export function applyWithdrawal(db: Database, jobs: Pick<JobStore,"resumeWriters
       JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id AND a.status='open' ${executionJoin}
       WHERE j.acquisition_id=? LIMIT 2`).all(attempt);
     const row = rows[0];
-    if (rows.length !== 1 || !row || row.kind !== binding.job || !row.payload_json ||
+    if (rows.length !== 1 || !row || !row.payload_json ||
+        row.kind !== (typeof binding.job === "function" ? binding.job(row.reason) : binding.job) ||
         !binding.matches(attempt,JSON.parse(row.payload_json),row.reason,row.dedupe_key))
       throw new Error("Invalid withdrawal writer");
     return { control: "exclusive", writer: reservationWriter(db,row.id,attempt,row) };

@@ -11,7 +11,10 @@ import { itemCommand } from "../../media/item-family";
 type Jobs = Pick<JobStore,"transaction" | "createJob" | "withdrawWork" | "resumeWriters" | "acquisitionParts">;
 type OrderedChoice = {id:string; writer:number};
 type Action = ItemCommand["action"];
-const jobKey = (id: string) => "item-job:" + id;
+const itemPrefix = "item-job:";
+const jobKey = (id: string) => itemPrefix + id;
+export const isItemJobKey = (key: string | null) => key?.startsWith(itemPrefix) === true;
+const jobType = (reason: string) => reason === "reuse" ? "torrent_reuse" : "item_lifecycle";
 
 /** Job identity and request membership are committed with the lifecycle
  * command. A caller cannot supply a user, file, transfer or attempt ID. */
@@ -43,14 +46,14 @@ export class ItemJobs {
     const id = crypto.randomUUID();
     if (action !== "retire") this.store.begin({ id, reason: action, itemIds });
     const command: ItemCommand = { v:1, id, workId, action };
-    const job = this.jobs.createJob({ type: "item_lifecycle", payload: command, idempotencyKey: jobKey(id),
+    const job = this.jobs.createJob({ type: jobType(action), payload: command, idempotencyKey: jobKey(id),
       nextRunAt: reviewAt === undefined ? undefined : new Date(reviewAt).toISOString() }).id;
     if (action !== "retire") linkJob(this.db,job,id);
     return job;
   }
 
   private open(itemIds: string[]) {
-    return reservedJobs(this.db,itemIds).filter(job => job.kind === "item_lifecycle");
+    return reservedJobs(this.db,itemIds).filter(job => job.kind === jobType(job.reason));
   }
 
   private admit(workId:string, action:Action, rows: ReturnType<ItemJobs["open"]>, requested: string[]) {
@@ -123,7 +126,7 @@ export class ItemJobs {
       const plan = this.store.withdraw(requestId,userId);
       const jobId = this.jobs.withdrawWork(plan,{
         ownership: {
-          job: "item_lifecycle",
+          job: jobType,
           matches(id,payload,reason,key) {
             const command = itemCommand.parse(payload);
             return command.id === id && command.workId === workId && command.action === reason && key === jobKey(id);
@@ -159,9 +162,9 @@ export class ItemJobs {
     const attempt = command.action === "retire" ? null : command.id;
     const guard = () => {
       active();
-      if (!this.db.query(`SELECT 1 FROM jobs WHERE id=? AND type='item_lifecycle'
+      if (!this.db.query(`SELECT 1 FROM jobs WHERE id=? AND type=?
         AND acquisition_id IS ? AND payload_json=? AND dedupe_key=?`)
-        .get(jobId,attempt,payload,jobKey(command.id))) throw new Error("Mismatched job acquisition");
+        .get(jobId,jobType(command.action),attempt,payload,jobKey(command.id))) throw new Error("Mismatched job acquisition");
     };
     guard();
     return {command,active:guard};

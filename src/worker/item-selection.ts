@@ -51,10 +51,14 @@ export function checkBaseline(scope: ItemScope, expected: Baseline) {
 
 type Checkpoint = {stage:string; state_json:string|null};
 
+export function discoveryStage(command:ItemCommand) {
+  return command.action === "reuse" ? "plan" : "discover";
+}
+
 export async function selectionPlan(repo: BooksRepo, jobs: ItemJobs, command: ItemCommand, scope: ItemScope, family: ItemFamily,
   services: ItemServices, claim: Checkpoint, jobId:number): Promise<Plan> {
   const history = repo.candidateHistory(jobId,command.id);
-  if (claim.stage !== "discover" || claim.state_json !== null || history.checkpoint || history.entries.length)
+  if (claim.stage !== discoveryStage(command) || claim.state_json !== null || history.checkpoint || history.entries.length)
     return restorePlan(repo,jobs,command,scope,claim,jobId,history);
   const offers = selection.array().parse(await services.discover(scope));
   const claimed = new Set<number>();
@@ -72,7 +76,7 @@ export async function selectionPlan(repo: BooksRepo, jobs: ItemJobs, command: It
 export function restorePlan(repo: BooksRepo, jobs: ItemJobs, command: ItemCommand, scope: ItemScope, claim: Checkpoint,
   jobId:number, history = repo.candidateHistory(jobId,command.id)): Plan {
   const last = history.checkpoint;
-  const discovering = claim.stage === "discover";
+  const discovering = claim.stage === discoveryStage(command);
   const ref = reference.safeParse(JSON.parse(claim.state_json ?? "null")).data;
   if (!last || !ref || discovering !== !!history.find(last.key))
     throw new Error("Mismatched selection checkpoint");

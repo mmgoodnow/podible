@@ -167,7 +167,8 @@ export async function commitRegistration(store:AdmissionStore, input:Omit<Parame
       input.pin?.();
       return () => store.registrations.release(key,token);
     });
-    return input.client.ensureAdded({location:input.location,metainfo,...(input.mode==="seed-only" && {seedOnly:true})});
+    // Never let a client-owned record mutate the location we verify against.
+    return input.client.ensureAdded({location:{...input.location},metainfo,...(input.mode==="seed-only" && {seedOnly:true})});
   }});
   if (input.verify) await input.verify(ref);
   store.transaction(() => {

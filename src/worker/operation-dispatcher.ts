@@ -1,11 +1,9 @@
-import { acquisitionTurn, transferAttachment, transferStage } from "./transfer-wait";
 import { withAgentUsageAccounting } from "../agent-usage";
 import { isExecutionInterruption } from "../runtime/execution-control";
 import { effectCheckpoint, validateStallMs } from "../runtime/execution-effects";
 import { underPressure } from "@podible/engine/retention";
 import { acquisitionRoot } from "../media/formats";
 import type { observeRetentionDisk } from "../media/retention-filesystem";
-import { ReuseStepFailure } from "../media/reuse-failure";
 import { maintenanceReceipts } from "./maintenance-operation";
 import { JOB_TYPES, isMachineJob, jobPolicy, type JobName, type MachineJob } from "../job-types";
 import type { WorkerContext } from "./context";
@@ -17,7 +15,6 @@ import { feedDecisions } from "./feed-matching";
 import { periodicPrefix } from "./periodic";
 import { z } from "zod";
 import { advanceBackfill } from "./backfill-operation";
-import { stepSeed } from "../media/cross-seed";
 import { advanceChapters } from "./chapter-operation";
 const cooldown = z.object({
   v: z.literal(1), retries: z.number().int().nonnegative(), decisions: z.json(),
@@ -48,19 +45,6 @@ export function machineHandlers(ctx: WorkerContext, options: Options = {}): Reco
   return {
     ...mediaOperations(ctx, options.afterBatch),
     torrent_reuse_backfill: claim => advanceBackfill(ctx, claim, options.backfill),
-    torrent_reuse: claim => runJobOperation(ctx.repo, claim,
-      error => error instanceof ReuseStepFailure ? error.code : "seed-failed",
-      async (repo, job, active) => {
-        const watching = claim.stage === transferStage;
-        const receipt = watching ? transferAttachment(claim) : JSON.parse(claim.state_json ?? "null");
-        const turn = await acquisitionTurn(repo.operations,claim,waits =>
-          stepSeed({ ...ctx, repo, assertOperationActive:active },job,claim.stage,receipt,(transfer,cursor) => {
-            if (watching) waits.resumeGroup([transfer]);
-            return waits.group([transfer],cursor);
-          }));
-        if (turn.parked) return turn.next;
-        return turn.result === "done" ? { to:"done" } : turn.result;
-      }),
     chapter_analysis: claim => advanceChapters(ctx, claim, options.chapterDeps),
   };
 }

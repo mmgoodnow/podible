@@ -1,6 +1,7 @@
 import { jobPolicy } from "../job-types";
 import { IncompletePublication } from "@podible/lifecycle/store";
 import { itemCommand } from "../media/item-family";
+import { isItemJobKey } from "../db/lifecycle/item-jobs";
 import { bookLockKey, reusePolicy, videoLockKey } from "../media/reuse-policy";
 import type { JobRow, MediaType } from "../app-types";
 import type { BooksRepo } from "../repo";
@@ -43,13 +44,15 @@ export function jobResources(repo: BooksRepo, job: JobRow): Resources {
   const { resource, exclusive } = jobPolicy[job.type];
   if (exclusive || resource === "exclusive" || resource === "stewardship") return { keys: [GLOBAL_LOCK_KEY] };
   if (resource === "metrics") return { keys: [metricsLane] };
-  if (resource === "work") {
+  if (resource === "work" || (resource === "reuse" && isItemJobKey(repo.jobDedupeKey(job.id)))) {
     const parsed = itemCommand.safeParse(parseJson(job.payload_json));
-    return { keys: parsed.success ? ["work:" + parsed.data.workId] : [GLOBAL_LOCK_KEY] };
+    return { keys: parsed.success && (parsed.data.action === "reuse") === (resource === "reuse")
+      ? ["work:" + parsed.data.workId] : [GLOBAL_LOCK_KEY] };
   }
   if (resource === "reuse") {
     const payload = parseJson<{ operationId?: string }>(job.payload_json);
-    const scope = payload?.operationId ? repo.crossSeed.receipt(payload.operationId)?.command.scope : null;
+    const receipt = typeof payload?.operationId === "string" ? repo.crossSeed.receipt(payload.operationId) : null;
+    const scope = receipt?.jobId === job.id ? receipt.command.scope : null;
     return { keys: scope ? [reusePolicy[scope.media].lockKey(scope.targetId)] : [GLOBAL_LOCK_KEY] };
   }
   if (resource === "tv" || resource === "movie") {

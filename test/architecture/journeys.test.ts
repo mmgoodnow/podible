@@ -8,6 +8,7 @@ import { TorrentNotFoundError, type DownloadLocation, type TorrentClient } from 
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as selection from "../../src/worker/selection";
 import * as transfers from "../../src/media/transfer-manager";
+import * as seedExecution from "../../src/media/seed-execution";
 import { basename, join, resolve } from "node:path";
 import { readFileSync, statSync } from "node:fs";
 import { LostLease } from "../../src/runtime/lease";
@@ -491,7 +492,6 @@ for (const { family } of journeys) test(family + ": cross-seed exact published f
   const files = published();
   const before = inventory(f);
   expect(before.files.map(row => row[0])).toEqual([...items].sort());
-  // Albums currently bypass torrent_reuse and perform seed admission inside item-operation.
   const seed = await (async () => {
     if (family !== "synthetic album") return mirror(f,family === "book" ? "ebook" : family === "movie" ? "movie" : "tv",
       Number(items[0]!.split(":")[1]),replacement,files);
@@ -503,11 +503,20 @@ for (const { family } of journeys) test(family + ": cross-seed exact published f
     return { services, jobId:request.jobId!, client:journeyClient(services), infoHash:offer("mirror-a").transfer.nativeId };
   })();
   const client: Pick<TorrentClient,"ensureAdded"> = seed.client;
-  expect(f.repo.getJob(seed.jobId)!.type).toBe(family === "synthetic album" ? "item_lifecycle" : "torrent_reuse");
-  using admission = spyOn(observation,"admitSeed");
+  expect(f.repo.getJob(seed.jobId)!.type).toBe("torrent_reuse");
+  const executing = new AsyncLocalStorage<string>();
+  const execute = seedExecution.executeSeed;
+  using program = spyOn(seedExecution,"executeSeed").mockImplementation(input =>
+    executing.run(input.identity.nativeId,() => execute(input)));
+  const admit = observation.admitSeed;
+  using admission = spyOn(observation,"admitSeed").mockImplementation(input => {
+    expect(executing.getStore()).toBe(seed.infoHash);
+    return admit(input);
+  });
   const add = client.ensureAdded.bind(client);
   const calls: boolean[] = [];
   client.ensureAdded = async input => {
+    expect(executing.getStore()).toBe(seed.infoHash);
     calls.push(input.seedOnly === true);
     const ref = await add(input);
     expect(ref.nativeId).toBe(seed.infoHash);

@@ -12,14 +12,17 @@ import { inspectionSchema, tvAttachment, tvRegistration, type TvInspectionStore 
 import { configuredTvServices } from "../tv/runtime";
 import { assertTvRegistration } from "../tv/acquisition-input";
 import { withdrawnRegistration } from "./settle-add";
-import { acquisitionProgress } from "./transfer-wait";
+import { acquisitionProgress, transferAttachment, transferStage } from "./transfer-wait";
+import { isItemJobKey } from "../db/lifecycle/item-jobs";
+import { stepSeed } from "../media/cross-seed";
+import { ReuseStepFailure } from "../media/reuse-failure";
 import { acquisitionPlan, advanceAcquisition, type AcquisitionAdapter } from "./acquisition-operation";
 import { bookAcquisition, bookWriter } from "./book-operation";
 import { itemAcquisition } from "./item-operation";
 import type { JobClaim } from "./job-operation";
 
 type Route = (typeof formatJobs)[keyof typeof formatJobs];
-type AcquisitionKind = Route["acquire"] | typeof bookJobs.download | typeof bookJobs.import | "item_lifecycle";
+type AcquisitionKind = Route["acquire"] | typeof bookJobs.download | typeof bookJobs.import | "item_lifecycle" | "torrent_reuse";
 type MediaJob = Route["feed"];
 type Handler = (ctx: WorkerContext, job: JobRow) => Promise<"done">;
 
@@ -83,9 +86,29 @@ function television(afterBatch?: TvInspectionStore["afterBatch"]): AcquisitionAd
   };
 }
 
+const reuse: AcquisitionAdapter = {
+  settlement:itemAcquisition.settlement,
+  failure: (_ctx, _claim, error) => error instanceof ReuseStepFailure ? error.code : "seed-failed",
+  prepare(turn,waits) {
+    const {ctx,job,claim} = turn;
+    // Requests discover an offer; inbox and saved-copy jobs already have one.
+    if (isItemJobKey(ctx.repo.jobDedupeKey(job.id))) return itemAcquisition.prepare(turn,waits);
+    return { async load() {
+      const watching = claim.stage === transferStage;
+      const receipt = watching ? transferAttachment(claim) : JSON.parse(claim.state_json ?? "null");
+      const next = await stepSeed(ctx,job,claim.stage,receipt,(transfer,cursor) => {
+        if (watching) waits.resumeGroup([transfer]);
+        return waits.group([transfer],cursor);
+      });
+      return next === "done" ? null : {result: () => next};
+    }};
+  },
+};
+
 export function mediaOperations(ctx: WorkerContext, afterBatch?: TvInspectionStore["afterBatch"]) {
   const adapters: Record<AcquisitionKind,AcquisitionAdapter> = {
     item_lifecycle: itemAcquisition,
+    torrent_reuse: reuse,
     [formatJobs.movie.acquire]: movie,
     [formatJobs.tv.acquire]: television(afterBatch),
     [bookJobs.acquire]: bookAcquisition,

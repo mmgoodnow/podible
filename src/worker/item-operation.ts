@@ -1,10 +1,10 @@
-import path from "node:path";
+import { executeSeed } from "../media/seed-execution";
 import { replacementAvailable } from "@podible/engine/choices";
-import { captureReuseFile, captureReuseRoot, reuseCandidate, stageSeedLayout } from "../media/reuse-layout";
+import { captureReuseFile, captureReuseRoot, reuseCandidate } from "../media/reuse-layout";
 import { planContentReuse } from "../media/reuse-plan";
 import { prepared, resumePublication, ReconciledRejection, RejectedRelease } from "@podible/engine/acquisition";
-import { admitSeed, observeTransfers } from "@podible/engine/observation";
-import { commitRegistration, registerLibraryDownload } from "../media/transfer-manager";
+import { observeTransfers } from "@podible/engine/observation";
+import { registerLibraryDownload } from "../media/transfer-manager";
 import { submitParts } from "@podible/engine/parts";
 import { beginRetirementPass } from "@podible/engine/retirement";
 import { candidateRejection, fileClaims } from "@podible/engine/rules";
@@ -19,7 +19,7 @@ import {
 } from "../media/item-family";
 import type { AcquisitionAdapter } from "./acquisition-operation";
 import { transferAttachment, transferStage } from "./transfer-wait";
-import { checkBaseline, restorePlan, saveItemPlan, selectionPlan } from "./item-selection";
+import { checkBaseline, discoveryStage, restorePlan, saveItemPlan, selectionPlan } from "./item-selection";
 import { publicationSnapshot, reconcilePublication } from "./item-publication";
 import { verificationStage } from "../media/publication-cursor";
 import { admission, selectionCheckpoint } from "./selection";
@@ -128,7 +128,7 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
       return {v:3,rankingId:plan.rankingId};
     };
     const currentParts = () => attempts[plan.position]!.parts;
-    const pinned = claim.stage !== "discover" && currentParts()[plan.part ?? 0]!;
+    const pinned = claim.stage !== discoveryStage(command) && currentParts()[plan.part ?? 0]!;
     const blocked = (choice: ReleaseChoice) => {
       const part = choice.parts.find(({release,transfer}) =>
         repo.releaseHealth.isOfferBlocked({key:release.id,infoHash:transfer.nativeId}));
@@ -148,7 +148,10 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
       }
     };
     const files = [...new Map(scope.items.flatMap(item => item.files).map(file => [file.id,file])).values()];
-    async function layout(part:Selection) {
+    let commit: (() => Transition) | undefined;
+    async function seed(choice:ReleaseChoice, resume:boolean) {
+      const [part] = choice.parts;
+      const {release,transfer} = part;
       const {contentRoot,downloadRoot} = services.storage;
       const metainfo = await services.metainfo(part);
       const candidate = reuseCandidate(metainfo,part.transfer.nativeId);
@@ -163,16 +166,84 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
       const match = planContentReuse({candidate,sources,policy:{version:1,minReuseRatio:1,maxExtraDownloadBytes:0}});
       const used = new Set(match.bindings.map(binding => binding.sourceId));
       if (files.some(file => !used.has(file.id))) throw new Error("Reuse requires the exact active files");
-      const staged = await stageSeedLayout(match,downloadRoot,part.transfer.clientId,assertActive);
-      if (staged.kind !== "ready") throw new Error(staged.reason);
       checkCurrent();
-      return {metainfo,dataPath:staged.dataPath,wait:staged.wait};
+      const identity = {clientId:transfer.clientId,infoHash:transfer.nativeId};
+      return executeSeed<RejectedRelease | "done",Registration>({
+        repo,operationId:acquisitionId,client:services.client,identity:transfer,plan:match,active:assertActive,
+        layout:{downloadRoot,rootId:"items"},
+        unavailable({reason}) { throw new Error(reason); },
+        register:resume ? undefined : {
+          prepare(_,wait) {
+            if (wait > 0) waits.deferRegistration(wait,registration());
+            return undefined;
+          },
+          async prior(location) {
+            checkCurrent();
+            repo.registrations.assertWritable(identity);
+            const row = await inspectIfPresent(services.client,transfer);
+            if (!row) return null;
+            registrationIdentity(row,transfer,true);
+            if (row.location.rootId !== location.rootId || row.location.relativePath !== location.relativePath ||
+                !sameFiles(row.files,files)) throw new Error("Reuse requires the exact active files");
+            return row.ref;
+          },
+          decline(prior) {
+            checkCurrent();
+            const failure = blocked(choice);
+            if (!failure) return;
+            repo.transaction(() => {
+              if (prior) jobs.confirmPart(acquisitionId,part,0);
+              repo.registrations.settleAdd(identity,acquisitionId,false);
+            });
+            return new BlockedRegistration(part,prior ? "bound" : "absent",failure,prior ? 0 : -1);
+          },
+          metainfo:() => metainfo,
+          bind:() => jobs.confirmPart(acquisitionId,part,0),
+        },
+        async monitor(location) {
+          const validate = (row:Registration) => {
+            assertActive();
+            checkCurrent();
+            repo.releaseHealth.assertEligible(release.id,transfer.nativeId);
+            registrationIdentity(row,transfer,true);
+            if (row.location.rootId !== "items" || row.location.relativePath !== location.relativePath || !sameFiles(row.files,files)) throw new Error("Reuse requires the exact active files");
+          };
+          const control = (action:Parameters<ItemServices["controlSeed"]>[1]) => (row:Registration) =>
+            withRegistrationLock({clientId:transfer.clientId,infoHash:transfer.nativeId},() =>
+              services.controlSeed(row,action,current => {
+                validate(current);
+                if (!row.registrationDigest || row.registrationDigest !== current.registrationDigest ||
+                    current.state !== row.state || current.integrityError !== row.integrityError ||
+                    current.errorKind !== row.errorKind || current.complete !== row.complete)
+                  throw new Error("Seed changed before control");
+              }));
+          return {
+            wait:waits.group([transfer],registration()),
+            start:control("start"), pause:control("pause"), mismatch:control("reject-mismatch"),
+            async read() {
+              const row = await inspectIfPresent(services.client,transfer);
+              if (!row) throw new Error("Seed registration disappeared");
+              validate(row);
+              return row;
+            },
+          };
+        },
+        finish(outcome) {
+          if (outcome.kind !== "seeding") return new ReconciledRejection("reuse",release.id,transfer.nativeId,"bound",outcome.reason);
+          commit = () => {
+            checkCurrent();
+            repo.releaseHealth.assertEligible(release.id,transfer.nativeId);
+            store.reuse(acquisitionId,transfer.id,files.map(f => f.id),job.id);
+            return {to:"done"};
+          };
+          return "done";
+        },
+      });
     }
-    let seed:Awaited<ReturnType<typeof layout>> | undefined;
-    let commit: (() => Transition) | undefined;
     const adapter = {
       items,assertActive,
       async attach(choice: ReleaseChoice) {
+        if (seedOnly) return seed(choice,false);
         const {parts} = choice;
         const start = plan.part ?? 0;
         const ordered = plan.ordered;
@@ -183,10 +254,6 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
             receipt:part => ({writer:ordered.writer,release:part.release.id,transfer:part.transfer.id}),
           },
           async submit(part,index,assertCurrent) {
-            if (seedOnly) {
-              seed = await layout(part);
-              if (seed.wait > 0) waits.deferRegistration(seed.wait,registration());
-            }
             const {clientId,nativeId} = part.transfer;
             if (services.client.id !== clientId) throw Error("Registration client changed");
             const identity = {clientId,infoHash:nativeId};
@@ -203,53 +270,26 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
                 repo.operations.checkpoint(claim,{...registration(),part:index+1},"register");
               }
             };
-            if (!seed) {
-              const location = downloadLocation(part.transfer);
-              let failure: RejectedRelease | undefined;
-              const receipt = await registerLibraryDownload(repo,{
-                client:services.client,operationId:acquisitionId,metadata:{infoHash:nativeId},
-                intent:{location},layout:{...services.storage,rootId:location.rootId,owner:acquisitionId},
-                assertActive:guard,bind:confirm,
-                blocked() { failure = blocked(choice); return !!failure; },
-                descriptor:()=>services.metainfo(part),
-                async observe() {
-                  const prior = await inspectIfPresent(services.client,part.transfer);
-                  if (!prior) return null;
-                  const {ref} = ownedRegistration(prior,part.transfer,false);
-                  return {clientId:ref.clientId,nativeId:ref.nativeId};
-                },
-              });
-              if ("ref" in receipt) return null;
-              if ("noSpace" in receipt) failure = new RejectedRelease("capacity",part.release.id,nativeId,receipt.noSpace);
-              if (!failure || !receipt.reconciliation) throw Error("Unresolved registration");
-              return new BlockedRegistration(parts[start]!,receipt.reconciliation,failure,
-                receipt.reconciliation === "bound" ? index : index-1);
-            }
-            const {dataPath,metainfo} = seed;
-            const location = {rootId:"items",relativePath:path.relative(services.storage.downloadRoot,dataPath)};
-            return withRegistrationLock(identity,async () => {
-              guard();
-              repo.registrations.assertWritable(identity);
-              const prior = await inspectIfPresent(services.client,part.transfer);
-              guard();
-              if (prior) registrationIdentity(prior,part.transfer,true);
-              const failure = blocked(choice);
-              if (failure) {
-                repo.transaction(() => {
-                  if (prior) confirm();
-                  repo.registrations.settleAdd(identity,acquisitionId,false);
-                });
-                return new BlockedRegistration(parts[start]!,prior || index > start ? "bound" : "absent",failure,prior ? index : index-1);
-              }
-              await commitRegistration(repo,{
-                bind:confirm,operationId:acquisitionId,
-                identity:part.transfer,assertActive,prior:prior?.ref ?? null,
-                client:services.client,mode:"seed-only",
-                location,
-                metainfo:()=>metainfo,
-              });
-              return null;
+            const location = downloadLocation(part.transfer);
+            let failure: RejectedRelease | undefined;
+            const receipt = await registerLibraryDownload(repo,{
+              client:services.client,operationId:acquisitionId,metadata:{infoHash:nativeId},
+              intent:{location},layout:{...services.storage,rootId:location.rootId,owner:acquisitionId},
+              assertActive:guard,bind:confirm,
+              blocked() { failure = blocked(choice); return !!failure; },
+              descriptor:()=>services.metainfo(part),
+              async observe() {
+                const prior = await inspectIfPresent(services.client,part.transfer);
+                if (!prior) return null;
+                const {ref} = ownedRegistration(prior,part.transfer,false);
+                return {clientId:ref.clientId,nativeId:ref.nativeId};
+              },
             });
+            if ("ref" in receipt) return null;
+            if ("noSpace" in receipt) failure = new RejectedRelease("capacity",part.release.id,nativeId,receipt.noSpace);
+            if (!failure || !receipt.reconciliation) throw Error("Unresolved registration");
+            return new BlockedRegistration(parts[start]!,receipt.reconciliation,failure,
+              receipt.reconciliation === "bound" ? index : index-1);
           },
           rejected: result => result !== null,
         });
@@ -263,44 +303,8 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
         const prior = blocked(choice);
         if (prior) return prior;
         const transfers = parts.map(part => part.transfer);
+        if (seedOnly) return seed(choice,true);
         const wait = waits.group(transfers,registration());
-        if (seedOnly) {
-          const {release,transfer} = parts[0];
-          const {dataPath} = seed ?? await layout(parts[0]);
-          const validate = (row:Registration) => {
-            assertActive();
-            checkCurrent();
-            repo.releaseHealth.assertEligible(release.id,transfer.nativeId);
-            registrationIdentity(row,transfer,true);
-            if (row.location.rootId !== "items" || row.location.relativePath !== path.relative(services.storage.downloadRoot,dataPath) || !sameFiles(row.files,files)) throw new Error("Reuse requires the exact active files");
-          };
-          const control = (action:Parameters<ItemServices["controlSeed"]>[1]) => (row:Registration) =>
-            withRegistrationLock({clientId:transfer.clientId,infoHash:transfer.nativeId},() =>
-              services.controlSeed(row,action,current => {
-                validate(current);
-                if (!row.registrationDigest || row.registrationDigest !== current.registrationDigest ||
-                    current.state !== row.state || current.integrityError !== row.integrityError ||
-                    current.errorKind !== row.errorKind || current.complete !== row.complete)
-                  throw new Error("Seed changed before control");
-              }));
-          const next = await admitSeed({
-            wait, start:control("start"), pause:control("pause"), mismatch:control("reject-mismatch"),
-            async read() {
-              const row = await inspectIfPresent(services.client,transfer);
-              if (!row) throw new Error("Seed registration disappeared");
-              validate(row);
-              return row;
-            },
-          });
-          if (next.kind !== "seeding") return new RejectedRelease("stalled",release.id,transfer.nativeId,next.reason);
-          commit = () => {
-            checkCurrent();
-            repo.releaseHealth.assertEligible(release.id,transfer.nativeId);
-            store.reuse(acquisitionId,transfer.id,files.map(f => f.id),job.id);
-            return {to:"done"};
-          };
-          return "done" as const;
-        }
         const next = await observeTransfers({
           parts,wait,
           read:async () => parts.length === 1
@@ -355,7 +359,7 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
         return "done" as const;
       },
     };
-    if (!["discover","register",transferStage,"observe"].includes(claim.stage)) throw new Error("Unexpected item job stage");
+    if (![discoveryStage(command),"register",transferStage,"observe"].includes(claim.stage)) throw new Error("Unexpected item job stage");
     const saved = pinned ? {
       key:pinned.release.id, infoHash:pinned.transfer.nativeId, position:plan.position,
       read(position:number) {
@@ -390,7 +394,7 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
           }
           const choiceId = orderedChoice(job.id,plan.position).id;
           const receipt = saveItemPlan(repo,acquisitionId,plan,{choiceId,part,offer:failed,action});
-          repo.operations.checkpoint(claim,receipt,"discover");
+          repo.operations.checkpoint(claim,receipt,discoveryStage(command));
           return action;
         },
       },
