@@ -23,7 +23,6 @@ export function queueMovieAcquisition(
         repo.createJob({
           type: formatJobs.movie.acquire,
           payload: { acquisitionId: id },
-          maxAttempts: 3,
           idempotencyKey: `movie-acquisition:${id}`,
         }).id,
       excludeAcquisitionId,

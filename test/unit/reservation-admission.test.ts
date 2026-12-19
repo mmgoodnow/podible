@@ -1,9 +1,30 @@
 import { expect, test } from "bun:test";
-import { planAdmission, type Writer } from "@podible/engine/demand";
+import { dispatchAdmission, planAdmission, type Writer } from "@podible/engine/demand";
 
 const live: Writer = { id: 1, state: "live", outstanding: false };
 const failed: Writer = { id: 2, state: "failed", outstanding: true };
 const stopped: Writer = { id: 3, state: "cancelled", outstanding: false };
+
+test("allocate once, then group only uncovered items unless approval requires the whole roster", () => {
+  const plan = planAdmission([1,2,3],[{job:1, items:[1], writers:[live]}]);
+  const calls:string[] = [];
+  const effects = {
+    resume() { calls.push("resume"); },
+    start(items:number[]) { calls.push("start:"+items); return items[0]!; },
+  };
+  for (const groups of [[[2]],[[2,3],[3]],[[2,3,1]],[[2,3],[]]]) {
+    expect(() => dispatchAdmission(plan,{...effects,partition:()=>groups})).toThrow("Invalid acquisition partition");
+    expect(calls).toEqual([]);
+  }
+  const approved = dispatchAdmission(plan,{...effects,wholeRoster:true});
+  expect(approved.primary).toEqual({acquisition:1,shared:true});
+  expect(calls).toEqual(["resume"]);
+  calls.length = 0;
+  const normal = dispatchAdmission(plan,{...effects,partition:items=>items.map(item=>[item])});
+  expect(normal.all.map(row=>row.acquisition)).toEqual([1,2,3]);
+  expect(normal.primary).toEqual({acquisition:2,shared:false});
+  expect(calls).toEqual(["resume","start:2","start:3"]);
+});
 
 test("one request can join an existing batch, retry a publisher and need a new item", () => {
   expect(planAdmission([1,2,3,4], [

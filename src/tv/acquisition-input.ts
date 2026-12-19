@@ -17,12 +17,15 @@ import { tvSeasonPackPromotionTargets } from "./season-promotion-pilot";
 import { matchesTvSeasonRoster, readTvSeasonPromotion, readTvSeasonSelection, tvSeasonPromotionSchema, type TvSeasonSelection } from "./season-promotion";
 import { episodeBatches, tvSeasonPackHint } from "@podible/tv/episodes";
 
+function enqueueTv(repo:BooksRepo) {
+  return (acquisitionId:number) => repo.createJob({
+    type: formatJobs.tv.acquire, payload: { acquisitionId }, idempotencyKey: `tv-acquire:${acquisitionId}`,
+  }).id;
+}
 export function queueTvAcquisition(repo: BooksRepo, requestId: number, reason: "initial" | "recovery" | "upgrade" = "initial", batchEpisodeIds?: number[]) {
   const request = repo.tv.requestById(requestId);
   if (!request || request.withdrawn_at) throw new Error("Unknown active TV request");
-  return repo.tv.startAcquisition(request.target_id, reason, (acquisitionId) => repo.createJob({
-    type: formatJobs.tv.acquire, payload: { acquisitionId }, idempotencyKey: `tv-acquire:${acquisitionId}`, maxAttempts: 5,
-  }).id, requestId, batchEpisodeIds, actions => repo.resumeWriters(actions));
+  return repo.tv.startAcquisition(request.target_id,reason,enqueueTv(repo),requestId,batchEpisodeIds,actions => repo.resumeWriters(actions));
 }
 type StalledPack = { key: string; hash: string };
 export function queueTvPackFallback(repo: BooksRepo, requestId: number, ids: number[], stalledPacks: StalledPack[]) {
@@ -36,18 +39,15 @@ export function queueTvSeasons(repo: BooksRepo, requestId: number, reason: "init
     const request = repo.tv.requestById(requestId);
     if (!request || request.withdrawn_at) throw new Error("Unknown active TV request");
     const missing = repo.tv.missingEpisodes(requestId).filter(ep => (!episodeIds || episodeIds.includes(ep.id)) && ep.airDate && Date.parse(ep.airDate) <= Date.now());
-    const requested = missing.map(ep => ep.id);
-    const { joined, needed } = repo.tv.allocate(request.target_id, requestId, requested, actions => repo.resumeWriters(actions));
-    const queued: ReturnType<typeof queueTvAcquisition>[] = joined.map(acquisition => ({ acquisition, shared:true }));
-    const uncovered = new Set(needed);
-    const searchGroup = randomUUID();
-    for (const batch of episodeBatches(missing.filter(ep => uncovered.has(ep.id)))) {
-      const ids = batch.map(ep => ep.id);
-      const work=queueTvAcquisition(repo, requestId, reason, ids);
-      if(!work.shared) repo.tv.decision(work.acquisition.id,{...JSON.parse(work.acquisition.decision_json!),searchGroup});
-      queued.push(work);
-    }
-    return queued;
+    if (!missing.length) return [];
+    return repo.tv.startBatches(request.target_id,reason,enqueueTv(repo),requestId,missing.map(ep=>ep.id),
+      actions=>repo.resumeWriters(actions),{
+        searchGroup:randomUUID(),
+        partition(items) {
+          const uncovered = new Set(items);
+          return episodeBatches(missing.filter(ep=>uncovered.has(ep.id))).map(batch=>batch.map(ep=>ep.id));
+        },
+      }).all;
   });
 }
 /** Bound execution, not request intent. Remaining episodes continue after publication. */

@@ -109,6 +109,31 @@ export function planAdmission<Id, Job>(ids: readonly Id[], candidates: readonly 
   return { needed: [...needed], joined: [...new Set(joined.map(row => row.job))], actions: [...actions.values()] };
 }
 
+// Run inside the same transaction that read the reservations. A named
+// approval covers a whole roster, never a smaller job inferred after joining.
+export function dispatchAdmission<Id, Job>(
+  plan: ReturnType<typeof planAdmission<Id,Job>>,
+  effects: {
+    wholeRoster?: boolean;
+    partition?(needed:readonly Id[]): readonly Id[][];
+    resume?(actions: readonly Resume[]): void;
+    start(needed:Id[]): Job;
+  },
+) {
+  const start = plan.needed.length && !(effects.wholeRoster && plan.joined.length);
+  const batches = start ? effects.partition?.([...plan.needed]) ?? [plan.needed] : [];
+  if (start && effects.partition) {
+    const remaining = new Set(plan.needed);
+    if ((effects.wholeRoster && batches.length !== 1) ||
+        batches.some(batch => !batch.length || batch.some(item => !remaining.delete(item))) || remaining.size)
+      throw Error("Invalid acquisition partition");
+  }
+  if (plan.actions.length) effects.resume?.(plan.actions);
+  const joined = plan.joined.map(acquisition => ({acquisition,shared:true}));
+  const created = batches.map(batch => ({acquisition:effects.start(batch),shared:false}));
+  return { primary:created[0] ?? joined[0], all:[...joined,...created] };
+}
+
 export type RequestLifetime = Readonly<{ createdAt: string; withdrawnAt: string | null }>;
 
 /** Only a new lifetime restarts retention grace. Replays preserve both timestamps. */

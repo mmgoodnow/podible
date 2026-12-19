@@ -114,6 +114,7 @@ Check the ledger against the diff and the independent review.
 | Unscoped fourth-family attempts | The same batch scope fences version writes and interrupted attempts across families. | `72f7f34b` |
 | Separate seed-only sends and partial bindings | The same admission holds cover both modes. An interrupted bind rolls back the entire binding and retains the hold until reconciliation. | `4d1fed76` |
 | Separate fourth-family add API | Removed. The transfer manager checks metainfo and sends to the same client interface in all four request journeys. | `6620be86` |
+| Separate observation response and missing-client signal | One torrent snapshot and explicit absence; interrupted downloads reject a changed client directory. | `21e83a2b` |
 
 At `72f7f34b` the isolated Cyprus rehearsal upgraded revision 38 to 47,
 initialized the dispatcher and restored revision 38. The copy retained 605

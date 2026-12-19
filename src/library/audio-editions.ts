@@ -1,4 +1,5 @@
 import { activateSelection } from "@podible/engine/activation";
+import { dispatchAdmission, planAdmission } from "@podible/engine/demand";
 import {
   audioEditionLabels, audioEditionSchema, performancePolicy as policy, performanceSchema as constraints,
   type AudioEdition, type PerformanceConstraints as Constraints,
@@ -62,11 +63,24 @@ export function queueAudioEditionRequest(repo: BooksRepo, bookId: number, editio
   return repo.transaction(() => {
     if (userId != null) repo.catalog.recordRequest(bookId,userId,undefined,policy(edition,spec));
     const existing = readAudioEditionStatus(repo, bookId, edition,spec);
-    if (existing.status !== "idle" && existing.status !== "failed" && existing.status !== "no_match") return existing;
-    const job = repo.createJob({ type: bookJobs.acquire, bookId, payload: { bookId, media: ["audio"], audioEdition: edition } });
-    repo.setJsonState(requestKey(job.id), { bookId, edition, spec:userId == null ? undefined : spec } satisfies EditionRequest);
-    repo.setJsonState(latestKey(bookId, edition,spec), job.id);
-    return { edition, status: "queued", jobId: job.id, manifestationId: null };
+    if (existing.status === "ready" || existing.status === "importing") return existing;
+    // Only the exact performance may settle its interrupted add. A different
+    // recording for the same title is neither a substitute nor a conflict.
+    const owners = existing.jobId === null ? [] : repo.bookWriters(bookId,["audio"])
+      .filter(row => row.job === existing.jobId && row.specific);
+    const plan = planAdmission(["audio"],owners.map(({job,items,writer})=>({job,items,writers:[writer]})));
+    if (plan.needed.length && (existing.status === "queued" || existing.status === "searching"))
+      throw Error("Missing audiobook request reservation");
+    dispatchAdmission(plan,{
+      resume:actions=>repo.resumeWriters(actions),
+      start(media) {
+        const job = repo.createJob({ type: bookJobs.acquire, bookId, payload: { bookId, media, audioEdition: edition } });
+        repo.setJsonState(requestKey(job.id), { bookId, edition, spec:userId == null ? undefined : spec } satisfies EditionRequest);
+        repo.setJsonState(latestKey(bookId, edition,spec), job.id);
+        return job.id;
+      },
+    });
+    return readAudioEditionStatus(repo,bookId,edition,spec);
   });
 }
 

@@ -1,6 +1,6 @@
 import { bookFormats, bookJobs } from "../media/formats";
 import { directedSearch, type AutoAcquireOptions } from "../media/book-search";
-import { planAdmission, type Writer } from "@podible/engine/demand";
+import { dispatchAdmission, planAdmission, type Writer } from "@podible/engine/demand";
 import { ownsPart, resumeParts, submitParts, type PartEvidence } from "@podible/engine/parts";
 import { BooksRepo } from "../repo";
 import { registerBookDownload, type BookTorrentBinding } from "../media/book-torrents";
@@ -805,29 +805,30 @@ export function triggerAutoAcquire(
     const pending = directedSearch(options) ? [] : repo.bookWriters(bookId,requested).filter(row => !row.specific);
     const byId = new Map(pending.map(row => [row.job,row.writer]));
     const groups = new Map<number,Writer[]>();
-    const { needed,joined,actions } = planAdmission(requested,pending.map(({job,items,writer}) => {
+    const plan = planAdmission(requested,pending.map(({job,items,writer}) => {
       const writers = groups.get(job) ?? choiceWriters(repo,bookId,writer,byId);
       for (const member of writers) groups.set(member.id,writers);
       return {job,items,writers};
     }));
-    repo.resumeWriters(actions,job => repo.bookReleases.setStatus(job.release_id!,"snatched"));
-    if (!needed.length) return joined[0]!;
-    return repo.createJob({
-      type: bookJobs.acquire,
-      bookId,
-      payload: {
+    return dispatchAdmission(plan,{
+      resume: actions => repo.resumeWriters(actions,job => repo.bookReleases.setStatus(job.release_id!,"snatched")),
+      start: needed => repo.createJob({
+        type: bookJobs.acquire,
         bookId,
-        media: needed,
-        ...(options.oneShot ? { oneShot:true } : {}),
-        forceAgent: options.forceAgent === true,
-        priorFailure: options.priorFailure === true,
-        requireResult: options.requireResult === true,
-        notifyOnFailure: options.notifyOnFailure === true,
-        failureContext: options.failureContext ?? null,
-        rejectedUrls: options.rejectedUrls ?? [],
-        rejectedGuids: options.rejectedGuids ?? [],
-        rejectedInfoHashes: options.rejectedInfoHashes ?? []
-      }
-    }).id;
+        payload: {
+          bookId,
+          media: needed,
+          ...(options.oneShot ? { oneShot:true } : {}),
+          forceAgent: options.forceAgent === true,
+          priorFailure: options.priorFailure === true,
+          requireResult: options.requireResult === true,
+          notifyOnFailure: options.notifyOnFailure === true,
+          failureContext: options.failureContext ?? null,
+          rejectedUrls: options.rejectedUrls ?? [],
+          rejectedGuids: options.rejectedGuids ?? [],
+          rejectedInfoHashes: options.rejectedInfoHashes ?? []
+        }
+      }).id,
+    }).primary!.acquisition;
   });
 }

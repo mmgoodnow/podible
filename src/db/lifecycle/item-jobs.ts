@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { planAdmission, type Writer } from "@podible/engine/demand";
+import { dispatchAdmission, planAdmission, type Writer } from "@podible/engine/demand";
 import { AttemptStore, LifecycleStore, retainedVersionFiles } from "@podible/lifecycle/store";
 import { RetirementStore } from "@podible/lifecycle/retirement";
 import type { JobStore } from "../job-store";
@@ -53,7 +53,7 @@ export class ItemJobs {
     return reservedJobs(this.db,itemIds).filter(job => job.kind === "item_lifecycle");
   }
 
-  private admit(rows: ReturnType<ItemJobs["open"]>, requested: string[]) {
+  private admit(workId:string, action:Action, rows: ReturnType<ItemJobs["open"]>, requested: string[]) {
     const scope = new Set(requested);
     const batches = new Map<number, { job: number; attempt: string; items: string[]; writers: [Writer] }>();
     for (const row of rows) {
@@ -69,12 +69,18 @@ export class ItemJobs {
       if (batch.writers[0].outstanding) scope.add(item);
     }
     const plan = planAdmission([...scope], [...batches.values()]);
-    this.jobs.resumeWriters(plan.actions);
-    if (!plan.needed.length) return plan;
+    return dispatchAdmission(plan,{
+      resume: actions => this.jobs.resumeWriters(actions),
+      start: items => {
+        this.releaseFailed(batches.values(),new Set(items));
+        return this.enqueue(workId,action,items);
+      },
+    }).primary?.acquisition ?? null;
+  }
 
-    const needed = new Set(plan.needed);
+  private releaseFailed(batches:Iterable<{attempt:string;items:string[];writers:[Writer]}>, needed:Set<string>) {
     const attempts = new AttemptStore(this.db);
-    for (const { attempt, items, writers: [writer] } of batches.values()) {
+    for (const { attempt, items, writers: [writer] } of batches) {
       const replaced = items.filter(id => needed.has(id));
       if (!replaced.length) continue;
       if (writer.outstanding || (writer.state !== "failed" && writer.state !== "archived"))
@@ -87,7 +93,6 @@ export class ItemJobs {
         attempts.handoff(attempt,replaced);
       else attempts.finish(attempt,new Date().toISOString());
     }
-    return plan;
   }
 
   request(userId: number, family: string, work: Work) {
@@ -103,8 +108,7 @@ export class ItemJobs {
         throw new Error("Conflicting work identity");
       this.retention.restoreRequestedItems(itemIds);
       const missing = itemIds.filter(id => !this.store.item(id).active);
-      const { needed, joined } = this.admit(this.open(itemIds).filter(row => row.reason !== "reuse"),missing);
-      const jobId = needed.length ? this.enqueue(work.workId,"initial",needed) : joined[0] ?? null;
+      const jobId = this.admit(work.workId,"initial",this.open(itemIds).filter(row => row.reason !== "reuse"),missing);
       return { requestId,jobId };
     });
   }
@@ -113,8 +117,8 @@ export class ItemJobs {
     return this.jobs.transaction(() => {
       const { workId,itemIds } = this.owned(requestId,userId);
       if (action !== "withdraw") {
-        const { needed, joined } = this.admit(this.open(itemIds).filter(row => row.reason === action),itemIds);
-        return { requestId,jobId: needed.length ? this.enqueue(workId,action,needed) : joined[0]! };
+        const jobId = this.admit(workId,action,this.open(itemIds).filter(row => row.reason === action),itemIds);
+        return { requestId,jobId };
       }
       const plan = this.store.withdraw(requestId,userId);
       const jobId = this.jobs.withdrawWork(plan,{

@@ -1,5 +1,5 @@
 import { AttemptStore, attemptDemand, reservationManifest } from "@podible/lifecycle/store";
-import { planAdmission, type Admission, type Resume } from "@podible/engine/demand";
+import { dispatchAdmission, planAdmission, type Admission, type Resume } from "@podible/engine/demand";
 import { recordDecisionReleases } from "./releases";
 import { linkJob, reservationWriter, writerFields, type WriterEvidence } from "./job-links";
 import { formatJobs } from "../../media/formats";
@@ -89,7 +89,7 @@ export type ResumeVideo = (actions: readonly Resume[]) => void;
 // touching the execution. History and withdrawal still use openVideoJobs.
 export function allocateVideo<K extends Video>(db: Database, kind: K, targetId: number,
   ids: number[],
-  coverage: (attempt: VideoAttempt<K>) => number[] | null, resume?: ResumeVideo) {
+  coverage: (attempt: VideoAttempt<K>) => number[] | null) {
   const { query, open } = sharedAttempts(kind, db, true);
   type Row = VideoAttempt<K> & WriterEvidence & { footprint: string | null };
   const rows = db.query<Row,[number]>(`${query} WHERE k.target_id=? AND ${open} ORDER BY k.id DESC`).all(targetId);
@@ -107,9 +107,7 @@ export function allocateVideo<K extends Video>(db: Database, kind: K, targetId: 
     candidates.push({ job: attempt, items: coverage(attempt) ?? [],
       footprint: footprint ? JSON.parse(footprint) : [], writers: [writer] });
   }
-  const { joined, needed, actions } = planAdmission(ids, candidates);
-  if (actions.length) resume?.(actions);
-  return { joined, needed };
+  return planAdmission(ids, candidates);
 }
 
 export function latestTvJob(db: Database) {
@@ -149,7 +147,21 @@ function storage(db: Database, kind: Video) {
   return { table: `${kind}_attempt_keys` as const, store: new AttemptStore(db) };
 }
 
-export function startVideoAttempt(db: Database, input: Start, enqueue: (id: number) => number): number {
+export function startVideoAttempts<K extends Video>(db: Database, input: Start & {kind:K},
+  plan: ReturnType<typeof allocateVideo<K>>, enqueue:(id:number)=>number, resume?:ResumeVideo,
+  reserve?:(id:number,items:number[])=>void, partition?:(items:readonly number[])=>number[][]) {
+  if (!db.inTransaction) throw new Error("Video attempts require a transaction");
+  return dispatchAdmission(plan,{
+    resume, partition, wholeRoster:input.reason === "upgrade",
+    start(items) {
+      const id = insertAttempt(db,input,enqueue);
+      reserve?.(id,items);
+      return videoAttempts<K>(db,input.kind,{id})[0]!;
+    },
+  });
+}
+
+function insertAttempt(db: Database, input: Start, enqueue: (id: number) => number): number {
   const { kind, targetId, reason } = input;
   const { table, store } = storage(db, kind);
   const createdAt = new Date().toISOString();

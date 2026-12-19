@@ -13,6 +13,7 @@ import { fixtureServices, fixturePieceBytes, catalog } from "../fixtures/tv-serv
 import { bookTorrentMetainfo, FakeBookTorrentClient } from "../mocks/book-torrent";
 import { model } from "../fixtures/model";
 import * as acquisition from "@podible/engine/acquisition";
+import * as demand from "@podible/engine/demand";
 import * as activation from "@podible/engine/activation";
 import * as observation from "@podible/engine/observation";
 import * as parts from "@podible/engine/parts";
@@ -165,6 +166,7 @@ function claims(f: Host, userId: number) {
 }
 
 for (const { family, run } of journeys) test(family + ": recover a lost add and interrupted publication, verify every requested item and reuse it for shared demand", async () => {
+  using dispatch = spyOn(demand,"dispatchAdmission");
   // Observe the production generator, including resumed turns, without driving
   // it ourselves or replacing any of the ports that perform the work.
   const stages = new Set<string>();
@@ -190,6 +192,7 @@ for (const { family, run } of journeys) test(family + ": recover a lost add and 
     return result;
   });
   const { nativeId, items } = await run(f);
+  expect(dispatch.mock.results.some(result=>result.type==="return" && result.value.primary?.shared===false)).toBe(true);
   for (const stage of ["observe", "inspect", "claim", "publish"]) expect(stages).toContain(stage);
 
   // Entry into a shared program isn't enough: the shared effects must have

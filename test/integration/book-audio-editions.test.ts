@@ -8,6 +8,30 @@ import { readSelection } from "../../src/media/selected-copies";
 import { rm } from "node:fs/promises";
 import { fixture, matching, releases } from "../fixtures/audio-editions";
 
+test("requesting the same performance resumes its lost add without a second search or download", async () => {
+  const f = await fixture(prompt => matching(prompt,"narrated",[releases[2]!.title]));
+  try {
+    const add = f.torrentClient.ensureAdded.bind(f.torrentClient);
+    let sends = 0;
+    f.torrentClient.ensureAdded = async input => {
+      sends++;
+      await add(input);
+      throw Error("Lost client reply");
+    };
+    const {jobId} = await f.queue("narrated");
+    f.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?",[jobId!]);
+    await f.until(()=>f.repo.getJobStatus(jobId!)==="failed");
+    expect(sends).toBe(1);
+    const searches = f.prompts.length;
+    expect((await f.queue("narrated")).jobId).toBe(jobId);
+    await f.until(()=>f.repo.getJobStatus(jobId!)==="succeeded");
+    expect(f.prompts).toHaveLength(searches);
+    await f.complete("reading");
+    await f.until(async ()=>(await f.status("narrated")).status==="ready");
+    expect(sends).toBe(1);
+  } finally { await f.close(); }
+},15000);
+
 test("reader requests both performances, publishes ordered parts, and preserves the current audiobook and manual hold", async () => {
   const f = await fixture((prompt) => prompt.includes("**narrated**")
     ? matching(prompt, "narrated", [releases[2]!.title]) : matching(prompt, "dramatized", releases.slice(0, 2).map((r) => r.title)));
