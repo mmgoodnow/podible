@@ -21,9 +21,9 @@ import { fixtureTvEntry } from "../fixtures/tv-catalog";
 
 const routes = [
   ["EX01", "Synthetic album publishes through the item workflow", "item_lifecycle"],
-  ["EX02", "Books use the album item workflow", bookJobs.acquire],
-  ["EX03", "Movies use the album item workflow", formatJobs.movie.acquire],
-  ["EX04", "TV uses the album item workflow", formatJobs.tv.acquire],
+  ["EX02", "Books enter the shared generator", bookJobs.acquire],
+  ["EX03", "Movies enter the shared generator", formatJobs.movie.acquire],
+  ["EX04", "TV enters the shared generator", formatJobs.tv.acquire],
 ] as const;
 type Kind = typeof routes[number][2];
 const advance = acquisition.advanceAcquisition;
@@ -120,7 +120,7 @@ for (const [id,label,kind] of routes) {
       assert(reference, "Missing successful album reference");
       const pass = reference === program;
       const evidence = kind === "item_lifecycle" ? "published both tracks"
-        : pass ? "same item program" : "different program from album";
+        : pass ? "same generator at entry; stops before execution" : "different program from album";
       results.push({id,label,pass,detail:kind + ": plan calls=" + calls + "; " + evidence});
     } finally {
       rmSync(root,{recursive:true,force:true});

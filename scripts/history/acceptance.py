@@ -113,9 +113,8 @@ def main():
 
 if __name__ == "__main__":
     result = main()
-    # Keep the behavioral gate usable throughout the replacement. The separate
-    # architecture command exits nonzero for any outstanding consolidation work.
     import consolidation
     if not consolidation.measure():
         print("Architecture incomplete. Behavioral results do not establish consolidation.")
+        result = 1
     sys.exit(result)

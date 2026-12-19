@@ -9,8 +9,38 @@ import sys
 import tempfile
 from collections import defaultdict
 from datetime import datetime, timezone
+from pathlib import Path
 
 import acceptance
+
+JOURNEYS = "architecture/journeys.test.ts"
+FAMILIES = ("book", "movie", "TV pack", "synthetic album")
+SCENARIOS = {
+    "Replace a stalled download": "recover a stalled offer and reconcile the alternate after restart",
+    "Recover and share one copy": "recover a lost add and interrupted publication, verify every requested item and reuse it for shared demand",
+    "Cross-seed after a lost reply": "cross-seed exact published files after a lost seed-only reply",
+    "Resume a partial upgrade": "resume a partial upgrade across restarts without replacing the transfer",
+    "Verify before switching copies": "keep the original through interrupted upgrade verification and promote only verified coverage",
+}
+
+
+def journey_rows(results):
+    return [dict(label=label, scenario=scenario, states={
+        family: results.get(f"{JOURNEYS}#{family}: {scenario}", "missing")
+        for family in FAMILIES}) for label, scenario in SCENARIOS.items()]
+
+
+def run_journeys():
+    checks = {f"{JOURNEYS}#{family}: {scenario}" for family in FAMILIES for scenario in SCENARIOS.values()}
+    with tempfile.TemporaryDirectory() as tmp:
+        xml = Path(tmp) / "journeys.xml"
+        proc = subprocess.run(["bun", "test", "--isolate", "--only-failures", "--reporter=junit",
+                               "--reporter-outfile=" + str(xml), "./test/" + JOURNEYS],
+                              cwd=acceptance.ROOT, timeout=300)
+        results = acceptance.outcomes(xml, checks)
+    if proc.returncode and "failed" not in results.values():
+        raise RuntimeError("Journey runner failed outside the mapped scenarios")
+    return journey_rows(results)
 
 BASE = "f005bc1ccb597a6c803dd890af297bed6008501f"
 HERE = acceptance.HERE
@@ -110,12 +140,13 @@ def measure(baseline=False):
     ids = [row["id"] for row in rows]
     if ids != EXPECTED:
         raise ValueError(f"Incomplete architecture evidence: {ids}")
+    journeys = [] if baseline else run_journeys()
     if checkout != acceptance.checkout():
         raise RuntimeError("Checkout changed during architecture measurement")
     revision = hashlib.sha256()
     for path in [HERE / "consolidation.py", *PROBES.values()]:
         revision.update(path.read_bytes())
-    record = dict(tree=tree, rows=rows, sizes=sizes(tree), contract=revision.hexdigest()[:12],
+    record = dict(tree=tree, rows=rows, journeys=journeys, sizes=sizes(tree), contract=revision.hexdigest()[:12],
                   measured=datetime.now(timezone.utc).isoformat(timespec="seconds"))
     acceptance.STORE.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=acceptance.STORE, mode="w", delete=False) as f:
@@ -124,7 +155,10 @@ def measure(baseline=False):
     for row in rows:
         print(row["id"], "pass" if row["pass"] else "FAIL", row["label"], row["detail"][:120])
     print(tree[:12], record["sizes"])
-    return all(row["pass"] for row in rows)
+    states = [status for row in journeys for status in row["states"].values()]
+    if states:
+        print(f'{states.count("passed")}/{len(states)} local lifecycle journeys passed')
+    return all(row["pass"] for row in rows) and all(state == "passed" for state in states)
 
 
 if __name__ == "__main__":

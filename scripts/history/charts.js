@@ -372,8 +372,43 @@ function acceptanceView(matrix, data, select) {
     b.onclick = () => select(i);
     auditRuns.append(b);
   });
+  function showJourneys(rows) {
+    const host = $("#local-journeys");
+    host.replaceChildren();
+    if (!rows?.length) {
+      host.textContent = "Local lifecycle journeys: not measured for this commit.";
+      return;
+    }
+    const table = el("table","");
+    const states = rows.flatMap(row => Object.values(row.states));
+    table.createCaption().textContent = "Local lifecycle journeys · "+
+      states.filter(s => s === "passed").length+" / "+states.length+" passed";
+    const header = table.createTHead().insertRow();
+    const families = Object.keys(rows[0].states);
+    for (const name of ["Scenario",...families]) {
+      const th = el("th",name[0].toUpperCase()+name.slice(1));
+      th.scope = "col";
+      header.append(th);
+    }
+    const body = table.createTBody();
+    for (const row of rows) {
+      const tr = body.insertRow();
+      const th = el("th",row.label);
+      th.scope = "row";
+      th.title = row.scenario;
+      tr.append(th);
+      for (const family of families) {
+        const cell = tr.insertCell();
+        const state = row.states[family];
+        cell.className = state;
+        cell.textContent = state === "passed" ? "Pass" : state === "failed" ? "Fail" : "Missing";
+      }
+    }
+    host.append(table,el("small","Real worker, local test services. These are not Cyprus results."));
+  }
   function audit([sha,,,tree]) {
     const a = audits[tree], grid = $("#audit-grid");
+    showJourneys(a?.journeys);
     grid.replaceChildren();
     for (const b of auditRuns.children) b.setAttribute("aria-pressed",String(b.dataset.tree===tree));
     $("#audit-summary").textContent = sha.slice(0,8)+" · "+(!a ? "Not measured. No result inferred." :
@@ -382,7 +417,8 @@ function acceptanceView(matrix, data, select) {
       " vs baseline) · "+number(a.sizes.tests)+" test lines");
     for (const row of a?.rows || []) {
       const item = el("details","");
-      const title = el("summary",(row.pass ? "Pass" : "Fail")+" · "+row.id+" · "+row.label);
+      const label = row.label.replace("use the album item workflow","use the same dispatcher as the album");
+      const title = el("summary",(row.pass ? "Pass" : "Fail")+" · "+row.id+" · "+label);
       title.style.color = row.pass ? "#14665d" : "#a03927";
       item.append(title,el("pre",row.detail));
       grid.append(item);

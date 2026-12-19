@@ -65,6 +65,14 @@ footer { text-align:center }
 #audit-grid { max-height:360px; overflow:auto }
 #audit-grid summary { padding:6px 0; cursor:pointer }
 #audit-grid pre { white-space:pre-wrap; overflow-wrap:anywhere }
+#local-journeys { overflow-x:auto; margin:16px 0 }
+#local-journeys table { width:100%; border-spacing:4px; font-variant-numeric:tabular-nums }
+#local-journeys caption { text-align:left; font-weight:700; padding-bottom:6px }
+#local-journeys :is(th,td) { padding:6px 10px; text-align:center; white-space:nowrap }
+#local-journeys th:first-child { text-align:left }
+#local-journeys td { border-radius:5px; background:#eef1f0 }
+#local-journeys .passed { background:#def2ea; color:#105b4c }
+#local-journeys .failed { background:#fae5de; color:#932f21 }
 #audit-runs { display:flex; gap:6px; overflow:auto; padding:5px 0 }
 #audit-runs button { white-space:nowrap }
 #audit-runs button[aria-pressed=true] { background:#204c48; color:white }
@@ -147,6 +155,7 @@ footer { text-align:center }
         <h2>Engine consolidation</h2>
         <p id="audit-summary" role="status"></p>
         <div id="audit-runs" aria-label="Architecture measurements"></div>
+        <div id="local-journeys"></div>
         <div id="audit-grid"></div>
         <p>These checks measure how Podible is built, not whether a request succeeded. A match with an old controller flags code to review, even if the file moved. Production verification and independent review are separate.</p>
       </div>

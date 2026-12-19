@@ -17,6 +17,17 @@ import consolidation
 
 
 class AcceptanceTest(unittest.TestCase):
+    def test_journey_evidence_is_specific_to_each_family_and_scenario(self):
+        scenario = next(iter(consolidation.SCENARIOS.values()))
+        rows = consolidation.journey_rows({
+            f"{consolidation.JOURNEYS}#movie: {scenario}": "passed",
+            f"{consolidation.JOURNEYS}#book: {scenario}": "failed",
+        })
+        self.assertEqual(len(rows), 5)
+        self.assertEqual(rows[0]["states"], {"movie": "passed", "book": "failed",
+                                           "TV pack": "missing", "synthetic album": "missing"})
+        self.assertEqual(rows[1]["states"]["movie"], "missing")
+
     def test_all_requirements_have_executable_scenarios(self):
         rows = acceptance.contract()
         self.assertEqual(len(rows), 51)
