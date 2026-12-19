@@ -33,6 +33,17 @@ export function ownedRegistration(registration: Registration, expected: Transfer
   return registration;
 }
 
+export function controlObservedSeed(services:Pick<ItemServices,"controlSeed">, row:Registration,
+  action:Parameters<ItemServices["controlSeed"]>[1], validate:(row:Registration)=>void) {
+  return services.controlSeed(row,action,current => {
+    validate(current);
+    if (!row.registrationDigest || row.registrationDigest !== current.registrationDigest ||
+        current.state !== row.state || current.integrityError !== row.integrityError ||
+        current.errorKind !== row.errorKind || current.complete !== row.complete)
+      throw new Error("Seed changed before control");
+  });
+}
+
 export function sameFiles(files: FileRecord[], expected: FileRecord[]) {
   const originals = new Map(expected.map(file => [file.id,file]));
   return files.length > 0 && files.length === originals.size && new Set(files.map(f => f.id)).size === files.length &&
@@ -152,7 +163,8 @@ export function recheckDownload(client: Pick<TorrentClient, "id" | "inspect" | "
 }
 
 /** Shared files must never take the writable download path, even during recovery. */
-export function seedControls(client: TorrentClient, records: Pick<CrossSeedRepo,
+export function seedControls(client: Pick<TorrentClient,"id"|"inspect"|"quiesce"|"removeRecord"|"forgetSeedOnlyIntent"|"resumeSeedOnly"> &
+  {capabilities:Pick<TorrentClient["capabilities"],"readOnlySeeding"|"optimisticSeeding">}, records: Pick<CrossSeedRepo,
   "ownsOptimisticRegistration" | "markIncompatible" | "isIncompatible" | "completeOptimisticRemoval">,
   registration: OptimisticRegistration, assertActive: () => void) {
   const { ref, location, operationId, planId, plan } = registration;
@@ -196,9 +208,10 @@ export function seedControls(client: TorrentClient, records: Pick<CrossSeedRepo,
     /** Caller holds the registration lock. Only a proven mismatch authorizes record-only removal. */
     async reconcileMismatch(validateLayout: () => Promise<unknown>, mismatch?: TorrentSnapshot, blocked?: () => boolean) {
       const pending = registration.status === "removing" && records.isIncompatible(ref.nativeId, planId);
+      let digest = registration.removalDigest;
       const claim = () => {
         owned();
-        records.markIncompatible(ref.nativeId, planId, "Client reported a piece mismatch for this source layout",operationId);
+        records.markIncompatible(ref.nativeId, planId, "Client reported a piece mismatch for this source layout",operationId,digest);
       };
       if (pending) claim();
       let seen;
@@ -206,6 +219,7 @@ export function seedControls(client: TorrentClient, records: Pick<CrossSeedRepo,
         owned();
         seen = await client.inspect(ref);
         validate(seen, false);
+        if (digest && seen.registrationDigest !== digest) throw Error("Seed changed after mismatch");
         if (!seen.seedOnly || (!pending && blocked?.())) {
           owned();
           if (seen.state !== "inactive") await client.quiesce(ref);
@@ -219,12 +233,15 @@ export function seedControls(client: TorrentClient, records: Pick<CrossSeedRepo,
       if (mismatch) validate(mismatch);
       if (!pending) {
         if ((mismatch ?? seen).integrityError !== "piece-mismatch") return;
+        digest = seen.registrationDigest;
+        if (mismatch?.registrationDigest && mismatch.registrationDigest !== digest) throw Error("Seed mismatch identity changed");
         claim();
       }
       owned();
       await client.quiesce(ref);
       await validateLayout();
-      await inspect();
+      const fresh = await inspect();
+      if (digest && fresh.registrationDigest !== digest) throw Error("Seed changed during removal");
       owned();
       await client.removeRecord(ref);
       try { await inspect(); }

@@ -1,3 +1,5 @@
+import { processOptimisticCrossSeeds } from "../../src/media/cross-seed-monitor";
+import { claimMaintenance } from "../fixtures/pressure";
 import { RegistrationJournal } from "@podible/lifecycle/registration";
 import { configureDelivery, drainDeliveries, addressFor } from "../fixtures/notifications";
 import type { Database } from "bun:sqlite";
@@ -430,6 +432,56 @@ test("a lost seed add resumes with the original layout even when the indexer goe
   expect(resumed.db.query(`SELECT operation_id, value_json->>'$.planId' FROM lifecycle_reuse_plans`).values()).toEqual(pending);
   expect(resumed.db.query("SELECT outcome_kind FROM lifecycle_reuse_operations WHERE job_id=?").values(job)).toEqual([["seeding"]]);
   expect(f.registrations).toEqual(["original","mirror-a"]);
+});
+
+test("scheduled monitoring settles a lost mismatch removal after the acquisition finished", async () => {
+  using f = fixture("fresh");
+  const {command,run,repo} = f.app;
+  const first = await command("first");
+  await run(first.jobId!);
+  const owner = {requestId:first.requestId};
+  await run((await command("first","upgrade",owner)).jobId!);
+  const job = (await command("first","reuse",owner)).jobId!;
+  await run(job);
+  const id = offer("mirror-a").transfer.id;
+  const original = offer("remaster").transfer.id;
+  const plan = repo.crossSeed.optimisticRegistrations()[0]!;
+  const maintenance = repo.createJob({type:"torrent_stewardship_collect",maxAttempts:1});
+  const claim = claimMaintenance(repo,maintenance.id);
+  const monitor = (app:typeof f.app) => processOptimisticCrossSeeds({...claim(app.repo),itemServices:f.services});
+  expect(repo.crossSeed.ownsOptimisticRegistration(plan.operationId)).toBe(true);
+  await monitor(f.app);
+  expect(f.records.has(id)).toBe(true);
+  f.records.get(id)!.integrityError = "piece-mismatch";
+  const control = f.services.controlSeed;
+  f.services.controlSeed = async (...args) => {
+    f.records.get(id)!.registrationDigest = "b".repeat(64);
+    await control(...args);
+  };
+  await monitor(f.app);
+  expect(f.records.get(id)?.state).toBe("seeding");
+  expect(repo.crossSeed.optimisticRegistration(plan.operationId)?.status).toBe("removing");
+  f.services.controlSeed = control;
+  await monitor(f.app);
+  expect(f.records.get(id)?.state).toBe("seeding");
+  f.records.get(id)!.registrationDigest = "a".repeat(64);
+  let removals = 0;
+  f.services.controlSeed = async (...args) => {
+    await control(...args);
+    if (args[1] === "reject-mismatch") {
+      removals++;
+      throw Error("Removal reply lost");
+    }
+  };
+  await monitor(f.app);
+  expect(removals).toBe(1);
+  expect(repo.crossSeed.optimisticRegistration(plan.operationId)?.status).toBe("removing");
+  const resumed = f.restart();
+  await monitor(resumed);
+  expect(resumed.repo.crossSeed.optimisticRegistration(plan.operationId)?.status).toBe("removed");
+  expect(resumed.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+  expect(f.records.has(original)).toBe(true);
+  expect(removals).toBe(1);
 });
 
 test.each(["inactive","replaced"] as const)("a complete but %s seed must not count as active", async scenario => {

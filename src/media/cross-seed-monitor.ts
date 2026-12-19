@@ -7,7 +7,8 @@ import { workerLog, type WorkerContext } from "../worker/context";
 import { managedClient } from "./managed-transmission";
 import { formatJobs, managedRoots } from "./formats";
 import { managedPaths } from "./managed-storage";
-import { seedControls } from "./transfer-controls";
+import { controlObservedSeed, registrationIdentity, sameFiles, seedControls } from "./transfer-controls";
+import type { ItemServices, Registration, Transfer } from "./item-family";
 import type { TorrentClient } from "./torrent-client";
 import type { CrossSeedScope, OptimisticRegistration } from "./cross-seed-state";
 import { captureReuseFile, captureReuseRoot, publishedReuseLayoutCapabilities } from "./reuse-layout";
@@ -152,6 +153,35 @@ export async function verifySeedLayout(ctx:WorkerContext, registration:Pick<Opti
   return downloads;
 }
 
+function boundSeedClient(ctx:WorkerContext, services:ItemServices, ref:Transfer, plan:OptimisticRegistration) {
+  const files = ctx.repo.itemJobs.registrationFiles(ref.id);
+  let seen:Registration | undefined;
+  const validate = (row:Registration) => {
+    assertWorkerActive(ctx);
+    registrationIdentity(row,ref,true);
+    if (!sameFiles(row.files,files) || row.location.rootId !== plan.location.rootId ||
+        row.location.relativePath !== plan.location.relativePath || !row.registrationDigest ||
+        !ctx.repo.crossSeed.ownsOptimisticRegistration(plan.operationId))
+      throw Error("Seed ownership or layout changed");
+  };
+  const control = (action:Parameters<ItemServices["controlSeed"]>[1]) => {
+    const prior = seen;
+    if (!prior) throw Error("Missing seed observation");
+    return controlObservedSeed(services,prior,action,validate);
+  };
+  return {
+    id:services.client.id, capabilities:{readOnlySeeding:true,optimisticSeeding:true},
+    async inspect() {
+      const row = await services.client.inspect(ref);
+      validate(row);
+      if (seen && seen.registrationDigest !== row.registrationDigest) throw Error("Seed changed during control");
+      return seen = row;
+    },
+    quiesce:() => control("pause"),
+    removeRecord:() => control("reject-mismatch"),
+  };
+}
+
 /** Scheduled stewardship invokes this after completed acquisition jobs have left execution. */
 export async function processOptimisticCrossSeeds(ctx: WorkerContext, adapters: CrossSeedMonitorAdapters = {}): Promise<void> {
   if (!ownsMaintenance(ctx)) throw new Error("Optimistic monitoring requires durable execution");
@@ -163,16 +193,26 @@ export async function processOptimisticCrossSeeds(ctx: WorkerContext, adapters: 
         const active = () => assertWorkerActive(ctx);
         active();
         const current = ctx.repo.crossSeed.optimisticRegistration(registration.operationId);
-        const receipt = ctx.repo.crossSeed.receipt(registration.operationId);
-        if (!current || !receipt || ["queued", "running"].includes(ctx.repo.getJobStatus(receipt.jobId) ?? "") ||
+        const receipt = ctx.repo.crossSeed.seedReceipt(registration.operationId);
+        if (!current || !receipt) return;
+        const status = ctx.repo.getJobStatus(receipt.jobId);
+        if (("scope" in receipt.command ? status === "queued" || status === "running" : status !== "succeeded") ||
           !ctx.repo.crossSeed.ownsOptimisticRegistration(registration.operationId)) return;
         try {
-          const downloads = await validateSeedLayout(ctx, current), scope = receipt.command.scope;
-          const client = await (adapters.client?.(scope) ?? managedClient(formatJobs[scope.media].rootId, downloads));
+          const services = ctx.itemServices;
+          const layout = () => {
+            if ("scope" in receipt.command) return validateSeedLayout(ctx,current);
+            if (!services) throw Error("Seed client not configured");
+            return verifySeedLayout(ctx,current,"items",services.storage.downloadRoot);
+          };
+          const downloads = await layout();
+          const client = "scope" in receipt.command
+            ? await (adapters.client?.(receipt.command.scope) ?? managedClient(formatJobs[receipt.command.scope.media].rootId,downloads))
+            : boundSeedClient(ctx,services!,{...current.ref,id:receipt.command.transferId},current);
           if (client.id !== current.ref.clientId || !client.capabilities.optimisticSeeding || !client.capabilities.readOnlySeeding)
             throw new Error("Optimistic engine identity or capability changed");
           await seedControls(client, ctx.repo.crossSeed, current, active)
-            .reconcileMismatch(() => validateSeedLayout(ctx, current), undefined, () => {
+            .reconcileMismatch(layout, undefined, () => {
               const torrent = ctx.repo.reuseTorrent(current.ref);
               return !torrent || ctx.repo.releaseHealth.isOfferBlocked({ key: torrent.offer_key, infoHash: torrent.native_id }) ||
                 current.plan.files.some(({ source }) => source && ctx.repo.releaseHealth.isContentFileBlocked(source.id, source.sourceTorrentId));

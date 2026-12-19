@@ -10,7 +10,7 @@ import { submitParts } from "@podible/engine/parts";
 import { beginRetirementPass } from "@podible/engine/retirement";
 import { candidateRejection, fileClaims } from "@podible/engine/rules";
 import { inspectIfPresent } from "../media/torrent-client";
-import { downloadLocation, registrationIdentity, observedRegistration, ownedRegistration, retireRegistration, sameFiles } from "../media/transfer-controls";
+import { controlObservedSeed, downloadLocation, registrationIdentity, observedRegistration, ownedRegistration, retireRegistration, sameFiles } from "../media/transfer-controls";
 import { withRegistrationLock } from "../media/torrent-use";
 import type { ItemJobs } from "../db/lifecycle/item-jobs";
 import type { Transition } from "../db/operations";
@@ -231,13 +231,7 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
           };
           const control = (action:Parameters<ItemServices["controlSeed"]>[1]) => (row:Registration) =>
             withRegistrationLock({clientId:transfer.clientId,infoHash:transfer.nativeId},() =>
-              services.controlSeed(row,action,current => {
-                validate(current);
-                if (!row.registrationDigest || row.registrationDigest !== current.registrationDigest ||
-                    current.state !== row.state || current.integrityError !== row.integrityError ||
-                    current.errorKind !== row.errorKind || current.complete !== row.complete)
-                  throw new Error("Seed changed before control");
-              }));
+              controlObservedSeed(services,row,action,validate));
           return {
             wait:waits.group([transfer],registration()),
             start:control("start"), pause:control("pause"), mismatch:control("reject-mismatch"),

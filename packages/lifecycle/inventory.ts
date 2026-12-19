@@ -257,10 +257,6 @@ export class InventoryStore {
     return id;
   }
 
-  retractRegistration(id: number) {
-    this.db.run("DELETE FROM lifecycle_transfers WHERE registration_id=?", [id]);
-  }
-
   observeRegistration(id: number, snapshot: string) {
     this.db.run("UPDATE lifecycle_transfers SET observation_json=? WHERE registration_id=?", [snapshot,id]);
   }
@@ -458,6 +454,23 @@ export class InventoryStore {
     this.writable(transfer);
     this.db.run(`DELETE FROM lifecycle_seed_files WHERE operation_id=? AND transfer_id=? AND acquisition_id IS NULL`,
       [operation,transfer]);
+  }
+
+  retractRegistration(transfer: string, registration: number, operation: string, acquisition: string|null) {
+    if (!this.db.inTransaction) throw Error("Seed removal must be atomic");
+    if (acquisition === null) {
+      this.retractSeed(transfer,operation);
+      this.db.run("DELETE FROM lifecycle_transfers WHERE id=? AND registration_id=?", [transfer,registration]);
+      return;
+    }
+    this.writable(transfer);
+    if (!this.db.run(`DELETE FROM lifecycle_seed_files WHERE operation_id=? AND transfer_id=?
+      AND registration_no=? AND acquisition_id=?`, [operation,transfer,registration,acquisition]).changes)
+      throw Error("Seed files changed");
+    // The transfer and source pair remain evidence of the finished attempt.
+    if (!this.db.run(`UPDATE lifecycle_transfers SET registration_id=NULL,location_json=NULL,offer_key=NULL,observation_json=NULL
+      WHERE id=? AND registration_id=?`, [transfer,registration]).changes)
+      throw Error("Seed registration changed");
   }
 
   claim({ id, path, sizeBytes }: { id: string; path: string; sizeBytes: number }) {

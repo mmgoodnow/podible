@@ -15,7 +15,7 @@ import type { DownloadLocation } from "./torrent-client";
 import { immediateTransaction } from "../db-transaction";
 import { LifecycleStore, InventoryStore, unprovenSources } from "@podible/lifecycle/store";
 import { RegistrationJournal } from "@podible/lifecycle/registration";
-import { removeRetractedSeed, torrentRecords } from "../db/lifecycle/transfers";
+import { torrentRecords } from "../db/lifecycle/transfers";
 import { TorrentRecordsRepo } from "./torrent-records";
 import { reuseDigest, type ReusePlan } from "./reuse-plan";
 
@@ -60,7 +60,7 @@ type AcquisitionSeed = {
   command:{operationId:string; acquisitionId:string; transferId:string};
   jobId:number; offerKey:string; advertisedHash:string; createdAt:string; outcome?:CrossSeedOutcome;
 };
-type SeedReceipt = AcquisitionSeed | CrossSeedReceipt;
+export type SeedReceipt = AcquisitionSeed | CrossSeedReceipt;
 export type CrossSeedReceipt = { command: CrossSeedCommand; commandHash: string; jobId: number; createdAt: string;
   offerKey?: string; inventoryRevision?: string;
   advertisedHash?: string; origins?: CrossSeedOrigin[];
@@ -71,6 +71,7 @@ export function crossSeedOrigin(receipt: CrossSeedReceipt): CrossSeedOrigin | "u
 }
 const hashSchema = z.string().regex(/^[a-f0-9]{40}$/), planIdSchema = z.string().regex(/^[a-f0-9]{64}$/);
 export type OptimisticRegistration = {
+  removalDigest?: string;
   operationId: string; planId: string; ref: TorrentRef; location: DownloadLocation; plan: ReusePlan;
   torrentId: number; status: "monitoring" | "removing" | "removed"; recordedAt: string;
 };
@@ -144,7 +145,7 @@ export class CrossSeedRepo {
     hashSchema.parse(candidateHash); planIdSchema.parse(planId);
     return !!this.db.query("SELECT 1 FROM lifecycle_reuse_defects WHERE candidate_hash=? AND plan_id=?").get(candidateHash,planId);
   }
-  markIncompatible(candidateHash: string, planId: string, reason: string, operationId: string): void {
+  markIncompatible(candidateHash: string, planId: string, reason: string, operationId: string, removalDigest?:string): void {
     hashSchema.parse(candidateHash); planIdSchema.parse(planId); z.string().trim().min(1).max(500).parse(reason);
     immediateTransaction(this.db, this.beforeWrite, () => {
       const registration = this.optimisticRegistration(operationId);
@@ -154,8 +155,8 @@ export class CrossSeedRepo {
       if (registration.status==="removing" && this.isIncompatible(candidateHash,planId)) return;
       const at = new Date().toISOString();
       this.writes.reject(candidateHash,planId,reason,at);
-      this.writes.plan(operationId, { ...registration, status: "removing" });
-      const receipt = this.receipt(operationId)!;
+      this.writes.plan(operationId, { ...registration, status: "removing", ...(removalDigest && {removalDigest}) });
+      const receipt = this.seedReceipt(operationId)!;
       this.saveReceipt({ ...receipt, outcome: {
         ...receipt.outcome, kind: "incompatible", reason, at, planId, verification: "assumed",
         torrentId: registration.torrentId, infoHash: candidateHash
@@ -229,14 +230,28 @@ export class CrossSeedRepo {
     const registration = this.optimisticRegistration(operationId);
     if (!registration || registration.status === "removed" || this.registrationOwner(registration.ref) !== operationId) return false;
     const row = new TorrentRecordsRepo(this.db).byId(registration.torrentId);
-    const receipt = this.receipt(operationId);
-    if (!row || !receipt) return false;
-    const { rootId } = formatJobs[receipt.command.scope.media];
-    if (registration.location.rootId !== rootId || row.backend !== "transmission" || row.ownership_tag !== managedRoots[rootId].label ||
-      row.client_id !== registration.ref.clientId || row.native_id !== registration.ref.nativeId ||
+    if (!row || row.client_id !== registration.ref.clientId || row.native_id !== registration.ref.nativeId ||
       reuseDigest(JSON.parse(row.location_json)) !== reuseDigest(registration.location)) return false;
-    return new RegistrationJournal(this.db).canRemoveSeed(seedRef(registration.ref),operationId) &&
-      !hasOtherOwner(this.db,registration.torrentId,operationId);
+    const receipt = this.seedReceipt(operationId);
+    return !!receipt && this.exclusiveSeed(registration,row,receipt);
+  }
+  private exclusiveSeed(registration:OptimisticRegistration, row:TorrentRecord, receipt:SeedReceipt) {
+    const { operationId, location, planId, plan, status } = registration;
+    if (!new RegistrationJournal(this.db).canRemoveSeed(seedRef(registration.ref),operationId)) return false;
+    const { command, outcome } = receipt;
+    if ("scope" in command) {
+      const { rootId } = formatJobs[command.scope.media];
+      return location.rootId === rootId && row.backend === "transmission" && row.ownership_tag === managedRoots[rootId].label &&
+        !hasOtherOwner(this.db,row.id,operationId);
+    }
+    return !!command.acquisitionId && command.transferId === row.transfer_id && location.rootId === "items" &&
+      row.backend === null && row.ownership_tag === null && row.offer_key === receipt.offerKey &&
+      receipt.advertisedHash === row.native_id && plan.id === planId && plan.candidate.identity.v1 === row.native_id &&
+      outcome?.kind === (status === "monitoring" ? "seeding" : "incompatible") &&
+      outcome.torrentId === row.id && outcome.infoHash === row.native_id && outcome.planId === planId &&
+      !hasOtherOwner(this.db,row.id,operationId,{
+        acquisitionId:command.acquisitionId, jobId:receipt.jobId, files:sourceFiles(plan),
+      });
   }
   completeOptimisticRemoval(operationId: string): void {
     immediateTransaction(this.db, this.beforeWrite, () => {
@@ -247,11 +262,12 @@ export class CrossSeedRepo {
       const row = new TorrentRecordsRepo(this.db).byId(registration.torrentId);
       if (!row || row.client_id !== registration.ref.clientId || row.native_id !== registration.ref.nativeId ||
         reuseDigest(JSON.parse(row.location_json)) !== reuseDigest(registration.location)) throw new Error("Optimistic removal registry changed");
-      if (hasOtherOwner(this.db,registration.torrentId,operationId))
+      const receipt = this.seedReceipt(operationId);
+      if (!receipt || !this.exclusiveSeed(registration,row,receipt))
         throw new Error("Primary torrent cannot be removed by optimistic monitoring");
       new RegistrationJournal(this.db).finishSeedRemoval(seedRef(registration.ref),operationId);
-      new InventoryStore(this.db).retractSeed(row.transfer_id,operationId);
-      removeRetractedSeed(this.db, row);
+      new InventoryStore(this.db).retractRegistration(row.transfer_id,row.id,operationId,
+        "acquisitionId" in receipt.command ? receipt.command.acquisitionId : null);
       this.writes.release(digest(registration.ref),operationId);
       this.writes.plan(operationId, { ...registration, status: "removed" });
     });
@@ -263,7 +279,7 @@ export class CrossSeedRepo {
     const receipt = this.seedReceipt(operationId);
     return receipt && "scope" in receipt.command ? receipt as CrossSeedReceipt : null;
   }
-  private seedReceipt(operationId:string):SeedReceipt|null {
+  seedReceipt(operationId:string):SeedReceipt|null {
     const row = this.db.query("SELECT value_json FROM lifecycle_reuse_operations WHERE operation_id=?").get(z.string().uuid().parse(operationId)) as { value_json: string } | null;
     return row ? JSON.parse(row.value_json) : null;
   }

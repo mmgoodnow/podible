@@ -8,6 +8,8 @@ export class TorrentNotFoundError extends Error {
 export type TorrentSnapshot = TransferObservation & {
   ref: TorrentRef;
   location: DownloadLocation;
+  /** Clients with instance IDs can fence a replacement across a lost removal reply. */
+  registrationDigest?: string;
   verifiedBytes?: number;
   uncheckedBytes?: number;
   downloadedEver?: number;
