@@ -10,13 +10,11 @@ import { requestedForJob } from "./book-demand";
 import type { AcquisitionAdapter } from "./acquisition-operation";
 import { resume, RejectedRelease } from "@podible/engine/acquisition";
 import type { JobRow } from "../app-types";
-import type { TorrentSnapshot } from "../media/torrent-client";
-import { observeTransfers } from "@podible/engine/observation";
-import { matchesTorrent } from "../media/download-lifecycle";
+import { watchDownloads } from "../media/download-observation";
 import { bookRecovery } from "./book-recovery";
 import { bookImportStages, type BookSource } from "./imports";
 import { assertWorkerActive, type WorkerContext } from "./context";
-import { bookTransfer, bookObservation, type BookTorrentBinding } from "../media/book-torrents";
+import { bookTransfer, bookMember, type BookTorrentBinding } from "../media/book-torrents";
 import { transferStage, transferAttachment } from "./transfer-wait";
 import { pendingBookRegistration } from "./book-registration";
 
@@ -205,21 +203,16 @@ async function downloadParts(ctx:WorkerContext,job:JobRow,pin:Attachment,wanted:
   const outstanding = parts.filter((_,i)=>!repo.assets.findAssetByProducer(job.id,pin.parts[i]!.part));
   const outputs = outstanding.length ? outstanding : parts;
   if (inspecting) return {ready:outputs};
+  const active = () => parts.forEach(part=>part.assertWanted());
   const members = parts.map(({release:source},i) => {
-    const {binding,ref,location} = bookTransfer(repo,source);
-    return {part:pin.parts[i]!.part,output:parts[i]!,binding,ref,location,source,
+    const {binding,ref} = bookTransfer(repo,source);
+    return {part:pin.parts[i]!.part,output:parts[i]!,source,
+      ...bookMember(repo,binding,active,row => repo.transfers.observe(binding.registrationId,row),ctx.bookTorrentClient),
       transfer:{...ref,id:binding.transferId}};
   });
-  const first = members[0]!;
-  const active = () => parts.forEach(part=>part.assertWanted());
   type Batch = {ready:typeof parts;park:()=>never};
-  const next = await observeTransfers<typeof first,TorrentSnapshot,RejectedRelease|Batch>({
+  const next = await watchDownloads<typeof members[number],RejectedRelease|Batch>({
     parts:members,wait:subscribe(members.map(m=>m.transfer)),assertActive:active,
-    ...bookObservation(repo,members.map(m=>m.binding),active,
-      (binding,row) => repo.transfers.observe(binding.registrationId,row),ctx.bookTorrentClient),
-    validate(m,row) {
-      if (!matchesTorrent(row,m.ref,m.location)) throw Error("Book transfer changed location");
-    },
     blocked() {
       const part = members.find(m=>repo.releaseHealth.isOfferBlocked({key:"",infoHash:m.source.info_hash}));
       if (part) return new RejectedRelease("blocked",String(part.source.id),part.source.info_hash);

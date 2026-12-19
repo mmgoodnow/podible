@@ -1055,6 +1055,7 @@ test("redelivery of a handled release does not wait for its own movie acquisitio
     const [job] = s.repo.listJobsByType("movie_feed_match");
     await processJob(s.context, job!);
     expect(s.repo.movies.currentAcquisition(request.targetId)).toBeTruthy();
+    s.context.movieFeedMatcher = async () => { throw new Error("Already considered movie reached matcher"); };
     await processJob(s.context, job!);
     const later = s.repo.createJob({ type: "movie_feed_match", payload: JSON.parse(job!.payload_json!) });
     await processJob(s.context, later);

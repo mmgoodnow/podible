@@ -1,6 +1,6 @@
 import { setJob, seedJob } from "../fixtures/jobs";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
-import { registerBookDownload } from "../../src/media/book-torrents";
+import { registerBookDownload } from "../fixtures/register-book";
 import { manualSnatch } from "../fixtures/snatch";
 import { getOrFetchCachedTorrentBytes } from "../../src/media/torrent-cache";
 import { bookTorrentMetainfo } from "../mocks/book-torrent";

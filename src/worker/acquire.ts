@@ -7,8 +7,8 @@ import { createHash } from "node:crypto";
 import { mapResult, preferLocal, resumePublication, prepared, RejectedRelease, type Alternatives, type Evidence } from "@podible/engine/acquisition";
 import type { BookProgress } from "./book-operation";
 import { fingerprint } from "../media/ranking";
-import { admission, probeReplacement, selectionCheckpoint } from "./selection";
-import { candidatePolicy, type Member, rankedGroups, remainingPositions } from "@podible/engine/choices";
+import { probeReplacement, selectionCheckpoint, sourceMember, sourcePolicy } from "./selection";
+import { type Member, rankedGroups, remainingPositions } from "@podible/engine/choices";
 import { bookRegistration, reconcileBookRegistration } from "./book-registration";
 import { bookDemand, requestedForJob } from "./book-demand";
 import { selectSearchCandidates } from "../library/agents";
@@ -151,30 +151,29 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
   };
   const ordinary = !audioEdition && !payload.considerUpgrade && !payload.forceAgent && !payload.priorFailure && !ctx.modelProvider;
   const rejected = ctx.repo.candidateHistory(job.id,"discovery:"+job.id,media+":"+book.id);
-  const guard = admission(ctx.repo);
-  const {eligible} = candidatePolicy(rejected,guard.blocked);
+  const {eligible,review:reviewSources} = sourcePolicy(ctx.repo,rejected,() => assertWorkerActive(ctx));
   const search = (first: number, initial: boolean, distinct?:(member:Member)=>boolean) =>
     selectWithIndexerRecovery(ctx, { query, media, jobId: job.id, bookId: book.id, feedCandidateIds: distinct || rejected.recovering ? undefined : payload.feedCandidateIds },
       async (batch, fresh, inbox) => {
         const owned = audioEdition ? ctx.repo.bookReleases.forBook(book.id) : [];
-        const results = wanted(media) ? batch.filter(candidate => {
-          const offer = releaseOfferFromResult(candidate);
-          if (!eligible(offer) || (distinct && !distinct({key:offer.key,hash:offer.infoHash,url:candidate.url}))) return false;
-          if (!audioEdition) return true;
-          if (spec && !matchesPerformance(candidate.title, spec)) return false;
-          const hash = candidate.infoHash ? normalizeInfoHash(candidate.infoHash) : null;
-          return !owned.some(release => hash ? hash === release.info_hash : candidate.url === release.url);
-        }) : [];
-        const review = await selectSearchCandidates(settings, {
-          query, media, results, audioEdition, performance: spec, ...exclusions,
+        const rows = wanted(media) ? batch.map(result => ({...releaseOfferFromResult(result),result})) : [];
+        const review = await reviewSources(rows,{
+          position:first, distinct, complete:fresh && ordinary && initial,
+          accept:!audioEdition ? undefined : offer => {
+            if (spec && !matchesPerformance(offer.title,spec)) return false;
+            const hash = offer.infoHash ? normalizeInfoHash(offer.infoHash) : null;
+            return !owned.some(release => hash ? hash === release.info_hash : offer.url === release.url);
+          },
+        }, ({offers},allowDecisions) => selectSearchCandidates(settings, {
+          query, media, results:offers.map(row => row.result), audioEdition, performance: spec, ...exclusions,
           editionPreference: media === "audio" && !audioEdition ? settings.agents.editionPreference : undefined,
           forceAgent: payload.forceAgent === true, priorFailure: payload.priorFailure === true,
           book: { id: book.id, title: book.title, author: book.author },
         }, {
           repo: ctx.repo, modelProvider: ctx.modelProvider,
           preferSearchAgent: Boolean(ctx.modelProvider || settings.agents.apiKey?.trim()),
-          freshAcquisitionDecisions: fresh && ordinary && initial ? { fetch, minConfidence: 0.95, minMargin: 0.5 } : undefined,
-        });
+          freshAcquisitionDecisions: allowDecisions ? { fetch, minConfidence: 0.95, minMargin: 0.5 } : undefined,
+        }));
         const selections = rankedGroups(review.selections, ({parts}) => [editionIdentity(parts)], first, rejected);
         const partIds = inbox ? selections.map(group => group.parts.map(part => {
           const id = inbox.get(part);
@@ -393,18 +392,18 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
           ...bookImportStages(ctx,job),
           download(attachment:NonNullable<BookProgress["attachment"]>) {
             const index = attachment.position-first;
-            const members = (choice:typeof decision.selections[number]) => choice.parts.map(part =>
-              ({key:releaseOfferFromResult(part).key,hash:part.infoHash,url:part.url}));
+            const members = (choice:typeof decision.selections[number]) => choice.parts.map(part => sourceMember(releaseOfferFromResult(part)));
             return progress.downloadParts(attachment,()=>{ if (!wanted(media)) throw new DemandEnded(); },
               ()=>probeReplacement({allowed:substitution==="allowed",position:attachment.position,
                 current:[...members(decision.selections[index]!),...attachment.parts.map(p=>({hash:p.hash}))],
                 remaining:decision.selections.slice(index+1),members,
-                async search(distinct) {
-                  const result = await search(attachment.position+1,false,distinct);
+                async search(distinct,first) {
+                  const result = await search(first,false,distinct);
                   assertWorkerActive(ctx);
                   if (!allowed()) return {choices:[]};
-                  refreshed = result;
-                  return {choices:result.selections};
+                  return {choices:result.selections,retain(selections) {
+                    refreshed = {...result,selections};
+                  }};
                 },
                 eligible:({parts}) => {
                   const {key,offers} = editionIdentity(parts);

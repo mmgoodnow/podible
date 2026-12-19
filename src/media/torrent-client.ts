@@ -79,5 +79,5 @@ export interface TorrentClient extends TorrentReader {
   /** Persist no-download file selection before starting an exact-match symlink layout. */
   resumeSeedOnly?(ref: TorrentRef, guard?: TorrentGuard): Promise<void>;
   /** Permanently surrender write authority after a canonical initial download completes. */
-  sealDownload?(ref: TorrentRef): Promise<void>;
+  sealDownload?(ref: TorrentRef, guard?: TorrentGuard): Promise<void>;
 }

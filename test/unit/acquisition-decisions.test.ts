@@ -3,7 +3,7 @@ import bencode from "bencode";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { registerBookDownload } from "../../src/media/book-torrents";
+import { registerBookDownload } from "../fixtures/register-book";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
 import { bestReusableVersion } from "../../src/worker/publish-versions";
 import { recoveryProbes } from "../../src/tv/acquisition-input";

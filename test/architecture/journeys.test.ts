@@ -29,6 +29,7 @@ import * as acquisition from "@podible/engine/acquisition";
 import * as demand from "@podible/engine/demand";
 import * as activation from "@podible/engine/activation";
 import * as observation from "@podible/engine/observation";
+import * as downloads from "../../src/media/download-observation";
 import * as parts from "@podible/engine/parts";
 import { queueAudioEditionRequest } from "../../src/library/audio-editions";
 import { movieRequestsRouter, moviesRouter } from "../../src/rpc/movies-router";
@@ -294,6 +295,7 @@ for (const { family, run } of journeys) test(family + ": recover a lost add and 
       observe?.(stage);
     }));
   using registration = spyOn(parts, "ensureRegistration");
+  using watches = spyOn(downloads,"watchDownloads");
   using download = spyOn(observation, "observeTransfers");
   await using f = await pressure.fixture();
   // Expire the real claim after destination proof, before promotion. Let the
@@ -325,6 +327,13 @@ for (const { family, run } of journeys) test(family + ": recover a lost add and 
   expect(binding?.id).toBeGreaterThan(0);
   expect(JSON.parse(binding!.location_json)).toMatchObject({rootId:expect.any(String),relativePath:expect.any(String)});
   const snapshots = await Promise.allSettled(download.mock.results.flatMap(r => r.type === "return" ? [r.value] : []));
+  expect(watches.mock.calls.length).toBeGreaterThan(0);
+  expect(download.mock.calls.length).toBe(watches.mock.calls.length);
+  for (const [i,[input]] of download.mock.calls.entries()) {
+    const watch = watches.mock.calls[i]![0];
+    expect(input.parts).toBe(watch.parts);
+    expect(input.wait).toBe(watch.wait);
+  }
   const completed = snapshots.flatMap(r => {
     if (r.status !== "fulfilled" || !r.value || typeof r.value !== "object" ||
         !("kind" in r.value) || r.value.kind !== "complete" || !("rows" in r.value) || !Array.isArray(r.value.rows)) return [];

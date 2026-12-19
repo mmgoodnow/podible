@@ -8,7 +8,7 @@ import { initializeApplication } from "../../src/db";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { downloadObservation } from "../../src/media/download-observation";
 import { captureReuseFile, captureReuseRoot } from "../../src/media/reuse-layout";
-import { registerLibraryDownload, commitRegistration } from "../../src/media/transfer-manager";
+import { registerLibraryDownload, commitRegistration, submitDownloads } from "../../src/media/transfer-manager";
 import { idleTorrentUseRevision } from "../../src/media/torrent-retirement-admission";
 import { withExecutionEffects } from "../../src/runtime/execution-effects";
 import { pauseIfUnneeded, recheckDownload, resumeDownload } from "../../src/media/transfer-controls";
@@ -16,6 +16,8 @@ import { TorrentNotFoundError, type TorrentSnapshot } from "../../src/media/torr
 import { BooksRepo } from "../../src/repo";
 import { attachDownload } from "../../src/worker/attach-download";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
+import { prepareBookDownload } from "../../src/media/book-torrents";
+import { threeVolumes } from "../fixtures/three-volumes";
 
 async function fixture() {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "transfer-manager-")));
@@ -45,6 +47,75 @@ async function fixture() {
     await rm(root, { recursive: true, force: true });
   } };
 }
+
+test("book dispatch restores a submitted prefix and reconciles a lost second add before the third", async () => {
+  using f = threeVolumes();
+  const calls:string[] = [], bound:string[] = [];
+  f.client.beforeAdd = hash => {
+    calls.push(hash);
+    if (hash === f.hashes[1]) f.client.failAddReplyOnce = true;
+  };
+  const submit = () => submitDownloads(f.repo,{
+    parts:f.parts, prefix:bound.slice(),
+    prepare:part => prepareBookDownload(f.repo,f.settings,f.book.id,part.torrentBytes,
+      {bookTorrentClient:f.client},binding => {
+        expect(f.db.inTransaction).toBe(true);
+        bound.push(binding.info_hash);
+        return binding.info_hash;
+      },"ebook"),
+    rejected:() => false,
+  });
+  await expect(submit()).rejects.toThrow("Lost add acknowledgment");
+  expect(calls).toEqual(f.hashes.slice(0,2));
+  expect(bound).toEqual(f.hashes.slice(0,1));
+  f.reopen();
+  expect((await submit()).results).toEqual(f.hashes);
+  expect((await submit()).results).toEqual(f.hashes);
+  expect(calls).toEqual(f.hashes);
+  expect(bound).toEqual(f.hashes);
+});
+
+test.each(["before","storage","binding"])("a changed group at %s stops a resumed download", async when => {
+  await using f = await fixture();
+  const first = {writer:1,offer:"a",release:"first",transfer:"original"};
+  let version = "original", picks = 0;
+  const change = (phase:string) => { if (phase === when) version = "replacement"; };
+  const prepared:string[] = [];
+  await expect(submitDownloads<string,typeof first>(f.repo,{
+    parts:["a","b","c"],prefix:[first],
+    before(part) { if (part === "b") change("before"); },
+    reservation:{
+      read:() => ({owner:1,version,slots:[first,...["b","c"].map(offer =>
+        ({offer,writer:null,release:null,transfer:null}))]}),
+      receipt:(_,result) => result,
+    },
+    prepare(part) {
+      prepared.push(part);
+      return {
+        download:{
+          ...f.input,
+          async checkStorage() { change("storage"); },
+          records:{
+            torrent:(id,hash) => f.input.records.torrent(id,hash),
+            bindDownload(...args) {
+              const id = f.input.records.bindDownload(...args);
+              change("binding");
+              return id;
+            },
+          },
+          recordPick() { picks++; },
+        },
+        registered:() => ({writer:1,offer:part,release:"second",transfer:"second"}),
+        reject() { throw Error("Unexpected rejection"); },
+      };
+    },
+    rejected:() => false,
+  })).rejects.toThrow("Ordered choice changed");
+  expect(prepared).toEqual(when === "before" ? [] : ["b"]);
+  expect(f.stats.snatches).toBe(when === "binding" ? 1 : 0);
+  expect(picks).toBe(0);
+  expect(f.input.records.torrent(f.input.client.id,f.input.metadata.infoHash)).toBeNull();
+});
 
 test("concurrent registrations resolve a stale location inside the lock and share one transfer", async () => {
   await using f = await fixture();

@@ -1,7 +1,7 @@
 import { bookFormats, bookJobs } from "../media/formats";
 import { createHash } from "node:crypto";
 import { matchFeedItems, readFeed } from "./feed-matching";
-import type { JobRow, MediaType } from "../app-types";
+import type { JobRow, LibraryBook, MediaType } from "../app-types";
 import type { BooksRepo } from "../repo";
 import {
   bookIdentity,
@@ -24,11 +24,11 @@ export function hasWantedBookMedia(repo: BooksRepo): boolean {
     bookFormats.some(media => bookDemand(repo, book, media, canReview)));
 }
 
-function bookScope(ctx: WorkerContext, bookId: number, media: MediaType) {
-  const book = ctx.repo.catalog.getBook(bookId);
+function bookScope(ctx: WorkerContext, book: LibraryBook, media: MediaType) {
+  const bookId = book.id;
   const agents = ctx.getSettings().agents;
-  const demand = book && bookDemand(ctx.repo, book, media, !!ctx.modelProvider || !!agents.apiKey.trim());
-  if (!book || !demand) return null;
+  const demand = bookDemand(ctx.repo, book, media, !!ctx.modelProvider || !!agents.apiKey.trim());
+  if (!demand) return null;
   const releases = ctx.repo.bookReleases.forBook(bookId).filter(row => row.media_type === media);
   const revision = createHash("sha256").update(JSON.stringify({
     title: book.title, author: book.author, language: book.language, identifiers: book.identifiers,
@@ -37,28 +37,31 @@ function bookScope(ctx: WorkerContext, bookId: number, media: MediaType) {
     manifestations: ctx.repo.assets.listManifestationsByBook(bookId)
       .filter(row => row.kind === media).map(row => [row.id, row.preferred_score, row.language]),
   })).digest("hex");
-  return { bookId, media, revision, releases, upgrade: demand.purpose === "replacement" };
+  return { bookId, media, book, revision, releases, upgrade: demand.purpose === "replacement" };
 }
 
 export function bookFeedRevision(ctx: WorkerContext, bookId: number, media: MediaType): string | null {
-  return bookScope(ctx, bookId, media)?.revision ?? null;
+  const book = ctx.repo.catalog.getBook(bookId);
+  return book ? bookScope(ctx, book, media)?.revision ?? null : null;
 }
 
 export async function matchBookFeed(ctx: BookFeedContext, job: JobRow): Promise<"done"> {
   const feed = readFeed(ctx, job, bookFormats, "book");
   const releases = feed.entries.map(entry => entry.result as TorznabResult);
   const formats = [...new Set(releases.map(release => release.mediaType))];
-  const canReview = !!ctx.modelProvider || !!ctx.getSettings().agents.apiKey.trim();
-  const targets = ctx.repo.catalog.listAllBooks().flatMap(book =>
-    formats.filter(media => bookDemand(ctx.repo, book, media, canReview))
-      .map(media => ({ bookId: book.id, media, title: book.title, author: book.author, language: book.language })));
   const kind = (item: Pick<BookFeedTarget, "media">) => "book:" + item.media;
   return matchFeedItems(ctx, {
-    ...feed, decisionScope: "book-rss:match:", items: targets, adapter: bookIdentity, kind,
+    ...feed, decisionScope: "book-rss:match:", adapter: bookIdentity, kind,
+    inventory: ctx.repo.catalog.listAllBooks().flatMap(book => formats.map(media => ({ book, media }))),
+    lookup({ bookId, media }) {
+      const book = ctx.repo.catalog.getBook(bookId);
+      return book && { book, media };
+    },
+    evaluate: ({ book, media }) => bookScope(ctx, book, media),
+    project: ({ bookId, media, book }) => ({ bookId, media, title: book.title, author: book.author, language: book.language }),
     match: batch => (ctx.bookFeedMatcher ?? createBookFeedMatcher(ctx.getSettings(), ctx.modelProvider))({
       targets: batch, releases: structuredClone(releases),
     }),
-    current: target => bookScope(ctx, target.bookId, target.media),
     batches: current => [current],
     busy: ({ bookId, media }) => ctx.repo.bookReservations(bookId, [media]).length > 0,
     job(target, ids, reasons) {

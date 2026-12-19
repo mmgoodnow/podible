@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { inspectMetainfo } from "./metainfo";
 import { torrentFileRole } from "./content-file-role";
-import type { TorrentClient, TorrentRef } from "./torrent-client";
+import type { TorrentClient, TorrentRef, TorrentGuard } from "./torrent-client";
 import { withKeyedMutex } from "../runtime/keyed-mutex";
 import { effectCheckpoint, effectPhase } from "../runtime/execution-effects";
 import { recordCanonicalFinalization } from "./acquisition-latency";
@@ -207,9 +207,11 @@ async function resolveMember(contentRoot: string, sourceRoot: string, plan: Cano
   return { path: canonical, file: file?.relativePath ? file : null, plan, stat: found };
 }
 
+type SealChecks = { guard:TorrentGuard; confirm():Promise<void> };
+
 /** Completion ends writer authority before these objects can be published or shared. */
-export function sealCanonicalDownload(contentRoot: string, sourceRoot: string, client: Pick<TorrentClient,"id"|"sealDownload">, ref: TorrentRef, active: () => void = () => {}) {
-  return serialized(sourceRoot, () => seal(contentRoot, sourceRoot, client, ref, active));
+export function sealCanonicalDownload(contentRoot: string, sourceRoot: string, client: Pick<TorrentClient,"id"|"sealDownload">, ref: TorrentRef, active: () => void = () => {}, checks?:SealChecks) {
+  return serialized(sourceRoot, () => seal(contentRoot, sourceRoot, client, ref, active, checks));
 }
 async function checkSealMembers(files: CanonicalDownload["files"], check: (file: CanonicalDownload["files"][number]) => Promise<unknown>) {
   const concurrency = 8;
@@ -220,7 +222,7 @@ async function checkSealMembers(files: CanonicalDownload["files"], check: (file:
     if (failure?.status === "rejected") throw failure.reason;
   }
 }
-async function seal(contentRoot: string, sourceRoot: string, client: Pick<TorrentClient,"id"|"sealDownload">, ref: TorrentRef, active: () => void) {
+async function seal(contentRoot: string, sourceRoot: string, client: Pick<TorrentClient,"id"|"sealDownload">, ref: TorrentRef, active: () => void, checks?:SealChecks) {
   effectPhase("canonical-seal:read-reservation");
   const plan = await readCanonicalDownload(contentRoot, sourceRoot);
   if (!plan) return;
@@ -238,7 +240,8 @@ async function seal(contentRoot: string, sourceRoot: string, client: Pick<Torren
   });
   if (!plan.sealed) {
     effectPhase("canonical-seal:daemon");
-    active(); await client.sealDownload(ref); active();
+    active(); await client.sealDownload(ref,checks?.guard); active();
+    await checks?.confirm(); active();
   }
   // stop flushes the daemon's verified-but-buffered pieces into the reserved objects.
   effectPhase("canonical-seal:verify");

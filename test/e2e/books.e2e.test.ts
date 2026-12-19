@@ -15,7 +15,7 @@ import { defaultSettings } from "../../src/settings";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 import { runWorker } from "../../src/worker";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
-import { registerBookDownload } from "../../src/media/book-torrents";
+import { registerBookDownload } from "../fixtures/register-book";
 import { startMockTorznab } from "../mocks/torznab";
 import { FakeBookTorrentClient, bookTorrentMetainfo, silentMp3 } from "../mocks/book-torrent";
 

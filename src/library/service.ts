@@ -1,9 +1,10 @@
 import { bookFormats, bookJobs } from "../media/formats";
 import { directedSearch, type AutoAcquireOptions } from "../media/book-search";
 import { dispatchAdmission, planAdmission } from "@podible/engine/demand";
-import { ownsPart, resumeParts, submitParts, type PartEvidence } from "@podible/engine/parts";
+import { ownsPart, resumeParts, type PartEvidence } from "@podible/engine/parts";
 import { BooksRepo } from "../repo";
-import { registerBookDownload, type BookTorrentBinding } from "../media/book-torrents";
+import { submitDownloads, type DownloadStep } from "../media/transfer-manager";
+import { prepareBookDownload, type BookTorrentBinding } from "../media/book-torrents";
 import type { TorrentClient } from "../media/torrent-client";
 import { getOrFetchCachedTorrentBytes } from "../media/torrent-cache";
 import { normalizeInfoHash } from "../media/torrent";
@@ -404,7 +405,7 @@ export async function dispatchSnatchGroup(
   const candidate = {bookId:request.bookId,media:request.mediaType,candidateId:manifestationId,parts:request.parts.length};
   const choices = repo.acquisitionParts;
   const {registration} = runtime;
-  async function registerPart(part:SnatchPart, selectionIndex:number, assertCurrent:()=>void):Promise<SnatchResult> {
+  async function registerPart(part:SnatchPart, selectionIndex:number, assertCurrent:()=>void):Promise<DownloadStep<SnatchResult>> {
     const returningPart = verified?.[selectionIndex];
     // A singleton can fill a later edition slot but always journals selection zero.
     const sequenceInManifestation = selected == null ? selectionIndex : sequence ?? 0;
@@ -521,7 +522,7 @@ export async function dispatchSnatchGroup(
       snatchLog(
         `[snatch] dedupe reason=derived_hash release=${existingByDerived.id} info_hash=${existingByDerived.info_hash} provider_guid=${JSON.stringify(existingByDerived.provider_guid)}`
       );
-      return repo.transaction(() => join(existingByDerived));
+      return {result:repo.transaction(() => join(existingByDerived))};
     }
 
     let journaled = !!pinned;
@@ -580,7 +581,7 @@ export async function dispatchSnatchGroup(
         idempotent: false
       };
     });
-    return registerBookDownload(repo, settings, request.bookId, torrentBytes, {
+    return prepareBookDownload(repo, settings, request.bookId, torrentBytes, {
       assertWanted,
       offerKey: offer.key,
       retainedReleaseId: existingByDerived?.id,
@@ -601,10 +602,8 @@ export async function dispatchSnatchGroup(
     if (runtime.bookUpgrade) stageBookUpgrade(repo,{...candidate,...runtime.bookUpgrade});
     const writer = returning?.join ?? writerId;
     const prefix = choiceId ? submittedPrefix(repo,request,runtime,choiceId,writer) : [];
-    // Reconfirm the last receipt even when the entire choice was submitted.
-    const start = Math.max(0,prefix.length-1);
-    dispatch = await submitParts({
-      parts: request.parts, start,
+    dispatch = await submitDownloads(repo,{
+      parts: request.parts, prefix,
       before: () => runtime.assertWanted?.(),
       reservation: choiceId ? {
         read:() => choices.get(choiceId),
@@ -614,12 +613,8 @@ export async function dispatchSnatchGroup(
         }),
       } : undefined,
       rejected: rejectedSnatch,
-      submit(part, index, assertCurrent) {
-        if (prefix[index]) return Promise.resolve(prefix[index]);
-        return registerPart(part,index,assertCurrent);
-      },
+      prepare:registerPart,
     });
-    dispatch.results.unshift(...prefix.slice(0,start));
     const joined = returning?.join;
     if (joined) repo.transaction(() => {
       runtime.assertWanted?.();

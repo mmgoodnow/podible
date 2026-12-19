@@ -186,7 +186,7 @@ test("a misdirected last member rejects the whole response before any inspection
   f.complete(1);
   f.client.misroute = true;
   expect(f.signal(0)).toBe(1);
-  await expect(f.tick()).rejects.toThrow("Book transfer changed location");
+  await expect(f.tick()).rejects.toThrow("Torrent observation changed identity or layout");
   f.reopen();
   expect(f.op(0)).toMatchObject({stage:"observe-transfer",status:"ready",failures:1});
   expect(f.repo.assets.listAssetsByBook(f.book.id)).toEqual([]);
@@ -205,10 +205,10 @@ test("a moved sibling cannot redirect a completed file across restart", async ()
   const expected = moved.location;
   moved.location = {...expected,relativePath:"moved"};
   expect(f.signal(0)).toBe(1);
-  await expect(f.tick()).rejects.toThrow("Book transfer changed location");
+  await expect(f.tick()).rejects.toThrow("Torrent observation changed identity or layout");
   f.reopen();
   f.expireBackoff(0);
-  await expect(f.tick()).rejects.toThrow("Book transfer changed location");
+  await expect(f.tick()).rejects.toThrow("Torrent observation changed identity or layout");
   expect(f.repo.assets.listAssetsByBook(f.book.id)).toEqual([]);
   moved.location=expected;
   f.reopen();

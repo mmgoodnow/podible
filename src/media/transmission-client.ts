@@ -407,17 +407,23 @@ export class TransmissionAdapter implements TorrentClient {
     const parent = openSync(this.options.seedOnlyIntentDirectory, "r");
     try { fsyncSync(parent); } finally { closeSync(parent); }
   }
-  async sealDownload(ref: TorrentRef) {
+  async sealDownload(ref: TorrentRef, check?:TorrentGuard) {
     if (!this.options.seedOnlyIntentDirectory) throw new Error("Canonical downloads require durable startup protection");
-    await this.quiesce(ref);
+    const guard = check && ((row:TorrentSnapshot) => {
+      if (!row.registrationDigest) throw Error("Missing registration identity");
+      check(row);
+    });
+    await this.quiesce(ref,guard);
     const row = await this.owned(ref);
+    guard?.(this.snapshot(ref,row));
     if (row.totalSize === undefined || row.haveValid !== row.totalSize || row.haveUnchecked !== 0)
       throw new Error("Cannot seal an incomplete or unchecked canonical download");
     // Persist before changing flags: an interrupted transition is repaired before daemon startup.
     await persistSeedOnlyIntent(this.options.seedOnlyIntentDirectory, { infoHash: ref.nativeId,
       destination: path.normalize(row.downloadDir), fileCount: row.files.length, ownershipTag: this.options.ownershipTag });
+    if (guard) guard(await this.inspect(ref));
     await this.options.rpc.call("torrent-set", { ids: [ref.nativeId],
-      labels: [...new Set([...row.labels, SEED_ONLY_LABEL])], "files-unwanted": row.files.map((_, index) => index) });
-    await this.resumeSeedOnly(ref);
+      labels: [...new Set([...row.labels, SEED_ONLY_LABEL])], "files-unwanted": row.files.map((_, index) => index) },!!guard);
+    await this.resumeSeedOnly(ref,guard);
   }
 }

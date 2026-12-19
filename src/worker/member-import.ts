@@ -1,8 +1,8 @@
 import path from "node:path";
 import { lstat } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import { finalizedCanonicalObject, finalizeCanonicalDownloadFile, inspectCanonicalDownload, readCanonicalDownload, resolveDownloadFile, sealCanonicalDownload } from "../media/canonical-download";
-import { withRegistrationLock } from "../media/torrent-use";
+import { finalizedCanonicalObject, finalizeCanonicalDownloadFile, readCanonicalDownload, resolveDownloadFile } from "../media/canonical-download";
+import { sealObservedDownload } from "../media/download-observation";
 import { downloadComplete } from "../media/download-lifecycle";
 import { adoptContentFile } from "../media/content-store";
 import { inspectDownloadMembers } from "../media/download-members";
@@ -126,29 +126,8 @@ export async function inspectRegisteredMembers(
   const files = () => client.files(ref);
   if (!row.registrationDigest || !downloadComplete(row) || row.sizeBytes !== metadata.files.reduce((sum,file) => sum + file.size,0))
     throw Error("Unverified completed registration");
-  const reservation = await withRegistrationLock({clientId:ref.clientId,infoHash:ref.nativeId},async () => {
-    const plan = await inspectCanonicalDownload({contentRoot,sourceRoot,clientId:client.id,metadata,assertActive:active});
-    if (!plan) throw Error("Missing canonical reservation");
-    async function verify(protectedOnly:boolean) {
-      const current = await client.inspect(ref,metadata.files);
-      active();
-      observedRegistration(current,transfer);
-      if (!downloadComplete(current) || current.sizeBytes !== row.sizeBytes ||
-          current.registrationDigest !== row.registrationDigest || (protectedOnly && !current.seedOnly))
-        throw Error("Canonical registration changed during sealing");
-    }
-    // A lost stop/set reply can leave the daemon protected before the
-    // reservation is sealed. Repeat the idempotent seal, never restart writes.
-    await verify(plan.sealed || !!row.seedOnly);
-    if (!plan.sealed) {
-      await sealCanonicalDownload(contentRoot,sourceRoot,client,ref,active);
-      await verify(true);
-    }
-    const sealed = await readCanonicalDownload(contentRoot,sourceRoot);
-    if (!sealed?.sealed || JSON.stringify(sealed) !== JSON.stringify({...plan,sealed:true}))
-      throw Error("Invalid sealed download reservation");
-    return sealed;
-  });
+  const reservation = await sealObservedDownload(contentRoot,sourceRoot,client,row,active,metadata);
+  if (!reservation) throw Error("Missing canonical reservation");
   const identities = await inspectDownloadMembers({ contentRoot, downloads, sourceRoot,
     files: await files(), manifest: metadata.files });
   const manifest = metadata.files.map((file, i) => ({ ...file, identity: identities[i] }));

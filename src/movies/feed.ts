@@ -17,29 +17,23 @@ export async function matchMovieFeed(
   job: JobRow,
 ): Promise<"done"> {
   const feed = readVideoFeed(ctx, job, "movie");
-  const demand = (row: { id: number; movie_id: number; active_version_id: number | null }) =>
-    admitItem(ctx.repo.movies.demand(row), {
-      available: row.active_version_id !== null, allowReplacement: () => true,
-    });
-  const targets = ctx.repo.movies
-    .targets()
-    .filter(demand)
-    .map((target) => ({
-      targetId: target.id,
-      movie: ctx.repo.movies.movie(target.movie_id)!,
-    }));
   const matcher = ctx.movieFeedMatcher ?? createMovieFeedMatcher(ctx.getSettings(), ctx.modelProvider);
   return matchFeedItems(ctx, {
-    ...feed, decisionScope: "rss:match:", items: targets, adapter: filmIdentity, kind: () => "movie",
+    ...feed, decisionScope: "rss:match:", adapter: filmIdentity, kind: () => "movie",
     match: batch => matcher({ targets: batch, offers: structuredClone(feed.offers) }),
-    current({ targetId }) {
-      const target = ctx.repo.movies.target(targetId);
-      const admitted = target && demand(target);
-      if (!target || !admitted) return null;
+    inventory: ctx.repo.movies.targets(),
+    lookup: ({ targetId }) => ctx.repo.movies.target(targetId),
+    evaluate(target) {
+      const admitted = admitItem(ctx.repo.movies.demand(target), {
+        available: target.active_version_id !== null, allowReplacement: () => true,
+      });
+      if (!admitted) return null;
+      const targetId = target.id;
       const nuke = ctx.repo.releaseHealth.currentMovieNuke(targetId);
-      return { targetId, revision: revision(target.policy_json, target.revision, nuke?.evidence.source.id),
+      return { targetId, movieId: target.movie_id, revision: revision(target.policy_json, target.revision, nuke?.evidence.source.id),
         upgrade: admitted.purpose === "replacement" && !nuke };
     },
+    project: ({ targetId, movieId }) => ({ targetId, movie: ctx.repo.movies.movie(movieId)! }),
     batches: current => [current],
     busy: ({ targetId }) => !!ctx.repo.movies.currentAcquisition(targetId),
     store: ctx.repo.movies,

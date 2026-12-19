@@ -391,10 +391,31 @@ test("same-revision receipts deduplicate a new matching job, while a new prefere
   }
 });
 
-test("SQLite feed dispatch preserves a paid decision while another acquisition is busy", async () => {
+test("book demand changes during matching replace the stale route before dispatch", async () => {
+  const f = setup();
+  try {
+    f.book();
+    const matcher = f.ctx.bookFeedMatcher!;
+    let calls = 0;
+    f.ctx.bookFeedMatcher = async input => {
+      if (++calls > 1) return [];
+      const settings = f.repo.getSettings();
+      settings.agents.editionPreference = "Prefer dramatization";
+      f.repo.updateSettings(settings);
+      return matcher(input);
+    };
+    await matchBookFeed(f.ctx, f.job(f.ingest([release("one")])));
+    expect(calls).toBe(2);
+    expect(f.repo.listJobsByType("acquire")).toHaveLength(0);
+    expect(f.db.query("SELECT * FROM release_considerations").all()).toEqual([]);
+  } finally { f.close(); }
+});
+
+test("SQLite feed dispatch preserves a paid decision when a sibling commits before a busy retry", async () => {
   const f = setup();
   try {
     const book = f.book();
+    const sibling = f.book("Foundation and Empire");
     const releaseIds = f.ingest([release("one")]);
     const busy = f.repo.createJob({ type: "acquire", bookId: book.id, payload: { bookId: book.id, media: ["audio"] } });
     f.db.query("UPDATE operations SET due_ms=? WHERE id=?").run(Date.now() + 60_000, f.repo.getJobExecution(busy.id)!.run_id);
@@ -406,13 +427,16 @@ test("SQLite feed dispatch preserves a paid decision while another acquisition i
       bookFeedMatcher: async input => { calls++; return matcher(input); } })();
     expect(await step()).toBe(true);
     expect(f.repo.operations.get(id)).toMatchObject({ status: "waiting", failures: 0 });
+    const dispatched = f.repo.listJobsByType("acquire").find(job => job.book_id === sibling.id);
+    expect(dispatched).toBeDefined();
+    f.db.run("UPDATE operations SET due_ms=? WHERE id=?", [Date.now() + 60_000, f.repo.getJobExecution(dispatched!.id)!.run_id]);
     expect(f.repo.listJobsByType("torrent_reuse_feed")).toHaveLength(1);
     f.repo.markJobCancelled(busy.id);
     f.repo.operations.wake(id);
     expect(await step()).toBe(true);
     expect(f.repo.getJobStatus(feed.id)).toBe("succeeded");
     expect(calls).toBe(1);
-    expect(f.repo.listJobsByType("acquire")).toHaveLength(2);
+    expect(f.repo.listJobsByType("acquire")).toHaveLength(3);
     expect(f.repo.listJobsByType("torrent_reuse_feed")).toHaveLength(1);
     expect(f.repo.listExecutionJobs().every(job => f.repo.getJobExecution(job.id) !== null)).toBe(true);
   } finally { f.close(); }

@@ -2,7 +2,7 @@ import type { BooksRepo } from "../repo";
 import { realpath } from "node:fs/promises";
 import { torrentLocation, type TorrentRecord } from "../media/torrent-records-schema";
 import { ReconciledRejection, RejectedRelease } from "@podible/engine/acquisition";
-import { downloadDirectory, registerLibraryDownload } from "../media/transfer-manager";
+import { downloadDirectory, submitDownloads } from "../media/transfer-manager";
 import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "../media/torrent-client";
 import type { DownloadClaim } from "../media/transfer-controls";
 import { withRegistrationLock } from "../media/torrent-use";
@@ -14,7 +14,7 @@ type Attachment = Omit<Registration, "intent" | "records" | "blocked"> & {
 };
 
 export async function attachDownload(ctx: {
-  repo: Parameters<typeof registerLibraryDownload>[0] & Pick<BooksRepo,"releaseHealth">;
+  repo: Parameters<typeof submitDownloads>[0] & Pick<BooksRepo,"releaseHealth">;
 }, input: Attachment) {
   const { attempt, records, client, metadata, layout, acquisitionId, assertActive } = input;
   assertActive();
@@ -23,20 +23,26 @@ export async function attachDownload(ctx: {
     : { rootId: layout.rootId, relativePath: `acquisition-${acquisitionId}-${attempt}` };
   const intent = { location: locationIntent, canonicalDownload: !previous && Boolean(client.capabilities.canonicalDownloads) };
   const blocked = () => ctx.repo.releaseHealth.isOfferBlocked({key:input.offerKey,infoHash:metadata.infoHash});
-  const receipt = await registerLibraryDownload(ctx.repo, { ...input, intent, blocked });
-  const reject = (reason: "blocked" | "reuse" | "capacity", detail?: string) => {
-    const proof = "reconciliation" in receipt && receipt.reconciliation;
-    if (input.pinned && (proof === "bound" || proof === "absent")) {
+  const reject = (reason: "blocked" | "reuse" | "capacity", proof?: "bound" | "absent", detail?: string) => {
+    if (reason !== "blocked" && blocked()) {
+      reason = "blocked";
+      detail = undefined;
+    }
+    if (input.pinned && proof) {
       return new ReconciledRejection(reason, input.offerKey, metadata.infoHash, proof, detail);
     }
     return new RejectedRelease(reason, input.offerKey, metadata.infoHash, detail);
   };
-  if ("blocked" in receipt || blocked()) return reject("blocked");
-  if ("noSpace" in receipt) return reject("capacity", receipt.noSpace);
-  if ("skipped" in receipt) {
-    if (!input.requireReuse) throw new Error("Unexpected promotion receipt");
-    return reject("reuse");
-  }
+  const {results} = await submitDownloads(ctx.repo,{
+    parts:[input],
+    prepare:part => ({
+      download:{...part,intent,blocked}, reject,
+      registered:receipt => blocked() ? reject("blocked",receipt.reconciliation) : receipt,
+    }),
+    rejected:result => result instanceof RejectedRelease,
+  });
+  const receipt = results[0]!;
+  if (receipt instanceof RejectedRelease) return receipt;
   const { ref, location, existingId } = receipt;
   const shared = existingId !== null && !records.canInterruptDownload(existingId, acquisitionId);
   const sourceRoot = downloadDirectory(layout, location);

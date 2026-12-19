@@ -1,4 +1,5 @@
-import { bookObservation } from "../../src/media/book-torrents";
+import { downloadObservation } from "../../src/media/download-observation";
+import { bookMember } from "../../src/media/book-torrents";
 import { expect, spyOn, test } from "bun:test";
 import bencode from "bencode";
 import { promises as fs } from "node:fs";
@@ -19,8 +20,8 @@ import { defaultSettings } from "../../src/settings";
 import { RtorrentClient } from "../../src/rtorrent";
 import {
   bookDownloadClient,
-  registerBookDownload,
 } from "../../src/media/book-torrents";
+import { registerBookDownload } from "../fixtures/register-book";
 import {
   managedBookTransmission,
   managedTransmission,
@@ -123,7 +124,7 @@ test("a confirmed book defect blocks advertised and derived aliases, resume and 
     }
     await expect(f.reserve()).rejects.toThrow("confirmed defective");
     const downloads = bookDownloadClient(f.repo, f.client);
-    const watch = bookObservation(f.repo,[binding],()=>{},()=>{},f.client);
+    const watch = downloadObservation([bookMember(f.repo,binding,()=>{},()=>{},f.client)]);
     watch.record((await watch.read())[0]!,0);
     await expect(watch.resume(0)).rejects.toThrow("confirmed defective");
     await expect(downloads.getImportSource(binding.info_hash)).rejects.toThrow("confirmed defective");

@@ -121,35 +121,28 @@ export async function matchTvFeed(ctx: TvFeedContext, job: JobRow, injectedMatch
   const { entries, shareIdentity, offers } = feed;
   const seasonHints = offers.map(offer => tvSeasonPackHint(offer.title));
   const packSeasons = [...new Set(seasonHints.filter(season => season !== null))].sort((a, b) => a - b);
-  const currentScope = (targetId: number) => {
-    const item = ctx.repo.tv.feedInventory(packSeasons.length > 0, targetId).get(targetId);
-    return item && scope(ctx,item,packSeasons);
-  };
   const projectedOffers = offers.map(publicOffer);
   const releaseRevision = hash([offers.map(o => [o.inboxId, o.key]), projectedOffers]);
-  const candidateTargets = [...ctx.repo.tv.feedInventory(packSeasons.length > 0).values()].flatMap(item => {
-    const current = scope(ctx,item,packSeasons);
-    return current ? [current] : [];
-  });
-  const allowedAtMatch = candidateTargets.some(target => target.promotionSeasons) ?
-    tvSeasonPackPromotionTargets(ctx.repo) : new Set<number>();
-  const targets = candidateTargets.filter(target => !target.promotionSeasons || allowedAtMatch.has(target.targetId));
   const matcher = injectedMatcher ?? ctx.tvFeedMatcher ?? createTvFeedMatcher(ctx.getSettings(), ctx.modelProvider);
   const joint = shareIdentity && (injectedMatcher ?? ctx.tvFeedMatcher ?? createTvFeedMatcher(ctx.getSettings(), ctx.modelProvider, "joint"));
-  const projection = (batch: Scope[]) => ({
-    targets: batch.map(({ targetId, entry, episodes, promotionSeasons }) =>
-      ({ targetId, entry, episodes, ...(promotionSeasons ? { promotionSeasons } : {}) })),
-    offers: structuredClone(projectedOffers),
-  });
-  return matchFeedItems<Scope, TvFeedMatch, Scope, ReturnType<typeof acquisitionBatches>[number]>(ctx, {
-    ...feed, kind: () => "tv", items: targets, adapter: seriesIdentity,
+  return matchFeedItems<TvFeedInventory, TvFeedTarget, TvFeedMatch, Scope, ReturnType<typeof acquisitionBatches>[number]>(ctx, {
+    ...feed, kind: () => "tv", adapter: seriesIdentity,
+    inventory: ctx.repo.tv.feedInventory(packSeasons.length > 0).values(),
+    lookup: ({ targetId }) => ctx.repo.tv.feedInventory(packSeasons.length > 0, targetId).get(targetId),
+    evaluate(item) {
+      const current = scope(ctx, item, packSeasons);
+      if (current?.promotionSeasons && !tvSeasonPackPromotionTargets(ctx.repo).has(current.targetId)) return null;
+      return current;
+    },
+    project: ({ targetId, entry, episodes, promotionSeasons }) =>
+      ({ targetId, entry, episodes, ...(promotionSeasons ? { promotionSeasons } : {}) }),
     decisionScope: `tv-rss:${joint ? "joint" : "match"}:${releaseRevision}:`,
-    match: async (batch, shared) => shared && joint
-      ? z.array(matchesSchema.element.extend({ reuseOnly: z.boolean().optional() })).max(1000).parse(await joint(projection(batch)))
-      : matchesSchema.parse(await matcher(projection(batch))),
-    current: item => currentScope(item.targetId),
-    snapshot: item => item.revision,
-    retarget: current => current,
+    async match(targets, shared) {
+      const input = { targets, offers: structuredClone(projectedOffers) };
+      return shared && joint
+        ? z.array(matchesSchema.element.extend({ reuseOnly: z.boolean().optional() })).max(1000).parse(await joint(input))
+        : matchesSchema.parse(await matcher(input));
+    },
     batches: acquisitionBatches,
     // All seasons share one revision. Only one promotion can replace it.
     exclusive: current => !!current.promotionSeasons,

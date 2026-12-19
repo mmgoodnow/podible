@@ -22,8 +22,8 @@ export function feedDecisions(input: unknown, save: (next: z.infer<typeof savedR
   const rows = savedRoutes.parse(input);
   return {
     read: (id: string) => rows[id],
-    write(id: string, decisions: z.infer<typeof route>[]) {
-      rows[id] = z.array(route).parse(decisions);
+    write(decisions: z.infer<typeof savedRoutes>) {
+      Object.assign(rows, savedRoutes.parse(decisions));
       save(rows);
     },
   };
@@ -53,24 +53,49 @@ export async function matchWithRetry<T>(ctx: Pick<WorkerContext, "assertOperatio
 
 export async function rememberFeedMatch<T, M extends FeedMatch>(
   decisions: FeedDecisions | undefined, name: string, entries: FeedEntry[], batch: T[],
-  adapter: IdentityAdapter<T, M>, matchBatch: () => Promise<M[]>,
+  adapter: IdentityAdapter<T, M>, matchBatch: (pending: T[]) => Promise<M[]>,
+  revision?: (item: T) => string,
 ): Promise<M[]> {
-  const key = decisions && createHash("sha256")
-    .update(JSON.stringify([name, feedEvidence(entries), batch])).digest("hex");
-  const saved = key ? decisions?.read(key) : undefined;
-  const result = saved ? saved.map(({ item, releaseIndexes, reason, reuseOnly }) => {
-    if (!batch[item]) throw new Error("Feed decision outside its batch");
-    return { ...adapter.restore(batch[item], releaseIndexes), reason, ...(reuseOnly === undefined ? {} : { reuseOnly }) };
-  }) : await matchBatch();
-  validateMatches(adapter, batch, entries, result);
-  if (!saved && key) {
-    const ids = batch.map(item => itemKey(adapter.reference(item)));
-    decisions!.write(key, result.map(match => ({
-      item: ids.indexOf(itemKey(adapter.reference(match))), releaseIndexes: match.releaseIndexes,
-      reason: match.reason, ...("reuseOnly" in match && typeof match.reuseOnly === "boolean" ? { reuseOnly: match.reuseOnly } : {}),
-    })));
+  if (!decisions) {
+    const matches = await matchBatch(batch);
+    validateMatches(adapter, batch, entries, matches);
+    return matches;
   }
-  return result;
+  // Acquisition retries can lose already dispatched siblings or move across
+  // batch boundaries. Keep one receipt per scope, but checkpoint once per call.
+  // Retained-work consumers still evaluate their entire batch as a unit.
+  const evidence = feedEvidence(entries);
+  const groups = revision ? batch.map(item => [item]) : [batch];
+  const pending: T[] = [], known: M[] = [];
+  const writes: z.infer<typeof savedRoutes> = {};
+  const destinations = new Map<string, { key: string; item: number }>();
+  for (const group of groups) {
+    const key = createHash("sha256").update(JSON.stringify(revision
+      ? [name, evidence, group[0], revision(group[0]!)] : [name, evidence, group])).digest("hex");
+    const saved = decisions.read(key);
+    if (!saved) {
+      writes[key] = [];
+      pending.push(...group);
+      group.forEach((target, item) => destinations.set(itemKey(adapter.reference(target)), { key, item }));
+      continue;
+    }
+    for (const { item, releaseIndexes, reason, reuseOnly } of saved) {
+      if (!group[item]) throw new Error("Feed decision outside its batch");
+      known.push({ ...adapter.restore(group[item], releaseIndexes), reason,
+        ...(reuseOnly === undefined ? {} : { reuseOnly }) });
+    }
+  }
+  validateMatches(adapter, batch, entries, known);
+  if (!pending.length) return known;
+  const fresh = await matchBatch(pending);
+  validateMatches(adapter, pending, entries, fresh);
+  for (const match of fresh) {
+    const { key, item } = destinations.get(itemKey(adapter.reference(match)))!;
+    writes[key]!.push({ item, releaseIndexes: match.releaseIndexes, reason: match.reason,
+      ...(match.reuseOnly === undefined ? {} : { reuseOnly: match.reuseOnly }) });
+  }
+  decisions.write(writes);
+  return [...known, ...fresh];
 }
 
 export function readFeed(ctx: WorkerContext, job: JobRow, formats: readonly string[], label: string) {
@@ -103,39 +128,50 @@ type Intake<S, B> = {
   evidence?(batch: B, current: S, indexes: number[], reasons: string[]): object;
 });
 
-export async function matchFeedItems<T, M extends FeedMatch, S extends { revision: string }, B>(
+export async function matchFeedItems<R, T, M extends FeedMatch, S extends { revision: string }, B>(
   ctx: WorkerContext,
   input: FeedCoverage<S, B> & Intake<S, B> & {
     jobId: number;
     kind: (item: T) => string;
-    current(item: T): S | null | undefined;
-    snapshot?(item: T): string;
-    retarget?(current: S): T;
+    inventory: Iterable<R>;
+    lookup(item: T): R | null | undefined;
+    evaluate(row: R): S | null;
+    project(scope: S): T;
     shareIdentity?: 1;
     decisionScope: string;
     entries: FeedEntry[];
-    items: T[];
     adapter: IdentityAdapter<T, M>;
     match: (batch: T[], joint: boolean) => Promise<M[]>;
   },
 ) {
-  const { entries, shareIdentity, adapter, snapshot, retarget } = input;
+  const { entries, shareIdentity, adapter, evaluate, project } = input;
   const { releaseInbox } = ctx.repo, { reference } = adapter;
   function considered(item: T, revision: string, index: number) {
     const release = entries[index]!.id, kind = input.kind(item), { id } = reference(item);
     return !!(releaseInbox.considered(release, kind, id, revision) ||
       releaseInbox.consideredForDispatch(release, kind, id, input.jobId));
   }
-  const items = snapshot ? input.items.filter(item =>
-    entries.some((_, i) => !considered(item, snapshot(item), i))) : input.items;
-  const routeBatch = (batch: T[], name: string, joint: boolean) =>
-    rememberFeedMatch(ctx.feedDecisions, name, entries, batch, adapter, () =>
-      matchWithRetry(ctx, () => input.match(structuredClone(batch), joint)));
+  // Keep private admission state out of model input. Re-evaluate the same
+  // predicate on a fresh row after matching and again under the writer lock.
+  const revisions = new Map<T, string>();
+  const items: T[] = [];
+  for (const row of input.inventory) {
+    const scope = evaluate(row);
+    if (!scope) continue;
+    const item = project(scope);
+    if (entries.every((_, i) => considered(item, scope.revision, i))) continue;
+    revisions.set(item, scope.revision);
+    items.push(item);
+  }
+  const routeBatch = (batch: T[], joint: boolean) =>
+    rememberFeedMatch(ctx.feedDecisions, input.decisionScope + (joint ? "joint" : "match"), entries, batch, adapter,
+      pending => matchWithRetry(ctx, () => input.match(structuredClone(pending), joint)),
+      item => revisions.get(item)!);
   const matches: M[] = [];
   const evidence = shareIdentity && feedEvidence(entries);
   for (let start = 0; start < items.length; start += 100) {
     const batch = items.slice(start, start + 100);
-    matches.push(...await routeBatch(batch, input.decisionScope + start, !!shareIdentity));
+    matches.push(...await routeBatch(batch, !!shareIdentity));
   }
   if (evidence) {
     // Persist the independent consumer before waiting on busy acquisition items.
@@ -151,10 +187,18 @@ export async function matchFeedItems<T, M extends FeedMatch, S extends { revisio
   assertWorkerActive(ctx);
   return dispatchFeed<T, S, M, B>({
     ...input, items, matches, reference, considered,
-    refresh: snapshot && retarget ? async (item, current) => {
-      if (current.revision !== snapshot(item))
-        return routeBatch([retarget(current)], input.decisionScope + "refresh", false);
-    } : undefined,
+    current(item) {
+      const row = input.lookup(item);
+      return row == null ? null : evaluate(row);
+    },
+    async refresh(item, current) {
+      if (current.revision === revisions.get(item)) return;
+      if (entries.every((_, i) => considered(item, current.revision, i))) return [];
+      const fresh = project(current);
+      if (itemKey(reference(fresh)) !== itemKey(reference(item))) throw new Error("Feed target changed identity");
+      revisions.set(fresh, current.revision);
+      return routeBatch([fresh], false);
+    },
     transaction: commit => ctx.repo.transaction(() => { assertWorkerActive(ctx); return commit(); }),
     enqueue(batch, current, indexes, reasons) {
       if ("job" in input)

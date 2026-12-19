@@ -1388,7 +1388,7 @@ test.each(["same","changed","changed-later","lost-add","absent-add","old partial
       const originalPath = location.relativePath;
       location.relativePath = "foreign";
       signal();
-      await expect(tick()).rejects.toThrow("location");
+      await expect(tick()).rejects.toThrow("Torrent observation changed identity or layout");
       expect(f.repo.getJobStatus(writer)).toBe("failed");
       f.reopen();
       expect(f.repo.assets.listAssetsByBook(f.book.id)).toEqual([]);

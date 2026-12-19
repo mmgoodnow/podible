@@ -1,9 +1,10 @@
 import { expect, setSystemTime, test } from "bun:test";
 import type { TorrentSnapshot } from "../../src/media/torrent-client";
-import { completeAttachment, plexSubscription, waitForTorrentCompletion } from "../../src/worker/media-completion";
+import { observeOne } from "../fixtures/observe-one";
+import { watchDownloads } from "../../src/media/download-observation";
+import { plexSubscription } from "../../src/worker/media-completion";
 import { activateVerified } from "@podible/engine/activation";
 import type { WorkerContext } from "../../src/worker/context";
-import { defaultSettings } from "../../src/settings";
 import { Database } from "bun:sqlite";
 import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
@@ -43,32 +44,32 @@ const base: TorrentSnapshot = {
 test("losing the lease while sealing prevents the inspection handoff", async () => {
   const events: string[] = [];
   let active = true;
-  await expect(completeAttachment({
-    getSettings: defaultSettings,
-    transferWait: {
-      recovery() { throw new Error("Unexpected recovery"); },
-      location: () => ({
-        subscribe() { events.push("subscribed"); return [undefined]; },
-        park() { throw new Error("Completed download should not park"); },
-      }),
+  const assertActive = () => { if (!active) throw new Error("Lost lease"); };
+  await expect(watchDownloads({
+    assertActive,
+    wait: {
+      subscribe() { events.push("subscribed"); return [undefined]; },
+      park() { throw new Error("Completed download should not park"); },
     },
-    assertOperationActive() { if (!active) throw new Error("Lost lease"); },
-  }, "fixture", {
-    ref: base.ref, location: base.location, assertCurrent() {},
-    async observe() {
-      events.push("read");
-      return {...base, state:"seeding", complete:true, bytesDone:100, errorKind:undefined};
-    },
-    record() { events.push("observed"); },
-    async seal() { events.push("sealed"); active = false; },
-    inspection() { events.push("inspection"); },
-    stalled() { events.push("stalled"); },
+    parts:[{
+      ref:base.ref,location:base.location,assertActive,
+      client:{
+        id:base.ref.clientId,
+        async inspect():Promise<TorrentSnapshot> {
+          events.push("read");
+          return {...base,state:"seeding",complete:true,bytesDone:100,errorKind:undefined};
+        },
+        async resume() { throw Error("Unexpected resume"); },
+      },
+      record() { events.push("observed"); },
+      async seal() { events.push("sealed"); active = false; },
+    }],
   })).rejects.toThrow("Lost lease");
   expect(events).toEqual(["subscribed","read","observed","sealed"]);
 });
 
-async function observeTurns(ctx: Parameters<typeof waitForTorrentCompletion>[0],
-  watch: Parameters<typeof waitForTorrentCompletion>[2], elapsed: (delay: number) => void, revokeOnProbe = false) {
+async function observeTurns(ctx: Parameters<typeof observeOne>[0],
+  watch: Parameters<typeof observeOne>[2], elapsed: (delay: number) => void, revokeOnProbe = false) {
   using db = new Database(":memory:");
   initializeApplication(db);
   const repo = new BooksRepo(db);
@@ -83,7 +84,7 @@ async function observeTurns(ctx: Parameters<typeof waitForTorrentCompletion>[0],
     };
     const downloadNetworkAvailable = revokeOnProbe ? async () => { ops.cancel(id); return true; } : ctx.downloadNetworkAvailable;
     const turn = await acquisitionTurn(ops, claim, ({transferWait}) =>
-      waitForTorrentCompletion({ ...ctx, transferWait, assertOperationActive, downloadNetworkAvailable }, "watch", watch), () => now);
+      observeOne({ ...ctx, transferWait, assertOperationActive, downloadNetworkAvailable }, "watch", watch), () => now);
     if (!turn.parked) {
       ops.advance(claim, () => ({to:"done"}));
       return turn.result;

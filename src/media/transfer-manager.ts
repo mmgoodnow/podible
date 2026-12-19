@@ -1,5 +1,5 @@
 import { promises as fs } from "node:fs";
-import { ensureRegistration } from "@podible/engine/parts";
+import { ensureRegistration, submitParts, type PartGroup } from "@podible/engine/parts";
 import path from "node:path";
 import { prepareCanonicalDownload, inspectCanonicalDownload, readCanonicalDownload } from "./canonical-download";
 import { downloadCapacityProblem } from "./download-capacity";
@@ -176,6 +176,42 @@ export async function commitRegistration(store:AdmissionStore, input:Omit<Parame
 }
 
 type Registered = { ref: TorrentRef; location: DownloadLocation; existingId: number | null; reconciliation?: "bound" };
+
+export type DownloadStep<R> = {result:R} | {
+  download: Download | DeferredDownload;
+  registered(receipt:Registered):R;
+  reject(reason:"blocked"|"capacity"|"reuse", proof?:"bound"|"absent", detail?:string):R;
+};
+
+export function submitDownloads<P,R>(store:AdmissionStore, group:PartGroup<P,R> & {
+  prepare(part:P,index:number,assertCurrent:()=>void):DownloadStep<R> | Promise<DownloadStep<R>>;
+}) {
+  return submitParts<P,R>({
+    ...group,
+    async submit(part,index,assertCurrent) {
+      const step = await group.prepare(part,index,assertCurrent);
+      if ("result" in step) return step.result;
+      const {download} = step;
+      // Keep the slot guard live through lock acquisition, inspection and
+      // the binding transaction. Only binding may advance this reservation.
+      const receipt = await registerLibraryDownload(store,{
+        ...download,
+        assertActive() { download.assertActive(); assertCurrent(); },
+        recordPick(...args) {
+          assertCurrent();
+          download.recordPick(...args);
+        },
+      });
+      if ("blocked" in receipt) return step.reject("blocked",receipt.reconciliation);
+      if ("noSpace" in receipt) return step.reject("capacity",receipt.reconciliation,receipt.noSpace);
+      if ("skipped" in receipt) {
+        if (!download.requireReuse) throw new Error("Unexpected promotion receipt");
+        return step.reject("reuse",receipt.reconciliation);
+      }
+      return step.registered(receipt);
+    },
+  });
+}
 
 /** Serialize the ownership check, layout, daemon add and binding, never the transfer itself. */
 export function registerLibraryDownload(

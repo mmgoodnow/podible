@@ -1,0 +1,27 @@
+import type { TorrentSnapshot } from "../../src/media/torrent-client";
+import { watchDownloads } from "../../src/media/download-observation";
+import { assertWorkerActive, type WorkerContext } from "../../src/worker/context";
+
+export async function observeOne(ctx: Partial<Pick<WorkerContext,
+  "transferWait" | "downloadNetworkAvailable" | "assertOperationActive">>, name:string,
+  watch:Pick<TorrentSnapshot,"ref"|"location"> & {
+    observe():Promise<TorrentSnapshot>;
+    initialProgress?():import("@podible/engine/observation").DownloadProgress;
+    stallMs?:number;
+    readyForInspection?():Promise<boolean>;
+    resume?():Promise<void>;
+    resumeWhenStable?():Promise<void>;
+  }) {
+  const {ref,location,resume,resumeWhenStable,observe,stallMs,readyForInspection} = watch;
+  const assertActive = () => assertWorkerActive(ctx);
+  if (!ctx.transferWait) throw Error("No transfer wait");
+  const next = await watchDownloads({
+    initialProgress:watch.initialProgress,assertActive,stallMs,readyForInspection,online:ctx.downloadNetworkAvailable,
+    wait:ctx.transferWait.location(name,ref,location),
+    parts:[{ref,location,assertActive,passive:!resume,client:{
+      id:ref.clientId,inspect:observe,resumeWhenStable,
+      resume:resume ?? (async () => {throw Error("Unexpected resume");}),
+    }}],
+  });
+  return {complete:next.kind === "complete"};
+}

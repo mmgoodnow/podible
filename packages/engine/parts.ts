@@ -86,26 +86,34 @@ export function settleObservedAdd<T>(intent:RegistrationIdentity, observed:Regis
 // One position covers the whole choice. Submit in order, never
 // past an unresolved call. The first part on resume may already exist at
 // the client: submit must reconcile it before making another external call.
-export async function submitParts<P, R>(group: {
+export type PartGroup<P,R> = {
   parts: readonly P[];
   start?: number;
+  prefix?: readonly NoInfer<R>[];
   before?(part: P, index: number): void;
   reservation?: RegistrationReader & {
     receipt(part:P, result:NoInfer<R>, index:number): PartReceipt;
   };
-  submit(part: P, index: number, assertCurrent:()=>void): Promise<R>;
   rejected(result: R): boolean;
+};
+
+export async function submitParts<P, R>(group: PartGroup<P,R> & {
+  submit(part: P, index: number, assertCurrent:()=>void): Promise<R>;
 }): Promise<{results:R[]; assertAssigned():void}> {
-  const {parts, start = 0} = group;
-  if (!Number.isSafeInteger(start) || start < 0 || start >= parts.length)
+  const {parts,prefix} = group;
+  // Reconfirm the final saved receipt, even for an entirely submitted choice.
+  const start = prefix ? Math.max(0,prefix.length-1) : group.start ?? 0;
+  if ((prefix && group.start !== undefined) || !Number.isSafeInteger(start) || start < 0 || start >= parts.length)
     throw new Error("Invalid registration position");
-  const results: R[] = [];
+  const results: R[] = prefix?.slice(0,start) ?? [];
   let assertAssigned = () => {};
   for (let i = start; i < parts.length; i++) {
     group.before?.(parts[i]!,i);
+    assertAssigned();
     const part = parts[i]!;
     const guard = group.reservation && registrationGuard(group.reservation,parts.length,i);
-    const result = await group.submit(part,i,guard?.assertCurrent ?? (() => {}));
+    const result = prefix && i < prefix.length ? prefix[i]!
+      : await group.submit(part,i,guard?.assertCurrent ?? (() => {}));
     results.push(result);
     if (group.rejected(result))
       return {results,assertAssigned() { throw new Error("Cannot acknowledge a rejected choice"); }};

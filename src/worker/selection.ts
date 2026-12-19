@@ -1,4 +1,4 @@
-import { rankedGroups, replacementAvailable, type CandidateHistory, type Choice } from "@podible/engine/choices";
+import { candidatePolicy, inventory, rankedGroups, replacementAvailable, type CandidateHistory, type Choice, type Member as SourceMember } from "@podible/engine/choices";
 import { IndexerSearchError, providerDelay } from "../media/indexer-errors";
 import { ProviderFailure } from "../media/provider-failure";
 import { fingerprint, rankingId, rankings } from "../media/ranking";
@@ -55,6 +55,37 @@ export function admission(repo:BooksRepo): Admission {
     blocked:part => repo.releaseHealth.isOfferBlocked({key:part.key,infoHash:part.infoHash ?? null})};
 }
 
+type Listing = {key:string;infoHash?:string|null;url?:string};
+export function sourceMember({key,infoHash:hash,url}:Listing) {
+  return {key,hash,url};
+}
+
+type Distinct = (member:SourceMember)=>boolean;
+function distinctSource(offer:Listing, distinct?:Distinct) {
+  return !distinct || distinct(sourceMember(offer));
+}
+
+// Apply the same exclusion to provider results and any extra listings
+// discovered during review. Filtering must never manufacture a fresh singleton.
+export function sourcePolicy(repo:BooksRepo, history:CandidateHistory, active:()=>void, maximumBytes?:number|null) {
+  const policy = candidatePolicy(history,admission(repo).blocked,maximumBytes ?? undefined);
+  return {
+    ...policy,
+    async review<T extends Listing,R>(rows:T[], input:{
+      position:number; complete:boolean; distinct?:Distinct; accept?(row:NoInfer<T>):boolean;
+    }, decide:(pool:ReturnType<typeof inventory<T>>, allowDecisions:boolean)=>Promise<R>) {
+      active();
+      const pool = inventory(rows,row => distinctSource(row,input.distinct) && policy.eligible(row) &&
+        (!input.accept || input.accept(row)));
+      const fresh = input.position === 0 && input.complete && !input.distinct && !history.recovering &&
+        pool.offers.length === rows.length;
+      const result = await decide(pool,fresh);
+      active();
+      return result;
+    },
+  };
+}
+
 type Member = Pick<Choice,"key"|"position"|"transferId"|"choiceId"|"part"> & {rankingId:string};
 
 // The ranking ID already commits to every offer and its order. Bind the
@@ -78,10 +109,24 @@ export function selectionCheckpoint(history: CandidateHistory, rules: unknown) {
   };
 }
 
-// A failed backup lookup must not fail the download or advance its ranking.
-export async function probeReplacement<T,I=never>(input: Parameters<typeof replacementAvailable<T,I>>[0]) {
+type Probe<T,I> = Parameters<typeof replacementAvailable<T,I>>[0];
+
+// A new page can carry its own decision evidence. Don't publish it until
+// the engine has screened every member against the still-owned download.
+export async function probeReplacement<T,I=never>(input: Omit<Probe<T,I>,"search"> & {
+  search(distinct:Distinct, first:number):Promise<{choices:T[]; retryInMs?:number; retain?(choices:T[]):void}>;
+}) {
+  let retain = input.retain;
   try {
-    return await replacementAvailable(input);
+    return await replacementAvailable({
+      ...input,
+      async search(distinct) {
+        const page = await input.search(distinct,input.position+1);
+        retain = page.retain ?? retain;
+        return page;
+      },
+      retain:choices => retain?.(choices),
+    });
   } catch (error) {
     if (error instanceof IndexerSearchError) {
       const delay = error.retryAfterMs;
@@ -150,10 +195,10 @@ export async function selectionPlan(repo: BooksRepo, jobs: ItemJobs, command: It
   return { history, baseline:incumbents(scope), attempts, position:0 };
 }
 
-export async function rankOffers(scope:ItemScope, family:ItemFamily, services:ItemServices, history:CandidateHistory,
-  first:number, distinct?:(part:{key:string;hash:string})=>boolean) {
+export async function rankOffers(scope:ItemScope, family:Pick<ItemFamily,"rank">, services:Pick<ItemServices,"discover">, history:CandidateHistory,
+  first:number, distinct?:Distinct) {
   const offers = selection.array().parse(await services.discover(scope))
-    .filter(({release,transfer}) => !distinct || distinct({key:release.id,hash:transfer.nativeId}));
+    .filter(({release,transfer}) => distinctSource({key:release.id,infoHash:transfer.nativeId},distinct));
   if (!offers.length) return [];
   const claimed = new Set<number>();
   const listings = offers.map(({release}) => Object.freeze(release));

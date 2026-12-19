@@ -179,12 +179,13 @@ test("a matching daemon hash cannot repair lost database ownership before a paus
   expect(f.published.size).toBe(0);
 });
 
-test.each(["replacement","lost reply"])("sealing a completed registration: %s", async fault => {
+test.each(["replacement","lost reply","still writable"])("sealing a completed registration: %s", async fault => {
   using f = fixture("fresh");
   const job = (await f.app.command("first")).jobId!;
   const client = f.services.client;
   const seal = client.sealDownload!;
   client.sealDownload = async ref => {
+    if (fault === "still writable") return;
     await seal(ref);
     if (fault === "lost reply") throw Error("seal interrupted");
     f.records.get("transfer:original")!.registrationDigest = "d".repeat(64);
@@ -192,7 +193,7 @@ test.each(["replacement","lost reply"])("sealing a completed registration: %s", 
   await expect(f.app.step(job)).rejects.toThrow(fault === "lost reply" ? "seal interrupted" : "registration changed");
   expect(f.published.size).toBe(0);
   expect(f.app.db.query("SELECT id FROM lifecycle_files").all()).toEqual([]);
-  if (fault === "lost reply") {
+  if (fault !== "replacement") {
     client.sealDownload = seal;
     await f.restart().run(job);
     expect(f.registrations).toEqual(["original"]);

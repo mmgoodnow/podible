@@ -3,7 +3,7 @@ import { providerStep } from "../../src/worker/provider-step";
 import { ProviderFailure } from "../../src/media/provider-failure";
 import { acquisitionTurn, transferAttachment } from "../../src/worker/transfer-wait";
 import type { TransferWait } from "../../src/worker/transfer-wait";
-import { waitForTorrentCompletion } from "../../src/worker/media-completion";
+import { observeOne } from "../fixtures/observe-one";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -276,11 +276,11 @@ test("SQLite subscribes before reading and rechecks completion after a deferred 
   const ref = {clientId:"fixture",nativeId:"a".repeat(40)}, location = {rootId:"tv",relativePath:"pack"};
   let starts = 0, reads = 0;
   const run = (ops:OperationStore) => withTransferWait(ops,ops.claim(kind,limits)!,transferWait =>
-    waitForTorrentCompletion({transferWait},"fixture",{
+    observeOne({transferWait},"fixture",{
       ref,location,
       observe:async () => {
         expect(f.b.signalTransfers("torrent:" + ref.nativeId)).toBe(1);
-        const complete = ++reads === 2;
+        const complete = ++reads === 3;
         return {ref,location,state:complete ? "seeding" : "checking",complete,bytesDone:complete ? 100 : 0,
           sizeBytes:100,downloadBytesPerSecond:0,observedAt:new Date(100).toISOString(),message:null};
       },
@@ -288,11 +288,12 @@ test("SQLite subscribes before reading and rechecks completion after a deferred 
       resumeWhenStable:async () => { starts++; },
     }),() => 100);
   expect(await run(f.a)).toEqual({parked:true});
-  expect(reads).toBe(1);
+  // Resume verifies the same registration under lock before starting.
+  expect(reads).toBe(2);
   expect(starts).toBe(1);
   expect(f.b.get("one")?.due_ms).toBe(100);
   expect(await run(f.b)).toMatchObject({parked:false,result:{complete:true}});
-  expect(reads).toBe(2);
+  expect(reads).toBe(3);
   expect(starts).toBe(1);
 });
 
@@ -306,7 +307,7 @@ test.each(["movie", "tv", "books"])("SQLite transfer signals survive a race and 
   async function run() {
     const claim = f.a.claim(kind, limits)!;
     expect(claim).not.toBeNull();
-    return withTransferWait(f.a, claim, transferWait => waitForTorrentCompletion({
+    return withTransferWait(f.a, claim, transferWait => observeOne({
       transferWait, downloadNetworkAvailable: async () => internet,
     }, "attempt:0", { ref, location, stallMs: 1000, observe: async () => {
       if (++reads === 1) {

@@ -8,15 +8,15 @@ import { bookRegistrationSql } from "../db/lifecycle/transfer-links";
 import { dbSql, typedGet } from "../db/typed";
 import { bookReleaseRows } from "../db/lifecycle/book-attempts";
 import { initializeManagedContent } from "./library-view";
-import { downloadObservation } from "./download-observation";
-import { observePinnedDownload, registerLibraryDownload } from "./transfer-manager";
+import { observePinnedDownload, type DownloadStep } from "./transfer-manager";
 import type { AppSettings, MediaType } from "../app-types";
 import type { BooksRepo } from "../repo";
 import { inspectMetainfo } from "./metainfo";
 import { inspectDownloadMembers } from "./download-members";
 import { managedBookTransmission } from "./managed-transmission";
 import { bookContentRoot, prepareBookStorage } from "../library/book-storage";
-import { resolveDownloadFile, sealCanonicalDownload, finalizeCanonicalDownloadFile, readCanonicalDownload } from "./canonical-download";
+import { sealObservedDownload } from "./download-observation";
+import { resolveDownloadFile, finalizeCanonicalDownloadFile, readCanonicalDownload } from "./canonical-download";
 import { assertTorrentUseWritable } from "./torrent-use";
 import { TorrentRecordsRepo } from "./torrent-records";
 import { bindTransfer } from "../db/lifecycle/bindings";
@@ -375,12 +375,6 @@ function validateSnapshot(
     throw new Error("Book torrent identity or location changed");
 }
 
-async function sealedBundle(binding: BookTorrentBinding, directory: string) {
-  const root = bookContentRoot(path.resolve(binding.root_path, "../.."));
-  const plan = await readCanonicalDownload(root, directory);
-  return plan?.ready && plan.sealed && plan.clientId === binding.client_id && plan.infoHash === binding.info_hash;
-}
-
 // The caller holds the registration lock until the observation commits.
 export function bookAddObservation(repo: BookRepo, client: TorrentClient | undefined, bookId: number,
   intent: { infoHash:string; clientId:string; rootToken:string; rootPath:string; admissionFormat?:MediaType },
@@ -414,7 +408,7 @@ type AddOptions = {
   currentMetainfo?: () => Uint8Array;
 };
 
-export async function registerBookDownload<T>(
+export async function prepareBookDownload<T>(
   repo: BookRepo & Pick<BooksRepo, "transaction" | "registrations" | "reuseTorrent">,
   settings: AppSettings,
   bookId: number,
@@ -422,7 +416,7 @@ export async function registerBookDownload<T>(
   options: AddOptions,
   commit: (binding: BookTorrentBinding) => T,
   media: MediaType,
-) {
+): Promise<DownloadStep<T>> {
   const metadata = inspectMetainfo(metainfo);
   if (
     metadata.files.some(
@@ -494,8 +488,8 @@ export async function registerBookDownload<T>(
     validateConsumers();
     return fresh;
   };
-  let result: T;
-  const receipt = await registerLibraryDownload(repo, {
+  let bound: {result:T} | undefined;
+  const download: import("./transfer-manager").Download = {
     client, metadata, metainfo, assertActive, acquisitionId: bookId, offerKey: options.offerKey ?? "",
     currentMetainfo: options.currentMetainfo ?? (() => metainfo),
     blocked: () => repo.releaseHealth.isOfferBlocked({key:options.offerKey ?? "",infoHash:metadata.infoHash}),
@@ -537,14 +531,20 @@ export async function registerBookDownload<T>(
         return row.id;
       },
     },
-    recordPick() { result = commit(owner); },
-  });
-  if ("noSpace" in receipt) throw new Error(receipt.noSpace);
-  if (!("ref" in receipt)) {
-    assertActive();
-    throw new Error("Book registration rejected");
-  }
-  return result!;
+    recordPick() { bound = {result:commit(owner)}; },
+  };
+  return {
+    download,
+    registered() {
+      if (!bound) throw new Error("Missing book registration binding");
+      return bound.result;
+    },
+    reject(reason,_proof,detail) {
+      if (reason === "capacity") throw new Error(detail);
+      assertActive();
+      throw new Error("Book registration rejected");
+    },
+  };
 }
 
 function downloadBinding(repo:BookRepo, hash:string, releaseId?:number) {
@@ -563,9 +563,9 @@ export function bookTransfer(repo:BookRepo, release:{info_hash:string;id:number}
   return {binding,ref:refFor(binding),location:locationFor(binding)};
 }
 
-export function bookObservation(repo:BookRepo, bindings:readonly BookTorrentBinding[], active:()=>void,
-  record:(binding:BookTorrentBinding,row:TorrentSnapshot)=>void, override?:TorrentClient) {
-  return downloadObservation(bindings.map(binding => ({
+export function bookMember(repo:BookRepo, binding:BookTorrentBinding, active:()=>void,
+  record:(row:TorrentSnapshot)=>void, override?:TorrentClient) {
+  return {
     client:clientFor(binding,override), ref:refFor(binding), location:locationFor(binding),
     assertActive() {
       active();
@@ -575,8 +575,8 @@ export function bookObservation(repo:BookRepo, bindings:readonly BookTorrentBind
           current.root_path !== binding.root_path || current.client_id !== binding.client_id ||
           current.relative_path !== binding.relative_path) throw Error("Book transfer moved before resume");
     },
-    record:(row:TorrentSnapshot) => record(binding,row),
-  })));
+    record,
+  };
 }
 
 export function bookDownloadClient(
@@ -605,9 +605,7 @@ export function bookDownloadClient(
       const directory = await validateDirectory(binding);
       const contentRoot = bookContentRoot(path.resolve(binding.root_path, "../.."));
       assertActive?.();
-      if (!snapshot.seedOnly || !await sealedBundle(binding,directory))
-        await sealCanonicalDownload(contentRoot, directory, client, refFor(binding), assertActive);
-      const canonical = await readCanonicalDownload(contentRoot, directory);
+      const canonical = await sealObservedDownload(contentRoot,directory,client,snapshot,assertActive);
       const files = await client.files(refFor(binding));
       if (!files.length) throw new Error("Managed book torrent has no files");
       await inspectDownloadMembers({ downloads: binding.root_path, contentRoot, sourceRoot:directory, files,

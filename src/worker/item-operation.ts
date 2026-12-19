@@ -1,14 +1,13 @@
 import { inspectMetainfo } from "../media/metainfo";
 import { inspectCanonicalDownload } from "../media/canonical-download";
-import { downloadObservation } from "../media/download-observation";
+import { watchDownloads } from "../media/download-observation";
 import { assertSeedMembers, verifySeedLayout } from "../media/cross-seed-monitor";
 import { executeSeed } from "../media/seed-execution";
 import { captureReuseFile, captureReuseRoot } from "../media/reuse-layout";
 import { queueSelectedSeed } from "../media/seed-queue";
 import { prepared, resumePublication, ReconciledRejection, RejectedRelease } from "@podible/engine/acquisition";
-import { assertReadable, downloadComplete, observeTransfers } from "@podible/engine/observation";
-import { downloadDirectory, registerLibraryDownload } from "../media/transfer-manager";
-import { submitParts } from "@podible/engine/parts";
+import { assertReadable, downloadComplete } from "@podible/engine/observation";
+import { downloadDirectory, submitDownloads, type DownloadStep } from "../media/transfer-manager";
 import { beginRetirementPass } from "@podible/engine/retirement";
 import { candidateRejection, fileClaims } from "@podible/engine/rules";
 import { verifyOriginalMembers, inspectRegisteredMembers } from "./member-import";
@@ -304,50 +303,48 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
         requireDownloadClient(parts.length);
         const start = plan.part ?? 0;
         const ordered = plan.ordered;
-        const {results,assertAssigned} = await submitParts({
+        const {results,assertAssigned} = await submitDownloads(repo,{
           parts, start,
           reservation: ordered && {
             read:() => repo.acquisitionParts.get(ordered.id),
             receipt:part => ({writer:ordered.writer,release:part.release.id,transfer:part.transfer.id}),
           },
-          async submit(part,index,assertCurrent) {
+          prepare(part,index):DownloadStep<BlockedRegistration|null> {
             const {clientId,nativeId} = part.transfer;
             if (services.client.id !== clientId) throw Error("Registration client changed");
-            const guard = () => {
-              assertActive();
-              checkCurrent();
-              assertCurrent();
-            };
-            const confirm = () => {
-              assertCurrent();
-              jobs.confirmPart(acquisitionId,part,index,ordered);
-              if (index + 1 < parts.length) {
-                jobs.reservePart(acquisitionId,parts,index+1,ordered);
-                repo.operations.checkpoint(claim,{...registration(),part:index+1},"register");
-              }
-            };
             const location = downloadLocation(part.transfer);
             let failure: RejectedRelease | undefined;
-            const receipt = await registerLibraryDownload(repo,{
-              client:services.client,acquisitionId:job.id,offerKey:part.release.id,metadata:{infoHash:nativeId},
-              pinned:location,
-              records:{
-                torrent:(clientId,nativeId) => repo.reuseTorrent({clientId,nativeId}),
-                bindDownload:() => jobs.registerDownload(part,location),
+            return {
+              registered:() => null,
+              reject(reason,proof,detail) {
+                if (reason === "capacity") failure = new RejectedRelease(reason,part.release.id,nativeId,detail);
+                if (!failure || !proof) throw Error("Unresolved registration");
+                return new BlockedRegistration(parts[start]!,proof,failure,proof === "bound" ? index : index-1);
               },
-              intent:{location,canonicalDownload:services.client.capabilities.canonicalDownloads},layout:{...services.storage,rootId:location.rootId,owner:acquisitionId},
-              assertActive:guard,recordPick:confirm,
-              blocked() { failure = blocked(choice); return !!failure; },
-              descriptor:()=>descriptor(part),
-              allocation:{operationId:acquisitionId,transferId:part.transfer.id,
-                observe:() => pendingDownload(repo,services,acquisitionId,part),
+              download:{
+                client:services.client,acquisitionId:job.id,offerKey:part.release.id,metadata:{infoHash:nativeId},
+                pinned:location,
+                records:{
+                  torrent:(clientId,nativeId) => repo.reuseTorrent({clientId,nativeId}),
+                  bindDownload:() => jobs.registerDownload(part,location),
+                },
+                intent:{location,canonicalDownload:services.client.capabilities.canonicalDownloads},
+                layout:{...services.storage,rootId:location.rootId,owner:acquisitionId},
+                assertActive() { assertActive(); checkCurrent(); },
+                recordPick() {
+                  jobs.confirmPart(acquisitionId,part,index,ordered);
+                  if (index + 1 < parts.length) {
+                    jobs.reservePart(acquisitionId,parts,index+1,ordered);
+                    repo.operations.checkpoint(claim,{...registration(),part:index+1},"register");
+                  }
+                },
+                blocked() { failure = blocked(choice); return !!failure; },
+                descriptor:()=>descriptor(part),
+                allocation:{operationId:acquisitionId,transferId:part.transfer.id,
+                  observe:() => pendingDownload(repo,services,acquisitionId,part),
+                },
               },
-            });
-            if ("ref" in receipt) return null;
-            if ("noSpace" in receipt) failure = new RejectedRelease("capacity",part.release.id,nativeId,receipt.noSpace);
-            if (!failure || !receipt.reconciliation) throw Error("Unresolved registration");
-            return new BlockedRegistration(parts[start]!,receipt.reconciliation,failure,
-              receipt.reconciliation === "bound" ? index : index-1);
+            };
           },
           rejected: result => result !== null,
         });
@@ -364,9 +361,10 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
         if (seedOnly) return seed(choice,true);
         const wait = waits.group(transfers,registration());
         const {client} = services;
-        const next = await observeTransfers({
-          parts,wait,
-          ...downloadObservation(parts.map(part => ({
+        const next = await watchDownloads({
+          wait,
+          parts:parts.map(part => ({
+            ...part,
             client, ref:part.transfer, location:downloadLocation(part.transfer),
             assertActive() {
               assertActive();
@@ -374,7 +372,7 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
               jobs.assertDownload(acquisitionId,part,downloadLocation(part.transfer));
               if (blocked(choice)) throw Error("Download no longer eligible");
             },
-          }))),
+          })),
           validate(part,row) {
             jobs.assertDownload(acquisitionId,part,downloadLocation(part.transfer));
             observedRegistration(row,part.transfer);

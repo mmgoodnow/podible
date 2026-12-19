@@ -192,6 +192,8 @@ export async function observeTransfers<P,T extends Observed,F = never>(input:Obs
   blocked?():F|undefined;
   partial?(complete:readonly P[],park:()=>never):F|undefined;
   record?(row:T,index:number):void;
+  seal?(part:P,row:T):Promise<unknown>|undefined;
+  pause?(part:P,row:T):Promise<unknown>|undefined;
 }) {
   const {parts,wait,assertActive} = input;
   assertActive();
@@ -204,9 +206,20 @@ export async function observeTransfers<P,T extends Observed,F = never>(input:Obs
   snapshot.forEach((row,index) => { if (row) input.record?.(row,index); });
   const next = await scheduleObservation(snapshot,saved,input);
   assertActive();
-  if (next.kind === "complete") return next;
-  if (next.kind !== "wait")
-    return {kind:next.kind,part:parts[next.index]!,seen:snapshot[next.index] ?? null} as const;
+  if (next.kind === "complete") {
+    if (input.seal) for (const [i,part] of parts.entries()) {
+      const seal = input.seal(part,next.rows[i]!);
+      if (seal) { await seal; assertActive(); }
+    }
+    return next;
+  }
+  if (next.kind !== "wait") {
+    const part = parts[next.index]!;
+    const seen = snapshot[next.index] ?? null;
+    const pause = seen && input.pause?.(part,seen);
+    if (pause) { await pause; assertActive(); }
+    return {kind:next.kind,part,seen} as const;
+  }
   const park = () => wait.park(next.saved,next.delay);
   if (input.partial && !input.readyForInspection) {
     const complete = parts.filter((_,i) => downloadComplete(next.rows[i]!) &&

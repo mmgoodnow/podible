@@ -1,4 +1,4 @@
-import { candidatePolicy, discover, inventory, savedChoice, searchSources, type Discovery, type SearchInput } from "@podible/engine/choices";
+import { discover, savedChoice, searchSources, type Discovery, type Member, type SearchInput } from "@podible/engine/choices";
 import type { MovieRun } from "../movies/acquisition-input";
 import type { TvRun } from "../tv/acquisition-input";
 import { acceptCandidate } from "@podible/engine/rules";
@@ -16,7 +16,7 @@ import type { ReleaseSearch } from "../media/offers";
 import { providerStep, waitForIndexers } from "./provider-step";
 import { rememberSelectedCopies } from "../media/selected-copies";
 import { rankings } from "../media/ranking";
-import { admission, probeReplacement, selectionCheckpoint, selectionRankings } from "./selection";
+import { probeReplacement, selectionCheckpoint, selectionRankings, sourceMember, sourcePolicy } from "./selection";
 import { nextProviderDelay } from "../media/indexer-errors";
 
 type Alternative<T> = { offer:ReleaseOffer; review:T };
@@ -78,7 +78,27 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
     return plans.save(repo,owner,{baseline:checkpoint.baseline,first:position,attempts,context:null}).rankingId;
   }
   const fixed = input.kind === "fixed";
-  const {reason,eligible} = candidatePolicy(history,admission(repo).blocked,fixed ? undefined : maximumBytes ?? undefined);
+  const {reason,eligible,review:reviewSources} = sourcePolicy(repo,history,active,fixed ? undefined : maximumBytes);
+  // A probe uses the same inventory and reviewer as selection but may not
+  // widen a fixed request, record a decision or consume a ranking position.
+  async function reviewBatch<U>(query:Search<U>, batch:ReleaseSearch, position:number,
+    pass:{limited:boolean;wave:number;distinct?:(member:Member)=>boolean}) {
+    const {limited,wave,distinct} = pass;
+    const repair = spec.repair?.() ?? null;
+    return reviewSources(refreshFeedOffers(repo,scope.media,batch.offers),{
+      position,distinct,complete:!wave && !limited && input.kind === "search" && repair === null &&
+        !batch.deferred?.length && !batch.warnings.length,
+    }, async (pool,allowDecisions) => {
+      if (distinct && !pool.offers.length) return;
+      const picked = await query.review(pool.offers,{
+        discovered:limited ? undefined : pool.discovered,limited,repair,allowDecisions,
+      });
+      const resolved = pool.resolve(picked,fixed ? input.offer : undefined);
+      const {offer} = resolved;
+      if (offer && history.excludes(offer.key,offer.infoHash)) throw new Error("Selection repeated a retained failed release");
+      return {...resolved,repair,deferred:picked.deferred};
+    });
+  }
   async function choose(position:number, cursor:Alternatives<P>["cursor"]) {
     const sources = searchSources(input,history,eligible);
     const saved = savedChoice<ReleaseOffer,Alternative<T>>(input,sources,cursor,position,readRanking,reason);
@@ -98,18 +118,10 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
         search: wave => providerStep<ReleaseSearch>(ctx,async () =>
           source.kind === "search" ? options.search(wave) : {offers:source.offers,warnings:[]}),
         async review(batch,wave) {
-          const pool = inventory(refreshFeedOffers(repo,scope.media,batch.offers),eligible);
-          const repair = spec.repair?.() ?? null;
-          active();
-          const picked = await options.review(pool.offers,{
-            discovered:source.kind === "search" ? pool.discovered : undefined,
-            limited:source.kind !== "search",repair,
-            allowDecisions:position === 0 && !wave && input.kind === "search" && repair === null &&
-              pool.offers.length === batch.offers.length && !batch.deferred?.length && !batch.warnings.length,
-          });
-          const {offer,review,matchingOffers:copies,alternatives} = pool.resolve(picked,input.kind === "fixed" ? input.offer : undefined);
-          if (offer && history.excludes(offer.key,offer.infoHash)) throw new Error("Selection repeated a retained failed release");
-          const result = {offer,review,matchingOffers:copies,deferred:picked.deferred};
+          const picked = await reviewBatch(options,batch,position,{wave,limited:source.kind !== "search"});
+          if (!picked) throw new Error("Missing source review");
+          const {offer,review,matchingOffers:copies,alternatives,repair,deferred} = picked;
+          const result = {offer,review,matchingOffers:copies,deferred};
           const persist = () => {
             active();
             const id = !offer ? undefined : promotion
@@ -139,31 +151,24 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
     const cursor = checkpoint.cursor();
     if (cursor.kind !== "resume" || cursor.position !== position) return false;
     const current = readRanking(cursor.choice.key,cursor.choice.rankingId,position);
-    const member = (offer:ReleaseOffer) => ({key:offer.key,hash:offer.infoHash,url:offer.url});
-    const rules = {allowDecisions:false,limited:false,repair:null};
-    async function probe<U>(query:Search<U>, distinct:(part:ReturnType<typeof member>)=>boolean) {
+    async function probe<U>(query:Search<U>, distinct:(part:Member)=>boolean) {
       query.starting?.("search");
       const batch = await query.search(0);
       active();
-      const pool = inventory(refreshFeedOffers(repo,scope.media,batch.offers),o => distinct(member(o)) && eligible(o));
-      const pick = pool.offers.length ? await query.review(pool.offers,{
-        ...rules,repair:spec.repair?.() ?? null,discovered:pool.discovered,
-      }) : null;
-      active();
-      const resolved = pick && pool.resolve(pick);
-      const choices = resolved?.offer ? [{offer:resolved.offer,review:resolved.review},...resolved.alternatives] : [];
+      const pick = await reviewBatch(query,batch,position,{wave:0,limited:false,distinct});
+      const choices = pick?.offer ? [{offer:pick.offer,review:pick.review},...pick.alternatives] : [];
       return {choices,retryInMs:nextProviderDelay([...(batch.deferred ?? []),...(pick?.deferred ?? [])]) ?? undefined};
     }
     return probeReplacement<Alternative<T>,Episode>({
       allowed:input.kind !== "fixed" && input.kind !== "feed-only",
-      position,end:discovery.end,current:[{...member(current.offer),hash}],
-      remaining:current.alternatives,members:row => [member(row.offer)],
+      position,end:discovery.end,current:[{...sourceMember(current.offer),hash}],
+      remaining:current.alternatives,members:row => [sourceMember(row.offer)],
       eligible:row => eligible(row.offer) && !spec.reject?.(row.review),
       search:distinct => probe(spec.query(position,true),distinct),
       coverage:packs && packs.count > 1 ? {
         missing:packs.missing(),
         async covers({offer},item) {
-          const result = await packs.single(item).review([offer],rules);
+          const result = await packs.single(item).review([offer],{allowDecisions:false,limited:false,repair:null});
           active();
           return result.offer?.key === offer.key;
         },

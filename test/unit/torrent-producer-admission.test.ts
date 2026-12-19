@@ -7,7 +7,7 @@ import path from "node:path";
 import bencode from "bencode";
 import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { registerBookDownload } from "../../src/media/book-torrents";
+import { registerBookDownload } from "../fixtures/register-book";
 import { withExecutionEffects } from "../../src/runtime/execution-effects";
 import { mutexDiagnostics } from "../../src/runtime/keyed-mutex";
 import { createOrphanRetirementFence } from "../../src/media/torrent-retirement-admission";
@@ -112,6 +112,10 @@ test("same-book registrations serialize and block retirement after deletion unti
     const [userA] = s.states()[0]!.users;
     const b = s.add(s.book.id, runB);
     pending.push(b);
+    // Preparation may yield before joining the lock. Keep A blocked until B queues.
+    const deadline = performance.now() + 1000;
+    while (!mutexDiagnostics().some(lock => lock.kind === "registration" && lock.waiters > 0) &&
+        performance.now() < deadline) await Bun.sleep(1);
     expect(mutexDiagnostics()).toContainEqual(expect.objectContaining({
       kind: "registration", owner: expect.objectContaining({ runId: runA }),
       waiting: [expect.objectContaining({ runId: runB })],
