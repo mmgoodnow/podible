@@ -9,7 +9,9 @@ export function remainingPositions(first:number) {
 
 // Positions count whole releases, not the number of transfers in a release.
 // Reusing a local source doesn't spend a search position.
+export type RankingCursor = ReturnType<CandidateHistory["resume"]>;
 export type Discovery<A> = {
+  resume?(): RankingCursor;
   first?: number;
   end?: number;
   retained?: readonly A[];
@@ -23,10 +25,11 @@ export function searchWindow<A>(plan: Discovery<A>, substitution: RejectionPolic
   if (!Number.isSafeInteger(end) || end < 0 || (pinned !== undefined && (!Number.isSafeInteger(pinned) || pinned < 0)))
     throw new Error("Invalid discovery window");
   const count = Math.min(remaining, Math.max(0,end-first), substitution === "fixed" ? 1 : Infinity);
-  if (pinned !== undefined && (pinned < first || pinned >= first+count)) return [plan.attempt(pinned)];
+  const ranked = (position:number) => ({position,attempt:plan.attempt(position)});
+  if (pinned !== undefined && (pinned < first || pinned >= first+count)) return [ranked(pinned)];
   const start = pinned ?? first;
-  const positions = Array.from({length:first+count-start},(_,offset) => plan.attempt(start+offset));
-  return pinned !== undefined || substitution === "fixed" ? positions : [...retained,...positions];
+  const positions = Array.from({length:first+count-start},(_,offset) => ranked(start+offset));
+  return pinned !== undefined || substitution === "fixed" ? positions : [...retained.map(attempt => ({position:null,attempt})),...positions];
 }
 
 // A continuation can spend its remaining positions on one fresh ranking,
@@ -262,21 +265,18 @@ export class CandidateHistory {
     return { stalled, groups:[remaining.slice(0,midpoint),remaining.slice(midpoint)] };
   }
 
-  // The saved position is in the search sequence, independent of whether
-  // local reuse was attempted before it. Only resume under the same rules.
-  restoreChoice(position: number, baseline: string) {
+  // Only a committed rejection can advance the cursor. A retry, a changed
+  // search budget or a later request cannot turn a stop into a substitution.
+  resume(baseline:string, verify:(choice:Choice & {rankingId:string})=>boolean) {
     const choice = this.latest;
-    if (!choice || choice.baseline !== baseline || position > choice.position) return;
-    if (position < choice.position || this.find(choice.key)) return "skip";
-    return choice;
-  }
-
-  // Only a confirmed rejection advances the saved ranking. Timeouts and
-  // unknown registration outcomes must resume the same choice.
-  predecessor(position: number, baseline: string) {
-    const choice = this.latest;
-    if (choice && choice.position + 1 === position && choice.baseline === baseline && this.keys.get(choice.key)?.action === "next")
-      return choice;
+    if (!choice || choice.baseline !== baseline) return {kind:"fresh"} as const;
+    const {rankingId,position,key} = choice;
+    if (!rankingId || !verify({...choice,rankingId})) throw new Error("Mismatched selection checkpoint");
+    const rejection = this.keys.get(key);
+    if (!rejection) return {kind:"resume",position,choice:{...choice,rankingId}} as const;
+    const prior = {choice:{...choice,rankingId},rejection:rejection.offer};
+    return rejection.action === "next" ? {kind:"advance",position:position+1,...prior} as const
+      : {kind:"stop",position,...prior} as const;
   }
 
   select(choice: Choice) {

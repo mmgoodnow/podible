@@ -122,6 +122,12 @@ Check the ledger against the diff and the independent review.
 | Rebuilding book file membership during reads; optional download approval | Removed. Publication reads ordered version files and new transfers require a saved approval. | `11afdfbc` |
 | Direct cross-seed execution outside the worker | Both on-demand and discovered matches use the same durable seed-only job. | `62df3545` |
 | Separate movie, episode and book removal transactions and completion formats | Shared reservation, exact file outcome check and completion transaction. Restoring a selection is still specific to the inventory. | `f07a67f2` |
+| Different admission guards for downloads and seeds; separate waits for Plex and independently submitted items | One guard through lost replies; a shared publication wait owns checkpoints, wake-ups and expiry. The same commit removed 1,068 lines of unreachable chapter matching, not evidence of shared lifecycle behavior. | `64adaf6d` |
+
+At `64adaf6d`, 82,457 app lines remained, 964 fewer than baseline. The
+chapter matcher alone accounted for more than the entire reduction. The
+four-family stalled transfer test now observes one guard after an ambiguous
+add, the same guard after reopening SQLite and none after reconciliation.
 
 At `72f7f34b` the isolated Cyprus rehearsal upgraded revision 38 to 47,
 initialized the dispatcher and restored revision 38. The copy retained 605

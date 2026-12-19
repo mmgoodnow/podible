@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { discover, reviewSequence } from "@podible/engine/choices";
+import { CandidateHistory, discover, reviewSequence } from "@podible/engine/choices";
 import { acquire, advance, drive, fulfill, independent, prepared, ReconciledRejection, RejectedRelease, type Alternatives } from "@podible/engine/acquisition";
 import { acquisitionRoot, formatJobs, libraryFormats, managedRoots, type LibraryFormat } from "../../src/media/formats";
 import { isMachineJob } from "../../src/job-types";
@@ -66,6 +66,37 @@ function example(media: LibraryFormat, events: string[]) {
     async exhausted() { events.push("exhausted"); return "done" as const; },
   };
 }
+
+for (const action of ["resume","advance","stop","swap","skip"] as const)
+  test("the engine enforces the committed search position before attaching: "+action, async () => {
+    const events:string[] = [];
+    const adapter = example("movie",events);
+    const rankingId = "b".repeat(64);
+    const saved = {position:1,key:"2",baseline:"policy",cursor:"approved",rankingId};
+    const history = new CandidateHistory([],saved);
+    if (action === "advance" || action === "stop")
+      history.record(new RejectedRelease("blocked","2"),action === "stop" ? "stop" : "next");
+    const run = acquire({
+      ...adapter,
+      discovery:{...adapter.discovery,resume:() => history.resume("policy",choice => choice.cursor === "approved")},
+      async select(id:number) {
+        events.push("select"+id);
+        if (action === "skip") return "retry" as const;
+        if (id === 3) return ranked(id);
+        const offer = action === "swap" ? 3 : id;
+        return {release:{id:offer},parts:[{key:String(offer)}],approval:{existing:rankingId}};
+      },
+    });
+    if (action === "swap" || action === "skip") {
+      await expect(run).rejects.toThrow(/unsettled/i);
+      expect(events).toEqual(["select2"]);
+    } else {
+      await run;
+      const id = action === "advance" ? 3 : 2;
+      expect(events).toEqual(action === "stop" ? [] :
+        ["select"+id,"attach"+id,"download"+id,"inspect"+id,"claim"+id,"publish"+id]);
+    }
+  });
 
 test("a failed decision write cannot reach the client or advance to another offer", async () => {
   const events:string[] = [];

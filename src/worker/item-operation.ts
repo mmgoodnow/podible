@@ -121,6 +121,7 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
     let plan = await selectionPlan(repo,jobs,command,scope,family,services,cursor,job.id);
     assertActive();
     const {history,attempts,baseline} = plan;
+    const checkpoint = selectionCheckpoint(history,baseline);
     const checkCurrent = () => checkBaseline(jobs.scope(command,"acquire",family.position),baseline);
     checkCurrent();
     const registration = () => {
@@ -370,7 +371,7 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
     return prepared({
       ...adapter,
       admission:admission(repo),
-      discovery:{first:plan.position,end:attempts.length,attempt:(position:number) => position},
+      discovery:{resume:checkpoint.resume,first:plan.position,end:attempts.length,attempt:(position:number) => position},
       checkpoints:{
         isBlocked: source => repo.releaseHealth.isOfferBlocked(source),
         registration:claim.stage === "register" ? saved : undefined,
@@ -409,7 +410,7 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
           release:choice,
           parts:parts.map(({release,transfer}) => ({key:release.id,infoHash:transfer.nativeId})),
           approval:{
-            checkpoint:selectionCheckpoint(history,baseline),position,transferId:parts[0].transfer.id,
+            checkpoint,position,transferId:parts[0].transfer.id,
             pin() {
               checkCurrent();
               if (parts.length > 1) plan.ordered = orderedChoice(job.id,plan.position);

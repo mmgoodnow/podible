@@ -1,7 +1,7 @@
 import { feedInventory } from "../media/feed-offers";
 import { bookFormats } from "../media/formats";
 import { createHash } from "node:crypto";
-import { independent, preferLocal, resumePublication, rankedUnit, RejectedRelease, type Evidence } from "@podible/engine/acquisition";
+import { independent, preferLocal, resumePublication, rankedUnit, RejectedRelease, type Alternatives, type Evidence } from "@podible/engine/acquisition";
 import type { BookProgress } from "./book-operation";
 import { fingerprint } from "../media/ranking";
 import { admission, selectionCheckpoint } from "./selection";
@@ -74,14 +74,12 @@ function editionIdentity(parts: TorznabResult[]) {
 type BookPlan = Exclude<ReturnType<BookProgress["read"]>, "queued" | undefined>;
 
 function editionCheckpoint(progress: BookProgress, media: MediaType, plan: BookPlan,
-  checkpoint: ReturnType<typeof selectionCheckpoint>, first: number, position: number, key: string, pinned: boolean) {
+  cursor: Alternatives<number>["cursor"], position: number, pinned: boolean) {
   const prior = plan.approved?.position === position ? plan.approved : undefined;
-  const restored = checkpoint.restoreChoice(first + position,false,prior?.assessment);
-  if (restored === "skip") return restored;
-  if (restored && (restored.key !== key || restored.rankingId !== prior?.remainingChoices))
+  if (cursor.kind === "resume" && cursor.choice.rankingId !== prior?.remainingChoices)
     throw new Error("Mismatched book selection checkpoint");
-  // An add already passed review, even without a separate public choice history.
-  if (restored || (pinned && prior)) return { assessment: prior?.assessment ?? null, existing: prior?.remainingChoices };
+  // Finish an already submitted group even when newer policy invalidates the review.
+  if (cursor.kind === "resume" || (pinned && prior)) return { assessment: prior?.assessment ?? null, existing: prior?.remainingChoices };
   return {
     assessment: null,
     save(assessment: BookQualityAssessment | null) {
@@ -292,7 +290,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
         const plan = progress.read(media);
         if (!plan || plan === "queued") throw new Error("Book discovery already queued");
         const checkpoint = selectionCheckpoint(rejected,[registration.baseline,plan.ranking.rules,backup]);
-        const selectGroup = async (selectionIndex: number) => {
+        const selectGroup = async (selectionIndex: number, {cursor}: Alternatives<number>) => {
           if (delegated() || !feedWanted()) return "done" as const;
           const selection = decision.selections[selectionIndex]!;
           // Resolve server-owned IDs again after agent work/replay: feed polling may
@@ -318,8 +316,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
             )} trigger=${decision.trigger} parts=${selection.parts.length} reason=${JSON.stringify(decision.reason)}`
           );
 
-          const approval = editionCheckpoint(progress, media, plan, checkpoint, first, selectionIndex, key, pinned);
-          if (approval === "skip") return "retry" as const;
+          const approval = editionCheckpoint(progress, media, plan, cursor, selectionIndex, pinned);
           let bookUpgrade: { baseline: NonNullable<typeof baseline>; preflight: BookQualityAssessment } | undefined;
           if (baseline) {
             const currentReleases = ctx.repo.assets.listAssetsByManifestation(baseline.id)
@@ -342,7 +339,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
           const { save } = approval;
           const assessment = bookUpgrade?.preflight ?? null;
           const record = save ? {checkpoint,position:first + selectionIndex,groupKey:key,assessment,pin:() => save(assessment)}
-            : {existing:approval.existing!};
+            : {existing:approval.existing!,groupKey:key};
           return { release: { selectionIndex, selection, parts, bookUpgrade, key, hash }, parts: offers, approval:record };
         };
         const attach = async (release: Evidence<typeof selectGroup>["release"]) => {
@@ -406,6 +403,11 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
           admission:admission(ctx.repo),
           items: [{ media, id: book.id }], assertActive: () => assertWorkerActive(ctx),
           discovery: {
+            resume() {
+              const current = progress.read(media);
+              if (!current || current === "queued") throw new Error("Book selection changed");
+              return checkpoint.resume(current.approved?.assessment);
+            },
             first: first + (plan.approved?.position ?? 0), end: first + decision.selections.length,
             attempt: (position: number) => position - first,
           },

@@ -78,11 +78,16 @@ export function restorePlan(repo: BooksRepo, jobs: ItemJobs, command: ItemComman
   const last = history.checkpoint;
   const discovering = claim.stage === discoveryStage(command);
   const ref = reference.safeParse(JSON.parse(claim.state_json ?? "null")).data;
-  if (!last || !ref || discovering !== !!history.find(last.key))
+  if (!last || !ref)
     throw new Error("Mismatched selection checkpoint");
   const {rankingId:id,part} = ref;
   const {context,current,attempts,position,first,baseline:rules} = plans.read(repo.rankings,id,command.id,
     {position:last.position,baseline:last.baseline});
+  const checkpoint = selectionCheckpoint(history,context.baseline);
+  const cursor = checkpoint.resume();
+  if (cursor.kind === "fresh" || cursor.kind === "stop" || discovering !== (cursor.kind === "advance") ||
+      rules !== checkpoint.baseline || cursor.choice.rankingId !== id)
+    throw new Error("Mismatched selection checkpoint");
   const {parts} = current;
   const ordered = orderedChoice(jobId,position);
   const group = !discovering && parts.length > 1 ? ordered : undefined;
@@ -92,19 +97,13 @@ export function restorePlan(repo: BooksRepo, jobs: ItemJobs, command: ItemComman
       context.choiceId !== group?.id ||
       (rejected && (part !== undefined || rejected.choiceId !== ordered.id)) ||
       last.key !== member.release.id || last.transferId !== member.transfer.id ||
-      last.position !== position || last.rankingId !== id ||
-      last.choiceId !== rejected?.choiceId || last.part !== rejected?.part || history.find(last.key)?.reason !== rejected?.reason)
+      (rejected && (cursor.kind !== "advance" || cursor.rejection.reason !== rejected.reason || rejected.action !== "next")) ||
+      last.choiceId !== rejected?.choiceId || last.part !== rejected?.part)
     throw new Error("Mismatched selection checkpoint");
 
-  // The receipt names the deciding member, not necessarily the group head.
-  const checkpoint = selectionCheckpoint(history,context.baseline);
-  const firstAttempt = position + Number(discovering);
-  const restored = checkpoint.restoreChoice(firstAttempt,discovering);
-  if (rules !== checkpoint.baseline || !restored || restored === "skip" || restored.rankingId !== id)
-    throw new Error("Mismatched selection checkpoint");
   if (!discovering) {
     const registering = claim.stage === "register" || claim.stage === "settle-add";
     jobs.assertPartPrefix(command.id,parts,registering ? part ?? 0 : parts.length - 1,group,registering);
   }
-  return {history,baseline:context.baseline,attempts,position:firstAttempt,rankingId:id,part,ordered:group};
+  return {history,baseline:context.baseline,attempts,position:cursor.position,rankingId:id,part,ordered:group};
 }

@@ -93,10 +93,10 @@ test("a committed stop survives a restart even when a new policy would allow ano
   const {job,acquisitionId} = reservePack(repo);
   const history = repo.candidateHistory(job.id,acquisitionId);
   const baseline = "b".repeat(64);
-  history.select({key:"one",position:0,baseline,cursor:"c".repeat(64)});
+  history.select({key:"one",position:0,baseline,cursor:"c".repeat(64),rankingId:"d".repeat(64)});
   history.record(new RejectedRelease("blocked","one"),"stop");
   const replay = new BooksRepo(db).candidateHistory(job.id,acquisitionId);
-  expect(replay.predecessor(1,baseline)).toBeUndefined();
+  expect(replay.resume(baseline,() => true)).toMatchObject({kind:"stop",position:0});
   expect(await recover({items:["pack"],assertActive() {},recovery:{
     transaction: decide => repo.transaction(decide), substitution:"allowed",
     record: (offer,action) => replay.record(offer,action),

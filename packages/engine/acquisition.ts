@@ -1,5 +1,5 @@
 import { itemKey, type LibraryItemRef } from "./item";
-import { reviewSequence, searchWindow, type CandidateHistory, type Discovery } from "./choices";
+import { reviewSequence, searchWindow, type CandidateHistory, type RankingCursor, type Discovery } from "./choices";
 import type { recoveryReservation } from "./parts";
 
 // These are in-memory transitions, not new journal entries. An exception (including
@@ -136,13 +136,14 @@ export type Checkpoints<A,R,D,S> = Eligibility & {
 };
 
 export type Alternatives<A> = {
+  cursor: Exclude<RankingCursor,{kind:"stop"}>;
   insertRetained(...attempts: A[]): void;
 };
 
 type Offer = {key:string;infoHash?:string|null};
 export type Approval =
   | { retained:true }
-  | { existing:string }
+  | { existing:string; groupKey?:string }
   | {
       checkpoint:{ save(member:{position:number; key:string; rankingId:string; transferId?:string}, assessment?:unknown):void };
       position:number;
@@ -164,7 +165,7 @@ export type Admission = {
 
 // Selection may span provider calls. No client effect may start on stale
 // evidence. An interrupted registration instead reconciles its original pin.
-function approve<R>(scope: Scope & {admission:Admission}, proposal:Proposal<R>) {
+function approve<R>(scope: Scope & {admission:Admission}, proposal:Proposal<R>, cursor:Alternatives<unknown>["cursor"]) {
   const rejection = scope.admission.transaction(() => {
     scope.assertActive();
     if (!proposal.parts.length) throw new Error("Missing proposed release");
@@ -173,6 +174,9 @@ function approve<R>(scope: Scope & {admission:Admission}, proposal:Proposal<R>) 
       if (scope.admission.blocked(part)) return new RejectedRelease("blocked",part.key,part.infoHash ?? undefined);
     }
     const {approval,parts} = proposal;
+    if (cursor.kind === "resume" && (!("existing" in approval) ||
+        approval.existing !== cursor.choice.rankingId || (approval.groupKey ?? parts[0]!.key) !== cursor.choice.key))
+      throw new Error("Cannot substitute an unsettled selection");
     if ("retained" in approval) return undefined;
     const rankingId = "existing" in approval ? approval.existing : approval.pin();
     if (typeof rankingId !== "string" || !/^[a-f0-9]{64}$/.test(rankingId))
@@ -457,7 +461,8 @@ async function* candidates<A,R,D,S,I,V>(adapter:MediaAdapter<A,R,D,S,I,V>): Prog
   }
   const location = saved?.position;
   const pinned = typeof location === "number" ? location : undefined;
-  const attempts = searchWindow(adapter.discovery,substitution,pinned);
+  const queue = searchWindow(adapter.discovery,substitution,pinned);
+  const attempts = queue.map(row => row.attempt);
   let start = 0;
   if (saved && checkpoints) {
     if (!saved.key?.trim() || !saved.infoHash?.trim()) throw new Error("Missing recovery identity");
@@ -492,18 +497,27 @@ async function* candidates<A,R,D,S,I,V>(adapter:MediaAdapter<A,R,D,S,I,V>): Prog
     if (outcome === "done") return "done";
   }
   adapter.assertActive();
-  const queue = attempts.slice(start);
-  for (let position = 0; position < queue.length; position++) {
-    if (position && substitution === "fixed") break;
+  for (let position = start; position < queue.length; position++) {
+    if (position > start && substitution === "fixed") break;
+    const entry = queue[position]!;
+    const cursor = adapter.discovery.resume?.() ?? {kind:"fresh"};
+    if (cursor.kind === "stop") return "done";
+    if (cursor.kind === "resume" && entry.position === null) continue;
+    if (cursor.kind !== "fresh" && entry.position !== null) {
+      if (entry.position < cursor.position) continue;
+      if (cursor.kind === "resume" && entry.position !== cursor.position)
+        throw new Error("Unsettled release selection");
+    }
     adapter.assertActive();
     yield "select";
     adapter.assertActive();
-    const selected = await adapter.select(queue[position]!, {
-      insertRetained: (...entries) => { queue.splice(position + 1, 0, ...entries); },
+    const selected = await adapter.select(entry.attempt, {
+      cursor,
+      insertRetained: (...entries) => { queue.splice(position + 1, 0, ...entries.map(attempt => ({position:null,attempt}))); },
     });
     if (selected === "done") return "done";
     if (selected === "retry") continue;
-    const release = selected instanceof RejectedRelease ? selected : approve(adapter,selected);
+    const release = selected instanceof RejectedRelease ? selected : approve(adapter,selected,cursor);
     if (release instanceof RejectedRelease) {
       if (await recover(adapter,release) === "done") return "done";
       continue;

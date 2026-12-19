@@ -8,7 +8,7 @@ import { assertDownloadObservation, DOWNLOAD_STALL_MS } from "../media/download-
 import { TorrentNotFoundError, type TorrentSnapshot } from "../media/torrent-client";
 import { capacityStop } from "../media/download-capacity";
 import { isExecutionInterruption } from "../runtime/execution-control";
-import { RejectedRelease, type Alternatives } from "@podible/engine/acquisition";
+import { RejectedRelease, type Alternatives, type Approval } from "@podible/engine/acquisition";
 import { z } from "zod";
 import { refreshFeedOffer, refreshFeedOffers } from "../media/feed-offers";
 import { releaseOfferSchema, type ReleaseOffer } from "../media/release-offer";
@@ -75,11 +75,6 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
       throw new Error("Mismatched selection checkpoint");
     return { ...saved.current, alternatives: saved.remaining, rankingId: id };
   }
-  function restore(position:number, previous = false) {
-    const saved = checkpoint.restoreChoice(position,previous);
-    if (!saved || saved === "skip") return saved;
-    return readRanking(saved.key,saved.rankingId,saved.position);
-  }
   function save(position:number, offer:ReleaseOffer, review:T, copies:ReleaseOffer[] | "defer", alternatives:Alternative<T>[] = []) {
     const attempts = rankedChoices([{offer,review},...alternatives],
       choice => ({key:choice.offer.key,transfer:choice.offer.infoHash?.toLowerCase()}),position);
@@ -91,32 +86,36 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
   const withinLimit = (offer:ReleaseOffer) => fixed || (offer.sizeBytes ?? 0) <= (maximumBytes ?? Infinity);
   const eligible = (offer:ReleaseOffer) => withinLimit(offer) && !history.excludes(offer.key,offer.infoHash) &&
     !repo.releaseHealth.isOfferBlocked(offer);
-  async function choose(position:number) {
+  async function choose(position:number, cursor:Alternatives<P>["cursor"]) {
     const sources = searchSources(input,history,eligible);
     const inScope = (offer:ReleaseOffer) => input.kind === "search" ||
       (input.kind === "fixed" ? input.offer.key === offer.key : input.offers.some(o => o.key === offer.key));
     // Older rankings can include researched backups from outside the feed.
     // A saved alternative must pass the same scope check as a fresh choice.
-    let saved: (Alternative<T> & {rankingId?:string}) | "skip" | undefined = restore(position);
-    let pin: (() => string) | undefined;
-    if (!saved && position > 0) {
-      const previous = restore(position,true);
-      if (previous && previous !== "skip" && !fixed && input.kind !== "feed-only") {
-        const [next,...rest] = (previous.alternatives ?? []).filter(({offer}) =>
+    let saved: Alternative<T> | undefined;
+    let approval: Approval | undefined;
+    if (cursor.kind !== "fresh") {
+      const {choice} = cursor;
+      if (cursor.kind === "resume") {
+        saved = readRanking(choice.key,choice.rankingId,choice.position);
+        approval = {existing:choice.rankingId};
+      } else if (position === cursor.position && !fixed && input.kind !== "feed-only") {
+        const previous = readRanking(choice.key,choice.rankingId,choice.position);
+        const [next,...rest] = previous.alternatives.filter(({offer}) =>
           eligible(offer) && (inScope(offer) || sources[0]?.kind === "search"));
         if (next) {
-          pin = () => save(position,next.offer,next.review,[],rest);
+          approval = {checkpoint,position,pin:() => save(position,next.offer,next.review,[],rest)};
           saved = next;
         }
       }
     }
-    if (saved) {
-      if (saved === "skip" || history.excludes(saved.offer.key,saved.offer.infoHash)) return "retry" as const;
+    if (saved && approval) {
+      if (history.excludes(saved.offer.key,saved.offer.infoHash)) return "retry" as const;
       const offer = refreshFeedOffer(repo,scope.media,saved.offer);
       const reason = !inScope(offer) && !sources.some(source => source.kind === "search") ? "coverage" :
         repo.releaseHealth.isOfferBlocked(offer) ? "blocked" : !withinLimit(offer) ? "oversize" : null;
       if (reason) return new RejectedRelease(reason,offer.key,offer.infoHash ?? undefined);
-      return {offer,review:saved.review,restored:true,approval:pin ? {checkpoint,position,pin} : {existing:saved.rankingId!}};
+      return {offer,review:saved.review,restored:true,approval};
     }
     const options = spec.query(position,false);
     for (const [index,source] of sources.entries()) {
@@ -183,8 +182,9 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
   // consume a position or quiesce the client just to find out what else exists.
   async function canReplace(plan:P, hash:string) {
     const position = spec.position(plan);
-    const current = restore(position);
-    if (!current || current === "skip") return false;
+    const cursor = checkpoint.resume();
+    if (cursor.kind !== "resume" || cursor.position !== position) return false;
+    const current = readRanking(cursor.choice.key,cursor.choice.rankingId,position);
     const member = (offer:ReleaseOffer) => ({key:offer.key,hash:offer.infoHash});
     const rules = {allowDecisions:false,limited:false,repair:null};
     try {
@@ -254,7 +254,7 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
     if (packs && source) return history.excludes(source.offerKey,source.ref.nativeId) ? "retry" as const :
       {release:packs.retained(plan,source),approval:{retained:true} as const,parts:[{key:source.offerKey,infoHash:source.ref.nativeId}]};
     const position = spec.position(plan);
-    const choice = await choose(position);
+    const choice = await choose(position,alternatives.cursor);
     if (choice === "retry") return choice;
     if (choice instanceof RejectedRelease) {
       if (choice.reason === "blocked" && spec.repair)
@@ -284,7 +284,7 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
     }
     return finish(review.reason);
   }
-  return {select,canReplace,discovery,readRanking,exhausted:() => finish()};
+  return {select,canReplace,discovery:{...discovery,resume:checkpoint.resume},readRanking,exhausted:() => finish()};
 }
 
 const movieReview = z.object({facts:videoFactsSchema,reason:z.string()});

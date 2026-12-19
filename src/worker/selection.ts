@@ -27,13 +27,8 @@ export function selectionCheckpoint(history: CandidateHistory, rules: unknown) {
     reject(member:Member, offer:RejectedRelease, action:"next"|"stop") {
       history.record(offer,action,receipt(member,null));
     },
-    restoreChoice(position:number, previous = false, approval?:unknown) {
-      const choice = previous ? history.predecessor(position,baseline) : history.restoreChoice(position,baseline);
-      if (!choice || choice === "skip") return choice;
-      const {rankingId} = choice;
-      if (!rankingId || receipt({...choice,rankingId},approval).cursor !== choice.cursor)
-        throw new Error("Mismatched selection checkpoint");
-      return {...choice,rankingId};
+    resume(approval?:unknown) {
+      return history.resume(baseline,choice => receipt(choice,approval).cursor === choice.cursor);
     },
   };
 }
