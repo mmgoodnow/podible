@@ -1,4 +1,4 @@
-import { AttemptStore, attemptDemand, reservationManifest } from "@podible/lifecycle/store";
+import { AttemptStore, attemptDemand } from "@podible/lifecycle/store";
 import { dispatchAdmission, planAdmission, type Admission, type Resume } from "@podible/engine/demand";
 import { recordDecisionReleases } from "./releases";
 import { linkJob, reservationWriter, writerFields, type WriterEvidence } from "./job-links";
@@ -32,9 +32,7 @@ function sharedAttempts(kind: Video, executionDb?: Database, admission = false) 
   return {
     query: `SELECT k.id,k.target_id,${kind === "tv" ? "k.request_id," : ""}
       a.reason,j.id AS job_id,a.decision_json,a.finished_at,a.created_at
-      ${executionDb && admission ? `,${writerFields(executionDb)},
-        CASE WHEN ${validMembership} AND a.authority!='unknown' AND a.reservation_manifest IS ${reservationManifest}
-          THEN a.reservation_manifest END AS footprint`
+      ${executionDb && admission ? `,${writerFields(executionDb,validMembership)}`
         : executionDb ? `,CASE ${liveExecution(executionDb)}
         WHEN 0 THEN 'inactive' WHEN 1 THEN CASE WHEN ${validMembership} THEN 'active' ELSE 'missing-reservation' END
         ELSE 'unlinked' END AS execution` : ""}
@@ -77,9 +75,9 @@ export function openVideoJobs<K extends Video>(db: Database, kind: K, targetId: 
   });
 }
 
-function videoProjection<K extends Video>(row: VideoAttempt<K> & WriterEvidence & { footprint: string | null }): VideoAttempt<K>;
-function videoProjection(row: VideoAttempt<Video> & WriterEvidence & { footprint: string | null }) {
-  const { kind, footprint, live, status, stage, state_json, effect, ...attempt } = row;
+function videoProjection<K extends Video>(row: VideoAttempt<K> & WriterEvidence): VideoAttempt<K>;
+function videoProjection(row: VideoAttempt<Video> & WriterEvidence) {
+  const { kind, footprint, authorized, live, status, stage, state_json, effect, ...attempt } = row;
   return attempt;
 }
 
@@ -91,7 +89,7 @@ export function allocateVideo<K extends Video>(db: Database, kind: K, targetId: 
   ids: number[],
   coverage: (attempt: VideoAttempt<K>) => number[] | null) {
   const { query, open } = sharedAttempts(kind, db, true);
-  type Row = VideoAttempt<K> & WriterEvidence & { footprint: string | null };
+  type Row = VideoAttempt<K> & WriterEvidence;
   const rows = db.query<Row,[number]>(`${query} WHERE k.target_id=? AND ${open} ORDER BY k.id DESC`).all(targetId);
   const candidates: Admission<number, VideoAttempt<K>>[] = [];
   const seen = new Set<number>();
@@ -101,8 +99,6 @@ export function allocateVideo<K extends Video>(db: Database, kind: K, targetId: 
     seen.add(row.id);
     const writer = reservationWriter(db, row.job_id, kind + ":" + row.id, row);
     const { footprint } = row;
-    if (!footprint && (writer.state === "live" || writer.outstanding))
-      throw new Error("Missing acquisition reservation or authorization");
     const attempt = videoProjection<K>(row);
     candidates.push({ job: attempt, items: coverage(attempt) ?? [],
       footprint: footprint ? JSON.parse(footprint) : [], writers: [writer] });

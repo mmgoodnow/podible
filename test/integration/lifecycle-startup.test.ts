@@ -266,7 +266,7 @@ test("ending a discovery and handing its item to a transfer are fenced by the sa
   db.exec("DROP TRIGGER interrupt");
   const release = repo.bookReleases.create({bookId:id,mediaType:"ebook",title:"Atlas",provider:"fixture",
     infoHash:"a".repeat(40),url:"fixture",status:"snatched"});
-  const download = repo.createJob({type:"download",bookId:id,releaseId:release.id});
+  const download = repo.createJob({type:"download",bookId:id,releaseId:release.id,authorization:"request"});
   repo.operations.advance(retry,() => ({to:"done"}));
   expect(triggerAutoAcquire(repo,id,["ebook"])).toBe(download.id);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
@@ -348,7 +348,7 @@ test("transfer retries reserve a failed release and exclude a competing search r
   repo.markJobCancelled(search);
   const release = repo.bookReleases.create({bookId:id,mediaType:"audio",title:"Atlas",provider:"fixture",
     infoHash:"a".repeat(40),url:"fixture",status:"snatched"});
-  const download = repo.createJob({type:"download",bookId:id,releaseId:release.id});
+  const download = repo.createJob({type:"download",bookId:id,releaseId:release.id,authorization:"request"});
   repo.markJobCancelled(download.id);
   repo.bookReleases.setStatus(release.id,"failed");
   repo.retryJob(download.id);

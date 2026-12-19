@@ -116,6 +116,8 @@ Check the ledger against the diff and the independent review.
 | Separate fourth-family add API | Removed. The transfer manager checks metainfo and sends to the same client interface in all four request journeys. | `6620be86` |
 | Separate observation response and missing-client signal | One torrent snapshot and explicit absence; interrupted downloads reject a changed client directory. | `21e83a2b` |
 | Independent request admission and season allocation | Shared admission checks every item before dispatch. Retrying a specific recording after a lost reply resumes its existing operation. | `aeae2df4` |
+| Audiobook request settings and duplicate part records | Removed. The discovery decision and actual writer assignments determine the requested recording and ordering. Cancelled parts cannot authorize publication. | `3f610db4` |
+| Book upgrade and repair settings; direct fourth-family download submission | Removed. The shared store owns publication reviews. Four recovery journeys now observe saved selections, actual client calls under the download manager, reconciliation and verified promotion. | `611b1e89` |
 
 At `72f7f34b` the isolated Cyprus rehearsal upgraded revision 38 to 47,
 initialized the dispatcher and restored revision 38. The copy retained 605

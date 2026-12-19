@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type { Writer } from "@podible/engine/demand";
-import { AttemptStore } from "@podible/lifecycle/store";
+import { AttemptStore, reservationManifest } from "@podible/lifecycle/store";
 import { jobPolicy, type JobName } from "../../job-types";
 import { hasPendingBookAdd } from "../../media/book-search";
 
@@ -27,13 +27,16 @@ export { handoff } from "@podible/lifecycle/coordination";
 
 export type WriterEvidence = {
   live: number | null; status: string | null; stage: string | null; kind: JobName;
-  effect: number; state_json: string | null;
+  effect: number; state_json: string | null; footprint:string|null; authorized:number;
 };
 
 // Use the same snapshot for demand admission and withdrawal, including
 // an add whose reply may have been lost before the transfer was recorded.
-export function writerFields(db: Database) {
+export function writerFields(db: Database, validMembership = "1") {
   return `${liveExecution(db)} AS live, o.status, o.stage, o.state_json, j.type AS kind,
+    a.authority!='unknown' AS authorized,
+    CASE WHEN ${validMembership} AND a.reservation_manifest IS ${reservationManifest}
+      THEN a.reservation_manifest END AS footprint,
     (EXISTS(SELECT 1 FROM lifecycle_acquisition_transfers WHERE acquisition_id=a.id)
      OR EXISTS(SELECT 1 FROM lifecycle_publication_intents WHERE publisher_id=a.id)
      OR EXISTS(SELECT 1 FROM lifecycle_versions v JOIN lifecycle_publications p ON p.version_id=v.id
@@ -67,6 +70,9 @@ export function reservationWriter(db: Database, id: number, attempt: string, row
   if (row.live === null) throw new Error("Invalid reservation execution link");
   if (row.stage === "settle-add") throw new Error("Settlement cannot own an open acquisition");
   const outstanding = !!row.effect || pendingRegistration(row.kind,row.stage,row.state_json);
+  // An existing local import occupies its items without a grant to control a torrent.
+  if ((!row.footprint || (!row.authorized && row.kind !== "import")) && (row.live || outstanding))
+    throw new Error("Missing acquisition reservation or authorization");
   if (row.status === "failed" && outstanding && new AttemptStore(db).authority(attempt) === "unknown")
     throw new Error("Missing acquisition authorization");
   if (row.status === null && outstanding) throw new Error("Unresolved reservation has no checkpoint");

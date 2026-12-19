@@ -238,6 +238,18 @@ test.each(["fresh", "converted"] as const)("listeners share a disc through resta
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 }, 15_000);
 
+test("a partial request cannot join a job whose other reservation was lost", async () => {
+  using f = fixture("fresh");
+  const first = await f.app.command("first");
+  const {db,operation,rpc} = f.app;
+  const before = operation(first.jobId!);
+  db.run("UPDATE lifecycle_acquisition_items SET reserved=0 WHERE item_id=?", [tracks[1]!.id]);
+  f.services.families[0]!.resolve = async () => ({workId,items:[tracks[0]!]});
+  expect((await rpc("second","request",album)).error).toBeDefined();
+  expect(operation(first.jobId!)).toEqual(before);
+  f.app.expectTracks(1,null);
+});
+
 test("album admission resumes a failed registration without another search or add", async () => {
   using f = fixture("fresh");
   const job = (await f.app.command("first")).jobId!;
