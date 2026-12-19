@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { bookQualityAssessmentSchema } from "../library/quality";
+import { bookQualityAssessmentSchema } from "@podible/books/quality";
 import { registrationCacheRef } from "../db/registration-cache";
 import { rankings, rankingId } from "./ranking";
 

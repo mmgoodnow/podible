@@ -13,12 +13,11 @@ import {
   buildManifestationChapters,
   isGenericChapterLabel,
   pickTranscriptLabelForWindow,
-  selectPreferredAudioAsset,
-  selectPreferredAudioManifestation,
   streamAudioAsset,
   streamAudioManifestation,
 } from "../../src/library/media";
-import { selectPreferredDownloadableEbookAsset, selectPreferredEpubAsset } from "../../src/library/chapter-analysis";
+import { selectPreferredAudioManifestation, selectPreferredDownloadableEbookAsset } from "@podible/books/quality";
+import { selectPreferredEpubAsset } from "../../src/library/chapter-analysis";
 import { BooksRepo } from "../../src/repo";
 import type { AssetRow, ManifestationRow } from "../../src/app-types";
 
@@ -217,14 +216,6 @@ describe("manifestation selection", () => {
 });
 
 describe("media asset selection", () => {
-  test("prefers single m4b-style audio over multi mp3", () => {
-    const chosen = selectPreferredAudioAsset([
-      asset({ id: 2, kind: "multi", mime: "audio/mpeg", duration_ms: 5000 }),
-      asset({ id: 3, kind: "single", mime: "audio/mp4", duration_ms: 4000 }),
-    ]);
-    expect(chosen?.id).toBe(3);
-  });
-
   test("selects downloadable ebook with PDF fallback but EPUB preference", () => {
     const pdf = asset({
       id: 4,

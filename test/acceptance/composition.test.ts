@@ -45,12 +45,13 @@ test("HTTP and the background worker hold an incomplete disc then publish both t
     const member=join(root,"downloads","transfer-"+offer("original").transfer.nativeId,"original.flac");
     const path=await realpath(member);
     expect(path.startsWith(join(contentRoot,"files")+"/")).toBe(true);
-    expect(await finalizedCanonicalObject(contentRoot,path)).not.toBeNull();
+    const proof = await finalizedCanonicalObject(contentRoot,path);
+    expect(proof).not.toBeNull();
     expect(Buffer.from(await Bun.file(path).arrayBuffer())).toEqual(Buffer.alloc(4096,"original"));
     await writeFile(join(root,"complete.cue"),"");
     await until(()=>repo.getJobStatus(id)==="succeeded");
     expect(await Bun.file(published).json()).toEqual(tracks.map(track=>({itemId:track.id,
-      files:[{id:"disc:original",path,sizeBytes:4096}]})));
+      files:[{id:proof!.id,path,sizeBytes:4096}]})));
     expect(db.query("SELECT count(*),count(DISTINCT version_id) FROM lifecycle_publications WHERE status='active'").values()).toEqual([[2,1]]);
     expect(db.query("SELECT count(*) FROM lifecycle_files").values()).toEqual([[1]]);
   } finally {

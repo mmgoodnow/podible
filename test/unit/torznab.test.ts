@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 
-import { parseTorznabSearch } from "../../src/library/torznab";
+import { parseTorznabSearch } from "../../src/media/indexer-gateway";
 
 const SAMPLE = `<?xml version="1.0"?>
 <rss><channel>

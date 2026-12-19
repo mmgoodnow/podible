@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { initializeApplication } from "../../src/db";
 import { inspectMetainfo } from "../../src/media/metainfo";
+import { downloadObservation } from "../../src/media/download-observation";
 import { captureReuseFile, captureReuseRoot } from "../../src/media/reuse-layout";
 import { registerLibraryDownload, commitRegistration } from "../../src/media/transfer-manager";
 import { idleTorrentUseRevision } from "../../src/media/torrent-retirement-admission";
@@ -430,6 +431,12 @@ test("a replayed resume reads current state and cannot start a seed-only or dama
   const calls: string[] = [];
   const client = { id: ref.clientId, async inspect() { return current; },
     async resume() { calls.push("start"); }, async resumeWhenStable() { calls.push("defer"); } };
+  const watch = downloadObservation([{client,...binding}]);
+  current = {...inactive,registrationDigest:"original"};
+  watch.record((await watch.read())[0]!,0);
+  current = {...inactive,registrationDigest:"replacement"};
+  await expect(watch.resume(0)).rejects.toThrow("Registration changed");
+  expect(calls).toEqual([]);
   for (const change of [{ complete: true }, { seedOnly: true }, { integrityError: "piece-mismatch" as const },
     { errorKind: "storage" as const }, { state: "downloading" as const }]) {
     current = { ...inactive, ...change };

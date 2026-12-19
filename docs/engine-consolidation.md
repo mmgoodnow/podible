@@ -158,6 +158,8 @@ Check the ledger against the diff and the independent review.
 | First availability inferred from separate movie, TV, performance and item reads | The active publication write reports the exact newly available items. Replays and upgrades do not send another availability event. | `f1c7123f` |
 | Unguarded replay of torrent changes after session expiry | Real Transmission and rTorrent clients revalidate at dispatch. | `bd0b9b9e` |
 | Unrecorded download locations for item jobs and a second book edition constructor | Lost replies restore a durable transfer registration for every family. Single releases and ordered groups reserve an edition before dispatch. | `0d0eacb3` |
+| Test client choosing the destination of a download | The worker reserves canonical storage before the client receives the torrent. | `1bd2a3d3` |
+| Separate decisions about whether to retry a rejected release | Candidate history records the decision once. Replay respects it without repeating the family write. | `b811fe90` |
 
 At `0d0eacb3`, 82,989 application lines remain. The four lost-reply
 journeys check the database registration and location. The album fixture

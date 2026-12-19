@@ -9,10 +9,9 @@ export type { BookUpgradeBaseline } from "./quality-intent";
 import type { BooksRepo } from "../repo";
 import type { AppSettings, MediaType, ManifestationRow } from "../app-types";
 import type { ModelProvider } from "@openai/agents-core";
-import { assessBookQuality, type BookQualityAssessment } from "./quality";
+import { PENDING_EDITION_SCORE, assessBookQuality, type BookQualityAssessment } from "@podible/books/quality";
 import { reviewBookCandidate } from "./quality-agent";
 import { bookPartWriters } from "./book-parts";
-import { PENDING_EDITION_SCORE } from "./asset-selection";
 
 type BookQualityStore = Pick<BooksRepo, "getJob" | "acquisitionParts" | "bookReleases" | "transaction" | "getJsonState"> & {
   assets: Pick<BooksRepo["assets"], "reviews" | "getManifestation" | "setManifestationPreference" | "listAssetsByManifestation" |

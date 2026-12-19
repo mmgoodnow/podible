@@ -1,4 +1,4 @@
-import { supportsAudio, supportsEbook } from "@podible/books/files";
+import { bookImport, supportsAudio, supportsEbook } from "@podible/books/files";
 import { fileClaims } from "@podible/engine/rules";
 import { activateVerified, publicationFiles, recoverCommitted } from "@podible/engine/activation";
 import { physicalFileProof } from "../media/file-inventory";
@@ -7,7 +7,6 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 
 import { getDurationSeconds } from "../media/probe-cache";
-import { normalizeAudioExt } from "../media/metadata";
 import { computeEpubWordCount } from "./chapter-analysis";
 import { inferLanguageFromReleaseTitles } from "@podible/policy/language";
 import { type BookStorageRepo, adoptBookContent, bookViewDirectory, reconcileBookView, prepareBookStorage } from "./book-storage";
@@ -15,7 +14,7 @@ import { readCanonicalDownload, resolveDownloadFile } from "../media/canonical-d
 import { runCopyDispatch, scheduleBookCopies } from "../media/reuse-dispatch";
 
 import type { BooksRepo } from "../repo";
-import type { AssetKind, MediaType, ReleaseRow } from "../app-types";
+import type { ReleaseRow } from "../app-types";
 
 /**
  * Release importer that materializes downloader output as library assets.
@@ -100,61 +99,6 @@ async function collectFiles(basePath: string, contentRoot?: string): Promise<Fil
     });
   }
   return out;
-}
-
-function pickAudioCandidates(files: FileInfo[]): FileInfo[] {
-  const largest = files.filter(file => normalizeAudioExt(file.ext) === "m4a")
-    .sort((a, b) => b.size - a.size)[0];
-  return largest ? [largest] : files.filter(file => file.ext === ".mp3")
-    .sort((a, b) => a.sourcePath.localeCompare(b.sourcePath));
-}
-
-function pickEbookCandidate(files: FileInfo[]): { kind: AssetKind; files: FileInfo[]; mime: string } | null {
-  const epub = files.find((file) => file.ext === ".epub");
-  if (epub) {
-    return {
-      kind: "single",
-      files: [epub],
-      mime: "application/epub+zip"
-    };
-  }
-  const pdf = files.find((file) => file.ext === ".pdf");
-  if (pdf) {
-    return {
-      kind: "single",
-      files: [pdf],
-      mime: "application/pdf"
-    };
-  }
-  return null;
-}
-
-// Only an explicit rejection of the downloaded files justifies looking
-// for a replacement. Storage, verification and DB errors are retryable.
-export class ImportSelectionError extends Error {}
-
-function chooseFilesForMedia(
-  mediaType: MediaType,
-  files: FileInfo[],
-  options: ImportReleaseOptions
-): { kind: AssetKind; files: FileInfo[]; mime: string } {
-  // The deterministic worker supplies the downloader's inventory (including
-  // sidecars and other formats), not a manual or reviewed part list.
-  const explicit = !!options.selectedPaths?.length && options.selection !== "inventory";
-  if (mediaType === "audio") {
-    // Explicit paths are ordered parts of one asset, not competing editions.
-    const parts = explicit ? files : pickAudioCandidates(files);
-    if (!parts.length) throw new ImportSelectionError("No supported audio files found for import");
-    const format = normalizeAudioExt(parts[0]!.ext);
-    if (parts.some(file => !supportsAudio(file.ext) || normalizeAudioExt(file.ext) !== format))
-      throw new ImportSelectionError("Select only MP3 files or only MPEG-4 audio files");
-    return { kind: parts.length === 1 ? "single" : "multi", files: parts,
-      mime: format === "m4a" ? "audio/mp4" : "audio/mpeg" };
-  }
-  if (explicit && files.length !== 1) throw new ImportSelectionError("Select exactly one ebook file");
-  const picked = pickEbookCandidate(files);
-  if (!picked) throw new ImportSelectionError("No supported ebook files found for import");
-  return picked;
 }
 
 /**
@@ -242,7 +186,7 @@ export async function importReleaseFromPath(
     if (!file) throw new Error(`Selected path not found in source set: ${name}`);
     return file;
   }) : discovered;
-  const selected = chooseFilesForMedia(item.media, candidates, options);
+  const selected = bookImport(item.media, candidates, !!options.selectedPaths?.length && options.selection !== "inventory");
   const [claimed] = claim.complete([{ itemId: item, fileIds: selected.files.map(key) }]);
 
   let cursor = 0;

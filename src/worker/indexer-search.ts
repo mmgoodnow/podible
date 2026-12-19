@@ -3,7 +3,7 @@ import { discover } from "@podible/engine/choices";
 import type { MediaType } from "../app-types";
 import { IndexerSearchError, type IndexerFailure } from "../media/indexer-errors";
 import { runSearchBatch } from "../library/service";
-import type { TorznabResult } from "../library/torznab";
+import type { TorznabResult } from "../media/indexer-gateway";
 import { workerLog, type WorkerContext } from "./context";
 import { planIndexerQuery } from "../media/indexer-query-plan";
 import { recordIndexerTraffic } from "../media/indexer-traffic";

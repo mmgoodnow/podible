@@ -1,10 +1,11 @@
 import type { Database } from "bun:sqlite";
 import { fileManifest } from "@podible/lifecycle/store";
 import type { AssetRow, ManifestationRow } from "../../app-types";
-import { PENDING_EDITION_SCORE, selectPreferredAudioManifestation, selectPreferredDownloadableEbookAsset,
-  type ManifestationWithContainers } from "../../library/asset-selection";
+import { PENDING_EDITION_SCORE, selectPreferredAudioManifestation, selectPreferredDownloadableEbookAsset } from "@podible/books/quality";
 import { blockedFile } from "./release-evidence";
 import { hiddenVersions } from "./evictions";
+
+type ManifestationWithContainers = {manifestation:ManifestationRow; containers:AssetRow[]};
 
 export function isBookEditionBlocked(db: Database, manifestationId: number) {
   const files = db.query<{ id: number }, [number]>(`

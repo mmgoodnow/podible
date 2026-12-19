@@ -1,4 +1,5 @@
-import { pauseIfUnneeded, resumeDownload, type DownloadClaim } from "../media/transfer-controls";
+import { downloadObservation } from "../media/download-observation";
+import { pauseIfUnneeded, type DownloadClaim } from "../media/transfer-controls";
 import { readCanonicalDownload, sealCanonicalDownload } from "../media/canonical-download";
 import { inspectIfPresent, type TorrentClient } from "../media/torrent-client";
 import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "../media/torrent-client";
@@ -215,7 +216,8 @@ export async function finishAttachedDownload(
 ) {
   const { claim, client, shared } = input;
   const { ref, location, assertActive } = claim;
-  const resume = shared ? undefined : input.guardedResume ?? (() => resumeDownload(client, claim));
+  const watch = downloadObservation([{...claim,client}]);
+  const resume = shared ? undefined : input.guardedResume ?? watch.resume;
   return completeAttachment(ctx, prefix, {
     assertCurrent: assertActive,
     ...input.observation,
@@ -232,7 +234,10 @@ export async function finishAttachedDownload(
         throw new Error("Shared download reservation changed");
       return plan.sealed;
     } : undefined,
-    record: seen => claim.records.observeDownload(claim.downloadId, seen),
+    record(seen) {
+      watch.record(seen,0);
+      claim.records.observeDownload(claim.downloadId,seen);
+    },
     control: resume ? { resumeDownload:resume, whenStable: !input.guardedResume && !!client.resumeWhenStable } : undefined,
     pause: shared ? undefined : observed => pauseIfUnneeded(client, { ...claim, observed }),
     seal: shared ? undefined : () => sealCanonicalDownload(input.contentRoot, input.sourceRoot, client, ref, assertActive),

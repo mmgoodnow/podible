@@ -1,12 +1,13 @@
 import { RejectedRelease, type Evidence } from "@podible/engine/acquisition";
 import { selectManualImportPaths } from "../library/agents";
-import { ImportSelectionError, importReleaseFromPath, inspectImportPath } from "../library/importer";
+import { ImportSelectionError } from "@podible/books/files";
+import { importReleaseFromPath, inspectImportPath } from "../library/importer";
 import { bookDownloadClient } from "../media/book-torrents";
 import { bookJobs } from "../media/formats";
 import { isExecutionInterruption } from "../runtime/execution-control";
 import { finalizeBookUpgrade, stageBookRepair } from "../library/quality-state";
 import { audioEditionPart, finalizeAudioEdition } from "../library/audio-editions";
-import { PENDING_EDITION_SCORE } from "../library/asset-selection";
+import { PENDING_EDITION_SCORE } from "@podible/books/quality";
 import type { JobRow, ReleaseRow } from "../app-types";
 import { assertWorkerActive, workerLog, type WorkerContext } from "./context";
 

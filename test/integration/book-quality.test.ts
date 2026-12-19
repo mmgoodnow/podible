@@ -11,14 +11,14 @@ import { requireCurrentInstallation } from "../../src/db/lifecycle/installation"
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { adoptBookContent } from "../../src/library/book-storage";
-import { assessBookQuality, type BookQualityAssessment } from "../../src/library/quality";
+import { assessBookQuality, type BookQualityAssessment } from "@podible/books/quality";
 import { assessBookUpgrade } from "../../src/library/quality-agent";
 import { currentBookQualityBaseline, stageBookUpgrade, stageBookRepair, finalizeBookUpgrade, bookManualSelectionKey } from "../../src/library/quality-state";
-import { PENDING_EDITION_SCORE } from "../../src/library/asset-selection";
+import { PENDING_EDITION_SCORE } from "@podible/books/quality";
 import { finalizeAudioEdition, queueAudioEditionRequest, readAudioEditionStatus,
   stageAudioEdition } from "../../src/library/audio-editions";
 import { TorrentRecordsRepo } from "../../src/media/torrent-records";
-import { selectPreferredAudioManifestation, selectPreferredDownloadableEbookAsset } from "../../src/library/asset-selection";
+import { selectPreferredAudioManifestation, selectPreferredDownloadableEbookAsset } from "@podible/books/quality";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
 import { feedIdentity } from "../../src/media/release-inbox";

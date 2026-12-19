@@ -8,7 +8,7 @@ import { feedEvidenceTable } from "../media/agent-tables";
 import type { IdentityAdapter } from "../media/feed-identity";
 import { modelEvidenceText } from "../media/model-evidence";
 import { routeFeedWithDecisions, type DecisionsTransport } from "../media/decisions";
-import type { TorznabResult } from "./torznab";
+import type { TorznabResult } from "../media/indexer-gateway";
 
 export type BookFeedTarget = {
   bookId: number;

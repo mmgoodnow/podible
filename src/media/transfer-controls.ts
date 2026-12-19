@@ -2,71 +2,71 @@ import { assertReadable, settledSeed } from "@podible/engine/observation";
 import { assertDownloadIdentity, matchesTorrent } from "./download-lifecycle";
 import { torrentLocation, type TorrentRecord } from "./torrent-records-schema";
 import type { CrossSeedRepo, OptimisticRegistration } from "./cross-seed-state";
-import { inspectIfPresent, TorrentNotFoundError, type DownloadLocation, type SeedClient, type TorrentClient, type TorrentRef, type TorrentSnapshot } from "./torrent-client";
+import { TorrentNotFoundError, type DownloadLocation, type SeedClient, type TorrentClient, type TorrentReader, type TorrentRef, type TorrentSnapshot } from "./torrent-client";
 import { withRegistrationLock } from "./torrent-use";
 import type { RetirementStore } from "@podible/lifecycle/retirement";
 import { executeRetirement, type RemovalProof } from "@podible/engine/retirement";
-import type { FileRecord, ItemServices, Registration, Transfer } from "./item-family";
+import type { FileRecord, ItemServices, RetirementObservation, Transfer } from "./item-family";
 
 export function downloadLocation(ref:TorrentRef) {
   return {rootId:"items",relativePath:"transfer-"+ref.nativeId};
 }
 
-function registrationIdentity(registration: Registration, expected: Transfer, seedOnly: boolean) {
-  const actual = registration.ref;
-  if (registration.owned !== true || actual.id !== expected.id || actual.clientId !== expected.clientId ||
-      actual.nativeId !== expected.nativeId) throw new Error("Unverified transfer ownership");
-  if (registration.seedOnly !== seedOnly) throw new Error("Transfer mode changed");
-  if (!seedOnly) assertDownloadIdentity(registration,expected,downloadLocation(expected));
-  return registration;
+export function observedRegistration(row:TorrentSnapshot, expected:TorrentRef, location = downloadLocation(expected)) {
+  if (row.ref.clientId !== expected.clientId || row.ref.nativeId !== expected.nativeId)
+    throw Error("Unverified transfer ownership");
+  assertDownloadIdentity(row,expected,location);
+  if (row.integrityError) throw Error("Unverified registration files");
 }
 
-export function observedRegistration(registration: Registration, expected: Transfer, seedOnly: boolean) {
-  registrationIdentity(registration,expected,seedOnly);
-  if (registration.integrityError) throw new Error("Unverified registration files");
-  return registration;
-}
-
-export function ownedRegistration(registration: Registration, expected: Transfer, seedOnly: boolean) {
-  observedRegistration(registration,expected,seedOnly);
-  assertReadable(registration);
-  return registration;
-}
-
-function sameFiles(files: FileRecord[], expected: FileRecord[]) {
+export function sameFiles(files: FileRecord[], expected: FileRecord[]) {
   const originals = new Map(expected.map(file => [file.id,file]));
-  return files.length > 0 && files.length === originals.size && new Set(files.map(f => f.id)).size === files.length &&
+  return files.length > 0 && expected.length === originals.size && files.length === originals.size && new Set(files.map(f => f.id)).size === files.length &&
     files.every(f => originals.get(f.id)?.path === f.path && originals.get(f.id)?.sizeBytes === f.sizeBytes);
 }
 
 /** Null is confirmed absence, not a transport failure. Only an earlier
  * committed intent allows absence to stand in for an acknowledgement. */
-export function retireRegistration(services: Pick<ItemServices,"client"|"removeRecord">, input: {
-  transfer: Transfer; operationId: string; store: RetirementStore; workId:string; files(): FileRecord[]; seedOnly(): boolean;
+export function retireRegistration(services: Pick<ItemServices,"client"|"readRetirement"|"removeRecord">, input: {
+  transfer: Transfer; operationId: string; store: RetirementStore; workId:string; files(): FileRecord[];
+  verify(row:RetirementObservation,files:FileRecord[]):Promise<void>;
   assertActive(): void;
 }) {
   const {transfer,operationId} = input;
-  return withRegistrationLock({clientId:transfer.clientId,infoHash:transfer.nativeId}, async () => {
+  const {clientId,nativeId} = transfer;
+  const ref = {clientId,nativeId};
+  return withRegistrationLock({clientId,infoHash:nativeId}, async () => {
     input.assertActive();
+    if (clientId !== services.client.id) throw Error("Registration client changed");
     const removal = input.store.removal(input.workId,transfer,operationId);
-    const evidence = (row: Registration): RemovalProof | null => {
-      ownedRegistration(row,transfer,input.seedOnly());
-      if (!settledSeed(row.state,row.complete) || !sameFiles(row.files,input.files()) ||
-          row.seedSeconds === null || !row.trackerSetDigest) return null;
-      return { registration:row.registrationDigest, trackers:row.trackerSetDigest,
-        announcedAt:[...row.announcedAt], seedSeconds:row.seedSeconds };
-    };
     const result = await executeRetirement({
       prior:removal.prior, advance:removal.advance, active:input.assertActive,
       async observe() {
-        const current = await inspectIfPresent(services.client,transfer);
+        const current = await services.readRetirement(ref);
         input.assertActive();
         if (current === null) return {kind:"absent"};
+        const files = input.files();
+        const {registrationDigest,sizeBytes} = current.snapshot;
+        const location = {...current.snapshot.location};
+        const members = JSON.stringify(current.members);
+        const evidence = ({snapshot:row,proof,members:fresh}:RetirementObservation):RemovalProof|null => {
+          observedRegistration(row,ref,location);
+          assertReadable(row);
+          // Both a sealed original and a reuse layout must be write-protected.
+          if (!row.seedOnly) throw Error("Transfer mode changed");
+          if (!registrationDigest || row.registrationDigest !== registrationDigest || row.sizeBytes !== sizeBytes ||
+              sizeBytes !== fresh.reduce((sum,member)=>sum+member.size,0) ||
+              !settledSeed(row.state,row.complete) || !sameFiles(files,input.files()) ||
+              members !== JSON.stringify(fresh)) return null;
+          return proof;
+        };
+        const observed = evidence(current);
+        if (observed) await input.verify(current,files);
         return {
-          kind:"present",observed:evidence(current),obligation:"minimum",seedFloor:() => 0,
+          kind:"present",observed,obligation:"minimum",seedFloor:() => 0,
           plan:removal.plan,eligible:removal.eligible,
-          remove:(_,authorize) => services.removeRecord(transfer,operationId + ":" + transfer.id,fresh => authorize(evidence(fresh))),
-          confirmAbsent:async () => await inspectIfPresent(services.client,transfer) === null,
+          remove:(_,authorize) => services.removeRecord(ref,operationId + ":" + transfer.id,fresh => authorize(evidence(fresh))),
+          confirmAbsent:async () => await services.readRetirement(ref) === null,
         };
       },
     });
@@ -162,9 +162,11 @@ export function recheckDownload(client: Pick<TorrentClient, "id" | "inspect" | "
 /** Shared files must never take the writable download path, even during recovery. */
 export function seedControls(client: SeedClient, records: CrossSeedRepo, registration: OptimisticRegistration,
   assertActive: () => void, layout: () => Promise<unknown>, blocked: () => boolean,
-  item?: {transfer:Transfer; files:FileRecord[]; checkCurrent?():void}) {
+  item?: {transfer:Transfer; files:FileRecord[]; verify():Promise<void>; checkCurrent?():void}) {
   const { location, operationId, planId, plan } = registration;
-  const ref = item?.transfer ?? registration.ref;
+  const ref = registration.ref;
+  const reader:TorrentReader = client;
+  const manifest = item && plan.files.map(file => ({path:file.candidatePath,size:file.size}));
   const locked = (send:()=>Promise<void>) => withRegistrationLock({clientId:ref.clientId,infoHash:ref.nativeId},send);
   let digest = registration.removalDigest;
   function owned() {
@@ -181,8 +183,8 @@ export function seedControls(client: SeedClient, records: CrossSeedRepo, registr
     if (digest && seen.registrationDigest !== digest) throw Error("Seed changed before control");
     if (item) {
       item.checkCurrent?.();
-      const row = seen as Registration;
-      if (row.owned !== true || row.ref.id !== item.transfer.id || !row.registrationDigest || !sameFiles(row.files,item.files))
+      if (!seen.registrationDigest || ref.clientId !== item.transfer.clientId || ref.nativeId !== item.transfer.nativeId ||
+          !sameFiles(plan.sources.map(({id,path,size}) => ({id,path,sizeBytes:size})),item.files))
         throw Error("Reuse requires the exact active files");
     }
   }
@@ -198,7 +200,12 @@ export function seedControls(client: SeedClient, records: CrossSeedRepo, registr
   }
   async function inspect(protectedOnly = true) {
     owned();
-    const seen = await client.inspect(ref);
+    const seen = await reader.inspect(ref,manifest);
+    // A disappeared member is not proof that the registration is absent.
+    if (item) try { await item.verify(); } catch (error) {
+      if (error instanceof TorrentNotFoundError) throw Error("Missing seed members");
+      throw error;
+    }
     digest ??= seen.registrationDigest;
     validate(seen,protectedOnly);
     return seen;

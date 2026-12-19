@@ -10,7 +10,7 @@ import { normalizeInfoHash } from "../media/torrent";
 import { searchInventory } from "../media/indexer-discovery";
 import { IndexerSearchError } from "../media/indexer-errors";
 import { inferLanguageFromReleaseTitles, normalizeLanguageCode } from "@podible/policy/language";
-import type { IndexerSearchBatch, TorznabResult } from "./torznab";
+import type { IndexerSearchBatch, TorznabResult } from "../media/indexer-gateway";
 import type { AppSettings, JobRow, MediaType, ReleaseRow } from "../app-types";
 import { releaseOfferFromResult, type ReleaseOffer } from "../media/release-offer";
 import { inspectMetainfo } from "../media/metainfo";
@@ -18,9 +18,10 @@ import { rememberSelectedCopies } from "../media/selected-copies";
 import { scheduleBookCopies } from "../media/reuse-dispatch";
 import { z } from "zod";
 import { bookAutomaticUpgradeAllowed, bookManualSelectionKey, pendingBookReview, stageBookUpgrade, stageBookRepair, type BookUpgradeBaseline } from "./quality-state";
-import type { BookQualityAssessment } from "./quality";
+import { rankSearchResults } from "@podible/books/selection";
+import type { BookQualityAssessment } from "@podible/books/quality";
 import { audioEditionPart, stageAudioEdition } from "./audio-editions";
-import { PENDING_EDITION_SCORE } from "./asset-selection";
+import { PENDING_EDITION_SCORE } from "@podible/books/quality";
 import { importedBookWriters } from "./book-parts";
 
 type SearchRequest = {
@@ -139,11 +140,6 @@ function retainBookSelectedCopies(repo: BooksRepo, release: ReleaseRow, evidence
     offer, evidence.alternatives.map(copy => releaseOfferFromResult(copy)));
 }
 
-type RankedSearchResult = {
-  result: TorznabResult;
-  score: number;
-};
-
 function isMagnet(url: string): boolean {
   return url.trim().toLowerCase().startsWith("magnet:?");
 }
@@ -191,78 +187,6 @@ function idempotentResult(repo: BooksRepo, existing: ReleaseRow, runtime: Snatch
     jobId: existingJob?.id ?? (manual && existing.status === "imported" ? resumeSelectedEdition(repo,existing) : null),
     idempotent: true
   };
-}
-
-const setMarkers = ["box set", "collection", "complete", "omnibus", "books 1-7", "1-3", "series"];
-const audioMarkers = ["m4b", "m4a", "mp3", "aac", "flac", "opus", "ogg", "wav", "audiobook", "audio book", "audio"];
-const ebookMarkers = ["epub", "pdf", "mobi", "azw", "ebook", "e-book", "djvu", "cbz", "cbr"];
-
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function hasMarker(title: string, marker: string): boolean {
-  const pattern = escapeRegExp(marker).replace(/\\ /g, "\\s+");
-  return new RegExp(`(?:^|[^a-z0-9])${pattern}(?:$|[^a-z0-9])`, "i").test(title);
-}
-
-function hasAudioMarker(title: string): boolean {
-  return audioMarkers.some((marker) => hasMarker(title, marker));
-}
-
-function hasEbookMarker(title: string): boolean {
-  return ebookMarkers.some((marker) => hasMarker(title, marker));
-}
-
-function mediaMatchTier(media: MediaType, title: string): 0 | 1 | 2 {
-  const audio = hasAudioMarker(title);
-  const ebook = hasEbookMarker(title);
-  if (media === "audio") {
-    if (ebook && !audio) return 0;
-    return audio ? 2 : 1;
-  }
-  if (audio && !ebook) return 0;
-  return ebook ? 2 : 1;
-}
-
-function scoreSearchResult(media: MediaType, query: string, row: TorznabResult): number {
-  const needle = query.trim().toLowerCase();
-  const words = needle.split(/\s+/).filter(Boolean);
-  const lower = row.title.toLowerCase();
-  let value = 0;
-  if (needle && lower.includes(needle)) value += 80;
-  if (words.length > 0 && words.every((word) => lower.includes(word))) value += 35;
-  if (setMarkers.some((marker) => lower.includes(marker))) value -= 120;
-  const hasAudio = hasAudioMarker(lower);
-  const hasEbook = hasEbookMarker(lower);
-  if (media === "audio") {
-    if (hasAudio) value += 160;
-    if (hasEbook) value -= 220;
-  } else {
-    if (hasEbook) value += 160;
-    if (hasAudio) value -= 220;
-  }
-  value += Math.min(60, row.seeders ?? 0);
-  if (typeof row.sizeBytes === "number" && Number.isFinite(row.sizeBytes)) {
-    value -= Math.min(50, Math.round(row.sizeBytes / (1024 * 1024 * 200)));
-  }
-  return value;
-}
-
-export function rankSearchResults(query: string, media: MediaType, results: TorznabResult[]): RankedSearchResult[] {
-  return results
-    .map((result) => ({
-      result,
-      score:
-        scoreSearchResult(media, query, result) + (mediaMatchTier(media, result.title.toLowerCase()) === 2 ? 80 : 0)
-    }))
-    .sort((a, b) => {
-      const scoreDiff = b.score - a.score;
-      if (scoreDiff !== 0) return scoreDiff;
-      const aSize = a.result.sizeBytes ?? Number.MAX_SAFE_INTEGER;
-      const bSize = b.result.sizeBytes ?? Number.MAX_SAFE_INTEGER;
-      return aSize - bSize;
-    });
 }
 
 export async function runSearch(settings: AppSettings, request: SearchRequest) {

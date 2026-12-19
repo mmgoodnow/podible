@@ -5,7 +5,8 @@ import { configureDelivery, drainDeliveries, addressFor } from "../fixtures/noti
 import type { Database } from "bun:sqlite";
 import { application } from "../fixtures/application";
 import { expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { TransmissionAdapter, TransmissionRpc } from "../../src/media/transmission-client";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { hashSessionToken } from "../../src/auth";
@@ -102,6 +103,103 @@ function fixture(storage: "fresh" | "converted" = "converted") {
     },
   };
 }
+
+test.each([0,2])("ordinary Transmission starts and seals a new album across restart (status %i)", async status => {
+  using f = fixture("fresh");
+  const {downloadRoot,contentRoot} = f.services.storage;
+  const {nativeId:hash,clientId} = offer("original").transfer;
+  const row = {hashString:hash,id:41,addedDate:100,downloadDir:"",labels:[] as string[],
+    status:Number(status),leftUntilDone:4096,totalSize:4096,sizeWhenDone:4096,haveValid:0,haveUnchecked:0,
+    rateDownload:0,error:0,errorString:"",files:[{name:"original.flac",length:4096}],fileStats:[{wanted:true}]};
+  const starts:boolean[] = [];
+  let adds = 0;
+  const rpc = new TransmissionRpc({url:"http://fixture.invalid",username:"fixture",password:"fixture",
+    fetcher:(async (_,init) => {
+      const {method,arguments:args} = JSON.parse(init!.body as string);
+      if (method === "torrent-get") {
+        expect(args.ids).toEqual([hash]);
+        return Response.json({result:"success",arguments:{torrents:adds ? [row] : []}});
+      }
+      if (method === "torrent-add") {
+        expect(args.paused).toBe(true);
+        expect(infoHashFromTorrentBytes(Buffer.from(args.metainfo,"base64"))).toBe(hash);
+        row.downloadDir = args["download-dir"];
+        row.labels = args.labels;
+        adds++;
+      } else if (method === "torrent-start") {
+        starts.push(row.fileStats[0]!.wanted);
+        row.status = starts.length === 1 ? 4 : 6;
+      } else if (method === "torrent-set") {
+        expect(args["files-unwanted"]).toEqual([0]);
+        row.fileStats[0]!.wanted = false;
+        row.labels = args.labels ?? row.labels;
+      } else throw Error("Unexpected Transmission call: "+method);
+      return Response.json({result:"success"});
+    }) as typeof fetch});
+  f.services.client = new TransmissionAdapter({clientId,roots:{items:downloadRoot},rpc,
+    ownershipTag:"Podible Items",seedOnlyIntentDirectory:join(contentRoot,"intents")});
+  const job = (await f.app.command("first")).jobId!;
+  await f.app.step(job);
+  expect(starts).toEqual([true]);
+  expect(f.published.size).toBe(0);
+  const member = join(row.downloadDir,"original.flac");
+  writeFileSync(member,Buffer.alloc(4096,"original"));
+  Object.assign(row,{status:0,leftUntilDone:0,haveValid:4096});
+  row.files[0]!.name = "other.flac";
+  await expect(f.restart().step(job)).rejects.toThrow("file layout differs from metainfo");
+  expect(row.fileStats[0]!.wanted).toBe(true);
+  expect(f.published.size).toBe(0);
+  row.files[0]!.name = "original.flac";
+  const submit = f.services.publish;
+  f.services.publish = async () => { throw Error("publisher offline"); };
+  await expect(f.restart().step(job)).rejects.toThrow("publisher offline");
+  expect(starts).toEqual([true,false]);
+  expect(row.labels).toContain("Podible Seed Only");
+  f.services.publish = submit;
+  await f.restart().run(job);
+  expect(adds).toBe(1);
+  const file = [...f.published.values()][0]![0]!.files[0]!;
+  expect(await finalizedCanonicalObject(contentRoot,file.path)).toMatchObject({id:file.id,sizeBytes:4096});
+  expect(readFileSync(file.path)).toEqual(Buffer.alloc(4096,"original"));
+});
+
+test("a matching daemon hash cannot repair lost database ownership before a paused start", async () => {
+  using f = fixture("fresh");
+  f.state.paused = true;
+  const {inspect} = f.services.client;
+  const job = (await f.app.command("first")).jobId!;
+  f.services.client.inspect = async (...args) => {
+    const snapshot = await inspect(...args);
+    expect(snapshot.ref).toEqual({clientId:"fixture",nativeId:offer("original").transfer.nativeId});
+    expect(f.app.db.run("UPDATE lifecycle_transfers SET offer_key='other' WHERE id='transfer:original'").changes).toBe(1);
+    return snapshot;
+  };
+  await expect(f.app.step(job)).rejects.toThrow("Unverified transfer ownership");
+  expect(f.resumes).toEqual([]);
+  expect(f.published.size).toBe(0);
+});
+
+test.each(["replacement","lost reply"])("sealing a completed registration: %s", async fault => {
+  using f = fixture("fresh");
+  const job = (await f.app.command("first")).jobId!;
+  const client = f.services.client;
+  const seal = client.sealDownload!;
+  client.sealDownload = async ref => {
+    await seal(ref);
+    if (fault === "lost reply") throw Error("seal interrupted");
+    f.records.get("transfer:original")!.registrationDigest = "d".repeat(64);
+  };
+  await expect(f.app.step(job)).rejects.toThrow(fault === "lost reply" ? "seal interrupted" : "registration changed");
+  expect(f.published.size).toBe(0);
+  expect(f.app.db.query("SELECT id FROM lifecycle_files").all()).toEqual([]);
+  if (fault === "lost reply") {
+    client.sealDownload = seal;
+    await f.restart().run(job);
+    expect(f.registrations).toEqual(["original"]);
+    expect(f.resumes).toEqual([]);
+    expect(f.published.size).toBe(1);
+  }
+});
 
 test("a redirected download root prevents client registration", async () => {
   using f = fixture("fresh");
@@ -221,11 +319,15 @@ test.each(["fresh", "converted"] as const)("listeners share a disc through resta
       const origin = removed[0]!;
       expect(db.run("INSERT INTO lifecycle_version_origins VALUES(?,?,?,?,?)",
         [remaster!,origin.acquisition_id,origin.transfer_id,origin.release_id,origin.part]).changes).toBe(1);
-      f.state.wrongDisc = true;
+      const readMembers = f.services.client.files;
+      f.services.client.files = async ref => {
+        expect(ref.nativeId).toBe(offer("mirror-a").transfer.nativeId);
+        return [{index:0,path:f.disc("original").path}];
+      };
       await expect(run(reuse.jobId!)).rejects.toThrow("Reuse requires the exact active files");
       expect(db.query("SELECT transfer_id,file_id,seeded_at IS NOT NULL FROM lifecycle_seed_files").values())
         .toEqual([[offer("mirror-a").transfer.id,f.disc("remaster").id,0]]);
-      f.state.wrongDisc = false;
+      f.services.client.files = readMembers;
     }
     await run(reuse.jobId!);
   }
@@ -266,7 +368,7 @@ test.each(["fresh", "converted"] as const)("listeners share a disc through resta
   expect(f.removals.sort()).toEqual(transfers.sort());
   expect(f.records.size).toBe(0);
   expectTracks(0, remaster!);
-  expect(db.query("SELECT id FROM lifecycle_files ORDER BY id").values()).toEqual([["disc:original"], ["disc:remaster"]]);
+  expect(db.query("SELECT id FROM lifecycle_files ORDER BY id").values()).toEqual([f.disc("original").id,f.disc("remaster").id].sort().map(id=>[id]));
   for (const name of ["original", "remaster"]) {
     expect(readFileSync(f.disc(name).path)).toEqual(Buffer.alloc(4096, name));
   }
@@ -540,6 +642,7 @@ test("scheduled monitoring settles a lost mismatch removal after the acquisition
   expect(f.records.has(id)).toBe(true);
   f.records.get(id)!.integrityError = "piece-mismatch";
   const {quiesce,removeRecord,capabilities} = f.services.client;
+  const digest = f.records.get(id)!.registrationDigest;
   capabilities.readOnlySeeding = false;
   await monitor(f.app);
   expect(f.records.get(id)?.state).toBe("seeding");
@@ -555,7 +658,7 @@ test("scheduled monitoring settles a lost mismatch removal after the acquisition
   f.services.client.quiesce = quiesce;
   await monitor(f.app);
   expect(f.records.get(id)?.state).toBe("seeding");
-  f.records.get(id)!.registrationDigest = "a".repeat(64);
+  f.records.get(id)!.registrationDigest = digest;
   let removals = 0;
   f.services.client.removeRecord = async (...args) => {
     await removeRecord(...args);
@@ -701,7 +804,8 @@ test.each(["fresh","converted"] as const)("a completion signal racing an album r
   expect(await resumed.tick()).toBe(true);
   expect(resumed.operation(jobId!).status).toBe("done");
   expect(f.registrations).toEqual(["original"]);
-  expect(f.observations).toEqual(["original","original","original"]);
+  // Absent before add, two observation turns, and the checks bracketing sealing.
+  expect(f.observations).toEqual(["original","original","original","original","original"]);
   expect(f.published.size).toBe(1);
 });
 
@@ -722,8 +826,8 @@ async function startMultipart(f: ReturnType<typeof fixture>, second: "lost" | "w
   family.rank = () => [[0,1],[2]];
   const single = family.coverage;
   family.coverage = (scope, files) => {
-    if (files[0]?.id === "disc:replacement") return single(scope, files);
-    expect(files.map(file => file.id).sort()).toEqual(parts.map(name => f.disc(name).id));
+    if (files[0]?.id === f.disc("replacement").id) return single(scope, files);
+    expect(files.map(file => file.id).sort()).toEqual(parts.map(name => f.disc(name).id).sort());
     return tracks.map((track, i) => ({ itemId: track.id, fileIds: [f.disc(parts[i]!).id] }));
   };
   const { ensureAdded } = f.services.client;
@@ -760,7 +864,7 @@ async function startMultipart(f: ReturnType<typeof fixture>, second: "lost" | "w
 
 test("every part can wake the same writer during its first read, with no second snapshot", async () => {
   using f = fixture("fresh");
-  const read = f.services.client.inspectGroup;
+  const read = f.services.client.inspectGroup!;
   let reads = 0;
   f.services.client.inspectGroup = async transfers => {
     reads++;
@@ -860,7 +964,7 @@ test("multipart album reconciles the second add after restart and retires only i
   expect(app.db.query("SELECT count(*) FROM lifecycle_acquisitions").values()).toEqual([[1]]);
   expect(app.db.query(`SELECT item_id,file_id,transfer_id,release_id FROM lifecycle_file_sources
     JOIN lifecycle_version_origins USING(version_id,acquisition_id,part)
-    WHERE version_id=? ORDER BY file_id`).values(version!))
+    WHERE version_id=? ORDER BY part`).values(version!))
     .toEqual(parts.map((name, i) => [tracks[i]!.id, f.disc(name).id, offer(name).transfer.id, offer(name).release.id]));
   for (const name of parts) expect(app.repo.itemJobs.registrationFiles(offer(name).transfer.id)).toEqual([f.disc(name)]);
   expect(app.repo.itemJobs.retirement.candidates(workId)).toEqual([]);
@@ -884,7 +988,7 @@ test("multipart album rejects a delegated slot before staging an inline choice",
   using f = fixture("fresh");
   const { job } = await startMultipart(f, "waiting");
   Object.assign(f.records.get("transfer:part-2")!,{complete:true,state:"seeding"});
-  const observe = f.services.client.inspectGroup;
+  const observe = f.services.client.inspectGroup!;
   let changed = 0;
   f.services.client.inspectGroup = async transfers => {
     const rows = await observe(transfers);
@@ -1000,7 +1104,7 @@ test("multipart album replaces a missing first registration once after losing th
   expect([...f.published.values()]).toEqual([itemIds.map(itemId => ({ itemId, files: [f.disc("replacement")] }))]);
   app.expectTracks(1, [...f.published.keys()][0]!);
   expect(app.db.query("SELECT transfer_id,file_id FROM lifecycle_transfer_files").values())
-    .toEqual([["transfer:replacement", "disc:replacement"]]);
+    .toEqual([["transfer:replacement", f.disc("replacement").id]]);
 });
 
 test("a writer replaced during observation cannot authorize the next multipart add", async () => {
@@ -1024,7 +1128,7 @@ test("a lost multipart writer cannot use a missing sibling to start a replacemen
   using f = fixture();
   const { job } = await startMultipart(f, "waiting");
   const app = f.restart();
-  const observe = f.services.client.inspectGroup;
+  const observe = f.services.client.inspectGroup!;
   f.services.client.inspectGroup = async transfers => {
     expect(app.db.run("UPDATE lifecycle_choice_parts SET writer_job_id=? WHERE position=0 AND writer_job_id=?",
       [unrelatedWriter(app.repo),job]).changes).toBe(1);
@@ -1055,21 +1159,30 @@ test.each(["lost","invented"])("a %s writer stops multipart recovery before anot
   app.expectTracks(1,null);
 });
 
+test("a restarted multipart observation never falls back to separate client reads", async () => {
+  using f = fixture("fresh");
+  const {job} = await startMultipart(f,"waiting");
+  delete f.services.client.inspectGroup;
+  await expect(f.restart().step(job)).rejects.toThrow("Client cannot safely register");
+  expect(f.observations).toEqual([]);
+  expect(f.published.size).toBe(0);
+});
+
 test.each(parts)("multipart album requires one snapshot with ownership of %s", async name => {
   using f = fixture();
   const {job} = await startMultipart(f, "waiting");
   Object.assign(f.records.get("transfer:part-2")!,{complete:true,state:"seeding"});
   f.services.client.inspect = async () => { throw new Error("Cannot assemble a group from sequential reads"); };
-  const snapshot = f.services.client.inspectGroup;
+  const snapshot = f.services.client.inspectGroup!;
   f.services.client.inspectGroup = async transfers => {
     expect(transfers.map(t => t.nativeId)).toEqual(parts.map(name => offer(name).transfer.nativeId));
     const key = offer(name).transfer.id;
-    f.records.set(key, {...f.records.get(key)!,owned:false,files:[]});
+    f.records.set(key, {...f.records.get(key)!,labels:["foreign"]});
     return snapshot(transfers);
   };
   const app = f.restart();
   await expect(app.step(job)).rejects.toThrow("Unverified transfer ownership");
-  expect(f.records.get(offer(name).transfer.id)).toMatchObject({ owned:false, files:[] });
+  expect(f.records.get(offer(name).transfer.id)).toMatchObject({ labels:["foreign"] });
   expect(f.registrations).toEqual(parts);
   expect(f.published.size).toBe(0);
   app.expectTracks(1, null);
@@ -1160,7 +1273,7 @@ test.each(["intact", "member", "choice", "stop"] as const)("multipart rejection 
   const resumed = f.restart();
   await resumed.run(job);
   expect(f.registrations).toEqual([...parts,"replacement"]);
-  expect(f.observations).toEqual(["replacement","replacement"]);
+  expect(f.observations).toEqual(["replacement","replacement","replacement","replacement"]);
   resumed.expectTracks(1,[...f.published.keys()][0]!);
 });
 
@@ -1170,7 +1283,7 @@ test("a block on the first member still reconciles the second member's lost add"
   blockRelease(f.app.repo,"part-1");
   const app = f.restart();
   await app.run(job);
-  expect(f.observations).toEqual(["part-2","replacement","replacement"]);
+  expect(f.observations).toEqual(["part-2","replacement","replacement","replacement","replacement"]);
   expect(f.registrations).toEqual([...parts,"replacement"]);
   expect(app.db.query(`SELECT DISTINCT reference ->> '$.releaseId',reference ->> '$.transferId',
     reference ->> '$.part',reference ->> '$.action' FROM lifecycle_events WHERE event='candidate-rejected'`).values())
@@ -1194,7 +1307,7 @@ test.each(parts)("multipart album replaces the whole choice once when %s is bloc
     WHERE event='candidate-rejected' ORDER BY item_id`).values()).toEqual(itemIds.map(id =>
       [id, "blocked", "release:"+blocked, "transfer:"+blocked, 0, parts.indexOf(blocked), "choice:"+job+":0"]));
   expect(app.db.query("SELECT transfer_id,file_id FROM lifecycle_transfer_files").values())
-    .toEqual([["transfer:replacement", "disc:replacement"]]);
+    .toEqual([["transfer:replacement", f.disc("replacement").id]]);
   expect((await app.command("first", "withdraw", { requestId })).jobId).toBeNull();
   const retire = (await app.command("second", "withdraw", { requestId: second.requestId })).jobId!;
   expireGrace(app.db, 2);
@@ -1280,7 +1393,7 @@ test.each(["waiting","absent","conflict"] as const)("a blocked album resumes onl
   }
   await app.step(job);
   expect(app.operation(job)).toMatchObject({status:"done",failures:0});
-  expect(f.observations).toEqual(scenario === "absent" ? ["original","remaster","remaster"] : ["remaster","remaster"]);
+  expect(f.observations).toEqual([...(scenario === "absent" ? ["original"] : []), ...Array(4).fill("remaster")]);
   expect(app.db.query(`SELECT item_id,reference ->> '$.releaseId',reference ->> '$.reason'
     FROM lifecycle_events WHERE event='candidate-rejected' ORDER BY item_id`).values())
     .toEqual(itemIds.map(id => [id,"release:original","blocked"]));
@@ -1377,9 +1490,9 @@ test("settlement requires the cancelled selection and fresh ownership, identity 
   expect(f.observations).toEqual(["original"]);
   db.run("UPDATE operations SET state_json=? WHERE id=?",[state_json,id]);
   const record = f.records.get(offer("original").transfer.id)!;
-  record.owned = false;
+  record.labels = ["foreign"];
   await expect(step(job)).rejects.toThrow("Unverified transfer ownership");
-  record.owned = true;
+  record.labels = ["Podible Items"];
   record.ref = offer("remaster").transfer;
   await expect(step(job)).rejects.toThrow("Unverified transfer ownership");
   record.ref = offer("original").transfer;
@@ -1987,10 +2100,11 @@ test("retirement refuses a changed registration mode even with identical files",
   const { retireId } = await withdrawOriginal(f);
   expireGrace(f.app.db, 1);
   const record = f.records.get(offer("original").transfer.id)!;
-  record.seedOnly = true;
+  expect(record.seedOnly).toBe(true);
+  record.seedOnly = false;
   await expect(f.app.run(retireId)).rejects.toThrow("Transfer mode changed");
   expect(f.removals).toEqual([]);
-  record.seedOnly = false;
+  record.seedOnly = true;
   await f.app.run(retireId);
   expect(f.removals).toEqual(["original"]);
 });
@@ -2008,7 +2122,7 @@ test.each(["fresh","converted"] as const)("removal retry pins the instance, trac
   const remove = f.services.removeRecord;
   let sent = 0;
   f.services.removeRecord = async (_transfer,_operationId,beforeSend) => {
-    if (!beforeSend({...record,seedSeconds:f.state.seedSeconds})) return;
+    if (!beforeSend((await f.services.readRetirement(_transfer))!)) return;
     sent++;
     throw new Error("No acknowledgement");
   };
@@ -2031,6 +2145,9 @@ test.each(["fresh","converted"] as const)("removal retry pins the instance, trac
   await held();
   app.db.run("DELETE FROM lifecycle_origin_holds WHERE version_id='unresolved'");
   // Same content, mode and files are not proof of the same registration.
+  f.state.session = "session-2";
+  await held();
+  f.state.session = "session-1";
   record.registrationDigest = "c".repeat(64);
   await held();
   record.registrationDigest = registrationDigest;
@@ -2048,13 +2165,16 @@ test.each(["fresh","converted"] as const)("removal retry pins the instance, trac
   expect((await app.command("second")).jobId).toBeNull();
 });
 
-test("a replacement between observation and conditional removal is not removed",async () => {
+test.each(["instance","member","session"])("a replacement between observation and conditional removal is not removed: %s",async change => {
   using f = fixture();
   const {retireId} = await withdrawOriginal(f);
   expireGrace(f.app.db,1);
   const remove = f.services.removeRecord;
   f.services.removeRecord = async (transfer,operationId,beforeSend) => {
-    f.records.get(transfer.id)!.registrationDigest = "f".repeat(64);
+    expect(transfer.nativeId).toBe(offer("original").transfer.nativeId);
+    if (change === "instance") f.records.get("transfer:original")!.registrationDigest = "f".repeat(64);
+    if (change === "session") f.state.session = "replaced";
+    if (change === "member") f.downloads.set(transfer.nativeId,f.disc("original").path);
     await remove(transfer,operationId,beforeSend);
   };
   await f.app.step(retireId);

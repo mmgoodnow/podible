@@ -12,12 +12,11 @@ import { resume, RejectedRelease } from "@podible/engine/acquisition";
 import type { JobRow } from "../app-types";
 import type { TorrentSnapshot } from "../media/torrent-client";
 import { observeTransfers } from "@podible/engine/observation";
-import { TorrentNotFoundError } from "../media/torrent-client";
 import { matchesTorrent } from "../media/download-lifecycle";
 import { bookRecovery } from "./book-recovery";
 import { bookImportStages, type BookSource } from "./imports";
 import { assertWorkerActive, type WorkerContext } from "./context";
-import { bookDownloadClient, bookTransfer, bookGroupReader, type BookTorrentBinding } from "../media/book-torrents";
+import { bookTransfer, bookObservation, type BookTorrentBinding } from "../media/book-torrents";
 import { transferStage, transferAttachment } from "./transfer-wait";
 import { pendingBookRegistration } from "./book-registration";
 
@@ -208,25 +207,19 @@ async function downloadParts(ctx:WorkerContext,job:JobRow,pin:Attachment,wanted:
   if (inspecting) return {ready:outputs};
   const members = parts.map(({release:source},i) => {
     const {binding,ref,location} = bookTransfer(repo,source);
-    return {part:pin.parts[i]!.part,output:parts[i]!,binding,ref,location,source,client:bookDownloadClient(repo,ctx.bookTorrentClient,source.id),
+    return {part:pin.parts[i]!.part,output:parts[i]!,binding,ref,location,source,
       transfer:{...ref,id:binding.transferId}};
   });
   const first = members[0]!;
-  const batch = members.length>1 && members.every(m=>m.ref.clientId===first.ref.clientId)
-    ? bookGroupReader(first.binding,ctx.bookTorrentClient) : undefined;
   const active = () => parts.forEach(part=>part.assertWanted());
-  const resume = (i:number) => members[i]!.client.resumeDownload(members[i]!.source.info_hash,active);
   type Batch = {ready:typeof parts;park:()=>never};
   const next = await observeTransfers<typeof first,TorrentSnapshot,RejectedRelease|Batch>({
     parts:members,wait:subscribe(members.map(m=>m.transfer)),assertActive:active,
-    read:async () => batch ? batch(members.map(m=>m.ref)) : Promise.all(members.map(async m=>{
-      try { return await m.client.inspect(m.source.info_hash); }
-      catch(error) { if (error instanceof TorrentNotFoundError) return null; throw error; }
-    })),
+    ...bookObservation(repo,members.map(m=>m.binding),active,
+      (binding,row) => repo.transfers.observe(binding.registrationId,row),ctx.bookTorrentClient),
     validate(m,row) {
       if (!matchesTorrent(row,m.ref,m.location)) throw Error("Book transfer changed location");
     },
-    record(row,i) { repo.transfers.observe(members[i]!.binding.registrationId,row); },
     blocked() {
       const part = members.find(m=>repo.releaseHealth.isOfferBlocked({key:"",infoHash:m.source.info_hash}));
       if (part) return new RejectedRelease("blocked",String(part.source.id),part.source.info_hash);
@@ -235,7 +228,7 @@ async function downloadParts(ctx:WorkerContext,job:JobRow,pin:Attachment,wanted:
       const ready = complete.filter(m=>!repo.assets.findAssetByProducer(job.id,m.part)).map(m=>m.output);
       if (ready.length) return {ready,park};
     },
-    online:ctx.downloadNetworkAvailable,canReplace,resume,resumeWhenStable:resume,
+    online:ctx.downloadNetworkAvailable,canReplace,
   });
   if (next instanceof RejectedRelease || "ready" in next) return next;
   if (next.kind !== "complete")

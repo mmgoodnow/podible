@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { LostLease } from "../../src/runtime/lease";
 import { IndexerSearchError, parseIndexerRetryAfter } from "../../src/media/indexer-errors";
-import { parseTorznabSearch, TorznabSearchClient } from "../../src/library/torznab";
+import { parseTorznabSearch, TorznabSearchClient } from "../../src/media/indexer-gateway";
 import { runSearch, runSearchBatch } from "../../src/library/service";
 import { defaultSettings } from "../../src/settings";
 import { selectWithIndexerRecovery } from "../../src/worker/indexer-search";

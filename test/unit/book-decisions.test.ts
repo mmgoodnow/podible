@@ -5,7 +5,7 @@ import { agentUsagePrometheus, withAgentUsageAccounting } from "../../src/agent-
 import { initializeApplication } from "../../src/db";
 import { selectSearchCandidates } from "../../src/library/agents";
 import { decideBookRelease } from "../../src/media/decisions";
-import type { TorznabResult } from "../../src/library/torznab";
+import type { TorznabResult } from "../../src/media/indexer-gateway";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";

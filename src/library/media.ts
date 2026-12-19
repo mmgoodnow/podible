@@ -9,14 +9,13 @@ import { loadStoredManifestationTranscriptPayload } from "./chapter-analysis";
 import type { StoredTranscriptUtterance } from "./chapter-analysis";
 import { wordsToTranscriptUtterances } from "./chapter-markers";
 import { readFfprobeChapters } from "../media/probe-cache";
-import { PENDING_EDITION_SCORE } from "./asset-selection";
+import { PENDING_EDITION_SCORE } from "@podible/books/quality";
 import { configDir } from "../config";
 
 import type { BooksRepo } from "../repo";
 import type { AssetFileRow, AssetRow, BookRow, LibraryBook, ManifestationRow } from "../app-types";
 import type { AudioSegment } from "../types";
 
-export { selectPreferredAudioAsset, selectPreferredAudioManifestation } from "./asset-selection";
 
 export type PreferredManifestation = {
   book: LibraryBook;

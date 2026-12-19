@@ -1,6 +1,6 @@
 import { z } from "zod";
-import type { SeedClient, TorrentClient, TorrentReader, TorrentRef, TorrentSnapshot } from "./torrent-client";
-import type { Coverage, FileRecord, ItemFamily, ItemScope, Listing, Work } from "@podible/engine/item";
+import type { TorrentClient, TorrentRef, TorrentSnapshot } from "./torrent-client";
+import type { Coverage, ItemFamily, ItemScope, Listing, Work } from "@podible/engine/item";
 export type { Coverage, FileRecord, ItemFamily, ItemScope, Work } from "@podible/engine/item";
 
 // Only opaque identifiers cross checkpoints. Provider credentials, paths and
@@ -32,14 +32,12 @@ export function familyFor(families: readonly ItemFamily[] | undefined, key: stri
   return matches[0]!;
 }
 
-export type Registration = TorrentSnapshot & {
-  ref: Transfer; owned: boolean; seedOnly: boolean;
-  files: FileRecord[]; seedSeconds: number | null;
-  // Stable only for this exact client session and record. No raw credentials.
-  registrationDigest: string;
-  // Null if current tracker health cannot be established.
-  trackerSetDigest: string | null;
-  announcedAt: number[];
+// Retirement needs a session-fenced record and tracker evidence from the
+// same daemon read. Neither an infohash nor a normal snapshot is sufficient.
+export type RetirementObservation = {
+  snapshot: TorrentSnapshot;
+  proof: import("@podible/engine/retirement").RemovalProof | null;
+  members: readonly {index:number; path:string; size:number}[];
 };
 
 /** Read-before-write reconciliation and a stable effect key are both required:
@@ -49,8 +47,7 @@ export type ItemServices = {
   storage: {contentRoot:string; downloadRoot:string};
   metainfo(selection: Selection): Promise<Uint8Array>;
   discover(scope: ItemScope): Promise<Selection[]>;
-  client: Required<TorrentReader<Transfer,Registration>> & Omit<SeedClient<Transfer>,"inspect">
-    & Required<Pick<TorrentClient,"files"|"sealDownload">>;
+  client: TorrentClient;
   // Idempotent per (version, item): a crash can hide both the acknowledgement
   // and the external effect until the consumer's index catches up.
   publish(version: string, coverage: Coverage): Promise<void>;
@@ -62,7 +59,8 @@ export type ItemServices = {
   submitted(version: string, itemIds: readonly string[]): Promise<string[]>;
   // Only an explicit indexing delay may wait. Missing or extra IDs are a failed proof.
   verify(version: string, coverage: Coverage): Promise<string[] | "pending">;
-  // Re-read the exact record, then call beforeSend synchronously at dispatch.
-  // A false result forbids removal. Never silently retry against a new instance.
-  removeRecord(transfer: Transfer, operationId: string, beforeSend: (fresh: Registration) => boolean): Promise<void>;
+  readRetirement(ref: TorrentRef): Promise<RetirementObservation | null>;
+  // Re-read under the same session, authorize synchronously at dispatch,
+  // and remove only the numeric record, never data. No session retry.
+  removeRecord(ref: TorrentRef, operationId: string, beforeSend: (fresh: RetirementObservation) => boolean): Promise<void>;
 };

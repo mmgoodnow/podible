@@ -16,14 +16,14 @@ import { dispatchSnatchGroup, rejectedSnatch, snatchPart } from "../library/serv
 import { currentBookQualityBaseline, bookAutomaticUpgradeAllowed, pendingBookReview, finalizeBookUpgrade, validateBookRepair } from "../library/quality-state";
 import { importedBookWriters } from "../library/book-parts";
 import { reviewBookCandidate } from "../library/quality-agent";
-import type { BookQualityAssessment } from "../library/quality";
+import type { BookQualityAssessment } from "@podible/books/quality";
 import type { JobRow, MediaType } from "../app-types";
 import { assertWorkerActive, workerLog, type WorkerContext } from "./context";
 import { directedSearch, type AutoAcquireOptions } from "../media/book-search";
 import { isExecutionInterruption } from "../runtime/execution-control";
 import { selectWithIndexerRecovery } from "./indexer-search";
 import { z } from "zod";
-import type { TorznabResult } from "../library/torznab";
+import type { TorznabResult } from "../media/indexer-gateway";
 import { audioEditionLabels, audioEditionSchema, markAudioEditionNoMatch, matchesPerformance, requireAudioEditionRequest, type AudioEdition } from "../library/audio-editions";
 import { normalizeInfoHash } from "../media/torrent";
 import { releaseOfferFromResult } from "../media/release-offer";

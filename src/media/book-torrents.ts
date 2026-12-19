@@ -8,7 +8,7 @@ import { bookRegistrationSql } from "../db/lifecycle/transfer-links";
 import { dbSql, typedGet } from "../db/typed";
 import { bookReleaseRows } from "../db/lifecycle/book-attempts";
 import { initializeManagedContent } from "./library-view";
-import { resumeDownload } from "./transfer-controls";
+import { downloadObservation } from "./download-observation";
 import { observePinnedDownload, registerLibraryDownload } from "./transfer-manager";
 import type { AppSettings, MediaType } from "../app-types";
 import type { BooksRepo } from "../repo";
@@ -17,7 +17,7 @@ import { inspectDownloadMembers } from "./download-members";
 import { managedBookTransmission } from "./managed-transmission";
 import { bookContentRoot, prepareBookStorage } from "../library/book-storage";
 import { resolveDownloadFile, sealCanonicalDownload, finalizeCanonicalDownloadFile, readCanonicalDownload } from "./canonical-download";
-import { assertTorrentUseWritable, withRegistrationLock } from "./torrent-use";
+import { assertTorrentUseWritable } from "./torrent-use";
 import { TorrentRecordsRepo } from "./torrent-records";
 import { bindTransfer } from "../db/lifecycle/bindings";
 import { downloadComplete, matchesTorrent } from "./download-lifecycle";
@@ -196,7 +196,6 @@ export class BookTorrentsRepo {
 
 export interface BookDownloadClient {
   inspect(infoHash: string): Promise<TorrentSnapshot>;
-  resumeDownload(infoHash: string, assertActive: () => void): Promise<void>;
   getImportSource(infoHash: string, assertActive?: () => void): Promise<{basePath:string;selectedPaths:string[]}>;
 }
 
@@ -564,9 +563,20 @@ export function bookTransfer(repo:BookRepo, release:{info_hash:string;id:number}
   return {binding,ref:refFor(binding),location:locationFor(binding)};
 }
 
-export function bookGroupReader(binding:BookTorrentBinding, override?:TorrentClient) {
-  const client = clientFor(binding,override);
-  return client.inspectGroup?.bind(client);
+export function bookObservation(repo:BookRepo, bindings:readonly BookTorrentBinding[], active:()=>void,
+  record:(binding:BookTorrentBinding,row:TorrentSnapshot)=>void, override?:TorrentClient) {
+  return downloadObservation(bindings.map(binding => ({
+    client:clientFor(binding,override), ref:refFor(binding), location:locationFor(binding),
+    assertActive() {
+      active();
+      repo.releaseHealth.assertEligible("",binding.info_hash);
+      const current = repo.bookTorrents.get(binding.info_hash);
+      if (!current || current.registrationId !== binding.registrationId || current.root_token !== binding.root_token ||
+          current.root_path !== binding.root_path || current.client_id !== binding.client_id ||
+          current.relative_path !== binding.relative_path) throw Error("Book transfer moved before resume");
+    },
+    record:(row:TorrentSnapshot) => record(binding,row),
+  })));
 }
 
 export function bookDownloadClient(
@@ -584,23 +594,10 @@ export function bookDownloadClient(
       validateSnapshot(binding, snapshot);
       return snapshot;
     },
-    async resumeDownload(hash, assertActive) {
-      const binding = bindingFor(hash);
-            const client = clientFor(binding, override);
-      await withRegistrationLock({clientId:client.id, infoHash:hash}, async () => {
-        const current = bindingFor(hash);
-        if (!current || current.client_id !== client.id || current.root_token !== binding.root_token ||
-            current.root_path !== binding.root_path) throw new Error("Book transfer moved before resume");
-        await resumeDownload(client, { ref: refFor(current), location: locationFor(current), assertActive() {
-          assertActive();
-          repo.releaseHealth.assertEligible("", hash);
-        } });
-      });
-    },
     async getImportSource(hash, assertActive) {
       repo.releaseHealth.assertEligible("", hash);
       const binding = bindingFor(hash);
-            const client = clientFor(binding, override);
+      const client = clientFor(binding, override);
       const snapshot = await client.inspect(refFor(binding));
       validateSnapshot(binding, snapshot);
       if (!downloadComplete(snapshot))

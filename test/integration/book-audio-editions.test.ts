@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { PENDING_EDITION_SCORE } from "../../src/library/asset-selection";
+import { PENDING_EDITION_SCORE } from "@podible/books/quality";
 import { streamAudioManifestation } from "../../src/library/media";
 import { bookManualSelectionKey } from "../../src/library/quality-state";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";

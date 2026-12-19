@@ -1,3 +1,4 @@
+import { bookObservation } from "../../src/media/book-torrents";
 import { expect, spyOn, test } from "bun:test";
 import bencode from "bencode";
 import { promises as fs } from "node:fs";
@@ -122,7 +123,9 @@ test("a confirmed book defect blocks advertised and derived aliases, resume and 
     }
     await expect(f.reserve()).rejects.toThrow("confirmed defective");
     const downloads = bookDownloadClient(f.repo, f.client);
-    await expect(downloads.resumeDownload(binding.info_hash, () => {})).rejects.toThrow("confirmed defective");
+    const watch = bookObservation(f.repo,[binding],()=>{},()=>{},f.client);
+    watch.record((await watch.read())[0]!,0);
+    await expect(watch.resume(0)).rejects.toThrow("confirmed defective");
     await expect(downloads.getImportSource(binding.info_hash)).rejects.toThrow("confirmed defective");
   } finally { await f.close(); }
 });

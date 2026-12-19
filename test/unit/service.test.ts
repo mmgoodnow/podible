@@ -13,7 +13,7 @@ import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import * as importer from "../../src/library/importer";
 import { bookManualSelectionKey } from "../../src/library/quality-state";
-import { PENDING_EDITION_SCORE } from "../../src/library/asset-selection";
+import { PENDING_EDITION_SCORE } from "@podible/books/quality";
 import { runSearch, admitBookFormats } from "../../src/library/service";
 import * as service from "../../src/library/service";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";

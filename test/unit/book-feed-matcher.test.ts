@@ -5,7 +5,7 @@ import {
   createBookFeedMatcher,
   type BookFeedTarget,
 } from "../../src/library/feed-matcher";
-import type { TorznabResult } from "../../src/library/torznab";
+import type { TorznabResult } from "../../src/media/indexer-gateway";
 import { defaultSettings } from "../../src/settings";
 import { readFeedEvidence } from "../support/agent-table";
 

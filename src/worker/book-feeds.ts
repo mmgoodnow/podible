@@ -9,7 +9,7 @@ import {
   type BookFeedMatcher,
   type BookFeedTarget,
 } from "../library/feed-matcher";
-import type { TorznabResult } from "../library/torznab";
+import type { TorznabResult } from "../media/indexer-gateway";
 import type { WorkerContext } from "./context";
 import { bookDemand } from "./book-demand";
 

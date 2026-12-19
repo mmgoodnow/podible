@@ -110,6 +110,16 @@ export async function validateSeedLayout(ctx: WorkerContext, registration: Optim
   return verifySeedLayout(ctx,registration,expectedRoot,downloads);
 }
 
+export function assertSeedMembers(downloads:string, registration:Pick<OptimisticRegistration,"location"|"plan">,
+  members:readonly {index:number;path:string;size?:number}[]) {
+  const root = path.resolve(downloads,registration.location.relativePath);
+  const files = registration.plan.files;
+  if (members.length !== files.length || new Set(members.map(m=>m.index)).size !== files.length ||
+      members.some(({index,path:name,size}) => !files[index] || (size !== undefined && files[index]!.size !== size) ||
+        path.resolve(root,files[index]!.candidatePath) !== name))
+    throw Error("Reuse requires the exact active files");
+}
+
 export async function verifySeedLayout(ctx:WorkerContext, registration:Pick<OptimisticRegistration,"ref"|"location"|"planId"|"plan">,
   expectedRoot:string, downloads:string) {
   if (registration.location.rootId !== expectedRoot || path.isAbsolute(registration.location.relativePath) ||
@@ -181,6 +191,7 @@ export async function processOptimisticCrossSeeds(ctx: WorkerContext, adapters: 
             ? await (adapters.client?.(command.scope) ?? managedClient(formatJobs[command.scope.media].rootId,downloads))
             : services!.client;
           const item = "transferId" in command ? {
+            async verify() { assertSeedMembers(downloads,current,await client.files(current.ref)); },
             transfer:{...current.ref,id:command.transferId},files:ctx.repo.itemJobs.registrationFiles(command.transferId),
           } : undefined;
           await seedControls(client,ctx.repo.crossSeed,current,active,layout,() => {

@@ -14,7 +14,7 @@ import { defaultSettings } from "../../src/settings";
 import * as service from "../../src/library/service";
 import { processAcquireJob } from "../fixtures/acquisition-plans";
 import { importReleaseFromPath } from "../../src/library/importer";
-import type { TorznabResult } from "../../src/library/torznab";
+import type { TorznabResult } from "../../src/media/indexer-gateway";
 import { selectedCopies } from "../../src/media/selected-copies";
 import { releaseOfferFromResult } from "../../src/media/release-offer";
 import { MockBookTorrentClient } from "../mocks/book-torrents";

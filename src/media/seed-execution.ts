@@ -35,7 +35,7 @@ export async function executeSeed<R>(input:{
   receipt:Parameters<BooksRepo["crossSeed"]["recordOutcome"]>[0];
   reservationId?:string;
   client:SeedClient;
-  item?:{transfer:Transfer; files:FileRecord[]; checkCurrent():void};
+  item?:{transfer:Transfer; files:FileRecord[]; verify(registration:OptimisticRegistration):Promise<void>; checkCurrent():void};
   active():void;
   watching:boolean;
   validate?(intent:Intent):void;
@@ -134,8 +134,8 @@ export async function executeSeed<R>(input:{
     const candidate = reuseCandidate(bytes,advertised);
     const hash = candidate.identity.v1;
     if (!hash) throw Error("Missing v1 torrent identity");
-    const identity = input.item?.transfer ?? {clientId:client.id,nativeId:hash};
-    if (identity.clientId!==client.id || identity.nativeId!==hash) throw Error("Seed registration changed");
+    const identity = {clientId:client.id,nativeId:hash};
+    if (input.item && (input.item.transfer.clientId!==client.id || input.item.transfer.nativeId!==hash)) throw Error("Seed registration changed");
     const rejected = ineligible(hash);
     if (rejected) return input.unavailable(rejected);
     const plan = seedPlan(candidate,await input.sources(candidate),receipt.command.policy);
@@ -179,6 +179,7 @@ export async function executeSeed<R>(input:{
         saved.location.rootId !== location.rootId) throw Error("Seed registration changed");
   }
   const {ref:identity,plan} = saved;
+  const item = input.item && {...input.item,verify:() => input.item!.verify(saved)};
   if (saved.status !== "monitoring") {
     const outcome = repo.crossSeed.seedReceipt(operationId)?.outcome;
     if (outcome?.kind !== "incompatible" || outcome.planId !== saved.planId || outcome.infoHash !== identity.nativeId ||
@@ -188,7 +189,7 @@ export async function executeSeed<R>(input:{
       const layout = () => input.layout(saved);
       await layout();
       await withRegistrationLock(key(identity), () =>
-        seedControls(client,repo.crossSeed,saved,active,layout,() => blocked(plan),input.item).reconcileMismatch());
+        seedControls(client,repo.crossSeed,saved,active,layout,() => blocked(plan),item).reconcileMismatch());
       active();
       if (repo.crossSeed.optimisticRegistration(operationId)?.status !== "removed") throw Error("Seed removal is pending");
     }
@@ -196,12 +197,12 @@ export async function executeSeed<R>(input:{
   }
   const torrent = repo.reuseTorrent(identity);
   if (identity.clientId !== client.id || plan.candidate.identity.v1 !== identity.nativeId ||
-      !torrent || saved.torrentId !== torrent.id ||
+      !torrent || saved.torrentId !== torrent.id || (input.item && torrent.transfer_id !== input.item.transfer.id) ||
       repo.crossSeed.registrationOwner(identity) !== operationId || saved.planId !== plan.id)
     throw Error("Seed registration changed");
   const layout = () => input.layout(saved);
   await layout();
-  const controls = seedControls(client,repo.crossSeed,saved,active,layout,() => blocked(plan),input.item);
+  const controls = seedControls(client,repo.crossSeed,saved,active,layout,() => blocked(plan),item);
   const result = await admitSeed({...input.observation(saved,torrent.transfer_id),...controls});
   active();
   return input.finish(result,() => {

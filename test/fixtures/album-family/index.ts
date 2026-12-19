@@ -19,12 +19,14 @@ export function rank(mirror: string, scope: ItemScope, offers: readonly Listing[
   return offers.flatMap((candidate, i) => candidate.externalId === wanted ? [[i]] : []);
 }
 
-export const assess: ItemFamily["assess"] = (item, choice, evidence) => {
-  const original = item.files[0]?.id === "disc:original";
-  const remaster = evidence.phase === "release" ? choice[0]!.externalId === "remaster"
-    : evidence.files[0]?.id === "disc:remaster";
-  return { eligibility: "eligible", improvement: original && remaster ? "better" : "unknown" };
-};
+export function assessment(discId:(name:string)=>string|undefined): ItemFamily["assess"] {
+  return (item,choice,evidence) => {
+    const original = !!item.files[0] && item.files[0].id === discId("original");
+    const remaster = evidence.phase === "release" ? choice[0]!.externalId === "remaster"
+      : !!evidence.files[0] && evidence.files[0].id === discId("remaster");
+    return { eligibility: "eligible", improvement: original && remaster ? "better" : "unknown" };
+  };
+}
 
 // Both cue points are on the same continuous recording.
 export function coverage(complete: boolean, scope: ItemScope, files: readonly FileRecord[]) {

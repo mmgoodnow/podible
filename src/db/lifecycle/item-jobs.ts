@@ -25,6 +25,24 @@ export class ItemJobs {
     this.retirement = new RetirementStore(db,guard);
   }
 
+  // A returning request may find its predecessor's add before cancellation
+  // settles. A hash held by an unrelated operation is not permission to join.
+  withdrawnDownload(id:string, {transfer,release}:Selection) {
+    if (this.store.status(id) !== "cancelled") return false;
+    const latest = new AttemptStore(this.db).decisions(id).at(-1);
+    if (latest?.event !== "candidate-selected") return false;
+    const decision = JSON.parse(latest.reference);
+    return decision.transferId === transfer.id && decision.releaseId === release.id;
+  }
+
+  assertDownload(acquisitionId:string, part:Selection, location:import("../../media/torrent-client").DownloadLocation) {
+    this.assertSelection(acquisitionId,part);
+    if (!this.db.query(`SELECT 1 FROM lifecycle_transfers WHERE id=? AND registration_id IS NOT NULL
+      AND backend IS NULL AND ownership_tag IS NULL AND offer_key=? AND location_json=?`)
+      .get(part.transfer.id,part.release.id,JSON.stringify(location)))
+      throw Error("Unverified transfer ownership");
+  }
+
   family(workId: string) {
     const work = this.db.query<{ family: string },[string]>("SELECT family FROM lifecycle_works WHERE id=?").get(workId);
     if (!work) throw new Error("Unknown work");

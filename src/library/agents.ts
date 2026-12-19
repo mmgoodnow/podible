@@ -1,5 +1,6 @@
+import { preferredBookFiles } from "@podible/books/files";
 import { agreesWithAdvertisedPart, bestBookOffer, bookManifestation, clamp01, editionCandidates, plainBookName,
-  preferredBookFiles, singleBookFile, supportsFormat } from "@podible/books/selection";
+  rankSearchResults, singleBookFile, supportsFormat } from "@podible/books/selection";
 import { resolveMatchingCopies, resolveReleaseIndexes } from "@podible/engine/rules";
 import { Agent, tool } from "@openai/agents";
 import type { ModelProvider } from "@openai/agents-core";
@@ -9,8 +10,7 @@ import { TEXT_AGENT_MODEL } from "../ai-models";
 import { runBookAgent } from "./quality-agent";
 import type { ImportInspectionFile } from "./importer";
 import type { BooksRepo } from "../repo";
-import { rankSearchResults } from "./service";
-import type { TorznabResult } from "./torznab";
+import type { TorznabResult } from "../media/indexer-gateway";
 import { getOrFetchCachedTorrentBytes } from "../media/torrent-cache";
 import { normalizeInfoHash } from "../media/torrent";
 import { type inspectMetainfo, METAINFO_INSPECTION_FAILED } from "../media/metainfo";
@@ -211,7 +211,7 @@ function isRejectedCandidate(
   return true;
 }
 
-function parseSearchAgentSelections(output: SearchAgentOutput, ranked: ReturnType<typeof rankSearchResults>): SearchSelection[] {
+function parseSearchAgentSelections(output: SearchAgentOutput, ranked: ReturnType<typeof rankSearchResults<TorznabResult>>): SearchSelection[] {
   if (!Array.isArray(output.selections)) {
     throw new Error("Agent returned invalid selections");
   }
@@ -255,7 +255,7 @@ export function rejectedBookOffer(
     isRejectedCandidate(candidate, rejectedUrls, rejectedGuids, rejectedInfoHashes, knownFailedReleases);
 }
 
-function buildSearchAgentPrompt(trigger: DecisionTrigger, input: SearchSelectionInput, ranked: ReturnType<typeof rankSearchResults>): string {
+function buildSearchAgentPrompt(trigger: DecisionTrigger, input: SearchSelectionInput, ranked: ReturnType<typeof rankSearchResults<TorznabResult>>): string {
   const lines = bookContext(input.media, input.book, input.query);
   const editionPreference = input.media === "audio" && !input.audioEdition ? input.editionPreference?.trim() : "";
   if (editionPreference) {
@@ -318,7 +318,7 @@ const manualImportAgentSystemInstructions = [
 ].join(" ");
 
 function createSearchAgent(
-  ranked: ReturnType<typeof rankSearchResults>,
+  ranked: ReturnType<typeof rankSearchResults<TorznabResult>>,
   repo: BooksRepo | undefined,
   audioEdition?: AudioEdition,
 ): Agent {
@@ -501,8 +501,9 @@ export async function selectManualImportPaths(
     if (supportsFormat(file, input.mediaType)) indexed.set(index, file);
   });
   const supported = [...indexed.values()];
+  const {files,confidence,reason} = preferredBookFiles(supported, input.mediaType);
   const deterministic: ManualImportSelectionResult = {
-    ...preferredBookFiles(supported, input.mediaType), mode: "deterministic", trigger: "none", error: null,
+    selectedPaths:files.map(file => file.sourcePath),confidence,reason, mode: "deterministic", trigger: "none", error: null,
   };
   const screened = runtime.freshImportDecisions && input.book && !input.priorFailure && !input.rejectedSourcePaths?.length &&
     (!input.releaseTitle || modelEvidenceText(input.releaseTitle) === input.releaseTitle) &&

@@ -23,7 +23,6 @@ import { readFfprobeChapters } from "../media/probe-cache";
 import type { BooksRepo } from "../repo";
 import type { WorkerContext } from "../worker/context";
 import { slugify } from "../utils/strings";
-export { selectPreferredDownloadableEbookAsset } from "./asset-selection";
 import { runAgenticChapterCurationDetailed } from "./chapter-curation";
 import { assertChapterActive, rethrowChapterExecutionError, type ChapterExecutionContext } from "./chapter-execution";
 import type { ChapterCurationTiming } from "./chapter-curation";

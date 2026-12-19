@@ -4,7 +4,7 @@ import { TEXT_AGENT_MODEL } from "../ai-models";
 import { meterAgentProvider } from "../agent-usage";
 import type { AppSettings } from "../app-types";
 import { acceptCandidate } from "@podible/engine/rules";
-import { assessBookQuality, bookQualityAssessmentSchema, type BookQualityAssessment, type BookQualityEvidence } from "./quality";
+import { assessBookQuality, bookQualityAssessmentSchema, type BookQualityAssessment, type BookQualityEvidence } from "@podible/books/quality";
 
 export async function runBookAgent<T>(
   settings: AppSettings, workflow: "book-upgrade" | "book-selection" | "book-import",

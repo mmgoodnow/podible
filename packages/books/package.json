@@ -4,6 +4,7 @@
   "type": "module",
   "exports": {
     "./selection": "./selection.ts",
+    "./quality": "./quality.ts",
     "./files": "./files.ts",
     "./performance": "./performance.ts"
   },

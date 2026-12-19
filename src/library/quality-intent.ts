@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { bookQualityAssessmentSchema } from "./quality";
+import { bookQualityAssessmentSchema } from "@podible/books/quality";
 
 export const repairSchema = z.object({
   bookId: z.number().int().positive(), media: z.enum(["audio", "ebook"]),

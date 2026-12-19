@@ -1,11 +1,14 @@
 import path from "node:path";
 import { lstat } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
-import { finalizeCanonicalDownloadFile, readCanonicalDownload, resolveDownloadFile, sealCanonicalDownload } from "../media/canonical-download";
+import { finalizedCanonicalObject, finalizeCanonicalDownloadFile, inspectCanonicalDownload, readCanonicalDownload, resolveDownloadFile, sealCanonicalDownload } from "../media/canonical-download";
+import { withRegistrationLock } from "../media/torrent-use";
+import { downloadComplete } from "../media/download-lifecycle";
 import { adoptContentFile } from "../media/content-store";
 import { inspectDownloadMembers } from "../media/download-members";
-import type { ItemServices, Registration, Selection } from "../media/item-family";
-import { downloadLocation, ownedRegistration } from "../media/transfer-controls";
+import type { FileRecord, ItemServices, RetirementObservation, Selection } from "../media/item-family";
+import type { TorrentSnapshot } from "../media/torrent-client";
+import { downloadLocation, observedRegistration, sameFiles } from "../media/transfer-controls";
 import { downloadDirectory } from "../media/transfer-manager";
 import { inspectMetainfo } from "../media/metainfo";
 
@@ -90,23 +93,62 @@ export async function inspectAndAdoptMembers(input: Omit<Members,"files"> & {
   return content;
 }
 
+export async function verifyOriginalMembers({contentRoot,downloadRoot:downloads}:ItemServices["storage"],
+  {snapshot,members}:RetirementObservation, expected:FileRecord[]) {
+  const location = downloadLocation(snapshot.ref);
+  observedRegistration(snapshot,snapshot.ref,location);
+  const sourceRoot = downloadDirectory({downloadRoot:downloads,rootId:location.rootId},location);
+  const plan = await readCanonicalDownload(contentRoot,sourceRoot);
+  if (!plan?.sealed || plan.infoHash !== snapshot.ref.nativeId || plan.clientId !== snapshot.ref.clientId ||
+      members.some(member => plan.files[member.index]?.size !== member.size))
+    throw Error("Registration inventory changed");
+  await inspectDownloadMembers({contentRoot,downloads,sourceRoot,files:members,manifest:plan.files});
+  const files = plan.files.flatMap(file => file.relativePath
+    ? [{id:file.id,path:path.join(contentRoot,file.relativePath),sizeBytes:file.size}] : []);
+  if (!sameFiles(files,expected)) throw Error("Registration inventory changed");
+  for (const file of files) {
+    const proof = await finalizedCanonicalObject(contentRoot,file.path,sourceRoot);
+    if (proof?.id !== file.id || proof.sizeBytes !== file.sizeBytes) throw Error("Registration file changed");
+  }
+}
+
 export async function inspectRegisteredMembers(
   { client, storage }: Pick<ItemServices, "client" | "storage">,
-  { transfer }: Selection, row: Registration, metainfo: Uint8Array, active: () => void,
+  { transfer }: Selection, row: TorrentSnapshot, metainfo: Uint8Array, active: () => void,
 ) {
   active();
-  ownedRegistration(row, transfer, false);
+  observedRegistration(row,transfer);
   const { contentRoot, downloadRoot: downloads } = storage;
   const location = downloadLocation(transfer);
   const sourceRoot = downloadDirectory({ downloadRoot: downloads, rootId: location.rootId }, location);
   const metadata = inspectMetainfo(metainfo, transfer.nativeId);
-  const files = () => client.files(transfer);
-  await sealCanonicalDownload(contentRoot, sourceRoot, client, transfer, active);
-  const reservation = await readCanonicalDownload(contentRoot, sourceRoot);
-  if (!reservation?.sealed || reservation.infoHash !== transfer.nativeId || reservation.clientId !== client.id ||
-      reservation.files.length !== metadata.files.length || reservation.files.some((file, i) =>
-        file.path !== metadata.files[i]!.path || file.size !== metadata.files[i]!.size))
-    throw new Error("Invalid sealed download reservation");
+  const ref = {clientId:transfer.clientId,nativeId:transfer.nativeId};
+  const files = () => client.files(ref);
+  if (!row.registrationDigest || !downloadComplete(row) || row.sizeBytes !== metadata.files.reduce((sum,file) => sum + file.size,0))
+    throw Error("Unverified completed registration");
+  const reservation = await withRegistrationLock({clientId:ref.clientId,infoHash:ref.nativeId},async () => {
+    const plan = await inspectCanonicalDownload({contentRoot,sourceRoot,clientId:client.id,metadata,assertActive:active});
+    if (!plan) throw Error("Missing canonical reservation");
+    async function verify(protectedOnly:boolean) {
+      const current = await client.inspect(ref,metadata.files);
+      active();
+      observedRegistration(current,transfer);
+      if (!downloadComplete(current) || current.sizeBytes !== row.sizeBytes ||
+          current.registrationDigest !== row.registrationDigest || (protectedOnly && !current.seedOnly))
+        throw Error("Canonical registration changed during sealing");
+    }
+    // A lost stop/set reply can leave the daemon protected before the
+    // reservation is sealed. Repeat the idempotent seal, never restart writes.
+    await verify(plan.sealed || !!row.seedOnly);
+    if (!plan.sealed) {
+      await sealCanonicalDownload(contentRoot,sourceRoot,client,ref,active);
+      await verify(true);
+    }
+    const sealed = await readCanonicalDownload(contentRoot,sourceRoot);
+    if (!sealed?.sealed || JSON.stringify(sealed) !== JSON.stringify({...plan,sealed:true}))
+      throw Error("Invalid sealed download reservation");
+    return sealed;
+  });
   const identities = await inspectDownloadMembers({ contentRoot, downloads, sourceRoot,
     files: await files(), manifest: metadata.files });
   const manifest = metadata.files.map((file, i) => ({ ...file, identity: identities[i] }));
@@ -121,15 +163,8 @@ export async function inspectRegisteredMembers(
         throw new Error("Download reservation changed");
     },
   }, selected, ids, true);
-  // Registration IDs are logical file keys. Never import a path supplied by the client.
-  const bindings = new Map(row.files.map(file => [file.path, file]));
-  if (bindings.size !== row.files.length || bindings.size !== stored.length)
-    throw new Error("Registration inventory changed");
   return stored.map(({ id, relativePath, sizeBytes }, i) => {
-    const target = path.join(contentRoot, relativePath);
-    const binding = bindings.get(target);
-    if (id !== ids[selected[i]!.index] || !binding || binding.sizeBytes !== sizeBytes)
-      throw new Error("Registration file changed");
-    return Object.freeze({ id: binding.id, path: target, sizeBytes });
+    if (id !== ids[selected[i]!.index]) throw new Error("Registration file changed");
+    return Object.freeze({ id, path:path.join(contentRoot,relativePath), sizeBytes });
   });
 }

@@ -9,7 +9,7 @@ import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings, parseSettings } from "../../src/settings";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
-import type { TorznabResult } from "../../src/library/torznab";
+import type { TorznabResult } from "../../src/media/indexer-gateway";
 
 function makeMultiFileTorrentBytes(rootName: string, files: Array<{ path: string[]; length: number }>): Uint8Array {
   return bencode.encode({
