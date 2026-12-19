@@ -73,6 +73,7 @@ Check the ledger against the diff and the independent review.
 | Before | Replacement | Deletion commit |
 | --- | --- | --- |
 | Separate book transfer job, sibling recovery and ranking handoff | One acquisition keeps ordered contributions and commits each ready part | `8f9e5b07`, `dc316117` |
+| Book-specific loop that supplied a different import program per part | One arrival contract. The engine inspects each ready inventory and rejects or parks the group. | `375bfd61` |
 | Test-only timer loops, direct movie and TV adapter execution and unscoped TV checkpoint | Durable observation, worker leases and request-scoped restart | `3c892afc` |
 | Download layouts in generic settings | Immutable transfer layout persisted at reservation | `854151cc` |
 | Unlocked registration helper that resumed before a worker committed | Tests enter the production lock and explicitly start transfers when needed | `8785b270` |
@@ -232,6 +233,13 @@ job, sibling recovery queue, and ranking handoff. Historical job IDs still
 identify imported files. A reader returning after all files were committed
 can publish them without another search. Partial imports are not complete
 editions. This does not yet unify book and video selection.
+
+As of `5e315ec3`, History displays five local scenarios for each of four
+families, separately from the original 22 architecture checks. The entry
+checks only compare generator identity. The journeys run the worker across
+restarts and check actual outcomes. A blank history before that commit is
+not a failure or a pass. Neither suite proves the absence of a second
+implementation, or that any particular build is running on Cyprus.
 
 ## Production evidence required after rollout
 

@@ -31,7 +31,7 @@ export function publicationSnapshot(repo:BooksRepo, writer:number, acquisition:s
   const sources = jobs.store.versionSources(version,acquisition);
   const coverage = jobs.versionFiles(version,items);
   const files = fingerprint([version,sources.length === 1 ? sources[0]!.source : sources,coverage]);
-  const choice = repo.acquisitionParts.proof(version,"inline",sources.map(({source,fileIds}) => ({
+  const choice = repo.acquisitionParts.proof(version,sources.map(({source,fileIds}) => ({
     writer, release:source.key, transfer:source.transferId, nativeId:source.infoHash, files:fileIds,
   })));
   if (!choice) throw new Error("Publication changed: incomplete ordered choice");

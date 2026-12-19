@@ -23,10 +23,12 @@ export class AcquisitionParts extends ChoiceStore {
                 : type !== "download" && type !== "acquire") throw Error("Conflicting part writers");
       parts[position] = writer;
     }
+    if (new Set(Object.values(parts).map(part => part.writer)).size > 1)
+      throw Error("Conflicting part writers");
     return parts;
   }
 
-  protected cancelled(writer:number) {
+  private cancelled(writer:number) {
     return !!this.db.query(`SELECT 1 FROM jobs j ${executionJoin}
       WHERE j.id=? AND ${cancelledExecution(this.db)}`).get(writer);
   }
@@ -87,7 +89,7 @@ export class AcquisitionParts extends ChoiceStore {
     if (!writer) return null;
     // Only the version's own acquisition can supply a lone output. Never
     // treat a surviving member of an ordered choice as a singleton.
-    // An inline writer can have discarded an earlier multipart offer.
+    // The owner can have discarded an earlier multipart offer.
     const authorized = this.db.query(`
       SELECT 1
       FROM lifecycle_versions v JOIN jobs j ON j.id=?2
@@ -95,7 +97,8 @@ export class AcquisitionParts extends ChoiceStore {
         AND (j.acquisition_id=v.acquisition_id OR (j.type='acquire' AND j.acquisition_id=v.coordinator_id
           AND EXISTS (SELECT 1 FROM lifecycle_contributions d WHERE d.version_id=v.id AND d.job_id=j.id
             AND d.position=0 AND d.acquisition_id=v.acquisition_id AND d.acquisition_id=?3 AND d.transfer_id=?4)))
-        AND NOT EXISTS (SELECT 1 FROM lifecycle_choice_parts WHERE writer_job_id=j.id AND role<>'inline')
+        AND NOT EXISTS (SELECT 1 FROM lifecycle_choice_parts p JOIN lifecycle_choices c ON c.id=p.choice_id
+          WHERE p.writer_job_id=j.id AND c.owner_job_id IS NOT j.id)
         AND NOT EXISTS (SELECT 1 FROM lifecycle_choices WHERE version_id=v.id OR id=v.id)
     `).get(version,writer,origin.release,origin.transfer);
     return authorized ? {id:version,writer,release:origin.release,transfer:origin.transfer} : null;
@@ -125,7 +128,7 @@ export class AcquisitionParts extends ChoiceStore {
     return {id:version,local:output};
   }
 
-  proof(version:string, role:"inline"|"delegate", outputs:readonly PartOutput[]) {
+  proof(version:string, outputs:readonly PartOutput[]) {
     if (!outputs.length || outputs.some(output => this.cancelled(output.writer))) return null;
     const rows = this.db.query<{choiceId:string|null;file:string;release:string;transfer:string;nativeId:string;clientId:string},[string]>(`
       SELECT o.choice_id AS choiceId,o.file_id AS file,o.release_id AS release,o.transfer_id AS transfer,
@@ -138,7 +141,7 @@ export class AcquisitionParts extends ChoiceStore {
     const choice = row.choiceId === null ? this.singleWriter(version,outputs[0]!.writer,row) : this.get(row.choiceId);
     if (!choice || ("version" in choice && choice.version !== version)) return null;
     const origins = rows.map(({choiceId,...origin}) => origin);
-    return completeParts(choice,role,outputs,origins) ? {...choice,origins} : null;
+    return completeParts(choice,outputs,origins) ? {...choice,origins} : null;
   }
 
   assertPrefix(id:string,writer:number,parts:readonly {release:string;transfer:string}[],through:number) {

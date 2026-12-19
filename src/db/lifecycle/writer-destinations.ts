@@ -62,7 +62,9 @@ export const inlineDestination = `(j.type='acquire' AND j.acquisition_id='discov
             AND json_extract(r.plan_json,'$.sequenceInManifestation')=d.position))))
     OR EXISTS (SELECT 1 FROM lifecycle_choices c JOIN lifecycle_choice_parts slot ON slot.choice_id=c.id
       WHERE c.owner_job_id=j.id AND c.version_id=d.version_id AND slot.position=d.position
-        AND slot.writer_job_id=j.id AND slot.role='inline' AND slot.transfer_id=t.id
+        AND slot.writer_job_id=j.id AND slot.transfer_id=t.id
+        AND NOT EXISTS (SELECT 1 FROM lifecycle_choice_parts sibling
+          WHERE sibling.choice_id=c.id AND sibling.writer_job_id<>j.id)
         AND slot.offer=${contributionOffer} AND slot.release_id=d.acquisition_id)))`;
 
 export const selfRequest = `j.type='acquire' AND d.purpose='selection'

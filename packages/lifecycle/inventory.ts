@@ -13,16 +13,17 @@ export const consumerManifest = `(SELECT json_group_array(x.acquisition_id ORDER
 // existence of a job. Unassigned slots are valid only during registration.
 export const choiceSlots = `
   SELECT p.choice_id,p.position,p.offer,p.writer_job_id AS writer,p.release_id AS release,
-    p.transfer_id AS transfer,p.role,j.acquisition_id,d.id AS contribution,
-    (p.release_id IS NULL OR x.release_id IS NOT NULL) AS valid
-  FROM lifecycle_choice_parts p LEFT JOIN jobs j ON j.id=p.writer_job_id
-  LEFT JOIN lifecycle_choices c ON c.id=p.choice_id AND c.owner_job_id=j.id AND p.role='inline'
+    p.transfer_id AS transfer,j.acquisition_id,d.id AS contribution,
+    CASE WHEN p.writer_job_id IS NULL THEN p.release_id IS NULL AND p.transfer_id IS NULL
+      ELSE j.id IS NOT NULL AND x.release_id IS NOT NULL END AS valid
+  FROM lifecycle_choice_parts p JOIN lifecycle_choices c ON c.id=p.choice_id
+  LEFT JOIN jobs j ON j.id=p.writer_job_id AND j.id=c.owner_job_id
   LEFT JOIN lifecycle_contributions d ON d.job_id=j.id AND d.position=p.position
     AND d.version_id=c.version_id AND d.transfer_id=p.transfer_id AND d.acquisition_id=p.release_id
   LEFT JOIN lifecycle_source_pairs x ON x.acquisition_id=coalesce(d.acquisition_id,j.acquisition_id)
     AND x.release_id=p.release_id AND x.transfer_id=p.transfer_id
-    AND (p.role<>'inline' OR p.offer=CASE WHEN d.id IS NULL THEN p.release_id
-      ELSE ${contributionOffer} END)`;
+    AND p.offer=CASE WHEN d.id IS NULL THEN p.release_id
+      ELSE ${contributionOffer} END`;
 
 // One writer reserves the union. Each additional contributor reserves
 // exactly the items served by its own files, not the entire edition.
@@ -43,22 +44,15 @@ const completeChoice = `
   (SELECT count(*) FROM lifecycle_choice_parts WHERE choice_id=c.id)=c.parts
   AND c.parts=(
     SELECT count(DISTINCT p.position) FROM (${choiceSlots}) p
-    JOIN lifecycle_choice_parts first ON first.choice_id=p.choice_id AND first.position=0 AND first.role=p.role
     JOIN lifecycle_version_transfers o ON o.version_id=v.id AND o.transfer_id=p.transfer
     JOIN lifecycle_version_releases r ON r.version_id=v.id AND r.acquisition_id=o.acquisition_id AND r.part=o.part
-    WHERE p.choice_id=c.id AND p.position<c.parts AND p.valid AND p.offer<>'' AND p.release=r.release_id
+    WHERE p.choice_id=c.id AND p.position BETWEEN 0 AND c.parts-1 AND p.valid AND p.offer<>'' AND p.release=r.release_id
       AND CASE
-        WHEN p.role='inline' AND p.contribution IS NOT NULL THEN p.writer=c.owner_job_id
-          AND p.acquisition_id=v.coordinator_id AND p.release=o.acquisition_id
-        WHEN p.role='inline' THEN p.writer=c.owner_job_id AND p.offer=p.release
-          AND p.acquisition_id=v.acquisition_id
+        WHEN p.contribution IS NOT NULL THEN p.acquisition_id=v.coordinator_id AND p.release=o.acquisition_id
+        ELSE p.offer=p.release AND p.acquisition_id=v.acquisition_id
           AND CASE WHEN o.acquisition_id=v.acquisition_id THEN p.position=o.part
             ELSE p.position>0 AND o.part=0 END
           AND EXISTS (SELECT 1 FROM reserved WHERE version_id=v.id AND acquisition_id=o.acquisition_id)
-        WHEN p.role='delegate' THEN p.writer IS NOT c.owner_job_id AND p.acquisition_id=o.acquisition_id
-          AND EXISTS (SELECT 1 FROM lifecycle_contributions d WHERE d.job_id=p.writer
-            AND d.version_id=v.id AND d.position=p.position
-            AND d.acquisition_id=o.acquisition_id AND d.transfer_id=p.transfer)
       END
   )`;
 
@@ -108,7 +102,7 @@ export const provenOrigins = `
 // Keep the item sequence and the transfer position distinct. One pack
 // can supply many items and one item can draw files from several parts.
 export const provenFiles = `
-  SELECT o.*,f.item_id,f.file_id,f.sequence,p.position,p.role
+  SELECT o.*,f.item_id,f.file_id,f.sequence,p.position
   FROM (${provenOrigins}) o
   JOIN lifecycle_file_sources s USING(version_id,acquisition_id,part)
   JOIN lifecycle_version_files f USING(version_id,item_id,file_id)

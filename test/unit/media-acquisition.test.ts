@@ -2,30 +2,46 @@ import { expect, test } from "bun:test";
 import { acceptCandidate, admitItem, candidateRejection, fileClaims, resolveReleaseIndexes } from "@podible/engine/rules";
 import { bookDemand } from "../../src/worker/book-demand";
 import { rankedGroups } from "@podible/engine/choices";
-import { assignPart, readPartSnapshot, resumeParts, submitParts } from "@podible/engine/parts";
+import { assignPart, completeParts, ownsPart, readPartSnapshot, resumeParts, submitParts } from "@podible/engine/parts";
 
-test.each(["inline","delegate"] as const)("a %s group cannot resume a gap or substitute another transfer", role => {
-  const inline = role === "inline";
-  const writer = {id:inline ? 1 : 2,state:"live" as const,outstanding:true};
-  const first = {writer:writer.id,offer:"one",release:"one",transfer:"A",role};
-  const empty = {writer:null,offer:"two",release:null,transfer:null,role:null};
+test("a group cannot resume a gap or substitute another transfer", () => {
+  const writer = {id:1,state:"live" as const,outstanding:true};
+  const first = {writer:writer.id,offer:"one",release:"one",transfer:"A"};
+  const empty = {writer:null,offer:"two",release:null,transfer:null};
   const choice = {owner:1,slots:[first,empty]};
   const observed = {offer:"one",source:{writer,release:"one",transfer:"A"}};
   const tail = {offer:"two"};
   const proof = [observed,tail];
-  const authority = inline ? {writer:1,through:0} as const : {releasedOwner:1} as const;
+  const authority = {writer:1,through:0};
   expect(resumeParts(choice,proof,authority)?.writers).toEqual([writer]);
-  expect(resumeParts(choice,proof,inline ? {writer:1,through:1} : {releasedOwner:3})).toBeUndefined();
-  expect(resumeParts(choice,proof,inline ? {writer:3,through:0} : {releasedOwner:null})).toBeUndefined();
+  expect(resumeParts(choice,proof,{writer:1,through:1})).toBeUndefined();
+  expect(resumeParts(choice,proof,{writer:3,through:0})).toBeUndefined();
   expect(resumeParts(choice,[{...observed,source:{...observed.source,transfer:"B"}},tail],authority)).toBeUndefined();
   expect(resumeParts({owner:1,slots:[empty,first]},[tail,observed],authority)).toBeUndefined();
-  const sibling = {...writer,id:inline ? writer.id : 3};
-  const second = {...first,offer:"two",release:"two",writer:sibling.id,transfer:"B"};
-  const full = [observed,{offer:"two",source:{writer:sibling,release:"two",transfer:"B"}}];
-  const resume = inline ? {writer:1,through:1} as const : {releasedOwner:null} as const;
-  expect(resumeParts({owner:1,slots:[first,second]},full,resume)?.assigned).toBe(2);
+  const second = {...first,offer:"two",release:"two",transfer:"B"};
+  const full = [observed,{offer:"two",source:{writer,release:"two",transfer:"B"}}];
+  const resume = {writer:1,through:1};
+  const complete = {owner:1,slots:[first,second]};
+  expect(resumeParts(complete,full,resume)?.assigned).toBe(2);
+  const mixed = {owner:1,slots:[first,{...second,writer:2}]};
+  expect(resumeParts(mixed,[observed,{offer:"two",source:{writer:{...writer,id:2},release:"two",transfer:"B"}}],resume)).toBeUndefined();
+  expect(ownsPart(complete,0,first)).toBe(true);
+  expect(ownsPart(complete,0,{...first,transfer:"B"})).toBe(false);
+  expect(ownsPart(mixed,0,first)).toBe(false);
   expect(resumeParts({owner:1,slots:[first,{...second,transfer:"A"}]},
-    [observed,{offer:"two",source:{writer:sibling,release:"two",transfer:"A"}}],resume)).toBeUndefined();
+    [observed,{offer:"two",source:{writer,release:"two",transfer:"A"}}],resume)).toBeUndefined();
+});
+
+test("publication rejects mixed writers and swapped transfers even with matching file origins", () => {
+  const slots = ["a","b"].map(offer => ({offer,writer:1,release:offer,transfer:"transfer:"+offer}));
+  const outputs = slots.map(slot => ({...slot,nativeId:slot.offer,files:[slot.offer]}));
+  const origins = outputs.map(output => ({...output,file:output.offer,clientId:"client"}));
+  const choice = {owner:1,slots};
+  expect(completeParts(choice,outputs,origins)).toBe(true);
+  const mixed = [outputs[0]!,{...outputs[1]!,writer:2}];
+  expect(completeParts({owner:1,slots:mixed},mixed,origins)).toBe(false);
+  const swapped = outputs.map((output,i) => ({...output,transfer:slots[1-i]!.transfer}));
+  expect(completeParts(choice,swapped,origins.map((origin,i) => ({...origin,transfer:swapped[i]!.transfer})))).toBe(false);
 });
 
 test("a group spends one position and a duplicate cannot shrink it into a partial choice", () => {
@@ -50,34 +66,30 @@ test("an interrupted choice must settle the pinned part before submitting more",
   expect(submitted).toEqual(["uncertain"]);
 });
 
-test.each(["inline","delegate"] as const)("%s assignment only advances one slot of the same choice", role => {
-  const inline = role === "inline";
-  const empty = {owner:1,slots:["a","b"].map(offer => ({offer,writer:null,role:null,release:null,transfer:null}))};
-  const first = {writer:inline ? 1 : 2,offer:"a",release:"a",transfer:"first"};
-  const last = {writer:inline ? 1 : 3,offer:"b",release:"b",transfer:"second"};
+test("only the owner can advance one slot of the same choice", () => {
+  const empty = {owner:1,slots:["a","b"].map(offer => ({offer,writer:null,release:null,transfer:null}))};
+  const first = {writer:1,offer:"a",release:"a",transfer:"first"};
+  const last = {writer:1,offer:"b",release:"b",transfer:"second"};
   expect(assignPart(empty,1,last)).toBeUndefined();
   const start = assignPart(empty,0,first)!;
-  expect(start).toMatchObject({role,action:"assign"});
+  expect(start).toEqual({action:"assign",choice:{owner:1,slots:[first,empty.slots[1]]}});
   expect(assignPart(start.choice,0,first)?.action).toBe("keep");
   expect(assignPart(start.choice,0,{...first,transfer:"other"})).toBeUndefined();
-  expect(assignPart(start.choice,1,{...last,writer:inline ? 2 : 1})).toBeUndefined();
+  expect(assignPart(start.choice,1,{...last,writer:2})).toBeUndefined();
   expect(assignPart(start.choice,1,{...last,transfer:first.transfer})).toBeUndefined();
   expect(assignPart(start.choice,1,last)?.action).toBe("assign");
-  if (!inline) {
-    expect(assignPart(start.choice,1,{...last,writer:first.writer})).toBeUndefined();
-    expect(assignPart(start.choice,0,{...first,writer:4})?.action).toBe("replace");
-  }
+  expect(assignPart(empty,0,{...first,writer:2})).toBeUndefined();
+  expect(assignPart(start.choice,0,{...first,writer:4})).toBeUndefined();
 });
 
-test.each(["inline","delegate"] as const)("%s dispatch cannot acknowledge a replaced prefix", async role => {
-  const inline = role === "inline";
-  const slots = ["a","b"].map((offer,i) => ({
-    writer:inline ? 1 : i+2,offer,release:offer,transfer:"transfer:"+offer,role,
+test("dispatch cannot acknowledge a changed prefix", async () => {
+  const slots = ["a","b"].map(offer => ({
+    writer:1,offer,release:offer,transfer:"transfer:"+offer,
   }));
   const read = () => ({owner:1,slots:slots.map(slot => ({...slot}))});
   const receipt = {...slots[1]!};
   await expect(submitParts({
-    parts:["a","b"],start:1,reservation:{role,read,receipt:() => receipt},
+    parts:["a","b"],start:1,reservation:{read,receipt:() => receipt},
     async submit() {
       // Another internally consistent reservation is not this writer's prefix.
       slots[0]!.transfer = "transfer:other";
@@ -87,15 +99,15 @@ test.each(["inline","delegate"] as const)("%s dispatch cannot acknowledge a repl
   })).rejects.toThrow("Ordered choice changed");
 });
 
-test.each(["missing","wrong writer","wrong release","wrong transfer"])("a delegated dispatch stops at a %s acknowledgement", async failure => {
-  const first = {writer:2,offer:"a",release:"A",transfer:"first",role:"delegate" as const};
-  const slots = ["a","b"].map(offer => ({offer,writer:null,role:null,release:null,transfer:null}));
+test.each(["missing","wrong writer","wrong release","wrong transfer"])("dispatch stops at a %s acknowledgement", async failure => {
+  const first = {writer:1,offer:"a",release:"A",transfer:"first"};
+  const slots = ["a","b"].map(offer => ({offer,writer:null,release:null,transfer:null}));
   let sent = 0;
   const read = () => ({owner:1,slots:sent && failure !== "missing" ? [first,slots[1]!] : slots});
-  const receipt = () => ({writer:failure === "wrong writer" ? 3 : 2,release:failure === "wrong release" ? "B" : "A",
+  const receipt = () => ({writer:failure === "wrong writer" ? 3 : 1,release:failure === "wrong release" ? "B" : "A",
     transfer:failure === "wrong transfer" ? "other" : "first"});
   await expect(submitParts({
-    parts:["a","b"],reservation:{role:"delegate",read,receipt},
+    parts:["a","b"],reservation:{read,receipt},
     async submit() { sent++; return true; },
     rejected:() => false,
   })).rejects.toThrow("Ordered choice changed");

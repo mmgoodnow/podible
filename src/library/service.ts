@@ -421,7 +421,7 @@ async function runSnatch(
     }
     if (runtime.choiceId) {
       const choice = choices.get(runtime.choiceId);
-      if (!choice || !assigned || !source || !ownsPart(choice,"inline",partIndex,{
+      if (!choice || !assigned || !source || !ownsPart(choice,partIndex,{
         writer:jobId,release:"book:"+existing.id,offer:offer.key,transfer:source.transfer,
       })) {
         if (!runtime.automatic) throw new Error("This release already belongs to a different edition");
@@ -502,7 +502,7 @@ async function runSnatch(
     // A shared transfer is inspected, not added. Save its exact bytes
     // with the assignment so a retry never refetches a mutable listing.
     if (!journaled) registration.pin(selectionIndex,offer,binding,torrentBytes);
-    const {transfer} = choices.delegatedReceipt(null,"book:"+release.id,derivedHash);
+    const {transfer} = choices.transferReceipt("book:"+release.id,derivedHash);
     choices.assignSource({id:"book:"+manifestationId,writer,position:selectionIndex,
       offer:offer.key,releaseId:release.id,transfer},destination);
     const job = repo.getJob(writer);
@@ -564,7 +564,7 @@ function submittedPrefix(repo:BooksRepo, request:SnatchGroupRequest, runtime:Sna
         (pinned && inspectMetainfo(pinned).infoHash !== release.info_hash))
       throw new Error("Submitted book part changed ownership");
     repo.releaseHealth.assertEligible(offer,release.info_hash);
-    const receipt = choices.delegatedReceipt(null,"book:"+release.id,release.info_hash);
+    const receipt = choices.transferReceipt("book:"+release.id,release.info_hash);
     if (receipt.transfer !== source.transfer) throw new Error("Submitted book part changed transfer");
     results.push({release,jobId:writer,idempotent:true});
     return {offer,source:{...receipt,writer:{id:writer,state:"live" as const,outstanding:true}}};
@@ -579,7 +579,7 @@ function returningEdition(repo: BooksRepo, request: SnatchGroupRequest, runtime:
   const choices = repo.acquisitionParts;
   const offers = selectedOffers(runtime);
   const choice = choices.match(mediaType+":"+bookId,offers);
-  if (!choice?.owner || choice.owner === runtime.registration.previousJobId || choice.slots[0]?.role !== "inline") return;
+  if (!choice?.owner || choice.owner === runtime.registration.previousJobId || choice.slots[0]?.writer !== choice.owner) return;
   const job = repo.getJob(choice.owner);
   if (!job || job.type !== bookJobs.acquire || job.book_id !== bookId) return;
   if (!runtime.automatic && !runtime.requiresDemand &&
@@ -737,9 +737,9 @@ export async function dispatchSnatchGroup(
       parts: request.parts, start,
       before: () => runtime.assertWanted?.(),
       reservation: choiceId ? {
-        role:"inline", read:() => choices.get(choiceId),
+        read:() => choices.get(choiceId),
         receipt:(_part,result) => ({
-          ...choices.delegatedReceipt(null,"book:"+result.release.id,result.release.info_hash),
+          ...choices.transferReceipt("book:"+result.release.id,result.release.info_hash),
           writer:result.jobId,
         }),
       } : undefined,

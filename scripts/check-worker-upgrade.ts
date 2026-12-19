@@ -33,6 +33,8 @@ async function checkMixedLibrary() {
   await $`git archive ${commit} src packages test/fixtures package.json bun.lock tsconfig.json | tar -x -C ${video}`;
   await $`bun install --frozen-lockfile --ignore-scripts`.cwd(video);
   const backup = path.join(video,"original.sqlite");
+  const live = path.join(video,"live.sqlite");
+  const blocked = path.join(video,"blocked.sqlite");
   const candidate = path.join(video,"candidate.sqlite");
   const oldWorker = `
     import { openDatabase } from "./src/db";
@@ -41,7 +43,8 @@ async function checkMixedLibrary() {
     import { strict as assert } from "node:assert";
     using db = openDatabase(process.env.FIXTURE);
     const repo = new BooksRepo(db);
-    if (process.env.CREATE === "yes") {
+    const phase = process.env.PHASE;
+    if (phase === "create") {
       repo.ensureSettings();
       const user = repo.identity.upsertUser({ provider:"local",providerUserId:"fixture",username:"fixture",isAdmin:true });
       const book = repo.catalog.createBook({title:"Fixture",author:"Example"});
@@ -71,7 +74,9 @@ async function checkMixedLibrary() {
         numbering:[{scheme:"tvdb:aired",season:1,episode:n,absolute:n}] }));
       const tv = repo.tv.request(user.id,{ key:"tvdb:42",tvdbId:42,tmdbId:null,title:"Fixture",year:2020,
         aliases:[],anime:false,relations:[],episodes },policy,episodes.map(e => e.key));
-      const enqueue = type => acquisitionId => repo.createJob({ type,payload:{acquisitionId} }).id;
+      // Only the child download should be due during the old dispatcher's turn.
+      const nextRunAt = new Date(Date.now()+3600000).toISOString();
+      const enqueue = type => acquisitionId => repo.createJob({ type,payload:{acquisitionId},nextRunAt }).id;
       const film = repo.movies.startAcquisition(movie.targetId,"initial",enqueue("movie_acquire")).acquisition;
       const pack = repo.tv.startAcquisition(tv.targetId,"initial",enqueue("tv_acquire"),tv.requestId).acquisition;
       const file = id => ({id,relativePath:id+".mkv",sizeBytes:100,probe:{}});
@@ -98,7 +103,27 @@ async function checkMixedLibrary() {
     assert.equal(repo.tv.target(1).revision,1);
     assert.equal(repo.movies.target(1).active_version_id,1);
     assert.equal(repo.tv.activeEpisodes(1).length,2);
-    assert.equal(repo.acquisitionParts.requireDestination(repo.listReleaseDownloadJobs(2)[0]).manifestationId,2);
+    const writer = repo.listReleaseDownloadJobs(2)[0];
+    assert.equal(repo.acquisitionParts.requireDestination(writer).manifestationId,2);
+    if (phase === "create") {
+      assert.equal(writer.status,"queued");
+    } else {
+      if (phase === "finish") {
+        // Resume after the import committed but before the worker acknowledged it.
+        repo.bookReleases.setStatus(2,"downloaded");
+        const path = process.cwd()+"/book.epub";
+        await Bun.write(path,"fixture book");
+        repo.assets.addAsset({bookId:1,manifestationId:2,sequenceInManifestation:0,kind:"single",
+          sourceReleaseId:2,producerJobId:writer.id,mime:"application/epub+zip",totalSize:12,
+          files:[{path,size:12,start:0,end:11,durationMs:0}]});
+        const {operationDispatcher} = await import("./src/worker/operation-dispatcher");
+        const dispatch = operationDispatcher({repo,getSettings:() => ({...repo.getSettings(),libraryRoot:process.cwd()+"/library"})});
+        assert.equal(await dispatch(),true);
+      }
+      assert.equal(repo.getJob(writer.id).status,"succeeded");
+      assert.equal(repo.bookReleases.get(2).status,"imported");
+      assert.equal(repo.assets.producerForAsset(2),writer.id);
+    }
     assert.equal(repo.bookReleases.get(1).status,"imported");
     for (const family of ["movie","tv"]) {
       const store = family === "movie" ? repo.movies : repo.tv;
@@ -107,15 +132,23 @@ async function checkMixedLibrary() {
     }
     assert.deepEqual(db.query("PRAGMA foreign_key_check").all(),[]);
     assert.deepEqual(db.query("PRAGMA integrity_check").values(),[["ok"]]);
-    if (process.env.CREATE==="yes") db.run("VACUUM INTO ?",[process.env.BACKUP]);
+    if (phase !== "restore") db.run("VACUUM INTO ?",[process.env.BACKUP]);
   `;
-  await $`CREATE=yes BACKUP=${backup} FIXTURE=${path.join(video,"live.sqlite")} bun -e ${oldWorker}`.cwd(video);
+  await $`PHASE=create BACKUP=${blocked} FIXTURE=${live} bun -e ${oldWorker}`.cwd(video);
+  {
+    using db = openDatabase(blocked);
+    assert.deepEqual(db.query("SELECT version_id,item_id,purpose,status FROM lifecycle_publication_reviews").values(),
+      [["book:2","ebook:1","upgrade","staged"]]);
+    assert.throws(() => new BooksRepo(db), /Unconverted jobs or commands prevent SQLite worker startup/);
+  }
+  await $`PHASE=finish BACKUP=${backup} FIXTURE=${live} bun -e ${oldWorker}`.cwd(video);
   await copyFile(backup,candidate);
   {
     using original = new Database(backup,{readonly:true});
     using db = openDatabase(candidate);
     // This backup predates managed layouts. Never authorize creating one on upgrade.
     const projections = new Map([
+      ["lifecycle_choice_parts","SELECT choice_id,position,offer,writer_job_id,release_id,transfer_id FROM lifecycle_choice_parts"],
       ["movie_attempt_keys","SELECT id,target_id FROM movie_attempt_keys"],
       ["tv_attempt_keys","SELECT id,target_id,request_id FROM tv_attempt_keys"],
       ["lifecycle_acquisitions",`SELECT a.*,coalesce(m.decision_json,t.decision_json)
@@ -128,6 +161,7 @@ async function checkMixedLibrary() {
       ["book_torrent_owners","SELECT 'torrent:'||torrent_id,'book:'||book_id,created_at FROM book_torrent_owners"],
     ]);
     const destinations = new Map([
+      ["lifecycle_choice_recovery","SELECT name FROM sqlite_schema WHERE name='lifecycle_choice_recovery'"],
       ["assets",`SELECT id,book_id,kind,mime,total_size,duration_ms,source_release_id,import_note,
         manifestation_id,sequence_in_manifestation,created_at,updated_at,import_key FROM assets`],
       ["book_import_outputs",`SELECT c.job_id,a.id FROM assets a JOIN lifecycle_contributions c ON c.id=a.contribution_id`],
@@ -154,9 +188,9 @@ async function checkMixedLibrary() {
       const expected = rows(original,projections.get(table) ?? sql);
       assert.deepEqual(rows(db,destinations.get(table) ?? sql).sort(),expected.sort(),table);
     }
-    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[50]]);
+    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[51]]);
     assert.deepEqual(db.query("SELECT version_id,item_id,purpose,status FROM lifecycle_publication_reviews").values(),
-      [["book:2","ebook:1","upgrade","staged"]]);
+      [["book:2","ebook:1","upgrade","active"]]);
     assert.deepEqual(db.query("SELECT key FROM app_state WHERE key GLOB 'book-quality-upgrade:*' OR key GLOB 'book-quality-repair:*'").all(),[]);
     assert.deepEqual(db.query("SELECT issued FROM lifecycle_transfer_sequence").values(),
       original.query("SELECT seq FROM sqlite_sequence WHERE name='torrent_keys'").values());
@@ -176,9 +210,14 @@ async function checkMixedLibrary() {
     assert.equal(repo.assets.producerForAsset(1),null);
     assert.deepEqual(db.query("SELECT 1 FROM lifecycle_versions WHERE coordinator_id IS NOT NULL").all(),[]);
     const writer = repo.listReleaseDownloadJobs(2)[0]!;
-    assert.equal(writer.status,"queued");
+    assert.equal(writer.status,"succeeded");
+    assert.equal(repo.bookReleases.get(2)?.status,"imported");
+    assert.equal(repo.assets.producerForAsset(2),writer.id);
     db.run("UPDATE jobs SET payload_json=NULL WHERE id=?",[writer.id]);
-    const grant = repo.acquisitionParts!.requireDestination(repo.getJob(writer.id)!);
+    const historical = repo.getJob(writer.id)!;
+    assert.throws(() => repo.acquisitionParts.requireDestination(historical), /Not an active writer type/);
+    const grant = repo.acquisitionParts.destination(historical);
+    assert.ok(grant);
     assert.deepEqual([grant.manifestationId,grant.sequenceInManifestation,grant.infoHash],[2,0,"e".repeat(40)]);
     const file = repo.assets.getAssetFiles(1)[0]!;
     assert.deepEqual([file.path,file.identity_path,file.size],["book.mp3","original.mp3",12]);
@@ -188,7 +227,12 @@ async function checkMixedLibrary() {
     assert.deepEqual(repo.tv.version(1)?.files[0]?.episodeIds,[1,2]);
     for (const [family,store] of [["movie",repo.movies],["tv",repo.tv]] as const) {
       assert.equal(store.publicationAcquisitionId(1),undefined);
-      assert.equal(repo.getJob(store.acquisition(1)!.job_id!)?.type,family + "_acquire");
+      const job = repo.getJob(store.acquisition(1)!.job_id!)!;
+      assert.equal(job.type,family + "_acquire");
+      assert.equal(job.status,"queued");
+      const operation = repo.operations.get(repo.getJobExecution(job.id)!.run_id!)!;
+      assert.equal(operation.status,"ready");
+      assert.equal(operation.due_ms,Date.parse(job.next_run_at!));
     }
     assert.deepEqual(repo.movies.publishedItems(repo.movies.acquisition(1)!).map(m => m.itemId),["movie:1"]);
     assert.deepEqual(repo.tv.publishedItems(repo.tv.acquisition(1)!).map(m => m.itemId),["tv:1:1","tv:1:2"]);
@@ -201,7 +245,7 @@ async function checkMixedLibrary() {
   }
   const restored = path.join(video,"restored.sqlite");
   await copyFile(backup,restored);
-  await $`CREATE=no FIXTURE=${restored} bun -e ${oldWorker}`.cwd(video);
+  await $`PHASE=restore FIXTURE=${restored} bun -e ${oldWorker}`.cwd(video);
   console.log("Revision 38 mixed library upgrade and previous-worker restore passed");
 }
 await checkMixedLibrary();

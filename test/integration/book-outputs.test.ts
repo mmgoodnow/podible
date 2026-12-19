@@ -129,8 +129,10 @@ test("book outputs: import commits once with its asset and files", () => {
 
 test("inline downloads follow slot custody, not the original registration offer", async () => {
   using f = threeVolumes();
-  await f.start();
-  expect(f.db.query("SELECT position FROM lifecycle_choice_parts WHERE role='inline'").all()).toHaveLength(3);
+  const writer = await f.start();
+  expect(f.db.query(`SELECT p.position,c.owner_job_id,p.writer_job_id FROM lifecycle_choice_parts p
+    JOIN lifecycle_choices c ON c.id=p.choice_id ORDER BY p.position`).values())
+    .toEqual([0,1,2].map(position=>[position,writer,writer]));
   const slots = f.db.query<{offer:string;release_id:string;transfer_id:string},[]>(
     "SELECT offer,release_id,transfer_id FROM lifecycle_choice_parts").all();
   f.repo.transaction(()=>{
@@ -146,7 +148,8 @@ test("inline downloads follow slot custody, not the original registration offer"
   f.db.run("UPDATE lifecycle_transfers SET offer_key=CASE WHEN native_id=? THEN '' ELSE 'prior-offer' END",[f.hashes[0]!]);
   const rows = f.repo.listDownloads();
   expect(rows.filter(row => row.current)).toHaveLength(3);
-  f.db.run("UPDATE lifecycle_choice_parts SET role='replaced' WHERE position=0");
+  const other = f.repo.createJob({type:"import",bookId:f.book.id,releaseId:rows[0]!.release_id!});
+  expect(f.db.run("UPDATE lifecycle_choice_parts SET writer_job_id=? WHERE position=0",[other.id]).changes).toBe(1);
   expect(f.repo.getDownload(undefined,rows[0]!.contribution_id)?.current).toBe(false);
 });
 

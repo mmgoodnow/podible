@@ -133,7 +133,7 @@ async function interruptedAdd(outcome: string) {
         const slots = choice().slots;
         for (const [i,offer] of offers.slice(0,count).entries()) {
           const id = release(offer.infoHash).id;
-          expect(slots[i]).toMatchObject({role:"inline",writer:parent,release:"book:"+id});
+          expect(slots[i]).toMatchObject({writer:parent,release:"book:"+id});
           expect(source(offer.infoHash)).toMatchObject({releaseId:id,part:i,sequenceInManifestation:i});
           expect(repo.listReleaseDownloadJobs(id).map(job=>job.id)).toEqual([parent]);
         }
@@ -169,13 +169,13 @@ async function interruptedAdd(outcome: string) {
         if (outcome === "prefix replaced before acknowledgement") {
           onLog = message => {
             if (message.includes(" part=2 manifestation=")) {
-              expect(db.run("UPDATE lifecycle_choice_parts SET role='replaced' WHERE position=0").changes).toBe(1);
+              expect(db.run("UPDATE lifecycle_choice_parts SET writer_job_id=NULL WHERE position=0").changes).toBe(1);
               onLog = () => {};
             }
           };
         } else db.exec(`CREATE TEMP TRIGGER lose_first_writer AFTER UPDATE OF writer_job_id ON lifecycle_choice_parts
           WHEN new.position=2 BEGIN
-            UPDATE lifecycle_choice_parts SET role='replaced' WHERE choice_id=new.choice_id AND position=0;
+            UPDATE lifecycle_choice_parts SET writer_job_id=NULL WHERE choice_id=new.choice_id AND position=0;
           END`);
         await expect(retryParent()).rejects.toThrow("Incomplete ordered choice ownership");
         expect(repo.getJobStatus(parent)).toBe("queued");
@@ -184,7 +184,7 @@ async function interruptedAdd(outcome: string) {
         reopen();
         // Once ownership is restored the worker can acknowledge the same
         // three contributions without another search or client submission.
-        expect(db.run("UPDATE lifecycle_choice_parts SET role='inline' WHERE role='replaced'").changes).toBe(1);
+        expect(db.run("UPDATE lifecycle_choice_parts SET writer_job_id=? WHERE position=0 AND writer_job_id IS NULL",[parent]).changes).toBe(1);
         await retryParent();
         expect(repo.operations.get(run(parent))).toMatchObject({status:"waiting",stage:"observe-transfer"});
         expect(submissions).toEqual([first,second,offers[2]!.infoHash]);
@@ -201,7 +201,7 @@ async function interruptedAdd(outcome: string) {
             const inspect = client.inspect.bind(client);
             client.inspect = async ref => {
               if (ref.nativeId === second)
-                expect(db.run("UPDATE lifecycle_choice_parts SET role='replaced' WHERE position=0").changes).toBe(1);
+                expect(db.run("UPDATE lifecycle_choice_parts SET writer_job_id=NULL WHERE position=0").changes).toBe(1);
               return inspect(ref);
             };
           }
@@ -278,7 +278,7 @@ async function interruptedAdd(outcome: string) {
         expect(repo.operations.signalTransfers("torrent:" + first)).toBe(1);
         client.inspect = async ref => {
           if (ref.nativeId === first)
-            expect(db.run("UPDATE lifecycle_choice_parts SET role='replaced' WHERE position=1").changes).toBe(1);
+            expect(db.run("UPDATE lifecycle_choice_parts SET writer_job_id=NULL WHERE position=1").changes).toBe(1);
           return inspect(ref);
         };
         await expect(turn(parent)).rejects.toThrow("Missing acquisition output");

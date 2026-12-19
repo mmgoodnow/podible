@@ -73,7 +73,7 @@ async function fixture(media: MediaType = "audio", fileBacked = false) {
       if (multipart && !sequence) choices.start({id:version,version,owner:writer,offers});
       repo.bookTorrents.reserve({infoHash:release.info_hash,bookId:book.id,clientId:"fixture",rootPath:root,rootToken:randomUUID(),offerKey:offer});
       repo.bookTorrents.attach(release.info_hash,release.id);
-      const {transfer} = choices.delegatedReceipt(null,"book:"+release.id,release.info_hash);
+      const {transfer} = choices.transferReceipt("book:"+release.id,release.info_hash);
       choices.assignSource({id:version,position:sequence,writer,offer,transfer,releaseId:release.id},
         {infoHash:release.info_hash,manifestationId:id,sequenceInManifestation:sequence,...destination});
       return writer;
@@ -1267,8 +1267,8 @@ test.each(["complete", "manual", "truncated", "explicit parent retry", "return a
     const [a,b] = offers.map(o=>sourceFor(f,parent,o.infoHash));
     expect(b).toMatchObject({manifestationId:a!.manifestationId,sequenceInManifestation:1});
     const key = "book:"+a!.manifestationId;
-    expect(f.repo.acquisitionParts.get(key)?.slots.map(s=>[s.role,s.writer,s.transfer]))
-      .toEqual([["inline",parent,a!.transfer!],["inline",parent,b!.transfer!]]);
+    expect(f.repo.acquisitionParts.get(key)?.slots.map(s=>[s.writer,s.transfer]))
+      .toEqual([[parent,a!.transfer!],[parent,b!.transfer!]]);
     await finishTransfer(client,first!,bytes);
     expect(f.repo.operations.signalTransfers("torrent:"+first)).toBe(1);
     expect(await tick()).toBe(true);

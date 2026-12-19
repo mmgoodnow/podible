@@ -260,20 +260,26 @@ test.each([
   "DELETE FROM lifecycle_choices",
   "DELETE FROM lifecycle_choice_parts WHERE position=1",
   "UPDATE lifecycle_choice_parts SET position=2 WHERE position=1",
-  "UPDATE lifecycle_choice_parts SET role='replaced' WHERE position=1",
-  "UPDATE lifecycle_choice_parts SET role='delegate' WHERE position=1",
+  {name:"UPDATE lifecycle_choice_parts SET role='replaced' WHERE position=1",
+    sql:"UPDATE lifecycle_choices SET owner_job_id=? WHERE owner_job_id=1"},
+  {name:"UPDATE lifecycle_choice_parts SET role='delegate' WHERE position=1",
+    sql:"UPDATE lifecycle_choice_parts SET writer_job_id=? WHERE position=1"},
   "UPDATE lifecycle_choice_parts SET offer='other' WHERE position=1",
   "UPDATE lifecycle_choice_parts SET release_id='release:z' WHERE position=1",
   "UPDATE lifecycle_choice_parts SET writer_job_id=NULL WHERE position=1",
   "UPDATE jobs SET acquisition_id=NULL WHERE id=1",
   "DELETE FROM lifecycle_source_pairs WHERE transfer_id='transfer:a' AND release_id='release:a' AND acquisition_id IN (SELECT acquisition_id FROM jobs)",
-])("an incomplete selection cannot grant reuse or retirement: %s", sql => {
+].map(entry => typeof entry === "string" ? [entry,entry] as const : [entry.name,entry.sql] as const))(
+  "an incomplete selection cannot grant reuse or retirement: %s", (_,sql) => {
   using db = fixture();
-  const jobs = new BooksRepo(db).itemJobs;
+  const repo = new BooksRepo(db);
+  const jobs = repo.itemJobs;
   stageChoice(db);
   jobs.store.activate(versionId,["track"]);
   expect(jobs.store.reuseFiles(["track"]).get("track")).toHaveLength(3);
-  expect(db.run(sql).changes).toBe(1);
+  const params = sql.includes("?")
+    ? [repo.createJob({type:"item_lifecycle",payload:{...command,id:crypto.randomUUID()}}).id] : [];
+  expect(db.run(sql,params).changes).toBe(1);
   expect(() => jobs.store.reuseFiles(["track"])).toThrow("Missing active files or origins");
   jobs.store.withdraw("request",1);
   expect(jobs.retirement.candidates("album")).toEqual([]);

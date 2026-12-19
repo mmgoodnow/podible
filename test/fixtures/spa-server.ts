@@ -134,7 +134,7 @@ if (process.env.ADMIN_FIXTURE) {
   repo.releaseInbox.consider(feed.pending, "book:audio", feed.book, "feed-labels", upgrade.id, "Fixture upgrade candidate");
   repo.releaseInbox.ensureFeed("admin-fixture-gap", "History provider", "movie", new Date().toISOString());
   repo.releaseInbox.succeed("admin-fixture-gap", "fixture-head", "Earlier history could not be verified", new Date().toISOString());
-  seedTransferMetricsFixture(repo, feed.book);
+  seedTransferMetricsFixture(repo, feed, downloadBook.id);
   settings.movies.seerr.url = "http://seerr:5055"; repo.updateSettings(settings);
   repo.setJsonState(tvSeerrMappingKey(seerrInstance(settings.movies.seerr.url)), [{ requestId: 734,
     title: "Tom and Jerry", tmdbId: 340782, tvdbId: 72860, approvedSeasons: [1, 2, 3], catalogSeasons: [0, 1940, 1950, 1960],

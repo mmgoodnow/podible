@@ -5,7 +5,6 @@ import { jobPolicy, type JobName } from "../../job-types";
 import { hasPendingBookAdd } from "../../media/book-search";
 
 import { executionJoin, liveExecution } from "../execution-link";
-import { installRecovery } from "./recovery";
 
 // A continuation is not a new grant of demand or file ownership. Snapshot
 // the exact item overlap and the last event the new job could have seen.
@@ -18,7 +17,6 @@ export function installHandoffs(db: Database) {
     PRIMARY KEY(job_id,item_id), CHECK(previous_job_id<job_id)
   ) STRICT;
   CREATE INDEX IF NOT EXISTS lifecycle_job_successors ON lifecycle_job_handoffs(previous_job_id);`);
-  installRecovery(db);
 }
 
 export { handoff } from "@podible/lifecycle/coordination";

@@ -190,7 +190,7 @@ const eligible = `
       -- actually contribute to the same version as the reserved item.
       OR EXISTS (SELECT 1 FROM versions x JOIN lifecycle_versions v ON v.id=x.version_id
         JOIN lifecycle_choices c ON c.version_id=v.id
-        JOIN lifecycle_choice_parts p ON p.choice_id=c.id AND p.role='inline'
+        JOIN lifecycle_choice_parts p ON p.choice_id=c.id AND p.writer_job_id=c.owner_job_id
         JOIN lifecycle_version_items m ON m.version_id=v.id
         WHERE x.id=b.id AND v.acquisition_id=b.acquisition_id AND p.transfer_id=b.transfer_id AND m.item_id=i.item_id)
       OR EXISTS (SELECT 1 FROM lifecycle_seed_files s JOIN lifecycle_version_files f USING(file_id)

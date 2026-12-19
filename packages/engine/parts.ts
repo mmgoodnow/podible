@@ -137,67 +137,62 @@ type Reservation = {
   version?:string|null;
   slots:readonly {
     writer:number|null; offer:string; release:string|null; transfer:string|null;
-    role:"inline"|"delegate"|"replaced"|null;
   }[];
 };
 type Origin = {file:string; release:string|null; transfer:string|null; nativeId:string|null; clientId:string|null};
-type RegistrationReader = {role:"inline"|"delegate"; read():Reservation|null};
+type RegistrationReader = {read():Reservation|null};
 
 // Assigned parts form a contiguous prefix. A gap isn't permission to fill
 // it: a later binding means this is not the reservation we started with.
-function assignedParts(choice:Reservation, role:"inline"|"delegate") {
+function assignedParts(choice:Reservation) {
   const transfers = new Set<string>();
-  const writers = new Set<number>();
+  if (!choice.owner) return;
   for (const [index,slot] of choice.slots.entries()) {
     if (!slot.offer) return;
-    if (slot.role === null) {
-      if (slot.writer !== null || slot.release !== null || slot.transfer !== null) return;
+    if (slot.writer === null) {
+      if (slot.release !== null || slot.transfer !== null) return;
       continue;
     }
-    if (index !== transfers.size || !slot.writer || !slot.release || !slot.transfer ||
-        transfers.has(slot.transfer) || (role === "delegate" && writers.has(slot.writer)) ||
-        !matchesPart(choice,role,index,{writer:slot.writer,release:slot.release,transfer:slot.transfer})) return;
-    writers.add(slot.writer);
+    if (index !== transfers.size || slot.writer !== choice.owner || !slot.release ||
+        !slot.transfer || transfers.has(slot.transfer)) return;
     transfers.add(slot.transfer);
   }
   return transfers.size;
 }
 
 // Plan exactly one writer assignment. This also describes the only change
-// a caller may accept across dispatch. Replacing a child additionally
-// requires proof in the transaction that its previous lease was cancelled.
+// a caller may accept across dispatch.
 export function assignPart(choice:Reservation, position:number,
   binding:{writer:number;offer:string;release:string;transfer:string}) {
   const prior = choice.slots[position];
-  const role = binding.writer === choice.owner ? "inline" : "delegate";
-  if (!prior || prior.offer !== binding.offer || !binding.writer || !binding.release || !binding.transfer) return;
-  const count = assignedParts(choice,role);
+  if (!prior || prior.offer !== binding.offer || binding.writer !== choice.owner || !binding.release || !binding.transfer) return;
+  const count = assignedParts(choice);
   if (count === undefined || position > count) return;
-  if (prior.role !== null) {
-    if (prior.release !== binding.release || prior.transfer !== binding.transfer) return;
-    if (prior.writer === binding.writer) return {role,action:"keep",choice} as const;
-    if (role !== "delegate") return;
+  if (position < count) {
+    if (!matchesPart(choice,position,binding)) return;
+    return {action:"keep",choice} as const;
   }
   const slots = choice.slots.slice();
-  slots[position] = {...binding,role};
+  const {writer,offer,release,transfer} = binding;
+  slots[position] = {writer,offer,release,transfer};
   const next = {...choice,slots};
-  if (assignedParts(next,role) === undefined) return;
-  return {role,action:prior.role === null ? "assign" : "replace",choice:next} as const;
+  if (assignedParts(next) === undefined) return;
+  return {action:"assign",choice:next} as const;
 }
 
 // Waiting for a lock, metadata or a client response can let another writer
 // take over. Do not spend the original worker's authority on the new group.
-function registrationGuard({read,role}: RegistrationReader, size:number, index:number) {
+function registrationGuard({read}: RegistrationReader, size:number, index:number) {
   const expected = read();
-  const assigned = expected && assignedParts(expected,role);
+  const assigned = expected && assignedParts(expected);
   if (!expected || expected.slots.length !== size || assigned == null ||
-      (role === "inline" ? assigned !== index && assigned !== index + 1 : assigned < index)) throw new Error("Ordered choice changed");
+      (assigned !== index && assigned !== index + 1)) throw new Error("Ordered choice changed");
   const verify = (current:Reservation|null, plan:Reservation) => {
     if (!current || current.owner !== plan.owner || current.version !== plan.version || current.slots.length !== size ||
-        current.slots.some(({offer,writer,release,transfer,role},i) => {
+        current.slots.some(({offer,writer,release,transfer},i) => {
           const prior = plan.slots[i]!;
           return prior.offer !== offer || prior.writer !== writer || prior.release !== release ||
-            prior.transfer !== transfer || prior.role !== role;
+            prior.transfer !== transfer;
         })) throw new Error("Ordered choice changed");
   };
   return {
@@ -209,7 +204,7 @@ function registrationGuard({read,role}: RegistrationReader, size:number, index:n
       const prior = expected.slots[index]!;
       const writer = receipt.writer ?? prior.writer;
       const plan = writer && assignPart(expected,index,{...receipt,writer,offer:prior.offer});
-      if (!plan || plan.role !== role) throw new Error("Ordered choice changed");
+      if (!plan) throw new Error("Ordered choice changed");
       verify(current,plan.choice);
       return () => verify(read(),plan.choice);
     },
@@ -218,16 +213,15 @@ function registrationGuard({read,role}: RegistrationReader, size:number, index:n
 
 type PartIdentity = {writer:number|null;release:string;offer?:string;transfer?:string};
 
-export function ownsPart(choice:Reservation, role:"inline"|"delegate", position:number, part:PartIdentity) {
-  return assignedParts(choice,role) !== undefined && matchesPart(choice,role,position,part);
+export function ownsPart(choice:Reservation, position:number, part:PartIdentity) {
+  return assignedParts(choice) !== undefined && matchesPart(choice,position,part);
 }
 
-function matchesPart(choice:Reservation, role:"inline"|"delegate", position:number, part:PartIdentity) {
+function matchesPart(choice:Reservation, position:number, part:PartIdentity) {
   const slot = choice.slots[position];
-  return !!slot && slot.role === role && !!slot.transfer && part.writer !== null && slot.writer === part.writer &&
+  return !!slot && !!slot.transfer && part.writer !== null && slot.writer === part.writer &&
     slot.release === part.release && (part.offer === undefined || slot.offer === part.offer) &&
-    (role === "inline" ? slot.writer === choice.owner && slot.transfer === part.transfer
-      : slot.writer !== choice.owner && (part.transfer === undefined || slot.transfer === part.transfer));
+    slot.transfer === part.transfer;
 }
 
 export type PartEvidence = {
@@ -235,38 +229,31 @@ export type PartEvidence = {
   source?:{writer:Writer; release:string; transfer?:string};
 };
 
-// A worker may continue only its recorded prefix. A different worker may
-// take over unfinished slots only after the previous coordinator let go.
-// Neither a successful job nor a matching release alone proves an output.
+// Only the selection owner may continue its recorded prefix.
 export function resumeParts(choice:Reservation, evidence:readonly PartEvidence[],
-  authority:{writer:number; through:number} | {releasedOwner:number|null}) {
-  if (evidence.length < 2 || evidence.length !== choice.slots.length) return;
-  const inline = "through" in authority;
-  const role = inline ? "inline" : "delegate";
-  const assigned = assignedParts(choice,role);
-  if (assigned === undefined || (!assigned && !inline)) return;
-  if (inline) {
-    if (authority.writer !== choice.owner || authority.through !== assigned - 1) return;
-  } else if (assigned < evidence.length && (!choice.owner || authority.releasedOwner !== choice.owner)) return;
+  authority:{writer:number; through:number}) {
+  if (evidence.length < 2 || evidence.length !== choice.slots.length || authority.writer !== choice.owner) return;
+  const assigned = assignedParts(choice);
+  if (assigned === undefined || authority.through !== assigned - 1) return;
   const writers:Writer[] = [];
   for (const [index,{offer,source}] of evidence.entries()) {
     const slot = choice.slots[index]!;
     if (offer !== slot.offer || !!source !== (index < assigned)) return;
     if (!source) continue;
     const {writer,release,transfer} = source;
-    if (!matchesPart(choice,role,index,{writer:writer.id,offer,release,transfer}) || resumeAction(writer) === "unavailable") return;
+    if (!matchesPart(choice,index,{writer:writer.id,offer,release,transfer}) || resumeAction(writer) === "unavailable") return;
     writers.push(writer);
   }
   return {writers,assigned};
 }
 
-// A single output is assigned by the job's acquisition. Multiple writers
+// A single output is assigned by the job's acquisition. Multiple parts
 // also need the original order. Both must agree with the inventory.
-export function completeParts(choice:Reservation | PartReceipt, role:"inline"|"delegate", outputs:readonly PartOutput[],
+export function completeParts(choice:Reservation | PartReceipt, outputs:readonly PartOutput[],
   origins:readonly Origin[]) {
   if ("slots" in choice) {
-    if (outputs.length < 2 || choice.slots.length !== outputs.length || assignedParts(choice,role) !== outputs.length) return false;
-    if (!outputs.every((output,i) => matchesPart(choice,role,i,output))) return false;
+    if (outputs.length < 2 || choice.slots.length !== outputs.length || assignedParts(choice) !== outputs.length) return false;
+    if (!outputs.every((output,i) => matchesPart(choice,i,output))) return false;
   } else {
     const output = outputs[0];
     if (!choice.writer || !choice.release || !choice.transfer || outputs.length !== 1 ||

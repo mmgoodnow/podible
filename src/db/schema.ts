@@ -205,16 +205,6 @@ export interface DB {
     "writer_job_id": number | null;
     "release_id": string | null;
     "transfer_id": string | null;
-    "role": string | null;
-  };
-
-  "lifecycle_choice_recovery": {
-    "id": Generated<number>;
-    "ranking_id": string | null;
-    "choice_id": string | null;
-    "coordinator_job_id": number | null;
-    "decision": string | null;
-    "successor_job_id": number | null;
   };
 
   "lifecycle_choices": {

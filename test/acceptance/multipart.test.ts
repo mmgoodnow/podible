@@ -168,12 +168,13 @@ test("three torrents supply one edition while one pack supplies ten episodes acr
     const edition = f.repo.assets.editions(f.book.id).ebook!;
     expect(edition.containers).toHaveLength(3);
     const version = "book:"+edition.manifestation.id;
-    expect(f.db.query(`SELECT c.owner_job_id,p.position,p.writer_job_id,p.role,
-        r.choice_id IS NULL OR r.coordinator_job_id=c.owner_job_id,r.successor_job_id IS NULL
+    expect(f.db.query(`SELECT c.owner_job_id,p.position,p.writer_job_id
       FROM lifecycle_choices c JOIN lifecycle_choice_parts p ON p.choice_id=c.id
-      LEFT JOIN lifecycle_choice_recovery r ON r.choice_id=c.id
       WHERE c.version_id=? ORDER BY p.position`).values(version))
-      .toEqual(f.hashes.map((_,i)=>[owner,i,owner,"inline",1,1]));
+      .toEqual(f.hashes.map((_,i)=>[owner,i,owner]));
+    expect(f.db.query(`SELECT j.id,j.type,o.status FROM jobs j JOIN job_executions e ON e.job_id=j.id
+      JOIN operations o ON o.id=e.run_id WHERE j.type IN ('acquire','download','import')`).values())
+      .toEqual([[owner,"acquire","done"]]);
     expect(f.db.query("SELECT publisher_id FROM lifecycle_publications WHERE version_id=? AND status='active'")
       .values(version)).toEqual([["discovery:"+owner]]);
     const origins = () => f.db.query(`SELECT item_id,file_id,native_id FROM (${provenFiles})

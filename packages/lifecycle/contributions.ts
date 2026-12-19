@@ -71,7 +71,7 @@ export function grantDestination(db:Database, grant:{
           AND owner.reserved=1 AND a.status='open' AND ?4 IS NOT NULL
           AND (NOT EXISTS (SELECT 1 FROM lifecycle_choices WHERE version_id=?4 OR id=?4)
             OR EXISTS (SELECT 1 FROM lifecycle_choices c JOIN lifecycle_choice_parts slot ON slot.choice_id=c.id
-              WHERE c.version_id=?4 AND c.owner_job_id=j.id AND slot.position=?6 AND slot.role IS NULL))))
+              WHERE c.version_id=?4 AND c.owner_job_id=j.id AND slot.position=?6 AND slot.writer_job_id IS NULL AND slot.release_id IS NULL))))
       AND (?4 IS NULL OR (t.id IS NOT NULL AND EXISTS (
         SELECT 1 FROM lifecycle_version_items v WHERE v.version_id=?4 AND v.item_id=i.item_id)))`,
     [grant.writer,grant.acquisition,grant.item,grant.version,grant.native,grant.position,grant.purpose,

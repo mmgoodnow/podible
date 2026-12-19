@@ -61,6 +61,37 @@ test("first boot and offline conversion install identical application objects an
   expect(worker.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[revision]]);
 });
 
+test.each(["inline","delegate","pending"])("upgrade preserves ordered slots or refuses unsupported work: %s", scenario => {
+  using f = fixture();
+  {
+    using db = openDatabase(f.file);
+    const repo = new BooksRepo(db);
+    const writer = repo.createJob({type:"metadata_hydration"}).id;
+    db.exec(`UPDATE lifecycle_installation SET revision=50;
+      CREATE TABLE lifecycle_choice_recovery(id INTEGER PRIMARY KEY);
+      ALTER TABLE lifecycle_choice_parts ADD COLUMN role TEXT;`);
+    db.run("INSERT INTO lifecycle_choices(id,owner_job_id,parts) VALUES('group',?,2)",[writer]);
+    db.run(`INSERT INTO lifecycle_choice_parts VALUES
+      ('group',0,'first',?,'release','transfer',?),('group',1,'second',NULL,NULL,NULL,NULL)`,
+      [writer,scenario === "delegate" ? "delegate" : "inline"]);
+    if (scenario === "pending") db.exec("INSERT INTO lifecycle_choice_recovery VALUES(1)");
+  }
+  if (scenario !== "inline") {
+    expect(() => openDatabase(f.file)).toThrow("Cannot upgrade delegated multipart work");
+    using original = new Database(f.file);
+    expect(original.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[50]]);
+    expect(original.query("SELECT role FROM lifecycle_choice_parts WHERE position=0").values())
+      .toEqual([[scenario === "delegate" ? "delegate" : "inline"]]);
+    expect(original.query("SELECT count(*) FROM lifecycle_choice_recovery").values()).toEqual([[scenario === "pending" ? 1 : 0]]);
+    return;
+  }
+  using upgraded = openDatabase(f.file);
+  expect(upgraded.query("SELECT offer,transfer_id FROM lifecycle_choice_parts ORDER BY position").all())
+    .toEqual([{offer:"first",transfer_id:"transfer"},{offer:"second",transfer_id:null}]);
+  expect(upgraded.query("SELECT name FROM sqlite_schema WHERE name='lifecycle_choice_recovery'").all()).toEqual([]);
+  expect(upgraded.query("PRAGMA foreign_key_check").all()).toEqual([]);
+});
+
 test.each([{adding:{attempt:0}}, {transfer:{metadata:{}}}])("old movie effects cannot be forgotten at upgrade: %j", decision => {
   using f = fixture();
   {

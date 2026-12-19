@@ -256,7 +256,7 @@ export class LifecycleStore {
         json_group_array(DISTINCT o.file_id ORDER BY o.file_id) AS files
       FROM (${provenFiles}) o
       WHERE o.version_id=?1 AND o.version_acquisition_id=?2 AND (
-        o.role='inline' OR (o.choice_id IS NULL AND o.acquisition_id=?2 AND EXISTS (
+        o.choice_id IS NOT NULL OR (o.acquisition_id=?2 AND EXISTS (
           SELECT 1 FROM (${reservedOrigins}) WHERE version_id=?1 AND acquisition_id=?2))
       )
       GROUP BY o.acquisition_id,o.part ORDER BY o.position`).all(version,parent);

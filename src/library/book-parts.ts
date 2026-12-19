@@ -49,7 +49,7 @@ export function bookPartWriters(repo:Reader, intent:Publication,
   // A report may select another file from a historical, unmanaged release.
   // It must be the reporting job itself, never its replacement download.
   const report = writers[0]?.id === intent.reviewJobId ? intent.reported : undefined;
-  const choice = report?.clientId === null ? choices.localOutput(version,outputs[0]!) : choices.proof(version,writers[0]?.type === "acquire" ? "inline" : "delegate",outputs);
+  const choice = report?.clientId === null ? choices.localOutput(version,outputs[0]!) : choices.proof(version,outputs);
   if (choice?.id !== version || (report && "origins" in choice &&
       choice.origins.some(origin => origin.clientId !== report.clientId))) return mismatch;
   const publisher = repo.assets.editionPublisher({

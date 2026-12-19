@@ -13,7 +13,8 @@ export function editionPublisher(db:Database, input:{
   direct:"manual"|"report"|null;
 }): EditionPublisher | null {
   const {edition,writers,owner,request,direct} = input;
-  if (!writers.length || (writers.length > 1 && !owner)) return null;
+  if (!writers.length || (writers.length > 1 && !owner) ||
+      (owner != null && writers.some(writer => writer !== owner))) return null;
   const rows = db.query<{version:string;item:string;writer:number|null;source:string;independent:number;parent:number|null},[number]>(`
     SELECT m.version_id AS version,m.kind || ':' || m.book_id AS item,
       CASE WHEN MIN(s.acquisition_id IS a.id) THEN j.id END AS writer,
@@ -46,16 +47,7 @@ export function editionPublisher(db:Database, input:{
   const selected = db.query<{id:string;job:number},[string,string]>(`${discovery}
     AND a.id=(SELECT coordinator_id FROM lifecycle_versions WHERE id=?1)`).get(version,item);
   if (!selected || (owner && selected.job !== owner) || (request && selected.job !== request)) return null;
-  // Returning demand can replace an individual writer. Only the recorded
-  // recovery coordinator for this exact ordered choice can supply that part.
-  if (rows.some(row => row.parent !== selected.job)) {
-    if (!owner) return null;
-    const replacement = db.query<{job:number},[string,string,number]>(`${discovery}
-      AND j.id=(SELECT r.coordinator_job_id FROM lifecycle_choice_recovery r
-        JOIN lifecycle_choices c ON c.id=r.choice_id WHERE c.version_id=?1 AND c.owner_job_id=?3)`)
-      .get(version,item,owner);
-    if (!replacement || rows.some(row => row.parent !== selected.job && row.parent !== replacement.job)) return null;
-  }
+  if (rows.some(row => row.parent !== selected.job)) return null;
   return {version,item,acquisition:selected.id};
 }
 

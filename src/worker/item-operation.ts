@@ -265,7 +265,7 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
         const {results,assertAssigned} = await submitParts({
           parts, start,
           reservation: ordered && {
-            role:"inline",read:() => repo.acquisitionParts.get(ordered.id),
+            read:() => repo.acquisitionParts.get(ordered.id),
             receipt:part => ({writer:ordered.writer,release:part.release.id,transfer:part.transfer.id}),
           },
           async submit(part,index,assertCurrent) {

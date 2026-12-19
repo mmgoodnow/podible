@@ -695,6 +695,10 @@ test("multipart album reconciles the second add after restart and retires only i
   for (const name of parts) expect(readFileSync(f.disc(name).path)).toEqual(Buffer.alloc(4096, name));
 });
 
+function unrelatedWriter(repo: BooksRepo) {
+  return repo.createJob({type:"item_lifecycle",payload:{v:1,id:crypto.randomUUID(),action:"initial",workId:"album:other"}}).id;
+}
+
 test("multipart album rejects a delegated slot before staging an inline choice", async () => {
   using f = fixture("fresh");
   const { job } = await startMultipart(f, "waiting");
@@ -703,7 +707,8 @@ test("multipart album rejects a delegated slot before staging an inline choice",
   let changed = 0;
   f.services.client.inspectGroup = async transfers => {
     const rows = await observe(transfers);
-    changed = f.app.db.run("UPDATE lifecycle_choice_parts SET role='delegate' WHERE position=1 AND role='inline'").changes;
+    changed = f.app.db.run("UPDATE lifecycle_choice_parts SET writer_job_id=? WHERE position=1 AND writer_job_id=?",
+      [unrelatedWriter(f.app.repo),job]).changes;
     return rows;
   };
   const failure = await f.app.step(job).catch((error: unknown) => error);
@@ -753,7 +758,8 @@ test.each(["choice deleted", "slot deleted", "role replaced during verification"
     if (duringVerify) f.services.verify = async (version, coverage) => {
       const proof = await verify(version, coverage);
       expect(proof).toEqual(itemIds);
-      changed = app.db.run("UPDATE lifecycle_choice_parts SET role='replaced' WHERE position=1 AND role='inline'").changes;
+      changed = app.db.run("UPDATE lifecycle_choice_parts SET writer_job_id=? WHERE position=1 AND writer_job_id=?",
+        [unrelatedWriter(app.repo),job]).changes;
       return proof;
     };
     const failure = await app.step(job).catch((error: unknown) => error);
@@ -823,11 +829,12 @@ test("a writer replaced during observation cannot authorize the next multipart a
   let writes = 0;
   f.services.client.inspect = async transfer => {
     expect(transfer.nativeId).toBe(offer("part-2").transfer.nativeId);
-    expect(app.db.run("UPDATE lifecycle_choice_parts SET role='replaced' WHERE position=0").changes).toBe(1);
+    expect(app.db.run("UPDATE lifecycle_choice_parts SET writer_job_id=? WHERE position=0 AND writer_job_id=?",
+      [unrelatedWriter(app.repo),job]).changes).toBe(1);
     throw new TorrentNotFoundError();
   };
   f.services.client.ensureAdded = async () => { writes++; throw new Error("Unexpected registration"); };
-  await expect(app.step(job)).rejects.toThrow("Ordered choice changed");
+  await expect(app.step(job)).rejects.toThrow("Incomplete ordered choice ownership");
   expect(writes).toBe(0);
   expect(f.published.size).toBe(0);
 });
@@ -838,11 +845,12 @@ test("a lost multipart writer cannot use a missing sibling to start a replacemen
   const app = f.restart();
   const observe = f.services.client.inspectGroup;
   f.services.client.inspectGroup = async transfers => {
-    expect(app.db.run("UPDATE lifecycle_choice_parts SET role='replaced' WHERE position=0").changes).toBe(1);
+    expect(app.db.run("UPDATE lifecycle_choice_parts SET writer_job_id=? WHERE position=0 AND writer_job_id=?",
+      [unrelatedWriter(app.repo),job]).changes).toBe(1);
     expect(f.records.delete("transfer:part-2")).toBe(true);
     return observe(transfers);
   };
-  await expect(app.step(job)).rejects.toThrow("Mismatched selection checkpoint");
+  await expect(app.step(job)).rejects.toThrow("Incomplete ordered choice ownership");
   expect(f.registrations).toEqual(parts);
   expect(app.db.query("SELECT 1 FROM lifecycle_events WHERE event='candidate-rejected'").all()).toEqual([]);
   app.expectTracks(1,null);
@@ -856,7 +864,7 @@ test.each(["lost","invented"])("a %s writer stops multipart recovery before anot
     .toEqual([{writer:job},{writer:null}]);
   const result = change === "lost"
     ? app.db.run("UPDATE lifecycle_choice_parts SET writer_job_id=NULL WHERE position=0")
-    : app.db.run(`UPDATE lifecycle_choice_parts SET writer_job_id=?,role='inline',release_id=offer,
+    : app.db.run(`UPDATE lifecycle_choice_parts SET writer_job_id=?,release_id=offer,
         transfer_id='transfer:part-2' WHERE position=1`,[job]);
   expect(result.changes).toBe(1);
   await expect(app.step(job)).rejects.toThrow("Incomplete ordered choice ownership");

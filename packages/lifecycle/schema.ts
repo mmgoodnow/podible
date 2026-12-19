@@ -200,7 +200,7 @@ function installTransferFiles(db: Database) {
 
 // Planned slots are reservations, not proof that files exist. The latter
 // still requires inspection and the inventory's version/file sources.
-function installParts(db: Database) {
+export function installParts(db: Database) {
   db.exec(`CREATE TABLE IF NOT EXISTS lifecycle_choices(
     id TEXT PRIMARY KEY, owner_job_id INTEGER REFERENCES jobs(id) ON DELETE SET NULL,
     version_id TEXT UNIQUE REFERENCES lifecycle_versions(id) ON DELETE CASCADE,
@@ -210,15 +210,12 @@ function installParts(db: Database) {
     choice_id TEXT NOT NULL REFERENCES lifecycle_choices(id) ON DELETE CASCADE,
     position INTEGER NOT NULL CHECK(position>=0), offer TEXT NOT NULL,
     writer_job_id INTEGER REFERENCES jobs(id) ON DELETE SET NULL,
-    release_id TEXT, transfer_id TEXT, role TEXT CHECK(role IN ('inline','delegate','replaced')),
+    release_id TEXT, transfer_id TEXT,
     PRIMARY KEY(choice_id,position), UNIQUE(choice_id,offer), UNIQUE(choice_id,transfer_id),
     CHECK((release_id IS NULL)=(transfer_id IS NULL)),
-    CHECK((release_id IS NULL)=(role IS NULL)),
     CHECK(writer_job_id IS NULL OR release_id IS NOT NULL)
   ) STRICT;
-  CREATE INDEX IF NOT EXISTS lifecycle_choice_writers ON lifecycle_choice_parts(writer_job_id);
-  CREATE UNIQUE INDEX IF NOT EXISTS lifecycle_current_delegate ON lifecycle_choice_parts(release_id)
-    WHERE role='delegate';`);
+  CREATE INDEX IF NOT EXISTS lifecycle_choice_writers ON lifecycle_choice_parts(writer_job_id);`);
 }
 
 // Imports are inventory, not authority to write to an existing seed or
