@@ -2,7 +2,7 @@ import { readBookSelection } from "../media/book-selection";
 import { feedInventory } from "../media/feed-offers";
 import { bookFormats } from "../media/formats";
 import { createHash } from "node:crypto";
-import { independent, preferLocal, resumePublication, rankedUnit, RejectedRelease, type Alternatives, type Evidence } from "@podible/engine/acquisition";
+import { mapResult, preferLocal, resumePublication, rankedUnit, RejectedRelease, type Alternatives, type Evidence } from "@podible/engine/acquisition";
 import type { BookProgress } from "./book-operation";
 import { fingerprint } from "../media/ranking";
 import { admission, selectionCheckpoint } from "./selection";
@@ -148,14 +148,19 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
       },
     },selected);
   }
-  const skipped = new Set<MediaType>();
-  const held = new Set<MediaType>();
+  // A resumed request can include a format that was already handed off.
+  const remaining = mediaList.filter(format => progress.read(format) !== "queued");
+  const media = remaining[0];
+  if (!media) return null;
+  if (remaining.length !== 1) throw Error("Expected one unfinished book format per acquisition");
+  let skipped = false;
+  let held = false;
   const requiresDemand = ctx.repo.requiresRequest(job);
   const wanted = (media: MediaType) => {
     if (!requiresDemand) return true;
-    if (skipped.has(media)) return false;
+    if (skipped) return false;
     if (requestedForJob(ctx.repo, job.id, book.id, media)) return true;
-    skipped.add(media);
+    skipped = true;
     return false;
   };
   const query = `${book.title} ${book.author}`.trim();
@@ -199,7 +204,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
         return { ...review, selections, partIds };
       });
 
-  const pending = mediaList.map(media => async () => {
+  const pending = async () => {
     const result = { snatchSucceeded: false, snatchError: null as string | null, noResultReason: null as string | null };
 
     const checkpoint = progress.read(media);
@@ -240,7 +245,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
       const allowed = () => {
         if (delegated() || !wanted(media) || !feedEligible) return false;
         if (!automatic || bookAutomaticUpgradeAllowed(ctx.repo, book.id, media)) return true;
-        held.add(media);
+        held = true;
         return false;
       };
       const reconcile = () => reconcileBookRegistration(ctx, progress, book.id, media,
@@ -481,34 +486,15 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
         }
       },
     },pendingEditions(ctx,book.id,media),discover);
-  });
-  return independent(pending, async results => {
-    results.forEach((result, i) => {
-      if (result.status === "rejected") progress.failed(mediaList[i]!, result.reason);
-    });
-    const mediaResults = results.map(result => {
-      if (result.status === "rejected") throw result.reason;
-      return result.value;
-    });
-
-    const snatchErrors = mediaResults.flatMap((result) => (result.snatchError ? [result.snatchError] : []));
-    const noResultReasons = mediaResults.flatMap((result) => (result.noResultReason ? [result.noResultReason] : []));
-    const snatchSucceeded = mediaResults.some((result) => result.snatchSucceeded);
-
-    if (snatchErrors.length > 0) {
-      const prefix = snatchSucceeded ? "Auto-acquire partially failed" : "Auto-acquire failed";
-      throw new Error(`${prefix} for book ${book.id}; ${snatchErrors.join(" | ")}`);
-    }
-
-    if (skipped.size || held.size) {
-      // Only withdrawn requests can rejoin. A manual choice supersedes this operation.
-      progress.withdrawn([...skipped], !snatchSucceeded && mediaList.every(m => skipped.has(m) || held.has(m)));
+  };
+  return mapResult(await pending(), ({snatchSucceeded,snatchError,noResultReason}) => {
+    if (snatchError) throw new Error(`Auto-acquire failed for book ${book.id}; ${snatchError}`);
+    if (skipped || held) {
+      progress.withdrawn(skipped ? [media] : [], !snatchSucceeded);
       return "done" as const;
     }
-    if (!snatchSucceeded && payload.requireResult === true) {
-      const detail = noResultReasons.length > 0 ? noResultReasons.join(" | ") : "no candidate selected";
-      throw new Error(`Auto-acquire found no usable release for book ${book.id}; ${detail}`);
-    }
+    if (!snatchSucceeded && payload.requireResult === true)
+      throw new Error(`Auto-acquire found no usable release for book ${book.id}; ${noResultReason ?? "no candidate selected"}`);
     if (audioEdition && !snatchSucceeded) ctx.repo.transaction(() => markAudioEditionNoMatch(ctx.repo, job.id));
 
     return "done" as const;

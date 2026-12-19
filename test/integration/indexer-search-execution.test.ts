@@ -1,3 +1,4 @@
+import { admitBookFormats } from "../../src/library/service";
 import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -36,6 +37,35 @@ async function fixture() {
   return { db, repo, context, bookTorrentClient, logs, start, async close() { db.close(); await rm(root, { recursive: true, force: true }); } };
 }
 
+test("retry of a pre-split search leaves the handed-off ebook alone", async () => {
+  const f = await fixture();
+  const categories:string[] = [];
+  const server = Bun.serve({port:0,fetch(request) {
+    categories.push(new URL(request.url).searchParams.get("cat") ?? "");
+    return new Response("<rss><channel></channel></rss>");
+  }});
+  try {
+    f.repo.updateSettings(defaultSettings({torznab:[{name:"Fixture", baseUrl:server.url.origin,
+      apiKey:"fixture",categories:{audio:"3030",ebook:"7020"}}]}));
+    const bookId = f.repo.catalog.createBook({title:"Fixture",author:"Author"}).id;
+    const job = f.repo.createJob({type:"acquire", bookId, payload:{bookId,media:["audio","ebook"]}});
+    const id = f.repo.getJobExecution(job.id)!.run_id;
+    const claim = f.repo.operations.claim("acquire",{id,concurrency:1,leaseMs:30_000})!;
+    f.repo.operations.checkpoint(claim,{v:1,book:bookId,ebook:"queued"},"select");
+    f.repo.operations.advance(claim,()=>({to:"retry",at:Date.now(),limit:1,reason:"provider-unavailable"}));
+    const repo = new BooksRepo(f.db);
+    repo.retryJob(job.id);
+    await operationDispatcher({...f.context,repo})();
+    expect(repo.getJobStatus(job.id)).toBe("succeeded");
+    expect(categories.length).toBeGreaterThan(0);
+    expect(new Set(categories)).toEqual(new Set(["3030"]));
+    expect(f.bookTorrentClient.adds).toEqual([]);
+  } finally {
+    await server.stop(true);
+    await f.close();
+  }
+});
+
 test("a queued ebook outage survives restart while completed audio work is preserved", async () => {
   const f = await fixture();
   const calls = { audio: 0, ebook: 0, torrents: 0 };
@@ -58,7 +88,11 @@ test("a queued ebook outage survives restart while completed audio work is prese
       torznab: [{ name: "MAM", baseUrl: server.url.origin, apiKey: "private-key", categories: { audio: "3030", ebook: "7020" } }],
     }));
     const book = f.repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
-    const job = f.repo.createJob({ type: "acquire", bookId: book.id, maxAttempts: 1, payload: { bookId: book.id, media: ["audio", "ebook"], requireResult: true } });
+    const {jobIds} = admitBookFormats(f.repo,book.id,["audio","ebook"],{requireResult:true});
+    const job = f.repo.getJob(jobIds[1]!)!;
+    f.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [job.id]);
+    expect(await operationDispatcher(f.context)()).toBe(true);
+    expect(f.repo.getJobStatus(jobIds[0]!)).toBe("succeeded");
       const id = f.repo.getJobExecution(job.id)!.run_id;
       expect(await operationDispatcher(f.context)()).toBe(true);
       expect(f.repo.operations.get(id)).toMatchObject({ stage: "wait-provider", status: "waiting", failures: 0 });
@@ -93,22 +127,20 @@ test("only-provider downtime queues both media with one upstream request, and re
     f.repo.updateSettings(defaultSettings({ torznab: [{ name: "MAM", baseUrl: server.url.origin, apiKey: "secret" }] }));
     runtime = await f.start();
     const book = f.repo.catalog.createBook({ title: "Unloved", author: "Peyton Corinne" });
-    const job = f.repo.createJob({ type: "acquire", bookId: book.id, payload: { bookId: book.id, requireResult: true } });
+    const {jobIds} = admitBookFormats(f.repo,book.id,["audio","ebook"],{requireResult:true});
     await runtime.reconcile();
     await until(async () => {
-      const link = f.repo.getJobExecution(job.id);
-      return !!link && f.repo.operations.get(link.run_id)?.status === "waiting";
+      return jobIds.every(job => f.repo.operations.get(f.repo.getJobExecution(job)!.run_id)?.status === "waiting");
     });
-    const runId = f.repo.getJobExecution(job.id)!.run_id;
     expect(calls).toBe(1);
-    for (const media of ["audio", "ebook"] as const) {
-      expect(f.repo.jobWaits([job.id]).get(job.id)).toContainEqual({reason:"provider-search",media});
+    for (const [i,media] of (["audio", "ebook"] as const).entries()) {
+      const id = jobIds[i]!;
+      expect(f.repo.jobWaits([id]).get(id)).toContainEqual({reason:"provider-search",media});
+      f.repo.markJobCancelled(id, "User cancelled queued indexer search");
     }
     expect(f.context.activeLocks.size).toBe(0);
-    f.repo.markJobCancelled(job.id, "User cancelled queued indexer search");
     await runtime.reconcile();
-    expect(f.repo.operations.get(runId)?.status).toBe("cancelled");
-    expect(f.repo.getJob(job.id)?.status).toBe("cancelled");
+    for (const id of jobIds) expect(f.repo.getJobStatus(id)).toBe("cancelled");
     expect(calls).toBe(1);
     expect(f.repo.bookReleases.forBook(book.id)).toHaveLength(0);
   } finally {

@@ -387,7 +387,8 @@ describe("podible http", () => {
         expect(response.status).toBe(404);
       }
       expect(repo.catalog.listBooks(10).items).toHaveLength(1);
-      expect(repo.listJobsByType("acquire")).toHaveLength(1);
+      expect(repo.listJobsByType("acquire").map(job => JSON.parse(job.payload_json!).media).sort())
+        .toEqual([["audio"],["ebook"]]);
 
       db.close();
     } finally {
@@ -1963,7 +1964,10 @@ describe("podible http", () => {
 
       expect(first.result.book.id).toBe(second.result.book.id);
       expect(repo.catalog.listAllBooks().map((book: any) => book.title)).toEqual(["Tough Guy"]);
-      expect(repo.listJobsByType("acquire").filter((job) => job.book_id === first.result.book.id)).toHaveLength(1);
+      const jobs = repo.listJobsByType("acquire").filter(job => job.book_id === first.result.book.id);
+      expect(jobs).toHaveLength(2);
+      for (const response of [first,second])
+        expect(response.result.acquisition_job_ids.sort()).toEqual(jobs.map(job => job.id).sort());
 
       db.close();
     } finally {

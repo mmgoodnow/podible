@@ -13,6 +13,51 @@ import { readTransfer, transferSamples } from "../../src/runtime/acquisition-tra
 import { transferIntervalMs } from "../../src/runtime/acquisition-transfer-contracts";
 import type { AdminTransmissionReader } from "../../src/rpc/admin-torrents";
 import { fixtureMovie } from "../fixtures/movie-services";
+import { threeVolumes } from "../fixtures/three-volumes";
+import { stageBookUpgrade } from "../../src/library/quality-state";
+import { bookDownloadClient, registerBookDownload } from "../../src/media/book-torrents";
+import { enrichLibraryBookProgress, type RpcContext } from "../../src/rpc/shared";
+import { createAdminWebRouter } from "../../src/rpc/admin-web-router";
+import { executeMethod } from "../../src/rpc/framework";
+
+test("one book writer reports distinct registrations and drops a sample if any part changes", async () => {
+  using f = threeVolumes();
+  const {repo,client,parts,settings} = f;
+  const bookId = f.book.id, writer = f.renew();
+  const candidateId = repo.assets.addManifestation({bookId,kind:"ebook"}).id;
+  const id = "book:"+candidateId, offers = parts.map(p => p.providerGuid);
+  stageBookUpgrade(repo,{bookId,media:"ebook",candidateId,parts:offers.length,baseline:null,preflight:null});
+  repo.transaction(() => repo.acquisitionParts.start({id,owner:writer,version:id,offers}));
+  for (const [position,part] of parts.entries()) {
+    const offer = part.providerGuid;
+    await registerBookDownload(repo,settings,bookId,part.torrentBytes,{offerKey:offer,bookTorrentClient:client},
+      () => repo.transaction(() => {
+        const release = repo.bookReleases.create({...part,bookId,mediaType:"ebook",status:"downloading"});
+        repo.bookTorrents.attach(part.infoHash,release.id);
+        const {transfer} = repo.acquisitionParts.delegatedReceipt(null,"book:"+release.id,part.infoHash);
+        repo.acquisitionParts.assignSource({id,writer,position,offer,releaseId:release.id,transfer},
+          {infoHash:part.infoHash,manifestationId:candidateId,sequenceInManifestation:position});
+      }),"ebook");
+    Object.assign(client.records.get(part.infoHash)!.snapshot,{state:"downloading",bytesDone:5,
+      sizeBytes:10*(position+1),downloadBytesPerSecond:1});
+  }
+  expect(repo.readBookActivity(bookId)).toMatchObject({activeDownload:true,activeAcquisition:true});
+  const sample = () => readTransfer(repo,{media:"book",id:bookId},null,client);
+  expect(await sample()).toEqual({bytesDone:15,sizeBytes:60,bytesPerSecond:3,etaSeconds:25});
+  const book = repo.catalog.getBook(bookId)!;
+  expect((await enrichLibraryBookProgress(repo,book,bookDownloadClient(repo,client))).fullPseudoProgress).toBe(18.75);
+  const router = createAdminWebRouter({transmission:null});
+  const ops = await executeMethod(router.routes.ops,{repo,bookTorrentClient:client,startTime:Date.now(),
+    request:new Request("https://fixture.invalid"),session:{user_id:f.reader.id,is_admin:1} as RpcContext["session"]},{});
+  expect(ops.downloads.map(d => [d.job.id,d.telemetry,d.sizeBytes])).toEqual([[writer,"live",10],[writer,"live",20],[writer,"live",30]]);
+  const inspect = client.inspect.bind(client);
+  client.inspect = async ref => {
+    const result = await inspect(ref);
+    if (ref.nativeId === parts[2]!.infoHash) f.db.run("UPDATE lifecycle_choice_parts SET offer='changed' WHERE position=0");
+    return result;
+  };
+  expect(await sample()).toBeNull();
+});
 
 test("movie transfer samples stay scoped to an owned active download, dedupe subscribers, and stop on revocation", async () => {
   using db = new Database(":memory:");

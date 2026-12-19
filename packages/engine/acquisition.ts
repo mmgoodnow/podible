@@ -407,18 +407,9 @@ export function rankedUnit<R,T,A,L,D,S,I,V>(input: Parameters<typeof reviewSeque
   }};
 }
 
-export function independent<T,U>(
-  children: readonly (() => Promise<Input<T>>)[],
-  settle: (results: PromiseSettledResult<T>[]) => Promise<U>,
-): Unit<U> {
+export function mapResult<T,U>(input:Input<T>, finish:(result:T)=>U):Unit<U> {
   return { [unit]: async function* () {
-    if (!children.length) throw new Error("Empty acquisition group");
-    // Never release a lease while another child is still writing.
-    const results = await Promise.allSettled(children.map(async load => {
-      const child = await load();
-      return "result" in child ? child.result : drive(child[unit]());
-    }));
-    return settle(results);
+    return finish("result" in input ? input.result : yield* input[unit]());
   }};
 }
 

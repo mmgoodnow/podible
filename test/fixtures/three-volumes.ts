@@ -5,7 +5,7 @@ import {mkdtempSync,realpathSync,rmSync,writeFileSync} from "node:fs";
 import {join} from "node:path";
 import {tmpdir} from "node:os";
 import {openDatabase} from "../../src/db";
-import {runSnatch,triggerAutoAcquire} from "../../src/library/service";
+import {runSnatch,admitBookFormats} from "../../src/library/service";
 import {inspectMetainfo} from "../../src/media/metainfo";
 import {torrentCacheKeyFor} from "../../src/media/torrent-cache";
 import type {TorrentRef} from "../../src/media/torrent-client";
@@ -70,7 +70,7 @@ export function threeVolumes(audio?: readonly Buffer[]) {
     },
     renew() {
       repo.catalog.recordRequest(book.id,reader.id);
-      return triggerAutoAcquire(repo,book.id,["ebook"]);
+      return admitBookFormats(repo,book.id,["ebook"]).jobId;
     },
     async start(state:"downloading"|"inactive" = "downloading") {
       await runSnatchGroup(repo,settings,{bookId:book.id,mediaType:"ebook",manifestation:{label:null,editionNote:null},parts},

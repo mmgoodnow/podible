@@ -15,7 +15,9 @@ import { fetchPlexServerDevices, decodePlexTokenExpiry, type PlexServerDevice } 
 import { defaultSettings, parseSettings } from "../settings";
 import { assertVideoStorage } from "../media/video-storage";
 import { defineMethod, defineRouter } from "./framework";
-import { RpcError } from "./shared";
+import { RpcError, type RpcContext } from "./shared";
+import { readBookTransfers } from "../runtime/acquisition-transfer";
+import { bookDownloadClient } from "../media/book-torrents";
 import { adminTorrentKey, readAdminTorrents, type AdminTorrentBinding, type AdminTorrentSource, type AdminTransmissionReader } from "./admin-torrents";
 import { feedGapDiagnosticsSchema, readFeedGapDiagnostics } from "../media/feed-gap";
 import { seerrInstance } from "../media/seerr";
@@ -199,7 +201,8 @@ async function storageView(repo: BooksRepo, settings: AppSettings): Promise<Admi
   return result;
 }
 
-async function operationalView(repo: BooksRepo, settings: AppSettings, includeJobs: boolean, now: number, actorUserId: number, transmission?: AdminTransmissionReader | null): Promise<AdminWebOps> {
+async function operationalView(repo: BooksRepo, settings: AppSettings, includeJobs: boolean, now: number, actorUserId: number,
+  transmission?: AdminTransmissionReader | null, bookClient?: RpcContext["bookTorrentClient"]): Promise<AdminWebOps> {
   const label = labelSanitizer(settings);
   const warnings: string[] = [];
   const incidents: AdminWebOps["incidents"] = [];
@@ -291,7 +294,16 @@ async function operationalView(repo: BooksRepo, settings: AppSettings, includeJo
     if (!active(job) || canceled.has(job.id) || (context?.media !== "movie" && context?.media !== "tv")) continue;
     for (const binding of torrents.get(job.id) ?? []) sources.push({ media: context.media, binding });
   }
-  const inventory = await readAdminTorrents(sources, settings, now, transmission);
+  const [inventory, storage] = await Promise.all([readAdminTorrents(sources, settings, now, transmission), storageView(repo, settings)]);
+  const writers = activeIds.filter(id => byId.get(id)?.book_id);
+  const parts = writers.length ? await readBookTransfers(repo,writers,id => bookDownloadClient(repo,bookClient,id),100).catch(() => null) : [];
+  if (!parts) warnings.push("Book transfers changed or could not be verified.");
+  const bookTransfers = new Map<number,NonNullable<typeof parts>>();
+  for (const part of parts ?? []) {
+    const group = bookTransfers.get(part.row.job_id) ?? [];
+    group.push(part);
+    bookTransfers.set(part.row.job_id,group);
+  }
   if (inventory.unknown)
     warnings.push(`Current managed torrent activity could not be verified for ${inventory.unknown} bound source(s); recorded observations are not counted as active downloads or actionable torrent errors.`);
   if (inventory.truncated) warnings.push("Managed torrent inventory exceeded the bounded read budget; current download counts are incomplete.");
@@ -326,6 +338,7 @@ async function operationalView(repo: BooksRepo, settings: AppSettings, includeJo
       const formats = media.map(kind => kind === "audio" ? "audiobook" : kind === "ebook" ? "ebook" : "edition").join(" and ");
       const waits = (jobWaits.get(job.id) ?? []).filter(wait => !ready(wait.media));
       const stage = waits.length ? `Waiting for providers before retrying the ${waits.map(wait => wait.media === "audio" ? "audiobook" : "ebook").join(" and ")} search.`
+        : bookTransfers.has(job.id) ? "downloading"
         : job.type === "acquire" ? `Finding ${formats} editions`
         : job.type === "import" || inspecting(job) ? `Importing the ${formats}` : job.type === "download" ? `Downloading the ${formats}` : "Updating this book";
       return { key: `job:${job.id}`, title: label(book?.title ?? "Unavailable book title"), media: "book", targetId: job.book_id,
@@ -348,7 +361,18 @@ async function operationalView(repo: BooksRepo, settings: AppSettings, includeJo
     const view = publicJob(job, now, retryPending.has(job.id));
     const activity = inspecting(job) ? "acquisition" : jobPolicy[job.type]?.activity;
     if (active(job) && activity === "acquisition") acquisitions.push({ ...work, job: view });
-    if (active(job) && activity === "download") downloads.push({ ...work, job: view, bytesDone: null, sizeBytes: null,
+    const registrations = new Set<number>();
+    for (const {row,snapshot} of bookTransfers.get(job.id) ?? []) {
+      const torrentId = row.registration_id;
+      if (torrentId === null || registrations.has(torrentId)) continue;
+      registrations.add(torrentId);
+      downloads.push({ ...work, key: `${work.key}:torrent:${torrentId}`, job: view, torrentId,
+        bytesDone: snapshot?.bytesDone ?? null, sizeBytes: snapshot?.sizeBytes ?? null,
+        bytesPerSecond: snapshot?.downloadBytesPerSecond ?? null, observedAt: snapshot?.observedAt ?? null,
+        state: snapshot?.state === "inactive" ? null : snapshot?.state,
+        telemetry: snapshot ? "live" : "unknown", problem: null });
+    }
+    if (active(job) && activity === "download" && !registrations.size) downloads.push({ ...work, job: view, bytesDone: null, sizeBytes: null,
       bytesPerSecond: null, observedAt: null, telemetry: "unknown", problem: null });
     if (active(job)) for (const torrent of torrents.get(job.id) ?? []) {
       if (work.media !== "movie" && work.media !== "tv") continue;
@@ -395,7 +419,6 @@ async function operationalView(repo: BooksRepo, settings: AppSettings, includeJo
         gapSince: iso(feed.gap_since), gapDiagnostics: readFeedGapDiagnostics(feed.gap_diagnostics_json) };
     });
   } catch { warnings.push("Provider feed observations are unavailable; provider health is unknown."); }
-  const storage = await storageView(repo, settings);
   const low = storage.filter(store => store.capacityState === "known" && store.identityState !== "mismatch" &&
     underPressure(store.availableBytes, settings.retention.minimumFreeBytes));
   if (low.length) {
@@ -537,7 +560,7 @@ export function createAdminWebRouter(deps: AdminWebDependencies = {}) {
       } }),
     ops: defineMethod({ auth: "admin", readOnly: true, summary: "Read active media work, genuine failures, provider cooldowns, and verified/unknown storage facts.",
       paramsSchema: z.object({ includeJobs: z.boolean().default(false) }).strict(), resultSchema: adminWebOpsSchema,
-      handler: (ctx, params) => operationalView(ctx.repo, settingsForRead(ctx.repo), params.includeJobs, now(), ctx.session!.user_id, deps.transmission) }),
+      handler: (ctx, params) => operationalView(ctx.repo, settingsForRead(ctx.repo), params.includeJobs, now(), ctx.session!.user_id, deps.transmission, ctx.bookTorrentClient) }),
     retryCopyDispatch: defineMethod({ auth: "admin", summary: "Retry only a stopped check for selected release alternatives.",
       paramsSchema: z.object({ id: copyDispatchId }).strict(), resultSchema: z.object({ queued: z.literal(true) }),
       handler(ctx, { id }) {

@@ -2,13 +2,13 @@ import { BooksRepo } from "../repo";
 
 import { hydrateBookFromOpenLibrary } from "./hydration";
 import { resolveOpenLibraryCandidate } from "./openlibrary";
-import { triggerAutoAcquire } from "./service";
+import { admitBookFormats } from "./service";
 
 export async function createOrReuseBookFromOpenLibrary(
   repo: BooksRepo,
   openLibraryKey: string,
   options: { addedByUserId?: number | null; testOnly?: boolean } = {}
-): Promise<{ bookId: number; acquisitionJobId: number }> {
+): Promise<{ bookId: number; acquisitionJobId: number; acquisitionJobIds:number[] }> {
   const resolved = await resolveOpenLibraryCandidate({ openLibraryKey });
   if (!resolved) {
     throw new Error("Open Library match not found");
@@ -41,7 +41,8 @@ export async function createOrReuseBookFromOpenLibrary(
     });
 
     if (options.testOnly) repo.testRequests.mark("book", book.id, book.id, options.addedByUserId ?? 0);
-    return { bookId: book.id, acquisitionJobId: triggerAutoAcquire(repo, book.id) };
+    const {jobId,jobIds} = admitBookFormats(repo,book.id);
+    return {bookId:book.id, acquisitionJobId:jobId, acquisitionJobIds:jobIds};
   });
 
   // Enrichment is optional. The stale metadata worker can retry it independently.

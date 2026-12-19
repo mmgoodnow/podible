@@ -8,7 +8,8 @@ import { streamExtensionForManifestation } from "../library/media";
 import { computeDownloadFraction, pseudoProgressForMediaStatus, pseudoProgressForRelease } from "../library/progress";
 import { BooksRepo } from "../repo";
 import type { BookDownloadClient } from "../media/book-torrents";
-import type { JobRow, LibraryBook, ReleaseRow, SessionWithUserRow } from "../app-types";
+import type { JobRow, LibraryBook, SessionWithUserRow } from "../app-types";
+import { distinctReadings, readBookTransfers } from "../runtime/acquisition-transfer";
 
 export type RpcId = string | number | null;
 
@@ -112,7 +113,8 @@ export async function enrichDownload(
   download: ReturnType<BooksRepo["listDownloads"]>[number],
   client: BookDownloadClient | null
 ): Promise<DownloadRpcView> {
-  if (download.release_status !== "downloading" || !download.info_hash || !client) {
+  if (!download.current || download.registration_id === null || !["running","queued"].includes(download.job_status) ||
+      download.release_status !== "downloading" || !download.info_hash || !client) {
     return {
       ...download,
       fullPseudoProgress: pseudoProgressForRelease(download.release_status),
@@ -121,6 +123,7 @@ export async function enrichDownload(
 
   try {
     const state = await client.inspect(download.info_hash);
+    if (state.seedOnly) return {...download,fullPseudoProgress:pseudoProgressForRelease(download.release_status)};
     const fraction = computeDownloadFraction({
       bytesDone: state.bytesDone,
       sizeBytes: state.sizeBytes,
@@ -162,53 +165,27 @@ function mediaPseudoProgress(status: LibraryBook["audioStatus"] | LibraryBook["e
   return pseudoProgressForMediaStatus(status);
 }
 
-async function liveFractionForMedia(
-  releases: ReleaseRow[],
-  mediaType: "audio" | "ebook",
-  client: BookDownloadClient | null
-): Promise<number | null> {
-  if (!client) return null;
-  const downloading = releases.filter(
-    (release) => release.media_type === mediaType && release.status === "downloading" && Boolean(release.info_hash)
-  );
-  if (downloading.length === 0) return null;
-
-  let best: number | null = null;
-  for (const release of downloading) {
-    try {
-      const state = await client.inspect(release.info_hash);
-      const fraction = computeDownloadFraction({
-        bytesDone: state.bytesDone,
-        sizeBytes: state.sizeBytes,
-        leftBytes: downloadRemainingBytes(state),
-      });
-      if (fraction !== null) {
-        best = best === null ? fraction : Math.max(best, fraction);
-      }
-    } catch {
-      // Ignore transient downloader telemetry errors and keep persisted progress.
-    }
-  }
-  return best;
-}
-
 export async function enrichLibraryBookProgress(
   repo: BooksRepo,
   book: LibraryBook,
   client: BookDownloadClient | null
 ): Promise<LibraryBook> {
-  if (book.audioStatus !== "downloading" && book.ebookStatus !== "downloading") {
-    return book;
-  }
-
-  const releases = repo.bookReleases.forBook(book.id);
-  const [audioFraction, ebookFraction] = await Promise.all([
-    liveFractionForMedia(releases, "audio", client),
-    liveFractionForMedia(releases, "ebook", client),
-  ]);
-
+  if (!client || (book.audioStatus !== "downloading" && book.ebookStatus !== "downloading")) return book;
+  const parts = await readBookTransfers(repo,book.id,() => client);
+  if (!parts) return book;
+  const fraction = (media: "audio" | "ebook") => {
+    let done = 0, size = 0;
+    for (const reading of distinctReadings(parts.filter(({row}) => row.media_type === media))) {
+      const {bytesDone,sizeBytes} = reading;
+      if (bytesDone === null || sizeBytes === null) return null;
+      done += bytesDone;
+      size += sizeBytes;
+    }
+    return size && Number.isSafeInteger(size) ? done / size : null;
+  };
   const liveBookProgress =
-    (mediaPseudoProgress(book.audioStatus, audioFraction) + mediaPseudoProgress(book.ebookStatus, ebookFraction)) / 2;
+    (mediaPseudoProgress(book.audioStatus, fraction("audio")) + mediaPseudoProgress(book.ebookStatus, fraction("ebook"))) / 2;
+
 
   if (liveBookProgress === book.fullPseudoProgress) {
     return book;

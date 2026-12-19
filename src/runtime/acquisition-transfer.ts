@@ -1,6 +1,6 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import type { BooksRepo } from "../repo";
-import { bookDownloadClient } from "../media/book-torrents";
+import { bookDownloadClient, bookTransfer, type BookDownloadClient } from "../media/book-torrents";
 import type { TorrentClient } from "../media/torrent-client";
 import { adminTorrentKey, readAdminTorrents, type AdminTorrentSource, type AdminTransmissionReader } from "../rpc/admin-torrents";
 import { transferEvent, transferIntervalMs, type AcquisitionTransferScope as Scope, type AcquisitionTransferSample as Sample } from "./acquisition-transfer-contracts";
@@ -35,19 +35,51 @@ function aggregate(readings: Reading[]): Sample | null {
   return result.success ? result.data.sample : null;
 }
 
+// Pin every consumer before sharing a client read. A changed grant, location or
+// membership invalidates the sample, including parts that finished IO earlier.
+export async function readBookTransfers(repo: BooksRepo, scope: number | number[],
+  clientFor: (releaseId:number) => BookDownloadClient, limit = Infinity) {
+  const current = () => repo.activeBookDownloads(scope).map(row => {
+    try {
+      if (row.info_hash && row.registration_id !== null) {
+        const { binding } = bookTransfer(repo,{id:row.release_id,info_hash:row.info_hash});
+        if (binding.registrationId === row.registration_id) return {row,binding};
+      }
+    } catch { /* Missing custody is not a live observation. */ }
+    return {row,binding:null};
+  });
+  const before = current();
+  const reads = new Map<number, ReturnType<BookDownloadClient["inspect"]>>();
+  for (const {row,binding} of before) {
+    if (binding && reads.size < limit && !reads.has(binding.registrationId))
+      reads.set(binding.registrationId,clientFor(row.release_id).inspect(binding.info_hash));
+  }
+  const results = await Promise.all(before.map(async ({row,binding}) => {
+    const snapshot = binding ? await reads.get(binding.registrationId)?.catch(() => null) : null;
+    if (!snapshot || snapshot.seedOnly) return {row,snapshot:null};
+    const {bytesDone,sizeBytes,downloadBytesPerSecond} = snapshot;
+    const valid = [bytesDone,sizeBytes,downloadBytesPerSecond].every(n => n === null || (Number.isSafeInteger(n) && n >= 0))
+      && sizeBytes !== 0 && (bytesDone === null || sizeBytes === null || bytesDone <= sizeBytes);
+    return {row, snapshot: valid ? snapshot : null};
+  }));
+  return JSON.stringify(before) === JSON.stringify(current()) ? results : null;
+}
+
+export function distinctReadings(parts: NonNullable<Awaited<ReturnType<typeof readBookTransfers>>>) {
+  const readings = new Map<number,Reading>();
+  for (const {row,snapshot} of parts) {
+    if (!snapshot || row.registration_id === null) return [];
+    readings.set(row.registration_id,{bytesDone:snapshot.bytesDone,sizeBytes:snapshot.sizeBytes,
+      bytesPerSecond:snapshot.downloadBytesPerSecond});
+  }
+  return [...readings.values()];
+}
+
 export async function readTransfer(repo: BooksRepo, scope: Scope, transmission?: AdminTransmissionReader | null,
   client?:TorrentClient): Promise<Sample | null> {
   if (scope.media==="book") {
-    const pending=(status?:string)=>status==="snatched" || status==="downloading";
-    const releases=repo.bookReleases.forBook(scope.id).filter(r=>pending(r.status) && r.info_hash &&
-      repo.listReleaseDownloadJobs(r.id).some(job=>job.status==="queued" || job.status==="running"));
-    if (!releases.length) return null;
-    const readings=await Promise.all(releases.map(async r=>{
-      const snapshot=await bookDownloadClient(repo,client,r.id).inspect(r.info_hash!);
-      if (snapshot.seedOnly || !pending(repo.bookReleases.get(r.id)?.status)) return null;
-      return {bytesDone:snapshot.bytesDone,sizeBytes:snapshot.sizeBytes,bytesPerSecond:snapshot.downloadBytesPerSecond};
-    }));
-    return readings.includes(null) ? null : aggregate(readings.filter(r=>r!==null));
+    const parts = await readBookTransfers(repo,scope.id,id => bookDownloadClient(repo,client,id));
+    return parts && aggregate(distinctReadings(parts));
   }
   let sources: AdminTorrentSource[];
   if (scope.media === "movie") {

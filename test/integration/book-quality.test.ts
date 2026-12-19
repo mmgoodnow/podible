@@ -833,7 +833,7 @@ for (const at of ["queued", "search", "add", "lost-reply", "manual-after-lost", 
       if (at === "one-shot") withdraw();
       const jobId = at === "one-shot" ? (await libraryRouter.routes.acquire.handler({
         repo,startTime:0,request:new Request("http://fixture.invalid"),session:null,
-      }, { bookId:book.id,media:["ebook"] })).jobId : service.triggerAutoAcquire(repo,book.id,["ebook"]);
+      }, { bookId:book.id,media:["ebook"] })).jobId : service.admitBookFormats(repo,book.id,["ebook"]).jobId;
       if (at === "queued" || at === "renew") withdraw();
       if (at === "pin") {
         f.db.exec(`CREATE TRIGGER reject_pin BEFORE UPDATE OF state_json ON operations
@@ -850,7 +850,7 @@ for (const at of ["queued", "search", "add", "lost-reply", "manual-after-lost", 
           // The other request joins after the worker observes no demand,
           // but before it takes the write lock to close the reservation.
           repo.catalog.recordRequest(book.id,reader.id);
-          expect(service.triggerAutoAcquire(repo,book.id,["ebook"])).toBe(jobId);
+          expect(service.admitBookFormats(repo,book.id,["ebook"]).jobId).toBe(jobId);
           return advance(claim,apply);
         });
         try {
@@ -897,7 +897,7 @@ for (const at of ["queued", "search", "add", "lost-reply", "manual-after-lost", 
         if (at === "late-reader") {
           expect(repo.getJobStatus(download.id)).toBe("queued");
           expect(client.controls).toEqual([]);
-          expect(service.triggerAutoAcquire(repo,book.id,["ebook"])).toBe(download.id);
+          expect(service.admitBookFormats(repo,book.id,["ebook"]).jobId).toBe(download.id);
           expect(await tick()).toBe(true);
           expect(client.resumes).toEqual([infoHash]);
           expect(repo.operations.signalTransfers("torrent:" + infoHash)).toBe(1);
@@ -913,7 +913,7 @@ for (const at of ["queued", "search", "add", "lost-reply", "manual-after-lost", 
           repo.catalog.recordRequest(book.id,reader.id);
           const upstream = spyOn(globalThis,"fetch").mockResolvedValue(new Response(torrentBytes));
           try {
-            const next = service.triggerAutoAcquire(repo,book.id,["ebook"]);
+            const next = service.admitBookFormats(repo,book.id,["ebook"]).jobId;
             const again = model([{primaryQuery:"A complete book Author",alternateQuery:null},
               {selections:[{parts:[0]}],confidence:1,reason:"Complete edition"}]);
             await operationDispatcher({...ctx,modelProvider:again.provider})();
@@ -969,32 +969,38 @@ test.each(["audio", "ebook", "mismatched audio", "lost both"] as const)("mixed b
     }));
     const query = { primaryQuery: "A complete book Author", alternateQuery: null };
     const picked = { selections: [{ parts: [0] }], confidence: 1, reason: "Complete edition" };
-    const review = model([query, query, picked, ...(audio ? [picked] : [])]);
+    const review = model([query, ...(audio ? [picked] : []), query, picked]);
     const client = new MockBookTorrentClient(path.join(f.root, ".podible", "downloads"),audio ? "transmission:"+randomUUID() : undefined);
     if (audio) client.beforeAdd = () => { client.failAddReplyOnce = true; };
     const context = () => ({ repo: f.repo, getSettings: () => f.settings, modelProvider: review.provider,
       bookTorrentClient: client, downloadNetworkAvailable: async () => true, onLog() {} });
-    const parent = service.triggerAutoAcquire(f.repo, bookId, ["audio", "ebook"]);
-    f.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [parent]);
+    const audioJob = service.admitBookFormats(f.repo, bookId, ["audio", "ebook"]).jobId;
+    const parent = service.admitBookFormats(f.repo,bookId,["ebook"]).jobId;
+    expect(parent).not.toBe(audioJob);
+    f.db.run("UPDATE jobs SET max_attempts=1 WHERE id IN (?,?)", [parent,audioJob]);
+    if (audio) await expect(operationDispatcher(context())()).rejects.toThrow("Lost add acknowledgment");
+    else expect(await operationDispatcher(context())()).toBe(true);
     client.failAddReplyOnce = true;
     await expect(operationDispatcher(context())()).rejects.toThrow("Lost add acknowledgment");
     const run = f.repo.getJobExecution(parent)!.run_id;
     const failed = f.repo.operations.get(run)!;
     expect(failed.status).toBe("failed");
     if (audio) {
-      expect(JSON.parse(failed.state_json!).audio.adding.cache.infoHash).toBe(audio.infoHash);
+      const audioRun = f.repo.getJobExecution(audioJob)!.run_id;
+      expect(JSON.parse(f.repo.operations.get(audioRun)!.state_json!).audio.adding.cache.infoHash).toBe(audio.infoHash);
       expect(JSON.parse(failed.state_json!).ebook.adding.cache.infoHash).toBe(ebook.infoHash);
       const users = (infoHash:string) => f.repo.registrations.state({clientId:client.id,infoHash}).users;
       expect(users(audio.infoHash)).toHaveLength(1);
       expect(users(ebook.infoHash)).toHaveLength(1);
       expect(f.repo.catalog.withdrawRequest(bookId,reader.id)).toBe(true);
-      const settle = async () => {
+      const settle = async (id=run) => {
         f.reopen();
-        const claim = f.repo.operations.claim("acquire",{id:run,concurrency:1,leaseMs:30_000})!;
+        const claim = f.repo.operations.claim("acquire",{id,concurrency:1,leaseMs:30_000})!;
         expect(claim.stage).toBe("settle-add");
         await machineHandlers(context()).acquire(claim);
       };
-      await settle();
+      await settle(audioRun);
+      expect(f.repo.getJobStatus(audioJob)).toBe('cancelled');
       const pending = f.repo.operations.get(run)!;
       expect(JSON.parse(pending.state_json!).audio).toBeUndefined();
       expect(users(audio.infoHash)).toEqual([]);
@@ -1024,13 +1030,13 @@ test.each(["audio", "ebook", "mismatched audio", "lost both"] as const)("mixed b
     f.reopen();
     if (scenario === "mismatched audio")
       f.db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.infoHash',?) WHERE id=?", [ebook.infoHash, owner]);
-    if (scenario !== "audio") {
+    if (scenario === "ebook") {
       expect(() => f.repo.retryJob(parent)).toThrow();
       expect(f.repo.operations.get(run)).toMatchObject({ status: "failed", state_json: failed.state_json });
       expect(f.repo.getJobStatus(owner)).toBe("queued");
       return;
     }
-    expect(service.triggerAutoAcquire(f.repo, bookId, ["ebook"])).toBe(parent);
+    expect(service.admitBookFormats(f.repo, bookId, ["ebook"]).jobId).toBe(parent);
     expect(f.repo.bookReservations(bookId, ["audio"])!.map(row => row.job)).toEqual([owner]);
     expect(f.repo.reservationWanted(parent, "audio:" + bookId)).toBe(false);
     expect(f.repo.reservationWanted(parent, "ebook:" + bookId)).toBe(true);
@@ -1040,7 +1046,7 @@ test.each(["audio", "ebook", "mismatched audio", "lost both"] as const)("mixed b
     expect(f.repo.getJobStatus(owner)).toBe("queued");
     expect(f.repo.bookReleases.byInfoHash(ebook.infoHash)?.status).toBe("snatched");
     expect(f.repo.listJobsByType("download")).toHaveLength(2);
-    expect(f.repo.listJobsByType("acquire")).toHaveLength(1);
+    expect(f.repo.listJobsByType("acquire")).toHaveLength(2);
     expect(search).toHaveBeenCalledTimes(searches);
     expect(client.adds).toEqual([ebook.infoHash, other.infoHash]);
   } finally { offline.mockRestore(); search.mockRestore(); await f.close(); }
@@ -1151,7 +1157,7 @@ for (const stage of ["download", "observe-transfer", "inspect"]) {
       const step = () => operationDispatcher({repo:f.repo,getSettings:()=>f.settings,modelProvider:review.provider,
         bookTorrentClient:client,downloadNetworkAvailable:async () => true,onLog() {}})();
       const parent = fixed ? queueAudioEditionRequest(f.repo,f.book.id,"narrated").jobId!
-        : service.triggerAutoAcquire(f.repo,f.book.id,["audio"]);
+        : service.admitBookFormats(f.repo,f.book.id,["audio"]).jobId;
       expect(await step()).toBe(true);
       expect(f.repo.getJobStatus(parent)).toBe("succeeded");
       const child = f.repo.listJobsByType("download")[0]!;
@@ -1237,7 +1243,7 @@ test.each(["complete", "manual", "truncated", "explicit parent retry", "return a
       submissions.push(hash);
       if (hash === (firstLost ? first : second)) client.failAddReplyOnce = true;
     };
-    const parent = service.triggerAutoAcquire(f.repo, f.book.id, ["ebook"]);
+    const parent = service.admitBookFormats(f.repo, f.book.id, ["ebook"]).jobId;
     const run = f.repo.getJobExecution(parent)!.run_id;
     const exhausted = scenario === "explicit parent retry" || scenario === "return after parent failure";
     if (exhausted) f.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [parent]);
@@ -1271,7 +1277,7 @@ test.each(["complete", "manual", "truncated", "explicit parent retry", "return a
       }
       const reader = f.repo.identity.upsertUser({ provider: "local", providerUserId: "next", username: "next" });
       f.repo.catalog.recordRequest(f.book.id, reader.id);
-      const joined = service.triggerAutoAcquire(f.repo, f.book.id, ["ebook"]);
+      const joined = service.admitBookFormats(f.repo, f.book.id, ["ebook"]).jobId;
       if (scenario === "return after parent failure") expect(joined).toBe(parent);
       else expect([parent, child.id]).toContain(joined);
       expect(f.repo.getJobStatus(parent)).toBe("queued");
@@ -1370,7 +1376,7 @@ test.each(["same", "reversed", "changed", "changed-later", "lost-add", "absent-a
       bookTorrentClient: client, downloadNetworkAvailable: async () => true, onLog() {} });
     async function request() {
       f.repo.catalog.recordRequest(f.book.id, reader.id);
-      const parent = service.triggerAutoAcquire(f.repo, f.book.id, ["ebook"]);
+      const parent = service.admitBookFormats(f.repo, f.book.id, ["ebook"]).jobId;
       expect(await operationDispatcher(context())()).toBe(true);
       expect(f.repo.getJobStatus(parent)).toBe("succeeded");
     }
@@ -1429,7 +1435,7 @@ test.each(["same", "reversed", "changed", "changed-later", "lost-add", "absent-a
       expect(download(first!).status).toBe("queued");
       const next = f.repo.identity.upsertUser({ provider: "local", providerUserId: "next", username: "next" });
       f.repo.catalog.recordRequest(f.book.id, next.id);
-      const joined = service.triggerAutoAcquire(f.repo, f.book.id, ["ebook"]);
+      const joined = service.admitBookFormats(f.repo, f.book.id, ["ebook"]).jobId;
       expect({
         searches: f.repo.listJobsByType("acquire").length,
         writers: writers.map(id => f.repo.getJobStatus(id)),
@@ -1456,7 +1462,7 @@ test.each(["same", "reversed", "changed", "changed-later", "lost-add", "absent-a
         f.reopen();
         review = reviewer();
         f.repo.catalog.recordRequest(f.book.id, reader.id);
-        service.triggerAutoAcquire(f.repo, f.book.id, ["ebook"]);
+        service.admitBookFormats(f.repo, f.book.id, ["ebook"]);
         // Restoring the cancelled writers directly and selecting the pair
         // again are both valid. Neither may split the two imports.
         if (f.repo.listJobsByType("acquire").some(job => job.status === "queued"))
@@ -1514,8 +1520,8 @@ test.each(["same", "reversed", "changed", "changed-later", "lost-add", "absent-a
 
       f.reopen();
       f.repo.catalog.recordRequest(f.book.id, reader.id);
-      const recovery = service.triggerAutoAcquire(f.repo, f.book.id, ["ebook"]);
-      expect(service.triggerAutoAcquire(f.repo, f.book.id, ["ebook"])).toBe(recovery);
+      const recovery = service.admitBookFormats(f.repo, f.book.id, ["ebook"]).jobId;
+      expect(service.admitBookFormats(f.repo, f.book.id, ["ebook"]).jobId).toBe(recovery);
       if (scenario === "recovery first" || reranked) {
         // The same ordered edition wins again, but its only fallback has changed.
         const replacement = reranked ? offer("current") : null;
@@ -1672,7 +1678,7 @@ test.each(["same", "reversed", "changed", "changed-later", "lost-add", "absent-a
       expect(f.db.run("UPDATE assets SET contribution_id=NULL WHERE id=? AND contribution_id IS NOT NULL", [original.id]).changes).toBe(1);
       f.reopen();
       expect(download(first!).status).toBe("succeeded");
-      expect(() => service.triggerAutoAcquire(f.repo, f.book.id, ["ebook"])).toThrow("Missing committed part");
+      expect(() => service.admitBookFormats(f.repo, f.book.id, ["ebook"]).jobId).toThrow("Missing committed part");
       expect(f.repo.listJobsByType("acquire")).toHaveLength(1);
       expect(f.repo.assets.editions(f.book.id).ebook).toBeNull();
       expect(client.adds).toEqual(hashes);
@@ -1856,7 +1862,7 @@ for (const outcome of ["parent-first", "child-first", "interrupted-handoff", "wi
       const tick = () => operationDispatcher({ repo: f.repo, getSettings: () => f.settings, modelProvider: review.provider,
         bookTorrentClient: client, downloadNetworkAvailable: async () => true, onLog() {} })();
       const parent = explicit ? queueAudioEditionRequest(f.repo, f.book.id, "narrated").jobId! :
-        service.triggerAutoAcquire(f.repo, f.book.id, [media]);
+        service.admitBookFormats(f.repo, f.book.id, [media]).jobId;
       const lost = parentFirst ? backup! : second!;
       client.beforeAdd = hash => { if (hash === lost.infoHash) client.failAddReplyOnce = true; };
       await expect(tick()).rejects.toThrow("Lost add acknowledgment");
@@ -1911,7 +1917,7 @@ for (const outcome of ["parent-first", "child-first", "interrupted-handoff", "wi
       }
       if (renewed) {
         f.repo.catalog.recordRequest(f.book.id, reader.id);
-        expect(service.triggerAutoAcquire(f.repo, f.book.id, [media])).toBe(parent);
+        expect(service.admitBookFormats(f.repo, f.book.id, [media]).jobId).toBe(parent);
       }
       const recovery = f.repo.listJobsByType("acquire").find(job => job.id !== parent);
       if (recovery) {

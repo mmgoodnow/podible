@@ -5,6 +5,11 @@ import { downloadRpcViewSchema, emptyParamsSchema, jobRowSchema, positiveIntSche
 import { z } from "zod";
 import { enrichDownload, RpcError } from "./shared";
 
+const selector = emptyParamsSchema.extend({
+  jobId: positiveIntSchema.optional(),
+  contributionId: positiveIntSchema.optional(),
+}).refine(input => input.jobId !== undefined || input.contributionId !== undefined);
+
 export const downloadsRouter = defineRouter({
   list: defineMethod({
     auth: "admin",
@@ -16,9 +21,8 @@ export const downloadsRouter = defineRouter({
     }),
     async handler(ctx) {
       const downloads = ctx.repo.listDownloads();
-      const hasDownloading = downloads.some((download) => download.release_status === "downloading" && download.info_hash);
-      const client = hasDownloading ? bookDownloadClient(ctx.repo, ctx.bookTorrentClient) : null;
-      const enriched = await Promise.all(downloads.map((download) => enrichDownload(download, client)));
+      const enriched = await Promise.all(downloads.map(download => enrichDownload(download,
+        download.current ? bookDownloadClient(ctx.repo, ctx.bookTorrentClient, download.release_id) : null)));
       return { downloads: enriched };
     },
   }),
@@ -27,18 +31,16 @@ export const downloadsRouter = defineRouter({
     auth: "admin",
     readOnly: true,
     summary: "Get one download job with live progress if active.",
-    paramsSchema: emptyParamsSchema.extend({
-      jobId: positiveIntSchema,
-    }),
+    paramsSchema: selector,
     resultSchema: downloadRpcViewSchema,
     async handler(ctx, params) {
-      const download = ctx.repo.getDownload(params.jobId);
+      const download = ctx.repo.getDownload(params.jobId,params.contributionId);
       if (!download) {
         throw new RpcError(-32000, "Download not found", { error: "not_found", jobId: params.jobId });
       }
       const client =
-        download.release_status === "downloading" && download.info_hash
-          ? bookDownloadClient(ctx.repo, ctx.bookTorrentClient)
+          download.current
+          ? bookDownloadClient(ctx.repo, ctx.bookTorrentClient, download.release_id)
           : null;
       return enrichDownload(download, client);
     },
@@ -46,15 +48,15 @@ export const downloadsRouter = defineRouter({
 
   retry: defineMethod({
     auth: "admin",
-    summary: "Requeue a download job.",
-    paramsSchema: emptyParamsSchema.extend({
-      jobId: positiveIntSchema,
-    }),
+    summary: "Retry the current owner of a download contribution.",
+    paramsSchema: selector,
     resultSchema: z.object({
       job: jobRowSchema,
     }),
     async handler(ctx, params) {
-      return { job: ctx.repo.retryJob(params.jobId) };
+      const job = ctx.repo.retryDownload(params.jobId,params.contributionId);
+      if (!job) throw new RpcError(-32602, "Select a current download contribution");
+      return { job };
     },
   }),
 });

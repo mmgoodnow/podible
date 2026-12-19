@@ -179,11 +179,9 @@ describe("worker acquire auto-acquire retries", () => {
     );
 
     const book = repo.catalog.createBook({ title: "Eclipse", author: "Stephenie Meyer" });
-    const acquireJob = repo.createJob({
-      type: "acquire",
-      bookId: book.id,
-      payload: { bookId: book.id, media: ["audio", "ebook"] }
-    });
+    const { admitBookFormats } = await import("../../src/library/service");
+    const {jobIds} = admitBookFormats(repo,book.id);
+    const acquireJob = repo.getJob(jobIds[0]!)!;
 
     let stopWorker = false;
     const logs: string[] = [];
@@ -202,8 +200,8 @@ describe("worker acquire auto-acquire retries", () => {
       const started = Date.now();
       for (;;) {
         const current = repo.getJob(acquireJob.id);
-        if (current?.status === "failed") break;
-        db.query("UPDATE operations SET due_ms=0 WHERE kind='acquire' AND status='ready' AND failures>0").run();
+        if (current?.status === "failed" && repo.getJobStatus(jobIds[1]!) === "succeeded") break;
+        db.query("UPDATE operations SET due_ms=? WHERE kind='acquire' AND status='ready' AND failures>0").run(Date.now());
         if (Date.now() - started > 4_000) {
           throw new Error("Timed out waiting for partial acquire retry");
         }

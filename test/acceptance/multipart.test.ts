@@ -37,7 +37,7 @@ test("the reader hears each part once in edition order after the middle transfer
   const tick = () => operationDispatcher({repo:f.repo,getSettings:()=>f.settings,
     bookTorrentClient:f.client,modelProvider:review.provider,downloadNetworkAvailable:async()=>true,onLog(){}})();
   try {
-    service.triggerAutoAcquire(f.repo,f.book.id,["audio"]);
+    service.admitBookFormats(f.repo,f.book.id,["audio"]);
     expect(await tick()).toBe(true);
     for (const i of [2,0,1]) {
       f.reopen();
@@ -109,7 +109,7 @@ test("three torrents supply one edition while one pack supplies ten episodes acr
     throw new Error("Unexpected repeated dispatch");
   };
   try {
-    const owner = service.triggerAutoAcquire(f.repo,f.book.id,["ebook"]);
+    const owner = service.admitBookFormats(f.repo,f.book.id,["ebook"]).jobId;
     const submitted:string[] = [];
     f.client.beforeAdd = hash => {
       submitted.push(hash);

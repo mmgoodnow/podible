@@ -1713,6 +1713,11 @@ describe("json-rpc handler", () => {
       expect(baseline?.audioStatus).toBe("downloading");
       expect(baseline?.ebookStatus).toBe("imported");
       expect(baseline?.fullPseudoProgress).toBe(60);
+      const unowned = await callRpc(repo, {
+        jsonrpc: "2.0", id: 0, method: "library.get", params: { bookId: book.id },
+      }, "admin", client);
+      expect(unowned.result.book.fullPseudoProgress).toBe(60);
+      repo.createJob({ type: "download", bookId: book.id, releaseId: release.id });
 
       const getResult = await callRpc(repo, {
         jsonrpc: "2.0",

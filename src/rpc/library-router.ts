@@ -8,7 +8,7 @@ import { hydrateBookFromOpenLibrary } from "../library/hydration";
 import { searchOpenLibraryAuthor, searchOpenLibrarySeries } from "../library/openlibrary";
 import { bookDownloadClient } from "../media/book-torrents";
 import { queueBookSelection, queuedSelection } from "../media/book-selection";
-import { runSearch, triggerAutoAcquire } from "../library/service";
+import { runSearch, admitBookFormats } from "../library/service";
 
 import { defineMethod, defineRouter } from "./framework";
 import { authRouter } from "./auth-router";
@@ -252,9 +252,10 @@ export const libraryRouter = defineRouter({
     resultSchema: z.object({
       book: libraryBookWithPlaybackSchema.nullable(),
       acquisition_job_id: positiveIntSchema,
+      acquisition_job_ids: z.array(positiveIntSchema),
     }),
     async handler(ctx, params) {
-      let result: { bookId: number; acquisitionJobId: number };
+      let result: Awaited<ReturnType<typeof createOrReuseBookFromOpenLibrary>>;
       try {
         result = await createOrReuseBookFromOpenLibrary(ctx.repo, params.openLibraryKey.trim(), {
           addedByUserId: ctx.session?.user_id ?? null,
@@ -271,6 +272,7 @@ export const libraryRouter = defineRouter({
           return book ? enrichLibraryBookPlayback(ctx.repo, ctx.request, book) : null;
         })(),
         acquisition_job_id: result.acquisitionJobId,
+        acquisition_job_ids: result.acquisitionJobIds,
       };
     },
   }),
@@ -289,6 +291,7 @@ export const libraryRouter = defineRouter({
     }),
     resultSchema: z.object({
       jobId: positiveIntSchema,
+      jobIds: z.array(positiveIntSchema),
       media: z.array(mediaSchema),
       forceAgent: z.boolean(),
       priorFailure: z.boolean(),
@@ -307,7 +310,7 @@ export const libraryRouter = defineRouter({
       const rejectedUrls = params.rejectedUrls ?? [];
       const rejectedGuids = params.rejectedGuids ?? [];
       const rejectedInfoHashes = params.rejectedInfoHashes ?? [];
-      const jobId = await triggerAutoAcquire(ctx.repo, params.bookId, media, {
+      const jobs = admitBookFormats(ctx.repo, params.bookId, media, {
         // An explicit search after withdrawal does not resubscribe the reader.
         oneShot: !ctx.repo.catalog.claims({id:book.id, addedAt:book.added_at}).length,
         forceAgent,
@@ -316,7 +319,7 @@ export const libraryRouter = defineRouter({
         rejectedGuids,
         rejectedInfoHashes,
       });
-      return { jobId, media, forceAgent, priorFailure, rejectedUrls, rejectedGuids, rejectedInfoHashes };
+      return { ...jobs, media, forceAgent, priorFailure, rejectedUrls, rejectedGuids, rejectedInfoHashes };
     },
   }),
 

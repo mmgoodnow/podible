@@ -7,7 +7,7 @@ import { queueTvAcquisition, queueTvPackFallback } from "../../src/tv/acquisitio
 import { withdrawMediaRequest } from "../../src/media/request-lifecycle";
 import { pauseIfUnneeded, recheckDownload } from "../../src/media/transfer-controls";
 import { queueMovieAcquisition } from "../../src/movies/service";
-import { triggerAutoAcquire } from "../../src/library/service";
+import { admitBookFormats } from "../../src/library/service";
 import { fixtureMovie } from "../fixtures/movie-services";
 import { fixtureTvEntry } from "../fixtures/tv-catalog";
 
@@ -113,13 +113,13 @@ for (const damage of [
   const tv = repo.tv.request(user.id,fixtureTvEntry(),policy,["tvdb:7001"]);
   queueTvAcquisition(repo,tv.requestId,"initial",tv.episodeIds);
   const book = repo.catalog.createBook({title:"Atlas",author:"A",addedByUserId:user.id});
-  triggerAutoAcquire(repo,book.id,["audio"]);
+  admitBookFormats(repo,book.id,["audio"]);
   const jobs = () => db.query("SELECT id FROM jobs ORDER BY id").values();
   const before = jobs();
   db.exec(damage);
   expect(() => queueMovieAcquisition(repo,targetId,"initial")).toThrow(/execution link/);
   expect(() => queueTvAcquisition(repo,tv.requestId,"initial",tv.episodeIds)).toThrow(/execution link/);
-  expect(() => triggerAutoAcquire(repo,book.id,["audio"])).toThrow(/execution link/);
+  expect(() => admitBookFormats(repo,book.id,["audio"]).jobId).toThrow(/execution link/);
   expect(() => new BooksRepo(db)).toThrow(/Unconverted jobs/);
   expect(jobs()).toEqual(before);
 });

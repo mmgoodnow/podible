@@ -58,7 +58,7 @@ test("invented primary releases cannot download and bad optional copies never ve
     try {
       const review=model([{primaryQuery:"Three volumes An Author",alternateQuery:null},
         {selections:[{parts:[invented?99:0],matchingIndexes:[[98]]}],confidence:1,reason:"fixture"}]);
-      service.triggerAutoAcquire(book.repo,book.book.id,["ebook"]);
+      service.admitBookFormats(book.repo,book.book.id,["ebook"]);
       const run=operationDispatcher({repo:book.repo,getSettings:()=>book.settings,bookTorrentClient:book.client,modelProvider:review.provider,onLog(){}});
       if (invented) await expect(run()).rejects.toThrow("unknown index");
       else await run();

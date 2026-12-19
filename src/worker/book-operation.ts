@@ -54,7 +54,6 @@ const selection = z.object({ v: z.literal(1), book: z.number().int().positive(),
 
 export interface BookProgress {
   withdrawn(formats: MediaType[], all: boolean): void;
-  failed(media: MediaType, reason: unknown): void;
   read(media: MediaType): z.infer<typeof offer> | "queued" | undefined;
   save(media: MediaType, value: unknown, settled?: z.infer<typeof offer>["adding"]): string | undefined;
 }
@@ -118,16 +117,13 @@ export const bookAcquisition: AcquisitionAdapter = {
     const state = checkpoint(job,claim.state_json);
     repo.assertBookReservation(job);
     delete state.waiting;
-    const waits = new Map<MediaType, number>();
+    let format: MediaType | undefined;
     let skipped: MediaType[] = [], cancelled = false;
     const progress: BookProgress = {
       withdrawn(formats, all) { skipped = formats; cancelled = all; },
-      failed(media, reason) {
-        if (!(reason instanceof IndexerSearchError) || reason.retryAfterMs === null) throw reason;
-        waits.set(media, reason.retryAfterMs);
-      },
       read(media) {
         const saved = state[media];
+        if (saved !== "queued") format = media;
         return saved && saved !== "queued" ? restore(repo,job,media,saved) : saved;
       },
       save(media, value, settled) {
@@ -162,8 +158,9 @@ export const bookAcquisition: AcquisitionAdapter = {
       };
     }, failed(error) {
       if (!(error instanceof IndexerSearchError) || error.retryAfterMs === null) throw error;
-      state.waiting = [...waits.keys()];
-      return waitsFor.deferProvider(Math.max(1000,error.retryAfterMs,...waits.values()),z.json().parse(state));
+      if (!format) throw error;
+      state.waiting = [format];
+      return waitsFor.deferProvider(Math.max(1000,error.retryAfterMs),z.json().parse(state));
     }};
   },
 };

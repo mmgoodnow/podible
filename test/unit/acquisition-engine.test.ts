@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { CandidateHistory, discover, reviewSequence } from "@podible/engine/choices";
-import { acquire, advance, drive, fulfill, independent, prepared, ReconciledRejection, RejectedRelease, type Alternatives } from "@podible/engine/acquisition";
+import { acquire, advance, drive, fulfill, prepared, ReconciledRejection, RejectedRelease, type Alternatives } from "@podible/engine/acquisition";
 import { acquisitionRoot, formatJobs, libraryFormats, managedRoots, type LibraryFormat } from "../../src/media/formats";
 import { isMachineJob } from "../../src/job-types";
 import { managedPaths } from "../../src/media/managed-storage";
@@ -110,21 +110,6 @@ test("a failed decision write cannot reach the client or advance to another offe
     },
   })).rejects.toThrow("lost reservation");
   expect(events).toEqual(["pin1"]);
-});
-
-test("a failed sibling cannot end the lease before an independent publication finishes", async () => {
-  const events: string[] = [];
-  const failed = new Error("recording unavailable");
-  const job = independent([
-    async () => { throw failed; },
-    async () => prepared(example("ebook",events)),
-  ], async results => {
-    expect(results).toEqual([{status:"rejected",reason:failed},{status:"fulfilled",value:"done"}]);
-    events.push("settled");
-    return "done" as const;
-  });
-  await drive(fulfill(async () => job));
-  expect(events).toEqual(["select1","attach1","download1","inspect1","claim1","publish1","settled"]);
 });
 
 for (const media of libraryFormats) {

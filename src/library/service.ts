@@ -780,12 +780,8 @@ function choiceWriters(repo: BooksRepo, bookId: number, writer: Writer, pending:
   return resumeParts(group,evidence,{releasedOwner:null})?.writers ?? [];
 }
 
-export function triggerAutoAcquire(
-  repo: BooksRepo,
-  bookId: number,
-  media: MediaType[] = [...bookFormats],
-  options: AutoAcquireOptions = {}
-): number {
+export function admitBookFormats(repo: BooksRepo, bookId:number, media:MediaType[] = [...bookFormats],
+  options:AutoAcquireOptions = {}) {
   return repo.transaction(() => {
     const requested = media.length ? media : bookFormats;
     const pending = directedSearch(options) ? [] : repo.bookWriters(bookId,requested).filter(row => !row.specific);
@@ -796,7 +792,8 @@ export function triggerAutoAcquire(
       for (const member of writers) groups.set(member.id,writers);
       return {job,items,writers};
     }));
-    return dispatchAdmission(plan,{
+    const {primary,all} = dispatchAdmission(plan,{
+      partition: items => items.map(item => [item]),
       resume: actions => repo.resumeWriters(actions,job => repo.bookReleases.setStatus(job.release_id!,"snatched")),
       start: needed => repo.createJob({
         type: bookJobs.acquire,
@@ -815,6 +812,7 @@ export function triggerAutoAcquire(
           rejectedInfoHashes: options.rejectedInfoHashes ?? []
         }
       }).id,
-    }).primary!.acquisition;
+    });
+    return {jobId:primary!.acquisition, jobIds:all.map(row => row.acquisition)};
   });
 }

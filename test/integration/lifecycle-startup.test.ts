@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { initializeApplication, openDatabase } from "../../src/db";
 import { revision } from "../../src/db/lifecycle/installation";
 import { BooksRepo } from "../../src/repo";
-import { triggerAutoAcquire } from "../../src/library/service";
+import { admitBookFormats } from "../../src/library/service";
 import { application, previousBook } from "../fixtures/application";
 
 function fixture() {
@@ -203,21 +203,21 @@ test("another reader joins the active format after restart and only searches for
   using f = fixture();
   using db = openDatabase(f.file);
   const { repo,id,second } = readers(db);
-  const audio = triggerAutoAcquire(repo,id,["audio"]);
+  const audio = admitBookFormats(repo,id,["audio"]).jobId;
   using worker = openDatabase(f.file);
   const next = new BooksRepo(worker);
   next.catalog.recordRequest(id,second);
-  const ebook = triggerAutoAcquire(next,id);
+  const ebook = admitBookFormats(next,id).jobId;
   expect(JSON.parse(next.getJob(ebook)!.payload_json!).media).toEqual(["ebook"]);
-  expect(triggerAutoAcquire(repo,id,["audio"])).toBe(audio);
-  expect(triggerAutoAcquire(repo,id,["ebook"])).toBe(ebook);
+  expect(admitBookFormats(repo,id,["audio"]).jobId).toBe(audio);
+  expect(admitBookFormats(repo,id,["ebook"]).jobId).toBe(ebook);
   expect(repo.listJobsByType("acquire")).toHaveLength(2);
   next.markJobCancelled(audio);
   expect(repo.bookReservations(id,["audio"])).toEqual([]);
   repo.retryJob(audio);
-  expect(triggerAutoAcquire(next,id,["audio"])).toBe(audio);
+  expect(admitBookFormats(next,id,["audio"]).jobId).toBe(audio);
   next.markJobCancelled(audio);
-  const replacement = triggerAutoAcquire(repo,id,["audio"]);
+  const replacement = admitBookFormats(repo,id,["audio"]).jobId;
   expect(replacement).not.toBe(audio);
   expect(() => next.retryJob(audio)).toThrow(/already owns/);
   expect(repo.getJob(audio)?.status).toBe("cancelled");
@@ -230,7 +230,7 @@ test.each(["cooldown","retry"])("another reader joins without bypassing an exist
   using f = fixture();
   using db = openDatabase(f.file);
   const { repo,id,second } = readers(db);
-  const job = triggerAutoAcquire(repo,id,["audio"]);
+  const job = admitBookFormats(repo,id,["audio"]).jobId;
   const run = repo.getJobExecution(job)!.run_id;
   const claim = repo.operations.claim("acquire",{id:run,concurrency:1,leaseMs:10000})!;
   const deadline = Date.now() + 60_000;
@@ -239,7 +239,7 @@ test.each(["cooldown","retry"])("another reader joins without bypassing an exist
     : {to:"retry",reason:"temporary",limit:2,at:deadline});
   const before = repo.operations.get(run);
   repo.catalog.recordRequest(id,second);
-  expect(triggerAutoAcquire(repo,id,["audio"])).toBe(job);
+  expect(admitBookFormats(repo,id,["audio"]).jobId).toBe(job);
   expect(repo.operations.get(run)).toEqual(before);
 });
 
@@ -247,7 +247,7 @@ test("ending a discovery and handing its item to a transfer are fenced by the sa
   using f = fixture();
   using db = openDatabase(f.file);
   const { repo,id } = readers(db);
-  const search = triggerAutoAcquire(repo,id,["ebook"]);
+  const search = admitBookFormats(repo,id,["ebook"]).jobId;
   const job = repo.getJob(search)!;
   repo.assertBookReservation(job);
   expect(() => repo.assertBookReservation({ ...job,payload_json:JSON.stringify({ bookId:id,media:["audio"] }) }))
@@ -263,13 +263,13 @@ test("ending a discovery and handing its item to a transfer are fenced by the sa
     WHEN NEW.status='finished' BEGIN SELECT RAISE(ABORT,'interrupted handoff'); END`);
   expect(() => repo.operations.advance(retry,() => ({to:"done"}))).toThrow(/interrupted handoff/);
   expect(repo.operations.get(run)?.status).toBe("running");
-  expect(triggerAutoAcquire(repo,id,["ebook"])).toBe(search);
+  expect(admitBookFormats(repo,id,["ebook"]).jobId).toBe(search);
   db.exec("DROP TRIGGER interrupt");
   const release = repo.bookReleases.create({bookId:id,mediaType:"ebook",title:"Atlas",provider:"fixture",
     infoHash:"a".repeat(40),url:"fixture",status:"snatched"});
   const download = repo.createJob({type:"download",bookId:id,releaseId:release.id,authorization:"request"});
   repo.operations.advance(retry,() => ({to:"done"}));
-  expect(triggerAutoAcquire(repo,id,["ebook"])).toBe(download.id);
+  expect(admitBookFormats(repo,id,["ebook"]).jobId).toBe(download.id);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
@@ -280,9 +280,9 @@ test("offline conversion resumes a lost book add without duplicating either sear
   expect(JSON.parse(new BooksRepo(worker).operations.get(run)!.state_json!)).toMatchObject({ebook:{adding:{key:"pending"}}});
   const next = new BooksRepo(worker);
   expect(next.bookReservations(id,["ebook"])).toEqual([{job:search,items:["ebook"],specific:false}]);
-  expect(triggerAutoAcquire(next,id,["ebook"])).toBe(search);
+  expect(admitBookFormats(next,id,["ebook"]).jobId).toBe(search);
   expect(next.getJobExecution(search)!.run_id).toBe(run);
-  expect(triggerAutoAcquire(next,id,["audio"])).toBe(audio);
+  expect(admitBookFormats(next,id,["audio"]).jobId).toBe(audio);
   expect(next.listJobsByType("acquire")).toHaveLength(2);
 });
 
@@ -291,7 +291,7 @@ test("a checkpointed format is not reserved by its waiting sibling across restar
   using db = openDatabase(f.file);
   const { repo,id } = readers(db);
   const state = {v:1,book:id,audio:"queued"};
-  const search = triggerAutoAcquire(repo,id);
+  const search = repo.createJob({type:"acquire",bookId:id,payload:{bookId:id,media:["audio","ebook"]}}).id;
   const run = repo.getJobExecution(search)!.run_id;
   const initial = repo.operations.claim("acquire",{id:run,concurrency:1,leaseMs:10000})!;
   repo.operations.checkpoint(initial,state,"select");
@@ -300,12 +300,12 @@ test("a checkpointed format is not reserved by its waiting sibling across restar
   const next = new BooksRepo(worker);
   const claim = next.operations.claim("acquire",{id:run,concurrency:1,leaseMs:10000})!;
   expect(next.bookReservations(id,["audio"])).toEqual([]);
-  expect(triggerAutoAcquire(next,id,["ebook"])).toBe(search);
-  const replacement = triggerAutoAcquire(next,id,["audio"]);
+  expect(admitBookFormats(next,id,["ebook"]).jobId).toBe(search);
+  const replacement = admitBookFormats(next,id,["audio"]).jobId;
   expect(replacement).not.toBe(search);
   next.operations.advance(claim,() => ({to:"retry",reason:"fixture",limit:1,at:Date.now()}));
   next.retryJob(search);
-  expect(triggerAutoAcquire(next,id,["ebook"])).toBe(search);
+  expect(admitBookFormats(next,id,["ebook"]).jobId).toBe(search);
   const retry = next.operations.claim("acquire",{id:run,concurrency:1,leaseMs:10000})!;
   next.assertBookReservation(next.getJob(search)!);
   next.operations.checkpoint(retry,{...state,ebook:"queued"},"select");
@@ -338,7 +338,7 @@ test("transfer retries reserve a failed release and exclude a competing search r
   using f = fixture();
   using db = openDatabase(f.file);
   const { repo,id } = readers(db);
-  const search = triggerAutoAcquire(repo,id,["audio"]);
+  const search = admitBookFormats(repo,id,["audio"]).jobId;
   repo.markJobCancelled(search);
   const release = repo.bookReleases.create({bookId:id,mediaType:"audio",title:"Atlas",provider:"fixture",
     infoHash:"a".repeat(40),url:"fixture",status:"snatched"});
@@ -346,7 +346,7 @@ test("transfer retries reserve a failed release and exclude a competing search r
   repo.markJobCancelled(download.id);
   repo.bookReleases.setStatus(release.id,"failed");
   repo.retryJob(download.id);
-  expect(triggerAutoAcquire(repo,id,["audio"])).toBe(download.id);
+  expect(admitBookFormats(repo,id,["audio"]).jobId).toBe(download.id);
   expect(() => repo.retryJob(search)).toThrow(/already owns/);
   expect(repo.getJob(search)?.status).toBe("cancelled");
   repo.markJobCancelled(download.id);
@@ -360,12 +360,16 @@ test("neither a limited feed batch nor operator exclusions replace a full search
   using db = openDatabase(f.file);
   const { repo,id } = readers(db);
   const feed = repo.createJob({type:"acquire",bookId:id,payload:{bookId:id,media:["audio"],feedCandidateIds:[11]}});
-  const directed = triggerAutoAcquire(repo,id,["ebook"],{rejectedGuids:["excluded"]});
-  const full = triggerAutoAcquire(repo,id);
+  const directed = admitBookFormats(repo,id,["ebook"],{rejectedGuids:["excluded"]}).jobId;
+  const full = admitBookFormats(repo,id).jobId;
   expect(full).not.toBe(feed.id);
   expect(full).not.toBe(directed);
-  expect(JSON.parse(repo.getJob(full)!.payload_json!).media).toEqual(["audio","ebook"]);
-  expect(triggerAutoAcquire(repo,id)).toBe(full);
+  const ebook = admitBookFormats(repo,id,["ebook"]).jobId;
+  expect(ebook).not.toBe(directed);
+  expect(ebook).not.toBe(full);
+  expect(JSON.parse(repo.getJob(full)!.payload_json!).media).toEqual(["audio"]);
+  expect(JSON.parse(repo.getJob(ebook)!.payload_json!).media).toEqual(["ebook"]);
+  expect(admitBookFormats(repo,id).jobId).toBe(full);
 });
 
 test("offline conversion preserves search identity and keeps specific performances separate", () => {
@@ -374,9 +378,9 @@ test("offline conversion preserves search identity and keeps specific performanc
   using worker = openDatabase(f.file);
   const db = worker;
   const next = new BooksRepo(worker);
-  expect(triggerAutoAcquire(next,id,["ebook"])).toBe(ebook);
+  expect(admitBookFormats(next,id,["ebook"]).jobId).toBe(ebook);
   expect(next.bookReservations(id,["audio"])).toEqual([{job:specific.id,items:["audio"],specific:true}]);
-  const audio = triggerAutoAcquire(next,id,["audio"]);
+  const audio = admitBookFormats(next,id,["audio"]).jobId;
   expect(audio).not.toBe(specific.id);
   expect(audio).not.toBe(cancelled);
   expect(db.query("SELECT status FROM lifecycle_acquisitions WHERE id=?").values("discovery:" + cancelled)).toEqual([["cancelled"]]);

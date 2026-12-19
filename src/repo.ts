@@ -45,7 +45,8 @@ import { NotificationsRepo } from "./notifications/repo";
 import { JobStore } from "./db/job-store";
 import { ItemJobs } from "./db/lifecycle/item-jobs";
 import { RegistrationJournal } from "@podible/lifecycle/registration";
-import type { AppSettings, DownloadView, JobRow, JobStatus, JobType } from "./app-types";
+import type { AppSettings, DownloadView } from "./app-types";
+import { bookDownloads } from "./db/lifecycle/book-attempts";
 
 import { SettingsStore } from "./db/settings-store";
 export { PLEX_OWNER_DEVICE_STATE } from "./db/settings-store";
@@ -178,29 +179,27 @@ export class BooksRepo extends JobStore {
     ).get(key, stage)?.created_at ?? null;
   }
 
-  private downloadViews(jobs: JobRow[]): DownloadView[] {
-    return jobs.map((job) => {
-      const release = job.release_id ? this.bookReleases.get(job.release_id) : null;
-      return {
-        job_id: job.id,
-        job_type: job.type,
-        job_status: job.status,
-        job_error: job.error,
-        release_id: release?.id ?? null,
-        release_status: release?.status ?? null,
-        release_error: release?.error ?? null,
-        media_type: release?.media_type ?? null,
-        info_hash: release?.info_hash ?? null,
-        book_id: release?.book_id ?? null
-      };
+  listDownloads(jobId?:number, contributionId?:number): DownloadView[] {
+    const rows = bookDownloads(this.db,jobId,contributionId);
+    const jobs = this.getJobs(rows.map(row => row.job_id));
+    return rows.map(row => {
+      const job = jobs.get(row.job_id)!;
+      return {...row,current:!!row.current,job_status:job.status,job_error:job.error};
     });
   }
-  listDownloads(): DownloadView[] {
-    return this.downloadViews(this.listJobsByType("download"));
+  getDownload(jobId?:number, contributionId?:number) {
+    if (jobId === undefined && contributionId === undefined) return null;
+    const rows = this.listDownloads(jobId,contributionId);
+    return rows.length === 1 ? rows[0]! : null;
   }
-  getDownload(jobId: number): DownloadView | null {
-    const job = this.getJob(jobId);
-    return job?.type === "download" ? this.downloadViews([job])[0]! : null;
+  retryDownload(jobId?:number, contributionId?:number) {
+    return this.transaction(() => {
+      const row = this.getDownload(jobId,contributionId);
+      if (!row?.current || row.release_status === "imported") return null;
+      const job = this.getJob(row.job_id)!;
+      if (this.acquisitionParts.destination(job,row.part)?.contributionId !== row.contribution_id) return null;
+      return this.retryJob(job.id);
+    });
   }
   getHealthSummary(): { jobs: Record<string, number>; releases: Record<string, number>; queueSize: number } {
     const jobs: Record<string, number> = {};

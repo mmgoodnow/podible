@@ -291,12 +291,17 @@ export type AuthCodeRow = {
 };
 
 export type DownloadView = {
+  contribution_id: number;
+  registration_id: number | null;
+  part: number;
+  stage: string | null;
+  current: boolean;
   job_id: number;
   job_type: JobType;
   job_status: JobStatus;
   job_error: string | null;
-  release_id: number | null;
-  release_status: ReleaseStatus | null;
+  release_id: number;
+  release_status: ReleaseStatus;
   release_error: string | null;
   media_type: MediaType | null;
   info_hash: string | null;

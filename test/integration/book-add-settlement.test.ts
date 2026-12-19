@@ -84,7 +84,7 @@ async function interruptedAdd(outcome: string) {
         submissions.push(hash);
         if (hash === second && submissions.filter(item => item === second).length === 1) client.failAddReplyOnce = true;
       };
-      const parent = service.triggerAutoAcquire(repo, book.id, ["ebook"]);
+      const parent = service.admitBookFormats(repo, book.id, ["ebook"]).jobId;
       if (withdrawal) db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [parent]);
       await expect(turn("acquire", parent)).rejects.toThrow("Lost add acknowledgment");
       expect(client.adds).toEqual(withdrawal ? [second] : [first, second]);
@@ -100,7 +100,7 @@ async function interruptedAdd(outcome: string) {
         expect(repo.catalog.withdrawRequest(book.id, reader.id)).toBe(true);
         reopen();
         repo.catalog.recordRequest(book.id, reader.id);
-        service.triggerAutoAcquire(repo, book.id, ["ebook"]);
+        service.admitBookFormats(repo, book.id, ["ebook"]);
         await turn("acquire", parent);
         reopen();
         expect(repo.listJobsByType("download").map(job => job.id)).toEqual([other.jobId!]);

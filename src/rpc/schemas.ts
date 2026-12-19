@@ -329,12 +329,17 @@ export const downloadProgressSchema = z.object({
 });
 
 export const downloadRpcViewSchema = z.object({
+  contribution_id: positiveIntSchema,
+  registration_id: positiveIntSchema.nullable(),
+  part: z.number().int().nonnegative(),
+  stage: z.string().nullable(),
+  current: z.boolean(),
   job_id: positiveIntSchema,
   job_type: jobTypeSchema,
   job_status: z.enum(["queued", "running", "succeeded", "failed", "cancelled"]),
   job_error: z.string().nullable(),
-  release_id: z.number().int().positive().nullable(),
-  release_status: z.enum(["snatched", "downloading", "downloaded", "imported", "failed", "cancelled"]).nullable(),
+  release_id: positiveIntSchema,
+  release_status: z.enum(["snatched", "downloading", "downloaded", "imported", "failed", "cancelled"]),
   release_error: z.string().nullable(),
   media_type: mediaSchema.nullable(),
   info_hash: z.string().nullable(),

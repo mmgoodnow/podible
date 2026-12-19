@@ -125,6 +125,17 @@ for (const type of ["import","download"] as const) {
   });
 }
 
+test("delegated downloads follow slot custody, not the original registration offer", async () => {
+  using f = threeVolumes();
+  await f.start();
+  expect(f.db.query("SELECT position FROM lifecycle_choice_parts WHERE role='delegate'").all()).toHaveLength(3);
+  f.db.run("UPDATE lifecycle_transfers SET offer_key=CASE WHEN native_id=? THEN '' ELSE 'prior-offer' END",[f.hashes[0]!]);
+  const rows = f.repo.listDownloads();
+  expect(rows.filter(row => row.current)).toHaveLength(3);
+  f.db.run("UPDATE lifecycle_choice_parts SET role='replaced' WHERE position=0");
+  expect(f.repo.getDownload(f.job(0).id)?.current).toBe(false);
+});
+
 test("one acquisition publishes distinct ordered releases across restarts without child jobs", async () => {
   using f = threeVolumes();
   const bookId = f.book.id;
@@ -150,6 +161,28 @@ test("one acquisition publishes distinct ordered releases across restarts withou
       }),"ebook");
     sources.push(releaseId);
     f.reopen();
+    const downloads = f.repo.listDownloads();
+    expect(downloads.map(row => row.release_id)).toEqual(sources);
+    const grant = f.repo.acquisitionParts.destination(f.repo.getJob(writer)!,position)!;
+    expect(downloads[position]).toMatchObject({job_id:writer,job_type:"acquire",part:position,current:true,
+      contribution_id:grant.contributionId,registration_id:f.repo.bookTorrents.get(part.infoHash)!.registrationId});
+    expect(f.repo.getDownload(undefined,grant.contributionId)).toEqual(downloads[position]!);
+    if (position) {
+      expect(f.repo.getDownload(writer)).toBeNull();
+      expect(f.repo.retryDownload(writer)).toBeNull();
+    }
+    if (position === 2) {
+      const run = f.repo.getJobExecution(writer)!.run_id;
+      const stage = f.repo.operations.get(run)!.stage;
+      f.db.run("UPDATE operations SET status='failed',failure='stopped' WHERE id=?",[run]);
+      expect(f.repo.getDownload(writer,grant.contributionId)).toMatchObject({
+        stage,job_status:"failed",release_status:"snatched"});
+      f.db.run("UPDATE lifecycle_choice_parts SET offer='wrong' WHERE position=2");
+      expect(f.repo.retryDownload(writer,grant.contributionId)).toBeNull();
+      expect(f.repo.getJob(writer)?.status).toBe("failed");
+      f.db.run("UPDATE lifecycle_choice_parts SET offer=? WHERE position=2",[offer]);
+      expect(f.repo.retryDownload(writer,grant.contributionId)).toMatchObject({id:writer,status:"queued"});
+    }
     expect(publication().kind).toBe("mismatch");
     if (position) expect(() => f.repo.assets.addAsset({bookId,sourceReleaseId:sources[0]!,
       producerJobId:writer,producerPart:position,manifestationId:candidateId,sequenceInManifestation:position,

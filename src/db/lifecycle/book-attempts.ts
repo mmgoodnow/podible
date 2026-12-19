@@ -1,9 +1,9 @@
 import type { Database } from "bun:sqlite";
 import { AttemptStore, ReleaseStore } from "@podible/lifecycle/store";
-import type { ReleaseStatus } from "../../app-types";
+import type { DownloadView, ReleaseStatus } from "../../app-types";
 import type { DB } from "../schema";
 import { sql, type Selectable } from "kysely";
-import { dbSql, typedGet } from "../typed";
+import { dbSql, typedAll, typedGet } from "../typed";
 
 // A wrong-file review continues the job that published the reported assets,
 // never whichever job most recently touched the release.
@@ -23,6 +23,34 @@ export function reviewProducer(db: Database, reviewId: number, assets: number[])
 
 type BookOffer = Selectable<DB["book_offers"]> & { provider: string; provider_guid: string | null };
 
+// A superseded grant is history, even if the old owner is still running.
+const bound = sql<boolean>`d.purpose<>'history' AND (
+  (j.type='download' AND j.acquisition_id=d.acquisition_id AND 'book:'||j.release_id=d.acquisition_id
+    AND NOT EXISTS (SELECT 1 FROM lifecycle_choices WHERE version_id=d.version_id OR id=d.version_id))
+  OR EXISTS (SELECT 1 FROM lifecycle_choices c JOIN lifecycle_choice_parts s ON s.choice_id=c.id
+    WHERE c.version_id=d.version_id AND s.position=d.position AND s.writer_job_id=j.id
+      AND s.release_id=d.acquisition_id AND s.transfer_id=d.transfer_id
+      AND ((s.role='inline' AND j.type='acquire' AND c.owner_job_id=j.id AND d.part=s.position AND s.offer=t.offer_key)
+        OR (s.role='delegate' AND j.type='download'))))`;
+
+type DownloadRow = Omit<DownloadView,"job_status"|"job_error"|"current"> & {current:number};
+export function bookDownloads(db:Database, jobId?:number|number[], contributionId?:number) {
+  return typedAll(db,sql<DownloadRow>`
+    SELECT d.id AS contribution_id,d.part,t.registration_id,j.id AS job_id,j.type AS job_type,
+      op.stage,r.id AS release_id,r.status AS release_status,r.error AS release_error,r.media_type,r.info_hash,r.book_id,
+      (${bound} AND NOT EXISTS (SELECT 1 FROM lifecycle_contributions newer JOIN jobs w ON w.id=newer.job_id
+        WHERE newer.acquisition_id=d.acquisition_id AND newer.id>d.id AND w.type IN ('acquire','download'))) AS current
+    FROM lifecycle_contributions d JOIN jobs j ON j.id=d.job_id
+    JOIN ${bookReleaseRows(db)} ON 'book:'||r.id=d.acquisition_id AND r.book_id=j.book_id
+    LEFT JOIN lifecycle_transfers t ON t.id=d.transfer_id
+    LEFT JOIN job_executions e ON e.job_id=j.id LEFT JOIN operations op ON op.id=e.run_id
+    WHERE j.type IN ('acquire','download')
+      ${Array.isArray(jobId) ? sql`AND d.job_id IN (SELECT value FROM json_each(${JSON.stringify(jobId)}))`
+        : jobId === undefined ? sql`` : sql`AND d.job_id=${jobId}`}
+      ${contributionId === undefined ? sql`` : sql`AND d.id=${contributionId}`}
+    ORDER BY j.id DESC,d.part`.compile(dbSql));
+}
+
 // Transfer and inspection progress belongs to the current writer. Never
 // resurrect an older writer when its replacement has been cancelled.
 export function bookReleaseRows(db: Database) {
@@ -34,13 +62,18 @@ export function bookReleaseRows(db: Database) {
       .on(sql<boolean>`+source.id='book:' || o.id`))
     .selectAll("o").select(["source.provider", "source.external_id as provider_guid", "a.created_at as snatched_at",
       sql<string>`CASE WHEN a.status='cancelled' THEN 'cancelled' WHEN a.phase IN ('snatched','downloading') THEN coalesce((
-        SELECT CASE WHEN op.status='cancelled' THEN NULL
-          WHEN op.stage='inspect' THEN 'downloaded'
-          WHEN op.stage='observe-transfer' AND json_type(op.state_json,'$.members[0].saved')='object'
+        SELECT CASE WHEN op.status='cancelled' OR NOT (${bound}) THEN NULL
+          WHEN op.stage='inspect' AND json_extract(op.state_json,'$.release')=o.id THEN 'downloaded'
+          WHEN op.stage='observe-transfer' AND EXISTS (
+            SELECT 1 FROM json_each(op.state_json,'$.members') m
+            WHERE json_type(m.value,'$.saved')='object' AND json_extract(m.value,'$.nativeId')=o.info_hash
+              AND json_extract(m.value,'$.clientId')=t.client_id)
             THEN 'downloading' END
-        FROM jobs j JOIN job_executions e ON e.job_id=j.id JOIN operations op ON op.id=e.run_id
-        WHERE j.type='download' AND j.release_id=o.id AND j.acquisition_id=a.id
-        ORDER BY j.id DESC LIMIT 1),a.phase) ELSE a.phase END`.as("status"), "a.error", "a.updated_at"]).as("r");
+        FROM lifecycle_contributions d JOIN jobs j ON j.id=d.job_id
+        LEFT JOIN lifecycle_transfers t ON t.id=d.transfer_id
+        LEFT JOIN job_executions e ON e.job_id=j.id LEFT JOIN operations op ON op.id=e.run_id
+        WHERE j.type IN ('download','acquire') AND d.acquisition_id=a.id
+        ORDER BY d.id DESC LIMIT 1),a.phase) ELSE a.phase END`.as("status"), "a.error", "a.updated_at"]).as("r");
 }
 
 // Retry reopens the attempt, but the failed source must stay hidden until

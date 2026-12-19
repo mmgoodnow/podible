@@ -49,7 +49,7 @@ test("fresh and converted libraries roll back unscheduled requests and replay co
         .map(table=>db.query("SELECT count(*) FROM "+table).values()[0]![0]);
       const tv=createTvRouter(fixtureTvCatalog()).routes.request;
       const commands=[
-        async()=>{const r=await executeMethod(libraryRouter.routes.create,ctx(),{openLibraryKey});return [r.book!.id,r.acquisition_job_id];},
+        async()=>{const r=await executeMethod(libraryRouter.routes.create,ctx(),{openLibraryKey});expect(new Set(r.acquisition_job_ids).size).toBe(2);expect(r.acquisition_job_ids).toContain(r.acquisition_job_id);return [r.book!.id,...r.acquisition_job_ids.sort()];},
         async()=>{const {request:r}=await executeMethod(moviesRouter.routes.request,ctx(),{tmdbId:fixtureMovie.tmdbId});return [r.id,r.job!.id];},
         async()=>{const {request:r}=await executeMethod(tv,ctx(),{tmdbId:70,seasonNumbers:[1]});return [r.requestId];},
         async()=>{const r=await executeMethod(itemsRouter.routes.request,ctx(),album);return [r.requestId,r.jobId];},
@@ -63,7 +63,7 @@ test("fresh and converted libraries roll back unscheduled requests and replay co
         expect(snapshot()).toEqual(before);
         const ids=await command();
         const committed=snapshot();
-        expect(committed[3]).toBe(Number(before[3])+1);
+        expect(committed[3]).toBe(Number(before[3])+(command===commands[0]?2:1));
         restart();
         expect(await command()).toEqual(ids);
         expect(snapshot()).toEqual(committed);

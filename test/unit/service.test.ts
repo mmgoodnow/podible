@@ -15,7 +15,7 @@ import { defaultSettings } from "../../src/settings";
 import { importReleaseFromPath } from "../../src/library/importer";
 import { bookManualSelectionKey, stageBookUpgrade } from "../../src/library/quality-state";
 import { PENDING_EDITION_SCORE } from "../../src/library/asset-selection";
-import { runSearch, runSnatch, triggerAutoAcquire } from "../../src/library/service";
+import { runSearch, runSnatch, admitBookFormats } from "../../src/library/service";
 import * as service from "../../src/library/service";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
@@ -264,7 +264,7 @@ describe("snatch transport", () => {
       const search = spyOn(service,"runSearchBatch").mockResolvedValue({results:[],failures:[]});
       try {
         repo.catalog.recordRequest(book.id,reader.id);
-        const renewed = triggerAutoAcquire(repo,book.id,["ebook"]);
+        const renewed = admitBookFormats(repo,book.id,["ebook"]).jobId;
         expect(await tick()).toBe(true);
         expect(repo.getJobStatus(renewed)).toBe("succeeded");
         expect(repo.assets.reviews.get("book:" + manifestationId!, "upgrade")).toMatchObject({
@@ -287,7 +287,7 @@ describe("snatch transport", () => {
       const reader = repo.identity.upsertUser({ provider: "local", providerUserId: "one", username: "one" });
       async function acquire(names: string[]) {
         repo.catalog.recordRequest(book.id, reader.id);
-        const parent = triggerAutoAcquire(repo, book.id, ["audio"]);
+        const parent = admitBookFormats(repo, book.id, ["audio"]).jobId;
         const id = repo.getJobExecution(parent)!.run_id;
         const claim = repo.operations.claim("acquire", { id, concurrency: 1, leaseMs: 30_000 })!;
         const parts = names.map(name => ({
@@ -319,7 +319,7 @@ describe("snatch transport", () => {
       const owners = () => restarted.bookReservations(book.id, ["audio"])!.map(row => row.job);
       expect(owners()).toEqual(replacement);
       expect(() => restarted.retryJob(original[0]!)).toThrow();
-      expect(triggerAutoAcquire(restarted, book.id, ["audio"])).toBe(replacement[0]!);
+      expect(admitBookFormats(restarted, book.id, ["audio"]).jobId).toBe(replacement[0]!);
       expect(owners()).toEqual(replacement);
       for (const job of original) expect(restarted.getJobStatus(job)).toBe("cancelled");
     } finally { await f.close(); }
@@ -377,7 +377,7 @@ describe("snatch transport", () => {
       initializeApplication(f.db);
       const restarted = new BooksRepo(f.db);
       restarted.catalog.recordRequest(book.id, reader.id);
-      triggerAutoAcquire(restarted, book.id, ["ebook"]);
+      admitBookFormats(restarted, book.id, ["ebook"]);
       const active = restarted.bookReservations(book.id, ["ebook"])!.map(row => restarted.getJob(row.job)!);
       expect(active.map(job => job.release_id).sort()).toEqual([...releases].sort());
       expect(active.map(job => restarted.acquisitionParts!.destination(job)?.manifestationId))
@@ -415,7 +415,7 @@ describe("snatch transport", () => {
         initializeApplication(f.db);
         const repo = new BooksRepo(f.db);
         repo.catalog.recordRequest(f.book.id, reader.id);
-        expect(triggerAutoAcquire(repo, f.book.id, [media])).toBe(live.jobId!);
+        expect(admitBookFormats(repo, f.book.id, [media]).jobId).toBe(live.jobId!);
         expect(repo.getJobStatus(stopped.jobId!)).toBe("queued");
         expect(repo.bookReleases.get(stopped.release.id)?.status).toBe("snatched");
         expect(repo.bookReservations(f.book.id, [media])!.map(row => row.job).sort())
@@ -442,7 +442,7 @@ describe("snatch transport", () => {
           adds: [...client.adds], resumes: [...client.resumes], controls: [...client.controls],
         });
         const before = snapshot();
-        expect(() => triggerAutoAcquire(repo, book.id, [media])).toThrow();
+        expect(() => admitBookFormats(repo, book.id, [media]).jobId).toThrow();
         expect(snapshot()).toEqual(before);
       } finally { await f.close(); }
     });
@@ -504,7 +504,7 @@ describe("snatch transport", () => {
         }
         if (scenario.startsWith("multipart")) {
           repo.catalog.recordRequest(book.id,reader.id);
-          triggerAutoAcquire(repo,book.id,["audio"]);
+          admitBookFormats(repo,book.id,["audio"]);
           expect(repo.getJobStatus(stopped.jobId!)).toBe("queued");
           expect(await tick()).toBe(true);
           expect(client.resumes.filter(h => h===stopped.release.info_hash)).toHaveLength(1);
