@@ -19,8 +19,28 @@ export type TorrentSnapshot = TransferObservation & {
 
 export type TorrentManifest = readonly { path: string; size: number }[];
 
-export interface TorrentClient {
-  readonly id: string;
+export interface TorrentReader<Ref extends TorrentRef = TorrentRef, Row extends TorrentSnapshot = TorrentSnapshot> {
+  readonly id:string;
+  inspect(ref: Ref, expectedFiles?: TorrentManifest): Promise<Row>;
+  /** One client read, in request order. Only confirmed absence is null. */
+  inspectGroup?(refs: readonly Ref[]): Promise<readonly (Row | null)[]>;
+}
+
+export async function inspectIfPresent<Ref extends TorrentRef, Row extends TorrentSnapshot>(
+  client:TorrentReader<Ref,Row>, ref:Ref, files?:TorrentManifest,
+) {
+  if (ref.clientId !== client.id) throw Error("Registration client changed");
+  try {
+    const row = await client.inspect(ref, files);
+    if (!row) throw Error("Unconfirmed torrent observation");
+    return row;
+  } catch (error) {
+    if (error instanceof TorrentNotFoundError) return null;
+    throw error;
+  }
+}
+
+export interface TorrentClient extends TorrentReader {
   readonly capabilities: {
     pausedAdd: boolean;
     recheck: boolean;
@@ -35,9 +55,6 @@ export interface TorrentClient {
     location: DownloadLocation;
     seedOnly?: boolean;
   }): Promise<TorrentRef>;
-  inspect(ref: TorrentRef, expectedFiles?: TorrentManifest): Promise<TorrentSnapshot>;
-  /** One client read, in request order. Only confirmed absence is null. */
-  inspectGroup?(refs: readonly TorrentRef[]): Promise<readonly (TorrentSnapshot | null)[]>;
   files(ref: TorrentRef): Promise<{ index: number; path: string }[]>;
   quiesce(ref: TorrentRef): Promise<void>;
   recheck(ref: TorrentRef): Promise<void>;

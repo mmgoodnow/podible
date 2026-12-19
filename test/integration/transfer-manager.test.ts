@@ -233,7 +233,7 @@ test("a blocked add can reconcile a lost reply but cannot register, move or star
   const offline = { ...noAdd, async inspect(): Promise<never> { throw new Error("Offline"); } };
   await expect(add({ blocked, pinned, client: offline })).rejects.toThrow("Offline");
   const unknown = { ...noAdd, async inspect() { return JSON.parse("null"); } };
-  await expect(add({ blocked, pinned, client: unknown })).rejects.toThrow("changed identity or layout");
+  await expect(add({ blocked, pinned, client: unknown })).rejects.toThrow("Unconfirmed torrent observation");
   expect(idle()).toBeNull();
   expect(f.repo.movies.torrent(client.id,metadata.infoHash)).toBeNull();
   expect(await add({blocked,pinned,client:noAdd})).toEqual({blocked:true, reconciliation:"bound"});

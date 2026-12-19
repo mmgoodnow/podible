@@ -1,6 +1,5 @@
 import { z } from "zod";
-import type { TorrentClient } from "./torrent-client";
-import type { TransferObservation } from "@podible/engine/observation";
+import type { TorrentClient, TorrentReader, TorrentSnapshot } from "./torrent-client";
 import type { Coverage, FileRecord, ItemFamily, ItemScope, Listing, Work } from "@podible/engine/item";
 export type { Coverage, FileRecord, ItemFamily, ItemScope, Work } from "@podible/engine/item";
 
@@ -33,9 +32,8 @@ export function familyFor(families: readonly ItemFamily[] | undefined, key: stri
   return matches[0]!;
 }
 
-export type Registration = TransferObservation & {
-  transfer: Transfer; owned: boolean; seedOnly: boolean;
-  dataPath?:string;
+export type Registration = TorrentSnapshot & {
+  ref: Transfer; owned: boolean; seedOnly: boolean;
   files: FileRecord[]; seedSeconds: number | null;
   // Stable only for this exact client session and record. No raw credentials.
   registrationDigest: string;
@@ -51,12 +49,7 @@ export type ItemServices = {
   storage: {contentRoot:string; downloadRoot:string};
   metainfo(selection: Selection): Promise<Uint8Array>;
   discover(scope: ItemScope): Promise<Selection[]>;
-  // Null means definitely absent. Throw if the client cannot confirm.
-  observe(transfer: Transfer): Promise<Registration | null>;
-  // One consistent client snapshot, in the requested order. Never combine
-  // independent reads as proof of a complete group. Throw if unsupported.
-  observeGroup(transfers: readonly Transfer[]): Promise<readonly (Registration | null)[]>;
-  client: Pick<TorrentClient,"id"|"ensureAdded">;
+  client: Required<TorrentReader<Transfer,Registration>> & Pick<TorrentClient,"ensureAdded">;
   // Compare the pinned client record immediately before a seed-only mutation.
   controlSeed(seen:Registration, action:"pause"|"start"|"reject-mismatch", beforeSend:(current:Registration)=>void):Promise<void>;
   // Idempotent per (version, item): a crash can hide both the acknowledgement

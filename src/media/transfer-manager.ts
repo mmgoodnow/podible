@@ -5,7 +5,7 @@ import { prepareCanonicalDownload, inspectCanonicalDownload } from "./canonical-
 import { downloadCapacityProblem } from "./download-capacity";
 import { inspectMetainfo } from "./metainfo";
 import type { ReuseSourceFile } from "./reuse-plan";
-import { TorrentNotFoundError, type DownloadLocation, type TorrentClient, type TorrentManifest, type TorrentRef } from "./torrent-client";
+import { inspectIfPresent, TorrentNotFoundError, type DownloadLocation, type TorrentClient, type TorrentManifest, type TorrentRef } from "./torrent-client";
 import { matchesTorrent, downloadComplete } from "./download-lifecycle";
 import { torrentLocation, type TorrentRecord } from "./torrent-records-schema";
 import { beginDownloadAdd, checkDownloadAdmission, settleDownloadAdd, withRegistrationLock, withTorrentUse } from "./torrent-use";
@@ -14,13 +14,10 @@ import { manualEffectId, runEffectId } from "../runtime/execution-effects";
 type Client = Pick<TorrentClient, "id" | "ensureAdded">;
 
 // Only an explicit not-found response proves an interrupted add did not land.
-export async function observePinnedTransfer(client: Pick<TorrentClient,"inspect">, ref: TorrentRef,
+export async function observePinnedTransfer(client: Pick<TorrentClient,"id"|"inspect">, ref: TorrentRef,
   location: DownloadLocation, assertActive: () => void, files?: TorrentManifest) {
   assertActive();
-  const seen = await client.inspect(ref,files).catch(error => {
-    if (error instanceof TorrentNotFoundError) return "absent" as const;
-    throw error;
-  });
+  const seen = await inspectIfPresent(client,ref,files) ?? "absent";
   assertActive();
   if (seen !== "absent" && (!seen || !matchesTorrent(seen,ref,location)))
     throw new Error("Interrupted registration changed identity or layout");
@@ -33,7 +30,7 @@ export async function observePinnedDownload(...args: Parameters<typeof observePi
 }
 // Joining is read-only. A finished download may now be seed-only, but a
 // seed by itself does not establish that the library owns complete files.
-export async function inspectJoin(client: Pick<TorrentClient,"inspect">, ref:TorrentRef,
+export async function inspectJoin(client: Pick<TorrentClient,"id"|"inspect">, ref:TorrentRef,
   location:DownloadLocation, contentRoot:string, sourceRoot:string, metadata:Download["metadata"], active:()=>void) {
   const plan = await inspectCanonicalDownload({contentRoot,sourceRoot,clientId:ref.clientId,metadata,assertActive:active});
   const seen = await observePinnedTransfer(client,ref,location,active,metadata.files);

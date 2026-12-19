@@ -1,6 +1,6 @@
 import { pauseIfUnneeded, resumeDownload, type DownloadClaim } from "../media/transfer-controls";
 import { readCanonicalDownload, sealCanonicalDownload } from "../media/canonical-download";
-import { TorrentNotFoundError, type TorrentClient } from "../media/torrent-client";
+import { inspectIfPresent, type TorrentClient } from "../media/torrent-client";
 import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "../media/torrent-client";
 import { observeTransfers, type DownloadProgress, type SavedProgress, type Replacement } from "@podible/engine/observation";
 import { assertDownloadIdentity } from "../media/download-lifecycle";
@@ -252,12 +252,7 @@ export async function finishAttachedDownload(
     ref, location, stallMs: input.stallMs,
     observe: async () => {
       assertActive();
-      try { return await client.inspect(ref); }
-      catch (error) {
-        assertActive();
-        if (shared && error instanceof TorrentNotFoundError) return null;
-        throw error;
-      }
+      return shared ? inspectIfPresent(client,ref) : client.inspect(ref);
     },
     readyForInspection: shared ? async () => {
       const plan = await readCanonicalDownload(input.contentRoot, input.sourceRoot);

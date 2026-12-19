@@ -8,7 +8,8 @@ import { commitRegistration } from "../media/transfer-manager";
 import { submitParts } from "@podible/engine/parts";
 import { beginRetirementPass } from "@podible/engine/retirement";
 import { candidateRejection, fileClaims } from "@podible/engine/rules";
-import { registrationIdentity, observedRegistration, ownedRegistration, retireRegistration, sameFiles } from "../media/transfer-controls";
+import { inspectIfPresent } from "../media/torrent-client";
+import { downloadLocation, registrationIdentity, observedRegistration, ownedRegistration, retireRegistration, sameFiles } from "../media/transfer-controls";
 import { withRegistrationLock } from "../media/torrent-use";
 import type { ItemJobs } from "../db/lifecycle/item-jobs";
 import type { Transition } from "../db/operations";
@@ -83,9 +84,9 @@ export const itemAcquisition: AcquisitionAdapter = {
         return transfer.id;
       },
       async observe(commit) {
-        const row = await services.observe(transfer);
+        const row = await inspectIfPresent(services.client,transfer);
         if (row !== null) ownedRegistration(row,transfer,command.action === "reuse");
-        commit(row?.transfer ?? null);
+        commit(row?.ref ?? null);
       },
     };
   },
@@ -192,7 +193,7 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
             return withRegistrationLock(identity,async () => {
               assertActive();
               repo.registrations.assertWritable(identity);
-              const prior = await services.observe(part.transfer);
+              const prior = await inspectIfPresent(services.client,part.transfer);
               const metainfo = prior || blocked(choice) ? null : seed?.metainfo ?? await services.metainfo(part);
               assertActive();
               checkCurrent();
@@ -218,10 +219,10 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
               }
               await commitRegistration(repo,{
                 bind:confirm,operationId:acquisitionId,
-                identity:part.transfer,assertActive,prior:prior?.transfer ?? null,
+                identity:part.transfer,assertActive,prior:prior?.ref ?? null,
                 client:services.client,mode:seed ? "seed-only" : "download",
-                location:{rootId:"items",relativePath:seed ? path.relative(services.storage.downloadRoot,seed.dataPath)
-                  : `acquisition-${job.id}-${plan.position}-${index}`},
+                location:seed ? {rootId:"items",relativePath:path.relative(services.storage.downloadRoot,seed.dataPath)}
+                  : downloadLocation(part.transfer),
                 metainfo() {
                   if (!metainfo) throw Error("Missing registration evidence");
                   return metainfo;
@@ -251,7 +252,7 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
             checkCurrent();
             repo.releaseHealth.assertEligible(release.id,transfer.nativeId);
             registrationIdentity(row,transfer,true);
-            if (row.dataPath !== dataPath || !sameFiles(row.files,files)) throw new Error("Reuse requires the exact active files");
+            if (row.location.rootId !== "items" || row.location.relativePath !== path.relative(services.storage.downloadRoot,dataPath) || !sameFiles(row.files,files)) throw new Error("Reuse requires the exact active files");
           };
           const control = (action:Parameters<ItemServices["controlSeed"]>[1]) => (row:Registration) =>
             withRegistrationLock({clientId:transfer.clientId,infoHash:transfer.nativeId},() =>
@@ -265,7 +266,7 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
           const next = await admitSeed({
             wait, start:control("start"), pause:control("pause"), mismatch:control("reject-mismatch"),
             async read() {
-              const row = await services.observe(transfer);
+              const row = await inspectIfPresent(services.client,transfer);
               if (!row) throw new Error("Seed registration disappeared");
               validate(row);
               return row;
@@ -283,7 +284,7 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
         const next = await observeTransfers({
           parts,wait,
           read:async () => parts.length === 1
-            ? [await services.observe(parts[0].transfer)] : services.observeGroup(transfers),
+            ? [await inspectIfPresent(services.client,parts[0].transfer)] : services.client.inspectGroup(transfers),
           validate:(part,row) => observedRegistration(row,part.transfer,false),
           blocked:() => { checkCurrent(); return blocked(choice); },
           online:ctx.downloadNetworkAvailable,assertActive,

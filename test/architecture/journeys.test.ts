@@ -25,7 +25,7 @@ import { queueTvAcquisition, queueTvSeasons } from "../../src/tv/acquisition-inp
 import { album, albumClients, itemIds, offer, tracks, workId } from "../fixtures/album";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 import * as pressure from "../fixtures/pressure";
-import { albumJourney, bookJourney, movieJourney, recoveryOffers, tvJourney } from "../fixtures/journeys";
+import { albumJourney, bookJourney, journeyClient, movieJourney, recoveryOffers, tvJourney } from "../fixtures/journeys";
 
 const journeys = [
   { family:"book", run:bookJourney },
@@ -42,8 +42,7 @@ for (const { family } of journeys) test(family + ": recover a stalled offer and 
   await using f = await pressure.fixture();
   const { services:ports, failed, alternate, items, root, bytes } = await recoveryOffers(f, family);
   const services: Partial<WorkerContext> = ports;
-  const client = services.bookTorrentClient ?? services.movieServices?.client ?? services.tvServices?.client;
-  const disc = services.itemServices;
+  const client = journeyClient(services);
   const adds: string[] = [];
   function accepted(id:string) {
     adds.push(id);
@@ -55,31 +54,23 @@ for (const { family } of journeys) test(family + ": recover a stalled offer and 
     return { ...row, complete:false, state:"downloading" as const, bytesDone:0,
       downloadBytesPerSecond:0, observedAt:new Date(at).toISOString() };
   }
-  if (client) {
-    // Video fixtures already advance their own stall clocks.
-    if (services.bookTorrentClient) {
-      const inspect = client.inspect.bind(client);
-      client.inspect = async ref => {
-        const row = await inspect(ref);
-        return ref.nativeId === failed && row.state !== "inactive" ? stall(row) : row;
-      };
-    }
-  } else if (disc) {
-    const observe = disc.observe.bind(disc);
-    disc.observe = async ref => {
-      const row = await observe(ref);
-      return row && ref.nativeId === failed ? stall(row) : row;
+  const video = services.movieServices?.client ?? services.tvServices?.client;
+  // Video fixtures already advance their own stall clocks.
+  if (!video) {
+    const inspect = client.inspect.bind(client);
+    client.inspect = async (ref, files) => {
+      const row = await inspect(ref, files);
+      return ref.nativeId === failed && row.state !== "inactive" ? stall(row) : row;
     };
   }
-  const target = client ?? disc!.client;
-  const add = target.ensureAdded.bind(target);
-  target.ensureAdded = async input => {
+  const add = client.ensureAdded.bind(client);
+  client.ensureAdded = async input => {
     const ref = await add(input);
     accepted(ref.nativeId);
     return ref;
   };
-  using removal = client ? spyOn(client,"removeRecord") : spyOn(disc!,"removeRecord");
-  const video = services.movieServices?.client ?? services.tvServices?.client;
+  const managed = services.bookTorrentClient ?? video;
+  using removal = managed ? spyOn(managed,"removeRecord") : spyOn(services.itemServices!,"removeRecord");
   using pause = video ? spyOn(video,"quiesce") : undefined;
   const waiting = () => f.db.query(`SELECT state_json FROM operations
     WHERE status='waiting' AND stage='observe-transfer'
@@ -214,7 +205,10 @@ for (const { family, run } of journeys) test(family + ": recover a lost add and 
   const completed = snapshots.flatMap(r => {
     if (r.status !== "fulfilled" || !r.value || typeof r.value !== "object" ||
         !("kind" in r.value) || r.value.kind !== "complete" || !("rows" in r.value) || !Array.isArray(r.value.rows)) return [];
-    return r.value.rows.filter(row => row.complete).map(row => "ref" in row ? row.ref : "transfer" in row ? row.transfer : null);
+    return r.value.rows.filter(row => row.complete).map(row => {
+      if (!("ref" in row)) throw Error("Completed transfer lacks client identity");
+      return row.ref;
+    });
   });
   expect(completed).toContainEqual(expect.objectContaining({ clientId:identity.clientId, nativeId }));
   const proofs = destination.mock.results.flatMap(result =>
@@ -387,22 +381,13 @@ for (const { family } of journeys) test(family + ": resume a partial upgrade acr
   });
   // Change only the external client's report. Registration, parking and
   // resumption all run through the dispatcher, including after database reopen.
-  const client = services.bookTorrentClient ?? services.movieServices?.client ?? services.tvServices?.client;
-  const disc = services.itemServices;
-  if (client) {
-    const inspect = client.inspect.bind(client);
-    client.inspect = async ref => {
-      const row = await inspect(ref);
-      return bytes && ref.nativeId === nativeId && row.complete ? { ...row, ...partial(row) } : row;
-    };
-  } else if (disc) {
-    const observe = disc.observe.bind(disc);
-    disc.observe = async ref => {
-      const row = await observe(ref);
-      return bytes && ref.nativeId === nativeId && row?.complete ? { ...row, ...partial(row) } : row;
-    };
-  } else throw Error("Missing transfer client");
-  using add = spyOn(client ?? disc!.client,"ensureAdded");
+  const client = journeyClient(services);
+  const inspect = client.inspect.bind(client);
+  client.inspect = async (ref, files) => {
+    const row = await inspect(ref, files);
+    return bytes && ref.nativeId === nativeId && row.complete ? { ...row, ...partial(row) } : row;
+  };
+  using add = spyOn(client,"ensureAdded");
   using observe = spyOn(observation,"observeTransfers");
   const progress = () => f.db.query<{ started:number; done:number }, [string]>(`
     SELECT json_extract(m.value,'$.saved.progress.startedAt') started,

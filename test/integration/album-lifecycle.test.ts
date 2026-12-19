@@ -11,6 +11,7 @@ import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { convertApplication } from "../fixtures/cutover/application";
 import { createPodibleFetchHandler } from "../../src/http";
 import type { Coverage } from "../../src/media/item-family";
+import { TorrentNotFoundError } from "../../src/media/torrent-client";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 import { BooksRepo } from "../../src/repo";
 import { mutexDiagnostics } from "../../src/runtime/keyed-mutex";
@@ -348,6 +349,18 @@ test("returning demand can publish before a withdrawn registration settles", asy
   expect(f.published.size).toBe(1);
 });
 
+test("a moved download cannot reconcile a lost registration reply", async () => {
+  using f = fixture();
+  const { jobId } = await f.app.command("first");
+  f.state.interrupt = true;
+  await expect(f.app.step(jobId!)).rejects.toThrow("Lost register response");
+  expect(f.registrations).toEqual(["original"]);
+  f.records.get(offer("original").transfer.id)!.location.relativePath = "moved-download";
+  await expect(f.restart().step(jobId!)).rejects.toThrow("Torrent observation changed identity or layout");
+  expect(f.registrations).toEqual(["original"]);
+  expect(f.published.size).toBe(0);
+});
+
 test.each(["manifest","directory"] as const)("a changed seed %s cannot credit a different transfer", async change => {
   using f = fixture("fresh");
   const {command,run,db} = f.app;
@@ -362,7 +375,7 @@ test.each(["manifest","directory"] as const)("a changed seed %s cannot credit a 
   } else {
     f.services.client.ensureAdded = async (...args) => {
       const transfer = await ensureAdded(...args);
-      f.records.get(offer("mirror-a").transfer.id)!.dataPath = f.services.storage.contentRoot;
+      f.records.get(offer("mirror-a").transfer.id)!.location.relativePath = "wrong-seed-directory";
       return transfer;
     };
   }
@@ -473,11 +486,11 @@ test("withdrawal fences in-flight reuse and settlement waits for the registratio
 test.each(["fresh","converted"] as const)("a completion signal racing an album read survives restart (%s)", async storage => {
   using f = fixture(storage);
   const {jobId} = await f.app.command("first");
-  const observe = f.services.observe;
+  const observe = f.services.client.inspect;
   let delivered = false;
-  f.services.observe = async transfer => {
+  f.services.client.inspect = async transfer => {
     const record = await observe(transfer);
-    if (!record || delivered) return record;
+    if (delivered) return record;
     expect(f.app.repo.operations.signalTransfers("torrent:other")).toBe(0);
     expect(f.app.repo.operations.signalTransfers("torrent:"+offer("original").transfer.nativeId)).toBe(1);
     delivered = true;
@@ -550,9 +563,9 @@ async function startMultipart(f: ReturnType<typeof fixture>, second: "lost" | "w
 
 test("every part can wake the same writer during its first read, with no second snapshot", async () => {
   using f = fixture("fresh");
-  const read = f.services.observeGroup;
+  const read = f.services.client.inspectGroup;
   let reads = 0;
-  f.services.observeGroup = async transfers => {
+  f.services.client.inspectGroup = async transfers => {
     reads++;
     for (const id of parts) expect(f.app.repo.operations.signalTransfers("torrent:"+offer(id).transfer.nativeId)).toBe(1);
     return read(transfers);
@@ -561,7 +574,7 @@ test("every part can wake the same writer during its first read, with no second 
   expect(reads).toBe(1);
   expect(f.app.operation(job).due_ms).toBeLessThanOrEqual(Date.now());
   Object.assign(f.records.get("transfer:part-2")!,{complete:true,state:"seeding"});
-  f.services.observeGroup = read;
+  f.services.client.inspectGroup = read;
   await f.restart().run(job);
   expect(f.registrations).toEqual(parts);
 });
@@ -671,9 +684,9 @@ test("multipart album rejects a delegated slot before staging an inline choice",
   using f = fixture("fresh");
   const { job } = await startMultipart(f, "waiting");
   Object.assign(f.records.get("transfer:part-2")!,{complete:true,state:"seeding"});
-  const observe = f.services.observeGroup;
+  const observe = f.services.client.inspectGroup;
   let changed = 0;
-  f.services.observeGroup = async transfers => {
+  f.services.client.inspectGroup = async transfers => {
     const rows = await observe(transfers);
     changed = f.app.db.run("UPDATE lifecycle_choice_parts SET role='delegate' WHERE position=1 AND role='inline'").changes;
     return rows;
@@ -793,10 +806,10 @@ test("a writer replaced during observation cannot authorize the next multipart a
   const { job } = await startMultipart(f, "lost");
   const app = f.restart();
   let writes = 0;
-  f.services.observe = async transfer => {
+  f.services.client.inspect = async transfer => {
     expect(transfer.nativeId).toBe(offer("part-2").transfer.nativeId);
     expect(app.db.run("UPDATE lifecycle_choice_parts SET role='replaced' WHERE position=0").changes).toBe(1);
-    return null;
+    throw new TorrentNotFoundError();
   };
   f.services.client.ensureAdded = async () => { writes++; throw new Error("Unexpected registration"); };
   await expect(app.step(job)).rejects.toThrow("Ordered choice changed");
@@ -808,8 +821,8 @@ test("a lost multipart writer cannot use a missing sibling to start a replacemen
   using f = fixture();
   const { job } = await startMultipart(f, "waiting");
   const app = f.restart();
-  const observe = f.services.observeGroup;
-  f.services.observeGroup = async transfers => {
+  const observe = f.services.client.inspectGroup;
+  f.services.client.inspectGroup = async transfers => {
     expect(app.db.run("UPDATE lifecycle_choice_parts SET role='replaced' WHERE position=0").changes).toBe(1);
     expect(f.records.delete("transfer:part-2")).toBe(true);
     return observe(transfers);
@@ -842,9 +855,9 @@ test.each(parts)("multipart album requires one snapshot with ownership of %s", a
   using f = fixture();
   const {job} = await startMultipart(f, "waiting");
   Object.assign(f.records.get("transfer:part-2")!,{complete:true,state:"seeding"});
-  f.services.observe = async () => { throw new Error("Cannot assemble a group from sequential reads"); };
-  const snapshot = f.services.observeGroup;
-  f.services.observeGroup = async transfers => {
+  f.services.client.inspect = async () => { throw new Error("Cannot assemble a group from sequential reads"); };
+  const snapshot = f.services.client.inspectGroup;
+  f.services.client.inspectGroup = async transfers => {
     expect(transfers.map(t => t.nativeId)).toEqual(parts.map(name => offer(name).transfer.nativeId));
     const key = offer(name).transfer.id;
     f.records.set(key, {...f.records.get(key)!,owned:false,files:[]});
@@ -1033,14 +1046,14 @@ test.each(["waiting","absent","conflict"] as const)("a blocked album resumes onl
     expect(f.app.operation(job).stage).toBe("register");
     f.records.clear();
   } else {
-    const observe = f.services.observe;
-    f.services.observe = async transfer => {
+    const observe = f.services.client.inspect;
+    f.services.client.inspect = async transfer => {
       const row = await observe(transfer);
-      return row && { ...row,complete:false };
+      return { ...row,complete:false };
     };
     await f.app.step(job);
     expect(f.app.operation(job)).toMatchObject({stage:"observe-transfer",status:"waiting"});
-    f.services.observe = observe;
+    f.services.client.inspect = observe;
   }
   blockRelease(f.app.repo);
   f.services.discover = async () => { throw new Error("Unexpected rediscovery"); };
@@ -1091,10 +1104,9 @@ test.each(["different","missing","unanimous-wrong","baseline"] as const)("a save
 test("an external withdrawal during observation fences the stale worker instead of parking it", async () => {
   using f = fixture();
   const {jobId,requestId} = await f.app.command("first");
-  const observe = f.services.observe;
-  f.services.observe = async transfer => {
+  const observe = f.services.client.inspect;
+  f.services.client.inspect = async transfer => {
     const row = await observe(transfer);
-    if (!row) return null;
     await f.app.command("first","withdraw",{requestId});
     return {...row,complete:false};
   };
@@ -1158,9 +1170,9 @@ test("settlement requires the cancelled selection and fresh ownership, identity 
   record.owned = false;
   await expect(step(job)).rejects.toThrow("Unverified transfer ownership");
   record.owned = true;
-  record.transfer = offer("remaster").transfer;
+  record.ref = offer("remaster").transfer;
   await expect(step(job)).rejects.toThrow("Unverified transfer ownership");
-  record.transfer = offer("original").transfer;
+  record.ref = offer("original").transfer;
   record.seedOnly = true;
   await expect(step(job)).rejects.toThrow("Transfer mode changed");
   expect(operation(job)).toMatchObject({id,state_json,stage:"settle-add",failures:4});
@@ -1633,9 +1645,9 @@ test("lost publish response and partial visibility reconcile across restart with
 test("a changed command while observing a transfer cannot authorize registration", async () => {
   using f = fixture();
   const {jobId} = await f.app.command("first");
-  f.services.observe = async () => {
+  f.services.client.inspect = async () => {
     f.app.db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.action','reuse') WHERE id=?", [jobId]);
-    return null;
+    throw new TorrentNotFoundError();
   };
   await expect(f.app.run(jobId!)).rejects.toThrow("Mismatched job acquisition");
   expect(f.registrations).toEqual([]);
@@ -1802,7 +1814,7 @@ test.each(["fresh","converted"] as const)("removal retry pins the instance, trac
     expect((await app.rpc("second","request",album)).error?.message).toContain("Item retirement in progress");
   };
   // A hold pauses retry without expiring the claim or consuming retries.
-  const {clientId,nativeId} = record.transfer;
+  const {clientId,nativeId} = record.ref;
   app.db.run("INSERT INTO lifecycle_versions(id,created_at) VALUES('unresolved','now')");
   app.db.run("INSERT INTO lifecycle_origin_holds(version_id,client_id,native_id) VALUES('unresolved',?,?)",[clientId,nativeId]);
   await held();

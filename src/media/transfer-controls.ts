@@ -1,18 +1,23 @@
 import { assertReadable, settledSeed } from "@podible/engine/observation";
-import { matchesTorrent } from "./download-lifecycle";
+import { assertDownloadIdentity, matchesTorrent } from "./download-lifecycle";
 import { torrentLocation, type TorrentRecord } from "./torrent-records-schema";
 import type { CrossSeedRepo, OptimisticRegistration } from "./cross-seed-state";
-import { TorrentNotFoundError, type DownloadLocation, type TorrentClient, type TorrentRef, type TorrentSnapshot } from "./torrent-client";
+import { inspectIfPresent, TorrentNotFoundError, type DownloadLocation, type TorrentClient, type TorrentRef, type TorrentSnapshot } from "./torrent-client";
 import { withRegistrationLock } from "./torrent-use";
 import type { RetirementStore } from "@podible/lifecycle/retirement";
 import { executeRetirement, type RemovalProof } from "@podible/engine/retirement";
 import type { FileRecord, ItemServices, Registration, Transfer } from "./item-family";
 
+export function downloadLocation(ref:TorrentRef) {
+  return {rootId:"items",relativePath:"transfer-"+ref.nativeId};
+}
+
 export function registrationIdentity(registration: Registration, expected: Transfer, seedOnly: boolean) {
-  const actual = registration.transfer;
+  const actual = registration.ref;
   if (registration.owned !== true || actual.id !== expected.id || actual.clientId !== expected.clientId ||
       actual.nativeId !== expected.nativeId) throw new Error("Unverified transfer ownership");
   if (registration.seedOnly !== seedOnly) throw new Error("Transfer mode changed");
+  if (!seedOnly) assertDownloadIdentity(registration,expected,downloadLocation(expected));
   return registration;
 }
 
@@ -36,7 +41,7 @@ export function sameFiles(files: FileRecord[], expected: FileRecord[]) {
 
 /** Null is confirmed absence, not a transport failure. Only an earlier
  * committed intent allows absence to stand in for an acknowledgement. */
-export function retireRegistration(client: Pick<ItemServices,"observe"|"removeRecord">, input: {
+export function retireRegistration(services: Pick<ItemServices,"client"|"removeRecord">, input: {
   transfer: Transfer; operationId: string; store: RetirementStore; workId:string; files(): FileRecord[]; seedOnly(): boolean;
   assertActive(): void;
 }) {
@@ -54,14 +59,14 @@ export function retireRegistration(client: Pick<ItemServices,"observe"|"removeRe
     const result = await executeRetirement({
       prior:removal.prior, advance:removal.advance, active:input.assertActive,
       async observe() {
-        const current = await client.observe(transfer);
+        const current = await inspectIfPresent(services.client,transfer);
         input.assertActive();
         if (current === null) return {kind:"absent"};
         return {
           kind:"present",observed:evidence(current),obligation:"minimum",seedFloor:() => 0,
           plan:removal.plan,eligible:removal.eligible,
-          remove:(_,authorize) => client.removeRecord(transfer,operationId + ":" + transfer.id,fresh => authorize(evidence(fresh))),
-          confirmAbsent:async () => await client.observe(transfer) === null,
+          remove:(_,authorize) => services.removeRecord(transfer,operationId + ":" + transfer.id,fresh => authorize(evidence(fresh))),
+          confirmAbsent:async () => await inspectIfPresent(services.client,transfer) === null,
         };
       },
     });

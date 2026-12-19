@@ -1,5 +1,6 @@
 import bencode from "bencode";
 import { createHash } from "node:crypto";
+import { TorrentNotFoundError } from "../../src/media/torrent-client";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { existsSync, mkdirSync, realpathSync, readFileSync, utimesSync } from "node:fs";
 import assert from "node:assert/strict";
@@ -56,22 +57,22 @@ export function albumClients(parent:string) {
     async discover() {
       return ["unrelated", "original", "remaster", "mirror-a", "mirror-b"].map(name=>listing(name,records.has("transfer:remaster") ? "remaster" : "original"));
     },
-    async observeGroup(transfers) {
-      return transfers.map(transfer => {
-        observations.push(display(transfer.id));
-        const row = records.get(transfer.id);
-        return row ? structuredClone({...row,seedSeconds:state.seedSeconds}) : null;
-      });
-    },
-    async observe(transfer) {
-      observations.push(display(transfer.id));
-      const record = records.get(transfer.id);
-      if (!record) return null;
-      const files = record.seedOnly && state.wrongDisc ? [disc("original")] : record.files;
-      return { ...record, files, seedSeconds: state.seedSeconds };
-    },
     client: {
       id: "fixture",
+      async inspectGroup(transfers) {
+        return transfers.map(transfer => {
+          observations.push(display(transfer.id));
+          const row = records.get(transfer.id);
+          return row ? structuredClone({...row,seedSeconds:state.seedSeconds}) : null;
+        });
+      },
+      async inspect(transfer) {
+        observations.push(display(transfer.id));
+        const record = records.get(transfer.id);
+        if (!record) throw new TorrentNotFoundError();
+        const files = record.seedOnly && state.wrongDisc ? [disc("original")] : record.files;
+        return { ...record, files, seedSeconds: state.seedSeconds };
+      },
       async ensureAdded({ metainfo, location, seedOnly = false }) {
         const metadata = inspectMetainfo(metainfo);
         const path = metadata.files[0]!.path;
@@ -92,7 +93,7 @@ export function albumClients(parent:string) {
         }
         const { transfer } = listing(name, source);
         assert.equal(metadata.infoHash, transfer.nativeId);
-        records.set(transfer.id, { transfer, dataPath, owned: true, complete: true, seedOnly, files:[disc(source)], seedSeconds: state.seedSeconds,
+        records.set(transfer.id, { ref:transfer, location, sizeBytes:4096, message:null, owned: true, complete: true, seedOnly, files:[disc(source)], seedSeconds: state.seedSeconds,
           state:"seeding", bytesDone:0, downloadBytesPerSecond:0, observedAt:new Date().toISOString(),
           registrationDigest:"a".repeat(64), trackerSetDigest:"b".repeat(64), announcedAt:[100] });
         if (state.interrupt) {
@@ -103,12 +104,12 @@ export function albumClients(parent:string) {
       },
     },
     async controlSeed(seen,action,beforeSend) {
-      const current = records.get(seen.transfer.id)!;
+      const current = records.get(seen.ref.id)!;
       beforeSend(current);
       assert(current.seedOnly);
       if (action === "reject-mismatch") {
         assert.equal(current.integrityError,"piece-mismatch");
-        records.delete(current.transfer.id);
+        records.delete(current.ref.id);
       } else current.state = action === "start" ? "seeding" : "inactive";
     },
     async publish(version, coverage) {
