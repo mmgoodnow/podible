@@ -321,6 +321,9 @@ for (const { family, run } of journeys) test(family + ": recover a lost add and 
   expect(identity.nativeId).toBe(nativeId);
   const recovered = registrations.flatMap(r => r.status === "fulfilled" && r.value.existing ? [r.value.ref] : []);
   expect(recovered).toContainEqual(identity);
+  const binding = f.repo.reuseTorrent(identity);
+  expect(binding?.id).toBeGreaterThan(0);
+  expect(JSON.parse(binding!.location_json)).toMatchObject({rootId:expect.any(String),relativePath:expect.any(String)});
   const snapshots = await Promise.allSettled(download.mock.results.flatMap(r => r.type === "return" ? [r.value] : []));
   const completed = snapshots.flatMap(r => {
     if (r.status !== "fulfilled" || !r.value || typeof r.value !== "object" ||

@@ -70,22 +70,7 @@ async function prepareDownloadDirectory(layout: Omit<Layout,"owner">, location: 
   return () => downloadCapacityProblem({contentRoot:layout.contentRoot,sourceRoot,canonical:options.canonical,files:options.files});
 }
 
-// A reserved source already has a durable transfer identity and location.
-// It can be reconciled even when its original descriptor is no longer available.
-type ReservedSource = {
-  operationId:string;
-  metadata:{infoHash:string};
-  intent:Intent;
-  layout:Layout;
-  client:Client;
-  assertActive():void;
-  blocked():boolean;
-  observe():Promise<TorrentRef|null>;
-  descriptor():Promise<Uint8Array>;
-  bind(ref:TorrentRef):void;
-};
-
-export type Download = {
+type Admission = {
   client: Client & Pick<TorrentClient, "capabilities" | "inspect">;
   blocked(): boolean;
   pinned?: DownloadLocation;
@@ -94,11 +79,8 @@ export type Download = {
   intent: Intent;
   acquisitionId: number;
   offerKey: string;
-  metainfo: Uint8Array;
-  metadata: ReturnType<typeof inspectMetainfo>;
-  currentMetainfo(): Uint8Array;
   assertActive(): void;
-  checkStorage(): Promise<void>;
+  checkStorage?(): Promise<void>;
   // Custody can be reserved before the first daemon call. The row alone
   // then proves neither a live transfer nor permission to replace one.
   reservation?: {
@@ -116,6 +98,21 @@ export type Download = {
     assertActive(): void;
     plan(): Promise<ReadonlyMap<string, ReuseSourceFile> | null>;
   };
+};
+
+export type Download = Admission & {
+  allocation?: never;
+  metainfo: Uint8Array;
+  metadata: ReturnType<typeof inspectMetainfo>;
+  currentMetainfo(): Uint8Array;
+};
+type DeferredDownload = Admission & {
+  // The transfer identity and path are known before fetching the descriptor.
+  allocation: {operationId:string; transferId:string; observe():Promise<TorrentRef|null>};
+  reservation?:never;
+  pinned: DownloadLocation;
+  metadata:{infoHash:string};
+  descriptor(): Promise<Uint8Array>;
 };
 
 export type BlockedRegistration = { blocked: true; reconciliation?: "bound" | "absent" };
@@ -183,29 +180,24 @@ type Registered = { ref: TorrentRef; location: DownloadLocation; existingId: num
 /** Serialize the ownership check, layout, daemon add and binding, never the transfer itself. */
 export function registerLibraryDownload(
   store: AdmissionStore,
-  input: Download | ReservedSource,
+  input: Download | DeferredDownload,
 ): Promise<Registered | { noSpace: string; reconciliation?: "absent" }
   | { skipped: true; reconciliation?: "bound" | "absent" } | BlockedRegistration> {
   const { client, intent, layout, assertActive } = input;
   const { infoHash } = input.metadata;
-  const reserved = "operationId" in input;
-  const library = "records" in input ? input : undefined;
-  const requireReuse = library?.requireReuse;
-  const pinned = reserved ? intent.location : library?.pinned;
-  const observe = (location:DownloadLocation) => reserved ? input.observe()
+  const {allocation,requireReuse,pinned,reservation,records} = input;
+  const observe = (location:DownloadLocation) => input.allocation ? input.allocation.observe()
     : inspectPinnedDownload(input,location,input.metadata);
   return withRegistrationLock({ clientId: client.id, infoHash }, async () => {
     assertActive();
     const identity = { clientId: client.id, infoHash };
     store.registrations.assertWritable(identity);
-    const reservation = library?.reservation;
     const operation = (location:DownloadLocation) => {
-      if (reserved) return input.operationId;
+      if (allocation) return allocation.operationId;
       if (!reservation) return downloadAddId(identity,layout.owner,input.acquisitionId,location.relativePath);
       return reservedAddId(identity,reservation.admission);
     };
     const bind = (ref:TorrentRef,location:DownloadLocation) => {
-      if (reserved) return input.bind(ref);
       const {records,acquisitionId,offerKey,recordPick} = input;
       recordPick(ref,location,records.bindDownload(acquisitionId,ref,location,offerKey));
     };
@@ -214,7 +206,7 @@ export function registerLibraryDownload(
     const reconcile = (ref: TorrentRef | null, location: DownloadLocation) => {
       assertActive();
       return settleRegistration(store,identity,ref,{
-        operationId:operation(location),requirePriorHold:!reserved,
+        operationId:operation(location),requirePriorHold:!allocation,
         bind:seen => bind(seen,location),
       });
     };
@@ -224,7 +216,7 @@ export function registerLibraryDownload(
       return { blocked: true, reconciliation:reconcile(ref, pinned) };
     };
     if (input.blocked()) return rejected();
-    await library?.checkStorage();
+    await input.checkStorage?.();
     assertActive();
     // A retry is a read until the client proves the pinned add did not land.
     const state = reservation?.state();
@@ -233,9 +225,11 @@ export function registerLibraryDownload(
     if (state === "reclaim" && !landed) throw new TorrentNotFoundError();
     if (input.blocked()) return rejected(landed);
     // The saved intent may predate another request registering this same torrent.
-    const existing = library?.records.torrent(client.id, infoHash);
+    const existing = records.torrent(client.id, infoHash);
     if (reservation && !existing) throw new Error("Missing reserved transfer");
-    if (existing && existing.ownership_tag !== layout.owner) {
+    if (existing && (allocation
+      ? existing.transfer_id !== allocation.transferId || existing.offer_key !== input.offerKey || existing.ownership_tag !== null
+      : existing.ownership_tag !== layout.owner)) {
       if (requireReuse && !pinned) return { skipped: true } as const;
       throw new Error("Torrent ownership conflicts with another domain");
     }
@@ -252,12 +246,12 @@ export function registerLibraryDownload(
     const sourceRoot = downloadDirectory(layout, location);
     // A different consumer can already own a paused transfer. Never use
     // ensureAdded as a read: some clients resume a duplicate on add.
-    if (library && existing && (reservation ? state === "join" : !pinned)) {
+    if (existing && !input.allocation && (reservation ? state === "join" : !pinned)) {
       if (await fs.realpath(sourceRoot) !== sourceRoot) throw new Error("Transfer directory changed");
-      const ref = await inspectJoin(library.client,{clientId:client.id,nativeId:infoHash},location,
-        layout.contentRoot,sourceRoot,library.metadata,assertActive);
+      const ref = await inspectJoin(client,{clientId:client.id,nativeId:infoHash},location,
+        layout.contentRoot,sourceRoot,input.metadata,assertActive);
       assertActive();
-      const fresh = library.records.torrent(client.id,infoHash);
+      const fresh = records.torrent(client.id,infoHash);
       if (fresh?.id !== existing.id || fresh.ownership_tag !== layout.owner || fresh.location_json !== existing.location_json)
         throw new Error("Transfer changed during inspection");
       store.registrations.assertWritable(identity);
@@ -269,12 +263,12 @@ export function registerLibraryDownload(
 
     assertActive();
     const canonical = (!existing || !!reservation) && Boolean(intent.canonicalDownload);
-    const metainfo = !reserved ? input.metainfo : landed ? undefined : await input.descriptor();
-    const files = library?.metadata.files ?? (metainfo ? inspectMetainfo(metainfo).files : []);
-    const capacity = await prepareDownloadDirectory(layout,location,{create:reserved ? !landed : !pinned && !reservation,canonical,files});
+    const metainfo = "metainfo" in input ? input.metainfo : landed ? undefined : await input.descriptor();
+    const files = !input.allocation ? input.metadata.files : metainfo ? inspectMetainfo(metainfo).files : [];
+    const capacity = await prepareDownloadDirectory(layout,location,{create:allocation ? !landed : !pinned && !reservation,canonical,files});
     let prefill: ReadonlyMap<string, ReuseSourceFile> | undefined;
     if (requireReuse && !landed) {
-      if (!library || !canonical || !library.client.capabilities.pausedAdd || !library.client.capabilities.recheck)
+      if (!canonical || !client.capabilities.pausedAdd || !client.capabilities.recheck)
         return skipPromotion();
       prefill = await requireReuse.plan() ?? undefined;
       if (!prefill?.size) return skipPromotion();
@@ -300,7 +294,7 @@ export function registerLibraryDownload(
     if (input.blocked()) return rejected();
     const pin = () => {
       assertActive();
-      library?.beforeAdd?.(location);
+      input.beforeAdd?.(location);
     };
     const operationId = operation(location);
     // An unbound reservation can become an orphan while we inspect it.
@@ -320,14 +314,14 @@ export function registerLibraryDownload(
     const ref = await commitRegistration(store,{
       identity:{clientId:client.id,nativeId:infoHash},assertActive,
       prior:observed === undefined ? "fresh" : observed,
-      operationId,pin:state === "unbound" ? undefined : pin,requirePriorHold:state === "unbound" || (!reserved && !reservation),
+      operationId,pin:state === "unbound" ? undefined : pin,requirePriorHold:state === "unbound" || (!allocation && !reservation),
       client, mode:"download", location, metainfo() {
-        if (library) return library.currentMetainfo();
+        if ("currentMetainfo" in input) return input.currentMetainfo();
         if (!metainfo) throw Error("Missing download descriptor");
         return metainfo;
       },
-      verify:library && reservation && !observed ? async ref => {
-        if (await observePinnedDownload(library.client,ref,location,assertActive,files) === "absent") throw new TorrentNotFoundError();
+      verify:reservation && !observed ? async ref => {
+        if (await observePinnedDownload(client,ref,location,assertActive,files) === "absent") throw new TorrentNotFoundError();
       } : undefined,
       bind(ref) {
         // An existing reservation may still need a custody handoff. Commit

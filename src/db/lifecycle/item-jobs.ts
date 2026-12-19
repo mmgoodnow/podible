@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { dispatchAdmission, planAdmission } from "@podible/engine/demand";
-import { AttemptStore, DemandStore, LifecycleStore, retainedVersionFiles } from "@podible/lifecycle/store";
+import { AttemptStore, InventoryStore, DemandStore, LifecycleStore, retainedVersionFiles } from "@podible/lifecycle/store";
 import { RetirementStore } from "@podible/lifecycle/retirement";
 import type { JobStore } from "../job-store";
 import type { RetentionRepo } from "../../media/retention-repo";
@@ -139,6 +139,11 @@ export class ItemJobs {
       id:ordered.id, owner:ordered.writer, offers:parts.map(part => part.release.id),
     });
     this.store.reserveSource({acquisitionId,release,transfer});
+  }
+
+  registerDownload({transfer,release}:Selection, location: import("../../media/torrent-client").DownloadLocation) {
+    return new InventoryStore(this.db).registerReservedTransfer(transfer.id,transfer.clientId,transfer.nativeId,
+      JSON.stringify(location),release.id);
   }
 
   confirmPart(acquisitionId:string, {release,transfer}:Selection, position:number, ordered?:OrderedChoice, phase?:"settle-add") {

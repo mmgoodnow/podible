@@ -97,6 +97,7 @@ export const itemAcquisition: AcquisitionAdapter = {
       },
       bind:() => {
         const {part,index,ordered} = validate();
+        if (command.action !== "reuse") jobs.registerDownload(part,downloadLocation(transfer));
         jobs.confirmPart(command.id,part,index,ordered,"settle-add");
         return transfer.id;
       },
@@ -251,7 +252,6 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
           async submit(part,index,assertCurrent) {
             const {clientId,nativeId} = part.transfer;
             if (services.client.id !== clientId) throw Error("Registration client changed");
-            const identity = {clientId,infoHash:nativeId};
             const guard = () => {
               assertActive();
               checkCurrent();
@@ -268,16 +268,23 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
             const location = downloadLocation(part.transfer);
             let failure: RejectedRelease | undefined;
             const receipt = await registerLibraryDownload(repo,{
-              client:services.client,operationId:acquisitionId,metadata:{infoHash:nativeId},
+              client:services.client,acquisitionId:job.id,offerKey:part.release.id,metadata:{infoHash:nativeId},
+              pinned:location,
+              records:{
+                torrent:(clientId,nativeId) => repo.reuseTorrent({clientId,nativeId}),
+                bindDownload:() => jobs.registerDownload(part,location),
+              },
               intent:{location},layout:{...services.storage,rootId:location.rootId,owner:acquisitionId},
-              assertActive:guard,bind:confirm,
+              assertActive:guard,recordPick:confirm,
               blocked() { failure = blocked(choice); return !!failure; },
               descriptor:()=>descriptor(part),
-              async observe() {
-                const prior = await inspectIfPresent(services.client,part.transfer);
-                if (!prior) return null;
-                const {ref} = ownedRegistration(prior,part.transfer,false);
-                return {clientId:ref.clientId,nativeId:ref.nativeId};
+              allocation:{operationId:acquisitionId,transferId:part.transfer.id,
+                async observe() {
+                  const prior = await inspectIfPresent(services.client,part.transfer);
+                  if (!prior) return null;
+                  const {ref} = ownedRegistration(prior,part.transfer,false);
+                  return {clientId:ref.clientId,nativeId:ref.nativeId};
+                },
               },
             });
             if ("ref" in receipt) return null;
