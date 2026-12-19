@@ -32,7 +32,7 @@ export function checkpointFile(root: string, name: string) {
 async function main(root: string) {
   const db = openDatabase(path.join(root, "app.sqlite"));
   const repo = new BooksRepo(db);
-  const fixture = createFixtureMovieServices(root);
+  const fixture = createFixtureMovieServices(root,"transmission:00000000-0000-4000-8000-000000000001");
   const offers = [
     fixture.addOffer("original", 1280),
     fixture.addOffer("stalled", 1920, true),

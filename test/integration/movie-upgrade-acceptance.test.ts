@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { hashSessionToken } from "../../src/auth";
 import { defaultSettings } from "../../src/settings";
-import { convertAndStart, offlineDatabase } from "../fixtures/offline-lifecycle";
+import { upgradeInstallation } from "../../scripts/prepare-multipart";
 import { application } from "../fixtures/application";
 import {
   movieRequestViewSchema,
@@ -43,7 +43,12 @@ async function setup(mode: Mode) {
   );
   const database = path.join(root, "app.sqlite");
   // The pinned process is the only application allowed on the historical schema.
-  let db = mode === "fresh" || mode === "converted" ? application(database, mode) : offlineDatabase(database);
+  if (previous) {
+    await Bun.$`bun -e ${"import { openDatabase } from './src/db'; openDatabase(process.env.FIXTURE).close()"}`
+      .cwd(previous).env({...process.env,FIXTURE:database});
+  }
+  let db = mode === "fresh" || mode === "converted" ? application(database, mode) : new Database(database);
+  db.exec("PRAGMA foreign_keys=ON");
   const settings = defaultSettings();
   Object.assign(settings.movies, { managedRoot: root, plexViewPath: upgradeServerViewRoot });
   db.run("INSERT INTO settings(id,value_json) VALUES(1,?)", [JSON.stringify(settings)]);
@@ -111,6 +116,8 @@ async function setup(mode: Mode) {
   };
   const exchange = async (method: string, params: unknown, token = "owner") => {
     const response = await fetch(`http://127.0.0.1:${port}/rpc`, {
+      // The test kills the listener between requests; its port can be reused.
+      keepalive: false,
       method: "POST",
       headers: {
         cookie: `podible_session=${token}`, "Content-Type": "application/json",
@@ -199,7 +206,7 @@ async function setup(mode: Mode) {
   };
   function convert() {
     if (worker) throw new Error("Stop the previous worker before offline conversion");
-    convertAndStart(db);
+    upgradeInstallation(db);
   }
   async function restoreAfter(exercise: () => Promise<number>) {
     if (worker) throw new Error("Stop the worker before taking the backup");
@@ -219,7 +226,8 @@ async function setup(mode: Mode) {
     }
     await fs.rename(backup,database);
     db = new Database(database);
-    expect(db.query("SELECT 1 FROM sqlite_schema WHERE name='lifecycle_installation'").get()).toBeNull();
+    db.exec("PRAGMA foreign_keys=ON");
+    expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[38]]);
     expect(db.query("PRAGMA integrity_check").values()).toEqual([["ok"]]);
     expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
     return id;
@@ -257,6 +265,8 @@ for (const mode of modes) {
         const run = s.execution(upgrade.job!.id);
         await s.crash();
         const before = await s.state();
+        const savedOperation = s.db.query("SELECT * FROM operations WHERE id=?").get(run);
+        expect(savedOperation).toBeDefined();
         expect(before.addCalls).toHaveLength(2);
 
         async function checkCandidate() {
@@ -268,7 +278,7 @@ for (const mode of modes) {
           expect(path.join(s.root, "objects", repo.movies.version(id)!.files[0]!.relativePath)).toBe(old.canonical);
           expect(s.execution(upgrade.job!.id)).toBe(run);
           if (rollback && boundary === "plex-check") {
-            // The previous worker cannot read the current verification cursor.
+            // Advance verification on the candidate before restoring the original cursor.
             const marker = checkpointFile(s.root, boundary);
             await fs.rename(marker, marker + ".before");
             const upgraded = await s.start();
@@ -286,7 +296,7 @@ for (const mode of modes) {
 
         const oldId = rollback ? await s.restoreAfter(checkCandidate) : await checkCandidate();
         if (rollback) {
-          expect(s.db.query("SELECT stage FROM operations WHERE id=?").values(run)[0]![0]).not.toBe("verify-publication");
+          expect(s.db.query("SELECT * FROM operations WHERE id=?").get(run)).toEqual(savedOperation);
         }
         await s.configure({ offers: [], pauseAt: [], plexVerified: true });
         expect(await s.start(rollback)).not.toBe(pid);
@@ -309,9 +319,7 @@ for (const mode of modes) {
         const after = await s.state();
         expect(after.stats.searches).toBe(before.stats.searches);
         expect(after.stats.probes).toBe(2);
-        // Only the pinned rollback binary sends another add to reconcile.
-        expect(after.addCalls).toEqual(boundary === "daemon-accepted" && rollback
-          ? [...before.addCalls, before.addCalls[1]!] : before.addCalls);
+        expect(after.addCalls).toEqual(before.addCalls);
         expect(after.stats.snatches).toBe(2);
         expect(after.downloads).toHaveLength(2);
         await s.retained(repo, request.targetId, ["original", "better"]);

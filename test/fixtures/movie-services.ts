@@ -41,7 +41,7 @@ export function fixtureFacts(width = 1280): VideoFacts {
     proper: false,
   };
 }
-export function createFixtureMovieServices(root: string) {
+export function createFixtureMovieServices(root: string, clientId = "fixture-client") {
   const stats = {
     searches: 0,
     snatches: 0,
@@ -153,7 +153,7 @@ export function createFixtureMovieServices(root: string) {
       }),
     },
     client: {
-      id: "fixture-client",
+      id: clientId,
       capabilities: {
         pausedAdd: true,
         recheck: true,
@@ -169,7 +169,7 @@ export function createFixtureMovieServices(root: string) {
           return prior.ref;
         }
         stats.snatches++;
-        const ref = { clientId: "fixture-client", nativeId: metadata.infoHash };
+        const ref = { clientId, nativeId: metadata.infoHash };
         downloads.set(ref.nativeId, {
           ref,
           location,

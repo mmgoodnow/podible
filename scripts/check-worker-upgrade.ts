@@ -8,12 +8,17 @@ import { BooksRepo } from "../src/repo";
 import os from "node:os";
 import path from "node:path";
 
-// Last dual worker, running its native operations path. Its dependencies and
+// Cyprus revision 38. Its dependencies and
 // workspace packages must never resolve through the current checkout.
-const revision = "dfd14bdbd7e486788e44cfa388a1b2f9767aa8fe";
+const revision = "f005bc1ccb597a6c803dd890af297bed6008501f";
 const previous = await mkdtemp(path.join(os.tmpdir(), "podible-previous-"));
 try {
-  await $`git archive ${revision} src packages test/fixtures patches package.json bun.lock tsconfig.json | tar -x -C ${previous}`;
+  await $`git archive ${revision} src packages test/fixtures package.json bun.lock tsconfig.json | tar -x -C ${previous}`;
+  // Revision 38 journals adds only for Transmission client IDs. Configure the
+  // fake daemon, leaving the archived production code completely untouched.
+  const fixture = path.join(previous,"test/fixtures/movie-services.ts");
+  const services = await Bun.file(fixture).text();
+  await Bun.write(fixture,services.replaceAll("fixture-client","transmission:00000000-0000-4000-8000-000000000001"));
   await $`bun install --frozen-lockfile --ignore-scripts`.cwd(previous);
   await $`PODIBLE_PREVIOUS_WORKER=${previous} bun test test/integration/movie-upgrade-acceptance.test.ts -t "SQLite RPC upgrade"`;
   await $`PODIBLE_ROLLBACK_WORKER=${previous} bun test test/integration/movie-upgrade-acceptance.test.ts -t "SQLite RPC upgrade"`;

@@ -14,6 +14,7 @@ import { hashSessionToken } from "../../src/auth";
 import { defaultSettings } from "../../src/settings";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 import { runWorker } from "../../src/worker";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { registerBookDownload } from "../../src/media/book-torrents";
 import { startMockTorznab } from "../mocks/torznab";
 import { FakeBookTorrentClient, bookTorrentMetainfo, silentMp3 } from "../mocks/book-torrent";
@@ -176,16 +177,15 @@ describe("books e2e", () => {
     const adminCookie = createBrowserSessionCookie(repo);
 
     let stopWorker = false;
-    const worker = runWorker(
-      {
-        repo,
-        getSettings: () => repo.getSettings(),
-        bookTorrentClient,
-        bookFeedMatcher: async () => [],
-        shouldStop: () => stopWorker
-      },
-      {}
-    );
+    const context = {
+      repo,
+      getSettings: () => repo.getSettings(),
+      bookTorrentClient,
+      bookFeedMatcher: async () => [],
+      downloadNetworkAvailable: async () => true,
+      shouldStop: () => stopWorker,
+    };
+    let worker: ReturnType<typeof runWorker> | undefined;
 
     try {
       const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
@@ -201,43 +201,19 @@ describe("books e2e", () => {
       expect(audioResult).toBeTruthy();
       expect(ebookResult).toBeTruthy();
 
-      const snatchAudio = await rpc(
-        fetchHandler,
-        "snatch.create",
-        {
-          bookId: book.id,
-          provider: audioResult.provider,
-          title: audioResult.title,
-          mediaType: "audio",
-          url: audioResult.url,
-          infoHash: audioResult.infoHash,
-          sizeBytes: audioResult.sizeBytes
-        },
-        2,
-        {
-          cookie: adminCookie
-        }
-      );
-      expect(snatchAudio.result.idempotent).toBe(false);
-
-      const snatchAgainJson = await rpc(
-        fetchHandler,
-        "snatch.create",
-        {
-          bookId: book.id,
-          provider: audioResult.provider,
-          title: audioResult.title,
-          mediaType: "audio",
-          url: audioResult.url,
-          infoHash: audioResult.infoHash,
-          sizeBytes: audioResult.sizeBytes
-        },
-        3,
-        {
-          cookie: adminCookie
-        }
-      );
-      expect(snatchAgainJson.result.idempotent).toBe(true);
+      const audioParams = {
+        bookId: book.id,
+        provider: audioResult.provider,
+        title: audioResult.title,
+        mediaType: "audio",
+        url: audioResult.url,
+        infoHash: audioResult.infoHash,
+        sizeBytes: audioResult.sizeBytes,
+      };
+      const snatchAudio = await rpc(fetchHandler, "snatch.create", audioParams, 2, { cookie: adminCookie });
+      expect(snatchAudio.result).toEqual({ jobId: expect.any(Number), idempotent: false, parts: 1 });
+      const snatchAgainJson = await rpc(fetchHandler, "snatch.create", audioParams, 3, { cookie: adminCookie });
+      expect(snatchAgainJson.result).toEqual({ ...snatchAudio.result, idempotent: true });
 
       const snatchEbook = await rpc(
         fetchHandler,
@@ -256,7 +232,15 @@ describe("books e2e", () => {
           cookie: adminCookie
         }
       );
-      expect(snatchEbook.result.idempotent).toBe(false);
+      expect(snatchEbook.result).toEqual({ jobId: expect.any(Number), idempotent: false, parts: 1 });
+      expect(snatchEbook.result.jobId).not.toBe(snatchAudio.result.jobId);
+      for (const { result } of [snatchAudio, snatchEbook]) {
+        expect(repo.getJob(result.jobId)).toMatchObject({ type: "acquire", status: "queued", book_id: book.id });
+      }
+      expect(bookTorrentClient.adds).toEqual([]);
+      expect(bookTorrentClient.resumes).toEqual([]);
+      expect(await operationDispatcher(context)()).toBe(true);
+      worker = runWorker(context, {});
 
       // The fake client completes on its first observation after resume, but
       // has no Transmission hook to wake the subscribed workers.
@@ -272,6 +256,15 @@ describe("books e2e", () => {
         ({ audio, ebookAsset }) => !!audio && !!ebookAsset,
         "published audio and ebook"
       );
+
+      const replay = await rpc(fetchHandler, "snatch.create", audioParams, 12, { cookie: adminCookie });
+      expect(replay.result).toEqual(snatchAgainJson.result);
+      expect([...bookTorrentClient.addAttempts].sort()).toEqual([audioHash, ebookHash].sort());
+      expect([...bookTorrentClient.adds].sort()).toEqual([audioHash, ebookHash].sort());
+      expect(published.audio!.containers[0]!.source_release_id).toBe(repo.bookReleases.byInfoHash(audioHash)!.id);
+      expect([...bookTorrentClient.resumes].sort()).toEqual([audioHash, ebookHash].sort());
+      expect(repo.assets.listManifestationsByBook(book.id).filter(row => row.kind === "audio")).toHaveLength(1);
+      expect(published.ebookAsset!.source_release_id).toBe(repo.bookReleases.byInfoHash(ebookHash)!.id);
 
       const assetsRes = await fetchHandler(
         new Request(`http://localhost/assets?bookId=${book.id}`, {

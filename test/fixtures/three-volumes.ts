@@ -1,10 +1,11 @@
+import { runSnatchGroup } from "../fixtures/snatch";
 import {expect} from "bun:test";
 import bencode from "bencode";
 import {mkdtempSync,realpathSync,rmSync,writeFileSync} from "node:fs";
 import {join} from "node:path";
 import {tmpdir} from "node:os";
 import {openDatabase} from "../../src/db";
-import {runSnatch,runSnatchGroup,triggerAutoAcquire} from "../../src/library/service";
+import {runSnatch,triggerAutoAcquire} from "../../src/library/service";
 import {inspectMetainfo} from "../../src/media/metainfo";
 import {torrentCacheKeyFor} from "../../src/media/torrent-cache";
 import type {TorrentRef} from "../../src/media/torrent-client";

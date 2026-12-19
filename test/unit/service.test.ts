@@ -1,3 +1,4 @@
+import { runSnatchGroup } from "../fixtures/snatch";
 import { describe, expect, spyOn, test } from "bun:test";
 import bencode from "bencode";
 import { promises as fs } from "node:fs";
@@ -17,7 +18,7 @@ import { defaultSettings } from "../../src/settings";
 import { importReleaseFromPath } from "../../src/library/importer";
 import { bookManualSelectionKey, stageBookUpgrade } from "../../src/library/quality-state";
 import { PENDING_EDITION_SCORE } from "../../src/library/asset-selection";
-import { runSearch, runSnatch, runSnatchGroup, triggerAutoAcquire } from "../../src/library/service";
+import { runSearch, runSnatch, triggerAutoAcquire } from "../../src/library/service";
 import * as service from "../../src/library/service";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";

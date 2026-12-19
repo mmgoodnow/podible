@@ -1,3 +1,4 @@
+import { readBookSelection } from "../media/book-selection";
 import { feedInventory } from "../media/feed-offers";
 import { bookFormats } from "../media/formats";
 import { createHash } from "node:crypto";
@@ -27,6 +28,7 @@ import { normalizeInfoHash } from "../media/torrent";
 import { releaseOfferFromResult } from "../media/release-offer";
 
 export type AcquirePayload = AutoAcquireOptions & {
+  fixedSelection?: string;
   publicationOnly?: {edition:number;release:number};
   remainingChoices?: string;
   bookId?: number;
@@ -103,6 +105,12 @@ function selectionNote(media: MediaType, decision: { mode: string; trigger: stri
 export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: BookProgress) {
   const settings = ctx.getSettings();
   const payload = job.payload_json ? (JSON.parse(job.payload_json) as AcquirePayload) : {};
+  if (payload.fixedSelection !== undefined && (!payload.oneShot || !payload.requireResult ||
+      !payload.bookId || payload.bookId !== job.book_id || payload.media?.length !== 1 ||
+      payload.audioEdition || payload.feedCandidateIds || payload.remainingChoices || payload.repairReviewJobId || payload.publicationOnly))
+    throw new Error("Invalid fixed book request");
+  const fixed = payload.fixedSelection === undefined ? undefined :
+    readBookSelection(ctx.repo,payload.fixedSelection,payload.bookId!,payload.media![0]!);
   const audioEdition = payload.audioEdition === undefined ? undefined : audioEditionSchema.parse(payload.audioEdition);
   if (audioEdition) {
     if (!payload.bookId || job.book_id !== payload.bookId || payload.media?.length !== 1 || payload.media[0] !== "audio" ||
@@ -203,7 +211,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
       const feedEligible = feedWanted();
       const repair = payload.repairReviewJobId === undefined ? null :
         validateBookRepair(ctx.repo, book.id, media, payload.repairReviewJobId);
-      const baseline = audioEdition || repair ? null : currentBookQualityBaseline(ctx.repo, book.id, media);
+      const baseline = fixed || audioEdition || repair ? null : currentBookQualityBaseline(ctx.repo, book.id, media);
       const rejected = ctx.repo.candidateHistory(job.id,"discovery:"+job.id,media+":"+book.id);
       const rules = fingerprint([book.id,book.title,book.author,media,audioEdition,payload.repairReviewJobId,
         baseline?.fingerprint,settings.agents.editionPreference]);
@@ -228,7 +236,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
       });
       // An explicit selection supersedes even a first download. A pending
       // add still needs observation, but must not acquire another writer.
-      const automatic = !repair && !audioEdition;
+      const automatic = !fixed && !repair && !audioEdition;
       const allowed = () => {
         if (delegated() || !wanted(media) || !feedEligible) return false;
         if (!automatic || bookAutomaticUpgradeAllowed(ctx.repo, book.id, media)) return true;
@@ -249,7 +257,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
       // A stale review can be replaced only for an unrestricted request.
       if (saved && saved.ranking.rules !== rules &&
           !saved.approved?.submitted?.length && !stopped && !saved.adding) {
-        if (audioEdition) return {result};
+        if (fixed || audioEdition) return {result};
         saved = undefined;
       }
 
@@ -262,12 +270,15 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
       const retained = previousPlan?.review;
       const previouslyRejected = payload.remainingChoices &&
         bookOfferHistory(ctx.repo.bookReleases.forBook(book.id), media, exclusions).rejected;
-      const substitution = audioEdition ? "fixed" : "allowed";
+      const substitution = fixed || audioEdition ? "fixed" : "allowed";
       return rankedUnit({
         first: initialPosition, saved: saved ?? retained, continuation: !!(saved?.ranking?.backup ?? retained), substitution,
       }, result, async ({ranking, backup, position:first}) => {
         const { partIds, ...decision } = ranking ? { ...ranking.decision, partIds: ranking.partIds }
-          : await search(media, first, rejected, !repair && !baseline);
+          : fixed ? {
+            mode:"deterministic" as const, trigger:"none" as const, confidence:1, reason:"Manual selection",
+            error:null, selections:[fixed.selection], partIds:null,
+          } : await search(media, first, rejected, !repair && !baseline);
         if (!allowed()) return null;
         if ((!ranking || !saved) && decision.selections.length) {
           const review = { decision, partIds };
@@ -351,13 +362,15 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
             {
               bookId: book.id,
               mediaType: media,
+              manifestationId: fixed?.manifestationId,
+              sequenceInManifestation: fixed?.sequenceInManifestation,
               manifestation: {
                 ...selection.manifestation,
                 ...(audioEdition ? {
                   label: [audioEditionLabels[audioEdition],spec?.language,spec?.narrator].filter(Boolean).join(" / "),
                   language:spec?.language ?? selection.manifestation.language, editionNote:null,
                 } : {}),
-                selectionNote: [
+                selectionNote: fixed ? fixed.selectionNote : [
                   payload.feedRoutingNote?.slice(0, 4000),
                   selectionNote(media, decision),
                 ].filter(Boolean).join("\n"),
@@ -365,7 +378,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
               parts: parts.map(snatchPart),
             },
             {
-              automatic: true,
+              automatic: !fixed,
               requiresDemand,
               assertWanted() {
                 if (!allowed()) throw new DemandEnded();

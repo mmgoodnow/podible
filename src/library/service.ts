@@ -46,6 +46,8 @@ export type SnatchRequest = {
 export type SnatchGroupRequest = {
   bookId: number;
   mediaType: MediaType;
+  manifestationId?:number|null;
+  sequenceInManifestation?:number|null;
   forceManifestation?: boolean;
   manifestation: {
     label: string | null;
@@ -67,11 +69,6 @@ export type SnatchResult = { release: ReleaseRow; jobId: number | null; idempote
 
 export const rejectedSnatch = (part: SnatchResult) =>
   !!part.conflict || (part.jobId === null && part.release.status === "failed");
-
-export type SnatchGroupResult = {
-  manifestationId: number | null;
-  results: SnatchResult[];
-};
 
 export interface BookRegistration {
   previousJobId?: number;
@@ -388,8 +385,10 @@ export async function runSnatch(
 
   snatchLog(`[snatch] fetch_torrent start`);
   const partIndex = sequenceInManifestation ?? 0;
+  // A single selected release may fill a later slot in an existing edition.
+  const selectionIndex = runtime.choiceId ? partIndex : 0;
   const {registration} = runtime;
-  const pinned = registration?.restore(partIndex, offer);
+  const pinned = registration?.restore(selectionIndex, offer);
   const restored = pinned ?? runtime.returningPart?.bytes;
   const { bytes: torrentBytes, cacheHit, metadata } = restored
     ? {bytes:restored, cacheHit:true, metadata:inspectMetainfo(restored, explicitHash)}
@@ -455,7 +454,7 @@ export async function runSnatch(
     for (const evidence of retainedEvidence) retainBookSelectedCopies(repo, existing, evidence);
     if (repo.assets.listAssetsByBook(existing.book_id).some(asset => asset.source_release_id === existing.id))
       scheduleBookCopies(repo, existing);
-    registration?.bound(partIndex, existing.id);
+    registration?.bound(selectionIndex, existing.id);
     return idempotentResult(repo, existing, runtime);
   };
   const existingByDerived = repo.bookReleases.byInfoHash(derivedHash,request.mediaType);
@@ -521,6 +520,7 @@ export async function runSnatch(
       authorization:runtime.requiresDemand ? "request" : "independent",
       payload: {
         infoHash: release.info_hash,
+        fixedSelection: !runtime.automatic || undefined,
         remainingChoices: registration?.remainingChoices,
         preferAgentImport: runtime.preferAgentImport === true,
         manifestationId,
@@ -532,10 +532,10 @@ export async function runSnatch(
     if (runtime.choiceId) repo.acquisitionParts.delegate({
       id:runtime.choiceId,position:partIndex,offer:offer.key,writer:job.id,release:"book:"+release.id,
     });
-    if (partIndex === 0 && registration?.previousJobId && !runtime.returningPart)
+    if ((initialParts || runtime.automatic) && partIndex === 0 && registration?.previousJobId && !runtime.returningPart)
       repo.acquisitionParts.pinCoordinator("book:" + manifestationId,registration.previousJobId,job.id);
     snatchLog(`[snatch] created release=${release.id} download_job=${job.id} info_hash=${release.info_hash}`);
-    registration?.bound(partIndex, release.id);
+    registration?.bound(selectionIndex, release.id);
 
     return {
       release,
@@ -547,7 +547,7 @@ export async function runSnatch(
     assertWanted: runtime.assertWanted,
     offerKey: offer.key,
     retainedReleaseId: existingByDerived?.id,
-    beforeAdd: registration && (binding => registration.pin(partIndex, offer, binding, torrentBytes)),
+    beforeAdd: registration && (binding => registration.pin(selectionIndex, offer, binding, torrentBytes)),
     currentMetainfo: () => repo.trackerAnnounces.currentMetainfo(request.provider, torrentBytes),
     bookTorrentClient: runtime.bookTorrentClient,
     assertActive: runtime.assertActive ?? (() => {}),
@@ -647,22 +647,11 @@ async function verifyReturningParts(repo: BooksRepo, request: SnatchGroupRequest
   return verified;
 }
 
-export async function runSnatchGroup(
-  repo: BooksRepo,
-  settings: AppSettings,
-  request: SnatchGroupRequest,
-  runtime: SnatchRuntimeOptions = {}
-): Promise<SnatchGroupResult> {
-  const {group,assertAssigned} = await dispatchSnatchGroup(repo,settings,request,runtime);
-  if (!group.results.some(rejectedSnatch)) assertAssigned();
-  return group;
-}
-
 export async function dispatchSnatchGroup(
   repo: BooksRepo,
   settings: AppSettings,
   request: SnatchGroupRequest,
-  runtime: SnatchRuntimeOptions
+  runtime: SnatchRuntimeOptions = {}
 ) {
   if (request.parts.length === 0) {
     throw new Error("At least one release is required");
@@ -714,7 +703,7 @@ export async function dispatchSnatchGroup(
       repo.recoveries.coordinate("book:"+id,registration.previousJobId,registration.remainingChoices);
     return id;
   });
-  let manifestationId = needsExplicitManifestation ? createManifestation() : null;
+  let manifestationId = request.manifestationId ?? (needsExplicitManifestation ? createManifestation() : null);
   let dispatch: {results:SnatchResult[]; assertAssigned():void};
   if (manifestationId !== null) {
     const candidate = {bookId:request.bookId,media:request.mediaType,candidateId:manifestationId,parts:request.parts.length};
@@ -741,11 +730,11 @@ export async function dispatchSnatchGroup(
             bookId: request.bookId,
             mediaType: request.mediaType,
             manifestationId,
-            sequenceInManifestation: needsExplicitManifestation ? index : null,
+            sequenceInManifestation: request.manifestationId ? request.sequenceInManifestation : needsExplicitManifestation ? index : null,
             manifestationLanguage: language
           },
           { ...runtime, returningPart: verified?.[index], choiceId,
-            initialParts: initial && !returning ? request.parts.length : undefined,
+            initialParts: initial && !returning && !request.manifestationId ? request.parts.length : undefined,
             assertWanted() { runtime.assertWanted?.(); assertCurrent(); },
             selectedCopies: runtime.selectedCopiesByPart?.[index] ?? runtime.selectedCopies,
             feedReleaseId: runtime.feedReleaseIdsByPart?.[index] }
@@ -753,7 +742,7 @@ export async function dispatchSnatchGroup(
       },
     });
   } finally {
-    if (runtime.audioEditionRequestId === undefined && manifestationId !== null && repo.assets.pruneEmptyManifestationIfUnreferenced(manifestationId)) {
+    if (!request.manifestationId && runtime.audioEditionRequestId === undefined && manifestationId !== null && repo.assets.pruneEmptyManifestationIfUnreferenced(manifestationId)) {
       manifestationId = null;
     }
   }

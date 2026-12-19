@@ -1,10 +1,11 @@
 import { setJob, seedJob } from "../fixtures/jobs";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { expect, spyOn, test } from "bun:test";
 import { createPodibleFetchHandler } from "../../src/http";
 import { appRouter } from "../../src/trpc";
 import { hashSessionToken } from "../../src/auth";
 import { createBookSpaData } from "../fixtures/book-spa-data";
-import { FakeBookTorrentClient, bookTorrentMetainfo } from "../mocks/book-torrent";
+import { FakeBookTorrentClient, bookTorrentMetainfo, silentMp3 } from "../mocks/book-torrent";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 import { startMockTorznab } from "../mocks/torznab";
 import { writeFile } from "node:fs/promises";
@@ -142,17 +143,23 @@ test("book client fake adds paused, guards ownership, and reuses the same manage
 
 test("typed book RPC creates ordered manual editions through the private client without exposing search URLs", async () => {
   const data = await createBookSpaData();
-  const torrents = { a: bookTorrentMetainfo("a.mp3"), b: bookTorrentMetainfo("b.mp3") };
+  const a = silentMp3(), b = Buffer.concat([a, a]);
+  const torrents = { a: bookTorrentMetainfo("a.mp3", a), b: bookTorrentMetainfo("b.mp3", b) };
+  const hashes = [torrents.b, torrents.a].map(infoHashFromTorrentBytes);
   const torznab = startMockTorznab({
     results: ["a", "b"].map((part) => ({ title: `Piranesi Part ${part} [MP3]`, torrentId: part, size: 10 })),
     torrents,
   });
   try {
     const settings = data.repo.getSettings();
+    settings.agents.apiKey = "";
     settings.torznab = [{ name: "fixture", baseUrl: torznab.baseUrl }];
     settings.rtorrent.url = "http://127.0.0.1:1/legacy-must-not-be-used";
     data.repo.updateSettings(settings);
-    const bookTorrentClient = new FakeBookTorrentClient(settings.libraryRoot);
+    const bookTorrentClient = new FakeBookTorrentClient(settings.libraryRoot, {
+      contents: { [hashes[0]!]: { "b.mp3": b }, [hashes[1]!]: { "a.mp3": a } },
+      completeAfterPolls: 1,
+    });
     const client = appRouter.createCaller({
       repo: data.repo, request: new Request("http://localhost/"), startTime: Date.now(), bookTorrentClient,
       session: data.repo.identity.getSessionByTokenHash(hashSessionToken("book-spa-reader")),
@@ -162,34 +169,69 @@ test("typed book RPC creates ordered manual editions through the private client 
     expect(JSON.stringify(search)).not.toContain(torznab.baseUrl);
     expect(JSON.stringify(search)).not.toContain(".torrent");
     const indexes = ["b", "a"].map((part) => search.results.findIndex((result) => result.title.includes(`Part ${part}`)));
-    const result = await client.library.createManifestationFromSearch({
-      bookId: data.book.id, mediaType: "audio", searchId: search.searchId, indexes,
+    const add = spyOn(bookTorrentClient, "ensureAdded");
+    const inspect = spyOn(bookTorrentClient, "inspect");
+    const before = data.repo.assets.listManifestationsByBook(data.book.id);
+    const selection = {
+      bookId: data.book.id, mediaType: "audio" as const, searchId: search.searchId, indexes,
       manifestation: { label: "Ordered private edition", editionNote: "Reader selection" },
+    };
+    const result = await client.library.createManifestationFromSearch(selection);
+    expect(result).toEqual({ jobId: expect.any(Number), idempotent: false, parts: 2 });
+    expect(data.repo.getJob(result.jobId)).toMatchObject({ type: "acquire", status: "queued", book_id: data.book.id });
+    expect(await client.library.createManifestationFromSearch(selection)).toEqual({ ...result, idempotent: true });
+    expect(add).not.toHaveBeenCalled();
+    expect(inspect).not.toHaveBeenCalled();
+    expect(bookTorrentClient.resumes).toEqual([]);
+
+    const tick = operationDispatcher({
+      repo: data.repo, getSettings: () => data.repo.getSettings(), bookTorrentClient,
+      downloadNetworkAvailable: async () => true,
     });
-    expect(result.manifestationId).toBeGreaterThan(0);
-    expect(result.results.map((entry) => entry.release.info_hash)).toEqual([torrents.b, torrents.a].map(infoHashFromTorrentBytes));
-    for (const [index, entry] of result.results.entries()) {
-      expect(entry.idempotent).toBe(false);
-      expect(data.repo.bookTorrents.get(entry.release.info_hash)).toMatchObject({
-        book_id: data.book.id, releaseIds: [entry.release.id], client_id: bookTorrentClient.id,
+    for (let turn = 0; turn < 10 && data.repo.listJobsByType("download").length < 2; turn++) {
+      expect(await tick()).toBe(true);
+    }
+    expect(bookTorrentClient.adds).toEqual(hashes);
+    expect(add).toHaveBeenCalledTimes(2);
+    const editions = data.repo.assets.listManifestationsByBook(data.book.id);
+    expect(editions).toHaveLength(before.length + 1);
+    const edition = editions.find(row => !before.some(old => old.id === row.id))!;
+    expect(edition).toMatchObject({ label: "Ordered private edition", edition_note: "Reader selection" });
+    const releases = hashes.map(hash => data.repo.bookReleases.byInfoHash(hash)!);
+    for (const [index, release] of releases.entries()) {
+      expect(data.repo.bookTorrents.get(hashes[index]!)).toMatchObject({
+        book_id: data.book.id, releaseIds: [release.id], client_id: bookTorrentClient.id,
       });
-      expect(entry.jobId).not.toBeNull();
-      expect(data.repo.acquisitionParts!.requireDestination(data.repo.getJob(entry.jobId!)!)).toMatchObject({
-        manifestationId: result.manifestationId, sequenceInManifestation: index,
+      const writers = data.repo.listReleaseDownloadJobs(release.id);
+      expect(writers).toHaveLength(1);
+      expect(data.repo.acquisitionParts!.requireDestination(writers[0]!)).toMatchObject({
+        manifestationId: edition.id, sequenceInManifestation: index,
       });
     }
-    expect(bookTorrentClient.adds).toHaveLength(2);
-    const first = result.results[0]!;
-    setJob(data.repo, first.jobId!, {
-        status: "succeeded" as const, error: null, attempt_count: 1,
-        next_run_at: null, updated_at: new Date().toISOString(),
-      });
-    const duplicate = await client.library.createManifestationFromSearch({
-      bookId: data.book.id, mediaType: "audio", searchId: search.searchId, indexes: [indexes[0]!],
-      manifestation: { label: null, editionNote: null },
+    expect(await client.library.createManifestationFromSearch(selection)).toEqual({ ...result, idempotent: true });
+    const firstWriter = data.repo.listReleaseDownloadJobs(releases[0]!.id)[0]!;
+    for (let turn = 0; turn < 12 && data.repo.getJob(firstWriter.id)?.status !== "succeeded"; turn++) {
+      if (bookTorrentClient.resumes.includes(hashes[0]!)) data.repo.operations.signalTransfers("torrent:" + hashes[0]);
+      expect(await tick()).toBe(true);
+    }
+    expect(data.repo.getJob(firstWriter.id)?.status).toBe("succeeded");
+    expect(data.repo.assets.listAssetsByManifestation(edition.id)[0]?.source_release_id).toBe(releases[0]!.id);
+    const subset = await client.library.createManifestationFromSearch({
+      ...selection, indexes: [indexes[0]!], manifestation: { label: null, editionNote: null },
     });
-    expect(duplicate.results[0]).toMatchObject({ jobId: null, idempotent: true, release: { id: first.release.id } });
-    expect(bookTorrentClient.adds).toHaveLength(2);
+    expect(subset.parts).toBe(1);
+    if (subset.jobId !== result.jobId) {
+      for (let turn = 0; turn < 10 && data.repo.getJob(subset.jobId)?.status !== "succeeded"; turn++) {
+        if (!await tick()) break;
+      }
+      expect(data.repo.getJob(subset.jobId)?.status).toBe("succeeded");
+    } else {
+      expect(subset.idempotent).toBe(true);
+    }
+    expect(data.repo.bookReleases.byInfoHash(hashes[0]!)?.id).toBe(releases[0]!.id);
+    expect(data.repo.listReleaseDownloadJobs(releases[0]!.id)).toHaveLength(1);
+    expect(data.repo.assets.listManifestationsByBook(data.book.id)).toHaveLength(editions.length);
+    expect(add).toHaveBeenCalledTimes(2);
     expect(torznab.searches).toHaveLength(1);
   } finally {
     torznab.stop();

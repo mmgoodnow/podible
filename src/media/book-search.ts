@@ -14,6 +14,7 @@ export function hasPendingBookAdd(stateJson: string | null, formats: readonly Bo
 }
 
 export const bookTransferIntent = z.object({
+  fixedSelection: z.boolean().optional(),
   remainingChoices: rankingId.optional(),
   requiresDemand: z.boolean().optional(),
   manifestationId: z.number().int().positive().nullish(),

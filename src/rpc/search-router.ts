@@ -1,4 +1,5 @@
-import { runSearch, runSnatch, runSnatchGroup, snatchPart } from "../library/service";
+import { runSearch } from "../library/service";
+import { queueBookSelection, queuedSelection } from "../media/book-selection";
 import { z } from "zod";
 
 import { defineMethod, defineRouter } from "./framework";
@@ -9,7 +10,6 @@ import {
   optionalStringSchema,
   positiveIntSchema,
   torznabResultSchema,
-  releaseRowSchema,
 } from "./schemas";
 
 export const searchRouter = defineRouter({
@@ -37,7 +37,7 @@ export const searchRouter = defineRouter({
 export const snatchRouter = defineRouter({
   create: defineMethod({
     auth: "admin",
-    summary: "Create release + download job for a chosen search result.",
+    summary: "Queue acquisition for a chosen search result.",
     paramsSchema: emptyParamsSchema.extend({
       bookId: positiveIntSchema,
       provider: nonEmptyStringSchema,
@@ -62,19 +62,9 @@ export const snatchRouter = defineRouter({
         return Number.parseInt(String(value), 10);
       }, z.number().int().nonnegative().nullable()),
     }),
-    resultSchema: z.object({
-      release: releaseRowSchema,
-      jobId: positiveIntSchema.nullable(),
-      idempotent: z.boolean(),
-    }),
+    resultSchema: queuedSelection,
     async handler(ctx, params) {
-      return runSnatch(ctx.repo, ctx.repo.getSettings(), {
-        bookId: params.bookId,
-        ...snatchPart(params),
-        mediaType: params.mediaType,
-        manifestationId: params.manifestationId,
-        sequenceInManifestation: params.sequenceInManifestation,
-      }, { bookTorrentClient: ctx.bookTorrentClient });
+      return queueBookSelection(ctx.repo,{...params,parts:[params]});
     },
   }),
 
@@ -90,26 +80,9 @@ export const snatchRouter = defineRouter({
       }),
       releases: z.array(torznabResultSchema).min(1),
     }),
-    resultSchema: z.object({
-      manifestationId: positiveIntSchema.nullable(),
-      results: z.array(
-        z.object({
-          release: releaseRowSchema,
-          jobId: positiveIntSchema.nullable(),
-          idempotent: z.boolean(),
-        })
-      ),
-    }),
+    resultSchema: queuedSelection,
     async handler(ctx, params) {
-      return runSnatchGroup(ctx.repo, ctx.repo.getSettings(), {
-        bookId: params.bookId,
-        mediaType: params.mediaType,
-        manifestation: {
-          label: params.manifestation.label?.trim() || null,
-          editionNote: params.manifestation.editionNote?.trim() || null,
-        },
-        parts: params.releases.map(snatchPart),
-      }, { bookTorrentClient: ctx.bookTorrentClient });
+      return queueBookSelection(ctx.repo,{...params,parts:params.releases});
     },
   }),
 });

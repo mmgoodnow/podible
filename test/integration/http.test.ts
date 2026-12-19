@@ -1,5 +1,6 @@
 import { setJob, seedJob } from "../fixtures/jobs";
-import { afterAll, describe, expect, test } from "bun:test";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
+import { afterAll, describe, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createPublicKey, verify } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -92,10 +93,11 @@ afterAll(async () => {
 });
 
 describe("podible http", () => {
-  test("manual snatch RPC injects the private book client and preserves hash idempotency", async () => {
-    const db = new Database(":memory:");
+  test("manual snatch survives restart and preserves private client hash idempotency", async () => {
+    const file = path.join(isolatedDataDir, "manual.sqlite");
+    let db = new Database(file);
     initializeApplication(db);
-    const repo = new BooksRepo(db);
+    let repo = new BooksRepo(db);
     const torrent = bookTorrentMetainfo("Piranesi.mp3");
     const hash = infoHashFromTorrentBytes(torrent);
     const torznab = startMockTorznab({ results: [], torrents: { piranesi: torrent } });
@@ -105,7 +107,9 @@ describe("podible http", () => {
       settings.rtorrent.url = "http://127.0.0.1:1/legacy-must-not-be-used";
       repo.updateSettings(settings);
       const bookTorrentClient = new FakeBookTorrentClient(settings.libraryRoot);
-      const handler = createPodibleFetchHandler(repo, Date.now(), null, { bookTorrentClient });
+      const add = spyOn(bookTorrentClient, "ensureAdded");
+      const inspect = spyOn(bookTorrentClient, "inspect");
+      let handler = createPodibleFetchHandler(repo, Date.now(), null, { bookTorrentClient });
       const book = repo.catalog.createBook({ title: "Piranesi", author: "Susanna Clarke" });
       const params = {
         bookId: book.id, provider: "fixture", title: "Piranesi MP3", mediaType: "audio",
@@ -114,16 +118,41 @@ describe("podible http", () => {
       const cookie = createBrowserSessionCookie(repo, { isAdmin: true });
       const result = await rpc(handler, "snatch.create", params, 1, { cookie });
       expect(result.error).toBeUndefined();
-      expect(result.result).toMatchObject({ idempotent: false, release: { info_hash: hash } });
+      expect(result.result).toEqual({ jobId: expect.any(Number), idempotent: false, parts: 1 });
+      expect(repo.getJob(result.result.jobId)).toMatchObject({ type: "acquire", status: "queued", book_id: book.id });
+      expect(repo.bookReleases.forBook(book.id)).toHaveLength(0);
+      expect(add).not.toHaveBeenCalled();
+      expect(inspect).not.toHaveBeenCalled();
+
+      db.close();
+      db = new Database(file);
+      initializeApplication(db);
+      repo = new BooksRepo(db);
+      handler = createPodibleFetchHandler(repo, Date.now(), null, { bookTorrentClient });
       const again = await rpc(handler, "snatch.create", params, 2, { cookie });
       expect(again.error).toBeUndefined();
-      expect(again.result).toMatchObject({ idempotent: true, jobId: result.result.jobId });
+      expect(again.result).toEqual({ ...result.result, idempotent: true });
+      expect(add).not.toHaveBeenCalled();
+      expect(inspect).not.toHaveBeenCalled();
+      expect(bookTorrentClient.resumes).toEqual([]);
+      const tick = operationDispatcher({ repo, getSettings: () => repo.getSettings(), bookTorrentClient,
+        downloadNetworkAvailable: async () => true });
+      for (let turn = 0; turn < 10 && !repo.listJobsByType("download").length; turn++) {
+        expect(await tick()).toBe(true);
+      }
+      const release = repo.bookReleases.byInfoHash(hash)!;
+      expect(release).toMatchObject({ book_id: book.id, info_hash: hash, provider: params.provider, url: params.url });
+      const jobs = repo.listJobsByType("download");
+      expect(jobs).toHaveLength(1);
+      expect(jobs[0]!.release_id).toBe(release.id);
       expect(bookTorrentClient.adds).toEqual([hash]);
       expect(bookTorrentClient.resumes).toEqual([]);
-      expect(repo.listJobsByType("download").map(job => job.id)).toEqual([result.result.jobId]);
       expect(repo.bookTorrents.get(hash)).toMatchObject({
-        book_id: book.id, releaseIds: [result.result.release.id], client_id: bookTorrentClient.id,
+        book_id: book.id, releaseIds: [release.id], client_id: bookTorrentClient.id,
       });
+      const replay = await rpc(handler, "snatch.create", params, 3, { cookie });
+      expect(replay.result).toEqual(again.result);
+      expect(add).toHaveBeenCalledTimes(1);
       expect(repo.bookReleases.forBook(book.id)).toHaveLength(1);
       expect(repo.assets.listManifestationsByBook(book.id)).toHaveLength(1);
       const binding = repo.bookTorrents.get(hash)!;

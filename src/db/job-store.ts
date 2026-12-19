@@ -274,6 +274,9 @@ export class JobStore {
     if (!status) throw new Error(`Missing execution ${row.run_id} for job ${jobId}`);
     return status;
   }
+  latestSelection(bookId:number, id:string) {
+    return this.jobRows("WHERE j.book_id=? AND j.type='acquire' AND json_extract(j.payload_json,'$.fixedSelection')=? ORDER BY j.id DESC LIMIT 1",[bookId,id])[0];
+  }
   listJobsByType(type: JobType): JobRow[] {
     return this.jobRows("WHERE j.type = ? ORDER BY j.id DESC", [type]);
   }

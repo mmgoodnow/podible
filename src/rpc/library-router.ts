@@ -7,7 +7,8 @@ import { getBookTranscriptStatus, requestBookTranscription } from "../library/ch
 import { hydrateBookFromOpenLibrary } from "../library/hydration";
 import { searchOpenLibraryAuthor, searchOpenLibrarySeries } from "../library/openlibrary";
 import { bookDownloadClient } from "../media/book-torrents";
-import { runSearch, runSnatchGroup, triggerAutoAcquire, snatchPart } from "../library/service";
+import { queueBookSelection, queuedSelection } from "../media/book-selection";
+import { runSearch, triggerAutoAcquire } from "../library/service";
 
 import { defineMethod, defineRouter } from "./framework";
 import { authRouter } from "./auth-router";
@@ -383,16 +384,7 @@ export const libraryRouter = defineRouter({
         editionNote: optionalStringSchema.nullable(),
       }),
     }),
-    resultSchema: z.object({
-      manifestationId: positiveIntSchema.nullable(),
-      results: z.array(
-        z.object({
-          release: releaseRowSchema,
-          jobId: positiveIntSchema.nullable(),
-          idempotent: z.boolean(),
-        })
-      ),
-    }),
+    resultSchema: queuedSelection,
     async handler(ctx, params) {
       const book = ctx.repo.catalog.getBookRow(params.bookId);
       if (!book) {
@@ -441,17 +433,16 @@ export const libraryRouter = defineRouter({
         return release;
       });
 
-      return await runSnatchGroup(ctx.repo, ctx.repo.getSettings(), {
+      return queueBookSelection(ctx.repo, {
         bookId: params.bookId,
         mediaType: params.mediaType,
-        forceManifestation: true,
         manifestation: {
           label: params.manifestation.label?.trim() || null,
           editionNote: params.manifestation.editionNote?.trim() || null,
           selectionNote: `Manual selection from library release search ${params.searchId}: ${params.indexes.length} ordered ${params.mediaType} release${params.indexes.length === 1 ? "" : "s"}.`,
         },
-        parts: selected.map(snatchPart),
-      }, { bookTorrentClient: ctx.bookTorrentClient });
+        parts: selected,
+      });
     },
   }),
 

@@ -1,3 +1,4 @@
+import { runSnatchGroup } from "../fixtures/snatch";
 import { runCopyDispatch } from "../../src/media/reuse-dispatch";
 import { expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
@@ -9,7 +10,7 @@ import bencode from "bencode";
 import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
-import { runSnatch, runSnatchGroup } from "../../src/library/service";
+import { runSnatch } from "../../src/library/service";
 import { processAcquireJob } from "../fixtures/acquisition-plans";
 import { importReleaseFromPath } from "../../src/library/importer";
 import type { TorznabResult } from "../../src/library/torznab";

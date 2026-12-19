@@ -174,7 +174,7 @@ export function BookAdmin({
         {snatch.isError && <Failure error={snatch.error} />}
         {snatch.isSuccess && (
           <p role="status">
-            New edition queued · {snatch.data.results.length} release(s).
+            {snatch.data.idempotent ? "Edition already requested" : "New edition queued"} · {snatch.data.parts} release(s).
           </p>
         )}
       </details>

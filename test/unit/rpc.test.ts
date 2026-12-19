@@ -1,4 +1,5 @@
 import { setJob, seedJob } from "../fixtures/jobs";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { registerBookDownload } from "../../src/media/book-torrents";
 import { bookTorrentMetainfo } from "../mocks/book-torrent";
 import { mkdir, mkdtempDisposable, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
@@ -1282,16 +1283,30 @@ describe("json-rpc handler", () => {
       "user", client
     );
 
-    expect(created.result.manifestationId).toBeGreaterThan(0);
-    expect(created.result.results).toHaveLength(1);
-    const manifestation = repo.assets.getManifestation(created.result.manifestationId);
-    expect(manifestation?.book_id).toBe(book.id);
-    expect(manifestation?.kind).toBe("audio");
-    expect(manifestation?.selection_note).toContain("Manual selection from library release search");
-    const downloadJob = repo.getJob(created.result.results[0].jobId);
-    const payload = repo.acquisitionParts!.requireDestination(downloadJob!);
-    expect(payload.manifestationId).toBe(created.result.manifestationId);
-    expect(payload.sequenceInManifestation).toBe(0);
+    expect(created.result).toEqual({ jobId: expect.any(Number), idempotent: false, parts: 1 });
+    expect(repo.getJob(created.result.jobId)).toMatchObject({ type: "acquire", status: "queued", book_id: book.id });
+    expect(client.adds).toEqual([]);
+    expect(client.resumes).toEqual([]);
+    const tick = operationDispatcher({ repo, getSettings: () => repo.getSettings(), bookTorrentClient: client,
+      downloadNetworkAvailable: async () => true });
+    for (let turn = 0; turn < 10 && !repo.listJobsByType("download").length; turn++) {
+      expect(await tick()).toBe(true);
+    }
+    const manifestations = repo.assets.listManifestationsByBook(book.id);
+    expect(manifestations).toHaveLength(1);
+    const manifestation = manifestations[0]!;
+    expect(manifestation.id).toBeGreaterThan(0);
+    expect(manifestation.book_id).toBe(book.id);
+    expect(manifestation.kind).toBe("audio");
+    expect(manifestation.selection_note).toContain("Manual selection from library release search");
+    const releases = repo.bookReleases.forBook(book.id);
+    expect(releases).toHaveLength(1);
+    expect(client.adds).toEqual([releases[0]!.info_hash]);
+    const writers = repo.listReleaseDownloadJobs(releases[0]!.id);
+    expect(writers).toHaveLength(1);
+    expect(repo.acquisitionParts!.requireDestination(writers[0]!)).toMatchObject({
+      manifestationId: manifestation.id, sequenceInManifestation: 0,
+    });
 
     torznab.stop();
     db.close();
