@@ -11,7 +11,7 @@ import { installTestDemands } from "@podible/lifecycle/test-demands";
 
 import { migrateRegistrationJournal } from "@podible/lifecycle/registration";
 
-export const revision = 47;
+export const revision = 48;
 
 export function migrateRegistrations(db: Database) {
   if (!db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='torrent_keys'").get()) return;
@@ -50,6 +50,8 @@ export function upgradeInventory(db: Database, prior: number) {
   if (prior < 42) installTestDemands(db);
   if (prior < 43) migrateRegistrationJournal(db);
   if (prior < 47) new LifecycleStore(db).migrateStagedPublications();
+  if (prior < 48 && db.query("SELECT 1 FROM app_state WHERE key GLOB 'book-audio-edition*' LIMIT 1").get())
+    throw Error("Legacy performance requests require conversion before upgrade");
   if (db.query("PRAGMA foreign_key_check").get()) throw new Error("Broken inventory reference");
 }
 

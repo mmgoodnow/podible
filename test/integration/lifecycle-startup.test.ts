@@ -87,6 +87,19 @@ test.each([44,45])("revision %i already moved the movie transfer checkpoint into
   expect(upgraded.query("SELECT decision_json FROM lifecycle_acquisitions").values()).toEqual([[decision]]);
 });
 
+test("upgrade does not strand a performance request saved outside acquisitions", () => {
+  using f = fixture();
+  {
+    using db = openDatabase(f.file);
+    db.exec("UPDATE lifecycle_installation SET revision=47");
+    new BooksRepo(db).setJsonState("book-audio-edition-request:1", { bookId: 1 });
+  }
+  expect(() => openDatabase(f.file)).toThrow("Legacy performance requests");
+  using original = new Database(f.file);
+  expect(original.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[47]]);
+  expect(original.query("SELECT key FROM app_state WHERE key GLOB 'book-audio-edition*'").values()).toEqual([["book-audio-edition-request:1"]]);
+});
+
 test("upgrade preserves an interrupted removal and refuses a contradictory binding", () => {
   using f = fixture();
   const operationId = crypto.randomUUID(), id = crypto.randomUUID(), at = new Date().toISOString();

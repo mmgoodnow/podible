@@ -68,6 +68,10 @@ test("reader requests both performances, publishes ordered parts, and preserves 
 
     await f.complete("drama1");
     await f.until(async () => (await f.status("dramatized")).status === "ready");
+    expect(f.db.query("SELECT key FROM app_state WHERE key GLOB 'book-audio-edition*'").all()).toEqual([]);
+    expect(f.repo.discoveryDecision(drama.jobId!)).toMatchObject({ candidate: { id: staged.id, count: 2, ready: true } });
+    expect(f.repo.discoveryDecision(drama.jobId!)).not.toHaveProperty("candidate.parts");
+    expect(Object.keys(f.repo.acquisitionParts.requestedParts(drama.jobId!, staged.id))).toEqual(["0", "1"]);
     const playback = await f.playback();
     expect(playback.audio).toEqual(current);
     expect(playback.audioOptions.map((row) => row.manifestationId)).toEqual([current.manifestationId, staged.id]);

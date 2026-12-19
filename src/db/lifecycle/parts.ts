@@ -7,6 +7,22 @@ import { writerDestination, requireDestination } from "./writer-destinations";
 export class AcquisitionParts extends ChoiceStore {
   protected readonly assignment = assignPart;
 
+  requestedParts(request:number, version:number) {
+    const parts:Record<number,{releaseId:number;writer:number}> = {};
+    const rows = this.db.query<{position:number;releaseId:number;writer:number;type:string;key:string|null},[number,string]>(`
+      SELECT d.position,j.release_id AS releaseId,j.id AS writer,j.type,j.dedupe_key AS key
+      FROM lifecycle_writer_destinations d JOIN jobs j ON j.id=d.job_id AND j.acquisition_id=d.acquisition_id
+      WHERE d.requested_by=? AND d.version_id=? AND d.purpose='specific'
+        AND d.acquisition_id='book:'||j.release_id ORDER BY j.id`).all(request,"book:"+version);
+    for (const {position,type,key,...writer} of rows) {
+      const prior = parts[position];
+      if (prior ? type !== "import" || key !== "download:"+prior.writer+":import" || prior.releaseId !== writer.releaseId
+                : type !== "download") throw Error("Conflicting part writers");
+      parts[position] = writer;
+    }
+    return parts;
+  }
+
   protected cancelled(writer:number) {
     return !!this.db.query(`SELECT 1 FROM jobs j ${executionJoin}
       WHERE j.id=? AND ${cancelledExecution(this.db)}`).get(writer);
@@ -60,7 +76,7 @@ export class AcquisitionParts extends ChoiceStore {
   }
 
   proof(version:string, role:"inline"|"delegate", outputs:readonly PartOutput[]) {
-    if (!outputs.length) return null;
+    if (!outputs.length || outputs.some(output => this.cancelled(output.writer))) return null;
     const rows = this.db.query<{choiceId:string|null;file:string;release:string;transfer:string;nativeId:string;clientId:string},[string]>(`
       SELECT o.choice_id AS choiceId,o.file_id AS file,o.release_id AS release,o.transfer_id AS transfer,
         o.native_id AS nativeId,o.client_id AS clientId

@@ -23,7 +23,7 @@ import { assessBookUpgrade } from "../../src/library/quality-agent";
 import { currentBookQualityBaseline, stageBookUpgrade, stageBookRepair, finalizeBookUpgrade, bookManualSelectionKey, bookUpgradeKey } from "../../src/library/quality-state";
 import { PENDING_EDITION_SCORE } from "../../src/library/asset-selection";
 import { finalizeAudioEdition, queueAudioEditionRequest, readAudioEditionStatus,
-  recordAudioEditionPart, stageAudioEdition } from "../../src/library/audio-editions";
+  stageAudioEdition } from "../../src/library/audio-editions";
 import { TorrentRecordsRepo } from "../../src/media/torrent-records";
 import { selectPreferredAudioManifestation, selectPreferredDownloadableEbookAsset } from "../../src/library/asset-selection";
 import { inspectMetainfo } from "../../src/media/metainfo";
@@ -220,7 +220,6 @@ test("defective requested audio stays pending instead of becoming a ready altern
     stageAudioEdition(repo, jobId, candidate.id, 2);
     for (const index of [0, 1]) {
       const asset = await f.add(candidate.id, "audio/mp4", index, { multipart: true, audioEditionRequestId: jobId });
-      recordAudioEditionPart(repo, jobId, candidate.id, index, { releaseId: asset.source_release_id!, downloadJobId: repo.assets.producerForAsset(asset.id)! });
       if (!index) f.block(asset.source_release_id!);
     }
     await finalizeAudioEdition(repo, jobId, candidate.id);

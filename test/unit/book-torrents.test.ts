@@ -7,7 +7,7 @@ import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { runSnatch } from "../../src/library/service";
-import { queueAudioEditionRequest, recordAudioEditionPart, stageAudioEdition } from "../../src/library/audio-editions";
+import { queueAudioEditionRequest, stageAudioEdition } from "../../src/library/audio-editions";
 import { PENDING_EDITION_SCORE } from "../../src/library/asset-selection";
 import { setJob } from "../fixtures/jobs";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
@@ -144,7 +144,6 @@ test.each(["complete", "ordinary stall", "explicit stall", "manual stall"])("app
         ...edition,
       } });
     if (edition) {
-      recordAudioEditionPart(f.repo, edition.audioEditionRequestId, edition.manifestationId, 0, { releaseId: release.id, downloadJobId: job.id });
       setJob(f.repo, edition.audioEditionRequestId, { status: "succeeded" });
     }
     const ctx = { getSettings: () => f.settings, bookTorrentClient: f.client, onLog() {},

@@ -42,7 +42,7 @@ async function inspectBookSource(ctx: WorkerContext, job: JobRow, payload: Impor
   if (payload.audioEditionRequestId !== undefined) {
     const { part } = audioEditionPart(ctx.repo, payload.audioEditionRequestId,
       payload.manifestationId ?? null, payload.sequenceInManifestation ?? null);
-    if (!part || (part.importJobId ?? part.downloadJobId) !== job.id || part.releaseId !== release.id || release.media_type !== "audio" ||
+    if (!part || part.writer !== job.id || part.releaseId !== release.id || release.media_type !== "audio" ||
         payload.userReportedIssue || payload.repairReviewJobId !== undefined)
       throw new Error("Import does not belong to the requested audiobook edition");
   }

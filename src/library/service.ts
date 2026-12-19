@@ -19,7 +19,7 @@ import { scheduleBookCopies } from "../media/reuse-dispatch";
 import { z } from "zod";
 import { bookAutomaticUpgradeAllowed, bookManualSelectionKey, pendingBookReview, stageBookUpgrade, stageBookRepair, type BookUpgradeBaseline } from "./quality-state";
 import type { BookQualityAssessment } from "./quality";
-import { audioEditionPart, recordAudioEditionPart, stageAudioEdition } from "./audio-editions";
+import { audioEditionPart, stageAudioEdition } from "./audio-editions";
 import { PENDING_EDITION_SCORE } from "./asset-selection";
 import { importedBookWriters } from "./book-parts";
 
@@ -534,9 +534,6 @@ export async function runSnatch(
     });
     if (partIndex === 0 && registration?.previousJobId && !runtime.returningPart)
       repo.acquisitionParts.pinCoordinator("book:" + manifestationId,registration.previousJobId,job.id);
-    if (runtime.audioEditionRequestId !== undefined)
-      recordAudioEditionPart(repo, runtime.audioEditionRequestId, manifestationId, sequenceInManifestation,
-        { releaseId: release.id, downloadJobId: job.id });
     snatchLog(`[snatch] created release=${release.id} download_job=${job.id} info_hash=${release.info_hash}`);
     registration?.bound(partIndex, release.id);
 

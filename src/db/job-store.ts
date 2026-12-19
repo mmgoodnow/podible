@@ -169,6 +169,26 @@ export class JobStore {
     });
   }
 
+  latestDiscovery(bookId:number, policy:string) {
+    return this.db.query<{id:number},[number,string]>(`
+      SELECT j.id FROM jobs j JOIN lifecycle_acquisitions a ON j.acquisition_id=a.id
+      WHERE j.book_id=? AND j.type='acquire' AND a.id='discovery:'||j.id
+        AND a.decision_json ->> '$.policy'=? ORDER BY j.id DESC LIMIT 1`).get(bookId,policy)?.id ?? null;
+  }
+
+  discoveryDecision(job:number) {
+    const row = this.db.query<{value:string},[number]>(`
+      SELECT a.decision_json AS value FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
+      WHERE j.id=? AND j.type='acquire' AND a.id='discovery:'||j.id AND a.decision_json IS NOT NULL
+        AND j.book_id=a.decision_json ->> '$.bookId'`).get(job);
+    if (!row) throw Error("Missing discovery decision");
+    return JSON.parse(row.value) as unknown;
+  }
+
+  saveDiscoveryDecision(job:number, decision:unknown) {
+    this.transaction(()=>new AttemptStore(this.db).saveDecision("discovery:"+job,JSON.stringify(decision)));
+  }
+
   bookWriters(bookId: number, formats: readonly BookFormat[]) {
     return bookWriters(this.db,bookId,formats);
   }

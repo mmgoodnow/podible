@@ -155,7 +155,7 @@ async function checkMixedLibrary() {
       });
       assert.deepEqual(rows(db,destinations.get(table) ?? sql).sort(),expected.sort(),table);
     }
-    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[47]]);
+    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[48]]);
     assert.deepEqual(db.query("SELECT issued FROM lifecycle_transfer_sequence").values(),
       original.query("SELECT seq FROM sqlite_sequence WHERE name='torrent_keys'").values());
     assert.deepEqual(db.query("SELECT name FROM sqlite_schema WHERE name='torrent_keys'").all(),[]);

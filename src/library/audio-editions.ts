@@ -13,16 +13,13 @@ import type { BooksRepo } from "../repo";
 export { audioEditionLabels, audioEditionSchema, type AudioEdition };
 export { matchesPerformance, performanceFields } from "@podible/books/performance";
 
-const latestKey = (bookId: number, edition: AudioEdition, spec:Constraints = {}) => `book-audio-edition:${bookId}:${policy(edition,spec)}`;
-const requestKey = (jobId: number) => `book-audio-edition-request:${jobId}`;
-type Part = { releaseId: number; downloadJobId: number; importJobId?: number };
-type EditionRequest = {
-  spec?: Constraints;
-  bookId: number;
-  edition: AudioEdition;
-  noMatch?: true;
-  candidate?: { id: number; count: number; parts: Record<number, Part>; ready?: true };
-};
+const id = z.int().positive();
+const decision = z.strictObject({
+  policy:z.string(), bookId:id, edition:audioEditionSchema, spec:constraints.optional(),
+  noMatch:z.literal(true).optional(),
+  candidate:z.strictObject({id,count:id,ready:z.literal(true).optional()}).optional(),
+});
+type EditionRequest = z.infer<typeof decision>;
 
 export const audioEditionStatusSchema = z.object({
   edition: audioEditionSchema,
@@ -33,13 +30,13 @@ export const audioEditionStatusSchema = z.object({
 type Status = z.infer<typeof audioEditionStatusSchema>;
 
 function getRequest(repo: BooksRepo, jobId: number): EditionRequest {
-  const request = repo.getJsonState<EditionRequest>(requestKey(jobId));
-  if (!request) throw new Error("Missing audiobook edition request");
+  const request = decision.parse(repo.discoveryDecision(jobId));
+  if (request.policy !== policy(request.edition,request.spec ?? {})) throw Error("Audiobook policy changed");
   return request;
 }
 
 export function readAudioEditionStatus(repo: BooksRepo, bookId: number, edition: AudioEdition, spec:Constraints={}): Status {
-  const jobId = repo.getJsonState<number>(latestKey(bookId, edition,spec));
+  const jobId = repo.latestDiscovery(bookId,policy(edition,spec));
   const status = (value: Status["status"], manifestationId: number | null = null): Status =>
     ({ edition, status: value, jobId, manifestationId });
   if (jobId === null) return status("idle");
@@ -53,7 +50,7 @@ export function readAudioEditionStatus(repo: BooksRepo, bookId: number, edition:
   const parent = repo.getJobStatus(jobId);
   if (parent === "queued") return status("queued");
   if (parent === "running") return status(candidate ? "importing" : "searching");
-  const downstream = Object.values(candidate?.parts ?? {}).map((part) => part.importJobId ?? part.downloadJobId);
+  const downstream = Object.values(candidate ? repo.acquisitionParts.requestedParts(jobId,candidate.id) : {}).map(part=>part.writer);
   if ([...repo.getJobs(downstream).values()].some((job) => job.status === "queued" || job.status === "running"))
     return status("importing");
   return status(request.noMatch && parent === "succeeded" ? "no_match" : "failed");
@@ -75,8 +72,9 @@ export function queueAudioEditionRequest(repo: BooksRepo, bookId: number, editio
       resume:actions=>repo.resumeWriters(actions),
       start(media) {
         const job = repo.createJob({ type: bookJobs.acquire, bookId, payload: { bookId, media, audioEdition: edition } });
-        repo.setJsonState(requestKey(job.id), { bookId, edition, spec:userId == null ? undefined : spec } satisfies EditionRequest);
-        repo.setJsonState(latestKey(bookId, edition,spec), job.id);
+        repo.saveDiscoveryDecision(job.id,decision.parse({
+          bookId,edition,policy:policy(edition,spec),spec:userId == null ? undefined : spec,
+        }));
         return job.id;
       },
     });
@@ -87,13 +85,13 @@ export function queueAudioEditionRequest(repo: BooksRepo, bookId: number, editio
 export function requireAudioEditionRequest(repo: BooksRepo, jobId: number, bookId: number, edition: AudioEdition) {
   const request = getRequest(repo, jobId);
   const spec = constraints.parse(request.spec ?? {});
-  if (request.bookId !== bookId || request.edition !== edition || repo.getJsonState(latestKey(bookId, edition,spec)) !== jobId)
+  if (request.bookId !== bookId || request.edition !== edition || repo.latestDiscovery(bookId,policy(edition,spec)) !== jobId)
     throw new Error("Audiobook edition request no longer matches this acquisition");
   return spec;
 }
 
 export function markAudioEditionNoMatch(repo: BooksRepo, jobId: number): void {
-  repo.setJsonState(requestKey(jobId), { ...getRequest(repo, jobId), noMatch: true });
+  repo.saveDiscoveryDecision(jobId, { ...getRequest(repo, jobId), noMatch: true });
 }
 
 export function stageAudioEdition(repo: BooksRepo, jobId: number, id: number, count: number): void {
@@ -103,7 +101,7 @@ export function stageAudioEdition(repo: BooksRepo, jobId: number, id: number, co
     throw new Error("Audiobook edition manifestation does not belong to the request");
   if (request.candidate && (request.candidate.id !== id || request.candidate.count !== count))
     throw new Error("Audiobook edition candidate changed");
-  if (!request.candidate) repo.setJsonState(requestKey(jobId), { ...request, candidate: { id, count, parts: {} } });
+  if (!request.candidate) repo.saveDiscoveryDecision(jobId, { ...request, candidate: { id, count } });
 }
 
 export function audioEditionPart(repo: BooksRepo, jobId: number, id: number | null, index: number | null) {
@@ -111,15 +109,7 @@ export function audioEditionPart(repo: BooksRepo, jobId: number, id: number | nu
   const candidate = request.candidate;
   if (!candidate || candidate.id !== id || index === null || index < 0 || index >= candidate.count)
     throw new Error("Audiobook part does not belong to this edition request");
-  return { request, candidate, index, part: candidate.parts[index] };
-}
-
-export function recordAudioEditionPart(repo: BooksRepo, jobId: number, id: number | null, sequence: number | null, part: Part): void {
-  const state = audioEditionPart(repo, jobId, id, sequence);
-  if (state.part && (state.part.releaseId !== part.releaseId || state.part.downloadJobId !== part.downloadJobId))
-    throw new Error("Audiobook edition part changed release");
-  state.candidate.parts[state.index] = part;
-  repo.setJsonState(requestKey(jobId), state.request);
+  return { part:repo.acquisitionParts.requestedParts(jobId,id)[index] };
 }
 
 export async function finalizeAudioEdition(repo: BooksRepo, jobId: number, manifestationId: number, assertWanted?: () => void) {
@@ -129,23 +119,24 @@ export async function finalizeAudioEdition(repo: BooksRepo, jobId: number, manif
     const manifestation = repo.assets.getManifestation(manifestationId);
     if (!candidate || candidate.id !== manifestationId || manifestation?.book_id !== request.bookId || manifestation.kind !== "audio")
       throw new Error("Audiobook edition changed identity before publication");
-    if (candidate.ready || repo.getJsonState(latestKey(request.bookId, request.edition,request.spec)) !== jobId ||
+    if (candidate.ready || repo.latestDiscovery(request.bookId,policy(request.edition,request.spec ?? {})) !== jobId ||
         repo.assets.isManifestationBlocked(manifestationId)) return;
     const assets = repo.assets.listAssetsByManifestation(manifestationId);
     if (assets.length < candidate.count) return;
     const parts = bookPartWriters(repo, {bookId:request.bookId, candidateId:manifestationId, parts:candidate.count,
       audioEditionRequestId:jobId}, assets);
     const files = assets.map(asset => repo.assets.getAssetFiles(asset.id));
+    const assigned = repo.acquisitionParts.requestedParts(jobId,candidate.id);
     if (parts.kind === "mismatch" || assets.length !== candidate.count || assets.some((asset, index) => {
-      const expected = candidate.parts[index];
+      const expected = assigned[index];
       return !expected || asset.sequence_in_manifestation !== index || asset.source_release_id !== expected.releaseId ||
-        (parts.kind === "mapped" && parts.writers[index]!.id !== (expected.importJobId ?? expected.downloadJobId)) ||
+        (parts.kind === "mapped" && parts.writers[index]!.id !== expected.writer) ||
         !asset.mime.startsWith("audio/") || !files[index]!.length ||
         files[index]!.some(file => file.size <= 0 || file.duration_ms <= 0);
     })) throw new Error("Requested audiobook does not contain playable audio for all ordered parts");
     if (assets.some(asset => repo.bookReleases.get(asset.source_release_id!)?.status !== "imported")) return;
     return {request, candidate, files:files.flat(), publisher:parts.kind === "mapped" ? parts.choice.publisher : null, identity:JSON.stringify([
-      request, parts.kind === "mapped" ? parts.choice : null, assets.map(asset => asset.id),
+      request, assigned, parts.kind === "mapped" ? parts.choice : null, assets.map(asset => asset.id),
       files.map(group => group.map(file => [file.id,file.path,file.size,file.duration_ms])),
     ])};
   }
@@ -174,7 +165,7 @@ export async function finalizeAudioEdition(repo: BooksRepo, jobId: number, manif
         repo.assets.publishPerformance(manifestationId,policy(edition,spec),selected.publisher,label);
       }
       selected.candidate.ready = true;
-      repo.setJsonState(requestKey(jobId), selected.request);
+      repo.saveDiscoveryDecision(jobId, selected.request);
     },
   });
 }
