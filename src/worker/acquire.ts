@@ -153,7 +153,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
   const rejected = ctx.repo.candidateHistory(job.id,"discovery:"+job.id,media+":"+book.id);
   const {eligible,review:reviewSources} = sourcePolicy(ctx.repo,rejected,() => assertWorkerActive(ctx));
   const search = (first: number, initial: boolean, distinct?:(member:Member)=>boolean) =>
-    selectWithIndexerRecovery(ctx, { query, media, jobId: job.id, bookId: book.id, feedCandidateIds: distinct || rejected.recovering ? undefined : payload.feedCandidateIds },
+    selectWithIndexerRecovery(distinct ? {...ctx,deferProvider:undefined} : ctx, { query, media, jobId: job.id, bookId: book.id, feedCandidateIds: distinct || rejected.recovering ? undefined : payload.feedCandidateIds },
       async (batch, fresh, inbox) => {
         const owned = audioEdition ? ctx.repo.bookReleases.forBook(book.id) : [];
         const rows = wanted(media) ? batch.map(result => ({...releaseOfferFromResult(result),result})) : [];

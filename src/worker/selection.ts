@@ -1,6 +1,5 @@
 import { candidatePolicy, inventory, rankedGroups, replacementAvailable, type CandidateHistory, type Choice, type Member as SourceMember } from "@podible/engine/choices";
-import { IndexerSearchError, providerDelay } from "../media/indexer-errors";
-import { ProviderFailure } from "../media/provider-failure";
+import { discoverReleases, providerRetryDelay } from "./provider-step";
 import { fingerprint, rankingId, rankings } from "../media/ranking";
 import { rejectionReasons, type Admission, type RejectedRelease } from "@podible/engine/acquisition";
 import type { BooksRepo } from "../repo";
@@ -8,7 +7,9 @@ import { z } from "zod";
 import { resolveReleaseIndexes } from "@podible/engine/rules";
 import type { ItemJobs } from "../db/lifecycle/item-jobs";
 import { orderedChoice, releaseChoice, selection, type ItemCommand, type ItemScope, type ItemServices, type ItemFamily,
-  type ReleaseChoice } from "../media/item-family";
+  type Selection, type ReleaseChoice } from "../media/item-family";
+
+import type { WorkerContext } from "./context";
 
 type RankingMember = {key:string; transferId?:string};
 
@@ -128,12 +129,9 @@ export async function probeReplacement<T,I=never>(input: Omit<Probe<T,I>,"search
       retain:choices => retain?.(choices),
     });
   } catch (error) {
-    if (error instanceof IndexerSearchError) {
-      const delay = error.retryAfterMs;
-      return delay === null ? false : {retryInMs:delay};
-    }
-    if (error instanceof ProviderFailure && error.retryable) return {retryInMs:providerDelay(error.retryAfterMs)};
-    throw error;
+    const delay = providerRetryDelay(error);
+    if (delay === undefined) throw error;
+    return delay === null ? false : {retryInMs:delay};
   }
 }
 
@@ -186,18 +184,25 @@ export function discoveryStage(command:ItemCommand) {
   return command.action === "reuse" ? "plan" : "discover";
 }
 
-export async function selectionPlan(repo: BooksRepo, jobs: ItemJobs, command: ItemCommand, scope: ItemScope, family: ItemFamily,
+export async function selectionPlan(ctx: WorkerContext, jobs: ItemJobs, command: ItemCommand, scope: ItemScope, family: ItemFamily,
   services: ItemServices, claim: Checkpoint, jobId:number): Promise<Plan> {
+  const {repo} = ctx;
   const history = repo.candidateHistory(jobId,command.id);
   if (claim.stage !== discoveryStage(command) || claim.state_json !== null || history.checkpoint || history.entries.length)
     return restorePlan(repo,jobs,command,scope,claim,jobId,history);
-  const attempts = await rankOffers(scope,family,services,history,0);
+  const attempts = await discoverReleases(ctx,{
+    search:async () => ({offers:await services.discover(scope)}),
+    async review({offers}) {
+      const result = rankOffers(scope,family,offers,history,0);
+      return {result,picked:result.length>0};
+    },
+  });
   return { history, baseline:incumbents(scope), attempts, position:0 };
 }
 
-export async function rankOffers(scope:ItemScope, family:Pick<ItemFamily,"rank">, services:Pick<ItemServices,"discover">, history:CandidateHistory,
+export function rankOffers(scope:ItemScope, family:Pick<ItemFamily,"rank">, listingsFromProvider:Selection[], history:CandidateHistory,
   first:number, distinct?:Distinct) {
-  const offers = selection.array().parse(await services.discover(scope))
+  const offers = selection.array().parse(listingsFromProvider)
     .filter(({release,transfer}) => distinctSource({key:release.id,infoHash:transfer.nativeId},distinct));
   if (!offers.length) return [];
   const claimed = new Set<number>();

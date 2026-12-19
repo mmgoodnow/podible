@@ -191,7 +191,7 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
     const seedOnly = scope.action === "reuse";
     const cursor = claim.stage === transferStage
       ? {stage:claim.stage,state_json:JSON.stringify(transferAttachment(claim))} : claim;
-    let plan = await selectionPlan(repo,jobs,command,scope,family,services,cursor,job.id);
+    let plan = await selectionPlan(ctx,jobs,command,scope,family,services,cursor,job.id);
     assertActive();
     const {history,attempts,baseline} = plan;
     const checkpoint = selectionCheckpoint(history,baseline);
@@ -202,7 +202,7 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
       return {v:3,rankingId:plan.rankingId};
     };
     const currentParts = () => attempts[plan.position]!.parts;
-    const pinned = claim.stage !== discoveryStage(command) && currentParts()[plan.part ?? 0]!;
+    const pinned = cursor.stage !== discoveryStage(command) && currentParts()[plan.part ?? 0]!;
     function requireDownloadClient(count:number) {
       const {client} = services;
       if (!client.capabilities.canonicalDownloads || !client.capabilities.pausedAdd ||
@@ -395,7 +395,7 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
               allowed:true,position:plan.position,current:members(choice),members,
               remaining:attempts.slice(plan.position+1),eligible:candidate => !assess(candidate),
               async search(distinct) {
-                const choices = await rankOffers(scope,family,services,history,plan.position+1,distinct);
+                const choices = rankOffers(scope,family,await services.discover(scope),history,plan.position+1,distinct);
                 assertActive();
                 checkCurrent();
                 return {choices};

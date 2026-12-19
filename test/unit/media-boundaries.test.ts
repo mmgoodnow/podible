@@ -106,7 +106,8 @@ test("media workflows share the attempt loop and screen registration checkpoints
     }
   }
   const selection = await Bun.file(path.join(src, "worker/video-selection.ts")).text();
-  for (const step of ["discover","searchSources","waitForIndexers"]) {
+  expect(selection).not.toMatch(/\b(?:discover|waitForIndexers|deferProvider)\s*\(/);
+  for (const step of ["searchSources","discoverReleases"]) {
     expect(selection.match(new RegExp("\\b"+step+"\\s*\\(","g"))).toHaveLength(1);
   }
   expect(await Bun.file(path.join(src,"worker/downloads.ts")).exists()).toBe(false);

@@ -1,3 +1,4 @@
+import { ProviderFailure } from "../../src/media/provider-failure";
 import { processOptimisticCrossSeeds } from "../../src/media/cross-seed-monitor";
 import { claimMaintenance } from "../fixtures/pressure";
 import { RegistrationJournal } from "@podible/lifecycle/registration";
@@ -2054,6 +2055,21 @@ test("a wanted track protects its shared pack after the album request's grace ex
   expect(f.removals).toEqual([]);
   expect(f.records.has("transfer:original")).toBe(true);
   expect(repo.itemJobs.store.item(tracks[1]!.id)).toMatchObject({ claims: 1, active: [...f.published.keys()][0] });
+});
+
+test("discovery resumes after provider cooldown without consuming an attempt", async () => {
+  using f = fixture("fresh");
+  const {jobId} = await f.app.command("first");
+  const discover = f.services.discover;
+  f.services.discover = async () => { throw new ProviderFailure("Unavailable", 1000, true); };
+  await f.app.step(jobId!);
+  expect(f.app.operation(jobId!)).toMatchObject({stage:"wait-provider",status:"waiting",failures:0});
+  expect(f.registrations).toEqual([]);
+  f.services.discover = discover;
+  const app = f.restart();
+  await app.run(jobId!);
+  expect(f.registrations).toEqual(["original"]);
+  app.expectTracks(1,[...f.published.keys()][0]!);
 });
 
 async function withdrawOriginal(f: ReturnType<typeof fixture>) {

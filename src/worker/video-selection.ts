@@ -1,4 +1,4 @@
-import { discover, savedChoice, searchSources, type Discovery, type Member, type SearchInput } from "@podible/engine/choices";
+import { savedChoice, searchSources, type Discovery, type Member, type SearchInput } from "@podible/engine/choices";
 import type { MovieRun } from "../movies/acquisition-input";
 import type { TvRun } from "../tv/acquisition-input";
 import { acceptCandidate } from "@podible/engine/rules";
@@ -13,7 +13,7 @@ import { z } from "zod";
 import { refreshFeedOffer, refreshFeedOffers } from "../media/feed-offers";
 import { releaseOfferSchema, type ReleaseOffer } from "../media/release-offer";
 import type { ReleaseSearch } from "../media/offers";
-import { providerStep, waitForIndexers } from "./provider-step";
+import { discoverReleases } from "./provider-step";
 import { rememberSelectedCopies } from "../media/selected-copies";
 import { rankings } from "../media/ranking";
 import { probeReplacement, selectionCheckpoint, selectionRankings, sourceMember, sourcePolicy } from "./selection";
@@ -114,9 +114,9 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
     for (const [index,source] of sources.entries()) {
       active();
       options.starting?.(source.kind);
-      const choice = await discover({
-        search: wave => providerStep<ReleaseSearch>(ctx,async () =>
-          source.kind === "search" ? options.search(wave) : {offers:source.offers,warnings:[]}),
+      const choice = await discoverReleases(ctx,{
+        search: async (wave):Promise<ReleaseSearch> =>
+          source.kind === "search" ? options.search(wave) : {offers:source.offers,warnings:[]},
         async review(batch,wave) {
           const picked = await reviewBatch(options,batch,position,{wave,limited:source.kind !== "search"});
           if (!picked) throw new Error("Missing source review");
@@ -134,11 +134,7 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
           const invalidated = !result.offer && repair === null && spec.repair?.() != null;
           return {result:{...result,approval:{checkpoint,position,pin:persist}},picked:!!result.offer,invalidated,deferred:result.deferred};
         },
-        async wait(deferred,wave) {
-          active();
-          options.waiting?.(deferred.map(row => row.provider),wave);
-          await waitForIndexers(ctx,deferred,wave);
-        },
+        waiting:options.waiting,
       });
       if (choice.offer || index === sources.length-1) return {...choice,restored:false};
     }

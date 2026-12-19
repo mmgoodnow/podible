@@ -394,20 +394,15 @@ export function mapResult<T,U>(input:Input<T>, finish:(result:T)=>U):Unit<U> {
   }};
 }
 
-export async function* fulfill<T,U = never,V = never,E = never>(
+export async function* fulfill<T,U = never,V = never>(
   load: () => Promise<Unit<T> | {result:U} | null>,
-  complete?: () => V, failed?: (error:unknown) => E,
-): Program<T | U | V | E | "done"> {
-  try {
-    const input = await load();
-    if (!input) return complete ? complete() : "done";
-    if ("result" in input) return input.result;
-    const result = yield* input[unit]();
-    return complete ? complete() : result;
-  } catch (error) {
-    if (failed) return failed(error);
-    throw error;
-  }
+  complete?: () => V,
+): Program<T | U | V | "done"> {
+  const input = await load();
+  if (!input) return complete ? complete() : "done";
+  if ("result" in input) return input.result;
+  const result = yield* input[unit]();
+  return complete ? complete() : result;
 }
 
 async function* candidates<A,R,D,S,I,V>(adapter:MediaAdapter<A,R,D,S,I,V>): Program<"done"|"exhausted"> {

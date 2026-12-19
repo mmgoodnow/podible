@@ -1,7 +1,7 @@
 import { drive, fulfill, type Program, type Unit } from "@podible/engine/acquisition";
 import type { JobRow } from "../app-types";
 import type { Transition } from "../db/operations";
-import type { MachineJob } from "../job-types";
+import { jobPolicy, type MachineJob } from "../job-types";
 import type { WorkerContext } from "./context";
 import { notifyJobFailure } from "./failure";
 import { runJobOperation, type JobClaim } from "./job-operation";
@@ -23,7 +23,6 @@ export type AcquisitionAdapter = {
   prepare(scope: Scope, waits: AcquisitionWaits): {
     load(): Promise<Unit<Outcome> | {result: () => Transition} | null>;
     complete?(): Outcome;
-    failed?(error:unknown): Outcome;
   };
 };
 
@@ -32,10 +31,10 @@ export function acquisitionPlan({prepare,...policy}: AcquisitionAdapter) {
     ...policy,
     plan(scope:Scope, waits:AcquisitionWaits): Program<Outcome> {
       const {transferWait,publicationWait,deferProvider} = waits;
-      const {load,complete,failed} = prepare({
+      const {load,complete} = prepare({
         ...scope,ctx:{...scope.ctx,transferWait,publicationWait,deferProvider},
       },waits);
-      return fulfill(load,complete,failed);
+      return fulfill(load,complete);
     },
   };
 }
@@ -49,7 +48,10 @@ export async function advanceAcquisition(ctx: WorkerContext, claim: JobClaim, ki
   const { failure } = adapter;
   return runJobOperation(ctx.repo,claim,typeof failure === "string" ? failure : error => failure(ctx,claim,error),
     async (repo,job,active) => {
-      const scope = { ctx:{...ctx,repo,assertOperationActive:active},job,claim,active };
+      // Provider cooldown interrupts discovery, not a committed registration.
+      // Keep the saved ranking and restart at the job's own entry point.
+      const resume = claim.stage === "wait-provider" ? {...claim,stage:jobPolicy[kind].stage} : claim;
+      const scope = { ctx:{...ctx,repo,assertOperationActive:active},job,claim:resume,active };
       if (claim.stage === "settle-add") {
         if (!adapter.settlement) throw new Error("Unsupported registration settlement");
         return reconcileRegistration(repo,adapter.settlement(scope),claim);

@@ -1,3 +1,4 @@
+import * as discovery from "../../src/worker/provider-step";
 import { expect, spyOn, test } from "bun:test";
 import bencode from "bencode";
 import { createHash } from "node:crypto";
@@ -74,6 +75,7 @@ for (const { family } of journeys) for (const late of [false,true]) test(family 
   ? ": discover a new replacement after a stall and recover its lost reply"
   : ": recover a stalled offer and reconcile the alternate after restart"), async () => {
   await using f = await pressure.fixture();
+  using searches = spyOn(discovery, 'discoverReleases');
   let deferred = false;
   const probing = new AsyncLocalStorage<boolean>();
   const probe = selection.probeReplacement;
@@ -169,6 +171,7 @@ for (const { family } of journeys) for (const late of [false,true]) test(family 
     WHERE status='waiting' AND stage='observe-transfer'
       AND json_extract(state_json,'$.members[0].nativeId')=?`).values(failed);
   await dispatchUntil(f,services,() => waiting().length === 1);
+  expect(searches).toHaveBeenCalled();
   const first = waiting();
   expect(adds).toEqual([failed]);
   expect(inventory(f).files).toEqual([]);

@@ -2,7 +2,6 @@ import { operationFailure } from "../job-outcome";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { MediaType, ReleaseRow } from "../app-types";
-import { IndexerSearchError } from "../media/indexer-errors";
 import { bookInputs } from "./acquire";
 import { restoreBookRanking, saveBookRanking } from "./book-selection";
 import { offer, pinned, attached, selection } from "../media/book-ranking";
@@ -150,9 +149,6 @@ export const bookAcquisition: AcquisitionAdapter = {
           return { to:"cancelled" };
         return { to:"done" };
       };
-    }, failed(error) {
-      if (!(error instanceof IndexerSearchError) || error.retryAfterMs === null) throw error;
-      return waitsFor.deferProvider(Math.max(1000,error.retryAfterMs),z.json().parse(state));
     }};
   },
 };

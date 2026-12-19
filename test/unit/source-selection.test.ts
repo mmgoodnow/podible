@@ -67,7 +67,7 @@ test("item indexes refer to the screened batch and cannot restore an excluded pa
       expect(offers.map(row => row.id)).toEqual(["backup"]);
       return [[index]];
     },
-  },{discover:async () => rows},new CandidateHistory([]),1,part => part.hash?.toLowerCase() !== "abc");
-  expect(await rank(0)).toEqual([{parts:[rows[1]]}]);
-  await expect(rank(1)).rejects.toThrow("unknown index");
+  },rows,new CandidateHistory([]),1,part => part.hash?.toLowerCase() !== "abc");
+  expect(rank(0)).toEqual([{parts:[rows[1]]}]);
+  expect(()=>rank(1)).toThrow("unknown index");
 });
