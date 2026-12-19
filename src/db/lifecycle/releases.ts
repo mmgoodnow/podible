@@ -1,4 +1,5 @@
 import { ReleaseStore } from "@podible/lifecycle/store";
+import { sourceOrigin } from "@podible/lifecycle/contributions";
 import type { Database } from "bun:sqlite";
 
 // SQLite's ->> also returns text for arrays and objects. Only JSON strings
@@ -37,16 +38,21 @@ function attachOffer(store: ReleaseStore, acquisition: string, key: string) {
   store.attach(acquisition, id);
 }
 
+export function transferAcquisition(db: Database, family: "movie" | "tv" | "book", attemptId: number) {
+  const id = family + ":" + attemptId;
+  return family === "book" ? sourceOrigin(db,id).acquisition_id : id;
+}
+
 export function bindRelease(db: Database, family: "movie" | "tv" | "book", attemptId: number, torrentId: number) {
 
   const store = new ReleaseStore(db);
-  const acquisition = family + ":" + attemptId;
+  const acquisition = transferAcquisition(db, family, attemptId);
   const row = db.query<{ offer_key: string }, [string, number]>(`
     SELECT t.offer_key FROM lifecycle_transfers t JOIN lifecycle_acquisition_transfers x ON x.transfer_id=t.id
     WHERE x.acquisition_id=? AND t.registration_id=?`).get(acquisition, torrentId);
   if (!row) throw new Error("Missing release transfer binding");
   attachOffer(store, acquisition, row.offer_key);
-  return family === "book" ? acquisition : row.offer_key ? "offer:" + row.offer_key : null;
+  return family === "book" ? "book:" + attemptId : row.offer_key ? "offer:" + row.offer_key : null;
 }
 
 export function recordTvRejectionRelease(db: Database, acquisitionId: number, offerKey: string) {

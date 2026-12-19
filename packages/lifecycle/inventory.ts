@@ -3,7 +3,7 @@ import { z } from "zod";
 import { registrationColumn, registrationIndex, installRegistrations, transferCustodySchema } from "./schema";
 import { reservationManifest } from "./attempts";
 import { RegistrationJournal } from "./registration";
-import { contributionOffer } from "./contributions";
+import { contributionOffer, sourceOrigin } from "./contributions";
 import { assertVersionMembership, fileManifest } from "./versions";
 
 export const consumerManifest = `(SELECT json_group_array(x.acquisition_id ORDER BY x.acquisition_id)
@@ -14,16 +14,19 @@ export const consumerManifest = `(SELECT json_group_array(x.acquisition_id ORDER
 export const choiceSlots = `
   SELECT p.choice_id,p.position,p.offer,p.writer_job_id AS writer,p.release_id AS release,
     p.transfer_id AS transfer,j.acquisition_id,d.id AS contribution,
+    s.acquisition_id AS origin,s.part AS source_part,
     CASE WHEN p.writer_job_id IS NULL THEN p.release_id IS NULL AND p.transfer_id IS NULL
       ELSE j.id IS NOT NULL AND x.release_id IS NOT NULL END AS valid
   FROM lifecycle_choice_parts p JOIN lifecycle_choices c ON c.id=p.choice_id
   LEFT JOIN jobs j ON j.id=p.writer_job_id AND j.id=c.owner_job_id
   LEFT JOIN lifecycle_contributions d ON d.job_id=j.id AND d.position=p.position
-    AND d.version_id=c.version_id AND d.transfer_id=p.transfer_id AND d.acquisition_id=p.release_id
+    AND d.version_id=c.version_id AND d.transfer_id=p.transfer_id AND d.release_id=p.release_id
+  LEFT JOIN lifecycle_release_sources s ON s.release_id=d.release_id AND s.acquisition_id=d.acquisition_id
   LEFT JOIN lifecycle_source_pairs x ON x.acquisition_id=coalesce(d.acquisition_id,j.acquisition_id)
     AND x.release_id=p.release_id AND x.transfer_id=p.transfer_id
-    AND p.offer=CASE WHEN d.id IS NULL THEN p.release_id
-      ELSE ${contributionOffer} END`;
+    AND p.offer=CASE WHEN d.id IS NULL AND NOT EXISTS (
+        SELECT 1 FROM lifecycle_release_sources input WHERE input.release_id=p.release_id OR input.acquisition_id=j.acquisition_id) THEN p.release_id
+      WHEN s.release_id IS NOT NULL THEN ${contributionOffer} END`;
 
 // One writer reserves the union. Each additional contributor reserves
 // exactly the items served by its own files, not the entire edition.
@@ -48,7 +51,8 @@ const completeChoice = `
     JOIN lifecycle_version_releases r ON r.version_id=v.id AND r.acquisition_id=o.acquisition_id AND r.part=o.part
     WHERE p.choice_id=c.id AND p.position BETWEEN 0 AND c.parts-1 AND p.valid AND p.offer<>'' AND p.release=r.release_id
       AND CASE
-        WHEN p.contribution IS NOT NULL THEN p.acquisition_id=v.coordinator_id AND p.release=o.acquisition_id
+        WHEN p.contribution IS NOT NULL THEN p.acquisition_id=v.coordinator_id
+          AND p.origin=o.acquisition_id AND p.source_part=o.part
         ELSE p.offer=p.release AND p.acquisition_id=v.acquisition_id
           AND CASE WHEN o.acquisition_id=v.acquisition_id THEN p.position=o.part
             ELSE p.position>0 AND o.part=0 END
@@ -84,7 +88,11 @@ export const versionsWithOrigins = `
       LEFT JOIN lifecycle_version_releases r USING(version_id,acquisition_id,part)
       LEFT JOIN lifecycle_transfers t ON t.id=o.transfer_id
       LEFT JOIN lifecycle_source_pairs pair USING(acquisition_id,transfer_id,release_id)
+      LEFT JOIN lifecycle_release_sources origin ON origin.acquisition_id=o.acquisition_id
+        AND origin.part=o.part AND origin.release_id=r.release_id
       WHERE o.version_id=v.id AND (pair.release_id IS NULL OR t.consumer_manifest IS NOT ${consumerManifest}
+        OR (origin.release_id IS NULL AND EXISTS (SELECT 1 FROM lifecycle_release_sources input
+          WHERE input.acquisition_id=o.acquisition_id OR input.release_id=r.release_id))
         OR NOT EXISTS (SELECT 1 FROM lifecycle_file_sources s
           WHERE s.version_id=o.version_id AND s.acquisition_id=o.acquisition_id AND s.part=o.part))
     )`;
@@ -117,8 +125,12 @@ export const unprovenSources = `
     UNION ALL SELECT c.version_id,p.transfer_id FROM lifecycle_choices c
       LEFT JOIN lifecycle_choice_parts p ON p.choice_id=c.id
       WHERE c.version_id IS NOT NULL
+    -- An unresolved claim must still veto cleanup if the pair was lost.
     UNION ALL SELECT s.version_id,t.transfer_id FROM lifecycle_file_sources s
-      JOIN lifecycle_acquisition_transfers t USING(acquisition_id)
+      LEFT JOIN lifecycle_release_sources r ON r.acquisition_id=s.acquisition_id AND r.part=s.part
+      LEFT JOIN lifecycle_source_pairs p ON p.acquisition_id=r.acquisition_id AND p.release_id=r.release_id
+      JOIN lifecycle_acquisition_transfers t ON t.acquisition_id=s.acquisition_id
+        AND (p.transfer_id IS NULL OR t.transfer_id=p.transfer_id)
   ), proven AS NOT MATERIALIZED (${versionsWithOrigins})
   SELECT version_id,transfer_id FROM claims x
   WHERE NOT EXISTS (SELECT 1 FROM proven WHERE version_id=x.version_id)`;
@@ -378,6 +390,10 @@ export class InventoryStore {
 
   source(version: string, acquisition: string, transfer: string, release: string, part=0) {
     assertVersionMembership(this.db,version);
+    if (this.db.query("SELECT 1 FROM lifecycle_release_sources WHERE acquisition_id=? OR release_id=?").get(acquisition,release)) {
+      const origin = sourceOrigin(this.db,release);
+      if (origin.acquisition_id !== acquisition || origin.part !== part) throw Error("Wrong release origin");
+    }
     if (!this.db.query("SELECT 1 FROM lifecycle_file_sources WHERE version_id=? AND acquisition_id=? AND part=?")
       .get(version,acquisition,part)) throw new Error("No files from the specified acquisition");
     const prior = this.db.query<{transfer_id:string;release_id:string|null},[string,string,number]>(`

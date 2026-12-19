@@ -56,7 +56,8 @@ export class TestRequests {
   }
   private history(test: TestRequest, torrent: number, requestId: string, source: string) {
     const { kind, itemId } = test;
-    const sql = kind === "book" ? `SELECT 'book:' || r.value AS id FROM ${source} b, json_each(b.release_ids) r
+    const sql = kind === "book" ? `SELECT DISTINCT s.acquisition_id AS id FROM ${source} b, json_each(b.release_ids) r
+      JOIN lifecycle_release_sources s ON s.release_id='book:'||r.value
       WHERE b.torrent_id=? AND b.book_id=? AND b.consumers_complete`
       : `SELECT '${kind}:' || acquisition_id AS id FROM ${source}
         WHERE torrent_id=? AND target_id=?`;

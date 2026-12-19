@@ -56,7 +56,7 @@ export function bookRegistration({repo}: WorkerContext, writerId: number, progre
 
 type Reason = "initial" | "upgrade" | "recovery";
 
-export function pendingBookRegistration(ctx:WorkerContext, bookId:number, media:MediaType, plan:Selection,
+export function pendingBookRegistration(ctx:WorkerContext, writer:number, bookId:number, media:MediaType, plan:Selection,
   reason:Reason, acknowledge?:(releaseId:number|null, eligible:boolean)=>void):RegistrationCheck {
   const {adding} = plan;
   if (!adding) throw new Error("Missing pending registration");
@@ -81,7 +81,7 @@ export function pendingBookRegistration(ctx:WorkerContext, bookId:number, media:
       if (existing && (existing.book_id !== bookId || existing.media_type !== media))
         throw new Error("Book registration already belongs to another item");
       const release = existing ?? repo.bookReleases.create({
-        reason, bookId, mediaType:media, infoHash, provider:part.provider, providerGuid:part.guid,
+        reason, writer, bookId, mediaType:media, infoHash, provider:part.provider, providerGuid:part.guid,
         title:part.title, sizeBytes:part.sizeBytes, url:part.url, status:"cancelled",
       });
       repo.bookTorrents.attach(infoHash, release.id);
@@ -95,13 +95,13 @@ export function pendingBookRegistration(ctx:WorkerContext, bookId:number, media:
   };
 }
 
-export async function reconcileBookRegistration(ctx: WorkerContext, progress: BookProgress, bookId: number,
+export async function reconcileBookRegistration(ctx: WorkerContext, progress: BookProgress, writer:number, bookId: number,
   media: MediaType, baseline: string, allowed: () => boolean, reason:Reason) {
   const plan = progress.read();
   if (!plan || !plan.adding) return;
   const {bind} = journal(progress,plan);
   let stopped: ReturnType<typeof bind>;
-  const check = pendingBookRegistration(ctx,bookId,media,plan,reason,(release,eligible) => {
+  const check = pendingBookRegistration(ctx,writer,bookId,media,plan,reason,(release,eligible) => {
     stopped = bind(plan.adding!.part,release,{baseline,eligible:release !== null && allowed() && eligible});
   });
   await reconcileRegistration(ctx.repo,check);

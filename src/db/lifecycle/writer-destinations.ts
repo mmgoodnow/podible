@@ -27,12 +27,14 @@ export function assignDestination(db:Database, writer:number, input:Destination,
   if ((specific != null && repair != null) || (request != null && (!Number.isSafeInteger(request) || request < 1 || request >= writer)) ||
       (edition == null && (index != null || request != null)) || (edition != null && (report || index == null || !input.infoHash))) return false;
   const purpose = report ? "report" : specific && !self ? "specific" : repair ? "repair" : edition ? "selection" : "allocate";
-  const facts = db.query<{acquisition:string; item:string; version:string|null; native:string},
+  const facts = db.query<{acquisition:string; release:string; item:string; version:string|null; native:string},
     [number,number|null,string,number|null,string|null,number|null,number]>(`
-    SELECT 'book:'||b.id AS acquisition,b.media_type||':'||b.book_id AS item,m.version_id AS version,lower(b.info_hash) AS native
+    SELECT s.acquisition_id AS acquisition,s.release_id AS release,b.media_type||':'||b.book_id AS item,
+      m.version_id AS version,lower(b.info_hash) AS native
     FROM jobs j JOIN book_offers b ON b.id=coalesce(?6,j.release_id) AND b.book_id=j.book_id
+    JOIN lifecycle_release_sources s ON s.release_id='book:'||b.id
     LEFT JOIN manifestation_keys m ON m.id=?2 AND m.book_id=b.book_id AND m.kind=b.media_type
-    WHERE j.id=?1 AND ((?6 IS NULL AND j.type='import' AND j.acquisition_id='book:'||b.id)
+    WHERE j.id=?1 AND ((?6 IS NULL AND j.type='import' AND j.acquisition_id=s.acquisition_id)
       OR (?6 IS NOT NULL AND j.type='acquire' AND j.acquisition_id='discovery:'||j.id AND ?2 IS NOT NULL
         AND ?7=(json_extract(j.payload_json,'$.audioEdition') IS NOT NULL) AND (?7=0 OR b.media_type='audio')))
       AND (?3<>'report' OR j.type='import')
@@ -50,7 +52,7 @@ export const inlineDestination = `(j.type='acquire' AND j.acquisition_id='discov
   AND d.transfer_id=t.id AND d.version_id IS NOT NULL AND (
     (NOT EXISTS (SELECT 1 FROM lifecycle_choices WHERE version_id=d.version_id OR id=d.version_id)
       AND NOT EXISTS (SELECT 1 FROM lifecycle_choice_parts slot
-        WHERE slot.writer_job_id=j.id AND slot.release_id=d.acquisition_id)
+        WHERE slot.writer_job_id=j.id AND slot.release_id=d.release_id)
       AND ((d.position=0 AND EXISTS (SELECT 1 FROM lifecycle_versions v
         WHERE v.id=d.version_id AND v.coordinator_id=j.acquisition_id))
         OR (d.position>0 AND EXISTS (SELECT 1 FROM lifecycle_rankings r
@@ -65,7 +67,7 @@ export const inlineDestination = `(j.type='acquire' AND j.acquisition_id='discov
         AND slot.writer_job_id=j.id AND slot.transfer_id=t.id
         AND NOT EXISTS (SELECT 1 FROM lifecycle_choice_parts sibling
           WHERE sibling.choice_id=c.id AND sibling.writer_job_id<>j.id)
-        AND slot.offer=${contributionOffer} AND slot.release_id=d.acquisition_id)))`;
+        AND slot.offer=${contributionOffer} AND slot.release_id=d.release_id)))`;
 
 export const selfRequest = `j.type='acquire' AND d.purpose='selection'
   AND json_extract(j.payload_json,'$.audioEdition') IS NOT NULL`;
@@ -77,12 +79,13 @@ export function writerDestination(db:Database, job:Writer, part=0) {
     d.position,CASE WHEN ${selfRequest} AND b.media_type='audio' THEN j.id ELSE d.requested_by END AS request,
     b.info_hash AS hash,d.review_first FROM lifecycle_contributions d
     JOIN jobs j ON j.id=d.job_id
-    JOIN book_offers b ON b.book_id=j.book_id AND 'book:'||b.id=d.acquisition_id
+    JOIN book_offers b ON b.book_id=j.book_id AND 'book:'||b.id=d.release_id
+    JOIN lifecycle_release_sources s ON s.release_id=d.release_id AND s.acquisition_id=d.acquisition_id
     JOIN lifecycle_acquisition_items i ON i.acquisition_id=d.acquisition_id AND i.item_id=b.media_type||':'||b.book_id
     LEFT JOIN manifestation_keys m ON m.version_id=d.version_id AND m.book_id=b.book_id AND m.kind=b.media_type
-    ${writerSource("d.acquisition_id")} AND t.native_id=lower(b.info_hash)
+    ${writerSource("d.acquisition_id","d.release_id")} AND t.native_id=lower(b.info_hash)
     WHERE d.purpose<>'history' AND d.part=? AND j.id=? AND j.type=? AND j.book_id=? AND j.release_id IS ?
-      AND ((j.release_id=b.id AND j.acquisition_id=d.acquisition_id) OR ${inlineDestination})
+      AND ((j.type IN ('download','import') AND j.release_id=b.id AND j.acquisition_id=d.acquisition_id) OR ${inlineDestination})
       AND x.transfer_id IS t.id AND d.transfer_id IS t.id AND (d.version_id IS NULL OR (
       t.id IS NOT NULL AND m.id IS NOT NULL AND EXISTS (SELECT 1 FROM lifecycle_version_items v WHERE v.version_id=m.version_id AND v.item_id=i.item_id)
     ))`).get(part,job.id,job.type,job.book_id,job.release_id);

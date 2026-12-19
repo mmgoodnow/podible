@@ -9,6 +9,7 @@ import { bookDownloads, bookReleaseRows, importReopened, writeBookRelease } from
 import { dbSql, typedAll, typedGet } from "../db/typed";
 
 type CreateReleaseInput = {
+  writer?:number;
   reason?: "initial" | "upgrade" | "recovery";
   bookId: number;
   provider: string;
@@ -50,7 +51,7 @@ export class BookReleases {
         size_bytes: input.sizeBytes ?? null, url: input.url,
       };
       const status = state.parse(input.status ?? "snatched");
-      return this.requireRelease(attempts.create(offer, status, now, input.reason));
+      return this.requireRelease(attempts.create(offer, status, now, input.reason, input.writer));
     });
   }
 
@@ -80,7 +81,7 @@ export class BookReleases {
     if (importReopened(this.db, id(releaseId), id(jobId))) return true;
     return bookDownloads(this.db,jobId).some(row => row.current &&
       row.release_id === releaseId && row.release_status === "failed") &&
-      !!this.db.query("SELECT 1 FROM lifecycle_acquisitions WHERE id=? AND status='open'").get("book:"+releaseId);
+      !!this.db.query("SELECT 1 FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id WHERE j.id=? AND a.status='open'").get(jobId);
   }
 
   private requireRelease(releaseId: number) {
@@ -101,8 +102,7 @@ export class BookReleases {
       const previous = this.requireRelease(releaseId);
       const publication = (previous.status === "failed") !== (phase === "failed")
         ? bookPublicationGuard(this.db, previous.book_id, previous.media_type) : null;
-      if (previous.status === "cancelled" && phase === "snatched") attempts.reopen(releaseId,now);
-      else attempts.progress(id(releaseId), phase, error ?? null, now);
+      attempts.progress(id(releaseId), phase, error ?? null, now);
       if (publication) {
         new BookVersions(this.db).sourceChanged({ book_id: previous.book_id, kind: previous.media_type },
           releaseId, phase === "failed");
@@ -118,7 +118,7 @@ export class BookReleases {
       .leftJoin("jobs as j", join => join.onRef("j.release_id", "=", "r.id").on("j.type", "in", ["import", "download"]))
       .where("r.status", "=", "downloaded").where("r.provider", "!=", "manual")
       .where(sql<boolean>`NOT EXISTS (SELECT 1 FROM lifecycle_contributions d JOIN jobs w ON w.id=d.job_id
-        WHERE w.type='acquire' AND d.acquisition_id='book:'||r.id)`)
+        WHERE w.type='acquire' AND d.release_id='book:'||r.id)`)
       .where("a.id", "is", null).where("j.id", "is", null);
   }
 

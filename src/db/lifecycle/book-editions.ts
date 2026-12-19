@@ -47,7 +47,7 @@ function availableEditions() {
       WHERE a.manifestation_id=m.id AND a.book_id=m.book_id
         AND (m.kind='audio' OR a.mime IN ('application/epub+zip','application/pdf')))
     AND NOT EXISTS (SELECT 1 FROM lifecycle_file_sources s
-      JOIN lifecycle_acquisitions r ON r.id=s.acquisition_id
+      JOIN lifecycle_release_sources r ON r.acquisition_id=s.acquisition_id AND r.part=s.part
       WHERE s.version_id=v.id AND r.phase='failed')
     AND NOT EXISTS (SELECT 1 FROM assets part WHERE part.manifestation_id=m.id AND NOT EXISTS (
       SELECT 1 FROM assets a JOIN ${files} f ON f.asset_id=a.id

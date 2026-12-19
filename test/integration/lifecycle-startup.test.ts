@@ -512,7 +512,11 @@ test("upgrade distinguishes retained registrations from rejected releases", () =
   };
   const held = release("a","Registration retained without a download");
   const rejected = release("b","Wrong edition");
-  db.exec("UPDATE lifecycle_installation SET revision=45");
+  db.exec(`DROP TRIGGER require_contribution_source;
+    DROP INDEX lifecycle_source_writers;
+    ALTER TABLE lifecycle_contributions DROP COLUMN release_id;
+    DROP TABLE lifecycle_release_sources;
+    UPDATE lifecycle_installation SET revision=45`);
   initializeApplication(db);
   expect(repo.bookReleases.get(held)).toMatchObject({status:"cancelled",error:null});
   expect(repo.bookReleases.get(rejected)).toMatchObject({status:"failed",error:"Wrong edition"});

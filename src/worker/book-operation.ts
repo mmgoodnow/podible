@@ -64,7 +64,7 @@ export const bookAcquisition: AcquisitionAdapter = {
     if (!media || !saved?.adding) throw new Error("Missing pending registration");
     const plan = restore(ctx.repo,job,media,saved);
     const repair = JSON.parse(job.payload_json!).repairReviewJobId;
-    return pendingBookRegistration(ctx,state.book,media,plan,
+    return pendingBookRegistration(ctx,job.id,state.book,media,plan,
       repair ? "recovery" : saved.approved?.assessment ? "upgrade" : "initial");
   },
   prepare({ctx,claim,job,active}, waitsFor) {

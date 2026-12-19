@@ -225,6 +225,7 @@ export interface DB {
     "purpose": string;
     "requested_by": number | null;
     "review_first": number;
+    "release_id": string;
   };
 
   "lifecycle_events": {
@@ -346,6 +347,18 @@ export interface DB {
     "position": number | null;
     "action": string | null;
     "receipt_json": string | null;
+  };
+
+  "lifecycle_release_sources": {
+    "release_id": string;
+    "acquisition_id": string;
+    "part": number;
+    "reason": string;
+    "phase": string;
+    "error": string | null;
+    "created_at": string;
+    "updated_at": string;
+    "authority": Generated<string>;
   };
 
   "lifecycle_releases": {

@@ -28,16 +28,17 @@ export const tvIdentity = `json_type(v.facts_json,'$.source.ref.clientId')='text
 export function bindBookSources(db: Database, scope: {version:string} | {acquisition:string}) {
   const inventory = new InventoryStore(db);
   if ("version" in scope) inventory.pruneSources(scope.version);
-  const sources = db.query<{version_id:string;acquisition_id:string;transfer_id:string},[string]>(`
-    SELECT DISTINCT s.version_id,s.acquisition_id,d.transfer_id
+  const sources = db.query<{version_id:string;acquisition_id:string;transfer_id:string;release_id:string;part:number},[string]>(`
+    SELECT DISTINCT s.version_id,s.acquisition_id,d.transfer_id,r.release_id,s.part
     FROM lifecycle_file_sources s JOIN manifestation_keys v ON v.version_id=s.version_id
-    JOIN book_offers b ON 'book:' || b.id=+s.acquisition_id AND b.book_id=v.book_id AND b.media_type=v.kind
-    JOIN lifecycle_acquisition_transfers d ON d.acquisition_id=s.acquisition_id
+    JOIN lifecycle_release_sources r ON r.acquisition_id=s.acquisition_id AND r.part=s.part
+    JOIN book_offers b ON 'book:' || b.id=r.release_id AND b.book_id=v.book_id AND b.media_type=v.kind
+    JOIN lifecycle_source_pairs d ON d.acquisition_id=r.acquisition_id AND d.release_id=r.release_id
     JOIN lifecycle_transfer_custody owner ON owner.transfer_id=d.transfer_id AND owner.work_id='book:' || b.book_id
     JOIN lifecycle_transfers t ON t.id=d.transfer_id AND t.registration_id IS NOT NULL AND t.native_id=lower(b.info_hash)
     WHERE ${"version" in scope ? "s.version_id" : "s.acquisition_id"}=?`).all("version" in scope ? scope.version : scope.acquisition);
   for (const row of sources)
-    inventory.source(row.version_id,row.acquisition_id,row.transfer_id,row.acquisition_id);
+    inventory.source(row.version_id,row.acquisition_id,row.transfer_id,row.release_id,row.part);
 }
 
 // Validate the incoming proof once. A different offer for the same pack

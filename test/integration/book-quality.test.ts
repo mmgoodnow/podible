@@ -797,7 +797,7 @@ test("RSS acquisition stages an ebook upgrade, download/import verifies and prom
     const ctx = { repo: f.repo, getSettings: () => f.settings, modelProvider: review.provider, bookTorrentClient: client, onLog() {} };
     await processAcquireJob(ctx, job);
     expect(client.adds).toHaveLength(1); expect(f.chosen()).toBe(old.id);
-    sourceFor(f,job.id,metadata.infoHash);
+    const source = sourceFor(f,job.id,metadata.infoHash);
     expect(f.repo.listJobsByType("download")).toEqual([]);
     await finishTransfer(client,metadata.infoHash,bytes);
     expect(f.repo.operations.signalTransfers("torrent:"+metadata.infoHash)).toBe(1);
@@ -807,9 +807,11 @@ test("RSS acquisition stages an ebook upgrade, download/import verifies and prom
     expect(f.chosen()).not.toBe(old.id);
     expect(f.repo.assets.listAssetsByManifestation(old.id)).toHaveLength(1);
     expect(f.repo.assets.getManifestation(audio.id)?.preferred_score).toBe(0);
-    expect(f.db.query(`SELECT status,phase,item_id FROM lifecycle_acquisitions a
-      JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id WHERE reason='upgrade'`).values())
-      .toEqual([["finished","imported","ebook:" + f.book.id]]);
+    expect(f.db.query(`SELECT a.reason,a.status,s.reason,s.phase,m.item_id FROM lifecycle_acquisitions a
+      JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id
+      JOIN lifecycle_release_sources s ON s.acquisition_id=a.id
+      WHERE a.id=? AND s.release_id=?`).values("discovery:"+job.id,"book:"+source.releaseId))
+      .toEqual([["specific-discovery","finished","upgrade","imported","ebook:" + f.book.id]]);
     expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
     expect(review.calls).toHaveLength(4);
   } finally { await f.close(); }

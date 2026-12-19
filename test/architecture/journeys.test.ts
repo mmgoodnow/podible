@@ -730,7 +730,9 @@ for (const { family } of journeys) test(family + ": keep the original through in
   expect(original.map(path => readFileSync(path))).toEqual(bytes);
   expect(paths(after.files).map(path => readFileSync(path))).toEqual(expected.map(id => replacement[items.indexOf(id)]!));
   expect(f.db.query("SELECT id FROM lifecycle_versions").values()).toHaveLength(new Set(before.files.map(row => row[1])).size + 1);
-  expect(f.db.query("SELECT status FROM lifecycle_acquisitions WHERE reason='upgrade'").values()).toEqual([["finished"]]);
+  expect(f.db.query(`SELECT a.status FROM lifecycle_acquisitions a
+    WHERE a.reason='upgrade' OR EXISTS (SELECT 1 FROM lifecycle_release_sources s
+      WHERE s.acquisition_id=a.id AND s.reason='upgrade')`).values()).toEqual([["finished"]]);
   expect(f.db.query("SELECT item_id FROM lifecycle_publications WHERE status='staged'").values()).toEqual([]);
   expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 }, 15000);

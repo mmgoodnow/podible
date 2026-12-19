@@ -17,8 +17,8 @@ export function editionPublisher(db:Database, input:{
       (owner != null && writers.some(writer => writer !== owner))) return null;
   const rows = db.query<{version:string;item:string;writer:number|null;source:string;independent:number;parent:number|null},[number]>(`
     SELECT m.version_id AS version,m.kind || ':' || m.book_id AS item,
-      CASE WHEN MIN(s.acquisition_id IS a.id) THEN j.id END AS writer,
-      a.id AS source,a.authority IN ('independent','both') AS independent,CASE WHEN j.type='acquire' THEN j.id ELSE h.previous_job_id END AS parent
+      CASE WHEN MIN(s.acquisition_id IS r.acquisition_id AND s.part IS r.part) THEN j.id END AS writer,
+      a.id AS source,r.authority IN ('independent','both') AS independent,CASE WHEN j.type='acquire' THEN j.id ELSE h.previous_job_id END AS parent
     FROM manifestation_keys m
     JOIN lifecycle_versions v ON v.id=m.version_id AND v.file_manifest=${fileManifest}
     JOIN assets b ON b.manifestation_id=m.id
@@ -27,9 +27,11 @@ export function editionPublisher(db:Database, input:{
       AND vf.file_id=f.inventory_id
     LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id)
     JOIN lifecycle_contributions x ON x.id=b.contribution_id JOIN jobs j ON j.id=x.job_id
-    JOIN lifecycle_acquisitions a ON a.id=x.acquisition_id AND (j.acquisition_id=a.id OR
+    JOIN lifecycle_release_sources r ON r.release_id=x.release_id AND r.acquisition_id=x.acquisition_id
+      AND r.release_id='book:' || b.source_release_id
+    JOIN lifecycle_acquisitions a ON a.id=x.acquisition_id AND (
+      (j.type IN ('import','download') AND j.acquisition_id=a.id AND j.release_id=b.source_release_id) OR
       (j.type='acquire' AND j.acquisition_id=v.coordinator_id AND x.version_id=v.id AND x.position=b.sequence_in_manifestation))
-      AND a.id='book:' || b.source_release_id
     LEFT JOIN lifecycle_job_handoffs h ON h.job_id=j.id AND h.item_id=m.kind || ':' || m.book_id
     WHERE m.id=? AND a.reservation_manifest=${reservationManifest}
     GROUP BY b.id ORDER BY MIN(vf.sequence),b.id`).all(edition);
@@ -55,7 +57,8 @@ export function editionPublisher(db:Database, input:{
 // Neither a release nor its acquisition uniquely identifies the publishing job.
 const bookOutputJoin = `
   FROM jobs j JOIN lifecycle_contributions d ON d.job_id=j.id
-  JOIN assets a ON a.book_id=j.book_id AND d.acquisition_id='book:' || a.source_release_id
+  JOIN lifecycle_release_sources r ON r.acquisition_id=d.acquisition_id AND r.release_id=d.release_id
+  JOIN assets a ON a.book_id=j.book_id AND d.release_id='book:' || a.source_release_id
   JOIN book_offers b ON b.id=a.source_release_id AND b.book_id=j.book_id
   JOIN manifestation_keys m ON m.id=a.manifestation_id AND m.book_id=b.book_id AND m.kind=b.media_type
   JOIN lifecycle_acquisition_items i ON i.acquisition_id=d.acquisition_id AND i.item_id=m.kind || ':' || m.book_id

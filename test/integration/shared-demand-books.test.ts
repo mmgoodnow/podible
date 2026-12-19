@@ -227,9 +227,10 @@ test("a requested book keeps both format claims through download and ebook impor
     expect(db.query<{id:string;status:string;phase:string|null;item_id:string},[]>(
       `SELECT a.id,a.status,a.phase,m.item_id FROM lifecycle_acquisitions a
        JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id ORDER BY a.id`).all()).toEqual([
-      {id:"book:"+repo.bookReleases.byInfoHash(infoHash)!.id,status:"finished",phase:"imported",item_id:"ebook:"+book.id},
       {id:"discovery:"+jobId,status:"finished",phase:null,item_id:"ebook:"+book.id},
     ]);
+    expect(db.query("SELECT release_id,acquisition_id,part,phase FROM lifecycle_release_sources").values())
+      .toEqual([["book:"+repo.bookReleases.byInfoHash(infoHash)!.id,"discovery:"+jobId,0,"imported"]]);
     const [asset] = repo.assets.listAssetsByBook(book.id);
     expect(await fs.readFile(repo.assets.getAssetFiles(asset!.id)[0]!.path, "utf8")).toBe(contents);
     expect(repo.catalog.claims(repo.catalog.getBook(book.id)!)).toMatchObject([{ userId: reader.id, source: "direct" }]);

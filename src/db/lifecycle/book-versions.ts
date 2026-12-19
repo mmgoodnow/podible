@@ -1,4 +1,5 @@
 import { AttemptStore, VersionStore } from "@podible/lifecycle/store";
+import { sourceOrigin } from "@podible/lifecycle/contributions";
 import type { Database } from "bun:sqlite";
 import type { Insertable } from "kysely";
 import type { AssetRow, ManifestationRow } from "../../app-types";
@@ -38,8 +39,13 @@ export class BookVersions {
   }
 
   requireSource(item: Item, releaseId: number) {
-    if (!this.db.query("SELECT 1 FROM lifecycle_acquisition_items WHERE acquisition_id=? AND item_id=?")
-      .get("book:" + releaseId, itemId(item))) throw new Error("Asset release does not match book or format");
+    if (!this.db.query(`
+      SELECT 1 FROM book_offers b
+      JOIN lifecycle_release_sources r ON r.release_id='book:' || b.id
+      JOIN lifecycle_acquisition_items i ON i.acquisition_id=r.acquisition_id
+      WHERE b.id=? AND b.book_id=? AND b.media_type=? AND i.item_id=?
+    `).get(releaseId,item.book_id,item.kind,itemId(item)))
+      throw new Error("Asset release does not match book or format");
   }
 
   editContainer(edition: ManifestationRow, asset: AssetRow, change: { add: string[] } | { remove: string[] }) {
@@ -49,9 +55,11 @@ export class BookVersions {
       JOIN asset_file_keys f ON f.inventory_id=vf.file_id JOIN assets a ON a.id=f.asset_id
       WHERE vf.version_id=? AND vf.item_id=? AND (a.sequence_in_manifestation,a.id)<(?,?)
     `).get(version,item,asset.sequence_in_manifestation,asset.id)!;
-    const sourceId = asset.source_release_id === null ? null : "book:" + asset.source_release_id;
+    const source = "add" in change && asset.source_release_id !== null
+      ? sourceOrigin(this.db,"book:" + asset.source_release_id) : null;
     this.store.spliceFiles(version,item,position,"remove" in change ? change.remove : [],
-      "add" in change ? change.add.map(id => ({id,sourceId})) : []);
+      "add" in change ? change.add.map(id => source
+        ? {id,sourceId:source.acquisition_id,part:source.part} : {id,sourceId:null}) : []);
     bindBookSources(this.db, { version });
   }
 
@@ -80,14 +88,16 @@ export class BookVersions {
     if (failed) {
       const shared = this.db.query<{item_id:string;version_id:string},[string,number]>(`
         SELECT item_id,version_id FROM lifecycle_publications WHERE status='active' AND item_id<>?
-        AND version_id IN (SELECT version_id FROM lifecycle_file_sources WHERE acquisition_id='book:' || ?)`)
+        AND version_id IN (SELECT version_id FROM lifecycle_file_sources
+          JOIN lifecycle_release_sources USING(acquisition_id,part) WHERE release_id='book:' || ?)`)
         .all(itemId(item),releaseId);
       for (const row of shared) this.store.unpublish(row.item_id,row.version_id);
     }
     // A change to an alternate must not silently override a saved selection.
     const affected = this.db.query(`
-      SELECT 1 FROM lifecycle_file_sources s LEFT JOIN lifecycle_publications p ON p.item_id=s.item_id AND p.status='active'
-      WHERE s.item_id=? AND s.acquisition_id='book:' || ? AND
+      SELECT 1 FROM lifecycle_file_sources s JOIN lifecycle_release_sources r USING(acquisition_id,part)
+      LEFT JOIN lifecycle_publications p ON p.item_id=s.item_id AND p.status='active'
+      WHERE s.item_id=? AND r.release_id='book:' || ? AND
         CASE WHEN ? THEN p.version_id=s.version_id ELSE p.version_id IS NULL END LIMIT 1
     `).get(itemId(item), releaseId, Number(failed));
     if (affected) this.publish(item);

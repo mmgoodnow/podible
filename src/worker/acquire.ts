@@ -217,7 +217,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
         held = true;
         return false;
       };
-      const reconcile = () => reconcileBookRegistration(ctx, progress, book.id, media,
+      const reconcile = () => reconcileBookRegistration(ctx, progress, job.id, book.id, media,
         registration.baseline, () => allowed() && !failedPart, repair ? "recovery" : baseline ? "upgrade" : "initial");
       const stopped = await reconcile();
       if (!allowed()) return {result};

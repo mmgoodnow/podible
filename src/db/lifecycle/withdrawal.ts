@@ -29,7 +29,7 @@ export function applyWithdrawal(db: Database, jobs: Pick<JobStore,"resumeWriters
         EXISTS(SELECT 1 FROM lifecycle_contributions c WHERE c.job_id=j.id AND c.purpose<>'history') AS outputs,
         ${writerFields(db)} FROM jobs j
       JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id AND a.status='open' ${executionJoin}
-      WHERE j.acquisition_id=? LIMIT 2`).all(attempt);
+      WHERE j.acquisition_id=? AND j.release_id IS NULL LIMIT 2`).all(attempt);
     const row = rows[0];
     if (rows.length !== 1 || !row || !row.payload_json ||
         row.kind !== (typeof binding.job === "function" ? binding.job(row.reason) : binding.job) ||

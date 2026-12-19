@@ -133,16 +133,16 @@ test("inline downloads follow slot custody, not the original registration offer"
   expect(f.db.query(`SELECT p.position,c.owner_job_id,p.writer_job_id FROM lifecycle_choice_parts p
     JOIN lifecycle_choices c ON c.id=p.choice_id ORDER BY p.position`).values())
     .toEqual([0,1,2].map(position=>[position,writer,writer]));
-  const slots = f.db.query<{offer:string;release_id:string;transfer_id:string},[]>(
-    "SELECT offer,release_id,transfer_id FROM lifecycle_choice_parts").all();
+  const slots = f.db.query<{offer:string;acquisition_id:string;transfer_id:string},[]>(
+    "SELECT offer,acquisition_id,transfer_id FROM lifecycle_choice_parts JOIN lifecycle_release_sources USING(release_id)").all();
   f.repo.transaction(()=>{
     const releases = new ReleaseStore(f.db);
     const inventory = new InventoryStore(f.db);
     for (const slot of slots) {
       const alias = "offer:"+slot.offer;
       releases.reserve(alias);
-      releases.attach(slot.release_id,alias);
-      inventory.pair(slot.release_id,slot.transfer_id,alias);
+      releases.attach(slot.acquisition_id,alias);
+      inventory.pair(slot.acquisition_id,slot.transfer_id,alias);
     }
   });
   f.db.run("UPDATE lifecycle_transfers SET offer_key=CASE WHEN native_id=? THEN '' ELSE 'prior-offer' END",[f.hashes[0]!]);

@@ -1,3 +1,4 @@
+import { sourceOrigin, SourceStore } from "@podible/lifecycle/contributions";
 import type { Database } from "bun:sqlite";
 import type { Resume, WithdrawalPlan } from "@podible/engine/demand";
 import { AttemptStore } from "@podible/lifecycle/store";
@@ -142,7 +143,7 @@ export class JobStore {
       if (input.status && input.status !== "queued")
         throw new Error("New jobs must be enqueued, not assigned an execution status");
       const row = ensureJob(this.db, input, payload, now);
-      if (input.releaseId != null) linkJob(this.db,row.id,"book:" + input.releaseId);
+      if (input.releaseId != null) linkJob(this.db,row.id,sourceOrigin(this.db,"book:"+input.releaseId).acquisition_id);
       if (!this.getJobExecution(row.id)) {
         if (destination && !assignDestination(this.db,row.id,destination.grant))
           throw new Error("Cannot assign writer destination");
@@ -304,14 +305,14 @@ export class JobStore {
   listReleaseDownloadJobs(releaseId: number): JobRow[] {
     return this.jobRows(`WHERE (j.release_id=? AND j.type='download') OR
       (j.type='acquire' AND j.acquisition_id='discovery:'||j.id AND EXISTS (
-        SELECT 1 FROM lifecycle_contributions d WHERE d.job_id=j.id AND d.acquisition_id=?))
+        SELECT 1 FROM lifecycle_contributions d WHERE d.job_id=j.id AND d.release_id=?))
       ORDER BY j.id DESC`, [releaseId,"book:"+releaseId]);
   }
   private boundAcquisition(job:JobRow) {
     const row = this.db.query<{id:string},[number,string,number|null,number|null]>(`
       SELECT acquisition_id AS id FROM jobs WHERE id=? AND type=? AND book_id IS ? AND release_id IS ?
         AND acquisition_id IS NOT NULL`).get(job.id,job.type,job.book_id,job.release_id);
-    if (!row || (job.release_id !== null && row.id !== "book:"+job.release_id))
+    if (!row || (job.release_id !== null && row.id !== sourceOrigin(this.db,"book:"+job.release_id).acquisition_id))
       throw new Error("Missing acquisition authorization for job");
     return row.id;
   }
@@ -327,7 +328,7 @@ export class JobStore {
         !this.acquisitionParts.source(job,releaseId)) throw new Error("Invalid book source");
     const authority = this.jobAuthority(job);
     if (authority === "unknown") throw new Error("Missing acquisition authorization");
-    new AttemptStore(this.db).authorize("book:"+releaseId,authority === "request" ? "request" : "independent");
+    new SourceStore(this.db).authorize("book:"+releaseId,authority === "request" ? "request" : "independent");
   }
 
   // A release can be reopened by a different selection. Its transfer authority
@@ -354,13 +355,12 @@ export class JobStore {
     const parts = attachedSources(this.selectionState(jobId),bookId);
     if (!parts.length) return false;
     const item = media+":"+bookId;
-    const attempts = new AttemptStore(this.db);
     const receipt = this.db.query("SELECT 1 FROM lifecycle_events WHERE item_id=? AND event='manual-join' AND reference=?");
     return parts.every(({release,part,hash,registration},position) => {
       const current = this.manualSource(job,release);
       if (!current || current.row.media_type !== media || current.row.registration_id !== registration ||
           current.source.part !== part || current.source.infoHash !== hash || !receipt.get(item,current.reference)) return false;
-      const authority = attempts.authority("book:"+release);
+      const authority = sourceOrigin(this.db,"book:"+release).authority;
       if (authority !== "both" && authority !== "independent") return false;
       if (current.source.sequenceInManifestation !== position) return false;
       const choice = this.acquisitionParts.get("book:"+current.source.manifestationId);

@@ -1,3 +1,4 @@
+import { sourceOrigin, SourceStore } from "@podible/lifecycle/contributions";
 import { AttemptStore, reservationManifest } from "@podible/lifecycle/store";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
@@ -113,9 +114,11 @@ function cancelSources(db:Database, writer:number, at:string) {
     if (!row.current || !["snatched","downloading","downloaded"].includes(row.release_status)) continue;
     const id = "book:"+row.release_id;
     if (db.query("SELECT 1 FROM assets WHERE source_release_id=?").get(row.release_id)) continue;
-    if (!row.registration_id || attempts.authority(id) === "unknown")
+    const source = sourceOrigin(db,id);
+    if (!row.registration_id || source.authority === "unknown")
       throw new Error("Missing book transfer authorization");
-    attempts.finish(id,at,"cancelled");
+    new SourceStore(db).progress(id,"cancelled",null,at);
+    if (source.acquisition_id === id) attempts.finish(id,at,"cancelled");
   }
 }
 
@@ -160,7 +163,7 @@ export function retryReservation(db: Database, job: JobRow, choices:AcquisitionP
   if (!attempt || attempt.stage === "settle-add") return;
   if (job.type === bookJobs.acquire) attempt.state_json = bookSelection(attempt.stage,attempt.state_json);
   const store = new AttemptStore(db);
-  const search = attempt.reason === "discovery" || attempt.reason === "specific-discovery";
+  const search = job.type === bookJobs.acquire;
   // Failed jobs resume their checkpoint. Cancelled jobs start a new generation.
   const itemIds:string[] = search && !attempt.state_json
     ? reservation({...job,book_id:job.book_id!}).itemIds : JSON.parse(attempt.items);
@@ -169,7 +172,7 @@ export function retryReservation(db: Database, job: JobRow, choices:AcquisitionP
       (row.attempt === attempt.id || (!attempt.specific && !row.specific))))
     throw new Error("Another job already owns this item");
   if (!search) {
-    if (attempt.phase === "failed" && attempt.status === "finished") store.reopen(attempt.id,at);
+    if (job.release_id && attempt.id === "book:"+job.release_id && attempt.phase === "failed" && attempt.status === "finished") store.reopen(attempt.id,at);
     return;
   }
   if (attempt.status !== "open") store.reopen(attempt.id,at);
@@ -182,6 +185,8 @@ export function retryReservation(db: Database, job: JobRow, choices:AcquisitionP
           (row.release_status === "cancelled" && job.status !== "cancelled"))
         throw new Error("Book inspection source changed");
       const id = "book:"+part.release;
+      if (row.release_status === "cancelled") new SourceStore(db).progress(id,"snatched",null,at);
+      if (sourceOrigin(db,id).acquisition_id !== id) continue;
       if (row.release_status === "cancelled") store.reopen(id,at);
       if (row.release_status === "failed" && db.query(
         "SELECT 1 FROM lifecycle_acquisitions WHERE id=? AND status='finished' AND phase='failed'").get(id))

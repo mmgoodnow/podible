@@ -1,4 +1,4 @@
-import { contributionSchema } from "./contributions";
+import { contributionSchema, sourceSchema, sourceGuards } from "./contributions";
 import { rankingsSchema, migrateRankingStore } from "./rankings";
 import { recoveriesSchema, migrateRecoveryStore } from "./recoveries";
 import { selectionsSchema, migrateSelectionStore } from "./selections";
@@ -363,5 +363,5 @@ function installVersions(db: Database) {
   installVersionOrigins(db);
   installTransferFiles(db);
   installParts(db);
-  db.exec(contributionSchema);
+  db.exec(sourceSchema + contributionSchema + sourceGuards);
 }

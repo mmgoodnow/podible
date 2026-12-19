@@ -1,3 +1,4 @@
+import { sourceOrigin, SourceStore } from "./contributions";
 import type { Database } from "bun:sqlite";
 import { decisionEvents, decisionOwner } from "./schema";
 
@@ -112,22 +113,14 @@ export class AttemptStore {
     return row.authority;
   }
 
-  authorize(id:string, authority:"request"|"independent") {
-    if (!this.db.inTransaction) throw new Error("Expected authorization transaction");
-    // Joining an existing manual choice cannot revoke its independent grant.
-    const prior = this.authority(id);
-    if (prior !== authority && prior !== "both")
-      this.db.run("UPDATE lifecycle_acquisitions SET authority=? WHERE id=?", [prior === "unknown" ? authority : "both",id]);
-  }
-
   joinTransfer(owner:string, source:string, item:string, reference:string, at:string) {
     if (!this.db.inTransaction) throw new Error("Expected transfer authorization transaction");
     const result = this.db.run(`INSERT INTO lifecycle_events(item_id,event,reference,occurred_at)
       SELECT i.item_id,'manual-join',?,? FROM lifecycle_acquisition_items i
       JOIN lifecycle_acquisition_items s ON s.item_id=i.item_id AND s.acquisition_id=?
-      WHERE i.acquisition_id=? AND i.reserved=1 AND i.item_id=?`,[reference,at,source,owner,item]);
+      WHERE i.acquisition_id=? AND i.reserved=1 AND i.item_id=?`,[reference,at,sourceOrigin(this.db,source).acquisition_id,owner,item]);
     if (result.changes !== 1) throw new Error("Invalid download authorization");
-    this.authorize(source,"independent");
+    new SourceStore(this.db).authorize(source,"independent");
   }
 
   // A batch has one decision, visible in each participating item's history.
@@ -198,7 +191,7 @@ export class AttemptStore {
       WHERE r.id=?1
         AND NOT EXISTS (
           SELECT 1 FROM lifecycle_contributions c JOIN jobs writer ON writer.id=c.job_id
-          WHERE c.acquisition_id=a.id AND c.purpose<>'history' AND writer.acquisition_id<>a.id
+          WHERE c.acquisition_id=a.id AND c.release_id=a.id AND c.purpose<>'history' AND writer.acquisition_id<>a.id
         )`).all(request).map(row => this.reservation(row.id));
   }
 

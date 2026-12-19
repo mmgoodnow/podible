@@ -148,6 +148,8 @@ async function checkMixedLibrary() {
   await $`PHASE=create BACKUP=${blocked} FIXTURE=${live} bun -e ${oldWorker}`.cwd(video);
   {
     using db = openDatabase(blocked);
+    assert.deepEqual(db.query(`SELECT c.id FROM lifecycle_contributions c LEFT JOIN lifecycle_release_sources s
+      USING(acquisition_id,release_id) WHERE s.release_id IS NULL OR s.part<>0`).values(),[]);
     assert.deepEqual(db.query("SELECT version_id,item_id,purpose,status FROM lifecycle_publication_reviews").values(),
       [["book:2","ebook:1","upgrade","staged"]]);
     assert.throws(() => new BooksRepo(db), /Unconverted jobs or commands prevent SQLite worker startup/);
@@ -216,7 +218,7 @@ async function checkMixedLibrary() {
       const expected = rows(original,projections.get(table) ?? sql);
       assert.deepEqual(rows(db,destinations.get(table) ?? sql).sort(),expected.sort(),table);
     }
-    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[53]]);
+    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[54]]);
     assert.deepEqual(db.query("SELECT version_id,item_id,purpose,status FROM lifecycle_publication_reviews").values(),
       [["book:2","ebook:1","upgrade","active"]]);
     assert.deepEqual(db.query("SELECT key FROM app_state WHERE key GLOB 'book-quality-upgrade:*' OR key GLOB 'book-quality-repair:*'").all(),[]);

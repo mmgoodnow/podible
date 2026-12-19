@@ -202,6 +202,29 @@ describe("snatch transport", () => {
     } finally { settings.agents.apiKey = key; repo.updateSettings(settings); search.mockRestore(); }
   }
 
+  test("a fresh automatic two-part selection owns both release sources and transfer pairs in one acquisition", async () => {
+    const f = await fixture();
+    try {
+      const {repo,book,db} = f;
+      const reader = repo.identity.upsertUser({provider:"local",providerUserId:"one",username:"one"});
+      repo.catalog.recordRequest(book.id,reader.id);
+      const {results} = await automatic(f,"audio",[1,2].map(i => "https://fixture.invalid/part-"+i+".mp3"));
+      const jobId = results[0]!.jobId;
+      const origin = "discovery:"+jobId;
+      expect(db.query("SELECT id,reason FROM lifecycle_acquisitions").values()).toEqual([[origin,"discovery"]]);
+      expect(new Set(results.map(({release}) => release.id)).size).toBe(2);
+      expect(new Set(results.map(({release}) => release.info_hash)).size).toBe(2);
+      expect(db.query(`SELECT acquisition_id,part,release_id,phase FROM lifecycle_release_sources ORDER BY part`).values())
+        .toEqual(results.map(({release},i) => [origin,i,"book:"+release.id,"snatched"]));
+      expect(db.query(`SELECT p.acquisition_id,p.release_id,t.native_id
+        FROM lifecycle_source_pairs p JOIN lifecycle_transfers t ON t.id=p.transfer_id
+        JOIN lifecycle_acquisition_transfers x USING(acquisition_id,transfer_id)
+        JOIN lifecycle_contributions c USING(acquisition_id,release_id,transfer_id)
+        WHERE c.job_id=? ORDER BY c.part`).values(jobId))
+        .toEqual(results.map(({release}) => [origin,"book:"+release.id,release.info_hash]));
+    } finally { await f.close(); }
+  });
+
   for (const scenario of ["last reader","restart","other reader","independent","hold"] as const)
     test("withdrawal during book inspection: " + scenario, async () => {
       const f = await fixture();
@@ -225,7 +248,7 @@ describe("snatch transport", () => {
           expect(repo.operations.get(repo.getJobExecution(jobId)!.run_id)?.stage).toBe("inspect");
           if (scenario === "independent") repo.authorizeDownload(jobId,release.id);
           if (scenario === "hold")
-            f.db.run("UPDATE lifecycle_acquisitions SET authority='unknown' WHERE id=?",["book:"+release.id]);
+            expect(f.db.run("UPDATE lifecycle_release_sources SET authority='unknown' WHERE release_id=?",["book:"+release.id]).changes).toBe(1);
           expect(repo.catalog.withdrawRequest(book.id,reader.id)).toBe(true);
           client.files = files;
           if (scenario === "restart") throw new Error("Interrupted inspection");
@@ -240,7 +263,7 @@ describe("snatch transport", () => {
           const id = repo.getJobExecution(jobId)!.run_id;
           expect(repo.operations.get(id)).toMatchObject({stage:"inspect",status:"ready"});
           expect(repo.bookReleases.get(release.id)?.status).toBe("snatched");
-          f.db.run("UPDATE lifecycle_acquisitions SET authority='request' WHERE id=?",["book:"+release.id]);
+          expect(f.db.run("UPDATE lifecycle_release_sources SET authority='request' WHERE release_id=?",["book:"+release.id]).changes).toBe(1);
           expect(repo.assets.findAssetByProducer(jobId)).toBeNull();
           repo.catalog.recordRequest(book.id,reader.id);
           f.db.run("UPDATE operations SET due_ms=0 WHERE id=?",[id]);
@@ -446,7 +469,7 @@ describe("snatch transport", () => {
       const tick = operationDispatcher({repo:new BooksRepo(f.db),getSettings:()=>f.settings,bookTorrentClient:client});
       expect(client.resumes).toEqual([a.release.info_hash]);
       if (sibling === "lost") {
-        expect(f.db.run("DELETE FROM lifecycle_acquisition_transfers WHERE acquisition_id=?",["book:"+b.release.id]).changes).toBe(1);
+        expect(f.db.run("DELETE FROM lifecycle_acquisition_transfers WHERE acquisition_id=?",["discovery:"+b.jobId]).changes).toBe(1);
         repo.catalog.withdrawRequest(book.id,reader.id);
         expect(await tick()).toBe(true);
         expect(repo.getJobStatus(a.jobId)).toBe("cancelled");
@@ -625,7 +648,8 @@ describe("snatch transport", () => {
       const writers = [repo.getJob(jobId)!,report(release.id)];
       const parts = repo.acquisitionParts;
       for (const job of writers) expect(parts.destination(job)?.infoHash).toBe(release.info_hash);
-      expect(db.run("DELETE FROM lifecycle_source_pairs WHERE acquisition_id=?",["book:"+release.id]).changes).toBe(1);
+      expect(db.run("DELETE FROM lifecycle_source_pairs WHERE acquisition_id=? AND release_id=?",
+        ["discovery:"+jobId,"book:"+release.id]).changes).toBe(1);
       for (const job of writers) expect(parts.destination(job)).toBeNull();
       expect(()=>report(release.id)).toThrow("writer destination");
       const local = repo.bookReleases.create({
@@ -652,13 +676,15 @@ describe("snatch transport", () => {
         UPDATE lifecycle_installation SET revision=48;
         CREATE TRIGGER interrupt BEFORE UPDATE ON lifecycle_installation BEGIN SELECT RAISE(ABORT,'interrupted upgrade'); END;`);
       expect(()=>initializeApplication(db)).toThrow("interrupted upgrade");
-      expect(db.query("SELECT acquisition_id FROM lifecycle_acquisition_transfers").values()).toEqual([["book:" + release.id]]);
+      expect(db.query("SELECT acquisition_id FROM lifecycle_acquisition_transfers").values()).toEqual([["discovery:" + jobId]]);
       const reviews = () => db.query("SELECT name FROM sqlite_schema WHERE name='lifecycle_publication_reviews'").values();
       expect(reviews()).toEqual([]);
       expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[48]]);
       db.exec("DROP TRIGGER interrupt");
       initializeApplication(db);
       expect(JSON.parse(repo.operations.get(run)!.state_json!)).toEqual(pending);
+      expect(db.query("SELECT acquisition_id,release_id,part FROM lifecycle_release_sources").values())
+        .toEqual([["discovery:"+jobId,"book:"+release.id,0]]);
       expect(repo.bookTorrents.get(release.info_hash)).toEqual(before);
       expect(repo.getJobStatus(jobId)).toBe("queued");
       expect(reviews()).toEqual([["lifecycle_publication_reviews"]]);

@@ -145,6 +145,8 @@ Check the ledger against the diff and the independent review.
 | Family package running a media probe; synthetic-only descriptor storage | Host runs the probe. The fourth family uses the shared cache even after a lost add reply | `920d7033` |
 | Direct activation of a movie without staging; separate book, movie and episode restoration decisions | Shared promotion requires a staged version. When a request returns during removal, restore only complete, unoccupied items. | `0091604d` |
 | Offline pre-38 converter, legacy SQL bootstrap and 13 duplicate conversion fixtures | Run the archived revision 38 build on isolated storage, reopen via current startup, and rehearse restoration under the same archived build | `8a9b0edf` |
+| Separate recovery for an interrupted client add | One registration stage records an uncertain add before proceeding. | `6ed9b217` |
+| Family-specific withdrawal decisions | One policy decides which acquisitions to stop and which to keep for other requests. | `db354d0b` |
 
 At `8a9b0edf`, the unchanged matrix passed 214 checks covering 51
 requirements and 22 architectural checks. The deletion mostly affected
@@ -258,7 +260,7 @@ implementation, or that any particular build is running on Cyprus.
 
 ## Production evidence required after rollout
 
-The isolated revision 38 to 53 rehearsal compared both directions of
+The isolated revision 38 to 54 rehearsal compared both directions of
 job-to-asset history and active destination grants, verified test markers,
 started the candidate dispatcher and reopened the untouched backup on
 revision 38. The upgrade fixture retries a failed two-format request with

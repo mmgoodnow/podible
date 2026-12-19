@@ -115,10 +115,10 @@ test.each(["intact","missing"])("requested audio verifies the first file when th
     if (state === "intact") {
       await f.published("dramatized",request.jobId!);
       expect((await f.playback()).audioOptions).toHaveLength(1);
-      expect(f.db.query(`SELECT p.publisher_id,v.acquisition_id IS NULL,count(DISTINCT s.acquisition_id)
+      expect(f.db.query(`SELECT p.publisher_id,v.acquisition_id=p.publisher_id,count(DISTINCT s.part)
         FROM lifecycle_publications p JOIN lifecycle_versions v ON v.id=p.version_id
         JOIN lifecycle_file_sources s ON s.version_id=p.version_id AND s.item_id=p.item_id
-        WHERE p.status='active' GROUP BY p.item_id`).values()).toEqual([
+        WHERE p.status='active' AND s.acquisition_id=v.acquisition_id GROUP BY p.item_id`).values()).toEqual([
           ["discovery:"+request.jobId,1,2], ["discovery:"+request.jobId,1,2],
         ]);
     } else {

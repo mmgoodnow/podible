@@ -8,11 +8,17 @@ const bookCustody = `(SELECT t.registration_id AS torrent_id,c.transfer_id,t.nat
   CAST(substr(c.work_id,6) AS INTEGER) book_id,c.created_at FROM lifecycle_transfer_custody c
   JOIN lifecycle_transfers t ON t.id=c.transfer_id
   WHERE c.work_id GLOB 'book:*' AND t.registration_id IS NOT NULL)`;
-export const bookEdges = `(SELECT b.torrent_id,b.book_id,o.id AS release_id,b.created_at
-  FROM ${bookCustody} b
-  LEFT JOIN lifecycle_acquisition_transfers x
-    ON x.transfer_id=b.transfer_id AND x.acquisition_id GLOB 'book:*'
-  LEFT JOIN book_offers o ON 'book:' || o.id=x.acquisition_id)`;
+// Keep an unmatched row for every unknown consumer, including one with
+// only an offer alias. An acquisition's other transfers are not evidence.
+const bookConsumers = `(SELECT x.transfer_id,o.id AS release_id,o.book_id,o.info_hash
+  FROM lifecycle_acquisition_transfers x
+  LEFT JOIN lifecycle_source_pairs p ON p.acquisition_id=x.acquisition_id
+    AND p.transfer_id=x.transfer_id AND p.release_id NOT GLOB 'offer:*'
+  LEFT JOIN lifecycle_release_sources s ON s.release_id=p.release_id AND s.acquisition_id=p.acquisition_id
+  LEFT JOIN book_offers o ON 'book:' || o.id=s.release_id)`;
+export const bookEdges = `(SELECT b.torrent_id,b.book_id,c.release_id,b.created_at
+  FROM ${bookCustody} b LEFT JOIN ${bookConsumers} c ON c.transfer_id=b.transfer_id
+    AND c.book_id=b.book_id AND c.info_hash=b.native_id)`;
 
 // Collectors must count one registration even when it supplies several items.
 // Stable ordering makes a consumer change invalidate the saved observation.
@@ -20,15 +26,10 @@ export function bookRegistrationSql() {
   // An unrecognized acquisition cannot be treated as an orphan. Require
   // the catalog owner and hash, not just a familiar acquisition ID prefix.
   return `(SELECT b.torrent_id,b.book_id,b.created_at, NOT EXISTS (
-      SELECT 1 FROM lifecycle_acquisition_transfers a
-      WHERE a.transfer_id=b.transfer_id AND NOT EXISTS (
-        SELECT 1 FROM book_offers o JOIN lifecycle_source_pairs p ON p.release_id='book:' || o.id
-        WHERE o.book_id=b.book_id AND o.info_hash=b.native_id AND p.release_id=a.acquisition_id
-          AND p.acquisition_id=a.acquisition_id AND p.transfer_id=a.transfer_id
-      )
-    ) AS consumers_complete, (SELECT json_group_array(o.id ORDER BY o.id)
-    FROM lifecycle_acquisition_transfers x JOIN book_offers o ON 'book:' || o.id=x.acquisition_id
-    WHERE x.transfer_id=b.transfer_id AND x.acquisition_id GLOB 'book:*') AS release_ids
+      SELECT 1 FROM ${bookConsumers} c WHERE c.transfer_id=b.transfer_id
+        AND (c.release_id IS NULL OR c.book_id IS NOT b.book_id OR c.info_hash IS NOT b.native_id)
+    ) AS consumers_complete, (SELECT json_group_array(c.release_id ORDER BY c.release_id)
+    FROM ${bookConsumers} c WHERE c.transfer_id=b.transfer_id AND c.release_id IS NOT NULL) AS release_ids
     FROM ${bookCustody} b)`;
 }
 

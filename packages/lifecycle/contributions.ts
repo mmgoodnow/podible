@@ -14,6 +14,7 @@ export const contributionSchema = `CREATE TABLE lifecycle_contributions(
   purpose TEXT NOT NULL CHECK(purpose IN ('allocate','report','selection','specific','repair','history')),
   requested_by INTEGER REFERENCES jobs(id) ON DELETE CASCADE,
   review_first INTEGER NOT NULL CHECK(review_first IN (0,1)),
+  release_id TEXT NOT NULL REFERENCES lifecycle_release_sources(release_id),
   CHECK((version_id IS NULL)=(position IS NULL)),
   CHECK((version_id IS NULL)=(purpose IN ('allocate','report','history'))),
   CHECK((requested_by IS NOT NULL)=(purpose IN ('specific','repair'))),
@@ -26,24 +27,93 @@ CREATE TRIGGER retire_contribution BEFORE DELETE ON lifecycle_transfers BEGIN
     position=NULL,requested_by=NULL,review_first=0 WHERE transfer_id=OLD.id;
 END;`;
 
+// A release is an input of an acquisition, not another attempt. The part
+// number belongs to its original acquisition, even when a new writer reuses it.
+export const sourceSchema = `
+CREATE TABLE lifecycle_release_sources(
+  release_id TEXT PRIMARY KEY, acquisition_id TEXT NOT NULL,
+  part INTEGER NOT NULL CHECK(part>=0),
+  reason TEXT NOT NULL, phase TEXT NOT NULL, error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  authority TEXT NOT NULL DEFAULT 'unknown' CHECK(authority IN ('unknown','request','independent','both')),
+  UNIQUE(acquisition_id,part),
+  FOREIGN KEY(acquisition_id,release_id) REFERENCES lifecycle_acquisition_releases ON DELETE CASCADE
+) STRICT;
+`;
+export const sourceGuards = `
+CREATE INDEX lifecycle_source_writers ON lifecycle_contributions(release_id,job_id);
+CREATE TRIGGER require_contribution_source BEFORE INSERT ON lifecycle_contributions
+WHEN NOT EXISTS (SELECT 1 FROM lifecycle_release_sources WHERE release_id=NEW.release_id AND acquisition_id=NEW.acquisition_id)
+BEGIN SELECT RAISE(ABORT,'Unknown contribution source'); END;`;
+
+export function migrateReleaseSources(db:Database) {
+  if (!db.inTransaction) throw Error("Source migration requires a transaction");
+  if (db.query("SELECT 1 FROM sqlite_schema WHERE name='lifecycle_release_sources'").get()) return;
+  db.exec(sourceSchema);
+  db.exec(`INSERT INTO lifecycle_release_sources
+    SELECT x.release_id,a.id,0,a.reason,CASE WHEN a.status='cancelled' THEN 'cancelled' ELSE a.phase END,
+      a.error,a.created_at,a.updated_at,a.authority
+    FROM lifecycle_acquisition_releases x JOIN lifecycle_acquisitions a ON a.id=x.acquisition_id
+    WHERE x.release_id=a.id;
+    `);
+  if (db.query("SELECT 1 FROM sqlite_schema WHERE name='lifecycle_contributions'").get()) {
+    db.exec(`ALTER TABLE lifecycle_contributions ADD COLUMN release_id TEXT REFERENCES lifecycle_release_sources(release_id);
+      UPDATE lifecycle_contributions SET release_id=acquisition_id;` + sourceGuards);
+  }
+}
+
+export function sourceOrigin(db:Database, release:string) {
+  const row = db.query<{acquisition_id:string;part:number;authority:string},[string]>(
+    "SELECT acquisition_id,part,authority FROM lifecycle_release_sources WHERE release_id=?").get(release);
+  if (!row) throw Error("Missing release origin");
+  return row;
+}
+
 export function migrateContributions(db:Database, producers:readonly number[]) {
   if (!db.inTransaction) throw Error("Contribution migration must be atomic");
   db.exec(`DROP INDEX lifecycle_destination_versions;
-    ${contributionSchema}
-    INSERT INTO lifecycle_contributions(job_id,acquisition_id,version_id,position,transfer_id,purpose,requested_by,review_first)
-      SELECT job_id,acquisition_id,version_id,position,transfer_id,purpose,requested_by,review_first
+    ${contributionSchema + sourceGuards}
+    INSERT INTO lifecycle_contributions(job_id,acquisition_id,release_id,version_id,position,transfer_id,purpose,requested_by,review_first)
+      SELECT job_id,acquisition_id,acquisition_id,version_id,position,transfer_id,purpose,requested_by,review_first
       FROM lifecycle_writer_destinations;
     DROP TABLE lifecycle_writer_destinations;`);
-  db.run(`INSERT INTO lifecycle_contributions(job_id,acquisition_id,purpose,review_first)
-    SELECT j.id,j.acquisition_id,'history',0 FROM jobs j JOIN json_each(?) p ON p.value=j.id
+  db.run(`INSERT INTO lifecycle_contributions(job_id,acquisition_id,release_id,purpose,review_first)
+    SELECT j.id,j.acquisition_id,j.acquisition_id,'history',0 FROM jobs j JOIN json_each(?) p ON p.value=j.id
     WHERE NOT EXISTS (SELECT 1 FROM lifecycle_contributions c WHERE c.job_id=j.id)`,[JSON.stringify(producers)]);
+}
+
+export class SourceStore {
+  constructor(private db:Database) {}
+
+  add(acquisition:string,release:string,reason:string,phase:string,at:string) {
+    if (!this.db.inTransaction) throw Error("Source requires acquisition transaction");
+    this.db.run(`INSERT INTO lifecycle_release_sources(release_id,acquisition_id,part,reason,phase,created_at,updated_at)
+      SELECT ?1,?2,coalesce(max(part)+1,0),?3,?4,?5,?5 FROM lifecycle_release_sources WHERE acquisition_id=?2`,
+      [release,acquisition,reason,phase,at]);
+  }
+
+  progress(release:string,phase:string,error:string|null,at:string) {
+    if (!this.db.inTransaction || !this.db.run(`UPDATE lifecycle_release_sources SET phase=?,error=?,updated_at=?
+      WHERE release_id=? AND (phase<>'cancelled' OR ?='snatched')`,[phase,error,at,release,phase]).changes)
+      throw Error("Missing or cancelled release");
+  }
+
+  authorize(release:string, authority:"request"|"independent") {
+    if (!this.db.inTransaction || !this.db.run(`UPDATE lifecycle_release_sources SET
+      authority=CASE WHEN authority IN ('unknown',?1) THEN ?1 ELSE 'both' END WHERE release_id=?2`,
+      [authority,release]).changes) throw Error("Missing release authorization");
+  }
 }
 
 // Start from membership, not the proof: a missing proof must not make
 // a transfer-backed job look like an independent local import.
-export const writerSource = (source:'?2'|'d.acquisition_id') => `LEFT JOIN lifecycle_acquisition_transfers x ON x.acquisition_id=${source}
+export const writerSource = (source:string, release:string) => `LEFT JOIN lifecycle_acquisition_transfers x
+    ON x.acquisition_id=${source} AND (NOT EXISTS (
+      SELECT 1 FROM lifecycle_source_pairs proof WHERE proof.acquisition_id=x.acquisition_id AND proof.release_id=${release})
+      OR EXISTS (
+      SELECT 1 FROM lifecycle_source_pairs pair WHERE pair.acquisition_id=x.acquisition_id
+        AND pair.release_id=${release} AND pair.transfer_id=x.transfer_id))
   LEFT JOIN lifecycle_source_pairs p ON p.acquisition_id=x.acquisition_id
-    AND p.transfer_id=x.transfer_id AND p.release_id=x.acquisition_id
+    AND p.transfer_id=x.transfer_id AND p.release_id=${release}
   LEFT JOIN lifecycle_transfers t ON t.id=p.transfer_id`;
 
 // A shared registration keeps its first offer. A later consumer may have
@@ -54,17 +124,17 @@ export const contributionOffer = `coalesce((SELECT substr(alias.release_id,7)
   (SELECT offer_key FROM lifecycle_transfers WHERE id=d.transfer_id))`;
 
 export function grantDestination(db:Database, grant:{
-  writer:number; part:number; acquisition:string; item:string; version:string|null; native:string; position:number|null;
+  writer:number; part:number; acquisition:string; release:string; item:string; version:string|null; native:string; position:number|null;
   purpose:"allocate"|"report"|"selection"|"specific"|"repair"; request:number|null; review:boolean;
 }) {
   if (!db.inTransaction) throw new Error("Writer destination requires a transaction");
   return db.run(`INSERT INTO lifecycle_contributions
-    (job_id,acquisition_id,version_id,position,transfer_id,purpose,requested_by,review_first,part)
-    SELECT j.id,?2,?4,?6,t.id,?7,?8,?9,?10 FROM jobs j
+    (job_id,acquisition_id,version_id,position,transfer_id,purpose,requested_by,review_first,part,release_id)
+    SELECT j.id,?2,?4,?6,t.id,?7,?8,?9,?10,?11 FROM jobs j
     JOIN lifecycle_acquisition_items i ON i.acquisition_id=?2 AND i.item_id=?3
-    ${writerSource("?2")} AND t.native_id=?5
+    ${writerSource("?2","?11")} AND t.native_id=?5
     WHERE j.id=?1 AND x.transfer_id IS t.id
-      AND (j.acquisition_id=?2 OR EXISTS (
+      AND ((j.acquisition_id=?2 AND j.release_id IS NOT NULL) OR EXISTS (
         SELECT 1 FROM lifecycle_acquisition_items owner
         JOIN lifecycle_acquisitions a ON a.id=owner.acquisition_id
         WHERE owner.acquisition_id=j.acquisition_id AND owner.item_id=i.item_id
@@ -75,5 +145,5 @@ export function grantDestination(db:Database, grant:{
       AND (?4 IS NULL OR (t.id IS NOT NULL AND EXISTS (
         SELECT 1 FROM lifecycle_version_items v WHERE v.version_id=?4 AND v.item_id=i.item_id)))`,
     [grant.writer,grant.acquisition,grant.item,grant.version,grant.native,grant.position,grant.purpose,
-      grant.request,Number(grant.review),grant.part]).changes === 1;
+      grant.request,Number(grant.review),grant.part,grant.release]).changes === 1;
 }

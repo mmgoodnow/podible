@@ -76,12 +76,14 @@ export abstract class ChoiceStore extends Coordination {
   // Resolve independently of the slot being checked. An already imported
   // release may have a producer but no longer have a running job.
   transferReceipt(release:string, nativeId:string) {
-    const rows = this.db.query<{transfer:string;nativeId:string},[string]>(`SELECT t.id AS transfer,t.native_id AS nativeId
-      FROM lifecycle_source_pairs r JOIN lifecycle_transfers t ON t.id=r.transfer_id
+    const rows = this.db.query<{release:string;transfer:string;nativeId:string},[string]>(`
+      SELECT r.release_id AS release,t.id AS transfer,t.native_id AS nativeId
+      FROM lifecycle_release_sources r JOIN lifecycle_source_pairs p USING(acquisition_id,release_id)
+      JOIN lifecycle_transfers t ON t.id=p.transfer_id
       WHERE r.release_id=? LIMIT 2`).all(release);
     if (rows.length !== 1 || rows[0]!.nativeId !== nativeId)
       throw new Error("Expected one matching transfer for a part");
-    return {release,transfer:rows[0]!.transfer};
+    return {release:rows[0]!.release,transfer:rows[0]!.transfer};
   }
 
   bind(binding:Binding) {
@@ -96,10 +98,11 @@ export abstract class ChoiceStore extends Coordination {
         AND EXISTS (SELECT 1 FROM lifecycle_choices WHERE id=?4 AND owner_job_id=?1)
         AND (EXISTS (
           SELECT 1 FROM jobs j JOIN lifecycle_source_pairs s USING(acquisition_id)
-          WHERE j.id=?1 AND s.release_id=?2 AND s.transfer_id=?3)
+          WHERE j.id=?1 AND j.type IN ('item_lifecycle','torrent_reuse') AND s.release_id=?2 AND s.transfer_id=?3)
         OR EXISTS (
           SELECT 1 FROM lifecycle_contributions d JOIN lifecycle_choices c ON c.version_id=d.version_id
-          JOIN lifecycle_source_pairs s ON s.acquisition_id=d.acquisition_id AND s.transfer_id=d.transfer_id
+          JOIN lifecycle_release_sources r ON r.acquisition_id=d.acquisition_id AND r.release_id=d.release_id
+          JOIN lifecycle_source_pairs s ON s.acquisition_id=d.acquisition_id AND s.transfer_id=d.transfer_id AND s.release_id=d.release_id
           WHERE c.id=?4 AND c.owner_job_id=?1 AND d.job_id=?1 AND d.position=?5
             AND s.release_id=?2 AND s.transfer_id=?3))`,[writer,release,transfer,id,position]).changes)
       throw new Error("Unbound ordered choice writer");

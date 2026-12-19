@@ -475,7 +475,7 @@ async function runSnatch(
 
     const reason = runtime.bookRepair ? "recovery" : runtime.bookUpgrade ? "upgrade" : "initial";
     const release = existing ? repo.bookReleases.setStatus(existing.id, "snatched") : repo.bookReleases.create({
-      reason,
+      reason, writer:jobId,
       bookId: request.bookId,
       provider: request.provider,
       providerGuid,

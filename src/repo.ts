@@ -205,7 +205,7 @@ export class BooksRepo extends JobStore {
     const jobs: Record<string, number> = {};
     for (const job of this.jobRows()) jobs[job.status] = (jobs[job.status] ?? 0) + 1;
     const counts = this.db.query<{ status: string; c: number }, []>(`SELECT a.phase AS status,COUNT(*) AS c FROM book_offers o
-         JOIN lifecycle_acquisitions a ON a.id='book:' || o.id GROUP BY a.phase`).all();
+         JOIN lifecycle_release_sources a ON a.release_id='book:' || o.id GROUP BY a.phase`).all();
     const releases = Object.fromEntries(counts.map(row => [row.status, row.c]));
     return { jobs, releases, queueSize: jobs.queued ?? 0 };
   }

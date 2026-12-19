@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { migrateContributions } from "@podible/lifecycle/contributions";
+import { migrateContributions, migrateReleaseSources } from "@podible/lifecycle/contributions";
 import { ChoiceStore } from "@podible/lifecycle/coordination";
 import { installCheckpoints, migrateCheckpoints } from "@podible/lifecycle/schema";
 import type { Database } from "bun:sqlite";
@@ -16,7 +16,7 @@ import { migrateRegistrationJournal } from "@podible/lifecycle/registration";
 import { PublicationReviews, publicationReviewSchema } from "@podible/lifecycle/publication-reviews";
 import { intentSchema, repairSchema } from "../../library/quality-intent";
 
-export const revision = 53;
+export const revision = 54;
 
 function migrateOutputs(db:Database) {
   if (db.query("SELECT 1 FROM sqlite_schema WHERE name='lifecycle_contributions'").get()) return;
@@ -91,10 +91,11 @@ function upgradeInventory(db: Database, prior: number) {
   if (prior < 48 && db.query("SELECT 1 FROM app_state WHERE key GLOB 'book-audio-edition*' LIMIT 1").get())
     throw Error("Legacy performance requests require conversion before upgrade");
   if (prior < 49) migratePublicationReviews(db);
+  migrateReleaseSources(db);
   if (prior < 50) migrateOutputs(db);
   if (prior < 51) ChoiceStore.migrateMultipart(db);
   if (prior >= 45 && prior < 52) InventoryStore.migrateOpaqueRegistrations(db);
-  migrateRegistrationCheckpoints(db);
+  if (prior < 53) migrateRegistrationCheckpoints(db);
   if (db.query("PRAGMA foreign_key_check").get()) throw new Error("Broken inventory reference");
 }
 
@@ -129,7 +130,7 @@ export function requireCurrentInstallation(db: Database) {
   }
   if (versions.length !== 1 || versions[0]?.revision !== revision)
     throw new Error("Unsupported lifecycle installation. Prepare a copy before upgrading.");
-  const required = ["lifecycle_publication_reviews","lifecycle_removals","lifecycle_admissions","lifecycle_test_demands","lifecycle_rankings","lifecycle_recovery_operations","lifecycle_recovery_targets","lifecycle_selected_copies","lifecycle_selections",
+  const required = ["lifecycle_release_sources","lifecycle_publication_reviews","lifecycle_removals","lifecycle_admissions","lifecycle_test_demands","lifecycle_rankings","lifecycle_recovery_operations","lifecycle_recovery_targets","lifecycle_selected_copies","lifecycle_selections",
     "lifecycle_reuse_operations","lifecycle_reuse_pending","lifecycle_reuse_layouts","lifecycle_reuse_plans","lifecycle_reuse_owners","lifecycle_reuse_defects",
     "lifecycle_transfer_custody","lifecycle_evictions","lifecycle_imports","operation_cutover","lifecycle_requests","lifecycle_job_handoffs",
     "lifecycle_choices","lifecycle_choice_parts","lifecycle_contributions","lifecycle_source_pairs"];
