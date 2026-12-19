@@ -22,7 +22,7 @@ import { executeMethod } from "../../src/rpc/framework";
 import { hashSessionToken } from "../../src/auth";
 import { currentEffects } from "../../src/runtime/execution-effects";
 import { queueTvAcquisition, queueTvSeasons } from "../../src/tv/acquisition-input";
-import { album, albumClients, itemIds, tracks, workId } from "../fixtures/album";
+import { album, albumClients, itemIds, offer, tracks, workId } from "../fixtures/album";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 import * as pressure from "../fixtures/pressure";
 import { albumJourney, bookJourney, movieJourney, recoveryOffers, tvJourney } from "../fixtures/journeys";
@@ -64,25 +64,20 @@ for (const { family } of journeys) test(family + ": recover a stalled offer and 
         return ref.nativeId === failed && row.state !== "inactive" ? stall(row) : row;
       };
     }
-    const add = client.ensureAdded.bind(client);
-    client.ensureAdded = async input => {
-      const ref = await add(input);
-      accepted(ref.nativeId);
-      return ref;
-    };
   } else if (disc) {
     const observe = disc.observe.bind(disc);
     disc.observe = async ref => {
       const row = await observe(ref);
       return row && ref.nativeId === failed ? stall(row) : row;
     };
-    const add = disc.register.bind(disc);
-    disc.register = async (selection,intent) => {
-      const ref = await add(selection,intent);
-      accepted(ref.nativeId);
-      return ref;
-    };
   }
+  const target = client ?? disc!.client;
+  const add = target.ensureAdded.bind(target);
+  target.ensureAdded = async input => {
+    const ref = await add(input);
+    accepted(ref.nativeId);
+    return ref;
+  };
   using removal = client ? spyOn(client,"removeRecord") : spyOn(disc!,"removeRecord");
   const video = services.movieServices?.client ?? services.tvServices?.client;
   using pause = video ? spyOn(video,"quiesce") : undefined;
@@ -284,7 +279,7 @@ async function prepareUpgrade(f: Host, family: typeof journeys[number]["family"]
       const request = await executeMethod(itemsRouter.routes.request, ctx, album);
       await finish(services, request.jobId!);
       const upgrade = await executeMethod(itemsRouter.routes.upgrade, ctx, { requestId:request.requestId });
-      return { services, job:upgrade.jobId!, items:itemIds, nativeId:"remaster", root:f.root,
+      return { services, job:upgrade.jobId!, items:itemIds, nativeId:offer("remaster").transfer.nativeId, root:f.root,
         replacement:itemIds.map(() => Buffer.alloc(disc.disc("remaster").sizeBytes,"remaster")) };
     }
     case "movie": {
@@ -407,7 +402,7 @@ for (const { family } of journeys) test(family + ": resume a partial upgrade acr
       return bytes && ref.nativeId === nativeId && row?.complete ? { ...row, ...partial(row) } : row;
     };
   } else throw Error("Missing transfer client");
-  using add = client ? spyOn(client,"ensureAdded") : spyOn(disc!,"register");
+  using add = spyOn(client ?? disc!.client,"ensureAdded");
   using observe = spyOn(observation,"observeTransfers");
   const progress = () => f.db.query<{ started:number; done:number }, [string]>(`
     SELECT json_extract(m.value,'$.saved.progress.startedAt') started,

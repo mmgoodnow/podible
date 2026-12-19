@@ -23,7 +23,7 @@ import { seedControls } from "./transfer-controls";
 import { validateSeedLayout } from "./cross-seed-monitor";
 import type { TorrentClient } from "./torrent-client";
 import { withRegistrationLock } from "./torrent-use";
-import { commitRegistration, observePinnedTransfer, registerTransfer } from "./transfer-manager";
+import { commitRegistration, observePinnedTransfer } from "./transfer-manager";
 import { crossSeedCommandSchema, crossSeedCommandHash, isBookCrossSeedScope, optimisticRegistrationFits,
   type OptimisticRegistration, type CrossSeedCommand, type CrossSeedReceipt, type CrossSeedScope, type CrossSeedOutcome, type CrossSeedOrigin } from "./cross-seed-state";
 import { planContentReuse, reuseDigest, type ReusePlan, type ReuseSourceFile } from "./reuse-plan";
@@ -365,7 +365,7 @@ export async function stepSeed(ctx: WorkerContext, job: JobRow, stage: string, s
       await commitRegistration(ctx.repo,{
         identity, operationId, prior:"fresh", assertActive:guard,
         pin:()=>ctx.repo.crossSeed.prepareAdd(operationId,seed),
-        add:()=>registerTransfer(client,{mode:"seed-only",infoHash:metadata.infoHash,metainfo,location}),
+        client,mode:"seed-only",location,metainfo:()=>metainfo,
         bind:()=>bind(seed),
       });
       return true;

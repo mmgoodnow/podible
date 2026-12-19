@@ -112,6 +112,7 @@ Check the ledger against the diff and the independent review.
 | Unprotected item sends | Shared dispatch holds retirement until binding commits. The fourth family still uses a distinct client contract. | `61cf6f4b` (partial) |
 | Duplicate movie and TV transfer repositories | One implementation for attempt reads, client links, interruption rights, event writes and batch lookup. Catalog and promotion rules remain distinct. | `a7acbb77` |
 | Unscoped fourth-family attempts | The same batch scope fences version writes and interrupted attempts across families. | `72f7f34b` |
+| Separate seed-only sends and partial bindings | The same admission holds cover both modes. An interrupted bind rolls back the entire binding and retains the hold until reconciliation. | `4d1fed76` |
 
 At `72f7f34b` the isolated Cyprus rehearsal upgraded revision 38 to 47,
 initialized the dispatcher and restored revision 38. The copy retained 605

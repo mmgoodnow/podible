@@ -1,3 +1,4 @@
+import path from "node:path";
 import { replacementAvailable } from "@podible/engine/choices";
 import { captureReuseFile, captureReuseRoot, reuseCandidate, stageSeedLayout } from "../media/reuse-layout";
 import { planContentReuse } from "../media/reuse-plan";
@@ -173,7 +174,6 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
       async attach(choice: ReleaseChoice) {
         const {parts} = choice;
         const start = plan.part ?? 0;
-        const key = plan.position === 0 ? acquisitionId : acquisitionId + ":" + plan.position;
         const ordered = plan.ordered;
         const {results,assertAssigned} = await submitParts({
           parts, start,
@@ -187,11 +187,13 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
               if (seed.wait > 0) waits.deferRegistration(seed.wait,registration());
             }
             const {clientId,nativeId} = part.transfer;
+            if (services.client.id !== clientId) throw Error("Registration client changed");
             const identity = {clientId,infoHash:nativeId};
             return withRegistrationLock(identity,async () => {
               assertActive();
               repo.registrations.assertWritable(identity);
               const prior = await services.observe(part.transfer);
+              const metainfo = prior || blocked(choice) ? null : seed?.metainfo ?? await services.metainfo(part);
               assertActive();
               checkCurrent();
               assertCurrent();
@@ -217,10 +219,12 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
               await commitRegistration(repo,{
                 bind:confirm,operationId:acquisitionId,
                 identity:part.transfer,assertActive,prior:prior?.transfer ?? null,
-                async add() {
-                  const effect = index ? key + ":part:" + index : key;
-                  return services.register(part,seed
-                    ? {key:effect,mode:"seed-only",files,dataPath:seed.dataPath,metainfo:seed.metainfo} : {key:effect,mode:"download"});
+                client:services.client,mode:seed ? "seed-only" : "download",
+                location:{rootId:"items",relativePath:seed ? path.relative(services.storage.downloadRoot,seed.dataPath)
+                  : `acquisition-${job.id}-${plan.position}-${index}`},
+                metainfo() {
+                  if (!metainfo) throw Error("Missing registration evidence");
+                  return metainfo;
                 },
               });
               return null;

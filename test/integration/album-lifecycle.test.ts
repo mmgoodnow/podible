@@ -11,6 +11,7 @@ import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { convertApplication } from "../fixtures/cutover/application";
 import { createPodibleFetchHandler } from "../../src/http";
 import type { Coverage } from "../../src/media/item-family";
+import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 import { BooksRepo } from "../../src/repo";
 import { mutexDiagnostics } from "../../src/runtime/keyed-mutex";
 import { LostLease } from "../../src/runtime/lease";
@@ -298,7 +299,7 @@ test.each(["fresh","converted"] as const)("only the last withdrawal settles a lo
   await expect(f.app.step(job)).rejects.toThrow("Lost register response");
   const {id,state_json} = f.app.operation(job);
   const before = f.restart();
-  const ref = {clientId:"fixture",infoHash:"original"};
+  const ref = {clientId:"fixture",infoHash:offer("original").transfer.nativeId};
   expect(before.repo.registrations.state(ref).users).toHaveLength(1);
   const sibling = crypto.randomUUID();
   const token = before.repo.transaction(()=>before.repo.registrations.admit(ref,sibling));
@@ -355,13 +356,13 @@ test.each(["manifest","directory"] as const)("a changed seed %s cannot credit a 
   const owner = {requestId:first.requestId};
   await run((await command("first","upgrade",owner)).jobId!);
   const job = (await command("first","reuse",owner)).jobId!;
-  const {metainfo,register} = f.services;
+  const {metainfo,client:{ensureAdded}} = f.services;
   if (change === "manifest") {
     f.services.metainfo = () => metainfo(offer("mirror-b"));
   } else {
-    f.services.register = async (...args) => {
-      const transfer = await register(...args);
-      f.records.get(transfer.id)!.dataPath = f.services.storage.contentRoot;
+    f.services.client.ensureAdded = async (...args) => {
+      const transfer = await ensureAdded(...args);
+      f.records.get(offer("mirror-a").transfer.id)!.dataPath = f.services.storage.contentRoot;
       return transfer;
     };
   }
@@ -377,10 +378,10 @@ test.each(["inactive","replaced"] as const)("a complete but %s seed must not cou
   await run(first.jobId!);
   const owner = {requestId:first.requestId};
   await run((await command("first","upgrade",owner)).jobId!);
-  const {register,controlSeed} = f.services;
+  const {client:{ensureAdded},controlSeed} = f.services;
   const id = offer("mirror-a").transfer.id;
-  f.services.register = async (...args) => {
-    const ref = await register(...args);
+  f.services.client.ensureAdded = async (...args) => {
+    const ref = await ensureAdded(...args);
     f.records.get(id)!.state = "inactive";
     return ref;
   };
@@ -415,9 +416,9 @@ test.each(["before","during","unrelated"])("reuse checks the actual file source,
   await run((await command("first","upgrade",owner)).jobId!);
   const job = (await command("first","reuse",owner)).jobId!;
   if (phase === "during") {
-    const register = f.services.register;
-    f.services.register = async (...args) => {
-      const ref = await register(...args);
+    const { ensureAdded } = f.services.client;
+    f.services.client.ensureAdded = async (...args) => {
+      const ref = await ensureAdded(...args);
       blockRelease(repo,"remaster");
       return ref;
     };
@@ -443,11 +444,11 @@ test("withdrawal fences in-flight reuse and settlement waits for the registratio
   const job = (await command("first","reuse",owner)).jobId!;
   const entered = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
-  const register = f.services.register;
-  f.services.register = async (...args) => {
+  const { ensureAdded } = f.services.client;
+  f.services.client.ensureAdded = async (...args) => {
     entered.resolve();
     await release.promise;
-    return register(...args);
+    return ensureAdded(...args);
   };
   const pending = step(job);
   await entered.promise;
@@ -478,7 +479,7 @@ test.each(["fresh","converted"] as const)("a completion signal racing an album r
     const record = await observe(transfer);
     if (!record || delivered) return record;
     expect(f.app.repo.operations.signalTransfers("torrent:other")).toBe(0);
-    expect(f.app.repo.operations.signalTransfers("torrent:original")).toBe(1);
+    expect(f.app.repo.operations.signalTransfers("torrent:"+offer("original").transfer.nativeId)).toBe(1);
     delivered = true;
     return {...record,complete:false};
   };
@@ -494,7 +495,8 @@ test.each(["fresh","converted"] as const)("a completion signal racing an album r
   expect(f.published.size).toBe(1);
 });
 
-function blockRelease(repo: BooksRepo, nativeId = "original") {
+function blockRelease(repo: BooksRepo, name = "original") {
+  const { nativeId } = offer(name).transfer;
   repo.setJsonState("release-health:torrent:1", {
     version:1,status:"confirmed-nuked",
     source:{id:1,clientId:"fixture",nativeId,offerKey:""},
@@ -514,15 +516,16 @@ async function startMultipart(f: ReturnType<typeof fixture>, second: "lost" | "w
     expect(files.map(file => file.id).sort()).toEqual(parts.map(name => f.disc(name).id));
     return tracks.map((track, i) => ({ itemId: track.id, fileIds: [f.disc(parts[i]!).id] }));
   };
-  const register = f.services.register;
+  const { ensureAdded } = f.services.client;
   const keys = new Set<string>();
-  f.services.register = async (choice, intent) => {
-    expect(keys.has(intent.key)).toBe(false);
-    keys.add(intent.key);
-    const isSecond = choice.transfer.nativeId === "part-2";
+  f.services.client.ensureAdded = async input => {
+    const hash = infoHashFromTorrentBytes(input.metainfo);
+    expect(keys.has(hash)).toBe(false);
+    keys.add(hash);
+    const isSecond = hash === offer("part-2").transfer.nativeId;
     f.state.interrupt = isSecond && second === "lost";
-    const ref = await register(choice, intent);
-    if (isSecond) Object.assign(f.records.get(choice.transfer.id)!,{complete:false,state:"downloading"});
+    const ref = await ensureAdded(input);
+    if (isSecond) Object.assign(f.records.get(offer("part-2").transfer.id)!,{complete:false,state:"downloading"});
     return ref;
   };
   const first = await f.app.command("first");
@@ -534,7 +537,7 @@ async function startMultipart(f: ReturnType<typeof fixture>, second: "lost" | "w
     await f.app.step(job);
     const op = f.app.operation(job);
     expect(op).toMatchObject({ stage: "observe-transfer", status: "waiting" });
-    expect(JSON.parse(op.state_json!).members.map((m:{nativeId:string}) => m.nativeId)).toEqual(parts);
+    expect(JSON.parse(op.state_json!).members.map((m:{nativeId:string}) => m.nativeId)).toEqual(parts.map(name => offer(name).transfer.nativeId));
   }
   expect(f.registrations).toEqual(parts);
   expect(f.records.has("transfer:part-2")).toBe(true);
@@ -551,7 +554,7 @@ test("every part can wake the same writer during its first read, with no second 
   let reads = 0;
   f.services.observeGroup = async transfers => {
     reads++;
-    for (const id of parts) expect(f.app.repo.operations.signalTransfers("torrent:"+id)).toBe(1);
+    for (const id of parts) expect(f.app.repo.operations.signalTransfers("torrent:"+offer(id).transfer.nativeId)).toBe(1);
     return read(transfers);
   };
   const {job} = await startMultipart(f,"waiting");
@@ -585,8 +588,8 @@ test("progress on a sibling cannot hide a stalled part; restart and outage prese
   app = f.restart();
   await advance(29);
   expect(JSON.parse(app.operation(job).state_json!).members).toMatchObject([
-    {nativeId:"part-1",saved:{progress:{lastBytes:29,progressedAt:start+29*60_000}}},
-    {nativeId:"part-2",saved:{progress:{lastBytes:0,progressedAt:start+20*60_000}}},
+    {nativeId:offer("part-1").transfer.nativeId,saved:{progress:{lastBytes:29,progressedAt:start+29*60_000}}},
+    {nativeId:offer("part-2").transfer.nativeId,saved:{progress:{lastBytes:0,progressedAt:start+20*60_000}}},
   ]);
   expect(f.registrations).toEqual(parts);
   await advance(30);
@@ -791,11 +794,11 @@ test("a writer replaced during observation cannot authorize the next multipart a
   const app = f.restart();
   let writes = 0;
   f.services.observe = async transfer => {
-    expect(transfer.nativeId).toBe("part-2");
+    expect(transfer.nativeId).toBe(offer("part-2").transfer.nativeId);
     expect(app.db.run("UPDATE lifecycle_choice_parts SET role='replaced' WHERE position=0").changes).toBe(1);
     return null;
   };
-  f.services.register = async () => { writes++; throw new Error("Unexpected registration"); };
+  f.services.client.ensureAdded = async () => { writes++; throw new Error("Unexpected registration"); };
   await expect(app.step(job)).rejects.toThrow("Ordered choice changed");
   expect(writes).toBe(0);
   expect(f.published.size).toBe(0);
@@ -842,7 +845,7 @@ test.each(parts)("multipart album requires one snapshot with ownership of %s", a
   f.services.observe = async () => { throw new Error("Cannot assemble a group from sequential reads"); };
   const snapshot = f.services.observeGroup;
   f.services.observeGroup = async transfers => {
-    expect(transfers.map(t => t.nativeId)).toEqual(parts);
+    expect(transfers.map(t => t.nativeId)).toEqual(parts.map(name => offer(name).transfer.nativeId));
     const key = offer(name).transfer.id;
     f.records.set(key, {...f.records.get(key)!,owned:false,files:[]});
     return snapshot(transfers);
@@ -1108,10 +1111,10 @@ test("withdrawal before selection or while waiting for progress cancels without 
   await command("first","withdraw",{requestId:first.requestId});
   expect(operation(first.jobId!).status).toBe("cancelled");
   const next = await command("second");
-  const register = f.services.register;
-  f.services.register = async (choice,intent) => {
-    const ref = await register(choice,intent);
-    f.records.get(choice.transfer.id)!.complete = false;
+  const { ensureAdded } = f.services.client;
+  f.services.client.ensureAdded = async input => {
+    const ref = await ensureAdded(input);
+    f.records.get(offer("original").transfer.id)!.complete = false;
     return ref;
   };
   await step(next.jobId!);
@@ -1193,10 +1196,10 @@ test.each(["fresh","converted"] as const)("an upgrade resumes its ranked choices
   const [original] = f.published.keys();
   const family = f.services.families[0]!;
   const keys: string[] = [];
-  const register = f.services.register;
-  f.services.register = async (choice, intent) => {
-    keys.push(intent.key);
-    return register(choice,intent);
+  const { ensureAdded } = f.services.client;
+  f.services.client.ensureAdded = async input => {
+    keys.push(infoHashFromTorrentBytes(input.metainfo));
+    return ensureAdded(input);
   };
   f.services.discover = async () => ["equal","inferior","alias","remaster","extra"].map(name => {
     const entry = offer(name);

@@ -7,7 +7,7 @@ import path from "node:path";
 import { initializeApplication } from "../../src/db";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { captureReuseFile, captureReuseRoot } from "../../src/media/reuse-layout";
-import { registerLibraryDownload, registerTransfer } from "../../src/media/transfer-manager";
+import { registerLibraryDownload, commitRegistration } from "../../src/media/transfer-manager";
 import { idleTorrentUseRevision } from "../../src/media/torrent-retirement-admission";
 import { withExecutionEffects } from "../../src/runtime/execution-effects";
 import { pauseIfUnneeded, recheckDownload, resumeDownload } from "../../src/media/transfer-controls";
@@ -334,9 +334,14 @@ test("seed-only mode reaches the client and changed metainfo is rejected before 
     modes.push(input.seedOnly);
     return client.ensureAdded(input);
   } };
-  const input = { mode: "seed-only" as const, infoHash: metadata.infoHash, location: intent.location, metainfo };
-  await expect(registerTransfer(recorder, { ...input, infoHash: "b".repeat(40) })).rejects.toThrow("changed identity");
-  await registerTransfer(recorder, input);
+  const send = (nativeId:string) => commitRegistration(f.repo,{
+    mode:"seed-only", client:recorder, location:intent.location, metainfo:()=>metainfo,
+    identity:{clientId:client.id,nativeId}, operationId:crypto.randomUUID(), prior:"fresh", assertActive(){}, bind(){},
+  });
+  const wrong = "b".repeat(40);
+  await expect(send(wrong)).rejects.toThrow("changed identity");
+  expect(f.repo.registrations.state({clientId:client.id,infoHash:wrong}).users).toEqual([]);
+  await send(metadata.infoHash);
   expect(modes).toEqual([true]);
 });
 

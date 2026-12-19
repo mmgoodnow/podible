@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { TorrentClient } from "./torrent-client";
 import type { TransferObservation } from "@podible/engine/observation";
 import type { Coverage, FileRecord, ItemFamily, ItemScope, Listing, Work } from "@podible/engine/item";
 export type { Coverage, FileRecord, ItemFamily, ItemScope, Work } from "@podible/engine/item";
@@ -55,8 +56,7 @@ export type ItemServices = {
   // One consistent client snapshot, in the requested order. Never combine
   // independent reads as proof of a complete group. Throw if unsupported.
   observeGroup(transfers: readonly Transfer[]): Promise<readonly (Registration | null)[]>;
-  register(selection: Selection, intent: { key: string; mode: "download" } |
-    { key: string; mode: "seed-only"; dataPath:string; metainfo:Uint8Array; files: readonly FileRecord[] }): Promise<Transfer>;
+  client: Pick<TorrentClient,"id"|"ensureAdded">;
   // Compare the pinned client record immediately before a seed-only mutation.
   controlSeed(seen:Registration, action:"pause"|"start"|"reject-mismatch", beforeSend:(current:Registration)=>void):Promise<void>;
   // Idempotent per (version, item): a crash can hide both the acknowledgement

@@ -45,26 +45,6 @@ export async function inspectJoin(client: Pick<TorrentClient,"inspect">, ref:Tor
   return ref;
 }
 
-type Registration = {
-  mode: "download" | "seed-only";
-  infoHash: string;
-  location: DownloadLocation;
-  metainfo: Uint8Array;
-};
-
-/** All adds, including migration and seed-only registrations, cross this boundary. */
-export async function registerTransfer(client: Client, input: Registration): Promise<TorrentRef> {
-  const { metainfo, location, infoHash } = input;
-  if (inspectMetainfo(metainfo).infoHash !== infoHash)
-    throw new Error("Torrent metadata changed identity before registration");
-  const ref = await client.ensureAdded({
-    location, metainfo, ...(input.mode === "seed-only" ? { seedOnly: true } : {}),
-  });
-  if (ref.clientId !== client.id || ref.nativeId !== infoHash)
-    throw new Error("Torrent client returned another torrent identity");
-  return ref;
-}
-
 type Layout = { rootId: string; downloadRoot: string; contentRoot: string; owner: string };
 type Intent = { location: DownloadLocation; canonicalDownload?: boolean };
 type Records = {
@@ -140,21 +120,29 @@ type RegistrationHold = {operationId:string; pin?():void} | {
   admit():()=>void;
   acknowledgeExisting():void;
 };
-export async function commitRegistration(store:AdmissionStore, input:Parameters<typeof ensureRegistration>[0] & RegistrationHold & {
+export async function commitRegistration(store:AdmissionStore, input:Omit<Parameters<typeof ensureRegistration>[0],"add"> & RegistrationHold & {
+  client:Client;
+  mode:"download"|"seed-only";
+  location:DownloadLocation;
+  metainfo():Uint8Array;
   verify?(ref:TorrentRef):Promise<void>;
   bind(ref:TorrentRef):void;
 }) {
   const key = {clientId:input.identity.clientId,infoHash:input.identity.nativeId};
+  if (input.client.id !== key.clientId) throw Error("Registration client changed");
   let acknowledge = "operationId" in input
     ? () => store.registrations.settleAdd(key,input.operationId,false) : input.acknowledgeExisting;
   const {ref} = await ensureRegistration({...input, add() {
+    const metainfo = input.metainfo();
+    if (inspectMetainfo(metainfo).infoHash !== key.infoHash)
+      throw new Error("Torrent metadata changed identity before registration");
     acknowledge = store.transaction(() => {
       if ("admit" in input) return input.admit();
       const token = store.registrations.admit(key,input.operationId);
       input.pin?.();
       return () => store.registrations.release(key,token);
     });
-    return input.add();
+    return input.client.ensureAdded({location:input.location,metainfo,...(input.mode==="seed-only" && {seedOnly:true})});
   }});
   if (input.verify) await input.verify(ref);
   store.transaction(() => {
@@ -299,7 +287,7 @@ export function registerLibraryDownload(
           pin();
           return begin(location);
         },
-        add:()=>registerTransfer(client, {mode:"download",infoHash,location,metainfo:input.currentMetainfo()}),
+        client, mode:"download", location, metainfo:()=>input.currentMetainfo(),
         verify:reservation && !observed ? async ref => {
           if (await observePinnedDownload(client,ref,location,assertActive,files) === "absent") throw new TorrentNotFoundError();
         } : undefined,

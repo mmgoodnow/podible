@@ -64,7 +64,7 @@ export async function recoveryOffers(f: Host, family: "book" | "movie" | "TV pac
       disc.services.discover = async () => [first, offer("original")];
       const services = { itemServices:disc.services };
       await executeMethod(itemsRouter.routes.request, { ...caller(f), ...services }, album);
-      return { services, failed:"stalled", alternate:"original", items:itemIds, root:f.root,
+      return { services, failed:first.transfer.nativeId, alternate:offer("original").transfer.nativeId, items:itemIds, root:f.root,
         bytes:itemIds.map(() => Buffer.alloc(disc.disc("original").sizeBytes,"original")) };
     }
     case "book": {
@@ -108,17 +108,17 @@ function caller(f: Host) {
 // Keep the external clients alive, but discard every worker and repository
 // reference after the client accepted the add and the reply was lost.
 async function recover(f: Host, job: number, services: Partial<WorkerContext>, items: string[],
-  client?: TorrentClient) {
+  client: Pick<TorrentClient, "ensureAdded">) {
   const sent: string[] = [];
-  if (client) {
-    const add = client.ensureAdded.bind(client);
-    client.ensureAdded = async input => {
-      const ref = await add(input);
-      sent.push(ref.nativeId);
-      if (sent.length === 1) throw new Error("Lost register response");
-      return ref;
-    };
-  }
+  const add = client.ensureAdded.bind(client);
+  client.ensureAdded = async input => {
+    const ref = await add(input);
+    expect(infoHashFromTorrentBytes(input.metainfo)).toBe(ref.nativeId);
+    expect(input.seedOnly).not.toBe(true);
+    sent.push(ref.nativeId);
+    if (sent.length === 1) throw new Error("Lost register response");
+    return ref;
+  };
   const active = () => f.db.query("SELECT item_id FROM lifecycle_publications WHERE status='active' ORDER BY item_id").values().flat();
   async function run() {
     const tick = operationDispatcher({ ...f.context, ...services, downloadNetworkAvailable:async () => true });
@@ -245,13 +245,13 @@ export async function albumJourney(f: Host) {
   using published = spyOn(disc.services, "publish");
   const services = { itemServices:disc.services };
   const request = await executeMethod(itemsRouter.routes.request, { ...caller(f), ...services }, album);
-  disc.state.interrupt = true;
-  await recover(f, request.jobId!, services, itemIds);
+  const sent = await recover(f, request.jobId!, services, itemIds, disc.services.client);
   expect(published).toHaveBeenCalledTimes(1);
   const { nativeId } = offer("original").transfer;
-  expect(disc.registrations).toEqual([nativeId]);
-  const file = disc.disc(nativeId);
+  expect(sent).toEqual([nativeId]);
+  expect(disc.registrations).toEqual(["original"]);
+  const file = disc.disc("original");
   expect([...disc.published.values()].flat()).toEqual(itemIds.map(itemId => ({ itemId, files:[file] })));
-  expect(await readFile(file.path)).toEqual(Buffer.alloc(file.sizeBytes, nativeId));
+  expect(await readFile(file.path)).toEqual(Buffer.alloc(file.sizeBytes, "original"));
   return { nativeId, items:itemIds };
 }

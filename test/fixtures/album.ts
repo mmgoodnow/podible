@@ -11,7 +11,8 @@ import { album, assess, coverage, rank, resolve } from "./album-family";
 export { album, itemIds, tracks, workId } from "./album-family";
 export const day = 86_400;
 
-function torrent(name:string, source="remaster") {
+function torrent(name:string, mirrorSource:string) {
+  const source = name.startsWith("mirror-") ? mirrorSource : name;
   const pieces = createHash("sha1").update(Buffer.alloc(4096,source)).digest();
   return bencode.encode({info:{name:name+".flac",length:4096,"piece length":16384,pieces}});
 }
@@ -22,7 +23,7 @@ export function offer(name:string) { return listing(name,"remaster"); }
 function listing(name:string, source:string): Selection {
   return {
     release: { id: `release:${name}`, provider: "fixture", externalId: name },
-    transfer: { id: `transfer:${name}`, clientId: "fixture", nativeId: name.startsWith("mirror-") ? inspectMetainfo(torrent(name,source)).infoHash : name },
+    transfer: { id: `transfer:${name}`, clientId: "fixture", nativeId: inspectMetainfo(torrent(name,source)).infoHash },
   };
 }
 
@@ -49,8 +50,8 @@ export function albumClients(parent:string) {
       coverage: (scope, files) => coverage(true, scope, files),
     }],
     storage:{contentRoot:root,downloadRoot},
-    async metainfo({release}) {
-      return torrent(release.externalId,records.has("transfer:remaster") ? "remaster" : "original");
+    async metainfo({transfer}) {
+      return torrent(display(transfer.id),records.has("transfer:remaster") ? "remaster" : "original");
     },
     async discover() {
       return ["unrelated", "original", "remaster", "mirror-a", "mirror-b"].map(name=>listing(name,records.has("transfer:remaster") ? "remaster" : "original"));
@@ -69,27 +70,37 @@ export function albumClients(parent:string) {
       const files = record.seedOnly && state.wrongDisc ? [disc("original")] : record.files;
       return { ...record, files, seedSeconds: state.seedSeconds };
     },
-    async register({ transfer }, intent) {
-      const name = display(transfer.id);
-      registrations.push(name);
-      const seedOnly = intent.mode === "seed-only";
-      assert.equal(seedOnly,name.startsWith("mirror-"));
-      const files = intent.mode === "seed-only" ? [...intent.files] : [disc(name)];
-      if (intent.mode === "seed-only") {
-        const metadata = inspectMetainfo(intent.metainfo,transfer.nativeId);
-        assert.deepEqual(readFileSync(join(intent.dataPath,metadata.files[0]!.path)),readFileSync(files[0]!.path));
-      } else {
-        writeFileSync(files[0]!.path, Buffer.alloc(4096, name));
-        utimesSync(files[0]!.path,100,100);
-      }
-      records.set(transfer.id, { transfer,dataPath:intent.mode === "seed-only" ? intent.dataPath : undefined, owned: true, complete: true, seedOnly, files, seedSeconds: state.seedSeconds,
-        state:"seeding", bytesDone:0, downloadBytesPerSecond:0, observedAt:new Date().toISOString(),
-        registrationDigest:"a".repeat(64), trackerSetDigest:"b".repeat(64), announcedAt:[100] });
-      if (state.interrupt) {
-        state.interrupt = false;
-        throw new Error("Lost register response");
-      }
-      return transfer;
+    client: {
+      id: "fixture",
+      async ensureAdded({ metainfo, location, seedOnly = false }) {
+        const metadata = inspectMetainfo(metainfo);
+        const path = metadata.files[0]!.path;
+        const name = path.replace(/\.flac$/, "");
+        const dataPath = join(downloadRoot, location.relativePath);
+        assert.equal(location.rootId, "items");
+        assert.equal(seedOnly, name.startsWith("mirror-"));
+        registrations.push(name);
+        let source = name;
+        if (seedOnly) {
+          const staged = readFileSync(join(dataPath, path));
+          source = staged.equals(Buffer.alloc(4096, "original")) ? "original" : "remaster";
+          assert.deepEqual(staged, Buffer.alloc(4096, source));
+          assert.deepEqual(staged, readFileSync(disc(source).path));
+        } else {
+          writeFileSync(disc(name).path, Buffer.alloc(4096, name));
+          utimesSync(disc(name).path,100,100);
+        }
+        const { transfer } = listing(name, source);
+        assert.equal(metadata.infoHash, transfer.nativeId);
+        records.set(transfer.id, { transfer, dataPath, owned: true, complete: true, seedOnly, files:[disc(source)], seedSeconds: state.seedSeconds,
+          state:"seeding", bytesDone:0, downloadBytesPerSecond:0, observedAt:new Date().toISOString(),
+          registrationDigest:"a".repeat(64), trackerSetDigest:"b".repeat(64), announcedAt:[100] });
+        if (state.interrupt) {
+          state.interrupt = false;
+          throw new Error("Lost register response");
+        }
+        return { clientId:transfer.clientId, nativeId:metadata.infoHash };
+      },
     },
     async controlSeed(seen,action,beforeSend) {
       const current = records.get(seen.transfer.id)!;
