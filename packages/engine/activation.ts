@@ -272,9 +272,9 @@ async function observe<T>(input: Publication<T>, batch: PublicationBatch | undef
   };
 }
 
-export async function activateVerified<T>(input: Publication<T> & {
-  transaction(commit: () => T): T;
-}): Promise<T> {
+export async function activateVerified<T, Result = T>(input: Publication<T> & {
+  transaction(commit: () => T): Result;
+}): Promise<Result> {
   const commit = await prepareActivation(input);
   return input.transaction(commit);
 }

@@ -1,6 +1,5 @@
 import { upgradeInstallation } from "../../scripts/prepare-multipart";
 import {expect,test} from "bun:test";
-import {bookUpgradeKey} from "../../src/library/quality-state";
 import {legacyWriterCommands} from "../fixtures/jobs";
 import {threeVolumes as fixture} from "../fixtures/three-volumes";
 
@@ -21,7 +20,7 @@ test.each(["automatic","manual","withdrawn","joined","late join","exhausted","ot
     const visible = () => f.repo.assets.editions(f.book.id).ebook?.manifestation.id;
     expect(visible()).toBeUndefined();
     expect(f.repo.assets.getManifestationWithContainers(id)).toBeNull();
-    expect(f.repo.getJsonState(bookUpgradeKey(id))).toMatchObject({status:"staged",parts:1});
+    expect(f.repo.assets.reviews.get("book:" + id, "upgrade")).toMatchObject({status:"staged",parts:1});
     if (scenario === "exhausted") {
       for (let i=0;i<6 && f.op(0).status==="ready";i++) {
         f.expireBackoff(0);
@@ -58,11 +57,11 @@ test.each(["automatic","manual","withdrawn","joined","late join","exhausted","ot
     }
     if (scenario === "other choice" || scenario === "lost origin") {
       expect(visible()).toBeUndefined();
-      expect(f.repo.getJsonState(bookUpgradeKey(id))).toMatchObject({status:"retained"});
+      expect(f.repo.assets.reviews.get("book:" + id, "upgrade")).toMatchObject({status:"retained"});
       if (scenario === "lost origin") expect(f.repo.assets.getManifestationWithContainers(id)).toBeNull();
     } else {
       expect(visible()).toBe(id);
-      expect(f.repo.getJsonState(bookUpgradeKey(id))).toMatchObject({status:"active"});
+      expect(f.repo.assets.reviews.get("book:" + id, "upgrade")).toMatchObject({status:"active"});
       expect(f.db.query<{publisher_id:string|null},[string]>("SELECT publisher_id FROM lifecycle_publications WHERE version_id=? AND status='active'")
         .get("book:"+id)?.publisher_id).toBe(scenario === "manual" ? "book:"+first.release.id : null);
     }
@@ -77,6 +76,10 @@ test.each(["lost","redirect","hash only","intact"])("upgrading a pending downloa
   const other = f.repo.assets.addManifestation({bookId:f.book.id,kind:"ebook",label:"Other",preferredScore:0});
   const id = f.job(0).id;
   legacyWriterCommands(f.db);
+  expect(f.db.run(`INSERT INTO app_state(key,value_json,updated_at)
+    SELECT 'book-quality-upgrade:' || (value_json ->> '$.candidateId'),value_json,updated_at
+    FROM lifecycle_publication_reviews WHERE purpose='upgrade'`).changes).toBe(1);
+  f.db.exec("DROP TABLE lifecycle_publication_reviews");
   f.db.exec("DROP TABLE lifecycle_source_pairs; DROP TABLE lifecycle_writer_destinations; DROP TABLE lifecycle_test_demands; UPDATE lifecycle_installation SET revision=31");
   if (scenario === "lost") f.db.run("UPDATE jobs SET payload_json=NULL WHERE id=?",[id]);
   if (scenario === "redirect") f.db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.manifestationId',?) WHERE id=?",[other.id,id]);
@@ -84,6 +87,10 @@ test.each(["lost","redirect","hash only","intact"])("upgrading a pending downloa
   if (scenario === "intact") f.db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.preferAgentImport',json('true')) WHERE id=?",[id]);
   upgradeInstallation(f.db);
   f.reopen();
+  expect(f.repo.assets.reviews.get("book:" + edition!.id, "upgrade")).toMatchObject({
+    candidateId:edition!.id, status:"staged", parts:1,
+  });
+  expect(f.db.query("SELECT key FROM app_state WHERE key GLOB 'book-quality-upgrade:*'").all()).toEqual([]);
   if (scenario === "intact") {
     f.db.run("UPDATE jobs SET payload_json=NULL WHERE id=?",[id]);
     f.reopen();

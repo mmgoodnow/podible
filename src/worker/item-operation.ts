@@ -4,7 +4,7 @@ import { captureReuseFile, captureReuseRoot, reuseCandidate, stageSeedLayout } f
 import { planContentReuse } from "../media/reuse-plan";
 import { prepared, resumePublication, ReconciledRejection, RejectedRelease } from "@podible/engine/acquisition";
 import { admitSeed, observeTransfers } from "@podible/engine/observation";
-import { commitRegistration } from "../media/transfer-manager";
+import { commitRegistration, registerLibraryDownload } from "../media/transfer-manager";
 import { submitParts } from "@podible/engine/parts";
 import { beginRetirementPass } from "@podible/engine/retirement";
 import { candidateRejection, fileClaims } from "@podible/engine/rules";
@@ -28,7 +28,7 @@ import { admission } from "./selection";
 // disqualified the group. The decision belongs to the failing member.
 class BlockedRegistration extends ReconciledRejection {
   constructor(pinned: Selection, proof: "bound" | "absent", readonly failed: RejectedRelease, readonly through:number) {
-    super("blocked",pinned.release.id,pinned.transfer.nativeId,proof);
+    super(failed.reason === "capacity" ? "capacity" : "blocked",pinned.release.id,pinned.transfer.nativeId,proof);
   }
 }
 
@@ -190,43 +190,63 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
             const {clientId,nativeId} = part.transfer;
             if (services.client.id !== clientId) throw Error("Registration client changed");
             const identity = {clientId,infoHash:nativeId};
-            return withRegistrationLock(identity,async () => {
-              assertActive();
-              repo.registrations.assertWritable(identity);
-              const prior = await inspectIfPresent(services.client,part.transfer);
-              const metainfo = prior || blocked(choice) ? null : seed?.metainfo ?? await services.metainfo(part);
+            const guard = () => {
               assertActive();
               checkCurrent();
               assertCurrent();
-              if (prior && seedOnly) registrationIdentity(prior,part.transfer,true);
-              else if (prior) ownedRegistration(prior,part.transfer,false);
+            };
+            const confirm = () => {
+              assertCurrent();
+              jobs.confirmPart(acquisitionId,part,index,ordered);
+              if (index + 1 < parts.length) {
+                jobs.reservePart(acquisitionId,parts,index+1,ordered);
+                repo.operations.checkpoint(claim,{...registration(),part:index+1},"register");
+              }
+            };
+            if (!seed) {
+              const location = downloadLocation(part.transfer);
+              let failure: RejectedRelease | undefined;
+              const receipt = await registerLibraryDownload(repo,{
+                client:services.client,operationId:acquisitionId,metadata:{infoHash:nativeId},
+                intent:{location},layout:{...services.storage,rootId:location.rootId,owner:acquisitionId},
+                assertActive:guard,bind:confirm,
+                blocked() { failure = blocked(choice); return !!failure; },
+                descriptor:()=>services.metainfo(part),
+                async observe() {
+                  const prior = await inspectIfPresent(services.client,part.transfer);
+                  if (!prior) return null;
+                  const {ref} = ownedRegistration(prior,part.transfer,false);
+                  return {clientId:ref.clientId,nativeId:ref.nativeId};
+                },
+              });
+              if ("ref" in receipt) return null;
+              if ("noSpace" in receipt) failure = new RejectedRelease("capacity",part.release.id,nativeId,receipt.noSpace);
+              if (!failure || !receipt.reconciliation) throw Error("Unresolved registration");
+              return new BlockedRegistration(parts[start]!,receipt.reconciliation,failure,
+                receipt.reconciliation === "bound" ? index : index-1);
+            }
+            const {dataPath,metainfo} = seed;
+            const location = {rootId:"items",relativePath:path.relative(services.storage.downloadRoot,dataPath)};
+            return withRegistrationLock(identity,async () => {
+              guard();
+              repo.registrations.assertWritable(identity);
+              const prior = await inspectIfPresent(services.client,part.transfer);
+              guard();
+              if (prior) registrationIdentity(prior,part.transfer,true);
               const failure = blocked(choice);
-              const confirm = () => {
-                assertCurrent();
-                jobs.confirmPart(acquisitionId,part,index,ordered);
-                if (index + 1 < parts.length) {
-                  jobs.reservePart(acquisitionId,parts,index+1,ordered);
-                  repo.operations.checkpoint(claim,{...registration(),part:index+1},"register");
-                }
-              };
-              const settle = () => repo.registrations.settleAdd(identity,acquisitionId,false);
               if (failure) {
                 repo.transaction(() => {
                   if (prior) confirm();
-                  settle();
+                  repo.registrations.settleAdd(identity,acquisitionId,false);
                 });
                 return new BlockedRegistration(parts[start]!,prior || index > start ? "bound" : "absent",failure,prior ? index : index-1);
               }
               await commitRegistration(repo,{
                 bind:confirm,operationId:acquisitionId,
                 identity:part.transfer,assertActive,prior:prior?.ref ?? null,
-                client:services.client,mode:seed ? "seed-only" : "download",
-                location:seed ? {rootId:"items",relativePath:path.relative(services.storage.downloadRoot,seed.dataPath)}
-                  : downloadLocation(part.transfer),
-                metainfo() {
-                  if (!metainfo) throw Error("Missing registration evidence");
-                  return metainfo;
-                },
+                client:services.client,mode:"seed-only",
+                location,
+                metainfo:()=>metainfo,
               });
               return null;
             });

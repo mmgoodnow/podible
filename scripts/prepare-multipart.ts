@@ -4,7 +4,7 @@ import { copyFileSync, constants, existsSync, linkSync, mkdtempSync, rmSync } fr
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import { installImports, destinationSchema, sourcePairSchema, installTransferFiles, installVersionOrigins } from "@podible/lifecycle/schema";
-import { revision, requireCurrentInstallation, upgradeInventory } from "../src/db/lifecycle/installation";
+import { revision, requireCurrentInstallation, upgradeInventory, migratePublicationReviews } from "../src/db/lifecycle/installation";
 import { PENDING_EDITION_SCORE } from "../src/library/asset-selection";
 import { assignDestination, splitDestination, type writerDestination } from "../src/db/lifecycle/writer-destinations";
 import { initializeApplication } from "../src/db";
@@ -227,6 +227,7 @@ export function upgradeInstallation(db: Database) {
       WHERE stage='observe-transfer' AND state_json ->> '$.v'=1
         AND state_json ->> '$.source' GLOB 'torrent:?*' AND json_type(state_json,'$.members') IS NULL`);
     installImports(db);
+    if (prior < 38) migratePublicationReviews(db);
     db.run("UPDATE lifecycle_installation SET revision=? WHERE revision=?", [revision, prior]);
     requireCurrentInstallation(db);
   }).immediate();

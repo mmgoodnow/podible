@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
-import { destinationResult, prepareActivation, publicationFiles } from "@podible/engine/activation";
+import { destinationResult, activateVerified, publicationFiles } from "@podible/engine/activation";
 import { fingerprint } from "../media/ranking";
 import type { Coverage, ItemCommand, ItemServices } from "../media/item-family";
 import type { PublicationWait } from "./publication-wait";
@@ -57,7 +57,10 @@ export function reconcilePublication(repo: BooksRepo, writer:number, command: It
   let projection: ReturnType<typeof publicationSnapshot>;
   const done = {to:"done"} as const;
   const recheck = {to:"ready",stage:"verify",state:receipt} as const;
-  return prepareActivation({
+  type Result = typeof done | typeof recheck;
+  return activateVerified<Result, () => Result>({
+    // Commit inside the worker's transaction with the final operation state.
+    transaction: commit => commit,
     assertActive:active,
     demand:{
       current() {

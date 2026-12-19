@@ -35,6 +35,7 @@ const views = new Set([
   "lifecycle_demands", "lifecycle_seed_consumers", "lifecycle_suspensions", "lifecycle_transfer_files",
 ]);
 const identities = new Set([
+  "lifecycle_publication_reviews.status",
   "asset_file_keys.inventory_id", "managed_content_file_keys.inventory_id", "manifestation_keys.version_id",
   "movie_target_keys.scope", "movie_version_keys.version_id",
   "tv_target_keys.scope", "tv_version_keys.version_id",

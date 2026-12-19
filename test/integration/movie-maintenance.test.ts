@@ -422,6 +422,8 @@ for (const lostOrigin of [false,true]) test(lostOrigin
       const acquisition = queueMovieAcquisition(repo, targetId, "initial").acquisition;
       acquisitionId = acquisition.id;
       jobId = acquisition.job_id!;
+      // Exhaust the budget with the three faults below, independent of the shared default.
+      db.run("UPDATE jobs SET max_attempts=3 WHERE id=?", [jobId]);
       await expect(run(repo, jobId)).rejects.toThrow("Plex");
       expect(repo.movies.target(targetId)!.active_version_id).toBeNull();
     }

@@ -18,8 +18,10 @@ export function selectionCheckpoint(history: CandidateHistory, rules: unknown) {
   const baseline = fingerprint(rules);
   return {
     baseline,
-    save(position: number, key: string, evidence: unknown, rankingId?: string) {
-      history.select(selectionReceipt(baseline,position,key,evidence,rankingId));
+    save(position: number, key: string, evidence: unknown, rankingId?: string, transferId?:string) {
+      const choice = selectionReceipt(baseline,position,key,evidence,rankingId);
+      if (transferId !== undefined) choice.transferId = transferId;
+      history.select(choice);
     },
     restoreChoice<T extends object | string>(position: number, load: (key: string, rankingId:string|undefined, position:number) => T, fromRejected = false): T | "skip" | undefined {
       const choice = fromRejected ? history.predecessor(position,baseline) : history.restoreChoice(position,baseline);

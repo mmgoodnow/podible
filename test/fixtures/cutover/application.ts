@@ -1,4 +1,4 @@
-import { migrateRegistrations } from "../../../src/db/lifecycle/installation";
+import { migrateRegistrations, migratePublicationReviews } from "../../../src/db/lifecycle/installation";
 import { importCatalog, migrateBookAttempts, migrateVideoVersions } from "./catalog";
 import { migrateBookVersions, hidePendingEditions, importBookOutputs } from "./editions";
 import { migrateVideoAttemptKeys } from "./jobs";
@@ -170,6 +170,7 @@ export function convertApplication(db: Database) {
     stagePendingSingles(db);
     bindActivePublishers(db);
     importDestinations(db);
+    migratePublicationReviews(db);
     migrateMovieCheckpoints(db);
   });
 }

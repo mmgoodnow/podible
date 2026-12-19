@@ -15,7 +15,7 @@ import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { importReleaseFromPath } from "../../src/library/importer";
-import { bookManualSelectionKey, bookUpgradeKey, stageBookUpgrade } from "../../src/library/quality-state";
+import { bookManualSelectionKey, stageBookUpgrade } from "../../src/library/quality-state";
 import { PENDING_EDITION_SCORE } from "../../src/library/asset-selection";
 import { runSearch, runSnatch, runSnatchGroup, triggerAutoAcquire } from "../../src/library/service";
 import * as service from "../../src/library/service";
@@ -238,7 +238,7 @@ describe("snatch transport", () => {
         bookId:book.id,mediaType:"ebook",manifestation:{label:null,editionNote:null},forceManifestation:true,
         parts:Array.from({length:count},(_,i) => ({provider:"fixture",title:book.title,url:"https://fixture.invalid/book-"+i+".pdf"})),
       },{automatic:true,requiresDemand:true,bookTorrentClient:client});
-      expect(repo.getJsonState(bookUpgradeKey(manifestationId!))).toMatchObject({status:"staged",parts:count});
+      expect(repo.assets.reviews.get("book:" + manifestationId!, "upgrade")).toMatchObject({status:"staged",parts:count});
       const ids = [];
       for (const [index,{release,jobId}] of results.entries()) {
         const source = client.records.get(release.info_hash)!.files[0]!.path;
@@ -269,7 +269,7 @@ describe("snatch transport", () => {
         const renewed = triggerAutoAcquire(repo,book.id,["ebook"]);
         expect(await tick()).toBe(true);
         expect(repo.getJobStatus(renewed)).toBe("succeeded");
-        expect(repo.getJsonState(bookUpgradeKey(manifestationId!))).toMatchObject({
+        expect(repo.assets.reviews.get("book:" + manifestationId!, "upgrade")).toMatchObject({
           status:"active",reason:"Verified initial edition",
         });
         const active = repo.assets.editions(book.id).ebook;
@@ -971,7 +971,7 @@ describe("snatch transport", () => {
       expect(selected()).toBe(before);
       expect(repo.assets.getManifestation(id)?.preferred_score).toBe(PENDING_EDITION_SCORE);
       expect(repo.assets.editions(book.id).options.some(row => row.manifestation.id === id)).toBe(false);
-      expect(repo.getJsonState(bookUpgradeKey(id))).toMatchObject({ status: "staged", parts: 2 });
+      expect(repo.assets.reviews.get("book:" + id, "upgrade")).toMatchObject({ status: "staged", parts: 2 });
       await complete(group.results[1]!);
       expect(selected()).toBe(before ?? id);
       const edition = repo.assets.editions(book.id).options.find(row => row.manifestation.id === id)!;

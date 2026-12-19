@@ -49,7 +49,7 @@ type Records = {
   bindDownload(acquisitionId: number, ref: TorrentRef, location: DownloadLocation, offerKey: string): number;
 };
 
-export function downloadDirectory(layout: Layout, location: DownloadLocation) {
+export function downloadDirectory(layout: Pick<Layout,"downloadRoot"|"rootId">, location: DownloadLocation) {
   const root = path.resolve(layout.downloadRoot);
   const directory = path.resolve(root, location.relativePath);
   if (location.rootId !== layout.rootId || !directory.startsWith(root + path.sep))
@@ -57,7 +57,35 @@ export function downloadDirectory(layout: Layout, location: DownloadLocation) {
   return directory;
 }
 
-type Download = {
+async function prepareDownloadDirectory(layout: Omit<Layout,"owner">, location: DownloadLocation,
+  options: {create:boolean; canonical:boolean; files:Download["metadata"]["files"]}) {
+  const sourceRoot = downloadDirectory(layout, location);
+  if (options.create) {
+    await fs.mkdir(layout.downloadRoot,{recursive:true});
+    if (await fs.realpath(layout.downloadRoot) !== path.resolve(layout.downloadRoot))
+      throw new Error("Download root traverses a symlink");
+    await fs.mkdir(sourceRoot,{recursive:true});
+  }
+  if (await fs.realpath(sourceRoot) !== sourceRoot) throw new Error("Download layout traverses a symlink");
+  return () => downloadCapacityProblem({contentRoot:layout.contentRoot,sourceRoot,canonical:options.canonical,files:options.files});
+}
+
+// A reserved source already has a durable transfer identity and location.
+// It can be reconciled even when its original descriptor is no longer available.
+type ReservedSource = {
+  operationId:string;
+  metadata:{infoHash:string};
+  intent:Intent;
+  layout:Layout;
+  client:Client;
+  assertActive():void;
+  blocked():boolean;
+  observe():Promise<TorrentRef|null>;
+  descriptor():Promise<Uint8Array>;
+  bind(ref:TorrentRef):void;
+};
+
+export type Download = {
   client: Client & Pick<TorrentClient, "capabilities" | "inspect">;
   blocked(): boolean;
   pinned?: DownloadLocation;
@@ -155,48 +183,61 @@ type Registered = { ref: TorrentRef; location: DownloadLocation; existingId: num
 /** Serialize the ownership check, layout, daemon add and binding, never the transfer itself. */
 export function registerLibraryDownload(
   store: AdmissionStore,
-  input: Download,
+  input: Download | ReservedSource,
 ): Promise<Registered | { noSpace: string; reconciliation?: "absent" }
   | { skipped: true; reconciliation?: "bound" | "absent" } | BlockedRegistration> {
-  const { client, records, intent, layout, requireReuse, assertActive, pinned } = input;
-  const { infoHash, files } = input.metadata;
+  const { client, intent, layout, assertActive } = input;
+  const { infoHash } = input.metadata;
+  const reserved = "operationId" in input;
+  const library = "records" in input ? input : undefined;
+  const requireReuse = library?.requireReuse;
+  const pinned = reserved ? intent.location : library?.pinned;
+  const observe = (location:DownloadLocation) => reserved ? input.observe()
+    : inspectPinnedDownload(input,location,input.metadata);
   return withRegistrationLock({ clientId: client.id, infoHash }, async () => {
     assertActive();
     const identity = { clientId: client.id, infoHash };
     checkDownloadAdmission(store, identity);
-    const begin = (location: DownloadLocation) =>
-      beginDownloadAdd(store,identity,layout.owner,input.acquisitionId,location.relativePath);
+    if (reserved) store.registrations.assertWritable(identity);
+    const begin = (location: DownloadLocation) => {
+      if (!reserved) return beginDownloadAdd(store,identity,layout.owner,input.acquisitionId,location.relativePath);
+      const token = store.registrations.admit(identity,input.operationId);
+      return () => store.registrations.release(identity,token);
+    };
+    const acknowledge = (location:DownloadLocation,present:boolean) => reserved
+      ? store.registrations.settleAdd(identity,input.operationId,false)
+      : settleDownloadAdd(store,identity,layout.owner,input.acquisitionId,location.relativePath,present);
+    const bind = (ref:TorrentRef,location:DownloadLocation) => {
+      if (reserved) return input.bind(ref);
+      const {records,acquisitionId,offerKey,recordPick} = input;
+      recordPick(ref,location,records.bindDownload(acquisitionId,ref,location,offerKey));
+    };
     const settle = (ref: TorrentRef | null, location: DownloadLocation, acknowledge: () => void) => {
       assertActive();
       return store.transaction(() => settleObservedAdd({clientId:client.id,nativeId:infoHash},ref,
-        seen => records.bindDownload(input.acquisitionId,seen,location,input.offerKey),
-        result => {
-          if (result.kind === "bound") input.recordPick(result.ref,location,result.binding);
-          acknowledge();
-        }));
+        seen => bind(seen,location),acknowledge));
     };
     // Eligibility gates new writes, not our responsibility for a previous
     // add. A pinned add can have succeeded even if its reply was lost.
     const reconcile = (ref: TorrentRef | null, location: DownloadLocation) =>
-      settle(ref, location, () =>
-        settleDownloadAdd(store, identity, layout.owner, input.acquisitionId, location.relativePath, !!ref));
+      settle(ref, location, () => acknowledge(location,!!ref));
     const rejected = async (observed?: TorrentRef | null): Promise<BlockedRegistration> => {
       if (!pinned) return { blocked: true };
-      const ref = observed === undefined ? await inspectPinnedDownload(input, pinned, input.metadata) : observed;
+      const ref = observed === undefined ? await observe(pinned) : observed;
       return { blocked: true, reconciliation:reconcile(ref, pinned) };
     };
     if (input.blocked()) return rejected();
-    await input.checkStorage();
+    await library?.checkStorage();
     assertActive();
     // A retry is a read until the client proves the pinned add did not land.
-    const reservation = input.reservation;
+    const reservation = library?.reservation;
     const state = reservation?.state();
     const prior = pinned ?? (state === "reclaim" ? intent.location : undefined);
-    const landed = prior && await inspectPinnedDownload(input, prior, input.metadata);
+    const landed = prior && await observe(prior);
     if (state === "reclaim" && !landed) throw new TorrentNotFoundError();
     if (input.blocked()) return rejected(landed);
     // The saved intent may predate another request registering this same torrent.
-    const existing = records.torrent(client.id, infoHash);
+    const existing = library?.records.torrent(client.id, infoHash);
     if (reservation && !existing) throw new Error("Missing reserved transfer");
     if (existing && existing.ownership_tag !== layout.owner) {
       if (requireReuse && !pinned) return { skipped: true } as const;
@@ -215,12 +256,12 @@ export function registerLibraryDownload(
     const sourceRoot = downloadDirectory(layout, location);
     // A different consumer can already own a paused transfer. Never use
     // ensureAdded as a read: some clients resume a duplicate on add.
-    if (existing && (reservation ? state === "join" : !pinned)) {
+    if (library && existing && (reservation ? state === "join" : !pinned)) {
       if (await fs.realpath(sourceRoot) !== sourceRoot) throw new Error("Transfer directory changed");
-      const ref = await inspectJoin(client,{clientId:client.id,nativeId:infoHash},location,
-        layout.contentRoot,sourceRoot,input.metadata,assertActive);
+      const ref = await inspectJoin(library.client,{clientId:client.id,nativeId:infoHash},location,
+        layout.contentRoot,sourceRoot,library.metadata,assertActive);
       assertActive();
-      const fresh = records.torrent(client.id,infoHash);
+      const fresh = library.records.torrent(client.id,infoHash);
       if (fresh?.id !== existing.id || fresh.ownership_tag !== layout.owner || fresh.location_json !== existing.location_json)
         throw new Error("Transfer changed during inspection");
       checkDownloadAdmission(store,identity);
@@ -231,19 +272,18 @@ export function registerLibraryDownload(
     }
 
     assertActive();
-    if (!pinned && !reservation) await fs.mkdir(sourceRoot, { recursive: true });
-    if (await fs.realpath(sourceRoot) !== sourceRoot)
-      throw new Error("Download layout traverses a symlink");
     const canonical = (!existing || !!reservation) && Boolean(intent.canonicalDownload);
+    const metainfo = !reserved ? input.metainfo : landed ? undefined : await input.descriptor();
+    const files = library?.metadata.files ?? (metainfo ? inspectMetainfo(metainfo).files : []);
+    const capacity = await prepareDownloadDirectory(layout,location,{create:reserved ? !landed : !pinned && !reservation,canonical,files});
     let prefill: ReadonlyMap<string, ReuseSourceFile> | undefined;
     if (requireReuse && !landed) {
-      if (!canonical || !client.capabilities.pausedAdd || !client.capabilities.recheck)
+      if (!library || !canonical || !library.client.capabilities.pausedAdd || !library.client.capabilities.recheck)
         return skipPromotion();
       prefill = await requireReuse.plan() ?? undefined;
       if (!prefill?.size) return skipPromotion();
     }
     const { contentRoot } = layout;
-    const capacity = () => downloadCapacityProblem({ contentRoot, sourceRoot, canonical, files });
     if ((!existing || state === "fresh") && !landed) {
       const noSpace = await capacity();
       if (noSpace) {
@@ -255,7 +295,7 @@ export function registerLibraryDownload(
     assertActive();
     if (requireReuse && !requireReuse.eligible()) return skipPromotion();
     if (input.blocked()) return rejected(landed);
-    const plan = await prepareCanonicalDownload({ contentRoot, sourceRoot, clientId: client.id, metainfo: input.metainfo,
+    const plan = metainfo && await prepareCanonicalDownload({ contentRoot, sourceRoot, clientId: client.id, metainfo,
       allowCreate: canonical && !landed, prefill, assertActive: requireReuse?.assertActive ?? assertActive });
     if (canonical && !plan) throw new Error("Missing canonical download reservation");
     if (reservation) await reservation.validateTree();
@@ -264,12 +304,12 @@ export function registerLibraryDownload(
     if (input.blocked()) return rejected();
     const pin = () => {
       assertActive();
-      input.beforeAdd?.(location);
+      library?.beforeAdd?.(location);
     };
     const submit = async (admitted?: () => void) => {
       // A reservation retry must hold its own retirement admission during
       // observation, independently of any other run's unresolved add.
-      const observed = state === "retry" ? await inspectPinnedDownload(input, location, input.metadata) : landed;
+      const observed = state === "retry" ? await observe(location) : landed;
       if (state === "retry" && observed === null) {
         const noSpace = await capacity();
         if (noSpace) return { noSpace };
@@ -277,18 +317,22 @@ export function registerLibraryDownload(
       const ref = await commitRegistration(store,{
         identity:{clientId:client.id,nativeId:infoHash},assertActive,
         prior:observed === undefined ? "fresh" : observed,
-        acknowledgeExisting:admitted ?? (() => settleDownloadAdd(store,identity,layout.owner,input.acquisitionId,location.relativePath,true)),
+        acknowledgeExisting:admitted ?? (() => acknowledge(location,true)),
         admit() {
           reservation?.assertWritable();
           if (admitted) return admitted;
           pin();
           return begin(location);
         },
-        client, mode:"download", location, metainfo:()=>input.currentMetainfo(),
-        verify:reservation && !observed ? async ref => {
-          if (await observePinnedDownload(client,ref,location,assertActive,files) === "absent") throw new TorrentNotFoundError();
+        client, mode:"download", location, metainfo() {
+          if (library) return library.currentMetainfo();
+          if (!metainfo) throw Error("Missing download descriptor");
+          return metainfo;
+        },
+        verify:library && reservation && !observed ? async ref => {
+          if (await observePinnedDownload(library.client,ref,location,assertActive,files) === "absent") throw new TorrentNotFoundError();
         } : undefined,
-        bind:ref=>input.recordPick(ref,location,records.bindDownload(input.acquisitionId,ref,location,input.offerKey)),
+        bind:ref=>bind(ref,location),
       });
       return { ref, location, existingId: existing?.id ?? null,
         ...(pinned && { reconciliation: "bound" as const }) };

@@ -1,4 +1,5 @@
 import { assertPositiveInt } from "../db/positive-id";
+import { PublicationReviews } from "@podible/lifecycle/publication-reviews";
 import { hiddenVersions } from "../db/lifecycle/evictions";
 import { sql } from "kysely";
 import { InventoryStore } from "@podible/lifecycle/store";
@@ -58,6 +59,8 @@ function edition(row: Omit<ManifestationRow, "kind"> & { kind: string }): Manife
 }
 
 export class BookAssets {
+  get reviews() { return new PublicationReviews(this.db, this.beforeWrite); }
+
   constructor(private readonly db: Database, private readonly beforeWrite: () => void,
     private readonly hasActiveWork: (id: number) => boolean) {}
 

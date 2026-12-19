@@ -1,4 +1,7 @@
 import { expect, spyOn, test } from "bun:test";
+import { AsyncLocalStorage } from "node:async_hooks";
+import * as selection from "../../src/worker/selection";
+import * as transfers from "../../src/media/transfer-manager";
 import { join, resolve } from "node:path";
 import { readFileSync } from "node:fs";
 import { LostLease } from "../../src/runtime/lease";
@@ -44,6 +47,42 @@ for (const { family } of journeys) test(family + ": recover a stalled offer and 
   const { services:ports, failed, alternate, items, root, bytes } = await recoveryOffers(f, family);
   const services: Partial<WorkerContext> = ports;
   const client = journeyClient(services);
+  // A checkpoint constructed only for restoration is not evidence of selection.
+  // Attribute only rows actually written by save, across both database reopens.
+  const choices = () => f.db.query<{ sequence:number; item_id:string }, []>(
+    "SELECT sequence,item_id FROM lifecycle_events WHERE event='candidate-selected' ORDER BY sequence").all();
+  const saved = new Set<number>();
+  const checkpoint = selection.selectionCheckpoint;
+  using selections = spyOn(selection,"selectionCheckpoint").mockImplementation((...args) => {
+    const result = checkpoint(...args);
+    const save = result.save;
+    result.save = (...params) => {
+      const previous = choices().length;
+      save(...params);
+      for (const row of choices().slice(previous)) saved.add(row.sequence);
+    };
+    return result;
+  });
+  // Follow the async call into the external client, not just a call to the
+  // low-level registration primitive that can skip admission and layout.
+  const registering = new AsyncLocalStorage<string>();
+  const register = transfers.registerLibraryDownload;
+  using downloads = spyOn(transfers,"registerLibraryDownload").mockImplementation((store,input) =>
+    registering.run(input.metadata.infoHash, () => register(store,input)));
+  const sends: { registration:string | undefined; selection:(string | null)[] }[] = [];
+  let priorChoices = 0;
+  const promoted: string[][] = [];
+  const activate = activation.activateVerified;
+  using publications = spyOn(activation,"activateVerified").mockImplementation(input =>
+    activate({
+      ...input,
+      promote(verified) {
+        expect(f.db.inTransaction).toBe(true);
+        const result = input.promote(verified);
+        promoted.push([...verified].sort());
+        return result;
+      },
+    }));
   const adds: string[] = [];
   function accepted(id:string) {
     adds.push(id);
@@ -66,6 +105,12 @@ for (const { family } of journeys) test(family + ": recover a stalled offer and 
   }
   const add = client.ensureAdded.bind(client);
   client.ensureAdded = async input => {
+    const rows = choices();
+    sends.push({
+      registration:registering.getStore(),
+      selection:[...new Set(rows.slice(priorChoices).map(row => saved.has(row.sequence) ? row.item_id : null))].sort(),
+    });
+    priorChoices = rows.length;
     const ref = await add(input);
     accepted(ref.nativeId);
     return ref;
@@ -115,6 +160,15 @@ for (const { family } of journeys) test(family + ": recover a stalled offer and 
     const row = f.db.query<{path:string}, [string]>("SELECT path FROM lifecycle_files WHERE id=?").get(String(file))!;
     expect(readFileSync(resolve(root,row.path))).toEqual(bytes[items.indexOf(String(item))]!);
   }
+  // The lost reply rejects, so only reconciliation can return the alternate.
+  const registrations = await Promise.allSettled(downloads.mock.results.flatMap(r => r.type === "return" ? [r.value] : []));
+  const confirmed = registrations.flatMap(r =>
+    r.status === "fulfilled" && "ref" in r.value ? [r.value.ref.nativeId] : []);
+  expect({ sends, confirmed, promoted }).toEqual({
+    sends:[failed,alternate].map(registration => ({ registration, selection:[...items].sort() })),
+    confirmed:[failed,alternate],
+    promoted:[[...items].sort()],
+  });
 }, 15000);
 
 // Submit known catalog identities. The public TV selector rejects whole

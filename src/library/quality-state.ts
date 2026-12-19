@@ -3,33 +3,25 @@ import { isDeepStrictEqual } from "node:util";
 import path from "node:path";
 import { activateSelection } from "@podible/engine/activation";
 import { physicalFileProof } from "../media/file-inventory";
-import { z } from "zod";
+import type { z } from "zod";
+import { intentSchema, repairSchema, type selection, type BookUpgradeBaseline } from "./quality-intent";
+export type { BookUpgradeBaseline } from "./quality-intent";
 import type { BooksRepo } from "../repo";
 import type { AppSettings, MediaType, ManifestationRow } from "../app-types";
 import type { ModelProvider } from "@openai/agents-core";
-import { assessBookQuality, bookQualityAssessmentSchema, type BookQualityAssessment } from "./quality";
+import { assessBookQuality, type BookQualityAssessment } from "./quality";
 import { reviewBookCandidate } from "./quality-agent";
 import { bookPartWriters } from "./book-parts";
 import { PENDING_EDITION_SCORE } from "./asset-selection";
 
-type BookQualityStore = Pick<BooksRepo, "getJob" | "acquisitionParts" | "bookReleases" | "transaction" | "getJsonState" | "setJsonState"> & {
-  assets: Pick<BooksRepo["assets"], "getManifestation" | "setManifestationPreference" | "listAssetsByManifestation" |
+type BookQualityStore = Pick<BooksRepo, "getJob" | "acquisitionParts" | "bookReleases" | "transaction" | "getJsonState"> & {
+  assets: Pick<BooksRepo["assets"], "reviews" | "getManifestation" | "setManifestationPreference" | "listAssetsByManifestation" |
     "producerForAsset" | "editionPublisher" | "getAssetFiles" | "listManifestationsByBook" | "editions" | "isManifestationBlocked">;
   catalog: Pick<BooksRepo["catalog"], "getBookRow">;
   bookTorrents: Pick<BooksRepo["bookTorrents"],"get">;
 };
 
 export const bookManualSelectionKey = (bookId: number, media: MediaType) => `book-quality-manual:${bookId}:${media}`;
-export const bookUpgradeKey = (id: number) => `book-quality-upgrade:${id}`;
-const bookRepairKey = (id: number) => `book-quality-repair:${id}`;
-const repairSchema = z.object({
-  bookId: z.number().int().positive(), media: z.enum(["audio", "ebook"]),
-  candidateId: z.number().int().positive(), parts: z.number().int().positive(),
-  reviewJobId: z.number().int().positive(), manualStamp: z.string(),
-  reported: z.object({releaseId:z.number().int().positive(),nativeId:z.string().min(1),clientId:z.string().min(1).nullable()}).optional(),
-  status: z.enum(["staged", "active", "retained"]), reason: z.string().nullable(),
-});
-
 /** A server-created user report, not priorFailure or an upgrade retry, grants repair authority. */
 export function validateBookRepair(repo: BookQualityStore, bookId: number, media: MediaType, reviewJobId: number) {
   const job = repo.getJob(reviewJobId);
@@ -52,7 +44,7 @@ export function stageBookRepair(repo: BookQualityStore, input: {
     const report = validateBookRepair(repo, input.bookId, input.media, input.reviewJobId);
     const reported = reportedSource(repo, report);
     if (inspected && !isDeepStrictEqual(inspected,reported)) throw new Error("Repair source changed during inspection");
-    const key = bookRepairKey(input.candidateId), existing = repo.getJsonState(key);
+    const existing = repo.assets.reviews.get("book:" + input.candidateId, "repair");
     if (existing) {
       const prior = repairSchema.parse(existing);
       if (prior.bookId !== input.bookId || prior.media !== input.media || prior.parts !== input.parts ||
@@ -64,30 +56,14 @@ export function stageBookRepair(repo: BookQualityStore, input: {
     if (!candidate || candidate.book_id !== input.bookId || candidate.kind !== input.media)
       throw new Error("Book repair candidate changed identity");
     repo.assets.setManifestationPreference(candidate.id, PENDING_EDITION_SCORE);
-    repo.setJsonState(key, repairSchema.parse({ ...input, status: "staged", reason: null,
+    repo.assets.reviews.stage("book:" + candidate.id, input.media + ":" + input.bookId, "repair", repairSchema.parse({ ...input, status: "staged", reason: null,
       reported,
       manualStamp: JSON.stringify(repo.getJsonState(bookManualSelectionKey(input.bookId, input.media))) }));
   });
 }
-const baselineSchema = z.object({ id: z.number().int().positive(), fingerprint: z.string(), facts: z.unknown() });
-const selection = z.object({
-  jobId: z.number().int().positive(),
-  offers: z.array(z.string().regex(/^[a-f0-9]{64}$/)).min(2),
-});
-const publication = z.object({
-  version: z.literal(1), bookId: z.number().int().positive(), media: z.enum(["audio", "ebook"]),
-  candidateId: z.number().int().positive(), parts: z.number().int().positive(),
-  status: z.enum(["staged", "active", "retained"]), reason: z.string().nullable(),
-});
-const intentSchema = z.union([
-  publication.extend({ baseline: baselineSchema, preflight: bookQualityAssessmentSchema, assessment: bookQualityAssessmentSchema.nullable() }),
-  publication.extend({ baseline: z.null(), preflight: z.null(), assessment: z.null(),
-    manual: z.literal(true).optional(), selection: selection.optional() }).refine(intent => !intent.selection || intent.selection.offers.length === intent.parts),
-]);
-export type BookUpgradeBaseline = z.infer<typeof baselineSchema>;
 
-export function pendingBookReview(repo: Pick<BookQualityStore,"getJsonState">, bookId: number, media: MediaType, id: number) {
-  const raw = repo.getJsonState(bookUpgradeKey(id));
+export function pendingBookReview(repo: Pick<BookQualityStore,"assets">, bookId: number, media: MediaType, id: number) {
+  const raw = repo.assets.reviews.get("book:" + id, "upgrade");
   if (!raw) return;
   const intent = intentSchema.parse(raw);
   if (intent.bookId !== bookId || intent.media !== media || intent.candidateId !== id)
@@ -142,7 +118,7 @@ export function stageBookUpgrade(repo: BookQualityStore, input: {
 } & ({ baseline: BookUpgradeBaseline; preflight: BookQualityAssessment } |
   { baseline: null; preflight: null; manual?: true; selection?: z.infer<typeof selection> })) {
   return repo.transaction(() => {
-    const existing = repo.getJsonState(bookUpgradeKey(input.candidateId));
+    const existing = repo.assets.reviews.get("book:" + input.candidateId, "upgrade");
     if (existing) {
       const intent = intentSchema.parse(existing);
       if (intent.bookId !== input.bookId || intent.media !== input.media || intent.parts !== input.parts ||
@@ -160,7 +136,7 @@ export function stageBookUpgrade(repo: BookQualityStore, input: {
       throw new Error("Book upgrade baseline, manual choice or compatibility changed");
     if (candidate.preferred_score !== PENDING_EDITION_SCORE)
       repo.assets.setManifestationPreference(candidate.id, PENDING_EDITION_SCORE);
-    repo.setJsonState(bookUpgradeKey(candidate.id), intentSchema.parse({ ...input, version: 1,
+    repo.assets.reviews.stage("book:" + candidate.id, input.media + ":" + input.bookId, "upgrade", intentSchema.parse({ ...input, version: 1,
       status: "staged", reason: null, assessment: null }));
   });
 }
@@ -174,9 +150,10 @@ function orderedParts(assets: Assets, intent: { parts: number; bookId: number; m
 /** Import success is not promotion: wait for every ordered part and recheck actual files. */
 export async function finalizeBookUpgrade(repo: BookQualityStore, settings: AppSettings, manifestationId: number,
   modelProvider?: ModelProvider, assertActive = () => {}, assertWanted?: () => void) {
-  const repair = repo.getJsonState(bookRepairKey(manifestationId));
-  const key = repair ? bookRepairKey(manifestationId) : bookUpgradeKey(manifestationId);
-  const raw = repair ?? repo.getJsonState(key);
+  const version = "book:" + manifestationId;
+  const repair = repo.assets.reviews.get(version, "repair");
+  const purpose = repair ? "repair" : "upgrade";
+  const raw = repair ?? repo.assets.reviews.get(version, purpose);
   if (!raw) return "ordinary";
   const schema = repair ? repairSchema : intentSchema;
   const intent = schema.parse(raw);
@@ -200,7 +177,7 @@ export async function finalizeBookUpgrade(repo: BookQualityStore, settings: AppS
   // Every outcome, including a failed proof, must defer to an earlier finalizer.
   function finish(outcome: string | { assets:Assets; publisher:ReturnType<BookQualityStore["assets"]["editionPublisher"]> }) {
     let rejection = typeof outcome === "string" ? outcome : null;
-    const current = schema.parse(repo.getJsonState(key));
+    const current = schema.parse(repo.assets.reviews.get(version, purpose));
     if (current.status !== "staged") return current.status;
     if (!isDeepStrictEqual(current, intent)) throw new Error("Book publication intent changed");
     if (typeof outcome !== "string") {
@@ -228,7 +205,7 @@ export async function finalizeBookUpgrade(repo: BookQualityStore, settings: AppS
       const score = initial ? 0 : Math.max(0, ...repo.assets.listManifestationsByBook(bookId).filter(row => row.kind === media).map(row => row.preferred_score)) + 1;
       repo.assets.setManifestationPreference(candidateId, score, outcome.publisher);
     }
-    repo.setJsonState(key, repairing
+    repo.assets.reviews.finish(version, purpose, repairing
       ? { ...intent, status, reason: rejection ?? "Verified replacement of a user-reported invalid edition; original bytes retained" }
       : { ...intent, status, reason: rejection ?? (initial ? "Verified initial edition" : assessment!.reason), assessment });
     return status;

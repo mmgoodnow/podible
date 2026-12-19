@@ -7,7 +7,7 @@ import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "../media/tor
 import type { DownloadClaim } from "../media/transfer-controls";
 import { checkDownloadAdmission, withRegistrationLock } from "../media/torrent-use";
 
-type Registration = Parameters<typeof registerLibraryDownload>[1];
+type Registration = import("../media/transfer-manager").Download;
 type Attachment = Omit<Registration, "intent" | "records" | "blocked"> & {
   records: Registration["records"] & DownloadClaim["records"] & { observeDownload(id: number, seen: TorrentSnapshot): void };
   attempt: number;

@@ -2,7 +2,7 @@ import { RegistrationJournal } from "@podible/lifecycle/registration";
 import { configureDelivery, drainDeliveries, addressFor } from "../fixtures/notifications";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { hashSessionToken } from "../../src/auth";
@@ -105,6 +105,15 @@ function fixture(storage: "fresh" | "converted" = "converted") {
     },
   };
 }
+
+test("a redirected download root prevents client registration", async () => {
+  using f = fixture("fresh");
+  const {downloadRoot,contentRoot} = f.services.storage;
+  symlinkSync(contentRoot,downloadRoot,"dir");
+  const {jobId} = await f.app.command("first");
+  await expect(f.app.step(jobId!)).rejects.toThrow("Download root traverses a symlink");
+  expect(f.registrations).toEqual([]);
+});
 
 function expireGrace(db: Database, withdrawals: number) {
   const expired = new Date(Date.now() - 31 * day * 1000).toISOString();

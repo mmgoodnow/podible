@@ -12,6 +12,7 @@ import { installBookOutputs } from "../../src/db/lifecycle/book-outputs";
 import { importBookOutputs } from "../fixtures/cutover/editions";
 import { installParts } from "@podible/lifecycle/schema";
 import { importParts } from "../fixtures/cutover/import-parts";
+import { migratePublicationReviews, requireCurrentInstallation } from "../../src/db/lifecycle/installation";
 import { installRecovery } from "../../src/db/lifecycle/recovery";
 import { importRecovery } from "../fixtures/cutover/import-recovery";
 import { legacyWriterCommands } from "../fixtures/jobs";
@@ -20,7 +21,7 @@ import { defaultSettings } from "../../src/settings";
 import { adoptBookContent } from "../../src/library/book-storage";
 import { assessBookQuality, type BookQualityAssessment } from "../../src/library/quality";
 import { assessBookUpgrade } from "../../src/library/quality-agent";
-import { currentBookQualityBaseline, stageBookUpgrade, stageBookRepair, finalizeBookUpgrade, bookManualSelectionKey, bookUpgradeKey } from "../../src/library/quality-state";
+import { currentBookQualityBaseline, stageBookUpgrade, stageBookRepair, finalizeBookUpgrade, bookManualSelectionKey } from "../../src/library/quality-state";
 import { PENDING_EDITION_SCORE } from "../../src/library/asset-selection";
 import { finalizeAudioEdition, queueAudioEditionRequest, readAudioEditionStatus,
   stageAudioEdition } from "../../src/library/audio-editions";
@@ -107,6 +108,42 @@ async function fixture(media: MediaType = "audio", fileBacked = false) {
     async close() { db.close(); await fs.rm(root, { recursive: true, force: true }); } };
 }
 
+test("revision 48 moves upgrade and repair evidence atomically and only once", async () => {
+  const f = await fixture("audio", true);
+  try {
+    const { db, repo, book } = f;
+    const original = await f.add(f.manifestation().id, "audio/mp4");
+    const upgrade = await f.stage();
+    const repair = f.manifestation();
+    const report = repo.createJob({type:"import",bookId:book.id,releaseId:original.source_release_id,
+      payload:{userReportedIssue:true}});
+    stageBookRepair(repo,{bookId:book.id,media:"audio",candidateId:repair.id,parts:1,reviewJobId:report.id});
+    const evidence = "SELECT version_id,item_id,purpose,value_json,updated_at FROM lifecycle_publication_reviews ORDER BY version_id";
+    const expected = db.query(evidence).values();
+    expect(expected).toHaveLength(2);
+    db.exec(`INSERT INTO app_state(key,value_json,updated_at)
+      SELECT 'book-quality-' || purpose || ':' || (value_json ->> '$.candidateId'),value_json,updated_at
+      FROM lifecycle_publication_reviews;
+      DROP TABLE lifecycle_publication_reviews;
+      UPDATE lifecycle_installation SET revision=48`);
+    const key = "book-quality-repair:" + repair.id;
+    db.run("UPDATE app_state SET key='book-quality-repair:999' WHERE key=?", [key]);
+    expect(() => requireCurrentInstallation(db)).toThrow("Publication review candidate mismatch");
+    expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[48]]);
+    expect(db.query("SELECT name FROM sqlite_schema WHERE name='lifecycle_publication_reviews'").all()).toEqual([]);
+    const legacy = "SELECT key FROM app_state WHERE key GLOB 'book-quality-upgrade:*' OR key GLOB 'book-quality-repair:*'";
+    expect(db.query(legacy).all()).toHaveLength(2);
+    db.run("UPDATE app_state SET key=? WHERE key='book-quality-repair:999'", [key]);
+    f.reopen();
+    expect(f.db.query(legacy).all()).toEqual([]);
+    expect(f.db.query(evidence).values()).toEqual(expected);
+    f.reopen();
+    expect(f.db.query(evidence).values()).toEqual(expected);
+    expect(await finalizeBookUpgrade(f.repo,f.settings,upgrade.id)).toBe("waiting");
+    expect(await finalizeBookUpgrade(f.repo,f.settings,repair.id)).toBe("waiting");
+  } finally { await f.close(); }
+});
+
 test("a manual part cannot promote an earlier defective contribution", async () => {
   const f = await fixture();
   try {
@@ -177,7 +214,7 @@ test("defective earlier part reported during review prevents upgrade", async () 
     const review = model(() => { f.block(first.source_release_id!); return good; });
     expect(await finalizeBookUpgrade(f.repo, f.settings, candidate.id, review.provider)).toBe("retained");
     expect(review.calls).toHaveLength(1);
-    expect(f.repo.getJsonState(bookUpgradeKey(candidate.id))).toMatchObject({ status: "retained" });
+    expect(f.repo.assets.reviews.get("book:" + candidate.id, "upgrade")).toMatchObject({ status: "retained" });
     expect(f.repo.assets.editions(f.book.id).audio?.manifestation.id).toBe(old.id);
     expect(f.repo.assets.getManifestation(candidate.id)?.preferred_score).toBe(PENDING_EDITION_SCORE);
     expect(f.repo.assets.getManifestationWithContainers(candidate.id)).toBeNull();
@@ -202,7 +239,7 @@ test("defective multipart repair leaves the explicit selection intact", async ()
     await f.add(candidate.id, "audio/mp4", 1, { multipart: true, repairReviewJobId: report.id });
     expect(await finalizeBookUpgrade(repo, f.settings, candidate.id)).toBe("retained");
     expect(repo.assets.editions(book.id).audio?.manifestation.id).toBe(old.id);
-    expect(repo.getJsonState("book-quality-repair:" + candidate.id)).toMatchObject({
+    expect(repo.assets.reviews.get("book:" + candidate.id, "repair")).toMatchObject({
       reason: "Book contains a confirmed defective release",
     });
     expect(repo.getJsonState<typeof choice>(key)).toEqual(choice);
@@ -259,14 +296,14 @@ test.each(["restart","failed","manual"])("an earlier first download waits for re
       {releaseTitle:"first",selectedAt:new Date().toISOString()});
     const id = f.repo.assets.listManifestationsByBook(book.id)[0]!.id;
     f.reopen();
-    expect(f.repo.getJsonState(bookUpgradeKey(id))).toMatchObject({status:"staged",parts:1});
+    expect(f.repo.assets.reviews.get("book:" + id, "upgrade")).toMatchObject({status:"staged",parts:1});
     expect(f.repo.assets.getManifestation(id)?.preferred_score).toBe(PENDING_EDITION_SCORE);
     if (mode === "failed") f.repo.retryJob(writer);
     const chosen = mode === "manual" ? writer : await register("preferred",false);
     const tick = operationDispatcher({repo:f.repo,getSettings:()=>settings,bookTorrentClient:client,onLog() {}});
     for (let i=0;i<6 && f.repo.getJobStatus(chosen)!=="succeeded";i++) expect(await tick()).toBe(true);
     expect(f.repo.getJobStatus(writer)).toBe("succeeded");
-    expect(f.repo.getJsonState(bookUpgradeKey(id))).toMatchObject({status:mode === "manual" ? "active" : "retained"});
+    expect(f.repo.assets.reviews.get("book:" + id, "upgrade")).toMatchObject({status:mode === "manual" ? "active" : "retained"});
     const selected = f.repo.assets.findAssetByProducer(chosen)!;
     expect(f.repo.assets.editions(book.id).ebook?.manifestation.id).toBe(selected.manifestation_id!);
     expect(client.adds).toHaveLength(mode === "manual" ? 1 : 2);
@@ -378,7 +415,7 @@ test("staged multipart audio is invisible until every verified part passes the a
     expect(review.calls).toHaveLength(1);
     expect(JSON.stringify(review.calls[0])).toContain("translation/translator");
     expect(JSON.stringify(review.calls[0])).toContain("transcoding alone does not improve sound quality");
-    expect(JSON.stringify(f.repo.getJsonState(bookUpgradeKey(candidate.id)))).toContain("compatible");
+    expect(JSON.stringify(f.repo.assets.reviews.get("book:" + candidate.id, "upgrade"))).toContain("compatible");
   } finally { await f.close(); }
 });
 
@@ -473,7 +510,7 @@ test("relocation during the first physical proof cannot activate an unverified b
     expect(await pending).toBe("retained");
     f.reopen();
     expect(f.chosen()).toBe(old.id);
-    expect(f.repo.getJsonState(bookUpgradeKey(candidate.id))).toMatchObject({ status: "retained" });
+    expect(f.repo.assets.reviews.get("book:" + candidate.id, "upgrade")).toMatchObject({ status: "retained" });
   } finally { await f.close(); }
 });
 
@@ -494,7 +531,7 @@ test.each([
     await entered.promise;
     const first = model([{ ...good, improvement: winner === "active" ? "better" : "equal", reason: "First decision" }]);
     const result = await finalizeBookUpgrade(f.repo, f.settings, candidate.id, first.provider);
-    const saved = f.repo.getJsonState<object>(bookUpgradeKey(candidate.id));
+    const saved = f.repo.assets.reviews.get("book:" + candidate.id, "upgrade");
     const changes = f.db.query("SELECT total_changes()").values();
     release.resolve();
     expect(await pending).toBe(winner);
@@ -502,7 +539,7 @@ test.each([
     expect(f.db.query("SELECT total_changes()").values()).toEqual(changes);
     f.reopen();
     expect(f.chosen()).toBe(winner === "active" ? candidate.id : old.id);
-    expect(f.repo.getJsonState<object>(bookUpgradeKey(candidate.id))).toEqual(saved);
+    expect(f.repo.assets.reviews.get("book:" + candidate.id, "upgrade")).toEqual(saved);
   } finally { await f.close(); }
 });
 
@@ -521,8 +558,8 @@ test.each(["managed","historical","lost registration","moved client","revoked",
       bookId:book.id,kind:"ebook",preferredScore:PENDING_EDITION_SCORE,
     });
     stageBookRepair(repo,{bookId:book.id,media:"ebook",candidateId:candidate.id,parts:1,reviewJobId:job.id});
-    const key = "book-quality-repair:" + candidate.id;
-    expect(repo.getJsonState(key)).toMatchObject({reported:{
+    const key = "book:" + candidate.id;
+    expect(repo.assets.reviews.get(key, "repair")).toMatchObject({reported:{
       releaseId:original.source_release_id,clientId:historical ? null : "fixture",
     }});
     const source = path.join(f.root,"correct.pdf");
@@ -533,7 +570,7 @@ test.each(["managed","historical","lost registration","moved client","revoked",
       producerJobId:job.id,sourceReleaseId:original.source_release_id,kind:"single",mime:"application/pdf",totalSize:size,
       files:[{path:file,sourcePath:source,size,start:0,end:size-1,durationMs:0}]});
     if (mode === "missing pin") {
-      expect(f.db.run("UPDATE app_state SET value_json=json_remove(value_json,'$.reported') WHERE key=?",[key]).changes).toBe(1);
+      expect(f.db.run("UPDATE lifecycle_publication_reviews SET value_json=json_remove(value_json,'$.reported') WHERE version_id=?",[key]).changes).toBe(1);
     }
     if (mode === "moved client" || mode === "missing pin")
       expect(f.db.run("UPDATE lifecycle_transfers SET client_id='different'").changes).toBe(1);
@@ -656,7 +693,7 @@ test("same-size canonical replacement during the awaited reviewer cannot activat
     });
     expect(await finalizeBookUpgrade(f.repo, f.settings, candidate.id, review.provider)).toBe("retained");
     expect(review.calls).toHaveLength(1); expect(f.chosen()).toBe(old.id);
-    expect(JSON.stringify(f.repo.getJsonState(bookUpgradeKey(candidate.id)))).toContain("bytes changed");
+    expect(JSON.stringify(f.repo.assets.reviews.get("book:" + candidate.id, "upgrade"))).toContain("bytes changed");
   } finally { await f.close(); }
 });
 
@@ -685,7 +722,7 @@ test("an imported upgrade without a reviewer stays retained", async () => {
     const candidate = await f.stage(); await f.add(candidate.id, "audio/mp4", 0, {});
     f.settings.agents.apiKey = "";
     expect(await finalizeBookUpgrade(f.repo, f.settings, candidate.id)).toBe("retained");
-    expect(f.repo.getJsonState(bookUpgradeKey(candidate.id))).toMatchObject({
+    expect(f.repo.assets.reviews.get("book:" + candidate.id, "upgrade")).toMatchObject({
       status: "retained", reason: "No quality reviewer available", assessment: null,
     });
     expect(f.chosen()).toBe(old.id);
@@ -1264,8 +1301,8 @@ test.each(["complete", "manual", "truncated", "explicit parent retry", "return a
     f.reopen();
     expect(currentBookQualityBaseline(f.repo, f.book.id, "ebook")).toBeNull();
     const asset = f.repo.assets.listAssetsByBook(f.book.id)[0]!;
-    const key = bookUpgradeKey(asset.manifestation_id!);
-    expect(f.repo.getJsonState(key)).toMatchObject({ status: "staged", parts: 2, baseline: null, preflight: null });
+    const key = "book:" + asset.manifestation_id!;
+    expect(f.repo.assets.reviews.get(key, "upgrade")).toMatchObject({ status: "staged", parts: 2, baseline: null, preflight: null });
     if (!firstLost) {
       f.db.run("UPDATE operations SET due_ms=0 WHERE id=?", [run]);
       expect(await tick()).toBe(true);
@@ -1281,7 +1318,7 @@ test.each(["complete", "manual", "truncated", "explicit parent retry", "return a
     expect(f.repo.assets.listAssetsByManifestation(edition.id).map(asset => asset.sequence_in_manifestation)).toEqual([0, 1]);
     expect(Boolean(f.repo.assets.getManifestationWithContainers(edition.id))).toBe(scenario !== "truncated");
     const promoted = scenario === "complete" || exhausted || firstLost;
-    expect(f.repo.getJsonState(key)).toMatchObject({ status: promoted ? "active" : "retained", assessment: null });
+    expect(f.repo.assets.reviews.get(key, "upgrade")).toMatchObject({ status: promoted ? "active" : "retained", assessment: null });
     expect(edition.preferred_score).toBe(scenario === "truncated" ? PENDING_EDITION_SCORE : incumbent ? -1 : 0);
     expect(currentBookQualityBaseline(f.repo, f.book.id, "ebook")?.id).toBe(promoted ? edition.id : incumbent?.id);
     expect(review.calls).toHaveLength(4);
@@ -1675,13 +1712,14 @@ test.each(["same", "reversed", "changed", "changed-later", "lost-add", "absent-a
       expect(client.controls).toEqual([]);
     }
     if (scenario === "old partial selection") {
-      const key = bookUpgradeKey(original.manifestation_id!);
+      const key = "book-quality-upgrade:" + original.manifestation_id!;
       const saved = f.repo.acquisitionParts!.get("book:"+original.manifestation_id)!;
-      f.repo.setJsonState(key, { ...f.repo.getJsonState<object>(key),
+      f.repo.setJsonState(key, { ...f.repo.assets.reviews.get(saved.id, "upgrade") as object,
         selection:{jobId:saved.owner,offers:saved.slots.map(slot => slot.offer)} });
+      expect(f.db.run("DELETE FROM lifecycle_publication_reviews WHERE version_id=?", [saved.id]).changes).toBe(1);
       legacyWriterCommands(f.db);
       f.db.exec("DROP TABLE lifecycle_choice_parts; DROP TABLE lifecycle_choices");
-      f.db.transaction(() => { installParts(f.db); importParts(f.db); })();
+      f.db.transaction(() => { installParts(f.db); importParts(f.db); migratePublicationReviews(f.db); })();
     }
     f.reopen();
     review = reviewer(scenario === "reversed" ? [1, 0] : [0, 1]);

@@ -306,6 +306,15 @@ export interface DB {
     "publisher_id": string | null;
   };
 
+  "lifecycle_publication_reviews": {
+    "version_id": string | null;
+    "item_id": string;
+    "purpose": string;
+    "value_json": string;
+    "updated_at": string;
+    "status": GeneratedAlways<string>;
+  };
+
   "lifecycle_publication_scopes": {
     "id": string;
     "revision": Generated<number>;

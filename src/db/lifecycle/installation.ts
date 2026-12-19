@@ -11,7 +11,28 @@ import { installTestDemands } from "@podible/lifecycle/test-demands";
 
 import { migrateRegistrationJournal } from "@podible/lifecycle/registration";
 
-export const revision = 48;
+import { PublicationReviews, publicationReviewSchema } from "@podible/lifecycle/publication-reviews";
+import { intentSchema, repairSchema } from "../../library/quality-intent";
+
+export const revision = 49;
+
+export function migratePublicationReviews(db: Database) {
+  if (!db.inTransaction) throw Error("Publication review migration must be atomic");
+  db.exec(publicationReviewSchema);
+  const reviews = new PublicationReviews(db, () => {});
+  const rows = db.query<{key:string;value_json:string;updated_at:string},[]>(`
+    SELECT key,value_json,updated_at FROM app_state
+    WHERE key GLOB 'book-quality-upgrade:*' OR key GLOB 'book-quality-repair:*'`).all();
+  for (const row of rows) {
+    const purpose = row.key.startsWith("book-quality-repair:") ? "repair" : "upgrade";
+    const schema = purpose === "repair" ? repairSchema : intentSchema;
+    const { candidateId, media, bookId } = schema.parse(JSON.parse(row.value_json));
+    if (row.key !== "book-quality-" + purpose + ":" + candidateId)
+      throw Error("Publication review candidate mismatch");
+    reviews.restore("book:"+candidateId,media+":"+bookId,purpose,row.value_json,row.updated_at);
+    db.run("DELETE FROM app_state WHERE key=?", [row.key]);
+  }
+}
 
 export function migrateRegistrations(db: Database) {
   if (!db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='torrent_keys'").get()) return;
@@ -52,6 +73,8 @@ export function upgradeInventory(db: Database, prior: number) {
   if (prior < 47) new LifecycleStore(db).migrateStagedPublications();
   if (prior < 48 && db.query("SELECT 1 FROM app_state WHERE key GLOB 'book-audio-edition*' LIMIT 1").get())
     throw Error("Legacy performance requests require conversion before upgrade");
+  // Older offline conversions still need legacy evidence to prove writer destinations.
+  if (prior >= 38 && prior < 49) migratePublicationReviews(db);
   if (db.query("PRAGMA foreign_key_check").get()) throw new Error("Broken inventory reference");
 }
 
@@ -59,6 +82,7 @@ export function markInstalled(db: Database) {
   if (!db.inTransaction) throw new Error("Lifecycle installation must be atomic");
   installCatalogSuspensions(db);
   installHandoffs(db);
+  db.exec(publicationReviewSchema);
   installTestDemands(db);
   db.exec("CREATE TABLE lifecycle_installation(revision INTEGER NOT NULL) STRICT");
   db.run("INSERT INTO lifecycle_installation VALUES (?)",[revision]);
@@ -85,7 +109,7 @@ export function requireCurrentInstallation(db: Database) {
   }
   if (versions.length !== 1 || versions[0]?.revision !== revision)
     throw new Error("Unsupported lifecycle installation. Prepare a copy before upgrading.");
-  const required = ["lifecycle_removals","lifecycle_admissions","lifecycle_test_demands","lifecycle_rankings","lifecycle_recovery_operations","lifecycle_recovery_targets","lifecycle_selected_copies","lifecycle_selections",
+  const required = ["lifecycle_publication_reviews","lifecycle_removals","lifecycle_admissions","lifecycle_test_demands","lifecycle_rankings","lifecycle_recovery_operations","lifecycle_recovery_targets","lifecycle_selected_copies","lifecycle_selections",
     "lifecycle_reuse_operations","lifecycle_reuse_pending","lifecycle_reuse_layouts","lifecycle_reuse_plans","lifecycle_reuse_owners","lifecycle_reuse_defects",
     "lifecycle_transfer_custody","lifecycle_evictions","lifecycle_imports","operation_cutover","lifecycle_requests","lifecycle_job_handoffs","book_import_outputs",
     "lifecycle_choices","lifecycle_choice_parts","lifecycle_choice_recovery","lifecycle_writer_destinations","lifecycle_source_pairs"];

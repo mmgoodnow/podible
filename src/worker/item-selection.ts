@@ -34,9 +34,11 @@ export function saveItemPlan(repo:BooksRepo, acquisitionId:string, plan:Plan, fa
   const id = plans.save(repo.rankings,{acquisitionId,baseline:checkpoint.baseline,first:0,position,attempts,
     context:{baseline,choiceId:rejected ? undefined : plan.ordered?.id,rejection:rejected}});
   const member = attempts[position]!.parts[rejected?.part ?? 0]!;
-  const choice = {...selectionReceipt(checkpoint.baseline,position,member.release.id,id,id),transferId:member.transfer.id};
-  if (failure) history.record(failure.offer,failure.action,{...choice,choiceId:failure.choiceId,part:failure.part});
-  else history.select(choice);
+  if (failure) history.record(failure.offer,failure.action,{
+    ...selectionReceipt(checkpoint.baseline,position,member.release.id,id,id),
+    transferId:member.transfer.id,choiceId:failure.choiceId,part:failure.part,
+  });
+  else checkpoint.save(position,member.release.id,id,id,member.transfer.id);
   return {v:3,rankingId:id};
 }
 

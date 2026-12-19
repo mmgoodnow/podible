@@ -129,6 +129,9 @@ async function checkMixedLibrary() {
       ["book_torrent_owners","SELECT 'torrent:'||torrent_id,'book:'||book_id,created_at FROM book_torrent_owners"],
     ]);
     const destinations = new Map([
+      ["app_state",`SELECT key,value_json,updated_at FROM app_state
+        UNION ALL SELECT 'book-quality-' || purpose || ':' || (value_json ->> '$.candidateId'),value_json,updated_at
+        FROM lifecycle_publication_reviews`],
       ["torrent_keys",`SELECT registration_id,id,location_json,offer_key,observation_json
         FROM lifecycle_transfers WHERE registration_id IS NOT NULL`],
       ["lifecycle_transfers",`SELECT id,client_id,native_id,consumer_manifest,backend,root_path,root_token,
@@ -155,7 +158,10 @@ async function checkMixedLibrary() {
       });
       assert.deepEqual(rows(db,destinations.get(table) ?? sql).sort(),expected.sort(),table);
     }
-    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[48]]);
+    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[49]]);
+    assert.deepEqual(db.query("SELECT version_id,item_id,purpose,status FROM lifecycle_publication_reviews").values(),
+      [["book:2","ebook:1","upgrade","staged"]]);
+    assert.deepEqual(db.query("SELECT key FROM app_state WHERE key GLOB 'book-quality-upgrade:*' OR key GLOB 'book-quality-repair:*'").all(),[]);
     assert.deepEqual(db.query("SELECT issued FROM lifecycle_transfer_sequence").values(),
       original.query("SELECT seq FROM sqlite_sequence WHERE name='torrent_keys'").values());
     assert.deepEqual(db.query("SELECT name FROM sqlite_schema WHERE name='torrent_keys'").all(),[]);

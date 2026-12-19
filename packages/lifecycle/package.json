@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./publication-reviews": "./publication-reviews.ts",
     "./test-demands": "./test-demands.ts",
     "./coordination": "./coordination.ts",
     "./rankings": "./rankings.ts",
