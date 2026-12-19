@@ -37,7 +37,20 @@ async function fixture() {
   return { db, repo, context, bookTorrentClient, logs, start, async close() { db.close(); await rm(root, { recursive: true, force: true }); } };
 }
 
-test.each(["completed","pre-split","legacy complete"] as const)("retry leaves the completed ebook alone: %s", async scenario => {
+test.each(["audio","ebook","waiting"] as const)("active acquisition rejects legacy checkpoint key: %s", async key => {
+  const f = await fixture();
+  try {
+    const bookId = f.repo.catalog.createBook({title:"Fixture",author:"Author"}).id;
+    const job = f.repo.createJob({type:"acquire",bookId,payload:{bookId,media:["ebook"]}});
+    const id = f.repo.getJobExecution(job.id)!.run_id;
+    const state = {v:1,book:bookId,[key]:key === "waiting" ? ["ebook"] : "queued"};
+    expect(f.db.run("UPDATE operations SET state_json=? WHERE id=?", [JSON.stringify(state),id]).changes).toBe(1);
+    await expect(operationDispatcher(f.context)()).rejects.toThrow(key);
+    expect(f.bookTorrentClient.adds).toEqual([]);
+  } finally { await f.close(); }
+});
+
+test.each(["completed","audio"] as const)("retry leaves the completed ebook alone: %s", async scenario => {
   const f = await fixture();
   const categories:string[] = [];
   const server = Bun.serve({port:0,fetch(request) {
@@ -48,18 +61,17 @@ test.each(["completed","pre-split","legacy complete"] as const)("retry leaves th
     f.repo.updateSettings(defaultSettings({torznab:[{name:"Fixture", baseUrl:server.url.origin,
       apiKey:"fixture",categories:{audio:"3030",ebook:"7020"}}]}));
     const bookId = f.repo.catalog.createBook({title:"Fixture",author:"Author"}).id;
-    const split = scenario === "pre-split";
-    const job = f.repo.createJob({type:"acquire", bookId, payload:{bookId,media:split ? ["audio","ebook"] : ["ebook"]}});
+    const completed = scenario === "completed";
+    const job = f.repo.createJob({type:"acquire", bookId, payload:{bookId,media:[completed ? "ebook" : "audio"]}});
     const id = f.repo.getJobExecution(job.id)!.run_id;
     const claim = f.repo.operations.claim("acquire",{id,concurrency:1,leaseMs:30_000})!;
-    f.repo.operations.checkpoint(claim,{v:1,book:bookId,...(scenario === "completed" ? {completed:true} : {ebook:"queued"})},"select");
+    f.repo.operations.checkpoint(claim,{v:1,book:bookId,...(completed && {completed:true})},"select");
     f.repo.operations.advance(claim,()=>({to:"retry",at:Date.now(),limit:1,reason:"provider-unavailable"}));
     const repo = new BooksRepo(f.db);
     repo.retryJob(job.id);
     await operationDispatcher({...f.context,repo})();
     expect(repo.getJobStatus(job.id)).toBe("succeeded");
-    if (split) expect(categories.length).toBeGreaterThan(0);
-    expect(new Set(categories)).toEqual(new Set(split ? ["3030"] : []));
+    expect(new Set(categories)).toEqual(new Set(completed ? [] : ["3030"]));
     expect(f.bookTorrentClient.adds).toEqual([]);
   } finally {
     await server.stop(true);

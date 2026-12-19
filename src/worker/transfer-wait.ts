@@ -121,7 +121,7 @@ export function acquisitionProgress<R, A, I>(ops: OperationStore, claim: Claim, 
   if (attachment !== undefined) waits.carry(z.json().parse(attachment));
   const inspection = inspectionProgress(ops,claim,schemas.inspection);
   return {
-    adding: claim.stage === "adding" ? schemas.registration.parse(saved) : undefined,
+    adding: claim.stage === "register" ? schemas.registration.parse(saved) : undefined,
     get attachment() { return attachment; },
     get resume() { return inspection.resume; },
     save:inspection.save,
@@ -131,11 +131,11 @@ export function acquisitionProgress<R, A, I>(ops: OperationStore, claim: Claim, 
       waits.carry(null);
     },
     beforeAdd(value: R) {
-      ops.checkpoint(claim, z.json().parse(schemas.registration.parse(value)), "adding");
+      ops.checkpoint(claim, z.json().parse(schemas.registration.parse(value)), "register");
     },
     clearRegistration(nextStage: string) {
       const current = ops.get(claim.id);
-      if (claim.stage !== "adding" || current?.stage !== "adding" || current.state_json !== claim.state_json)
+      if (claim.stage !== "register" || current?.stage !== "register" || current.state_json !== claim.state_json)
         throw new Error("Registration changed during reconciliation");
       ops.checkpoint(claim, null, nextStage);
     },

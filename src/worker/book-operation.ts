@@ -3,12 +3,9 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { MediaType, ReleaseRow } from "../app-types";
 import { IndexerSearchError } from "../media/indexer-errors";
-import { bookQualityAssessmentSchema } from "../library/quality";
-import { registrationCacheRef } from "../db/registration-cache";
 import { bookInputs } from "./acquire";
 import { restoreBookRanking, saveBookRanking } from "./book-selection";
-import { reviewedBooks } from "../media/book-ranking";
-import { rankingId } from "../media/ranking";
+import { offer, pinned, attached, selection } from "../media/book-ranking";
 import { requestedForJob } from "./book-demand";
 import type { AcquisitionAdapter } from "./acquisition-operation";
 import { resume, RejectedRelease } from "@podible/engine/acquisition";
@@ -22,52 +19,9 @@ import { bookImportStages, type BookSource } from "./imports";
 import { assertWorkerActive, type WorkerContext } from "./context";
 import { bookDownloadClient, bookTransfer, bookGroupReader, type BookTorrentBinding } from "../media/book-torrents";
 import { transferStage, transferAttachment } from "./transfer-wait";
-import { bookFormats } from "../media/formats";
 import { pendingBookRegistration } from "./book-registration";
 
-const offer = reviewedBooks.extend({
-  ranking: z.strictObject({
-    rules: z.string().length(64), backup: z.boolean(),
-    first:z.number().int().nonnegative().optional(),
-  }),
-  adding: z.strictObject({
-    part:z.number().int().nonnegative(), key:z.string().min(1), cache:registrationCacheRef,
-    clientId:z.string().min(1), rootToken:z.string().min(1), rootPath:z.string().min(1),
-    baseline:z.string().length(64),
-    admissionFormat: z.enum(["audio","ebook"]).optional(),
-  }).optional(),
-  approved: z.object({
-    position: z.number().int().nonnegative(),
-    assessment: bookQualityAssessmentSchema.nullable(),
-    submitted: z.array(z.strictObject({
-      part: z.number().int().nonnegative(), key: z.string().min(1),
-      releaseId: z.number().int().positive(), cache: registrationCacheRef,
-    })).optional(),
-  }).optional(),
-});
-const pinned = offer.omit({ranking:true,decision:true,partIds:true}).extend({rankingId}).strict();
-// Revision 38 also stored the ranking identity inside the approval.
-const stored = z.union([pinned.extend({
-  approved: offer.shape.approved.unwrap().extend({remainingChoices:rankingId.optional()}).optional(),
-}).transform(({rankingId:id,approved,...rest}) => {
-  if (approved?.remainingChoices !== undefined && approved.remainingChoices !== id)
-    throw new Error("Mismatched book selection checkpoint");
-  return pinned.parse({...rest,rankingId:id,...(approved && {approved})});
-}),z.literal("queued")]);
-const inspectionBinding = z.strictObject({
-  clientId: z.string(), rootId: z.string(), rootPath: z.string(), rootToken: z.string(), relativePath: z.string(),
-}).nullable();
-
-const attached = z.strictObject({
-  key:z.string().min(1), position:z.int().nonnegative(),
-  parts:z.array(z.strictObject({v:z.literal(2),release:z.int().positive(),hash:z.string(),
-    binding:inspectionBinding,part:z.int().nonnegative(),registration:z.int().positive()})).min(1),
-});
 type Attachment = z.infer<typeof attached>;
-const selection = z.object({ v: z.literal(1), book: z.number().int().positive(),
-  attached: attached.optional(), completed: z.literal(true).optional(),
-  waiting: z.array(z.enum(["audio","ebook"])).max(2).optional(),
-  audio: stored.optional(), ebook: stored.optional() }).strict();
 
 export interface BookProgress {
   readonly attachment?:Attachment;
@@ -81,25 +35,12 @@ export interface BookProgress {
   finish(): void;
 }
 
-type Cursor = z.infer<typeof selection>;
-
 function checkpoint(job:JobRow, raw:string|null) {
   const state = selection.parse(raw === null ? {v:1,book:job.book_id} : JSON.parse(raw));
   if (state.book !== job.book_id || state.book !== JSON.parse(job.payload_json!).bookId)
     throw new Error("Book request changed");
-  const {media} = z.object({media:z.array(z.enum(bookFormats)).optional()}).parse(JSON.parse(job.payload_json!));
-  const requested = new Set(media?.length ? media : bookFormats);
-  if (bookFormats.some(m => state[m] && !requested.has(m)) ||
-      (state.completed && (state.attached || bookFormats.some(m => typeof state[m] === "object"))))
-    throw Error("Book checkpoint changed format");
-  return {state, formats:[...requested].filter(m => state[m] !== "queued")};
-}
-
-function pending(state:Cursor) {
-  return bookFormats.flatMap(media => {
-    const saved = state[media];
-    return saved && saved !== "queued" && saved.adding ? [{media,saved}] : [];
-  });
+  if (state.completed && (state.attached || state.selection)) throw Error("Book checkpoint changed format");
+  return state;
 }
 
 function checked(media:MediaType, value:unknown) {
@@ -117,29 +58,26 @@ function restore(repo:WorkerContext["repo"], job:JobRow, media:MediaType, saved:
 export const bookAcquisition: AcquisitionAdapter = {
   failure:"book-acquisition-failed",
   settlement({ctx,claim,job}) {
-    const {state} = checkpoint(job,claim.state_json);
-    const [first,...rest] = pending(state);
-    if (!first) throw new Error("Missing pending registration");
-    const {media,saved} = first;
+    const state = checkpoint(job,claim.state_json);
+    const media = ctx.repo.assertBookReservation(job,true);
+    const saved = state.selection;
+    if (!media || !saved?.adding) throw new Error("Missing pending registration");
     const plan = restore(ctx.repo,job,media,saved);
     const repair = JSON.parse(job.payload_json!).repairReviewJobId;
-    const check = pendingBookRegistration(ctx,state.book,media,plan,
+    return pendingBookRegistration(ctx,state.book,media,plan,
       repair ? "recovery" : saved.approved?.assessment ? "upgrade" : "initial");
-    delete state[media];
-    return rest.length ? {...check,remaining:z.json().parse(state)} : check;
   },
   prepare({ctx,claim,job,active}, waitsFor) {
     const {repo} = ctx;
     const observing = claim.stage === transferStage;
-    const {state,formats} = checkpoint(job,observing ? JSON.stringify(transferAttachment(claim)) : claim.state_json);
+    const state = checkpoint(job,observing ? JSON.stringify(transferAttachment(claim)) : claim.state_json);
     if ((observing || claim.stage === "inspect") && !state.attached) throw Error("Missing acquisition outputs");
     let resumeWatch = observing;
     let inspecting = claim.stage === "inspect";
-    repo.assertBookReservation(job);
-    delete state.waiting;
-    // Only pre-split jobs may already have a completed sibling.
-    const [media] = formats;
-    if (formats.length > 1 || (!media && state.attached)) throw Error("Ambiguous book acquisition");
+    const media = repo.assertBookReservation(job);
+    if ((claim.stage === "register") !== !!state.selection?.adding)
+      throw Error("Book registration checkpoint changed");
+    if (!media && !state.completed) throw Error("Missing book reservation");
     if (!media || state.completed) return {load:async () => null};
     let skipped = false, cancelled = false;
     const progress: BookProgress = {
@@ -167,35 +105,35 @@ export const bookAcquisition: AcquisitionAdapter = {
       },
       withdrawn(missingDemand) { skipped = missingDemand; cancelled = true; },
       read() {
-        const saved = state[media];
-        return saved && saved !== "queued" ? restore(repo,job,media,saved) : undefined;
+        const saved = state.selection;
+        return saved ? restore(repo,job,media,saved) : undefined;
       },
       save(value, settled) {
         active();
-        const prior = state[media];
-        if (prior === "queued" || !isDeepStrictEqual(prior?.adding,settled))
+        const prior = state.selection;
+        if (!isDeepStrictEqual(prior?.adding,settled))
           throw new Error("Unsettled book registration");
         return repo.transaction(() => {
           const selected = checked(media,value);
           const {approved, adding} = selected;
           const id = saveBookRanking(repo,job.id,selected,prior?.rankingId);
           const receipt = pinned.parse({rankingId:id,...(approved && {approved}),...(adding && {adding})});
-          repo.operations.checkpoint(claim, z.json().parse({...state,[media]:receipt}), "select");
-          state[media] = receipt;
+          repo.operations.checkpoint(claim, z.json().parse({...state,selection:receipt}), adding ? "register" : "select");
+          state.selection = receipt;
           return id;
         });
       },
       finish() {
         active();
-        if (pending(state).length) throw new Error("Unsettled book registration");
+        if (state.selection?.adding) throw new Error("Unsettled book registration");
         delete state.attached;
-        delete state[media];
+        delete state.selection;
         state.completed = true;
         repo.operations.checkpoint(claim,z.json().parse(state),"select");
       },
     };
     return {load: () => bookInputs(ctx,job,progress), complete() {
-      if (pending(state).length) throw new Error("Unsettled book registration");
+      if (state.selection?.adding) throw new Error("Unsettled book registration");
       // A new request can join right up to the terminal write. Recheck under
       // the operation's write lock and preserve the same approved selections.
       return () => {
@@ -209,7 +147,6 @@ export const bookAcquisition: AcquisitionAdapter = {
       };
     }, failed(error) {
       if (!(error instanceof IndexerSearchError) || error.retryAfterMs === null) throw error;
-      state.waiting = [media];
       return waitsFor.deferProvider(Math.max(1000,error.retryAfterMs),z.json().parse(state));
     }};
   },

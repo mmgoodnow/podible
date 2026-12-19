@@ -1,5 +1,7 @@
 import { z } from "zod";
-import { rankings } from "./ranking";
+import { bookQualityAssessmentSchema } from "../library/quality";
+import { registrationCacheRef } from "../db/registration-cache";
+import { rankings, rankingId } from "./ranking";
 
 const part = z.object({
   mediaType: z.enum(["audio","ebook"]), title: z.string(), provider: z.string(),
@@ -26,3 +28,37 @@ const entry = z.strictObject({
 export const bookRankings = rankings(entry,z.strictObject({
   review:decision.omit({selections:true}), backup:z.boolean(),
 }));
+
+export const offer = reviewedBooks.extend({
+  ranking: z.strictObject({
+    rules: z.string().length(64), backup: z.boolean(),
+    first:z.number().int().nonnegative().optional(),
+  }),
+  adding: z.strictObject({
+    part:z.number().int().nonnegative(), key:z.string().min(1), cache:registrationCacheRef,
+    clientId:z.string().min(1), rootToken:z.string().min(1), rootPath:z.string().min(1),
+    baseline:z.string().length(64),
+    admissionFormat: z.enum(["audio","ebook"]).optional(),
+  }).optional(),
+  approved: z.strictObject({
+    position: z.number().int().nonnegative(),
+    assessment: bookQualityAssessmentSchema.nullable(),
+    submitted: z.array(z.strictObject({
+      part: z.number().int().nonnegative(), key: z.string().min(1),
+      releaseId: z.number().int().positive(), cache: registrationCacheRef,
+    })).optional(),
+  }).optional(),
+});
+export const pinned = offer.omit({ranking:true,decision:true,partIds:true}).extend({rankingId}).strict();
+const inspectionBinding = z.strictObject({
+  clientId: z.string(), rootId: z.string(), rootPath: z.string(), rootToken: z.string(), relativePath: z.string(),
+}).nullable();
+
+export const attached = z.strictObject({
+  key:z.string().min(1), position:z.int().nonnegative(),
+  parts:z.array(z.strictObject({v:z.literal(2),release:z.int().positive(),hash:z.string(),
+    binding:inspectionBinding,part:z.int().nonnegative(),registration:z.int().positive()})).min(1),
+});
+export const selection = z.object({ v: z.literal(1), book: z.number().int().positive(),
+  attached: attached.optional(), completed: z.literal(true).optional(),
+  selection: pinned.optional() }).strict();

@@ -178,7 +178,7 @@ for (const store of ["converted", "fresh"] as const) {
         } else {
           expect(registration().users).toHaveLength(1);
           expect(repo.movies.downloads(targetId)).toHaveLength(0);
-          expect(repo.operations.get(run)?.stage).toBe("adding");
+          expect(repo.operations.get(run)?.stage).toBe("register");
           expect(JSON.parse(repo.operations.get(run)!.state_json!)).toMatchObject({
             jobId: job, acquisitionId: original.id, cache: { infoHash: offer.infoHash },
           });
@@ -577,7 +577,7 @@ test("movie restart consumes an absent add rejected for capacity before searchin
     const acquisition = s.enqueue(), job = acquisition.job_id!;
     const pin = () => {
       const operation = s.repo.operations.get(s.repo.getJobExecution(job)!.run_id)!;
-      return operation.stage === "adding" ? JSON.parse(operation.state_json!) : undefined;
+      return operation.stage === "register" ? JSON.parse(operation.state_json!) : undefined;
     };
     client.ensureAdded = async () => { throw new Error("Unknown movie add outcome"); };
     await expect(operationDispatcher(s.context)()).rejects.toThrow("Unknown movie add outcome");
@@ -590,7 +590,7 @@ test("movie restart consumes an absent add rejected for capacity before searchin
     const space = spyOn(fs, "statfs").mockResolvedValue({ ...disk, blocks:1n, bavail: 0n });
     try {
       s.db.exec(`CREATE TEMP TRIGGER fail_clear BEFORE UPDATE OF stage ON operations
-        WHEN OLD.stage='adding' AND NEW.stage!='adding'
+        WHEN OLD.stage='register' AND NEW.stage!='register'
         BEGIN SELECT RAISE(ABORT, 'Cannot clear movie pin'); END`);
       s.repo.retryJob(job);
       await expect(operationDispatcher(s.context)()).rejects.toThrow("Cannot clear movie pin");

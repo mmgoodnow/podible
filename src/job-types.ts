@@ -1,7 +1,7 @@
 type Resource = "none" | "exclusive" | "stewardship" | "metrics" | "reuse" | "tv" | "movie" | "book" | "release" | "chapters" | "work";
 type Options = {
   resume?: readonly string[];
-  registration?: "parts" | { stage: string };
+  registration?: boolean;
   exclusive?: boolean;
   periodic?: readonly string[];
   expireRoutineSuccess?: boolean;
@@ -22,7 +22,7 @@ function job<M extends "handler" | "machine" | "maintenance">(
   return { mode, stage, ...capacity, resource, ...options, attempts: options.attempts ?? 5 };
 }
 
-const video = { registration:{stage:"adding"}, resume:["wait-provider","attached","observe-transfer","inspect","verify-publication"],
+const video = { registration:true, resume:["wait-provider","attached","observe-transfer","inspect","verify-publication"],
   activity: "acquisition", completionEvents: true, refreshLibrary: true } as const;
 
 // Data only: importing the API inventory must not load worker integrations.
@@ -30,13 +30,13 @@ const video = { registration:{stage:"adding"}, resume:["wait-provider","attached
 // Declaration order is the worker's initial round-robin order.
 export const jobPolicy = {
   item_lifecycle: job("machine", "discover", writers, "work",
-    { registration:{stage:"register"}, resume: ["observe","observe-transfer","verify","verify-publication","retire"], completionEvents:true, refreshLibrary: true }),
+    { registration:true, resume: ["observe","observe-transfer","verify","verify-publication","retire"], completionEvents:true, refreshLibrary: true }),
   movie_acquire: job("machine", "acquire", writers, "movie", video),
   tv_acquire: job("machine", "acquire", writers, "tv", video),
-  acquire: job("machine", "select", writers, "book", { registration:"parts", resume: ["wait-provider","attached","observe-transfer","inspect"], activity: "acquisition", completionEvents:true, refreshLibrary:true }),
+  acquire: job("machine", "select", writers, "book", { registration:true, resume: ["wait-provider","attached","observe-transfer","inspect"], activity: "acquisition", completionEvents:true, refreshLibrary:true }),
   import: job("machine", "import", writers, "release", { activity: "acquisition" }),
   torrent_reuse_backfill: job("machine", "inventory", 1, "none", { resume: ["providers"] }),
-  torrent_reuse: job("machine", "plan", 2, "reuse", { registration:{stage:"register"},
+  torrent_reuse: job("machine", "plan", 2, "reuse", { registration:true,
     resume: ["cooldown", "observe", "observe-transfer", "observe-seed"], completionEvents:true, refreshLibrary: true }),
   chapter_analysis: job("machine", "identify", 2, "chapters", { resume: ["transcribe", "curate"] }),
   movie_reconcile: job("handler", "repair", 1, "none", { exclusive: true, periodic: ["movie-maintenance:"] }),
@@ -81,6 +81,5 @@ export function isJobStage(kind: string, stage: string) {
   if (!isOperationJob(kind)) return false;
   const policy = jobPolicy[kind];
   return policy.stage === stage || policy.resume?.includes(stage) === true ||
-    (policy.registration !== undefined && (stage === "settle-add" ||
-      (typeof policy.registration === "object" && stage === policy.registration.stage)));
+    (policy.registration === true && (stage === "settle-add" || stage === "register"));
 }

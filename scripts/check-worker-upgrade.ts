@@ -120,7 +120,17 @@ async function checkMixedLibrary() {
         const {operationDispatcher} = await import("./src/worker/operation-dispatcher");
         const dispatch = operationDispatcher({repo,getSettings:() => ({...repo.getSettings(),libraryRoot:process.cwd()+"/library"})});
         assert.equal(await dispatch(),true);
+        const search = repo.createJob({type:"acquire",bookId:1,payload:{bookId:1,media:["audio","ebook"]}});
+        const run = repo.getJobExecution(search.id).run_id;
+        const claim = repo.operations.claim("acquire",{id:run,concurrency:1,leaseMs:10000});
+        repo.operations.checkpoint(claim,{v:1,book:1,ebook:"queued"},"select");
+        repo.operations.advance(claim,() => ({to:"retry",reason:"fixture",limit:1,at:Date.now()}));
       }
+      const search = repo.listJobsByType("acquire")[0];
+      assert.equal(search.status,"failed");
+      assert.deepEqual(db.query("SELECT a.status,m.item_id,m.reserved FROM lifecycle_acquisitions a JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id WHERE a.id=? ORDER BY m.item_id")
+        .values("discovery:"+search.id),[["finished","audio:1",1],["finished","ebook:1",0]]);
+      assert.deepEqual(JSON.parse(repo.operations.get(repo.getJobExecution(search.id).run_id).state_json),{v:1,book:1,ebook:"queued"});
       assert.equal(repo.getJob(writer.id).status,"succeeded");
       assert.equal(repo.bookReleases.get(2).status,"imported");
       assert.equal(repo.assets.producerForAsset(2),writer.id);
@@ -157,6 +167,9 @@ async function checkMixedLibrary() {
   {
     using original = new Database(backup,{readonly:true});
     using db = openDatabase(candidate);
+    const [searchRun] = original.query<[string],[]>("SELECT id FROM operations WHERE kind='acquire' AND status='failed'").values().flat();
+    assert.ok(searchRun);
+    const columns = original.query<[string],[]>("SELECT name FROM pragma_table_info('operations') ORDER BY cid").values().flat();
     // This backup predates managed layouts. Never authorize creating one on upgrade.
     const projections = new Map([
       ["lifecycle_choice_parts","SELECT choice_id,position,offer,writer_job_id,release_id,transfer_id FROM lifecycle_choice_parts"],
@@ -195,11 +208,15 @@ async function checkMixedLibrary() {
     for (const [table] of original.query<[string],[]>(`SELECT name FROM sqlite_schema WHERE type='table'
         AND name NOT GLOB 'sqlite_*' AND name<>'lifecycle_installation'`).values()) {
       const sql = 'SELECT * FROM "' + table.replaceAll('"','""') + '"';
-      const rows = (source:Database,query:string) => source.query(query).values().map(row => JSON.stringify(row));
+      const rows = (source:Database,query:string) => source.query(query).values().map(row => {
+        if (source === original && table === "operations" && row[columns.indexOf("id")] === searchRun)
+          row[columns.indexOf("state_json")] = JSON.stringify({v:1,book:1});
+        return JSON.stringify(row);
+      });
       const expected = rows(original,projections.get(table) ?? sql);
       assert.deepEqual(rows(db,destinations.get(table) ?? sql).sort(),expected.sort(),table);
     }
-    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[52]]);
+    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[53]]);
     assert.deepEqual(db.query("SELECT version_id,item_id,purpose,status FROM lifecycle_publication_reviews").values(),
       [["book:2","ebook:1","upgrade","active"]]);
     assert.deepEqual(db.query("SELECT key FROM app_state WHERE key GLOB 'book-quality-upgrade:*' OR key GLOB 'book-quality-repair:*'").all(),[]);
@@ -259,6 +276,12 @@ async function checkMixedLibrary() {
     assert.equal(repo.movies.target(1)?.revision,1);
     assert.equal(repo.tv.target(1)?.revision,1);
     assert.equal(repo.tv.activeEpisodes(1).length,2);
+    const search = repo.listJobsByType("acquire")[0]!;
+    repo.retryJob(search.id);
+    repo.assertBookReservation(repo.getJob(search.id)!);
+    assert.deepEqual(db.query("SELECT item_id FROM lifecycle_acquisition_items WHERE acquisition_id=? AND reserved=1")
+      .values("discovery:"+search.id),[["audio:1"]]);
+    assert.equal(repo.operations.get(searchRun)?.stage,"select");
     assert.deepEqual(db.query("PRAGMA foreign_key_check").all(),[]);
     assert.deepEqual(db.query("PRAGMA integrity_check").values(),[["ok"]]);
   }

@@ -215,7 +215,7 @@ test.each(["verify-publication", "adding"])("a new TV season request retries the
     }
     await expect(finishTvJob(s, job)).rejects.toThrow(stage === "adding" ? "Lost TV registration reply" : "Interrupted TV verification");
     expect(s.repo.getJobStatus(job)).toBe("failed");
-    expect(s.repo.operations.get(run)).toMatchObject({ stage, status: "failed" });
+    expect(s.repo.operations.get(run)).toMatchObject({ stage: stage === "adding" ? "register" : stage, status: "failed" });
     expect(s.repo.itemJobs.store.status("tv:" + acquisition.id)).toBe("open");
     expect(s.repo.tv.publications()).toHaveLength(stage === "adding" ? 0 : 1);
     expect(s.repo.tv.activeEpisodes(s.request.targetId)).toEqual([]);
@@ -814,7 +814,7 @@ test("TV restart consumes an absent add rejected for capacity before searching a
     const run = s.repo.getJobExecution(job)!.run_id;
     client.ensureAdded = async () => { throw new Error("Unknown TV add outcome"); };
     await expect(operationDispatcher(s.context)()).rejects.toThrow("Unknown TV add outcome");
-    expect(s.repo.operations.get(run)?.stage).toBe("adding");
+    expect(s.repo.operations.get(run)?.stage).toBe("register");
     s.reopen();
 
     const observed: string[] = [];
@@ -824,11 +824,11 @@ test("TV restart consumes an absent add rejected for capacity before searching a
     const space = spyOn(fs, "statfs").mockResolvedValue({ ...disk, blocks:1n, bavail: 0n });
     try {
       s.db.exec(`CREATE TEMP TRIGGER fail_clear BEFORE UPDATE OF stage ON operations
-        WHEN OLD.stage='adding' AND NEW.stage='acquire'
+        WHEN OLD.stage='register' AND NEW.stage='acquire'
         BEGIN SELECT RAISE(ABORT, 'Cannot clear TV pin'); END`);
       s.repo.retryJob(job);
       await expect(operationDispatcher(s.context)()).rejects.toThrow("Cannot clear TV pin");
-      expect(s.repo.operations.get(run)?.stage).toBe("adding");
+      expect(s.repo.operations.get(run)?.stage).toBe("register");
       expect(s.db.query("SELECT 1 FROM lifecycle_events WHERE event='candidate-rejected'").all()).toEqual([]);
       s.db.exec("DROP TRIGGER fail_clear");
       s.repo.retryJob(job);
@@ -1330,7 +1330,7 @@ for (const variant of ["default-off", "malformed-pilot", "revoked-before-snatch"
         };
         await expect(until(runtime, () => addAttempts > 0, () => "waiting for promotion add")).rejects.toThrow("Interrupted promotion add");
         const run = s.repo.getJobExecution(upgrade.job_id!)!.run_id;
-        expect(s.repo.operations.get(run)?.stage).toBe("adding");
+        expect(s.repo.operations.get(run)?.stage).toBe("register");
         expect(users()).toBe(1);
         s.db.run("UPDATE operations SET due_ms=0 WHERE id=?", [run]);
         await until(runtime, () => addChecks > 0, () => "waiting for registration recovery");

@@ -856,7 +856,7 @@ for (const at of ["queued", "search", "add", "lost-reply", "manual-after-lost", 
       if (at === "queued" || at === "renew") withdraw();
       if (at === "pin") {
         f.db.exec(`CREATE TRIGGER reject_pin BEFORE UPDATE OF state_json ON operations
-          WHEN NEW.kind='acquire' AND json_type(NEW.state_json,'$.ebook.adding')='object'
+          WHEN NEW.kind='acquire' AND json_type(NEW.state_json,'$.selection.adding')='object'
           BEGIN SELECT raise(ABORT,'pin interrupted'); END`);
         await expect(operationDispatcher(ctx)()).rejects.toThrow("pin interrupted");
         expect(f.db.query("SELECT 1 FROM lifecycle_admissions").get()).toBeNull();
@@ -999,8 +999,8 @@ test.each(["audio", "ebook", "mismatched audio", "lost both"] as const)("mixed b
     expect(failed.status).toBe("failed");
     if (audio) {
       const audioRun = f.repo.getJobExecution(audioJob)!.run_id;
-      expect(JSON.parse(f.repo.operations.get(audioRun)!.state_json!).audio.adding.cache.infoHash).toBe(audio.infoHash);
-      expect(JSON.parse(failed.state_json!).ebook.adding.cache.infoHash).toBe(ebook.infoHash);
+      expect(JSON.parse(f.repo.operations.get(audioRun)!.state_json!).selection.adding.cache.infoHash).toBe(audio.infoHash);
+      expect(JSON.parse(failed.state_json!).selection.adding.cache.infoHash).toBe(ebook.infoHash);
       const users = (infoHash:string) => f.repo.registrations.state({clientId:client.id,infoHash}).users;
       expect(users(audio.infoHash)).toHaveLength(1);
       expect(users(ebook.infoHash)).toHaveLength(1);
@@ -1014,7 +1014,7 @@ test.each(["audio", "ebook", "mismatched audio", "lost both"] as const)("mixed b
       await settle(audioRun);
       expect(f.repo.getJobStatus(audioJob)).toBe('cancelled');
       const pending = f.repo.operations.get(run)!;
-      expect(JSON.parse(pending.state_json!).audio).toBeUndefined();
+      expect(JSON.parse(pending.state_json!).selection.adding.cache.infoHash).toBe(ebook.infoHash);
       expect(users(audio.infoHash)).toEqual([]);
       expect(users(ebook.infoHash)).toHaveLength(1);
       const inspect = spyOn(client,"inspect").mockRejectedValueOnce(new Error("client disconnected"));
@@ -1033,7 +1033,7 @@ test.each(["audio", "ebook", "mismatched audio", "lost both"] as const)("mixed b
       return;
     }
     expect(JSON.parse(failed.state_json!).audio).toBeUndefined();
-    expect(JSON.parse(failed.state_json!).ebook.adding.cache.infoHash).toBe(ebook.infoHash);
+    expect(JSON.parse(failed.state_json!).selection.adding.cache.infoHash).toBe(ebook.infoHash);
     const other = offer(media === "audio" ? "separate.mp3" : "separate.pdf");
     const owner = f.repo.createJob({type:"acquire",bookId,payload:{bookId,media:[media]}}).id;
     search.mockResolvedValue({results:[{...other,mediaType:media,seeders:5,leechers:0,raw:{}}],failures:[]});
@@ -1251,7 +1251,7 @@ test.each(["complete", "manual", "truncated", "explicit parent retry", "return a
     expect(client.adds).toEqual(firstLost ? [first] : [first,second]);
     expect(client.resumes).toEqual([]);
     f.reopen();
-    expect(JSON.parse(f.repo.operations.get(run)!.state_json!).ebook.adding)
+    expect(JSON.parse(f.repo.operations.get(run)!.state_json!).selection.adding)
       .toMatchObject({part:firstLost ? 0 : 1,cache:{infoHash:firstLost ? first : second}});
     if (!firstLost) expect(sourceFor(f,parent,first!).sequenceInManifestation).toBe(0);
     if (exhausted) {
@@ -1705,9 +1705,9 @@ test("a stale explicit performance cannot start another search after an interrup
   } finally { search.mockRestore(); await f.close(); }
 });
 
-for (const scenario of [null, 0, 1, "multipart","multipart-only","imported-part","changed-preference","stalled","tampered","conflicting-ranking","failed","exhausted","changed","blocked-backup"] as const) test(`book discovery queues one complete edition at a time (interrupt: ${scenario})`, async () => {
+for (const scenario of [null, 0, 1, "multipart","multipart-only","imported-part","changed-preference","stalled","tampered","legacy-ranking","conflicting-ranking","failed","exhausted","changed","blocked-backup"] as const) test(`book discovery queues one complete edition at a time (interrupt: ${scenario})`, async () => {
   const multipart = scenario === "multipart" || scenario === "multipart-only" || scenario === "changed-preference" || scenario === "imported-part";
-  const interrupt = multipart && scenario !== "imported-part" ? 1 : scenario === "tampered" || scenario === "conflicting-ranking" ? 0 : typeof scenario === "number" ? scenario : null;
+  const interrupt = multipart && scenario !== "imported-part" ? 1 : scenario === "tampered" || scenario === "legacy-ranking" || scenario === "conflicting-ranking" ? 0 : typeof scenario === "number" ? scenario : null;
   const firstRejected = scenario === 1 || scenario === "failed";
   const f = await fixture("ebook", scenario === "exhausted" || scenario === "blocked-backup");
   try {
@@ -1760,22 +1760,22 @@ for (const scenario of [null, 0, 1, "multipart","multipart-only","imported-part"
         f.settings.agents.editionPreference = "New preference";
       }
       const run = f.repo.getJobExecution(job.id)!.run_id;
-      const saved = JSON.parse(ctx.repo.operations.get(run)!.state_json!).ebook;
+      const checkpoint = ctx.repo.operations.get(run)!;
+      expect(checkpoint.stage).toBe("register");
+      const saved = JSON.parse(checkpoint.state_json!).selection;
       expect(saved.approved.remainingChoices).toBeUndefined();
-      if (scenario === 0 || scenario === "conflicting-ranking") {
-        const legacy = scenario === 0 ? saved.rankingId : "a".repeat(64);
+      if (scenario === "legacy-ranking" || scenario === "conflicting-ranking") {
+        const legacy = scenario === "legacy-ranking" ? saved.rankingId : "a".repeat(64);
         expect(f.db.run(`UPDATE operations SET state_json=json_set(state_json,
-          '$.ebook.approved.remainingChoices',?) WHERE id=?`,[legacy,run]).changes).toBe(1);
-        if (scenario === "conflicting-ranking") {
-          await expect(operationDispatcher(ctx)()).rejects.toThrow("Mismatched book selection checkpoint");
-          expect(client.adds).toHaveLength(0);
-          return;
-        }
+          '$.selection.approved.remainingChoices',?) WHERE id=?`,[legacy,run]).changes).toBe(1);
+        await expect(operationDispatcher(ctx)()).rejects.toThrow("remainingChoices");
+        expect(client.adds).toHaveLength(0);
+        return;
       }
       if (scenario === "tampered") {
         expect(f.db.run(`UPDATE lifecycle_rankings SET plan_json=json_set(plan_json,
           '$.attempts[1].selection.parts[0].url','https://fixture.invalid/changed')
-          WHERE ranking_id=(SELECT state_json ->> '$.ebook.rankingId' FROM operations WHERE kind='acquire')`).changes).toBe(1);
+          WHERE ranking_id=(SELECT state_json ->> '$.selection.rankingId' FROM operations WHERE kind='acquire')`).changes).toBe(1);
         await expect(operationDispatcher(ctx)()).rejects.toThrow("Mismatched selection checkpoint");
         expect(client.adds).toHaveLength(0);
         return;
@@ -1807,7 +1807,7 @@ for (const scenario of [null, 0, 1, "multipart","multipart-only","imported-part"
     if (multipart) {
       expect(grants.map(g=>g.sequenceInManifestation)).toEqual([0,1]);
       expect(grants[0]!.manifestationId).toBe(grants[1]!.manifestationId);
-      const ranking = JSON.parse(f.repo.operations.get(f.repo.getJobExecution(job.id)!.run_id)!.state_json!).attachment.ebook.rankingId;
+      const ranking = JSON.parse(f.repo.operations.get(f.repo.getJobExecution(job.id)!.run_id)!.state_json!).attachment.selection.rankingId;
       expect(ranking).toMatch(/^[a-f0-9]{64}$/);
       expect(f.db.query(`SELECT reference ->> '$.rankingId' FROM lifecycle_events WHERE
         event='candidate-selected' AND reference ->> '$.acquisitionId'=?`).values("discovery:"+job.id)).toEqual([[ranking]]);

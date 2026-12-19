@@ -283,7 +283,7 @@ test.each(["lost acknowledgement", "changed cache", "resume", "withdrawn", "chan
         const saved = JSON.parse(repo.movies.acquisition(acquisition.id)!.decision_json!);
         if (duringAdd) {
           const operation = repo.operations.get(repo.getJobExecution(jobId)!.run_id)!;
-          expect(operation.stage).toBe("adding");
+          expect(operation.stage).toBe("register");
           expect(JSON.parse(operation.state_json!).cache.infoHash).toBe([...fixture.downloads.keys()][0]);
           expect(operation.state_json).not.toContain("fixture.invalid");
           expect(saved.adding).toBeUndefined();

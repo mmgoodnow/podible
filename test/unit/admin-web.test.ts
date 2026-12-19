@@ -761,12 +761,12 @@ describe("operational facts from the execution authority", () => {
   test("scheduled book cards retain the action and use exact saved provider waits when available", async () => {
     await using f = await fixture();
     const book = f.repo.catalog.createBook({ title: "Salt, Fat, Acid, Heat", author: "Samin Nosrat" });
-    const job = f.job({ type: "acquire", bookId: book.id, payload: { media: ["audio", "ebook"] } },
+    const job = f.job({ type: "acquire", bookId: book.id, payload: { bookId: book.id, media: ["audio"] } },
       { next_run_at: new Date(NOW + 60_000).toISOString() });
     let result = await executeMethod(f.router.routes.ops, f.ctx, {});
-    expect(result.activeAcquisitions[0]).toMatchObject({ title: book.title, stage: "Finding audiobook and ebook editions" });
+    expect(result.activeAcquisitions[0]).toMatchObject({ title: book.title, stage: "Finding audiobook editions" });
     const runId = f.repo.getJobExecution(job.id)!.run_id;
-    f.db.query("UPDATE operations SET status='waiting',stage='wait-provider',state_json=? WHERE id=?").run(JSON.stringify({waiting:["audio"]}),runId);
+    f.db.query("UPDATE operations SET status='waiting',stage='wait-provider',state_json=? WHERE id=?").run(JSON.stringify({v:1,book:book.id}),runId);
     result = await executeMethod(f.router.routes.ops, f.ctx, {});
     expect(result.activeAcquisitions[0]).toMatchObject({ stage: "Waiting for providers before retrying the audiobook search.",
       job: { recovery: "scheduled-wake" } });

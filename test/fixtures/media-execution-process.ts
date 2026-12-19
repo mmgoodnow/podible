@@ -130,9 +130,9 @@ OperationStore.prototype.checkpoint = function(claim, state, stage) {
   if (claim.kind !== "acquire") return;
   // Each completed part checkpoints the selection again before import.
   if (stage === "inspect") pending.add("download:inspect");
-  if (stage === "select" && state && typeof state === "object" && "audio" in state &&
-      state.audio && typeof state.audio === "object" && "rankingId" in state.audio) {
-    pending.add("approved" in state.audio ? "before-snatch" : "audio:selection");
+  if ((stage === "select" || stage === "register") && state && typeof state === "object" && "selection" in state &&
+      state.selection && typeof state.selection === "object" && "rankingId" in state.selection) {
+    pending.add("approved" in state.selection ? "before-snatch" : "audio:selection");
   }
   observeCommitted();
 };

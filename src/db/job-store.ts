@@ -210,9 +210,9 @@ export class JobStore {
     return new AttemptStore(this.db).wanted(attempt.id).includes(item);
   }
 
-  assertBookReservation(job: JobRow) {
+  assertBookReservation(job: JobRow, settling = false) {
     if (job.book_id === null) throw new Error("Missing book search identity");
-    assertDiscovery(this.db, { ...job, book_id:job.book_id });
+    return assertDiscovery(this.db, { ...job, book_id:job.book_id },settling);
   }
 
   findQueuedOrRunningJobByManifestation(type: JobType, manifestationId: number): JobRow | null {
@@ -450,9 +450,8 @@ export class JobStore {
       const registration = jobPolicy[job.type].registration;
       if (!current || current.kind !== job.type || !registration) throw new Error("Invalid acquisition operation");
       if (current.stage === "settle-add") return;
-      const raw = job.type === bookJobs.acquire ? bookSelection(current.stage,current.state_json) : current.state_json;
-      if (pendingRegistration(job.type,current.stage,raw)) {
-        ops.redirect(current.id,current.stage,"settle-add",raw === null ? undefined : JSON.parse(raw));
+      if (pendingRegistration(job.type,current.stage)) {
+        ops.redirect(current.id,current.stage,"settle-add",current.state_json === null ? undefined : JSON.parse(current.state_json));
       } else if (job.status !== "failed") this.markJobCancelled(jobId);
     });
   }

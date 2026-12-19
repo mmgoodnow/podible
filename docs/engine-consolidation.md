@@ -257,10 +257,12 @@ implementation, or that any particular build is running on Cyprus.
 
 ## Production evidence required after rollout
 
-The isolated revision 38 to 52 rehearsal compared both directions of
+The isolated revision 38 to 53 rehearsal compared both directions of
 job-to-asset history and active destination grants, verified test markers,
 started the candidate dispatcher and reopened the untouched backup on
-revision 38. This tested migration, not a new acquisition. No live rollout is implied by a rehearsal or local checks.
+revision 38. The upgrade fixture retries a failed two-format request with
+only audio still reserved. This tested migration, not a new acquisition.
+No live rollout is implied by a rehearsal or local checks.
 
 Record revision, safe request identifier, verified outcome and cleanup state.
 Count each scenario once. An external outage or unavailable source is not a pass.

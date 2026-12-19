@@ -2,7 +2,6 @@ import type { Database } from "bun:sqlite";
 import { ownsReservation, type Writer } from "@podible/engine/demand";
 import { AttemptStore, reservationManifest } from "@podible/lifecycle/store";
 import { jobPolicy, type JobName } from "../../job-types";
-import { hasPendingBookAdd } from "../../media/book-search";
 
 // A request-backed replacement only takes the failed writer's overlapping
 // grants. Other members remain reserved for their original request.
@@ -39,13 +38,13 @@ export { handoff } from "@podible/lifecycle/coordination";
 
 export type WriterEvidence = {
   live: number | null; status: string | null; stage: string | null; kind: JobName;
-  effect: number; state_json: string | null; footprint:string|null; authorized:number;
+  effect: number; footprint:string|null; authorized:number;
 };
 
 // Use the same snapshot for demand admission and withdrawal, including
 // an add whose reply may have been lost before the transfer was recorded.
 export function writerFields(db: Database, validMembership = "1") {
-  return `${liveExecution(db)} AS live, o.status, o.stage, o.state_json, j.type AS kind,
+  return `${liveExecution(db)} AS live, o.status, o.stage, j.type AS kind,
     a.authority!='unknown' AS authorized,
     CASE WHEN ${validMembership} AND a.reservation_manifest IS ${reservationManifest}
       THEN a.reservation_manifest END AS footprint,
@@ -63,7 +62,7 @@ type Binding = WriterEvidence & { attempt:string; reason:string; job:number };
 // Read once per writer, including competitors on the unrequested part of a
 // batch. Target-scoped searches can exist before any item has been selected.
 export function reservedJobs<T extends object = {}>(db: Database, scope: readonly string[] | Scope,
-  facts?: {fields:string; failed(row:Readonly<Binding & T>):{checkpoint:string|null; attached:boolean}|undefined}) {
+  facts?: {fields:string; attached(row:Readonly<Binding & T>):boolean}) {
   const requested = "target" in scope ? null : new Set(scope);
   const target = "target" in scope ? scope : null;
   const rows = db.query<Binding & T,[string|number]>(`
@@ -84,11 +83,7 @@ export function reservedJobs<T extends object = {}>(db: Database, scope: readonl
     if (row.live === null || (target && (kind !== target.kind || seen.has(attempt))))
       throw new Error("Invalid reservation execution link");
     seen.add(attempt);
-    const evidence = row.status === "failed" && facts?.failed(row);
-    if (evidence) {
-      row.state_json = evidence.checkpoint;
-      if (evidence.attached) row.effect = 1;
-    }
+    if (row.status === "failed" && facts?.attached(row)) row.effect = 1;
     const writer = reservationWriter(db,job,attempt,row);
     if (!row.footprint) throw Error("Incomplete acquisition authorization");
     const footprint: string[] = JSON.parse(row.footprint);
@@ -98,9 +93,8 @@ export function reservedJobs<T extends object = {}>(db: Database, scope: readonl
 }
 
 // Retry and withdrawal must agree on whether an add may have landed.
-export function pendingRegistration(kind: JobName, stage: string | null, checkpoint:string|null) {
-  const registration = jobPolicy[kind].registration;
-  return registration === "parts" ? hasPendingBookAdd(checkpoint) : registration?.stage === stage;
+export function pendingRegistration(kind: JobName, stage: string | null) {
+  return jobPolicy[kind].registration === true && stage === "register";
 }
 
 // A failed operation still has a checkpoint. An archived failure does
@@ -108,7 +102,7 @@ export function pendingRegistration(kind: JobName, stage: string | null, checkpo
 export function reservationWriter(db: Database, id: number, attempt: string, row: WriterEvidence): Writer {
   if (row.live === null) throw new Error("Invalid reservation execution link");
   if (row.stage === "settle-add") throw new Error("Settlement cannot own an open acquisition");
-  const outstanding = !!row.effect || pendingRegistration(row.kind,row.stage,row.state_json);
+  const outstanding = !!row.effect || pendingRegistration(row.kind,row.stage);
   // An existing local import occupies its items without a grant to control a torrent.
   if ((!row.footprint || (!row.authorized && row.kind !== "import")) && (row.live || outstanding))
     throw new Error("Missing acquisition reservation or authorization");

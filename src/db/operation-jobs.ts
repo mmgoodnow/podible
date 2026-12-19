@@ -132,13 +132,14 @@ function operationJobReader(db: Database, archive?: JobReader): JobReader {
         ${history} ORDER BY job_id`).all().map(row => row.job_id);
     },
     waits(ids) {
-      const rows = db.query<{id: string; formats: string}, [string]>(`
-        SELECT o.id,json_extract(o.state_json,'$.waiting') formats FROM json_each(?) ids
+      const rows = db.query<{id:string;format:string},[string]>(`
+        SELECT o.id,i.format FROM json_each(?) ids
         CROSS JOIN operations o ON o.id=ids.value
-        WHERE o.kind='acquire' AND o.status='waiting' AND o.stage='wait-provider'
-          AND json_type(o.state_json,'$.waiting')='array'`).all(JSON.stringify(ids));
-      return new Map(rows.map(row => [row.id, z.array(z.enum(["audio","ebook"])).max(2)
-        .parse(JSON.parse(row.formats)).map(media => ({ reason: "provider-search" as const, media }))]));
+        JOIN job_executions e ON e.run_id=o.id JOIN jobs j ON j.id=e.job_id
+        JOIN lifecycle_acquisition_items m ON m.acquisition_id=j.acquisition_id AND m.reserved=1
+        JOIN lifecycle_items i ON i.id=m.item_id
+        WHERE o.kind='acquire' AND o.status='waiting' AND o.stage='wait-provider'`).all(JSON.stringify(ids));
+      return new Map(rows.map(row => [row.id,[{ reason:"provider-search" as const, media:z.enum(["audio","ebook"]).parse(row.format) }]]));
     },
     read(ids) {
       const records = new Map<string, JobLifecycle>();

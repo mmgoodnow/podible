@@ -88,7 +88,7 @@ async function run(engine: Engine, fault: Fault, changeMember: boolean | "owner"
       expect(repo.tv.downloads(target)).toHaveLength(fault === "adding" ? 0 : 1);
       if (fault === "adding") {
         const op = repo.operations.get(runId)!;
-        expect(op.stage).toBe("adding");
+        expect(op.stage).toBe("register");
         expect(op.state_json).not.toContain("https:");
         expect(before).toContain("add");
       }

@@ -3,10 +3,10 @@ import { reservationAction } from "@podible/engine/demand";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { bookFormats, bookJobs, type BookFormat } from "../../media/formats";
-import { bookSearchOptions, bookTransferIntent, directedSearch, hasPendingBookAdd } from "../../media/book-search";
+import { bookSearchOptions, bookTransferIntent, directedSearch } from "../../media/book-search";
 import { validExecutionLink } from "../execution-link";
 import { bookDownloads } from "./book-attempts";
-import { linkJob, reservedJobs } from "./job-links";
+import { linkJob, reservedJobs, pendingRegistration } from "./job-links";
 import type { AcquisitionParts } from "./parts";
 import type { JobRow } from "../../app-types";
 
@@ -53,14 +53,18 @@ export function linkDiscovery(db: Database, job: Search) {
   linkJob(db,job.id,attempt.id);
 }
 
-export function assertDiscovery(db: Database, job: Search) {
+export function assertDiscovery(db: Database, job: Search, settling = false) {
   const { id, reason, itemIds } = reservation(job);
-  const rows = db.query<{item_id:string},[number,string,string]>(`
-    SELECT m.item_id FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
-    JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id
-    WHERE j.id=? AND a.id=? AND a.reason=? AND a.status='open'`).all(job.id,id,reason);
-  if (rows.length !== itemIds.length || rows.some(row => !itemIds.includes(row.item_id)))
+  const rows = db.query<{item_id:string;reserved:number;format:string},[number,string,string,number]>(`
+    SELECT m.item_id,m.reserved,i.format FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
+    JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id JOIN lifecycle_items i ON i.id=m.item_id
+    WHERE j.id=? AND a.id=? AND a.reason=? AND (a.status='open' OR ?=1)
+      AND a.reservation_manifest=${reservationManifest}`).all(job.id,id,reason,Number(settling));
+  if (rows.length !== itemIds.length || rows.some(row => !itemIds.includes(row.item_id) || row.item_id !== row.format+":"+job.book_id))
     throw new Error("Book search no longer matches its reservation");
+  const reserved = rows.filter(row=>row.reserved);
+  if (reserved.length > 1) throw Error("Ambiguous book acquisition");
+  return reserved.length ? z.enum(bookFormats).parse(reserved[0]!.format) : undefined;
 }
 
 export function bookSelection(stage:string|null, raw:string|null):string|null {
@@ -82,20 +86,13 @@ export function attachedSources(raw:string|null, book:number|null) {
   return state.attached?.parts ?? [];
 }
 
-const registrationOwners = `SELECT j.id AS writer,a.id AS attempt,o.state_json,o.stage,j.book_id
+const registrationOwners = `SELECT j.id AS writer,a.id AS attempt
   FROM jobs j JOIN job_executions e ON e.job_id=j.id
   JOIN operations o ON o.id=e.run_id JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
-  WHERE j.type='acquire' AND a.status='open' AND a.id='discovery:' || j.id
+  WHERE j.type='acquire' AND o.stage='register' AND a.status='open' AND a.id='discovery:' || j.id
     AND ${validExecutionLink(false)}`;
 
-type Owner = {writer:number; attempt:string; stage:string; state_json:string|null; book_id:number};
-
-function pendingAdd(row:Owner) {
-  const raw = bookSelection(row.stage,row.state_json);
-  if (!raw || !hasPendingBookAdd(raw)) return false;
-  const state = JSON.parse(raw);
-  return state.v === 1 && state.book === row.book_id;
-}
+type Owner = {writer:number; attempt:string};
 
 // Wake the exact discovery, never other jobs on the hash.
 export function bookWithdrawalOwners(db: Database, bookId: number, attempt: string) {
@@ -103,7 +100,7 @@ export function bookWithdrawalOwners(db: Database, bookId: number, attempt: stri
     AND j.book_id=? AND a.id=? AND o.status='failed'`).all(bookId,attempt);
   return {
     observers: bookTransferObservers(db,bookId,attempt),
-    failedAdds: failed.filter(pendingAdd).map(row => row.writer),
+    failedAdds: failed.map(row => row.writer),
   };
 }
 
@@ -122,7 +119,7 @@ export function bookTransferObservers(db: Database, bookId: number, attempt?: st
 export function withdrawnAtFailure(db:Database, row:{id:string;kind:string;stage:string;state_json:string|null}) {
   if (row.kind !== bookJobs.acquire || row.stage === "settle-add") return;
   const owner = db.query<Owner,[string]>(`${registrationOwners} AND o.id=?`).get(row.id);
-  if (owner && pendingAdd(owner) && reservationAction(new AttemptStore(db).reservation(owner.attempt)) === "cancel") return "settle-add";
+  if (owner && reservationAction(new AttemptStore(db).reservation(owner.attempt)) === "cancel") return "settle-add";
 }
 
 // A rejected prefix may still have intact slots. Only the current selection
@@ -136,7 +133,7 @@ export function selectedSources(raw:string|null, book:number|null) {
         row.release_status === "cancelled" || row.release_status === "failed") return false;
     if (attached.length) return attached.some(part => part.release === row.release_id && part.part === row.part &&
       part.hash === row.info_hash && part.registration === row.registration_id);
-    const submitted = state[row.media_type]?.approved?.submitted;
+    const submitted = state.selection?.approved?.submitted;
     return Array.isArray(submitted) && submitted.some(part =>
       part?.releaseId === row.release_id && part.cache?.infoHash === row.info_hash);
   };
@@ -178,7 +175,7 @@ export function syncDiscovery(db: Database, runId: string, kind: string,
   const checkpoint = bookSelection(link.stage,link.state_json);
   const { status } = change;
   if (status === "failed" || status === "cancelled") {
-    if (hasPendingBookAdd(checkpoint)) {
+    if (pendingRegistration(kind,link.stage)) {
       if (status === "cancelled") throw new Error("Unsettled book registration");
       return;
     }
@@ -235,12 +232,12 @@ const specific = `CASE WHEN j.type='acquire' THEN a.reason='specific-discovery' 
   EXISTS(SELECT 1 FROM lifecycle_contributions WHERE job_id=j.id AND requested_by IS NOT NULL) END`;
 
 function bookOwners(db:Database, ids:readonly string[]) {
-  return reservedJobs<{specific:number;book_id:number}>(db,ids,{
-    fields:`,${specific} AS specific,j.book_id`,
-    failed(row) {
-      if (row.kind !== bookJobs.acquire) return;
+  return reservedJobs<{specific:number;book_id:number;state_json:string|null}>(db,ids,{
+    fields:`,${specific} AS specific,j.book_id,o.state_json`,
+    attached(row) {
+      if (row.kind !== bookJobs.acquire) return false;
       const checkpoint = bookSelection(row.stage,row.state_json);
-      return {checkpoint,attached:outstandingSource(db,row.job,row.book_id,checkpoint)};
+      return outstandingSource(db,row.job,row.book_id,checkpoint);
     },
   }).filter(row => row.occupied).map(({row,...binding}) => ({...binding,specific:!!row.specific}));
 }

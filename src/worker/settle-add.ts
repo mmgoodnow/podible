@@ -1,7 +1,7 @@
 import path from "node:path";
 import { settleObservedAdd } from "@podible/engine/parts";
 import type { JobRow } from "../app-types";
-import type { Claim, Transition } from "../db/operations";
+import type { Claim } from "../db/operations";
 import { inspectPinnedDownload } from "../media/transfer-manager";
 import type { DownloadLocation, TorrentClient, TorrentRef } from "../media/torrent-client";
 import { settleDownloadAdd, withRegistrationLock } from "../media/torrent-use";
@@ -14,13 +14,12 @@ export type RegistrationCheck = {
   observe(commit:(seen:TorrentRef|null) => void): Promise<void>;
   bind(ref:TorrentRef): number | string;
   acknowledge?(binding:number|string|null):void;
-  remaining?: Extract<Transition,{to:"ready"}>["state"];
 };
 
 // A definite absence is a result; a timeout is not. Bind and acknowledge
 // under the same lease and lock even when the request was withdrawn.
 export function reconcileRegistration(repo: BooksRepo, check:RegistrationCheck, claim?:Claim) {
-  const {identity,validate,observe,remaining,bind,acknowledge} = check;
+  const {identity,validate,observe,bind,acknowledge} = check;
   const intent = {clientId:identity.clientId,nativeId:identity.infoHash};
   function guard() {
     validate();
@@ -43,7 +42,7 @@ export function reconcileRegistration(repo: BooksRepo, check:RegistrationCheck, 
       if (!claim) return repo.transaction(settle);
       repo.operations.advance(claim,() => {
         settle();
-        return remaining === undefined ? { to:"cancelled" } : { to:"ready",stage:"settle-add",state:remaining };
+        return { to:"cancelled" };
       });
     });
     if (!committed) throw new Error("Missing registration observation");

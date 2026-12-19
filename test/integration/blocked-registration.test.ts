@@ -89,7 +89,7 @@ test.each(["before", "during"])("movie replaces a release blocked %s reconciliat
 
 function pendingPack(repo: BooksRepo, jobId: number) {
   const operation = repo.operations.get(repo.getJobExecution(jobId)!.run_id)!;
-  expect(operation.stage).toBe("adding");
+  expect(operation.stage).toBe("register");
   return tvRegistration.parse(JSON.parse(operation.state_json!));
 }
 
@@ -130,7 +130,7 @@ test("an unbatched TV add retries interrupted settlement only until absence is c
   const { acquisitionId, offer, cache, episodeIds } = pendingPack(f.repo, job.id);
   f.block(acquisitionId,offer.key,cache.infoHash);
   f.db.run(`CREATE TEMP TRIGGER interrupt_settlement BEFORE UPDATE OF stage ON operations
-    WHEN OLD.stage='adding' AND NEW.stage='acquire'
+    WHEN OLD.stage='register' AND NEW.stage='acquire'
     BEGIN SELECT RAISE(ABORT, 'Interrupted settlement'); END`);
   f.repo.retryJob(job.id);
   await expect(run()).rejects.toThrow("Interrupted settlement");

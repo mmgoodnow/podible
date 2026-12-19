@@ -642,6 +642,12 @@ describe("snatch transport", () => {
       const {db,repo} = f;
       const {release,jobId} = await f.snatch();
       const before = repo.bookTorrents.get(release.info_hash);
+      const run = repo.getJobExecution(jobId)!.run_id;
+      const pending = JSON.parse(repo.operations.get(run)!.state_json!);
+      const {selection,...attachment} = pending.attachment;
+      expect(selection.rankingId).toBeString();
+      db.run("UPDATE operations SET state_json=? WHERE id=?",
+        [JSON.stringify({...pending,attachment:{...attachment,audio:selection}}),run]);
       db.exec(`DROP TABLE lifecycle_publication_reviews;
         UPDATE lifecycle_installation SET revision=48;
         CREATE TRIGGER interrupt BEFORE UPDATE ON lifecycle_installation BEGIN SELECT RAISE(ABORT,'interrupted upgrade'); END;`);
@@ -652,6 +658,7 @@ describe("snatch transport", () => {
       expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[48]]);
       db.exec("DROP TRIGGER interrupt");
       initializeApplication(db);
+      expect(JSON.parse(repo.operations.get(run)!.state_json!)).toEqual(pending);
       expect(repo.bookTorrents.get(release.info_hash)).toEqual(before);
       expect(repo.getJobStatus(jobId)).toBe("queued");
       expect(reviews()).toEqual([["lifecycle_publication_reviews"]]);

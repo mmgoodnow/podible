@@ -9,9 +9,9 @@ function fixture(db: Database) {
     repo.identity.upsertUser({ provider: "local", providerUserId: name, username: name }).id;
   const first = reader("first"), second = reader("second");
   const bookId = repo.catalog.createBook({ title: "Pinned", author: "Author", addedByUserId: first }).id;
-  function start(book = bookId, oneShot = false) {
+  function start(book = bookId, oneShot = false, media: "audio" | "ebook" = "audio") {
     const job = repo.createJob({ type: "acquire", bookId: book,
-      payload: { bookId: book, media: ["audio", "ebook"], oneShot } });
+      payload: { bookId: book, media: [media], oneShot } });
     const id = repo.getJobExecution(job.id)!.run_id;
     const claim = repo.operations.claim("acquire", { id, concurrency: 1, leaseMs: 30_000 })!;
     const pin = (digit: string) => ({
@@ -20,7 +20,7 @@ function fixture(db: Database) {
         clientId: "fixture", rootToken: "token", rootPath: "/fixture",
         cache: { row: Number(digit), keyDigest: digit.repeat(64), infoHash: digit.repeat(40) } },
     });
-    const state = { v: 1, book, audio: pin("1"), ebook: pin("2") };
+    const state = { v: 1, book, selection: pin(media === "audio" ? "1" : "2") };
     const fail = (limit = 1) => repo.operations.advance(claim, () => ({
       to: "retry", limit, at: Date.now() + 60_000, reason: "lost add reply",
     }));
@@ -34,30 +34,35 @@ for (const layout of ["fresh", "restart"]) {
     using db = openDatabase(":memory:");
     const { repo, first, second, bookId, start } = fixture(db);
     repo.catalog.recordRequest(bookId, second);
-    const owner = start();
-    repo.operations.checkpoint(owner.claim, owner.state);
-    expect(owner.fail()).toBe("failed");
+    const owners = (["audio", "ebook"] as const).map(media => {
+      const owner = start(bookId, false, media);
+      repo.operations.checkpoint(owner.claim, owner.state, "register");
+      expect(owner.fail()).toBe("failed");
+      return owner;
+    });
     if (layout === "restart") {
       initializeApplication(db);
     }
     const current = new BooksRepo(db);
-    const failed = current.operations.get(owner.id)!;
+    const snapshot = () => owners.map(owner => current.operations.get(owner.id)!);
+    const failed = snapshot();
     expect(current.catalog.withdrawRequest(bookId, first)).toBe(true);
-    expect(current.operations.get(owner.id)).toEqual(failed);
+    expect(snapshot()).toEqual(failed);
     expect(() => current.transaction(() => {
       current.catalog.withdrawRequest(bookId, second);
-      expect(current.getJobStatus(owner.job.id)).toBe("queued");
+      for (const owner of owners) expect(current.getJobStatus(owner.job.id)).toBe("queued");
       throw new Error("rollback withdrawal");
     })).toThrow("rollback withdrawal");
-    expect(current.operations.get(owner.id)).toEqual(failed);
+    expect(snapshot()).toEqual(failed);
     expect(current.catalog.withdrawRequest(bookId, second)).toBe(true);
-    const ready = current.operations.get(owner.id)!;
-    expect(ready).toMatchObject({ status: "ready", stage: "settle-add", state_json: failed.state_json });
+    const ready = snapshot();
+    expect(ready).toMatchObject(failed.map(({state_json}) => ({ status: "ready", stage: "settle-add", state_json })));
     expect(current.catalog.withdrawRequest(bookId, second)).toBe(false);
-    expect(current.operations.get(owner.id)).toEqual(ready);
-    expect(current.listJobsByType("acquire").map(job => job.id)).toEqual([owner.job.id]);
-    expect(current.operations.claim("acquire", { id: owner.id, concurrency: 1, leaseMs: 30_000 }))
-      .toMatchObject({ id: owner.id, state_json: failed.state_json, input_json: failed.input_json });
+    expect(snapshot()).toEqual(ready);
+    expect(current.listJobsByType("acquire").map(job => job.id).sort()).toEqual(owners.map(owner => owner.job.id).sort());
+    for (const {id,state_json,input_json} of failed)
+      expect(current.operations.claim("acquire", { id, concurrency: 2, leaseMs: 30_000 }))
+        .toMatchObject({ id, state_json, input_json });
   });
 }
 
@@ -65,25 +70,25 @@ test("withdrawal leaves unrelated, independent, unpinned, cooling and archived d
   using db = openDatabase(":memory:");
   const { repo, first, bookId, start } = fixture(db);
   const other = start(repo.catalog.createBook({ title: "Other", author: "Author", addedByUserId: first }).id);
-  repo.operations.checkpoint(other.claim, other.state);
+  repo.operations.checkpoint(other.claim, other.state, "register");
   other.fail();
   const manual = start(bookId, true);
-  repo.operations.checkpoint(manual.claim, manual.state);
+  repo.operations.checkpoint(manual.claim, manual.state, "register");
   manual.fail();
   const unknown = start();
-  repo.operations.checkpoint(unknown.claim, unknown.state);
+  repo.operations.checkpoint(unknown.claim, unknown.state, "register");
   unknown.fail();
   db.run("UPDATE lifecycle_acquisitions SET authority='unknown' WHERE id=?", ["discovery:" + unknown.job.id]);
   const search = start();
   search.fail();
   const delayed = start();
-  repo.operations.checkpoint(delayed.claim, delayed.state);
+  repo.operations.checkpoint(delayed.claim, delayed.state, "register");
   delayed.fail(2);
-  const cooldown = start();
+  const cooldown = start(bookId, false, "ebook");
   repo.operations.advance(cooldown.claim, () => ({ to: "waiting", stage: "wait-provider",
-    deadline: Date.now() + 60_000, state: { ...cooldown.state, waiting: ["ebook"] } }));
+    deadline: Date.now() + 60_000, state: { v: 1, book: bookId } }));
   const archived = start();
-  repo.operations.checkpoint(archived.claim, archived.state);
+  repo.operations.checkpoint(archived.claim, archived.state, "register");
   archived.fail();
   db.run(`CREATE TABLE terminal_history AS
     SELECT j.id AS job_id,e.run_id,j.execution_generation AS generation,j.type,'failed' AS status,
@@ -103,7 +108,7 @@ test("last withdrawal before retry exhaustion hands off to settlement exactly on
   using db = openDatabase(":memory:");
   const { repo, first, bookId, start } = fixture(db);
   const owner = start();
-  repo.operations.checkpoint(owner.claim,owner.state);
+  repo.operations.checkpoint(owner.claim,owner.state,"register");
   expect(repo.catalog.withdrawRequest(bookId,first)).toBe(true);
   expect(repo.operations.get(owner.id)?.lease).toBe(owner.claim.lease);
   expect(owner.fail()).toBe("ready");
@@ -119,10 +124,10 @@ test("raw cancellation cannot discard an unsettled book registration", () => {
   using db = openDatabase(":memory:");
   const { repo, start } = fixture(db);
   const owner = start();
-  repo.operations.checkpoint(owner.claim, owner.state);
+  repo.operations.checkpoint(owner.claim, owner.state, "register");
   const before = repo.operations.get(owner.id);
   expect(() => repo.markJobCancelled(owner.job.id)).toThrow("Unsettled book registration");
   expect(repo.operations.get(owner.id)).toEqual(before);
-  repo.operations.checkpoint(owner.claim, { v: 1, book: owner.state.book });
+  repo.operations.checkpoint(owner.claim, { v: 1, book: owner.state.book }, "select");
   expect(repo.markJobCancelled(owner.job.id).status).toBe("cancelled");
 });

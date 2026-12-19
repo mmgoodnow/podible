@@ -11,6 +11,9 @@ import { revision } from "../../src/db/lifecycle/installation";
 import { BooksRepo } from "../../src/repo";
 import { admitBookFormats } from "../../src/library/service";
 import { application, previousBook } from "../fixtures/application";
+import { bookRankings } from "../../src/media/book-ranking";
+import { fingerprint } from "@podible/lifecycle/rankings";
+import { releaseOfferFromResult } from "../../src/media/release-offer";
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "podible-first-boot-"));
@@ -365,12 +368,41 @@ test("ending a discovery and handing its item to a transfer are fenced by the sa
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
+function pinnedBook(job:number, mediaType:"audio"|"ebook") {
+  const infoHash = "a".repeat(40), baseline = "b".repeat(64);
+  const part = {mediaType,title:"Atlas",provider:"fixture",url:"https://example.invalid/book",
+    guid:null,infoHash,sizeBytes:null,seeders:null,leechers:null,raw:{}};
+  const plan = {
+    acquisitionId:"discovery:"+job,baseline,first:0,position:0,
+    attempts:[{ids:null,selection:{manifestation:{label:null,editionNote:null,language:null},parts:[part]}}],
+    context:{backup:false,review:{mode:"deterministic" as const,trigger:"none" as const,confidence:1,reason:"fixture",error:null}},
+  };
+  const adding = {part:0,key:releaseOfferFromResult(part).key,cache:{row:1,keyDigest:baseline,infoHash},
+    clientId:"fixture",rootToken:"token",rootPath:"/fixture",baseline};
+  return {plan,adding};
+}
+
 test("offline conversion resumes a lost book add without duplicating either search", () => {
   using f = fixture();
   const {id,search,run,audio} = previousBook(f.file,"pending");
+  // A key alone cannot distinguish a lost reply from an unrelated add.
+  expect(() => openDatabase(f.file)).toThrow(/Unsafe book checkpoint/);
+  const {plan,adding} = pinnedBook(search,"ebook");
+  const saved = {v:1,...plan}, rankingId = fingerprint(saved);
+  const selection = {rankingId,adding,approved:{position:0,assessment:null}};
+  {
+    using old = new Database(f.file);
+    expect(old.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[38]]);
+    expect(old.query("SELECT state_json ->> '$.ebook.adding.key' FROM operations WHERE id=?").values(run)).toEqual([["pending"]]);
+    old.run("INSERT INTO app_state(key,value_json,updated_at) VALUES(?,?,?)",
+      ["acquisition:ranking:"+rankingId,JSON.stringify(saved),new Date().toISOString()]);
+    old.run("UPDATE operations SET state_json=? WHERE id=?",[JSON.stringify({v:1,book:id,ebook:selection}),run]);
+  }
   using worker = openDatabase(f.file);
-  expect(JSON.parse(new BooksRepo(worker).operations.get(run)!.state_json!)).toMatchObject({ebook:{adding:{key:"pending"}}});
   const next = new BooksRepo(worker);
+  const operation = next.operations.get(run)!;
+  expect(operation.stage).toBe("register");
+  expect(JSON.parse(operation.state_json!)).toEqual({v:1,book:id,selection});
   expect(next.bookReservations(id,["ebook"])).toEqual([{job:search,items:["ebook"],specific:false}]);
   expect(admitBookFormats(next,id,["ebook"]).jobId).toBe(search);
   expect(next.getJobExecution(search)!.run_id).toBe(run);
@@ -382,17 +414,19 @@ test("a checkpointed format is not reserved by its waiting sibling across restar
   using f = fixture();
   using db = openDatabase(f.file);
   const { repo,id } = readers(db);
-  const state = {v:1,book:id,audio:"queued"};
+  const state = {v:1,book:id};
   const search = repo.createJob({type:"acquire",bookId:id,payload:{bookId:id,media:["audio","ebook"]}}).id;
   const run = repo.getJobExecution(search)!.run_id;
   const initial = repo.operations.claim("acquire",{id:run,concurrency:1,leaseMs:10000})!;
-  repo.operations.checkpoint(initial,state,"select");
+  repo.operations.checkpoint(initial,{...state,audio:"queued",waiting:["ebook"]},"select");
   // Reproduce the already released reservation in a pre-split database.
   repo.transaction(() => new AttemptStore(db).handoff("discovery:"+search,["audio:"+id]));
   repo.operations.advance(initial,() => ({to:"retry",reason:"fixture",limit:3,at:Date.now()}));
+  db.exec("UPDATE lifecycle_installation SET revision=52");
   using worker = openDatabase(f.file);
   const next = new BooksRepo(worker);
   const claim = next.operations.claim("acquire",{id:run,concurrency:1,leaseMs:10000})!;
+  expect(JSON.parse(claim.state_json!)).toEqual(state);
   expect(next.bookReservations(id,["audio"])).toEqual([]);
   expect(admitBookFormats(next,id,["ebook"]).jobId).toBe(search);
   const replacement = admitBookFormats(next,id,["audio"]).jobId;
@@ -408,6 +442,63 @@ test("a checkpointed format is not reserved by its waiting sibling across restar
   expect(next.bookReservations(id,["ebook"])).toEqual([]);
   expect(() => next.retryJob(search)).toThrow(/already owns/);
   expect(next.getJob(search)?.status).toBe("cancelled");
+});
+
+test.each(["queued","ambiguous","wrong sibling"] as const)("upgrade checks both book reservations: %s", scenario => {
+  using f = fixture();
+  using db = openDatabase(f.file);
+  const {repo,id} = readers(db);
+  const job = repo.createJob({type:"acquire",bookId:id,payload:{bookId:id,media:["ebook","audio"]}});
+  const run = repo.getJobExecution(job.id)!.run_id!;
+  const state = {v:1,book:id,...(scenario === "ambiguous" ? {waiting:["audio","ebook"]} :
+    scenario === "queued" ? {audio:"queued",ebook:"queued"} : {ebook:"queued"})};
+  db.run("UPDATE operations SET stage='select',state_json=? WHERE id=?",[JSON.stringify(state),run]);
+  if (scenario === "wrong sibling")
+    repo.transaction(() => new AttemptStore(db).handoff("discovery:"+job.id,["audio:"+id]));
+  db.exec("UPDATE lifecycle_installation SET revision=52");
+  if (scenario !== "queued") {
+    expect(() => openDatabase(f.file)).toThrow(/Unsafe book checkpoint/);
+    expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[52]]);
+    expect(JSON.parse(repo.operations.get(run)!.state_json!)).toEqual(state);
+    return;
+  }
+  using worker = openDatabase(f.file);
+  const next = new BooksRepo(worker);
+  expect(JSON.parse(next.operations.get(run)!.state_json!)).toEqual({v:1,book:id,completed:true});
+  expect(worker.query("SELECT item_id,reserved FROM lifecycle_acquisition_items WHERE acquisition_id=? ORDER BY item_id")
+    .values("discovery:"+job.id)).toEqual([["audio:"+id,0],["ebook:"+id,0]]);
+});
+
+test.each(["select","settle-add","observe-transfer","wrong ranking","wrong add"])("upgrade preserves pinned book evidence: %s", stage => {
+  using f = fixture();
+  using db = openDatabase(f.file);
+  const {repo,id} = readers(db);
+  const job = repo.createJob({type:"acquire",bookId:id,payload:{bookId:id,media:["audio"]}});
+  const run = repo.getJobExecution(job.id)!.run_id!;
+  const {plan,adding:pin} = pinnedBook(job.id,"audio");
+  const {key,baseline,cache:{infoHash}} = pin;
+  const rankingId = repo.transaction(() => bookRankings.save(repo.rankings,plan));
+  const approved = {position:0,assessment:null};
+  const observing = stage === "observe-transfer";
+  const adding = observing ? undefined : {...pin,key:stage === "wrong add" ? "other" : key};
+  const attached = observing ? {key,position:0,parts:[{v:2,release:1,hash:infoHash,binding:null,part:0,registration:1}]} : undefined;
+  const selection = {rankingId,approved,adding};
+  const wrap = (state:unknown) => observing ? {v:2,members:[{id:"transfer",clientId:"fixture",nativeId:infoHash,
+    source:"torrent:"+infoHash}],attachment:state} : state;
+  const legacy = wrap({v:1,book:id,attached,audio:{...selection,approved:{...approved,
+    remainingChoices:stage === "wrong ranking" ? baseline : rankingId}}});
+  db.run("UPDATE operations SET stage=?,state_json=? WHERE id=?",
+    [stage.startsWith("wrong") ? "select" : stage,JSON.stringify(legacy),run]);
+  db.exec("UPDATE lifecycle_installation SET revision=52");
+  if (stage.startsWith("wrong")) {
+    expect(() => openDatabase(f.file)).toThrow(/Unsafe book checkpoint/);
+    expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[52]]);
+    return;
+  }
+  using worker = openDatabase(f.file);
+  const operation = new BooksRepo(worker).operations.get(run)!;
+  expect(operation.stage).toBe(stage === "select" ? "register" : stage);
+  expect(JSON.parse(operation.state_json!)).toEqual(JSON.parse(JSON.stringify(wrap({v:1,book:id,attached,selection}))));
 });
 
 test("upgrade distinguishes retained registrations from rejected releases", () => {
