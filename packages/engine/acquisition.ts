@@ -1,5 +1,5 @@
 import { itemKey, type LibraryItemRef } from "./item";
-import { reviewSequence, searchWindow, type CandidateHistory, type RankingCursor, type Discovery } from "./choices";
+import { remainingPositions, searchWindow, type CandidateHistory, type RankingCursor, type Discovery } from "./choices";
 
 // These are in-memory transitions, not new journal entries. An exception (including
 // a suspended workflow) must escape, never become a reason to try another release.
@@ -167,6 +167,7 @@ export type MediaAdapter<A, R, D, S, I, V> = Registration<R, D, S, I, V> & {
   discovery: Discovery<A>;
   select(attempt: A, alternatives: Alternatives<A>): Selection<Proposal<R> | RejectedRelease>;
   exhausted?(): Promise<"done">;
+  failed?(error:unknown):Promise<void>;
   checkpoints?: Checkpoints<A,R,D,S>;
 };
 
@@ -349,36 +350,41 @@ export function preferLocal<V,T>(ports:Publisher<V,T | undefined>, versions:Iter
   }};
 }
 
-export function prepared<A,R,D,S,I,V,T = never>(adapter: MediaAdapter<A,R,D,S,I,V>, finish?: () => T): Unit<T | "done"> {
+export function prepared<A,R,D,S,I,V>(adapter:MediaAdapter<A,R,D,S,I,V>):Unit<"done">;
+export function prepared<A,R,D,S,I,V,T>(adapter:MediaAdapter<A,R,D,S,I,V>,finish:()=>T,
+  refill?:(first:number)=>Promise<MediaAdapter<A,R,D,S,I,V>|null>):Unit<T>;
+export function prepared<A,R,D,S,I,V,T>(adapter: MediaAdapter<A,R,D,S,I,V>,
+  finish?: () => T, refill?: (first:number) => Promise<MediaAdapter<A,R,D,S,I,V> | null>): Unit<T | "done"> {
   return { [unit]: async function* () {
-    yield* candidates(adapter);
-    return finish ? finish() : "done" as const;
-  }};
-}
-
-type Review<R> = { ranking: R | undefined; backup: boolean; position: number };
-
-export function rankedUnit<R,T,A,L,D,S,I,V>(input: Parameters<typeof reviewSequence<R>>[0], result:T,
-  review:(batch: Review<R>) => Promise<{
-      selection: MediaAdapter<A,L,D,S,I,V> & { discovery: {end:number} };
-      failed(error:unknown):Promise<void>;
-      eligible():boolean;
-    } | null>): Unit<T> {
-  return { [unit]: async function* () {
-    for (const batch of reviewSequence(input)) {
-      const page = await review(batch);
-      if (!page) break;
+    let page = adapter;
+    let remaining = refill;
+    for (;;) {
       try {
-        if ((yield* candidates(page.selection)) !== "exhausted") break;
+        if ((yield* candidates(page)) !== "exhausted") break;
       } catch (error) {
-        if (error instanceof AcquisitionSuspended) throw error;
+        if (error instanceof AcquisitionSuspended || !page.failed) throw error;
         await page.failed(error);
         break;
       }
-      if (!page.eligible()) break;
-      batch.rejected(page.selection.discovery.end - batch.position);
+      // Only a rejected saved ranking can spend the remaining positions.
+      // A fresh search, fixed choice or interrupted turn cannot recurse.
+      if (remaining && page.recovery?.substitution === "allowed") {
+        const {first = 0,end} = page.discovery;
+        if (end === undefined || end <= first || end-first > remainingPositions(first))
+          throw Error("Invalid reviewed ranking length");
+        page.assertActive();
+        const next = remainingPositions(end) ? await remaining(end) : null;
+        if (next) {
+          if (next.discovery.first !== end) throw Error("Replacement ranking changed search position");
+          page = next;
+          remaining = undefined;
+          continue;
+        }
+      }
+      await page.exhausted?.();
+      break;
     }
-    return result;
+    return finish ? finish() : "done" as const;
   }};
 }
 
@@ -487,6 +493,5 @@ async function* candidates<A,R,D,S,I,V>(adapter:MediaAdapter<A,R,D,S,I,V>): Prog
     if ((yield* execute({stage:"register",ports:adapter,release})) === "done") return "done";
   }
   adapter.assertActive();
-  await adapter.exhausted?.();
   return "exhausted";
 }

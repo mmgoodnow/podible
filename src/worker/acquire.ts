@@ -3,11 +3,11 @@ import { readBookSelection } from "../media/book-selection";
 import { feedInventory } from "../media/feed-offers";
 import { bookFormats } from "../media/formats";
 import { createHash } from "node:crypto";
-import { mapResult, preferLocal, resumePublication, rankedUnit, RejectedRelease, type Alternatives, type Evidence } from "@podible/engine/acquisition";
+import { mapResult, preferLocal, resumePublication, prepared, RejectedRelease, type Alternatives, type Evidence } from "@podible/engine/acquisition";
 import type { BookProgress } from "./book-operation";
 import { fingerprint } from "../media/ranking";
 import { admission, selectionCheckpoint } from "./selection";
-import { candidatePolicy, replacementAvailable, rankedGroups } from "@podible/engine/choices";
+import { candidatePolicy, replacementAvailable, rankedGroups, remainingPositions } from "@podible/engine/choices";
 import { bookRegistration, reconcileBookRegistration } from "./book-registration";
 import { bookDemand, requestedForJob } from "./book-demand";
 import { selectSearchCandidates } from "../library/agents";
@@ -233,11 +233,11 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
       const recovering = rejected.recovering;
       const initialPosition = saved ? saved.ranking.first ?? 0 :
         (recovering ? rejected.checkpoint?.position ?? 0 : 0);
-      const substitution = fixed || audioEdition ? "fixed" : "allowed";
-      return rankedUnit({
-        first: initialPosition, saved, substitution,
-        continuation: !!(saved?.ranking?.backup || (!saved?.ranking.first && (progress.attachment || recovering))),
-      }, result, async ({ranking, backup, position:first}) => {
+      const substitution:"fixed"|"allowed" = fixed || audioEdition ? "fixed" : "allowed";
+      if (!remainingPositions(initialPosition)) return {result};
+      const continuation = !!(saved && substitution === "allowed" && (saved.ranking.backup ||
+        (!saved.ranking.first && (progress.attachment || recovering))));
+      const review = async (first:number, ranking:typeof saved, backup:boolean) => {
         const { partIds, ...decision } = ranking ? { ...ranking.decision, partIds: ranking.partIds }
           : fixed ? {
             mode:"deterministic" as const, trigger:"none" as const, confidence:1, reason:"Manual selection",
@@ -374,7 +374,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
         if (pin && (!plan.approved || pin.position !== first+plan.approved.position ||
             editionIdentity(decision.selections[plan.approved.position]!.parts).key !== pin.key))
           throw Error("Mismatched acquisition attachment");
-        return { selection:{
+        return {
           checkpoints:pin ? { isBlocked:()=>false, history:rejected,
             transfer:{key:pin.key,position:pin.position,infoHash:pin.parts[0]!.hash,read:()=>pin} } : undefined,
           admission:guard,
@@ -389,9 +389,9 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
             attempt: (position: number) => position - first,
           },
           recovery: {
-            transaction: decide => ctx.repo.transaction(decide),
+            transaction: (decide:()=> "done"|"retry") => ctx.repo.transaction(decide),
             substitution,
-            record(r,action) {
+            record(r:RejectedRelease,action:"next"|"stop") {
               const current = progress.attachment;
               if (!current) return rejected.record(r,action);
               const failed = current.parts.find(part=>String(part.release)===r.key);
@@ -417,8 +417,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
                   return !rejected.excludes(key) && offers.every(eligible);
                 }}));
           },
-        }, eligible:allowed,
-          async failed(error) {
+          async failed(error:unknown) {
             if (isExecutionInterruption(error)) throw error;
             if (error instanceof DemandEnded) {
               await reconcile();
@@ -430,7 +429,11 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
             result.snatchError = `${media}: ${message}`;
           },
         };
-      });
+      };
+      const page = await review(initialPosition,saved,continuation);
+      if (!page) return {result};
+      return prepared(page,()=>result,continuation ? async position =>
+        allowed() ? review(position,undefined,false) : null : undefined);
     };
     if (checkpoint || !requiresDemand || directedSearch(payload) || payload.feedCandidateIds ||
         payload.considerUpgrade || audioEdition || payload.repairReviewJobId)

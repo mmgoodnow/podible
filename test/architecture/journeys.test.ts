@@ -2,6 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import bencode from "bencode";
 import { createHash } from "node:crypto";
 import { queueCrossSeed } from "../../src/media/cross-seed";
+import { processOptimisticCrossSeeds } from "../../src/media/cross-seed-monitor";
 import { storagePaths } from "../../src/media/managed-storage";
 import { formatJobs } from "../../src/media/formats";
 import { TorrentNotFoundError, type DownloadLocation, type TorrentClient } from "../../src/media/torrent-client";
@@ -365,7 +366,7 @@ async function prepareUpgrade(f: Host, family: typeof journeys[number]["family"]
       const request = await executeMethod(itemsRouter.routes.request, ctx, album);
       await finish(services, request.jobId!);
       const upgrade = await executeMethod(itemsRouter.routes.upgrade, ctx, { requestId:request.requestId });
-      return { services, requestId:request.requestId, job:upgrade.jobId!, items:itemIds, nativeId:offer("remaster").transfer.nativeId, root:f.root,
+      return { services, records:disc.records, requestId:request.requestId, job:upgrade.jobId!, items:itemIds, nativeId:offer("remaster").transfer.nativeId, root:f.root,
         replacement:itemIds.map(() => Buffer.alloc(disc.disc("remaster").sizeBytes,"remaster")) };
     }
     case "movie": {
@@ -475,7 +476,7 @@ async function mirror(f: Host, media: "movie" | "tv" | "ebook", targetId: number
     title:"Mirror", url:"https://fixture.invalid/copy", infoHash, sizeBytes:data.length, seeders:1, leechers:0, raw:{} }],now);
   const operationId = crypto.randomUUID();
   const { jobId } = queueCrossSeed(f.repo,{ operationId, scope:{ media,targetId }, releaseId });
-  let location: DownloadLocation | undefined, running = false;
+  let location: DownloadLocation | undefined, running = false, damaged = false;
   const paths = () => names.map(name => join(downloadRoot,location!.relativePath,"Mirror",name));
   const forbidden = async () => { throw Error("Unexpected repair or removal"); };
   const client: TorrentClient = {
@@ -493,15 +494,22 @@ async function mirror(f: Host, media: "movie" | "tv" | "ebook", targetId: number
       if (!location) throw new TorrentNotFoundError();
       expect(ref.nativeId).toBe(infoHash);
       return { ref, location, state:running ? "seeding" : "inactive", seedOnly:true, complete:true,
+        ...(damaged && {integrityError:"piece-mismatch" as const}),
         bytesDone:data.length, sizeBytes:data.length, downloadedEver:0, downloadBytesPerSecond:0,
         observedAt:new Date().toISOString(), message:null };
     },
     async files() { return paths().map((path,index) => ({ path,index })); },
     async resumeSeedOnly() { running = true; },
     async quiesce() { running = false; },
-    resume:forbidden, recheck:forbidden, removeRecord:forbidden,
+    resume:forbidden, recheck:forbidden,
+    async removeRecord(ref) {
+      expect(ref.nativeId).toBe(infoHash);
+      expect(damaged).toBe(true);
+      expect(running).toBe(false);
+      location = undefined;
+    },
   };
-  return { client, jobId, operationId, infoHash, size:data.length,
+  return { client, jobId, operationId, infoHash, size:data.length, damage() { damaged = true; },
     services:{ crossSeedAdapters:{ client:() => client, fetchMetainfo:async () => metainfo } } };
 }
 
@@ -528,7 +536,9 @@ for (const { family } of journeys) test(family + ": cross-seed exact published f
     const request = await executeMethod(itemsRouter.routes.reuse,{ ...services, repo:f.repo,
       request:new Request("http://localhost/rpc"), startTime:Date.now(), session:f.repo.identity.getSessionByTokenHash(token) },
       { requestId:upgraded.requestId! });
-    return { services, jobId:request.jobId!, client:journeyClient(services), infoHash:offer("mirror-a").transfer.nativeId };
+    const {transfer} = offer("mirror-a");
+    return { services, jobId:request.jobId!, client:journeyClient(services), infoHash:transfer.nativeId,
+      damage() { upgraded.records!.get(transfer.id)!.integrityError = "piece-mismatch"; } };
   })();
   const client: Pick<TorrentClient,"ensureAdded"> = seed.client;
   expect(f.repo.getJob(seed.jobId)!.type).toBe("torrent_reuse");
@@ -589,6 +599,22 @@ for (const { family } of journeys) test(family + ": cross-seed exact published f
     expect(f.repo.crossSeed.receipt(seed.operationId)!.outcome).toMatchObject({
       kind:"seeding", infoHash:seed.infoHash, downloadedBytes:0, reusedBytes:seed.size });
   }
+  // A mismatch can arrive after the job and its lease have gone away.
+  await f.reopen();
+  const maintenance = f.repo.createJob({type:"torrent_stewardship_collect",maxAttempts:1});
+  const context = {...pressure.claimMaintenance(f.repo,maintenance.id)(), ...seed.services};
+  const monitor = () => processOptimisticCrossSeeds(context,
+    "operationId" in seed ? {client:()=>seed.client} : {});
+  const status = () => f.repo.crossSeed.optimisticRegistration(String(intent[0]![0]))?.status;
+  await monitor();
+  expect(status()).toBe("monitoring");
+  seed.damage();
+  await monitor();
+  expect(status()).toBe("removed");
+  expect(calls).toEqual([true]);
+  expect(inventory(f).files).toEqual(before.files);
+  files.forEach((path,i) => expect(readFileSync(path).equals(replacement[i]!)).toBe(true));
+  expect(f.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
 for (const { family } of journeys) test(family + ": resume a partial upgrade across restarts without replacing the transfer", async () => {

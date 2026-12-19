@@ -10,7 +10,7 @@ export function publicationWait(ops: Pick<OperationStore, "checkpoint" | "wake">
   suspend: (step: Wait) => never) {
   const prior = claim.stage === verificationStage ? cursor.parse(JSON.parse(claim.state_json ?? "null")) : undefined;
   const assertSeal = (seal: string) => {
-    if (prior?.v === 2) assertPublicationSeal(prior.seal, seal);
+    if (prior) assertPublicationSeal(prior.seal, seal);
   };
   async function verify<T>(input: {
     source:string; identity:z.infer<typeof cursor>["identity"]; seal:string; failure:string;
@@ -61,7 +61,7 @@ export function publicationWait(ops: Pick<OperationStore, "checkpoint" | "wake">
       unsubscribe?.();
     }
   }
-  return { pending:prior?.identity, sealed:prior?.v === 2, assertSeal, verify };
+  return { pending:prior?.identity, sealed:!!prior, assertSeal, verify };
 }
 
 export type PublicationWait = ReturnType<typeof publicationWait>;

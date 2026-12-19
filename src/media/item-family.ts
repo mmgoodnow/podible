@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { TorrentClient, TorrentReader, TorrentSnapshot } from "./torrent-client";
+import type { TorrentClient, TorrentReader, TorrentRef, TorrentSnapshot } from "./torrent-client";
 import type { Coverage, FileRecord, ItemFamily, ItemScope, Listing, Work } from "@podible/engine/item";
 export type { Coverage, FileRecord, ItemFamily, ItemScope, Work } from "@podible/engine/item";
 
@@ -42,6 +42,15 @@ export type Registration = TorrentSnapshot & {
   announcedAt: number[];
 };
 
+// Clients with instance IDs must check the live record synchronously at dispatch.
+type SeedGuard = (current: Registration) => void;
+export type SeedClient<Ref extends TorrentRef = TorrentRef> = Pick<TorrentClient,"id"|"capabilities"|"ensureAdded"|"forgetSeedOnlyIntent"> & {
+  inspect(ref:Ref):Promise<TorrentSnapshot>;
+  quiesce(ref:Ref, guard:SeedGuard):Promise<void>;
+  resumeSeedOnly?(ref:Ref, guard:SeedGuard):Promise<void>;
+  removeRecord(ref:Ref, guard:SeedGuard):Promise<void>;
+};
+
 /** Read-before-write reconciliation and a stable effect key are both required:
  * the client may have completed an earlier call without acknowledging it. */
 export type ItemServices = {
@@ -49,9 +58,7 @@ export type ItemServices = {
   storage: {contentRoot:string; downloadRoot:string};
   metainfo(selection: Selection): Promise<Uint8Array>;
   discover(scope: ItemScope): Promise<Selection[]>;
-  client: Required<TorrentReader<Transfer,Registration>> & Pick<TorrentClient,"ensureAdded">;
-  // Compare the pinned client record immediately before a seed-only mutation.
-  controlSeed(seen:Registration, action:"pause"|"start"|"reject-mismatch", beforeSend:(current:Registration)=>void):Promise<void>;
+  client: Required<TorrentReader<Transfer,Registration>> & Omit<SeedClient<Transfer>,"inspect">;
   // Idempotent per (version, item): a crash can hide both the acknowledgement
   // and the external effect until the consumer's index catches up.
   publish(version: string, coverage: Coverage): Promise<void>;

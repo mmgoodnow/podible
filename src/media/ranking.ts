@@ -23,12 +23,12 @@ export function rankings<T, C>(attempt: z.ZodType<T>, context: z.ZodType<C>) {
     save(store:RankingStore, input:Omit<z.infer<typeof schema>,"v">) {
       return store.save(decode({...input,v:1}).plan);
     },
-    read(store:RankingStore, id:string, acquisitionId?:string,
+    read(store:RankingStore, id:string, acquisitionId:string,
       expected?: {position?:number; offset?:number; baseline?:string}) {
       const raw = store.read(id);
       if (!raw || fingerprint(raw) !== id) throw new Error("Mismatched selection checkpoint");
       const {plan,current,remaining} = decode(raw);
-      if (acquisitionId !== undefined && plan.acquisitionId !== acquisitionId)
+      if (plan.acquisitionId !== acquisitionId)
         throw new Error("Ranking belongs to a different acquisition");
       if ((expected?.position !== undefined && plan.position !== expected.position) ||
           (expected?.offset !== undefined && plan.position - plan.first !== expected.offset) ||

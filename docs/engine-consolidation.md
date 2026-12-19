@@ -72,6 +72,7 @@ Check the ledger against the diff and the independent review.
 
 | Before | Replacement | Deletion commit |
 | --- | --- | --- |
+| Scheduled monitor limited to supplied offers | Completed acquisition-backed registrations now use the same mismatch journal and record-only removal, preserving acquisition history. | `81c15e63` |
 | Separate controllers for seed adds and lost replies | Saved alternatives, feeds and item-bound offers use the same pending add, reconciliation, observation and settlement sequence before another discovery call. | `f7f8e024` |
 | Separate seed records and single transfer waits | One registration journal identifies existing transfers, and both single and multipart observations subscribe before reading. | `84d358ef` |
 | Delegated multipart assignments and recovery journal | One writer owns the ordered group. Upgrade refuses unsettled child work; completed grants remain readable, not executable. | `e2236c63` |

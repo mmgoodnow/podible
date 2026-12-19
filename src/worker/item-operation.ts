@@ -10,8 +10,7 @@ import { submitParts } from "@podible/engine/parts";
 import { beginRetirementPass } from "@podible/engine/retirement";
 import { candidateRejection, fileClaims } from "@podible/engine/rules";
 import { inspectIfPresent } from "../media/torrent-client";
-import { controlObservedSeed, downloadLocation, registrationIdentity, observedRegistration, ownedRegistration, retireRegistration, sameFiles } from "../media/transfer-controls";
-import { withRegistrationLock } from "../media/torrent-use";
+import { downloadLocation, observedRegistration, ownedRegistration, retireRegistration } from "../media/transfer-controls";
 import type { ItemJobs } from "../db/lifecycle/item-jobs";
 import type { Transition } from "../db/operations";
 import {
@@ -185,14 +184,20 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
         if (used.size !== files.length || files.some(file => !used.has(file.id)))
           throw new Error("Reuse requires the exact active files");
       };
-      return executeSeed<RejectedRelease | "done",Registration>({
-        repo,receipt,reservationId:acquisitionId,client:services.client,active:assertActive,watching:resume,
+      return executeSeed<RejectedRelease | "done">({
+        repo,receipt,reservationId:acquisitionId,client:services.client,watching:resume,
+        active:assertActive,
+        item:{transfer,files,checkCurrent},
         validate({ref,plan}) {
           if (ref.clientId !== transfer.clientId || ref.nativeId !== transfer.nativeId)
             throw Error("Seed registration changed");
           exact(plan);
         },
         async propose() {
+          const caps = services.client.capabilities;
+          if (!caps.pausedAdd || !caps.derivedLayouts || !caps.metainfoVersions.includes(1) ||
+              !caps.optimisticSeeding || !caps.readOnlySeeding || !services.client.resumeSeedOnly)
+            throw Error("Client cannot safely add a seed-only layout");
           const metainfo = await descriptor(part);
           const candidate = reuseCandidate(metainfo,part.transfer.nativeId);
           const root = await captureReuseRoot({rootPath:contentRoot,markerName:".podible-content.json"});
@@ -203,7 +208,7 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
             if (source.size !== file.sizeBytes) throw new Error("Seed source changed size");
             sources.push(source);
           }
-            const plan = planContentReuse({candidate,sources,policy:{version:1,minReuseRatio:1,maxExtraDownloadBytes:0}});
+          const plan = planContentReuse({candidate,sources,policy:{version:1,minReuseRatio:1,maxExtraDownloadBytes:0}});
           exact(plan);
           return {identity:transfer,plan,layout:{downloadRoot,rootId:"items"},metainfo:()=>metainfo};
         },
@@ -220,29 +225,9 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
           if (failure) return new BlockedRegistration(part,"absent",failure,-1);
         },
         bind:() => jobs.confirmPart(acquisitionId,part,0),
-        async monitor(location,saved) {
-          await verifySeedLayout(ctx,saved,"items",downloadRoot);
-          const validate = (row:Registration) => {
-            assertActive();
-            checkCurrent();
-            repo.releaseHealth.assertEligible(release.id,transfer.nativeId);
-            registrationIdentity(row,transfer,true);
-            if (row.location.rootId !== "items" || row.location.relativePath !== location.relativePath || !sameFiles(row.files,files)) throw new Error("Reuse requires the exact active files");
-          };
-          const control = (action:Parameters<ItemServices["controlSeed"]>[1]) => (row:Registration) =>
-            withRegistrationLock({clientId:transfer.clientId,infoHash:transfer.nativeId},() =>
-              controlObservedSeed(services,row,action,validate));
-          return {
-            wait:waits.group([transfer],registration()),
-            start:control("start"), pause:control("pause"), mismatch:control("reject-mismatch"),
-            async read() {
-              const row = await inspectIfPresent(services.client,transfer);
-              if (!row) throw new Error("Seed registration disappeared");
-              validate(row);
-              return row;
-            },
-          };
-        },
+        layout:saved => verifySeedLayout(ctx,saved,"items",downloadRoot),
+        blocked:() => !!blocked(choice),
+        observation:() => ({wait:waits.group([transfer],registration())}),
         finish(outcome,record) {
           if (outcome.kind !== "seeding") {
             record();

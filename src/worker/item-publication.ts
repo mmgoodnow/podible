@@ -6,11 +6,9 @@ import type { Coverage, ItemCommand, ItemServices } from "../media/item-family";
 import type { PublicationWait } from "./publication-wait";
 import { baseline, checkBaseline } from "./item-selection";
 
-const publication = z.union([
-  z.strictObject({ v:z.literal(4),versionId:z.string(),baseline,seal:z.string().length(64) }),
-  // Unsealed inventory can only be retracted.
-  z.strictObject({ v:z.literal(2),versionId:z.string(),baseline }),
-]);
+const publication = z.strictObject({
+  v:z.literal(4),versionId:z.string(),baseline,seal:z.string().regex(/^[a-f0-9]{64}$/),
+});
 
 // Publisher adapters must not change the bindings being proved, including
 // the order of files within a track or a file shared by multiple tracks.
@@ -58,7 +56,7 @@ export function reconcilePublication(repo: BooksRepo, writer:number, command: It
   const done = {to:"done"} as const;
   const recheck = {to:"ready",stage:"verify",state:receipt} as const;
   type Result = typeof done | typeof recheck;
-  const seal = "seal" in receipt ? receipt.seal : "";
+  const {seal} = receipt;
   return wait.verify({
     source:"publication:" + versionId, identity:receipt, seal, assertActive:active, failure:"Publication not verified",
   }, subscribe => activateVerified<Result, () => Result>({

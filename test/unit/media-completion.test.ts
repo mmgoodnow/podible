@@ -14,7 +14,7 @@ import { publicationWait } from "../../src/worker/publication-wait";
 import { publicationCursor, verificationStage } from "../../src/media/publication-cursor";
 import type { Claim } from "../../src/db/operations";
 
-test("an unsealed wait upgrades once without renewing its deadline or losing the inventory on retry", async () => {
+test("publication retries require a seal and preserve the deadline and inventory", async () => {
   const identity = { version: "import" };
   const window = { interval:100, deadline:Date.now()+1000, scanAt:0 };
   const seal = "a".repeat(64);
@@ -22,10 +22,10 @@ test("an unsealed wait upgrades once without renewing its deadline or losing the
   const resume = () => publicationWait({
     checkpoint(_,value) { state = value; }, wake:() => true,
   }, {stage:verificationStage,state_json:JSON.stringify(state)} as Claim, () => { throw new Error("unexpected wait"); });
-  const old = resume();
-  expect(old.sealed).toBe(false);
+  expect(resume).toThrow();
+  state = {v:2,source:"library",identity,window,seal};
   const input = {source:"library",identity,seal,assertActive() {},failure:"not ready"};
-  await old.verify(input, async subscribe => subscribe());
+  await resume().verify(input, async subscribe => subscribe());
   expect(state).toMatchObject({v:2,seal,window:{deadline:window.deadline}});
   const sealed = resume();
   expect(sealed.sealed).toBe(true);

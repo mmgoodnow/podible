@@ -599,6 +599,36 @@ test("a movie cannot authorize TV reuse for the same numeric ID, even with inven
   } finally { await f.cleanup(); }
 });
 
+test("a supplied offer keeps its receipt lane and execution despite an item-like dedupe key", async () => {
+  const f = await fixture(undefined, undefined, "", true);
+  try {
+    const receipt = queueCrossSeed(f.repo, f.command);
+    f.db.run("UPDATE jobs SET dedupe_key=? WHERE id=?", ["item-job:" + randomUUID(), receipt.jobId]);
+    expect(jobLockKeys(f.repo, f.repo.getJob(receipt.jobId)!)).toEqual([`movie-target:${f.command.scope.targetId}`]);
+    expect((await execute(f, receipt)).outcome?.kind).toBe("seeding");
+    expect(f.counts().adds).toBe(1);
+  } finally { await f.cleanup(); }
+});
+
+test.each(["extra field", "invalid UUID", "foreign receipt"])("reuse rejects an unowned payload: %s", async fault => {
+  const f = await fixture(undefined, undefined, "", true);
+  try {
+    const { jobId } = queueCrossSeed(f.repo, f.command);
+    let operationId = f.command.operationId;
+    if (fault === "invalid UUID") operationId = "invalid";
+    if (fault === "foreign receipt") {
+      operationId = randomUUID();
+      const other = queueCrossSeed(f.repo, { ...f.command, operationId });
+      f.repo.markJobCancelled(other.jobId);
+    }
+    const payload = fault === "extra field" ? { operationId, action: "reuse" } : { operationId };
+    f.db.run("UPDATE jobs SET payload_json=? WHERE id=?", [JSON.stringify(payload), jobId]);
+    expect(jobLockKeys(f.repo, f.repo.getJob(jobId)!)).toEqual(["*"]);
+    await expect(operationDispatcher(f.ctx)()).rejects.toThrow("Unknown reuse execution");
+    expect(f.counts().adds).toBe(0);
+  } finally { await f.cleanup(); }
+});
+
 test("reuse holds its target lane, not a global lock that blocks unrelated acquisitions", async () => {
   const f = await fixture();
   try {

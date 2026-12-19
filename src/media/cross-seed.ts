@@ -16,13 +16,10 @@ import { adoptBookContent } from "../library/book-storage";
 import { finalizedCanonicalObject } from "./canonical-download";
 import { cachedReleaseMetainfo, MetainfoHttpError } from "../media/offers";
 import { recordIndexerTraffic } from "./indexer-traffic";
-import { matchesTorrent } from "./download-lifecycle";
 import { releaseOfferFromResult, type ReleaseOffer } from "./release-offer";
 import { assertVideoStorage } from "../media/video-storage";
-import { seedControls } from "./transfer-controls";
 import { validateSeedLayout } from "./cross-seed-monitor";
-import type { TorrentClient, DownloadLocation, TorrentSnapshot, TorrentRef } from "./torrent-client";
-import { withRegistrationLock } from "./torrent-use";
+import type { TorrentClient, DownloadLocation, TorrentRef } from "./torrent-client";
 import { executeSeed } from "./seed-execution";
 import { crossSeedCommandSchema, crossSeedCommandHash, isBookCrossSeedScope,
   type OptimisticRegistration, type CrossSeedCommand, type CrossSeedReceipt, type CrossSeedScope, type CrossSeedOutcome, type CrossSeedOrigin } from "./cross-seed-state";
@@ -253,7 +250,7 @@ export async function stepSeed(ctx: WorkerContext, job: JobRow, stage: string, s
   const claimed = (ref:TorrentRef) =>
     ctx.repo.registrations.state({clientId:ref.clientId,infoHash:ref.nativeId}).users.some(u=>u.operationId!==operationId) ||
     (!!ctx.repo.reuseTorrent(ref) && ctx.repo.crossSeed.registrationOwner(ref) !== operationId);
-  return executeSeed<Result,TorrentSnapshot>({
+  return executeSeed<Result>({
     repo:ctx.repo,receipt,client,active,bind,unavailable:finish,watching:watching || !!resume?.poll,
     validate(intent) {
       if (resume?.layout !== signatureOf(intent)) throw Error("Seed registration no longer matches its intent");
@@ -331,36 +328,12 @@ export async function stepSeed(ctx: WorkerContext, job: JobRow, stage: string, s
         throw new Error("Optimistic reuse source is no longer eligible");
       if (ctx.repo.reuseTorrent(ref)) throw new Error("Missing seed registration");
     },
-    async monitor(location,saved,transferId) {
-      const {ref,plan} = saved;
-      const metadata = {infoHash:ref.nativeId,size:plan.summary.totalBytes};
-      await validateSeedLayout(ctx,saved);
-      const signature = signatureOf(saved);
-      const controls = seedControls(client, ctx.repo.crossSeed, saved, active);
-      const check = async (requireSeedOnly = true) => {
-        active();
-        if (ctx.repo.crossSeed.registrationOwner(ref) !== operationId) throw new Error("Optimistic registration ownership changed");
-        const observation = await client.inspect(ref);
-        if (!matchesTorrent(observation, ref, location) || observation.sizeBytes !== metadata.size)
-          throw new Error("Optimistic registration lost its identity or layout");
-        if (requireSeedOnly && observation.seedOnly !== true) throw new Error("Shared torrent lost its no-download file selection");
-        if (requireSeedOnly && (blocked(plan) || ctx.repo.crossSeed.isIncompatible(metadata.infoHash, plan.id)))
-          throw new Error("Optimistic registration is no longer eligible");
-        return observation;
-      };
-      return {
-        wait:watch({...ref,id:transferId},{...cursor,layout:signature}),
-        priorPoll:resume?.poll, delay:adapters.pollMs, limit:adapters.maxPolls, read:check, pause:controls.pause,
-        protect:async () => controls.pause(await check(false)),
-        async start() {
-          await validateSeedLayout(ctx, saved);
-          await controls.startSeeding(await check());
-        },
-        mismatch: observed => withRegistrationLock({clientId:ref.clientId,infoHash:ref.nativeId}, async () => {
-          await controls.reconcileMismatch(() => validateSeedLayout(ctx,saved),observed);
-        }),
-      };
-    },
+    blocked,
+    layout:saved => validateSeedLayout(ctx,saved),
+    observation:(saved,id) => ({
+      wait:watch({...saved.ref,id},{...cursor,layout:signatureOf(saved)}),
+      priorPoll:resume?.poll, delay:adapters.pollMs, limit:adapters.maxPolls,
+    }),
     finish(_,record) { record(); return "done"; },
   });
 }

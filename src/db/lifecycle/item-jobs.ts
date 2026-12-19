@@ -11,9 +11,7 @@ import { itemCommand } from "../../media/item-family";
 type Jobs = Pick<JobStore,"transaction" | "createJob" | "withdrawWork" | "resumeWriters" | "acquisitionParts">;
 type OrderedChoice = {id:string; writer:number};
 type Action = ItemCommand["action"];
-const itemPrefix = "item-job:";
-const jobKey = (id: string) => itemPrefix + id;
-export const isItemJobKey = (key: string | null) => key?.startsWith(itemPrefix) === true;
+const jobKey = (id: string) => "item-job:" + id;
 const jobType = (reason: string) => reason === "reuse" ? "torrent_reuse" : "item_lifecycle";
 
 /** Job identity and request membership are committed with the lifecycle

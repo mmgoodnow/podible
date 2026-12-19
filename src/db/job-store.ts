@@ -392,6 +392,17 @@ export class JobStore {
     return this.jobRows("WHERE j.type = ? AND substr(j.dedupe_key,1,?) = ? AND j.book_id IS NULL AND j.release_id IS NULL AND (j.payload_json IS NULL OR j.payload_json='{}') ORDER BY j.id DESC LIMIT 1",
       [type, prefix.length, prefix])[0] ?? null;
   }
+  reuseBinding(job: JobRow) {
+    return this.db.query<{ attempt: string | null; workId: string | null }, [number,string|null]>(`
+      SELECT j.acquisition_id AS attempt, (
+        SELECT min(i.work_id) FROM lifecycle_acquisitions a
+        JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id
+        JOIN lifecycle_items i ON i.id=m.item_id
+        WHERE a.id=j.acquisition_id AND a.reason='reuse' AND m.reserved=1
+        HAVING count(DISTINCT i.work_id)=1
+      ) AS workId FROM jobs j WHERE j.id=? AND j.type='torrent_reuse' AND j.payload_json=?`)
+      .get(job.id,job.payload_json);
+  }
   jobDedupeKey(jobId: number): string | null {
     return (this.db.query("SELECT dedupe_key FROM jobs WHERE id=?").get(jobId) as { dedupe_key: string | null } | null)?.dedupe_key ?? null;
   }

@@ -32,31 +32,6 @@ export function searchWindow<A>(plan: Discovery<A>, substitution: RejectionPolic
   return pinned !== undefined || substitution === "fixed" ? positions : [...retained.map(attempt => ({position:null,attempt})),...positions];
 }
 
-// A continuation can spend its remaining positions on one fresh ranking,
-// but only after the caller establishes rejection, not after an interruption.
-export function* reviewSequence<T>(input:{
-  first:number; saved:T|undefined; continuation:boolean; substitution:RejectionPolicy["substitution"];
-}) {
-  let position = input.first;
-  let ranking = input.saved;
-  while (remainingPositions(position)) {
-    const backup = ranking !== undefined && input.continuation && input.substitution !== "fixed";
-    let consumed = 0;
-    yield {
-      ranking, backup, position,
-      rejected(count:number) {
-        if (consumed || !Number.isSafeInteger(count) || count <= 0 || count > remainingPositions(position))
-          throw new Error("Invalid reviewed ranking length");
-        consumed = count;
-      },
-    };
-    if (!backup || !consumed) return;
-    position += consumed;
-    ranking = undefined;
-  }
-}
-
-
 // The same transfer cannot be both a member and its own replacement.
 // Never silently drop one part of a conflicting choice.
 export function rankedGroups<T>(options: readonly T[], members: (option:T) => readonly {

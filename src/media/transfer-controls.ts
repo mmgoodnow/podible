@@ -6,13 +6,13 @@ import { inspectIfPresent, TorrentNotFoundError, type DownloadLocation, type Tor
 import { withRegistrationLock } from "./torrent-use";
 import type { RetirementStore } from "@podible/lifecycle/retirement";
 import { executeRetirement, type RemovalProof } from "@podible/engine/retirement";
-import type { FileRecord, ItemServices, Registration, Transfer } from "./item-family";
+import type { FileRecord, ItemServices, Registration, SeedClient, Transfer } from "./item-family";
 
 export function downloadLocation(ref:TorrentRef) {
   return {rootId:"items",relativePath:"transfer-"+ref.nativeId};
 }
 
-export function registrationIdentity(registration: Registration, expected: Transfer, seedOnly: boolean) {
+function registrationIdentity(registration: Registration, expected: Transfer, seedOnly: boolean) {
   const actual = registration.ref;
   if (registration.owned !== true || actual.id !== expected.id || actual.clientId !== expected.clientId ||
       actual.nativeId !== expected.nativeId) throw new Error("Unverified transfer ownership");
@@ -33,18 +33,7 @@ export function ownedRegistration(registration: Registration, expected: Transfer
   return registration;
 }
 
-export function controlObservedSeed(services:Pick<ItemServices,"controlSeed">, row:Registration,
-  action:Parameters<ItemServices["controlSeed"]>[1], validate:(row:Registration)=>void) {
-  return services.controlSeed(row,action,current => {
-    validate(current);
-    if (!row.registrationDigest || row.registrationDigest !== current.registrationDigest ||
-        current.state !== row.state || current.integrityError !== row.integrityError ||
-        current.errorKind !== row.errorKind || current.complete !== row.complete)
-      throw new Error("Seed changed before control");
-  });
-}
-
-export function sameFiles(files: FileRecord[], expected: FileRecord[]) {
+function sameFiles(files: FileRecord[], expected: FileRecord[]) {
   const originals = new Map(expected.map(file => [file.id,file]));
   return files.length > 0 && files.length === originals.size && new Set(files.map(f => f.id)).size === files.length &&
     files.every(f => originals.get(f.id)?.path === f.path && originals.get(f.id)?.sizeBytes === f.sizeBytes);
@@ -163,25 +152,53 @@ export function recheckDownload(client: Pick<TorrentClient, "id" | "inspect" | "
 }
 
 /** Shared files must never take the writable download path, even during recovery. */
-export function seedControls(client: Pick<TorrentClient,"id"|"inspect"|"quiesce"|"removeRecord"|"forgetSeedOnlyIntent"|"resumeSeedOnly"> &
-  {capabilities:Pick<TorrentClient["capabilities"],"readOnlySeeding"|"optimisticSeeding">}, records: Pick<CrossSeedRepo,
-  "ownsOptimisticRegistration" | "markIncompatible" | "isIncompatible" | "completeOptimisticRemoval">,
-  registration: OptimisticRegistration, assertActive: () => void) {
-  const { ref, location, operationId, planId, plan } = registration;
+export function seedControls(client: SeedClient, records: CrossSeedRepo, registration: OptimisticRegistration,
+  assertActive: () => void, layout: () => Promise<unknown>, blocked: () => boolean,
+  item?: {transfer:Transfer; files:FileRecord[]; checkCurrent?():void}) {
+  const { location, operationId, planId, plan } = registration;
+  const ref = item?.transfer ?? registration.ref;
+  const locked = (send:()=>Promise<void>) => withRegistrationLock({clientId:ref.clientId,infoHash:ref.nativeId},send);
+  let digest = registration.removalDigest;
   function owned() {
     assertActive();
-    if (client.id !== ref.clientId || !records.ownsOptimisticRegistration(operationId))
+    if (client.id !== ref.clientId || !client.capabilities.optimisticSeeding || !client.capabilities.readOnlySeeding ||
+        (item?.checkCurrent ? records.registrationOwner(ref) !== operationId : !records.ownsOptimisticRegistration(operationId)))
       throw new Error("Optimistic registration ownership changed");
   }
   function validate(seen: TorrentSnapshot, requireProtection = true) {
-    assertIdentity(client, { ref, location, assertActive }, seen);
-    if (seen.sizeBytes !== plan.summary.totalBytes || (requireProtection && !seen.seedOnly))
+    owned();
+    if (!matchesTorrent(seen,ref,location)) throw Error("Reuse requires the exact active files and layout");
+    if (seen.sizeBytes !== plan.summary.totalBytes || (requireProtection && seen.seedOnly !== true))
       throw new Error("Optimistic daemon layout or protection changed");
+    if (digest && seen.registrationDigest !== digest) throw Error("Seed changed before control");
+    if (item) {
+      item.checkCurrent?.();
+      const row = seen as Registration;
+      if (row.owned !== true || row.ref.id !== item.transfer.id || !row.registrationDigest || !sameFiles(row.files,item.files))
+        throw Error("Reuse requires the exact active files");
+    }
   }
-  async function inspect() {
+  function guard(seen:TorrentSnapshot, starting = false) {
+    validate(seen,false);
+    return (current:Registration) => {
+      validate(current,false);
+      if (current.registrationDigest !== seen.registrationDigest || current.seedOnly !== seen.seedOnly ||
+          current.state !== seen.state || current.integrityError !== seen.integrityError ||
+          current.errorKind !== seen.errorKind || current.complete !== seen.complete || (starting && blocked()))
+        throw Error("Seed changed before control");
+    };
+  }
+  async function inspect(protectedOnly = true) {
     owned();
     const seen = await client.inspect(ref);
-    validate(seen);
+    digest ??= seen.registrationDigest;
+    validate(seen,protectedOnly);
+    return seen;
+  }
+  async function read() {
+    const seen = await inspect();
+    if (blocked() || records.isIncompatible(ref.nativeId,planId))
+      throw Error("Optimistic registration is no longer eligible");
     return seen;
   }
   async function confirmAbsent() {
@@ -190,66 +207,59 @@ export function seedControls(client: Pick<TorrentClient,"id"|"inspect"|"quiesce"
     owned();
     records.completeOptimisticRemoval(operationId);
   }
+  async function reconcileMismatch(mismatch?: TorrentSnapshot) {
+    const pending = registration.status === "removing" && records.isIncompatible(ref.nativeId, planId);
+    const claim = () => {
+      owned();
+      records.markIncompatible(ref.nativeId, planId, "Client reported a piece mismatch for this source layout",operationId,digest);
+    };
+    if (pending) claim();
+    let seen;
+    try {
+      seen = await inspect(false);
+      if (seen.seedOnly !== true || (!pending && blocked())) {
+        if (seen.state !== "inactive") await client.quiesce(ref,guard(seen));
+        return;
+      }
+    }
+    catch (error) {
+      if (!pending || !(error instanceof TorrentNotFoundError)) throw error;
+      return confirmAbsent();
+    }
+    if (mismatch) validate(mismatch);
+    if (!pending) {
+      if ((mismatch ?? seen).integrityError !== "piece-mismatch") return;
+      // Before acquisition completes there is no seeded inventory proving exclusive removal rights.
+      if (item?.checkCurrent && !records.ownsOptimisticRegistration(operationId))
+        return client.quiesce(ref,guard(seen));
+      claim();
+    }
+    await client.quiesce(ref,guard(seen));
+    await layout();
+    const fresh = await inspect();
+    await client.removeRecord(ref,guard(fresh));
+    try { await inspect(); }
+    catch (error) {
+      if (!(error instanceof TorrentNotFoundError)) throw error;
+      return confirmAbsent();
+    }
+    throw new Error("Optimistic record removal is not yet confirmed");
+  }
   return {
-    async pause(seen: TorrentSnapshot) {
-      // A lost no-download flag is itself a reason to stop the exact owned record.
-      validate(seen, false);
-      owned();
-      await client.quiesce(ref);
-    },
-    async startSeeding(seen: TorrentSnapshot) {
-      validate(seen);
-      owned();
-      if (!client.resumeSeedOnly || !client.capabilities.readOnlySeeding)
-        throw new Error("Client lost seed-only support");
+    reconcileMismatch,
+    read,
+    pause: (seen:TorrentSnapshot) => locked(() => client.quiesce(ref,guard(seen))),
+    protect: () => locked(async () => {
+      const seen = await inspect(false);
+      await client.quiesce(ref,guard(seen));
+    }),
+    start: () => locked(async () => {
+      await layout();
+      const seen = await read();
+      if (!client.resumeSeedOnly) throw Error("Client lost seed-only support");
       if (seen.state === "inactive" && seen.complete && !seen.integrityError &&
-        seen.errorKind !== "storage" && seen.errorKind !== "unknown") await client.resumeSeedOnly(ref);
-    },
-    /** Caller holds the registration lock. Only a proven mismatch authorizes record-only removal. */
-    async reconcileMismatch(validateLayout: () => Promise<unknown>, mismatch?: TorrentSnapshot, blocked?: () => boolean) {
-      const pending = registration.status === "removing" && records.isIncompatible(ref.nativeId, planId);
-      let digest = registration.removalDigest;
-      const claim = () => {
-        owned();
-        records.markIncompatible(ref.nativeId, planId, "Client reported a piece mismatch for this source layout",operationId,digest);
-      };
-      if (pending) claim();
-      let seen;
-      try {
-        owned();
-        seen = await client.inspect(ref);
-        validate(seen, false);
-        if (digest && seen.registrationDigest !== digest) throw Error("Seed changed after mismatch");
-        if (!seen.seedOnly || (!pending && blocked?.())) {
-          owned();
-          if (seen.state !== "inactive") await client.quiesce(ref);
-          return;
-        }
-      }
-      catch (error) {
-        if (!pending || !(error instanceof TorrentNotFoundError)) throw error;
-        return confirmAbsent();
-      }
-      if (mismatch) validate(mismatch);
-      if (!pending) {
-        if ((mismatch ?? seen).integrityError !== "piece-mismatch") return;
-        digest = seen.registrationDigest;
-        if (mismatch?.registrationDigest && mismatch.registrationDigest !== digest) throw Error("Seed mismatch identity changed");
-        claim();
-      }
-      owned();
-      await client.quiesce(ref);
-      await validateLayout();
-      const fresh = await inspect();
-      if (digest && fresh.registrationDigest !== digest) throw Error("Seed changed during removal");
-      owned();
-      await client.removeRecord(ref);
-      try { await inspect(); }
-      catch (error) {
-        if (!(error instanceof TorrentNotFoundError)) throw error;
-        return confirmAbsent();
-      }
-      throw new Error("Optimistic record removal is not yet confirmed");
-    },
+          seen.errorKind !== "storage" && seen.errorKind !== "unknown") await client.resumeSeedOnly(ref,guard(seen,true));
+    }),
+    mismatch: (seen:TorrentSnapshot) => locked(() => reconcileMismatch(seen)),
   };
 }

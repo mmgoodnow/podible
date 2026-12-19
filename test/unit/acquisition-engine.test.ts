@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { CandidateHistory, discover, reviewSequence } from "@podible/engine/choices";
+import { CandidateHistory, discover } from "@podible/engine/choices";
 import { acquire, advance, drive, fulfill, prepared, ReconciledRejection, RejectedRelease, type Alternatives } from "@podible/engine/acquisition";
 import { acquisitionRoot, formatJobs, libraryFormats, managedRoots, type LibraryFormat } from "../../src/media/formats";
 import { isMachineJob } from "../../src/job-types";
@@ -178,23 +178,37 @@ for (const stage of ["select","attach"] as const) test("a fixed choice cannot su
   expect(events).toEqual(stage === "select" ? ["select1","exhausted"] : ["select1","submit1"]);
 });
 
-test("reviewed backups can hand off only the unspent budget, never repeat the search", () => {
-  const positions = (first:number, count:number, substitution:"fixed"|"allowed",continuation=true) => {
-    const batches:number[] = [];
-    for (const batch of reviewSequence({first,saved:"ranking",substitution,continuation})) {
-      batches.push(batch.position);
-      if (count) batch.rejected(count);
-    }
-    return batches;
-  };
-  expect(positions(1,1,"allowed")).toEqual([1,2]);
-  expect(positions(1,1,"fixed")).toEqual([1]);
-  expect(positions(1,0,"allowed")).toEqual([1]);
-  expect(positions(1,1,"allowed",false)).toEqual([1]);
-  expect(positions(1,2,"allowed")).toEqual([1]);
-  expect(positions(3,0,"allowed")).toEqual([]);
-  expect(() => positions(2,2,"allowed")).toThrow("ranking length");
+test("reviewed backups can hand off only the unspent budget, never repeat the search", async () => {
+  for (const media of libraryFormats) await exerciseRanking(media);
 });
+
+async function exerciseRanking(media:LibraryFormat) {
+  async function attempts(first:number,end:number,substitution:"fixed"|"allowed",continuation=true,interrupt=false) {
+    const events:string[] = [];
+    const adapter = example(media,events);
+    const page = (first:number,end:number) => ({
+      ...adapter,
+      recovery:{...adapter.recovery,substitution},
+      discovery:{...adapter.discovery,first,end},
+      async select(id:number) {
+        if (interrupt) throw Error("Provider offline");
+        events.push("select"+id);
+        return new RejectedRelease("blocked",String(id));
+      },
+    });
+    await drive(fulfill(async () => prepared(page(first,end),()=>true,continuation ? async position => {
+      events.push("search"+position);
+      return page(position,position+1);
+    } : undefined)));
+    return events;
+  }
+  expect(await attempts(1,2,"allowed")).toEqual(["select2","search2","select3","exhausted"]);
+  expect(await attempts(1,2,"fixed")).toEqual(["select2"]);
+  expect(await attempts(1,2,"allowed",false)).toEqual(["select2","exhausted"]);
+  expect(await attempts(1,3,"allowed")).toEqual(["select2","select3","exhausted"]);
+  await expect(attempts(2,4,"allowed")).rejects.toThrow("ranking length");
+  await expect(attempts(1,2,"allowed",true,true)).rejects.toThrow("Provider offline");
+}
 
 const offer = {key:"offer",infoHash:"hash"};
 const eligible = {isBlocked:() => false};

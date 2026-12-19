@@ -2,14 +2,15 @@ import path from "node:path";
 import { admitSeed } from "@podible/engine/observation";
 import { optimisticRegistrationFits, type OptimisticRegistration } from "./cross-seed-state";
 import type { BooksRepo } from "../repo";
-import { matchesTorrent } from "./download-lifecycle";
+import { seedControls } from "./transfer-controls";
+import type { FileRecord, SeedClient, Transfer } from "./item-family";
 import { stageSeedLayout, type materializeReuseLayout } from "./reuse-layout";
 import type { ReusePlan } from "./reuse-plan";
 import { commitRegistration, observePinnedTransfer } from "./transfer-manager";
 import { withRegistrationLock } from "./torrent-use";
-import type { DownloadLocation, TorrentClient, TorrentRef, TorrentSnapshot } from "./torrent-client";
+import type { TorrentRef, TorrentSnapshot } from "./torrent-client";
 
-type Observation<T extends TorrentSnapshot> = Parameters<typeof admitSeed<T>>[0];
+type Observation = Parameters<typeof admitSeed<TorrentSnapshot>>[0];
 type Outcome = Awaited<ReturnType<typeof admitSeed>>;
 type Layout = {
   downloadRoot:string;
@@ -22,11 +23,12 @@ type Proposal = {identity:TorrentRef; plan:ReusePlan; layout:Layout; metainfo():
 
 // A pending add must be reconciled before discovery, including when an
 // indexer is offline or the offer can no longer be selected.
-export async function executeSeed<R,T extends TorrentSnapshot>(input:{
+export async function executeSeed<R>(input:{
   repo:BooksRepo;
   receipt:Parameters<BooksRepo["crossSeed"]["recordOutcome"]>[0];
   reservationId?:string;
-  client:Pick<TorrentClient,"id"|"ensureAdded"|"inspect">;
+  client:SeedClient;
+  item?:{transfer:Transfer; files:FileRecord[]; checkCurrent():void};
   active():void;
   watching:boolean;
   validate(intent:Intent):void;
@@ -35,7 +37,9 @@ export async function executeSeed<R,T extends TorrentSnapshot>(input:{
   prepare(intent:Intent,wait:number):R | undefined;
   decline(intent:Intent):R | undefined | Promise<R | undefined>;
   bind(intent:Intent):void;
-  monitor(location:DownloadLocation, saved:OptimisticRegistration, transferId:string):Promise<Observation<T>>;
+  layout(saved:OptimisticRegistration):Promise<unknown>;
+  blocked(plan:ReusePlan):boolean;
+  observation(saved:OptimisticRegistration, transferId:string):Pick<Observation,"wait"|"priorPoll"|"limit"|"delay">;
   finish(result:Outcome,record:()=>void):R;
 }):Promise<R> {
   const {repo,receipt,client,active} = input;
@@ -102,23 +106,16 @@ export async function executeSeed<R,T extends TorrentSnapshot>(input:{
         saved.ref.nativeId !== identity.nativeId || saved.location.relativePath !== location.relativePath ||
         saved.location.rootId !== location.rootId) throw Error("Seed registration changed");
   }
-  const {ref:identity,location,plan} = saved;
+  const {ref:identity,plan} = saved;
   const torrent = repo.reuseTorrent(identity);
   if (identity.clientId !== client.id || plan.candidate.identity.v1 !== identity.nativeId ||
       saved.status !== "monitoring" || !torrent || saved.torrentId !== torrent.id ||
       repo.crossSeed.registrationOwner(identity) !== operationId || saved.planId !== plan.id)
     throw Error("Seed registration changed");
-  const port = await input.monitor(location,saved,torrent.transfer_id);
-  const result = await admitSeed({
-    ...port,
-    async read() {
-      active();
-      const row = await port.read();
-      if (!matchesTorrent(row,identity,location) || row.sizeBytes !== plan.summary.totalBytes)
-        throw new Error("Optimistic registration lost its identity or layout");
-      return row;
-    },
-  });
+  const layout = () => input.layout(saved);
+  await layout();
+  const controls = seedControls(client,repo.crossSeed,saved,active,layout,() => input.blocked(plan),input.item);
+  const result = await admitSeed({...input.observation(saved,torrent.transfer_id),...controls});
   active();
   return input.finish(result,() => {
     active();

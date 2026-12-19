@@ -13,7 +13,7 @@ import { configuredTvServices } from "../tv/runtime";
 import { assertTvRegistration } from "../tv/acquisition-input";
 import { withdrawnRegistration } from "./settle-add";
 import { acquisitionProgress, transferAttachment, transferStage } from "./transfer-wait";
-import { isItemJobKey } from "../db/lifecycle/item-jobs";
+import { reuseSource } from "./locks";
 import { stepSeed } from "../media/cross-seed";
 import { ReuseStepFailure } from "../media/reuse-failure";
 import { acquisitionPlan, advanceAcquisition, type AcquisitionAdapter } from "./acquisition-operation";
@@ -91,8 +91,9 @@ const reuse: AcquisitionAdapter = {
   failure: (_ctx, _claim, error) => error instanceof ReuseStepFailure ? error.code : "seed-failed",
   prepare(turn,waits) {
     const {ctx,job,claim} = turn;
-    // Requests discover an offer; inbox and saved-copy jobs already have one.
-    if (isItemJobKey(ctx.repo.jobDedupeKey(job.id))) return itemAcquisition.prepare(turn,waits);
+    const owner = reuseSource(ctx.repo,job);
+    if (!owner) throw new Error("Unknown reuse execution");
+    if (owner.source === "selected") return itemAcquisition.prepare(turn,waits);
     return { async load() {
       const watching = claim.stage === transferStage;
       const receipt = watching ? transferAttachment(claim) : JSON.parse(claim.state_json ?? "null");

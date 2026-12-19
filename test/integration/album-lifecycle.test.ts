@@ -453,25 +453,28 @@ test("scheduled monitoring settles a lost mismatch removal after the acquisition
   await monitor(f.app);
   expect(f.records.has(id)).toBe(true);
   f.records.get(id)!.integrityError = "piece-mismatch";
-  const control = f.services.controlSeed;
-  f.services.controlSeed = async (...args) => {
+  const {quiesce,removeRecord,capabilities} = f.services.client;
+  capabilities.readOnlySeeding = false;
+  await monitor(f.app);
+  expect(f.records.get(id)?.state).toBe("seeding");
+  expect(repo.crossSeed.optimisticRegistration(plan.operationId)?.status).toBe("monitoring");
+  capabilities.readOnlySeeding = true;
+  f.services.client.quiesce = async (...args) => {
     f.records.get(id)!.registrationDigest = "b".repeat(64);
-    await control(...args);
+    await quiesce(...args);
   };
   await monitor(f.app);
   expect(f.records.get(id)?.state).toBe("seeding");
   expect(repo.crossSeed.optimisticRegistration(plan.operationId)?.status).toBe("removing");
-  f.services.controlSeed = control;
+  f.services.client.quiesce = quiesce;
   await monitor(f.app);
   expect(f.records.get(id)?.state).toBe("seeding");
   f.records.get(id)!.registrationDigest = "a".repeat(64);
   let removals = 0;
-  f.services.controlSeed = async (...args) => {
-    await control(...args);
-    if (args[1] === "reject-mismatch") {
-      removals++;
-      throw Error("Removal reply lost");
-    }
+  f.services.client.removeRecord = async (...args) => {
+    await removeRecord(...args);
+    removals++;
+    throw Error("Removal reply lost");
   };
   await monitor(f.app);
   expect(removals).toBe(1);
@@ -491,17 +494,16 @@ test.each(["inactive","replaced"] as const)("a complete but %s seed must not cou
   await run(first.jobId!);
   const owner = {requestId:first.requestId};
   await run((await command("first","upgrade",owner)).jobId!);
-  const {client:{ensureAdded},controlSeed} = f.services;
+  const {ensureAdded,resumeSeedOnly} = f.services.client;
   const id = offer("mirror-a").transfer.id;
   f.services.client.ensureAdded = async (...args) => {
     const ref = await ensureAdded(...args);
     f.records.get(id)!.state = "inactive";
     return ref;
   };
-  f.services.controlSeed = async (row,action,guard) => {
-    expect(action).toBe("start");
+  f.services.client.resumeSeedOnly = async (ref,guard) => {
     if (scenario === "replaced") f.records.get(id)!.registrationDigest = "b".repeat(64);
-    await controlSeed(row,action,guard);
+    await resumeSeedOnly!(ref,guard);
   };
   const job = (await command("first","reuse",owner)).jobId!;
   const seeds = () => db.query("SELECT transfer_id FROM lifecycle_seed_files").values();

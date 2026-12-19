@@ -197,12 +197,12 @@ test.each(["publish", "verify"])("in-place file mutation during %s cannot change
   expect(snapshot(repo).coverage).toEqual(items);
 });
 
-test("an unsealed v2 receipt cannot reuse a submission after a same-version reorder, but withdrawal can clean up", async () => {
+test("a reordered submission requires its original sealed receipt for withdrawal and cannot be promoted", async () => {
   using db = fixture(0);
   const repo = new BooksRepo(db);
   linkPublisher(repo,db);
   repo.itemJobs.store.stage({...stage,sources:undefined});
-  const published = snapshot(repo).coverage;
+  const {coverage:published,seal} = snapshot(repo);
   const original = published[0]!.files.map(file => file.id);
   const reordered = [...original].reverse().map(id => ({id,sourceId:acquisitionId}));
   db.transaction(() => new VersionStore(db).spliceFiles(versionId,"track",0,original,reordered))();
@@ -214,11 +214,14 @@ test("an unsealed v2 receipt cannot reuse a submission after a same-version reor
     async verify() { checks++; return accepted; },
     async retract(_,ids) { accepted = accepted.filter(id => !ids.includes(id)); },
   };
-  await expect(resume(repo,null,services)).rejects.toThrow("Publication changed");
+  await expect(resume(repo,null,services)).rejects.toThrow("seal");
+  await expect(resume(repo,seal,services)).rejects.toThrow("Publication changed");
   expect(checks).toBe(0);
   expect(repo.itemJobs.store.item("track")).toMatchObject({active:null,staged:versionId});
   repo.itemJobs.store.withdraw("request",1);
-  const cancel = await resume(repo,null,services);
+  await expect(resume(repo,null,services)).rejects.toThrow("seal");
+  expect(accepted).toEqual(["track"]);
+  const cancel = await resume(repo,seal,services);
   cancel();
   expect(accepted).toEqual([]);
   expect(repo.itemJobs.store.item("track")).toMatchObject({active:null,staged:null});

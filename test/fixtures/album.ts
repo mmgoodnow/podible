@@ -59,6 +59,26 @@ export function albumClients(parent:string) {
     },
     client: {
       id: "fixture",
+      capabilities: { pausedAdd:true, recheck:false, derivedLayouts:true, metainfoVersions:[1],
+        readOnlySeeding:true, optimisticSeeding:true },
+      async quiesce(ref,guard) {
+        const row = records.get(ref.id)!;
+        guard(row);
+        row.state = "inactive";
+      },
+      async resumeSeedOnly(ref,guard) {
+        const row = records.get(ref.id)!;
+        guard(row);
+        assert(row.seedOnly);
+        row.state = "seeding";
+      },
+      async removeRecord(ref,guard) {
+        const row = records.get(ref.id)!;
+        guard(row);
+        assert(row.seedOnly);
+        assert.equal(row.integrityError,"piece-mismatch");
+        assert(records.delete(ref.id));
+      },
       async inspectGroup(transfers) {
         return transfers.map(transfer => {
           observations.push(display(transfer.id));
@@ -102,15 +122,6 @@ export function albumClients(parent:string) {
         }
         return { clientId:transfer.clientId, nativeId:metadata.infoHash };
       },
-    },
-    async controlSeed(seen,action,beforeSend) {
-      const current = records.get(seen.ref.id)!;
-      beforeSend(current);
-      assert(current.seedOnly);
-      if (action === "reject-mismatch") {
-        assert.equal(current.integrityError,"piece-mismatch");
-        records.delete(current.ref.id);
-      } else current.state = action === "start" ? "seeding" : "inactive";
     },
     async publish(version, coverage) {
       const prior = published.get(version) ?? [];
