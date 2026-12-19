@@ -1,29 +1,30 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import type { WorkerContext } from "../worker/context";
-import { assertWorkerActive } from "../worker/context";
 import { assertDownloadIdentity } from "./download-lifecycle";
 import type { TorrentClient } from "./torrent-client";
 import { recheckDownload, type DownloadClaim } from "./transfer-controls";
 import type { inspectMetainfo } from "./metainfo";
 
+export type RecoveryWait = {
+  state:number|"confirmed"|undefined;
+  save(state:number|"confirmed"):void;
+  park(delay:number):never;
+};
+
 /** Recheck only an explicitly retried successful source with genuinely absent bytes, never every existing torrent. */
 export async function recoverMissingTorrentSource(input: {
-  ctx: WorkerContext; client: TorrentClient; claim: DownloadClaim; sourceRoot: string;
-  metadata: ReturnType<typeof inspectMetainfo>; prefix: string;
+  watch: RecoveryWait; client: TorrentClient; claim: DownloadClaim; sourceRoot: string;
+  metadata: ReturnType<typeof inspectMetainfo>;
 }) {
-  const { ctx, client, claim, metadata, sourceRoot } = input;
+  const { watch, client, claim, metadata, sourceRoot } = input;
   const { ref, assertActive: active } = claim;
-  assertWorkerActive(ctx);
   active();
-  const watch = ctx.transferWait?.recovery(input.prefix,ref,claim.location);
-  if (!watch) throw new Error("Source recovery requires a transfer subscription");
   let deadline = watch.state;
   if (deadline === "confirmed") return;
   if (deadline === undefined) {
     if (!await missingSource(sourceRoot,metadata)) return;
     deadline = Date.now()+10_000;
-    assertWorkerActive(ctx);
+    active();
     watch.save(deadline);
     await recheckDownload(client,claim);
   }

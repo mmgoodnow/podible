@@ -4,23 +4,19 @@ import { randomUUID } from "node:crypto";
 import type { MovieRun } from "../movies/acquisition-input";
 import type { TvRegistration } from "../tv/inspection";
 import { playableVideoMember } from "@podible/video/containers";
-import { recheckDownload } from "../media/transfer-controls";
 import { assertDownloadObservation, matchesTorrent } from "../media/download-lifecycle";
 import { ChangedVideoSource } from "../media/download-members";
 import { TorrentNotFoundError, type DownloadLocation, type TorrentRef, type TorrentSnapshot } from "../media/torrent-client";
 import path from "node:path";
 import { PromotionRejected } from "../media/publication";
 import { completeTvSource, tvSourceFiles, tvSourceSchema, type TvSource } from "../tv/source-reuse";
-import { readCanonicalDownload } from "../media/canonical-download";
-import { advanceDownloadProgress, verifyPrefill } from "@podible/engine/observation";
 import { planSeasonPackPrefill, seasonPackReuseRatio } from "../tv/season-pack-reuse";
 import { tvMetainfoBlockers } from "../tv/metainfo";
 import type { TvRun } from "../tv/acquisition-input";
 import type { Attempt, movieSelection, tvSelection } from "./video-selection";
 import { downloadDescriptor } from "../media/release-retrieval";
 import { assertVideoStorage } from "../media/video-storage";
-import { recoverMissingTorrentSource } from "../media/recovery-source";
-import { type Watch, type WatchedMember } from "../media/download-observation";
+import { prepareLocalReuse, type Watch, type WatchedMember } from "../media/download-observation";
 import { assertWorkerActive } from "./context";
 import { registrationReference, type ReleaseOffer } from "../media/offers";
 import { type Evidence, RejectedRelease } from "@podible/engine/acquisition";
@@ -180,16 +176,16 @@ async function videoWatch<S>(run:MovieRun | TvRun, source:Bound & {offer:Pick<Re
   const {ctx,services:{client},emit,roots:{contentRoot}} = run;
   const {control:claim,offer,shared,sourceRoot,metadata,ref,location} = source;
   const {recover,prefill,finishPackWait,...policy} = options;
-  if (recover && !shared) await recoverMissingTorrentSource({ctx,client,claim,sourceRoot,metadata,prefix});
   emit(`${attempt}:downloading`, "downloading", `Downloading ${offer.title}`);
-  if (!ctx.transferWait) throw Error("Transfer observation requires a worker claim");
+  const {transferWait} = ctx;
+  if (!transferWait) throw Error("Transfer observation requires a worker claim");
   const assertActive = () => {
     assertWorkerActive(ctx);
     claim.assertActive();
   };
   return {
     ...policy, assertActive, online:ctx.downloadNetworkAvailable,
-    wait:ctx.transferWait.location(finishPackWait ? prefix+":shared-pack" : prefix,ref,location),
+    wait:transferWait.location(finishPackWait ? prefix+":shared-pack" : prefix,ref,location),
     parts:[{
       key:offer.key,client,ref,location,assertActive,passive:shared,prefill,
       record(seen) {
@@ -197,17 +193,11 @@ async function videoWatch<S>(run:MovieRun | TvRun, source:Bound & {offer:Pick<Re
         claim.records.observeDownload(claim.downloadId,seen);
         ctx.onAcquisitionChange?.();
       },
-      control:{client,claim},
+      control:{client,claim,repair:recover ? {
+        sourceRoot,metadata,subscribe:() => transferWait.recovery(prefix,ref,location),
+      } : undefined},
       storage:async () => ({contentRoot,sourceRoot,client}),
     }],
-    readyForInspection:shared ? async () => {
-      const plan = await readCanonicalDownload(contentRoot,sourceRoot);
-      assertActive();
-      if (!plan) return true;
-      if (!plan.ready || plan.clientId !== ref.clientId || plan.infoHash !== ref.nativeId)
-        throw new Error("Shared download reservation changed");
-      return plan.sealed;
-    } : undefined,
     settled(failure) {
       if (finishPackWait) return finishPackWait();
       if (failure) emit(`${attempt}:${failure.reason}`, "replacing", failure.reason === "missing-transfer"
@@ -264,7 +254,7 @@ async function packWatch(run: TvRun, packs: Packs, source: PackDownload | Retain
     return { ready:[ready] };
   }
   const { control, metadata, reason } = source;
-  const resume = run.promotion ? await promotionResume(run, source, inspect) : undefined;
+  const resume = run.promotion ? await promotionResume(run, source) : undefined;
   if (resume === "done" || resume instanceof RejectedRelease) return resume;
   const proof = () => tvSourceSchema.parse(packProof(offer, ref, location, metadata));
   if (!source.shared) return videoWatch(run,source,plan,{
@@ -397,38 +387,24 @@ async function packRegistration(run: TvRun, release: Extract<PackRelease, { kind
   };
 }
 
-async function promotionResume(run: TvRun, source: PackDownload, inspect: () => Promise<TorrentSnapshot>) {
-  const { services, roots, promotionScope, promotionAllowed, stopPromotion, pending, inspections, active, emit } = run;
+async function promotionResume(run: TvRun, source: PackDownload) {
+  const { services, roots, promotionScope, promotionAllowed, stopPromotion, pending, inspections, emit } = run;
   const { control, sourceRoot, ref, metadata: { infoHash, size }, plan: { prefix } } = source;
-  const canonical = await readCanonicalDownload(roots.contentRoot, sourceRoot);
-  if (!canonical?.ready || canonical.clientId !== ref.clientId || canonical.infoHash !== infoHash || !promotionScope())
-    return stopPromotion("TV season pack is no longer in scope or lacks a private download layout; existing episodes retained");
-  const { downloadId } = control;
-  const priorBytes = pending?.downloadId === downloadId ? pending.localBytes : undefined;
-  const wait = run.ctx.transferWait;
-  if (!wait) throw Error("Prefill requires a transfer subscription");
-  const observation = wait.location(priorBytes === undefined ? prefix + ":prefill" : prefix,ref,source.location);
-  observation.subscribe();
-  const verified = await verifyPrefill({
-    size, minimum:Math.ceil(size * seasonPackReuseRatio), priorBytes, allowed:promotionAllowed, observe:inspect,
-    deadline:pending?.downloadId === downloadId ? pending.prefillDeadline : undefined,
-    pin(prefillDeadline) {
-      inspections.prefill(downloadId,{prefillDeadline});
-      observation.subscribe();
-    },
-    async verifyLocalPieces() {
-      if (promotionScope()) await recheckDownload(services.client, control);
-    },
-    park(seen,delay) {
-      return observation.park([{progress:advanceDownloadProgress(seen),offline:false}],delay);
-    },
+  const {downloadId} = control;
+  const saved = pending?.downloadId === downloadId ? pending : undefined;
+  if (!run.ctx.transferWait) throw Error("Prefill requires a transfer subscription");
+  const proof = await prepareLocalReuse({
+    client:services.client,claim:control,sourceRoot,contentRoot:roots.contentRoot,
+    size,minimum:Math.ceil(size * seasonPackReuseRatio),priorBytes:saved?.localBytes,deadline:saved?.prefillDeadline,
+    wait:run.ctx.transferWait.location(saved?.localBytes === undefined ? prefix+":prefill" : prefix,ref,source.location),
+    eligible:() => Boolean(promotionScope()) && ref.nativeId === infoHash,allowed:promotionAllowed,
+    save:state => inspections.prefill(downloadId,state),
   });
-  if (verified && priorBytes === undefined) inspections.prefill(downloadId,{localBytes:verified});
-  if (!promotionScope()) return stopPromotion("TV season pack is no longer in scope; existing episodes retained");
-  if (!verified) {
+  if (!proof) return stopPromotion("TV season pack is no longer in scope or lacks a private download layout; existing episodes retained");
+  if (!proof.verified) {
     emit(`${prefix}:prefill-rejected`, "retained", "Transmission could not verify at least half of this season pack locally; download not started");
     return new RejectedRelease("reuse", source.offer.key, ref.nativeId);
   }
-  emit(`${prefix}:prefill-verified`, "downloading", `Verified ${verified} of ${size} bytes locally before downloading missing pieces`);
-  return {size,verified,eligible:() => Boolean(promotionScope())};
+  emit(`${prefix}:prefill-verified`, "downloading", `Verified ${proof.verified} of ${size} bytes locally before downloading missing pieces`);
+  return proof;
 }

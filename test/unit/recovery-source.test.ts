@@ -19,18 +19,17 @@ test("source recovery rejects symlink/wrong-size ambiguity and waits past stale 
   await fs.mkdir(sourceRoot, { recursive: true });
   const ref = await fixture.services.client.ensureAdded({ metainfo, location: { rootId: "movies", relativePath: "recovery" } });
   const full = path.join(sourceRoot, metadata.files[0]!.path);
-  const ctx = { repo, getSettings: () => repo.getSettings() };
   const location = { rootId: "movies", relativePath: "recovery" };
   const claim = { ref, location, owner: "Podible Movies", acquisitionId: 1, downloadId: 1, assertActive() {},
     records: { torrent: () => ({ id: 1, ownership_tag: "Podible Movies", location_json: JSON.stringify(location) }),
       canInterruptDownload: () => true } };
-  const input = { ctx, client: fixture.services.client, claim, metadata, sourceRoot, prefix: "recovery" };
+  const input = { client: fixture.services.client, claim, metadata, sourceRoot };
   const ops = repo.operations;
   ops.enqueue("recovery","fixture","observe",{});
   async function run(client = input.client) {
     const lease = ops.claim("fixture",{concurrency:1,leaseMs:10_000})!;
     const outcome = await acquisitionTurn(ops,lease,({transferWait}) =>
-      recoverMissingTorrentSource({...input,client,ctx:{...ctx,transferWait}}));
+      recoverMissingTorrentSource({...input,client,watch:transferWait.recovery("recovery",ref,location)}));
     if (outcome.parked) {
       ops.advance(lease,()=>outcome.next);
       ops.wake(lease.id);

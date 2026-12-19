@@ -1,5 +1,6 @@
 import { FakeBookTorrentClient } from "../mocks/book-torrent";
 import * as downloads from "../../src/media/download-observation";
+import * as storage from "../../src/media/canonical-download";
 import { expect, setSystemTime, spyOn, test } from "bun:test";
 import type { TorrentSnapshot } from "../../src/media/torrent-client";
 import { observeOne } from "../fixtures/observe-one";
@@ -42,6 +43,32 @@ const base: TorrentSnapshot = {
   bytesDone: 0, sizeBytes: 100, state: "downloading", complete: false, downloadBytesPerSecond: 0,
   message: "Tracker unavailable", errorKind: "tracker", observedAt: "2026-01-01T00:00:00Z",
 };
+
+test("a passive reader waits for the original writer and cannot seal a changed reservation", async () => {
+  const client = new FakeBookTorrentClient("fixture");
+  const ref = {...base.ref,clientId:client.id};
+  client.inspect = async () => ({...base,ref,state:"seeding",complete:true,bytesDone:100,errorKind:undefined});
+  const roots = {contentRoot:"fixture",sourceRoot:"source"};
+  const plan:storage.CanonicalDownload = {
+    ...roots,version:1,clientId:client.id,infoHash:ref.nativeId,contentOwner:crypto.randomUUID(),
+    ready:true,sealed:false,files:[{path:"one",size:100,id:crypto.randomUUID(),relativePath:"one"}],
+  };
+  using read = spyOn(storage,"readCanonicalDownload").mockResolvedValue(plan);
+  using seal = spyOn(downloads,"sealObservedDownload");
+  const observe = () => watchDownloads({
+    assertActive() {},
+    wait:{subscribe:() => [undefined],park() { throw Error("waiting for writer"); }},
+    parts:[{client,ref,key:ref.nativeId,location:base.location,passive:true,assertActive() {},
+      storage:async () => ({...roots,client})}],
+    completed:() => ["ready"],
+  });
+  await expect(observe()).rejects.toThrow("waiting for writer");
+  read.mockResolvedValueOnce({...plan,sealed:true,infoHash:"a".repeat(40)});
+  await expect(observe()).rejects.toThrow("reservation changed");
+  read.mockResolvedValueOnce({...plan,sealed:true});
+  expect(await observe()).toEqual({ready:["ready"]});
+  expect(seal).not.toHaveBeenCalled();
+});
 
 test("losing the lease while sealing prevents the inspection handoff", async () => {
   const events: string[] = [];

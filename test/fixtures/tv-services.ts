@@ -53,8 +53,8 @@ function packPieces(files: readonly Buffer[]) {
   return pieces;
 }
 
-export function fixtureServices(root: string) {
-  const base = createFixtureMovieServices(root);
+export function fixtureServices(root: string, clientId?:string) {
+  const base = createFixtureMovieServices(root,clientId);
   const coverage = new Map<string, string[]>();
   const rejected = new Set<string>();
   const selections: { ids: number[]; keys: string[]; absolute: (number | null)[] }[] = [];

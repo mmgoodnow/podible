@@ -16,11 +16,12 @@ const reference = (t: Registration) => ({clientId:t.clientId,infoHash:t.nativeId
 const itemOperation = z.string().regex(/^item:[a-f0-9]{64}$/);
 const itemIntent = removalIntent.extend({
   operationId:itemOperation, command:commandSchema, itemIds:z.array(z.string()).min(1),
+  daemonIdentityDigest:z.string().regex(/^[a-f0-9]{64}$/),
   removalProof:removalProofSchema.nullable(),
 }).refine(row => identity(row.command) === row.operationId,"Retirement command changed identity");
 type ItemIntent = z.infer<typeof itemIntent>;
-function revisions({clientId,infoHash,command,itemIds}: RegistrationRef & {command:Command;itemIds:string[]}) {
-  return {bindingDigest:journalDigest({clientId,infoHash}),
+function revisions({clientId,infoHash,command,itemIds,daemonIdentityDigest}: Pick<ItemIntent,"clientId"|"infoHash"|"command"|"itemIds"|"daemonIdentityDigest">) {
+  return {bindingDigest:journalDigest({clientId,infoHash,daemonIdentityDigest}),
     configurationDigest:journalDigest(command.workId), consumerRevision:journalDigest(itemIds)};
 }
 const itemContract: IntentContract<ItemIntent> = {schema:itemIntent,operation:itemOperation,revisions};
@@ -288,14 +289,15 @@ export class RetirementStore {
     const eligible = (intent:ItemIntent) => journalDigest(eligibleItems()) === journalDigest(intent.itemIds);
     return {
       prior,eligible,
-      plan:(proof:Proof) => journal.plan(itemContract,proof,() => {
+      plan:(proof:Proof,daemonIdentityDigest:string) => journal.plan(itemContract,proof,() => {
         this.beforeWrite();
         const itemIds = eligibleItems();
         if (!itemIds || journal.review(ref).status !== "idle") return null;
-        const claim = journal.claim(ref,{operationId:id,...revisions({...ref,command,itemIds})});
+        const binding = {...ref,command,itemIds,daemonIdentityDigest};
+        const claim = journal.claim(ref,{operationId:id,...revisions(binding)});
         const at = now();
         this.record(itemIds,"removal-planned",command,at);
-        return {operationId:id,command,...ref,itemIds,createdAt:at,updatedAt:at,
+        return {operationId:id,...binding,createdAt:at,updatedAt:at,
           fenceId:claim.id,fenceGeneration:claim.generation};
       }),
       advance:(intent:ItemIntent,phase:Exclude<ItemIntent["phase"],"planned">,reason:string,proof?:Proof,firstSend = false) =>

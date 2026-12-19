@@ -1,10 +1,11 @@
+import { recoverMissingTorrentSource, type RecoveryWait } from "./recovery-source";
 import { inspectIfPresent, type DownloadLocation, type TorrentClient, type TorrentRef, type TorrentSnapshot } from "./torrent-client";
 import { withRegistrationLock } from "./torrent-use";
-import { type DownloadClaim, pauseIfUnneeded, resumeDownload } from "./transfer-controls";
+import { type DownloadClaim, pauseIfUnneeded, recheckDownload, resumeDownload } from "./transfer-controls";
 import { inspectCanonicalDownload, readCanonicalDownload, sealCanonicalDownload } from "./canonical-download";
 import { assertDownloadIdentity, downloadComplete } from "./download-lifecycle";
 import { RejectedRelease } from "@podible/engine/acquisition";
-import { observeTransfers, retainsPrefill } from "@podible/engine/observation";
+import { advanceDownloadProgress, type ObservationWait, observeTransfers, retainsPrefill, verifyPrefill } from "@podible/engine/observation";
 
 export type SealedSource = {
   contentRoot:string; sourceRoot:string; row:TorrentSnapshot;
@@ -23,9 +24,49 @@ type Member = {
   record?(row:TorrentSnapshot):void;
   passive?:boolean;
   storage?():Promise<Storage>;
-  control?:{client:TorrentClient;claim:DownloadClaim};
+  control?:{client:TorrentClient;claim:DownloadClaim;repair?:{
+    sourceRoot:string; metadata:Parameters<typeof recoverMissingTorrentSource>[0]["metadata"]; subscribe():RecoveryWait;
+  }};
   prefill?:{size:number;verified:number;eligible():boolean};
 };
+
+// Only private, partially reused downloads may ask for a piece check. This
+// is not a registration check for ordinary downloads or seed-only offers.
+export async function prepareLocalReuse(input:{
+  client:TorrentClient; claim:DownloadClaim; contentRoot:string; sourceRoot:string;
+  size:number; minimum:number; priorBytes?:number; deadline?:number;
+  eligible():boolean; allowed():boolean; wait:ObservationWait;
+  save(state:{prefillDeadline:number}|{localBytes:number}):void;
+}) {
+  const {client,claim,wait,eligible,priorBytes,size,minimum,deadline,allowed} = input;
+  const {ref,location} = claim;
+  const plan = await readCanonicalDownload(input.contentRoot,input.sourceRoot);
+  claim.assertActive();
+  if (!plan?.ready || plan.clientId !== ref.clientId || plan.infoHash !== ref.nativeId || !eligible()) return null;
+  wait.subscribe();
+  const verified = await verifyPrefill({
+    size,minimum,priorBytes,deadline,allowed,
+    async observe() {
+      const row = await client.inspect(ref);
+      claim.assertActive();
+      assertDownloadIdentity(row,ref,location);
+      return row;
+    },
+    pin(prefillDeadline) {
+      input.save({prefillDeadline});
+      wait.subscribe();
+    },
+    async verifyLocalPieces() {
+      if (eligible()) await recheckDownload(client,claim);
+    },
+    park(seen,delay) {
+      return wait.park([{progress:advanceDownloadProgress(seen),offline:false}],delay);
+    },
+  });
+  if (!eligible()) return null;
+  if (verified && priorBytes === undefined) input.save({localBytes:verified});
+  return {size,verified,eligible};
+}
 
 // Observation does not grant control. Under the same lock used for adds,
 // recheck the caller's authority and the client instance before resuming.
@@ -75,11 +116,35 @@ export type Watch<P extends WatchedMember,S> = Omit<Parameters<typeof observeTra
 };
 
 export async function watchDownloads<P extends WatchedMember,S>(input:Watch<P,S>):Promise<Batch<S>|RejectedRelease> {
+  for (const part of input.parts) {
+    if (part.passive || !part.control) continue;
+    const {client,claim,repair} = part.control;
+    if (client.id !== part.client.id || claim.ref.clientId !== part.ref.clientId ||
+        claim.ref.nativeId !== part.ref.nativeId || claim.location.rootId !== part.location.rootId ||
+        claim.location.relativePath !== part.location.relativePath) throw Error("Transfer control does not match observation");
+    if (repair) {
+      part.assertActive();
+      await recoverMissingTorrentSource({client,claim,sourceRoot:repair.sourceRoot,metadata:repair.metadata,watch:repair.subscribe()});
+    }
+  }
   const watch = downloadObservation(input.parts);
+  const shared = input.parts.filter(part => part.passive && part.storage);
   const sealed = new Map<P,SealedSource>();
   const receipt = (part:P) => sealed.get(part);
   const next = await observeTransfers<P,TorrentSnapshot,RejectedRelease|Batch<S>>({
     ...input,...watch,
+    readyForInspection:shared.length ? async () => {
+      for (const part of shared) {
+        const {contentRoot,sourceRoot} = await part.storage!();
+        const plan = await readCanonicalDownload(contentRoot,sourceRoot);
+        part.assertActive();
+        if (!plan) continue;
+        if (!plan.ready || plan.clientId !== part.ref.clientId || plan.infoHash !== part.ref.nativeId)
+          throw Error("Shared download reservation changed");
+        if (!plan.sealed) return false;
+      }
+      return input.readyForInspection ? input.readyForInspection() : true;
+    } : input.readyForInspection,
     resume:input.parts.every(m => m.passive) ? undefined : watch.resume,
     validate(part,row) {
       assertDownloadIdentity(row,part.ref,part.location);

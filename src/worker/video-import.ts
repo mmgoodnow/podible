@@ -1,6 +1,5 @@
 import { ChangedVideoSource } from "../media/download-members";
 import path from "node:path";
-import { batchSize, memberBatch, inspectAndAdoptMembers } from "./member-import";
 import { playableVideoMember } from "@podible/video/containers";
 import type { VideoProbe } from "@podible/video/facts";
 import type { Accepted, Candidate, ImportDecision, ImportEvidence } from "@podible/video/import";
@@ -17,7 +16,7 @@ import { completeTvSource, tvSourceFiles } from "../tv/source-reuse";
 import { assertDownloadBinding } from "./attach-download";
 import type { MovieDownload, MovieProgress, TvDownload } from "./video-transfer";
 import { assertVideoStorage } from "../media/video-storage";
-import { inspectDownloadMembers } from "../media/download-members";
+import { inspectDownloadMembers, batchSize, memberBatch, inspectAndAdoptMembers } from "../media/download-members";
 
 type Members = Parameters<typeof inspectDownloadMembers>[0];
 type Stored = Awaited<ReturnType<typeof adoptVideoMembers>>[number];

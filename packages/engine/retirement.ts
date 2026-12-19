@@ -21,7 +21,7 @@ export type RemovalObligation = "minimum" | "confirmed-unregistered-orphan";
 type Review = {
   clientId:string;
   nativeId:string;
-  run(pending:boolean):Promise<boolean>;
+  run():Promise<Pick<RetirementResult<unknown>,"status"|"interruption">>;
   deferred?():void;
 };
 
@@ -44,7 +44,11 @@ export async function beginRetirementPass(pending:readonly Review[], now:()=>num
       }
     }
     try {
-      if ((pending || !row.busy?.()) && await row.run(pending)) return;
+      if (pending || !row.busy?.()) {
+        const result = await row.run();
+        if (result.interruption) throw result.interruption.error;
+        if (result.status === "retired" || result.status === "aborted") return;
+      }
     } catch (error) {
       if (!row.deferred) throw error;
       row.deferred();
@@ -83,7 +87,7 @@ export function permitsRemoval(
 }
 
 export type RetirementPhase = "planned" | "dispatching" | "uncertain" | "retired" | "aborted";
-type Receipt = {phase:RetirementPhase; removalProof?:RemovalProof|null};
+export type RetirementReceipt = {phase:RetirementPhase; removalProof?:RemovalProof|null};
 type Interruption = {status:"interrupted";authorized:boolean;error:unknown};
 type RetirementResult<T> = {
   status:"blocked"|"pending"|"retired"|"aborted";
@@ -91,7 +95,7 @@ type RetirementResult<T> = {
   blockers:string[];
   interruption?:Interruption;
 };
-export type RetirementEvidence<T extends Receipt> =
+export type RetirementEvidence<T extends RetirementReceipt> =
   | {kind:"absent"}
   | {kind:"blocked"; blocker:string}
   | {kind:"abort"; reason:string}
@@ -110,7 +114,7 @@ export type RetirementEvidence<T extends Receipt> =
 
 // Only the saved send boundary can explain absence. A failed verification
 // on replay cannot prove that the original command was never sent.
-export async function executeRetirement<T extends Receipt>(input:{
+export async function executeRetirement<T extends RetirementReceipt>(input:{
   prior:T|null;
   active():void;
   observe():Promise<RetirementEvidence<T>>;

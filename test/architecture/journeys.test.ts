@@ -42,7 +42,10 @@ import { queueTvAcquisition, queueTvSeasons } from "../../src/tv/acquisition-inp
 import { album, albumClients, itemIds, offer, tracks, workId } from "../fixtures/album";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 import * as pressure from "../fixtures/pressure";
-import { albumJourney, bookJourney, journeyClient, movieJourney, recoveryOffers, tvJourney } from "../fixtures/journeys";
+import { albumJourney, bookJourney, journeyClient, movieJourney, recoveryOffers, testBookJourney, tvJourney } from "../fixtures/journeys";
+import { maintenanceJourney } from "../fixtures/journey-retirement";
+import { MINIMUM_SEED_SECONDS as minimum } from "../../src/media/torrent-stewardship-types";
+import * as controls from "../../src/media/transfer-controls";
 
 const journeys = [
   { family:"book", run:bookJourney },
@@ -52,6 +55,106 @@ const journeys = [
 ] as const;
 
 type Host = Awaited<ReturnType<typeof pressure.fixture>>;
+
+function interruptPublication(f:Host, capture?:(bindings:readonly activation.PublicationBinding[])=>void) {
+  const prove = activation.destinationResult;
+  let interrupted = false;
+  return spyOn(activation,"destinationResult").mockImplementation((bindings,evidence) => {
+    const result = prove(bindings,evidence);
+    if (!interrupted && result.status === "ready") {
+      interrupted = true;
+      capture?.(result.bindings);
+      f.db.run("UPDATE operations SET due_ms=0 WHERE id=? AND status='running'", [currentEffects()!.runId]);
+    }
+    return result;
+  });
+}
+
+for (const {family} of journeys) test(family + ": protect seeding obligations and retire only the eligible torrent record", async () => {
+  await using f = await pressure.fixture();
+  using destination = interruptPublication(f);
+  const albumRun = family === "synthetic album" ? await albumJourney(f) : undefined;
+  const acquired = albumRun ?? (family === "book" ? await testBookJourney(f,pressure.clientId)
+    : family === "movie" ? await movieJourney(f,pressure.clientId)
+    : await tvJourney(f,pressure.clientId));
+  const {client,nativeId,items} = acquired;
+  const ref = {clientId:client.id,nativeId};
+  const {repo,db} = f;
+  expect(inventory(f).transfers).toEqual([[nativeId]]);
+  expect(db.query(`SELECT p.item_id,t.client_id,t.native_id FROM lifecycle_publications p
+    JOIN lifecycle_version_origins v USING(version_id)
+    JOIN lifecycle_transfers t ON t.id=v.transfer_id WHERE p.status='active' ORDER BY p.item_id`).values())
+    .toEqual([...items].sort().map(item => [item,client.id,nativeId]));
+  expect(inventory(f).files.map(([item])=>item)).toEqual([...items].sort());
+  const members = await client.files(ref);
+  expect(members).toHaveLength(family === "TV pack" ? 2 : 1);
+  const files = () => members.map(({path}) => ({inode:statSync(path).ino,bytes:readFileSync(path)}));
+  const before = files();
+  expect(before.every(file=>file.bytes.length>0)).toBe(true);
+  using retire = spyOn(controls,"retireDaemonRecord");
+  if (albumRun) {
+    const {disc,requestId} = albumRun;
+    const token = hashSessionToken(crypto.randomUUID());
+    repo.identity.createSession(f.user.id,token,null,"browser");
+    const services = {itemServices:disc.services};
+    const {jobId} = await executeMethod(itemsRouter.routes.withdraw,{...services,repo,
+      request:new Request("http://localhost/rpc"),startTime:Date.now(),session:repo.identity.getSessionByTokenHash(token)},{requestId});
+    expect(jobId).toBeNumber();
+    const expired = new Date(Date.now()-(minimum+86400)*1000).toISOString();
+    expect(db.run("UPDATE lifecycle_requests SET withdrawn_at=? WHERE withdrawn_at IS NOT NULL",[expired]).changes).toBe(1);
+    disc.state.seedSeconds = minimum-1;
+    const tick = operationDispatcher({...f.context,...services});
+    repo.operations.signalTransfers();
+    db.run("UPDATE operations SET due_ms=0 WHERE id=?",[repo.getJobExecution(jobId!)!.run_id]);
+    expect(await tick()).toBe(true);
+    expect(disc.rpc.reads).toEqual([nativeId]);
+    expect(disc.rpc.sends).toEqual([]);
+    expect(retire).toHaveBeenCalledTimes(1);
+    expect(retire.mock.calls[0]![1]).toMatchObject({clientId:client.id,hash:nativeId});
+    expect(disc.records.size).toBe(1);
+    expect(files()).toEqual(before);
+    retire.mockClear();
+    disc.state.seedSeconds = minimum;
+    await dispatchUntil(f,services,()=>repo.getJobStatus(jobId!)==="succeeded");
+    expect(retire.mock.calls[0]![0]).toBe(disc.services.retirement);
+    expect(disc.removals).toEqual(["original"]);
+    expect(disc.records.size).toBe(0);
+    expect(disc.rpc.sends).toHaveLength(1);
+    expect(db.query("SELECT item_id FROM lifecycle_events WHERE event='retired' ORDER BY item_id").values().flat())
+      .toEqual([...items].sort());
+  } else {
+    const media = family === "book" ? "books" : family === "movie" ? "movies" : "tv";
+    const {state,pass,daemon} = await maintenanceJourney(f,client,nativeId,media);
+    await pass();
+    expect(state.reads).toEqual([minimum-1]);
+    expect(state.removed).toEqual([]);
+    expect(retire).not.toHaveBeenCalled();
+    expect(repo.testRequests.pending().map(test=>test.phase)).toEqual(["released"]);
+    expect(inventory(f).files.map(([item])=>item)).toEqual([...items].sort());
+    expect(files()).toEqual(before);
+    state.seconds = minimum;
+    await pass();
+    expect(repo.testRequests.pending().map(test=>test.phase)).toEqual(["withdrawn"]);
+    expect(state.removed).toEqual([]);
+    await pass();
+    expect(state.removed).toEqual([nativeId]);
+    expect(retire.mock.calls[0]![0]).toBe(daemon);
+    expect(state.absent).toBe(1);
+    expect(repo.registrations.review({clientId:client.id,infoHash:nativeId}).status).toBe("retired");
+    await pass();
+    expect(repo.testRequests.pending()).toEqual([]);
+  }
+  expect(retire).toHaveBeenCalledTimes(1);
+  const result = retire.mock.results[0]!;
+  if (result.type !== "return") throw Error("Shared removal did not return");
+  expect(await result.value).toMatchObject({status:"retired"});
+  const [[daemon,binding]] = retire.mock.calls;
+  expect(daemon.clientId).toBe(client.id);
+  expect(binding).toMatchObject({clientId:client.id,hash:nativeId});
+  expect(members.every(({path})=>path.startsWith(binding.directory+"/"))).toBe(true);
+  expect(files()).toEqual(before);
+  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+});
 
 function expectBookWriter(f:Host, writer:number, hashes:string[]) {
   expect(f.db.query("SELECT id FROM jobs WHERE type IN ('download','import')").all()).toEqual([]);
@@ -302,21 +405,23 @@ for (const { family, run } of journeys) test(family + ": recover a lost add and 
   using registration = spyOn(parts, "ensureRegistration");
   using groups = spyOn(plans,"registerGroup");
   using submitted = spyOn(transfers,"submitDownloads");
-  using watches = spyOn(downloads,"watchDownloads");
+  const observing = new AsyncLocalStorage<boolean>();
+  const watch = downloads.watchDownloads;
+  using watches = spyOn(downloads,"watchDownloads").mockImplementation(input =>
+    observing.run(true,() => watch(input)));
+  const sealed = new Set<unknown>();
+  const seal = downloads.sealObservedDownload;
+  using seals = spyOn(downloads,"sealObservedDownload").mockImplementation(async (...args) => {
+    const receipt = await seal(...args);
+    if (observing.getStore()) sealed.add(args[3]);
+    return receipt;
+  });
   using download = spyOn(observation, "observeTransfers");
   await using f = await pressure.fixture();
   // Expire the real claim after destination proof, before promotion. Let the
   // production lease fence stop the writer and the dispatcher reclaim it.
-  const prove = activation.destinationResult;
   let interrupted: readonly activation.PublicationBinding[] | undefined;
-  using destination = spyOn(activation, "destinationResult").mockImplementation((bindings, evidence) => {
-    const result = prove(bindings, evidence);
-    if (!interrupted && result.status === "ready") {
-      interrupted = result.bindings;
-      f.db.run("UPDATE operations SET due_ms=0 WHERE id=? AND status='running'", [currentEffects()!.runId]);
-    }
-    return result;
-  });
+  using destination = interruptPublication(f,bindings => { interrupted = bindings; });
   const { nativeId, items } = await run(f);
   expect(dispatch.mock.results.some(result=>result.type==="return" && result.value.primary?.shared===false)).toBe(true);
   for (const stage of ["observe", "inspect", "claim", "publish"]) expect(stages).toContain(stage);
@@ -352,6 +457,7 @@ for (const { family, run } of journeys) test(family + ": recover a lost add and 
         !("kind" in r.value) || r.value.kind !== "complete" || !("rows" in r.value) || !Array.isArray(r.value.rows)) return [];
     return r.value.rows.filter(row => row.complete).map(row => {
       if (!("ref" in row)) throw Error("Completed transfer lacks client identity");
+      expect(sealed.has(row)).toBe(true);
       return row.ref;
     });
   });

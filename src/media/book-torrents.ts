@@ -13,11 +13,11 @@ import { observePinnedDownload, type DownloadStep } from "./transfer-manager";
 import type { AppSettings, MediaType } from "../app-types";
 import type { BooksRepo } from "../repo";
 import { inspectMetainfo } from "./metainfo";
-import { inspectDownloadMembers } from "./download-members";
+import { adoptReservedMembers, inspectDownloadMembers } from "./download-members";
 import { managedBookTransmission } from "./managed-transmission";
 import { bookContentRoot, prepareBookStorage } from "../library/book-storage";
 import { sealObservedDownload, type SealedSource } from "./download-observation";
-import { resolveDownloadFile, finalizeCanonicalDownloadFile, readCanonicalDownload } from "./canonical-download";
+import { resolveDownloadFile, readCanonicalDownload } from "./canonical-download";
 import { assertTorrentUseWritable } from "./torrent-use";
 import { TorrentRecordsRepo } from "./torrent-records";
 import { bindTransfer } from "../db/lifecycle/bindings";
@@ -626,14 +626,14 @@ export function bookDownloadClient(
         throw Error("Book reservation changed after sealing");
       const files = await client.files(refFor(binding));
       if (!files.length) throw new Error("Managed book torrent has no files");
-      await inspectDownloadMembers({ downloads: binding.root_path, contentRoot, sourceRoot:directory, files,
-        manifest: canonical?.files ?? repo.bookTorrents.members(binding) });
-      const selectedPaths: string[] = [];
-      for (const file of files) {
-        const expected = canonical?.files[file.index];
-        if (expected?.relativePath) await finalizeCanonicalDownloadFile(contentRoot, directory, file.path, expected.size);
-        selectedPaths.push(file.path);
+      const roots = {downloads:binding.root_path,contentRoot,sourceRoot:directory};
+      if (canonical) {
+        await adoptReservedMembers({...roots,reservation:canonical,initial:files,
+          active:assertActive ?? (() => {}),files:() => client.files(refFor(binding))});
+      } else {
+        await inspectDownloadMembers({...roots,files,manifest:repo.bookTorrents.members(binding)});
       }
+      const selectedPaths = files.map(file => file.path);
       assertActive?.();
       repo.releaseHealth.assertEligible("", hash);
       return { basePath: directory, selectedPaths };

@@ -2278,6 +2278,17 @@ test("lost removal response blocks demand until the same job reconciles the miss
   expect((await app.rpc("second", "request", album)).error?.message).toContain("Item retirement in progress");
   app.expectTracks(0, original);
 
+  // The replacement has the same client ID and an empty inventory, but
+  // cannot confirm what happened to the original daemon's record.
+  const daemon = app.services.retirement;
+  const {read} = daemon;
+  daemon.read = async (...args) => ({...await read(...args),identityDigest:"f".repeat(64)});
+  await expect(app.step(retireId)).rejects.toThrow("Private daemon identity/session/record changed");
+  expect(events()).toEqual(itemIds.map(id => [id, "retiring", transferId]));
+  expect(f.rpc.sends).toHaveLength(1);
+  expect((await app.rpc("second", "request", album)).error?.message).toContain("Item retirement in progress");
+  daemon.read = read;
+
   // A new hold blocks a fresh send, not reconciliation of confirmed absence.
   const {clientId,nativeId} = offer("original").transfer;
   app.db.run("INSERT INTO lifecycle_origin_holds(version_id,client_id,native_id) VALUES(?,?,?)",

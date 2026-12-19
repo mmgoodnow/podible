@@ -1,8 +1,8 @@
-import { removalDispatch } from "./transfer-controls";
+import { retireDaemonRecord, type Qualification } from "./transfer-controls";
 import { ownsMaintenance } from "../worker/maintenance-operation";
 import { testItemSchema, type TestItem } from "./torrent-retirement-types";
 import { completeDaemonRecord, daemonRemovalProof } from "./torrent-retirement-transmission";
-import { permitsRemoval, executeRetirement, type RetirementEvidence, unusedRegistration } from "@podible/engine/retirement";
+import { permitsRemoval, unusedRegistration } from "@podible/engine/retirement";
 import { assertWorkerActive } from "../worker/context";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
@@ -39,9 +39,8 @@ function consumersClear(snapshot: RetirementConsumerSnapshot, binding: Retiremen
   if (!unusedRegistration(binding.bindingDigest, snapshot))
     throw new Error("Orphan-only consumer inventory is incomplete or not empty");
 }
-function assertSameDaemon(intent: RetirementIntent, snapshot: RetirementDaemonSnapshot) {
-  if (intent.clientId !== snapshot.clientId || intent.daemonIdentityDigest !== snapshot.identityDigest ||
-      intent.daemonSessionDigest !== snapshot.sessionDigest || (snapshot.record && snapshot.record.id !== intent.daemonRecordId))
+function assertSameSession(intent: RetirementIntent, snapshot: RetirementDaemonSnapshot) {
+  if (intent.daemonSessionDigest !== snapshot.sessionDigest || (snapshot.record && snapshot.record.id !== intent.daemonRecordId))
     throw new Error("Private daemon identity/session/record changed; removal is not replayed");
 }
 export class TorrentRetirement {
@@ -110,7 +109,8 @@ export class TorrentRetirement {
     if (intent && (intent.clientId !== input.clientId || intent.infoHash !== input.infoHash || intent.source !== input.source ||
       retirementDigest(intent.packNomination ?? null) !== retirementDigest(packNomination ?? null)))
       throw new Error("Retirement operation belongs to another binding");
-    if (intent && ["retired", "aborted"].includes(intent.phase)) return { status: intent.phase, intent: view(intent), blockers: [] };
+    if (intent?.phase === "retired" || intent?.phase === "aborted") return { status: intent.phase, intent: view(intent), blockers: [] };
+    const blocked = (reason:string) => ({status:"blocked" as const,intent:intent ? view(intent) : null,blockers:[reason]});
     if (packNomination && (input.source !== "screen" || (intent && !intent.packProof))) throw new Error("Invalid pack retirement intent");
     const concreteFence = createOrphanRetirementFence(this.repo, { globalMaintenanceHeld: () => ctx.activeLocks?.has("*") === true,
       readIdentityDigest: this.adapters.readIdentityDigest, testItem,
@@ -118,14 +118,14 @@ export class TorrentRetirement {
     const fence = packNomination || testItem ? concreteFence : this.adapters.fence ?? concreteFence;
     const binding = findBinding(this.repo, input);
     if (!binding || (intent && (intent.bindingKey !== binding.key || intent.bindingDigest !== binding.bindingDigest)))
-      return { status: "blocked", intent: intent ? view(intent) : null, blockers: ["binding-or-configuration-changed"] };
+      return blocked("binding-or-configuration-changed");
     if (!intent && packNomination && this.repo.registrations.bindingOperation(binding.key))
-      return { status: "blocked", intent: null, blockers: ["existing-retirement-intent"] };
+      return blocked("existing-retirement-intent");
     let daemon: RetirementDaemon;
-    if (this.adapters.daemon === null) return { status: "blocked", intent: intent ? view(intent) : null, blockers: ["private-daemon-unavailable"] };
+    if (this.adapters.daemon === null) return blocked("private-daemon-unavailable");
     try { daemon = this.adapters.daemon ?? privateRetirementDaemon(); }
-    catch { return { status: "blocked", intent: intent ? view(intent) : null, blockers: ["private-daemon-unavailable"] }; }
-    if (daemon.clientId !== binding.clientId) return { status: "blocked", intent: intent ? view(intent) : null, blockers: ["foreign-daemon"] };
+    catch { return blocked("private-daemon-unavailable"); }
+    if (daemon.clientId !== binding.clientId) return blocked("foreign-daemon");
     const now = () => (this.adapters.now ?? Date.now)();
     const inspectConsumers = () => { const snapshot = consumerSchema.parse(fence.inspect(binding)); consumersClear(snapshot, binding); return snapshot; };
     const originCancelled = (value: RetirementIntent) => this.repo.getJob(value.jobId)?.status === "cancelled";
@@ -136,30 +136,18 @@ export class TorrentRetirement {
       if (retirementDigest(consumer.revision) !== value.consumerRevision || consumer.configurationDigest !== value.configurationDigest) throw new Error("Retirement consumer/configuration revision changed");
       fence.assert(binding, value.operationId, { id: value.fenceId, generation: value.fenceGeneration }, consumer);
     };
-    const observe = async ():Promise<RetirementEvidence<RetirementIntent>> => {
-      if (intent?.phase === "planned" && originCancelled(intent)) {
-        return {kind:"abort",reason:"Origin execution cancelled before any remove dispatch."};
-      }
-      // A dispatched removal can reconcile confirmed absence on the same daemon after a restart.
-      // A present record after a session change is never a replay target.
-      active();
-      if (!packNomination) { await verifyStewardshipDirectory(this.repo, binding); active(); }
-      const snapshot = await daemon.read(binding, !!packNomination); active();
+    const qualify = async (snapshot:RetirementDaemonSnapshot):Promise<Qualification<RetirementIntent>> => {
       if (intent) {
-        if (snapshot.record === null && intent.phase !== "planned" &&
-            snapshot.clientId === intent.clientId && snapshot.identityDigest === intent.daemonIdentityDigest) {
-          return {kind:"absent"};
-        }
         if (testItem && intent.phase === "planned") {
           try { assertIntent(intent); } catch {
             return {kind:"abort",reason:"Test request ownership changed before dispatch."};
           }
         } else if (!packNomination && !testItem) assertIntent(intent);
-        if (intent.phase === "planned" && intent.clientId === snapshot.clientId && intent.daemonIdentityDigest === snapshot.identityDigest &&
+        if (intent.phase === "planned" &&
             (intent.daemonSessionDigest !== snapshot.sessionDigest || (!!packNomination && snapshot.record?.id !== intent.daemonRecordId))) {
           return {kind:"abort",reason:"Private daemon session changed before any remove dispatch; original record and files were not changed."};
         }
-        assertSameDaemon(intent, snapshot);
+        assertSameSession(intent, snapshot);
         if (originCancelled(intent)) return {kind:"blocked",blocker:"cancelled-dispatch-reconciliation-only"};
       }
       const evidence = readRetirementEvidence(this.repo, binding.key);
@@ -201,7 +189,7 @@ export class TorrentRetirement {
       }
       const obligation = packCheck || testItem ? "minimum" : "confirmed-unregistered-orphan";
       return {
-        kind:"present",observed:daemonRemovalProof(binding,snapshot,now()),obligation,
+        kind:"present",obligation,
         seedFloor:() => Math.max(seedFloor,observedSeedFloor(this.repo,binding)),
         plan:proof => this.repo.registrations.plan(maintenanceContract,proof,() => {
           active(); const current = findBinding(this.repo, input);
@@ -232,22 +220,25 @@ export class TorrentRetirement {
             return anchor === value.packProof!.anchorDigest && !originCancelled(value);
           } catch { active(); return false; }
         },
-        ...removalDispatch(daemon,binding,snapshot,obligation,packCheck ? async (value:RetirementIntent,fresh) => {
+        validateCandidate:packCheck ? async (value,fresh) => {
           const pack = packCheck();
           verifyPackCandidate(pack,fresh,Math.max(seedFloor,row.secondsSeeding));
           if (await verifyPackAnchor(pack,fresh,daemon,active) !== value.packProof!.anchorDigest)
             throw new Error("Pack daemon record changed immediately before dispatch");
-        } : undefined),
-        confirmAbsent:async value => {
-          const after = await daemon.read(binding); active();
-          if (!packCheck || after.record || after.clientId !== value.clientId || after.identityDigest !== value.daemonIdentityDigest)
-            assertSameDaemon(value,after);
-          return after.record === null;
-        },
+        } : undefined,
       };
     };
-    const result = await executeRetirement<RetirementIntent>({
-      prior:intent,active,observe,checkpoint:this.adapters.afterCheckpoint,
+    const result = await retireDaemonRecord(daemon,binding,{
+      prior:intent,active,qualify,now,checkpoint:this.adapters.afterCheckpoint,
+      includeFiles:!!packNomination,
+      beforeRead:async () => {
+        if (intent?.phase === "planned" && originCancelled(intent))
+          return "Origin execution cancelled before any remove dispatch.";
+        if (!packNomination) await verifyStewardshipDirectory(this.repo,binding);
+      },
+      checkSession(value,after) {
+        if (!packNomination || after.record) assertSameSession(value,after);
+      },
       advance:(value,phase,reason,proof) => this.repo.registrations.advance(maintenanceContract,value,phase,
         new Date(now()).toISOString(),reason,proof,() => {
           active();

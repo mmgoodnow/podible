@@ -23,7 +23,9 @@ class AcceptanceTest(unittest.TestCase):
             f"{consolidation.JOURNEYS}#movie: {scenario}": "passed",
             f"{consolidation.JOURNEYS}#book: {scenario}": "failed",
         })
-        self.assertEqual(len(rows), 6)
+        self.assertEqual(len(rows), 7)
+        self.assertEqual(rows[-1]["label"], "Protect seeds before retirement")
+        self.assertEqual(rows[-1]["states"], dict.fromkeys(consolidation.FAMILIES, "missing"))
         self.assertEqual(rows[0]["states"], {"movie": "passed", "book": "failed",
                                            "TV pack": "missing", "synthetic album": "missing"})
         self.assertEqual(rows[1]["label"], "Find a late replacement")

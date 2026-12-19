@@ -10,7 +10,7 @@ import { beginRetirementPass } from "@podible/engine/retirement";
 import { candidateRejection, fileClaims } from "@podible/engine/rules";
 import { verifyOriginalMembers, inspectRegisteredMembers } from "./member-import";
 import { inspectIfPresent, type TorrentSnapshot } from "../media/torrent-client";
-import { downloadLocation, observedRegistration, sameFiles, retireRegistration } from "../media/transfer-controls";
+import { downloadLocation, observedRegistration, sameFiles, itemRetirementReview } from "../media/transfer-controls";
 import type { ItemJobs } from "../db/lifecycle/item-jobs";
 import type { Transition } from "../db/operations";
 import {
@@ -64,9 +64,7 @@ async function retire(ctx:Turn["ctx"], jobs: ItemJobs, command: ItemCommand, ser
   const { workId,id } = command;
   const store = jobs.retirement;
   const review = (transfer:Transfer,due?:number) => ({
-    clientId:transfer.clientId,nativeId:transfer.nativeId,due,
-    busy:() => store.busy(transfer),
-    run:() => retireRegistration(services,{
+    due,...itemRetirementReview(services,{
       transfer,operationId:id,store,workId,assertActive:active,
       directory() {
         const owner = ctx.repo.crossSeed.registrationOwner(transfer);

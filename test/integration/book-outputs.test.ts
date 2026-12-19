@@ -166,16 +166,17 @@ test("partial and final batches seal only outstanding volumes before import", as
   const writer = await f.start();
   using seal = spyOn(observation,"sealObservedDownload");
   const files = f.client.files.bind(f.client);
-  const beforeImport:string[][] = [];
+  const reads:{hash:string;sealed:string[]}[] = [];
   f.client.files = async ref => {
-    beforeImport.push([...sealed]);
+    reads.push({hash:ref.nativeId,sealed:[...sealed]});
     return files(ref);
   };
   f.complete(2);
   expect(f.signal(2)).toBe(1);
   await f.tick();
   expect(f.repo.assets.findAssetByProducer(writer,2)).not.toBeNull();
-  expect(beforeImport).toEqual([[f.hashes[2]!]]);
+  const first = {hash:f.hashes[2]!,sealed:[f.hashes[2]!]};
+  expect(reads.splice(0)).toEqual([first,first]);
   f.reopen();
   f.complete(0);
   f.complete(1);
@@ -184,7 +185,8 @@ test("partial and final batches seal only outstanding volumes before import", as
   const order = [f.hashes[2]!,f.hashes[0]!,f.hashes[1]!];
   expect(sealed).toEqual(order);
   expect(seal.mock.calls.map(call=>call[3].ref.nativeId)).toEqual(order);
-  expect(beforeImport.slice(1)).toEqual([order,order]);
+  expect(reads.map(row => row.hash).sort()).toEqual(order.slice(1).flatMap(hash => [hash,hash]).sort());
+  for (const read of reads) expect(read.sealed).toEqual(order);
   expect(f.repo.getJobStatus(writer)).toBe("succeeded");
 });
 

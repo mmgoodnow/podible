@@ -19,7 +19,7 @@ test("pending removal has priority even if rediscovered; a different client is i
   const calls:string[] = [];
   const row = (name:string) => ({
     clientId:"alpha",nativeId:"same",busy:() => false,
-    async run() { calls.push(name); return name !== "pending"; },
+    async run() { calls.push(name); return {status:name === "pending" ? "pending" as const : "retired" as const}; },
   });
   const now = 10;
   const pass = await beginRetirementPass([row("pending"),row("replay")],() => now);

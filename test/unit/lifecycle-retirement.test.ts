@@ -18,7 +18,7 @@ const attachment = (acquisitionId: string, id: string) => ({
 
 function dispatch(store:RetirementStore,work:string,id:string,op:string,at:string) {
   const turn = store.removal(work,registration(id),op,() => at);
-  const intent = turn.prior ?? turn.plan(authorize());
+  const intent = turn.prior ?? turn.plan(authorize(),"d".repeat(64));
   if (!intent || intent.phase === "retired") return false;
   return turn.advance(intent,"dispatching","send",authorize(),!turn.prior).phase === "dispatching";
 }
@@ -120,6 +120,20 @@ test("the whole pack shares one dispatch record even if activity history is unav
   expect(await settle(restart,workId,"source","op","2")).toBe("retired");
   reopened.exec("DELETE FROM lifecycle_events");
   expect(restart.candidates(workId)).toEqual([]);
+});
+
+test.each(["missing","changed"])("a %s daemon digest cannot reconcile a dispatched item removal", damage => {
+  using db = fixture();
+  expect(dispatch(new RetirementStore(db),workId,"source","op","1")).toBe(true);
+  using copy = Database.deserialize(db.serialize());
+  const update = damage === "missing"
+    ? copy.run("UPDATE lifecycle_removals SET value_json=json_remove(value_json,'$.daemonIdentityDigest')")
+    : copy.run("UPDATE lifecycle_removals SET value_json=json_set(value_json,'$.daemonIdentityDigest',?)",["f".repeat(64)]);
+  expect(update.changes).toBe(1);
+  expect(() => new RetirementStore(copy).pending(workId,"op"))
+    .toThrow(damage === "missing" ? /daemonIdentityDigest/ : /retirement/i);
+  expect(new RegistrationJournal(copy).state({clientId:"client",infoHash:"native:source"}))
+    .toMatchObject({retired:false,claim:{generation:1}});
 });
 
 test.each(["bindingDigest","configurationDigest","consumerRevision"])(

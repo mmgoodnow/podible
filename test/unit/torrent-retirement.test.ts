@@ -38,10 +38,11 @@ test("an item removal and a producer cannot both own a client registration acros
     const store = new RetirementStore(s.db);
     const authorize = () => ({registration:"a".repeat(64),trackers:"b".repeat(64),seedSeconds:30*86400,announcedAt:[100]});
     const token = s.repo.transaction(() => s.repo.registrations.admit(s.ref,randomUUID()));
-    expect(store.removal("album",transfer,"op").plan(authorize())).toBeNull();
+    const daemonIdentityDigest = retirementDigest(retirementFixtureSecret);
+    expect(store.removal("album",transfer,"op").plan(authorize(),daemonIdentityDigest)).toBeNull();
     s.repo.transaction(() => s.repo.registrations.release(s.ref,token));
     const turn = store.removal("album",transfer,"op");
-    const planned = turn.plan(authorize());
+    const planned = turn.plan(authorize(),daemonIdentityDigest);
     expect(planned?.phase).toBe("planned");
     turn.advance(planned!,"dispatching","send",authorize());
     using reopened = openDatabase(s.db.filename);
@@ -50,6 +51,7 @@ test("an item removal and a producer cannot both own a client registration acros
     expect(() => repo.transaction(() => repo.registrations.admit(s.ref,randomUUID()))).toThrow("retiring");
     expect(() => assertTorrentDatabaseWritable(reopened,s.ref)).toThrow("retiring");
     const resumed = new RetirementStore(reopened).removal("album",transfer,"op");
+    expect(resumed.prior?.daemonIdentityDigest).toBe(daemonIdentityDigest);
     resumed.advance(resumed.prior!,"retired","absent");
     expect(() => assertNoPendingTorrentRetirements(s.repo)).not.toThrow();
     expect(() => s.repo.transaction(() => s.repo.registrations.admit(s.ref,randomUUID()))).toThrow("retired");

@@ -1,3 +1,4 @@
+import type { RecoveryWait } from "../media/recovery-source";
 import { AcquisitionSuspended } from "@podible/engine/acquisition";
 import { z } from "zod";
 import type { OperationStore, Claim, Transition } from "../db/operations";
@@ -71,11 +72,7 @@ export function transferAttachment(claim: Claim) {
 
 export type TransferWait = {
   location(name:string, ref:TorrentRef, location:DownloadLocation): ObservationWait;
-  recovery(name:string, ref:TorrentRef, location:DownloadLocation): {
-    state: Subscription["recovery"];
-    save(state:number | "confirmed"):void;
-    park(delay:number):never;
-  };
+  recovery(name:string, ref:TorrentRef, location:DownloadLocation): RecoveryWait;
 };
 
 export type AcquisitionWaits = {

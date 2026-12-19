@@ -22,6 +22,7 @@ SCENARIOS = {
     "Cross-seed after a lost reply": "cross-seed exact published files after a lost seed-only reply",
     "Resume a partial upgrade": "resume a partial upgrade across restarts without replacing the transfer",
     "Verify before switching copies": "keep the original through interrupted upgrade verification and promote only verified coverage",
+    "Protect seeds before retirement": "protect seeding obligations and retire only the eligible torrent record",
 }
 
 

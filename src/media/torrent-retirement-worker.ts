@@ -18,10 +18,7 @@ function registrationReview(ctx:WorkerContext, job:JobRow, service:TorrentRetire
   return {
     clientId,nativeId:infoHash,
     busy:() => idleTorrentUseRevision(ctx.repo,{clientId,infoHash}) === null,
-    async run() {
-      const {status} = await service.execute(ctx,job,operation);
-      return status === "retired" || status === "aborted";
-    },
+    run:() => service.execute(ctx,job,operation),
   };
 }
 

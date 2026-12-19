@@ -50,6 +50,12 @@ Remove old entry points and state readers in the same slices as their callers.
 
 ## Evidence
 
+At `c1163069`, the shared observer took over sealing completed downloads.
+All 51 requirements, 22 architecture checks and 24 local journeys passed.
+The app was 83,201 lines. The next journey checks retirement separately:
+an early attempt must leave the seed alone, and an eligible removal must
+preserve the files. Earlier revisions have no result for this journey.
+
 At `ab61711c`, all 51 product requirements, 22 architecture checks and 24
 local journeys pass. The app is 83,029 lines, only 392 below the baseline.
 Moving quality rules out of the book service and removing duplicate waits
