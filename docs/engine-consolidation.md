@@ -111,6 +111,14 @@ Check the ledger against the diff and the independent review.
 | Separate movie and TV Plex controllers | One lock, staging, verification, promotion, rollback and view cleanup sequence. Family packages name links. Scope-specific persistence still differs. | `68566edc` |
 | Unprotected item sends | Shared dispatch holds retirement until binding commits. The fourth family still uses a distinct client contract. | `61cf6f4b` (partial) |
 | Duplicate movie and TV transfer repositories | One implementation for attempt reads, client links, interruption rights, event writes and batch lookup. Catalog and promotion rules remain distinct. | `a7acbb77` |
+| Unscoped fourth-family attempts | The same batch scope fences version writes and interrupted attempts across families. | `72f7f34b` |
+
+At `72f7f34b` the isolated Cyprus rehearsal upgraded revision 38 to 47,
+initialized the dispatcher and restored revision 38. The copy retained 605
+acquisitions, 486 transfers, 2,616 files, 379 versions, 1,966 publications,
+140 requests, 326 admissions and one removal intent. This was not a live
+cutover. The local checks passed (22/22 and 51/51); app size was 83,243
+lines, only 178 below baseline.
 
 At `4e092b3`, all 22 architecture checks and all 51 behavior requirements
 passed together for the first time. The app still had 83,535 lines (+114).

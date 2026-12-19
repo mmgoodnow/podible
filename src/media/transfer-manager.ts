@@ -136,15 +136,24 @@ type AdmissionStore = Parameters<typeof beginDownloadAdd>[0];
 
 // Under the registration lock, admit only a new send. Keep that hold through
 // any lost reply or failed verification. Binding and release commit together.
-export async function commitRegistration(store:AdmissionStore, input:Parameters<typeof ensureRegistration>[0] & {
+type RegistrationHold = {operationId:string; pin?():void} | {
   admit():()=>void;
   acknowledgeExisting():void;
+};
+export async function commitRegistration(store:AdmissionStore, input:Parameters<typeof ensureRegistration>[0] & RegistrationHold & {
   verify?(ref:TorrentRef):Promise<void>;
   bind(ref:TorrentRef):void;
 }) {
-  let acknowledge = input.acknowledgeExisting;
+  const key = {clientId:input.identity.clientId,infoHash:input.identity.nativeId};
+  let acknowledge = "operationId" in input
+    ? () => store.registrations.settleAdd(key,input.operationId,false) : input.acknowledgeExisting;
   const {ref} = await ensureRegistration({...input, add() {
-    acknowledge = store.transaction(input.admit);
+    acknowledge = store.transaction(() => {
+      if ("admit" in input) return input.admit();
+      const token = store.registrations.admit(key,input.operationId);
+      input.pin?.();
+      return () => store.registrations.release(key,token);
+    });
     return input.add();
   }});
   if (input.verify) await input.verify(ref);

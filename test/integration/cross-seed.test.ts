@@ -57,6 +57,42 @@ test.each(["http", "network", "inventory"])("detached Activity explains a failed
   } finally { await f.cleanup(); }
 });
 
+test("a crash saving seed file ownership cannot expose a half-bound transfer or repeat the add", async () => {
+  const f = await fixture(undefined, undefined, "", true);
+  try {
+    await fs.utimes(f.canonical,1,1);
+    const {operationId} = f.command;
+    const {jobId} = queueCrossSeed(f.repo,f.command);
+    const tick = () => operationDispatcher({...f.ctx,repo:new BooksRepo(f.db)})();
+    await tick();
+    f.db.exec(`CREATE TEMP TRIGGER interrupt_seed BEFORE INSERT ON lifecycle_reuse_plans
+      BEGIN SELECT RAISE(ABORT,'Interrupted seed binding'); END`);
+    await expect(tick()).rejects.toThrow("Interrupted seed binding");
+    const {ref} = f.repo.crossSeed.pendingAdd(operationId)!;
+    const identity = {clientId:ref.clientId,infoHash:ref.nativeId};
+    expect(f.repo.reuseTorrent(ref)).toBeNull();
+    expect(f.repo.crossSeed.registrationOwner(ref)).toBeNull();
+    expect(f.repo.registrations.state(identity).users.map(u=>u.operationId)).toEqual([operationId]);
+    f.db.exec("DROP TRIGGER interrupt_seed");
+    const run = f.repo.getJobExecution(jobId)!.run_id;
+    f.db.run("UPDATE operations SET due_ms=? WHERE id=?",[Date.now()+60000,run]);
+    const other = randomUUID();
+    queueCrossSeed(f.repo,{...f.command,operationId:other});
+    await tick();
+    if (!f.repo.crossSeed.receipt(other)?.outcome) await tick();
+    expect(f.counts().adds).toBe(1);
+    expect(f.repo.crossSeed.receipt(other)?.outcome?.kind).toBe("skipped");
+    expect(f.repo.crossSeed.pendingAdd(operationId)?.ref).toEqual(ref);
+    f.db.run("UPDATE operations SET due_ms=0 WHERE id=?",[run]);
+    await tick();
+    expect(f.counts().adds).toBe(1);
+    expect(f.repo.crossSeed.pendingAdd(operationId)).toBeNull();
+    expect(f.repo.registrations.state(identity).users).toEqual([]);
+    expect(f.repo.crossSeed.optimisticRegistration(operationId)?.torrentId).toBe(f.repo.reuseTorrent(ref)!.id);
+    expect(f.repo.operations.get(run)?.stage).toBe("observe-transfer");
+  } finally { await f.cleanup(); }
+});
+
 test("a defect confirmed during seed admission prevents resume of the registered layout", async () => {
   const f = await fixture(undefined, undefined, "", true);
   try {

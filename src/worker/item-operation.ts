@@ -215,11 +215,7 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
                 return new BlockedRegistration(parts[start]!,prior || index > start ? "bound" : "absent",failure,prior ? index : index-1);
               }
               await commitRegistration(repo,{
-                bind:confirm,acknowledgeExisting:settle,
-                admit() {
-                  const token = repo.registrations.admit(identity,acquisitionId);
-                  return () => repo.registrations.release(identity,token);
-                },
+                bind:confirm,operationId:acquisitionId,
                 identity:part.transfer,assertActive,prior:prior?.transfer ?? null,
                 async add() {
                   const effect = index ? key + ":part:" + index : key;

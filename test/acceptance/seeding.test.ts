@@ -27,12 +27,20 @@ test("restart reconciles a lost seed add before rejecting a newly confirmed bad 
     const db = openDatabase(path.join(f.root, "app.sqlite"));
     try {
       const repo = new BooksRepo(db);
-      const source = repo.reuseTorrent(ref)!;
+      // Binding rolled back. Another client can report this exact release
+      // before the interrupted worker has recovered its own torrent ID.
+      expect(repo.reuseTorrent(ref)).toBeNull();
+      const pending = repo.crossSeed.pendingAdd(f.command.operationId)!;
+      expect(pending.ref).toEqual(ref);
+      const source = repo.transfers.reserve({...ref,clientId:"transmission:"+randomUUID()},
+        pending.location, crossSeedOffer(repo,f.command).key, {ownership_tag:"Podible Movies"});
       repo.releaseHealth.recordConfirmedNuke({ reportId: randomUUID(), sourceTorrentId: source.id, reason: "Bad copy" }, admin.id);
       f.adapters.fetchMetainfo = async () => { throw new Error("Should not fetch again"); };
       db.query("UPDATE operations SET due_ms=0 WHERE id=?").run(repo.getJobExecution(jobId)!.run_id);
       await expect(operationDispatcher({ ...f.ctx, repo })()).rejects.toThrow("no longer eligible");
-      expect(repo.crossSeed.optimisticRegistration(f.command.operationId)).toMatchObject({ ref, torrentId: source.id });
+      const recovered = repo.reuseTorrent(ref)!;
+      expect(recovered.id).not.toBe(source.id);
+      expect(repo.crossSeed.optimisticRegistration(f.command.operationId)).toMatchObject({ ref, torrentId: recovered.id });
       expect(repo.crossSeed.pendingAdd(f.command.operationId)).toBeNull();
       expect(f.counts()).toEqual({ adds: 1, resumes: 0, stops: 1 });
       expect((await client.inspect(ref)).state).toBe("inactive");
