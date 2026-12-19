@@ -2,7 +2,6 @@ import { AcquisitionSuspended } from "@podible/engine/acquisition";
 import { z } from "zod";
 import type { OperationStore, Claim, Transition } from "../db/operations";
 import type { ObservationWait, SavedProgress } from "@podible/engine/observation";
-import type { TransferWait } from "./media-completion";
 import type { TorrentRef, DownloadLocation } from "../media/torrent-client";
 import { publicationWait, type PublicationWait } from "./publication-wait";
 
@@ -36,7 +35,7 @@ function member({clientId,nativeId}:TorrentRef) {
   return {clientId,nativeId,source:"torrent:"+nativeId.toLowerCase()};
 }
 
-export function transferSubscription(name:string, ref:TorrentRef, location:DownloadLocation, attachment?:Json): Subscription {
+function transferSubscription(name:string, ref:TorrentRef, location:DownloadLocation, attachment?:Json): Subscription {
   const {rootId,relativePath} = location;
   const id = member({clientId:ref.clientId,nativeId:ref.nativeId.toLowerCase()});
   return {v:2,name,members:[{...id,location:{rootId,relativePath}}],
@@ -53,16 +52,13 @@ function sameMember(a:Subscription["members"][number], b:Subscription["members"]
       a.location.rootId===b.location.rootId && a.location.relativePath===b.location.relativePath);
 }
 
-export function savedSubscription(value:Subscription, state:string|null, allowNext = false) {
-  const previous = subscription.parse(JSON.parse(state ?? "null"));
-  if (allowNext && previous.name !== undefined && value.name !== undefined && previous.name !== value.name) return;
+function assertIdentity(previous:Subscription, value:Subscription) {
   if (previous.name !== value.name || previous.members.length !== value.members.length ||
       previous.members.some((m,i) => !sameMember(m,value.members[i]!)))
     throw new Error("Transfer subscription changed identity");
-  return previous;
 }
 
-export function waitingForTransfers(current:Subscription, saved:readonly (SavedProgress|undefined)[], deadline:number) {
+function waitingForTransfers(current:Subscription, saved:readonly (SavedProgress|undefined)[], deadline:number) {
   if (current.members.length !== saved.length) throw new Error("Missing transfer subscription");
   const members = current.members.map((m,i) => saved[i] ? {...m,saved:saved[i]} : m);
   return {to:"waiting" as const,stage,state:{...current,members},deadline};
@@ -72,6 +68,15 @@ export function transferAttachment(claim: Claim) {
   if (claim.stage !== stage) return;
   return subscription.parse(JSON.parse(claim.state_json ?? "null")).attachment;
 }
+
+export type TransferWait = {
+  location(name:string, ref:TorrentRef, location:DownloadLocation): ObservationWait;
+  recovery(name:string, ref:TorrentRef, location:DownloadLocation): {
+    state: Subscription["recovery"];
+    save(state:number | "confirmed"):void;
+    park(delay:number):never;
+  };
+};
 
 export type AcquisitionWaits = {
   transferWait: TransferWait;
@@ -158,44 +163,56 @@ export async function acquisitionTurn<T>(ops: Pick<OperationStore,"checkpoint" |
     throw suspended;
   }
   const deadline = (delay:number) => now() + Math.max(1,Math.ceil(delay));
-  // Persist the watch set under the current lease before the client read.
-  // A racing completion increments wake_seq and wins over parking.
-  function subscribe(value:Subscription) {
-    for (const m of value.members) {
-      const prior = current?.members.find(p => sameMember(m,p));
-      if (prior?.saved) m.saved = prior.saved;
-    }
-    current = value;
-    ops.checkpoint(claim,value,stage);
-    return value.members.map(m => m.saved);
+  function resume(value:Subscription) {
+    const previous = subscription.parse(JSON.parse(claim.state_json ?? "null"));
+    // Named phases can advance (e.g. prefill to download) on the same claim.
+    if (previous.name !== undefined && value.name !== undefined && previous.name !== value.name) return;
+    assertIdentity(previous,value);
+    current = previous;
   }
-  function parkGroup(saved:(SavedProgress|undefined)[],delay:number) {
-    if (!current) throw new Error("Missing transfer subscription");
-    return suspend(waitingForTransfers(current,saved,deadline(delay)));
+  function observation(value:Subscription) {
+    return {
+      subscribe() {
+        if (!current && claim.stage === stage) resume(value);
+        // A prefill checkpoint can update the attachment between reads.
+        if (value.name !== undefined) value.attachment = attachment;
+        if (current?.name !== undefined && current.name === value.name) {
+          assertIdentity(current,value);
+          if (current.recovery !== undefined) value.recovery = current.recovery;
+        }
+        // A reconciled replacement keeps clocks only for surviving members.
+        for (const m of value.members) {
+          const saved = current?.members.find(p => sameMember(m,p))?.saved;
+          if (saved) m.saved = saved;
+          else delete m.saved;
+        }
+        // A completion racing the client read increments wake_seq before parking.
+        ops.checkpoint(claim,value,stage);
+        current = value;
+        return value.members.map(m => m.saved);
+      },
+      park(saved:readonly (SavedProgress|undefined)[],delay:number) {
+        if (current !== value) throw new Error("Inactive transfer subscription");
+        return suspend(waitingForTransfers(value,saved,deadline(delay)));
+      },
+    } satisfies ObservationWait;
   }
   const transferWait: TransferWait = {
+    location: (name,ref,location) => observation(transferSubscription(name,ref,location,attachment)),
     recovery(name,ref,location) {
-      this.begin(name,ref,location);
-      const watch = current!;
+      const watch = transferSubscription(name,ref,location,attachment);
+      const wait = observation(watch);
+      const saved = wait.subscribe();
       return {
         state:watch.recovery,
         save(state) {
+          if (current !== watch) throw new Error("Inactive transfer subscription");
           watch.recovery = state;
           ops.checkpoint(claim,watch,stage);
         },
-        park:delay => parkGroup([watch.members[0]!.saved],delay),
+        park:delay => wait.park(saved,delay),
       };
     },
-    begin(name,ref,location) {
-      const value = transferSubscription(name,ref,location,attachment);
-      if (!current && claim.stage === stage) current = savedSubscription(value,claim.state_json,true);
-      if (current?.name === name && current.recovery !== undefined) {
-        if (!sameMember(current.members[0]!,value.members[0]!)) throw new Error("Recovery transfer changed identity");
-        value.recovery = current.recovery;
-      }
-      return subscribe(value)[0];
-    },
-    park: (saved,delay) => parkGroup([saved],delay),
   };
   try {
     const result = await run({
@@ -210,16 +227,10 @@ export async function acquisitionTurn<T>(ops: Pick<OperationStore,"checkpoint" |
       },
       resumeGroup(transfers) {
         // Authenticate the interrupted choice before recovery can replace it.
-        current = savedSubscription(registered(transfers),claim.state_json);
+        resume(registered(transfers));
       },
       group(transfers,receipt) {
-        return {
-          subscribe() {
-            if (claim.stage === stage && !current) throw new Error("Unvalidated transfer subscription");
-            return subscribe(registered(transfers,receipt));
-          },
-          park:parkGroup,
-        };
+        return observation(registered(transfers,receipt));
       },
     });
     if (next) throw new Error("Acquisition ignored a pending wait");

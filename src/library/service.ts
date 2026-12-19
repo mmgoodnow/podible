@@ -70,7 +70,7 @@ export const rejectedSnatch = (part: SnatchResult) =>
   !!part.conflict || (part.jobId === null && part.release.status === "failed");
 
 export interface BookRegistration {
-  previousJobId: number;
+  writerId: number;
   restore(part: number, offer: ReleaseOffer): Uint8Array | undefined;
   pin(part: number, offer: ReleaseOffer, binding: BookTorrentBinding, bytes: Uint8Array): void;
   bound(part: number, releaseId: number): void;
@@ -194,7 +194,7 @@ function idempotentResult(repo: BooksRepo, existing: ReleaseRow, runtime: Snatch
     repo.acquisitionParts.source(job,existing.id)?.infoHash === existing.info_hash);
   if (active.length > 1) throw new Error("Ambiguous book release writer");
   const existingJob = active[0];
-  if (existingJob && !runtime.requiresDemand && existingJob.id !== runtime.registration.previousJobId)
+  if (existingJob && !runtime.requiresDemand && existingJob.id !== runtime.registration.writerId)
     repo.authorizeDownload(existingJob.id,existing.id);
   const manual = !runtime.automatic && !runtime.choiceId && runtime.audioEditionRequestId === undefined;
   return {
@@ -355,7 +355,7 @@ async function runSnatch(
   // A single selected release may fill a later slot in an existing edition.
   const selectionIndex = runtime.choiceId ? partIndex : 0;
   const {registration} = runtime;
-  const jobId = registration.previousJobId;
+  const jobId = registration.writerId;
   const pinned = registration.restore(selectionIndex, offer);
   const restored = pinned ?? runtime.returningPart?.bytes;
   const { bytes: torrentBytes, cacheHit, metadata } = restored
@@ -579,7 +579,7 @@ function returningEdition(repo: BooksRepo, request: SnatchGroupRequest, runtime:
   const choices = repo.acquisitionParts;
   const offers = selectedOffers(runtime);
   const choice = choices.match(mediaType+":"+bookId,offers);
-  if (!choice?.owner || choice.owner === runtime.registration.previousJobId || choice.slots[0]?.writer !== choice.owner) return;
+  if (!choice?.owner || choice.owner === runtime.registration.writerId || choice.slots[0]?.writer !== choice.owner) return;
   const job = repo.getJob(choice.owner);
   if (!job || job.type !== bookJobs.acquire || job.book_id !== bookId) return;
   if (!runtime.automatic && !runtime.requiresDemand &&
@@ -668,7 +668,7 @@ export async function dispatchSnatchGroup(
   request: SnatchGroupRequest,
   runtime: SnatchRuntimeOptions
 ) {
-  const writerId = runtime.registration.previousJobId;
+  const writerId = runtime.registration.writerId;
   const acquisition = repo.getJob(writerId);
   if (!acquisition || acquisition.type !== bookJobs.acquire || acquisition.book_id !== request.bookId ||
       acquisition.status !== "running") throw new Error("Missing active book acquisition");

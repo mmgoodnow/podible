@@ -37,7 +37,7 @@ async function fixture() {
   return { db, repo, context, bookTorrentClient, logs, start, async close() { db.close(); await rm(root, { recursive: true, force: true }); } };
 }
 
-test("retry of a pre-split search leaves the handed-off ebook alone", async () => {
+test.each(["completed","pre-split","legacy complete"] as const)("retry leaves the completed ebook alone: %s", async scenario => {
   const f = await fixture();
   const categories:string[] = [];
   const server = Bun.serve({port:0,fetch(request) {
@@ -48,17 +48,18 @@ test("retry of a pre-split search leaves the handed-off ebook alone", async () =
     f.repo.updateSettings(defaultSettings({torznab:[{name:"Fixture", baseUrl:server.url.origin,
       apiKey:"fixture",categories:{audio:"3030",ebook:"7020"}}]}));
     const bookId = f.repo.catalog.createBook({title:"Fixture",author:"Author"}).id;
-    const job = f.repo.createJob({type:"acquire", bookId, payload:{bookId,media:["audio","ebook"]}});
+    const split = scenario === "pre-split";
+    const job = f.repo.createJob({type:"acquire", bookId, payload:{bookId,media:split ? ["audio","ebook"] : ["ebook"]}});
     const id = f.repo.getJobExecution(job.id)!.run_id;
     const claim = f.repo.operations.claim("acquire",{id,concurrency:1,leaseMs:30_000})!;
-    f.repo.operations.checkpoint(claim,{v:1,book:bookId,ebook:"queued"},"select");
+    f.repo.operations.checkpoint(claim,{v:1,book:bookId,...(scenario === "completed" ? {completed:true} : {ebook:"queued"})},"select");
     f.repo.operations.advance(claim,()=>({to:"retry",at:Date.now(),limit:1,reason:"provider-unavailable"}));
     const repo = new BooksRepo(f.db);
     repo.retryJob(job.id);
     await operationDispatcher({...f.context,repo})();
     expect(repo.getJobStatus(job.id)).toBe("succeeded");
-    expect(categories.length).toBeGreaterThan(0);
-    expect(new Set(categories)).toEqual(new Set(["3030"]));
+    if (split) expect(categories.length).toBeGreaterThan(0);
+    expect(new Set(categories)).toEqual(new Set(split ? ["3030"] : []));
     expect(f.bookTorrentClient.adds).toEqual([]);
   } finally {
     await server.stop(true);

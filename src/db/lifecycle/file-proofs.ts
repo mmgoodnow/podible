@@ -48,9 +48,9 @@ export function bindTvSource(db: Database, id: number, attempt: number, facts: s
   const row = db.query<{client:string|null;native:string|null;transfer:string|null;release:string|null;bound:number},[string,string]>(`
     WITH v(facts_json) AS (VALUES(?1))
     SELECT v.facts_json ->> '$.source.ref.clientId' AS client,v.facts_json ->> '$.source.ref.nativeId' AS native,
-      'torrent:' || t.id AS transfer,'offer:' || coalesce(v.facts_json ->> '$.source.offerKey',t.offer_key) AS release,
+      t.transfer_id AS transfer,'offer:' || coalesce(v.facts_json ->> '$.source.offerKey',t.offer_key) AS release,
       EXISTS (SELECT 1 FROM lifecycle_acquisition_transfers d
-        WHERE d.acquisition_id=?2 AND d.transfer_id='torrent:' || t.id) AS bound
+        WHERE d.acquisition_id=?2 AND d.transfer_id=t.transfer_id) AS bound
     FROM v LEFT JOIN ${torrentRecords} t ON ${tvIdentity}`).get(facts,acquisition)!;
   if (row.bound && row.transfer && row.release) {
     inventory.pair(acquisition,row.transfer,row.release);

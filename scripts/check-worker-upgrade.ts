@@ -1,5 +1,6 @@
 import { $ } from "bun";
 import { Database } from "bun:sqlite";
+import { InventoryStore } from "@podible/lifecycle/store";
 import { copyFile, mkdtemp, mkdtempDisposable, rm } from "node:fs/promises";
 import { strict as assert } from "node:assert";
 import { openDatabase } from "../src/db";
@@ -188,12 +189,20 @@ async function checkMixedLibrary() {
       const expected = rows(original,projections.get(table) ?? sql);
       assert.deepEqual(rows(db,destinations.get(table) ?? sql).sort(),expected.sort(),table);
     }
-    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[51]]);
+    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[52]]);
     assert.deepEqual(db.query("SELECT version_id,item_id,purpose,status FROM lifecycle_publication_reviews").values(),
       [["book:2","ebook:1","upgrade","active"]]);
     assert.deepEqual(db.query("SELECT key FROM app_state WHERE key GLOB 'book-quality-upgrade:*' OR key GLOB 'book-quality-repair:*'").all(),[]);
     assert.deepEqual(db.query("SELECT issued FROM lifecycle_transfer_sequence").values(),
       original.query("SELECT seq FROM sqlite_sequence WHERE name='torrent_keys'").values());
+    db.transaction(() => {
+      const inventory = new InventoryStore(db);
+      const id = "reserved:upgrade", native = "b".repeat(40);
+      inventory.register({id,clientId:"upgrade",nativeId:native});
+      const next = db.query<{n:number},[]>("SELECT issued+1 AS n FROM lifecycle_transfer_sequence").get()!.n;
+      assert.equal(inventory.registerReservedTransfer(id,"upgrade",native,"{}","upgrade"),next);
+      assert.deepEqual(db.query("SELECT id FROM lifecycle_transfers WHERE registration_id=?").values(next),[[id]]);
+    })();
     assert.deepEqual(db.query("SELECT name FROM sqlite_schema WHERE name='torrent_keys'").all(),[]);
     assert.deepEqual(db.query("SELECT request_id FROM movie_request_origins ORDER BY external_request_id").values(),[[2],[2]]);
     assert.deepEqual(db.query(`SELECT p.acquisition_id,p.release_id,t.client_id,t.native_id

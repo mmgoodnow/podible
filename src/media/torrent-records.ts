@@ -31,7 +31,7 @@ export class TorrentRecordsRepo {
       const inventory = new InventoryStore(this.db);
       if (existing) {
         assertTorrentRecordAgreement(existing, canonical, expected);
-        inventory.bindStorage("torrent:" + existing.id, expected);
+        inventory.bindStorage(existing.transfer_id, expected);
         return this.get(ref.clientId, ref.nativeId)!;
       }
       reserveRelease(this.db, offerKey);

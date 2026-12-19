@@ -6,7 +6,9 @@ import { bindBookSources } from "./file-proofs";
 export function bindTransfer(db: Database, family: "movie" | "tv" | "book", attempt: number, torrent: number) {
   if (!db.inTransaction) throw new Error("Transfer binding requires a transaction");
 
-  const acquisition = family + ":" + attempt, transfer = "torrent:" + torrent;
+  const acquisition = family + ":" + attempt;
+  const transfer = db.query<{id:string},[number]>("SELECT id FROM lifecycle_transfers WHERE registration_id=?").get(torrent)?.id;
+  if (!transfer) throw new Error("Missing transfer registration");
   // Recovery can bind a previously imported version after its files exist.
   const inventory = new InventoryStore(db);
   const added = inventory.attach(acquisition,transfer,new Date().toISOString());

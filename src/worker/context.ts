@@ -42,7 +42,7 @@ export type WorkerContext = {
   onPlexChange?: (section: string, wake: () => void) => () => void;
   connectPublisher?: () => void;
   publicationWait?: import("./publication-wait").PublicationWait;
-  transferWait?: import("./media-completion").TransferWait;
+  transferWait?: import("./transfer-wait").TransferWait;
 };
 
 export function assertWorkerActive(ctx?: Pick<WorkerContext, "assertOperationActive">) {

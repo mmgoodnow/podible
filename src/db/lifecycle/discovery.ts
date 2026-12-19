@@ -63,13 +63,6 @@ export function assertDiscovery(db: Database, job: Search) {
     throw new Error("Book search no longer matches its reservation");
 }
 
-// Only a completed format can leave the reservation while its sibling waits.
-export function releaseHandedOff(db: Database, id: string, book: number, checkpoint: string) {
-  const state = z.record(z.string(),z.unknown()).parse(JSON.parse(checkpoint));
-  new AttemptStore(db).handoff(id,bookFormats.filter(format => state[format] === "queued")
-    .map(format => format + ":" + book));
-}
-
 export function bookSelection(stage:string|null, raw:string|null):string|null {
   if (!raw || stage !== "observe-transfer") return raw;
   const { attachment } = z.object({attachment:z.json().optional()}).parse(JSON.parse(raw));
@@ -183,7 +176,6 @@ export function syncDiscovery(db: Database, runId: string, kind: string,
     return;
   }
   const checkpoint = bookSelection(link.stage,link.state_json);
-  if (change.state_json && checkpoint) releaseHandedOff(db,link.id,link.book_id,checkpoint);
   const { status } = change;
   if (status === "failed" || status === "cancelled") {
     if (hasPendingBookAdd(checkpoint)) {

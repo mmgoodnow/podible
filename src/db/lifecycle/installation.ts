@@ -16,7 +16,7 @@ import { migrateRegistrationJournal } from "@podible/lifecycle/registration";
 import { PublicationReviews, publicationReviewSchema } from "@podible/lifecycle/publication-reviews";
 import { intentSchema, repairSchema } from "../../library/quality-intent";
 
-export const revision = 51;
+export const revision = 52;
 
 function migrateOutputs(db:Database) {
   if (db.query("SELECT 1 FROM sqlite_schema WHERE name='lifecycle_contributions'").get()) return;
@@ -93,6 +93,7 @@ function upgradeInventory(db: Database, prior: number) {
   if (prior < 49) migratePublicationReviews(db);
   if (prior < 50) migrateOutputs(db);
   if (prior < 51) ChoiceStore.migrateMultipart(db);
+  if (prior >= 45 && prior < 52) InventoryStore.migrateOpaqueRegistrations(db);
   if (db.query("PRAGMA foreign_key_check").get()) throw new Error("Broken inventory reference");
 }
 

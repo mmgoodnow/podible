@@ -399,6 +399,24 @@ test.each(["manifest","directory"] as const)("a changed seed %s cannot credit a 
   expect(db.query("SELECT * FROM lifecycle_seed_files").all()).toEqual([]);
 });
 
+test("a lost seed add resumes with the original layout even when the indexer goes offline", async () => {
+  using f = fixture("fresh");
+  const first = await f.app.command("first");
+  await f.app.run(first.jobId!);
+  const job = (await f.app.command("first","reuse",{requestId:first.requestId})).jobId!;
+  f.state.interrupt = true;
+  await expect(f.app.step(job)).rejects.toThrow("Lost register response");
+  const pending = f.app.db.query(`SELECT operation_id, value_json->>'$.planId' FROM lifecycle_reuse_pending`).values();
+  expect(pending).toHaveLength(1);
+  f.services.metainfo = async () => { throw Error("Provider offline"); };
+  const resumed = f.restart();
+  await resumed.run(job);
+  expect(resumed.db.query("SELECT * FROM lifecycle_reuse_pending").all()).toEqual([]);
+  expect(resumed.db.query(`SELECT operation_id, value_json->>'$.planId' FROM lifecycle_reuse_plans`).values()).toEqual(pending);
+  expect(resumed.db.query("SELECT outcome_kind FROM lifecycle_reuse_operations WHERE job_id=?").values(job)).toEqual([["seeding"]]);
+  expect(f.registrations).toEqual(["original","mirror-a"]);
+});
+
 test.each(["inactive","replaced"] as const)("a complete but %s seed must not count as active", async scenario => {
   using f = fixture("fresh");
   const {command,run,step,db} = f.app;
@@ -430,8 +448,13 @@ test.each(["inactive","replaced"] as const)("a complete but %s seed must not cou
   expect(seeds()).toEqual([]);
   expect(f.app.operation(job).status).toBe("waiting");
   const resumed = f.restart();
+  f.services.metainfo = async () => { throw Error("Provider offline"); };
   await resumed.run(job);
-  expect(resumed.db.query("SELECT transfer_id FROM lifecycle_seed_files").values()).toEqual([[id]]);
+  expect(resumed.db.query(`SELECT s.transfer_id FROM lifecycle_seed_files s JOIN lifecycle_reuse_operations o
+    USING(operation_id) JOIN lifecycle_reuse_plans p USING(operation_id)
+    JOIN lifecycle_transfers t ON t.id=s.transfer_id AND t.registration_id=s.registration_no
+    WHERE o.outcome_kind='seeding' AND s.seeded_at IS NOT NULL AND o.job_id=?
+    AND NOT EXISTS (SELECT 1 FROM lifecycle_reuse_pending WHERE operation_id=s.operation_id)`).values(job)).toEqual([[id]]);
   expect(f.registrations).toEqual(["original","remaster","mirror-a"]);
 });
 
@@ -492,6 +515,8 @@ test("withdrawal fences in-flight reuse and settlement waits for the registratio
     await settlement;
   }
   expect(operation(job).status).toBe("cancelled");
+  expect(db.query("SELECT count(*) FROM lifecycle_reuse_pending").values()).toEqual([[0]]);
+  expect(db.query("SELECT count(*) FROM lifecycle_reuse_plans").values()).toEqual([[1]]);
   expect(f.registrations).toEqual(["original","mirror-a"]);
   expect(f.observations.slice(-2)).toEqual(["mirror-a","mirror-a"]);
   expect(db.query("SELECT * FROM lifecycle_seed_files").all()).toEqual([]);

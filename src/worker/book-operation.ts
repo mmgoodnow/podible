@@ -37,7 +37,6 @@ const offer = reviewedBooks.extend({
     admissionFormat: z.enum(["audio","ebook"]).optional(),
   }).optional(),
   approved: z.object({
-    remainingChoices: z.string().length(64).optional(),
     position: z.number().int().nonnegative(),
     assessment: bookQualityAssessmentSchema.nullable(),
     submitted: z.array(z.strictObject({
@@ -47,7 +46,14 @@ const offer = reviewedBooks.extend({
   }).optional(),
 });
 const pinned = offer.omit({ranking:true,decision:true,partIds:true}).extend({rankingId}).strict();
-const stored = z.union([pinned,z.literal("queued")]);
+// Revision 38 also stored the ranking identity inside the approval.
+const stored = z.union([pinned.extend({
+  approved: offer.shape.approved.unwrap().extend({remainingChoices:rankingId.optional()}).optional(),
+}).transform(({rankingId:id,approved,...rest}) => {
+  if (approved?.remainingChoices !== undefined && approved.remainingChoices !== id)
+    throw new Error("Mismatched book selection checkpoint");
+  return pinned.parse({...rest,rankingId:id,...(approved && {approved})});
+}),z.literal("queued")]);
 const inspectionBinding = z.strictObject({
   clientId: z.string(), rootId: z.string(), rootPath: z.string(), rootToken: z.string(), relativePath: z.string(),
 }).nullable();
@@ -59,7 +65,7 @@ const attached = z.strictObject({
 });
 type Attachment = z.infer<typeof attached>;
 const selection = z.object({ v: z.literal(1), book: z.number().int().positive(),
-  attached: attached.optional(),
+  attached: attached.optional(), completed: z.literal(true).optional(),
   waiting: z.array(z.enum(["audio","ebook"])).max(2).optional(),
   audio: stored.optional(), ebook: stored.optional() }).strict();
 
@@ -68,9 +74,11 @@ export interface BookProgress {
   bind(key:string,position:number,releases:ReleaseRow[]):Attachment;
   downloadParts(pin:Attachment,wanted:()=>void,canReplace:()=>Promise<boolean | {retryInMs:number}>):ReturnType<typeof downloadParts>;
   clear():void;
-  withdrawn(formats: MediaType[], all: boolean): void;
-  read(media: MediaType): z.infer<typeof offer> | "queued" | undefined;
-  save(media: MediaType, value: unknown, settled?: z.infer<typeof offer>["adding"]): string | undefined;
+  readonly media: MediaType;
+  withdrawn(skipped: boolean): void;
+  read(): (z.infer<typeof offer> & {rankingId:string}) | undefined;
+  save(value: unknown, settled?: z.infer<typeof offer>["adding"]): string;
+  finish(): void;
 }
 
 type Cursor = z.infer<typeof selection>;
@@ -79,7 +87,12 @@ function checkpoint(job:JobRow, raw:string|null) {
   const state = selection.parse(raw === null ? {v:1,book:job.book_id} : JSON.parse(raw));
   if (state.book !== job.book_id || state.book !== JSON.parse(job.payload_json!).bookId)
     throw new Error("Book request changed");
-  return state;
+  const {media} = z.object({media:z.array(z.enum(bookFormats)).optional()}).parse(JSON.parse(job.payload_json!));
+  const requested = new Set(media?.length ? media : bookFormats);
+  if (bookFormats.some(m => state[m] && !requested.has(m)) ||
+      (state.completed && (state.attached || bookFormats.some(m => typeof state[m] === "object"))))
+    throw Error("Book checkpoint changed format");
+  return {state, formats:[...requested].filter(m => state[m] !== "queued")};
 }
 
 function pending(state:Cursor) {
@@ -98,15 +111,13 @@ function checked(media:MediaType, value:unknown) {
 
 function restore(repo:WorkerContext["repo"], job:JobRow, media:MediaType, saved:z.infer<typeof pinned>) {
   const review = restoreBookRanking(repo,job.id,saved.rankingId,saved.approved?.position ?? 0);
-  if (saved.approved && saved.approved.remainingChoices !== saved.rankingId)
-    throw new Error("Mismatched book selection checkpoint");
-  return checked(media,{...saved,...review});
+  return {...checked(media,{...saved,...review}),rankingId:saved.rankingId};
 }
 
 export const bookAcquisition: AcquisitionAdapter = {
   failure:"book-acquisition-failed",
   settlement({ctx,claim,job}) {
-    const state = checkpoint(job,claim.state_json);
+    const {state} = checkpoint(job,claim.state_json);
     const [first,...rest] = pending(state);
     if (!first) throw new Error("Missing pending registration");
     const {media,saved} = first;
@@ -120,15 +131,19 @@ export const bookAcquisition: AcquisitionAdapter = {
   prepare({ctx,claim,job,active}, waitsFor) {
     const {repo} = ctx;
     const observing = claim.stage === transferStage;
-    const state = checkpoint(job,observing ? JSON.stringify(transferAttachment(claim)) : claim.state_json);
+    const {state,formats} = checkpoint(job,observing ? JSON.stringify(transferAttachment(claim)) : claim.state_json);
     if ((observing || claim.stage === "inspect") && !state.attached) throw Error("Missing acquisition outputs");
     let resumeWatch = observing;
     let inspecting = claim.stage === "inspect";
     repo.assertBookReservation(job);
     delete state.waiting;
-    let format: MediaType | undefined;
-    let skipped: MediaType[] = [], cancelled = false;
+    // Only pre-split jobs may already have a completed sibling.
+    const [media] = formats;
+    if (formats.length > 1 || (!media && state.attached)) throw Error("Ambiguous book acquisition");
+    if (!media || state.completed) return {load:async () => null};
+    let skipped = false, cancelled = false;
     const progress: BookProgress = {
+      media,
       get attachment() { return state.attached; },
       bind(key,position,releases) {
         active();
@@ -150,31 +165,33 @@ export const bookAcquisition: AcquisitionAdapter = {
           return waitsFor.group(transfers,z.json().parse(state));
         },() => repo.operations.checkpoint(claim,z.json().parse(state),"inspect"));
       },
-      withdrawn(formats, all) { skipped = formats; cancelled = all; },
-      read(media) {
+      withdrawn(missingDemand) { skipped = missingDemand; cancelled = true; },
+      read() {
         const saved = state[media];
-        if (saved !== "queued") format = media;
-        return saved && saved !== "queued" ? restore(repo,job,media,saved) : saved;
+        return saved && saved !== "queued" ? restore(repo,job,media,saved) : undefined;
       },
-      save(media, value, settled) {
+      save(value, settled) {
         active();
-        const prior = state[media] === "queued" ? undefined : state[media];
-        if (!isDeepStrictEqual(prior?.adding,settled)) throw new Error("Unsettled book registration");
+        const prior = state[media];
+        if (prior === "queued" || !isDeepStrictEqual(prior?.adding,settled))
+          throw new Error("Unsettled book registration");
         return repo.transaction(() => {
-          let receipt: z.infer<typeof stored> = "queued";
-          if (value !== "queued") {
-            const selected = checked(media,value);
-            const {approved, adding} = selected;
-            const id = saveBookRanking(repo,job.id,selected,prior?.rankingId);
-            // Every child must use the same recovery budget, even for an empty tail.
-            if (approved && !approved.submitted?.length) approved.remainingChoices = id;
-            receipt = pinned.parse({rankingId:id,...(approved && {approved}),...(adding && {adding})});
-          }
-          if (value === "queued") delete state.attached;
-          repo.operations.checkpoint(claim, z.json().parse({...state, [media]: receipt}), "select");
+          const selected = checked(media,value);
+          const {approved, adding} = selected;
+          const id = saveBookRanking(repo,job.id,selected,prior?.rankingId);
+          const receipt = pinned.parse({rankingId:id,...(approved && {approved}),...(adding && {adding})});
+          repo.operations.checkpoint(claim, z.json().parse({...state,[media]:receipt}), "select");
           state[media] = receipt;
-          return receipt === "queued" ? undefined : receipt.rankingId;
+          return id;
         });
+      },
+      finish() {
+        active();
+        if (pending(state).length) throw new Error("Unsettled book registration");
+        delete state.attached;
+        delete state[media];
+        state.completed = true;
+        repo.operations.checkpoint(claim,z.json().parse(state),"select");
       },
     };
     return {load: () => bookInputs(ctx,job,progress), complete() {
@@ -182,7 +199,7 @@ export const bookAcquisition: AcquisitionAdapter = {
       // A new request can join right up to the terminal write. Recheck under
       // the operation's write lock and preserve the same approved selections.
       return () => {
-        if (skipped.some(media => requestedForJob(repo,job.id,state.book,media)))
+        if (skipped && requestedForJob(repo,job.id,state.book,media))
           return { to:"ready", stage:"select", state:z.json().parse(state) };
         // Withdrawal stops publication, but a fully committed import remains
         // a valid local source if a reader requests the edition again.
@@ -192,8 +209,7 @@ export const bookAcquisition: AcquisitionAdapter = {
       };
     }, failed(error) {
       if (!(error instanceof IndexerSearchError) || error.retryAfterMs === null) throw error;
-      if (!format) throw error;
-      state.waiting = [format];
+      state.waiting = [media];
       return waitsFor.deferProvider(Math.max(1000,error.retryAfterMs),z.json().parse(state));
     }};
   },
@@ -242,7 +258,7 @@ async function downloadParts(ctx:WorkerContext,job:JobRow,pin:Attachment,wanted:
   const members = parts.map(({release:source},i) => {
     const {binding,ref,location} = bookTransfer(repo,source);
     return {part:pin.parts[i]!.part,output:parts[i]!,binding,ref,location,source,client:bookDownloadClient(repo,ctx.bookTorrentClient,source.id),
-      transfer:{...ref,id:"torrent:"+pin.parts[i]!.registration}};
+      transfer:{...ref,id:binding.transferId}};
   });
   const first = members[0]!;
   const batch = members.length>1 && members.every(m=>m.ref.clientId===first.ref.clientId)

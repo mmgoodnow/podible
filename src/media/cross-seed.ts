@@ -25,7 +25,7 @@ import type { TorrentClient, DownloadLocation, TorrentSnapshot, TorrentRef } fro
 import { withRegistrationLock } from "./torrent-use";
 import { executeSeed } from "./seed-execution";
 import { observePinnedTransfer } from "./transfer-manager";
-import { crossSeedCommandSchema, crossSeedCommandHash, isBookCrossSeedScope, optimisticRegistrationFits,
+import { crossSeedCommandSchema, crossSeedCommandHash, isBookCrossSeedScope,
   type OptimisticRegistration, type CrossSeedCommand, type CrossSeedReceipt, type CrossSeedScope, type CrossSeedOutcome, type CrossSeedOrigin } from "./cross-seed-state";
 import { planContentReuse, reuseDigest, type ReusePlan, type ReuseSourceFile } from "./reuse-plan";
 import { captureReuseFile, captureReuseRoot, materializeReuseLayout, reuseCandidate } from "./reuse-layout";
@@ -250,7 +250,6 @@ export async function stepSeed(ctx: WorkerContext, job: JobRow, stage: string, s
   function bind(input:NonNullable<ReturnType<BooksRepo["crossSeed"]["pendingAdd"]>>) {
     if (!ctx.repo.reuseTorrent(input.ref))
       ctx.repo.reserveReuseTorrent(input.ref,input.location,offer.key,command.scope,operationId);
-    ctx.repo.crossSeed.recordOptimistic(operationId,input);
   }
   const pending = ctx.repo.crossSeed.pendingAdd(operationId);
   if (pending) {
@@ -267,6 +266,7 @@ export async function stepSeed(ctx: WorkerContext, job: JobRow, stage: string, s
         } else {
           if (seen.sizeBytes !== plan.summary.totalBytes) throw new Error("Pending seed changed size");
           bind(pending);
+          ctx.repo.crossSeed.recordOptimistic(operationId,pending);
         }
         ctx.repo.registrations.settleAdd(key,operationId,false);
       });
@@ -348,16 +348,13 @@ export async function stepSeed(ctx: WorkerContext, job: JobRow, stage: string, s
     const key = {clientId:ref.clientId,infoHash:ref.nativeId};
     const seed = (location:DownloadLocation) => ({ref,location,planId:plan.id,plan});
     const fresh = "downloadRoot" in source ? source : undefined;
-    let registration = "location" in source ? source : undefined;
     return executeSeed<Result,TorrentSnapshot>({
-      repo:ctx.repo,operationId,identity:ref,plan,client,active,unavailable:finish,
+      repo:ctx.repo,receipt:receipt!,identity:ref,plan,client,active,unavailable:finish,
       layout:"location" in source ? {location:source.location} : {
         downloadRoot:source.downloadRoot,rootId:formatJobs[command.scope.media].rootId,materialize:adapters.materialize,
       },
       register:fresh && {
         prepare(location,wait) {
-          if (!optimisticRegistrationFits(seed(location)))
-            return finish({kind:"unsupported",reason:"Reuse plan exceeds the 32 MiB ownership record limit",planId:plan.id});
           const layout = signatureOf(seed(location));
           if (resume?.layout && resume.layout !== layout) throw new Error("Seed identity or layout changed before registration");
           if (!resume?.layout || wait > 0)
@@ -372,18 +369,11 @@ export async function stepSeed(ctx: WorkerContext, job: JobRow, stage: string, s
           if (ctx.repo.reuseTorrent(ref)) throw new Error("Missing seed registration");
         },
         metainfo:() => ctx.repo.trackerAnnounces.currentMetainfo(crossSeedOffer(ctx.repo,command).provider,fresh.bytes),
-        pin:location => ctx.repo.crossSeed.prepareAdd(operationId,seed(location)),
         bind:location => bind(seed(location)),
       },
-      async monitor(location) {
-        const saved = registration ?? ctx.repo.crossSeed.optimisticRegistration(operationId);
-        if (!saved || signatureOf(saved) !== signatureOf(seed(location))) throw new Error("Seed registration changed");
-        registration = saved;
+      async monitor(location,saved,transferId) {
         await validateSeedLayout(ctx,saved);
         const signature = signatureOf(saved);
-        const torrent = ctx.repo.reuseTorrent(ref);
-        if (!torrent || torrent.id !== saved.torrentId || saved.plan.id !== saved.planId)
-          throw new Error("Seed registration changed");
         const controls = seedControls(client, ctx.repo.crossSeed, saved, active);
         const check = async (requireSeedOnly = true) => {
           active();
@@ -397,7 +387,7 @@ export async function stepSeed(ctx: WorkerContext, job: JobRow, stage: string, s
           return observation;
         };
         return {
-          wait:watch({...ref,id:"torrent:" + torrent.id},{...cursor,layout:signature}),
+          wait:watch({...ref,id:transferId},{...cursor,layout:signature}),
           priorPoll:resume?.poll, delay:adapters.pollMs, limit:adapters.maxPolls, read:check, pause:controls.pause,
           protect:async () => controls.pause(await check(false)),
           async start() {
@@ -409,12 +399,7 @@ export async function stepSeed(ctx: WorkerContext, job: JobRow, stage: string, s
           }),
         };
       },
-      finish(outcome) {
-        const evidence = {...outcome,infoHash:ref.nativeId,torrentId:registration!.torrentId,planId:plan.id,verification:"assumed" as const};
-        if (outcome.kind !== "seeding") return finish(evidence);
-        return finish({...evidence,totalBytes:metadata.size,reusedBytes:metadata.size,downloadedBytes:0},
-          plan.files.flatMap(file => file.role === "content" && file.source ? [file.source.id] : []));
-      },
+      finish(_,record) { record(); return "done"; },
     });
   }
 }

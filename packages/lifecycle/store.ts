@@ -308,16 +308,14 @@ export class LifecycleStore {
     return files;
   }
 
-  reuse(acquisitionId: string, transferId: string, fileIds: readonly string[], writer:number) {
+  reuse(acquisitionId: string, transferId: string, fileIds: readonly string[], registration:number, operation:string) {
     this.transaction(at => {
       const members = this.open(acquisitionId,transferId);
       if (!this.row("SELECT 1 FROM lifecycle_acquisitions WHERE id=? AND reason='reuse'",acquisitionId))
         throw new Error("Not a reuse operation");
       const files = new Set([...this.reuseFiles(members).values()].flat().map(file => file.id));
       equalCoverage([...files],fileIds);
-      // One seed-only registration per writer. Scope its order to inventory
-      // file keys rather than the torrent client's numeric record IDs.
-      new InventoryStore(this.db).recordSeed(transferId,writer,"acquisition:"+acquisitionId,at,
+      new InventoryStore(this.db).recordSeed(transferId,registration,operation,at,
         [...files].map(id => ({key:"file:"+id,id,mayArriveLater:false})),acquisitionId);
       new AttemptStore(this.db).finish(acquisitionId,at);
       this.record(members,"reused",transferId,at);

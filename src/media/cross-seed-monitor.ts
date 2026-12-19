@@ -107,6 +107,11 @@ export async function validateSeedLayout(ctx: WorkerContext, registration: Optim
   if (profile.layout === "objects" && managed !== path.resolve(configured))
     throw new Error("Reuse storage root traverses a symlink");
   const { downloadRoot: downloads } = managedPaths(expectedRoot, managed);
+  return verifySeedLayout(ctx,registration,expectedRoot,downloads);
+}
+
+export async function verifySeedLayout(ctx:WorkerContext, registration:Pick<OptimisticRegistration,"ref"|"location"|"planId"|"plan">,
+  expectedRoot:string, downloads:string) {
   if (registration.location.rootId !== expectedRoot || path.isAbsolute(registration.location.relativePath) ||
     registration.location.relativePath.split(/[\\/]/).some(part => !part || part === "." || part === ".."))
     throw new Error("Optimistic registry location is not bounded");

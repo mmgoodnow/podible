@@ -1,3 +1,4 @@
+import { verifySeedLayout } from "../media/cross-seed-monitor";
 import { executeSeed } from "../media/seed-execution";
 import { replacementAvailable } from "@podible/engine/choices";
 import { captureReuseFile, captureReuseRoot, reuseCandidate } from "../media/reuse-layout";
@@ -73,11 +74,21 @@ export const itemAcquisition: AcquisitionAdapter = {
       const index = plan.part ?? 0;
       return {part:plan.attempts[plan.position]!.parts[index]!,index,ordered:plan.ordered};
     };
-    const {transfer} = validate().part;
+    const {transfer,release} = validate().part;
     const identity = {clientId:transfer.clientId,infoHash:transfer.nativeId};
     return {
       identity,validate,
-      acknowledge:()=>ctx.repo.registrations.settleAdd(identity,command.id,false),
+      acknowledge(binding) {
+        if (command.action === "reuse") {
+          const seeds = ctx.repo.crossSeed;
+          const {command:{operationId}} = seeds.acquisitionSeed(job.id,command.id,transfer.id,release.id,transfer.nativeId);
+          const pending = seeds.pendingAdd(operationId);
+          if (binding === null) seeds.clearAdd(operationId);
+          else if (pending) seeds.recordOptimistic(operationId,pending);
+          else if (!seeds.optimisticRegistration(operationId)) throw Error("Missing seed intent");
+        }
+        ctx.repo.registrations.settleAdd(identity,command.id,false);
+      },
       bind:() => {
         const {part,index,ordered} = validate();
         jobs.confirmPart(command.id,part,index,ordered,"settle-add");
@@ -168,26 +179,35 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
       const [part] = choice.parts;
       const {release,transfer} = part;
       const {contentRoot,downloadRoot} = services.storage;
-      const metainfo = await descriptor(part);
-      const candidate = reuseCandidate(metainfo,part.transfer.nativeId);
-      const root = await captureReuseRoot({rootPath:contentRoot,markerName:".podible-content.json"});
-      const sources = [];
-      for (const file of files) {
-        assertActive();
-        const source = await captureReuseFile({root,sourceId:file.id,sourcePath:file.path});
-        if (source.size !== file.sizeBytes) throw new Error("Seed source changed size");
-        sources.push(source);
-      }
-      const match = planContentReuse({candidate,sources,policy:{version:1,minReuseRatio:1,maxExtraDownloadBytes:0}});
+      const receipt = repo.crossSeed.acquisitionSeed(job.id,acquisitionId,transfer.id,release.id,transfer.nativeId);
+      const {operationId} = receipt.command;
+      const registered = repo.crossSeed.optimisticRegistration(operationId);
+      const saved = registered ?? repo.crossSeed.pendingAdd(operationId);
+      if (resume && !registered) throw Error("Missing seed registration");
+      const metainfo = registered ? undefined : await descriptor(part);
+      const plan = async () => {
+        const candidate = reuseCandidate(metainfo!,part.transfer.nativeId);
+        const root = await captureReuseRoot({rootPath:contentRoot,markerName:".podible-content.json"});
+        const sources = [];
+        for (const file of files) {
+          assertActive();
+          const source = await captureReuseFile({root,sourceId:file.id,sourcePath:file.path});
+          if (source.size !== file.sizeBytes) throw new Error("Seed source changed size");
+          sources.push(source);
+        }
+        return planContentReuse({candidate,sources,policy:{version:1,minReuseRatio:1,maxExtraDownloadBytes:0}});
+      };
+      if (saved) await verifySeedLayout(ctx,saved,"items",downloadRoot);
+      const match = saved?.plan ?? await plan();
       const used = new Set(match.bindings.map(binding => binding.sourceId));
-      if (files.some(file => !used.has(file.id))) throw new Error("Reuse requires the exact active files");
+      if (used.size !== files.length || files.some(file => !used.has(file.id))) throw new Error("Reuse requires the exact active files");
       checkCurrent();
       const identity = {clientId:transfer.clientId,infoHash:transfer.nativeId};
       return executeSeed<RejectedRelease | "done",Registration>({
-        repo,operationId:acquisitionId,client:services.client,identity:transfer,plan:match,active:assertActive,
-        layout:{downloadRoot,rootId:"items"},
+        repo,receipt,reservationId:acquisitionId,client:services.client,identity:transfer,plan:match,active:assertActive,
+        layout:saved ? {location:saved.location} : {downloadRoot,rootId:"items"},
         unavailable({reason}) { throw new Error(reason); },
-        register:resume ? undefined : {
+        register:registered ? undefined : {
           prepare(_,wait) {
             if (wait > 0) waits.deferRegistration(wait,registration());
             return undefined;
@@ -207,12 +227,16 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
             const failure = blocked(choice);
             if (!failure) return;
             repo.transaction(() => {
-              if (prior) jobs.confirmPart(acquisitionId,part,0);
+              if (prior) {
+                jobs.confirmPart(acquisitionId,part,0);
+                if (!saved) throw Error("Missing seed intent");
+                repo.crossSeed.recordOptimistic(operationId,saved);
+              } else repo.crossSeed.clearAdd(operationId);
               repo.registrations.settleAdd(identity,acquisitionId,false);
             });
             return new BlockedRegistration(part,prior ? "bound" : "absent",failure,prior ? 0 : -1);
           },
-          metainfo:() => metainfo,
+          metainfo:() => metainfo!,
           bind:() => jobs.confirmPart(acquisitionId,part,0),
         },
         async monitor(location) {
@@ -243,12 +267,15 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
             },
           };
         },
-        finish(outcome) {
-          if (outcome.kind !== "seeding") return new ReconciledRejection("reuse",release.id,transfer.nativeId,"bound",outcome.reason);
+        finish(outcome,record) {
+          if (outcome.kind !== "seeding") {
+            record();
+            return new ReconciledRejection("reuse",release.id,transfer.nativeId,"bound",outcome.reason);
+          }
           commit = () => {
             checkCurrent();
             repo.releaseHealth.assertEligible(release.id,transfer.nativeId);
-            store.reuse(acquisitionId,transfer.id,files.map(f => f.id),job.id);
+            record();
             return {to:"done"};
           };
           return "done";

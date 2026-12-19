@@ -2,7 +2,7 @@ import { observeTransfers } from "@podible/engine/observation";
 import { providerStep } from "../../src/worker/provider-step";
 import { ProviderFailure } from "../../src/media/provider-failure";
 import { acquisitionTurn, transferAttachment } from "../../src/worker/transfer-wait";
-import type { TransferWait } from "../../src/worker/media-completion";
+import type { TransferWait } from "../../src/worker/transfer-wait";
 import { waitForTorrentCompletion } from "../../src/worker/media-completion";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
@@ -30,8 +30,9 @@ test.each(["transfer","provider"] as const)("a %s wait keeps its lease until the
   const result = await acquisitionTurn(f.a,claim,async waits => {
     try {
       if (reason === "transfer") {
-        waits.transferWait.begin("copy",{clientId:"client",nativeId:"id"}, {rootId:"root",relativePath:"path"});
-        waits.transferWait.park({offline:false,progress:{lastBytes:1,progressedAt:100,startedAt:100}},1000);
+        const wait = waits.transferWait.location("copy",{clientId:"client",nativeId:"id"}, {rootId:"root",relativePath:"path"});
+        wait.subscribe();
+        wait.park([{offline:false,progress:{lastBytes:1,progressedAt:100,startedAt:100}}],1000);
       }
       return waits.deferProvider(1000);
     } finally {
@@ -90,8 +91,9 @@ test("a sleeping transfer keeps its clock and attachment across startup", async 
   const owner = f.a.claim(kind,limits)!;
   const outcome = await acquisitionTurn(f.a,owner,async waits => {
     waits.carry(attachment);
-    waits.transferWait.begin("first",{clientId:"daemon",nativeId:"ABCD"},{rootId:"media",relativePath:"pack"});
-    waits.transferWait.park(saved,400);
+    const wait = waits.transferWait.location("first",{clientId:"daemon",nativeId:"ABCD"},{rootId:"media",relativePath:"pack"});
+    wait.subscribe();
+    wait.park([saved],400);
   }, () => 100);
   if (!outcome.parked) throw Error("Expected transfer wait");
   f.a.advance(owner,() => outcome.next);
@@ -103,10 +105,15 @@ test("a sleeping transfer keeps its clock and attachment across startup", async 
   expect(f.b.signalTransfers("torrent:abcd")).toBe(1);
   const claim = f.a.claim(kind,limits)!;
   expect(transferAttachment(claim)).toEqual(attachment);
+  await expect(acquisitionTurn(f.a,claim,async waits => {
+    waits.transferWait.location("first",{clientId:"daemon",nativeId:"ABCD"},
+      {rootId:"media",relativePath:"other"}).subscribe();
+  })).rejects.toThrow("changed identity");
+  expect(f.b.get(claim.id)?.state_json).toBe(claim.state_json);
   await acquisitionTurn(f.a,claim,async waits => {
     waits.carry(attachment);
-    expect(waits.transferWait.begin("first",{clientId:"daemon",nativeId:"ABCD"},
-      {rootId:"media",relativePath:"pack"})).toEqual(saved);
+    expect(waits.transferWait.location("first",{clientId:"daemon",nativeId:"ABCD"},
+      {rootId:"media",relativePath:"pack"}).subscribe()).toEqual([saved]);
   });
 });
 
@@ -226,6 +233,44 @@ test("ordered registrations subscribe before the batch read and park independent
   });
 });
 
+test("replacement authenticates the interrupted group and survives lease loss before parking", async () => {
+  using f = fixture();
+  const original = ["a","b"].map(id => ({id,clientId:"daemon",nativeId:id.repeat(40)}));
+  const replacement = [original[1]!,{...original[0]!,id:"new"}];
+  const clocks = original.map((_,i) => ({offline:false,progress:{startedAt:10,progressedAt:20,lastBytes:i+1}}));
+  const owner = f.a.claim(kind,limits)!;
+  const first = await acquisitionTurn(f.a,owner,async waits => {
+    const wait = waits.group(original,{rankingId:1});
+    wait.subscribe();
+    return wait.park(clocks,100);
+  },() => 100);
+  if (!first.parked) throw Error("Expected suspension");
+  f.a.advance(owner,() => first.next);
+  f.tick(100);
+  const retry = f.b.claim(kind,limits)!;
+  const changed = [{...original[0]!,id:"new"},original[1]!];
+  await expect(acquisitionTurn(f.b,retry,async waits => {
+    waits.resumeGroup(changed);
+  })).rejects.toThrow("changed identity");
+  await expect(acquisitionTurn(f.b,retry,async waits => {
+    waits.group(changed,{rankingId:2}).subscribe();
+  })).rejects.toThrow("changed identity");
+  expect(f.a.get(owner.id)?.state_json).toBe(retry.state_json);
+  await expect(acquisitionTurn(f.b,retry,async waits => {
+    waits.resumeGroup(original);
+    const wait = waits.group(replacement,{rankingId:2});
+    expect(wait.subscribe()).toEqual([clocks[1],undefined]);
+    f.tick(limits.leaseMs);
+    throw Error("interrupted read");
+  })).rejects.toThrow("interrupted read");
+  const recovered = f.a.claim(kind,limits)!;
+  expect(transferAttachment(recovered)).toEqual({rankingId:2});
+  await acquisitionTurn(f.a,recovered,async waits => {
+    waits.resumeGroup(replacement);
+    expect(waits.group(replacement,{rankingId:2}).subscribe()).toEqual([clocks[1],undefined]);
+  });
+});
+
 test("SQLite subscribes before reading and rechecks completion after a deferred start on another worker", async () => {
   using f = fixture();
   const ref = {clientId:"fixture",nativeId:"a".repeat(40)}, location = {rootId:"tv",relativePath:"pack"};
@@ -234,6 +279,7 @@ test("SQLite subscribes before reading and rechecks completion after a deferred 
     waitForTorrentCompletion({transferWait},"fixture",{
       ref,location,
       observe:async () => {
+        expect(f.b.signalTransfers("torrent:" + ref.nativeId)).toBe(1);
         const complete = ++reads === 2;
         return {ref,location,state:complete ? "seeding" : "checking",complete,bytesDone:complete ? 100 : 0,
           sizeBytes:100,downloadBytesPerSecond:0,observedAt:new Date(100).toISOString(),message:null};
@@ -244,7 +290,7 @@ test("SQLite subscribes before reading and rechecks completion after a deferred 
   expect(await run(f.a)).toEqual({parked:true});
   expect(reads).toBe(1);
   expect(starts).toBe(1);
-  expect(f.b.signalTransfers("torrent:" + ref.nativeId)).toBe(1);
+  expect(f.b.get("one")?.due_ms).toBe(100);
   expect(await run(f.b)).toMatchObject({parked:false,result:{complete:true}});
   expect(reads).toBe(2);
   expect(starts).toBe(1);

@@ -1,5 +1,6 @@
 import { queueBookSelection } from "../../src/media/book-selection";
 import { Database } from "bun:sqlite";
+import { AttemptStore, InventoryStore } from "@podible/lifecycle/store";
 import { journalDigest } from "@podible/lifecycle/registration";
 import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -59,6 +60,59 @@ test("first boot and offline conversion install identical application objects an
   using worker = openDatabase(f.file);
   expect(new BooksRepo(worker).getJob(job.id)).toEqual(job);
   expect(worker.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[revision]]);
+});
+
+test.each(["fresh","51"])("opaque transfer registrations survive restart: %s", prior => {
+  using f = fixture();
+  const id = "part:opaque", client = "fixture", native = "a".repeat(40);
+  {
+    using db = openDatabase(f.file);
+    if (prior === "51") {
+      db.exec(`DROP INDEX lifecycle_registration;
+        ALTER TABLE lifecycle_transfers DROP COLUMN registration_id;
+        ALTER TABLE lifecycle_transfers ADD COLUMN registration_id INTEGER CHECK(
+          (registration_id IS NULL AND location_json IS NULL AND offer_key IS NULL AND observation_json IS NULL)
+          OR (registration_id IS NOT NULL AND registration_id>0 AND id='torrent:'||registration_id
+            AND location_json IS NOT NULL AND offer_key IS NOT NULL));
+        CREATE UNIQUE INDEX lifecycle_registration ON lifecycle_transfers(registration_id);
+        UPDATE lifecycle_installation SET revision=51;`);
+    }
+    db.transaction(() => {
+      const store = new InventoryStore(db);
+      store.register({id,clientId:client,nativeId:native});
+      store.reserveRegistration(client,"b".repeat(40),"{}","old");
+      db.run("UPDATE lifecycle_transfers SET observation_json='[]' WHERE registration_id=1");
+      db.run("INSERT INTO tv_acquisition_pack_evidence VALUES (1,'{}')");
+      db.run("UPDATE lifecycle_transfer_sequence SET issued=8");
+    })();
+  }
+  {
+    using db = openDatabase(f.file);
+    expect(db.query("SELECT id,location_json,offer_key,observation_json FROM lifecycle_transfers WHERE registration_id=1")
+      .values()).toEqual([["torrent:1","{}","old","[]"]]);
+    expect(db.query("SELECT * FROM tv_acquisition_pack_evidence").values()).toEqual([[1,"{}"]]);
+    for (const table of ["tv_acquisition_pack_evidence","tv_acquisition_rejections"])
+      expect(db.query(`SELECT "table","to" FROM pragma_foreign_key_list(?) WHERE "from"='torrent_id'`)
+        .values(table)).toEqual([["lifecycle_transfers","registration_id"]]);
+    expect(() => db.run("DELETE FROM lifecycle_transfers WHERE registration_id=1")).toThrow(/FOREIGN KEY/);
+    db.transaction(() => {
+      const store = new InventoryStore(db);
+      expect(() => store.registerReservedTransfer("missing",client,native,"{}","offer")).toThrow();
+      expect(() => store.registerReservedTransfer(id,"wrong",native,"{}","offer")).toThrow();
+      expect(() => store.registerReservedTransfer(id,client,"wrong","{}","offer")).toThrow();
+      expect(store.registerReservedTransfer(id,client,native,"{}","offer")).toBe(9);
+      expect(() => store.registerReservedTransfer(id,client,native,"[]","offer")).toThrow();
+      expect(() => store.registerReservedTransfer(id,client,native,"{}","wrong")).toThrow();
+      for (const change of ["id=''","registration_id=0","registration_id=1","registration_id=NULL","location_json=NULL","offer_key=NULL"])
+        expect(() => db.run("UPDATE lifecycle_transfers SET "+change+" WHERE registration_id=9")).toThrow(/constraint/i);
+    })();
+  }
+  using reopened = openDatabase(f.file);
+  reopened.transaction(() => {
+    expect(new InventoryStore(reopened).registerReservedTransfer(id,client,native,"{}","offer")).toBe(9);
+  })();
+  expect(reopened.query("SELECT issued FROM lifecycle_transfer_sequence").values()).toEqual([[9]]);
+  expect(reopened.query("PRAGMA foreign_key_check").values()).toEqual([]);
 });
 
 test.each(["inline","delegate","pending"])("upgrade preserves ordered slots or refuses unsupported work: %s", scenario => {
@@ -333,6 +387,8 @@ test("a checkpointed format is not reserved by its waiting sibling across restar
   const run = repo.getJobExecution(search)!.run_id;
   const initial = repo.operations.claim("acquire",{id:run,concurrency:1,leaseMs:10000})!;
   repo.operations.checkpoint(initial,state,"select");
+  // Reproduce the already released reservation in a pre-split database.
+  repo.transaction(() => new AttemptStore(db).handoff("discovery:"+search,["audio:"+id]));
   repo.operations.advance(initial,() => ({to:"retry",reason:"fixture",limit:3,at:Date.now()}));
   using worker = openDatabase(f.file);
   const next = new BooksRepo(worker);
@@ -346,9 +402,10 @@ test("a checkpointed format is not reserved by its waiting sibling across restar
   expect(admitBookFormats(next,id,["ebook"]).jobId).toBe(search);
   const retry = next.operations.claim("acquire",{id:run,concurrency:1,leaseMs:10000})!;
   next.assertBookReservation(next.getJob(search)!);
-  next.operations.checkpoint(retry,{...state,ebook:"queued"},"select");
-  expect(next.bookReservations(id,["ebook"])).toEqual([]);
+  next.operations.checkpoint(retry,{...state,completed:true},"select");
+  expect(admitBookFormats(next,id,["ebook"]).jobId).toBe(search);
   next.markJobCancelled(search);
+  expect(next.bookReservations(id,["ebook"])).toEqual([]);
   expect(() => next.retryJob(search)).toThrow(/already owns/);
   expect(next.getJob(search)?.status).toBe("cancelled");
 });

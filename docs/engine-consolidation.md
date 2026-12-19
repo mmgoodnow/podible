@@ -72,6 +72,7 @@ Check the ledger against the diff and the independent review.
 
 | Before | Replacement | Deletion commit |
 | --- | --- | --- |
+| Delegated multipart assignments and recovery journal | One writer owns the ordered group. Upgrade refuses unsettled child work; completed grants remain readable, not executable. | `e2236c63` |
 | Separate book transfer job, sibling recovery and ranking handoff | One acquisition keeps ordered contributions and commits each ready part | `8f9e5b07`, `dc316117` |
 | Book-specific loop that supplied a different import program per part | One arrival contract. The engine inspects each ready inventory and rejects or parks the group. | `375bfd61` |
 | Test-only timer loops, direct movie and TV adapter execution and unscoped TV checkpoint | Durable observation, worker leases and request-scoped restart | `3c892afc` |
@@ -243,7 +244,7 @@ implementation, or that any particular build is running on Cyprus.
 
 ## Production evidence required after rollout
 
-The isolated revision 38 to 50 rehearsal compared both directions of
+The isolated revision 38 to 51 rehearsal compared both directions of
 job-to-asset history and active destination grants, verified test markers,
 started the candidate dispatcher and reopened the untouched backup on
 revision 38. This tested migration, not a new acquisition. No live rollout is implied by a rehearsal or local checks.

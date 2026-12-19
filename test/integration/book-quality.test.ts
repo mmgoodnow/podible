@@ -1705,9 +1705,9 @@ test("a stale explicit performance cannot start another search after an interrup
   } finally { search.mockRestore(); await f.close(); }
 });
 
-for (const scenario of [null, 0, 1, "multipart","multipart-only","imported-part","changed-preference","stalled","tampered","failed","exhausted","changed","blocked-backup"] as const) test(`book discovery queues one complete edition at a time (interrupt: ${scenario})`, async () => {
+for (const scenario of [null, 0, 1, "multipart","multipart-only","imported-part","changed-preference","stalled","tampered","conflicting-ranking","failed","exhausted","changed","blocked-backup"] as const) test(`book discovery queues one complete edition at a time (interrupt: ${scenario})`, async () => {
   const multipart = scenario === "multipart" || scenario === "multipart-only" || scenario === "changed-preference" || scenario === "imported-part";
-  const interrupt = multipart && scenario !== "imported-part" ? 1 : scenario === "tampered" ? 0 : typeof scenario === "number" ? scenario : null;
+  const interrupt = multipart && scenario !== "imported-part" ? 1 : scenario === "tampered" || scenario === "conflicting-ranking" ? 0 : typeof scenario === "number" ? scenario : null;
   const firstRejected = scenario === 1 || scenario === "failed";
   const f = await fixture("ebook", scenario === "exhausted" || scenario === "blocked-backup");
   try {
@@ -1758,6 +1758,19 @@ for (const scenario of [null, 0, 1, "multipart","multipart-only","imported-part"
       if (multipart) f.db.run("UPDATE books SET author='Corrected author' WHERE id=?", [f.book.id]);
       if (scenario === "changed-preference") {
         f.settings.agents.editionPreference = "New preference";
+      }
+      const run = f.repo.getJobExecution(job.id)!.run_id;
+      const saved = JSON.parse(ctx.repo.operations.get(run)!.state_json!).ebook;
+      expect(saved.approved.remainingChoices).toBeUndefined();
+      if (scenario === 0 || scenario === "conflicting-ranking") {
+        const legacy = scenario === 0 ? saved.rankingId : "a".repeat(64);
+        expect(f.db.run(`UPDATE operations SET state_json=json_set(state_json,
+          '$.ebook.approved.remainingChoices',?) WHERE id=?`,[legacy,run]).changes).toBe(1);
+        if (scenario === "conflicting-ranking") {
+          await expect(operationDispatcher(ctx)()).rejects.toThrow("Mismatched book selection checkpoint");
+          expect(client.adds).toHaveLength(0);
+          return;
+        }
       }
       if (scenario === "tampered") {
         expect(f.db.run(`UPDATE lifecycle_rankings SET plan_json=json_set(plan_json,

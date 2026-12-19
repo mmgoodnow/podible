@@ -390,21 +390,20 @@ async function promotionResume(run: TvRun, source: PackDownload, inspect: () => 
   const priorBytes = pending?.downloadId === downloadId ? pending.localBytes : undefined;
   const wait = run.ctx.transferWait;
   if (!wait) throw Error("Prefill requires a transfer subscription");
-  const subscribe = () => wait.begin(prefix + ":prefill",ref,source.location);
-  if (priorBytes === undefined) subscribe();
+  const observation = wait.location(priorBytes === undefined ? prefix + ":prefill" : prefix,ref,source.location);
+  observation.subscribe();
   const verified = await verifyPrefill({
     size, minimum:Math.ceil(size * seasonPackReuseRatio), priorBytes, allowed:promotionAllowed, observe:inspect,
     deadline:pending?.downloadId === downloadId ? pending.prefillDeadline : undefined,
     pin(prefillDeadline) {
       inspections.prefill(downloadId,{prefillDeadline});
-      subscribe();
+      observation.subscribe();
     },
     async verifyLocalPieces() {
       if (promotionScope()) await recheckDownload(services.client, control);
     },
     park(seen,delay) {
-      if (priorBytes !== undefined) subscribe();
-      return wait.park({progress:advanceDownloadProgress(seen),offline:false},delay);
+      return observation.park([{progress:advanceDownloadProgress(seen),offline:false}],delay);
     },
   });
   if (verified && priorBytes === undefined) inspections.prefill(downloadId,{localBytes:verified});

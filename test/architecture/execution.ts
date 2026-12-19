@@ -1,3 +1,4 @@
+import { admitBookFormats } from "../../src/library/service";
 // Opt in with bun test/architecture/execution.ts
 import { spyOn } from "bun:test";
 import assert from "node:assert/strict";
@@ -40,6 +41,7 @@ async function probe(kind: Kind, root: string) {
     tvServices: fixtureServices(root).services,
   });
   let requested: number | undefined;
+  const bookJobsToCheck = new Set<number>();
   if (kind === "item_lifecycle") {
     repo.identity.createSession(user.id, hashSessionToken("probe"), null, "browser");
     const fetch = createPodibleFetchHandler(repo, Date.now(), null, {itemServices:services});
@@ -52,7 +54,10 @@ async function probe(kind: Kind, root: string) {
     assert(requested, "No album job returned");
   } else if (kind === bookJobs.acquire) {
     const book = repo.catalog.createBook({title:"Probe",author:"Fixture"});
-    requested = repo.createJob({type:kind,bookId:book.id,payload:{bookId:book.id,media:["audio","ebook"]}}).id;
+    const request = admitBookFormats(repo,book.id,["audio","ebook"]);
+    requested = request.jobId;
+    for (const id of request.jobIds) bookJobsToCheck.add(id);
+    assert.equal(bookJobsToCheck.size,2,"Missing a requested book format");
   } else if (kind === formatJobs.movie.acquire) {
     const request = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy);
     requested = queueMovieAcquisition(repo, request.targetId, "initial").acquisition.job_id ?? undefined;
@@ -70,7 +75,8 @@ async function probe(kind: Kind, root: string) {
       ...adapter,
       plan(scope, waits) {
         assert.equal(route, kind);
-        assert.equal(scope.job.id, requested);
+        if (route === bookJobs.acquire) assert(bookJobsToCheck.delete(scope.job.id),"Unexpected book writer");
+        else assert.equal(scope.job.id, requested);
         const program = adapter.plan(scope, waits);
         // Each async generator function owns a distinct prototype, even when
         // the dispatcher wraps it in a different adapter on each invocation.
@@ -92,6 +98,7 @@ async function probe(kind: Kind, root: string) {
         await handlers[kind](claim);
       } catch (error) {
         if (error !== stop) throw error;
+        if (bookJobsToCheck.size) continue;
         break;
       }
       assert(kind === "item_lifecycle" && requested, "Program interception missed");
@@ -102,6 +109,7 @@ async function probe(kind: Kind, root: string) {
       assert(requested && repo.getJobStatus(requested) === "succeeded", "Album did not finish");
       assert.deepEqual([...published.values()].flat().map(row => row.itemId).sort(), itemIds);
     }
+    assert.equal(bookJobsToCheck.size,0,"Unobserved book writer");
     assert.equal(programs.size, 1, "Expected one observed workflow");
     return {program:[...programs][0]!, calls};
   } finally {

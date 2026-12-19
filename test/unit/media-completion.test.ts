@@ -47,19 +47,24 @@ test("losing the lease while sealing prevents the inspection handoff", async () 
     getSettings: defaultSettings,
     transferWait: {
       recovery() { throw new Error("Unexpected recovery"); },
-      begin: () => undefined,
-      park() { throw new Error("Completed download should not park"); },
+      location: () => ({
+        subscribe() { events.push("subscribed"); return [undefined]; },
+        park() { throw new Error("Completed download should not park"); },
+      }),
     },
     assertOperationActive() { if (!active) throw new Error("Lost lease"); },
   }, "fixture", {
     ref: base.ref, location: base.location, assertCurrent() {},
-    observe: async () => ({...base, state:"seeding", complete:true, bytesDone:100, errorKind:undefined}),
+    async observe() {
+      events.push("read");
+      return {...base, state:"seeding", complete:true, bytesDone:100, errorKind:undefined};
+    },
     record() { events.push("observed"); },
     async seal() { events.push("sealed"); active = false; },
     inspection() { events.push("inspection"); },
     stalled() { events.push("stalled"); },
   })).rejects.toThrow("Lost lease");
-  expect(events).toEqual(["observed","sealed"]);
+  expect(events).toEqual(["subscribed","read","observed","sealed"]);
 });
 
 async function observeTurns(ctx: Parameters<typeof waitForTorrentCompletion>[0],

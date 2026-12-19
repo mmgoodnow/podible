@@ -7,10 +7,10 @@ import { registrationReference, releaseOfferFromResult } from "../media/offers";
 import type { BookProgress } from "./book-operation";
 import { assertWorkerActive, type WorkerContext } from "./context";
 
-type Selection = Exclude<ReturnType<BookProgress["read"]>, undefined | "queued">;
+type Selection = NonNullable<ReturnType<BookProgress["read"]>>;
 
-function journal(progress:BookProgress, media:MediaType, plan = progress.read(media)) {
-  if (!plan || plan === "queued" || !plan.approved) throw new Error("Missing approved book selection");
+function journal(progress:BookProgress, plan = progress.read()) {
+  if (!plan || !plan.approved) throw new Error("Missing approved book selection");
   const {adding,approved,...review} = plan;
   const parts = partRegistration(adding,approved.submitted);
   return {
@@ -18,17 +18,17 @@ function journal(progress:BookProgress, media:MediaType, plan = progress.read(me
     bind(part:number, id:number|null, admission?:{baseline:string; eligible:boolean}) {
       const next = parts.settle(part,id,admission);
       if (!next) return;
-      progress.save(media,{...review,approved:{...approved,submitted:next.submitted}},adding);
+      progress.save({...review,approved:{...approved,submitted:next.submitted}},adding);
       if (next.stopped) return {position:approved.position, infoHash:adding!.cache.infoHash};
     },
   };
 }
 
-export function bookRegistration({repo}: WorkerContext, previousJobId: number, progress: BookProgress, media: MediaType,
+export function bookRegistration({repo}: WorkerContext, writerId: number, progress: BookProgress,
   baseline: string): BookRegistration {
-  const current = () => journal(progress,media);
+  const current = () => journal(progress);
   return {
-    previousJobId,
+    writerId,
     restore(part, offer) {
       const pin = current().restore(part,offer.key);
       if (!pin) return;
@@ -47,7 +47,7 @@ export function bookRegistration({repo}: WorkerContext, previousJobId: number, p
       repo.transaction(() => {
         const cache = registrationReference(repo, offer, bytes, binding.info_hash);
         if (!cache) throw new Error("Cannot pin book registration metadata");
-        progress.save(media,{...plan,adding:{...pin,cache,admissionFormat:media}});
+        progress.save({...plan,adding:{...pin,cache,admissionFormat:progress.media}});
       });
     },
     bound(part, releaseId) { current().bind(part,releaseId); },
@@ -97,9 +97,9 @@ export function pendingBookRegistration(ctx:WorkerContext, bookId:number, media:
 
 export async function reconcileBookRegistration(ctx: WorkerContext, progress: BookProgress, bookId: number,
   media: MediaType, baseline: string, allowed: () => boolean, reason:Reason) {
-  const plan = progress.read(media);
-  if (!plan || plan === "queued" || !plan.adding) return;
-  const {bind} = journal(progress,media,plan);
+  const plan = progress.read();
+  if (!plan || !plan.adding) return;
+  const {bind} = journal(progress,plan);
   let stopped: ReturnType<typeof bind>;
   const check = pendingBookRegistration(ctx,bookId,media,plan,reason,(release,eligible) => {
     stopped = bind(plan.adding!.part,release,{baseline,eligible:release !== null && allowed() && eligible});

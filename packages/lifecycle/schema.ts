@@ -116,15 +116,16 @@ function installAttempts(db: Database) {
   `);
 }
 
-const registrationColumns = [
-  "location_json TEXT", "offer_key TEXT", "observation_json TEXT",
-  `registration_id INTEGER CHECK(
+export const registrationColumn = `registration_id INTEGER CHECK(
     (registration_id IS NULL AND location_json IS NULL AND offer_key IS NULL AND observation_json IS NULL)
-    OR (registration_id IS NOT NULL AND registration_id>0 AND id='torrent:'||registration_id
-      AND location_json IS NOT NULL AND offer_key IS NOT NULL))`,
+    OR (registration_id IS NOT NULL AND registration_id>0 AND id<>''
+      AND location_json IS NOT NULL AND offer_key IS NOT NULL))`;
+const registrationColumns = [
+  "location_json TEXT", "offer_key TEXT", "observation_json TEXT", registrationColumn,
 ];
+export const registrationIndex = "CREATE UNIQUE INDEX lifecycle_registration ON lifecycle_transfers(registration_id)";
 const registrationSchema = `
-    CREATE UNIQUE INDEX lifecycle_registration ON lifecycle_transfers(registration_id);
+    ${registrationIndex};
     CREATE INDEX torrent_by_offer ON lifecycle_transfers(offer_key);
     CREATE TABLE lifecycle_transfer_sequence(issued INTEGER NOT NULL CHECK(issued>=0)) STRICT;
     CREATE UNIQUE INDEX lifecycle_single_sequence ON lifecycle_transfer_sequence((1));

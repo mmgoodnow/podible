@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
-import { installRegistrations, transferCustodySchema } from "./schema";
+import { registrationColumn, registrationIndex, installRegistrations, transferCustodySchema } from "./schema";
 import { reservationManifest } from "./attempts";
 import { RegistrationJournal } from "./registration";
 import { contributionOffer } from "./contributions";
@@ -208,13 +208,51 @@ export class InventoryStore {
       coalesce((SELECT max(registration_id) FROM lifecycle_transfers),0))`);
   }
 
-  reserveRegistration(clientId: string, nativeId: string, location: string, offer: string) {
+  private nextRegistration() {
     const row = this.db.query<{issued:number},[]>(
       "UPDATE lifecycle_transfer_sequence SET issued=issued+1 RETURNING issued").get();
     if (!row) throw new Error("Missing transfer sequence");
-    const id = "torrent:" + row.issued;
+    return row.issued;
+  }
+
+  static migrateOpaqueRegistrations(db: Database) {
+    if (!db.inTransaction) throw new Error("Registration migration requires a transaction");
+    // Replace only the column that owns the CHECK. Keep referenced transfer rows in place.
+    db.exec(`CREATE TEMP TABLE saved_registrations AS
+        SELECT id,registration_id,location_json,offer_key,observation_json
+        FROM lifecycle_transfers WHERE registration_id IS NOT NULL;
+      DROP INDEX lifecycle_registration;
+      ALTER TABLE lifecycle_transfers DROP COLUMN registration_id;
+      UPDATE lifecycle_transfers SET location_json=NULL,offer_key=NULL,observation_json=NULL
+        WHERE id IN (SELECT id FROM saved_registrations);
+      ALTER TABLE lifecycle_transfers ADD COLUMN ${registrationColumn};
+      ${registrationIndex};
+      UPDATE lifecycle_transfers AS t SET registration_id=s.registration_id,location_json=s.location_json,
+        offer_key=s.offer_key,observation_json=s.observation_json FROM saved_registrations s WHERE s.id=t.id;
+      DROP TABLE temp.saved_registrations;`);
+  }
+
+  registerReservedTransfer(id: string, client: string, native: string, location: string, offer: string): number {
+    return this.db.transaction(() => {
+      const row = this.db.query<{registration_id:number|null},[string,string,string,string,string]>(`
+        SELECT registration_id FROM lifecycle_transfers WHERE id=? AND id<>'' AND client_id=? AND native_id=?
+          AND (registration_id IS NULL OR (location_json=? AND offer_key=?))`).get(id,client,native,location,offer);
+      if (!row) throw new Error("Transfer registration conflict");
+      if (row.registration_id !== null) return row.registration_id;
+      this.writable(id);
+      const registration = this.nextRegistration();
+      if (!this.db.run(`UPDATE lifecycle_transfers SET registration_id=?,location_json=?,offer_key=?
+        WHERE id=? AND registration_id IS NULL`,[registration,location,offer,id]).changes)
+        throw new Error("Transfer registration conflict");
+      return registration;
+    })();
+  }
+
+  reserveRegistration(clientId: string, nativeId: string, location: string, offer: string) {
+    const registration = this.nextRegistration();
+    const id = "torrent:" + registration;
     if (!this.db.run(`INSERT INTO lifecycle_transfers(id,client_id,native_id,consumer_manifest,registration_id,location_json,offer_key)
-      VALUES(?,?,?,'[]',?,?,?) ON CONFLICT DO NOTHING`,[id,clientId,nativeId,row.issued,location,offer]).changes)
+      VALUES(?,?,?,'[]',?,?,?) ON CONFLICT DO NOTHING`,[id,clientId,nativeId,registration,location,offer]).changes)
       throw new Error("Transfer identity conflict");
     return id;
   }

@@ -2,7 +2,7 @@ import { pauseIfUnneeded, resumeDownload, type DownloadClaim } from "../media/tr
 import { readCanonicalDownload, sealCanonicalDownload } from "../media/canonical-download";
 import { inspectIfPresent, type TorrentClient } from "../media/torrent-client";
 import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "../media/torrent-client";
-import { observeTransfers, type DownloadProgress, type SavedProgress, type Replacement } from "@podible/engine/observation";
+import { observeTransfers, type DownloadProgress, type Replacement } from "@podible/engine/observation";
 import { assertDownloadIdentity } from "../media/download-lifecycle";
 import { assertWorkerActive, type WorkerContext } from "./context";
 import { assertVideoStorage } from "../media/video-storage";
@@ -65,16 +65,6 @@ export async function recoverPublishedView<Roots extends {contentRoot:string;vie
   }));
 }
 
-export type TransferWait = {
-  recovery(name:string, ref:TorrentRef, location:DownloadLocation): {
-    state: number | "confirmed" | undefined;
-    save(state:number | "confirmed"):void;
-    park(delay:number):never;
-  };
-  begin(name: string, ref: TorrentRef, location: DownloadLocation): SavedProgress | undefined;
-  park(saved: SavedProgress, delay: number): never;
-};
-
 type DownloadWatch = {
   ref: TorrentRef;
   location: DownloadLocation;
@@ -98,10 +88,7 @@ export async function waitForTorrentCompletion(ctx: Partial<Pick<WorkerContext,
   const next = await observeTransfers({
     ...watch, parts:[watch],
     assertActive:() => assertWorkerActive(ctx), online:ctx.downloadNetworkAvailable,
-    wait:{
-      subscribe:() => [transferWait.begin(name,watch.ref,watch.location)],
-      park:(saved,delay) => transferWait.park(saved[0]!,delay),
-    },
+    wait:transferWait.location(name,watch.ref,watch.location),
     read:async () => [await watch.observe()],
     validate:(part,seen) => assertDownloadIdentity(seen,part.ref,part.location),
     record:watch.onObservation,

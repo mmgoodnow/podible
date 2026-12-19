@@ -178,7 +178,7 @@ test("retracting a seed cannot remove a finished reuse obligation", () => {
   store.begin({id:"mirror",reason:"reuse",itemIds:["movie:1"]});
   store.attach({acquisitionId:"mirror",release:{id:"mirror",provider:"test",externalId:"copy"},
     transfer:{id:"torrent:3",clientId:"c",nativeId:"cc"}});
-  store.reuse("mirror","torrent:3",["managed:film"],4);
+  store.reuse("mirror","torrent:3",["managed:film"],4,"acquisition:mirror");
   const record = db.query("SELECT operation_id,seeded_at,registration_no FROM lifecycle_seed_files WHERE acquisition_id='mirror'").get();
   expect(record).toEqual({operation_id:"acquisition:mirror",seeded_at:expect.any(String),registration_no:4});
   expect(() => db.transaction(() => new InventoryStore(db).recordSeed("torrent:3",4,"acquisition:mirror",null,
