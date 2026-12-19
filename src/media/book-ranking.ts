@@ -1,7 +1,9 @@
 import { z } from "zod";
 import { bookQualityAssessmentSchema } from "@podible/books/quality";
 import { registrationCacheRef } from "../db/registration-cache";
-import { rankings, rankingId } from "./ranking";
+import { fingerprint, rankings, rankingId } from "./ranking";
+import { releaseOfferFromResult } from "./release-offer";
+import type { TorznabResult } from "./indexer-gateway";
 
 const part = z.object({
   mediaType: z.enum(["audio","ebook"]), title: z.string(), provider: z.string(),
@@ -25,9 +27,19 @@ const decision = reviewedBooks.shape.decision;
 const entry = z.strictObject({
   selection:decision.shape.selections.element, ids:z.number().int().positive().array().nullable(),
 });
+// A rejected edition is not a veto of a part shared with a different edition.
+export function editionIdentity(parts: TorznabResult[]) {
+  const offers = parts.map(releaseOfferFromResult);
+  if (offers.length === 1) return {offers,key:offers[0]!.key,hash:offers[0]!.infoHash ?? undefined};
+  return {offers,key:"group:"+fingerprint(offers.map(o => o.infoHash?.toLowerCase() ?? o.key))};
+}
+
 export const bookRankings = rankings(entry,z.strictObject({
   review:decision.omit({selections:true}), backup:z.boolean(),
-}));
+}),({selection,ids}) => {
+  if (ids && ids.length !== selection.parts.length) throw new Error("Mismatched book ranking");
+  return [editionIdentity(selection.parts)];
+});
 
 export const offer = reviewedBooks.extend({
   ranking: z.strictObject({

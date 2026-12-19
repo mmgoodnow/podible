@@ -4,10 +4,46 @@ import { RejectedRelease } from "@podible/engine/acquisition";
 import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { probeReplacement, rankOffers, sourceMember, sourcePolicy } from "../../src/worker/selection";
+import { discoverReleases } from "../../src/worker/provider-step";
 
 const stalled = {key:"original",infoHash:"abc",url:"https://fixture.test/current"};
 const backup = {key:"backup",infoHash:"def",url:"https://fixture.test/next"};
 const alias = {...backup,key:"alias",infoHash:"ABC"};
+
+test("a partial replacement page returns its cooldown without suspending the attached download",async () => {
+  const found = await probeReplacement({
+    allowed:true,position:0,current:[sourceMember(stalled)],remaining:[],
+    members:(row:typeof backup) => [sourceMember(row)],eligible:() => false,
+    async search() {
+      const {selections:choices,retryInMs} = await discoverReleases({
+        deferProvider:() => { throw Error("must not suspend"); },
+      },{
+        probe:true,
+        search:async () => ({offers:[backup]}),
+        async review({offers},complete) {
+          expect(complete).toBe(false);
+          return {selections:offers,deferred:[{provider:"other",retryAt:new Date(0).toISOString()}]};
+        },
+      });
+      return {choices,retryInMs,retain:() => { throw Error("must not retain"); }};
+    },
+  });
+  expect(found).toEqual({retryInMs:1000});
+});
+
+test("a new page retains its own screened choices, never the old page's evidence",async () => {
+  const saved:string[] = [];
+  expect(await probeReplacement({
+    allowed:true,position:1,current:[sourceMember(stalled)],remaining:[alias],
+    members:row => [sourceMember(row)],eligible:() => true,
+    retain:() => { throw Error("wrong page"); },
+    async search(_,first) {
+      expect(first).toBe(2);
+      return {choices:[alias,backup],retain:rows => saved.push(...rows.map(row => row.key))};
+    },
+  })).toBe(true);
+  expect(saved).toEqual(["backup"]);
+});
 
 test("a missing registration widens only the affected, substitutable feed search", () => {
   const offer = new RejectedRelease("missing-transfer",stalled.key,stalled.infoHash);

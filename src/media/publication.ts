@@ -1,6 +1,6 @@
 import { isVideoExtension } from "@podible/video/containers";
 import { reconcileLibraryView, type PublishedViewEntry } from "./library-view";
-import { activateVerified, PublicationDemandChanged, exactCoverage, reconcileBatch, type Publication, type PublicationBatch, type PublicationBinding } from "@podible/engine/activation";
+import { activateVerified, publicationFiles, PublicationDemandChanged, exactCoverage, reconcileBatch, type Publication, type PublicationBatch, type PublicationBinding } from "@podible/engine/activation";
 import { IncompletePublication } from "@podible/lifecycle/store";
 import type { SyncTransactionCallback } from "../db-transaction";
 import path from "node:path";
@@ -36,9 +36,9 @@ export async function recoverPublications<T>(pending: readonly T[], recover: (ro
   if (held.length) throw new AggregateError(held, "Incomplete staged publications: " + held.map(e => e.scope).join(", "));
 }
 
-type Stage = () => number | { selected: readonly string[] };
+type Stage = () => number | { selected: readonly string[] } | false;
 export type PublicationRecovery = {
-  stage(action: Stage): ReturnType<Stage> | false;
+  stage(action: Stage): ReturnType<Stage>;
   finish(): boolean;
 };
 
@@ -55,6 +55,7 @@ export type PublicationRequest = {
   targetId:number; versionId:number; roots:ViewRoots;
   batch?:PublicationBatch; recovery?:PublicationRecovery;
   assertActive?():void; scan?:boolean; pendingIsExpected?:boolean; onReconcile?(ms:number):void;
+  onWithdrawn?():void;
 };
 
 export function contentFile(root:string, file:string) {
@@ -65,6 +66,35 @@ export function contentFile(root:string, file:string) {
   return {extension,contentPath};
 }
 
+// Derive the catalog request and the ordered per-item proof from the same
+// links. A multipart movie and a combined episode file differ only in which
+// items each path proves. Shared file IDs must agree on path and size.
+export function plexEvidence<Link extends {relativePath:string}, Projected>(
+  {roots,versionId}:PublicationRequest,
+  files:readonly {id:string|number; relativePath:string; sizeBytes:number}[],
+  links:readonly Link[],
+  project:(link:Link,serverPath:string) => {value:Projected; items:PublicationBinding[]},
+) {
+  if (!files.length || files.length !== links.length) throw Error("Incomplete Plex publication files");
+  const members = new Map<string,{paths:string[][]; files:{id:string|number;path:string;size:number}[]}>();
+  const projection = links.map((link,index) => {
+    const file = files[index]!;
+    const serverPath = path.posix.join(roots.serverViewRoot,link.relativePath);
+    const {value,items} = project(link,serverPath);
+    if (!items.length) throw Error("Missing Plex publication item");
+    for (const {itemId,identity} of items) {
+      const member = members.get(itemId) ?? {paths:[],files:[]};
+      member.paths.push([identity,serverPath]);
+      member.files.push({id:file.id,path:file.relativePath,size:file.sizeBytes});
+      members.set(itemId,member);
+    }
+    return value;
+  });
+  const {bindings} = publicationFiles([...members].map(([itemId,{paths,files}]) =>
+    ({itemId,identity:JSON.stringify([versionId,paths]),files})));
+  return {bindings,paths:links.map(link=>link.relativePath),projection};
+}
+
 export function reconcileView(roots:ViewRoots, entries:()=>PublishedViewEntry[], assertActive:()=>void = () => {}) {
   return withPublicationLock(roots.viewRoot, () => {
     assertActive();
@@ -72,8 +102,17 @@ export function reconcileView(roots:ViewRoots, entries:()=>PublishedViewEntry[],
   });
 }
 
-// Read live bindings on every fence check, but submit, scan and verify the
-// same evidence. Re-reading a projection must never replace an in-flight proof.
+// Publisher adapters share one immutable snapshot. A scan must not rewrite
+// the paths or episode identities subsequently presented for verification.
+function pinEvidence<T>(value:T):T {
+  if (value && typeof value === "object" && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const child of Object.values(value)) pinEvidence(child);
+  }
+  return value;
+}
+
+// Read live bindings on every fence check, not new submission evidence.
 export function publishProjection<E,T,R>(input: Pick<Publication<T>,
   "batch" | "staged" | "assertActive" | "confirm" | "subscribe" | "pending" | "promote"> & {
   transaction(commit:()=>T):R;
@@ -97,7 +136,7 @@ export function publishProjection<E,T,R>(input: Pick<Publication<T>,
     demand:current && {current},
     bindings() {
       const projection = input.evidence();
-      proof ??= projection;
+      proof ??= {value:pinEvidence(structuredClone(projection.value))};
       return projection.bindings;
     },
     eligible:input.eligible && (() => input.eligible!(evidence())),
@@ -158,6 +197,9 @@ export function publishToPlex<E>(input:PublicationRequest & {
     active();
     const prior = pending();
     if (members && (guard || wanted)) {
+      // Another worker may have staged a different version while this one
+      // waited for the view lock. Never replace or roll back its projection.
+      if (batch && prior && prior.version_id !== versionId) return false;
       const selected = members.selected();
       const promoted = guard ? members.revision() === guard.expectedRevision+1 &&
         members.complete().every(id => selected.includes(id)) : !prior;
@@ -256,6 +298,16 @@ export function publishToPlex<E>(input:PublicationRequest & {
         recheckUnchangedPaths = undefined;
         await reconcile();
         await members.rescan();
+      }
+      if (batch && wanted && error instanceof PublicationDemandChanged) {
+        // Keep the lock through settlement. A narrower nonempty projection
+        // still needs a fresh scan; only a full withdrawal can close the batch.
+        transaction(() => {
+          if (wanted()?.length !== 0) throw error;
+          reconcileBatch(batch,{withdrawn:true});
+        });
+        input.onWithdrawn?.();
+        return true;
       }
       throw error;
     }

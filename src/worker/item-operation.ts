@@ -1,11 +1,10 @@
-import { inspectCanonicalDownload } from "../media/canonical-download";
 import type { SealedSource, Watch, WatchedMember } from "../media/download-observation";
 import { assertSeedMembers, verifySeedLayout } from "../media/cross-seed-monitor";
 import { captureReuseFile, captureReuseRoot } from "../media/reuse-layout";
 import { queueSelectedSeed } from "../media/seed-queue";
 import { prepared, resumePublication, ReconciledRejection, RejectedRelease } from "@podible/engine/acquisition";
 import { assertReadable, downloadComplete } from "@podible/engine/observation";
-import { downloadDirectory, type DownloadStep } from "../media/transfer-manager";
+import { inspectPinnedDownload, downloadDirectory, type DownloadStep } from "../media/transfer-manager";
 import { beginRetirementPass } from "@podible/engine/retirement";
 import { candidateRejection, fileClaims } from "@podible/engine/rules";
 import { verifyOriginalMembers, inspectRegisteredMembers } from "./member-import";
@@ -34,30 +33,26 @@ class BlockedRegistration extends ReconciledRejection {
 
 type CompletedChoice = {choice:ReleaseChoice; sources:SealedSource[]};
 
-async function pendingDownload(repo:Turn["ctx"]["repo"], services:ItemServices, acquisitionId:string, part:Selection) {
+function allocatedDownload(repo:Turn["ctx"]["repo"], services:ItemServices, operationId:string, part:Selection) {
   const {transfer,release} = part;
-  const location = downloadLocation(transfer);
-  const root = downloadDirectory({...services.storage,rootId:location.rootId},location);
   const {clientId,nativeId} = transfer;
-  const cache = repo.registrationCache;
-  const pinned = cache.registration(release.provider,nativeId);
-  const metadata = pinned && cache.pinned(pinned,release.provider).metadata;
-  const row = await inspectIfPresent(services.client,{clientId,nativeId},metadata?.files);
-  if (!row) return null;
-  observedRegistration(row,transfer);
-  assertReadable(row);
-  if (!metadata) throw Error("Missing registration metadata");
-  const plan = await inspectCanonicalDownload({contentRoot:services.storage.contentRoot,sourceRoot:root,clientId,metadata});
-  if (!plan || row.sizeBytes !== plan.files.reduce((n,file)=>n+file.size,0)) throw Error("Unverified transfer ownership");
-  if (!!row.seedOnly !== plan.sealed || (row.seedOnly && !downloadComplete(row))) throw Error("Transfer mode changed");
-  const existing = repo.reuseTorrent(transfer);
-  if (existing && (existing.transfer_id !== transfer.id || existing.offer_key !== release.id ||
-      existing.ownership_tag !== null || existing.backend !== null || existing.location_json !== JSON.stringify(location)))
-    throw Error("Unverified transfer ownership");
-  if (!existing && !repo.registrations.state({clientId,infoHash:nativeId}).users.some(user =>
-      !user.removing && (user.operationId === acquisitionId || repo.itemJobs.withdrawnDownload(user.operationId,part))))
-    throw Error("Missing original download admission");
-  return row.ref;
+  if (services.client.id !== clientId) throw Error("Registration client changed");
+  const location = downloadLocation(transfer);
+  return {
+    client:services.client, metadata:{infoHash:nativeId}, pinned:location,
+    layout:{...services.storage,rootId:location.rootId,owner:operationId},
+    records:{torrent:(clientId:string,nativeId:string) => repo.reuseTorrent({clientId,nativeId}),
+      bindDownload:() => repo.itemJobs.registerDownload(part,location)},
+    allocation:{operationId,transferId:transfer.id,offerKey:release.id,
+      metadata() {
+        const cache = repo.registrationCache;
+        const pinned = cache.registration(release.provider,nativeId);
+        return pinned && cache.pinned(pinned,release.provider).metadata;
+      },
+      admitted:() => repo.registrations.state({clientId,infoHash:nativeId}).users.some(user =>
+        !user.removing && (user.operationId === operationId || repo.itemJobs.withdrawnDownload(user.operationId,part))),
+    },
+  };
 }
 
 async function retire(ctx:Turn["ctx"], jobs: ItemJobs, command: ItemCommand, services: ItemServices, active: () => void): Promise<Transition> {
@@ -146,7 +141,10 @@ export const itemAcquisition: AcquisitionAdapter = {
         return transfer.id;
       },
       async observe() {
-        if (command.action !== "reuse") return pendingDownload(ctx.repo,services,command.id,selection);
+        if (command.action !== "reuse") {
+          const pin = allocatedDownload(ctx.repo,services,command.id,selection);
+          return inspectPinnedDownload({...pin,assertActive:active},pin.pinned,pin.metadata);
+        }
         const {command:{operationId}} = selectedSeed(ctx.repo,job.id,command.id,selection);
         const seeds = ctx.repo.crossSeed;
         const saved = seeds.pendingAdd(operationId) ?? seeds.optimisticRegistration(operationId);
@@ -318,9 +316,8 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
             receipt:part => ({writer:ordered.writer,release:part.release.id,transfer:part.transfer.id}),
           },
           prepare(part,index):DownloadStep<BlockedRegistration|null> {
-            const {clientId,nativeId} = part.transfer;
-            if (services.client.id !== clientId) throw Error("Registration client changed");
-            const location = downloadLocation(part.transfer);
+            const {nativeId} = part.transfer;
+            const pin = allocatedDownload(repo,services,acquisitionId,part);
             let failure: RejectedRelease | undefined;
             return {
               registered:() => null,
@@ -330,14 +327,8 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
                 return new BlockedRegistration(parts[start]!,proof,failure,proof === "bound" ? index : index-1);
               },
               download:{
-                client:services.client,acquisitionId:job.id,offerKey:part.release.id,metadata:{infoHash:nativeId},
-                pinned:location,
-                records:{
-                  torrent:(clientId,nativeId) => repo.reuseTorrent({clientId,nativeId}),
-                  bindDownload:() => jobs.registerDownload(part,location),
-                },
-                intent:{location,canonicalDownload:services.client.capabilities.canonicalDownloads},
-                layout:{...services.storage,rootId:location.rootId,owner:acquisitionId},
+                ...pin,acquisitionId:job.id,offerKey:part.release.id,
+                intent:{location:pin.pinned,canonicalDownload:services.client.capabilities.canonicalDownloads},
                 assertActive() { assertActive(); checkCurrent(); },
                 recordPick() {
                   jobs.confirmPart(acquisitionId,part,index,ordered);
@@ -348,9 +339,6 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
                 },
                 blocked() { failure = blocked(choice); return !!failure; },
                 descriptor:async () => (await descriptor(part)).bytes,
-                allocation:{operationId:acquisitionId,transferId:part.transfer.id,
-                  observe:() => pendingDownload(repo,services,acquisitionId,part),
-                },
               },
             };
           },

@@ -63,7 +63,9 @@ export async function replacementAvailable<T,I=never>(input:{
   remaining:readonly T[];
   members(choice:T):readonly Member[];
   eligible(choice:T):boolean;
-  search?(distinct:(part:Member)=>boolean):Promise<{choices:T[];retryInMs?:number}>;
+  search?(distinct:(part:Member)=>boolean, first:number):Promise<{
+    choices:T[]; retryInMs?:number; retain?(choices:T[]):void;
+  }>;
   coverage?:{
     missing:readonly I[];
     covers(choice:T,item:I):Promise<boolean>;
@@ -81,10 +83,12 @@ export async function replacementAvailable<T,I=never>(input:{
     return parts.length > 0 && parts.every(distinct) && input.eligible(choice);
   };
   let choices = input.remaining.filter(usable);
+  let retain = input.retain;
   let retry:Delay|false = false;
   if (!choices.length && input.search) {
-    const result = await input.search(distinct);
+    const result = await input.search(distinct,position+1);
     choices = result.choices.filter(usable);
+    retain = result.retain ?? retain;
     if (result.retryInMs !== undefined) retry = {retryInMs:result.retryInMs};
     if (!choices.length && retry) return retry;
   }
@@ -95,7 +99,7 @@ export async function replacementAvailable<T,I=never>(input:{
       for (const item of coverage.missing) if (!await coverage.covers(choice,item)) missing.push(item);
       if (!missing.length) {
         if (!usable(choice)) return false;
-        input.retain?.([choice,...choices.filter(other => other !== choice && usable(other))]);
+        retain?.([choice,...choices.filter(other => other !== choice && usable(other))]);
         return true;
       }
       gaps ??= missing;
@@ -107,14 +111,12 @@ export async function replacementAvailable<T,I=never>(input:{
       const found = await coverage.separately(item,distinct);
       if (found !== true) return found || retry;
     }
-    if (choices.length) {
-      if (!usable(choices[0]!)) return false;
-      input.retain?.(choices);
-    }
-    return true;
+    if (!choices.length) return true;
+    if (!usable(choices[0]!)) return false;
+    choices = choices.filter(usable);
   }
   if (!choices.length) return false;
-  input.retain?.(choices);
+  retain?.(choices);
   return true;
 }
 

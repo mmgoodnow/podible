@@ -1,8 +1,7 @@
 import { movieLink } from "@podible/movies/plex";
-import path from "node:path";
 import type { MovieRepo } from "./repo";
 import type { Movie } from "./types";
-import { contentFile, publishToPlex, reconcileView, type PublicationRequest, type ViewRoots } from "../media/publication";
+import { contentFile, plexEvidence, publishToPlex, reconcileView, type PublicationRequest, type ViewRoots } from "../media/publication";
 import type { PublishedViewEntry } from "../media/library-view";
 
 type MovieView = Pick<MovieRepo, "targets" | "publications" | "target" | "movie" | "version">;
@@ -64,10 +63,10 @@ export function publishMovieVersion(input:PublicationRequest & {
     entries:()=>movieViewEntries(repo,roots),
     evidence() {
       const {movie,entries,files} = movieProjection(repo, roots, targetId, versionId);
-      if (!entries.length) throw new Error("Missing movie publication files");
-      const paths = entries.map(entry => path.posix.join(roots.serverViewRoot, entry.relativePath));
-      const identity = JSON.stringify([versionId,movie.tmdbId,paths,files.map(f => [f.id,f.relativePath,f.sizeBytes])]);
-      return { paths:entries.map(entry=>entry.relativePath),value:{movie,paths}, bindings:[{itemId:"movie:"+targetId,identity}] };
+      const {projection,...proof} = plexEvidence(input,files,entries,(_,serverPath) => ({
+        value:serverPath,items:[{itemId:"movie:"+targetId,identity:String(movie.tmdbId)}],
+      }));
+      return {...proof,value:{movie,paths:projection}};
     },
     requestScan:({paths})=>library.scan(paths),
     verify:({movie,paths})=>library.verify(movie,paths),

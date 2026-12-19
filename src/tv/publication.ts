@@ -1,6 +1,6 @@
 import { tvLink, tvdbAiredNumber } from "@podible/tv/plex";
 import path from "node:path";
-import { contentFile, publishToPlex, reconcileView, type PublicationGuard, type PublicationRequest, type ViewRoots } from "../media/publication";
+import { contentFile, plexEvidence, publishToPlex, reconcileView, type PublicationGuard, type PublicationRequest, type ViewRoots } from "../media/publication";
 import type { LibraryViewEntry, PublishedViewEntry } from "../media/library-view";
 import type { TvRepo } from "./repo";
 import type { TvEntry, TvEpisode, TvVersion } from "./types";
@@ -85,22 +85,14 @@ export function publishTvVersion(input:PublicationRequest & {
       const entry = repo.entry(repo.target(targetId)!.entry_id)!;
       const version = repo.stagedVersion(versionId);
       const files = versionEntries(entry,roots,targetId,version);
-      const paths = new Map<number,unknown[][]>();
-      const projection = files.map((file,index) => {
-        const serverPath = path.posix.join(roots.serverViewRoot,file.relativePath);
-        const source = version.files[index]!;
-        for (const episode of file.episodes) {
-          const entries = paths.get(episode.id) ?? [];
-          entries.push([episode.key,episode.refs.find(ref => ref.provider === "tvdb")?.id,
-            tvdbAiredNumber(episode),serverPath,source.id,source.relativePath,source.sizeBytes]);
-          paths.set(episode.id,entries);
-        }
-        return {serverPath,episodes:file.episodes};
-      });
-      const bindings = [...paths].map(([id,parts]) => ({
-        itemId: `tv:${targetId}:${id}`, identity: JSON.stringify([versionId,entry.tvdbId,parts]),
+      const {projection,...proof} = plexEvidence(input,version.files,files,({episodes},serverPath) => ({
+        value:{serverPath,episodes},
+        items:episodes.map(episode => ({
+          itemId:`tv:${targetId}:${episode.id}`,
+          identity:JSON.stringify([entry.tvdbId,episode.key,episode.refs.find(ref=>ref.provider==="tvdb")?.id,tvdbAiredNumber(episode)]),
+        })),
       }));
-      return {paths:files.map(file=>file.relativePath),value:{entry,files:projection},bindings};
+      return {...proof,value:{entry,files:projection}};
     },
     requestScan:()=>library.scan(),
     verify:({entry,files})=>library.verify(entry,files),

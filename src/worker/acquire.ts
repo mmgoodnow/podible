@@ -3,12 +3,13 @@ import { bookImportStages } from "./imports";
 import { readBookSelection } from "../media/book-selection";
 import { feedInventory } from "../media/feed-offers";
 import { bookFormats } from "../media/formats";
-import { createHash } from "node:crypto";
+import { editionIdentity } from "../media/book-ranking";
+import { rankBooks } from "./book-selection";
 import { mapResult, preferLocal, resumePublication, prepared, RejectedRelease, type Alternatives, type Evidence } from "@podible/engine/acquisition";
 import type { BookProgress } from "./book-operation";
 import { fingerprint } from "../media/ranking";
 import { probeReplacement, selectionCheckpoint, sourceMember, sourcePolicy } from "./selection";
-import { type Member, rankedGroups, remainingPositions } from "@podible/engine/choices";
+import { type Member, remainingPositions } from "@podible/engine/choices";
 import { bookRegistration, reconcileBookRegistration } from "./book-registration";
 import { bookDemand, requestedForJob } from "./book-demand";
 import { selectSearchCandidates } from "../library/agents";
@@ -23,7 +24,6 @@ import { directedSearch, type AutoAcquireOptions } from "../media/book-search";
 import { isExecutionInterruption } from "../runtime/execution-control";
 import { selectWithIndexerRecovery } from "./indexer-search";
 import { z } from "zod";
-import type { TorznabResult } from "../media/indexer-gateway";
 import { audioEditionLabels, audioEditionSchema, markAudioEditionNoMatch, matchesPerformance, requireAudioEditionRequest, type AudioEdition } from "../library/audio-editions";
 import { normalizeInfoHash } from "../media/torrent";
 import { releaseOfferFromResult } from "../media/release-offer";
@@ -67,14 +67,6 @@ function* pendingEditions(ctx:WorkerContext, bookId:number, media:MediaType, sel
   }
 }
 
-// Quality applies to the whole edition. A part of a losing group can still
-// contribute to a different edition, even in this same search.
-function editionIdentity(parts: TorznabResult[]) {
-  const offers = parts.map(releaseOfferFromResult);
-  if (offers.length === 1) return {offers,key:offers[0]!.key,hash:offers[0]!.infoHash ?? undefined};
-  const keys = offers.map(o => o.infoHash?.toLowerCase() ?? o.key);
-  return {offers,key:"group:"+createHash("sha256").update(JSON.stringify(keys)).digest("hex")};
-}
 
 
 function feedNeedsBook(ctx: WorkerContext, bookId: number, media: MediaType, considerUpgrade = false) {
@@ -153,7 +145,8 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
   const rejected = ctx.repo.candidateHistory(job.id,"discovery:"+job.id,media+":"+book.id);
   const {eligible,review:reviewSources} = sourcePolicy(ctx.repo,rejected,() => assertWorkerActive(ctx));
   const search = (first: number, initial: boolean, distinct?:(member:Member)=>boolean) =>
-    selectWithIndexerRecovery(distinct ? {...ctx,deferProvider:undefined} : ctx, { query, media, jobId: job.id, bookId: book.id, feedCandidateIds: distinct || rejected.recovering ? undefined : payload.feedCandidateIds },
+    selectWithIndexerRecovery(ctx, { query, media, jobId: job.id, bookId: book.id, probe:!!distinct,
+      feedCandidateIds: distinct || rejected.recovering ? undefined : payload.feedCandidateIds },
       async (batch, fresh, inbox) => {
         const owned = audioEdition ? ctx.repo.bookReleases.forBook(book.id) : [];
         const rows = wanted(media) ? batch.map(result => ({...releaseOfferFromResult(result),result})) : [];
@@ -174,13 +167,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
           preferSearchAgent: Boolean(ctx.modelProvider || settings.agents.apiKey?.trim()),
           freshAcquisitionDecisions: allowDecisions ? { fetch, minConfidence: 0.95, minMargin: 0.5 } : undefined,
         }));
-        const selections = rankedGroups(review.selections, ({parts}) => [editionIdentity(parts)], first, rejected);
-        const partIds = inbox ? selections.map(group => group.parts.map(part => {
-          const id = inbox.get(part);
-          if (id === undefined) throw new Error("Unknown release in RSS selection");
-          return id;
-        })) : null;
-        return { ...review, selections, partIds };
+        return rankBooks(review,inbox,first,rejected);
       });
 
   const pending = async () => {
@@ -388,10 +375,10 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
                 current:[...members(decision.selections[index]!),...attachment.parts.map(p=>({hash:p.hash}))],
                 remaining:decision.selections.slice(index+1),members,
                 async search(distinct,first) {
-                  const result = await search(first,false,distinct);
+                  const {retryInMs,...result} = await search(first,false,distinct);
                   assertWorkerActive(ctx);
                   if (!allowed()) return {choices:[]};
-                  return {choices:result.selections,retain(selections) {
+                  return {choices:result.selections,retryInMs,retain(selections) {
                     refreshed = {...result,selections};
                   }};
                 },

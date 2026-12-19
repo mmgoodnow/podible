@@ -518,7 +518,7 @@ test("a moved download cannot reconcile a lost registration reply", async () => 
   await expect(f.app.step(jobId!)).rejects.toThrow("Lost register response");
   expect(f.registrations).toEqual(["original"]);
   f.records.get(offer("original").transfer.id)!.location.relativePath = "moved-download";
-  await expect(f.restart().step(jobId!)).rejects.toThrow("Torrent observation changed identity or layout");
+  await expect(f.restart().step(jobId!)).rejects.toThrow("Interrupted registration changed identity or layout");
   expect(f.registrations).toEqual(["original"]);
   expect(f.published.size).toBe(0);
 });
@@ -1539,7 +1539,7 @@ test("settlement requires the cancelled selection and fresh ownership, identity 
   await expect(step(job)).rejects.toThrow("Unverified transfer ownership");
   record.labels = ["Podible Items"];
   record.ref = offer("remaster").transfer;
-  await expect(step(job)).rejects.toThrow("Unverified transfer ownership");
+  await expect(step(job)).rejects.toThrow("Interrupted registration changed identity or layout");
   record.ref = offer("original").transfer;
   record.seedOnly = true;
   await expect(step(job)).rejects.toThrow("Transfer mode changed");

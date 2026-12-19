@@ -1,3 +1,4 @@
+import { assertReadable } from "@podible/engine/observation";
 import { promises as fs } from "node:fs";
 import { ensureRegistration, submitParts, type PartGroup } from "@podible/engine/parts";
 import path from "node:path";
@@ -108,7 +109,11 @@ export type Download = Admission & {
 };
 type DeferredDownload = Admission & {
   // The transfer identity and path are known before fetching the descriptor.
-  allocation: {operationId:string; transferId:string; observe():Promise<TorrentRef|null>};
+  allocation: {
+    operationId:string; transferId:string; offerKey:string;
+    metadata(): Download["metadata"] | null | undefined;
+    admitted(): boolean;
+  };
   reservation?:never;
   pinned: DownloadLocation;
   metadata:{infoHash:string};
@@ -117,19 +122,45 @@ type DeferredDownload = Admission & {
 
 export type BlockedRegistration = { blocked: true; reconciliation?: "bound" | "absent" };
 
+type DownloadOwner = Pick<Download|DeferredDownload,"layout"|"allocation">;
+function ownedBy(row:TorrentRecord, {layout,allocation}:DownloadOwner) {
+  return allocation ? row.transfer_id === allocation.transferId && row.offer_key === allocation.offerKey &&
+    row.ownership_tag === null && row.backend === null : row.ownership_tag === layout.owner;
+}
+
 /** Called under the registration lock. A changed binding is not evidence of absence. */
 export async function inspectPinnedDownload(
-  { layout, client, records, assertActive }: Pick<Download,"layout"|"client"|"records"|"assertActive">,
-  location: DownloadLocation, { infoHash, files }: Download["metadata"],
+  {layout,client,records,assertActive,allocation}: Pick<Download|DeferredDownload,"layout"|"client"|"assertActive"|"allocation"> &
+    {records:Pick<Records,"torrent">},
+  location: DownloadLocation, metadata: Download["metadata"] | DeferredDownload["metadata"],
 ) {
   const sourceRoot = downloadDirectory(layout,location);
+  const {infoHash} = metadata;
+  const descriptor = "files" in metadata ? metadata : allocation?.metadata();
+  const ref = {clientId:client.id,nativeId:infoHash};
+  // A preallocated identity can precede creation of both the directory
+  // and metainfo. Only a definite absence can be accepted without them.
+  const seen = await observePinnedTransfer(client,ref,location,assertActive,descriptor?.files);
+  if (allocation && seen === "absent") return null;
   if (await fs.realpath(sourceRoot) !== sourceRoot) throw new Error("Interrupted registration directory changed");
-  const ref = { clientId:client.id, nativeId:infoHash };
-  const seen = await observePinnedDownload(client,ref,location,assertActive,files);
+  if (seen !== "absent") {
+    if (!descriptor || descriptor.infoHash !== infoHash) throw Error("Missing registration metadata");
+    if (seen.seedOnly && !allocation) throw Error("Interrupted registration changed identity or layout");
+    if (seen.integrityError) throw Error("Unverified registration files");
+    assertReadable(seen);
+    if (allocation) {
+      const plan = await inspectCanonicalDownload({contentRoot:layout.contentRoot,sourceRoot,clientId:client.id,metadata:descriptor,assertActive});
+      if (!plan || seen.sizeBytes !== plan.files.reduce((n,file)=>n+file.size,0)) throw Error("Unverified transfer ownership");
+      if (!!seen.seedOnly !== plan.sealed || (seen.seedOnly && !downloadComplete(seen))) throw Error("Transfer mode changed");
+    }
+  }
+  assertActive();
   const existing = records.torrent(client.id,infoHash);
-  if (existing && existing.ownership_tag !== layout.owner)
-    throw new Error("Torrent ownership conflicts with another domain");
-  if (existing && downloadDirectory(layout,torrentLocation(JSON.parse(existing.location_json))) !== sourceRoot)
+  if (allocation && !existing && !allocation.admitted()) throw Error("Missing original download admission");
+  if (existing && !ownedBy(existing,{layout,allocation}))
+    throw Error("Unverified transfer ownership");
+  if (existing && (downloadDirectory(layout,torrentLocation(JSON.parse(existing.location_json))) !== sourceRoot ||
+      (allocation && existing.location_json !== JSON.stringify(location))))
     throw new Error("Interrupted registration moved");
   return seen === "absent" ? null : ref;
 }
@@ -224,8 +255,7 @@ export function registerLibraryDownload(
   const { client, intent, layout, assertActive } = input;
   const { infoHash } = input.metadata;
   const {allocation,requireReuse,pinned,reservation,records} = input;
-  const observe = (location:DownloadLocation) => input.allocation ? input.allocation.observe()
-    : inspectPinnedDownload(input,location,input.metadata);
+  const observe = (location:DownloadLocation) => inspectPinnedDownload(input,location,input.metadata);
   return withRegistrationLock({ clientId: client.id, infoHash }, async () => {
     assertActive();
     const identity = { clientId: client.id, infoHash };
@@ -265,9 +295,7 @@ export function registerLibraryDownload(
     // The saved intent may predate another request registering this same torrent.
     const existing = records.torrent(client.id, infoHash);
     if (reservation && !existing) throw new Error("Missing reserved transfer");
-    if (existing && (allocation
-      ? existing.transfer_id !== allocation.transferId || existing.offer_key !== input.offerKey || existing.ownership_tag !== null
-      : existing.ownership_tag !== layout.owner)) {
+    if (existing && !ownedBy(existing,input)) {
       if (requireReuse && !pinned) return { skipped: true } as const;
       throw new Error("Torrent ownership conflicts with another domain");
     }

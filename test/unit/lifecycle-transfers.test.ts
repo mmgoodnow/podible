@@ -98,9 +98,9 @@ test("optimistic removal respects other acquisitions and anonymous seed links in
   const transferId = "torrent:" + torrentId;
   db.run("INSERT INTO lifecycle_reuse_plans(operation_id,value_json,updated_at) VALUES(?,?,?)",
     [operationId, JSON.stringify({ operationId, planId, ref, location, torrentId, status: "monitoring",
-      plan: { files:[{role:"content",source:{id:"source"}}] } }), "now"]);
+      plan: { id:planId, candidate:{identity:{v1:ref.nativeId}}, files:[{role:"content",source:{id:"source"}}] } }), "now"]);
   const finish = (ids: string[]) => repo.crossSeed.recordOutcome(receipt,
-    { kind: "seeding", reason: "reuse", at: "now", torrentId }, ids);
+    { kind: "seeding", reason: "reuse", at: "now", torrentId, planId, infoHash:ref.nativeId }, ids);
   const links = () => db.query("SELECT * FROM lifecycle_transfer_files").values();
   expect(() => finish(["unplanned"])).toThrow("changed its registration or files");
   db.exec(`CREATE TRIGGER abort_receipt BEFORE INSERT ON lifecycle_reuse_operations

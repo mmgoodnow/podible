@@ -1,4 +1,4 @@
-import { candidatePolicy, inventory, rankedGroups, replacementAvailable, type CandidateHistory, type Choice, type Member as SourceMember } from "@podible/engine/choices";
+import { candidatePolicy, inventory, replacementAvailable, type CandidateHistory, type Choice, type Member as SourceMember } from "@podible/engine/choices";
 import { discoverReleases, providerRetryDelay } from "./provider-step";
 import { fingerprint, rankingId, rankings } from "../media/ranking";
 import { rejectionReasons, type Admission, type RejectedRelease } from "@podible/engine/acquisition";
@@ -10,46 +10,6 @@ import { orderedChoice, releaseChoice, selection, type ItemCommand, type ItemSco
   type Selection, type ReleaseChoice } from "../media/item-family";
 
 import type { WorkerContext } from "./context";
-
-type RankingMember = {key:string; transferId?:string};
-
-// Families supply the private codec and member layout. Worker cursors are
-// offsets in that layout; persisted positions count whole attempts.
-export function selectionRankings<T,C>(codec:ReturnType<typeof rankings<T,C>>,
-  members:Parameters<typeof rankedGroups<T>>[1], partOf:(context:C)=>number = () => 0) {
-  function validate(attempts:T[], offset:number, context:C, expected?:RankingMember) {
-    const groups = attempts.map(members);
-    const member = groups[offset]?.[partOf(context)];
-    if (!member || groups.some(group => !group.length) ||
-        (expected && (member.key !== expected.key || member.id !== expected.transferId)))
-      throw new Error("Mismatched selection checkpoint");
-    return {key:member.key,transferId:member.id};
-  }
-  function read(repo:BooksRepo, acquisitionId:string, id:string, expected:{
-    position?:number; offset?:number; baseline?:string; member?:RankingMember;
-  }) {
-    const saved = codec.read(repo.rankings,id,acquisitionId,expected);
-    const offset = saved.position - saved.first;
-    return {...saved,member:validate(saved.attempts,offset,saved.context,expected.member),rankingId:id};
-  }
-  return {
-    read,
-    rank(attempts:T[], first:number, history?:CandidateHistory) {
-      return rankedGroups(attempts,members,first,history);
-    },
-    save(repo:BooksRepo, acquisitionId:string, input:{
-      baseline:string; attempts:T[]; context:C; first?:number; offset?:number;
-    }, previous?:string) {
-      const {baseline,attempts,context,first=0,offset=0} = input;
-      const member = validate(attempts,offset,context);
-      const plan = {acquisitionId,baseline,first,position:first+offset,attempts,context};
-      // An approval-only update can reuse evidence, but not a missing or corrupt row.
-      if (previous && fingerprint({v:1,...plan}) === previous)
-        return read(repo,acquisitionId,previous,{offset,baseline});
-      return {rankingId:codec.save(repo.rankings,plan),member};
-    },
-  };
-}
 
 export function admission(repo:BooksRepo): Admission {
   return {transaction:write => repo.transaction(write),
@@ -110,24 +70,10 @@ export function selectionCheckpoint(history: CandidateHistory, rules: unknown) {
   };
 }
 
-type Probe<T,I> = Parameters<typeof replacementAvailable<T,I>>[0];
-
-// A new page can carry its own decision evidence. Don't publish it until
-// the engine has screened every member against the still-owned download.
-export async function probeReplacement<T,I=never>(input: Omit<Probe<T,I>,"search"> & {
-  search(distinct:Distinct, first:number):Promise<{choices:T[]; retryInMs?:number; retain?(choices:T[]):void}>;
-}) {
-  let retain = input.retain;
+// Keep a provider outage on the current download, not a new search attempt.
+export async function probeReplacement<T,I=never>(input:Parameters<typeof replacementAvailable<T,I>>[0]) {
   try {
-    return await replacementAvailable({
-      ...input,
-      async search(distinct) {
-        const page = await input.search(distinct,input.position+1);
-        retain = page.retain ?? retain;
-        return page;
-      },
-      retain:choices => retain?.(choices),
-    });
+    return await replacementAvailable(input);
   } catch (error) {
     const delay = providerRetryDelay(error);
     if (delay === undefined) throw error;
@@ -149,9 +95,8 @@ const rejection = z.strictObject({
   choiceId:z.string(), part:z.number().int().nonnegative(),
   reason:z.enum(rejectionReasons), action:z.enum(["next","stop"]),
 });
-const itemCodec = rankings(releaseChoice,z.strictObject({baseline,choiceId:z.string().optional(),rejection:rejection.optional()}));
-
-const itemRankings = selectionRankings(itemCodec, ({parts}) =>
+const itemRankings = rankings(releaseChoice,z.strictObject({baseline,choiceId:z.string().optional(),rejection:rejection.optional()}),
+  ({parts}) =>
   parts.map(({release,transfer}) => ({key:release.id,id:transfer.id,hash:transfer.nativeId,
     transfer:JSON.stringify([transfer.clientId,transfer.nativeId.toLowerCase()])})), context => context.rejection?.part ?? 0);
 
@@ -161,10 +106,11 @@ export function saveItemPlan(repo:BooksRepo, acquisitionId:string, plan:Plan, fa
   const rejected = failure && {choiceId:failure.choiceId,part:failure.part,reason:failure.offer.reason,action:failure.action};
   const {history,baseline,position,attempts} = plan;
   const checkpoint = selectionCheckpoint(history,baseline);
-  const {rankingId:id,member} = itemRankings.save(repo,acquisitionId,{baseline:checkpoint.baseline,offset:position,attempts,
+  const id = itemRankings.save(repo.rankings,{acquisitionId,baseline:checkpoint.baseline,first:0,position,attempts,
     context:{baseline,choiceId:rejected ? undefined : plan.ordered?.id,rejection:rejected}});
-  const binding = {position,...member,rankingId:id};
-  const choice = failure && checkpoint.receipt({...binding,choiceId:failure.choiceId,part:failure.part},null);
+  const member = attempts[position]!.parts[rejected?.part ?? 0]!;
+  const choice = failure && checkpoint.receipt({position,key:member.release.id,transferId:member.transfer.id,
+    rankingId:id,choiceId:failure.choiceId,part:failure.part},null);
   return {receipt:{v:3,rankingId:id},choice};
 }
 
@@ -190,12 +136,9 @@ export async function selectionPlan(ctx: WorkerContext, jobs: ItemJobs, command:
   const history = repo.candidateHistory(jobId,command.id);
   if (claim.stage !== discoveryStage(command) || claim.state_json !== null || history.checkpoint || history.entries.length)
     return restorePlan(repo,jobs,command,scope,claim,jobId,history);
-  const attempts = await discoverReleases(ctx,{
+  const {selections:attempts} = await discoverReleases(ctx,{
     search:async () => ({offers:await services.discover(scope)}),
-    async review({offers}) {
-      const result = rankOffers(scope,family,offers,history,0);
-      return {result,picked:result.length>0};
-    },
+    review:async ({offers}) => ({selections:rankOffers(scope,family,offers,history,0)}),
   });
   return { history, baseline:incumbents(scope), attempts, position:0 };
 }
@@ -223,7 +166,7 @@ export function restorePlan(repo: BooksRepo, jobs: ItemJobs, command: ItemComman
   if (!last || !ref)
     throw new Error("Mismatched selection checkpoint");
   const {rankingId:id,part} = ref;
-  const {context,current,attempts,position,first} = itemRankings.read(repo,command.id,id,
+  const {context,current,attempts,position,first} = itemRankings.read(repo.rankings,id,command.id,
     {position:last.position,baseline:last.baseline,member:last});
   const checkpoint = selectionCheckpoint(history,context.baseline);
   const cursor = checkpoint.cursor();
