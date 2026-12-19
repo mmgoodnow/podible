@@ -1,5 +1,6 @@
 import bencode from "bencode";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { prepareCanonicalDownload } from "../../src/media/canonical-download";
 import { TorrentNotFoundError } from "../../src/media/torrent-client";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { existsSync, mkdirSync, realpathSync, readFileSync, utimesSync } from "node:fs";
@@ -34,8 +35,11 @@ export function albumClients(parent:string) {
   const downloadRoot = join(base,"downloads");
   mkdirSync(root,{recursive:true});
   const marker = join(root,".podible-content.json");
-  if (!existsSync(marker)) writeFileSync(marker,JSON.stringify({id:"fixture"}),{flag:"wx"});
-  const disc = (name: string) => ({ id: `disc:${name}`, path: join(root, name + ".flac"), sizeBytes: 4096 });
+  if (!existsSync(marker)) writeFileSync(marker,JSON.stringify({id:randomUUID()}),{flag:"wx"});
+  const destinations = new Map<string,string>();
+  const disc = (name: string) => ({ id: `disc:${name}`, path: destinations.get(name)!, sizeBytes: 4096 });
+  const downloads = new Map<string,string>();
+  const sealed = new Set<string>();
   const records = new Map<string, Registration>();
   const registrations: string[] = [];
   const published = new Map<string, Coverage>();
@@ -60,7 +64,16 @@ export function albumClients(parent:string) {
     client: {
       id: "fixture",
       capabilities: { pausedAdd:true, recheck:false, derivedLayouts:true, metainfoVersions:[1],
-        readOnlySeeding:true, optimisticSeeding:true },
+        readOnlySeeding:true, optimisticSeeding:true, canonicalDownloads:true },
+      async files(ref) {
+        const path = downloads.get(ref.nativeId);
+        if (!path || ref.clientId !== "fixture") throw new TorrentNotFoundError();
+        return [{index:0,path}];
+      },
+      async sealDownload(ref) {
+        assert(downloads.has(ref.nativeId));
+        sealed.add(ref.nativeId);
+      },
       async quiesce(ref,guard) {
         const row = records.get(ref.id)!;
         guard(row);
@@ -108,8 +121,17 @@ export function albumClients(parent:string) {
           assert.deepEqual(staged, Buffer.alloc(4096, source));
           assert.deepEqual(staged, readFileSync(disc(source).path));
         } else {
-          writeFileSync(disc(name).path, Buffer.alloc(4096, name));
-          utimesSync(disc(name).path,100,100);
+          const plan = await prepareCanonicalDownload({ contentRoot:root, sourceRoot:dataPath,
+            clientId:"fixture", metainfo, allowCreate:true });
+          const relative = plan?.files[0]?.relativePath;
+          assert(relative);
+          const member = join(dataPath, path);
+          destinations.set(name, join(root, relative));
+          downloads.set(metadata.infoHash, member);
+          if (!sealed.has(metadata.infoHash)) {
+            writeFileSync(member, Buffer.alloc(4096, name));
+            utimesSync(member,100,100);
+          }
         }
         const { transfer } = listing(name, source);
         assert.equal(metadata.infoHash, transfer.nativeId);

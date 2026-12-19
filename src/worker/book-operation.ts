@@ -25,6 +25,7 @@ type Attachment = z.infer<typeof attached>;
 
 export interface BookProgress {
   readonly attachment?:Attachment;
+  restore(pin:Attachment):Attachment;
   bind(key:string,position:number,releases:ReleaseRow[]):Attachment;
   downloadParts(pin:Attachment,wanted:()=>void,canReplace:()=>Promise<boolean | {retryInMs:number}>):ReturnType<typeof downloadParts>;
   clear():void;
@@ -72,7 +73,6 @@ export const bookAcquisition: AcquisitionAdapter = {
     const observing = claim.stage === transferStage;
     const state = checkpoint(job,observing ? JSON.stringify(transferAttachment(claim)) : claim.state_json);
     if ((observing || claim.stage === "inspect") && !state.attached) throw Error("Missing acquisition outputs");
-    let resumeWatch = observing;
     let inspecting = claim.stage === "inspect";
     const media = repo.assertBookReservation(job);
     if ((claim.stage === "register") !== !!state.selection?.adding)
@@ -83,6 +83,16 @@ export const bookAcquisition: AcquisitionAdapter = {
     const progress: BookProgress = {
       media,
       get attachment() { return state.attached; },
+      restore(pin) {
+        // Recovery can skip observation entirely for a blocked transfer.
+        if (observing) waitsFor.resumeGroup(pin.parts.map(saved => {
+          const {source} = boundSource(ctx,job,saved);
+          const {binding,ref} = bookTransfer(repo,source);
+          if (binding.registrationId !== saved.registration) throw Error("Book transfer changed");
+          return {...ref,id:binding.transferId};
+        }));
+        return pin;
+      },
       bind(key,position,releases) {
         active();
         const parts = releases.map(release => pinSource(ctx,job,release));
@@ -97,11 +107,9 @@ export const bookAcquisition: AcquisitionAdapter = {
       },
       downloadParts(pin,wanted,canReplace) {
         if (!isDeepStrictEqual(state.attached,pin)) throw Error("Book choice changed");
-        return downloadParts(ctx,job,pin,wanted,canReplace,inspecting,transfers => {
-          if (resumeWatch) waitsFor.resumeGroup(transfers);
-          resumeWatch = false;
-          return waitsFor.group(transfers,z.json().parse(state));
-        },() => repo.operations.checkpoint(claim,z.json().parse(state),"inspect"));
+        return downloadParts(ctx,job,pin,wanted,canReplace,inspecting,
+          transfers => waitsFor.group(transfers,z.json().parse(state)),
+          () => repo.operations.checkpoint(claim,z.json().parse(state),"inspect"));
       },
       withdrawn(missingDemand) { skipped = missingDemand; cancelled = true; },
       read() {
@@ -169,15 +177,21 @@ function pinSource(ctx:WorkerContext,job:JobRow,release:ReleaseRow) {
   return {...inspectionReceipt(release,binding),part:grant.part,registration:binding.registrationId};
 }
 
+function boundSource(ctx:WorkerContext,job:JobRow,saved:Attachment["parts"][number]) {
+  const {repo} = ctx;
+  const source = repo.bookReleases.get(saved.release);
+  const grant = repo.acquisitionParts.source(job,saved.release);
+  if (!source || !grant || grant.part !== saved.part || source.info_hash !== saved.hash ||
+      grant.infoHash !== saved.hash || source.book_id !== job.book_id) throw Error("Book source changed");
+  return {source,grant};
+}
+
 async function downloadParts(ctx:WorkerContext,job:JobRow,pin:Attachment,wanted:()=>void,canReplace:()=>Promise<boolean | {retryInMs:number}>,
   inspecting:boolean, subscribe:(members:{id:string;clientId:string;nativeId:string}[]) =>
     import("@podible/engine/observation").ObservationWait, inspect:()=>void) {
   const {repo} = ctx;
   const parts = pin.parts.map(saved => {
-    const source = repo.bookReleases.get(saved.release);
-    const grant = repo.acquisitionParts.source(job,saved.release);
-    if (!source || !grant || grant.part !== saved.part || source.info_hash !== saved.hash ||
-        grant.infoHash !== saved.hash || source.book_id !== job.book_id) throw Error("Book source changed");
+    const {source,grant} = boundSource(ctx,job,saved);
     const current = () => {
       assertWorkerActive(ctx);
       wanted();

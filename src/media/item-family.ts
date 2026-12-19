@@ -58,7 +58,8 @@ export type ItemServices = {
   storage: {contentRoot:string; downloadRoot:string};
   metainfo(selection: Selection): Promise<Uint8Array>;
   discover(scope: ItemScope): Promise<Selection[]>;
-  client: Required<TorrentReader<Transfer,Registration>> & Omit<SeedClient<Transfer>,"inspect">;
+  client: Required<TorrentReader<Transfer,Registration>> & Omit<SeedClient<Transfer>,"inspect">
+    & Required<Pick<TorrentClient,"files"|"sealDownload">>;
   // Idempotent per (version, item): a crash can hide both the acknowledgement
   // and the external effect until the consumer's index catches up.
   publish(version: string, coverage: Coverage): Promise<void>;

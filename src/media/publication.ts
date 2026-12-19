@@ -1,6 +1,6 @@
 import { isVideoExtension } from "@podible/video/containers";
 import { reconcileLibraryView, type PublishedViewEntry } from "./library-view";
-import { activateVerified, PublicationDemandChanged, exactCoverage, reconcileBatch, type PublicationBatch, type PublicationBinding } from "@podible/engine/activation";
+import { activateVerified, PublicationDemandChanged, exactCoverage, reconcileBatch, type Publication, type PublicationBatch, type PublicationBinding } from "@podible/engine/activation";
 import { IncompletePublication } from "@podible/lifecycle/store";
 import type { SyncTransactionCallback } from "../db-transaction";
 import path from "node:path";
@@ -69,6 +69,42 @@ export function reconcileView(roots:ViewRoots, entries:()=>PublishedViewEntry[],
   return withPublicationLock(roots.viewRoot, () => {
     assertActive();
     return reconcileLibraryView({...roots,entries:entries(),assertActive,onLinkApplied:assertActive});
+  });
+}
+
+// Read live bindings on every fence check, but submit, scan and verify the
+// same evidence. Re-reading a projection must never replace an in-flight proof.
+export function publishProjection<E,T,R>(input: Pick<Publication<T>,
+  "batch" | "staged" | "assertActive" | "confirm" | "subscribe" | "pending" | "promote"> & {
+  transaction(commit:()=>T):R;
+  current?():readonly string[];
+  evidence():{bindings:readonly PublicationBinding[]; value:E};
+  eligible?(value:E):void;
+  submit(value:E, missing:readonly string[]):Promise<unknown>;
+  receipts?:NonNullable<Publication<T>["publisher"]>["receipts"];
+  scan?(value:E):Promise<void>;
+  verify(value:E):ReturnType<Publication<T>["verify"]>;
+  failure:string;
+}) {
+  let proof:{value:E} | undefined;
+  function evidence() {
+    if (!proof) throw new Error("Missing publication evidence");
+    return proof.value;
+  }
+  const {batch,staged,assertActive,current,transaction,confirm,subscribe,pending,promote} = input;
+  return activateVerified<T,R>({
+    batch,staged,assertActive,transaction,confirm,subscribe,pending,promote,
+    demand:current && {current},
+    bindings() {
+      const projection = input.evidence();
+      proof ??= projection;
+      return projection.bindings;
+    },
+    eligible:input.eligible && (() => input.eligible!(evidence())),
+    publisher:{receipts:input.receipts,submit:missing => input.submit(evidence(),missing)},
+    scan:input.scan && (() => input.scan!(evidence())),
+    verify:() => input.verify(evidence()),
+    unverified() { throw new Error(input.failure); },
   });
 }
 
@@ -160,29 +196,26 @@ export function publishToPlex<E>(input:PublicationRequest & {
       const revision = recovery ? recovery.stage(stage) : transaction(stage);
       if (revision === false) return false;
       if (typeof revision === "number") {
-        let evidence:E;
         const staged = original && members && original.map(members.key);
-        const promoted = await activateVerified<boolean>({
+        const promoted = await publishProjection<E,boolean,boolean>({
           batch,assertActive:active,transaction,
           staged: staged && {items:staged,label:"episodes"},
-          demand: staged && members && wanted && !guard && !recovery ? {
-            current: () => wanted()?.map(members.key) ?? staged,
-          } : undefined,
-          bindings() {
+          current: staged && members && wanted && !guard && !recovery
+            ? () => wanted()?.map(members.key) ?? staged : undefined,
+          evidence() {
             const projection = input.evidence();
-            evidence = projection.value;
             recheckUnchangedPaths = new Set(projection.paths);
-            return projection.bindings;
+            return projection;
           },
-          publisher:{ submit() {
+          submit() {
             effectPhase("publication:reconcile");
             return reconcile();
-          } },
-          async scan() {
+          },
+          async scan(evidence) {
             effectPhase("publication:scan");
             if (input.scan !== false) await measurePublicationPhase(media,"scan_request",()=>input.requestScan(evidence));
           },
-          async verify() {
+          async verify(evidence) {
             effectPhase("publication:verify");
             const verified = await measurePublicationPhase(media,"verify_catalog",()=>input.verify(evidence));
             return !verified && input.pendingIsExpected ? "pending" : verified;
@@ -194,7 +227,7 @@ export function publishToPlex<E>(input:PublicationRequest & {
             } catch (error) { fenceFailed = true; throw error; }
           } : undefined,
           pending:()=>false,
-          unverified() { throw new Error(input.failure); },
+          failure:input.failure,
           promote() {
             if (recovery) {
               if (!recovery.finish()) return false;

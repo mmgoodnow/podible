@@ -1,3 +1,4 @@
+import { downloadPlan } from "./download-plan";
 import { bookImportStages } from "./imports";
 import { readBookSelection } from "../media/book-selection";
 import { feedInventory } from "../media/feed-offers";
@@ -376,10 +377,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
         if (pin && (!plan.approved || pin.position !== first+plan.approved.position ||
             editionIdentity(decision.selections[plan.approved.position]!.parts).key !== pin.key))
           throw Error("Mismatched acquisition attachment");
-        return {
-          checkpoints:pin ? { isBlocked:()=>false, history:rejected,
-            transfer:{key:pin.key,position:pin.position,infoHash:pin.parts[0]!.hash,read:()=>pin} } : undefined,
-          admission:guard,
+        return downloadPlan(ctx.repo,rejected,{
           items: [{ media, id: book.id }], assertActive: () => assertWorkerActive(ctx),
           discovery: {
             resume() {
@@ -390,26 +388,6 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
             first: first + (plan.approved?.position ?? 0),
             get end() { return replacement?.ranking.first ?? first + decision.selections.length; },
             attempt: (position: number) => position - first,
-          },
-          recovery: {
-            transaction: (decide:()=> "done"|"retry") => ctx.repo.transaction(decide),
-            substitution,
-            record(r:RejectedRelease,action:"next"|"stop") {
-              const current = progress.attachment;
-              if (!current) return rejected.record(r,action);
-              const failed = current.parts.find(part=>String(part.release)===r.key);
-              if (failed) {
-                if (ctx.repo.assets.findAssetByProducer(job.id,failed.part)) throw Error("Part already imported");
-                ctx.repo.bookReleases.setStatus(failed.release,"failed",r.detail ?? r.reason);
-              }
-              progress.clear();
-              if (refreshed && r.reason === "stalled" && action === "next") {
-                const {partIds,...decision} = refreshed;
-                progress.save({decision,partIds,ranking:{rules,first:current.position+1,backup:false}});
-                replacement = progress.read();
-              }
-              return rejected.record(new RejectedRelease(r.reason,current.key,current.parts.length===1?r.hash:undefined,r.detail),action);
-            },
           },
           select: selectGroup, attach,
           ...bookImportStages(ctx,job),
@@ -444,7 +422,27 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
             workerLog(ctx, `[acquire] job=${job.id} book=${book.id} media=${media} snatch_error=${JSON.stringify(message)}`);
             result.snatchError = `${media}: ${message}`;
           },
-        };
+        },pin ? {
+          transfer:{key:pin.key,position:pin.position,infoHash:pin.parts[0]!.hash,read:()=>progress.restore(pin)}
+        } : {},{
+          fixed:substitution === "fixed",
+          reject(r,action) {
+            const current = progress.attachment;
+            if (!current) return rejected.record(r,action);
+            const failed = current.parts.find(part=>String(part.release)===r.key || (r.key===current.key && r.hash===part.hash));
+            if (failed) {
+              if (ctx.repo.assets.findAssetByProducer(job.id,failed.part)) throw Error("Part already imported");
+              ctx.repo.bookReleases.setStatus(failed.release,"failed",r.detail ?? r.reason);
+            }
+            progress.clear();
+            if (refreshed && r.reason === "stalled" && action === "next") {
+              const {partIds,...decision} = refreshed;
+              progress.save({decision,partIds,ranking:{rules,first:current.position+1,backup:false}});
+              replacement = progress.read();
+            }
+            return rejected.record(new RejectedRelease(r.reason,current.key,current.parts.length===1?r.hash:undefined,r.detail),action);
+          },
+        });
       };
       const page = await review(initialPosition,saved,continuation);
       if (!page) return {result};

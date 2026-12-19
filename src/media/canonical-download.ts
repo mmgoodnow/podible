@@ -208,7 +208,7 @@ async function resolveMember(contentRoot: string, sourceRoot: string, plan: Cano
 }
 
 /** Completion ends writer authority before these objects can be published or shared. */
-export function sealCanonicalDownload(contentRoot: string, sourceRoot: string, client: TorrentClient, ref: TorrentRef, active: () => void = () => {}) {
+export function sealCanonicalDownload(contentRoot: string, sourceRoot: string, client: Pick<TorrentClient,"id"|"sealDownload">, ref: TorrentRef, active: () => void = () => {}) {
   return serialized(sourceRoot, () => seal(contentRoot, sourceRoot, client, ref, active));
 }
 async function checkSealMembers(files: CanonicalDownload["files"], check: (file: CanonicalDownload["files"][number]) => Promise<unknown>) {
@@ -220,7 +220,7 @@ async function checkSealMembers(files: CanonicalDownload["files"], check: (file:
     if (failure?.status === "rejected") throw failure.reason;
   }
 }
-async function seal(contentRoot: string, sourceRoot: string, client: TorrentClient, ref: TorrentRef, active: () => void) {
+async function seal(contentRoot: string, sourceRoot: string, client: Pick<TorrentClient,"id"|"sealDownload">, ref: TorrentRef, active: () => void) {
   effectPhase("canonical-seal:read-reservation");
   const plan = await readCanonicalDownload(contentRoot, sourceRoot);
   if (!plan) return;

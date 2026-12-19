@@ -6,7 +6,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { activateVerified, PublicationDemandChanged, prepareActivation, publicationRepair, reconcileBatch, recoverCommitted } from "@podible/engine/activation";
-import { publishToPlex } from "../../src/media/publication";
+import { publishProjection, publishToPlex } from "../../src/media/publication";
 import { bookFilesUnder, bookReferences, claimAssetFiles, claimManagedFile, managedFile, physicalFileProof } from "../../src/media/file-inventory";
 
 test("file mappings and claims commit or roll back as one change", () => {
@@ -366,6 +366,32 @@ test("replacing the seal and its inventory together cannot authorize a deferred 
   });
   inventory.seal = "replacement";
   expect(commit).toThrow("Publication changed since staging");
+});
+
+test.each(["view","receipts"])("%s pins submitted evidence but fences the commit against live inventory", async kind => {
+  let read = 0, seal = "original";
+  const effects:string[] = [];
+  const receipts = kind === "receipts" ? {
+    scope:["one"], submitted:async () => read ? ["one"] : [],
+    async retract() { throw Error("unexpected retraction"); },
+    cancel() { throw Error("unexpected cancellation"); },
+  } : undefined;
+  const commit = await publishProjection<number,void,()=>void>({
+    batch:{scope:["one"],inventory:{seal,read:()=>seal}},
+    transaction:commit => commit,
+    current:()=>["one"],
+    evidence:()=>({value:++read,bindings:[{itemId:"one",identity:"path"}]}),
+    receipts,
+    async submit(value) { effects.push("submit:"+value); },
+    async scan(value) { effects.push("scan:"+value); },
+    async verify(value) { effects.push("verify:"+value); return receipts ? ["one"] : true; },
+    failure:"not verified",
+    promote() { effects.push("promote"); },
+  });
+  expect(read).toBeGreaterThan(1);
+  seal = "replacement";
+  expect(commit).toThrow("Publication changed since staging");
+  expect(effects).toEqual(["submit:1","scan:1","verify:1"]);
 });
 
 test("losing ownership while verifying prevents selection", async () => {

@@ -73,8 +73,11 @@ test("only inventory writes claims, the release store saves book releases and pu
   for (const file of promotions) expect(await Bun.file(path.join(src, file)).text()).toContain("publishToPlex(");
   for (const file of ["library/quality-state.ts","library/audio-editions.ts"])
     expect(await Bun.file(path.join(src,file)).text()).toContain("activateSelection(");
-  for (const file of ["library/importer.ts", "media/publication.ts", "worker/item-publication.ts"])
+  for (const file of ["library/importer.ts", "media/publication.ts"])
     expect(await Bun.file(path.join(src, file)).text()).toMatch(/\bactivateVerified(?:<[^\n]+>)?\(/);
+  for (const file of ["media/publication.ts", "worker/publish-versions.ts"])
+    expect(await Bun.file(path.join(src,file)).text()).toMatch(/\bpublishProjection(?:<[^\n]+>)?\(/);
+  expect(await Bun.file(path.join(src,"worker/item-publication.ts")).exists()).toBe(false);
 });
 
 test("only the shared feed dispatcher commits acquisition receipts", async () => {

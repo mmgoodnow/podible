@@ -128,7 +128,7 @@ export function destinationResult(bindings:readonly PublicationBinding[], observ
   return verified ? {status:"ready",bindings} : {status:"failed"};
 }
 
-type Publication<T> = {
+export type Publication<T> = {
   batch?: PublicationBatch;
   bindings(): readonly PublicationBinding[];
   assertActive?(): void;

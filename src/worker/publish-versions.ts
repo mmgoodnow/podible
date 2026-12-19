@@ -1,4 +1,10 @@
-import { PublicationDemandChanged, reconcileBatch, type PublicationBatch } from "@podible/engine/activation";
+import { publicationFiles, PublicationDemandChanged, reconcileBatch, type PublicationBatch } from "@podible/engine/activation";
+import { z } from "zod";
+import type { BooksRepo } from "../repo";
+import { fingerprint } from "../media/ranking";
+import type { Coverage, ItemCommand, ItemServices } from "../media/item-family";
+import type { PublicationWait } from "./publication-wait";
+import { baseline, checkBaseline } from "./selection";
 import { evaluateVideoQuality } from "@podible/video/quality";
 import { recordPublicationLatency, recordViewLatency, savedCompletionTime } from "../media/acquisition-latency";
 import { dispatchVideoCopies, runCopyDispatch, scheduleVideoCopies } from "../media/reuse-dispatch";
@@ -10,10 +16,119 @@ import type { MovieRun } from "../movies/acquisition-input";
 import { publishMovieVersion } from "../movies/publication";
 import type { TvRun } from "../tv/acquisition-input";
 import { publishTvVersion } from "../tv/publication";
-import { PromotionRejected, type PublicationGuard } from "../media/publication";
+import { PromotionRejected, publishProjection, type PublicationGuard } from "../media/publication";
 import { eligibleTvSeasonVersion, type TvSeasonSelection } from "../tv/season-promotion";
 import { completeTvSource, tvSourceFiles, tvSourceSchema, type TvSource } from "../tv/source-reuse";
 import { plexSubscription, videoPublicationInventory } from "./media-completion";
+
+const receiptSchema = z.strictObject({
+  v:z.literal(4),versionId:z.string(),baseline,seal:z.string().regex(/^[a-f0-9]{64}$/),
+});
+
+// Publisher adapters must not change the bindings being proved, including
+// the order of files within a track or a file shared by multiple tracks.
+function freezeCoverage(coverage: Coverage) {
+  for (const row of coverage) {
+    for (const file of row.files) Object.freeze(file);
+    Object.freeze(row.files);
+    Object.freeze(row);
+  }
+  Object.freeze(coverage);
+  return coverage;
+}
+
+// Keep one seal for the full staged version, including members temporarily
+// withdrawn. A change in demand can shrink the projection, not rewrite files.
+export function publicationSnapshot(repo:BooksRepo, writer:number, acquisition:string, version:string, items:readonly string[]) {
+  const jobs = repo.itemJobs;
+  const sources = jobs.store.versionSources(version,acquisition);
+  const coverage = jobs.versionFiles(version,items);
+  const files = fingerprint([version,sources.length === 1 ? sources[0]!.source : sources,coverage]);
+  const choice = repo.acquisitionParts.proof(version,sources.map(({source,fileIds}) => ({
+    writer, release:source.key, transfer:source.transferId, nativeId:source.infoHash, files:fileIds,
+  })));
+  if (!choice) throw new Error("Publication changed: incomplete ordered choice");
+  const seal = sources.length === 1 ? files : fingerprint([files,choice.id,writer]);
+  const { bindings } = publicationFiles(coverage.map(({itemId,files}) => ({
+    itemId, identity:seal, files:files.map(({id,path,sizeBytes}) => ({id,path,size:sizeBytes})),
+  })));
+  return { sources, coverage, seal, bindings };
+}
+
+// The staged version is the durable intent. Only the publisher can say
+// which writes took effect before a crash; its search index can lag both ways.
+export function reconcilePublication(repo: BooksRepo, writer:number, command: ItemCommand, services: ItemServices,
+  raw: unknown, active: () => void, wait: PublicationWait, position?:(itemId:string)=>number) {
+  const jobs = repo.itemJobs;
+  const scope = jobs.scope(command,"reconcile",position);
+  const receipt = receiptSchema.parse(raw);
+  const versionId = "version:" + command.id;
+  const items = Object.freeze(scope.items.map(item => item.id));
+  if (receipt.versionId !== versionId) throw new Error("Publication changed identity");
+  const requested = (current: typeof scope) => current.items.filter(item => item.wanted).map(item => item.id);
+  const wanted = requested(scope);
+  const done = {to:"done"} as const;
+  const failure = "Publication not verified";
+  // Inventory and evidence come from one ordered read per fence. Keep the
+  // full seal even when the publisher only needs a subset of the files.
+  let staged:ReturnType<typeof publicationSnapshot>;
+  const batch = {
+    scope:wanted,
+    inventory:{
+      seal:receipt.seal,
+      read() {
+        staged = publicationSnapshot(repo,writer,command.id,versionId,items);
+        return staged.seal;
+      },
+    },
+  };
+  const desired = new Set(wanted);
+  return wait.verify({
+    source:"publication:" + versionId, identity:receipt, batch, assertActive:active, failure,
+  }, subscribe => publishProjection<typeof staged,typeof done,()=>typeof done>({
+    batch, assertActive:active, failure,
+    // The operation acknowledges this deferred commit in its write transaction.
+    transaction:commit => () => repo.transaction(commit),
+    current() {
+      const current = jobs.scope(command,"reconcile",position);
+      checkBaseline(current,receipt.baseline);
+      jobs.store.assertStaged(command.id,versionId);
+      return requested(current);
+    },
+    evidence() {
+      const bindings = staged.bindings.filter(row => desired.has(row.itemId));
+      const coverage = freezeCoverage(staged.coverage.filter(row => desired.has(row.itemId)));
+      return {bindings,value:{...staged,coverage,bindings}};
+    },
+    eligible({sources}) {
+      for (const {source} of sources) repo.releaseHealth.assertEligible(source.key,source.infoHash);
+    },
+    submit({coverage},ids) {
+      const missing = coverage.filter(row => ids.includes(row.itemId));
+      Object.freeze(missing);
+      return services.publish(versionId,missing);
+    },
+    receipts:{
+      scope:items,
+      submitted:() => services.submitted(versionId,items),
+      retract:ids => services.retract(versionId,ids),
+      cancel() {
+        jobs.store.cancelStaged(command.id,versionId);
+        return done;
+      },
+    },
+    subscribe:() => subscribe().pending,
+    verify:({coverage}) => services.verify(versionId,coverage),
+    promote(verified) {
+      const first = verified.filter(item => !jobs.store.item(item).active);
+      jobs.store.activate(versionId,verified);
+      if (first.length) repo.notifications.delivery.fulfilled("items:" + versionId,
+        { title:"Available in Podible",message:command.workId },
+        first.map(item => ({item,title:item})),"Podible");
+      return done;
+    },
+  }));
+}
 
 type ReadRanking = (key: string, id: string) => { offer: ReleaseOffer; review: { matchingOffers?: ReleaseOffer[] } };
 type Projection = {
@@ -69,10 +184,10 @@ function publication<V extends { versionId: number }>(run: MovieRun | TvRun, des
     const reserved = destination.scope();
     const inventory = await videoPublicationInventory(ctx, repo, roots.contentRoot, versionId, source);
     active();
-    const batch: PublicationBatch = {
+    const batch = {
       inventory, scope: reserved, partial: promotion ? undefined : destination.partial,
       finish() { active(); repo.finishAcquisition(acquisitionId); },
-    };
+    } satisfies PublicationBatch;
     let dispatchId: string | undefined;
     if (!!guard !== !!promotion) throw new Error("Missing publication promotion guard");
     if (guard && promotion) {
@@ -98,7 +213,7 @@ function publication<V extends { versionId: number }>(run: MovieRun | TvRun, des
       ...plexSubscription(ctx,destination.section,{
         acquisitionId, versionId, configuration, items, ...(promotion && { promotion: promotion.fingerprint }),
       },services.timing),
-      seal:inventory.seal, assertActive:active,
+      batch, assertActive:active,
       isStaged: () => staged() === versionId, failure: destination.failure,
     }, async subscribe => {
       const {scan} = subscribe();

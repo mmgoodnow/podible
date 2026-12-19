@@ -1,7 +1,6 @@
 import { ChangedVideoSource } from "../media/download-members";
 import path from "node:path";
-import { lstat } from "node:fs/promises";
-import { randomUUID } from "node:crypto";
+import { batchSize, memberBatch, inspectAndAdoptMembers } from "./member-import";
 import { playableVideoMember } from "@podible/video/containers";
 import type { VideoProbe } from "@podible/video/facts";
 import type { Accepted, Candidate, ImportDecision, ImportEvidence } from "@podible/video/import";
@@ -17,8 +16,6 @@ import type { TvInspection } from "../tv/inspection";
 import { completeTvSource, tvSourceFiles } from "../tv/source-reuse";
 import { assertDownloadBinding } from "./attach-download";
 import type { MovieDownload, MovieProgress, TvDownload } from "./video-transfer";
-import { finalizeCanonicalDownloadFile, readCanonicalDownload, resolveDownloadFile } from "../media/canonical-download";
-import { adoptContentFile } from "../media/content-store";
 import { assertVideoStorage } from "../media/video-storage";
 import { inspectDownloadMembers } from "../media/download-members";
 
@@ -227,14 +224,6 @@ export function tvImport(run: TvRun) {
   return { inspect, claim, checkBinding };
 }
 
-// Offsets are part of the durable adoption keys.
-const batchSize = 4;
-// Keep input order and never release the writer while a sibling is in flight.
-async function memberBatch<T, R>(members: T[], offset: number, process: (member: T) => Promise<R>) {
-  const settled = await Promise.allSettled(members.slice(offset, offset + batchSize).map(process));
-  return settled.map(result => { if (result.status === "rejected") throw result.reason; return result.value; });
-}
-
 async function probeVideoMembers({ active, services }: MovieRun | TvRun, input: Source, probes: Record<string, VideoProbe | null>) {
   const { manifest } = input;
   const candidates = input.files.filter(file => !input.skip?.includes(file.index) && playableVideoMember(path.extname(file.path)));
@@ -260,64 +249,11 @@ async function probeVideoMembers({ active, services }: MovieRun | TvRun, input: 
 
 async function adoptVideoMembers({ ctx, active, roots, services }: MovieRun | TvRun, input: Source,
   selected: Candidate[], fileIds: Record<string,string>, batch?: boolean) {
-  const { manifest, managedRoot, sourceRoot } = input;
   const { contentRoot } = roots;
-  if (!selected.length || new Set(selected.map(file => file.index)).size !== selected.length ||
-      selected.some(file => !manifest[file.index]?.identity || manifest[file.index]?.size !== file.sizeBytes ||
-        manifest[file.index]?.path !== file.name))
-    throw new Error("Invalid inspected video selection");
-  const verify = async () => {
-    active();
-    const files = await services.client.files(input.ref);
-    await inspectDownloadMembers({managedRoot,sourceRoot,files,manifest});
-    active();
-    return files;
-  };
-  const paths = new Map((await verify()).map(file => [file.index,file.path]));
-  const verifiedPath = async (candidate: Candidate) => {
-    const file = paths.get(candidate.index)!;
-    const resolved = await resolveDownloadFile(contentRoot,sourceRoot,file,candidate.sizeBytes);
-    const stat = await lstat(resolved.path), identity = manifest[candidate.index]!.identity!;
-    if (stat.dev !== identity.device || stat.ino !== identity.inode || stat.size !== candidate.sizeBytes ||
-        stat.mtimeMs !== identity.mtimeMs || stat.ctimeMs !== identity.ctimeMs)
-      throw new Error("Selected video file changed after verification");
-    return file;
-  };
-  async function sealedSelection() {
-    const reservation = await readCanonicalDownload(contentRoot,sourceRoot);
-    if (!reservation?.sealed) return false;
-    const objects = new Set(reservation.files.filter(file => file.relativePath).map(file => file.path));
-    return selected.every(file => objects.has(manifest[file.index]!.path));
-  }
-  type Stored = Awaited<ReturnType<typeof adoptContentFile>>;
-  const content: (Stored & {probe: VideoProbe})[] = [];
-  if (batch && selected.length > 1 && await sealedSelection()) {
-    for (let offset = 0; offset < selected.length; offset += batchSize) {
-      active();
-      await assertVideoStorage(ctx.repo, contentRoot);
-      const group = await memberBatch(selected, offset, async candidate => {
-        active();
-        const file = await verifiedPath(candidate);
-        const stored = await finalizeCanonicalDownloadFile(contentRoot,sourceRoot,file,candidate.sizeBytes,active);
-        if (!stored) throw new Error("Sealed canonical reservation disappeared");
-        return { ...stored, probe: candidate.probe };
-      });
-      content.push(...group);
-      await input.afterBatch?.("adopt");
-    }
-  } else for (const candidate of selected) {
-    const {index} = candidate;
-    active();
-    const fileId = fileIds[index] ?? randomUUID();
-    if (!fileIds[index]) {
-      fileIds[index] = fileId;
-      input.save();
-    }
-    await assertVideoStorage(ctx.repo,contentRoot);
-    const stored = await adoptContentFile({contentRoot,sourceRoot,sourcePath:await verifiedPath(candidate),
-      fileId,expectedSize:candidate.sizeBytes,assertActive:active});
-    content.push({ ...stored, probe: candidate.probe });
-  }
-  await verify();
-  return content;
+  const stored = await inspectAndAdoptMembers({
+    ...input, active, contentRoot, downloads: path.resolve(input.managedRoot, "downloads"),
+    files: () => services.client.files(input.ref),
+    assertStorage: () => assertVideoStorage(ctx.repo, contentRoot),
+  }, selected, fileIds, batch);
+  return stored.map((file, i) => ({ ...file, probe: selected[i]!.probe }));
 }

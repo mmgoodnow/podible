@@ -1,7 +1,13 @@
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
-import { fingerprint } from "../media/ranking";
-import { reviewedBooks, bookRankings as plans } from "../media/book-ranking";
+import { reviewedBooks, bookRankings } from "../media/book-ranking";
+import { releaseOfferFromResult } from "../media/release-offer";
+import { selectionRankings } from "./selection";
+
+const plans = selectionRankings(bookRankings, ({selection,ids}) => {
+  if (ids && ids.length !== selection.parts.length) throw new Error("Mismatched book ranking");
+  return selection.parts.map(part => ({key:releaseOfferFromResult(part).key}));
+});
 
 const decision = reviewedBooks.shape.decision;
 
@@ -20,21 +26,15 @@ export function saveBookRanking(repo:BooksRepo, sourceJob:number, plan:z.infer<t
   const position = plan.approved?.position ?? 0;
   const {selections,...review} = plan.decision;
   if (!selections[position] || (plan.partIds && (plan.partIds.length !== selections.length ||
-      selections.some((s,i) => s.parts.length !== plan.partIds![i]?.length))))
+      selections.some((_,i) => !plan.partIds![i]))))
     throw new Error("Mismatched book ranking");
-  const input = {acquisitionId:"discovery:"+sourceJob,baseline,first,position:first+position,
+  return plans.save(repo,"discovery:"+sourceJob,{baseline,first,offset:position,
     attempts:selections.map((selection,i) => ({selection,ids:plan.partIds?.[i] ?? null})),
-    context:{review,backup}};
-  // Approval and registration change the cursor, not the private offers.
-  if (previous && fingerprint({v:1,...input}) === previous) {
-    plans.read(repo.rankings,previous,input.acquisitionId,{offset:position});
-    return previous;
-  }
-  return plans.save(repo.rankings,input);
+    context:{review,backup}},previous).rankingId;
 }
 
 export function restoreBookRanking(repo:BooksRepo, sourceJob:number, id:string, position:number) {
-  const plan = plans.read(repo.rankings,id,"discovery:"+sourceJob,{offset:position});
+  const plan = plans.read(repo,"discovery:"+sourceJob,id,{offset:position});
   const review = reviewOf(plan.context.review,plan.attempts);
   const rules = plan.baseline, backup = plan.context.backup;
   return {...review, ranking:{rules,backup,...(plan.first && {first:plan.first})}};

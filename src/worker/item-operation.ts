@@ -8,6 +8,7 @@ import { registerLibraryDownload } from "../media/transfer-manager";
 import { submitParts } from "@podible/engine/parts";
 import { beginRetirementPass } from "@podible/engine/retirement";
 import { candidateRejection, fileClaims } from "@podible/engine/rules";
+import { inspectRegisteredMembers } from "./member-import";
 import { inspectIfPresent } from "../media/torrent-client";
 import { downloadLocation, observedRegistration, ownedRegistration, retireRegistration } from "../media/transfer-controls";
 import type { ItemJobs } from "../db/lifecycle/item-jobs";
@@ -18,10 +19,10 @@ import {
 } from "../media/item-family";
 import type { AcquisitionAdapter } from "./acquisition-operation";
 import { transferAttachment, transferStage } from "./transfer-wait";
-import { checkBaseline, discoveryStage, restorePlan, rankOffers, saveItemPlan, selectionPlan } from "./item-selection";
-import { publicationSnapshot, reconcilePublication } from "./item-publication";
+import { checkBaseline, discoveryStage, restorePlan, rankOffers, saveItemPlan, selectionPlan, probeReplacement, selectionCheckpoint } from "./selection";
+import { publicationSnapshot, reconcilePublication } from "./publish-versions";
 import { verificationStage } from "../media/publication-cursor";
-import { admission, probeReplacement, selectionCheckpoint } from "./selection";
+import { downloadPlan } from "./download-plan";
 
 // The engine must reconcile the pinned call, even when a different part
 // disqualified the group. The decision belongs to the failing member.
@@ -328,11 +329,18 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
         return {ready:[{choice,rows:next.rows}]};
       },
       async inspect({choice,rows}: {choice: ReleaseChoice; rows: Registration[]}) {
-        const files = rows.flatMap(row => row.files);
+        const members: Registration["files"][] = [];
+        for (const [index, part] of choice.parts.entries()) {
+          members.push(await inspectRegisteredMembers(services, part, rows[index]!, await descriptor(part), () => {
+            assertActive();
+            checkCurrent();
+          }));
+        }
+        const files = members.flat();
         const claim = fileClaims(items, files, file => file.id, { multipart: true });
         const coverage = claim.complete(family.coverage(scope, files));
         const { sources, unused } = claim.sources(choice.parts.map(({release,transfer},index) => ({
-          transferId: transfer.id, releaseId: release.id, files: rows[index]!.files,
+          transferId: transfer.id, releaseId: release.id, files: members[index]!,
         })));
         if (unused) return new RejectedRelease("coverage",unused.releaseId);
         return assess(choice,coverage) ?? {
@@ -368,37 +376,9 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
         return attempts[position]!;
       },
     } : undefined;
-    return prepared({
+    return prepared(downloadPlan(repo,history,{
       ...adapter,
-      admission:admission(repo),
       discovery:{resume:checkpoint.cursor,first:plan.position,get end() { return attempts.length; },attempt:(position:number) => position},
-      checkpoints:{
-        isBlocked: source => repo.releaseHealth.isOfferBlocked(source),
-        registration:claim.stage === "register" ? saved : undefined,
-        transfer:claim.stage === transferStage || claim.stage === "observe" ? saved : undefined,
-      },
-      recovery: {
-        transaction: decide => repo.transaction(decide),
-        substitution:"allowed",
-        record(rejection,action) {
-          const failed = rejection instanceof BlockedRegistration ? rejection.failed : rejection;
-          const parts = currentParts();
-          const part = parts.findIndex(member => member.release.id === failed.key);
-          const member = parts[part];
-          if (!member || failed.hash !== undefined && failed.hash !== member.transfer.nativeId)
-            throw new Error("Mismatched candidate rejection");
-          // An interrupted add only owns a prefix. After registration the
-          // whole group must still belong to us, even to reject one member.
-          if (plan.ordered) {
-            const through = rejection instanceof BlockedRegistration ? rejection.through : parts.length-1;
-            if (through >= 0) jobs.assertPartPrefix(acquisitionId,parts,through,plan.ordered);
-          }
-          const choiceId = orderedChoice(job.id,plan.position).id;
-          const receipt = saveItemPlan(repo,acquisitionId,plan,{choiceId,part,offer:failed,action});
-          repo.operations.checkpoint(claim,receipt,discoveryStage(command));
-          return action;
-        },
-      },
       async select(position) {
         plan = {history,attempts,baseline,position};
         const choice = attempts[position]!;
@@ -432,7 +412,30 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
         };
         return "done";
       },
-    }, () => {
+    },{
+      registration:claim.stage === "register" ? saved : undefined,
+      transfer:claim.stage === transferStage || claim.stage === "observe" ? saved : undefined,
+    },{
+      groupKey:pinned ? currentParts()[0].release.id : undefined,
+      reject(rejection,action) {
+        const failed = rejection instanceof BlockedRegistration ? rejection.failed : rejection;
+        const parts = currentParts();
+        const part = parts.findIndex(member => member.release.id === failed.key);
+        const member = parts[part];
+        if (!member || failed.hash !== undefined && failed.hash !== member.transfer.nativeId)
+          throw new Error("Mismatched candidate rejection");
+        // An interrupted add only owns a prefix. After registration the
+        // whole group must still belong to us, even to reject one member.
+        if (plan.ordered) {
+          const through = rejection instanceof BlockedRegistration ? rejection.through : parts.length-1;
+          if (through >= 0) jobs.assertPartPrefix(acquisitionId,parts,through,plan.ordered);
+        }
+        const choiceId = orderedChoice(job.id,plan.position).id;
+        const receipt = saveItemPlan(repo,acquisitionId,plan,{choiceId,part,offer:failed,action});
+        repo.operations.checkpoint(claim,receipt,discoveryStage(command));
+        return action;
+      },
+    }), () => {
       if (!commit) throw new Error("Missing lifecycle transition");
       return commit;
     });

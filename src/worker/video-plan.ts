@@ -4,7 +4,7 @@ import { movieImport, tvImport } from "./video-import";
 import { moviePublication, tvPublication } from "./publish-versions";
 import { prepared, type Checkpoints, type Evidence, type MediaAdapter } from "@podible/engine/acquisition";
 import { restoreDownload } from "./attach-download";
-import { admission } from "./selection";
+import { downloadPlan } from "./download-plan";
 import { type WorkerContext } from "./context";
 import type { JobRow } from "../app-types";
 import { fingerprint } from "../media/ranking";
@@ -25,7 +25,7 @@ type Add = {attempt:number; clientId:string; offer:{key:string}; cache:{infoHash
 
 // Resume from the last confirmed effect. Reconstruct the client binding here,
 // before a caller can operate on a transfer or inspect its files.
-function videoPlan<A,R,D,S,I,V>(run: MovieRun | TvRun, ports:MediaAdapter<A,R,D,S,I,V>, state:{
+function videoPlan<A,R,D,S,I,V>(run: MovieRun | TvRun, ports:Omit<MediaAdapter<A,R,D,S,I,V>,"admission"|"checkpoints"|"recovery">, state:{
   layout: Restore["layout"];
   adding?: Add;
   register(attempt:A):R;
@@ -46,8 +46,7 @@ function videoPlan<A,R,D,S,I,V>(run: MovieRun | TvRun, ports:MediaAdapter<A,R,D,
     key:pending.key, infoHash:pending.infoHash, position:pending.attempt,
     read:async () => resumeInspection(await restore(pending)),
   } : state.inspection;
-  const checkpoints: Checkpoints<A,R,D,S> = {
-    history, isBlocked: source => ctx.repo.releaseHealth.isOfferBlocked(source),
+  return prepared(downloadPlan(ctx.repo,history,ports,{
     registration: adding && {
       position:adding.attempt, key:adding.offer.key, infoHash:adding.cache.infoHash,
       read(attempt) {
@@ -62,21 +61,19 @@ function videoPlan<A,R,D,S,I,V>(run: MovieRun | TvRun, ports:MediaAdapter<A,R,D,
       },
     } : undefined,
     inspection,
-  };
-  return prepared({...ports,checkpoints,recovery:{
-    transaction: decide => ctx.repo.transaction(decide),
-    substitution: state.fixed ? "fixed" : "allowed",
+  },{
+    fixed:state.fixed,
     clearAbsentRegistration() {
       state.clear();
       state.progress.clearRegistration("acquire");
     },
-    record(rejection,action) {
+    reject(rejection,action) {
       state.progress.clear("acquire");
       const committed = history.record(rejection,action);
       if (committed === "stop") state.stop?.();
       return committed;
     },
-  }});
+  }));
 }
 
 
@@ -98,7 +95,6 @@ export async function movieInputs(ctx:WorkerContext, job:JobRow, services:MovieS
     return {...attachment,attempt,metadata,selection,offer,prefix:"movie:attempt:"+attempt};
   }
   return videoPlan(run,{
-    admission:admission(ctx.repo),
     items:[{media:"movie",id:target.id}], assertActive:active, discovery,exhausted,
     select,attach,download,...movieImport(run,inspections),...moviePublication(run),
   },{
@@ -139,7 +135,6 @@ export async function tvInputs(ctx: WorkerContext, job: JobRow, services: TvServ
   const {inspect,claim,checkBinding} = tvImport(run);
   type Source = Evidence<typeof download>["ready"][number] & {inspection?:NonNullable<typeof resumeInspection>};
   return videoPlan(run,{
-    admission:admission(ctx.repo),
     items:episodes.map(ep => ({media:"tv" as const,id:ep.id})), assertActive:active,
     discovery,select,exhausted,attach,download,inspect:(input:Source) => inspect(input,input.inspection),
     claim,...tvPublication(run,choices.readRanking),

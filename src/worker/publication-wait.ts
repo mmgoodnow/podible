@@ -1,6 +1,6 @@
 import type { z } from "zod";
 import { publicationCursor as cursor, verificationStage } from "../media/publication-cursor";
-import { assertPublicationSeal, verificationCheck, verificationWindow, type VerificationWindow } from "@podible/engine/activation";
+import { assertPublicationSeal, verificationCheck, verificationWindow, type PublicationBatch, type VerificationWindow } from "@podible/engine/activation";
 import type { Claim, OperationStore, Transition } from "../db/operations";
 import { currentEffects } from "../runtime/execution-effects";
 
@@ -13,13 +13,15 @@ export function publicationWait(ops: Pick<OperationStore, "checkpoint" | "wake">
     if (prior) assertPublicationSeal(prior.seal, seal);
   };
   async function verify<T>(input: {
-    source:string; identity:z.infer<typeof cursor>["identity"]; seal:string; failure:string;
+    source:string; identity:z.infer<typeof cursor>["identity"]; failure:string;
     assertActive():void;
     window?:VerificationWindow;
     listen?(wake:()=>void): (()=>void) | undefined;
     isStaged?():boolean;
-  }, attempt:(subscribe:()=>{scan:boolean; pending():never})=>Promise<T | false>):Promise<T> {
-    const {source,identity,seal} = input;
+  } & ({seal:string} | {batch:PublicationBatch & Required<Pick<PublicationBatch,"inventory">>}),
+  attempt:(subscribe:()=>{scan:boolean; pending():never})=>Promise<T | false>):Promise<T> {
+    const {source,identity} = input;
+    const seal = "batch" in input ? input.batch.inventory.seal : input.seal;
     const signal = currentEffects()?.signal;
     input.assertActive();
     signal?.throwIfAborted();

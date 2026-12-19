@@ -14,6 +14,7 @@ import { createPodibleFetchHandler } from "../../src/http";
 import type { Coverage } from "../../src/media/item-family";
 import { TorrentNotFoundError } from "../../src/media/torrent-client";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
+import { finalizedCanonicalObject } from "../../src/media/canonical-download";
 import { BooksRepo } from "../../src/repo";
 import { mutexDiagnostics } from "../../src/runtime/keyed-mutex";
 import { LostLease } from "../../src/runtime/lease";
@@ -109,6 +110,40 @@ test("a redirected download root prevents client registration", async () => {
   const {jobId} = await f.app.command("first");
   await expect(f.app.step(jobId!)).rejects.toThrow("Download root traverses a symlink");
   expect(f.registrations).toEqual([]);
+});
+
+test("an interrupted adoption retries the finalized object without another registration", async () => {
+  using f = fixture("fresh");
+  const {jobId} = await f.app.command("first");
+  const {client,storage} = f.services;
+  const files = client.files;
+  client.files = async ref => {
+    const members = await files(ref);
+    if (await finalizedCanonicalObject(storage.contentRoot,f.disc("original").path))
+      throw new Error("Lost final inspection read");
+    return members;
+  };
+  await expect(f.app.run(jobId!)).rejects.toThrow("Lost final inspection read");
+  expect(f.app.db.query("SELECT id FROM lifecycle_files").all()).toEqual([]);
+  expect(f.published.size).toBe(0);
+  const path = f.disc("original").path;
+  const proof = await finalizedCanonicalObject(storage.contentRoot,path);
+  expect(proof).not.toBeNull();
+  client.files = files;
+  const app = f.restart();
+  await app.run(jobId!);
+  expect(await finalizedCanonicalObject(storage.contentRoot,path)).toEqual(proof);
+  expect(f.registrations).toEqual(["original"]);
+  expect([...f.published.values()]).toEqual([itemIds.map(itemId => ({itemId,files:[f.disc("original")]}))]);
+});
+
+test("a client cannot substitute the library object for the assigned torrent member", async () => {
+  using f = fixture("fresh");
+  const {jobId} = await f.app.command("first");
+  f.services.client.files = async () => [{index:0,path:f.disc("original").path}];
+  await expect(f.app.run(jobId!)).rejects.toThrow("Client file mapping escaped its layout");
+  expect(f.app.db.query("SELECT id FROM lifecycle_files").all()).toEqual([]);
+  expect(f.published.size).toBe(0);
 });
 
 function expireGrace(db: Database, withdrawals: number) {
@@ -1550,9 +1585,9 @@ test("a changed staged file cannot inherit an earlier publication proof across r
   using f = fixture(layout);
   const request = await f.app.command("first");
   const verify = f.services.verify;
-  const disc = f.disc("original");
   f.services.verify = async (version,coverage) => {
     const visible = await verify(version,coverage);
+    const disc = f.disc("original");
     expect(f.app.db.run("UPDATE lifecycle_files SET path=? WHERE id=?",[disc.path+".changed",disc.id]).changes).toBe(1);
     return visible;
   };
@@ -1563,6 +1598,7 @@ test("a changed staged file cannot inherit an earlier publication proof across r
   const app = f.restart();
   await expect(app.run(request.jobId!)).rejects.toThrow("Publication changed");
   app.expectTracks(1,null,staged);
+  const disc = f.disc("original");
   app.db.run("UPDATE lifecycle_files SET path=? WHERE id=?",[disc.path,disc.id]);
   await app.run(request.jobId!);
   app.expectTracks(1,staged!);

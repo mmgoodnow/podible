@@ -23,7 +23,7 @@ test.each(["present", "absent", "disappears"])(
 test.each(["withdrawal with another writer", "approved part disappears", "prefix replaced during inspection", "retryable first writer",
   "manual join after restart", "one manual part only",
   "first output committed before acknowledgement failure", "prefix replaced during final handoff",
-  "prefix replaced before acknowledgement","sibling replaced during recovery"])(
+  "prefix replaced before acknowledgement","sibling replaced during recovery","blocked after restart"])(
   "book registration handoff: %s", interruptedAdd);
 
 async function interruptedAdd(outcome: string) {
@@ -270,6 +270,19 @@ async function interruptedAdd(outcome: string) {
         return;
       }
       const inspect = client.inspect.bind(client);
+      if (outcome === "blocked after restart") {
+        await retryParent();
+        assertBound(3);
+        reopen();
+        const admin = repo.identity.upsertUser({provider:"local",providerUserId:"admin",username:"admin",isAdmin:true});
+        const torrent = new TorrentRecordsRepo(db).get(client.id,first)!;
+        repo.releaseHealth.recordConfirmedNuke({reportId:randomUUID(),sourceTorrentId:torrent.id,reason:"Defective"},admin.id);
+        await retryParent();
+        expect(release(first).status).toBe("failed");
+        expect(release(second).status).not.toBe("failed");
+        expect(submissions).toEqual([first,second,offers[2]!.infoHash,backup]);
+        return;
+      }
       if (outcome === "sibling replaced during recovery") {
         await retryParent();
         assertBound(3);

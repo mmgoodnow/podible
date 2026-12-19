@@ -1,4 +1,4 @@
-import { candidatePolicy, discover, inventory, savedChoice, rankedGroups, searchSources, type Discovery, type SearchInput } from "@podible/engine/choices";
+import { candidatePolicy, discover, inventory, savedChoice, searchSources, type Discovery, type SearchInput } from "@podible/engine/choices";
 import type { MovieRun } from "../movies/acquisition-input";
 import type { TvRun } from "../tv/acquisition-input";
 import { acceptCandidate } from "@podible/engine/rules";
@@ -16,7 +16,7 @@ import type { ReleaseSearch } from "../media/offers";
 import { providerStep, waitForIndexers } from "./provider-step";
 import { rememberSelectedCopies } from "../media/selected-copies";
 import { rankings } from "../media/ranking";
-import { admission, probeReplacement, selectionCheckpoint } from "./selection";
+import { admission, probeReplacement, selectionCheckpoint, selectionRankings } from "./selection";
 import { nextProviderDelay } from "../media/indexer-errors";
 
 type Alternative<T> = { offer:ReleaseOffer; review:T };
@@ -67,19 +67,15 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
   const checkpoint = selectionCheckpoint(history, [scope, acquisitionId, rules]);
   const owner = scope.media + ":" + acquisitionId;
   const entry = z.strictObject({offer:releaseOfferSchema,review:schema});
-  const plans = rankings(entry,z.null());
+  const plans = selectionRankings(rankings(entry,z.null()), ({offer}) => [{key:offer.key,hash:offer.infoHash}]);
   function readRanking(key: string, id: string, position?: number) {
-    const saved = plans.read(repo.rankings, id, owner, position === undefined ? undefined : {baseline:checkpoint.baseline,position});
-    if (saved.current.offer.key !== key)
-      throw new Error("Mismatched selection checkpoint");
-    return { ...saved.current, alternatives: saved.remaining, rankingId: id };
+    const saved = plans.read(repo,owner,id,{member:{key},position,baseline:position === undefined ? undefined : checkpoint.baseline});
+    return { ...saved.current, alternatives: saved.remaining, rankingId: saved.rankingId };
   }
   function save(position:number, offer:ReleaseOffer, review:T, copies:ReleaseOffer[] | "defer", alternatives:Alternative<T>[] = []) {
-    const attempts = rankedGroups([{offer,review},...alternatives],
-      ({offer}) => [{key:offer.key,hash:offer.infoHash}],position);
+    const attempts = plans.rank([{offer,review},...alternatives],position);
     if (copies !== "defer") rememberSelectedCopies(repo, scope, acquisitionId, offer, copies);
-    return plans.save(repo.rankings,{acquisitionId:owner,baseline:checkpoint.baseline,first:position,
-      position,attempts,context:null});
+    return plans.save(repo,owner,{baseline:checkpoint.baseline,first:position,attempts,context:null}).rankingId;
   }
   const fixed = input.kind === "fixed";
   const {reason,eligible} = candidatePolicy(history,admission(repo).blocked,fixed ? undefined : maximumBytes ?? undefined);

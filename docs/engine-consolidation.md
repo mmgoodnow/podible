@@ -151,6 +151,7 @@ Check the ledger against the diff and the independent review.
 | Parallel seed-only planning and execution | All four families use the same file and layout checks, client registration and recovery. The old receipt reader remains necessary for existing seeds. | `e8818552` |
 | Temporary book holds on lost replies and independent seed acknowledgement | Recovery of a bound torrent creates no extra hold. A single transaction binds the observed torrent, records the outcome and releases the original hold. | `fd4eae8a` |
 | Stopping recovery at the end of the saved alternatives | All four families can use a later replacement after an outage and restart. Inspection protects reservations without a final binding. | `cc9e9380` |
+| In-memory TV retry and resetting the receipt publisher on a change of demand | The job resumes from its last submitted version and original verification deadline, without spending a failure. | `503c1e64` |
 
 At `cc9e9380`, all 24 local journeys passed. App size was 82,783 lines,
 638 below baseline. Local execution still does not establish live rollout.

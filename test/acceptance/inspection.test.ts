@@ -7,6 +7,7 @@ import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { movieLibrary } from "../fixtures/movie-library";
 import { catalog, fixtureServices } from "../fixtures/tv-services";
 import { threeVolumes } from "../fixtures/three-volumes";
+import { album, albumClients } from "../fixtures/album";
 
 test("a completed torrent with a short file or substituted path cannot publish in any family", async () => {
   for (const problem of ["short","symlink"]) {
@@ -64,5 +65,23 @@ test("a completed torrent with a short file or substituted path cannot publish i
     await expect(tick()).rejects.toThrow("declared canonical regular object");
     expect(changed).toBe(true);
     expect(series.db.query("SELECT id FROM lifecycle_versions").all()).toEqual([]);
+
+    using music = threeVolumes();
+    const disc = albumClients(music.root);
+    const family = disc.services.families[0]!;
+    music.repo.itemJobs.request(music.reader.id,album.family,await family.resolve(album.catalogId));
+    const members = disc.services.client.files;
+    let damaged = false;
+    disc.services.client.files = async ref => {
+      const list = await members(ref);
+      if (!damaged) { await damage(await fs.realpath(list[0]!.path)); damaged = true; }
+      return list;
+    };
+    const acquire = operationDispatcher({repo:music.repo,getSettings:()=>music.settings,itemServices:disc.services});
+    await expect(acquire()).rejects.toThrow("declared canonical regular object");
+    expect(damaged).toBe(true);
+    expect(disc.published.size).toBe(0);
+    expect(music.db.query("SELECT id FROM lifecycle_files").all()).toEqual([]);
+    expect(music.db.query("SELECT id FROM lifecycle_versions").all()).toEqual([]);
   }
 });
