@@ -5,7 +5,8 @@ import { TEXT_AGENT_MODEL } from "../ai-models";
 import { assertWorkerActive, type WorkerContext } from "../worker/context";
 import { createMovieDecider } from "./agents";
 import type { MovieDecider } from "./operations";
-import { factsFromVideoProbe, probeVideo } from "@podible/video/probe";
+import { probeVideo } from "../media/probe-video";
+import { factsFromVideoProbe } from "@podible/video/facts";
 import { evaluateVideoQuality, videoFactsSchema } from "@podible/video/quality";
 import { RadarrObserver } from "./shadow-radarr";
 import {

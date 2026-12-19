@@ -10,7 +10,7 @@ import { SeerrClient } from "./seerr";
 import { createMovieDecider } from "./agents";
 import { cachedReleaseMetainfo, videoSearchResult } from "../media/offers";
 import { searchInventory } from "../media/indexer-discovery";
-import { probeVideo } from "@podible/video/probe";
+import { probeVideo } from "../media/probe-video";
 import type { MovieServices } from "./operations";
 import { movieRoots } from "./acquisition-input";
 import type { Movie } from "./types";

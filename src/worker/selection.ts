@@ -27,8 +27,8 @@ export function selectionCheckpoint(history: CandidateHistory, rules: unknown) {
     reject(member:Member, offer:RejectedRelease, action:"next"|"stop") {
       history.record(offer,action,receipt(member,null));
     },
-    resume(approval?:unknown) {
-      return history.resume(baseline,choice => receipt(choice,approval).cursor === choice.cursor);
+    cursor(approval?:unknown) {
+      return history.cursor(baseline,choice => receipt(choice,approval).cursor === choice.cursor);
     },
   };
 }

@@ -31,7 +31,7 @@ test("a resumed approval cannot be transplanted to a different ranking or transf
   selectionCheckpoint(history,"policy").save(selected,"approved");
   const saved = history.checkpoint!;
   const resume = (change:Partial<typeof selected>, approval = "approved") =>
-    selectionCheckpoint(new CandidateHistory([],{...saved,...change}),"policy").resume(approval);
+    selectionCheckpoint(new CandidateHistory([],{...saved,...change}),"policy").cursor(approval);
   expect(resume({})).toEqual({kind:"resume",position:0,choice:{...saved,...selected}});
   for (const change of [{rankingId:"b".repeat(64)}, {transferId:"other"}, {part:0}, {choiceId:"other"}])
     expect(() => resume(change)).toThrow("Mismatched selection checkpoint");

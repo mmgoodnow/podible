@@ -3,9 +3,10 @@ import path from "node:path";
 import { lstat } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { playableVideoMember } from "@podible/video/containers";
-import { factsFromVideoProbe, type VideoProbe } from "@podible/video/probe";
-import { evaluateVideoQuality, type VideoFacts } from "@podible/video/quality";
-import { acceptCandidate, fileClaims } from "@podible/engine/rules";
+import type { VideoProbe } from "@podible/video/facts";
+import type { Accepted, Candidate, ImportDecision, ImportEvidence } from "@podible/video/import";
+import { assessMovieImport, movieImportPlan } from "@podible/movies/import";
+import { assessTvImport, validateTvImportPlan, type TvImportPlan } from "@podible/tv/import";
 import { RejectedRelease, type Evidence } from "@podible/engine/acquisition";
 import type { TorrentRef } from "../media/torrent-client";
 import { fingerprint } from "../media/ranking";
@@ -13,9 +14,7 @@ import { publicationIntent, type MovieInspection } from "../movies/acquisition-s
 import type { MovieRun } from "../movies/acquisition-input";
 import type { TvRun } from "../tv/acquisition-input";
 import type { TvInspection } from "../tv/inspection";
-import { validateTvImportPlan, type TvImportPlan } from "../tv/agents";
 import { completeTvSource, tvSourceFiles } from "../tv/source-reuse";
-import { eligibleTvSeasonPlan } from "../tv/season-promotion";
 import { assertDownloadBinding } from "./attach-download";
 import type { MovieDownload, MovieProgress, TvDownload } from "./video-transfer";
 import { finalizeCanonicalDownloadFile, readCanonicalDownload, resolveDownloadFile } from "../media/canonical-download";
@@ -24,9 +23,6 @@ import { assertVideoStorage } from "../media/video-storage";
 import { inspectDownloadMembers } from "../media/download-members";
 
 type Members = Parameters<typeof inspectDownloadMembers>[0];
-type Candidate = { index: number; name: string; sizeBytes: number; probe: VideoProbe };
-type Mapping = TvImportPlan["files"][number] | NonNullable<MovieInspection["plan"]>;
-type Accepted<M> = { file: Candidate; facts: VideoFacts; mapping: M };
 type Stored = Awaited<ReturnType<typeof adoptVideoMembers>>[number];
 type Source = Pick<MovieDownload, "attempt" | "prefix"> & {
   ref: TorrentRef; sourceRoot: string; managedRoot: string; offerKey: string;
@@ -36,22 +32,21 @@ type Source = Pick<MovieDownload, "attempt" | "prefix"> & {
   afterBatch?(phase: "probes" | "adopt"): Promise<void>;
 };
 
-async function inspectVideo<P, M extends Mapping>(run: MovieRun | TvRun, source: Source, state: {
+async function inspectVideo<P, M>(run: MovieRun | TvRun, source: Source, state: {
   probes: Record<string, VideoProbe | null>; plan?: P;
 }, review: {
   decide(files: Candidate[], single: boolean): Promise<P>;
-  validate?(plan: P, files: Candidate[]): P;
+  validate(plan: P, files: Candidate[]): P;
   decision(plan: P): unknown;
-  coverage?(plan: P, files: Candidate[], count: number): Promise<RejectedRelease | "done" | undefined>;
-  mappings(plan: P, files: Candidate[]): M[];
-  improves?(facts: VideoFacts): boolean;
-  reject(plan: P, complete: boolean, assessment?: ReturnType<typeof evaluateVideoQuality>): RejectedRelease;
+  assess(plan: P, evidence: () => ImportEvidence): ImportDecision<M> | Promise<ImportDecision<M> | "done">;
+  eventPrefix: string;
+  recordRejection?(): void;
 }) {
   const { ctx, active, policy, repo, acquisition } = run;
   const { attempt, manifest, ref, offerKey } = source;
   const { files, incompleteProbe } = await probeVideoMembers(run, source, state.probes);
   const count = manifest.filter(file => playableVideoMember(file.path)).length;
-  const validate = (raw: P) => review.validate ? review.validate(raw, files) : raw;
+  const validate = (raw: P) => review.validate(raw, files);
   let plan: P;
   if (state.plan) plan = validate(state.plan);
   else {
@@ -64,24 +59,19 @@ async function inspectVideo<P, M extends Mapping>(run: MovieRun | TvRun, source:
       source.save();
     });
   }
-  const stop = await review.coverage?.(plan, files, count);
-  if (stop) return stop;
-  const eligible: Accepted<M>[] = [];
-  const blocked = ctx.repo.releaseHealth.isOfferBlocked({ key: offerKey, infoHash: ref.nativeId });
-  let assessment;
-  for (const mapping of review.mappings(plan, files)) {
-    const file = files.find(candidate => candidate.index === mapping.fileIndex);
-    if (!file) continue;
-    const facts = factsFromVideoProbe(file.probe, mapping.facts);
-    assessment = evaluateVideoQuality(policy, facts);
-    if (acceptCandidate("imported", {
-      eligibility: assessment.eligibility, improvesOrRepairs: () => review.improves?.(facts) ?? true,
-      blocked,
-    })) eligible.push({ file, facts, mapping });
-  }
-  if (!eligible.length) return review.reject(plan, !!files.length && !incompleteProbe && !source.skip?.length, assessment);
-  return { source, eligible, plan };
+  // Snapshot health after any asynchronous source checks, before entering pure family code.
+  const result = await review.assess(plan, () => ({
+    files, count, policy, complete: !!files.length && !incompleteProbe && !source.skip?.length,
+    blocked: ctx.repo.releaseHealth.isOfferBlocked({ key: offerKey, infoHash: ref.nativeId }),
+  }));
+  if (result === "done") return result;
+  if ("eligible" in result) return { source, eligible: result.eligible, plan };
+  active();
+  if (result.recordRejection) review.recordRejection?.();
+  run.emit(`${review.eventPrefix}:${result.event}`, result.stage, result.message);
+  return new RejectedRelease(result.rejection, offerKey, ref.nativeId);
 }
+
 
 async function claimVideo<M, F, C, V>(run: MovieRun | TvRun, inspection: { source: Source; eligible: Accepted<M>[] }, version: {
   publication: V;
@@ -138,20 +128,9 @@ export function movieImport(run: MovieRun, inspections: MovieProgress) {
       decide: (files, single) => services.decider.inspect({ movie, policy, offer, files, selection,
         allowDecisions: single && !run.current && !manual.manualOffer && !run.replacingNukedCurrent() }),
       decision: importDecision => ({ ...manual, selection, transfer:receipt, importDecision, attempt }),
-      mappings(plan, files) {
-        const item = { media: "movie", id: target.id };
-        const claim = fileClaims([item], files, file => file.index);
-        if (plan.fileIndex === null || !claim.candidate(plan.fileIndex)) return [];
-        claim(plan.fileIndex, [item]);
-        return [plan];
-      },
-      improves: run.improvesOrRepairs,
-      reject(plan, _, quality) {
-        if (!quality) emit(`${attempt}:invalid-content`, "replacing", plan.reason || "No verified main movie in this release");
-        else emit(`${attempt}:invalid-quality`, "retained", quality.reasons.join("; ") ||
-          "Probed release is not an improvement; kept the current movie");
-        return new RejectedRelease(quality?.eligibility === "eligible" ? "not-improved" : "invalid-files", offer.key, ref.nativeId);
-      },
+      validate: plan => movieImportPlan.parse(plan),
+      eventPrefix: String(attempt),
+      assess: (plan, evidence) => assessMovieImport(plan, evidence(), target.id, run.current, run.replacingNukedCurrent()),
     });
     return typeof result === "string" || result instanceof RejectedRelease ? result : { ...result, receipt };
   }
@@ -219,23 +198,19 @@ export function tvImport(run: TvRun) {
         allowDecisions: single && !promotion && !reusable }),
       validate: (plan, files) => validateTvImportPlan(plan, files, episodes, entry),
       decision: plan => ({ ...run.intake, releaseTitle:offer.title, provider:offer.provider, plan, attempt }),
-      async coverage(plan, files, count) {
-        if (!promotion) return;
+      eventPrefix: prefix,
+      async assess(plan, evidence) {
+        if (!promotion) return assessTvImport(plan, evidence(), reusable);
         const selection = run.promotionSelection();
         if (!selection) return run.stopPromotion("TV season scope changed during import; existing episodes retained");
         const observation = await services.client.inspect(ref);
-        if (observation.integrityError || !completeTvSource(source, observation) || !eligibleTvSeasonPlan(selection, plan, files, count)) {
-          emit(`${prefix}:promotion-ineligible`, "retained", "Pack is incomplete or would regress selected episode quality; existing episodes retained");
-          return new RejectedRelease("coverage", offer.key, ref.nativeId);
-        }
+        return assessTvImport(plan, evidence(), reusable, {
+          selection, intact: !observation.integrityError && completeTvSource(source, observation),
+        });
       },
-      mappings: plan => plan.files,
-      reject(plan, complete) {
-        active();
+      recordRejection() {
         const torrent = repo.torrent(ref.clientId, ref.nativeId);
-        if (torrent && complete) repo.recordEpisodeRejection(acquisition.id, prefix, torrent.id, offer.key, snapshot.episodeIds);
-        emit(`${prefix}:invalid`, "replacing", plan.reason);
-        return new RejectedRelease(reusable ? "reuse" : "invalid-files", offer.key, ref.nativeId);
+        if (torrent) repo.recordEpisodeRejection(acquisition.id, prefix, torrent.id, offer.key, snapshot.episodeIds);
       },
     });
     return typeof result === "string" || result instanceof RejectedRelease ? result : { ...result, state, offer };

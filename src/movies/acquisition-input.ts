@@ -6,7 +6,7 @@ import type { JobRow } from "../app-types";
 import { type WorkerContext } from "../worker/context";
 import { assessVideoUpgrade, evaluateVideoQuality, videoQualityPolicySchema } from "@podible/video/quality";
 import type { MovieServices } from "./operations";
-import { assessConfirmedNukeReplacement } from "../media/release-health";
+import { assessConfirmedNukeReplacement } from "@podible/video/quality";
 import { movieViewEntries } from "./publication";
 import { pendingProjection } from "../worker/media-completion";
 

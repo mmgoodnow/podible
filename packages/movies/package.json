@@ -3,11 +3,13 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./import": "./import.ts",
     "./identity": "./identity.ts",
     "./plex": "./plex.ts",
     "./versions": "./versions.ts"
   },
   "dependencies": {
+    "@podible/engine": "workspace:*",
     "@podible/video": "workspace:*",
     "zod": "^4.3.6"
   }

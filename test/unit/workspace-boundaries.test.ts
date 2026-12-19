@@ -34,11 +34,11 @@ const edges: Record<string, string[]> = {
   books: ["@podible/policy", "zod"],
   engine: [],
   lifecycle: ["@podible/engine", "zod"],
-  movies: ["@podible/video", "zod"],
+  movies: ["@podible/engine", "@podible/video", "zod"],
   operations: [],
   policy: [],
-  tv: ["zod"],
-  video: ["@podible/policy", "zod"],
+  tv: ["@podible/engine", "@podible/video", "zod"],
+  video: ["@podible/engine", "@podible/policy", "zod"],
 };
 
 const ts = new Bun.Transpiler({loader:"ts"});
@@ -83,6 +83,8 @@ function violations(file: string, source: string) {
       errors.push(name);
     const builtin = (owner === "lifecycle" && name === "bun:sqlite") ||
       (file === "packages/books/performance.ts" && name === "node:crypto");
+    if (owner && ["movies","tv","video"].includes(owner) && name.startsWith("@podible/engine") && name !== "@podible/engine/rules")
+      errors.push(name);
     if (owner === "lifecycle" && name.startsWith("@podible/engine") && name !== "@podible/engine/demand")
       errors.push(name);
     if (owner && !local && !builtin && !edges[owner]?.some(dep => name === dep || name.startsWith(dep + "/")))
@@ -106,12 +108,14 @@ test("package dependencies are explicit and only point toward shared policy", as
     for (const dependency of violations(file, await Bun.file(path.join(root, file)).text()))
       errors.push({ file, dependency });
   }
-  for (const file of ["src/worker/video-plan.ts", "src/worker/video-attempt.ts", "packages/engine/acquisition.ts", "packages/video/probe.ts", "packages/books/files.ts", "packages/tv/episodes.ts", "web/src/main.tsx"])
+  for (const file of ["src/worker/video-plan.ts", "src/worker/video-attempt.ts", "packages/engine/acquisition.ts", "packages/video/facts.ts", "packages/books/files.ts", "packages/tv/episodes.ts", "web/src/main.tsx"])
     expect(scanned.has(file)).toBe(true);
   expect(errors).toEqual([]);
 });
 
 test("guards reject cross-format, deep relative, undeclared and reverse dependencies", () => {
+  for (const pkg of ["movies","tv","video"])
+    expect(violations("packages/"+pkg+"/import.ts", 'import type { MediaAdapter } from "@podible/engine/acquisition"')).toHaveLength(1);
   expect(violations("packages/books/x.ts", 'const message = "Unable to import"; // from "unrelated"')).toEqual([]);
   expect(violations("packages/books/x.ts", 'const msg = `head ${n} # comment`; import "bun:sqlite"')).toEqual(["bun:sqlite"]);
   expect(violations("packages/books/x.ts", 'export type { Item } from /* comment */ "@podible/tv/episodes"')).toHaveLength(1);
@@ -127,7 +131,7 @@ test("guards reject cross-format, deep relative, undeclared and reverse dependen
   expect(violations("src/library/x.ts", 'import("../tv/example")')).toHaveLength(1);
   expect(violations("src/integrations/decisions.ts", 'import "../media/decisions"')).toHaveLength(1);
   expect(violations("src/media/torrent-cache.ts", 'import "../library/torrent"')).toHaveLength(1);
-  expect(violations("src/a.ts", 'export * from "../packages/video/probe"')).toHaveLength(1);
+  expect(violations("src/a.ts", 'export * from "../packages/video/facts"')).toHaveLength(1);
   expect(violations("packages/policy/a.ts", 'import "@podible/video/quality"')).toHaveLength(1);
   for (const owner of ["books", "tv", "movies"]) {
     for (const other of ["books", "tv", "movies"]) {

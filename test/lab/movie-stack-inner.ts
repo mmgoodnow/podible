@@ -11,7 +11,7 @@ import { RtorrentAdapter } from "../../src/media/rtorrent-client";
 import { hashSessionToken } from "../../src/auth";
 import { searchMovieReleases } from "../../src/movies/runtime";
 import { fetchReleaseMetainfo } from "../../src/media/offers";
-import { probeVideo } from "@podible/video/probe";
+import { probeVideo } from "../../src/media/probe-video";
 import {
   assessVideoUpgrade,
   evaluateVideoQuality,

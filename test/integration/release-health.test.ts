@@ -1,3 +1,4 @@
+import { assessConfirmedNukeReplacement } from "@podible/video/quality";
 import { expect, spyOn, test } from "bun:test";
 import { OperationStore } from "../../src/db/operations";
 import { LostLease } from "../../src/runtime/lease";
@@ -14,7 +15,7 @@ import { matchMovieFeed } from "../../src/movies/feed";
 import type { ReleaseOffer } from "../../src/media/offers";
 import { defaultVideoQualityPolicy, type VideoQualityPolicy } from "@podible/video/quality";
 import {
-  assessConfirmedNukeReplacement, canReplaceConfirmedNuke, reportConfirmedReleaseNuke,
+  canReplaceConfirmedNuke, reportConfirmedReleaseNuke,
 } from "../../src/media/release-health";
 import { createFixtureMovieServices, fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
 

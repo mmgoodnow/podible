@@ -64,6 +64,7 @@
     "packages/movies": {
       "name": "@podible/movies",
       "dependencies": {
+        "@podible/engine": "workspace:*",
         "@podible/video": "workspace:*",
         "zod": "^4.3.6",
       },
@@ -77,12 +78,15 @@
     "packages/tv": {
       "name": "@podible/tv",
       "dependencies": {
+        "@podible/engine": "workspace:*",
+        "@podible/video": "workspace:*",
         "zod": "^4.3.6",
       },
     },
     "packages/video": {
       "name": "@podible/video",
       "dependencies": {
+        "@podible/engine": "workspace:*",
         "@podible/policy": "workspace:*",
         "zod": "^4.3.6",
       },

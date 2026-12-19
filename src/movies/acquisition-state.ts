@@ -1,10 +1,11 @@
+import { movieImportPlan } from "@podible/movies/import";
 import type { MovieStage } from "./types";
 import { registrationCacheRef } from "../db/registration-cache";
 import { videoFactsSchema } from "@podible/video/quality";
 import { z } from "zod";
 import { releaseOfferSchema } from "../media/release-offer";
 import { videoFileIdentity } from "../media/download-members";
-import { videoProbeSchema } from "@podible/video/probe";
+import { videoProbeSchema } from "@podible/video/facts";
 
 const id = z.number().int().positive();
 // The client has accepted the transfer. Restart from a manifest and an owned
@@ -22,12 +23,6 @@ const transfer = z.object({
   }),
 }).strict();
 export const transferIntent = transfer.refine(row => row.selection.offerKey === row.offer.key);
-
-export const movieImportPlan = z.object({
-  fileIndex: z.number().int().nonnegative().nullable(),
-  facts: videoFactsSchema.pick({ identityVerified: true, source: true, cut: true, proper: true }),
-  reason: z.string().min(1).max(2000),
-});
 
 export const movieInspection = z.strictObject({
   v: z.literal(1), binding: z.string().length(64), transfer:transferIntent, identities: videoFileIdentity.array().min(1),

@@ -3,11 +3,13 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./facts": "./facts.ts",
+    "./import": "./import.ts",
     "./containers": "./containers.ts",
-    "./probe": "./probe.ts",
     "./quality": "./quality.ts"
   },
   "dependencies": {
+    "@podible/engine": "workspace:*",
     "@podible/policy": "workspace:*",
     "zod": "^4.3.6"
   }

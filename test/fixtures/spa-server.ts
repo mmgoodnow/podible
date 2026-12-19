@@ -15,7 +15,7 @@ import { fixtureMovie } from "./movie-services";
 import { seerrInstance } from "../../src/media/seerr";
 import { tvSeerrFeedKey, tvSeerrMappingKey } from "../../src/tv/sync";
 import { observedFiles } from "../../src/media/observed-files";
-import { factsFromVideoProbe } from "@podible/video/probe";
+import { factsFromVideoProbe } from "@podible/video/facts";
 import { evaluateVideoQuality } from "@podible/video/quality";
 import type { TvCatalogEntry } from "../../src/tv/types";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";

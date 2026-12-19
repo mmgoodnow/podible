@@ -9,7 +9,7 @@ export function remainingPositions(first:number) {
 
 // Positions count whole releases, not the number of transfers in a release.
 // Reusing a local source doesn't spend a search position.
-export type RankingCursor = ReturnType<CandidateHistory["resume"]>;
+export type RankingCursor = ReturnType<CandidateHistory["cursor"]>;
 export type Discovery<A> = {
   resume?(): RankingCursor;
   first?: number;
@@ -267,7 +267,7 @@ export class CandidateHistory {
 
   // Only a committed rejection can advance the cursor. A retry, a changed
   // search budget or a later request cannot turn a stop into a substitution.
-  resume(baseline:string, verify:(choice:Choice & {rankingId:string})=>boolean) {
+  cursor(baseline:string, verify:(choice:Choice & {rankingId:string})=>boolean) {
     const choice = this.latest;
     if (!choice || choice.baseline !== baseline) return {kind:"fresh"} as const;
     const {rankingId,position,key} = choice;

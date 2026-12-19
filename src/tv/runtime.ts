@@ -4,7 +4,7 @@ import type { BooksRepo } from "../repo";
 import type { TorrentClient } from "../media/torrent-client";
 import { managedTvTransmission } from "../media/managed-transmission";
 import { cachedReleaseMetainfo, type MetainfoFetcher, type ReleaseSearch } from "../media/offers";
-import { probeVideo } from "@podible/video/probe";
+import { probeVideo } from "../media/probe-video";
 import { createTvDecider, type TvDecider } from "./agents";
 import { searchTvReleases } from "./indexers";
 import { PlexTvLibrary } from "./plex";

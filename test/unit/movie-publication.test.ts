@@ -21,7 +21,7 @@ import {
   reconcileMovieView,
 } from "../../src/movies/publication";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
-import { factsFromVideoProbe } from "@podible/video/probe";
+import { factsFromVideoProbe } from "@podible/video/facts";
 import { fixtureFacts, fixtureMovie } from "../fixtures/movie-services";
 
 test.each(["fresh", "converted"] as const)("movie publication checks only the staged profile's paths for a shared version (%s)", async storage => {

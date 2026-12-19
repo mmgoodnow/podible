@@ -150,11 +150,25 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
     };
     const files = [...new Map(scope.items.flatMap(item => item.files).map(file => [file.id,file])).values()];
     let commit: (() => Transition) | undefined;
+    async function descriptor(part:Selection) {
+      const {provider,externalId} = part.release;
+      const hash = part.transfer.nativeId;
+      const cache = repo.registrationCache;
+      let ref = cache.registration(provider,hash);
+      if (!ref) {
+        const torrentBytes = await services.metainfo(part);
+        assertActive();
+        checkCurrent();
+        ref = cache.registration(provider,hash,{torrentBytes,providerGuid:externalId,url:""});
+      }
+      if (!ref) throw Error("Cannot pin registration metadata");
+      return cache.resolve(ref,provider);
+    }
     async function seed(choice:ReleaseChoice, resume:boolean) {
       const [part] = choice.parts;
       const {release,transfer} = part;
       const {contentRoot,downloadRoot} = services.storage;
-      const metainfo = await services.metainfo(part);
+      const metainfo = await descriptor(part);
       const candidate = reuseCandidate(metainfo,part.transfer.nativeId);
       const root = await captureReuseRoot({rootPath:contentRoot,markerName:".podible-content.json"});
       const sources = [];
@@ -278,7 +292,7 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
               intent:{location},layout:{...services.storage,rootId:location.rootId,owner:acquisitionId},
               assertActive:guard,bind:confirm,
               blocked() { failure = blocked(choice); return !!failure; },
-              descriptor:()=>services.metainfo(part),
+              descriptor:()=>descriptor(part),
               async observe() {
                 const prior = await inspectIfPresent(services.client,part.transfer);
                 if (!prior) return null;
@@ -371,7 +385,7 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
     return prepared({
       ...adapter,
       admission:admission(repo),
-      discovery:{resume:checkpoint.resume,first:plan.position,end:attempts.length,attempt:(position:number) => position},
+      discovery:{resume:checkpoint.cursor,first:plan.position,end:attempts.length,attempt:(position:number) => position},
       checkpoints:{
         isBlocked: source => repo.releaseHealth.isOfferBlocked(source),
         registration:claim.stage === "register" ? saved : undefined,

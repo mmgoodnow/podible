@@ -85,6 +85,17 @@ export class RegistrationCache {
     });
   }
 
+  // Provider URLs and GUIDs can rotate while the client is processing an add.
+  // Neither is a safe key for resuming a specific transfer.
+  registration(provider:string, infoHash:string, source?:{torrentBytes:Uint8Array; providerGuid:string|null; url:string}) {
+    const key = JSON.stringify(["registration",provider,infoHash]);
+    const ref = this.locate(key,provider,infoHash);
+    if (ref || !source) return ref;
+    inspectMetainfo(source.torrentBytes,infoHash);
+    this.put({...source,key,provider,infoHash});
+    return this.locate(key,provider,infoHash);
+  }
+
   locate(key: string, provider: string, infoHash: string) {
     const row = typedGet(this.db, dbSql.selectFrom("torrent_cache").select(sql<number>`rowid`.as("id"))
       .where("key", "=", key).where("provider", "=", provider).where("info_hash", "=", infoHash));

@@ -9,14 +9,14 @@ import type { BooksRepo } from "../../../src/repo";
 import { inspectMetainfo } from "../../../src/media/metainfo";
 import { finalizeCanonicalDownloadFile, sealCanonicalDownload } from "../../../src/media/canonical-download";
 import { torrentLocation } from "../../../src/media/torrent-records-schema";
-import { videoProbeSchema, factsFromVideoProbe } from "@podible/video/probe";
+import { videoProbeSchema, factsFromVideoProbe } from "@podible/video/facts";
 import {
   defaultVideoQualityPolicy,
   evaluateVideoQuality,
   videoQualityPolicySchema,
 } from "@podible/video/quality";
 import { assertVideoStorage, prepareVideoStorage } from "../../../src/media/video-storage";
-import { tvImportPlanSchema, validateTvImportPlan } from "../../../src/tv/agents";
+import { tvImportPlanSchema, validateTvImportPlan } from "@podible/tv/import";
 import { publishTvVersion, tvRoots } from "../../../src/tv/publication";
 import { completeTvSource, tvSourceFiles, tvSourceSchema } from "../../../src/tv/source-reuse";
 import { tvContentFileSchema, type TvCatalogEntry } from "../../../src/tv/types";

@@ -1,9 +1,8 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
-import { factsFromVideoProbe, videoProbeSchema } from "@podible/video/probe";
-import { compareVideoQuality, evaluateVideoQuality, videoQualityPolicySchema, type VideoQualityPolicy } from "@podible/video/quality";
-import { tvImportPlanSchema, type TvFileCandidate, type TvImportPlan } from "./agents";
+import { videoQualityPolicySchema, type VideoQualityPolicy } from "@podible/video/quality";
+import { quality, nonRegressing, tvImportPlanSchema, type Quality } from "@podible/tv/import";
 import { canonicalTvSeasons, type TvCatalog } from "./catalog";
 import { airedNumber, maxEpisodes } from "@podible/tv/episodes";
 import type { TvActiveEpisode, TvEntry, TvEpisode, TvTarget, TvVersion } from "./types";
@@ -14,7 +13,6 @@ export const tvSeasonPromotionSchema = z.object({
   episodeIds: z.array(id).min(2).max(maxEpisodes),
 }).strict();
 export type TvSeasonPromotion = z.infer<typeof tvSeasonPromotionSchema>;
-type Quality = { tier: number; preference: number };
 export type TvFeedDemand = { requestId: number; episodeIds: number[] }[];
 type TvSeasonScope = {
   entry: TvEntry; episodes: TvEpisode[]; intent: TvSeasonPromotion; requestId: number;
@@ -25,13 +23,6 @@ export type TvSeasonSelection = TvSeasonScope & { policy: VideoQualityPolicy; qu
 const sorted = (ids: readonly number[]) => [...ids].sort((a, b) => a - b);
 const exact = (a: readonly number[], b: readonly number[]) => JSON.stringify(sorted(a)) === JSON.stringify(sorted(b));
 const aired = (episode: { airDate: string | null }) => Boolean(episode.airDate && Date.parse(episode.airDate) <= Date.now());
-
-function quality(policy: VideoQualityPolicy, rawProbe: unknown, claims: TvImportPlan["files"][number]["facts"]): Quality | null {
-  const probe = videoProbeSchema.safeParse(rawProbe);
-  if (!probe.success || !probe.data.streams.some(stream => stream.codec_type === "audio")) return null;
-  const result = evaluateVideoQuality(policy, factsFromVideoProbe(probe.data, claims));
-  return result.eligibility === "eligible" && result.tier !== null ? { tier: result.tier, preference: result.preferenceScore } : null;
-}
 
 function versionQuality(version: TvVersion, episodeId: number, policy: VideoQualityPolicy): Quality | null {
   const files = version.files.filter(file => file.episodeIds.includes(episodeId));
@@ -103,24 +94,6 @@ export async function matchesTvSeasonRoster(catalog: Pick<TvCatalog, "resolve">,
       !roster || roster.length !== episodes.length || !roster.every(aired)) return false;
   const coordinates = new Map(episodes.map(episode => [episode.key, airedNumber(episode)!.episode]));
   return roster.every(episode => coordinates.get(episode.key) === episode.numbering.find(number => number.scheme === "tvdb:aired")?.episode);
-}
-
-function nonRegressing(from: Quality | undefined, to: Quality | null) {
-  if (!from || !to) return false;
-  // Consolidation into a complete pack is the gain; no episode may regress.
-  const score = (row: Quality) => ({tier: row.tier, preferenceScore: row.preference});
-  const change = compareVideoQuality(score(from), score(to), 1);
-  return change === "better" || change === "equal";
-}
-
-export function eligibleTvSeasonPlan(selection: TvSeasonSelection, plan: TvImportPlan, files: TvFileCandidate[], memberCount: number) {
-  if (files.length !== memberCount || plan.files.length !== memberCount ||
-      !exact(plan.files.flatMap(file => file.episodeIds), selection.intent.episodeIds)) return false;
-  return plan.files.every(mapping => {
-    const file = files.find(file => file.index === mapping.fileIndex);
-    const candidate = file ? quality(selection.policy, file.probe, mapping.facts) : null;
-    return mapping.episodeIds.every(id => nonRegressing(selection.qualities.get(id), candidate));
-  });
 }
 
 export function eligibleTvSeasonVersion(selection: TvSeasonSelection, version: TvVersion) {

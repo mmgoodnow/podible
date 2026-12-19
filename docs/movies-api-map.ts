@@ -22,7 +22,8 @@ import type { TorrentClient } from "../src/media/torrent-client";
 import type { adoptContentFile } from "../src/media/content-store";
 import type { initializeManagedContent, reconcileLibraryView } from "../src/media/library-view";
 import type { inspectMetainfo } from "../src/media/metainfo";
-import type { probeVideo, factsFromVideoProbe } from "@podible/video/probe";
+import type { probeVideo } from "../src/media/probe-video";
+import type { factsFromVideoProbe } from "@podible/video/facts";
 import type { evaluateVideoQuality, assessVideoUpgrade } from "@podible/video/quality";
 import type { queueMovieAcquisition, movieRequestView } from "../src/movies/service";
 import type { movieInputs } from "../src/worker/video-plan";
@@ -35,7 +36,7 @@ export type {
   QualityEvaluation, MovieCatalog, MovieDecider, MovieServices, MovieSelection,
   MovieFileCandidate, ReleaseOffer, MovieRepo, MovieLibrary, TorrentClient,
 };
-export type { VideoProbe } from "@podible/video/probe";
+export type { VideoProbe } from "@podible/video/facts";
 export type { TorrentRef, DownloadLocation, TorrentSnapshot } from "../src/media/torrent-client";
 export type { MovieSettings } from "../src/movies/settings";
 export type CanonicalFile = Awaited<ReturnType<typeof adoptContentFile>>;

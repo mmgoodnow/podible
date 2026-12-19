@@ -11,10 +11,10 @@ import { alternativeSchema, reviewedAlternatives, createCrossSeedabilityTool, ma
 import { videoFactsSchema } from "@podible/video/quality";
 import { assessMovieFile } from "@podible/movies/versions";
 import { filmFields, filmAttributes } from "@podible/movies/identity";
-import { factsFromVideoProbe } from "@podible/video/probe";
+import { factsFromVideoProbe } from "@podible/video/facts";
 import { fetchReleaseMetainfo } from "../media/offers";
 import type { MovieDecider } from "./operations";
-import { movieImportPlan as importSchema } from "./acquisition-state";
+import { movieImportPlan as importSchema } from "@podible/movies/import";
 import type { Movie } from "./types";
 import type { ReleaseOffer } from "../media/offers";
 import { modelEvidencePage, modelEvidenceText } from "../media/model-evidence";

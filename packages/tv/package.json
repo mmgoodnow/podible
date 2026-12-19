@@ -3,11 +3,14 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./import": "./import.ts",
     "./anime": "./anime.ts",
     "./episodes": "./episodes.ts",
     "./plex": "./plex.ts"
   },
   "dependencies": {
+    "@podible/engine": "workspace:*",
+    "@podible/video": "workspace:*",
     "zod": "^4.3.6"
   }
 }

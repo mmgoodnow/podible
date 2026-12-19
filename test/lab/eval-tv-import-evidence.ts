@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { agentUsagePrometheus, withAgentUsageAccounting } from "../../src/agent-usage";
 import { initializeApplication } from "../../src/db";
-import { factsFromVideoProbe } from "@podible/video/probe";
+import { factsFromVideoProbe } from "@podible/video/facts";
 import { defaultVideoQualityPolicy, evaluateVideoQuality } from "@podible/video/quality";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";

@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { videoFactsSchema, videoQualityPolicySchema } from "@podible/video/quality";
-import { videoProbeSchema } from "@podible/video/probe";
+import { videoProbeSchema } from "@podible/video/facts";
 import { tvCatalogEntrySchema, tvCatalogEpisodeSchema, tvNumberingSchema } from "./types";
 
 const id = z.number().int().positive();

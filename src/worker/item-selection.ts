@@ -84,7 +84,7 @@ export function restorePlan(repo: BooksRepo, jobs: ItemJobs, command: ItemComman
   const {context,current,attempts,position,first,baseline:rules} = plans.read(repo.rankings,id,command.id,
     {position:last.position,baseline:last.baseline});
   const checkpoint = selectionCheckpoint(history,context.baseline);
-  const cursor = checkpoint.resume();
+  const cursor = checkpoint.cursor();
   if (cursor.kind === "fresh" || cursor.kind === "stop" || discovering !== (cursor.kind === "advance") ||
       rules !== checkpoint.baseline || cursor.choice.rankingId !== id)
     throw new Error("Mismatched selection checkpoint");

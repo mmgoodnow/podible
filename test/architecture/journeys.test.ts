@@ -533,7 +533,18 @@ for (const { family } of journeys) test(family + ": cross-seed exact published f
   await Bun.sleep(Math.max(0,Math.ceil(latest / 1000) * 1000 + 1000 - Date.now()));
   await expect(run()).rejects.toThrow("Lost seed reply");
   await f.reopen();
+  let refetches = 0;
+  const offline = async ():Promise<never> => {
+    refetches++;
+    throw Error("Metadata provider offline after seed registration");
+  };
+  if ("crossSeedAdapters" in seed.services && seed.services.crossSeedAdapters)
+    seed.services.crossSeedAdapters.fetchMetainfo = offline;
+  else if ("itemServices" in seed.services && seed.services.itemServices)
+    seed.services.itemServices.metainfo = offline;
+  else throw Error("Missing fixture metadata provider");
   await run();
+  expect(refetches).toBe(0);
   expect(calls).toEqual([true]);
   const final = admission.mock.results.at(-1);
   expect(final?.type === "return" && await final.value).toMatchObject({ kind:"seeding" });

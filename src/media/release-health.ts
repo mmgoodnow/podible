@@ -12,9 +12,7 @@ import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import type { ReleaseOffer } from "../media/offers";
 import { queueMovieAcquisition } from "../movies/service";
-import { assessCompatibleUpgrade } from "@podible/policy/quality";
-import { compareVideoQuality, evaluateVideoQuality, videoFactsSchema, videoQualityPolicySchema,
-  type VideoFacts, type VideoQualityPolicy } from "@podible/video/quality";
+import { assessConfirmedNukeReplacement, videoFactsSchema, videoQualityPolicySchema } from "@podible/video/quality";
 
 const id = z.number().int().positive().safe();
 export const confirmedReleaseNukeSchema = z.object({
@@ -200,15 +198,6 @@ export function reportConfirmedReleaseNuke(repo: BooksRepo, raw: ConfirmedReleas
   });
 }
 
-export function assessConfirmedNukeReplacement(policy: VideoQualityPolicy, current: VideoFacts, candidate: VideoFacts) {
-  const from = evaluateVideoQuality(policy, current), to = evaluateVideoQuality(policy, candidate);
-  if (to.eligibility !== "eligible") return { allowed: false, reason: "Replacement does not satisfy identity/cut/language/quality policy" };
-  const result = assessCompatibleUpgrade({
-    compatible: true, verified: from.eligibility !== "needs-verification", confirmedDefect: true,
-    improvement: compareVideoQuality(from, to, policy.minimumPreferenceGain),
-  });
-  return { allowed: result.upgrade, reason: result.reason };
-}
 
 /** Publication gate: normal upgrades remain normal; equal-tier replacement needs current nuke evidence. */
 export function canReplaceConfirmedNuke(db: Database, targetId: number, versionId: number): boolean {

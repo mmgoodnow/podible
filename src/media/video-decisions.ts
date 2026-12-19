@@ -4,7 +4,7 @@ import { modelEvidenceText } from "./model-evidence";
 import { DECISION_MAX_CANDIDATES } from "./decisions";
 import type { ReleaseOffer } from "../media/offers";
 import type { MovieFileCandidate } from "../movies/operations";
-import { factsFromVideoProbe } from "@podible/video/probe";
+import { factsFromVideoProbe } from "@podible/video/facts";
 import { evaluateVideoQuality, type VideoFacts, type VideoQualityPolicy } from "@podible/video/quality";
 import type { TvEntry, TvEpisode } from "../tv/types";
 

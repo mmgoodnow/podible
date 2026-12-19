@@ -58,14 +58,7 @@ function offerGuid(offer: ReleaseOffer) {
 
 export function registrationReference(repo: Pick<BooksRepo, "registrationCache">, offer: ReleaseOffer, torrentBytes: Uint8Array, infoHash: string) {
   const { provider, url } = offer;
-  const providerGuid = offerGuid(offer);
-  // A provider may update the bytes behind a GUID while the client is
-  // processing our add. Only a content-addressed record can pin the intent.
-  const key = JSON.stringify(["registration", provider, infoHash]);
-  const ref = repo.registrationCache.locate(key, provider, infoHash);
-  if (ref) return ref;
-  repo.registrationCache.put({ key, provider, providerGuid, url, infoHash, torrentBytes });
-  return repo.registrationCache.locate(key, provider, infoHash);
+  return repo.registrationCache.registration(provider,infoHash,{providerGuid:offerGuid(offer),url,torrentBytes});
 }
 
 export async function cachedReleaseMetainfo(repo: BooksRepo, offer: ReleaseOffer, purpose: TrafficPurpose): Promise<Uint8Array> {

@@ -4,7 +4,7 @@ import type { Movie } from "./types";
 import type { MetainfoFetcher, ReleaseOffer, ReleaseSearch } from "../media/offers";
 import type { TorrentClient } from "../media/torrent-client";
 import type { MovieLibrary } from "./publication";
-import type { VideoProbe } from "@podible/video/probe";
+import type { VideoProbe } from "@podible/video/facts";
 
 export type MovieSelection = {
   offerKey: string | null;

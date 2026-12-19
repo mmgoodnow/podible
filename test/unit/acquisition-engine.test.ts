@@ -78,7 +78,7 @@ for (const action of ["resume","advance","stop","swap","skip"] as const)
       history.record(new RejectedRelease("blocked","2"),action === "stop" ? "stop" : "next");
     const run = acquire({
       ...adapter,
-      discovery:{...adapter.discovery,resume:() => history.resume("policy",choice => choice.cursor === "approved")},
+      discovery:{...adapter.discovery,resume:() => history.cursor("policy",choice => choice.cursor === "approved")},
       async select(id:number) {
         events.push("select"+id);
         if (action === "skip") return "retry" as const;

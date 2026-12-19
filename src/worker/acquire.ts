@@ -419,7 +419,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
             resume() {
               const current = progress.read(media);
               if (!current || current === "queued") throw new Error("Book selection changed");
-              return checkpoint.resume(current.approved?.assessment);
+              return checkpoint.cursor(current.approved?.assessment);
             },
             first: first + (plan.approved?.position ?? 0), end: first + decision.selections.length,
             attempt: (position: number) => position - first,

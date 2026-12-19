@@ -1,4 +1,6 @@
-import { contradictsSeason, episodeFileSchema } from "@podible/tv/episodes";
+import { importClaims as claimsSchema } from "@podible/video/import";
+import { tvImportPlanSchema, validateTvImportPlan, type TvImportPlan } from "@podible/tv/import";
+import { episodeFileSchema } from "@podible/tv/episodes";
 import { playableVideoMember } from "@podible/video/containers";
 import { fileClaims } from "@podible/engine/rules";
 import { Agent, OpenAIProvider, Runner, tool } from "@openai/agents";
@@ -10,8 +12,8 @@ import { meterAgentProvider } from "../agent-usage";
 import { inspectMetainfo, METAINFO_INSPECTION_FAILED } from "../media/metainfo";
 import { alternativeSchema, reviewedAlternatives, createCrossSeedabilityTool, matchingIndexesSchema, matchingSelectionOffers, releaseSelectionInstructions } from "../media/release-selection";
 import { fetchReleaseMetainfo, type ReleaseOffer, type ReleaseSearch } from "../media/offers";
-import { videoFactsSchema, evaluateVideoQuality, type VideoQualityPolicy } from "@podible/video/quality";
-import { factsFromVideoProbe, type VideoProbe } from "@podible/video/probe";
+import { evaluateVideoQuality, type VideoQualityPolicy } from "@podible/video/quality";
+import { factsFromVideoProbe, type VideoProbe } from "@podible/video/facts";
 import type { TvEntry, TvEpisode } from "./types";
 import { compactTvImportEvidence, compactTvImportLegend, evidencePage, inlineTvImportEvidence, tvEpisodeEvidence, tvFileEvidence, tvProbeEvidence, tvWorkEvidence } from "./agent-evidence";
 import { modelEvidenceText } from "../media/model-evidence";
@@ -19,14 +21,7 @@ import { tryAcquisitionDecision, type DecisionsTransport } from "../media/decisi
 import { screenedVideoFile, screenedVideoOffers, tvDecisionIdentity, videoPolicyEvidence } from "../media/video-decisions";
 import { tvMetainfoBlockers } from "./metainfo";
 
-const claimsSchema = videoFactsSchema.pick({ identityVerified: true, cut: true, source: true, proper: true });
-export const tvImportPlanSchema = z.object({
-  files: z.array(episodeFileSchema.extend({
-    facts: claimsSchema, reason: z.string().min(1).max(2000) })),
-  reason: z.string().min(1).max(2000),
-});
 export type TvFileCandidate = { index: number; name: string; sizeBytes: number; probe: VideoProbe };
-export type TvImportPlan = z.infer<typeof tvImportPlanSchema>;
 export interface TvDecider {
   select(input: { entry: TvEntry; episodes: TvEpisode[]; policy: VideoQualityPolicy; offers: ReleaseOffer[];
     discovered?(offers: ReleaseOffer[]): void;
@@ -50,20 +45,6 @@ function episodeClaims<F extends { index: number }>(episodes: TvEpisode[], files
   const item = (id: number) => ({ media: "tv", id });
   const claim = fileClaims(episodes.map(ep => item(ep.id)), files, file => file.index, { itemLabel: "episode" });
   return ({ fileIndex, episodeIds }: z.infer<typeof episodeFileSchema>) => claim(fileIndex, episodeIds.map(item));
-}
-
-/** Validate identities independently of the model, including multi-episode files and partial packs. */
-export function validateTvImportPlan(raw: unknown, files: TvFileCandidate[], episodes: TvEpisode[], entry: TvEntry): TvImportPlan {
-  const plan = tvImportPlanSchema.parse(raw);
-  const wanted = new Map(episodes.map(episode => [episode.id, episode]));
-  const claim = episodeClaims(episodes, files);
-  const accepted = plan.files.filter(file => {
-    const candidate = claim(file);
-    return !contradictsSeason(candidate.name, file.episodeIds.map(id => wanted.get(id)!), entry);
-  });
-  if (accepted.length !== plan.files.length)
-    return { files: accepted, reason: "Excluded files whose episode numbers and year match a different season." };
-  return plan;
 }
 
 export function createTvDecider(settings: AppSettings, modelProvider?: ModelProvider, search?: (query: string) => Promise<ReleaseSearch>,

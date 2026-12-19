@@ -1,8 +1,8 @@
 import { registrationCacheRef } from "../db/registration-cache";
 import { releaseOfferSchema } from "../media/release-offer";
 import { z } from "zod";
-import { videoProbeSchema } from "@podible/video/probe";
-import { tvImportPlanSchema } from "./agents";
+import { videoProbeSchema } from "@podible/video/facts";
+import { tvImportPlanSchema } from "@podible/tv/import";
 import { tvSourceSchema } from "./source-reuse";
 
 const index = z.number().int().nonnegative();

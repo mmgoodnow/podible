@@ -182,7 +182,7 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
   // consume a position or quiesce the client just to find out what else exists.
   async function canReplace(plan:P, hash:string) {
     const position = spec.position(plan);
-    const cursor = checkpoint.resume();
+    const cursor = checkpoint.cursor();
     if (cursor.kind !== "resume" || cursor.position !== position) return false;
     const current = readRanking(cursor.choice.key,cursor.choice.rankingId,position);
     const member = (offer:ReleaseOffer) => ({key:offer.key,hash:offer.infoHash});
@@ -284,7 +284,7 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
     }
     return finish(review.reason);
   }
-  return {select,canReplace,discovery:{...discovery,resume:checkpoint.resume},readRanking,exhausted:() => finish()};
+  return {select,canReplace,discovery:{...discovery,resume:checkpoint.cursor},readRanking,exhausted:() => finish()};
 }
 
 const movieReview = z.object({facts:videoFactsSchema,reason:z.string()});

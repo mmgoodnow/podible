@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { catalogMovieSchema } from "./types";
 import { videoQualityPolicySchema, videoFactsSchema } from "@podible/video/quality";
-import { videoProbeSchema } from "@podible/video/probe";
+import { videoProbeSchema } from "@podible/video/facts";
 
 export const shadowObservationSchema = z.object({
   key: z.string(),

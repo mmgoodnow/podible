@@ -182,6 +182,16 @@ export function compareVideoQuality(from: Rating, to: Rating, minimumGain: numbe
   return gain < 0 ? "worse" : gain >= minimumGain ? "better" : "equal";
 }
 
+export function assessConfirmedNukeReplacement(policy: VideoQualityPolicy, current: VideoFacts, candidate: VideoFacts) {
+  const from = evaluateVideoQuality(policy, current), to = evaluateVideoQuality(policy, candidate);
+  if (to.eligibility !== "eligible") return { allowed: false, reason: "Replacement does not satisfy identity/cut/language/quality policy" };
+  const result = assessCompatibleUpgrade({
+    compatible: true, verified: from.eligibility !== "needs-verification", confirmedDefect: true,
+    improvement: compareVideoQuality(from, to, policy.minimumPreferenceGain),
+  });
+  return { allowed: result.upgrade, reason: result.reason };
+}
+
 export function assessVideoUpgrade(
   policy: VideoQualityPolicy,
   current: VideoFacts,
