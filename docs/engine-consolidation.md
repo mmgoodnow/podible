@@ -50,6 +50,15 @@ Remove old entry points and state readers in the same slices as their callers.
 
 ## Evidence
 
+At `e6d4f1b2` the 20 local journeys include a late piece mismatch after
+each family's successful seed job. The scheduled monitor removes the bad
+registration and leaves published bytes intact. This is not evidence of
+age-based retirement or of handling a mismatch before the job finishes.
+The tree has 82,590 app lines (831 below baseline). The size target remains
+open. The common acquisition runner still receives independently assembled
+plans from book, video and item workers. Passing through that runner alone
+does not prove those adapters contain only domain knowledge.
+
 Run `bun run acceptance` on the staged tree. It records the existing behavioral
 gate and the separate architecture matrix. `python3 -B scripts/history/consolidation.py`
 returns nonzero until all architecture checks pass. See History at
@@ -72,6 +81,7 @@ Check the ledger against the diff and the independent review.
 
 | Before | Replacement | Deletion commit |
 | --- | --- | --- |
+| Book-only ranked retry generator, custom fourth-family seed controls and reuse routing by job name | One bounded candidate runner and one seed controller. Reuse locks and dispatch follow the persisted acquisition or offer. | `e6d4f1b2` |
 | Scheduled monitor limited to supplied offers | Completed acquisition-backed registrations now use the same mismatch journal and record-only removal, preserving acquisition history. | `81c15e63` |
 | Separate controllers for seed adds and lost replies | Saved alternatives, feeds and item-bound offers use the same pending add, reconciliation, observation and settlement sequence before another discovery call. | `f7f8e024` |
 | Separate seed records and single transfer waits | One registration journal identifies existing transfers, and both single and multipart observations subscribe before reading. | `84d358ef` |

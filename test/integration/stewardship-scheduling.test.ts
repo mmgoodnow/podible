@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import { STEWARDSHIP_INTERVAL_MS } from "../../src/media/torrent-stewardship-types";
 import { Database } from "bun:sqlite";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
@@ -10,6 +11,11 @@ import { processJob } from "../../src/worker/dispatcher";
 import { testWorker } from "../fixtures/native-worker";
 
 test("normal scheduler dispatches one durable observation per slot, including after restart", async () => {
+  const slot = Math.ceil(Date.now() / STEWARDSHIP_INTERVAL_MS);
+  const start = performance.now();
+  let offset = 0;
+  using clock = spyOn(Date,"now").mockImplementation(() =>
+    (slot + offset) * STEWARDSHIP_INTERVAL_MS + Math.floor(performance.now() - start));
   const root = await mkdtemp(path.join(os.tmpdir(), "stewardship-scheduler-"));
   const db = new Database(path.join(root, "domain.sqlite"));
   initializeApplication(db);
@@ -24,7 +30,7 @@ test("normal scheduler dispatches one durable observation per slot, including af
     stewardshipAdapters: { connection: null } };
 
   try {
-    for (let iteration = 0; iteration < 2; iteration++) {
+    for (offset of [0,0,1]) {
       stopped = false;
       const runtime = await testWorker(ctx, {
         processJob: (owned, job) => job.type === "torrent_stewardship_collect" ? processJob(owned, job) : Promise.resolve("done"),
@@ -32,13 +38,13 @@ test("normal scheduler dispatches one durable observation per slot, including af
       const worker = runWorker(ctx, { runtime });
       try {
         const deadline = Date.now() + 5000;
-        while (repo.listJobsByType("torrent_stewardship_collect")[0]?.status !== "succeeded") {
+        while (repo.listJobsByType("torrent_stewardship_collect").filter(job => job.status === "succeeded").length < offset + 1) {
           if (Date.now() > deadline) throw new Error("Scheduled collection did not complete");
           await Bun.sleep(15);
         }
         await Bun.sleep(150);
-        expect(repo.listJobsByType("torrent_stewardship_collect")).toHaveLength(1);
-        expect(db.query("SELECT key FROM app_state WHERE key LIKE 'torrent-stewardship:v1:collection:%'").all()).toHaveLength(1);
+        expect(repo.listJobsByType("torrent_stewardship_collect")).toHaveLength(offset + 1);
+        expect(db.query("SELECT key FROM app_state WHERE key LIKE 'torrent-stewardship:v1:collection:%'").all()).toHaveLength(offset + 1);
         expect(repo.listJobsByType("acquire")).toHaveLength(0);
       } finally { stopped = true; await worker; }
     }
