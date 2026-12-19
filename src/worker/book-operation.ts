@@ -27,7 +27,7 @@ import { pendingBookRegistration } from "./book-registration";
 
 const offer = reviewedBooks.extend({
   ranking: z.strictObject({
-    rules: z.string().length(64), backup: z.boolean(), digest: z.string().length(64),
+    rules: z.string().length(64), backup: z.boolean(),
     first:z.number().int().nonnegative().optional(),
   }),
   adding: z.strictObject({
@@ -84,6 +84,8 @@ function checked(media:MediaType, value:unknown) {
 
 function restore(repo:WorkerContext["repo"], job:JobRow, media:MediaType, saved:z.infer<typeof pinned>) {
   const review = restoreBookRanking(repo,job.id,saved.rankingId,saved.approved?.position ?? 0);
+  if (saved.approved && saved.approved.remainingChoices !== saved.rankingId)
+    throw new Error("Mismatched book selection checkpoint");
   return checked(media,{...saved,...review});
 }
 

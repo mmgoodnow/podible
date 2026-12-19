@@ -681,7 +681,7 @@ test("saved alternatives cannot widen a feed after an unsupported release", asyn
       const plan = {v:1, acquisitionId:"tv:"+a.id, baseline:checkpoint.baseline, first:0, position:0,
         attempts:[{offer:first,review},...alternatives], context:null};
       const rankingId = s.repo.rankings.save(plan);
-      checkpoint.save(0,first.key,{offer:first,review,alternatives,rankingId},rankingId);
+      checkpoint.save({position:0,key:first.key,rankingId});
     });
     history().record(new RejectedRelease("unsupported",first.key,first.infoHash ?? undefined),"next");
     s.reopen();

@@ -2,7 +2,7 @@ import { rankingId, rankings } from "../media/ranking";
 import type { BooksRepo } from "../repo";
 import { type CandidateHistory, rankedGroups } from "@podible/engine/choices";
 import { type RejectedRelease, rejectionReasons } from "@podible/engine/acquisition";
-import { selectionCheckpoint, selectionReceipt } from "./selection";
+import { selectionCheckpoint } from "./selection";
 import { z } from "zod";
 import { resolveReleaseIndexes } from "@podible/engine/rules";
 import type { ItemJobs } from "../db/lifecycle/item-jobs";
@@ -34,11 +34,9 @@ export function saveItemPlan(repo:BooksRepo, acquisitionId:string, plan:Plan, fa
   const id = plans.save(repo.rankings,{acquisitionId,baseline:checkpoint.baseline,first:0,position,attempts,
     context:{baseline,choiceId:rejected ? undefined : plan.ordered?.id,rejection:rejected}});
   const member = attempts[position]!.parts[rejected?.part ?? 0]!;
-  if (failure) history.record(failure.offer,failure.action,{
-    ...selectionReceipt(checkpoint.baseline,position,member.release.id,id,id),
-    transferId:member.transfer.id,choiceId:failure.choiceId,part:failure.part,
-  });
-  else checkpoint.save(position,member.release.id,id,id,member.transfer.id);
+  const binding = {position,key:member.release.id,rankingId:id,transferId:member.transfer.id};
+  if (failure) checkpoint.reject({...binding,choiceId:failure.choiceId,part:failure.part},failure.offer,failure.action);
+  else checkpoint.save(binding);
   return {v:3,rankingId:id};
 }
 
@@ -98,7 +96,8 @@ export function restorePlan(repo: BooksRepo, jobs: ItemJobs, command: ItemComman
   // The receipt names the deciding member, not necessarily the group head.
   const checkpoint = selectionCheckpoint(history,context.baseline);
   const firstAttempt = position + Number(discovering);
-  if (rules !== checkpoint.baseline || checkpoint.restoreChoice(firstAttempt,() => id,discovering) !== id)
+  const restored = checkpoint.restoreChoice(firstAttempt,discovering);
+  if (rules !== checkpoint.baseline || !restored || restored === "skip" || restored.rankingId !== id)
     throw new Error("Mismatched selection checkpoint");
   if (!discovering) {
     const registering = claim.stage === "register" || claim.stage === "settle-add";

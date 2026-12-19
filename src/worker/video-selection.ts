@@ -75,10 +75,11 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
       throw new Error("Mismatched selection checkpoint");
     return { ...saved.current, alternatives: saved.remaining, rankingId: id };
   }
-  const load = (key:string,id:string|undefined,position:number) => {
-    if (!id) throw new Error("Missing saved release ranking");
-    return readRanking(key,id,position);
-  };
+  function restore(position:number, previous = false) {
+    const saved = checkpoint.restoreChoice(position,previous);
+    if (!saved || saved === "skip") return saved;
+    return readRanking(saved.key,saved.rankingId,saved.position);
+  }
   function save(position:number, offer:ReleaseOffer, review:T, copies:ReleaseOffer[] | "defer", alternatives:Alternative<T>[] = []) {
     const attempts = rankedChoices([{offer,review},...alternatives],
       choice => ({key:choice.offer.key,transfer:choice.offer.infoHash?.toLowerCase()}),position);
@@ -86,7 +87,7 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
       if (copies !== "defer") rememberSelectedCopies(repo, scope, acquisitionId, offer, copies);
       const id = plans.save(repo.rankings,{acquisitionId:owner,baseline:checkpoint.baseline,first:position,
         position,attempts,context:null});
-      checkpoint.save(position, offer.key, load(offer.key,id,position),id);
+      checkpoint.save({position,key:offer.key,rankingId:id});
       return id;
     });
   }
@@ -100,10 +101,10 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
       (input.kind === "fixed" ? input.offer.key === offer.key : input.offers.some(o => o.key === offer.key));
     // Older rankings can include researched backups from outside the feed.
     // A saved alternative must pass the same scope check as a fresh choice.
-    let saved: Alternative<T> | "skip" | undefined = checkpoint.restoreChoice(position,load);
+    let saved: Alternative<T> | "skip" | undefined = restore(position);
     let commit: (() => void) | undefined;
     if (!saved && position > 0) {
-      const previous = checkpoint.restoreChoice(position,load,true);
+      const previous = restore(position,true);
       if (previous && previous !== "skip" && !fixed && input.kind !== "feed-only") {
         const [next,...rest] = (previous.alternatives ?? []).filter(({offer}) =>
           eligible(offer) && (inScope(offer) || sources[0]?.kind === "search"));
@@ -185,7 +186,7 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
   // consume a position or quiesce the client just to find out what else exists.
   async function canReplace(plan:P, hash:string) {
     const position = spec.position(plan);
-    const current = checkpoint.restoreChoice(position,load);
+    const current = restore(position);
     if (!current || current === "skip") return false;
     const member = (offer:ReleaseOffer) => ({key:offer.key,hash:offer.infoHash});
     const rules = {allowDecisions:false,limited:false,repair:null};

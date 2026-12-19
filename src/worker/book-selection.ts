@@ -13,10 +13,6 @@ function reviewOf(review:Omit<z.infer<typeof decision>,"selections">,
   });
 }
 
-export function rankingDigest(plan: unknown, rules: string, backup: boolean) {
-  return fingerprint([rules, backup, reviewedBooks.parse(plan)]);
-}
-
 export function saveBookRanking(repo:BooksRepo, sourceJob:number, plan:z.infer<typeof reviewedBooks> & {
   ranking:{rules:string; backup:boolean; first?:number}; approved?:{position:number};
 }, previous?:string) {
@@ -41,7 +37,7 @@ export function restoreBookRanking(repo:BooksRepo, sourceJob:number, id:string, 
   const plan = plans.read(repo.rankings,id,"discovery:"+sourceJob,{offset:position});
   const review = reviewOf(plan.context.review,plan.attempts);
   const rules = plan.baseline, backup = plan.context.backup;
-  return {...review, ranking:{rules,backup,digest:rankingDigest(review,rules,backup),...(plan.first && {first:plan.first})}};
+  return {...review, ranking:{rules,backup,...(plan.first && {first:plan.first})}};
 }
 
 export function readBookChoices(repo:BooksRepo, id:string, rules?:string) {

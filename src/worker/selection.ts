@@ -1,6 +1,6 @@
 import type { CandidateHistory, Choice } from "@podible/engine/choices";
 import { fingerprint } from "../media/ranking";
-import type { Admission } from "@podible/engine/acquisition";
+import type { Admission, RejectedRelease } from "@podible/engine/acquisition";
 import type { BooksRepo } from "../repo";
 
 export function admission(repo:BooksRepo): Admission {
@@ -8,28 +8,32 @@ export function admission(repo:BooksRepo): Admission {
     blocked:part => repo.releaseHealth.isOfferBlocked({key:part.key,infoHash:part.infoHash ?? null})};
 }
 
-export function selectionReceipt(baseline:string, position:number, key:string, evidence:unknown, rankingId?:string): Choice {
-  return {baseline,position,key,rankingId,cursor:fingerprint([baseline,position,key,evidence])};
-}
+type Member = Pick<Choice,"key"|"position"|"transferId"|"choiceId"|"part"> & {rankingId:string};
 
-// Persist the private evidence and the public decision in the same transaction.
-// Refresh temporary URLs only after validating the original evidence.
+// The ranking ID already commits to every offer and its order. Bind the
+// selected member and any later approval without serializing the offers again.
 export function selectionCheckpoint(history: CandidateHistory, rules: unknown) {
   const baseline = fingerprint(rules);
+  function receipt(member:Member, approval:unknown): Choice {
+    const {position,key,rankingId,transferId,choiceId,part} = member;
+    const cursor = fingerprint([baseline,position,key,rankingId,transferId,choiceId,part,approval]);
+    return {...member,baseline,cursor};
+  }
   return {
     baseline,
-    save(position: number, key: string, evidence: unknown, rankingId?: string, transferId?:string) {
-      const choice = selectionReceipt(baseline,position,key,evidence,rankingId);
-      if (transferId !== undefined) choice.transferId = transferId;
-      history.select(choice);
+    save(member:Member, approval?:unknown) {
+      history.select(receipt(member,approval));
     },
-    restoreChoice<T extends object | string>(position: number, load: (key: string, rankingId:string|undefined, position:number) => T, fromRejected = false): T | "skip" | undefined {
-      const choice = fromRejected ? history.predecessor(position,baseline) : history.restoreChoice(position,baseline);
+    reject(member:Member, offer:RejectedRelease, action:"next"|"stop") {
+      history.record(offer,action,receipt(member,null));
+    },
+    restoreChoice(position:number, previous = false, approval?:unknown) {
+      const choice = previous ? history.predecessor(position,baseline) : history.restoreChoice(position,baseline);
       if (!choice || choice === "skip") return choice;
-      const evidence = load(choice.key,choice.rankingId,choice.position);
-      if (selectionReceipt(baseline,choice.position,choice.key,evidence).cursor !== choice.cursor)
+      const {rankingId} = choice;
+      if (!rankingId || receipt({...choice,rankingId},approval).cursor !== choice.cursor)
         throw new Error("Mismatched selection checkpoint");
-      return evidence;
+      return {...choice,rankingId};
     },
   };
 }

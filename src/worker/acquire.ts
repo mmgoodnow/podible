@@ -5,7 +5,7 @@ import { independent, preferLocal, resumePublication, rankedUnit, RejectedReleas
 import type { BookProgress } from "./book-operation";
 import { fingerprint } from "../media/ranking";
 import { admission, selectionCheckpoint } from "./selection";
-import { rankingDigest, readBookChoices } from "./book-selection";
+import { readBookChoices } from "./book-selection";
 import { rankedChoices, type CandidateHistory } from "@podible/engine/choices";
 import { bookRegistration, reconcileBookRegistration } from "./book-registration";
 import { bookDemand, requestedForJob } from "./book-demand";
@@ -76,15 +76,10 @@ type BookPlan = Exclude<ReturnType<BookProgress["read"]>, "queued" | undefined>;
 function editionCheckpoint(progress: BookProgress, media: MediaType, plan: BookPlan,
   checkpoint: ReturnType<typeof selectionCheckpoint>, first: number, position: number, key: string, pinned: boolean) {
   const prior = plan.approved?.position === position ? plan.approved : undefined;
-  const evidence = (assessment: BookQualityAssessment | null, remainingChoices?: string) => ({
-    selection: plan.decision.selections[position], ids: plan.partIds?.[position], assessment,
-    ranking: plan.ranking, remainingChoices,
-  });
-  const restored = checkpoint.restoreChoice(first + position, selectedKey => {
-    if (selectedKey !== key || !prior) throw new Error("Mismatched book selection checkpoint");
-    return evidence(prior.assessment, prior.remainingChoices);
-  });
+  const restored = checkpoint.restoreChoice(first + position,false,prior?.assessment);
   if (restored === "skip") return restored;
+  if (restored && (restored.key !== key || restored.rankingId !== prior?.remainingChoices))
+    throw new Error("Mismatched book selection checkpoint");
   // An add already passed review, even without a separate public choice history.
   if (restored || (pinned && prior)) return { assessment: prior?.assessment ?? null, save: undefined };
   return {
@@ -92,7 +87,8 @@ function editionCheckpoint(progress: BookProgress, media: MediaType, plan: BookP
     save(assessment: BookQualityAssessment | null) {
       const approved = { position, assessment, submitted: [] };
       const id = progress.save(media, { decision: plan.decision, partIds: plan.partIds, ranking: plan.ranking, approved });
-      checkpoint.save(first + position, key, evidence(assessment, id), id);
+      if (!id) throw new Error("Missing approved ranking");
+      checkpoint.save({position:first + position,key,rankingId:id},assessment);
     },
   };
 }
@@ -279,7 +275,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
         if (!allowed()) return null;
         if ((!ranking || !saved) && decision.selections.length) {
           const review = { decision, partIds };
-          progress.save(media, { ...review, ranking: { rules, backup, digest:rankingDigest(review,rules,backup),...(first && {first}) } });
+          progress.save(media, { ...review, ranking: { rules, backup,...(first && {first}) } });
         }
         if (decision.error) {
           workerLog(

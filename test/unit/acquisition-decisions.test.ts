@@ -8,6 +8,7 @@ import { MockBookTorrentClient } from "../mocks/book-torrents";
 import { bestReusableVersion } from "../../src/worker/publish-versions";
 import { recoveryProbes } from "../../src/tv/acquisition-input";
 import { CandidateHistory } from "@podible/engine/choices";
+import { selectionCheckpoint } from "../../src/worker/selection";
 import { RejectedRelease } from "@podible/engine/acquisition";
 import { Database } from "bun:sqlite";
 import { Usage, type ModelProvider, type ModelRequest } from "@openai/agents-core";
@@ -23,6 +24,19 @@ import { createTvDecider } from "../../src/tv/agents";
 import type { TvEntry, TvEpisode } from "../../src/tv/types";
 import { processImportJob } from "../fixtures/acquisition-plans";
 import { fixtureFacts, fixtureMovie } from "../fixtures/movie-services";
+
+test("a resumed approval cannot be transplanted to a different ranking or transfer member", () => {
+  const history = new CandidateHistory([]);
+  const selected = {position:0,key:"release",rankingId:"a".repeat(64),transferId:"download",choiceId:"pack",part:1};
+  selectionCheckpoint(history,"policy").save(selected,"approved");
+  const saved = history.checkpoint!;
+  const resume = (change:Partial<typeof selected>, approval = "approved") =>
+    selectionCheckpoint(new CandidateHistory([],{...saved,...change}),"policy").restoreChoice(0,false,approval);
+  expect(resume({})).toEqual({...saved,...selected});
+  for (const change of [{rankingId:"b".repeat(64)}, {transferId:"other"}, {part:0}, {choiceId:"other"}])
+    expect(() => resume(change)).toThrow("Mismatched selection checkpoint");
+  expect(() => resume({},"changed")).toThrow("Mismatched selection checkpoint");
+});
 
 const settings = defaultSettings({ agents: { apiKey: "test-only-key" } });
 const forbidden = /private-evidence|test-only-key|https?:\/\/|magnet:/;
