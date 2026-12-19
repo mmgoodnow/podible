@@ -137,6 +137,22 @@ test("lost acknowledgement reconciliation ignores stale app_state binding owners
   } finally { await s.close(); }
 });
 
+test("newer seed evidence after dispatch commitment blocks a regressed daemon counter", async () => {
+  const s = await retirementFixture();
+  try {
+    const service = new TorrentRetirement(s.repo, { ...s.adapters, afterCheckpoint: async stage => {
+      if (stage !== "dispatch-committed") return;
+      const row = s.record()!;
+      recordRetirementEvidence(s.repo, { bindingKey: s.binding.key, bindingDigest: s.binding.bindingDigest,
+        observedAt: new Date(s.now() + 1000).toISOString(), ownershipVerified: true, complete: true,
+        actualSeedSeconds: row.secondsSeeding + 1, trackerStats: row.trackerStats });
+    } });
+    const result = await service.execute(s.ctx,s.job,{...s.locator,operationId:randomUUID()});
+    expect(result.status).toBe("aborted");
+    expect(s.removeCount()).toBe(0);
+  } finally { await s.close(); }
+});
+
 test("a contradictory pending source vetoes a maintenance nomination, including inside dispatch", async () => {
   const s = await retirementFixture({ converted: true });
   try {

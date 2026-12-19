@@ -253,11 +253,10 @@ export class RetentionRepo implements TransactionalRepository {
     const plan = retentionEvictionPlanSchema.parse(raw);
     const key = {namespace:"movie-target",id:String(plan.targetId)};
     return this.reserveRemoval(plan,key,plan.expectedRevision,enqueue,() => {
-      const members = videoMembership(this.db);
       const target = retentionMovieTarget(this.db, plan.targetId);
       if (target.revision !== plan.expectedTargetRevision || target.active_version_id !== plan.activeVersionId)
         throw new Error("Movie selection changed before eviction");
-      this.guardMovieReferences(plan, members);
+      this.guardMovieReferences(plan);
       if (plan.targetRevision !== target.revision + 1) throw new Error("Invalid eviction revision fence");
       clearMovie(this.db, plan.targetId, plan.expectedTargetRevision);
     });
@@ -268,11 +267,10 @@ export class RetentionRepo implements TransactionalRepository {
       const eviction = this.eviction(id);
       if (!eviction || eviction.finishedAt) throw new Error("Unknown or completed eviction intent");
       const plan = eviction.plan, resource = this.get({ namespace: "movie-target", id: String(plan.targetId) });
-      const members = videoMembership(this.db);
       const target = retentionMovieTarget(this.db, plan.targetId);
       if (resource?.desiredPresence !== "evicted" || resource.revision !== plan.intentRevision ||
           target.active_version_id !== null || target.revision !== plan.targetRevision) throw new Error("Eviction superseded by newer demand or selection");
-      this.guardMovieReferences(plan, members);
+      this.guardMovieReferences(plan);
       return eviction;
     });
   }
@@ -312,7 +310,7 @@ export class RetentionRepo implements TransactionalRepository {
     return {selectionRestored};
   }
 
-  private guardMovieReferences(plan: RetentionEvictionPlan, members: ReturnType<typeof videoMembership>) {
+  private guardMovieReferences(plan: RetentionEvictionPlan) {
     if (!pastRequestGrace([this.lastRequestAt(plan.targetId)], Math.min(Date.now(), Date.parse(plan.createdAt))))
       throw new Error("Fresh or unknown movie demand protects this resource");
     assertRetentionIdle(retentionClaims(this.db, { movie: plan.targetId }));
@@ -321,16 +319,12 @@ export class RetentionRepo implements TransactionalRepository {
     if (moviePublicationConflict(this.db, plan.targetId, ownedVersionIds))
       throw new Error("Movie version remains selected outside the eviction set");
     const references = this.db.query<{file_id:string},[string]>(`SELECT DISTINCT file_id
-      FROM ${members.movie} WHERE version_id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(ownedVersionIds));
+      FROM ${videoMembership(this.db).movie} WHERE version_id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(ownedVersionIds));
     const retired = new Set(this.retiredFileIds(plan.targetId));
     const actual = references.map(row => row.file_id).filter(id => !retired.has(id) || plan.files.some(file => file.id === id)).sort();
     const expected = plan.files.map(file => file.id).sort();
     if (JSON.stringify(actual) !== JSON.stringify(expected)) throw new Error("Movie file inventory changed");
     assertRemovalSet(this.db, plan, { movie: plan.targetId, ownedVersionIds }, ["movie_version_files"]);
-    for (const file of plan.files) {
-      const links = this.db.query(`SELECT version_id FROM ${members.movie} WHERE file_id=?`).all(file.id) as { version_id: number }[];
-      if (links.some((link) => !ownedVersionIds.includes(link.version_id))) throw new Error("Movie object is shared outside the eviction set");
-    }
   }
 
   private change(

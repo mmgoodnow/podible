@@ -80,7 +80,6 @@ export function reconcilePublication(repo: BooksRepo, writer:number, command: It
         seal,
         read() {
           const staged = publicationSnapshot(repo,writer,command.id,versionId,items);
-          wait.assertSeal(staged.seal);
           projection ??= {...staged,coverage:freezeCoverage(staged.coverage.filter(row => wanted.includes(row.itemId)))};
           return staged.seal;
         },

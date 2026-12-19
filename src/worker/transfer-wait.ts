@@ -175,7 +175,7 @@ export async function acquisitionTurn<T>(ops: Pick<OperationStore,"checkpoint" |
       subscribe() {
         if (!current && claim.stage === stage) resume(value);
         // A prefill checkpoint can update the attachment between reads.
-        if (value.name !== undefined) value.attachment = attachment;
+        if (value.name !== undefined && attachment !== undefined) value.attachment = attachment;
         if (current?.name !== undefined && current.name === value.name) {
           assertIdentity(current,value);
           if (current.recovery !== undefined) value.recovery = current.recovery;

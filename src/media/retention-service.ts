@@ -97,7 +97,6 @@ export type RetentionServiceAdapters = {
 };
 
 const objectRowSchema = z.object({ id: z.string(), relative_path: z.string(), size_bytes: count });
-type ObjectRow = z.infer<typeof objectRowSchema>;
 type Inventory = ReturnType<BooksRepo["retentionInventory"]>;
 const fingerprint = (snapshot: Inventory) => JSON.stringify([
   snapshot.target, snapshot.publicationConflict,
@@ -252,15 +251,14 @@ export class RetentionService {
         detail.reasons.push("Canonical object inspection failed or identity/size changed; not verified missing.");
       }
     }
+    const requiredIds = new Set(associations.filter(a => a.version_id === target.active_version_id).map(a => a.file_id));
     if (options.wholeResource) {
       const retired = new Set([...this.repo.retention.retiredFileIds(targetId),
         ...this.repo.contentLoss.fileIds({ namespace: "movie-target", id: String(targetId) })]);
-      const selected = new Set(associations.filter((association) => association.version_id === target.active_version_id).map((association) => association.file_id));
       for (let index = files.length - 1; index >= 0; index--)
-        if (files[index]!.presence === "missing" && retired.has(files[index]!.id) && !selected.has(files[index]!.id)) files.splice(index, 1);
+        if (files[index]!.presence === "missing" && retired.has(files[index]!.id) && !requiredIds.has(files[index]!.id)) files.splice(index, 1);
     }
     let actualPresence: ActualPresence = "unknown";
-    const requiredIds = new Set(associations.filter((a) => a.version_id === target.active_version_id).map((a) => a.file_id));
     const required = files.filter((file) => requiredIds.has(file.id));
     if (mountVerified && tables && fileIds.size === objectRows.length) {
       if (options.wholeResource && ownsSelected && files.length) {

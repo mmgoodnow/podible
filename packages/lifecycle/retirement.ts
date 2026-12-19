@@ -88,7 +88,15 @@ const consumers = `sources AS (
   ), members AS (
     SELECT b.id,i.item_id FROM bindings b JOIN lifecycle_acquisition_items i USING(acquisition_id)
     UNION SELECT v.id,i.item_id FROM versions v JOIN lifecycle_version_items i USING(version_id)
-  ), incomplete AS (
+  ), unsafe AS (
+    -- A displacement or withdrawal can exempt historical links, never
+    -- unfinished writers, missing attribution or pending publication.
+    SELECT b.id FROM bindings b LEFT JOIN lifecycle_acquisitions a ON a.id=b.acquisition_id
+      WHERE a.status IS NOT 'finished' OR NOT EXISTS (
+        SELECT 1 FROM lifecycle_acquisition_items i WHERE i.acquisition_id=b.acquisition_id)
+    UNION ALL SELECT id FROM sources WHERE file_id IS NULL
+    UNION ALL SELECT v.id FROM versions v JOIN lifecycle_publication_intents p USING(version_id)
+    UNION ALL
     SELECT b.id FROM bindings b WHERE NOT EXISTS (
       SELECT 1 FROM lifecycle_transfers t WHERE t.id=b.transfer_id AND ${knownRegistration})
     UNION ALL
@@ -143,17 +151,13 @@ export function retainedHistory(db: Database, transfer: string, history: History
   return db.query<{attempts: string; versions: string},[string,string,string|null,string|null,number]>(`
     ${oneRegistration}, ${consumers}, approved AS (SELECT value FROM json_each(?2)),
     conflicts AS (
-      SELECT 1 FROM incomplete
+      SELECT 1 FROM unsafe
       UNION ALL
-      SELECT 1 FROM bindings b LEFT JOIN lifecycle_acquisitions a ON a.id=b.acquisition_id
-        WHERE b.transfer_id<>?1 OR a.status IS NOT 'finished' OR b.acquisition_id NOT IN approved
-          OR NOT EXISTS (SELECT 1 FROM lifecycle_acquisition_items i WHERE i.acquisition_id=b.acquisition_id)
+      SELECT 1 FROM bindings b WHERE b.transfer_id<>?1 OR b.acquisition_id NOT IN approved
       UNION ALL SELECT 1 FROM seeds
-      UNION ALL SELECT 1 FROM sources WHERE file_id IS NULL
       UNION ALL SELECT 1 FROM versions v
         WHERE (?3 IS NOT NULL AND v.version_id<>?3)
           OR NOT EXISTS (SELECT 1 FROM sources s WHERE s.version_id=v.version_id)
-          OR EXISTS (SELECT 1 FROM lifecycle_publication_intents p WHERE p.version_id=v.version_id)
           OR EXISTS (SELECT 1 FROM lifecycle_publications p WHERE p.version_id=v.version_id
             AND (?5 OR p.status='staged'))
       UNION ALL SELECT 1 FROM versions v JOIN lifecycle_version_items i USING(version_id)
@@ -179,11 +183,10 @@ const eligible = `
     JOIN lifecycle_acquisition_transfers a USING(acquisition_id)
     WHERE i.work_id=?1 AND (?2 IS NULL OR a.transfer_id=?2)
   ), ${inventory}, ${consumers}, blocked AS (
-    SELECT id FROM incomplete
+    SELECT id FROM unsafe
     UNION ALL
-    SELECT b.id FROM bindings b LEFT JOIN lifecycle_acquisitions a ON a.id=b.acquisition_id
-    LEFT JOIN lifecycle_acquisition_items i ON i.acquisition_id=b.acquisition_id
-    WHERE a.status IS NOT 'finished' OR i.item_id IS NULL OR NOT (
+    SELECT b.id FROM bindings b JOIN lifecycle_acquisition_items i USING(acquisition_id)
+    WHERE i.item_id IS NULL OR NOT (
       EXISTS (SELECT 1 FROM lifecycle_version_transfers o JOIN lifecycle_file_sources s USING(version_id,acquisition_id,part)
         WHERE o.transfer_id=b.transfer_id AND o.acquisition_id=b.acquisition_id AND s.item_id=i.item_id)
       -- The parent reserves the union of the parts. Its transfer must
@@ -196,10 +199,6 @@ const eligible = `
       OR EXISTS (SELECT 1 FROM lifecycle_seed_files s JOIN lifecycle_version_files f USING(file_id)
         WHERE s.transfer_id=b.transfer_id AND s.acquisition_id=b.acquisition_id AND f.item_id=i.item_id)
     )
-    UNION ALL
-    SELECT id FROM sources WHERE file_id IS NULL
-    UNION ALL
-    SELECT v.id FROM versions v JOIN lifecycle_publication_intents p USING(version_id)
     UNION ALL
     SELECT s.id FROM seeds s WHERE NOT EXISTS (
       SELECT 1 FROM lifecycle_acquisition_items i JOIN lifecycle_version_files f USING(item_id)
@@ -222,11 +221,7 @@ export class RetirementStore {
   constructor(private readonly db: Database, private readonly beforeWrite: () => void = () => {}) {}
 
   private coverage(workId: string, transferId: string | null) {
-    return this.db.query<Registration & { item_id: string }, [string,string | null]>(eligible).all(workId,transferId);
-  }
-
-  reviews(workId: string) {
-    const rows = this.coverage(workId,null);
+    const rows = this.db.query<Registration & { item_id: string }, [string,string | null]>(eligible).all(workId,transferId);
     const histories = new Map(claimHistory(this.db,rows.map(row => row.item_id)).map(item => [item.itemId,item]));
     const registrations = new Map<string, { transfer: Registration; items: string[] }>();
     for (const { id,clientId,nativeId,item_id } of rows) {
@@ -234,13 +229,18 @@ export class RetirementStore {
       group.items.push(item_id);
       registrations.set(id,group);
     }
+    return [...registrations.values()].flatMap(({ transfer,items }) => {
+      const due = registrationGraceEnd(items.map(id => histories.get(id)!));
+      return due === null ? [] : [{transfer,items,due}];
+    });
+  }
+
+  reviews(workId: string) {
     const journal = new RegistrationJournal(this.db);
     // A producer or a different pending removal defers the job, not
     // completes it. Only confirmed retirement is a terminal exclusion.
-    return [...registrations.values()].flatMap(({ transfer,items }) => {
-      const due = registrationGraceEnd(items.map(id => histories.get(id)!));
-      return due === null || journal.review(reference(transfer)).status==="retired" ? [] : [{transfer,due}];
-    });
+    return this.coverage(workId,null).filter(({transfer}) => journal.review(reference(transfer)).status !== "retired")
+      .map(({transfer,due}) => ({transfer,due}));
   }
 
   candidates(workId: string): Registration[] {
@@ -281,11 +281,9 @@ export class RetirementStore {
     if (prior && (prior.clientId !== ref.clientId || prior.infoHash !== ref.infoHash))
       throw new Error("Retirement registration changed");
     const eligibleItems = () => {
-      const rows = this.coverage(workId,transfer.id);
-      if (!rows.length || rows[0]!.clientId !== ref.clientId || rows[0]!.nativeId !== ref.infoHash) return null;
-      const items = rows.map(row => row.item_id);
-      const due = registrationGraceEnd(claimHistory(this.db,items));
-      return due === null || due > Date.now() ? null : items;
+      const [current] = this.coverage(workId,transfer.id);
+      if (!current || current.transfer.clientId !== ref.clientId || current.transfer.nativeId !== ref.infoHash) return null;
+      return current.due <= Date.now() ? current.items : null;
     };
     const eligible = (intent:ItemIntent) => journalDigest(eligibleItems()) === journalDigest(intent.itemIds);
     return {

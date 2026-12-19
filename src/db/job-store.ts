@@ -189,7 +189,7 @@ export class JobStore {
   }
 
   bookReservations(bookId: number, formats: readonly BookFormat[]) {
-    return bookWriters(this.db,bookId,formats).map(({job,items,specific}) => ({job,items,specific}));
+    return this.bookWriters(bookId,formats).filter(row => row.items.length).map(({job,items,specific}) => ({job,items,specific}));
   }
 
   protected hasEditionWork(id:number) {

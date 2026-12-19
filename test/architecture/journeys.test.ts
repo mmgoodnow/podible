@@ -535,16 +535,16 @@ for (const { family } of journeys) test(family + ": cross-seed exact published f
   const executing = new AsyncLocalStorage<string>();
   const execute = seedExecution.executeSeed;
   using program = spyOn(seedExecution,"executeSeed").mockImplementation(input =>
-    executing.run(input.identity.nativeId,() => execute(input)));
+    executing.run(String(input.receipt.jobId),() => execute(input)));
   const admit = observation.admitSeed;
   using admission = spyOn(observation,"admitSeed").mockImplementation(input => {
-    expect(executing.getStore()).toBe(seed.infoHash);
+    expect(executing.getStore()).toBe(String(seed.jobId));
     return admit(input);
   });
   const add = client.ensureAdded.bind(client);
   const calls: boolean[] = [];
   client.ensureAdded = async input => {
-    expect(executing.getStore()).toBe(seed.infoHash);
+    expect(executing.getStore()).toBe(String(seed.jobId));
     calls.push(input.seedOnly === true);
     const ref = await add(input);
     expect(ref.nativeId).toBe(seed.infoHash);
@@ -555,6 +555,10 @@ for (const { family } of journeys) test(family + ": cross-seed exact published f
   const latest = Math.max(...files.map(path => statSync(path).mtimeMs));
   await Bun.sleep(Math.max(0,Math.ceil(latest / 1000) * 1000 + 1000 - Date.now()));
   await expect(run()).rejects.toThrow("Lost seed reply");
+  const intent = f.db.query(`SELECT p.operation_id,p.value_json->>'$.ref.nativeId',p.value_json->>'$.planId'
+    FROM lifecycle_reuse_pending p JOIN lifecycle_reuse_operations o USING(operation_id)
+    WHERE o.job_id=?`).values(seed.jobId);
+  expect(intent).toEqual([[expect.any(String),seed.infoHash,expect.any(String)]]);
   await f.reopen();
   let refetches = 0;
   const offline = async ():Promise<never> => {
@@ -568,6 +572,11 @@ for (const { family } of journeys) test(family + ": cross-seed exact published f
   else throw Error("Missing fixture metadata provider");
   await run();
   expect(refetches).toBe(0);
+  expect(f.db.query(`SELECT p.operation_id,t.native_id,p.value_json->>'$.planId'
+    FROM lifecycle_reuse_plans p JOIN lifecycle_reuse_operations o USING(operation_id)
+    JOIN lifecycle_transfers t ON t.registration_id=o.value_json->>'$.outcome.torrentId'
+    WHERE o.job_id=? AND o.outcome_kind='seeding' AND o.value_json->>'$.outcome.downloadedBytes'=0
+    AND NOT EXISTS(SELECT 1 FROM lifecycle_reuse_pending WHERE operation_id=p.operation_id)`).values(seed.jobId)).toEqual(intent);
   expect(calls).toEqual([true]);
   const final = admission.mock.results.at(-1);
   expect(final?.type === "return" && await final.value).toMatchObject({ kind:"seeding" });

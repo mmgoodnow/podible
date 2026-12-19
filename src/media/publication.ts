@@ -162,13 +162,16 @@ export function publishToPlex<E>(input:PublicationRequest & {
       if (revision === false) return false;
       if (typeof revision === "number") {
         let evidence:E;
-        let verifying = false;
+        const staged = original && members && original.map(members.key);
         const promoted = await activateVerified<boolean>({
           batch,assertActive:active,transaction,
+          staged: staged && {items:staged,label:"episodes"},
+          demand: staged && members && wanted && !guard && !recovery ? {
+            current: () => wanted()?.map(members.key) ?? staged,
+            retry() { throw new PublicationDemandChanged(); },
+          } : undefined,
           bindings() {
             const projection = input.evidence();
-            if (original && members && !exactCoverage(original.map(members.key),projection.bindings.map(b=>b.itemId)))
-              throw new Error("Staged episodes changed during " + (verifying ? "verification" : "reconciliation"));
             evidence = projection.value;
             recheckUnchangedPaths = new Set(projection.paths);
             return projection.bindings;
@@ -178,7 +181,6 @@ export function publishToPlex<E>(input:PublicationRequest & {
             return reconcile();
           } },
           async scan() {
-            verifying = true;
             effectPhase("publication:scan");
             if (input.scan !== false) await measurePublicationPhase(media,"scan_request",()=>input.requestScan(evidence));
           },
@@ -201,8 +203,6 @@ export function publishToPlex<E>(input:PublicationRequest & {
             } else {
               effectPhase("publication:promote");
               guard?.validate();
-              const ids = guard ? undefined : wanted?.();
-              if (ids && members && !exactCoverage(members.staged(),ids)) throw new PublicationDemandChanged();
               input.promote(guard?.expectedRevision ?? revision);
               active();
               repo.clearPublication(targetId,versionId);

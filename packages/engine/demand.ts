@@ -69,20 +69,30 @@ export function resumeAction(writer: Writer): Resume["action"] | "complete" | "u
   return "unavailable";
 }
 
+export function ownsReservation(writer: Writer) {
+  const action = resumeAction(writer);
+  return action === "wake" || action === "retry" || action === "restart";
+}
+
 /** Allocate by item, resume by writer. One worker can own many items and
  * one item can require several workers. Never wake just part of a choice. */
-export function planAdmission<Id, Job>(ids: readonly Id[], candidates: readonly Admission<Id, Job>[]) {
+export function planAdmission<Id, Job>(ids: readonly Id[], candidates: readonly Admission<Id, Job>[],
+  satisfied?: ReadonlySet<Id>) {
   const live: Admission<Id,Job>[] = [];
   const pending: Admission<Id,Job>[] = [];
+  const scope = new Set(ids.filter(id => !satisfied?.has(id)));
   for (const row of candidates) {
     const actions = row.writers.map(resumeAction);
     if (actions.includes("unavailable")) continue;
     if (actions.includes("wake")) live.push(row);
-    else if (actions.includes("retry")) pending.push(row);
+    else if (actions.includes("retry") || actions.includes("restart")) pending.push(row);
+    // An incumbent does not settle an interrupted upgrade.
+    if (satisfied && row.writers.some(writer => writer.outstanding && ownsReservation(writer)))
+      for (const item of row.items) if (satisfied.has(item)) scope.add(item);
   }
   // A live owner takes precedence over an older, failed attempt. A failed
   // batch cannot be restarted for a subset another worker doesn't own.
-  const allocation = allocateItems(ids,live.map(row => ({job:row,items:row.items})));
+  const allocation = allocateItems([...scope],live.map(row => ({job:row,items:row.items})));
   const needed = new Set(allocation.needed);
   const joined = allocation.joined;
   const occupied = new Set(live.flatMap(row => row.items));

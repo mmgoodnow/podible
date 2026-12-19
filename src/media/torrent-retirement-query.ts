@@ -24,11 +24,10 @@ export function readConsumerCount(db: Database, binding: RetirementBinding, with
       return { complete:false, count, jobIds, activePublications };
     count += bookFilesUnder(db, binding.directory);
     if (binding.media === "books") {
-      const row = get(`SELECT b.book_id,json_array_length(b.release_ids) AS consumers FROM ${bookRegistrationSql()} b
+      const row = get(`SELECT b.book_id FROM ${bookRegistrationSql()} b
         JOIN lifecycle_transfers t ON t.registration_id=b.torrent_id WHERE b.consumers_complete AND t.client_id=? AND t.native_id=?`, binding.clientId, binding.hash);
       if (!row) return { complete: false, count, jobIds, activePublications };
       count += number("SELECT EXISTS(SELECT 1 FROM books WHERE id=?) AS n", Number(row.book_id));
-      count += Number(row.consumers);
       count += number(`SELECT COUNT(*) AS n FROM book_offers WHERE info_hash=?`, binding.hash);
       count += number(`SELECT COUNT(*) AS n FROM assets WHERE book_id=? OR source_release_id IN
         (SELECT id FROM book_offers WHERE info_hash=?)`, Number(row.book_id), binding.hash);
@@ -63,23 +62,23 @@ export function readConsumerCount(db: Database, binding: RetirementBinding, with
         history = retainedHistory(db,candidate.id,withdrawal) ?? undefined;
         if (!history) return { complete:false, count, jobIds, activePublications };
       }
-      if (!history) count += candidate.attempts + candidate.origins;
-      // A second policy may stage the same version, even when the original
-      // acquisition was never bound to that policy's catalog key.
-      activePublications = number(`WITH bindings AS (
-        SELECT acquisition_id FROM lifecycle_acquisition_transfers WHERE transfer_id=?1
-      )
-      SELECT count(*) AS n FROM lifecycle_publication_intents p WHERE
-        p.version_id IN (SELECT version_id FROM lifecycle_version_transfers WHERE transfer_id=?1)
-        OR p.version_id IN (SELECT id FROM lifecycle_versions WHERE acquisition_id IN bindings)
-        OR p.version_id IN (SELECT version_id FROM lifecycle_version_files JOIN lifecycle_transfer_files USING(file_id)
-          WHERE transfer_id=?1)
-        OR p.scope IN (SELECT 'movie:' || target_id FROM movie_attempt_keys WHERE 'movie:' || id IN bindings
-          UNION SELECT 'tv:' || target_id FROM tv_attempt_keys WHERE 'tv:' || id IN bindings)`, candidate.id);
       jobIds = ids(`SELECT j.id AS job_id FROM lifecycle_acquisition_transfers x
         JOIN jobs j USING(acquisition_id) ${executionJoin}
         WHERE x.transfer_id=? AND (${liveExecution(db)}) IS NOT 0 LIMIT 101`,candidate.id);
     }
+    if (!history) count += candidate.attempts + candidate.origins;
+    // A second policy may stage the same version, even when the original
+    // acquisition was never bound to that policy's catalog key.
+    activePublications = number(`WITH bindings AS (
+      SELECT acquisition_id FROM lifecycle_acquisition_transfers WHERE transfer_id=?1
+    )
+    SELECT count(*) AS n FROM lifecycle_publication_intents p WHERE
+      p.version_id IN (SELECT version_id FROM lifecycle_version_transfers WHERE transfer_id=?1)
+      OR p.version_id IN (SELECT id FROM lifecycle_versions WHERE acquisition_id IN bindings)
+      OR p.version_id IN (SELECT version_id FROM lifecycle_version_files JOIN lifecycle_transfer_files USING(file_id)
+        WHERE transfer_id=?1)
+      OR p.scope IN (SELECT 'movie:' || target_id FROM movie_attempt_keys WHERE 'movie:' || id IN bindings
+        UNION SELECT 'tv:' || target_id FROM tv_attempt_keys WHERE 'tv:' || id IN bindings)`, candidate.id);
     const unique = [...new Set(jobIds)];
     return { complete: unique.length <= 100 && jobIds.length <= 200, count, jobIds: unique.slice(0, 100), activePublications, history };
   } catch {

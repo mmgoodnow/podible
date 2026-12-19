@@ -143,6 +143,16 @@ async function checkMixedLibrary() {
     assert.throws(() => new BooksRepo(db), /Unconverted jobs or commands prevent SQLite worker startup/);
   }
   await $`PHASE=finish BACKUP=${backup} FIXTURE=${live} bun -e ${oldWorker}`.cwd(video);
+  // Only the marker differs from a viable upgrade. Refuse before touching any pages.
+  const unsupported = backup + ".unsupported";
+  await copyFile(backup, unsupported);
+  {
+    using db = new Database(unsupported);
+    db.exec("PRAGMA journal_mode=DELETE; UPDATE lifecycle_installation SET revision=37");
+  }
+  const before = await Bun.file(unsupported).bytes();
+  assert.throws(() => openDatabase(unsupported), /Unsupported lifecycle installation/);
+  assert.deepEqual(await Bun.file(unsupported).bytes(), before);
   await copyFile(backup,candidate);
   {
     using original = new Database(backup,{readonly:true});

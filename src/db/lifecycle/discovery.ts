@@ -1,4 +1,4 @@
-import { AttemptStore } from "@podible/lifecycle/store";
+import { AttemptStore, reservationManifest } from "@podible/lifecycle/store";
 import { reservationAction } from "@podible/engine/demand";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
@@ -6,7 +6,7 @@ import { bookFormats, bookJobs, type BookFormat } from "../../media/formats";
 import { bookSearchOptions, bookTransferIntent, directedSearch, hasPendingBookAdd } from "../../media/book-search";
 import { validExecutionLink } from "../execution-link";
 import { bookDownloads } from "./book-attempts";
-import { linkJob, reservationWriter, reservedJobs } from "./job-links";
+import { linkJob, reservedJobs } from "./job-links";
 import type { AcquisitionParts } from "./parts";
 import type { JobRow } from "../../app-types";
 
@@ -191,8 +191,10 @@ export function syncDiscovery(db: Database, runId: string, kind: string,
 
 export function retryReservation(db: Database, job: JobRow, choices:AcquisitionParts, at: string) {
   const jobId = job.id;
-  const attempt = db.query<{id:string;reason:string;phase:string|null;status:string;state_json:string|null;stage:string},[number]>(`
-    SELECT a.id,a.reason,a.phase,a.status,o.state_json,o.stage FROM jobs j
+  const attempt = db.query<{id:string;reason:string;phase:string|null;status:string;state_json:string|null;stage:string;specific:number;items:string},[number]>(`
+    SELECT a.id,a.reason,a.phase,a.status,o.state_json,o.stage,${specific} AS specific,
+      ${reservationManifest} AS items
+    FROM jobs j
     JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
     JOIN job_executions e ON e.job_id=j.id JOIN operations o ON o.id=e.run_id
     WHERE j.id=?`).get(jobId);
@@ -201,24 +203,16 @@ export function retryReservation(db: Database, job: JobRow, choices:AcquisitionP
   const store = new AttemptStore(db);
   const search = attempt.reason === "discovery" || attempt.reason === "specific-discovery";
   // Failed jobs resume their checkpoint. Cancelled jobs start a new generation.
-  if (search && !attempt.state_json) {
-    const job = db.query<Pick<Search,"id"|"book_id"|"payload_json">,[number]>(
-      "SELECT id,book_id,payload_json FROM jobs WHERE id=?").get(jobId)!;
-    store.reserve(attempt.id,reservation(job).itemIds);
-  }
-  const items = db.query<{item_id:string},[string]>(`
-    SELECT item_id FROM lifecycle_acquisition_items WHERE acquisition_id=? AND reserved=1`).all(attempt.id);
-  const itemIds = items.map(row => row.item_id);
-  const competing = reservedJobs(db,itemIds).filter(row => row.live && row.jobId !== jobId);
+  const itemIds:string[] = search && !attempt.state_json
+    ? reservation({...job,book_id:job.book_id!}).itemIds : JSON.parse(attempt.items);
+  if (search && !attempt.state_json) store.reserve(attempt.id,itemIds);
+  if (bookOwners(db,itemIds).some(row => row.items.length && row.job !== jobId &&
+      (row.attempt === attempt.id || (!attempt.specific && !row.specific))))
+    throw new Error("Another job already owns this item");
   if (!search) {
-    // Sharing an item does not imply that two releases belong together.
-    if (competing.some(row => row.attempt === attempt.id || (!specificTransfer(db,jobId) && !specificJob(db,row))))
-      throw new Error("Another job already owns this item");
     if (attempt.phase === "failed" && attempt.status === "finished") store.reopen(attempt.id,at);
     return;
   }
-  if (attempt.reason === "discovery" && competing.some(row => !specificJob(db,row)))
-    throw new Error("Another job already owns this item");
   if (attempt.status !== "open") store.reopen(attempt.id,at);
   if (attempt.stage === "inspect") {
     const rows = bookDownloads(db,jobId);
@@ -237,26 +231,22 @@ export function retryReservation(db: Database, job: JobRow, choices:AcquisitionP
   }
 }
 
-function specificTransfer(db: Database, jobId: number) {
-  return !!db.query("SELECT 1 FROM lifecycle_contributions WHERE job_id=? AND requested_by IS NOT NULL").get(jobId);
-}
+const specific = `CASE WHEN j.type='acquire' THEN a.reason='specific-discovery' ELSE
+  EXISTS(SELECT 1 FROM lifecycle_contributions WHERE job_id=j.id AND requested_by IS NOT NULL) END`;
 
-function specificJob(db: Database, row: {kind:string;reason:string;jobId:number}) {
-  return row.kind === bookJobs.acquire ? row.reason === "specific-discovery" : specificTransfer(db,row.jobId);
+function bookOwners(db:Database, ids:readonly string[]) {
+  return reservedJobs<{specific:number;book_id:number}>(db,ids,{
+    fields:`,${specific} AS specific,j.book_id`,
+    failed(row) {
+      if (row.kind !== bookJobs.acquire) return;
+      const checkpoint = bookSelection(row.stage,row.state_json);
+      return {checkpoint,attached:outstandingSource(db,row.job,row.book_id,checkpoint)};
+    },
+  }).filter(row => row.occupied).map(({row,...binding}) => ({...binding,specific:!!row.specific}));
 }
 
 export function bookWriters(db: Database, bookId:number, formats:readonly BookFormat[]) {
   const keys = new Map(formats.map(format => [format + ":" + bookId,format]));
-  const jobs = reservedJobs(db,[...keys.keys()]);
-  return jobs.flatMap(row => {
-    const {kind} = row;
-    if (kind !== bookJobs.acquire && kind !== bookJobs.import) return [];
-    if (kind === bookJobs.acquire && row.status === "failed") {
-      row.state_json = bookSelection(row.stage,row.state_json);
-      if (outstandingSource(db,row.jobId,bookId,row.state_json)) row.effect = 1;
-    }
-    const writer = reservationWriter(db,row.jobId,row.attempt,row);
-    if (!row.live && (writer.state !== "failed" || !writer.outstanding)) return [];
-    return [{job:row.jobId,items:[keys.get(row.item)!],specific:specificJob(db,row),writer}];
-  });
+  return bookOwners(db,[...keys.keys()]).filter(({kind}) => kind === bookJobs.acquire || kind === bookJobs.import)
+    .map(row => ({...row,items:row.items.map(id => keys.get(id)!)}));
 }

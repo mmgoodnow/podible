@@ -399,6 +399,21 @@ test.each(["manifest","directory"] as const)("a changed seed %s cannot credit a 
   expect(db.query("SELECT * FROM lifecycle_seed_files").all()).toEqual([]);
 });
 
+test("an existing seed without a pending add cannot be claimed by a new request", async () => {
+  using f = fixture("fresh");
+  const first = await f.app.command("first");
+  await f.app.run(first.jobId!);
+  const job = (await f.app.command("first","reuse",{requestId:first.requestId})).jobId!;
+  const ref = offer("mirror-a").transfer;
+  const existing = {...f.records.get(offer("original").transfer.id)!,ref,seedOnly:true};
+  f.records.set(ref.id,existing);
+  await expect(f.app.step(job)).rejects.toThrow("Seed identity already in use");
+  expect(f.registrations).toEqual(["original"]);
+  expect(f.records.get(ref.id)).toBe(existing);
+  expect(f.app.repo.crossSeed.registrationOwner(ref)).toBeNull();
+  expect(f.app.db.query("SELECT count(*) FROM lifecycle_reuse_pending").values()).toEqual([[0]]);
+});
+
 test("a lost seed add resumes with the original layout even when the indexer goes offline", async () => {
   using f = fixture("fresh");
   const first = await f.app.command("first");

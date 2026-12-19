@@ -6,7 +6,7 @@ import { observeTransfers, type DownloadProgress, type Replacement } from "@podi
 import { assertDownloadIdentity } from "../media/download-lifecycle";
 import { assertWorkerActive, type WorkerContext } from "./context";
 import { assertVideoStorage } from "../media/video-storage";
-import { recoverCommitted, verificationWindow } from "@podible/engine/activation";
+import { assertPublicationInventory, recoverCommitted, verificationWindow } from "@podible/engine/activation";
 import { fingerprint } from "../media/ranking";
 import { physicalFileProof } from "../media/file-inventory";
 import { withPublicationLock } from "../media/publication";
@@ -141,14 +141,14 @@ export async function videoPublicationInventory(ctx: Pick<WorkerContext,"publica
   if (!proof) throw new Error("Publication content no longer matches its recorded files");
   const seal = fingerprint([initial,proof]);
   ctx.publicationWait?.assertSeal(seal);
-  const read = () => fingerprint([snapshot(),proof]);
-  if (read() !== seal) throw new Error("Publication changed while checking staged files");
-  return {
-    seal, read,
+  const inventory = {
+    seal, read: () => fingerprint([snapshot(),proof]),
     async confirmFiles() {
       if (await physicalFileProof(files) !== proof) throw new Error("Publication files changed during verification");
     },
   };
+  assertPublicationInventory(inventory);
+  return inventory;
 }
 
 type CompletionContext = Pick<WorkerContext, "transferWait" | "downloadNetworkAvailable" | "onAcquisitionChange" | "assertOperationActive" | "getSettings">;

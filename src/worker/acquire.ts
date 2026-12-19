@@ -7,7 +7,7 @@ import { mapResult, preferLocal, resumePublication, rankedUnit, RejectedRelease,
 import type { BookProgress } from "./book-operation";
 import { fingerprint } from "../media/ranking";
 import { admission, selectionCheckpoint } from "./selection";
-import { replacementAvailable, rankedChoices, type CandidateHistory } from "@podible/engine/choices";
+import { candidatePolicy, replacementAvailable, rankedGroups } from "@podible/engine/choices";
 import { bookRegistration, reconcileBookRegistration } from "./book-registration";
 import { bookDemand, requestedForJob } from "./book-demand";
 import { selectSearchCandidates } from "../library/agents";
@@ -75,23 +75,6 @@ function editionIdentity(parts: TorznabResult[]) {
   return {offers,key:"group:"+createHash("sha256").update(JSON.stringify(keys)).digest("hex")};
 }
 
-type BookPlan = NonNullable<ReturnType<BookProgress["read"]>>;
-
-function editionCheckpoint(progress: BookProgress, plan: BookPlan,
-  cursor: Alternatives<number>["cursor"], position: number, pinned: boolean) {
-  const prior = plan.approved?.position === position ? plan.approved : undefined;
-  if (cursor.kind === "resume" && (!prior || cursor.choice.rankingId !== plan.rankingId))
-    throw new Error("Mismatched book selection checkpoint");
-  // Finish an already submitted group even when newer policy invalidates the review.
-  if (prior && (cursor.kind === "resume" || pinned)) return { assessment: prior.assessment, existing: plan.rankingId };
-  return {
-    assessment: null,
-    save(assessment: BookQualityAssessment | null) {
-      const approved = { position, assessment, submitted: [] };
-      return progress.save({ decision: plan.decision, partIds: plan.partIds, ranking: plan.ranking, approved });
-    },
-  };
-}
 
 function feedNeedsBook(ctx: WorkerContext, bookId: number, media: MediaType, considerUpgrade = false) {
   const book = ctx.repo.catalog.getBook(bookId);
@@ -166,13 +149,16 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
     rejectedInfoHashes: Array.isArray(payload.rejectedInfoHashes) ? payload.rejectedInfoHashes : [],
   };
   const ordinary = !audioEdition && !payload.considerUpgrade && !payload.forceAgent && !payload.priorFailure && !ctx.modelProvider;
-  const search = (media: MediaType, first: number, rejected: CandidateHistory, initial: boolean) =>
-    selectWithIndexerRecovery(ctx, { query, media, jobId: job.id, bookId: book.id, feedCandidateIds: rejected.entries.some(r=>rejected.downloadFailed(r.key)) ? undefined : payload.feedCandidateIds },
+  const rejected = ctx.repo.candidateHistory(job.id,"discovery:"+job.id,media+":"+book.id);
+  const guard = admission(ctx.repo);
+  const {eligible} = candidatePolicy(rejected,guard.blocked);
+  const search = (first: number, initial: boolean) =>
+    selectWithIndexerRecovery(ctx, { query, media, jobId: job.id, bookId: book.id, feedCandidateIds: rejected.recovering ? undefined : payload.feedCandidateIds },
       async (batch, fresh, inbox) => {
         const owned = audioEdition ? ctx.repo.bookReleases.forBook(book.id) : [];
         const results = wanted(media) ? batch.filter(candidate => {
           const offer = releaseOfferFromResult(candidate);
-          if (ctx.repo.releaseHealth.isOfferBlocked(offer) || rejected.find(offer.key, offer.infoHash)) return false;
+          if (!eligible(offer)) return false;
           if (!audioEdition) return true;
           if (spec && !matchesPerformance(candidate.title, spec)) return false;
           const hash = candidate.infoHash ? normalizeInfoHash(candidate.infoHash) : null;
@@ -188,10 +174,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
           preferSearchAgent: Boolean(ctx.modelProvider || settings.agents.apiKey?.trim()),
           freshAcquisitionDecisions: fresh && ordinary && initial ? { fetch, minConfidence: 0.95, minMargin: 0.5 } : undefined,
         });
-        const selections = rankedChoices(review.selections, ({parts}) => {
-          const {key,hash} = editionIdentity(parts);
-          return {key,transfer:hash?.toLowerCase()};
-        }, first);
+        const selections = rankedGroups(review.selections, ({parts}) => [editionIdentity(parts)], first, rejected);
         const partIds = inbox ? selections.map(group => group.parts.map(part => {
           const id = inbox.get(part);
           if (id === undefined) throw new Error("Unknown release in RSS selection");
@@ -212,7 +195,6 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
       const repair = payload.repairReviewJobId === undefined ? null :
         validateBookRepair(ctx.repo, book.id, media, payload.repairReviewJobId);
       const baseline = fixed || audioEdition || repair ? null : currentBookQualityBaseline(ctx.repo, book.id, media);
-      const rejected = ctx.repo.candidateHistory(job.id,"discovery:"+job.id,media+":"+book.id);
       const rules = fingerprint([book.id,book.title,book.author,media,audioEdition,payload.repairReviewJobId,
         baseline?.fingerprint,settings.agents.editionPreference]);
       const registration = selectionCheckpoint(rejected, [
@@ -248,7 +230,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
         saved = undefined;
       }
 
-      const recovering = rejected.entries.some(r=>rejected.downloadFailed(r.key));
+      const recovering = rejected.recovering;
       const initialPosition = saved ? saved.ranking.first ?? 0 :
         (recovering ? rejected.checkpoint?.position ?? 0 : 0);
       const substitution = fixed || audioEdition ? "fixed" : "allowed";
@@ -260,27 +242,17 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
           : fixed ? {
             mode:"deterministic" as const, trigger:"none" as const, confidence:1, reason:"Manual selection",
             error:null, selections:[fixed.selection], partIds:null,
-          } : await search(media, first, rejected, !repair && !baseline);
+          } : await search(first, !repair && !baseline);
         if (!allowed()) return null;
-        if ((!ranking || !saved) && decision.selections.length) {
-          const review = { decision, partIds };
-          progress.save({ ...review, ranking: { rules, backup,...(first && {first}) } });
-        }
-        if (decision.error) {
-          workerLog(
-            ctx,
-            `[acquire] job=${job.id} book=${book.id} media=${media} decision_error=${JSON.stringify(decision.error)} trigger=${decision.trigger}`
-          );
-        }
+        const log = `[acquire] job=${job.id} book=${book.id} media=${media}`;
+        if (decision.error) workerLog(ctx,`${log} decision_error=${JSON.stringify(decision.error)} trigger=${decision.trigger}`);
         if (decision.selections.length === 0) {
-          workerLog(
-            ctx,
-            `[acquire] job=${job.id} book=${book.id} media=${media} no_result mode=${decision.mode} trigger=${decision.trigger} reason=${JSON.stringify(decision.reason)}`
-          );
+          workerLog(ctx,`${log} no_result mode=${decision.mode} trigger=${decision.trigger} reason=${JSON.stringify(decision.reason)}`);
           result.noResultReason = `${media}: ${decision.reason ?? "no candidate selected"}`;
           return null;
         }
-        const plan = progress.read();
+        if (!ranking) progress.save({decision,partIds,ranking:{rules,backup,...(first && {first})}});
+        const plan = ranking ?? progress.read();
         if (!plan) throw new Error("Missing book discovery");
         const checkpoint = selectionCheckpoint(rejected,[registration.baseline,plan.ranking.rules,plan.ranking.backup,first]);
         const selectGroup = async (selectionIndex: number, {cursor}: Alternatives<number>) => {
@@ -288,8 +260,11 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
           const selection = decision.selections[selectionIndex]!;
           // Resolve server-owned IDs again after agent work/replay: feed polling may
           // have refreshed expiring URLs while this acquisition was pending.
-          const pinned = plan.approved?.position === selectionIndex &&
-            Boolean(plan.adding || plan.approved.submitted?.length);
+          const prior = plan.approved?.position === selectionIndex ? plan.approved : undefined;
+          if (cursor.kind === "resume" && (!prior || cursor.choice.rankingId !== plan.rankingId))
+            throw new Error("Mismatched book selection checkpoint");
+          const pinned = prior && (plan.adding || prior.submitted?.length);
+          const approved = pinned || cursor.kind === "resume" ? prior : undefined;
           const ids = plan.partIds?.[selectionIndex];
           const lookup = ids && !pinned ? feedInventory(ctx.repo,media,ids) : undefined;
           const parts = lookup && ids ? selection.parts.map((part,i) =>
@@ -299,15 +274,9 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
           if (ranking && stopped?.position === selectionIndex) return new RejectedRelease("blocked",key,stopped.infoHash);
           const previous = rejected.find(key,hash);
           if (previous) return previous;
-          if (offers.some(offer => ctx.repo.releaseHealth.isOfferBlocked(offer))) return new RejectedRelease("blocked",key,hash);
-          workerLog(
-            ctx,
-            `[acquire] job=${job.id} book=${book.id} media=${media} selection=${selectionIndex} mode=${decision.mode} confidence=${decision.confidence.toFixed(
-              2
-            )} trigger=${decision.trigger} parts=${selection.parts.length} reason=${JSON.stringify(decision.reason)}`
-          );
-
-          const approval = editionCheckpoint(progress, plan, cursor, selectionIndex, pinned);
+          if (!offers.every(eligible)) return new RejectedRelease("blocked",key,hash);
+          workerLog(ctx,`${log} selection=${selectionIndex} mode=${decision.mode} confidence=${decision.confidence.toFixed(2)}` +
+            ` trigger=${decision.trigger} parts=${parts.length} reason=${JSON.stringify(decision.reason)}`);
           let bookUpgrade: { baseline: NonNullable<typeof baseline>; preflight: BookQualityAssessment } | undefined;
           if (baseline) {
             const currentReleases = ctx.repo.assets.listAssetsByManifestation(baseline.id)
@@ -317,7 +286,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
               (part.infoHash && part.infoHash.toLowerCase() === release.info_hash.toLowerCase()) || part.url === release.url)))
               return new RejectedRelease("not-improved",key,hash);
             const { assessment, accepted } = await reviewBookCandidate(settings, ctx.modelProvider, book, {
-              phase: "release", approved: approval.assessment, media, current: baseline.facts,
+              phase: "release", approved: approved?.assessment ?? null, media, current: baseline.facts,
               candidate: { manifestation: selection.manifestation, parts: parts.map(({title, provider, sizeBytes}) =>
                 ({ title, provider, sizeBytes })) },
             });
@@ -327,10 +296,11 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
             }
             bookUpgrade = { baseline, preflight: assessment };
           }
-          const { save } = approval;
           const assessment = bookUpgrade?.preflight ?? null;
-          const record = save ? {checkpoint,position:first + selectionIndex,groupKey:key,assessment,pin:() => save(assessment)}
-            : {existing:approval.existing!,groupKey:key};
+          const record = approved ? {existing:plan.rankingId,groupKey:key} : {
+            checkpoint,position:first + selectionIndex,groupKey:key,assessment,
+            pin:() => progress.save({decision,partIds,ranking:plan.ranking,approved:{position:selectionIndex,assessment,submitted:[]}}),
+          };
           return { release: { selectionIndex, selection, parts, bookUpgrade, key, hash }, parts: offers, approval:record };
         };
         const attach = async (release: Evidence<typeof selectGroup>["release"]) => {
@@ -407,7 +377,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
         return { selection:{
           checkpoints:pin ? { isBlocked:()=>false, history:rejected,
             transfer:{key:pin.key,position:pin.position,infoHash:pin.parts[0]!.hash,read:()=>pin} } : undefined,
-          admission:admission(ctx.repo),
+          admission:guard,
           items: [{ media, id: book.id }], assertActive: () => assertWorkerActive(ctx),
           discovery: {
             resume() {
@@ -442,7 +412,10 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
             return progress.downloadParts(attachment,()=>{ if (!wanted(media)) throw new DemandEnded(); },
               ()=>replacementAvailable({allowed:substitution==="allowed",position:attachment.position,
                 current:members(decision.selections[index]!),remaining:decision.selections.slice(index+1),members,
-                eligible:choice=>choice.parts.every(part=>!ctx.repo.releaseHealth.isOfferBlocked(releaseOfferFromResult(part)))}));
+                eligible:({parts}) => {
+                  const {key,offers} = editionIdentity(parts);
+                  return !rejected.excludes(key) && offers.every(eligible);
+                }}));
           },
         }, eligible:allowed,
           async failed(error) {

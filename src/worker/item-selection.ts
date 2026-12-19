@@ -69,7 +69,7 @@ export async function selectionPlan(repo: BooksRepo, jobs: ItemJobs, command: It
     return releaseChoice.parse({parts});
   });
   const attempts = rankedGroups(ranked, ({parts}) => parts.map(({release,transfer}) =>
-    ({key:release.id,id:transfer.id,transfer:JSON.stringify([transfer.clientId,transfer.nativeId.toLowerCase()])})));
+    ({key:release.id,id:transfer.id,hash:transfer.nativeId,transfer:JSON.stringify([transfer.clientId,transfer.nativeId.toLowerCase()])})),0,history);
   return { history, baseline:incumbents(scope), attempts, position:0 };
 }
 
@@ -81,12 +81,12 @@ export function restorePlan(repo: BooksRepo, jobs: ItemJobs, command: ItemComman
   if (!last || !ref)
     throw new Error("Mismatched selection checkpoint");
   const {rankingId:id,part} = ref;
-  const {context,current,attempts,position,first,baseline:rules} = plans.read(repo.rankings,id,command.id,
+  const {context,current,attempts,position,first} = plans.read(repo.rankings,id,command.id,
     {position:last.position,baseline:last.baseline});
   const checkpoint = selectionCheckpoint(history,context.baseline);
   const cursor = checkpoint.cursor();
   if (cursor.kind === "fresh" || cursor.kind === "stop" || discovering !== (cursor.kind === "advance") ||
-      rules !== checkpoint.baseline || cursor.choice.rankingId !== id)
+      cursor.choice.rankingId !== id)
     throw new Error("Mismatched selection checkpoint");
   const {parts} = current;
   const ordered = orderedChoice(jobId,position);

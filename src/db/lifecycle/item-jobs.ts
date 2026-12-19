@@ -1,10 +1,10 @@
 import type { Database } from "bun:sqlite";
-import { dispatchAdmission, planAdmission, type Writer } from "@podible/engine/demand";
+import { dispatchAdmission, planAdmission } from "@podible/engine/demand";
 import { AttemptStore, LifecycleStore, retainedVersionFiles } from "@podible/lifecycle/store";
 import { RetirementStore } from "@podible/lifecycle/retirement";
 import type { JobStore } from "../job-store";
 import type { RetentionRepo } from "../../media/retention-repo";
-import { linkJob, reservationWriter, reservedJobs } from "./job-links";
+import { linkJob, relinquishFailed, reservedJobs } from "./job-links";
 import type { FileRecord, ItemCommand, ItemScope, Selection, Work } from "../../media/item-family";
 import { itemCommand } from "../../media/item-family";
 
@@ -52,50 +52,17 @@ export class ItemJobs {
     return job;
   }
 
-  private open(itemIds: string[]) {
-    return reservedJobs(this.db,itemIds).filter(job => job.kind === jobType(job.reason));
-  }
-
-  private admit(workId:string, action:Action, rows: ReturnType<ItemJobs["open"]>, requested: string[]) {
-    const scope = new Set(requested);
-    const batches = new Map<number, { job: number; attempt: string; items: string[]; writers: [Writer] }>();
-    for (const row of rows) {
-      const { jobId, attempt, item } = row;
-      let batch = batches.get(jobId);
-      if (!batch) {
-        batch = { job: jobId, attempt, items: [], writers: [reservationWriter(this.db,jobId,attempt,row)] };
-        batches.set(jobId,batch);
-      }
-      batch.items.push(item);
-      // An incumbent satisfies the request, but doesn't resolve an upgrade's
-      // interrupted registration or publication.
-      if (batch.writers[0].outstanding) scope.add(item);
-    }
-    const plan = planAdmission([...scope], [...batches.values()]);
-    return dispatchAdmission(plan,{
+  private admit(workId:string, action:Action, ids:string[]) {
+    const satisfied = new Set(action === "initial" ? ids.filter(id => this.store.item(id).active) : []);
+    const candidates = reservedJobs(this.db,ids)
+      .filter(({kind,reason}) => kind === jobType(reason) && (action === "initial" ? reason !== "reuse" : reason === action));
+    return dispatchAdmission(planAdmission(ids,candidates,satisfied),{
       resume: actions => this.jobs.resumeWriters(actions),
       start: items => {
-        this.releaseFailed(batches.values(),new Set(items));
+        relinquishFailed(this.db,candidates,items);
         return this.enqueue(workId,action,items);
       },
     }).primary?.acquisition ?? null;
-  }
-
-  private releaseFailed(batches:Iterable<{attempt:string;items:string[];writers:[Writer]}>, needed:Set<string>) {
-    const attempts = new AttemptStore(this.db);
-    for (const { attempt, items, writers: [writer] } of batches) {
-      const replaced = items.filter(id => needed.has(id));
-      if (!replaced.length) continue;
-      if (writer.outstanding || (writer.state !== "failed" && writer.state !== "archived"))
-        throw new Error("Cannot replace unresolved item writer");
-      const reservation = attempts.reservation(attempt);
-      if (reservation.authority !== "request" || reservation.uncertain) throw new Error("Incomplete acquisition authorization");
-      // A single-track request cannot close the rest of a failed album.
-      if (this.db.query(`SELECT 1 FROM lifecycle_acquisition_items WHERE acquisition_id=? AND reserved=1
-        AND item_id NOT IN (SELECT value FROM json_each(?)) LIMIT 1`).get(attempt,JSON.stringify(replaced)))
-        attempts.handoff(attempt,replaced);
-      else attempts.finish(attempt,new Date().toISOString());
-    }
   }
 
   request(userId: number, family: string, work: Work) {
@@ -110,8 +77,7 @@ export class ItemJobs {
       if (this.family(work.workId) !== family || this.owned(requestId,userId).workId !== work.workId)
         throw new Error("Conflicting work identity");
       this.retention.restoreRequestedItems(itemIds);
-      const missing = itemIds.filter(id => !this.store.item(id).active);
-      const jobId = this.admit(work.workId,"initial",this.open(itemIds).filter(row => row.reason !== "reuse"),missing);
+      const jobId = this.admit(work.workId,"initial",itemIds);
       return { requestId,jobId };
     });
   }
@@ -120,7 +86,7 @@ export class ItemJobs {
     return this.jobs.transaction(() => {
       const { workId,itemIds } = this.owned(requestId,userId);
       if (action !== "withdraw") {
-        const jobId = this.admit(workId,action,this.open(itemIds).filter(row => row.reason === action),itemIds);
+        const jobId = this.admit(workId,action,itemIds);
         return { requestId,jobId };
       }
       const plan = this.store.withdraw(requestId,userId);

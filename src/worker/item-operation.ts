@@ -180,66 +180,48 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
       const {release,transfer} = part;
       const {contentRoot,downloadRoot} = services.storage;
       const receipt = repo.crossSeed.acquisitionSeed(job.id,acquisitionId,transfer.id,release.id,transfer.nativeId);
-      const {operationId} = receipt.command;
-      const registered = repo.crossSeed.optimisticRegistration(operationId);
-      const saved = registered ?? repo.crossSeed.pendingAdd(operationId);
-      if (resume && !registered) throw Error("Missing seed registration");
-      const metainfo = registered ? undefined : await descriptor(part);
-      const plan = async () => {
-        const candidate = reuseCandidate(metainfo!,part.transfer.nativeId);
-        const root = await captureReuseRoot({rootPath:contentRoot,markerName:".podible-content.json"});
-        const sources = [];
-        for (const file of files) {
-          assertActive();
-          const source = await captureReuseFile({root,sourceId:file.id,sourcePath:file.path});
-          if (source.size !== file.sizeBytes) throw new Error("Seed source changed size");
-          sources.push(source);
-        }
-        return planContentReuse({candidate,sources,policy:{version:1,minReuseRatio:1,maxExtraDownloadBytes:0}});
+      const exact = (match:ReturnType<typeof planContentReuse>) => {
+        const used = new Set(match.bindings.map(binding => binding.sourceId));
+        if (used.size !== files.length || files.some(file => !used.has(file.id)))
+          throw new Error("Reuse requires the exact active files");
       };
-      if (saved) await verifySeedLayout(ctx,saved,"items",downloadRoot);
-      const match = saved?.plan ?? await plan();
-      const used = new Set(match.bindings.map(binding => binding.sourceId));
-      if (used.size !== files.length || files.some(file => !used.has(file.id))) throw new Error("Reuse requires the exact active files");
-      checkCurrent();
-      const identity = {clientId:transfer.clientId,infoHash:transfer.nativeId};
       return executeSeed<RejectedRelease | "done",Registration>({
-        repo,receipt,reservationId:acquisitionId,client:services.client,identity:transfer,plan:match,active:assertActive,
-        layout:saved ? {location:saved.location} : {downloadRoot,rootId:"items"},
-        unavailable({reason}) { throw new Error(reason); },
-        register:registered ? undefined : {
-          prepare(_,wait) {
-            if (wait > 0) waits.deferRegistration(wait,registration());
-            return undefined;
-          },
-          async prior(location) {
-            checkCurrent();
-            repo.registrations.assertWritable(identity);
-            const row = await inspectIfPresent(services.client,transfer);
-            if (!row) return null;
-            registrationIdentity(row,transfer,true);
-            if (row.location.rootId !== location.rootId || row.location.relativePath !== location.relativePath ||
-                !sameFiles(row.files,files)) throw new Error("Reuse requires the exact active files");
-            return row.ref;
-          },
-          decline(prior) {
-            checkCurrent();
-            const failure = blocked(choice);
-            if (!failure) return;
-            repo.transaction(() => {
-              if (prior) {
-                jobs.confirmPart(acquisitionId,part,0);
-                if (!saved) throw Error("Missing seed intent");
-                repo.crossSeed.recordOptimistic(operationId,saved);
-              } else repo.crossSeed.clearAdd(operationId);
-              repo.registrations.settleAdd(identity,acquisitionId,false);
-            });
-            return new BlockedRegistration(part,prior ? "bound" : "absent",failure,prior ? 0 : -1);
-          },
-          metainfo:() => metainfo!,
-          bind:() => jobs.confirmPart(acquisitionId,part,0),
+        repo,receipt,reservationId:acquisitionId,client:services.client,active:assertActive,watching:resume,
+        validate({ref,plan}) {
+          if (ref.clientId !== transfer.clientId || ref.nativeId !== transfer.nativeId)
+            throw Error("Seed registration changed");
+          exact(plan);
         },
-        async monitor(location) {
+        async propose() {
+          const metainfo = await descriptor(part);
+          const candidate = reuseCandidate(metainfo,part.transfer.nativeId);
+          const root = await captureReuseRoot({rootPath:contentRoot,markerName:".podible-content.json"});
+          const sources = [];
+          for (const file of files) {
+            assertActive();
+            const source = await captureReuseFile({root,sourceId:file.id,sourcePath:file.path});
+            if (source.size !== file.sizeBytes) throw new Error("Seed source changed size");
+            sources.push(source);
+          }
+            const plan = planContentReuse({candidate,sources,policy:{version:1,minReuseRatio:1,maxExtraDownloadBytes:0}});
+          exact(plan);
+          return {identity:transfer,plan,layout:{downloadRoot,rootId:"items"},metainfo:()=>metainfo};
+        },
+        unavailable({reason}) { throw new Error(reason); },
+        prepare(_,wait) {
+          if (wait > 0) waits.deferRegistration(wait,registration());
+        },
+        async decline() {
+          // Unlike a managed daemon, this client does not validate an
+          // existing layout on add. Only a journaled retry may adopt one.
+          if (await inspectIfPresent(services.client,transfer)) throw Error("Seed identity already in use");
+          checkCurrent();
+          const failure = blocked(choice);
+          if (failure) return new BlockedRegistration(part,"absent",failure,-1);
+        },
+        bind:() => jobs.confirmPart(acquisitionId,part,0),
+        async monitor(location,saved) {
+          await verifySeedLayout(ctx,saved,"items",downloadRoot);
           const validate = (row:Registration) => {
             assertActive();
             checkCurrent();

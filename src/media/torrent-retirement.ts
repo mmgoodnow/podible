@@ -7,7 +7,7 @@ import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import type { JobRow } from "../app-types";
 import type { WorkerContext } from "../worker/context";
-import { observedSeedFloor, stewardshipBinding, stewardshipStatusPage, stewardshipPageTitles, stewardshipConnection, verifyStewardshipDirectory } from "./torrent-stewardship";
+import { observedSeedFloor, findBinding, stewardshipBindingPage, stewardshipPageTitles, stewardshipConnection, verifyStewardshipDirectory } from "./torrent-stewardship";
 import { qualifiedRetirementEvidence, readRetirementEvidence, retirementDigest } from "./torrent-retirement-evidence";
 import { eligibleDaemonRecord, privateRetirementDaemon, type RetirementDaemon, type RetirementDaemonSnapshot } from "./torrent-retirement-transmission";
 import { createOrphanRetirementFence } from "./torrent-retirement-admission";
@@ -34,10 +34,6 @@ const consumerSchema = z.object({ completeInventory: z.boolean(), domainBindings
   activeConsumers: z.number().int().nonnegative(), activeAcquisitions: z.number().int().nonnegative(), activePublications: z.number().int().nonnegative(),
   bindingDigest: z.string(), configurationDigest: z.string().regex(/^[a-f0-9]{64}$/), revision: z.string().min(1) });
 const view = (intent: RetirementIntent) => retirementIntentViewSchema.parse({ ...intent, recordOnly: true, filesDeleted: false });
-export function findBinding(repo: BooksRepo, locator: RetirementLocator): RetirementBinding | null {
-  const row = locator.source === "books" ? repo.bookTorrents.get(locator.infoHash) : repo.movies.torrent(locator.clientId, locator.infoHash);
-  return row ? stewardshipBinding(repo, locator.source, { ...row }, locator.clientId) : null;
-}
 function consumersClear(snapshot: RetirementConsumerSnapshot, binding: RetirementBinding) {
   if (!unusedRegistration(binding.bindingDigest, snapshot))
     throw new Error("Orphan-only consumer inventory is incomplete or not empty");
@@ -50,11 +46,8 @@ function assertSameDaemon(intent: RetirementIntent, snapshot: RetirementDaemonSn
 export class TorrentRetirement {
   constructor(private repo: BooksRepo, private adapters: TorrentRetirementAdapters = {}) {}
   canWithdraw(binding: RetirementBinding, snapshot: RetirementDaemonSnapshot) {
-    const evidence = readRetirementEvidence(this.repo,binding.key);
-    const floor = Math.max(observedSeedFloor(this.repo,binding),
-      evidence?.bindingDigest === binding.bindingDigest ? evidence.actualSeedSeconds ?? 0 : 0);
     return permitsRemoval(daemonRemovalProof(binding,snapshot,(this.adapters.now ?? Date.now)()),null,
-      floor,"minimum");
+      observedSeedFloor(this.repo,binding),"minimum");
   }
   intent(operationId: string) {
     return this.repo.registrations.intent(operationId,maintenanceContract);
@@ -63,34 +56,36 @@ export class TorrentRetirement {
   pending() {
     return this.repo.registrations.pendingIntents(maintenanceContract);
   }
+  reviewOrphan(binding: RetirementBinding, now: number) {
+    const fence = this.adapters.fence ?? createOrphanRetirementFence(this.repo, { globalMaintenanceHeld: () => false, readIdentityDigest: this.adapters.readIdentityDigest });
+    const qualified = qualifiedRetirementEvidence(readRetirementEvidence(this.repo, binding.key), binding.bindingDigest, now);
+    const blockers: string[] = [];
+    let consumer: RetirementConsumerSnapshot | null = null;
+    if (!qualified) blockers.push("Three complete, all-tracker unregistered announcements spaced at least 15 minutes apart with known, nonregressing seed counters are not proven.");
+    try { consumer = consumerSchema.parse(fence.inspect(binding)); consumersClear(consumer, binding); }
+    catch { blockers.push("Complete zero-domain-binding/consumer/acquisition/publication proof is unavailable."); }
+    const review = this.repo.registrations.review({clientId:binding.clientId,infoHash:binding.hash});
+    const active = this.repo.registrations.bindingOperation(binding.key);
+    if (active || review.status === "pending" || review.status === "retired")
+      blockers.push("A retirement intent or retired binding tombstone already exists.");
+    if (review.status === "busy") blockers.push("An operation is using this registration.");
+    const eligible = blockers.length === 0;
+    const disposition = eligible ? "candidate"
+      : review.status === "retired" ? "complete"
+      : review.status === "pending" ? "pending"
+      : active ? "unknown"
+      : consumer?.completeInventory && (consumer.domainBindings > 0 || consumer.activeConsumers > 0 || consumer.activeAcquisitions > 0 || consumer.activePublications > 0) ? "protected" : "unknown";
+    return { qualified, eligible, disposition, blockers };
+  }
   preview(input: z.input<typeof retirementPreviewParamsSchema> = {}) {
     const params = retirementPreviewParamsSchema.parse(input), now = (this.adapters.now ?? Date.now)();
-    const fence = this.adapters.fence ?? createOrphanRetirementFence(this.repo, { globalMaintenanceHeld: () => false, readIdentityDigest: this.adapters.readIdentityDigest });
     const clientId = this.adapters.daemon === null ? null : this.adapters.daemon?.clientId ?? stewardshipConnection({})?.clientId ?? null;
-    const current = stewardshipStatusPage(this.repo, params.source, params.offset, params.limit, clientId);
+    const current = stewardshipBindingPage(this.repo, params.source, params.offset, params.limit, clientId);
     const titles = stewardshipPageTitles(this.repo, current);
     return retirementPreviewSchema.parse({ ...params, nextOffset: current.nextOffset, automaticConfigured: !!clientId,
       sourceRows: current.sourceRows, scannedCount: current.scannedCount, excludedCount: current.excludedCount,
       recordOnly: true, filesDeleted: false, items: current.bindings.map((binding) => {
-        const qualified = qualifiedRetirementEvidence(readRetirementEvidence(this.repo, binding.key), binding.bindingDigest, now);
-        const blockers: string[] = [];
-        let consumer: RetirementConsumerSnapshot | null = null;
-        if (!qualified) blockers.push("Three complete, all-tracker unregistered announcements spaced at least 15 minutes apart with known, nonregressing seed counters are not proven.");
-        {
-          try { consumer = consumerSchema.parse(fence.inspect(binding)); consumersClear(consumer, binding); }
-          catch { blockers.push("Complete zero-domain-binding/consumer/acquisition/publication proof is unavailable."); }
-        }
-        const review = this.repo.registrations.review({clientId:binding.clientId,infoHash:binding.hash});
-        const active = this.repo.registrations.bindingOperation(binding.key);
-        if (active || review.status === "pending" || review.status === "retired")
-          blockers.push("A retirement intent or retired binding tombstone already exists.");
-        if (review.status === "busy") blockers.push("An operation is using this registration.");
-        const eligible = blockers.length === 0;
-        const disposition = eligible ? "candidate"
-          : review.status === "retired" ? "complete"
-          : review.status === "pending" ? "pending"
-          : active ? "unknown"
-          : consumer?.completeInventory && (consumer.domainBindings > 0 || consumer.activeConsumers > 0 || consumer.activeAcquisitions > 0 || consumer.activePublications > 0) ? "protected" : "unknown";
+        const { qualified, eligible, disposition, blockers } = this.reviewOrphan(binding, now);
         const explanation = disposition === "candidate" ? "Saved evidence qualifies this unused record for fresh background verification; removal has not been confirmed."
           : disposition === "protected" ? "Existing library references or active work protect this record."
             : disposition === "pending" ? "A retirement operation already exists; do not start a second operation."
@@ -170,7 +165,7 @@ export class TorrentRetirement {
       let row: NonNullable<RetirementDaemonSnapshot["record"]>, packProof: RetirementIntent["packProof"], consumer: RetirementConsumerSnapshot;
       const packCheck = packNomination && (() => inspectTvPackRetirement(this.repo, packNomination, binding));
       const seedFloor = Math.max(intent?.packProof?.seedSeconds ?? 0, intent?.testSeedSeconds ?? 0,
-        observedSeedFloor(this.repo, binding), evidence?.bindingDigest === binding.bindingDigest ? evidence.actualSeedSeconds ?? 0 : 0);
+        observedSeedFloor(this.repo, binding, evidence));
       if (testItem) {
         row = completeDaemonRecord(binding,snapshot);
         consumer = inspectConsumers();

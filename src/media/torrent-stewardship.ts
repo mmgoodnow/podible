@@ -8,7 +8,7 @@ import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import { readTransmissionIdentity } from "./managed-transmission";
 import { completeTransmissionSeed, TransmissionRpc } from "./transmission-client";
-import { recordRetirementEvidence } from "./torrent-retirement-evidence";
+import { readRetirementEvidence, recordRetirementEvidence } from "./torrent-retirement-evidence";
 import {
   MINIMUM_SEED_SECONDS, stewardshipCollectParamsSchema, stewardshipCollectResultSchema,
   stewardshipObservationSchema, stewardshipStatusParamsSchema, stewardshipStatusSchema,
@@ -86,7 +86,14 @@ export function stewardshipConnection(adapters: StewardshipAdapters): Stewardshi
 export function stewardshipBinding(repo: BooksRepo, source: StewardshipSource, row: Record<string, unknown>, privateId: string): Binding | null {
   return stewardshipBindingFromSettings(repo.readSettings(), source, row, privateId);
 }
-function bindingPage(repo: BooksRepo, source: StewardshipStatusSource, offset: number, limit: number, privateId: string | null, attention?: StewardshipAttentionScope) {
+export function findBinding(repo: BooksRepo, {source, clientId, infoHash}: {
+  source: StewardshipSource; clientId: string; infoHash: string;
+}) {
+  const row = source === "books" ? repo.bookTorrents.get(infoHash) : repo.movies.torrent(clientId, infoHash);
+  return row ? stewardshipBinding(repo, source, { ...row }, clientId) : null;
+}
+
+export function stewardshipBindingPage(repo: BooksRepo, source: StewardshipStatusSource, offset: number, limit: number, privateId: string | null, attention?: StewardshipAttentionScope) {
   const raw = repo.readStewardshipInventory({ source, offset, limit, ...(attention ? { attention } : {}) });
   const settings = repo.readSettings();
   const titleIds = new Map<string, { source: StewardshipSource; id: number }>();
@@ -103,14 +110,6 @@ function bindingPage(repo: BooksRepo, source: StewardshipStatusSource, offset: n
   const matching = raw.summary?.attention ?? raw.total;
   return { bindings, titleIds, rows, indexed, summary: raw.summary ?? null, scannedCount: raw.rows.length, excludedCount: raw.rows.length - bindings.length,
     sourceRows: raw.total, nextOffset: offset + raw.rows.length < matching ? offset + raw.rows.length : null };
-}
-export function stewardshipBindingPage(repo: BooksRepo, source: StewardshipSource, offset: number, limit: number, privateId: string | null) {
-  return bindingPage(repo, source, offset, limit, privateId);
-}
-
-/** Concatenated raw producer pages: one global offset, never the same offset against both tables. */
-export function stewardshipStatusPage(repo: BooksRepo, source: StewardshipStatusSource, offset: number, limit: number, privateId: string | null) {
-  return bindingPage(repo, source, offset, limit, privateId);
 }
 
 export function stewardshipPageTitles(repo: BooksRepo, current: Pick<ReturnType<typeof stewardshipBindingPage>, "titleIds">) {
@@ -216,10 +215,11 @@ function saved(repo: BooksRepo, target: Binding) {
   return result.success && result.data.latest.bindingDigest === target.bindingDigest ? result.data : null;
 }
 
-export function observedSeedFloor(repo: BooksRepo, binding: Binding): number {
+export function observedSeedFloor(repo: BooksRepo, binding: Binding, evidence = readRetirementEvidence(repo,binding.key)): number {
   const history = saved(repo, binding);
-  if (!history) return 0;
-  return Math.max(0, ...[history.latest, ...history.history].filter(row => row.bindingDigest === binding.bindingDigest &&
+  const floor = evidence?.bindingDigest === binding.bindingDigest ? evidence.actualSeedSeconds ?? 0 : 0;
+  if (!history) return floor;
+  return Math.max(floor, ...[history.latest, ...history.history].filter(row => row.bindingDigest === binding.bindingDigest &&
     row.ownership === "verified-private-binding").map(row => row.actualSeedSeconds ?? 0));
 }
 
@@ -235,10 +235,10 @@ export class TorrentStewardship {
     const engine = stewardshipConnection(this.adapters);
     const settings = this.repo.readSettings(), privateId = stewardshipPrivateIdSchema.safeParse(engine?.clientId);
     const current = params.view === "attention"
-      ? bindingPage(this.repo, params.source, params.offset, params.limit, privateId.success ? privateId.data : null, {
+      ? stewardshipBindingPage(this.repo, params.source, params.offset, params.limit, privateId.success ? privateId.data : null, {
         clientId: privateId.success ? privateId.data : null, now: new Date(now).toISOString(), libraryRoot: settings?.libraryRoot ?? null,
         movieRoot: settings?.movies.managedRoot ?? null, tvRoot: settings?.tv.managedRoot ?? null,
-      }) : stewardshipStatusPage(this.repo, params.source, params.offset, params.limit, engine?.clientId ?? null);
+      }) : stewardshipBindingPage(this.repo, params.source, params.offset, params.limit, engine?.clientId ?? null);
     const titles = stewardshipPageTitles(this.repo, current);
     const last = stewardshipCollectResultSchema.safeParse(this.repo.getJsonState(lastKey));
     return stewardshipStatusSchema.parse({ mode: "observe-only", destructiveActionsEnabled: false, minimumSeedSeconds: MINIMUM_SEED_SECONDS,

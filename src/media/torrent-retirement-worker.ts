@@ -3,9 +3,9 @@ import { beginRetirementPass } from "@podible/engine/retirement";
 import { assertWorkerActive } from "../worker/context";
 import type { JobRow } from "../app-types";
 import { workerLog, type WorkerContext } from "../worker/context";
-import { stewardshipBindingPage, verifyStewardshipDirectory } from "./torrent-stewardship";
+import { findBinding, stewardshipBindingPage, verifyStewardshipDirectory } from "./torrent-stewardship";
 import { privateRetirementDaemon, type RetirementDaemon } from "./torrent-retirement-transmission";
-import { findBinding, TorrentRetirement, type TorrentRetirementAdapters } from "./torrent-retirement";
+import { TorrentRetirement, type TorrentRetirementAdapters } from "./torrent-retirement";
 import { createOrphanRetirementFence, idleTorrentUseRevision } from "./torrent-retirement-admission";
 import { MINIMUM_SEED_SECONDS } from "./torrent-stewardship-types";
 import type { TestRequest } from "./test-requests";
@@ -75,14 +75,9 @@ export async function processTorrentRetirements(ctx: WorkerContext, job: JobRow,
     },
     function* bindings() {
       const current = stewardshipBindingPage(ctx.repo, batch.source, batch.offset, 50, daemon.clientId);
-      const eligible = new Set<string>();
-      for (let offset = 0; offset < current.scannedCount; offset += 20) {
-        for (const item of service.preview({ source: batch.source, offset: batch.offset + offset, limit: Math.min(20, current.scannedCount - offset) }).items)
-          if (item.eligible) eligible.add(item.bindingKey);
-      }
       for (const binding of current.bindings) {
         if (attempts >= 2 || service.pending().length >= 5) break;
-        if (!eligible.has(binding.key)) continue;
+        if (!service.reviewOrphan(binding, now()).eligible) continue;
         const operationId = ctx.maintenance.reserve("binding:" + binding.key,2);
         if (!operationId) break;
         attempts++;

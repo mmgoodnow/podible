@@ -65,7 +65,7 @@ export function queueAudioEditionRequest(repo: BooksRepo, bookId: number, editio
     // recording for the same title is neither a substitute nor a conflict.
     const owners = existing.jobId === null ? [] : repo.bookWriters(bookId,["audio"])
       .filter(row => row.job === existing.jobId && row.specific);
-    const plan = planAdmission(["audio"],owners.map(({job,items,writer})=>({job,items,writers:[writer]})));
+    const plan = planAdmission(["audio"],owners);
     if (plan.needed.length && (existing.status === "queued" || existing.status === "searching"))
       throw Error("Missing audiobook request reservation");
     dispatchAdmission(plan,{

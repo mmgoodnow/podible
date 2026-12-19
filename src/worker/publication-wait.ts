@@ -1,6 +1,6 @@
 import type { z } from "zod";
 import { publicationCursor as cursor, verificationStage } from "../media/publication-cursor";
-import { verificationCheck, verificationWindow, type VerificationWindow } from "@podible/engine/activation";
+import { assertPublicationSeal, verificationCheck, verificationWindow, type VerificationWindow } from "@podible/engine/activation";
 import type { Claim, OperationStore, Transition } from "../db/operations";
 import { currentEffects } from "../runtime/execution-effects";
 
@@ -10,7 +10,7 @@ export function publicationWait(ops: Pick<OperationStore, "checkpoint" | "wake">
   suspend: (step: Wait) => never) {
   const prior = claim.stage === verificationStage ? cursor.parse(JSON.parse(claim.state_json ?? "null")) : undefined;
   const assertSeal = (seal: string) => {
-    if (prior?.v === 2 && prior.seal !== seal) throw new Error("Publication changed since staging");
+    if (prior?.v === 2) assertPublicationSeal(prior.seal, seal);
   };
   async function verify<T>(input: {
     source:string; identity:z.infer<typeof cursor>["identity"]; seal:string; failure:string;
@@ -21,6 +21,13 @@ export function publicationWait(ops: Pick<OperationStore, "checkpoint" | "wake">
   }, attempt:(subscribe:()=>{scan:boolean; pending():never})=>Promise<T | false>):Promise<T> {
     const {source,identity,seal} = input;
     const signal = currentEffects()?.signal;
+    input.assertActive();
+    signal?.throwIfAborted();
+    // Check the cursor before any publisher effect, including retraction.
+    // The actual files are required only for submission and promotion.
+    if (prior && (prior.source !== source || JSON.stringify(prior.identity) !== JSON.stringify(identity)))
+      throw new Error("Pending publication changed identity");
+    assertSeal(seal);
     let unsubscribe:(()=>void)|undefined;
     let pending:(()=>never)|undefined;
     // Views subscribe before staging. Receipt publishers may first need to
@@ -28,9 +35,6 @@ export function publicationWait(ops: Pick<OperationStore, "checkpoint" | "wake">
     function subscribe() {
       input.assertActive();
       signal?.throwIfAborted();
-      if (prior && (prior.source !== source || JSON.stringify(prior.identity) !== JSON.stringify(identity)))
-        throw new Error("Pending publication changed identity");
-      assertSeal(seal);
       const window = prior?.window ?? input.window ?? verificationWindow(Date.now());
       const check = verificationCheck(window, Date.now());
       const state = (budget: VerificationWindow) => cursor.parse({v:2, source, identity, window:budget, seal});

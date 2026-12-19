@@ -40,7 +40,7 @@ export function* reviewSequence<T>(input:{
   let position = input.first;
   let ranking = input.saved;
   while (remainingPositions(position)) {
-    const backup = ranking !== undefined && input.continuation;
+    const backup = ranking !== undefined && input.continuation && input.substitution !== "fixed";
     let consumed = 0;
     yield {
       ranking, backup, position,
@@ -50,28 +50,23 @@ export function* reviewSequence<T>(input:{
         consumed = count;
       },
     };
-    if (!backup || !consumed || input.substitution === "fixed") return;
+    if (!backup || !consumed) return;
     position += consumed;
     ranking = undefined;
   }
 }
 
-// An alternative is a whole way to fulfill the request, not another part
-// of the selected edition or a possible cross-seed.
-export function rankedChoices<T>(options: readonly T[], identity: (option:T) => {
-  key:string; transfer?:string | null;
-}, first = 0) {
-  return rankedGroups(options, option => [identity(option)], first);
-}
 
 // The same transfer cannot be both a member and its own replacement.
 // Never silently drop one part of a conflicting choice.
 export function rankedGroups<T>(options: readonly T[], members: (option:T) => readonly {
-  key:string; transfer?:string | null; id?:string;
-}[], first = 0) {
+  key:string; transfer?:string | null; hash?:string|null; id?:string;
+}[], first = 0, history?:CandidateHistory) {
   const used = new Set<string>();
   return options.filter(option => {
-    const keys = members(option).flatMap(({key,transfer,id}) => [
+    const parts = members(option);
+    if (history && parts.some(({key,hash}) => history.excludes(key,hash))) return false;
+    const keys = parts.flatMap(({key,hash,transfer = hash?.toLowerCase(),id}) => [
       "release:" + key, ...(transfer ? ["client:" + transfer] : []), ...(id ? ["transfer:" + id] : []),
     ]);
     if (!keys.length || new Set(keys).size !== keys.length) throw new Error("Empty or ambiguous release group");
@@ -84,6 +79,7 @@ export function rankedGroups<T>(options: readonly T[], members: (option:T) => re
 // A stall is not a rejection. Probe the tail without moving its cursor.
 // Any overlapping transfer in an alternative can strand the whole group.
 type Member = {key:string;hash?:string|null;url?:string} | {key?:never;hash:string;url:string};
+type Delay = {retryInMs:number};
 export async function replacementAvailable<T,I=never>(input:{
   allowed:boolean;
   position:number;
@@ -96,7 +92,7 @@ export async function replacementAvailable<T,I=never>(input:{
   coverage?:{
     missing:readonly I[];
     covers(choice:T,item:I):Promise<boolean>;
-    separately?(item:I,distinct:(part:Member)=>boolean):Promise<boolean>;
+    separately?(item:I,distinct:(part:Member)=>boolean):Promise<boolean|Delay>;
   };
   retain?(choices:T[]):void;
 }) {
@@ -110,10 +106,12 @@ export async function replacementAvailable<T,I=never>(input:{
     return parts.length > 0 && parts.every(distinct) && input.eligible(choice);
   };
   let choices = input.remaining.filter(usable);
+  let retry:Delay|false = false;
   if (!choices.length && input.search) {
     const result = await input.search(distinct);
     choices = result.choices.filter(usable);
-    if (!choices.length && result.retryInMs !== undefined) return {retryInMs:result.retryInMs};
+    if (result.retryInMs !== undefined) retry = {retryInMs:result.retryInMs};
+    if (!choices.length && retry) return retry;
   }
   if (coverage) {
     let gaps:I[]|undefined;
@@ -127,11 +125,18 @@ export async function replacementAvailable<T,I=never>(input:{
       }
       gaps ??= missing;
     }
-    if (!coverage.separately) return false;
+    if (!coverage.separately) return retry;
     // A partial pack is not a substitute unless every gap can be filled.
     const missing = gaps ?? coverage.missing;
-    for (const item of missing) if (!await coverage.separately(item,distinct)) return false;
-    return !choices.length || usable(choices[0]!);
+    for (const item of missing) {
+      const found = await coverage.separately(item,distinct);
+      if (found !== true) return found || retry;
+    }
+    if (choices.length) {
+      if (!usable(choices[0]!)) return false;
+      input.retain?.(choices);
+    }
+    return true;
   }
   if (!choices.length) return false;
   input.retain?.(choices);
@@ -170,6 +175,62 @@ export type SearchInput<T> =
   | {kind:"search"}
   | {kind:"fixed"; offer:T}
   | {kind:"feed"|"feed-only"; offers:readonly T[]};
+
+type Listing = {key:string; infoHash?:string|null; sizeBytes?:number|null};
+type Failure = "excluded" | "blocked" | "oversize" | undefined;
+
+export function candidatePolicy(history:CandidateHistory, blocked:(offer:Listing)=>boolean, maximumBytes = Infinity) {
+  function reason(offer:Listing):Failure {
+    if (history.excludes(offer.key,offer.infoHash)) return "excluded";
+    if (blocked(offer)) return "blocked";
+    if ((offer.sizeBytes ?? 0) > maximumBytes) return "oversize";
+  }
+  return {reason,eligible:(offer:Listing) => !reason(offer)};
+}
+
+// Resume the exact approval, even when a feed has since widened. Only
+// uncommitted alternatives compete with the first available search source.
+export function savedChoice<O extends Listing,T extends {offer:O}>(input:SearchInput<O>,
+  sources:ReturnType<typeof searchSources<O>>, cursor:Exclude<RankingCursor,{kind:"stop"}>, position:number,
+  read:(key:string,id:string,position:number)=>T & {alternatives:T[]},
+  reason:(offer:O)=>Failure) {
+  if (cursor.kind === "fresh" || cursor.position !== position) return;
+  const {choice} = cursor;
+  const saved = read(choice.key,choice.rankingId,choice.position);
+  const includes = (source:typeof sources[number],offer:O) =>
+    source.kind === "search" || source.offers.some(row => row.key === offer.key);
+  if (cursor.kind === "resume") {
+    const failure = reason(saved.offer) ?? (!sources.some(s => includes(s,saved.offer)) ? "coverage" as const : undefined);
+    return {selected:saved,existing:choice.rankingId,failure};
+  }
+  if (input.kind === "fixed" || input.kind === "feed-only") return;
+  const [selected,...remaining] = saved.alternatives.filter(({offer}) => includes(sources[0]!,offer) && !reason(offer));
+  if (selected) return {selected,remaining};
+}
+
+// Reviewers recommend keys; only provider inventory supplies transfer identities.
+export function inventory<O extends Listing>(batch:O[], eligible:(offer:O)=>boolean) {
+  const offers = batch.filter(eligible);
+  const known = new Map(offers.map(row => [row.key,row]));
+  return {
+    offers,
+    discovered(rows:O[]) {
+      for (const row of rows) if (!known.has(row.key) && eligible(row)) known.set(row.key,row);
+    },
+    resolve<T>(pick:{offer:O|null;review:T;matchingOffers?:O[];alternatives?:{offer:O;review:T}[]}, fixed?:O) {
+      if (fixed && pick.offer?.key !== fixed.key)
+        throw new Error("The selected manual release did not pass semantic review");
+      const offer = pick.offer && known.get(pick.offer.key);
+      if (offer === undefined) throw new Error("Selection references an unknown release");
+      const optional = (candidate:O) => {
+        const row = known.get(candidate.key);
+        return row && row.key !== offer?.key && eligible(row) ? [row] : [];
+      };
+      return {offer,review:pick.review,matchingOffers:pick.matchingOffers?.flatMap(optional) ?? [],
+        alternatives:fixed ? [] : pick.alternatives?.flatMap(alt => optional(alt.offer).map(offer => ({offer,review:alt.review}))) ?? []};
+    },
+  };
+}
 
 // A feed notification is not permission for an unrelated title search.
 // Only a failed download permits widening after all usable feed choices.
@@ -249,6 +310,7 @@ export class CandidateHistory {
   // Derive recovery from the same committed evidence on first execution
   // and replay. The last checkpoint might name a different transfer.
   get capacityBlocked() { return this.entries.some(row => row.reason === "capacity"); }
+  get recovering() { return this.entries.some(row => this.downloadFailed(row.key)); }
   downloadFailed(key:string) {
     const reason = this.keys.get(key)?.offer.reason;
     return reason === "stalled" || reason === "invalid-files";

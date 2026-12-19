@@ -179,6 +179,34 @@ test.each(["busy","failed","handoff"])("activation rechecks live demand after %s
   expect(commit()).toBe("retry");
 });
 
+test.each(["pending","failed","ready"] as const)("changed partial demand supersedes a %s observation", async status => {
+  const staged = ["one"];
+  let wanted = staged;
+  const effects:string[] = [];
+  const result = await activateVerified({
+    batch:{
+      scope:["one","two"],
+      partial:{missing:() => ["two"],enqueue() { effects.push("enqueue"); }},
+      finish() { effects.push("finish"); },
+    },
+    staged:{items:staged,label:"items"},
+    demand:{current:() => wanted,retry:() => "retry"},
+    transaction:commit => commit(),
+    bindings:() => [{itemId:"one",identity:"file"}],
+    async verify() {
+      effects.push("verify");
+      wanted = ["two"];
+      if (status === "failed") throw new Error("obsolete read");
+      return status === "pending" ? "pending" : true;
+    },
+    pending:() => "park",
+    unverified:() => "failed",
+    promote:() => "promoted",
+  });
+  expect(result).toBe("retry");
+  expect(effects).toEqual(["verify"]);
+});
+
 test("the publisher must prove exactly the wanted items, once each", async () => {
   for (const ids of [["one"], ["one","one"], ["one","other"], ["two","one"]]) {
     const result = await activateVerified<string[]>({
@@ -325,6 +353,19 @@ for (const phase of ["submit","verify","commit"] as const) test("unchanged paths
   actions.length = 0;
   await expect(publish()).rejects.toThrow("Publication changed since staging");
   expect(actions).toEqual([]);
+});
+
+test("replacing the seal and its inventory together cannot authorize a deferred commit", async () => {
+  const inventory = {seal:"original",read:() => inventory.seal};
+  const commit = await prepareActivation({
+    batch:{scope:["item"],inventory},
+    bindings:() => [{itemId:"item",identity:"same-path"}],
+    verify:async () => true,
+    promote() { throw new Error("stale promotion"); },
+    unverified() { throw new Error("unexpected rejection"); },
+  });
+  inventory.seal = "replacement";
+  expect(commit).toThrow("Publication changed since staging");
 });
 
 test("losing ownership while verifying prevents selection", async () => {

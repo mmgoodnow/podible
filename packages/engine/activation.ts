@@ -35,9 +35,13 @@ export type PublicationBatch = {
   };
 };
 
-function assertPublicationInventory(inventory: NonNullable<PublicationBatch["inventory"]>) {
-  if (!inventory.seal || inventory.read() !== inventory.seal)
+export function assertPublicationSeal(expected: string, actual: string) {
+  if (!expected || actual !== expected)
     throw new Error("Publication changed since staging");
+}
+
+export function assertPublicationInventory(inventory: NonNullable<PublicationBatch["inventory"]>, seal = inventory.seal) {
+  assertPublicationSeal(seal, inventory.read());
 }
 
 function assertScope(batch: PublicationBatch, projected: readonly string[]) {
@@ -115,11 +119,11 @@ export class DestinationPending extends Error {
 // items must return the exact IDs; never let one item's receipt cover another.
 type Observation = boolean | readonly string[] | "pending";
 
-export function destinationResult(bindings:readonly PublicationBinding[], observed:Observation):DestinationResult {
+export function destinationResult(bindings:readonly PublicationBinding[], observed:Observation, independent = false):DestinationResult {
   if (observed === "pending") return {status:"pending"};
-  if (observed !== true && (!Array.isArray(observed) || !exactCoverage(bindings.map(b=>b.itemId),observed)))
-    return {status:"failed"};
-  return {status:"ready",bindings};
+  const verified = Array.isArray(observed) ? exactCoverage(bindings.map(b=>b.itemId),observed)
+    : !independent && observed === true;
+  return verified ? {status:"ready",bindings} : {status:"failed"};
 }
 
 type Publication<T> = {
@@ -133,6 +137,9 @@ type Publication<T> = {
   confirm?(): Promise<void>;
   // A durable wait must park while the operation still owns its subscription.
   subscribe?(): () => never;
+  // A staged projection can be narrower than the reservation that settles
+  // after promotion. Only changes to the projection invalidate this proof.
+  staged?: { items: readonly string[]; label: string };
   demand?: { current(): readonly string[]; retry(): T };
   pending?():T;
   promote(verified: string[]): T;
@@ -165,26 +172,44 @@ export function prepareActivation<T>(input: Publication<T>): Promise<() => T> {
 async function prepare<T>(input: Publication<T>, initial?: readonly PublicationBinding[]): Promise<() => T> {
   const batch = input.batch && {...input.batch, scope:[...input.batch.scope]};
   const { demand } = input;
+  const staged = input.staged && [...input.staged.items];
+  const scope = staged ?? batch?.scope;
+  const inventory = batch?.inventory, seal = inventory?.seal;
+  function bindings(phase: string) {
+    if (inventory) assertPublicationInventory(inventory,seal);
+    const rows = input.bindings();
+    if (staged && !exactCoverage(staged,rows.map(row => row.itemId)))
+      throw new Error("Staged " + input.staged!.label + " changed during " + phase);
+    return rows;
+  }
   const changed = () => {
     input.assertActive?.();
-    return demand && batch && !exactCoverage(batch.scope, demand.current());
+    return demand && scope && !exactCoverage(scope, demand.current());
   };
-  if (demand && !batch) throw new Error("Missing publication scope");
+  function retry() {
+    input.assertActive?.();
+    // Don't release a fence if another projection replaced ours.
+    if (staged) bindings("verification");
+    return demand!.retry();
+  }
+  if (demand && !scope) throw new Error("Missing publication scope");
+  if (staged && input.publisher?.receipts) throw new Error("Receipt scope must come from the batch");
   // A withdrawal invalidates even a failed observation. Never consume the
   // last retry on stale demand, or promote it after the async handoff.
   try {
     const commit = await observe(input, batch, initial, () => {
       if (changed()) throw new Error("Publication demand changed coverage");
-    });
-    return () => changed() ? demand!.retry() : commit();
+    }, bindings);
+    return () => changed() ? retry() : commit();
   } catch (error) {
-    if (demand && changed()) return () => { input.assertActive?.(); return demand.retry(); };
+    if (demand && changed()) return retry;
     throw error;
   }
 }
 
 async function observe<T>(input: Publication<T>, batch: PublicationBatch | undefined,
-  initial: readonly PublicationBinding[] | undefined, assertActive: () => void): Promise<() => T> {
+  initial: readonly PublicationBinding[] | undefined, assertActive: () => void,
+  bindings: (phase: string) => readonly PublicationBinding[]): Promise<() => T> {
   const {publisher} = input;
   const receipts = publisher?.receipts;
   assertActive();
@@ -215,23 +240,19 @@ async function observe<T>(input: Publication<T>, batch: PublicationBatch | undef
     if (!wanted.size) return () => receipts.cancel();
   }
 
-  const bindings = () => {
-    if (batch?.inventory) assertPublicationInventory(batch.inventory);
-    return input.bindings();
-  };
-  const expected = snapshot(initial ?? bindings());
+  const expected = snapshot(initial ?? bindings("reconciliation"));
   const wanted = [...expected.keys()];
   if (!wanted.length) throw new Error("Empty publication");
   if (batch) assertScope(batch, wanted);
-  function unchanged() {
+  function unchanged(phase: string) {
     assertActive();
-    return matches(expected, bindings());
+    return matches(expected, bindings(phase));
   }
   const missing = wanted.filter(id => !accepted.has(id));
   if (publisher && missing.length) {
     input.eligible?.();
     await publisher.submit(missing);
-    if (!unchanged()) throw new Error("Publication changed during reconciliation");
+    if (!unchanged("reconciliation")) throw new Error("Publication changed during reconciliation");
   }
   const projection = [...expected].map(([itemId,identity])=>({itemId,identity}));
   if (receipts) input.eligible?.();
@@ -243,8 +264,7 @@ async function observe<T>(input: Publication<T>, batch: PublicationBatch | undef
       assertActive();
     }
     const observed = await input.verify();
-    // Independent writes cannot attest to a whole batch with a boolean.
-    proof = destinationResult(projection, receipts && observed !== "pending" && !Array.isArray(observed) ? false : observed);
+    proof = destinationResult(projection, observed, !!receipts);
     if (proof.status === "ready" && input.confirm) {
       assertActive();
       await input.confirm();
@@ -257,7 +277,7 @@ async function observe<T>(input: Publication<T>, batch: PublicationBatch | undef
     proof = {status:"pending"};
   }
   if (proof.status === "pending" && suspend) {
-    if (!unchanged()) throw new Error("Publication changed during verification");
+    if (!unchanged("verification")) throw new Error("Publication changed during verification");
     return suspend();
   }
   // A positive catalog read can outlive an accepted write. Require both
@@ -269,7 +289,7 @@ async function observe<T>(input: Publication<T>, batch: PublicationBatch | undef
     await batch.inventory.confirmFiles();
   }
   return () => {
-    if (!matches(expected, bindings())) {
+    if (!matches(expected, bindings("verification"))) {
       if (input.changed) return input.changed();
       throw new Error("Publication changed during verification");
     }

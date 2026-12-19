@@ -791,7 +791,7 @@ export function admitBookFormats(repo: BooksRepo, bookId:number, media:MediaType
   return repo.transaction(() => {
     const requested = media.length ? media : bookFormats;
     const pending = directedSearch(options) ? [] : repo.bookWriters(bookId,requested).filter(row => !row.specific);
-    const plan = planAdmission(requested,pending.map(({job,items,writer}) => ({job,items,writers:[writer]})));
+    const plan = planAdmission(requested,pending);
     const {primary,all} = dispatchAdmission(plan,{
       partition: items => items.map(item => [item]),
       resume: actions => repo.resumeWriters(actions),

@@ -1,9 +1,8 @@
 import { AttemptStore, attemptDemand } from "@podible/lifecycle/store";
-import { dispatchAdmission, planAdmission, type Admission, type Resume } from "@podible/engine/demand";
+import { dispatchAdmission, planAdmission, type Resume } from "@podible/engine/demand";
 import { recordDecisionReleases } from "./releases";
-import { linkJob, reservationWriter, writerFields, type WriterEvidence } from "./job-links";
+import { linkJob, reservedJobs } from "./job-links";
 import { formatJobs } from "../../media/formats";
-import { executionJoin, liveExecution } from "../execution-link";
 import type { Database } from "bun:sqlite";
 import { dbSql, typedGet } from "../typed";
 import type { VideoAttempt } from "../../media/video-attempt";
@@ -20,7 +19,7 @@ function tvCoverage(target: string) {
     LEFT JOIN tv_request_keys viewer ON 'tv:' || viewer.id=m.request_id AND viewer.target_id=${target}`;
 }
 
-function sharedAttempts(kind: Video, executionDb?: Database, admission = false) {
+function videoWriters<K extends Video>(db:Database, kind:K, targetId:number) {
   const validMembership = kind === "movie" ? `EXISTS(
       SELECT 1 FROM lifecycle_acquisition_items m
       WHERE m.acquisition_id=a.id AND m.item_id='movie:' || k.target_id AND m.reserved=1
@@ -29,19 +28,31 @@ function sharedAttempts(kind: Video, executionDb?: Database, admission = false) 
         SELECT min(i.episode_id IS NOT NULL AND (m.request_id IS NULL OR viewer.id IS NOT NULL))
         ${tvCoverage("k.target_id")} WHERE m.acquisition_id=a.id
       )))`;
+  type Keys = { id:number; target_id:number; request_id:number; decision_json:string|null;
+    finished_at:string|null; created_at:string };
+  return reservedJobs<Keys>(db,{
+    target:targetId, kind:formatJobs[kind].acquire, membership:validMembership,
+    fields:videoFields(kind), join:`JOIN ${kind}_attempt_keys k ON a.id='${kind}:' || k.id`,
+  }).map(({job,reason,footprint,writers,row}) => {
+    const {id,target_id,decision_json,finished_at,created_at} = row;
+    const attempt = {id,target_id,reason,job_id:job,decision_json,finished_at,created_at,
+      ...(kind === "tv" && {request_id:row.request_id})} as VideoAttempt<K>;
+    return {attempt,footprint,writers};
+  });
+}
+
+function videoFields(kind: Video) {
+  return `,k.id,k.target_id,${kind === "tv" ? "k.request_id," : ""}
+    a.decision_json,a.finished_at,a.created_at`;
+}
+
+function sharedAttempts(kind:Video) {
   return {
-    query: `SELECT k.id,k.target_id,${kind === "tv" ? "k.request_id," : ""}
-      a.reason,j.id AS job_id,a.decision_json,a.finished_at,a.created_at
-      ${executionDb && admission ? `,${writerFields(executionDb,validMembership)}`
-        : executionDb ? `,CASE ${liveExecution(executionDb)}
-        WHEN 0 THEN 'inactive' WHEN 1 THEN CASE WHEN ${validMembership} THEN 'active' ELSE 'missing-reservation' END
-        ELSE 'unlinked' END AS execution` : ""}
+    query: `SELECT a.reason,j.id AS job_id${videoFields(kind)}
       FROM ${kind}_attempt_keys k
       JOIN lifecycle_acquisitions a ON a.id='${kind}:' || k.id
-      LEFT JOIN jobs j ON j.acquisition_id=a.id
-      ${executionDb ? executionJoin : ""}`,
+      LEFT JOIN jobs j ON j.acquisition_id=a.id`,
     keys: kind + "_attempt_keys",
-    open: "a.status='open'",
   };
 }
 
@@ -62,23 +73,7 @@ export function videoAttempts<K extends Video>(db: Database, kind: K, filter:
 }
 
 export function openVideoJobs<K extends Video>(db: Database, kind: K, targetId: number) {
-  const { query,open } = sharedAttempts(kind,db);
-  type Row = VideoAttempt<K> & { execution?: "active" | "inactive" | "missing-reservation" | "unlinked" };
-  const rows = db.query<Row,[number]>(`${query} WHERE k.target_id=? AND ${open} ORDER BY k.id DESC`).all(targetId);
-  return rows.map(attempt => {
-    const { execution } = attempt;
-    delete attempt.execution;
-    if (execution === "unlinked") throw new Error("Invalid reservation execution link");
-    if (execution === "missing-reservation") throw new Error("Missing active acquisition reservation");
-    if (!execution) throw new Error("Missing reservation execution");
-    return {attempt,active:execution === "active"};
-  });
-}
-
-function videoProjection<K extends Video>(row: VideoAttempt<K> & WriterEvidence): VideoAttempt<K>;
-function videoProjection(row: VideoAttempt<Video> & WriterEvidence) {
-  const { kind, footprint, authorized, live, status, stage, state_json, effect, ...attempt } = row;
-  return attempt;
+  return videoWriters(db,kind,targetId).map(({attempt,writers}) => ({attempt,active:writers[0].state === "live"}));
 }
 
 export type ResumeVideo = (actions: readonly Resume[]) => void;
@@ -88,22 +83,8 @@ export type ResumeVideo = (actions: readonly Resume[]) => void;
 export function allocateVideo<K extends Video>(db: Database, kind: K, targetId: number,
   ids: number[],
   coverage: (attempt: VideoAttempt<K>) => number[] | null) {
-  const { query, open } = sharedAttempts(kind, db, true);
-  type Row = VideoAttempt<K> & WriterEvidence;
-  const rows = db.query<Row,[number]>(`${query} WHERE k.target_id=? AND ${open} ORDER BY k.id DESC`).all(targetId);
-  const candidates: Admission<number, VideoAttempt<K>>[] = [];
-  const seen = new Set<number>();
-  for (const row of rows) {
-    if (row.job_id === null || row.kind !== formatJobs[kind].acquire || seen.has(row.id))
-      throw new Error("Invalid reservation execution link");
-    seen.add(row.id);
-    const writer = reservationWriter(db, row.job_id, kind + ":" + row.id, row);
-    const { footprint } = row;
-    const attempt = videoProjection<K>(row);
-    candidates.push({ job: attempt, items: coverage(attempt) ?? [],
-      footprint: footprint ? JSON.parse(footprint) : [], writers: [writer] });
-  }
-  return planAdmission(ids, candidates);
+  return planAdmission(ids,videoWriters(db,kind,targetId).map(({attempt,...binding}) =>
+    ({...binding,job:attempt,items:coverage(attempt) ?? []})));
 }
 
 export function latestTvJob(db: Database) {
