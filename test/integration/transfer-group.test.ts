@@ -79,12 +79,12 @@ test.each(["lost","redirect","hash only","intact"])("upgrading a pending downloa
   f.db.exec("DROP TABLE lifecycle_publication_reviews");
   f.db.run("UPDATE lifecycle_installation SET revision=48");
   if (scenario === "lost" || scenario === "hash only")
-    expect(f.db.run("DELETE FROM lifecycle_writer_destinations WHERE job_id=?",[id]).changes).toBe(1);
+    expect(f.db.run("DELETE FROM lifecycle_contributions WHERE job_id=?",[id]).changes).toBe(1);
   if (scenario === "lost") f.db.run("UPDATE jobs SET payload_json=NULL WHERE id=?",[id]);
   if (scenario === "redirect") f.db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.manifestationId',?) WHERE id=?",[other.id,id]);
   if (scenario === "hash only") f.db.run("UPDATE jobs SET payload_json=json_object('infoHash',?) WHERE id=?",[f.hashes[0]!,id]);
   if (scenario === "intact")
-    expect(f.db.run("UPDATE lifecycle_writer_destinations SET review_first=1 WHERE job_id=?",[id]).changes).toBe(1);
+    expect(f.db.run("UPDATE lifecycle_contributions SET review_first=1 WHERE job_id=?",[id]).changes).toBe(1);
   f.reopen();
   expect(f.repo.assets.reviews.get("book:" + edition!.id, "upgrade")).toMatchObject({
     candidateId:edition!.id, status:"staged", parts:1,
@@ -130,7 +130,7 @@ test.each(["redirect","duplicated destination","missing assignment","reassigned 
   const other = f.repo.assets.addManifestation({bookId:f.book.id,kind:"ebook",label:"Other"});
   if (failure === "reassigned during commit") {
     f.db.exec(`CREATE TEMP TRIGGER move_destination AFTER INSERT ON assets BEGIN
-      UPDATE lifecycle_writer_destinations SET version_id='book:${other.id}' WHERE job_id=${writer};
+      UPDATE lifecycle_contributions SET version_id='book:${other.id}' WHERE job_id=${writer};
     END`);
   } else if (failure === "duplicated destination") {
     const grant = f.repo.acquisitionParts.requireDestination(f.job(0));
@@ -141,7 +141,7 @@ test.each(["redirect","duplicated destination","missing assignment","reassigned 
     expect(f.db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.manifestationId',?) WHERE id=?",
       [other.id,writer]).changes).toBe(1);
   } else {
-    expect(f.db.run("DELETE FROM lifecycle_writer_destinations WHERE job_id=?",[writer]).changes).toBe(1);
+    expect(f.db.run("DELETE FROM lifecycle_contributions WHERE job_id=?",[writer]).changes).toBe(1);
     f.db.run("UPDATE jobs SET payload_json=NULL WHERE id=?",[writer]);
   }
   if (failure !== "reassigned during commit") f.reopen();

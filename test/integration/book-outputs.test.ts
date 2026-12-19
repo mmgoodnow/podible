@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { initializeApplication, openDatabase } from "../../src/db";
 import { reviewProducer } from "../../src/db/lifecycle/book-attempts";
+import { assignDestination } from "../../src/db/lifecycle/writer-destinations";
 import { BooksRepo } from "../../src/repo";
 
 function fixture(db: Database) {
@@ -36,7 +37,7 @@ test("book outputs: only recorded producers survive restart regardless of import
   db.run("UPDATE assets SET import_key=NULL");
   db.run("UPDATE assets SET import_key=? WHERE id=?",["import:"+parent,unknown[0]!]);
   initializeApplication(db);
-  expect(db.query("SELECT job_id,asset_id FROM book_import_outputs ORDER BY job_id").values())
+  expect(db.query("SELECT c.job_id,a.id FROM assets a JOIN lifecycle_contributions c ON c.id=a.contribution_id ORDER BY c.job_id").values())
     .toEqual([[child,first],[direct,second]]);
   for (const [producer,asset] of [[child,first],[direct,second]] as const) {
     expect(repo.assets.findAssetByProducer(producer)?.id).toBe(asset);
@@ -49,6 +50,43 @@ test("book outputs: only recorded producers survive restart regardless of import
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
+test("one operation can commit separate contributions and retry them out of order", () => {
+  using db = openDatabase(":memory:");
+  const {repo,job,input} = fixture(db);
+  const producerJobId = job("import");
+  const first = {...input("first"),producerJobId};
+  const second = {...input("second"),producerJobId,producerPart:1,sequenceInManifestation:1};
+  expect(() => repo.assets.addAsset(second)).toThrow("destination");
+  db.transaction(() => expect(assignDestination(db,producerJobId,{},1)).toBe(true))();
+  const b = repo.assets.addAsset(second);
+  initializeApplication(db);
+  expect(repo.assets.findAssetByProducer(producerJobId)).toBeNull();
+  const a = repo.assets.addAsset(first);
+  expect(repo.assets.addAsset(first)).toEqual(a);
+  expect(repo.assets.addAsset(second)).toEqual(b);
+  expect(repo.assets.findAssetByProducer(producerJobId,1)?.id).toBe(b.id);
+  expect(repo.assets.producerForAsset(a.id)).toBe(producerJobId);
+  expect(repo.assets.producerForAsset(b.id)).toBe(producerJobId);
+  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+});
+
+test("removing a transfer preserves its contribution but revokes permission to write", () => {
+  using db = openDatabase(":memory:");
+  const {repo,job,input} = fixture(db);
+  const producerJobId = job("download");
+  const asset = repo.assets.addAsset({...input("file"),producerJobId});
+  const writer = repo.getJob(producerJobId)!;
+  const grant = repo.acquisitionParts.requireDestination(writer);
+  db.exec("INSERT INTO lifecycle_transfers(id,client_id,native_id) VALUES('old','client','hash')");
+  db.run("UPDATE lifecycle_contributions SET transfer_id='old' WHERE id=?", [grant.contributionId]);
+  db.run("DELETE FROM lifecycle_transfers WHERE id='old'");
+  initializeApplication(db);
+  expect(repo.assets.producerForAsset(asset.id)).toBe(producerJobId);
+  expect(repo.assets.findAssetByProducer(producerJobId)?.id).toBe(asset.id);
+  expect(repo.acquisitionParts.destination(writer)).toBeNull();
+  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+});
+
 for (const type of ["import","download"] as const) {
   test(`book outputs: ${type} commits once with its asset and files`, () => {
     using db = openDatabase(":memory:");
@@ -58,11 +96,11 @@ for (const type of ["import","download"] as const) {
     expect(() => repo.assets.addAsset({...write,producerJobId:job(type,release("b"))}))
       .toThrow("does not match its producer");
     db.exec(`CREATE TRIGGER reject_files BEFORE INSERT ON asset_file_keys
-      WHEN EXISTS(SELECT 1 FROM book_import_outputs)
+      WHEN EXISTS(SELECT 1 FROM assets WHERE contribution_id IS NOT NULL)
       BEGIN SELECT RAISE(ABORT,'file claim failed'); END`);
     expect(() => repo.assets.addAsset(write)).toThrow("file claim failed");
     expect(db.query("SELECT * FROM assets").all()).toEqual([]);
-    expect(db.query("SELECT * FROM book_import_outputs").all()).toEqual([]);
+    expect(db.query("SELECT * FROM assets WHERE contribution_id IS NOT NULL").all()).toEqual([]);
     db.exec("DROP TRIGGER reject_files");
     const asset = repo.assets.addAsset(write);
     expect(repo.assets.addAsset(write).id).toBe(asset.id);
@@ -77,6 +115,6 @@ for (const type of ["import","download"] as const) {
     expect(() => repo.assets.addAsset(write)).toThrow("Import identity reused");
     db.run("DELETE FROM assets WHERE id=?",[asset.id]);
     expect(repo.assets.findAssetByProducer(producerJobId)).toBeNull();
-    expect(db.query("SELECT * FROM book_import_outputs").all()).toEqual([]);
+    expect(db.query("SELECT * FROM assets WHERE contribution_id IS NOT NULL").all()).toEqual([]);
   });
 }

@@ -203,7 +203,7 @@ export class JobStore {
 
   protected hasEditionWork(id:number) {
     if (this.jobRows(
-      "JOIN lifecycle_writer_destinations d ON d.job_id=j.id WHERE d.version_id=?",["book:"+id]
+      "JOIN lifecycle_contributions d ON d.job_id=j.id WHERE d.version_id=?",["book:"+id]
     ).some(job => job.status === "queued" || job.status === "running" || job.status === "failed")) return true;
     const other = "j.type NOT IN ('download','import') AND ";
     return this.jobRows("WHERE " + other + "json_valid(j.payload_json) AND CAST(json_extract(j.payload_json, '$.manifestationId') AS INTEGER) = ?",[id])

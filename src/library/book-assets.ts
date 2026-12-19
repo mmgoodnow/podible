@@ -31,6 +31,7 @@ type AddAssetInput = {
   importNote?: string | null;
   importKey?: string;
   producerJobId?: number;
+  producerPart?: number;
   files: AssetFileClaim[];
 };
 
@@ -84,7 +85,9 @@ export class BookAssets {
     const now = nowIso();
     return this.db.transaction(() => {
       const producer = input.producerJobId;
-      const importKey = producer === undefined ? input.importKey : `import:${producer}`;
+      const part = input.producerPart ?? 0;
+      if (!Number.isSafeInteger(part) || part < 0 || (part && !producer)) throw Error("Invalid contribution");
+      const importKey = producer === undefined ? input.importKey : part ? `import:${producer}:${part}` : `import:${producer}`;
       if (input.importKey !== undefined && input.importKey !== importKey)
         throw new Error("Import key does not match its producer");
       if (importKey) {
@@ -95,7 +98,7 @@ export class BookAssets {
             existing.source_release_id !== (input.sourceReleaseId ?? null) ||
             existing.manifestation_id !== input.manifestationId ||
             existing.sequence_in_manifestation !== (input.sequenceInManifestation ?? 0) ||
-            (producer !== undefined && this.findAssetByProducer(producer)?.id !== existing.id)
+            (producer !== undefined && this.findAssetByProducer(producer,part)?.id !== existing.id)
           )
             throw new Error("Import identity reused for another container");
           return existing;
@@ -123,8 +126,8 @@ export class BookAssets {
         import_note: input.importNote?.trim() || null, created_at: now, updated_at: now, import_key: importKey ?? null,
       }).returningAll());
       if (!row) throw new Error("Asset insert returned no row");
+      if (producer !== undefined) row.contribution_id = recordBookOutput(this.db, producer, row.id, part);
       const asset = assetRow(row);
-      if (producer !== undefined) recordBookOutput(this.db, producer, asset.id);
 
       const add = claimAssetFiles(this.db, asset.id, input.files, now);
       versions.editContainer(manifestation, asset, { add });
@@ -166,10 +169,10 @@ export class BookAssets {
     return row && assetRow(row);
   }
 
-  findAssetByProducer(jobId: number): AssetRow | null {
+  findAssetByProducer(jobId: number, part=0): AssetRow | null {
     assertPositiveInt(jobId);
 
-    const row = bookOutput(this.db, jobId);
+    const row = bookOutput(this.db, jobId, part);
     return row && assetRow(row);
   }
 

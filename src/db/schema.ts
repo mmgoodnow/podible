@@ -55,6 +55,7 @@ export interface DB {
     "created_at": string;
     "updated_at": string;
     "import_key": string | null;
+    "contribution_id": number | null;
   };
 
   "auth_codes": {
@@ -64,11 +65,6 @@ export interface DB {
     "expires_at": string;
     "used_at": string | null;
     "created_at": string;
-  };
-
-  "book_import_outputs": {
-    "job_id": Generated<number>;
-    "asset_id": number;
   };
 
   "book_offers": {
@@ -226,6 +222,19 @@ export interface DB {
     "owner_job_id": number | null;
     "version_id": string | null;
     "parts": number;
+  };
+
+  "lifecycle_contributions": {
+    "id": Generated<number>;
+    "part": Generated<number>;
+    "job_id": number;
+    "acquisition_id": string;
+    "version_id": string | null;
+    "position": number | null;
+    "transfer_id": string | null;
+    "purpose": string;
+    "requested_by": number | null;
+    "review_first": number;
   };
 
   "lifecycle_events": {
@@ -532,17 +541,6 @@ export interface DB {
   "lifecycle_works": {
     "id": string;
     "family": string;
-  };
-
-  "lifecycle_writer_destinations": {
-    "job_id": Generated<number>;
-    "acquisition_id": string;
-    "version_id": string | null;
-    "position": number | null;
-    "transfer_id": string | null;
-    "purpose": string;
-    "requested_by": number | null;
-    "review_first": number;
   };
 
   "managed_content_file_keys": {

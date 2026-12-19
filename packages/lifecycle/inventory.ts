@@ -48,7 +48,7 @@ const completeChoice = `
             ELSE p.position>0 AND o.part=0 END
           AND EXISTS (SELECT 1 FROM reserved WHERE version_id=v.id AND acquisition_id=o.acquisition_id)
         WHEN 'delegate' THEN p.writer IS NOT c.owner_job_id AND p.acquisition_id=o.acquisition_id
-          AND EXISTS (SELECT 1 FROM lifecycle_writer_destinations d WHERE d.job_id=p.writer
+          AND EXISTS (SELECT 1 FROM lifecycle_contributions d WHERE d.job_id=p.writer
             AND d.version_id=v.id AND d.position=p.position
             AND d.acquisition_id=o.acquisition_id AND d.transfer_id=p.transfer)
       END

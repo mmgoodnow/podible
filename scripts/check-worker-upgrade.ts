@@ -128,6 +128,11 @@ async function checkMixedLibrary() {
       ["book_torrent_owners","SELECT 'torrent:'||torrent_id,'book:'||book_id,created_at FROM book_torrent_owners"],
     ]);
     const destinations = new Map([
+      ["assets",`SELECT id,book_id,kind,mime,total_size,duration_ms,source_release_id,import_note,
+        manifestation_id,sequence_in_manifestation,created_at,updated_at,import_key FROM assets`],
+      ["book_import_outputs",`SELECT c.job_id,a.id FROM assets a JOIN lifecycle_contributions c ON c.id=a.contribution_id`],
+      ["lifecycle_writer_destinations",`SELECT job_id,acquisition_id,version_id,position,transfer_id,purpose,requested_by,review_first
+        FROM lifecycle_contributions WHERE purpose<>'history'`],
       ["app_state",`SELECT key,value_json,updated_at FROM app_state
         UNION ALL SELECT 'book-quality-' || purpose || ':' || (value_json ->> '$.candidateId'),value_json,updated_at
         FROM lifecycle_publication_reviews`],
@@ -149,7 +154,7 @@ async function checkMixedLibrary() {
       const expected = rows(original,projections.get(table) ?? sql);
       assert.deepEqual(rows(db,destinations.get(table) ?? sql).sort(),expected.sort(),table);
     }
-    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[49]]);
+    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[50]]);
     assert.deepEqual(db.query("SELECT version_id,item_id,purpose,status FROM lifecycle_publication_reviews").values(),
       [["book:2","ebook:1","upgrade","staged"]]);
     assert.deepEqual(db.query("SELECT key FROM app_state WHERE key GLOB 'book-quality-upgrade:*' OR key GLOB 'book-quality-repair:*'").all(),[]);

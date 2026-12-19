@@ -214,27 +214,3 @@ export function handoff(db: Database, previous: number, next: number) {
     WHERE child.id=?`,[previous,next]);
   if (!result.changes) throw new Error("Acquisition handoff has no common items");
 }
-
-// Start from membership, not the proof: a missing proof must not make
-// a transfer-backed job look like an independent local import.
-export const writerSource = `LEFT JOIN lifecycle_acquisition_transfers x ON x.acquisition_id=j.acquisition_id
-  LEFT JOIN lifecycle_source_pairs p ON p.acquisition_id=x.acquisition_id
-    AND p.transfer_id=x.transfer_id AND p.release_id=j.acquisition_id
-  LEFT JOIN lifecycle_transfers t ON t.id=p.transfer_id`;
-
-export function grantDestination(db:Database, grant:{
-  writer:number; acquisition:string; item:string; version:string|null; native:string; position:number|null;
-  purpose:"allocate"|"report"|"selection"|"specific"|"repair"; request:number|null; review:boolean;
-}) {
-  if (!db.inTransaction) throw new Error("Writer destination requires a transaction");
-  return db.run(`INSERT INTO lifecycle_writer_destinations
-    (job_id,acquisition_id,version_id,position,transfer_id,purpose,requested_by,review_first)
-    SELECT j.id,j.acquisition_id,?4,?6,t.id,?7,?8,?9 FROM jobs j
-    JOIN lifecycle_acquisition_items i ON i.acquisition_id=j.acquisition_id AND i.item_id=?3
-    ${writerSource} AND t.native_id=?5
-    WHERE j.id=?1 AND j.acquisition_id=?2 AND x.transfer_id IS t.id
-      AND (?4 IS NULL OR (t.id IS NOT NULL AND EXISTS (
-        SELECT 1 FROM lifecycle_version_items v WHERE v.version_id=?4 AND v.item_id=i.item_id)))`,
-    [grant.writer,grant.acquisition,grant.item,grant.version,grant.native,grant.position,grant.purpose,
-      grant.request,Number(grant.review)]).changes === 1;
-}

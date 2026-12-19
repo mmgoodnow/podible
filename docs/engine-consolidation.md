@@ -127,6 +127,11 @@ Check the ledger against the diff and the independent review.
 | Manual book requests adding a torrent directly from the API | Save the exact selection for the acquisition worker, including the order of parts | `01ae1b91` |
 | Family package running a media probe; synthetic-only descriptor storage | Host runs the probe. The fourth family uses the shared cache even after a lost add reply | `920d7033` |
 | Direct activation of a movie without staging; separate book, movie and episode restoration decisions | Shared promotion requires a staged version. When a request returns during removal, restore only complete, unoccupied items. | `0091604d` |
+| Offline pre-38 converter, legacy SQL bootstrap and 13 duplicate conversion fixtures | Run the archived revision 38 build on isolated storage, reopen via current startup, and rehearse restoration under the same archived build | `8a9b0edf` |
+
+At `8a9b0edf`, the unchanged matrix passed 214 checks covering 51
+requirements and 22 architectural checks. The deletion mostly affected
+test and migration tooling: 86,370 test lines and 82,577 app lines remained.
 
 At `920d7033`, 82,572 app lines remained, 849 below baseline. All 22
 architecture checks and 51 behavior checks passed locally. These checks
@@ -217,9 +222,10 @@ add for each offer. The external clients are substitutes, not Cyprus.
 
 ## Production evidence required after rollout
 
-The isolated revision 38 to 42 rehearsal verified the test markers,
-started the candidate dispatcher and restored the old database under the
-previous image. No live rollout is implied by a rehearsal or local checks.
+The isolated revision 38 to 50 rehearsal compared both directions of
+job-to-asset history and active destination grants, verified test markers,
+started the candidate dispatcher and reopened the untouched backup on
+revision 38. This tested migration, not a new acquisition. No live rollout is implied by a rehearsal or local checks.
 
 Record revision, safe request identifier, verified outcome and cleanup state.
 Count each scenario once. An external outage or unavailable source is not a pass.

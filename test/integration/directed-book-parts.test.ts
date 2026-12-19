@@ -110,7 +110,7 @@ test("one-part directed imports keep their exact writer across restart", async (
         invalid.push(wrong);
       }
       for (const group of invalid)
-        expect(db.run("DELETE FROM lifecycle_writer_destinations WHERE job_id=?",[group.writers[0]!.id]).changes).toBe(1);
+        expect(db.run("DELETE FROM lifecycle_contributions WHERE job_id=?",[group.writers[0]!.id]).changes).toBe(1);
     }
     using db = openDatabase(file);
     const repo = new BooksRepo(db);

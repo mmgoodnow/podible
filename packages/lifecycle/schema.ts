@@ -1,3 +1,4 @@
+import { contributionSchema } from "./contributions";
 import { rankingsSchema, migrateRankingStore } from "./rankings";
 import { recoveriesSchema, migrateRecoveryStore } from "./recoveries";
 import { selectionsSchema, migrateSelectionStore } from "./selections";
@@ -220,25 +221,6 @@ function installParts(db: Database) {
     WHERE role='delegate';`);
 }
 
-// A slot reserves a place in an ordered choice. A destination is the
-// immutable grant to one writer, including after that slot is reassigned.
-// Neither is proof of an output: that still requires the file inventory.
-const destinationSchema = `CREATE TABLE lifecycle_writer_destinations(
-  job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
-  acquisition_id TEXT NOT NULL REFERENCES lifecycle_acquisitions ON DELETE CASCADE,
-  version_id TEXT REFERENCES lifecycle_versions ON DELETE CASCADE,
-  position INTEGER CHECK(position>=0),
-  transfer_id TEXT REFERENCES lifecycle_transfers ON DELETE CASCADE,
-  purpose TEXT NOT NULL CHECK(purpose IN ('allocate','report','selection','specific','repair')),
-  requested_by INTEGER REFERENCES jobs(id) ON DELETE CASCADE,
-  review_first INTEGER NOT NULL CHECK(review_first IN (0,1)),
-  CHECK((version_id IS NULL)=(position IS NULL)),
-  CHECK((version_id IS NULL)=(purpose IN ('allocate','report'))),
-  CHECK((requested_by IS NOT NULL)=(purpose IN ('specific','repair'))),
-  CHECK(requested_by<job_id)
-) STRICT;
-CREATE INDEX lifecycle_destination_versions ON lifecycle_writer_destinations(version_id,position);`;
-
 // Imports are inventory, not authority to write to an existing seed or
 // promises of playback. File and transfer identities survive a later rescan.
 function installImports(db:Database) {
@@ -383,5 +365,5 @@ function installVersions(db: Database) {
   installVersionOrigins(db);
   installTransferFiles(db);
   installParts(db);
-  db.exec(destinationSchema);
+  db.exec(contributionSchema);
 }

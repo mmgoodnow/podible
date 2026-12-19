@@ -243,7 +243,7 @@ export function retryReservation(db: Database, job: JobRow, choices:AcquisitionP
 }
 
 function specificTransfer(db: Database, jobId: number) {
-  return !!db.query("SELECT 1 FROM lifecycle_writer_destinations WHERE job_id=? AND requested_by IS NOT NULL").get(jobId);
+  return !!db.query("SELECT 1 FROM lifecycle_contributions WHERE job_id=? AND requested_by IS NOT NULL").get(jobId);
 }
 
 function specificJob(db: Database, row: {kind:string;reason:string;jobId:number}) {

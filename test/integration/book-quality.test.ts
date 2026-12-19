@@ -335,7 +335,7 @@ test.each(["choice","producer","origin","crossed files","changed during review"]
       const version = "book:"+candidate.id;
       const loseChoice = () => expect(f.db.run("DELETE FROM lifecycle_choices WHERE version_id=?",[version]).changes).toBe(1);
       if (fault === "choice") loseChoice();
-      if (fault === "producer") expect(f.db.run("DELETE FROM book_import_outputs WHERE asset_id=?",[a.id]).changes).toBe(1);
+      if (fault === "producer") expect(f.db.run("UPDATE assets SET contribution_id=NULL WHERE id=? AND contribution_id IS NOT NULL",[a.id]).changes).toBe(1);
       if (fault === "origin") expect(f.db.run("DELETE FROM lifecycle_version_transfers WHERE version_id=? AND acquisition_id=?",
         [version,"book:"+b.source_release_id]).changes).toBe(1);
       if (fault === "crossed files") expect(f.db.run(`UPDATE lifecycle_file_sources SET acquisition_id=
@@ -360,7 +360,7 @@ test.each(["valid","producer","destination","origin","file","hold","during revie
       expect(f.repo.assets.getManifestationWithContainers(candidate.id)).toBeNull();
       const version = "book:"+candidate.id;
       const writer = f.repo.assets.producerForAsset(asset.id)!;
-      const loseProducer = () => expect(f.db.run("DELETE FROM book_import_outputs WHERE asset_id=?",[asset.id]).changes).toBe(1);
+      const loseProducer = () => expect(f.db.run("UPDATE assets SET contribution_id=NULL WHERE id=? AND contribution_id IS NOT NULL",[asset.id]).changes).toBe(1);
       if (fault === "producer") loseProducer();
       if (fault === "destination") expect(f.db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.manifestationId',?) WHERE id=?",
         [old.id,writer]).changes).toBe(1);
@@ -435,7 +435,7 @@ test.each(["selection","writer","order","destination"])("multipart audio reuse n
       SELECT writer_job_id FROM lifecycle_choice_parts WHERE position=0) WHERE position=1`);
     if (fault === "order") f.db.exec(`UPDATE lifecycle_choice_parts SET position=position+2;
       UPDATE lifecycle_choice_parts SET position=3-position`);
-    if (fault === "destination") f.db.exec("DELETE FROM lifecycle_writer_destinations WHERE position=1");
+    if (fault === "destination") f.db.exec("DELETE FROM lifecycle_contributions WHERE position=1");
     f.reopen();
     expect(() => files()).toThrow("Missing active files or origins");
     expect(inventory()).toEqual([before[0]!]); // The original local import still works.
@@ -1669,7 +1669,7 @@ test.each(["same", "reversed", "changed", "changed-later", "lost-add", "absent-a
     await complete(first!);
     const original = f.repo.assets.listAssetsByBook(f.book.id)[0]!;
     if (scenario === "missing producer") {
-      expect(f.db.run("DELETE FROM book_import_outputs WHERE asset_id=?", [original.id]).changes).toBe(1);
+      expect(f.db.run("UPDATE assets SET contribution_id=NULL WHERE id=? AND contribution_id IS NOT NULL", [original.id]).changes).toBe(1);
       f.reopen();
       expect(download(first!).status).toBe("succeeded");
       expect(() => service.triggerAutoAcquire(f.repo, f.book.id, ["ebook"])).toThrow("Missing committed part");

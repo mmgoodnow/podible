@@ -6,12 +6,10 @@ import { hasPendingBookAdd } from "../../media/book-search";
 
 import { executionJoin, liveExecution } from "../execution-link";
 import { installRecovery } from "./recovery";
-import { installBookOutputs } from "./book-outputs";
 
 // A continuation is not a new grant of demand or file ownership. Snapshot
 // the exact item overlap and the last event the new job could have seen.
 export function installHandoffs(db: Database) {
-  installBookOutputs(db);
   db.exec(`CREATE TABLE IF NOT EXISTS lifecycle_job_handoffs(
     job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
     previous_job_id INTEGER NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,

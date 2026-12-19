@@ -5,6 +5,7 @@
   "exports": {
     "./publication-reviews": "./publication-reviews.ts",
     "./test-demands": "./test-demands.ts",
+    "./contributions": "./contributions.ts",
     "./coordination": "./coordination.ts",
     "./rankings": "./rankings.ts",
     "./recoveries": "./recoveries.ts",

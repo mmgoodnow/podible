@@ -11,7 +11,7 @@ export class AcquisitionParts extends ChoiceStore {
     const parts:Record<number,{releaseId:number;writer:number}> = {};
     const rows = this.db.query<{position:number;releaseId:number;writer:number;type:string;key:string|null},[number,string]>(`
       SELECT d.position,j.release_id AS releaseId,j.id AS writer,j.type,j.dedupe_key AS key
-      FROM lifecycle_writer_destinations d JOIN jobs j ON j.id=d.job_id AND j.acquisition_id=d.acquisition_id
+      FROM lifecycle_contributions d JOIN jobs j ON j.id=d.job_id AND j.acquisition_id=d.acquisition_id
       WHERE d.requested_by=? AND d.version_id=? AND d.purpose='specific'
         AND d.acquisition_id='book:'||j.release_id ORDER BY j.id`).all(request,"book:"+version);
     for (const {position,type,key,...writer} of rows) {

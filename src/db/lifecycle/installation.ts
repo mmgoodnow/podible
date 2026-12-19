@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { migrateContributions } from "@podible/lifecycle/contributions";
 import { installCheckpoints, migrateCheckpoints } from "@podible/lifecycle/schema";
 import type { Database } from "bun:sqlite";
 import { AttemptStore, InventoryStore, LifecycleStore, migrateDecisions } from "@podible/lifecycle/store";
@@ -14,7 +15,22 @@ import { migrateRegistrationJournal } from "@podible/lifecycle/registration";
 import { PublicationReviews, publicationReviewSchema } from "@podible/lifecycle/publication-reviews";
 import { intentSchema, repairSchema } from "../../library/quality-intent";
 
-export const revision = 49;
+export const revision = 50;
+
+function migrateOutputs(db:Database) {
+  if (db.query("SELECT 1 FROM sqlite_schema WHERE name='lifecycle_contributions'").get()) return;
+  const producers = db.query<{job_id:number},[]>("SELECT job_id FROM book_import_outputs").all();
+  migrateContributions(db,producers.map(row=>row.job_id));
+  db.exec(`ALTER TABLE assets ADD COLUMN contribution_id INTEGER REFERENCES lifecycle_contributions(id) ON DELETE SET NULL;
+    CREATE UNIQUE INDEX asset_contribution ON assets(contribution_id);
+    UPDATE assets SET contribution_id=c.id FROM book_import_outputs o
+      JOIN lifecycle_contributions c ON c.job_id=o.job_id WHERE assets.id=o.asset_id;`);
+  if (db.query(`SELECT job_id,asset_id FROM book_import_outputs EXCEPT
+      SELECT c.job_id,a.id FROM assets a JOIN lifecycle_contributions c ON c.id=a.contribution_id
+      JOIN jobs j ON j.id=c.job_id AND j.acquisition_id=c.acquisition_id`).get())
+    throw Error("Incomplete contribution history");
+  db.exec("DROP TABLE book_import_outputs");
+}
 
 function migratePublicationReviews(db: Database) {
   if (!db.inTransaction) throw Error("Publication review migration must be atomic");
@@ -74,6 +90,7 @@ function upgradeInventory(db: Database, prior: number) {
   if (prior < 48 && db.query("SELECT 1 FROM app_state WHERE key GLOB 'book-audio-edition*' LIMIT 1").get())
     throw Error("Legacy performance requests require conversion before upgrade");
   if (prior < 49) migratePublicationReviews(db);
+  if (prior < 50) migrateOutputs(db);
   if (db.query("PRAGMA foreign_key_check").get()) throw new Error("Broken inventory reference");
 }
 
@@ -110,10 +127,12 @@ export function requireCurrentInstallation(db: Database) {
     throw new Error("Unsupported lifecycle installation. Prepare a copy before upgrading.");
   const required = ["lifecycle_publication_reviews","lifecycle_removals","lifecycle_admissions","lifecycle_test_demands","lifecycle_rankings","lifecycle_recovery_operations","lifecycle_recovery_targets","lifecycle_selected_copies","lifecycle_selections",
     "lifecycle_reuse_operations","lifecycle_reuse_pending","lifecycle_reuse_layouts","lifecycle_reuse_plans","lifecycle_reuse_owners","lifecycle_reuse_defects",
-    "lifecycle_transfer_custody","lifecycle_evictions","lifecycle_imports","operation_cutover","lifecycle_requests","lifecycle_job_handoffs","book_import_outputs",
-    "lifecycle_choices","lifecycle_choice_parts","lifecycle_choice_recovery","lifecycle_writer_destinations","lifecycle_source_pairs"];
+    "lifecycle_transfer_custody","lifecycle_evictions","lifecycle_imports","operation_cutover","lifecycle_requests","lifecycle_job_handoffs",
+    "lifecycle_choices","lifecycle_choice_parts","lifecycle_choice_recovery","lifecycle_contributions","lifecycle_source_pairs"];
   const origins = ["lifecycle_version_transfers","lifecycle_version_releases","lifecycle_file_sources"];
-  if (tables.has("torrent_keys") || !tables.has("lifecycle_transfer_sequence") ||
+  if (tables.has("book_import_outputs") || tables.has("lifecycle_writer_destinations") ||
+      !db.query("SELECT 1 FROM pragma_table_info('assets') WHERE name='contribution_id'").get() ||
+      tables.has("torrent_keys") || !tables.has("lifecycle_transfer_sequence") ||
       !db.query("SELECT 1 FROM pragma_index_list('lifecycle_transfers') WHERE name='lifecycle_registration' AND \"unique\"=1").get() ||
       !db.query("SELECT 1 FROM lifecycle_transfer_sequence WHERE issued>=coalesce((SELECT max(registration_id) FROM lifecycle_transfers),0)").get() ||
       tables.has("tv_retention_evictions") || tables.has("retention_evictions") || tables.has("book_torrent_owners") ||

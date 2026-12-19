@@ -181,7 +181,7 @@ test.each(["lifecycle_file_sources","lifecycle_version_transfers","lifecycle_ver
   expect(()=>initializeApplication(db)).toThrow("Incomplete lifecycle installation");
 });
 
-test.each(["operation_cutover","lifecycle_choice_parts","lifecycle_writer_destinations","lifecycle_source_pairs"])("restart never reconstructs a lost %s from commands", table => {
+test.each(["operation_cutover","lifecycle_choice_parts","lifecycle_contributions","lifecycle_source_pairs"])("restart never reconstructs a lost %s from commands", table => {
   using f = fixture();
   {
     using db = openDatabase(f.file);

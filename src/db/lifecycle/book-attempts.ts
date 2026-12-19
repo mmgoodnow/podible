@@ -13,7 +13,7 @@ export function reviewProducer(db: Database, reviewId: number, assets: number[])
     JOIN assets a ON a.id=ids.value
     JOIN jobs review ON review.id=?2 AND review.type='import'
       AND review.book_id=a.book_id AND review.release_id=a.source_release_id
-    JOIN book_import_outputs output ON output.asset_id=a.id
+    JOIN lifecycle_contributions output ON output.id=a.contribution_id AND output.acquisition_id=review.acquisition_id
     JOIN jobs j ON j.id=output.job_id AND j.acquisition_id=review.acquisition_id AND j.id<review.id
       AND j.book_id=a.book_id AND j.release_id=a.source_release_id
       AND j.type IN ('import','download')

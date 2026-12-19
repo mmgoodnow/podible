@@ -1,4 +1,4 @@
-import { grantDestination, writerSource } from "@podible/lifecycle/coordination";
+import { grantDestination, writerSource } from "@podible/lifecycle/contributions";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { bookTransferIntent } from "../../media/book-search";
@@ -18,7 +18,7 @@ export function splitDestination(payload:unknown) {
   return {grant,options};
 }
 
-export function assignDestination(db:Database, writer:number, input:Destination) {
+export function assignDestination(db:Database, writer:number, input:Destination, part=0) {
   if (!db.inTransaction) throw new Error("Writer destination requires a transaction");
   const {manifestationId:edition, sequenceInManifestation:index, audioEditionRequestId:specific,
     repairReviewJobId:repair, userReportedIssue:report} = input;
@@ -37,27 +37,27 @@ export function assignDestination(db:Database, writer:number, input:Destination)
       AND (?4 IS NULL OR EXISTS (SELECT 1 FROM jobs p WHERE p.id=?4 AND p.book_id=j.book_id AND
         ((?3='specific' AND p.type='acquire' AND b.media_type='audio') OR (?3='repair' AND p.type='import'))))`)
     .get(writer,edition ?? null,purpose,request ?? null,input.infoHash ?? null);
-  return !!facts && grantDestination(db,{...facts,writer,position:index ?? null,purpose,request:request ?? null,
+  return !!facts && grantDestination(db,{...facts,writer,part,position:index ?? null,purpose,request:request ?? null,
     review:!!(input.preferAgentFirst || input.preferAgentImport)});
 }
 
-type RecordRow = {purpose:string; edition:number|null; position:number|null; request:number|null; hash:string; review_first:number};
+type RecordRow = {contributionId:number; purpose:string; edition:number|null; position:number|null; request:number|null; hash:string; review_first:number};
 
-export function writerDestination(db:Database, job:Writer) {
-  const row = db.query<RecordRow,[number,string,number|null,number|null]>(`SELECT d.purpose,m.id AS edition,
-    d.position,d.requested_by AS request,b.info_hash AS hash,d.review_first FROM lifecycle_writer_destinations d
+export function writerDestination(db:Database, job:Writer, part=0) {
+  const row = db.query<RecordRow,[number,number,string,number|null,number|null]>(`SELECT d.id AS contributionId,d.purpose,m.id AS edition,
+    d.position,d.requested_by AS request,b.info_hash AS hash,d.review_first FROM lifecycle_contributions d
     JOIN jobs j ON j.id=d.job_id AND j.acquisition_id=d.acquisition_id
     JOIN book_offers b ON b.id=j.release_id AND b.book_id=j.book_id AND 'book:'||b.id=d.acquisition_id
     JOIN lifecycle_acquisition_items i ON i.acquisition_id=d.acquisition_id AND i.item_id=b.media_type||':'||b.book_id
     LEFT JOIN manifestation_keys m ON m.version_id=d.version_id AND m.book_id=b.book_id AND m.kind=b.media_type
     ${writerSource} AND t.native_id=lower(b.info_hash)
-    WHERE j.id=? AND j.type=? AND j.book_id=? AND j.release_id=?
+    WHERE d.purpose<>'history' AND d.part=? AND j.id=? AND j.type=? AND j.book_id=? AND j.release_id=?
       AND x.transfer_id IS t.id AND d.transfer_id IS t.id AND (d.version_id IS NULL OR (
       t.id IS NOT NULL AND m.id IS NOT NULL AND EXISTS (SELECT 1 FROM lifecycle_version_items v WHERE v.version_id=m.version_id AND v.item_id=i.item_id)
-    ))`).get(job.id,job.type,job.book_id,job.release_id);
+    ))`).get(part,job.id,job.type,job.book_id,job.release_id);
   if (!row) return null;
   const grant = {
-    infoHash:row.hash, manifestationId:row.edition, sequenceInManifestation:row.position,
+    contributionId:row.contributionId,infoHash:row.hash, manifestationId:row.edition, sequenceInManifestation:row.position,
     audioEditionRequestId:row.purpose==="specific" ? row.request! : undefined,
     repairReviewJobId:row.purpose==="repair" ? row.request! : undefined,
     userReportedIssue:row.purpose==="report",
@@ -73,8 +73,8 @@ export function writerDestination(db:Database, job:Writer) {
   return grant;
 }
 
-export function requireDestination(db:Database, job:Writer) {
-  const assigned = writerDestination(db,job);
+export function requireDestination(db:Database, job:Writer, part=0) {
+  const assigned = writerDestination(db,job,part);
   if (!assigned) throw new Error("Missing or conflicting writer destination");
   return assigned;
 }
