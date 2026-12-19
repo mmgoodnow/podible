@@ -1,3 +1,9 @@
+import { stageBookUpgrade } from "../../src/library/quality-state";
+import { bookImportStages } from "../../src/worker/imports";
+import { RejectedRelease } from "@podible/engine/acquisition";
+import { threeVolumes } from "../fixtures/three-volumes";
+import { registerBookDownload } from "../../src/media/book-torrents";
+import { bookPartWriters } from "../../src/library/book-parts";
 import { expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { initializeApplication, openDatabase } from "../../src/db";
@@ -118,3 +124,61 @@ for (const type of ["import","download"] as const) {
     expect(db.query("SELECT * FROM assets WHERE contribution_id IS NOT NULL").all()).toEqual([]);
   });
 }
+
+test("one acquisition publishes distinct ordered releases across restarts without child jobs", async () => {
+  using f = threeVolumes();
+  const bookId = f.book.id;
+  const writer = f.renew();
+  const candidateId = f.repo.assets.addManifestation({bookId,kind:"ebook"}).id;
+  const id = "book:"+candidateId;
+  const offers = f.parts.map(p => p.providerGuid);
+  stageBookUpgrade(f.repo,{bookId,media:"ebook",candidateId,parts:offers.length,baseline:null,preflight:null});
+  f.repo.transaction(() => f.repo.acquisitionParts.start({id,owner:writer,version:id,offers}));
+  const publication = () => bookPartWriters(f.repo,{bookId,candidateId,parts:offers.length},
+    f.repo.assets.listAssetsByManifestation(candidateId));
+  const sources:number[] = [];
+  for (const [position,part] of f.parts.entries()) {
+    const offer = offers[position]!;
+    const releaseId = await registerBookDownload(f.repo,f.settings,bookId,part.torrentBytes,
+      {offerKey:offer,bookTorrentClient:f.client}, () => f.repo.transaction(() => {
+        const release = f.repo.bookReleases.create({...part,bookId,mediaType:"ebook",status:"snatched"});
+        f.repo.bookTorrents.attach(part.infoHash,release.id);
+        const {transfer} = f.repo.acquisitionParts.delegatedReceipt(null,"book:"+release.id,part.infoHash);
+        f.repo.acquisitionParts.assignSource({id,writer,position,offer,releaseId:release.id,transfer},
+          {infoHash:part.infoHash,manifestationId:candidateId,sequenceInManifestation:position});
+        return release.id;
+      }),"ebook");
+    sources.push(releaseId);
+    f.reopen();
+    expect(publication().kind).toBe("mismatch");
+    if (position) expect(() => f.repo.assets.addAsset({bookId,sourceReleaseId:sources[0]!,
+      producerJobId:writer,producerPart:position,manifestationId:candidateId,sequenceInManifestation:position,
+      kind:"single",mime:"application/pdf",totalSize:10,files:[{path:offer,size:10,start:0,end:9,durationMs:0}]}))
+      .toThrow("does not match its producer");
+    f.complete(position);
+    const commit = async () => {
+      const job = f.repo.getJob(writer)!;
+      const release = f.repo.bookReleases.get(releaseId)!;
+      const grant = f.repo.acquisitionParts.destination(job,position)!;
+      const stages = bookImportStages({repo:f.repo,getSettings:()=>f.settings,bookTorrentClient:f.client,onLog(){}},
+        job,release,grant);
+      const inspected = await stages.inspect(release);
+      if (inspected instanceof RejectedRelease) throw inspected;
+      const version = await stages.claim(inspected);
+      if (version === "done" || version instanceof RejectedRelease) throw Error("No version");
+      await stages.publish(version);
+      return f.repo.assets.findAssetByProducer(writer,position)!.id;
+    };
+    const asset = await commit();
+    f.reopen();
+    expect(await commit()).toBe(asset);
+    expect(f.repo.assets.editions(bookId).ebook?.manifestation.id).toBe(position+1===offers.length ? candidateId : undefined);
+  }
+  expect(publication()).toMatchObject({kind:"mapped",choice:{publisher:{acquisition:"discovery:"+writer}}});
+  const review = f.repo.createJob({type:"import",bookId,releaseId:sources[1]!});
+  const middle = f.repo.assets.findAssetByProducer(writer,1)!;
+  expect(reviewProducer(f.db,review.id,[middle.id])).toBe(writer);
+  expect(reviewProducer(f.db,review.id,[f.repo.assets.findAssetByProducer(writer,0)!.id])).toBeUndefined();
+  f.db.run("UPDATE lifecycle_choice_parts SET offer='wrong' WHERE position=1");
+  expect(publication().kind).toBe("mismatch");
+});

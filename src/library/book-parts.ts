@@ -11,12 +11,12 @@ type Publication = {
   reported?:{releaseId:number; nativeId:string; clientId:string|null};
 };
 
-function assigned(choices:Reader["acquisitionParts"], writer:JobRow, intent:Publication, index:number, hash:string) {
-  const part = choices.destination(writer);
+function assigned(part:NonNullable<ReturnType<Reader["acquisitionParts"]["destination"]>>,
+  writer:JobRow, intent:Publication, index:number, hash:string) {
   if (writer.id === intent.reviewJobId) return writer.type === "import" && intent.parts === 1 &&
-    part && "userReportedIssue" in part && part.userReportedIssue &&
+    part.userReportedIssue &&
     intent.reported?.releaseId === writer.release_id && intent.reported.nativeId === hash;
-  return part && part.infoHash === hash && part.manifestationId === intent.candidateId &&
+  return part.infoHash === hash && part.manifestationId === intent.candidateId &&
     part.sequenceInManifestation === index && part.audioEditionRequestId === intent.audioEditionRequestId &&
     part.repairReviewJobId === intent.reviewJobId;
 }
@@ -37,16 +37,19 @@ export function bookPartWriters(repo:Reader, intent:Publication,
     const producer = repo.assets.producerForAsset(asset.id);
     const writer = producer && repo.getJob(producer);
     const release = repo.bookReleases.get(asset.source_release_id);
-    if (!writer || (writer.type !== "download" && writer.type !== "import") || writer.book_id !== intent.bookId ||
-        writer.release_id !== asset.source_release_id || !release || !assigned(choices,writer,intent,index,release.info_hash)) return mismatch;
+    if (!writer || (writer.type !== "download" && writer.type !== "import" && writer.type !== "acquire") || writer.book_id !== intent.bookId ||
+        !release) return mismatch;
+    const grant = choices.destination(writer,writer.type === "acquire" ? index : 0);
+    if (!grant || grant.releaseId !== release.id || !assigned(grant,writer,intent,index,release.info_hash)) return mismatch;
     writers.push(writer);
-    outputs.push({writer:writer.id,release:"book:"+asset.source_release_id,nativeId:release.info_hash,
+    outputs.push({writer:writer.id,transfer:grant.transfer,
+      release:"book:"+asset.source_release_id,nativeId:release.info_hash,
       files:repo.assets.getAssetFiles(asset.id).map(file => "asset:"+file.id)});
   }
   // A report may select another file from a historical, unmanaged release.
   // It must be the reporting job itself, never its replacement download.
   const report = writers[0]?.id === intent.reviewJobId ? intent.reported : undefined;
-  const choice = report?.clientId === null ? choices.localOutput(version,outputs[0]!) : choices.proof(version,"delegate",outputs);
+  const choice = report?.clientId === null ? choices.localOutput(version,outputs[0]!) : choices.proof(version,writers[0]?.type === "acquire" ? "inline" : "delegate",outputs);
   if (choice?.id !== version || (report && "origins" in choice &&
       choice.origins.some(origin => origin.clientId !== report.clientId))) return mismatch;
   const publisher = repo.assets.editionPublisher({

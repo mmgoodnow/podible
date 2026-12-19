@@ -283,8 +283,10 @@ export class VersionStore {
       FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
       WHERE v.id=?1 AND j.id=?2 AND a.status='open' AND v.coordinator_id IS NULL
         AND NOT EXISTS (SELECT 1 FROM lifecycle_publications WHERE version_id=v.id)
-        AND EXISTS (SELECT 1 FROM lifecycle_version_items i JOIN lifecycle_job_handoffs h USING(item_id)
-          WHERE i.version_id=v.id AND h.previous_job_id=j.id AND h.job_id=?3)`,[version,parent,writer]);
+        AND (EXISTS (SELECT 1 FROM lifecycle_version_items i JOIN lifecycle_job_handoffs h USING(item_id)
+          WHERE i.version_id=v.id AND h.previous_job_id=j.id AND h.job_id=?3)
+          OR (?3=j.id AND EXISTS (SELECT 1 FROM lifecycle_choices c JOIN lifecycle_contributions d USING(version_id)
+            WHERE c.version_id=v.id AND c.owner_job_id=j.id AND d.job_id=j.id AND d.position=0)))`,[version,parent,writer]);
     if (!result.changes) throw new Error("Invalid publication coordinator");
   }
 

@@ -74,6 +74,7 @@ export class BookTorrentsRepo {
     clientId: string;
     rootPath: string;
     rootToken: string;
+    offerKey?: string;
     layout?: "canonical" | ReturnType<typeof inspectMetainfo>["files"];
   }): BookTorrentBinding {
     return this.db.transaction(() => {
@@ -97,7 +98,7 @@ export class BookTorrentsRepo {
     if (existing && existing.client_id !== input.clientId)
       throw new Error("Book torrent belongs to another client instance");
     const record = new TorrentRecordsRepo(this.db, this.beforeWrite).reserve({ clientId: input.clientId, nativeId: hash },
-      { rootId: "books", relativePath: hash }, "", { backend: "transmission", root_path: input.rootPath,
+      { rootId: "books", relativePath: hash }, input.offerKey ?? "", { backend: "transmission", root_path: input.rootPath,
         root_token: input.rootToken, ownership_tag: "Podible Books" });
     const inventory = new InventoryStore(this.db);
     inventory.claimCustody("torrent:" + record.id, "book:" + input.bookId);
@@ -466,6 +467,7 @@ export async function registerBookDownload<T>(
       clientId: client.id,
       rootPath,
       rootToken,
+      offerKey: options.offerKey,
       layout: client.capabilities.canonicalDownloads ? "canonical" : metadata.files,
     });
   }

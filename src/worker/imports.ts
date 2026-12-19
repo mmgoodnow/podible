@@ -11,6 +11,12 @@ import { PENDING_EDITION_SCORE } from "../library/asset-selection";
 import type { JobRow, ReleaseRow } from "../app-types";
 import { assertWorkerActive, workerLog, type WorkerContext } from "./context";
 
+function contribution(job:JobRow, payload:ImportJobPayload) {
+  if (job.type !== "acquire") return 0;
+  if (payload.sequenceInManifestation == null) throw Error("Missing acquisition part");
+  return payload.sequenceInManifestation;
+}
+
 type ImportJobPayload = {
   basePath?: string | null;
   selectedPaths?: string[];
@@ -46,7 +52,7 @@ async function inspectBookSource(ctx: WorkerContext, job: JobRow, payload: Impor
         payload.userReportedIssue || payload.repairReviewJobId !== undefined)
       throw new Error("Import does not belong to the requested audiobook edition");
   }
-  if (ctx.repo.assets.findAssetByProducer(job.id))
+  if (ctx.repo.assets.findAssetByProducer(job.id,contribution(job,payload)))
     return { settings, importSource: null };
   // Reject known bad bytes before touching storage. Publication still
   // rechecks every contribution in case a report arrives during import.
@@ -149,7 +155,7 @@ export function bookImportStages(ctx: WorkerContext, job: JobRow, release: Relea
     },
     async claim({ settings, importSource, review, note, failure }: Inspection) {
       const identity = {
-        producerJobId: job.id, manifestationId: payload.manifestationId, assertWanted,
+        producerJobId: job.id, producerPart:contribution(job,payload), manifestationId: payload.manifestationId, assertWanted,
         sequenceInManifestation: payload.sequenceInManifestation, assertActive: () => assertWorkerActive(ctx),
         canResumeFailed: () => {
           const current = ctx.repo.getJob(job.id);
@@ -180,7 +186,7 @@ export function bookImportStages(ctx: WorkerContext, job: JobRow, release: Relea
           payload.audioEditionRequestId === undefined ? error.message : "No usable audio for the requested performance");
       }
       if (ctx.repo.bookReleases.get(release.id)?.status !== "imported") return "done" as const;
-      const asset = ctx.repo.assets.findAssetByProducer(job.id);
+      const asset = ctx.repo.assets.findAssetByProducer(job.id,contribution(job,payload));
       return asset?.manifestation_id ? { manifestationId: asset.manifestation_id } : "done" as const;
     },
     async publish({ manifestationId }: { manifestationId: number }) {

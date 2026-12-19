@@ -12,11 +12,16 @@ export const consumerManifest = `(SELECT json_group_array(x.acquisition_id ORDER
 // existence of a job. Unassigned slots are valid only during registration.
 export const choiceSlots = `
   SELECT p.choice_id,p.position,p.offer,p.writer_job_id AS writer,p.release_id AS release,
-    p.transfer_id AS transfer,p.role,j.acquisition_id,
+    p.transfer_id AS transfer,p.role,j.acquisition_id,d.id AS contribution,
     (p.release_id IS NULL OR x.release_id IS NOT NULL) AS valid
   FROM lifecycle_choice_parts p LEFT JOIN jobs j ON j.id=p.writer_job_id
-  LEFT JOIN lifecycle_source_pairs x ON x.acquisition_id=j.acquisition_id
-    AND x.release_id=p.release_id AND x.transfer_id=p.transfer_id`;
+  LEFT JOIN lifecycle_choices c ON c.id=p.choice_id AND c.owner_job_id=j.id AND p.role='inline'
+  LEFT JOIN lifecycle_contributions d ON d.job_id=j.id AND d.part=p.position AND d.position=p.position
+    AND d.version_id=c.version_id AND d.transfer_id=p.transfer_id AND d.acquisition_id=p.release_id
+  LEFT JOIN lifecycle_source_pairs x ON x.acquisition_id=coalesce(d.acquisition_id,j.acquisition_id)
+    AND x.release_id=p.release_id AND x.transfer_id=p.transfer_id
+    AND (p.role<>'inline' OR p.offer=CASE WHEN d.id IS NULL THEN p.release_id
+      ELSE (SELECT offer_key FROM lifecycle_transfers WHERE id=d.transfer_id) END)`;
 
 // One writer reserves the union. Each additional contributor reserves
 // exactly the items served by its own files, not the entire edition.
@@ -41,13 +46,15 @@ const completeChoice = `
     JOIN lifecycle_version_transfers o ON o.version_id=v.id AND o.transfer_id=p.transfer
     JOIN lifecycle_version_releases r ON r.version_id=v.id AND r.acquisition_id=o.acquisition_id AND r.part=o.part
     WHERE p.choice_id=c.id AND p.position<c.parts AND p.valid AND p.offer<>'' AND p.release=r.release_id
-      AND CASE p.role
-        WHEN 'inline' THEN p.writer=c.owner_job_id AND p.offer=p.release
+      AND CASE
+        WHEN p.role='inline' AND p.contribution IS NOT NULL THEN p.writer=c.owner_job_id
+          AND p.acquisition_id=v.coordinator_id AND p.release=o.acquisition_id
+        WHEN p.role='inline' THEN p.writer=c.owner_job_id AND p.offer=p.release
           AND p.acquisition_id=v.acquisition_id
           AND CASE WHEN o.acquisition_id=v.acquisition_id THEN p.position=o.part
             ELSE p.position>0 AND o.part=0 END
           AND EXISTS (SELECT 1 FROM reserved WHERE version_id=v.id AND acquisition_id=o.acquisition_id)
-        WHEN 'delegate' THEN p.writer IS NOT c.owner_job_id AND p.acquisition_id=o.acquisition_id
+        WHEN p.role='delegate' THEN p.writer IS NOT c.owner_job_id AND p.acquisition_id=o.acquisition_id
           AND EXISTS (SELECT 1 FROM lifecycle_contributions d WHERE d.job_id=p.writer
             AND d.version_id=v.id AND d.position=p.position
             AND d.acquisition_id=o.acquisition_id AND d.transfer_id=p.transfer)

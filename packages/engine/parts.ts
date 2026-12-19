@@ -226,7 +226,7 @@ function matchesPart(choice:Reservation, role:"inline"|"delegate", position:numb
   const slot = choice.slots[position];
   return !!slot && slot.role === role && !!slot.transfer && part.writer !== null && slot.writer === part.writer &&
     slot.release === part.release && (part.offer === undefined || slot.offer === part.offer) &&
-    (role === "inline" ? slot.writer === choice.owner && slot.offer === part.release && slot.transfer === part.transfer
+    (role === "inline" ? slot.writer === choice.owner && slot.transfer === part.transfer
       : slot.writer !== choice.owner && (part.transfer === undefined || slot.transfer === part.transfer));
 }
 

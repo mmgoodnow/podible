@@ -2,7 +2,7 @@ import { assignPart, completeParts, resumeParts, type PartOutput } from "@podibl
 import { ChoiceStore } from "@podible/lifecycle/coordination";
 import { fileManifest, provenFiles } from "@podible/lifecycle/store";
 import { cancelledExecution, executionJoin } from "../execution-link";
-import { writerDestination, requireDestination } from "./writer-destinations";
+import { assignDestination, writerDestination, requireDestination } from "./writer-destinations";
 
 export class AcquisitionParts extends ChoiceStore {
   protected readonly assignment = assignPart;
@@ -28,8 +28,21 @@ export class AcquisitionParts extends ChoiceStore {
       WHERE j.id=? AND ${cancelledExecution(this.db)}`).get(writer);
   }
 
-  destination(job:Parameters<typeof writerDestination>[1]) {
-    return writerDestination(this.db,job);
+  assignSource(binding:{id:string;writer:number;position:number;offer:string;releaseId:number;transfer:string},
+    destination:Parameters<typeof assignDestination>[2]) {
+    this.writing();
+    const {writer,position,releaseId,id} = binding;
+    this.db.transaction(() => {
+      if (id !== "book:"+destination.manifestationId ||
+          !assignDestination(this.db,writer,destination,position,releaseId))
+        throw Error("Unbound contribution");
+      this.bind({...binding,release:"book:"+releaseId});
+      if (!position) this.pinCoordinator(id,writer,writer);
+    })();
+  }
+
+  destination(job:Parameters<typeof writerDestination>[1], part=0) {
+    return writerDestination(this.db,job,part);
   }
 
   requireDestination(job:Parameters<typeof requireDestination>[1]) {

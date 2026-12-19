@@ -41,9 +41,9 @@ export function migrateContributions(db:Database, producers:readonly number[]) {
 
 // Start from membership, not the proof: a missing proof must not make
 // a transfer-backed job look like an independent local import.
-export const writerSource = `LEFT JOIN lifecycle_acquisition_transfers x ON x.acquisition_id=j.acquisition_id
+export const writerSource = (source:'?2'|'d.acquisition_id') => `LEFT JOIN lifecycle_acquisition_transfers x ON x.acquisition_id=${source}
   LEFT JOIN lifecycle_source_pairs p ON p.acquisition_id=x.acquisition_id
-    AND p.transfer_id=x.transfer_id AND p.release_id=j.acquisition_id
+    AND p.transfer_id=x.transfer_id AND p.release_id=x.acquisition_id
   LEFT JOIN lifecycle_transfers t ON t.id=p.transfer_id`;
 
 export function grantDestination(db:Database, grant:{
@@ -53,10 +53,16 @@ export function grantDestination(db:Database, grant:{
   if (!db.inTransaction) throw new Error("Writer destination requires a transaction");
   return db.run(`INSERT INTO lifecycle_contributions
     (job_id,acquisition_id,version_id,position,transfer_id,purpose,requested_by,review_first,part)
-    SELECT j.id,j.acquisition_id,?4,?6,t.id,?7,?8,?9,?10 FROM jobs j
-    JOIN lifecycle_acquisition_items i ON i.acquisition_id=j.acquisition_id AND i.item_id=?3
-    ${writerSource} AND t.native_id=?5
-    WHERE j.id=?1 AND j.acquisition_id=?2 AND x.transfer_id IS t.id
+    SELECT j.id,?2,?4,?6,t.id,?7,?8,?9,?10 FROM jobs j
+    JOIN lifecycle_acquisition_items i ON i.acquisition_id=?2 AND i.item_id=?3
+    ${writerSource("?2")} AND t.native_id=?5
+    WHERE j.id=?1 AND x.transfer_id IS t.id
+      AND (j.acquisition_id=?2 OR EXISTS (
+        SELECT 1 FROM lifecycle_choices c JOIN lifecycle_choice_parts slot ON slot.choice_id=c.id
+        JOIN lifecycle_acquisition_items owner ON owner.acquisition_id=j.acquisition_id AND owner.item_id=i.item_id
+        JOIN lifecycle_acquisitions a ON a.id=owner.acquisition_id
+        WHERE c.version_id=?4 AND c.owner_job_id=j.id AND slot.position=?6 AND ?6=?10
+          AND owner.reserved=1 AND a.status='open' AND slot.offer=t.offer_key AND slot.role IS NULL))
       AND (?4 IS NULL OR (t.id IS NOT NULL AND EXISTS (
         SELECT 1 FROM lifecycle_version_items v WHERE v.version_id=?4 AND v.item_id=i.item_id)))`,
     [grant.writer,grant.acquisition,grant.item,grant.version,grant.native,grant.position,grant.purpose,

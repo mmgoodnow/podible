@@ -57,6 +57,7 @@ type ImportReleaseOptions = {
   importNote?: string | null;
   importKey?: string;
   producerJobId?: number;
+  producerPart?: number;
 };
 
 async function walkFiles(root: string, allowDeclaredLinks = false): Promise<string[]> {
@@ -177,7 +178,7 @@ export async function importReleaseFromPath(
   }
   const assertActive = options.assertActive ?? (() => {});
   const committed = () => {
-    const asset = options.producerJobId !== undefined ? repo.assets.findAssetByProducer(options.producerJobId)
+    const asset = options.producerJobId !== undefined ? repo.assets.findAssetByProducer(options.producerJobId,options.producerPart)
       : options.importKey ? repo.assets.findAssetByImportKey(options.importKey) : null;
     if (asset && (!asset.manifestation_id || asset.book_id !== release.book_id || asset.source_release_id !== release.id ||
       (options.manifestationId != null && asset.manifestation_id !== options.manifestationId) ||
@@ -330,6 +331,7 @@ export async function importReleaseFromPath(
         importNote: options.importNote ?? null,
         importKey: options.importKey,
         producerJobId: options.producerJobId,
+        producerPart: options.producerPart,
         files: assetFiles
       });
       if (existingCover) repo.catalog.updateBookMetadata(book.id, { coverPath: path.join(coverRoot, existingCover.name) });

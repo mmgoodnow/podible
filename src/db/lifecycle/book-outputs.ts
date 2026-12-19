@@ -17,7 +17,7 @@ export function editionPublisher(db:Database, input:{
   const rows = db.query<{version:string;item:string;writer:number|null;source:string;independent:number;parent:number|null},[number]>(`
     SELECT m.version_id AS version,m.kind || ':' || m.book_id AS item,
       CASE WHEN MIN(s.acquisition_id IS a.id) THEN j.id END AS writer,
-      a.id AS source,a.authority IN ('independent','both') AS independent,h.previous_job_id AS parent
+      a.id AS source,a.authority IN ('independent','both') AS independent,CASE WHEN j.id=c.owner_job_id THEN j.id ELSE h.previous_job_id END AS parent
     FROM manifestation_keys m
     JOIN lifecycle_versions v ON v.id=m.version_id AND v.file_manifest=${fileManifest}
     JOIN assets b ON b.manifestation_id=m.id
@@ -25,8 +25,8 @@ export function editionPublisher(db:Database, input:{
     LEFT JOIN lifecycle_version_files vf ON vf.version_id=m.version_id AND vf.item_id=m.kind || ':' || m.book_id
       AND vf.file_id=f.inventory_id
     LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id)
-    JOIN lifecycle_contributions x ON x.id=b.contribution_id JOIN jobs j ON j.id=x.job_id AND j.acquisition_id=x.acquisition_id
-    JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id AND a.id='book:' || b.source_release_id
+    JOIN lifecycle_contributions x ON x.id=b.contribution_id JOIN jobs j ON j.id=x.job_id LEFT JOIN lifecycle_choices c ON c.version_id=v.id AND c.owner_job_id=j.id
+    JOIN lifecycle_acquisitions a ON a.id=x.acquisition_id AND (j.acquisition_id=a.id OR c.owner_job_id=j.id) AND a.id='book:' || b.source_release_id
     LEFT JOIN lifecycle_job_handoffs h ON h.job_id=j.id AND h.item_id=m.kind || ':' || m.book_id
     WHERE m.id=? AND a.reservation_manifest=${reservationManifest}
     GROUP BY b.id ORDER BY MIN(vf.sequence),b.id`).all(edition);
@@ -60,18 +60,20 @@ export function editionPublisher(db:Database, input:{
 // The old worker dispatched an import child; newer downloads publish directly.
 // Neither a release nor its acquisition uniquely identifies the publishing job.
 const bookOutputJoin = `
-  FROM jobs j JOIN assets a ON a.book_id=j.book_id AND a.source_release_id=j.release_id
-  JOIN book_offers b ON b.id=j.release_id AND b.book_id=j.book_id
+  FROM jobs j JOIN lifecycle_contributions d ON d.job_id=j.id
+  JOIN assets a ON a.book_id=j.book_id AND d.acquisition_id='book:' || a.source_release_id
+  JOIN book_offers b ON b.id=a.source_release_id AND b.book_id=j.book_id
   JOIN manifestation_keys m ON m.id=a.manifestation_id AND m.book_id=b.book_id AND m.kind=b.media_type
-  JOIN lifecycle_acquisition_items i ON i.acquisition_id=j.acquisition_id AND i.item_id=m.kind || ':' || m.book_id
-  WHERE j.type IN ('import','download') AND j.acquisition_id='book:' || b.id`;
+  JOIN lifecycle_acquisition_items i ON i.acquisition_id=d.acquisition_id AND i.item_id=m.kind || ':' || m.book_id
+  WHERE ((j.type IN ('import','download') AND j.release_id=b.id AND j.acquisition_id=d.acquisition_id)
+    OR (j.type='acquire' AND j.acquisition_id='discovery:' || j.id))`;
 
 export function recordBookOutput(db: Database, jobId: number, assetId: number, part:number) {
   if (!db.inTransaction) throw new Error("Book output requires an asset transaction");
-  const current = db.query<Parameters<typeof requireDestination>[1] & {edition:number;position:number},[number,number]>(
+  const current = db.query<Parameters<typeof requireDestination>[1] & {edition:number;position:number},[number,number,number]>(
     `SELECT j.id,j.type,j.book_id,j.release_id,j.payload_json,a.manifestation_id AS edition,
-      a.sequence_in_manifestation AS position ${bookOutputJoin} AND j.id=? AND a.id=?`).get(jobId,assetId);
-  if (!current) throw new Error("Book output does not match its producer");
+      a.sequence_in_manifestation AS position ${bookOutputJoin} AND j.id=? AND a.id=? AND d.part=?`).get(jobId,assetId,part);
+  if (!current) throw new Error("Book output does not match its producer or destination");
   const grant = requireDestination(db,current,part);
   if (grant.manifestationId !== null &&
       (current.edition !== grant.manifestationId || current.position !== grant.sequenceInManifestation))
@@ -83,10 +85,10 @@ export function recordBookOutput(db: Database, jobId: number, assetId: number, p
 
 export function bookOutput(db: Database, jobId: number, part:number) {
   return db.query<Selectable<DB["assets"]>,[number,number]>(`
-    SELECT a.* ${bookOutputJoin} AND j.id=?1 AND a.contribution_id=(SELECT id FROM lifecycle_contributions WHERE job_id=?1 AND part=?2 AND acquisition_id=j.acquisition_id)`).get(jobId,part);
+    SELECT a.* ${bookOutputJoin} AND j.id=?1 AND a.contribution_id=d.id AND d.part=?2`).get(jobId,part);
 }
 
 export function bookProducer(db: Database, assetId: number) {
   return db.query<{id:number},[number]>(`
-    SELECT j.id ${bookOutputJoin} AND a.id=?1 AND j.id=(SELECT job_id FROM lifecycle_contributions WHERE id=a.contribution_id AND acquisition_id=j.acquisition_id)`).get(assetId)?.id ?? null;
+    SELECT j.id ${bookOutputJoin} AND a.id=?1 AND a.contribution_id=d.id`).get(assetId)?.id ?? null;
 }
