@@ -1,10 +1,8 @@
 import { AttemptStore, reservationManifest } from "@podible/lifecycle/store";
-import { reservationAction } from "@podible/engine/demand";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { bookFormats, bookJobs, type BookFormat } from "../../media/formats";
 import { bookSearchOptions, bookTransferIntent, directedSearch } from "../../media/book-search";
-import { validExecutionLink } from "../execution-link";
 import { bookDownloads } from "./book-attempts";
 import { linkJob, reservedJobs, pendingRegistration } from "./job-links";
 import type { AcquisitionParts } from "./parts";
@@ -84,42 +82,6 @@ export function attachedSources(raw:string|null, book:number|null) {
   const state = raw && sources.safeParse(JSON.parse(raw)).data;
   if (!state || state.book !== book) return [];
   return state.attached?.parts ?? [];
-}
-
-const registrationOwners = `SELECT j.id AS writer,a.id AS attempt
-  FROM jobs j JOIN job_executions e ON e.job_id=j.id
-  JOIN operations o ON o.id=e.run_id JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
-  WHERE j.type='acquire' AND o.stage='register' AND a.status='open' AND a.id='discovery:' || j.id
-    AND ${validExecutionLink(false)}`;
-
-type Owner = {writer:number; attempt:string};
-
-// Wake the exact discovery, never other jobs on the hash.
-export function bookWithdrawalOwners(db: Database, bookId: number, attempt: string) {
-  const failed = db.query<Owner,[number,string]>(`${registrationOwners}
-    AND j.book_id=? AND a.id=? AND o.status='failed'`).all(bookId,attempt);
-  return {
-    observers: bookTransferObservers(db,bookId,attempt),
-    failedAdds: failed.map(row => row.writer),
-  };
-}
-
-export function bookTransferObservers(db: Database, bookId: number, attempt?: string) {
-  return db.query<{id:number},[number,string|null]>(`
-    SELECT j.id FROM jobs j JOIN job_executions e ON e.job_id=j.id JOIN operations o ON o.id=e.run_id
-    JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id AND a.status='open' AND a.authority='request'
-    WHERE j.book_id=?1 AND (?2 IS NULL OR j.acquisition_id=?2) AND o.status IN ('waiting','running')
-      AND j.type='acquire' AND j.acquisition_id='discovery:' || j.id AND o.stage IN ('observe-transfer','inspect')
-      AND ${validExecutionLink(false)}`).all(bookId,attempt ?? null).map(row => row.id);
-}
-
-// Withdrawal and the last failed daemon call can commit in either order.
-// Never take a live lease away. The losing transaction hands the pin to
-// observation, without resetting the budget of an already failing observer.
-export function withdrawnAtFailure(db:Database, row:{id:string;kind:string;stage:string;state_json:string|null}) {
-  if (row.kind !== bookJobs.acquire || row.stage === "settle-add") return;
-  const owner = db.query<Owner,[string]>(`${registrationOwners} AND o.id=?`).get(row.id);
-  if (owner && reservationAction(new AttemptStore(db).reservation(owner.attempt)) === "cancel") return "settle-add";
 }
 
 // A rejected prefix may still have intact slots. Only the current selection

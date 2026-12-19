@@ -1,6 +1,5 @@
 import { assertPositiveInt } from "../db/positive-id";
 import { requests } from "../db/lifecycle/demand";
-import { bookTransferObservers, bookWithdrawalOwners } from "../db/lifecycle/discovery";
 import type { JobStore } from "../db/job-store";
 import { keepRequestedItem } from "@podible/lifecycle/test-demands";
 import { bookFormats } from "../media/formats";
@@ -118,7 +117,7 @@ export class BookCatalog {
     private readonly identity: Pick<IdentityStore, "getUserById">,
     private readonly activeWork: (bookId: number) => boolean,
     private readonly retireJobs: (bookId: number) => void,
-    private readonly jobs: Pick<JobStore,"withdrawWork" | "resumeWriters">,
+    private readonly jobs: Pick<JobStore,"withdrawWork">,
     private readonly retention: Pick<RetentionRepo,"restoreRequestedItems">) {}
 
   createReleaseSearch(input: CreateReleaseSearchInput): ReleaseSearchRow {
@@ -158,7 +157,6 @@ export class BookCatalog {
       keepRequestedItem(this.db, "book", bookId);
       this.writeRequest(bookId, userId, now, performance);
       this.retention.restoreRequestedItems(bookFormats.map(media => media+":"+bookId));
-      this.jobs.resumeWriters(bookTransferObservers(this.db,bookId).map(id => ({id,action:"wake"})));
     });
   }
 
@@ -175,7 +173,11 @@ export class BookCatalog {
       const plan = shared.withdraw("books", request.id, nowIso());
       if (!plan) return false;
       this.jobs.withdrawWork(plan,{
-        ownership: { cooperative: attempt => bookWithdrawalOwners(this.db,bookId,attempt) },
+        ownership: {
+          job: "acquire",
+          matches: (attempt,command,_reason,_key,writer) => attempt === "discovery:"+writer &&
+            z.object({bookId:z.number()}).parse(command).bookId === bookId,
+        },
       });
       return true;
     });

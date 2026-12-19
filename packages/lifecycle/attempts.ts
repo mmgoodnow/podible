@@ -187,14 +187,19 @@ export class AttemptStore {
 
   affectedBy(request: string) {
     if (!this.db.inTransaction) throw new Error("Expected withdrawal transaction");
-    // Don't cancel unrelated jobs that happen to be suspended.
+    // A contribution is a source, not a second writer. Only its coordinator
+    // can settle the whole group. Do not revoke a sibling on the same transfer.
     return this.db.query<{id:string},[string]>(`
       SELECT id FROM lifecycle_acquisitions WHERE required_request_id=?1 AND status='open'
       UNION
       SELECT a.id FROM lifecycle_request_items r
       JOIN lifecycle_acquisition_items m ON m.item_id=r.item_id AND m.reserved=1
       JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id AND a.status='open' AND a.required_request_id IS NULL
-      WHERE r.id=?1`).all(request).map(row => this.reservation(row.id));
+      WHERE r.id=?1
+        AND NOT EXISTS (
+          SELECT 1 FROM lifecycle_contributions c JOIN jobs writer ON writer.id=c.job_id
+          WHERE c.acquisition_id=a.id AND c.purpose<>'history' AND writer.acquisition_id<>a.id
+        )`).all(request).map(row => this.reservation(row.id));
   }
 
   wanted(id: string) {

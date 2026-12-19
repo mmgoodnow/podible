@@ -63,8 +63,6 @@ export interface OperationPolicy {
   isIndependent(row: Operation): boolean;
   encodeState(state: Json): string;
   manualRetryState?(row: Operation): Json | undefined;
-  /** A terminal failure can leave a separate, mandatory reconciliation step. */
-  failureHandoff?(row: Operation): string | undefined;
   LostLease: new (message: string) => Error;
 }
 
@@ -161,15 +159,7 @@ export class Operations {
       const current = this.get(claim.id);
       if (!current || current.lease !== claim.lease || current.due_ms <= this.clock())
         throw new this.policy.LostLease("Operation lease expired or revoked");
-      let step = apply();
-      if (step.to === "retry" && current.failures + 1 >= step.limit) {
-        const stage = this.policy.failureHandoff?.(current);
-        if (stage !== undefined) {
-          if (stage === current.stage) throw new Error("Failure cannot hand off to the same stage");
-          step = {to:"ready",stage,state:current.state_json === null ? undefined : JSON.parse(current.state_json)};
-        }
-      }
-      return this.commit(current, step, claim.wake_seq, now => leaseFence(claim, now));
+      return this.commit(current, apply(), claim.wake_seq, now => leaseFence(claim, now));
     });
   }
 

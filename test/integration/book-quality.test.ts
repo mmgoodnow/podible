@@ -29,7 +29,7 @@ import { machineHandlers, operationDispatcher } from "../../src/worker/operation
 import type { MediaType } from "../../src/app-types";
 import { libraryRouter } from "../../src/rpc/library-router";
 import * as service from "../../src/library/service";
-import { OperationStore } from "../../src/db/operations";
+import { LostLease } from "../../src/runtime/lease";
 
 const good: BookQualityAssessment = {
   requirements: { work: "compatible", language: "compatible", translation: "compatible", narration: "compatible", abridgement: "compatible", edition: "compatible" },
@@ -850,7 +850,7 @@ for (const at of ["queued", "search", "add", "lost-reply", "manual-after-lost", 
         return ref;
       };
       if (at === "one-shot") withdraw();
-      const jobId = at === "one-shot" ? (await libraryRouter.routes.acquire.handler({
+      let jobId = at === "one-shot" ? (await libraryRouter.routes.acquire.handler({
         repo,startTime:0,request:new Request("http://fixture.invalid"),session:null,
       }, { bookId:book.id,media:["ebook"] })).jobId : service.admitBookFormats(repo,book.id,["ebook"]).jobId;
       if (at === "queued" || at === "renew") withdraw();
@@ -864,20 +864,12 @@ for (const at of ["queued", "search", "add", "lost-reply", "manual-after-lost", 
         f.db.exec("DROP TRIGGER reject_pin; UPDATE operations SET due_ms=0 WHERE kind='acquire'");
       }
       if (at === "renew") {
-        const advance = repo.operations.advance.bind(repo.operations);
-        const finish = spyOn(OperationStore.prototype,"advance").mockImplementationOnce((claim,apply) => {
-          // The other request joins after the worker observes no demand,
-          // but before it takes the write lock to close the reservation.
-          repo.catalog.recordRequest(book.id,reader.id);
-          expect(service.admitBookFormats(repo,book.id,["ebook"]).jobId).toBe(jobId);
-          return advance(claim,apply);
-        });
-        try {
-          expect(await operationDispatcher(ctx)()).toBe(true);
-          expect(finish).toHaveBeenCalledTimes(1);
-          expect(search).not.toHaveBeenCalled();
-          expect(repo.getJobStatus(jobId)).toBe("queued");
-        } finally { finish.mockRestore(); }
+        expect(repo.getJobStatus(jobId)).toBe("cancelled");
+        repo.catalog.recordRequest(book.id,reader.id);
+        const renewed = service.admitBookFormats(repo,book.id,["ebook"]).jobId;
+        expect(renewed).not.toBe(jobId);
+        expect(service.admitBookFormats(repo,book.id,["ebook"]).jobId).toBe(renewed);
+        jobId = renewed;
       }
       if (at === "lost-reply" || at === "manual-after-lost") {
         await expect(operationDispatcher(ctx)()).rejects.toThrow("Lost acknowledgement");
@@ -895,7 +887,14 @@ for (const at of ["queued", "search", "add", "lost-reply", "manual-after-lost", 
           return snapshot;
         };
       }
-      expect(await operationDispatcher({...ctx,repo:new BooksRepo(f.db)})()).toBe(true);
+      const run = () => operationDispatcher({...ctx,repo:new BooksRepo(f.db)})();
+      if (at === "add" || at === "handoff" || at === "search") {
+        await expect(run()).rejects.toBeInstanceOf(LostLease);
+        if (at !== "search") {
+          expect(repo.operations.get(repo.getJobExecution(jobId)!.run_id!)?.stage).toBe("settle-add");
+          expect(await run()).toBe(true);
+        }
+      } else expect(await run()).toBe(at !== "queued" && at !== "pin");
       const observe = at === "running" || at === "late-reader";
       const wanted = observe || at === "second-reader" || at === "one-shot" || at === "renew";
       expect(repo.getJobStatus(jobId)).toBe(wanted ? "queued" : "cancelled");

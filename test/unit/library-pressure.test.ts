@@ -26,15 +26,15 @@ test("withdrawal stops only request-owned jobs, keeping the publisher for partia
 test("withdrawal resumes every staged writer and refuses conflicting or unavailable owners", () => {
   const staged: Reservation = {id:"a",authority:"request",wanted:true,stagedWrites:true,uncertain:false};
   const plan = withdrawalPlan([], [staged,{...staged,id:"b",wanted:false}]);
-  const binding = (id: number) => ({control:"exclusive" as const,writer:{
+  const binding = (id: number) => ({
     id, state:id === 1 ? "live" as const : "failed" as const, outstanding:true,
-  }});
+  });
   expect(withdrawalCommands(plan,id => binding(id === "a" ? 1 : 2))).toEqual({
     resume:[{id:1,action:"wake"},{id:2,action:"retry"}], cancel:[], close:[], repair:false,reviewAt:null,
   });
   expect(() => withdrawalCommands(plan,() => binding(1))).toThrow("Conflicting withdrawal writers");
   expect(() => withdrawalCommands(plan,() => ({
-    control:"exclusive", writer:{id:1,state:"archived",outstanding:false},
+    id:1,state:"archived",outstanding:false,
   }))).toThrow("Cannot resume publication owner");
 });
 

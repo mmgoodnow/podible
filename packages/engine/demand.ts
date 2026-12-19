@@ -201,14 +201,9 @@ export function withdrawalPlan(items: readonly ClaimHistory[], reservations: rea
 }
 
 export type WithdrawalPlan = ReturnType<typeof withdrawalPlan>;
-export type WithdrawalOwner =
-  | { control: "exclusive"; writer: Writer }
-  | { control: "cooperative"; observers: readonly number[]; failedAdds: readonly number[] };
 
-// A publisher must settle its own writes. Unlike admission, withdrawal
-// cannot pick one writer covering the item and forget another's effects.
-// A cooperative observer owns the pause decision until its lease ends.
-export function withdrawalCommands(plan: WithdrawalPlan, owner: (attempt: string) => WithdrawalOwner) {
+// A publisher must settle its own writes. Validate every writer before stopping any.
+export function withdrawalCommands(plan: WithdrawalPlan, owner: (attempt: string) => Writer & { pendingOutputs?:boolean }) {
   const cancel: number[] = [], close: string[] = [], resume: Resume[] = [];
   const seen = new Set<number>();
   const claim = (id: number) => {
@@ -216,23 +211,17 @@ export function withdrawalCommands(plan: WithdrawalPlan, owner: (attempt: string
     seen.add(id);
     return id;
   };
-  for (const attempt of plan.reconcile) {
-    const binding = owner(attempt);
-    if (binding.control !== "exclusive" || plan.cancel.has(attempt))
-      throw new Error("Missing publication owner");
-    const action = resumeAction(binding.writer);
-    if (action !== "wake" && action !== "retry") throw new Error("Cannot resume publication owner");
-    resume.push({ id: claim(binding.writer.id), action });
-  }
-  for (const attempt of plan.cancel) {
-    const binding = owner(attempt);
-    if (binding.control === "exclusive") {
-      cancel.push(claim(binding.writer.id));
+  for (const attempt of [...plan.reconcile, ...plan.cancel]) {
+    const writer = owner(attempt);
+    const id = claim(writer.id);
+    if (plan.cancel.has(attempt) && !writer.pendingOutputs) {
+      cancel.push(id);
       close.push(attempt);
-    } else {
-      for (const id of binding.failedAdds) cancel.push(claim(id));
-      for (const id of binding.observers) resume.push({ id: claim(id), action: "wake" });
+      continue;
     }
+    const action = resumeAction(writer);
+    if (action !== "wake" && action !== "retry") throw new Error("Cannot resume publication owner");
+    resume.push({ id, action });
   }
   return { cancel, close, resume, repair: close.length > 0 || plan.released.length > 0, reviewAt: plan.reviewAt };
 }

@@ -66,7 +66,7 @@ for (const layout of ["fresh", "restart"]) {
   });
 }
 
-test("withdrawal leaves unrelated, independent, unpinned, cooling and archived discovery alone", () => {
+test("withdrawal settles cooling adds and cancels provider waits without touching unrelated or independent work", () => {
   using db = openDatabase(":memory:");
   const { repo, first, bookId, start } = fixture(db);
   const other = start(repo.catalog.createBook({ title: "Other", author: "Author", addedByUserId: first }).id);
@@ -96,10 +96,12 @@ test("withdrawal leaves unrelated, independent, unpinned, cooling and archived d
     FROM jobs j JOIN job_executions e ON e.job_id=j.id WHERE j.id=?`, [archived.job.id]);
   db.run("DELETE FROM operations WHERE id=?", [archived.id]);
   const current = new BooksRepo(db);
-  const operations = () => db.query("SELECT * FROM operations ORDER BY id").all();
+  const operations = () => db.query("SELECT * FROM operations WHERE id NOT IN (?,?) ORDER BY id").all(delayed.id,cooldown.id);
   const before = operations();
   expect(current.catalog.withdrawRequest(bookId, first)).toBe(true);
   expect(operations()).toEqual(before);
+  expect(current.operations.get(delayed.id)).toMatchObject({stage:"settle-add",status:"ready"});
+  expect(current.operations.get(cooldown.id)?.status).toBe("cancelled");
   expect(current.getJobStatus(archived.job.id)).toBe("failed");
   expect(current.getJobExecution(archived.job.id)?.run_id).toBe(archived.id);
 });
@@ -110,8 +112,8 @@ test("last withdrawal before retry exhaustion hands off to settlement exactly on
   const owner = start();
   repo.operations.checkpoint(owner.claim,owner.state,"register");
   expect(repo.catalog.withdrawRequest(bookId,first)).toBe(true);
-  expect(repo.operations.get(owner.id)?.lease).toBe(owner.claim.lease);
-  expect(owner.fail()).toBe("ready");
+  expect(repo.operations.get(owner.id)?.lease).toBeNull();
+  expect(() => owner.fail()).toThrow("lease expired or revoked");
   const current = repo.operations.claim("acquire",{id:owner.id,concurrency:1,leaseMs:30_000})!;
   expect(current.stage).toBe("settle-add");
   expect(JSON.parse(current.state_json!)).toEqual(owner.state);

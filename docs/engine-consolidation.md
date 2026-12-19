@@ -81,6 +81,7 @@ Check the ledger against the diff and the independent review.
 
 | Before | Replacement | Deletion commit |
 | --- | --- | --- |
+| Per-format registration checkpoints and separate pending-add detection | One register stage across all workers. The remaining reservation identifies the format, not a second copy of the queue. | `6ed9b217` |
 | Book-only ranked retry generator, custom fourth-family seed controls and reuse routing by job name | One bounded candidate runner and one seed controller. Reuse locks and dispatch follow the persisted acquisition or offer. | `e6d4f1b2` |
 | Scheduled monitor limited to supplied offers | Completed acquisition-backed registrations now use the same mismatch journal and record-only removal, preserving acquisition history. | `81c15e63` |
 | Separate controllers for seed adds and lost replies | Saved alternatives, feeds and item-bound offers use the same pending add, reconciliation, observation and settlement sequence before another discovery call. | `f7f8e024` |

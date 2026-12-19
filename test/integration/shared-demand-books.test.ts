@@ -140,6 +140,25 @@ test("books keep other readers' demand, stop after the last withdrawal and can b
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
+test("withdrawal resumes a failed multipart writer once to settle all sources", async () => {
+  using f = threeVolumes();
+  const writer = await f.automatic();
+  const id = f.op(0).id;
+  f.signal(0);
+  const claim = f.repo.operations.claim("acquire",{id,concurrency:1,leaseMs:30_000})!;
+  expect(f.repo.operations.advance(claim,()=>({to:"retry",at:Date.now(),limit:1,reason:"offline"}))).toBe("failed");
+  f.reopen();
+  expect(f.withdraw()).toBe(true);
+  expect(f.repo.getJobStatus(writer)).toBe("queued");
+  f.reopen();
+  expect(await f.tick()).toBe(true);
+  expect(f.repo.getJobStatus(writer)).toBe("cancelled");
+  expect(f.repo.bookReleases.forBook(f.book.id).map(r=>r.status)).toEqual(["cancelled","cancelled","cancelled"]);
+  expect(f.client.adds).toEqual(f.hashes);
+  expect(f.client.controls).toEqual([]);
+  expect(f.repo.assets.listAssetsByBook(f.book.id)).toEqual([]);
+});
+
 test("withdrawal wakes only the last reader's transfer writer, not other observers of the torrent", async () => {
   using f=threeVolumes();
   const {repo,reader,book:{id:bookId}}=f;
@@ -162,7 +181,7 @@ test("withdrawal wakes only the last reader's transfer writer, not other observe
   expect(unrelated()).toEqual(untouched);
   expect(repo.getJobStatus(writer)).toBe("queued");
   repo.catalog.recordRequest(bookId,reader.id);
-  expect(owner().wake_seq).toBe(before.wake_seq + 2);
+  expect(repo.operations.get(repo.getJobExecution(writer)!.run_id)?.due_ms).toBeLessThanOrEqual(Date.now());
   expect(unrelated()).toEqual(untouched);
 });
 

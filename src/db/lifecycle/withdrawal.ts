@@ -8,11 +8,11 @@ import { reservationWriter, writerFields, type WriterEvidence } from "./job-link
 
 type Binding = {
   job: JobName | ((reason: string) => JobName);
-  matches: (attempt: string, command: unknown, reason: string, key: string | null) => boolean;
+  matches: (attempt: string, command: unknown, reason: string, key: string | null, writer:number) => boolean;
 };
 
 export type WithdrawalService = {
-  ownership: Binding | { cooperative: (attempt: string) => { observers: number[]; failedAdds: number[] } };
+  ownership: Binding;
   repair?: () => void;
   review?: (at: number) => number;
 };
@@ -24,17 +24,20 @@ export function applyWithdrawal(db: Database, jobs: Pick<JobStore,"resumeWriters
   if (!db.inTransaction) throw new Error("Expected withdrawal transaction");
   const commands = withdrawalCommands(plan, attempt => {
     const binding = service.ownership;
-    if ("cooperative" in binding) return { control: "cooperative", ...binding.cooperative(attempt) };
-    const rows = db.query<WriterEvidence & { id:number; payload_json:string|null; reason:string; dedupe_key:string|null },[string]>(`
-      SELECT j.id,j.payload_json,j.dedupe_key,a.reason,${writerFields(db)} FROM jobs j
+    const rows = db.query<WriterEvidence & { id:number; outputs:number; payload_json:string|null; reason:string; dedupe_key:string|null },[string]>(`
+      SELECT j.id,j.payload_json,j.dedupe_key,a.reason,
+        EXISTS(SELECT 1 FROM lifecycle_contributions c WHERE c.job_id=j.id AND c.purpose<>'history') AS outputs,
+        ${writerFields(db)} FROM jobs j
       JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id AND a.status='open' ${executionJoin}
       WHERE j.acquisition_id=? LIMIT 2`).all(attempt);
     const row = rows[0];
     if (rows.length !== 1 || !row || !row.payload_json ||
         row.kind !== (typeof binding.job === "function" ? binding.job(row.reason) : binding.job) ||
-        !binding.matches(attempt,JSON.parse(row.payload_json),row.reason,row.dedupe_key))
+        !binding.matches(attempt,JSON.parse(row.payload_json),row.reason,row.dedupe_key,row.id))
       throw new Error("Invalid withdrawal writer");
-    return { control: "exclusive", writer: reservationWriter(db,row.id,attempt,row) };
+    const pendingOutputs = !!row.outputs && row.stage !== "register";
+    if (pendingOutputs) row.effect = 1;
+    return { ...reservationWriter(db,row.id,attempt,row), pendingOutputs };
   });
   jobs.resumeWriters(commands.resume);
   for (const id of commands.cancel) jobs.cancelAcquisition(id);

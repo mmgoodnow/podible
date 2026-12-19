@@ -14,7 +14,7 @@ import { bookRankings, pinned, selection as bookCheckpoint } from "../media/book
 import { bookFormats } from "../media/formats";
 import { releaseOfferFromResult } from "../media/release-offer";
 import { validExecutionLink } from "./execution-link";
-import { assertDiscovery, reservation, syncDiscovery, withdrawnAtFailure } from "./lifecycle/discovery";
+import { assertDiscovery, reservation, syncDiscovery } from "./lifecycle/discovery";
 import { verificationStage, publicationCursor } from "../media/publication-cursor";
 import { AttemptStore } from "@podible/lifecycle/store";
 
@@ -172,7 +172,7 @@ function operationRows(db: Database, guard: () => void): OperationRows {
 
 export class OperationStore extends Operations {
   constructor(private db: Database, private guard: () => void, clock = Date.now) {
-    super(operationRows(db, guard), {...policy,failureHandoff:row => withdrawnAtFailure(db,row)}, clock);
+    super(operationRows(db, guard), policy, clock);
   }
 
   // Include expired leases and due wakeups, not scheduled starts,
