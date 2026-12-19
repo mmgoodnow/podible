@@ -1,16 +1,13 @@
 import path from "node:path";
 import type { JobRow } from "../app-types";
-import { assertWorkerActive, type WorkerContext } from "../worker/context";
+import type { WorkerContext } from "../worker/context";
 import { movieProjection, reconcileMovieView } from "../movies/publication";
-import { createPlexWatchHistoryReader } from "./plex-watch-history";
 import { RetentionService } from "./retention-service";
 import { executeFileEviction, videoMount, type EvictionPolicy } from "./eviction";
-import { prepareMovieEviction, retentionAdapters, retentionConfiguration, type RetentionAdapters } from "./retention-policy";
-import { runLibraryPressure } from "./library-pressure";
+import { retentionAdapters, retentionConfiguration, type RetentionAdapters } from "./retention-policy";
+import { films, freshWatch, seasons } from "./library-pressure";
 import { seasonPolicy } from "./season-policy";
-import { bookPolicy } from "./book-pressure";
-
-const freshWatch = createPlexWatchHistoryReader({ cacheTtlMs: 0 });
+import { books, bookPolicy } from "./book-pressure";
 
 function moviePolicy(ctx: WorkerContext, id: string, adapters: RetentionAdapters): EvictionPolicy {
   const repo = ctx.repo, eviction = repo.retention.eviction(id);
@@ -58,21 +55,24 @@ function moviePolicy(ctx: WorkerContext, id: string, adapters: RetentionAdapters
 }
 
 export function runRetentionCleanup(ctx: WorkerContext, job: JobRow, adapters: RetentionAdapters = {}) {
-  const season = (id:string) => seasonPolicy(ctx,id,ctx.tvRetentionAdapters);
   return executeFileEviction(ctx, job, {
-    sources: new Map<string,(id:string)=>EvictionPolicy>([
-      ["movie-target", id => moviePolicy(ctx,id,adapters)],
-      ["item", id => bookPolicy(ctx,id,adapters)],
-      ["tv-season", season], ["tv-target", season],
-    ]),
     afterCheckpoint: adapters.afterCheckpoint,
-    reserve: () => runLibraryPressure(ctx, job.id, adapters, async (candidate, stillNeeded) => {
-      const plan = await prepareMovieEviction(ctx.repo, { targetId: candidate.targetId, expectedRevision: candidate.revision,
-        reason: "Free disk space by removing a watched movie", mode: "pressure" },
-      { ...adapters, watchHistory: adapters.watchHistory ?? freshWatch });
-      if (!await stillNeeded(plan.device)) return;
-      assertWorkerActive(ctx);
-      ctx.repo.retention.queueEviction(plan, () => job.id);
-    }),
+    sources: [
+      {
+        namespaces: ["tv-season", "tv-target"],
+        pressure: () => seasons(ctx, job.id),
+        load: id => seasonPolicy(ctx, id, ctx.tvRetentionAdapters),
+      },
+      {
+        namespaces: ["movie-target"],
+        pressure: () => films(ctx, job.id, adapters),
+        load: id => moviePolicy(ctx, id, adapters),
+      },
+      {
+        namespaces: ["item"],
+        pressure: () => books(ctx, job.id, adapters),
+        load: id => bookPolicy(ctx, id, adapters),
+      },
+    ],
   });
 }

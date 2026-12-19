@@ -16,6 +16,7 @@ import { testWorker } from "../fixtures/native-worker";
 import { LostLease } from "../../src/runtime/lease";
 import { DEFAULT_RETENTION_POLICY, retentionPreviewSchema } from "../../src/media/retention-policy-types";
 import { inspectRetentionCandidate, previewRetention, queueMovieEviction } from "../../src/media/retention-policy";
+import { executeFileEviction } from "../../src/media/eviction";
 import { runRetentionCleanup } from "../../src/media/retention-execution";
 import { RetentionRepo } from "../../src/media/retention-repo";
 import { RetentionService } from "../../src/media/retention-service";
@@ -24,6 +25,18 @@ import { pressureSeason } from "../fixtures/pressure-season";
 import type { TvRetentionAudit } from "../../src/media/tv-retention-types";
 
 import { clientId, fixture, addEdition, claimMaintenance } from "../fixtures/pressure";
+
+test("ambiguous cleanup policies fail before choosing or executing a removal", async () => {
+  await using f = await fixture();
+  const job = f.repo.createJob({ type: "retention_cleanup", payload: {} });
+  const ctx = claimMaintenance(f.repo, job.id)();
+  const unexpected = () => { throw Error("Cleanup started"); };
+  await expect(executeFileEviction(ctx, job, { sources: [
+    { namespaces: ["first", "shared"], pressure: unexpected, load: unexpected },
+    { namespaces: ["shared"], pressure: unexpected, load: unexpected },
+  ] })).rejects.toThrow("Ambiguous eviction policy");
+  expect(f.repo.retention.removals.forJob(job.id)).toEqual([]);
+});
 
 test.each([false,true])("book pressure survives restart with returning demand: %s",async returning=>{
   await using f = await fixture();

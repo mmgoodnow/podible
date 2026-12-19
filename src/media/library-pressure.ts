@@ -1,20 +1,20 @@
-import { relievePressure, type PressureGuard, type PressureSource } from "@podible/engine/retention";
+import { type PressureGuard, type PressureSource } from "@podible/engine/retention";
 import { requesterCount } from "@podible/engine/demand";
 import path from "node:path";
 import { assertWorkerActive, type WorkerContext } from "../worker/context";
 import { observeRecoveryMount } from "./recovery-filesystem";
 import { observeRetentionDisk } from "./retention-filesystem";
-import { movieRemoval, movieRetentionPage, retentionConfiguration, type RetentionAdapters } from "./retention-policy";
+import { createPlexWatchHistoryReader } from "./plex-watch-history";
+import { prepareMovieEviction, movieRemoval, movieRetentionPage, retentionConfiguration, type RetentionAdapters } from "./retention-policy";
 import { TvRetentionService } from "./tv-retention";
-import { books } from "./book-pressure";
 
-type RemoveMovie = (movie: { targetId: number; revision: number }, stillNeeded: PressureGuard) => Promise<void>;
+export const freshWatch = createPlexWatchHistoryReader({ cacheTtlMs: 0 });
 
 function cursor(value: unknown) {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
 }
 
-function seasons(ctx: WorkerContext, job:number): PressureSource {
+export function seasons(ctx: WorkerContext, job:number): PressureSource {
   const { repo, tvRetentionAdapters: adapters = {} } = ctx;
   const service = new TvRetentionService(repo, adapters);
   return {
@@ -52,7 +52,7 @@ function seasons(ctx: WorkerContext, job:number): PressureSource {
   };
 }
 
-function films(ctx: WorkerContext, adapters: RetentionAdapters, remove: RemoveMovie): PressureSource {
+export function films(ctx: WorkerContext, job: number, adapters: RetentionAdapters): PressureSource {
   const { repo } = ctx;
   return {
     async observe() {
@@ -70,18 +70,16 @@ function films(ctx: WorkerContext, adapters: RetentionAdapters, remove: RemoveMo
         const revision = row.expectedRevision;
         if (revision === null || repo.testRequests.get("movie", row.targetId)) return [];
         return [{ ...movieRemoval(repo, device, row),
-          commit: (guard: PressureGuard) => remove({ targetId: row.targetId, revision }, guard) }];
+          async commit(stillNeeded: PressureGuard) {
+            const plan = await prepareMovieEviction(repo, { targetId: row.targetId, expectedRevision: revision,
+              reason: "Free disk space by removing a watched movie", mode: "pressure" },
+            { ...adapters, watchHistory: adapters.watchHistory ?? freshWatch });
+            if (!await stillNeeded(plan.device)) return;
+            assertWorkerActive(ctx);
+            repo.retention.queueEviction(plan, () => job);
+          },
+        }];
       });
     },
   };
-}
-
-export async function runLibraryPressure(ctx: WorkerContext, job:number, movies: RetentionAdapters, removeMovie: RemoveMovie) {
-  const settings = ctx.repo.readSettings();
-  if (!settings) return;
-  const snapshot = JSON.stringify(settings);
-  await relievePressure([seasons(ctx,job), films(ctx, movies, removeMovie), books(ctx,job,movies)], settings.retention.minimumFreeBytes, () => {
-    assertWorkerActive(ctx);
-    return JSON.stringify(ctx.repo.readSettings()) === snapshot;
-  },device => ctx.repo.retention.unfinishedOn(device), () => ctx.repo.transferMetrics.pressureEvidence());
 }
