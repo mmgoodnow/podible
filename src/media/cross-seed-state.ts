@@ -37,39 +37,45 @@ export const crossSeedPolicySchema = z.union([
   }).strict(),
 ]);
 export type CrossSeedPolicy = z.infer<typeof crossSeedPolicySchema>;
+const policy = crossSeedPolicySchema.default(() => crossSeedPolicySchema.parse({}));
 export const crossSeedCommandSchema = z.object({
   operationId: z.string().uuid(), scope: crossSeedScopeSchema, releaseId: id.optional(),
   selectionCopyId: z.string().uuid().optional(),
-  policy: crossSeedPolicySchema.default(() => crossSeedPolicySchema.parse({})),
+  policy,
 }).strict().refine(command => Number(command.releaseId !== undefined) + Number(command.selectionCopyId !== undefined) === 1,
   "Provide exactly one retained release or server-owned selected copy");
 export type CrossSeedCommand = z.infer<typeof crossSeedCommandSchema>;
-export type CrossSeedOutcome = {
-  kind: "seeding" | "skipped" | "unsupported" | "stalled" | "incompatible";
-  reason: string; at: string; torrentId?: number; infoHash?: string;
-  reusedBytes?: number; downloadedBytes?: number; totalBytes?: number;
-  /** Verified payload accounting, not network counters (which include retries/overhead). */
-  accountingVersion?: 1; sidecarDownloadBytes?: number; contentRepairBytes?: number;
-  contentFileCount?: number;
-  planId?: string; verification?: "assumed" | "verified";
-};
+const hashSchema = z.string().regex(/^[a-f0-9]{40}$/), planIdSchema = z.string().regex(/^[a-f0-9]{64}$/);
+export const selectedSeedCommandSchema = z.strictObject({
+  operationId: z.string().uuid(), acquisitionId: z.string().uuid(), transferId: z.string().min(1).max(512),
+  offerKey: z.string().min(1).max(512), advertisedHash: hashSchema,
+  policy:z.strictObject({version:z.literal(2),minimumReuseRatio:z.literal(1),maximumExtraBytes:z.literal(0)}),
+});
+export type SelectedSeedCommand = z.infer<typeof selectedSeedCommandSchema>;
+export const seedCommandSchema = z.union([crossSeedCommandSchema, selectedSeedCommandSchema]);
+export type SeedCommand = z.infer<typeof seedCommandSchema>;
+const outcomeSchema = z.object({
+  kind: z.enum(["seeding","skipped","unsupported","stalled","incompatible"]), reason: z.string(), at: z.string(),
+  torrentId: id.optional(), infoHash: z.string().optional(), planId: z.string().optional(),
+  verification: z.enum(["assumed","verified"]).optional(), accountingVersion: z.literal(1).optional(),
+  reusedBytes: z.number().optional(), downloadedBytes: z.number().optional(), totalBytes: z.number().optional(),
+  sidecarDownloadBytes: z.number().optional(), contentRepairBytes: z.number().optional(), contentFileCount: z.number().optional(),
+});
+export type CrossSeedOutcome = z.infer<typeof outcomeSchema>;
 export const crossSeedOrigins = ["acquisition-search", "rss", "autobrr", "backfill-history", "backfill-search", "manual"] as const;
 export const crossSeedOriginSchema = z.enum(crossSeedOrigins);
 export type CrossSeedOrigin = z.infer<typeof crossSeedOriginSchema>;
-type AcquisitionSeed = {
-  command:{operationId:string; acquisitionId:string; transferId:string};
-  jobId:number; offerKey:string; advertisedHash:string; createdAt:string; outcome?:CrossSeedOutcome;
-};
-export type SeedReceipt = AcquisitionSeed | CrossSeedReceipt;
-export type CrossSeedReceipt = { command: CrossSeedCommand; commandHash: string; jobId: number; createdAt: string;
+export type SeedReceipt<C extends SeedCommand = SeedCommand> = {
+  command: C; commandHash: string; jobId: number; createdAt: string;
   offerKey?: string; inventoryRevision?: string;
   advertisedHash?: string; origins?: CrossSeedOrigin[];
   origin?: CrossSeedOrigin; feedReleaseId?: number; outcome?: CrossSeedOutcome };
+export type CrossSeedReceipt = SeedReceipt<CrossSeedCommand>;
+export type SelectedSeedReceipt = SeedReceipt<SelectedSeedCommand> & { offerKey: string; advertisedHash: string };
 export function crossSeedOrigin(receipt: CrossSeedReceipt): CrossSeedOrigin | "unknown" {
   const origin = crossSeedOriginSchema.safeParse(receipt.origin);
   return origin.success ? origin.data : receipt.command.selectionCopyId ? "acquisition-search" : "unknown";
 }
-const hashSchema = z.string().regex(/^[a-f0-9]{40}$/), planIdSchema = z.string().regex(/^[a-f0-9]{64}$/);
 export type OptimisticRegistration = {
   removalDigest?: string;
   operationId: string; planId: string; ref: TorrentRef; location: DownloadLocation; plan: ReusePlan;
@@ -78,7 +84,26 @@ export type OptimisticRegistration = {
 export const optimisticRegistrationFits = (input: { planId: string; ref: TorrentRef; location: DownloadLocation; plan: ReusePlan }) =>
   Buffer.byteLength(JSON.stringify(input)) <= 32 * 1024 * 1024;
 const digest = (ref: TorrentRef) => createHash("sha256").update(JSON.stringify([ref.clientId, ref.nativeId])).digest("hex");
-export const crossSeedCommandHash = (command: CrossSeedCommand) => createHash("sha256").update(JSON.stringify(crossSeedCommandSchema.parse(command))).digest("hex");
+export const seedCommandHash = (command: SeedCommand) => createHash("sha256").update(JSON.stringify(seedCommandSchema.parse(command))).digest("hex");
+export const crossSeedCommandHash = seedCommandHash;
+
+const receiptSchema = z.looseObject({
+  command: seedCommandSchema, commandHash: z.string().min(1), jobId: id, createdAt: z.string().min(1),
+  offerKey: z.string().optional(), advertisedHash: z.string().optional(), inventoryRevision: z.string().optional(),
+  origin: crossSeedOriginSchema.optional(), origins: crossSeedOriginSchema.array().optional(), feedReleaseId: id.optional(),
+  outcome: outcomeSchema.optional(),
+}).refine(({command,commandHash,offerKey,advertisedHash}) => commandHash === seedCommandHash(command) &&
+  ("scope" in command || (command.offerKey === offerKey && command.advertisedHash === advertisedHash)),
+  "Seed selection changed");
+
+function scopedReceipt(receipt: SeedReceipt): receipt is CrossSeedReceipt {
+  return "scope" in receipt.command;
+}
+function readScoped(row: {value_json:string}): CrossSeedReceipt {
+  const receipt = receiptSchema.parse(JSON.parse(row.value_json));
+  if (!scopedReceipt(receipt)) throw Error("Expected scoped seed receipt");
+  return receipt;
+}
 
 export type TvLayoutCoverageCandidate = { operationId: string; torrentId: number; clientId: string; nativeId: string; locationJson: string };
 
@@ -93,26 +118,25 @@ const seedFiles = (ids: Iterable<string>) => Array.from(ids,key => key.startsWit
 export class CrossSeedRepo {
   constructor(private db: Database, private beforeWrite: () => void = () => {}) {}
   private get writes() { return new ReuseStore(this.db,this.beforeWrite); }
-  acquisitionSeed(jobId:number, acquisitionId:string, transferId:string, offerKey:string, advertisedHash:string) {
-    return immediateTransaction(this.db,this.beforeWrite,() => {
-      const rows = this.db.query<{value_json:string},[number,string]>(`SELECT value_json FROM lifecycle_reuse_operations
-        WHERE job_id=? AND value_json->>'$.command.transferId'=?`).all(jobId,transferId);
-      if (rows.length) {
-        const receipt:AcquisitionSeed = JSON.parse(rows[0]!.value_json);
-        if (rows.length !== 1 || receipt.command.acquisitionId !== acquisitionId ||
-            receipt.advertisedHash !== advertisedHash || receipt.offerKey !== offerKey)
-          throw Error("Seed selection changed");
-        return receipt;
-      }
-      const receipt:AcquisitionSeed = {command:{operationId:crypto.randomUUID(), acquisitionId, transferId},
-        jobId,offerKey,advertisedHash,createdAt:new Date().toISOString()};
-      this.saveReceipt(receipt);
-      return receipt;
-    });
+  assertSelectedReservation(jobId:number, acquisitionId:string, ranking:string, transfer:string, hash:string) {
+    if (!this.db.query(`SELECT 1 FROM jobs j JOIN job_executions e ON e.job_id=j.id
+      JOIN operations o ON o.id=e.run_id AND o.kind=j.type
+      JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
+      JOIN lifecycle_transfers t ON t.id=? AND t.native_id=?
+      WHERE j.id=? AND a.id=? AND j.type='torrent_reuse' AND a.reason='reuse' AND a.status='open'
+        AND o.stage='register' AND o.state_json->>'$.rankingId'=?`)
+      .get(transfer,hash,jobId,acquisitionId,ranking)) throw Error("Missing seed reservation");
+  }
+  selectedReceipt(jobId:number, transferId:string): SelectedSeedReceipt | null {
+    const rows = this.db.query<{value_json:string},[number,string]>(`SELECT value_json FROM lifecycle_reuse_operations
+      WHERE media IS NULL AND job_id=? AND value_json->>'$.command.transferId'=? LIMIT 2`).all(jobId,transferId);
+    if (!rows.length) return null;
+    const receipt = receiptSchema.parse(JSON.parse(rows[0]!.value_json));
+    if (rows.length !== 1 || !("transferId" in receipt.command)) throw Error("Seed selection changed");
+    return {...receipt, command:receipt.command, offerKey:receipt.command.offerKey, advertisedHash:receipt.command.advertisedHash};
   }
   saveReceipt(receipt:SeedReceipt) {
-    z.string().uuid().parse(receipt.command.operationId);
-    this.writes.receipt(receipt);
+    this.writes.receipt(receiptSchema.parse(receipt));
   }
   bind(ref:TorrentRef,operationId:string) { this.writes.bind(digest(ref),operationId); }
   recordOutcome(receipt: SeedReceipt, outcome: CrossSeedOutcome, sourceIds: string[]) {
@@ -277,16 +301,16 @@ export class CrossSeedRepo {
   }
   receipt(operationId: string): CrossSeedReceipt | null {
     const receipt = this.seedReceipt(operationId);
-    return receipt && "scope" in receipt.command ? receipt as CrossSeedReceipt : null;
+    return receipt && scopedReceipt(receipt) ? receipt : null;
   }
   seedReceipt(operationId:string):SeedReceipt|null {
     const row = this.db.query("SELECT value_json FROM lifecycle_reuse_operations WHERE operation_id=?").get(z.string().uuid().parse(operationId)) as { value_json: string } | null;
-    return row ? JSON.parse(row.value_json) : null;
+    return row ? receiptSchema.parse(JSON.parse(row.value_json)) : null;
   }
   attemptsForOffer(scope: CrossSeedScope, offerKey: string, hash?: string): CrossSeedReceipt[] {
     return this.db.query<{ value_json:string },[string,string|null,string,number]>(`SELECT value_json FROM lifecycle_reuse_operations
       WHERE (offer_key=? OR advertised_hash=?) AND media=? AND scope_id=? ORDER BY job_id DESC`).all(offerKey, hash ?? null, scope.media, scope.targetId)
-      .map(row => JSON.parse(row.value_json));
+      .map(readScoped);
   }
   hasRegistration(receipt: SeedReceipt): boolean {
     if (receipt.outcome?.torrentId === undefined) return false;
@@ -296,7 +320,7 @@ export class CrossSeedRepo {
   receipts(limit = 25): CrossSeedReceipt[] {
     z.number().int().min(1).max(100).parse(limit);
     return (this.db.query("SELECT value_json FROM lifecycle_reuse_operations WHERE media IS NOT NULL ORDER BY updated_at DESC,operation_id LIMIT ?")
-      .all(limit) as { value_json: string }[]).map(row => JSON.parse(row.value_json));
+      .all(limit) as { value_json: string }[]).map(readScoped);
   }
   tvLayoutCoverageCandidates(after: string, limit: number) {
     return this.db.query<TvLayoutCoverageCandidate, [string, number]>(`

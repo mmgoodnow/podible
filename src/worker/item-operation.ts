@@ -1,8 +1,8 @@
 import { verifySeedLayout } from "../media/cross-seed-monitor";
 import { executeSeed } from "../media/seed-execution";
 import { replacementAvailable } from "@podible/engine/choices";
-import { captureReuseFile, captureReuseRoot, reuseCandidate } from "../media/reuse-layout";
-import { planContentReuse } from "../media/reuse-plan";
+import { captureReuseFile, captureReuseRoot } from "../media/reuse-layout";
+import { queueSelectedSeed } from "../media/seed-queue";
 import { prepared, resumePublication, ReconciledRejection, RejectedRelease } from "@podible/engine/acquisition";
 import { observeTransfers } from "@podible/engine/observation";
 import { registerLibraryDownload } from "../media/transfer-manager";
@@ -52,6 +52,13 @@ async function retire(jobs: ItemJobs, command: ItemCommand, services: ItemServic
 }
 
 type Turn = Parameters<AcquisitionAdapter["prepare"]>[0];
+function selectedSeed(repo:Turn['ctx']['repo'],job:number,acquisition:string,{transfer,release}:Selection) {
+  const receipt = repo.crossSeed.selectedReceipt(job,transfer.id);
+  if (!receipt || receipt.command.acquisitionId!==acquisition || receipt.offerKey!==release.id ||
+      receipt.advertisedHash!==transfer.nativeId) throw Error("Seed selection changed");
+  return receipt;
+}
+
 function authorize({ctx:{repo,itemServices:services},job,active:lease}:Turn) {
   if (!services) throw new Error("Unconfigured item job");
   const jobs = repo.itemJobs;
@@ -73,14 +80,15 @@ export const itemAcquisition: AcquisitionAdapter = {
       const index = plan.part ?? 0;
       return {part:plan.attempts[plan.position]!.parts[index]!,index,ordered:plan.ordered};
     };
-    const {transfer,release} = validate().part;
+    const selection = validate().part;
+    const {transfer} = selection;
     const identity = {clientId:transfer.clientId,infoHash:transfer.nativeId};
     return {
       identity,validate,
       acknowledge(binding) {
         if (command.action === "reuse") {
           const seeds = ctx.repo.crossSeed;
-          const {command:{operationId}} = seeds.acquisitionSeed(job.id,command.id,transfer.id,release.id,transfer.nativeId);
+          const {command:{operationId}} = selectedSeed(ctx.repo,job.id,command.id,selection);
           const pending = seeds.pendingAdd(operationId);
           if (binding === null) seeds.clearAdd(operationId);
           else if (pending) seeds.recordOptimistic(operationId,pending);
@@ -178,28 +186,16 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
       const [part] = choice.parts;
       const {release,transfer} = part;
       const {contentRoot,downloadRoot} = services.storage;
-      const receipt = repo.crossSeed.acquisitionSeed(job.id,acquisitionId,transfer.id,release.id,transfer.nativeId);
-      const exact = (match:ReturnType<typeof planContentReuse>) => {
-        const used = new Set(match.bindings.map(binding => binding.sourceId));
-        if (used.size !== files.length || files.some(file => !used.has(file.id)))
-          throw new Error("Reuse requires the exact active files");
-      };
+      const receipt = selectedSeed(repo,job.id,acquisitionId,part);
       return executeSeed<RejectedRelease | "done">({
         repo,receipt,reservationId:acquisitionId,client:services.client,watching:resume,
         active:assertActive,
         item:{transfer,files,checkCurrent},
-        validate({ref,plan}) {
-          if (ref.clientId !== transfer.clientId || ref.nativeId !== transfer.nativeId)
-            throw Error("Seed registration changed");
-          exact(plan);
-        },
-        async propose() {
-          const caps = services.client.capabilities;
-          if (!caps.pausedAdd || !caps.derivedLayouts || !caps.metainfoVersions.includes(1) ||
-              !caps.optimisticSeeding || !caps.readOnlySeeding || !services.client.resumeSeedOnly)
-            throw Error("Client cannot safely add a seed-only layout");
-          const metainfo = await descriptor(part);
-          const candidate = reuseCandidate(metainfo,part.transfer.nativeId);
+        sourceBlocked:id=>repo.releaseHealth.isLibraryFileBlocked(id),
+        offer:{key:release.id,infoHash:transfer.nativeId},
+        metadata:()=>descriptor(part),
+        storage:async () => ({downloadRoot,rootId:"items"}),
+        async sources() {
           const root = await captureReuseRoot({rootPath:contentRoot,markerName:".podible-content.json"});
           const sources = [];
           for (const file of files) {
@@ -208,9 +204,7 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
             if (source.size !== file.sizeBytes) throw new Error("Seed source changed size");
             sources.push(source);
           }
-          const plan = planContentReuse({candidate,sources,policy:{version:1,minReuseRatio:1,maxExtraDownloadBytes:0}});
-          exact(plan);
-          return {identity:transfer,plan,layout:{downloadRoot,rootId:"items"},metainfo:()=>metainfo};
+          return sources;
         },
         unavailable({reason}) { throw new Error(reason); },
         prepare(_,wait) {
@@ -226,7 +220,6 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
         },
         bind:() => jobs.confirmPart(acquisitionId,part,0),
         layout:saved => verifySeedLayout(ctx,saved,"items",downloadRoot),
-        blocked:() => !!blocked(choice),
         observation:() => ({wait:waits.group([transfer],registration())}),
         finish(outcome,record) {
           if (outcome.kind !== "seeding") {
@@ -420,6 +413,8 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
               const receipt = saveItemPlan(repo,acquisitionId,plan);
               plan.rankingId = receipt.rankingId;
               repo.operations.checkpoint(claim,receipt,"register");
+              if (seedOnly) queueSelectedSeed(repo,job.id,acquisitionId,receipt.rankingId,parts[0].transfer.id,
+                parts[0].release.id,parts[0].transfer.nativeId);
               return receipt.rankingId;
             },
           },

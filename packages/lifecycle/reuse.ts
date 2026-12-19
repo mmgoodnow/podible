@@ -69,9 +69,12 @@ export class ReuseStore {
   constructor(private db:Database, private beforeWrite:()=>void) {}
   receipt(value:{command:{operationId:string}}) {
     this.beforeWrite();
-    this.db.query(`INSERT INTO lifecycle_reuse_operations(operation_id,value_json,updated_at) VALUES(?,?,?)
-      ON CONFLICT(operation_id) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at`)
+    const result = this.db.query(`INSERT INTO lifecycle_reuse_operations(operation_id,value_json,updated_at) VALUES(?,?,?)
+      ON CONFLICT(operation_id) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
+      WHERE lifecycle_reuse_operations.job_id=excluded.job_id
+        AND lifecycle_reuse_operations.value_json->>'$.commandHash'=excluded.value_json->>'$.commandHash'`)
       .run(value.command.operationId,JSON.stringify(value),new Date().toISOString());
+    if (!result.changes) throw Error("Reuse operation UUID belongs to another command");
   }
   plan(operation:string,value:unknown) {
     this.beforeWrite();

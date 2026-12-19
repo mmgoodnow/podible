@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { openDatabase } from "../../src/db";
 import { claimManagedFile } from "../../src/media/file-inventory";
 import { torrentRecords } from "../../src/db/lifecycle/transfers";
-import { crossSeedCommandSchema } from "../../src/media/cross-seed-state";
+import { crossSeedCommandHash, crossSeedCommandSchema } from "../../src/media/cross-seed-state";
 import { TorrentRecordsRepo } from "../../src/media/torrent-records";
 import { BooksRepo } from "../../src/repo";
 
@@ -92,7 +92,7 @@ test("optimistic removal respects other acquisitions and anonymous seed links in
   const repo = new BooksRepo(db);
   const operationId = randomUUID(), planId = "b".repeat(64);
   const command = crossSeedCommandSchema.parse({ operationId, scope: { media: "movie", targetId: 1 }, releaseId: 1 });
-  const receipt = { command, commandHash: "hash", jobId: 1, createdAt: "now" };
+  const receipt = { command, commandHash: crossSeedCommandHash(command), jobId: 1, createdAt: "now" };
   repo.crossSeed.saveReceipt(receipt);
   const { id: torrentId } = repo.reserveReuseTorrent(ref, location, "offer", command.scope, operationId);
   const transferId = "torrent:" + torrentId;

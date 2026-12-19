@@ -1,5 +1,5 @@
 import type { ObservationWait } from "@podible/engine/observation";
-import { readRelease, retrieveRelease } from "./release-retrieval";
+import { retrieveRelease } from "./release-retrieval";
 import { ReuseStepFailure } from "./reuse-failure";
 import { MetainfoHold } from "./metainfo-client";
 import path from "node:path";
@@ -10,22 +10,23 @@ import type { AppSettings, JobRow } from "../app-types";
 import type { WorkerContext } from "../worker/context";
 import { managedClient } from "./managed-transmission";
 import { formatJobs, managedRoots } from "./formats";
-import { canReuse, reusePolicy, type ReuseDemand } from "./reuse-policy";
+import { canReuse } from "./reuse-policy";
 import { storagePaths } from "./managed-storage";
 import { adoptBookContent } from "../library/book-storage";
 import { finalizedCanonicalObject } from "./canonical-download";
 import { cachedReleaseMetainfo, MetainfoHttpError } from "../media/offers";
-import { recordIndexerTraffic } from "./indexer-traffic";
-import { releaseOfferFromResult, type ReleaseOffer } from "./release-offer";
+import { queueCrossSeed, assertCrossSeedDemand, crossSeedOffer, type ReuseQueue } from "./seed-queue";
+export { queueCrossSeed, assertCrossSeedDemand, crossSeedOffer, type ReuseQueue };
+import type { ReleaseOffer } from "./release-offer";
 import { assertVideoStorage } from "../media/video-storage";
 import { validateSeedLayout } from "./cross-seed-monitor";
-import type { TorrentClient, DownloadLocation, TorrentRef } from "./torrent-client";
-import { executeSeed } from "./seed-execution";
-import { crossSeedCommandSchema, crossSeedCommandHash, isBookCrossSeedScope,
-  type OptimisticRegistration, type CrossSeedCommand, type CrossSeedReceipt, type CrossSeedScope, type CrossSeedOutcome, type CrossSeedOrigin } from "./cross-seed-state";
-import { planContentReuse, reuseDigest, type ReusePlan, type ReuseSourceFile } from "./reuse-plan";
+import type { TorrentClient, DownloadLocation } from "./torrent-client";
+import { executeSeed, seedPlan } from "./seed-execution";
+import { isBookCrossSeedScope,
+  type OptimisticRegistration, type CrossSeedCommand, type CrossSeedReceipt, type CrossSeedScope, type CrossSeedOutcome } from "./cross-seed-state";
+import { reuseDigest, type ReuseCandidateManifest, type ReusePlan, type ReuseSourceFile } from "./reuse-plan";
 import { captureReuseFile, captureReuseRoot, materializeReuseLayout, reuseCandidate } from "./reuse-layout";
-import { selectedCopies, selectedCopyOffer, selectedCopyId } from "./selected-copies";
+import { selectedCopies, selectedCopyId } from "./selected-copies";
 import { completedCanonicalReuseSources } from "./reuse-source-inventory";
 import { effectCheckpoint } from "../runtime/execution-effects";
 
@@ -46,54 +47,7 @@ const configuredClient = async (settings: AppSettings, scope: CrossSeedScope) =>
 const configuration = (settings: AppSettings, scope: CrossSeedScope) => createHash("sha256")
   .update(JSON.stringify([root(settings, scope), settings.prowlarr, settings.torznab])).digest("hex");
 
-type ReuseOffers = Pick<BooksRepo, "selections"> & {
-  releaseInbox: Pick<BooksRepo["releaseInbox"], "entries">;
-};
-export type ReuseQueue = ReuseDemand & ReuseOffers & Pick<BooksRepo, "transaction" | "createJob" | "getJobStatus"> & {
-  crossSeed: Pick<BooksRepo["crossSeed"], "saveReceipt" | "contentRevision" | "receipt" | "hasFiles" | "hasRegistration" | "optimisticRegistration" | "attemptsForOffer">;
-};
-
-export function assertCrossSeedDemand(repo: ReuseDemand, scope: CrossSeedScope) {
-  const problem = reusePolicy[scope.media].demandProblem(repo, scope.targetId);
-  if (problem) throw new Error(problem);
-}
-
-export function crossSeedOffer(repo: ReuseOffers, command: Pick<CrossSeedCommand, "scope" | "releaseId" | "selectionCopyId">) {
-  if (command.selectionCopyId) return selectedCopyOffer(repo, command.scope, command.selectionCopyId);
-  if (!command.releaseId) throw new Error("Missing reuse candidate");
-  const entry = repo.releaseInbox.entries([command.releaseId])[0];
-  if (!entry || entry.result.mediaType !== command.scope.media) throw new Error("Reuse release is not a retained result for this media type");
-  return releaseOfferFromResult(entry.result);
-}
-
 const advertisedIdentity = (hash: string | null) => hash && /^[a-f0-9]{40}$/i.test(hash) ? hash.toLowerCase() : undefined;
-
-export function queueCrossSeed(repo: ReuseQueue, raw: z.input<typeof crossSeedCommandSchema>, origin?: CrossSeedOrigin, inventoryRevision?: string) {
-  const command = crossSeedCommandSchema.parse(raw), commandHash = crossSeedCommandHash(command);
-  return repo.transaction(() => {
-    const previous = repo.crossSeed.receipt(command.operationId);
-    if (previous) {
-      // A lost enqueue acknowledgement may replay after policy defaults change.
-      // Preserve the original receipt when only the retired total-size cap differs.
-      const sameBudgets = previous.command.policy.version === 1 && command.policy.version === 2 &&
-        previous.command.policy.minimumReuseRatio === command.policy.minimumReuseRatio &&
-        previous.command.policy.maximumExtraBytes === command.policy.maximumExtraBytes &&
-        crossSeedCommandHash({ ...command, policy: previous.command.policy }) === previous.commandHash;
-      if (previous.commandHash !== commandHash && !sameBudgets) throw new Error("Reuse operation UUID belongs to another command");
-      return previous;
-    }
-    assertCrossSeedDemand(repo, command.scope);
-    const offer = crossSeedOffer(repo, command);
-    const job = repo.createJob({ type: "torrent_reuse", payload: { operationId: command.operationId },
-      idempotencyKey: `torrent-reuse:${command.operationId}`, maxAttempts: 3 });
-    const receipt: CrossSeedReceipt = { command, commandHash, jobId: job.id, createdAt: new Date().toISOString(),
-      offerKey: offer.key, inventoryRevision, advertisedHash: advertisedIdentity(offer.infoHash),
-      ...(offer.inboxId ? { feedReleaseId: offer.inboxId } : {}),
-      origin: origin ?? (command.selectionCopyId ? "acquisition-search" : "manual") };
-    repo.crossSeed.saveReceipt(receipt);
-    return receipt;
-  });
-}
 
 type Match = { selectionCopyId: string; origin: "acquisition-search" }
   | { releaseId: number; origin: "rss" | "autobrr" }
@@ -149,8 +103,13 @@ export { reuseCandidate } from "./reuse-layout";
 /** Read a bounded pool of exact registered objects, not a synthetic season/torrent. */
 export async function crossSeedPlan(repo: BooksRepo, settings: AppSettings, command: CrossSeedCommand,
   bytes: Uint8Array, ctx?: WorkerContext): Promise<ReusePlan> {
-  assertCrossSeedDemand(repo, command.scope);
   const candidate = reuseCandidate(bytes);
+  return seedPlan(candidate,await availableSources(repo,settings,command,candidate,ctx),command.policy);
+}
+
+async function availableSources(repo:BooksRepo,settings:AppSettings,command:CrossSeedCommand,
+  candidate:ReuseCandidateManifest,ctx?:WorkerContext) {
+  assertCrossSeedDemand(repo, command.scope);
   const { contentRoot, downloadRoot } = await storageRoots(settings, command.scope);
   if (!isBookCrossSeedScope(command.scope)) await assertVideoStorage(repo, contentRoot);
   const ownedRoot = await captureReuseRoot({ rootPath: contentRoot, markerName: ".podible-content.json" });
@@ -191,8 +150,7 @@ export async function crossSeedPlan(repo: BooksRepo, settings: AppSettings, comm
     if (ctx) ReuseStepFailure.fail("inventory", error);
     throw error;
   }
-  return planContentReuse({ candidate, sources: [...sources.values()], policy: { version: 1,
-    minReuseRatio: command.policy.minimumReuseRatio, maxExtraDownloadBytes: command.policy.maximumExtraBytes } });
+  return [...sources.values()];
 }
 
 const continuation = z.object({
@@ -231,9 +189,6 @@ export async function stepSeed(ctx: WorkerContext, job: JobRow, stage: string, s
   active();
   const services = command.scope.media === "movie" ? ctx.movieServices : command.scope.media === "tv" ? ctx.tvServices : undefined;
   const offer = crossSeedOffer(ctx.repo, command);
-  const blocked = (plan: ReusePlan) =>
-    ctx.repo.releaseHealth.isOfferBlocked({ key: offer.key, infoHash: plan.candidate.identity.v1 ?? null }) ||
-    plan.files.some(({ source }) => source && ctx.repo.releaseHealth.isContentFileBlocked(source.id, source.sourceTorrentId));
   const client = adapters.client?.(command.scope) ?? services?.client ?? await configuredClient(settings, command.scope);
   const cursor: Cursor = {
     v: 1, config: expected, client: client.id, offer: reuseDigest([offer.key, receipt.commandHash]), layout: null, poll: 0,
@@ -247,74 +202,39 @@ export async function stepSeed(ctx: WorkerContext, job: JobRow, stage: string, s
     if (!ctx.repo.reuseTorrent(input.ref))
       ctx.repo.reserveReuseTorrent(input.ref,input.location,offer.key,command.scope,operationId);
   }
-  const claimed = (ref:TorrentRef) =>
-    ctx.repo.registrations.state({clientId:ref.clientId,infoHash:ref.nativeId}).users.some(u=>u.operationId!==operationId) ||
-    (!!ctx.repo.reuseTorrent(ref) && ctx.repo.crossSeed.registrationOwner(ref) !== operationId);
   return executeSeed<Result>({
     repo:ctx.repo,receipt,client,active,bind,unavailable:finish,watching:watching || !!resume?.poll,
     validate(intent) {
       if (resume?.layout !== signatureOf(intent)) throw Error("Seed registration no longer matches its intent");
     },
-    async propose() {
-      const skip = (reason:Parameters<typeof finish>[0]) => ({result:finish(reason)});
-      const advertisedHash = advertisedIdentity(offer.infoHash);
-      const prefetchedSkip = ctx.repo.releaseHealth.isOfferBlocked(offer) ? "Candidate is a confirmed nuked release" :
-        advertisedHash && ctx.repo.crossSeed.owns(command.scope, client.id, advertisedHash) ? "Target already owns this torrent identity" :
-        advertisedHash && ctx.repo.reuseTorrent({ clientId: client.id, nativeId: advertisedHash }) &&
-          ctx.repo.crossSeed.registrationOwner({ clientId: client.id, nativeId: advertisedHash }) !== operationId
-          ? "Torrent identity already belongs to another registered operation" : null;
-      if (prefetchedSkip) {
-        recordIndexerTraffic(ctx.repo, "reuse", "metainfo_prefiltered");
-        return skip({ kind: "skipped", reason: prefetchedSkip, ...(advertisedHash ? { infoHash: advertisedHash } : {}) });
-      }
-      if (!client.capabilities.pausedAdd || !client.capabilities.derivedLayouts || !client.capabilities.metainfoVersions.includes(1)) {
-        recordIndexerTraffic(ctx.repo, "reuse", "metainfo_prefiltered");
-        return skip({ kind: "unsupported", reason: "Client cannot safely add this paused derived v1 layout" });
-      }
-      const fetchMetadata = () => retrieveRelease(offer, () => crossSeedOffer(ctx.repo, command),
+    offer,
+    owns:hash => ctx.repo.crossSeed.owns(command.scope,client.id,hash),
+    sourceBlocked:(id,torrent) => ctx.repo.releaseHealth.isContentFileBlocked(id,torrent),
+    sources:candidate => availableSources(ctx.repo,settings,command,candidate,ctx),
+    metadata:() => retrieveRelease(offer, () => crossSeedOffer(ctx.repo, command),
         current => adapters.fetchMetainfo?.(current) ?? services?.fetchMetainfo(current, "reuse") ??
-          cachedReleaseMetainfo(ctx.repo, current, "reuse"));
-      let encoded: string;
-      try { encoded = await fetchMetadata(); }
-      catch (error) {
-        const holds = resume?.holds ?? 0, attempted = resume?.attempted ?? !!resume;
-        // A proxy hold caused by another candidate doesn't spend this one's retry.
-        if (error instanceof MetainfoHold) {
-          if (holds >= 3 || resume?.layout) throw error;
-          return {result:{ to: "waiting", deadline: Date.now() + error.retryAfterMs, stage: "cooldown",
-            state: { ...cursor, attempted, holds: holds + 1 } }};
-        }
-        if (!(error instanceof MetainfoHttpError) || error.status !== 429 || attempted)
-          return ReuseStepFailure.fail("metainfo", error);
-        return {result:{ to: "waiting", deadline: Date.now() + error.retryAfterMs, stage: "cooldown",
-          state: { ...cursor, holds, attempted: true } }};
+          cachedReleaseMetainfo(ctx.repo, current, "reuse")),
+    metadataFailure(error) {
+      const holds = resume?.holds ?? 0, attempted = resume?.attempted ?? !!resume;
+      // A proxy hold caused by another candidate doesn't spend this one's retry.
+      if (error instanceof MetainfoHold) {
+        if (holds >= 3 || resume?.layout) throw error;
+        return { to: "waiting", deadline: Date.now() + error.retryAfterMs, stage: "cooldown",
+          state: { ...cursor, attempted, holds: holds + 1 } };
       }
-      const { metainfo: bytes, metadata } = readRelease(encoded, advertisedHash);
-      active();
-      if (ctx.repo.releaseHealth.isOfferBlocked({ ...crossSeedOffer(ctx.repo, command), infoHash: metadata.infoHash }))
-        return skip({ kind: "skipped", reason: "Candidate is a confirmed nuked release" });
-      if (ctx.repo.crossSeed.owns(command.scope, client.id, metadata.infoHash))
-        return skip({ kind: "skipped", reason: "Target already owns this torrent identity", infoHash: metadata.infoHash });
-      const identity = { clientId: client.id, nativeId: metadata.infoHash };
-      if (claimed(identity))
-        return skip({ kind: "skipped", reason: "Torrent identity already belongs to another registered operation", infoHash: metadata.infoHash });
-      const plan = await crossSeedPlan(ctx.repo, settings, command, bytes, ctx);
-      if (blocked(plan)) return skip({ kind: "skipped", reason: "Reuse source was confirmed nuked after planning" });
-      if (plan.status === "rejected" || !plan.summary.likelyReuseBytes) return skip({ kind: "skipped", reason: plan.reasons.join("; ") || "No reusable registered files" });
+      if (!(error instanceof MetainfoHttpError) || error.status !== 429 || attempted)
+        return ReuseStepFailure.fail("metainfo", error);
+      return { to: "waiting", deadline: Date.now() + error.retryAfterMs, stage: "cooldown",
+        state: { ...cursor, holds, attempted: true } };
+    },
+    refresh:bytes => ctx.repo.trackerAnnounces.currentMetainfo(crossSeedOffer(ctx.repo,command).provider,bytes),
+    async storage() {
       const { downloadRoot, contentRoot } = await storageRoots(settings, command.scope);
       active();
       if (isBookCrossSeedScope(command.scope)) {
         await captureReuseRoot({ rootPath: contentRoot, markerName: ".podible-content.json" });
       } else await assertVideoStorage(ctx.repo, contentRoot);
-      if (client.capabilities.optimisticSeeding) {
-        if (!client.capabilities.readOnlySeeding || !client.resumeSeedOnly)
-          return skip({ kind: "unsupported", reason: "Optimistic reuse requires persistent no-download protection" });
-        if (ctx.repo.crossSeed.isIncompatible(metadata.infoHash, plan.id))
-          return skip({ kind: "incompatible", reason: "This candidate and source layout previously failed a client piece check", planId: plan.id });
-        return {identity,plan,layout:{downloadRoot,rootId:formatJobs[command.scope.media].rootId,materialize:adapters.materialize},
-          metainfo:() => ctx.repo.trackerAnnounces.currentMetainfo(crossSeedOffer(ctx.repo,command).provider,bytes)};
-      }
-      return skip({ kind: "unsupported", reason: "Client does not support optimistic seed-only admission; no bulk hash scan was requested" });
+      return {downloadRoot,rootId:formatJobs[command.scope.media].rootId,materialize:adapters.materialize};
     },
     prepare(intent,wait) {
       const layout = signatureOf(intent);
@@ -322,13 +242,6 @@ export async function stepSeed(ctx: WorkerContext, job: JobRow, stage: string, s
       if (!resume?.layout || wait > 0)
         return {to:"waiting",stage:"register",deadline:Date.now()+Math.max(0,wait),state:{...cursor,layout}};
     },
-    decline({ref,plan}) {
-      if (claimed(ref)) return finish({kind:"skipped",reason:"Torrent identity already belongs to another registered operation",infoHash:ref.nativeId});
-      if (ctx.repo.crossSeed.isIncompatible(ref.nativeId,plan.id) || blocked(plan))
-        throw new Error("Optimistic reuse source is no longer eligible");
-      if (ctx.repo.reuseTorrent(ref)) throw new Error("Missing seed registration");
-    },
-    blocked,
     layout:saved => validateSeedLayout(ctx,saved),
     observation:(saved,id) => ({
       wait:watch({...saved.ref,id},{...cursor,layout:signatureOf(saved)}),

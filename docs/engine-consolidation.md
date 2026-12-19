@@ -147,6 +147,7 @@ Check the ledger against the diff and the independent review.
 | Offline pre-38 converter, legacy SQL bootstrap and 13 duplicate conversion fixtures | Run the archived revision 38 build on isolated storage, reopen via current startup, and rehearse restoration under the same archived build | `8a9b0edf` |
 | Separate recovery for an interrupted client add | One registration stage records an uncertain add before proceeding. | `6ed9b217` |
 | Family-specific withdrawal decisions | One policy decides which acquisitions to stop and which to keep for other requests. | `db354d0b` |
+| Separate book acquisition for each release in a multipart download | Each new source belongs to the actual acquisition. Reusing it for another version preserves the original file and transfer links. Existing standalone imports keep their identities. | `094dcbfe` |
 
 At `8a9b0edf`, the unchanged matrix passed 214 checks covering 51
 requirements and 22 architectural checks. The deletion mostly affected
@@ -265,6 +266,10 @@ job-to-asset history and active destination grants, verified test markers,
 started the candidate dispatcher and reopened the untouched backup on
 revision 38. The upgrade fixture retries a failed two-format request with
 only audio still reserved. This tested migration, not a new acquisition.
+The seed receipt rehearsal read 2,721 saved operations and reproduced every
+command fingerprint. The four local seed journeys check that file matching
+happens inside the shared executor, not just that registration passes through
+it. The selected-release path still uses its own job discovery and settlement.
 No live rollout is implied by a rehearsal or local checks.
 
 Record revision, safe request identifier, verified outcome and cleanup state.

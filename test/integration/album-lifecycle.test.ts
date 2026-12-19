@@ -416,6 +416,21 @@ test("an existing seed without a pending add cannot be claimed by a new request"
   expect(f.app.db.query("SELECT count(*) FROM lifecycle_reuse_pending").values()).toEqual([[0]]);
 });
 
+test("an interrupted seed cannot replace its approved registration on restart", async () => {
+  using f = fixture("fresh");
+  const first = await f.app.command("first");
+  await f.app.run(first.jobId!);
+  const job = (await f.app.command("first","reuse",{requestId:first.requestId})).jobId!;
+  f.services.metainfo = async () => { throw Error("Offline before registration"); };
+  await expect(f.app.step(job)).rejects.toThrow("Offline before registration");
+  const receipt = f.app.repo.crossSeed.selectedReceipt(job,offer("mirror-a").transfer.id)!;
+  expect(receipt.command.policy).toEqual({version:2,minimumReuseRatio:1,maximumExtraBytes:0});
+  expect(() => f.app.repo.crossSeed.saveReceipt({...receipt,jobId:job+1})).toThrow("another command");
+  expect(f.app.db.run("DELETE FROM lifecycle_reuse_operations WHERE job_id=?",[job]).changes).toBe(1);
+  await expect(f.restart().run(job)).rejects.toThrow("Seed selection changed");
+  expect(f.registrations).toEqual(["original"]);
+});
+
 test("a lost seed add resumes with the original layout even when the indexer goes offline", async () => {
   using f = fixture("fresh");
   const first = await f.app.command("first");

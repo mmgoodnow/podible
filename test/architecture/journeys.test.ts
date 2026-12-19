@@ -9,6 +9,7 @@ import { TorrentNotFoundError, type DownloadLocation, type TorrentClient } from 
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as selection from "../../src/worker/selection";
 import * as transfers from "../../src/media/transfer-manager";
+import * as reusePlanning from "../../src/media/reuse-plan";
 import * as seedExecution from "../../src/media/seed-execution";
 import { basename, join, resolve } from "node:path";
 import { readFileSync, statSync } from "node:fs";
@@ -546,6 +547,11 @@ for (const { family } of journeys) test(family + ": cross-seed exact published f
   const execute = seedExecution.executeSeed;
   using program = spyOn(seedExecution,"executeSeed").mockImplementation(input =>
     executing.run(String(input.receipt.jobId),() => execute(input)));
+  const plan = reusePlanning.planContentReuse;
+  using planning = spyOn(reusePlanning,"planContentReuse").mockImplementation(input => {
+    expect(executing.getStore()).toBe(String(seed.jobId));
+    return plan(input);
+  });
   const admit = observation.admitSeed;
   using admission = spyOn(observation,"admitSeed").mockImplementation(input => {
     expect(executing.getStore()).toBe(String(seed.jobId));
@@ -595,10 +601,14 @@ for (const { family } of journeys) test(family + ": cross-seed exact published f
   expect(f.db.query(`SELECT s.file_id FROM lifecycle_seed_files s JOIN lifecycle_transfers t ON t.id=s.transfer_id
     WHERE t.native_id=? AND s.seeded_at IS NOT NULL ORDER BY s.file_id`).values(seed.infoHash).flat())
     .toEqual([...new Set(before.files.map(row => row[2]))].sort());
-  if ("operationId" in seed) {
-    expect(f.repo.crossSeed.receipt(seed.operationId)!.outcome).toMatchObject({
-      kind:"seeding", infoHash:seed.infoHash, downloadedBytes:0, reusedBytes:seed.size });
-  }
+  expect(planning).toHaveBeenCalled();
+  const operationId = String(intent[0]![0]);
+  if ("operationId" in seed) expect(operationId).toBe(seed.operationId);
+  const size = "size" in seed ? seed.size : [...new Set(files)].reduce((sum,file)=>sum+statSync(file).size,0);
+  expect(f.repo.crossSeed.seedReceipt(operationId)).toMatchObject({
+    jobId:seed.jobId, commandHash:expect.any(String),
+    outcome:{kind:"seeding",infoHash:seed.infoHash,downloadedBytes:0,reusedBytes:size},
+  });
   // A mismatch can arrive after the job and its lease have gone away.
   await f.reopen();
   const maintenance = f.repo.createJob({type:"torrent_stewardship_collect",maxAttempts:1});

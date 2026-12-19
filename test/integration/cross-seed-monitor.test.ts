@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { crossSeedCommandHash } from "../../src/media/cross-seed-state";
 import { fixture } from "../fixtures/cross-seed-monitor";
 
 test("scheduled monitoring blacklists an exact candidate/plan before record-only removal and preserves sources", async () => {
@@ -143,7 +144,9 @@ test.each(["foreign-owner", "changed-source", "primary-binding", "active-job"])(
     if (failure === "foreign-owner") {
       const operationId = randomUUID();
       const prior = f.repo.crossSeed.receipt(f.command.operationId)!;
-      f.repo.crossSeed.saveReceipt({...prior,command:{...f.command,operationId}});
+      const command = {...f.command,operationId};
+      expect(() => f.repo.crossSeed.saveReceipt({...prior,command})).toThrow("Seed selection changed");
+      f.repo.crossSeed.saveReceipt({...prior,command,commandHash:crossSeedCommandHash(command)});
       f.repo.crossSeed.bind(f.ref,operationId);
     }
     if (failure === "changed-source") await fs.chmod(f.source, 0o644);

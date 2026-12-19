@@ -121,7 +121,11 @@ export class ReleaseHealthRepo {
       if (!source || this.isOfferBlocked({ key: source.offerKey, infoHash: source.nativeId })) return true;
     }
     const key = fileId.startsWith("book-file:") ? "asset:" + fileId.slice("book-file:".length) : "managed:" + fileId;
-    return blockedFile(this.db,key);
+    return this.isLibraryFileBlocked(key);
+  }
+
+  isLibraryFileBlocked(id:string) {
+    return blockedFile(this.db,id);
   }
 
   isMovieVersionBlocked(versionId: number): boolean {

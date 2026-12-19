@@ -8,7 +8,7 @@ import { randomUUID } from "node:crypto";
 import { BooksRepo } from "../../src/repo";
 import { TorrentRecordsRepo } from "../../src/media/torrent-records";
 import { collectTransferMetrics } from "../../src/media/transfer-metrics-collect";
-import { crossSeedCommandSchema } from "../../src/media/cross-seed-state";
+import { crossSeedCommandHash, crossSeedCommandSchema } from "../../src/media/cross-seed-state";
 import { prepareReuseLayoutRoot } from "../../src/media/reuse-layout";
 import { testWorker } from "../fixtures/native-worker";
 import { processJob } from "../../src/worker/dispatcher";
@@ -40,7 +40,7 @@ async function fixture() {
       const operationId = randomUUID();
       const command = crossSeedCommandSchema.parse({ operationId, scope, releaseId: 1 });
       const job = repo.createJob({ type: "torrent_reuse" });
-      const receipt = { command, jobId: job.id, commandHash: "fixture", createdAt: new Date(now).toISOString() };
+      const receipt = { command, jobId: job.id, commandHash: crossSeedCommandHash(command), createdAt: new Date(now).toISOString() };
       repo.crossSeed.saveReceipt(receipt);
       record = repo.reserveReuseTorrent(ref, location, `offer-${n}`, scope, operationId);
       repo.crossSeed.saveReceipt({ ...receipt,
@@ -69,7 +69,7 @@ test("an unregistered format or mismatched storage root cannot acquire a reuse r
     expect(crossSeedCommandSchema.safeParse({ operationId, scope: { media: "music", targetId: 1 }, releaseId: 1 }).success).toBe(false);
     const command = crossSeedCommandSchema.parse({ operationId, scope: { media: "movie", targetId: 1 }, releaseId: 1 });
     const job = f.repo.createJob({ type: "torrent_reuse" });
-    f.repo.crossSeed.saveReceipt({ command, jobId: job.id, commandHash: "fixture", createdAt: job.created_at });
+    f.repo.crossSeed.saveReceipt({ command, jobId: job.id, commandHash: crossSeedCommandHash(command), createdAt: job.created_at });
     expect(() => f.repo.reserveReuseTorrent(ref, { rootId: "tv", relativePath: "reuse/data" }, "fixture",
       { media: "movie", targetId: 1 }, operationId)).toThrow("another media root");
     expect(f.repo.reuseTorrent(ref)).toBeFalsy();

@@ -1,4 +1,4 @@
-import { seedJob } from "../fixtures/jobs";
+import { seedJob, setJob } from "../fixtures/jobs";
 import { expect } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -99,8 +99,8 @@ export async function fixture(mode: "optimistic" | "verified" | "clone" = "optim
     get repo() { return repo; }, get db() { return db; }, counts: () => ({ removals, stops }),
     tracker: () => { tracker = true; }, loseAck: () => { lostAck = true; },
     inFlight: () => {
-      inFlightJobId = repo.createJob({ type: "torrent_reuse", nextRunAt: new Date(Date.now()+3600000).toISOString(), payload: { operationId: command.operationId } }).id;
-      repo.crossSeed.saveReceipt({ ...repo.crossSeed.receipt(command.operationId)!, jobId: inFlightJobId });
+      inFlightJobId = job.id;
+      setJob(repo,job.id,{status:"queued",next_run_at:new Date(Date.now()+3600000).toISOString()});
     },
     restart: async () => { await runtime?.stop(); runtime = undefined; db.close(); db = openDatabase(app); repo = new BooksRepo(db); },
     close: async () => { await runtime?.stop(); db.close(); await fs.rm(root, { recursive: true, force: true }); } };

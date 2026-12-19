@@ -6,7 +6,7 @@ import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { TransferMetricsRepo } from "../../src/media/transfer-metrics";
 import type { TransferMetricsStatus } from "../../src/media/transfer-metrics-types";
-import { crossSeedCommandSchema, type CrossSeedOrigin, type CrossSeedOutcome } from "../../src/media/cross-seed-state";
+import { crossSeedCommandHash, crossSeedCommandSchema, type CrossSeedOrigin, type CrossSeedOutcome } from "../../src/media/cross-seed-state";
 import { transferMetricsPrometheus } from "../../src/media/transfer-metrics-prometheus";
 import { CrossSeedMetrics } from "../../web/src/transfer-metrics";
 
@@ -19,7 +19,7 @@ function fixture() {
     const operationId = randomUUID(), jobId = nextJob++;
     if (status) jobs.set(jobId, { status });
     const command = crossSeedCommandSchema.parse({ operationId, scope: { media: "tv", targetId: 1 }, releaseId: 1 });
-    repo.crossSeed.saveReceipt({ command, jobId, origin, commandHash: "fixture", createdAt: new Date().toISOString(),
+    repo.crossSeed.saveReceipt({ command, jobId, origin, commandHash: crossSeedCommandHash(command), createdAt: new Date().toISOString(),
       ...(outcome ? { outcome: { kind: outcome, at: new Date().toISOString(), reason: "Fixture", reusedBytes: bytes, verification } } : {}) });
     return jobId;
   };
