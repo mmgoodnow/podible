@@ -1,3 +1,4 @@
+import { managedRoots } from "./formats";
 import { seedObligation } from "@podible/engine/retirement";
 import { captureReuseRoot, publishedReuseLayoutCapabilities } from "./reuse-layout";
 import { constants } from "node:fs";
@@ -292,7 +293,7 @@ export class TorrentStewardship {
         else {
           const row = matches[0]!;
           try {
-            if (matches.length !== 1 || row.downloadDir !== target.directory || !row.labels.includes(`Podible ${target.media === "books" ? "Books" : target.media === "movies" ? "Movies" : "TV"}`)) throw new Error("Binding mismatch");
+            if (matches.length !== 1 || row.downloadDir !== target.directory || !row.labels.includes(managedRoots[target.media].label)) throw new Error("Binding mismatch");
             await verifyStewardshipDirectory(this.repo, target);
             observed = observation(target, row, now, saved(this.repo, target)?.latest ?? null);
           } catch { observed = emptyObservation(target, now, "binding-unverified", "Daemon label, exact download layout or filesystem ownership no longer matches the private binding; health is not attributed to this record."); }

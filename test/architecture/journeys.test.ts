@@ -162,8 +162,8 @@ for (const { family } of journeys) for (const late of [false,true]) test(family 
     accepted(ref.nativeId);
     return ref;
   };
-  const managed = services.bookTorrentClient ?? video;
-  using removal = managed ? spyOn(managed,"removeRecord") : spyOn(services.itemServices!,"removeRecord");
+  using removal = spyOn((services.bookTorrentClient ?? video ?? services.itemServices!.client),"removeRecord");
+  using retirement = services.itemServices && spyOn(services.itemServices.retirement,"removeRecord");
   using pause = video ? spyOn(video,"quiesce") : undefined;
   const waiting = () => f.db.query(`SELECT state_json FROM operations
     WHERE status='waiting' AND stage='observe-transfer'
@@ -208,6 +208,7 @@ for (const { family } of journeys) for (const late of [false,true]) test(family 
   expect(revision()).toBe(pendingRevision + 1);
   expect(adds).toEqual([failed,alternate]);
   expect(removal).not.toHaveBeenCalled();
+  if (retirement) expect(retirement).not.toHaveBeenCalled();
   if (pause) expect(pause.mock.calls.map(([ref]) => ref.nativeId)).toEqual([failed]);
   expect(rejected()).toEqual(decisions);
   expect(f.db.query("SELECT native_id FROM lifecycle_transfers ORDER BY native_id").values().flat())

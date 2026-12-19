@@ -5,9 +5,10 @@ import { TorrentNotFoundError, type TorrentRef, type TorrentSnapshot } from "../
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { existsSync, mkdirSync, realpathSync, readFileSync, utimesSync } from "node:fs";
 import assert from "node:assert/strict";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { writeFileSync } from "node:fs";
-import type { Coverage, ItemServices, RetirementObservation, Selection } from "../../src/media/item-family";
+import type { Coverage, ItemServices, Selection } from "../../src/media/item-family";
+import { transmissionRetirementDaemon } from "../../src/media/torrent-retirement-transmission";
 import { album, assessment, coverage, rank, resolve } from "./album-family";
 
 export { album, itemIds, tracks, workId } from "./album-family";
@@ -48,7 +49,9 @@ export function albumClients(parent:string) {
   const disc = (name: string) => ({ id: ids.get(name)!, path: destinations.get(name)!, sizeBytes: 4096 });
   const downloads = new Map<string,string>();
   const sealed = new Set<string>();
-  const records = new Map<string,TorrentSnapshot & {labels:string[]; trackerSetDigest:string|null; announcedAt:number[]}>();
+  const records = new Map<string,TorrentSnapshot & {
+    id:number; labels:string[]; announce:string|null; lastAnnounceTime:number;
+  }>();
   const registrations: string[] = [];
   const published = new Map<string, Coverage>();
   const observations: string[] = [];
@@ -63,18 +66,72 @@ export function albumClients(parent:string) {
   const snapshot = (ref:TorrentRef) => {
     const row = managed(ref);
     if (!row) return null;
-    const {labels,trackerSetDigest,announcedAt,...seen} = row;
+    const {id,labels,announce,lastAnnounceTime,...seen} = row;
     return structuredClone(seen);
   };
-  function retirement(ref:TorrentRef):RetirementObservation|null {
-    const row = managed(ref);
-    if (!row) return null;
-    const {registrationDigest,trackerSetDigest:trackers,announcedAt} = row;
-    const registration = createHash("sha256").update(JSON.stringify([state.session,registrationDigest])).digest("hex");
-    return {snapshot:snapshot(ref)!,members:[{index:0,path:downloads.get(ref.nativeId)!,size:4096}],
-      proof:trackers ? {registration,trackers,announcedAt:[...announcedAt],seedSeconds:state.seedSeconds} : null};
-  }
+  const rpc = {
+    reads:[] as string[], sends:[] as number[],
+    beforeRead:undefined as ((hash:string) => void) | undefined,
+    fault:undefined as "before-remove" | "after-remove" | "rotate-session" | undefined,
+  };
+  const fetcher = (async (_url,init) => {
+    const {method,arguments:args} = JSON.parse(String(init?.body));
+    const headers = new Headers(init?.headers);
+    assert.equal(headers.get("Authorization"),"Basic "+Buffer.from("fixture:fixture").toString("base64"));
+    if (method === "torrent-remove") {
+      assert.equal(args.ids.length,1);
+      assert.equal(typeof args.ids[0],"number");
+      assert.equal(args["delete-local-data"],false);
+      rpc.sends.push(args.ids[0]);
+      if (rpc.fault === "rotate-session") state.session = "session-2";
+    }
+    const session = "album-transmission-"+state.session;
+    if (headers.get("X-Transmission-Session-Id") !== session)
+      return new Response(null,{status:409,headers:{"X-Transmission-Session-Id":session}});
+    const success = (data:object) => Response.json({result:"success",arguments:data});
+    if (method === "session-get") return success({"session-id":session});
+    assert.equal(args.ids.length,1);
+    const [id] = args.ids;
+    if (method === "torrent-remove") {
+      const entry = [...records].find(([,row]) => row.id === id);
+      assert(entry);
+      if (rpc.fault === "before-remove") throw Error("No acknowledgement");
+      assert(records.delete(entry[0]));
+      removals.push(display(entry[0]));
+      if (rpc.fault === "after-remove") throw Error("Lost removal response");
+      return success({});
+    }
+    assert.equal(method,"torrent-get");
+    assert.equal(typeof id,"string");
+    rpc.reads.push(id);
+    rpc.beforeRead?.(id);
+    const transfer = key({clientId:"fixture",nativeId:id});
+    observations.push(display(transfer));
+    const row = records.get(transfer);
+    if (!row) return success({torrents:[]});
+    const downloadDir = join(downloadRoot,row.location.relativePath);
+    const size = row.sizeBytes;
+    assert(size !== null);
+    const done = row.complete ? size : row.bytesDone ?? 0;
+    const fields = {
+      id:row.id, hashString:row.ref.nativeId, downloadDir,
+      labels:row.seedOnly ? [...row.labels,"Podible Seed Only"] : row.labels,
+      status:{inactive:0,checking:2,downloading:4,seeding:6}[row.state],
+      error:row.integrityError ? 3 : 0, secondsSeeding:state.seedSeconds,
+      totalSize:size, sizeWhenDone:size, leftUntilDone:size-done,
+      haveValid:row.verifiedBytes ?? done, haveUnchecked:row.uncheckedBytes ?? 0,
+      files:[{name:relative(downloadDir,downloads.get(id)!),length:size,bytesCompleted:done}],
+      fileStats:[{wanted:!row.seedOnly}],
+      trackerStats:row.announce ? [{id:1,announce:row.announce,hasAnnounced:true,lastAnnounceTime:row.lastAnnounceTime,
+        lastAnnounceSucceeded:true,lastAnnounceTimedOut:false,lastAnnounceResult:"Success"}] : [],
+    };
+    return success({torrents:[Object.fromEntries(Object.entries(fields).filter(([name]) => args.fields.includes(name)))]});
+  }) as typeof fetch;
   const services: ItemServices = {
+    ownershipTag:"Podible Items",
+    retirement:transmissionRetirementDaemon("fixture",{
+      readIdentity:() => ({username:"fixture",password:"fixture"}),fetcher,
+    }),
     families: [{
       family: album.family,
       resolve,
@@ -182,7 +239,7 @@ export function albumClients(parent:string) {
           sizeBytes:4096, message:null, labels:["Podible Items"], complete:!paused, ...(seedOnly && {seedOnly}),
           state:paused?"inactive":"seeding", bytesDone:0, downloadBytesPerSecond:0, observedAt:new Date().toISOString(),
           registrationDigest:createHash("sha256").update(JSON.stringify([transfer.nativeId,registrations.length])).digest("hex"),
-          trackerSetDigest:"b".repeat(64), announcedAt:[100] });
+          id:registrations.length,announce:"https://tracker.invalid/announce",lastAnnounceTime:Math.floor(Date.now()/1000) });
         if (state.interrupt) {
           state.interrupt = false;
           throw new Error("Lost register response");
@@ -209,16 +266,6 @@ export function albumClients(parent:string) {
       return coverage.filter(entry => visible.some(old => old.itemId === entry.itemId))
         .map(entry => entry.itemId).filter(id => !state.missingEncore || !id.endsWith(":encore"));
     },
-    async readRetirement(ref) {
-      observations.push(display(key(ref)));
-      return retirement(ref);
-    },
-    async removeRecord(ref, operationId, beforeSend) {
-      assert.equal(typeof operationId,"string");
-      if (!beforeSend(retirement(ref)!)) return;
-      removals.push(display(key(ref)));
-      assert(records.delete(key(ref)));
-    },
   };
-  return { services, state, disc, resumes, downloads, records, registrations, published, observations, removals };
+  return { services, state, disc, resumes, downloads, records, registrations, published, observations, removals, rpc };
 }

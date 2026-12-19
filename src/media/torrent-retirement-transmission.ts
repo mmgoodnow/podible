@@ -1,3 +1,4 @@
+import { managedRoots } from "./formats";
 import { z } from "zod";
 import { readTransmissionIdentity } from "./managed-transmission";
 import { completeTransmissionSeed, TransmissionRpc } from "./transmission-client";
@@ -21,34 +22,52 @@ export type RetirementDaemonSnapshot = {
 };
 /** Only raised before entering the transport that may send a remove. */
 export class RemovalNotSent extends Error {}
-export interface RetirementDaemon {
+export type DaemonBinding = Pick<RetirementBinding,"clientId"|"directory"|"hash"|"bindingDigest"> &
+  ({ owner:string } | Pick<RetirementBinding,"media">);
+export interface RetirementDaemon<B extends DaemonBinding = RetirementBinding> {
   readonly clientId: string;
-  read(binding: RetirementBinding, includeFiles?: boolean): Promise<RetirementDaemonSnapshot>;
+  read(binding: B, includeFiles?: boolean): Promise<RetirementDaemonSnapshot>;
   /** Single, conditional, record-only command. No automatic session renegotiation/retry. */
-  removeRecord(binding: RetirementBinding, expected: RetirementDaemonSnapshot,
+  removeRecord(binding: B, expected: RetirementDaemonSnapshot,
     obligation: RemovalObligation, beforeSend: (proof: RemovalProof) => void,
-    validatePackCandidate?: (snapshot: RetirementDaemonSnapshot) => void | Promise<void>): Promise<void>;
+    validateCandidate?: (snapshot: RetirementDaemonSnapshot) => void | Promise<void>): Promise<void>;
 }
-export function validateDaemonBinding(binding: RetirementBinding, snapshot: RetirementDaemonSnapshot) {
+// The daemon must re-read before dispatch. A refused send is distinct
+// from a lost acknowledgement, which keeps the durable claim in place.
+export function removalDispatch<B extends DaemonBinding,T>(
+  daemon:RetirementDaemon<B>, binding:B, snapshot:RetirementDaemonSnapshot, obligation:RemovalObligation,
+  validate?: (intent:T, fresh:RetirementDaemonSnapshot)=>Promise<void>,
+) {
+  return {
+    notSent:(error:unknown) => error instanceof RemovalNotSent,
+    remove:(intent:T, authorize:(proof:RemovalProof)=>boolean) => daemon.removeRecord(binding,snapshot,obligation,
+      proof => {
+        if (!authorize(proof)) throw Error("Final registration evidence changed");
+      },validate && (fresh => validate(intent,fresh))),
+  };
+}
+
+export function validateDaemonBinding(binding: DaemonBinding, snapshot: RetirementDaemonSnapshot) {
   const row = snapshot.record;
+  const owner = "owner" in binding ? binding.owner : managedRoots[binding.media].label;
   if (snapshot.clientId !== binding.clientId || !row || row.hashString.toLowerCase() !== binding.hash ||
-      row.downloadDir !== binding.directory || !row.labels.includes(`Podible ${binding.media === "books" ? "Books" : binding.media === "movies" ? "Movies" : "TV"}`))
+      row.downloadDir !== binding.directory || !owner.trim() || !row.labels.includes(owner))
     throw new Error("Private daemon record no longer matches the exact binding");
   return row;
 }
-export function completeDaemonRecord(binding: RetirementBinding, snapshot: RetirementDaemonSnapshot) {
+export function completeDaemonRecord(binding: DaemonBinding, snapshot: RetirementDaemonSnapshot) {
   const row = validateDaemonBinding(binding, snapshot);
   if (!completeTransmissionSeed(row) || !count.safeParse(row.secondsSeeding).success)
     throw new Error("Daemon record is not fully complete with a known actual seed counter");
   return row;
 }
-export function eligibleDaemonRecord(binding: RetirementBinding, snapshot: RetirementDaemonSnapshot, now: number) {
+export function eligibleDaemonRecord(binding: DaemonBinding, snapshot: RetirementDaemonSnapshot, now: number) {
   const row = completeDaemonRecord(binding, snapshot);
   const trackers = allTrackerRetirementEvidence(row.trackerStats, now);
   if (!trackers) throw new Error("Not every current tracker explicitly reports unregistration");
   return { row, trackers };
 }
-export function daemonRemovalProof(binding: RetirementBinding, snapshot: RetirementDaemonSnapshot, now: number): RemovalProof | null {
+export function daemonRemovalProof(binding: DaemonBinding, snapshot: RetirementDaemonSnapshot, now: number): RemovalProof | null {
   const row = completeDaemonRecord(binding,snapshot);
   const trackers = knownTrackerSet(row.trackerStats,now);
   if (!trackers) return null;
@@ -62,9 +81,18 @@ export function privateRetirementDaemon(options: {
   readIdentity?: typeof readTransmissionIdentity; fetcher?: typeof fetch; now?: () => number;
 } = {}): RetirementDaemon {
   const identityReader = options.readIdentity ?? readTransmissionIdentity;
-  const identity = identityReader(), clientId = `transmission:${identity.id}`;
+  const identity = identityReader();
+  return transmissionRetirementDaemon(`transmission:${identity.id}`, {
+    readIdentity:identityReader, fetcher:options.fetcher ?? boundedStewardshipFetch, now:options.now,
+  },identity);
+}
+
+export function transmissionRetirementDaemon(clientId:string, options: {
+  readIdentity:()=>{username:string;password:string}; fetcher:typeof fetch; now?:()=>number;
+}, identity = options.readIdentity()):RetirementDaemon<DaemonBinding> {
+  const identityReader = options.readIdentity;
   const identityDigest = retirementDigest(identity);
-  const fetcher = options.fetcher ?? boundedStewardshipFetch;
+  const {fetcher} = options;
   const url = "http://127.0.0.1:9091/transmission/rpc";
   const rpc = new TransmissionRpc({ url, username: identity.username, password: identity.password, fetcher, timeoutMs: 5000 });
   const currentIdentity = () => {
@@ -75,7 +103,7 @@ export function privateRetirementDaemon(options: {
     const value = await rpc.call("session-get", { fields: ["session-id"] });
     return z.string().min(16).max(256).parse(value["session-id"]);
   }
-  async function read(binding: RetirementBinding, includeFiles = false): Promise<RetirementDaemonSnapshot> {
+  async function read(binding: DaemonBinding, includeFiles = false): Promise<RetirementDaemonSnapshot> {
     if (binding.clientId !== clientId) throw new Error("Foreign private daemon binding");
     const before = await session();
     const data = await rpc.call("torrent-get", { ids: [binding.hash], fields: [

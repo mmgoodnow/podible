@@ -67,8 +67,15 @@ async function retire(ctx:Turn["ctx"], jobs: ItemJobs, command: ItemCommand, ser
     busy:() => store.busy(transfer),
     run:() => retireRegistration(services,{
       transfer,operationId:id,store,workId,assertActive:active,
-      async verify(row,files) {
-        if (!store.seedOnly(transfer.id)) return verifyOriginalMembers(services.storage,row,files);
+      directory() {
+        const owner = ctx.repo.crossSeed.registrationOwner(transfer);
+        const location = store.seedOnly(transfer.id)
+          ? owner && ctx.repo.crossSeed.optimisticRegistration(owner)?.location : downloadLocation(transfer);
+        if (!location) throw Error("Missing registration location");
+        return downloadDirectory({downloadRoot:services.storage.downloadRoot,rootId:"items"},location);
+      },
+      async verify(members,files) {
+        if (!store.seedOnly(transfer.id)) return verifyOriginalMembers(services.storage,transfer,members,files);
         const seeds = ctx.repo.crossSeed;
         const owner = seeds.registrationOwner(transfer);
         const seed = owner && seeds.optimisticRegistration(owner);
@@ -76,9 +83,8 @@ async function retire(ctx:Turn["ctx"], jobs: ItemJobs, command: ItemCommand, ser
             ctx.repo.reuseTorrent(transfer)?.transfer_id !== transfer.id ||
             !sameFiles(seed.plan.sources.map(({id,path,size})=>({id,path,sizeBytes:size})),files))
           throw Error("Reuse requires the exact active files");
-        observedRegistration(row.snapshot,transfer,seed.location);
         const downloads = await verifySeedLayout(ctx,seed,"items",services.storage.downloadRoot);
-        assertSeedMembers(downloads,seed,row.members);
+        assertSeedMembers(downloads,seed,members);
       },
       files:() => jobs.registrationFiles(transfer.id),
     }),

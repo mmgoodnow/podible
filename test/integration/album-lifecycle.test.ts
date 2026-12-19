@@ -2096,6 +2096,21 @@ test.each(["checking","downloading"] as const)("a client still %s the original f
   expect(f.removals).toEqual(["original"]);
 });
 
+test("a complete seed with a local integrity error cannot authorize retirement", async () => {
+  using f = fixture();
+  const {retireId} = await withdrawOriginal(f);
+  expireGrace(f.app.db,1);
+  const record = f.records.get("transfer:original")!;
+  expect(record.complete).toBe(true);
+  record.integrityError = "piece-mismatch";
+  await f.app.step(retireId);
+  expect(f.app.operation(retireId).status).toBe("waiting");
+  expect(f.rpc.sends).toEqual([]);
+  delete record.integrityError;
+  await f.app.run(retireId);
+  expect(f.removals).toEqual(["original"]);
+});
+
 test("retirement refuses a changed registration mode even with identical files", async () => {
   using f = fixture();
   const { retireId } = await withdrawOriginal(f);
@@ -2115,28 +2130,23 @@ test.each(["fresh","converted"] as const)("removal retry pins the instance, trac
   const { retireId } = await withdrawOriginal(f);
   expireGrace(f.app.db,1);
   const record = f.records.get(offer("original").transfer.id)!;
-  const {trackerSetDigest, registrationDigest} = record;
-  record.trackerSetDigest = null;
+  const {announce,id,lastAnnounceTime} = record;
+  record.announce = null;
   await f.app.step(retireId);
   expect(f.app.db.query("SELECT 1 FROM lifecycle_events WHERE event='retiring'").all()).toEqual([]);
-  record.trackerSetDigest = trackerSetDigest;
-  const remove = f.services.removeRecord;
-  let sent = 0;
-  f.services.removeRecord = async (_transfer,_operationId,beforeSend) => {
-    if (!beforeSend((await f.services.readRetirement(_transfer))!)) return;
-    sent++;
-    throw new Error("No acknowledgement");
-  };
+  record.announce = announce;
+  f.rpc.fault = "before-remove";
   await expect(f.app.step(retireId)).rejects.toThrow("No acknowledgement");
   f.state.seedSeconds += 500;
   await expect(f.app.step(retireId)).rejects.toThrow("No acknowledgement");
-  expect(sent).toBe(2);
-  f.services.removeRecord = remove;
+  expect(f.rpc.sends).toEqual([id,id]);
+  f.rpc.fault = undefined;
   const app = f.restart();
   const held = async () => {
     await app.step(retireId);
     expect(app.operation(retireId).status).toBe("waiting");
     expect(f.removals).toEqual([]);
+    expect(f.rpc.sends).toEqual([id,id]);
     expect((await app.rpc("second","request",album)).error?.message).toContain("Item retirement in progress");
   };
   // A hold pauses retry without expiring the claim or consuming retries.
@@ -2149,36 +2159,40 @@ test.each(["fresh","converted"] as const)("removal retry pins the instance, trac
   f.state.session = "session-2";
   await held();
   f.state.session = "session-1";
-  record.registrationDigest = "c".repeat(64);
+  record.id++;
   await held();
-  record.registrationDigest = registrationDigest;
-  record.trackerSetDigest = "d".repeat(64);
+  record.id = id;
+  record.announce = "https://other.invalid/announce";
   await held();
-  record.trackerSetDigest = trackerSetDigest;
-  record.announcedAt = [99];
+  record.announce = announce;
+  record.lastAnnounceTime--;
   await held();
-  record.announcedAt = [100];
+  record.lastAnnounceTime = lastAnnounceTime;
   f.state.seedSeconds--;
   await held();
   f.state.seedSeconds++;
   await app.run(retireId);
+  expect(f.rpc.sends).toEqual([id,id,id]);
   expect(f.removals).toEqual(["original"]);
   expect((await app.command("second")).jobId).toBeNull();
 });
 
-test.each(["instance","member","session"])("a replacement between observation and conditional removal is not removed: %s",async change => {
+test.each(["instance","member","mode","session"])("a replacement between observation and conditional removal is not removed: %s",async change => {
   using f = fixture();
   const {retireId} = await withdrawOriginal(f);
   expireGrace(f.app.db,1);
-  const remove = f.services.removeRecord;
-  f.services.removeRecord = async (transfer,operationId,beforeSend) => {
-    expect(transfer.nativeId).toBe(offer("original").transfer.nativeId);
-    if (change === "instance") f.records.get("transfer:original")!.registrationDigest = "f".repeat(64);
+  const {nativeId} = offer("original").transfer;
+  const record = f.records.get("transfer:original")!;
+  f.rpc.beforeRead = hash => {
+    if (f.rpc.reads.length !== 2) return;
+    if (change === "instance") record.id++;
     if (change === "session") f.state.session = "replaced";
-    if (change === "member") f.downloads.set(transfer.nativeId,f.disc("original").path);
-    await remove(transfer,operationId,beforeSend);
+    if (change === "member") f.downloads.set(hash,f.disc("original").path);
+    if (change === "mode") record.seedOnly = false;
   };
   await f.app.step(retireId);
+  expect(f.rpc.reads).toEqual([nativeId,nativeId]);
+  expect(f.rpc.sends).toEqual([]);
   expect(f.app.db.query("SELECT 1 FROM lifecycle_events WHERE event='retiring'").all()).toEqual([]);
   const app = f.restart();
   expect((await app.command("second")).jobId).toBeNull();
@@ -2186,16 +2200,29 @@ test.each(["instance","member","session"])("a replacement between observation an
   expect(f.removals).toEqual([]);
 });
 
+test("a session challenge at dispatch never replays a numeric removal in the new session", async () => {
+  using f = fixture();
+  const {retireId} = await withdrawOriginal(f);
+  expireGrace(f.app.db,1);
+  const {id} = f.records.get("transfer:original")!;
+  f.rpc.fault = "rotate-session";
+  await expect(f.app.step(retireId)).rejects.toThrow("Record-only removal acknowledgement is unavailable");
+  expect(f.rpc.sends).toEqual([id]);
+  f.rpc.fault = undefined;
+  const app = f.restart();
+  await app.step(retireId);
+  expect(app.operation(retireId).status).toBe("waiting");
+  expect(f.rpc.sends).toEqual([id]);
+  expect(f.removals).toEqual([]);
+  expect(f.records.get("transfer:original")?.id).toBe(id);
+});
+
 test("lost removal response blocks demand until the same job reconciles the missing record after restart", async () => {
   using f = fixture();
   const { original, retireId } = await withdrawOriginal(f);
   expireGrace(f.app.db, 1);
   const runId = f.app.operation(retireId).id;
-  const remove = f.services.removeRecord;
-  f.services.removeRecord = async (transfer, operationId, beforeSend) => {
-    await remove(transfer, operationId, beforeSend);
-    throw new Error("Lost removal response");
-  };
+  f.rpc.fault = "after-remove";
   await expect(f.app.run(retireId)).rejects.toThrow("Lost removal response");
   expect(f.records.size).toBe(0);
   expect(f.removals).toEqual(["original"]);
@@ -2216,6 +2243,7 @@ test("lost removal response blocks demand until the same job reconciles the miss
   f.observations.length = 0;
   await app.run(retireId);
   expect(f.observations).toEqual(["original"]);
+  expect(f.rpc.sends).toHaveLength(1);
   expect(f.removals).toEqual(["original"]);
   expect(events()).toEqual(itemIds.flatMap(id => [[id, "retiring", transferId], [id, "retired", transferId]]));
   expect((await app.command("second")).jobId).toBeNull();

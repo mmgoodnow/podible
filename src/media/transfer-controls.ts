@@ -1,12 +1,15 @@
-import { assertReadable, settledSeed } from "@podible/engine/observation";
+import path from "node:path";
+import { completeTransmissionSeed } from "./transmission-client";
+import { daemonRemovalProof, removalDispatch, validateDaemonBinding } from "./torrent-retirement-transmission";
+import { retirementDigest } from "./torrent-retirement-evidence";
 import { assertDownloadIdentity, matchesTorrent } from "./download-lifecycle";
 import { torrentLocation, type TorrentRecord } from "./torrent-records-schema";
 import type { CrossSeedRepo, OptimisticRegistration } from "./cross-seed-state";
 import { TorrentNotFoundError, type DownloadLocation, type SeedClient, type TorrentClient, type TorrentReader, type TorrentRef, type TorrentSnapshot } from "./torrent-client";
 import { withRegistrationLock } from "./torrent-use";
 import type { RetirementStore } from "@podible/lifecycle/retirement";
-import { executeRetirement, type RemovalProof } from "@podible/engine/retirement";
-import type { FileRecord, ItemServices, RetirementObservation, Transfer } from "./item-family";
+import { executeRetirement } from "@podible/engine/retirement";
+import type { FileRecord, ItemServices, Transfer } from "./item-family";
 
 export function downloadLocation(ref:TorrentRef) {
   return {rootId:"items",relativePath:"transfer-"+ref.nativeId};
@@ -27,46 +30,55 @@ export function sameFiles(files: FileRecord[], expected: FileRecord[]) {
 
 /** Null is confirmed absence, not a transport failure. Only an earlier
  * committed intent allows absence to stand in for an acknowledgement. */
-export function retireRegistration(services: Pick<ItemServices,"client"|"readRetirement"|"removeRecord">, input: {
+export function retireRegistration(services: ItemServices, input: {
   transfer: Transfer; operationId: string; store: RetirementStore; workId:string; files(): FileRecord[];
-  verify(row:RetirementObservation,files:FileRecord[]):Promise<void>;
+  directory():string;
+  verify(members:{index:number;path:string;size:number}[],files:FileRecord[]):Promise<void>;
   assertActive(): void;
 }) {
   const {transfer,operationId} = input;
   const {clientId,nativeId} = transfer;
-  const ref = {clientId,nativeId};
+  const daemon = services.retirement;
   return withRegistrationLock({clientId,infoHash:nativeId}, async () => {
     input.assertActive();
-    if (clientId !== services.client.id) throw Error("Registration client changed");
+    if (clientId !== services.client.id || clientId !== daemon.clientId) throw Error("Registration client changed");
     const removal = input.store.removal(input.workId,transfer,operationId);
-    const result = await executeRetirement({
+    const result = await executeRetirement<NonNullable<typeof removal.prior>>({
       prior:removal.prior, advance:removal.advance, active:input.assertActive,
       async observe() {
-        const current = await services.readRetirement(ref);
+        const directory = input.directory();
+        const owner = services.ownershipTag;
+        const binding = {clientId,hash:nativeId,directory,owner,bindingDigest:retirementDigest([transfer.id,directory,owner])};
+        const current = await daemon.read(binding,true);
         input.assertActive();
-        if (current === null) return {kind:"absent"};
+        if (!current.record) return {kind:"absent"};
+        const row = validateDaemonBinding(binding,current);
+        if (!row.labels.includes("Podible Seed Only") || !row.files?.length ||
+            row.fileStats?.length !== row.files.length || row.fileStats.some(file => file.wanted))
+          throw Error("Transfer mode changed");
+        if (!completeTransmissionSeed(row) || row.files.some(file => file.bytesCompleted !== file.length) ||
+            row.files.reduce((sum,file)=>sum+file.length,0) !== row.totalSize)
+          return {kind:"blocked",blocker:"incomplete-transfer"};
         const files = input.files();
-        const {registrationDigest,sizeBytes} = current.snapshot;
-        const location = {...current.snapshot.location};
-        const members = JSON.stringify(current.members);
-        const evidence = ({snapshot:row,proof,members:fresh}:RetirementObservation):RemovalProof|null => {
-          observedRegistration(row,ref,location);
-          assertReadable(row);
-          // Both a sealed original and a reuse layout must be write-protected.
-          if (!row.seedOnly) throw Error("Transfer mode changed");
-          if (!registrationDigest || row.registrationDigest !== registrationDigest || row.sizeBytes !== sizeBytes ||
-              sizeBytes !== fresh.reduce((sum,member)=>sum+member.size,0) ||
-              !settledSeed(row.state,row.complete) || !sameFiles(files,input.files()) ||
-              members !== JSON.stringify(fresh)) return null;
-          return proof;
-        };
-        const observed = evidence(current);
-        if (observed) await input.verify(current,files);
+        const members = row.files.map(({name,length},index) => {
+          if (path.isAbsolute(name) || /[\\\x00-\x1f]/.test(name) || name.split("/").some(part => !part || part==="." || part===".."))
+            throw Error("Invalid registration member");
+          return {index,path:path.join(directory,name),size:length};
+        });
+        const observed = daemonRemovalProof(binding,current,Date.now());
+        if (observed) await input.verify(members,files);
         return {
           kind:"present",observed,obligation:"minimum",seedFloor:() => 0,
-          plan:removal.plan,eligible:removal.eligible,
-          remove:(_,authorize) => services.removeRecord(ref,operationId + ":" + transfer.id,fresh => authorize(evidence(fresh))),
-          confirmAbsent:async () => await services.readRetirement(ref) === null,
+          plan:removal.plan,eligible:value => removal.eligible(value) && sameFiles(files,input.files()) && input.directory() === directory,
+          ...removalDispatch(daemon,binding,current,"minimum",async (_,fresh) => {
+            if (JSON.stringify(fresh.record?.files) !== JSON.stringify(row.files) ||
+                JSON.stringify(fresh.record?.fileStats) !== JSON.stringify(row.fileStats))
+              throw Error("Registration members changed");
+          }),
+          confirmAbsent:async () => {
+            const after = await daemon.read(binding);
+            return after.clientId === clientId && after.identityDigest === current.identityDigest && !after.record;
+          },
         };
       },
     });

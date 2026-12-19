@@ -302,6 +302,14 @@ restarts and check actual outcomes. A blank history before that commit is
 not a failure or a pass. Neither suite proves the absence of a second
 implementation, or that any particular build is running on Cyprus.
 
+At `aadd756d`, the common download plan became the sole caller of group
+submission and observation. Restart tests compare the actual submitted
+group with the one dispatched by the shared plan, including a lost reply.
+At `b70d5f2b`, pressure discovery and restart cleanup use a single registry.
+The album fixture now answers Transmission RPC rather than supplying its
+own removal proof and removal implementation. Its separate item selection
+and retirement inventory still need consolidation.
+
 ## Production evidence required after rollout
 
 The isolated revision 38 to 54 rehearsal compared both directions of

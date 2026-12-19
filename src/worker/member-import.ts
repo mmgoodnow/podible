@@ -6,7 +6,7 @@ import { sealObservedDownload } from "../media/download-observation";
 import { downloadComplete } from "../media/download-lifecycle";
 import { adoptContentFile } from "../media/content-store";
 import { inspectDownloadMembers } from "../media/download-members";
-import type { FileRecord, ItemServices, RetirementObservation, Selection } from "../media/item-family";
+import type { FileRecord, ItemServices, Selection } from "../media/item-family";
 import type { TorrentSnapshot } from "../media/torrent-client";
 import { downloadLocation, observedRegistration, sameFiles } from "../media/transfer-controls";
 import { downloadDirectory } from "../media/transfer-manager";
@@ -94,12 +94,11 @@ export async function inspectAndAdoptMembers(input: Omit<Members,"files"> & {
 }
 
 export async function verifyOriginalMembers({contentRoot,downloadRoot:downloads}:ItemServices["storage"],
-  {snapshot,members}:RetirementObservation, expected:FileRecord[]) {
-  const location = downloadLocation(snapshot.ref);
-  observedRegistration(snapshot,snapshot.ref,location);
+  ref:Selection["transfer"], members:{index:number; path:string; size:number}[], expected:FileRecord[]) {
+  const location = downloadLocation(ref);
   const sourceRoot = downloadDirectory({downloadRoot:downloads,rootId:location.rootId},location);
   const plan = await readCanonicalDownload(contentRoot,sourceRoot);
-  if (!plan?.sealed || plan.infoHash !== snapshot.ref.nativeId || plan.clientId !== snapshot.ref.clientId ||
+  if (!plan?.sealed || plan.infoHash !== ref.nativeId || plan.clientId !== ref.clientId ||
       members.some(member => plan.files[member.index]?.size !== member.size))
     throw Error("Registration inventory changed");
   await inspectDownloadMembers({contentRoot,downloads,sourceRoot,files:members,manifest:plan.files});

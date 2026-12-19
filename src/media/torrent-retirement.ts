@@ -1,6 +1,6 @@
 import { ownsMaintenance } from "../worker/maintenance-operation";
 import { testItemSchema, type TestItem } from "./torrent-retirement-types";
-import { completeDaemonRecord, daemonRemovalProof, RemovalNotSent } from "./torrent-retirement-transmission";
+import { completeDaemonRecord, daemonRemovalProof, removalDispatch } from "./torrent-retirement-transmission";
 import { permitsRemoval, executeRetirement, type RetirementEvidence, unusedRegistration } from "@podible/engine/retirement";
 import { assertWorkerActive } from "../worker/context";
 import { z } from "zod";
@@ -231,10 +231,7 @@ export class TorrentRetirement {
             return anchor === value.packProof!.anchorDigest && !originCancelled(value);
           } catch { active(); return false; }
         },
-        notSent:error => error instanceof RemovalNotSent,
-        remove:(value,authorize) => daemon.removeRecord(binding,snapshot,obligation,checked => {
-          if (!authorize(checked)) throw new Error("Final registration evidence changed");
-        },packCheck ? async fresh => {
+        ...removalDispatch(daemon,binding,snapshot,obligation,packCheck ? async (value:RetirementIntent,fresh) => {
           const pack = packCheck();
           verifyPackCandidate(pack,fresh,Math.max(seedFloor,row.secondsSeeding));
           if (await verifyPackAnchor(pack,fresh,daemon,active) !== value.packProof!.anchorDigest)

@@ -1,5 +1,6 @@
+import type { DaemonBinding, RetirementDaemon } from "./torrent-retirement-transmission";
 import { z } from "zod";
-import type { TorrentClient, TorrentRef, TorrentSnapshot } from "./torrent-client";
+import type { TorrentClient } from "./torrent-client";
 import type { Coverage, ItemFamily, ItemScope, Listing, Work } from "@podible/engine/item";
 export type { Coverage, FileRecord, ItemFamily, ItemScope, Work } from "@podible/engine/item";
 
@@ -32,14 +33,6 @@ export function familyFor(families: readonly ItemFamily[] | undefined, key: stri
   return matches[0]!;
 }
 
-// Retirement needs a session-fenced record and tracker evidence from the
-// same daemon read. Neither an infohash nor a normal snapshot is sufficient.
-export type RetirementObservation = {
-  snapshot: TorrentSnapshot;
-  proof: import("@podible/engine/retirement").RemovalProof | null;
-  members: readonly {index:number; path:string; size:number}[];
-};
-
 /** Read-before-write reconciliation and a stable effect key are both required:
  * the client may have completed an earlier call without acknowledging it. */
 export type ItemServices = {
@@ -59,8 +52,6 @@ export type ItemServices = {
   submitted(version: string, itemIds: readonly string[]): Promise<string[]>;
   // Only an explicit indexing delay may wait. Missing or extra IDs are a failed proof.
   verify(version: string, coverage: Coverage): Promise<string[] | "pending">;
-  readRetirement(ref: TorrentRef): Promise<RetirementObservation | null>;
-  // Re-read under the same session, authorize synchronously at dispatch,
-  // and remove only the numeric record, never data. No session retry.
-  removeRecord(ref: TorrentRef, operationId: string, beforeSend: (fresh: RetirementObservation) => boolean): Promise<void>;
+  ownershipTag: string;
+  retirement: RetirementDaemon<DaemonBinding>;
 };
