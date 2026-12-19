@@ -60,7 +60,15 @@ export async function selectionPlan(repo: BooksRepo, jobs: ItemJobs, command: It
   const history = repo.candidateHistory(jobId,command.id);
   if (claim.stage !== discoveryStage(command) || claim.state_json !== null || history.checkpoint || history.entries.length)
     return restorePlan(repo,jobs,command,scope,claim,jobId,history);
-  const offers = selection.array().parse(await services.discover(scope));
+  const attempts = await rankOffers(scope,family,services,history,0);
+  return { history, baseline:incumbents(scope), attempts, position:0 };
+}
+
+export async function rankOffers(scope:ItemScope, family:ItemFamily, services:ItemServices, history:CandidateHistory,
+  first:number, distinct?:(part:{key:string;hash:string})=>boolean) {
+  const offers = selection.array().parse(await services.discover(scope))
+    .filter(({release,transfer}) => !distinct || distinct({key:release.id,hash:transfer.nativeId}));
+  if (!offers.length) return [];
   const claimed = new Set<number>();
   const listings = offers.map(({release}) => Object.freeze(release));
   const ranked = family.rank(scope,Object.freeze(listings)).map(indexes => {
@@ -68,9 +76,8 @@ export async function selectionPlan(repo: BooksRepo, jobs: ItemJobs, command: It
     if (scope.action === "reuse" && parts.length !== 1) throw new Error("Reuse requires one exact registration");
     return releaseChoice.parse({parts});
   });
-  const attempts = rankedGroups(ranked, ({parts}) => parts.map(({release,transfer}) =>
-    ({key:release.id,id:transfer.id,hash:transfer.nativeId,transfer:JSON.stringify([transfer.clientId,transfer.nativeId.toLowerCase()])})),0,history);
-  return { history, baseline:incumbents(scope), attempts, position:0 };
+  return rankedGroups(ranked, ({parts}) => parts.map(({release,transfer}) =>
+    ({key:release.id,id:transfer.id,hash:transfer.nativeId,transfer:JSON.stringify([transfer.clientId,transfer.nativeId.toLowerCase()])})),first,history);
 }
 
 export function restorePlan(repo: BooksRepo, jobs: ItemJobs, command: ItemCommand, scope: ItemScope, claim: Checkpoint,

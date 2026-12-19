@@ -1,4 +1,5 @@
 import { expect, spyOn } from "bun:test";
+import { ProviderFailure } from "../../src/media/provider-failure";
 import { readFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { hashSessionToken } from "../../src/auth";
@@ -32,13 +33,29 @@ export function journeyClient(services: Partial<WorkerContext>): Pick<TorrentCli
   return client;
 }
 
-export async function recoveryOffers(f: Host, family: "book" | "movie" | "TV pack" | "synthetic album") {
+export async function recoveryOffers(f: Host, family: "book" | "movie" | "TV pack" | "synthetic album", outage?:()=>void) {
   const { repo, settings } = f;
+  let searches = 0;
+  const late = !!outage;
+  const available = <T>(offers:T[]) => {
+    searches++;
+    if (late && searches === 1) return offers.slice(0,1);
+    if (outage && searches === 2) {
+      outage();
+      throw new ProviderFailure("Indexer offline",1000,true);
+    }
+    return offers;
+  };
   switch (family) {
     case "movie": {
       const movie = createFixtureMovieServices(settings.movies.managedRoot);
       const failed = movie.addOffer("stalled", 1920, true).infoHash!;
       const alternate = movie.addOffer("backup", 1280).infoHash!;
+      const search = movie.services.search;
+      movie.services.search = async (...args) => {
+        const batch = await search(...args);
+        return {...batch,offers:available(batch.offers)};
+      };
       const services = { movieServices:movie.services };
       const { request } = await executeMethod(moviesRouter.routes.request, { ...caller(f), ...services }, { tmdbId:fixtureMovie.tmdbId });
       return { services, failed, alternate, items:["movie:" + request.targetId], root:f.contentRoot,
@@ -57,6 +74,11 @@ export async function recoveryOffers(f: Host, family: "book" | "movie" | "TV pac
       const failed = tv.addRelease("stalled", keys, { stalled:true }).infoHash!;
       const bytes = keys.map(key => Buffer.from("backup episode " + key));
       const alternate = tv.addPack("backup", keys, { bytes }).infoHash;
+      const search = tv.services.search;
+      tv.services.search = async (...args) => {
+        const batch = await search(...args);
+        return {...batch,offers:available(batch.offers)};
+      };
       const { request } = await executeMethod(createTvRouter(catalog).routes.request, caller(f), { tmdbId:70, seasonNumbers:[1] });
       const items = repo.tv.wantedEpisodeIds(request.requestId).map(id => "tv:" + request.targetId + ":" + id);
       expect(items).toHaveLength(2);
@@ -67,7 +89,7 @@ export async function recoveryOffers(f: Host, family: "book" | "movie" | "TV pac
       const first = offer("stalled");
       first.release.externalId = "original";
       first.release.provider = "other";
-      disc.services.discover = async () => [first, offer("original")];
+      disc.services.discover = async () => available([first, offer("original")]);
       const services = { itemServices:disc.services };
       await executeMethod(itemsRouter.routes.request, { ...caller(f), ...services }, album);
       return { services, failed:first.transfer.nativeId, alternate:offer("original").transfer.nativeId, items:itemIds, root:f.root,
@@ -91,13 +113,17 @@ export async function recoveryOffers(f: Host, family: "book" | "movie" | "TV pac
         repo.registrationCache.put({ ...source, key:torrentCacheKeyFor(source), torrentBytes });
         const offer = { ...source, guid, title:"Piranesi Susanna Clarke English " + guid + " PDF",
           mediaType:"ebook" as const, sizeBytes:bytes.length, seeders:5-i, leechers:0, raw:{} };
-        return { infoHash, bytes, ids:repo.releaseInbox.ingest("books",[offer],now) };
+        return { infoHash, bytes, offer, ids:repo.releaseInbox.ingest("books",[offer],now) };
       });
       const services = { bookTorrentClient:new FakeBookTorrentClient(settings.libraryRoot,{ contents, completeAfterPolls:1 }),
-        modelProvider:model([{ selections:[{ parts:[0] },{ parts:[1] }], confidence:1, reason:"Complete editions" },
+        modelProvider:model([...(late ? [
+          { selections:[{parts:[0]}], confidence:1, reason:"First edition" },
+          { primaryQuery:"Piranesi Susanna Clarke", alternateQuery:null },
+          { selections:[{parts:[0]}], confidence:1, reason:"New edition" },
+        ] : [{ selections:[{ parts:[0] },{ parts:[1] }], confidence:1, reason:"Complete editions" }]),
           { selectedIndices:[0], confidence:1, reason:"Complete PDF" }]).provider };
-      repo.createJob({ type:"acquire", bookId, payload:{ bookId, media:["ebook"], feedCandidateIds:offers.flatMap(o => o.ids) } });
-      return { services, failed:offers[0]!.infoHash, alternate:offers[1]!.infoHash, items:["ebook:"+bookId],
+      repo.createJob({ type:"acquire", bookId, payload:{ bookId, media:["ebook"], feedCandidateIds:available(offers).flatMap(o => o.ids) } });
+      return { services, listings:offers.map(o=>o.offer), failed:offers[0]!.infoHash, alternate:offers[1]!.infoHash, items:["ebook:"+bookId],
         root:settings.libraryRoot, bytes:[offers[1]!.bytes] };
     }
   }

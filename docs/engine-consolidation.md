@@ -149,6 +149,7 @@ Check the ledger against the diff and the independent review.
 | Family-specific withdrawal decisions | One policy decides which acquisitions to stop and which to keep for other requests. | `db354d0b` |
 | Separate book acquisition for each release in a multipart download | Each new source belongs to the actual acquisition. Reusing it for another version preserves the original file and transfer links. Existing standalone imports keep their identities. | `094dcbfe` |
 | Parallel seed-only planning and execution | All four families use the same file and layout checks, client registration and recovery. The old receipt reader remains necessary for existing seeds. | `e8818552` |
+| Temporary book holds on lost replies and independent seed acknowledgement | Recovery of a bound torrent creates no extra hold. A single transaction binds the observed torrent, records the outcome and releases the original hold. | `fd4eae8a` |
 
 At `8a9b0edf`, the unchanged matrix passed 214 checks covering 51
 requirements and 22 architectural checks. The deletion mostly affected

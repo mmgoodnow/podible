@@ -515,7 +515,12 @@ export async function registerBookDownload<T>(
         options.assertWanted?.();
         unchanged();
       },
-      state: () => shared() ? "join" : owner.book_id !== bookId ? "reclaim" : priorReservation ? "retry" : "fresh",
+      state() {
+        if (shared()) return "join";
+        if (owner.book_id !== bookId) return "reclaim";
+        if (!priorReservation) return "fresh";
+        return owner.releaseIds.length ? "retry" : "unbound";
+      },
       validateTree: () => validateDownloadTree(directoryFor(owner), metadata, contentRoot),
     },
     beforeAdd() {

@@ -104,7 +104,7 @@ export type Download = {
   reservation?: {
     admission: string;
     assertWritable(): void;
-    state(): "fresh" | "retry" | "join" | "reclaim";
+    state(): "fresh" | "retry" | "unbound" | "join" | "reclaim";
     validateTree(): Promise<void>;
   };
   beforeAdd?(location: DownloadLocation): void;
@@ -303,9 +303,12 @@ export function registerLibraryDownload(
       library?.beforeAdd?.(location);
     };
     const operationId = operation(location);
-    // A reserved directory does not imply a new dispatch. Inspect it first.
-    const observed = state === "retry" ? await observe(location) : landed;
-    if (state === "retry" && observed === null) {
+    // An unbound reservation can become an orphan while we inspect it.
+    // Protect that gap with the same operation ID as any eventual dispatch.
+    if (state === "unbound") holdRegistration(store,identity,operationId,pin);
+    const retry = state === "retry" || state === "unbound";
+    const observed = retry ? await observe(location) : landed;
+    if (retry && observed === null) {
       const noSpace = await capacity();
       if (noSpace) {
         assertActive();
@@ -317,7 +320,7 @@ export function registerLibraryDownload(
     const ref = await commitRegistration(store,{
       identity:{clientId:client.id,nativeId:infoHash},assertActive,
       prior:observed === undefined ? "fresh" : observed,
-      operationId,pin,requirePriorHold:!reserved && !reservation,
+      operationId,pin:state === "unbound" ? undefined : pin,requirePriorHold:state === "unbound" || (!reserved && !reservation),
       client, mode:"download", location, metainfo() {
         if (library) return library.currentMetainfo();
         if (!metainfo) throw Error("Missing download descriptor");
@@ -329,7 +332,7 @@ export function registerLibraryDownload(
       bind(ref) {
         // An existing reservation may still need a custody handoff. Commit
         // it with the binding, never while inspecting an uncertain transfer.
-        if (reservation && observed) pin();
+        if (reservation && observed && state !== "unbound") pin();
         return bind(ref,location);
       },
     });

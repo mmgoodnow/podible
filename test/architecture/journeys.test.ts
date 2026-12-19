@@ -7,6 +7,7 @@ import { storagePaths } from "../../src/media/managed-storage";
 import { formatJobs } from "../../src/media/formats";
 import { TorrentNotFoundError, type DownloadLocation, type TorrentClient } from "../../src/media/torrent-client";
 import { AsyncLocalStorage } from "node:async_hooks";
+import * as library from "../../src/library/service";
 import * as selection from "../../src/worker/selection";
 import * as transfers from "../../src/media/transfer-manager";
 import * as reusePlanning from "../../src/media/reuse-plan";
@@ -67,9 +68,27 @@ function expectBookWriter(f:Host, writer:number, hashes:string[]) {
 
 // Restart during the first download, then again after the client accepts the alternate.
 
-for (const { family } of journeys) test(family + ": recover a stalled offer and reconcile the alternate after restart", async () => {
+for (const { family } of journeys) for (const late of [false,true]) test(family + (late
+  ? ": discover a new replacement after a stall and recover its lost reply"
+  : ": recover a stalled offer and reconcile the alternate after restart"), async () => {
   await using f = await pressure.fixture();
-  const { services:ports, failed, alternate, items, root, bytes } = await recoveryOffers(f, family);
+  let deferred = false;
+  const probing = new AsyncLocalStorage<boolean>();
+  const probe = selection.probeReplacement;
+  using probes = spyOn(selection,"probeReplacement").mockImplementation(input =>
+    probing.run(true,() => probe(input)));
+  const outage = () => {
+    expect(probing.getStore()).toBe(true);
+    deferred = true;
+  };
+  const { services:ports, failed, alternate, items, root, bytes, listings } = await recoveryOffers(f, family, late ? outage : undefined);
+  using search = listings ? spyOn(library,"runSearchBatch").mockImplementation(async () => {
+    if (late && !deferred) {
+      outage();
+      return {results:[],failures:[{kind:"unavailable",provider:"Fixture",retryAt:Date.now()+1000,status:503,message:"Offline"}]};
+    }
+    return {results:listings,failures:[]};
+  }) : undefined;
   const services: Partial<WorkerContext> = ports;
   const writer = family === "book" ? f.repo.listJobsByType("acquire")[0]!.id : null;
   const client = journeyClient(services);
@@ -153,6 +172,14 @@ for (const { family } of journeys) test(family + ": recover a stalled offer and 
   expect(inventory(f).files).toEqual([]);
   await f.reopen();
   expect(waiting()).toEqual(first);
+  if (late) {
+    await dispatchUntil(f,services,() => deferred);
+    expect(waiting()).toHaveLength(1);
+    expect(adds).toEqual([failed]);
+    expect(f.db.query("SELECT sequence FROM lifecycle_events WHERE event='candidate-rejected'").values()).toEqual([]);
+    if (pause) expect(pause).not.toHaveBeenCalled();
+    await f.reopen();
+  }
 
   const run = () => dispatchUntil(f,services,() => inventory(f).files.length === items.length);
   await expect(run()).rejects.toThrow("Lost alternate reply");
@@ -174,6 +201,7 @@ for (const { family } of journeys) test(family + ": recover a stalled offer and 
   expect(holds()).toEqual(pendingHold);
   await run();
   await f.reopen();
+  if (search) expect(search).toHaveBeenCalledTimes(late ? 2 : 0);
   expect(holds()).toEqual([]);
   expect(revision()).toBe(pendingRevision + 1);
   expect(adds).toEqual([failed,alternate]);

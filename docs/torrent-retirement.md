@@ -42,7 +42,9 @@ require a held global lane; `claim` and `assert` do. Check that lane at the poin
 Before sending a torrent to the client, Podible records a hold against the
 client, torrent hash and operation. Retirement waits for all holds to clear.
 A timeout leaves the original hold in place. On restart Podible inspects the
-client without creating another hold. A confirmed matching torrent is bound
+client under the original hold. A separate operation inspecting an unbound
+reservation needs its own hold because the last request can disappear during
+inspection. A confirmed matching torrent is bound
 to its consumer; a confirmed absence permits a retry or cancellation. In both
 cases the decision and release of that operation's hold commit together.
 Another operation's success cannot release it, and holds never expire by age.

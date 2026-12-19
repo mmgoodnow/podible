@@ -53,7 +53,7 @@ export function rankedGroups<T>(options: readonly T[], members: (option:T) => re
 
 // A stall is not a rejection. Probe the tail without moving its cursor.
 // Any overlapping transfer in an alternative can strand the whole group.
-type Member = {key:string;hash?:string|null;url?:string} | {key?:never;hash:string;url:string};
+export type Member = {key:string;hash?:string|null;url?:string} | {key?:never;hash:string;url?:string};
 type Delay = {retryInMs:number};
 export async function replacementAvailable<T,I=never>(input:{
   allowed:boolean;

@@ -1,6 +1,5 @@
 import { verifySeedLayout } from "../media/cross-seed-monitor";
 import { executeSeed } from "../media/seed-execution";
-import { replacementAvailable } from "@podible/engine/choices";
 import { captureReuseFile, captureReuseRoot } from "../media/reuse-layout";
 import { queueSelectedSeed } from "../media/seed-queue";
 import { prepared, resumePublication, ReconciledRejection, RejectedRelease } from "@podible/engine/acquisition";
@@ -19,10 +18,10 @@ import {
 } from "../media/item-family";
 import type { AcquisitionAdapter } from "./acquisition-operation";
 import { transferAttachment, transferStage } from "./transfer-wait";
-import { checkBaseline, discoveryStage, restorePlan, saveItemPlan, selectionPlan } from "./item-selection";
+import { checkBaseline, discoveryStage, restorePlan, rankOffers, saveItemPlan, selectionPlan } from "./item-selection";
 import { publicationSnapshot, reconcilePublication } from "./item-publication";
 import { verificationStage } from "../media/publication-cursor";
-import { admission, selectionCheckpoint } from "./selection";
+import { admission, probeReplacement, selectionCheckpoint } from "./selection";
 
 // The engine must reconcile the pinned call, even when a different part
 // disqualified the group. The decision belongs to the failing member.
@@ -310,9 +309,16 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
           canReplace:() => {
             const members = (option:ReleaseChoice) => option.parts.map(({release,transfer}) =>
               ({key:release.id,hash:transfer.nativeId}));
-            return replacementAvailable({
+            return probeReplacement({
               allowed:true,position:plan.position,current:members(choice),members,
               remaining:attempts.slice(plan.position+1),eligible:candidate => !assess(candidate),
+              async search(distinct) {
+                const choices = await rankOffers(scope,family,services,history,plan.position+1,distinct);
+                assertActive();
+                checkCurrent();
+                return {choices};
+              },
+              retain:choices => { attempts.splice(plan.position+1,attempts.length,...choices); },
             });
           },
         });
@@ -365,7 +371,7 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
     return prepared({
       ...adapter,
       admission:admission(repo),
-      discovery:{resume:checkpoint.cursor,first:plan.position,end:attempts.length,attempt:(position:number) => position},
+      discovery:{resume:checkpoint.cursor,first:plan.position,get end() { return attempts.length; },attempt:(position:number) => position},
       checkpoints:{
         isBlocked: source => repo.releaseHealth.isOfferBlocked(source),
         registration:claim.stage === "register" ? saved : undefined,

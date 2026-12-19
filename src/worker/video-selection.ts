@@ -1,4 +1,4 @@
-import { candidatePolicy, discover, inventory, savedChoice, rankedGroups, replacementAvailable, searchSources, type Discovery, type SearchInput } from "@podible/engine/choices";
+import { candidatePolicy, discover, inventory, savedChoice, rankedGroups, searchSources, type Discovery, type SearchInput } from "@podible/engine/choices";
 import type { MovieRun } from "../movies/acquisition-input";
 import type { TvRun } from "../tv/acquisition-input";
 import { acceptCandidate } from "@podible/engine/rules";
@@ -16,9 +16,8 @@ import type { ReleaseSearch } from "../media/offers";
 import { providerStep, waitForIndexers } from "./provider-step";
 import { rememberSelectedCopies } from "../media/selected-copies";
 import { rankings } from "../media/ranking";
-import { admission, selectionCheckpoint } from "./selection";
-import { ProviderFailure } from "../media/provider-failure";
-import { nextProviderDelay, providerDelay } from "../media/indexer-errors";
+import { admission, probeReplacement, selectionCheckpoint } from "./selection";
+import { nextProviderDelay } from "../media/indexer-errors";
 
 type Alternative<T> = { offer:ReleaseOffer; review:T };
 
@@ -159,37 +158,32 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
       const choices = resolved?.offer ? [{offer:resolved.offer,review:resolved.review},...resolved.alternatives] : [];
       return {choices,retryInMs:nextProviderDelay([...(batch.deferred ?? []),...(pick?.deferred ?? [])]) ?? undefined};
     }
-    try {
-      return await replacementAvailable<Alternative<T>,Episode>({
-        allowed:input.kind !== "fixed" && input.kind !== "feed-only",
-        position,end:discovery.end,current:[{...member(current.offer),hash}],
-        remaining:current.alternatives,members:row => [member(row.offer)],
-        eligible:row => eligible(row.offer) && !spec.reject?.(row.review),
-        search:distinct => probe(spec.query(position,true),distinct),
-        coverage:packs && packs.count > 1 ? {
-          missing:packs.missing(),
-          async covers({offer},item) {
-            const result = await packs.single(item).review([offer],rules);
-            active();
-            return result.offer?.key === offer.key;
-          },
-          separately:!packs.splittable ? undefined : async (item,distinct) => {
-            const {choices,retryInMs} = await probe(packs.single(item),distinct);
-            return choices.some(row => eligible(row.offer)) || (retryInMs ? {retryInMs} : false);
-          },
-        } : undefined,
-        retain(backups) {
+    return probeReplacement<Alternative<T>,Episode>({
+      allowed:input.kind !== "fixed" && input.kind !== "feed-only",
+      position,end:discovery.end,current:[{...member(current.offer),hash}],
+      remaining:current.alternatives,members:row => [member(row.offer)],
+      eligible:row => eligible(row.offer) && !spec.reject?.(row.review),
+      search:distinct => probe(spec.query(position,true),distinct),
+      coverage:packs && packs.count > 1 ? {
+        missing:packs.missing(),
+        async covers({offer},item) {
+          const result = await packs.single(item).review([offer],rules);
           active();
-          repo.transaction(() => {
-            const rankingId = save(position,current.offer,current.review,"defer",backups);
-            checkpoint.save({position,key:current.offer.key,rankingId});
-          });
+          return result.offer?.key === offer.key;
         },
-      });
-    } catch (error) {
-      if (error instanceof ProviderFailure && error.retryable) return {retryInMs:providerDelay(error.retryAfterMs)};
-      throw error;
-    }
+        separately:!packs.splittable ? undefined : async (item,distinct) => {
+          const {choices,retryInMs} = await probe(packs.single(item),distinct);
+          return choices.some(row => eligible(row.offer)) || (retryInMs ? {retryInMs} : false);
+        },
+      } : undefined,
+      retain(backups) {
+        active();
+        repo.transaction(() => {
+          const rankingId = save(position,current.offer,current.review,"defer",backups);
+          checkpoint.save({position,key:current.offer.key,rankingId});
+        });
+      },
+    });
   }
 
   async function finish(reason?:string) {

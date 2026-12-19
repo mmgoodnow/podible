@@ -17,6 +17,7 @@ JOURNEYS = "architecture/journeys.test.ts"
 FAMILIES = ("book", "movie", "TV pack", "synthetic album")
 SCENARIOS = {
     "Replace a stalled download": "recover a stalled offer and reconcile the alternate after restart",
+    "Find a late replacement": "discover a new replacement after a stall and recover its lost reply",
     "Recover and share one copy": "recover a lost add and interrupted publication, verify every requested item and reuse it for shared demand",
     "Cross-seed after a lost reply": "cross-seed exact published files after a lost seed-only reply",
     "Resume a partial upgrade": "resume a partial upgrade across restarts without replacing the transfer",

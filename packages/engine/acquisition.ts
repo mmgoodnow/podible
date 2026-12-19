@@ -431,7 +431,8 @@ async function* candidates<A,R,D,S,I,V>(adapter:MediaAdapter<A,R,D,S,I,V>): Prog
   }
   const location = saved?.position;
   const pinned = typeof location === "number" ? location : undefined;
-  const queue = searchWindow(adapter.discovery,substitution,pinned);
+  let end = adapter.discovery.end;
+  let queue = searchWindow(adapter.discovery,substitution,pinned);
   const attempts = queue.map(row => row.attempt);
   let start = 0;
   if (saved && checkpoints) {
@@ -465,7 +466,15 @@ async function* candidates<A,R,D,S,I,V>(adapter:MediaAdapter<A,R,D,S,I,V>): Prog
     if (outcome === "done") return "done";
   }
   adapter.assertActive();
-  for (let position = start; position < queue.length; position++) {
+  for (let position = start; ; position++) {
+    // A stalled choice can reveal another page, or replace the unused tail.
+    // Never rebuild a window with local insertions from a numeric offset.
+    if (adapter.discovery.end !== end) {
+      if (queue.some(entry => entry.position === null)) throw Error("Cannot replace retained discovery entries");
+      end = adapter.discovery.end;
+      queue = searchWindow(adapter.discovery,substitution,pinned);
+    }
+    if (position >= queue.length) break;
     if (position > start && substitution === "fixed") break;
     const entry = queue[position]!;
     const cursor = adapter.discovery.resume?.() ?? {kind:"fresh"};

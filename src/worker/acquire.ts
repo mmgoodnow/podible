@@ -6,8 +6,8 @@ import { createHash } from "node:crypto";
 import { mapResult, preferLocal, resumePublication, prepared, RejectedRelease, type Alternatives, type Evidence } from "@podible/engine/acquisition";
 import type { BookProgress } from "./book-operation";
 import { fingerprint } from "../media/ranking";
-import { admission, selectionCheckpoint } from "./selection";
-import { candidatePolicy, replacementAvailable, rankedGroups, remainingPositions } from "@podible/engine/choices";
+import { admission, probeReplacement, selectionCheckpoint } from "./selection";
+import { candidatePolicy, type Member, rankedGroups, remainingPositions } from "@podible/engine/choices";
 import { bookRegistration, reconcileBookRegistration } from "./book-registration";
 import { bookDemand, requestedForJob } from "./book-demand";
 import { selectSearchCandidates } from "../library/agents";
@@ -152,13 +152,13 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
   const rejected = ctx.repo.candidateHistory(job.id,"discovery:"+job.id,media+":"+book.id);
   const guard = admission(ctx.repo);
   const {eligible} = candidatePolicy(rejected,guard.blocked);
-  const search = (first: number, initial: boolean) =>
-    selectWithIndexerRecovery(ctx, { query, media, jobId: job.id, bookId: book.id, feedCandidateIds: rejected.recovering ? undefined : payload.feedCandidateIds },
+  const search = (first: number, initial: boolean, distinct?:(member:Member)=>boolean) =>
+    selectWithIndexerRecovery(ctx, { query, media, jobId: job.id, bookId: book.id, feedCandidateIds: distinct || rejected.recovering ? undefined : payload.feedCandidateIds },
       async (batch, fresh, inbox) => {
         const owned = audioEdition ? ctx.repo.bookReleases.forBook(book.id) : [];
         const results = wanted(media) ? batch.filter(candidate => {
           const offer = releaseOfferFromResult(candidate);
-          if (!eligible(offer)) return false;
+          if (!eligible(offer) || (distinct && !distinct({key:offer.key,hash:offer.infoHash,url:candidate.url}))) return false;
           if (!audioEdition) return true;
           if (spec && !matchesPerformance(candidate.title, spec)) return false;
           const hash = candidate.infoHash ? normalizeInfoHash(candidate.infoHash) : null;
@@ -237,6 +237,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
       if (!remainingPositions(initialPosition)) return {result};
       const continuation = !!(saved && substitution === "allowed" && (saved.ranking.backup ||
         (!saved.ranking.first && (progress.attachment || recovering))));
+      let replacement: typeof saved;
       const review = async (first:number, ranking:typeof saved, backup:boolean) => {
         const { partIds, ...decision } = ranking ? { ...ranking.decision, partIds: ranking.partIds }
           : fixed ? {
@@ -370,6 +371,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
             return progress.bind(release.key,first+selectionIndex,own.map(row=>row.release));
           });
         };
+        let refreshed: Awaited<ReturnType<typeof search>> | undefined;
         const pin = progress.attachment;
         if (pin && (!plan.approved || pin.position !== first+plan.approved.position ||
             editionIdentity(decision.selections[plan.approved.position]!.parts).key !== pin.key))
@@ -385,7 +387,8 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
               if (!current) throw new Error("Book selection changed");
               return checkpoint.cursor(current.approved?.assessment);
             },
-            first: first + (plan.approved?.position ?? 0), end: first + decision.selections.length,
+            first: first + (plan.approved?.position ?? 0),
+            get end() { return replacement?.ranking.first ?? first + decision.selections.length; },
             attempt: (position: number) => position - first,
           },
           recovery: {
@@ -400,6 +403,11 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
                 ctx.repo.bookReleases.setStatus(failed.release,"failed",r.detail ?? r.reason);
               }
               progress.clear();
+              if (refreshed && r.reason === "stalled" && action === "next") {
+                const {partIds,...decision} = refreshed;
+                progress.save({decision,partIds,ranking:{rules,first:current.position+1,backup:false}});
+                replacement = progress.read();
+              }
               return rejected.record(new RejectedRelease(r.reason,current.key,current.parts.length===1?r.hash:undefined,r.detail),action);
             },
           },
@@ -410,8 +418,16 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
             const members = (choice:typeof decision.selections[number]) => choice.parts.map(part =>
               ({key:releaseOfferFromResult(part).key,hash:part.infoHash,url:part.url}));
             return progress.downloadParts(attachment,()=>{ if (!wanted(media)) throw new DemandEnded(); },
-              ()=>replacementAvailable({allowed:substitution==="allowed",position:attachment.position,
-                current:members(decision.selections[index]!),remaining:decision.selections.slice(index+1),members,
+              ()=>probeReplacement({allowed:substitution==="allowed",position:attachment.position,
+                current:[...members(decision.selections[index]!),...attachment.parts.map(p=>({hash:p.hash}))],
+                remaining:decision.selections.slice(index+1),members,
+                async search(distinct) {
+                  const result = await search(attachment.position+1,false,distinct);
+                  assertWorkerActive(ctx);
+                  if (!allowed()) return {choices:[]};
+                  refreshed = result;
+                  return {choices:result.selections};
+                },
                 eligible:({parts}) => {
                   const {key,offers} = editionIdentity(parts);
                   return !rejected.excludes(key) && offers.every(eligible);
@@ -432,8 +448,12 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
       };
       const page = await review(initialPosition,saved,continuation);
       if (!page) return {result};
-      return prepared(page,()=>result,continuation ? async position =>
-        allowed() ? review(position,undefined,false) : null : undefined);
+      return prepared(page,()=>result,async position => {
+        if (!allowed() || (!replacement && !continuation)) return null;
+        const next = replacement;
+        replacement = undefined;
+        return review(position,next,false);
+      });
     };
     if (checkpoint || !requiresDemand || directedSearch(payload) || payload.feedCandidateIds ||
         payload.considerUpgrade || audioEdition || payload.repairReviewJobId)
