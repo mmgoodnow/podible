@@ -1,9 +1,15 @@
 import { expect, spyOn, test } from "bun:test";
+import bencode from "bencode";
+import { createHash } from "node:crypto";
+import { queueCrossSeed } from "../../src/media/cross-seed";
+import { storagePaths } from "../../src/media/managed-storage";
+import { formatJobs } from "../../src/media/formats";
+import { TorrentNotFoundError, type DownloadLocation, type TorrentClient } from "../../src/media/torrent-client";
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as selection from "../../src/worker/selection";
 import * as transfers from "../../src/media/transfer-manager";
-import { join, resolve } from "node:path";
-import { readFileSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
+import { readFileSync, statSync } from "node:fs";
 import { LostLease } from "../../src/runtime/lease";
 import type { WorkerContext } from "../../src/worker/context";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
@@ -330,7 +336,7 @@ async function prepareUpgrade(f: Host, family: typeof journeys[number]["family"]
       const request = await executeMethod(itemsRouter.routes.request, ctx, album);
       await finish(services, request.jobId!);
       const upgrade = await executeMethod(itemsRouter.routes.upgrade, ctx, { requestId:request.requestId });
-      return { services, job:upgrade.jobId!, items:itemIds, nativeId:offer("remaster").transfer.nativeId, root:f.root,
+      return { services, requestId:request.requestId, job:upgrade.jobId!, items:itemIds, nativeId:offer("remaster").transfer.nativeId, root:f.root,
         replacement:itemIds.map(() => Buffer.alloc(disc.disc("remaster").sizeBytes,"remaster")) };
     }
     case "movie": {
@@ -424,6 +430,109 @@ async function prepareUpgrade(f: Host, family: typeof journeys[number]["family"]
     }
   }
 }
+
+async function mirror(f: Host, media: "movie" | "tv" | "ebook", targetId: number, bytes: Buffer[], files:string[]) {
+  const { downloadRoot } = await storagePaths(f.settings, formatJobs[media].rootId);
+  // Retained episodes can have identical lengths. Supply unambiguous names.
+  const names = files.map(file => basename(file));
+  const data = Buffer.concat(bytes);
+  const metainfo = bencode.encode({ info:{ name:"Mirror", "piece length":2 ** Math.ceil(Math.log2(Math.max(16384,data.length))),
+    pieces:createHash("sha1").update(data).digest(),
+    files:bytes.map((file,i) => ({ length:file.length, path:[names[i]!] })) } });
+  const infoHash = infoHashFromTorrentBytes(metainfo);
+  const now = new Date().toISOString();
+  f.repo.releaseInbox.ensureFeed("mirror","Mirror",media,now);
+  const [releaseId] = f.repo.releaseInbox.ingest("mirror",[{ mediaType:media, provider:"Mirror", guid:"copy",
+    title:"Mirror", url:"https://fixture.invalid/copy", infoHash, sizeBytes:data.length, seeders:1, leechers:0, raw:{} }],now);
+  const operationId = crypto.randomUUID();
+  const { jobId } = queueCrossSeed(f.repo,{ operationId, scope:{ media,targetId }, releaseId });
+  let location: DownloadLocation | undefined, running = false;
+  const paths = () => names.map(name => join(downloadRoot,location!.relativePath,"Mirror",name));
+  const forbidden = async () => { throw Error("Unexpected repair or removal"); };
+  const client: TorrentClient = {
+    id:"transmission:" + crypto.randomUUID(),
+    capabilities:{ pausedAdd:true, recheck:true, derivedLayouts:true, metainfoVersions:[1],
+      readOnlySeeding:true, optimisticSeeding:true },
+    async ensureAdded(input) {
+      expect(input.seedOnly).toBe(true);
+      expect(infoHashFromTorrentBytes(input.metainfo)).toBe(infoHash);
+      location = input.location;
+      paths().forEach((path,i) => expect(readFileSync(path).equals(bytes[i]!)).toBe(true));
+      return { clientId:this.id, nativeId:infoHash };
+    },
+    async inspect(ref) {
+      if (!location) throw new TorrentNotFoundError();
+      expect(ref.nativeId).toBe(infoHash);
+      return { ref, location, state:running ? "seeding" : "inactive", seedOnly:true, complete:true,
+        bytesDone:data.length, sizeBytes:data.length, downloadedEver:0, downloadBytesPerSecond:0,
+        observedAt:new Date().toISOString(), message:null };
+    },
+    async files() { return paths().map((path,index) => ({ path,index })); },
+    async resumeSeedOnly() { running = true; },
+    async quiesce() { running = false; },
+    resume:forbidden, recheck:forbidden, removeRecord:forbidden,
+  };
+  return { client, jobId, operationId, infoHash, size:data.length,
+    services:{ crossSeedAdapters:{ client:() => client, fetchMetainfo:async () => metainfo } } };
+}
+
+for (const { family } of journeys) test(family + ": cross-seed exact published files after a lost seed-only reply", async () => {
+  await using f = await pressure.fixture();
+  const upgraded = await prepareUpgrade(f,family,false);
+  const { services, job, items, replacement } = upgraded;
+  const published = () => items.map(item => {
+    const row = f.db.query<{path:string},[string]>(`SELECT path FROM lifecycle_publications
+      JOIN lifecycle_version_files USING(item_id,version_id) JOIN lifecycle_files ON id=file_id
+      WHERE status='active' AND item_id=?`).get(item)!;
+    return resolve(upgraded.root,row.path);
+  });
+  await dispatchUntil(f,services,() => f.repo.getJobStatus(job) === "succeeded" &&
+    published().every((path,i) => readFileSync(path).equals(replacement[i]!)));
+  const files = published();
+  const before = inventory(f);
+  expect(before.files.map(row => row[0])).toEqual([...items].sort());
+  // Albums currently bypass torrent_reuse and perform seed admission inside item-operation.
+  const seed = await (async () => {
+    if (family !== "synthetic album") return mirror(f,family === "book" ? "ebook" : family === "movie" ? "movie" : "tv",
+      Number(items[0]!.split(":")[1]),replacement,files);
+    const token = hashSessionToken(crypto.randomUUID());
+    f.repo.identity.createSession(f.user.id,token,null,"browser");
+    const request = await executeMethod(itemsRouter.routes.reuse,{ ...services, repo:f.repo,
+      request:new Request("http://localhost/rpc"), startTime:Date.now(), session:f.repo.identity.getSessionByTokenHash(token) },
+      { requestId:upgraded.requestId! });
+    return { services, jobId:request.jobId!, client:journeyClient(services), infoHash:offer("mirror-a").transfer.nativeId };
+  })();
+  const client: Pick<TorrentClient,"ensureAdded"> = seed.client;
+  expect(f.repo.getJob(seed.jobId)!.type).toBe(family === "synthetic album" ? "item_lifecycle" : "torrent_reuse");
+  using admission = spyOn(observation,"admitSeed");
+  const add = client.ensureAdded.bind(client);
+  const calls: boolean[] = [];
+  client.ensureAdded = async input => {
+    calls.push(input.seedOnly === true);
+    const ref = await add(input);
+    expect(ref.nativeId).toBe(seed.infoHash);
+    throw Error("Lost seed reply");
+  };
+  const run = () => dispatchUntil(f,seed.services,() => f.repo.getJobStatus(seed.jobId) === "succeeded");
+  // Transmission fast-add requires source mtimes older than the registration second.
+  const latest = Math.max(...files.map(path => statSync(path).mtimeMs));
+  await Bun.sleep(Math.max(0,Math.ceil(latest / 1000) * 1000 + 1000 - Date.now()));
+  await expect(run()).rejects.toThrow("Lost seed reply");
+  await f.reopen();
+  await run();
+  expect(calls).toEqual([true]);
+  const final = admission.mock.results.at(-1);
+  expect(final?.type === "return" && await final.value).toMatchObject({ kind:"seeding" });
+  expect(inventory(f).files).toEqual(before.files);
+  files.forEach((path,i) => expect(readFileSync(path).equals(replacement[i]!)).toBe(true));
+  expect(f.db.query(`SELECT s.file_id FROM lifecycle_seed_files s JOIN lifecycle_transfers t ON t.id=s.transfer_id
+    WHERE t.native_id=? AND s.seeded_at IS NOT NULL ORDER BY s.file_id`).values(seed.infoHash).flat())
+    .toEqual([...new Set(before.files.map(row => row[2]))].sort());
+  if ("operationId" in seed) {
+    expect(f.repo.crossSeed.receipt(seed.operationId)!.outcome).toMatchObject({
+      kind:"seeding", infoHash:seed.infoHash, downloadedBytes:0, reusedBytes:seed.size });
+  }
+});
 
 for (const { family } of journeys) test(family + ": resume a partial upgrade across restarts without replacing the transfer", async () => {
   await using f = await pressure.fixture();

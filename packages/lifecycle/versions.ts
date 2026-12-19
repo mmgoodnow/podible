@@ -181,32 +181,34 @@ export class VersionStore {
     }
   }
 
-  // Only mutable, single-item editions may replace their file list.
-  replaceFiles(version: string, item: string, files: readonly FileRef[], acquisition: string | null) {
-    if (!this.db.run(`UPDATE lifecycle_versions SET acquisition_id=? WHERE id=? AND
-      (SELECT count(*) FROM lifecycle_version_items WHERE version_id=?)=1 AND
-      EXISTS(SELECT 1 FROM lifecycle_version_items WHERE version_id=? AND item_id=?)`,
-      [acquisition,version,version,version,item]).changes) {
-      // A shared edition may refresh its aggregates, not rewrite its members.
-      assertVersionMembership(this.db,version);
-      const prior = this.db.query(`SELECT f.file_id,f.sequence,s.acquisition_id,coalesce(s.part,0)
-        FROM lifecycle_version_files f JOIN lifecycle_versions v ON v.id=f.version_id
-        LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id)
-        WHERE f.version_id=? AND f.item_id=? AND v.acquisition_id IS ? ORDER BY f.sequence`).values(version,item,acquisition);
-      if (!prior.length || prior.length !== files.length || files.some((file,i) => {
-        const row = prior[i]!;
-        return row[0] !== file.id || row[1] !== file.sequence ||
-          row[2] !== (file.sourceId === undefined ? acquisition : file.sourceId) || row[3] !== (file.part ?? 0);
-      })) throw new Error("Unexpected version coverage");
-      return;
-    }
-    this.db.run("DELETE FROM lifecycle_version_files WHERE version_id=?",[version]);
-    this.link(version,item,files,acquisition);
-    // Recomputing aggregates can replay the same file list. A real change
-    // to a member or its source, unlike a refresh, invalidates the old proof.
-    this.db.run(`UPDATE lifecycle_publications SET publisher_id=NULL
-      WHERE version_id=?1 AND publisher_id IS NOT NULL AND NOT EXISTS(
-        SELECT 1 FROM lifecycle_versions v WHERE v.id=?1 AND v.file_manifest=${fileManifest})`,[version]);
+  // Keep untouched files and their provenance in place. A shared version
+  // cannot be edited underneath another publication.
+  spliceFiles(version: string, item: string, at: number, removed: readonly string[],
+    added: readonly Omit<FileRef, "sequence">[]) {
+    const coverage = this.db.query<{size:number},[string,string]>(`
+      SELECT count(f.file_id) AS size FROM lifecycle_version_items i
+      LEFT JOIN lifecycle_version_files f USING(version_id,item_id)
+      WHERE i.version_id=? GROUP BY i.version_id HAVING MIN(i.item_id=?)`).get(version,item);
+    if (!coverage || !Number.isSafeInteger(at) || at < 0 || at + removed.length > coverage.size)
+      throw new Error("Unexpected version coverage");
+    // Cleanup may discard every survivor of a broken seal, never certify a subset.
+    const clearing = !added.length && removed.length === coverage.size;
+    if (!clearing) assertVersionMembership(this.db,version);
+    if (removed.length && this.db.run(`DELETE FROM lifecycle_version_files AS f
+      WHERE version_id=? AND EXISTS (SELECT 1 FROM json_each(?) d
+        WHERE d.value=f.file_id AND (? OR f.sequence=?+d.key))`,
+      [version,JSON.stringify(removed),Number(clearing),at]).changes !== removed.length)
+      throw new Error("Unexpected version component");
+    const delta = added.length - removed.length;
+    if (delta) this.db.run("UPDATE lifecycle_version_files SET sequence=sequence+? WHERE version_id=? AND sequence>=?",
+      [delta,version,at+removed.length]);
+    this.link(version,item,added.map((file,i) => ({...file,sequence:at+i})),null);
+    this.db.run(`UPDATE lifecycle_versions SET acquisition_id=(
+      SELECT CASE WHEN count(*)=count(s.acquisition_id) AND min(s.acquisition_id)=max(s.acquisition_id)
+        THEN min(s.acquisition_id) END FROM lifecycle_version_files f
+      LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id) WHERE f.version_id=?1
+    ) WHERE id=?1`,[version]);
+    this.db.run("UPDATE lifecycle_publications SET publisher_id=NULL WHERE version_id=? AND publisher_id IS NOT NULL",[version]);
     this.seal(version);
   }
 

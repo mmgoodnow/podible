@@ -140,10 +140,22 @@ export type Alternatives<A> = {
 };
 
 type Offer = {key:string;infoHash?:string|null};
+export type Approval =
+  | { retained:true }
+  | { existing:string }
+  | {
+      checkpoint:{ save(member:{position:number; key:string; rankingId:string; transferId?:string}, assessment?:unknown):void };
+      position:number;
+      groupKey?:string;
+      transferId?:string;
+      assessment?:unknown;
+      pin():string | undefined;
+    };
+
 export type Proposal<R> = {
   release:R;
   parts:readonly Offer[];
-  commit?():void;
+  approval:Approval;
 };
 export type Admission = {
   transaction(write:()=>RejectedRelease|undefined):RejectedRelease|undefined;
@@ -160,8 +172,15 @@ function approve<R>(scope: Scope & {admission:Admission}, proposal:Proposal<R>) 
       if (!part.key.trim()) throw new Error("Missing release identity");
       if (scope.admission.blocked(part)) return new RejectedRelease("blocked",part.key,part.infoHash ?? undefined);
     }
-    const committed = proposal.commit?.();
-    if (committed !== undefined) throw new Error("Approval must commit synchronously");
+    const {approval,parts} = proposal;
+    if ("retained" in approval) return undefined;
+    const rankingId = "existing" in approval ? approval.existing : approval.pin();
+    if (typeof rankingId !== "string" || !/^[a-f0-9]{64}$/.test(rankingId))
+      throw new Error("Missing approved ranking");
+    if ("existing" in approval) return undefined;
+    const key = parts.length > 1 && approval.groupKey ? approval.groupKey : parts[0]!.key;
+    const saved = approval.checkpoint.save({position:approval.position,key,rankingId,transferId:approval.transferId},approval.assessment);
+    if (saved !== undefined) throw new Error("Approval must commit synchronously");
     return undefined;
   });
   return rejection ?? proposal.release;

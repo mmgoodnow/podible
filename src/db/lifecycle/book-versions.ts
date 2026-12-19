@@ -1,7 +1,7 @@
 import { AttemptStore, VersionStore } from "@podible/lifecycle/store";
 import type { Database } from "bun:sqlite";
 import type { Insertable } from "kysely";
-import type { ManifestationRow } from "../../app-types";
+import type { AssetRow, ManifestationRow } from "../../app-types";
 import { chooseBookPublications } from "./book-editions";
 import type { EditionPublisher } from "./book-outputs";
 import type { DB } from "../schema";
@@ -42,23 +42,17 @@ export class BookVersions {
       .get("book:" + releaseId, itemId(item))) throw new Error("Asset release does not match book or format");
   }
 
-  refresh(edition: ManifestationRow) {
-    // Match importVersions: a version has one source only if every container
-    // shares it. Individual file sources survive mixed and manual imports.
-    const rows = this.db.query<{ id: string | null; sourceId: string | null }, [number]>(`
-      SELECT f.inventory_id AS id, 'book:' || a.source_release_id AS sourceId
-      FROM assets a LEFT JOIN asset_file_keys f ON f.asset_id=a.id
-      WHERE a.manifestation_id=? ORDER BY a.sequence_in_manifestation,a.id,f.start,f.id
-    `).all(edition.id);
-    const first = rows[0]?.sourceId ?? null;
-    const acquisitionId = rows.every(row => row.sourceId === first) ? first : null;
-    const files = [];
-    for (const { id, sourceId } of rows) {
-      if (id !== null) files.push({ id, sequence: files.length, sourceId });
-    }
-    this.store.replaceFiles("book:" + edition.id, itemId(edition), files, acquisitionId);
-    bindBookSources(this.db, { version: "book:" + edition.id });
-    if (edition.preferred_score >= 0) this.publish(edition);
+  editContainer(edition: ManifestationRow, asset: AssetRow, change: { add: string[] } | { remove: string[] }) {
+    const version = "book:" + edition.id, item = itemId(edition);
+    const { position } = this.db.query<{position:number},[string,string,number,number]>(`
+      SELECT count(*) AS position FROM lifecycle_version_files vf
+      JOIN asset_file_keys f ON f.inventory_id=vf.file_id JOIN assets a ON a.id=f.asset_id
+      WHERE vf.version_id=? AND vf.item_id=? AND (a.sequence_in_manifestation,a.id)<(?,?)
+    `).get(version,item,asset.sequence_in_manifestation,asset.id)!;
+    const sourceId = asset.source_release_id === null ? null : "book:" + asset.source_release_id;
+    this.store.spliceFiles(version,item,position,"remove" in change ? change.remove : [],
+      "add" in change ? change.add.map(id => ({id,sourceId})) : []);
+    bindBookSources(this.db, { version });
   }
 
   remove(edition: ManifestationRow) {
@@ -86,15 +80,15 @@ export class BookVersions {
     if (failed) {
       const shared = this.db.query<{item_id:string;version_id:string},[string,number]>(`
         SELECT item_id,version_id FROM lifecycle_publications WHERE status='active' AND item_id<>?
-        AND version_id IN (SELECT 'book:' || manifestation_id FROM assets WHERE source_release_id=?)`)
+        AND version_id IN (SELECT version_id FROM lifecycle_file_sources WHERE acquisition_id='book:' || ?)`)
         .all(itemId(item),releaseId);
       for (const row of shared) this.store.unpublish(row.item_id,row.version_id);
     }
     // A change to an alternate must not silently override a saved selection.
     const affected = this.db.query(`
-      SELECT 1 FROM assets a LEFT JOIN lifecycle_publications p ON p.item_id=? AND p.status='active'
-      WHERE a.source_release_id=? AND
-        CASE WHEN ? THEN p.version_id='book:' || a.manifestation_id ELSE p.version_id IS NULL END LIMIT 1
+      SELECT 1 FROM lifecycle_file_sources s LEFT JOIN lifecycle_publications p ON p.item_id=s.item_id AND p.status='active'
+      WHERE s.item_id=? AND s.acquisition_id='book:' || ? AND
+        CASE WHEN ? THEN p.version_id=s.version_id ELSE p.version_id IS NULL END LIMIT 1
     `).get(itemId(item), releaseId, Number(failed));
     if (affected) this.publish(item);
   }

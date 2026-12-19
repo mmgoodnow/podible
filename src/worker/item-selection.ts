@@ -36,7 +36,6 @@ export function saveItemPlan(repo:BooksRepo, acquisitionId:string, plan:Plan, fa
   const member = attempts[position]!.parts[rejected?.part ?? 0]!;
   const binding = {position,key:member.release.id,rankingId:id,transferId:member.transfer.id};
   if (failure) checkpoint.reject({...binding,choiceId:failure.choiceId,part:failure.part},failure.offer,failure.action);
-  else checkpoint.save(binding);
   return {v:3,rankingId:id};
 }
 

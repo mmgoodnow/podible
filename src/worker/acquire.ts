@@ -81,14 +81,12 @@ function editionCheckpoint(progress: BookProgress, media: MediaType, plan: BookP
   if (restored && (restored.key !== key || restored.rankingId !== prior?.remainingChoices))
     throw new Error("Mismatched book selection checkpoint");
   // An add already passed review, even without a separate public choice history.
-  if (restored || (pinned && prior)) return { assessment: prior?.assessment ?? null, save: undefined };
+  if (restored || (pinned && prior)) return { assessment: prior?.assessment ?? null, existing: prior?.remainingChoices };
   return {
     assessment: null,
     save(assessment: BookQualityAssessment | null) {
       const approved = { position, assessment, submitted: [] };
-      const id = progress.save(media, { decision: plan.decision, partIds: plan.partIds, ranking: plan.ranking, approved });
-      if (!id) throw new Error("Missing approved ranking");
-      checkpoint.save({position:first + position,key,rankingId:id},assessment);
+      return progress.save(media, { decision: plan.decision, partIds: plan.partIds, ranking: plan.ranking, approved });
     },
   };
 }
@@ -342,8 +340,10 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
             bookUpgrade = { baseline, preflight: assessment };
           }
           const { save } = approval;
-          const commit = save ? () => save(bookUpgrade?.preflight ?? null) : undefined;
-          return { release: { selectionIndex, selection, parts, bookUpgrade, key, hash }, parts: offers, commit };
+          const assessment = bookUpgrade?.preflight ?? null;
+          const record = save ? {checkpoint,position:first + selectionIndex,groupKey:key,assessment,pin:() => save(assessment)}
+            : {existing:approval.existing!};
+          return { release: { selectionIndex, selection, parts, bookUpgrade, key, hash }, parts: offers, approval:record };
         };
         const attach = async (release: Evidence<typeof selectGroup>["release"]) => {
           if (!allowed()) return "done" as const;

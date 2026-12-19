@@ -32,11 +32,13 @@ export function claimAssetFiles(db: Database, assetId: number, files: AssetFileC
   const inventory = new InventoryStore(db);
   const insert = db.query(`INSERT INTO asset_file_keys
     (asset_id,source_path,identity_path,start,end,duration_ms,title,updated_at) VALUES(?,?,?,?,?,?,?,?)`);
-  for (const file of files) {
+  return files.map(file => {
     const { lastInsertRowid } = insert.run(assetId, file.sourcePath ?? null, file.identityPath ?? null,
       file.start, file.end, file.durationMs, file.title ?? null, now);
-    inventory.claim({ id: "asset:" + lastInsertRowid, path: file.path, sizeBytes: file.size });
-  }
+    const id = "asset:" + lastInsertRowid;
+    inventory.claim({ id, path: file.path, sizeBytes: file.size });
+    return { id, start: file.start };
+  }).sort((a,b) => a.start-b.start).map(file => file.id);
 }
 
 export function claimManagedFile(db: Database, file: { id: string; relativePath: string; sizeBytes: number; probe: unknown },

@@ -126,16 +126,17 @@ export class BookAssets {
       const asset = assetRow(row);
       if (producer !== undefined) recordBookOutput(this.db, producer, asset.id);
 
-      claimAssetFiles(this.db, asset.id, input.files, now);
+      const add = claimAssetFiles(this.db, asset.id, input.files, now);
+      versions.editContainer(manifestation, asset, { add });
 
       this.db
         .query("UPDATE books SET updated_at = ?, duration_ms = COALESCE(?, duration_ms) WHERE id = ?")
         .run(now, input.durationMs ?? null, input.bookId);
 
-      this.recomputeManifestationAggregates(manifestation, versions);
+      this.updateEdition(manifestation, versions);
       // Ordinary imports publish on file claim, before any quality finalizer runs.
       if (publication) {
-        if (this.getAssetFiles(asset.id).some(file => blockedFile(this.db,"asset:" + file.id)))
+        if (add.some(id => blockedFile(this.db,id)))
           throw new Error("Book contains a confirmed defective release");
         publication.verify();
       }
@@ -270,24 +271,11 @@ export class BookAssets {
     return { manifestation: option.manifestation, containers };
   }
 
-  // Sums duration / size across the manifestation's containers and writes
-  // them back. Called whenever a container is added/removed/changed.
-  private recomputeManifestationAggregates(manifestation: ManifestationRow, versions: BookVersions): void {
-    const row = this.db
-      .query(
-        `SELECT
-           COALESCE(SUM(duration_ms), 0) AS duration_ms,
-           COALESCE(SUM(total_size), 0) AS total_size,
-           COUNT(*) AS container_count
-         FROM assets WHERE manifestation_id = ?`
-      )
-      .get(manifestation.id) as { duration_ms: number; total_size: number; container_count: number };
-    const durationMs = row.container_count > 0 && row.duration_ms > 0 ? row.duration_ms : null;
-    const table = "manifestation_keys";
-    this.db
-      .query(`UPDATE ${table} SET duration_ms = ?, total_size = ?, updated_at = ? WHERE id = ?`)
-      .run(durationMs, row.total_size, nowIso(), manifestation.id);
-    versions.refresh(manifestation);
+  private updateEdition(edition: ManifestationRow, versions: BookVersions) {
+    this.db.run(`UPDATE manifestation_keys SET (duration_ms,total_size,updated_at)=(
+      SELECT CASE WHEN SUM(duration_ms)>0 THEN SUM(duration_ms) END,COALESCE(SUM(total_size),0),?
+      FROM assets WHERE manifestation_id=?2) WHERE id=?2`, [nowIso(),edition.id]);
+    if (edition.preferred_score >= 0) versions.publish(edition);
   }
 
   pruneEmptyManifestationIfUnreferenced(manifestationId: number): boolean {
@@ -297,7 +285,6 @@ export class BookAssets {
       if (!manifestation) return false;
       if (this.db.query("SELECT 1 FROM assets WHERE manifestation_id = ? LIMIT 1").get(manifestationId) ||
           this.hasActiveWork(manifestationId)) {
-        this.recomputeManifestationAggregates(manifestation, versions);
         return false;
       }
       versions.remove(manifestation);
@@ -314,18 +301,19 @@ export class BookAssets {
 
   deleteAsset(assetId: number): boolean {
     assertPositiveInt(assetId);
-    return this.db.transaction(() => {
+    return this.writeManifestation(versions => {
       const asset = this.getAsset(assetId);
       if (!asset) return false;
       const edition = asset.manifestation_id && this.getManifestation(asset.manifestation_id);
       const publication = edition && bookPublicationGuard(this.db, edition.book_id, edition.kind);
+      if (edition) versions.editContainer(edition, asset, {
+        remove: this.getAssetFiles(assetId).map(file => "asset:" + file.id),
+      });
       const result = this.db.query("DELETE FROM assets WHERE id = ?").run(assetId);
-      if (asset.manifestation_id !== null) {
-        this.pruneEmptyManifestationIfUnreferenced(asset.manifestation_id);
-      }
+      if (edition && !this.pruneEmptyManifestationIfUnreferenced(edition.id)) this.updateEdition(edition, versions);
       if (publication) publication.verify();
       return Number(result.changes) > 0;
-    })();
+    });
   }
 
   getAssetWithFiles(assetId: number): { asset: AssetRow; files: AssetFileRow[] } | null {
@@ -350,7 +338,11 @@ export class BookAssets {
       .innerJoin("lifecycle_files as f", "f.id", "k.inventory_id")
       .select(["k.id","k.asset_id","f.path","k.source_path","f.size_bytes as size","k.start","k.end",
         "k.duration_ms","k.title","k.updated_at","k.identity_path"])
-      .where("k.asset_id", "=", assetId).orderBy("k.start").orderBy("k.id"));
+      .where("k.asset_id", "=", assetId)
+      .orderBy(sql`(SELECT vf.sequence FROM lifecycle_version_files vf
+        JOIN manifestation_keys m ON m.version_id=vf.version_id AND vf.item_id=m.kind || ':' || m.book_id
+        JOIN assets a ON a.manifestation_id=m.id WHERE a.id=k.asset_id AND vf.file_id=k.inventory_id)`)
+      .orderBy("k.start").orderBy("k.id"));
   }
 
   relocateAssetFile(fileId: number, expectedPath: string, canonicalPath: string): void {

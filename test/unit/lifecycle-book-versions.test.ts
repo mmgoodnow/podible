@@ -110,6 +110,10 @@ test("container changes reorder files, preserve per-file sources and reselect or
   expect(assets.addAsset(sourced).id).toBe(third.id);
   expect(source()).toBe("book:" + release.id);
   expect(active(db)).toEqual([["audio:7", "book:" + incumbent.id]]);
+  db.exec(`CREATE TEMP TRIGGER preserve_member BEFORE DELETE ON lifecycle_version_files
+    WHEN OLD.version_id='${version}' AND OLD.file_id=(SELECT id FROM lifecycle_files WHERE path='third')
+    BEGIN SELECT RAISE(ABORT,'rewrote untouched member'); END`);
+  expect(assets.pruneEmptyManifestationIfUnreferenced(parts.id)).toBe(false);
   const pair = assets.addAsset({ ...input(parts.id, "first"), kind: "multi", totalSize: 20,
     files: [file("second", 10), file("first")] });
   expect(source()).toBeNull();
@@ -120,6 +124,7 @@ test("container changes reorder files, preserve per-file sources and reselect or
   ]);
   expect(active(db)).toEqual([["audio:7", version]]);
   expect(assets.deleteAsset(pair.id)).toBe(true);
+  db.exec("DROP TRIGGER preserve_member");
   expect(files()).toEqual([{ path: "third", sequence: 0, acquisition_id: "book:" + release.id }]);
   expect(source()).toBe("book:" + release.id);
   expect(active(db)).toEqual([["audio:7", "book:" + incumbent.id]]);

@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import type { Selectable } from "kysely";
 import type { DB } from "../schema";
-import { reservationManifest } from "@podible/lifecycle/store";
+import { fileManifest, reservationManifest } from "@podible/lifecycle/store";
 import { requireDestination } from "./writer-destinations";
 
 export type EditionPublisher = { version:string; item:string; acquisition:string };
@@ -14,15 +14,22 @@ export function editionPublisher(db:Database, input:{
 }): EditionPublisher | null {
   const {edition,writers,owner,request,direct} = input;
   if (!writers.length || (writers.length > 1 && !owner)) return null;
-  const rows = db.query<{version:string;item:string;writer:number;source:string;independent:number;parent:number|null},[number]>(`
-    SELECT m.version_id AS version,m.kind || ':' || m.book_id AS item,j.id AS writer,
+  const rows = db.query<{version:string;item:string;writer:number|null;source:string;independent:number;parent:number|null},[number]>(`
+    SELECT m.version_id AS version,m.kind || ':' || m.book_id AS item,
+      CASE WHEN MIN(s.acquisition_id IS a.id) THEN j.id END AS writer,
       a.id AS source,a.authority IN ('independent','both') AS independent,h.previous_job_id AS parent
-    FROM manifestation_keys m JOIN assets b ON b.manifestation_id=m.id
+    FROM manifestation_keys m
+    JOIN lifecycle_versions v ON v.id=m.version_id AND v.file_manifest=${fileManifest}
+    JOIN assets b ON b.manifestation_id=m.id
+    LEFT JOIN asset_file_keys f ON f.asset_id=b.id
+    LEFT JOIN lifecycle_version_files vf ON vf.version_id=m.version_id AND vf.item_id=m.kind || ':' || m.book_id
+      AND vf.file_id=f.inventory_id
+    LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id)
     JOIN book_import_outputs x ON x.asset_id=b.id JOIN jobs j ON j.id=x.job_id
     JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id AND a.id='book:' || b.source_release_id
     LEFT JOIN lifecycle_job_handoffs h ON h.job_id=j.id AND h.item_id=m.kind || ':' || m.book_id
     WHERE m.id=? AND a.reservation_manifest=${reservationManifest}
-    ORDER BY b.sequence_in_manifestation`).all(edition);
+    GROUP BY b.id ORDER BY MIN(vf.sequence),b.id`).all(edition);
   const first = rows[0];
   if (!first || rows.length !== writers.length || rows.some((row,i) => row.writer !== writers[i])) return null;
   const {version,item,source} = first;

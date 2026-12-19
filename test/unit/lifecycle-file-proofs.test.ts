@@ -279,7 +279,7 @@ test("unbound source references block retirement but cannot be reused until the 
   expect(versionDownloads(db,"tv:7")?.map(t => t.id)).toEqual([1]);
 });
 
-test("asset and torrent refresh require exact book evidence and remove only stale links", () => {
+test("changing a book component requires exact evidence and removes only stale links", () => {
   using db = converted(`
     INSERT INTO books(id,title,author,added_at,updated_at) VALUES(7,'Book','Writer','now','now');
     INSERT INTO releases(id,book_id,provider,title,media_type,info_hash,url,snatched_at,status,updated_at)
@@ -297,10 +297,13 @@ test("asset and torrent refresh require exact book evidence and remove only stal
   const reuse = ["torrent:3","asset:9"];
   expect(links(db)).toEqual([reuse]);
   db.transaction(() => {
-    const edition = new BookAssets(db, () => {}, () => false).getManifestation(1)!;
+    const assets = new BookAssets(db, () => {}, () => false);
+    const edition = assets.getManifestation(1)!;
     const versions = new BookVersions(db);
+    versions.editContainer(edition,assets.getAsset(8)!,{remove:["asset:9"]});
     db.exec("UPDATE assets SET source_release_id=1 WHERE id=8");
-    versions.refresh(edition);
+    expect(links(db)).toEqual([reuse]);
+    versions.editContainer(edition,assets.getAsset(8)!,{add:["asset:9"]});
     expect(links(db)).toEqual([source,reuse]);
     new InventoryStore(db).retractSeed("torrent:1","reuse");
     expect(links(db)).toEqual([source,reuse]);
@@ -315,8 +318,9 @@ test("asset and torrent refresh require exact book evidence and remove only stal
     })).toThrow("retiring or retired");
     expect(links(db)).toEqual([source]);
     expect(db.query("SELECT id FROM asset_file_keys").values()).toEqual([[9]]);
+    versions.editContainer(edition,assets.getAsset(8)!,{remove:["asset:9"]});
     db.exec("UPDATE assets SET source_release_id=NULL WHERE id=8");
-    versions.refresh(edition);
+    versions.editContainer(edition,assets.getAsset(8)!,{add:["asset:9"]});
     expect(links(db)).toEqual([]);
   })();
 });

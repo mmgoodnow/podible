@@ -83,13 +83,9 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
   function save(position:number, offer:ReleaseOffer, review:T, copies:ReleaseOffer[] | "defer", alternatives:Alternative<T>[] = []) {
     const attempts = rankedChoices([{offer,review},...alternatives],
       choice => ({key:choice.offer.key,transfer:choice.offer.infoHash?.toLowerCase()}),position);
-    return repo.transaction(() => {
-      if (copies !== "defer") rememberSelectedCopies(repo, scope, acquisitionId, offer, copies);
-      const id = plans.save(repo.rankings,{acquisitionId:owner,baseline:checkpoint.baseline,first:position,
-        position,attempts,context:null});
-      checkpoint.save({position,key:offer.key,rankingId:id});
-      return id;
-    });
+    if (copies !== "defer") rememberSelectedCopies(repo, scope, acquisitionId, offer, copies);
+    return plans.save(repo.rankings,{acquisitionId:owner,baseline:checkpoint.baseline,first:position,
+      position,attempts,context:null});
   }
   const fixed = input.kind === "fixed";
   const withinLimit = (offer:ReleaseOffer) => fixed || (offer.sizeBytes ?? 0) <= (maximumBytes ?? Infinity);
@@ -101,15 +97,15 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
       (input.kind === "fixed" ? input.offer.key === offer.key : input.offers.some(o => o.key === offer.key));
     // Older rankings can include researched backups from outside the feed.
     // A saved alternative must pass the same scope check as a fresh choice.
-    let saved: Alternative<T> | "skip" | undefined = restore(position);
-    let commit: (() => void) | undefined;
+    let saved: (Alternative<T> & {rankingId?:string}) | "skip" | undefined = restore(position);
+    let pin: (() => string) | undefined;
     if (!saved && position > 0) {
       const previous = restore(position,true);
       if (previous && previous !== "skip" && !fixed && input.kind !== "feed-only") {
         const [next,...rest] = (previous.alternatives ?? []).filter(({offer}) =>
           eligible(offer) && (inScope(offer) || sources[0]?.kind === "search"));
         if (next) {
-          commit = () => { save(position,next.offer,next.review,[],rest); };
+          pin = () => save(position,next.offer,next.review,[],rest);
           saved = next;
         }
       }
@@ -120,7 +116,7 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
       const reason = !inScope(offer) && !sources.some(source => source.kind === "search") ? "coverage" :
         repo.releaseHealth.isOfferBlocked(offer) ? "blocked" : !withinLimit(offer) ? "oversize" : null;
       if (reason) return new RejectedRelease(reason,offer.key,offer.infoHash ?? undefined);
-      return {offer,review:saved.review,restored:true,commit};
+      return {offer,review:saved.review,restored:true,approval:pin ? {checkpoint,position,pin} : {existing:saved.rankingId!}};
     }
     const options = spec.query(position,false);
     for (const [index,source] of sources.entries()) {
@@ -165,10 +161,11 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
               ? save(position,offer,promotion.defer(review,copies),"defer")
               : save(position,offer,review,copies,alternatives);
             run.repo.decision(acquisitionId,{...spec.decision(result,id),attempt:position});
+            return id;
           };
           if (!offer) repo.transaction(persist);
           const invalidated = !result.offer && repair === null && spec.repair?.() != null;
-          return {result:{...result,commit:persist},picked:!!result.offer,invalidated,deferred:result.deferred};
+          return {result:{...result,approval:{checkpoint,position,pin:persist}},picked:!!result.offer,invalidated,deferred:result.deferred};
         },
         async wait(deferred,wave) {
           active();
@@ -226,7 +223,10 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
         } : undefined,
         retain(backups) {
           active();
-          save(position,current.offer,current.review,"defer",backups);
+          repo.transaction(() => {
+            const rankingId = save(position,current.offer,current.review,"defer",backups);
+            checkpoint.save({position,key:current.offer.key,rankingId});
+          });
         },
       });
     } catch (error) {
@@ -252,7 +252,7 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
     if (promotion && !promotion.valid()) return promotion.stop(promotion.stale);
     const source = packs?.source(plan);
     if (packs && source) return history.excludes(source.offerKey,source.ref.nativeId) ? "retry" as const :
-      {release:packs.retained(plan,source),parts:[{key:source.offerKey,infoHash:source.ref.nativeId}]};
+      {release:packs.retained(plan,source),approval:{retained:true} as const,parts:[{key:source.offerKey,infoHash:source.ref.nativeId}]};
     const position = spec.position(plan);
     const choice = await choose(position);
     if (choice === "retry") return choice;
@@ -264,7 +264,7 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
     const {offer,review} = choice;
     if (offer) {
       const rejection = spec.reject?.(review);
-      if (!rejection) return {release:spec.release(plan,offer,review,choice.restored),parts:[offer],commit:choice.commit};
+      if (!rejection) return {release:spec.release(plan,offer,review,choice.restored),parts:[offer],approval:choice.approval};
       emit(position+":reject","retained",rejection);
       return new RejectedRelease("not-improved",offer.key,offer.infoHash ?? undefined);
     }
@@ -278,7 +278,7 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
       for (const row of live) {
         if (!packs.blocked(row.source) && (await packs.coverPack(row.source)).length === packs.count)
           return {release:packs.sibling(plan,row,review.reason),
-            parts:[{key:row.source.offerKey,infoHash:row.source.ref.nativeId}]};
+            approval:{retained:true} as const,parts:[{key:row.source.offerKey,infoHash:row.source.ref.nativeId}]};
       }
       if ((!position && packs.scopedRetry) || position+1 < (discovery.end ?? 0)) return "retry" as const;
     }

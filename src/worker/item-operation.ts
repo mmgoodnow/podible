@@ -22,7 +22,7 @@ import { transferAttachment, transferStage } from "./transfer-wait";
 import { checkBaseline, restorePlan, saveItemPlan, selectionPlan } from "./item-selection";
 import { publicationSnapshot, reconcilePublication } from "./item-publication";
 import { verificationStage } from "../media/publication-cursor";
-import { admission } from "./selection";
+import { admission, selectionCheckpoint } from "./selection";
 
 // The engine must reconcile the pinned call, even when a different part
 // disqualified the group. The decision belongs to the failing member.
@@ -404,13 +404,17 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
         return {
           release:choice,
           parts:parts.map(({release,transfer}) => ({key:release.id,infoHash:transfer.nativeId})),
-          commit() {
-            checkCurrent();
-            if (parts.length > 1) plan.ordered = orderedChoice(job.id,plan.position);
-            jobs.reservePart(acquisitionId,parts,0,plan.ordered);
-            const receipt = saveItemPlan(repo,acquisitionId,plan);
-            plan.rankingId = receipt.rankingId;
-            repo.operations.checkpoint(claim,receipt,"register");
+          approval:{
+            checkpoint:selectionCheckpoint(history,baseline),position,transferId:parts[0].transfer.id,
+            pin() {
+              checkCurrent();
+              if (parts.length > 1) plan.ordered = orderedChoice(job.id,plan.position);
+              jobs.reservePart(acquisitionId,parts,0,plan.ordered);
+              const receipt = saveItemPlan(repo,acquisitionId,plan);
+              plan.rankingId = receipt.rankingId;
+              repo.operations.checkpoint(claim,receipt,"register");
+              return receipt.rankingId;
+            },
           },
         };
       },

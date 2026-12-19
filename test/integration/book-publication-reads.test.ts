@@ -22,6 +22,20 @@ function fixture(db: Database) {
   return { repo, bookId, edition, add, playback };
 }
 
+test("playback follows sealed membership order rather than container positions", () => {
+  using db = openDatabase(":memory:");
+  const { repo, edition, add, playback } = fixture(db);
+  const id = edition(0);
+  const second = add(id, 1), first = add(id);
+  db.run("UPDATE assets SET sequence_in_manifestation=1-sequence_in_manifestation WHERE manifestation_id=?", [id]);
+  expect(repo.assets.getManifestationWithContainers(id)?.containers.map(c => c.asset.id)).toEqual([first, second]);
+  db.run("UPDATE lifecycle_version_files SET sequence=1-sequence WHERE version_id=?", ["book:" + id]);
+  expect(playback().audio).toBeNull();
+  expect(() => add(id, 2)).toThrow("Incomplete version membership");
+  expect(repo.assets.hasAssetFilePath(`part-${id}-2`)).toBe(false);
+  expect(playback().audio).toBeNull();
+});
+
 test("all default readers follow a saved publication, not the highest score or a staged alternative", async () => {
   using db = openDatabase(":memory:");
   const { repo, bookId, edition, add, playback } = fixture(db);

@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { fileManifest } from "@podible/lifecycle/store";
 import type { AssetRow, ManifestationRow } from "../../app-types";
 import { PENDING_EDITION_SCORE, selectPreferredAudioManifestation, selectPreferredDownloadableEbookAsset,
   type ManifestationWithContainers } from "../../library/asset-selection";
@@ -41,12 +42,13 @@ function availableEditions() {
     FROM ${source}
     WHERE m.preferred_score<>${PENDING_EDITION_SCORE}
     AND v.id NOT IN (${hiddenVersions})
+    AND (v.file_manifest IS NULL OR v.file_manifest=${fileManifest})
     AND EXISTS (SELECT 1 FROM assets a JOIN ${files} f ON f.asset_id=a.id
       WHERE a.manifestation_id=m.id AND a.book_id=m.book_id
         AND (m.kind='audio' OR a.mime IN ('application/epub+zip','application/pdf')))
-    AND NOT EXISTS (SELECT 1 FROM assets a JOIN ${files} f ON f.asset_id=a.id
-      JOIN lifecycle_acquisitions r ON r.id='book:' || a.source_release_id
-      WHERE a.manifestation_id=m.id AND r.phase='failed')
+    AND NOT EXISTS (SELECT 1 FROM lifecycle_file_sources s
+      JOIN lifecycle_acquisitions r ON r.id=s.acquisition_id
+      WHERE s.version_id=v.id AND r.phase='failed')
     AND NOT EXISTS (SELECT 1 FROM assets part WHERE part.manifestation_id=m.id AND NOT EXISTS (
       SELECT 1 FROM assets a JOIN ${files} f ON f.asset_id=a.id
       WHERE a.manifestation_id=m.id AND a.book_id=m.book_id
@@ -56,14 +58,12 @@ function availableEditions() {
       HAVING MAX(part.sequence_in_manifestation)-MIN(part.sequence_in_manifestation)+1
         <> COUNT(DISTINCT part.sequence_in_manifestation))
     AND NOT EXISTS (SELECT 1 FROM assets a JOIN ${files} f ON f.asset_id=a.id
-      LEFT JOIN lifecycle_files inventory ON inventory.id=f.inventory_id
+      LEFT JOIN lifecycle_version_files vf ON vf.version_id=m.version_id
+        AND vf.item_id=m.kind || ':' || m.book_id AND vf.file_id=f.inventory_id
+      LEFT JOIN lifecycle_files inventory ON inventory.id=vf.file_id
       WHERE a.manifestation_id=m.id
       GROUP BY a.id HAVING COUNT(inventory.id)<>COUNT(*) OR
-        (a.kind='multi' AND SUM(inventory.size_bytes)<>a.total_size))
-    AND NOT EXISTS (SELECT 1 FROM assets a JOIN asset_file_keys f ON f.asset_id=a.id
-      WHERE a.manifestation_id=m.id AND NOT EXISTS (SELECT 1 FROM lifecycle_version_files vf
-        WHERE vf.version_id=m.version_id AND vf.item_id=m.kind || ':' || m.book_id
-          AND vf.file_id=f.inventory_id))`;
+        (a.kind='multi' AND SUM(inventory.size_bytes)<>a.total_size))`;
 }
 
 export function publishedBooks(db: Database) {
@@ -87,9 +87,11 @@ function editions(db: Database, bookId: number) {
   for (const { published, ...manifestation } of rows)
     choices.set(manifestation.id, { manifestation, published: !!published, containers: [] });
   if (choices.size) {
-    const assets = db.query<AssetRow, [number]>(`SELECT * FROM assets a WHERE book_id=?
-      AND EXISTS (SELECT 1 FROM asset_file_keys f WHERE f.asset_id=a.id)
-      ORDER BY sequence_in_manifestation,id`).all(bookId);
+    const assets = db.query<AssetRow, [number]>(`SELECT a.* FROM manifestation_keys m
+      JOIN lifecycle_version_files vf ON vf.version_id=m.version_id AND vf.item_id=m.kind || ':' || m.book_id
+      JOIN asset_file_keys f ON f.inventory_id=vf.file_id
+      JOIN assets a ON a.id=f.asset_id AND a.manifestation_id=m.id AND a.book_id=m.book_id
+      WHERE m.book_id=? GROUP BY a.id ORDER BY MIN(vf.sequence),a.id`).all(bookId);
     for (const asset of assets) {
       if (asset.manifestation_id === null) continue;
       const choice = choices.get(asset.manifestation_id);

@@ -41,6 +41,12 @@ test("registered formats keep their persisted folders and Transmission labels", 
   }
 });
 
+function ranked(id:number) {
+  return {release:{id},parts:[{key:String(id)}],approval:{
+    checkpoint:{save() {}}, position:id-1, pin:() => "a".repeat(64),
+  }};
+}
+
 function example(media: LibraryFormat, events: string[]) {
   const phase = (name: string) => async ({ id }: { id: number }) => {
     events.push(name + id);
@@ -51,7 +57,7 @@ function example(media: LibraryFormat, events: string[]) {
     recovery: { transaction, substitution: "allowed" as const, record(_:RejectedRelease, action:"next"|"stop") { return action; } },
     discovery:{attempt:(position:number) => position+1},
     admission:{transaction,blocked:() => false},
-    async select(id: number) { events.push("select" + id); return {release:{id},parts:[{key:String(id)}]}; },
+    async select(id: number) { events.push("select" + id); return ranked(id); },
     attach: phase("attach"),
     download: phase("download"),
     inspect: phase("inspect"),
@@ -60,6 +66,20 @@ function example(media: LibraryFormat, events: string[]) {
     async exhausted() { events.push("exhausted"); return "done" as const; },
   };
 }
+
+test("a failed decision write cannot reach the client or advance to another offer", async () => {
+  const events:string[] = [];
+  await expect(acquire({
+    ...example("movie",events),
+    async select(id:number) {
+      const proposal = ranked(id);
+      proposal.approval.pin = () => { events.push("pin"+id); return "a".repeat(64); };
+      proposal.approval.checkpoint.save = () => { throw new Error("lost reservation"); };
+      return proposal;
+    },
+  })).rejects.toThrow("lost reservation");
+  expect(events).toEqual(["pin1"]);
+});
 
 test("a failed sibling cannot end the lease before an independent publication finishes", async () => {
   const events: string[] = [];
@@ -128,7 +148,7 @@ for (const stage of ["select","attach"] as const) test("a fixed choice cannot su
     recovery:{...adapter.recovery,substitution:"fixed"},
     async select(id) {
       events.push("select"+id);
-      return stage === "select" && id === 1 ? "retry" as const : {release:{id},parts:[{key:String(id)}]};
+      return stage === "select" && id === 1 ? "retry" as const : ranked(id);
     },
     async attach({id}) {
       events.push("submit"+id);
@@ -203,7 +223,7 @@ test("a part blocked during selection cannot be approved or submitted", async ()
     ...adapter,
     admission:{transaction,blocked:part => part.key === "tail"},
     async select(id) {
-      return {release:{id},parts:[{key:"head"},{key:"tail"}],commit(){events.push("approved");}};
+      return {release:{id},parts:[{key:"head"},{key:"tail"}],approval:{checkpoint:{save(){events.push("approved");}},position:0,pin:() => "a".repeat(64)}};
     },
     recovery:{transaction,substitution:"fixed",record(rejected,action) {
       events.push(rejected.key+":"+action);

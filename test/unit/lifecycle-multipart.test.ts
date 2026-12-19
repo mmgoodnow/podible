@@ -205,8 +205,9 @@ test("an unsealed v2 receipt cannot reuse a submission after a same-version reor
   linkPublisher(repo,db);
   repo.itemJobs.store.stage({...stage,sources:undefined});
   const published = snapshot(repo).coverage;
-  const reordered = [...published[0]!.files].reverse().map(({id},sequence) => ({id,sequence}));
-  db.transaction(() => new VersionStore(db).replaceFiles(versionId,"track",reordered,acquisitionId))();
+  const original = published[0]!.files.map(file => file.id);
+  const reordered = [...original].reverse().map(id => ({id,sourceId:acquisitionId}));
+  db.transaction(() => new VersionStore(db).spliceFiles(versionId,"track",0,original,reordered))();
   expect(snapshot(repo).coverage).not.toEqual(published);
   let accepted = ["track"];
   let checks = 0;
