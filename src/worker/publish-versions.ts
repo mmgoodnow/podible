@@ -1,4 +1,4 @@
-import { reconcileBatch, type PublicationBatch } from "@podible/engine/activation";
+import { PublicationDemandChanged, reconcileBatch, type PublicationBatch } from "@podible/engine/activation";
 import { evaluateVideoQuality } from "@podible/video/quality";
 import { recordPublicationLatency, recordViewLatency, savedCompletionTime } from "../media/acquisition-latency";
 import { dispatchVideoCopies, runCopyDispatch, scheduleVideoCopies } from "../media/reuse-dispatch";
@@ -10,7 +10,7 @@ import type { MovieRun } from "../movies/acquisition-input";
 import { publishMovieVersion } from "../movies/publication";
 import type { TvRun } from "../tv/acquisition-input";
 import { publishTvVersion } from "../tv/publication";
-import { PublicationDemandChanged, PromotionRejected, type PublicationGuard } from "../media/publication";
+import { PromotionRejected, type PublicationGuard } from "../media/publication";
 import { eligibleTvSeasonVersion, type TvSeasonSelection } from "../tv/season-promotion";
 import { completeTvSource, tvSourceFiles, tvSourceSchema, type TvSource } from "../tv/source-reuse";
 import { plexSubscription, videoPublicationInventory } from "./media-completion";
@@ -105,28 +105,26 @@ function publication<V extends { versionId: number }>(run: MovieRun | TvRun, des
       const pending = staged();
       if ((wanted || guard) && pending !== undefined && pending !== versionId) return false;
       active();
-      for (let retry = false; ; retry = true) {
-        try {
-          await assertVideoStorage(ctx.repo, roots.contentRoot);
-          return await destination.apply({ targetId, versionId, batch, assertActive: active, guard, wanted,
-            scan: scan || retry, pendingIsExpected:true, onReconcile: ms => recordViewLatency(ctx.repo, media, ms) });
-        } catch (error) {
-          if (promotion && error instanceof PromotionRejected) {
-            promotion.retain(error.message);
-            retained = true;
-            return true;
-          }
-          if (!wanted || !(error instanceof PublicationDemandChanged)) throw error;
-          // Recheck under lock. Changed nonempty coverage needs a fresh scan.
-          withdrawn = ctx.repo.transaction(() => {
-            active();
-            if (wanted()?.length !== 0) return false;
-            reconcileBatch(batch, { withdrawn: true });
-            return true;
-          });
-          if (withdrawn) return true;
-          if (retry) throw error;
+      try {
+        await assertVideoStorage(ctx.repo, roots.contentRoot);
+        return await destination.apply({ targetId, versionId, batch, assertActive: active, guard, wanted,
+          scan, pendingIsExpected:true, onReconcile: ms => recordViewLatency(ctx.repo, media, ms) });
+      } catch (error) {
+        if (promotion && error instanceof PromotionRejected) {
+          promotion.retain(error.message);
+          retained = true;
+          return true;
         }
+        if (!wanted || !(error instanceof PublicationDemandChanged)) throw error;
+        // Recheck under lock. Changed nonempty coverage needs a fresh scan.
+        withdrawn = ctx.repo.transaction(() => {
+          active();
+          if (wanted()?.length !== 0) return false;
+          reconcileBatch(batch, { withdrawn: true });
+          return true;
+        });
+        if (withdrawn) return true;
+        throw error;
       }
     });
     if (retained) return "done" as const;

@@ -460,20 +460,32 @@ test.each(["interrupted","combined"])("partial TV publication hands off uncovere
         WHEN NEW.status='finished' BEGIN SELECT RAISE(ABORT,'interrupt finish'); END`);
     }
     const verified: number[][] = [];
+    const operation = () => s.repo.operations.get(s.repo.getJobExecution(job)!.run_id)!;
+    let checkpoint = "";
     s.fixture.services.library.verify = async (_entry, files) => {
       verified.push(files.flatMap(file => file.episodes.map(ep => ep.id)));
-      if (verified.length === 1) withdrawTvRequest(s.repo,s.request.requestId);
+      if (verified.length === 1) {
+        checkpoint = operation().state_json!;
+        withdrawTvRequest(s.repo,s.request.requestId);
+      }
       return true;
     };
     const job = pack!.acquisition.job_id!;
-    const drive = async () => {
+    const drive = async (stopAfterRead = false) => {
       const tick = operationDispatcher({repo:s.repo,getSettings:s.context.getSettings,tvServices:s.fixture.services});
       const deadline = Date.now()+10000;
       while (Date.now()<deadline && s.repo.getJobStatus(job)==="queued") {
         s.repo.operations.signalTransfers();
         if (!await tick()) await Bun.sleep(5);
+        if (stopAfterRead && verified.length) return;
       }
     };
+    await drive(true);
+    expect(verified).toHaveLength(1);
+    expect(operation()).toMatchObject({stage:"verify-publication",status:"ready",failures:0});
+    const prior = JSON.parse(checkpoint);
+    expect(JSON.parse(operation().state_json!)).toEqual({...prior,window:{...prior.window,scanAt:0}});
+    s.reopen();
     let recorded: number | undefined;
     if (!combined) {
       await expect(drive()).rejects.toThrow("interrupt finish");

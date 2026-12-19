@@ -111,6 +111,8 @@ export type DestinationResult =
   | {status:"pending"}
   | {status:"failed"};
 
+export class PublicationDemandChanged extends Error {}
+
 export class DestinationPending extends Error {
   constructor() { super("Publication destination is still processing"); }
 }
@@ -140,7 +142,7 @@ type Publication<T> = {
   // A staged projection can be narrower than the reservation that settles
   // after promotion. Only changes to the projection invalidate this proof.
   staged?: { items: readonly string[]; label: string };
-  demand?: { current(): readonly string[]; retry(): T };
+  demand?: { current(): readonly string[] };
   pending?():T;
   promote(verified: string[]): T;
   unverified(): T;
@@ -186,11 +188,11 @@ async function prepare<T>(input: Publication<T>, initial?: readonly PublicationB
     input.assertActive?.();
     return demand && scope && !exactCoverage(scope, demand.current());
   };
-  function retry() {
+  function retry(): never {
     input.assertActive?.();
     // Don't release a fence if another projection replaced ours.
     if (staged) bindings("verification");
-    return demand!.retry();
+    throw new PublicationDemandChanged();
   }
   if (demand && !scope) throw new Error("Missing publication scope");
   if (staged && input.publisher?.receipts) throw new Error("Receipt scope must come from the batch");

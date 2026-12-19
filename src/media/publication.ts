@@ -1,6 +1,6 @@
 import { isVideoExtension } from "@podible/video/containers";
 import { reconcileLibraryView, type PublishedViewEntry } from "./library-view";
-import { activateVerified, exactCoverage, reconcileBatch, type PublicationBatch, type PublicationBinding } from "@podible/engine/activation";
+import { activateVerified, PublicationDemandChanged, exactCoverage, reconcileBatch, type PublicationBatch, type PublicationBinding } from "@podible/engine/activation";
 import { IncompletePublication } from "@podible/lifecycle/store";
 import type { SyncTransactionCallback } from "../db-transaction";
 import path from "node:path";
@@ -43,7 +43,6 @@ export type PublicationRecovery = {
 };
 
 export class PromotionRejected extends Error {}
-export class PublicationDemandChanged extends Error {}
 export type PublicationGuard = {
   expectedRevision: number;
   validate(): void;
@@ -168,7 +167,6 @@ export function publishToPlex<E>(input:PublicationRequest & {
           staged: staged && {items:staged,label:"episodes"},
           demand: staged && members && wanted && !guard && !recovery ? {
             current: () => wanted()?.map(members.key) ?? staged,
-            retry() { throw new PublicationDemandChanged(); },
           } : undefined,
           bindings() {
             const projection = input.evidence();

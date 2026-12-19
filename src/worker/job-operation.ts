@@ -1,5 +1,6 @@
 import { operationFailure } from "../job-outcome";
-import { DestinationPending } from "@podible/engine/activation";
+import { publicationCursor, verificationStage } from "../media/publication-cursor";
+import { DestinationPending, PublicationDemandChanged } from "@podible/engine/activation";
 import { isJobStage } from "../job-types";
 import { currentEffects, defaultStallMs, StepDeadlineError, withExecutionEffects } from "../runtime/execution-effects";
 import type { BooksRepo } from "../repo";
@@ -85,14 +86,23 @@ export async function runJobOperation(repo: BooksRepo, claim: JobClaim, reason: 
   } catch (error) {
     if (controller.signal.aborted) throw lost;
     if (error instanceof LostLease) throw error;
-    if (error instanceof DestinationPending || storagePressure(error)) {
+    if (error instanceof PublicationDemandChanged || error instanceof DestinationPending || storagePressure(error)) {
       // A registration may have been pinned since the initial claim. Keep
       // the latest checkpoint so the next turn reconciles that exact add.
       ops.advance(claim, () => {
         assertOwned();
         const current = ops.get(claim.id)!;
-        return { to:"waiting",stage:current.stage,deadline:Date.now()+(error instanceof DestinationPending ? 5000 : 60_000),
-          state:current.state_json === null ? undefined : JSON.parse(current.state_json) };
+        const state = current.state_json === null ? undefined : JSON.parse(current.state_json);
+        if (error instanceof PublicationDemandChanged) {
+          // Rescan the changed projection without renewing the verification budget.
+          if (current.stage === verificationStage) {
+            const cursor = publicationCursor.parse(state);
+            if (cursor.window) cursor.window.scanAt = 0;
+            return { to:"ready",stage:current.stage,state:cursor };
+          }
+          return { to:"ready",stage:current.stage,state };
+        }
+        return { to:"waiting",stage:current.stage,state,deadline:Date.now()+(error instanceof DestinationPending ? 5000 : 60_000) };
       });
       return;
     }

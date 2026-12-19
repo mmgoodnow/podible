@@ -5,7 +5,7 @@ import { Database } from "bun:sqlite";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { activateVerified, prepareActivation, publicationRepair, reconcileBatch, recoverCommitted } from "@podible/engine/activation";
+import { activateVerified, PublicationDemandChanged, prepareActivation, publicationRepair, reconcileBatch, recoverCommitted } from "@podible/engine/activation";
 import { publishToPlex } from "../../src/media/publication";
 import { bookFilesUnder, bookReferences, claimAssetFiles, claimManagedFile, managedFile, physicalFileProof } from "../../src/media/file-inventory";
 
@@ -159,7 +159,7 @@ test.each(["busy","failed","handoff"])("activation rechecks live demand after %s
   let wanted = scope;
   const prepare = () => prepareActivation({
     batch:{scope},
-    demand:{current:() => wanted,retry:() => "retry"},
+    demand:{current:() => wanted},
     bindings:() => [{itemId:"one",identity:"file"}],
     async verify() {
       if (phase === "busy") throw Object.assign(new Error("busy"),{code:"EBUSY"});
@@ -176,21 +176,21 @@ test.each(["busy","failed","handoff"])("activation rechecks live demand after %s
   if (phase === "busy") return expect(prepare()).rejects.toThrow("park on original deadline");
   const commit = await prepare();
   wanted = [];
-  expect(commit()).toBe("retry");
+  expect(commit).toThrow(PublicationDemandChanged);
 });
 
 test.each(["pending","failed","ready"] as const)("changed partial demand supersedes a %s observation", async status => {
   const staged = ["one"];
   let wanted = staged;
   const effects:string[] = [];
-  const result = await activateVerified({
+  const result = activateVerified({
     batch:{
       scope:["one","two"],
       partial:{missing:() => ["two"],enqueue() { effects.push("enqueue"); }},
       finish() { effects.push("finish"); },
     },
     staged:{items:staged,label:"items"},
-    demand:{current:() => wanted,retry:() => "retry"},
+    demand:{current:() => wanted},
     transaction:commit => commit(),
     bindings:() => [{itemId:"one",identity:"file"}],
     async verify() {
@@ -203,7 +203,7 @@ test.each(["pending","failed","ready"] as const)("changed partial demand superse
     unverified:() => "failed",
     promote:() => "promoted",
   });
-  expect(result).toBe("retry");
+  await expect(result).rejects.toThrow(PublicationDemandChanged);
   expect(effects).toEqual(["verify"]);
 });
 

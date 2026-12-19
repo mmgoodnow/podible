@@ -2164,15 +2164,19 @@ test("last withdrawal during album verification survives restart without spendin
   const first = await f.app.command("first");
   const job = first.jobId!;
   f.app.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [job]);
+  let checkpoint = "";
   const verify = f.services.verify;
   f.services.verify = async (version, coverage) => {
+    checkpoint = f.app.operation(job).state_json!;
     const visible = await verify(version, coverage);
     await f.app.command("first", "withdraw", { requestId: first.requestId });
     return visible;
   };
   await f.app.step(job);
   f.services.verify = verify;
-  expect(f.app.operation(job)).toMatchObject({ status: "ready", failures: 0 });
+  expect(f.app.operation(job)).toMatchObject({ stage:"verify-publication", status: "ready", failures: 0 });
+  const prior = JSON.parse(checkpoint);
+  expect(JSON.parse(f.app.operation(job).state_json!)).toEqual({...prior,window:{...prior.window,scanAt:0}});
   const [staged] = f.published.keys();
   f.app.expectTracks(0, null, staged!);
   expect(await f.services.submitted(staged!, itemIds)).toEqual(itemIds);

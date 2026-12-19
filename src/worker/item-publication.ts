@@ -54,8 +54,7 @@ export function reconcilePublication(repo: BooksRepo, writer:number, command: It
   const wanted = requested(scope);
   let projection: ReturnType<typeof publicationSnapshot>;
   const done = {to:"done"} as const;
-  const recheck = {to:"ready",stage:"verify",state:receipt} as const;
-  type Result = typeof done | typeof recheck;
+  type Result = typeof done;
   const {seal} = receipt;
   return wait.verify({
     source:"publication:" + versionId, identity:receipt, seal, assertActive:active, failure:"Publication not verified",
@@ -70,7 +69,6 @@ export function reconcilePublication(repo: BooksRepo, writer:number, command: It
         jobs.store.assertStaged(command.id,versionId);
         return requested(current);
       },
-      retry:(): typeof recheck | typeof done => recheck,
     },
     batch:{
       scope:wanted,
