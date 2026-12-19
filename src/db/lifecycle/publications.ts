@@ -146,8 +146,9 @@ export function promoteVideo(db:Database, family:Family, target:number, version:
   episodes?:readonly number[]) {
   const scope = family + ":" + target;
   const items = episodes?.map(id => scope + ":" + id) ?? [scope];
-  new VersionStore(db).promote(family + ":" + version,items,items,{scope,revision});
+  const first = new VersionStore(db).promote(family + ":" + version,items,items,{scope,revision});
   checkSharedLinks(db,family,target);
+  return new Set(first);
 }
 
 export function restoreVideo(db:Database, family:Family, target:number, revision:number,

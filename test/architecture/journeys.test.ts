@@ -670,6 +670,9 @@ for (const { family } of journeys) test(family + ": resume a partial upgrade acr
   const { job, nativeId, items, root, replacement } = upgrade;
   const services: Partial<WorkerContext> = upgrade.services;
   const before = inventory(f);
+  const notices = () => f.db.query("SELECT key FROM app_state WHERE key GLOB 'notifications:delivery:v1:event:*' ORDER BY key").values();
+  const initialNotices = notices();
+  expect(initialNotices.length).toBeGreaterThan(0);
   let bytes = 7;
   const partial = (row: observation.TransferObservation) => ({
     state:"downloading" as const, complete:false, downloadBytesPerSecond:1, bytesDone:bytes,
@@ -712,6 +715,7 @@ for (const { family } of journeys) test(family + ": resume a partial upgrade acr
     inventory(f).files.every(row => !before.files.some(old => old[1] === row[1])));
   await f.reopen();
   expect(progress()).toBeNull();
+  expect(notices()).toEqual(initialNotices);
   expect(observe).toHaveBeenCalled();
   expect(add.mock.calls).toHaveLength(1);
   if (family === "book") expectBookWriter(f,job,[nativeId]);

@@ -222,9 +222,9 @@ export class BookAssets {
       const table = "manifestation_keys";
       this.db.query(`UPDATE ${table} SET preferred_score = ?, updated_at = ? WHERE id = ?`)
         .run(score, nowIso(), manifestationId);
-      if (score >= 0 || publication.previous === manifestationId) versions.publish(manifestation,publisher);
+      const first = (score >= 0 || publication.previous === manifestationId) && versions.publish(manifestation,publisher);
       const selected = publication.verify();
-      if (publication.previous === undefined && selected === manifestationId && publisher) {
+      if (first && selected === manifestationId && publisher) {
         this.notifyEdition(manifestation.book_id,publisher.version,publisher.item,manifestation.kind === "audio" ? "audiobook" : "ebook");
       }
     });

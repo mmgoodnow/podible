@@ -343,8 +343,8 @@ export class MovieRepo extends VideoRepo<"movie", MovieStage> {
         throw new Error("Version belongs to another movie");
       if (target.active_version_id === versionId) return;
       canReplaceConfirmedNuke(this.db, targetId, versionId);
-      promoteVideo(this.db,"movie",targetId,versionId,expectedRevision);
-      if (options?.plexVerified && target.active_version_id === null)
+      const first = promoteVideo(this.db,"movie",targetId,versionId,expectedRevision);
+      if (options?.plexVerified && first.size)
         new NotificationsRepo(this.db, this.beforeWrite).moviePublished(targetId, expectedRevision + 1);
     });
   }

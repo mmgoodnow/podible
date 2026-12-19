@@ -151,7 +151,7 @@ export class VersionStore {
     assertVersionMembership(this.db,version);
     if (!this.advance(scope,revision).changes) throw new Error("Scope changed during publication");
     // The attempt selecting a reused version need not have supplied its files.
-    for (const item of verified) this.publishItem(item,version,batch.publisher);
+    return verified.filter(item => this.publishItem(item,version,batch.publisher));
   }
 
   record(input: { id: string; acquisitionId: string | null; createdAt: string; items: readonly Coverage[] }) {
@@ -242,9 +242,12 @@ export class VersionStore {
   }
 
   publish(item: string, version: string | null, publisher: string | null = null) {
-    if (version === null) return void this.unpublish(item);
+    if (version === null) {
+      this.unpublish(item);
+      return false;
+    }
     assertVersionMembership(this.db,version);
-    this.publishItem(item,version,publisher);
+    return this.publishItem(item,version,publisher);
   }
 
   // Reopening after interrupted cleanup is not a new publication. The old
@@ -272,9 +275,14 @@ export class VersionStore {
 
   private publishItem(item: string, version: string, publisher: string | null) {
     this.requireFiles(item,version);
-    this.db.run(`INSERT INTO lifecycle_publications(item_id,version_id,status,publisher_id) VALUES(?,?,'active',?)
-      ON CONFLICT(item_id,status) DO UPDATE SET version_id=excluded.version_id,publisher_id=excluded.publisher_id`,
-      [item,version,publisher]);
+    // Only the write that fills an empty slot announces availability.
+    // A replay or replacement changes the active copy, not availability.
+    const added = this.db.run(`INSERT INTO lifecycle_publications(item_id,version_id,status,publisher_id)
+      VALUES(?,?,'active',?) ON CONFLICT(item_id,status) DO NOTHING`,[item,version,publisher]);
+    if (added.changes) return true;
+    if (!this.db.run(`UPDATE lifecycle_publications SET version_id=?,publisher_id=?
+      WHERE item_id=? AND status='active'`,[version,publisher,item]).changes) throw Error("Publication disappeared");
+    return false;
   }
 
   // A later request can supply another part but cannot reparent the choice.

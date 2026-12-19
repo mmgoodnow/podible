@@ -79,9 +79,7 @@ export class BookVersions {
       SELECT DISTINCT acquisition_id AS id FROM lifecycle_file_sources WHERE version_id=? AND item_id=?
     `).all(version,from)) attempts.cover(id,[to],"evidence");
     this.store.share(version,from,to);
-    const previous = this.db.query("SELECT 1 FROM lifecycle_publications WHERE item_id=? AND status='active'").get(to);
-    this.store.publish(to,version,publisher.acquisition);
-    return previous ? null : to;
+    return this.store.publish(to,version,publisher.acquisition) ? to : null;
   }
 
   sourceChanged(item: Item, releaseId: number, failed: boolean) {
@@ -113,6 +111,6 @@ export class BookVersions {
     // selection or replacing its files cannot inherit the old grant.
     if (!publisher && this.db.query(`SELECT 1 FROM lifecycle_publications
       WHERE item_id=? AND status='active' AND version_id=?`).get(id,version)) return;
-    this.store.publish(id,version,publisher?.acquisition);
+    return this.store.publish(id,version,publisher?.acquisition);
   }
 }

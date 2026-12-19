@@ -120,8 +120,7 @@ export function reconcilePublication(repo: BooksRepo, writer:number, command: It
     subscribe:() => subscribe().pending,
     verify:({coverage}) => services.verify(versionId,coverage),
     promote(verified) {
-      const first = verified.filter(item => !jobs.store.item(item).active);
-      jobs.store.activate(versionId,verified);
+      const first = jobs.store.activate(versionId,verified);
       if (first.length) repo.notifications.delivery.fulfilled("items:" + versionId,
         { title:"Available in Podible",message:command.workId },
         first.map(item => ({item,title:item})),"Podible");

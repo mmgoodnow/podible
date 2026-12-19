@@ -262,7 +262,7 @@ export class LifecycleStore {
   }
 
   activate(versionId: string, verifiedItems: readonly string[]) {
-    this.transaction(at => {
+    return this.transaction(at => {
       const id = this.row("SELECT acquisition_id FROM lifecycle_versions WHERE id=?",versionId)?.acquisition_id;
       if (typeof id !== "string") throw new Error("Unknown acquisition version");
       const members = this.open(id);
@@ -273,10 +273,11 @@ export class LifecycleStore {
       const sources = this.versionSources(versionId,id);
       for (const {source} of sources) assertEligible(this.db,source.key,source.infoHash);
       this.assertStaged(id,versionId);
-      new VersionStore(this.db).promote(versionId,members,wanted,{scope:attemptScope(id),revision:0});
+      const first = new VersionStore(this.db).promote(versionId,members,wanted,{scope:attemptScope(id),revision:0});
       new VersionStore(this.db).closeAttempt(id,versionId);
       this.record(wanted,"activated",versionId,at);
       new AttemptStore(this.db).finish(id,at);
+      return first;
     });
   }
   // A partial withdrawal does not shrink the torrent's required file set.

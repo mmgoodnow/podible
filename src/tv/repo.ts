@@ -945,11 +945,10 @@ export class TvRepo extends VideoRepo<"tv", TvStage> {
             throw new Error("TV promotion would partially invalidate an active multi-episode file");
         }
       }
-      promoteVideo(this.db,"tv",targetId,versionId,expectedRevision,version.episodeIds);
+      const first = promoteVideo(this.db,"tv",targetId,versionId,expectedRevision,version.episodeIds);
       if (options?.plexVerified) {
-        const previouslyActive = new Set(active.map(ep => ep.episode_id));
         new NotificationsRepo(this.db, this.beforeWrite).tvPublished(targetId, expectedRevision + 1,
-          version.episodeIds.filter(id => !previouslyActive.has(id)));
+          version.episodeIds.filter(id => first.has(`tv:${targetId}:${id}`)));
         if (options.verifiedSeasonPack) this.recordPackRetirementNomination(targetId, version, expectedRevision, active, previousFiles);
       }
     });
