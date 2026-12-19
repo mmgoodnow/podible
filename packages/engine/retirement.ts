@@ -25,12 +25,35 @@ type Review = {
   deferred?():void;
 };
 
+type Candidate = Review & {due?:number;busy():boolean};
+
+// A demand can cover several registrations. Withdrawal needs proof for all
+// members; after withdrawal advance at most one unsettled record per turn.
+export type RetirementGroup = {
+  createdAt: string;
+  withdrawn: boolean;
+  inventory(): {
+    members: readonly (Candidate & {
+      retired(): boolean;
+      observe(): Promise<RemovalProof | null>;
+      seedFloor(): number;
+    })[];
+    transaction(effect: () => void): void;
+    withdraw(): void;
+    finish(): void;
+  } | null;
+  deferred(): void;
+};
+
+type Entry = Candidate | RetirementGroup;
+
 // The same registration can surface through several inventories. Reconcile
 // a prior dispatch before discovery; never spend a second send in this pass.
 export async function beginRetirementPass(pending:readonly Review[], now:()=>number = Date.now,
-  inventories: readonly (() => Iterable<Candidate> | AsyncIterable<Candidate>)[] = []) {
+  inventories: readonly (() => Iterable<Entry> | AsyncIterable<Entry>)[] = [],
+  admission?: { limit: number; available(): boolean }) {
   const seen = new Set<string>();
-  let next = Infinity;
+  let next = Infinity, admitted = 0;
   async function review(row:Review & {due?:number;busy?():boolean},pending:boolean) {
     if (!row.clientId || !row.nativeId) throw new Error("Missing retirement identity");
     const key = JSON.stringify([row.clientId,row.nativeId]);
@@ -44,7 +67,8 @@ export async function beginRetirementPass(pending:readonly Review[], now:()=>num
       }
     }
     try {
-      if (pending || !row.busy?.()) {
+      if (pending || (!row.busy?.() && (!admission || (admitted < admission.limit && admission.available())))) {
+        if (!pending) admitted++;
         const result = await row.run();
         if (result.interruption) throw result.interruption.error;
         if (result.status === "retired" || result.status === "aborted") return;
@@ -55,17 +79,48 @@ export async function beginRetirementPass(pending:readonly Review[], now:()=>num
     }
     next = Math.min(next,now()+3_600_000);
   }
+  async function group(row: RetirementGroup) {
+    const due = Date.parse(row.createdAt) + MINIMUM_SEED_SECONDS * 1000;
+    if (!Number.isFinite(due)) throw Error("Invalid retirement age");
+    if (now() < due) {
+      next = Math.min(next,due);
+      return;
+    }
+    const inventory = row.inventory();
+    if (!inventory) return;
+    const {members, transaction, finish, withdraw} = inventory;
+    if (row.withdrawn) {
+      const member = members.find(m => !m.retired());
+      if (member) await review(member,false);
+      else transaction(finish);
+      return;
+    }
+    const proofs: RemovalProof[] = [];
+    for (const member of members) {
+      if (member.busy()) return;
+      const proof = await member.observe();
+      if (!permitsRemoval(proof,null,member.seedFloor(),"minimum")) return;
+      proofs.push(proof);
+    }
+    transaction(() => {
+      if (members.every((member,index) => !member.busy() &&
+          permitsRemoval(proofs[index]!,null,member.seedFloor(),"minimum"))) withdraw();
+    });
+  }
   for (const row of pending) await review(row,true);
   // Read lazily: a preceding removal may change custody or exhaust reservations.
   for (const inventory of inventories)
-    for await (const candidate of inventory()) await review(candidate,false);
+    for await (const candidate of inventory()) {
+      if ("inventory" in candidate) {
+        try { await group(candidate); }
+        catch { candidate.deferred(); }
+      } else await review(candidate,false);
+    }
   return {
     consider:(row:Candidate) => review(row,false),
     get deadline() { return Number.isFinite(next) ? next : null; },
   };
 }
-
-type Candidate = Review & {due?:number;busy():boolean};
 
 export function permitsRemoval(
   current: RemovalProof | null,
@@ -104,6 +159,7 @@ export type RetirementEvidence<T extends RetirementReceipt> =
       observed:RemovalProof|null;
       obligation:RemovalObligation;
       seedFloor():number;
+      verifyFiles?():Promise<boolean | void>;
       plan(proof:RemovalProof):T|null;
       eligible?(intent:T):boolean;
       verify?(intent:T):Promise<boolean>;
@@ -145,6 +201,12 @@ export async function executeRetirement<T extends RetirementReceipt>(input:{
   if ((intent && !intent.removalProof) || !permitsRemoval(observed,intent?.removalProof ?? null,seedFloor(),obligation))
     return intent?.phase === "planned" ? abort("Removal evidence changed before dispatch.")
       : result(intent ? "pending" : "blocked","registration-proof-unavailable");
+  if (evidence.verifyFiles) {
+    const verified = await evidence.verifyFiles();
+    active();
+    if (verified === false || !permitsRemoval(observed,intent?.removalProof ?? null,seedFloor(),obligation))
+      return abort("File or registration evidence changed before dispatch.");
+  }
   if (!intent) {
     intent = evidence.plan(observed);
     if (!intent) return result("blocked","registration-in-use");

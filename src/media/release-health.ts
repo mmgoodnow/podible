@@ -11,7 +11,6 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import type { ReleaseOffer } from "../media/offers";
-import { queueMovieAcquisition } from "../movies/service";
 import { assessConfirmedNukeReplacement, videoFactsSchema, videoQualityPolicySchema } from "@podible/video/quality";
 
 const id = z.number().int().positive().safe();
@@ -191,9 +190,10 @@ export function reportConfirmedReleaseNuke(repo: BooksRepo, raw: ConfirmedReleas
     for (const { targetId, acquisitionId: producingAcquisitionId } of repo.releaseHealth.activeMovieTargets(command.sourceTorrentId)) {
       if (!repo.movies.activeRequestCount(targetId) || repo.retention.get({ namespace: "movie-target", id: String(targetId) })?.desiredPresence === "evicted") continue;
       // A report after promotion must not be consumed by the producing job's final checkpoint.
-      const queued = queueMovieAcquisition(repo, targetId, "recovery", undefined, undefined, producingAcquisitionId);
-      replacements.push({ targetId, acquisitionId: queued.acquisition.id, jobId: queued.acquisition.job_id!, shared: queued.shared });
-      repo.movies.event(targetId, queued.acquisition.id, `release-nuke:${command.reportId}:${targetId}`, "replacing",
+      const {acquisition,shared} = repo.admit({kind:"movie",targetId,reason:"recovery",exclude:producingAcquisitionId,
+        commandId:"release-nuke:"+command.reportId+":"+targetId}).primary!;
+      replacements.push({ targetId, acquisitionId:acquisition.key!,jobId:acquisition.jobId,shared });
+      repo.movies.event(targetId, acquisition.key!, `release-nuke:${command.reportId}:${targetId}`, "replacing",
         "A release defect was confirmed; finding a replacement while keeping the current movie available");
     }
     const receipt: ReleaseNukeReceipt = { commandHash, evidence, replacements };

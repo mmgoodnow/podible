@@ -11,6 +11,7 @@ export function remainingPositions(first:number) {
 // Reusing a local source doesn't spend a search position.
 export type RankingCursor = ReturnType<CandidateHistory["cursor"]>;
 export type Discovery<A> = {
+  prepare?(attempt:A, cursor:Exclude<RankingCursor,{kind:"stop"}>):Promise<void>;
   resume?(): RankingCursor;
   first?: number;
   end?: number;
@@ -63,6 +64,7 @@ export async function replacementAvailable<T,I=never>(input:{
   remaining:readonly T[];
   members(choice:T):readonly Member[];
   eligible(choice:T):boolean;
+  reviewSaved?(distinct:(part:Member)=>boolean):Promise<{choices:T[];retryInMs?:number}>;
   search?(distinct:(part:Member)=>boolean, first:number):Promise<{
     choices:T[]; retryInMs?:number; retain?(choices:T[]):void;
   }>;
@@ -85,6 +87,11 @@ export async function replacementAvailable<T,I=never>(input:{
   let choices = input.remaining.filter(usable);
   let retain = input.retain;
   let retry:Delay|false = false;
+  if (!choices.length && input.reviewSaved) {
+    const result = await input.reviewSaved(distinct);
+    choices = result.choices.filter(usable);
+    if (!choices.length && result.retryInMs !== undefined) return {retryInMs:result.retryInMs};
+  }
   if (!choices.length && input.search) {
     const result = await input.search(distinct,position+1);
     choices = result.choices.filter(usable);
@@ -203,7 +210,10 @@ export function inventory<O extends Listing>(batch:O[], eligible:(offer:O)=>bool
         const row = known.get(candidate.key);
         return row && row.key !== offer?.key && eligible(row) ? [row] : [];
       };
-      return {offer,review:pick.review,matchingOffers:pick.matchingOffers?.flatMap(optional) ?? [],
+      const reviewed = new Set([offer?.key,...(pick.matchingOffers ?? []).map(row => row.key),
+        ...(pick.alternatives ?? []).map(row => row.offer.key)]);
+      const unreviewed = fixed || !offer ? [] : offers.filter(row => !reviewed.has(row.key)).slice(0,50);
+      return {offer,review:pick.review,unreviewed,matchingOffers:pick.matchingOffers?.flatMap(optional) ?? [],
         alternatives:fixed ? [] : pick.alternatives?.flatMap(alt => optional(alt.offer).map(offer => ({offer,review:alt.review}))) ?? []};
     },
   };
@@ -241,6 +251,7 @@ type Records = {
 export class CandidateHistory {
   private readonly keys = new Map<string, CommittedRejection>();
   private readonly hashes = new Map<string, RejectedRelease>();
+  private replacement?: { selected: Choice; commit(): Choice | void };
   private readonly priorKeys = new Set<string>();
   private readonly priorHashes = new Set<string>();
 
@@ -318,19 +329,44 @@ export class CandidateHistory {
       : {kind:"stop",position,...prior} as const;
   }
 
+  // A probe is speculative until recovery rejects the exact stalled selection.
+  // Attach its revised tail to that rejection, never a second selection event.
+  prepareReplacement(selected: Choice, commit: () => Choice | void) {
+    if (!selected.rankingId || this.latest?.cursor !== selected.cursor || this.keys.has(selected.key))
+      throw Error("Stale replacement ranking");
+    this.replacement = {selected,commit};
+  }
+
   select(choice: Choice) {
     if (this.find(choice.key)) throw new Error("Cannot select a rejected offer");
+    if (this.latest?.baseline === choice.baseline && this.latest.position === choice.position) {
+      if (this.latest.cursor === choice.cursor && this.latest.rankingId === choice.rankingId && this.latest.key === choice.key) return;
+      throw Error("Cannot replace a committed selection");
+    }
     this.records?.select(choice);
     this.latest = choice;
+    this.replacement = undefined;
   }
 
   record(offer: RejectedRelease, action: RecoveryAction, save?: (action:RecoveryAction) => Choice | void) {
     const prior = this.keys.get(offer.key);
     if (prior) return prior.action;
     // A replay cannot discard the saved ranking or stage a different search.
-    const choice = save?.(action) ?? undefined;
+    const pending = this.replacement;
+    let replacement: Choice | undefined;
+    if (pending && action === "next" && offer.reason === "stalled") {
+      if (this.latest?.cursor !== pending.selected.cursor) throw Error("Conflicting replacement ranking");
+      replacement = pending.commit() ?? undefined;
+      if (replacement && (!replacement.rankingId || replacement.position !== pending.selected.position ||
+          replacement.baseline !== pending.selected.baseline || replacement.key !== pending.selected.key))
+        throw Error("Mismatched replacement ranking");
+    }
+    const saved = save?.(action);
+    if (replacement && saved) throw Error("Conflicting replacement ranking");
+    const choice = replacement ?? saved ?? undefined;
     if (choice && choice.key !== offer.key) throw new Error("Mismatched selection checkpoint");
     this.records?.reject(offer, action, choice);
+    this.replacement = undefined;
     if (choice) this.latest = choice;
     this.remember(offer,action);
     return action;

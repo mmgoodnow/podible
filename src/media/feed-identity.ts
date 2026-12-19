@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { itemKey, type LibraryItemRef } from "@podible/engine/item";
-import type { FeedMatch } from "@podible/engine/feed";
-export type { FeedMatch };
+import { validateMatches, type FeedMatch } from "@podible/engine/feed";
+export { validateMatches, type FeedMatch };
 
 const id = z.number().int().positive();
 export const feedBatch = z.object({
@@ -40,19 +40,6 @@ export type IdentityAdapter<T, M extends FeedMatch> = {
 
 function fingerprint<T, M extends FeedMatch>(adapter: IdentityAdapter<T, M>, item: T) {
   return digest([itemKey(adapter.reference(item)), adapter.fields(item)]);
-}
-
-export function validateMatches<T, M extends FeedMatch>(
-  adapter: IdentityAdapter<T, M>, items: T[], entries: FeedEntry[], matches: M[],
-) {
-  const allowed = new Set(items.map(item => itemKey(adapter.reference(item))));
-  for (const match of matches) {
-    const ref = adapter.reference(match);
-    if (!allowed.has(itemKey(ref)) || !match.releaseIndexes.length ||
-        match.releaseIndexes.some(i => !Number.isInteger(i) || entries[i]?.result.mediaType !== ref.media) ||
-        typeof match.reason !== "string" || !match.reason.trim())
-      throw new Error("Feed matcher returned an unknown scope/release or missing evidence");
-  }
 }
 
 export function identityByItem<T, M extends FeedMatch>(

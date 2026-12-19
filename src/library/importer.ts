@@ -101,78 +101,19 @@ async function collectFiles(basePath: string, contentRoot?: string): Promise<Fil
   return out;
 }
 
-/**
- * Build one asset from downloader output and attach it to the release's book.
- * Source bytes are never moved; view failure can be retried after DB publication.
- */
-export async function importReleaseFromPath(
-  repo: {
+type ImportRepo = {
     bookReleases: Pick<BooksRepo["bookReleases"], "get" | "setStatus">;
     assets: Pick<BooksRepo["assets"], "getAssetFiles" | "findAssetByImportKey" | "findAssetByProducer" | "addManifestation" | "addAsset">;
     catalog: Pick<BooksRepo["catalog"], "updateBookMetadata">;
-  } & BookStorageRepo & Parameters<typeof scheduleBookCopies>[0],
-  release: ReleaseRow,
-  basePath: string | null,
-  libraryRoot: string,
-  options: ImportReleaseOptions = {}
-): Promise<ImportResult> {
-  const book = repo.catalog.getBookRow(release.book_id);
-  if (!book) {
-    throw new Error(`Book ${release.book_id} not found`);
-  }
-  const assertActive = options.assertActive ?? (() => {});
-  const committed = () => {
-    const asset = options.producerJobId !== undefined ? repo.assets.findAssetByProducer(options.producerJobId,options.producerPart)
-      : options.importKey ? repo.assets.findAssetByImportKey(options.importKey) : null;
-    if (asset && (!asset.manifestation_id || asset.book_id !== release.book_id || asset.source_release_id !== release.id ||
-      (options.manifestationId != null && asset.manifestation_id !== options.manifestationId) ||
-      (options.sequenceInManifestation != null && asset.sequence_in_manifestation !== options.sequenceInManifestation)))
-      throw new Error("Import replay belongs to another book or release");
-    return asset;
-  };
-  const finish = () => {
-    assertActive();
-    const current = repo.bookReleases.get(release.id);
-    if (!current || current.book_id !== book.id || current.media_type !== release.media_type || current.info_hash !== release.info_hash ||
-        (current.status === "failed" && (release.status !== "failed" || !options.canResumeFailed?.())))
-      throw new Error("Book release changed during import");
-    if (current.status !== "imported") repo.bookReleases.setStatus(current.id, "imported");
-    return scheduleBookCopies(repo, release);
-  };
-  const afterCommit = async (assetId: number, dispatchId?: string) => {
-    try {
-      await reconcileBookView(repo, libraryRoot, assertActive, assetId);
-    } catch (error) {
-      assertActive();
-      if (!options.onViewFailure) throw error;
-      options.onViewFailure();
-    }
-    assertActive();
-    runCopyDispatch(repo, dispatchId);
-  };
-  const itemId = `${release.media_type}:${book.id}`;
-  const existing = committed();
-  if (existing) {
-    const files = await recoverCommitted({
-      assertActive,
-      transaction: commit => repo.transaction(commit),
-      read() {
-        const asset = committed();
-        if (!asset || asset.id !== existing.id) return [];
-        return [{ itemId, identity: JSON.stringify(asset), files: repo.assets.getAssetFiles(asset.id) }];
-      },
-      verify: async files => files.reduce((sum, file) => sum + file.size, 0) === existing.total_size &&
-        await physicalFileProof(files) !== null,
-      changed: "Import changed during recovery",
-      unavailable: "Committed import files are unavailable",
-      acknowledge: finish,
-      reconcile: dispatchId => afterCommit(existing.id, dispatchId),
-    });
-    if (!files) throw new Error("Import changed during recovery");
-    return { assetId: existing.id, linkedFiles: files.map(file => file.path) };
-  }
-  if (!basePath) throw new Error("Missing committed import");
+  } & BookStorageRepo & Parameters<typeof scheduleBookCopies>[0];
+type PreparedImport = Awaited<ReturnType<typeof prepareBookImport>>;
 
+// Adoption is private. A crash here can leave reusable objects, never a
+// visible asset or a completed release. Publication rechecks physical proof.
+export async function prepareBookImport(repo:ImportRepo,release:ReleaseRow,basePath:string,
+  libraryRoot:string,options:ImportReleaseOptions) {
+  const book = repo.catalog.getBookRow(release.book_id);
+  if (!book) throw Error("Missing book during import");
   const baseStat = await fs.stat(basePath);
   if ((await fs.lstat(basePath)).isSymbolicLink()) throw new Error("Import source must not be a symlink");
   const discovered = await collectFiles(basePath, await prepareBookStorage(libraryRoot));
@@ -237,6 +178,82 @@ export async function importReleaseFromPath(
     selected.mime === "application/epub+zip" && linkedFiles[0]
       ? await computeEpubWordCount(linkedFiles[0]).catch(() => null)
       : null;
+  return {release,libraryRoot,options,selected,assetFiles,files,linkedFiles,totalSize,durationMsTotal,
+    existingCover,coverRoot,wordCount};
+}
+
+/**
+ * Build one asset from downloader output and attach it to the release's book.
+ * Source bytes are never moved; view failure can be retried after DB publication.
+ */
+export async function importReleaseFromPath(
+  repo: ImportRepo,
+  release: ReleaseRow,
+  basePath: string | PreparedImport | null,
+  libraryRoot: string,
+  options: ImportReleaseOptions = {}
+): Promise<ImportResult> {
+  const book = repo.catalog.getBookRow(release.book_id);
+  if (!book) {
+    throw new Error(`Book ${release.book_id} not found`);
+  }
+  const assertActive = options.assertActive ?? (() => {});
+  const committed = () => {
+    const asset = options.producerJobId !== undefined ? repo.assets.findAssetByProducer(options.producerJobId,options.producerPart)
+      : options.importKey ? repo.assets.findAssetByImportKey(options.importKey) : null;
+    if (asset && (!asset.manifestation_id || asset.book_id !== release.book_id || asset.source_release_id !== release.id ||
+      (options.manifestationId != null && asset.manifestation_id !== options.manifestationId) ||
+      (options.sequenceInManifestation != null && asset.sequence_in_manifestation !== options.sequenceInManifestation)))
+      throw new Error("Import replay belongs to another book or release");
+    return asset;
+  };
+  const finish = () => {
+    assertActive();
+    const current = repo.bookReleases.get(release.id);
+    if (!current || current.book_id !== book.id || current.media_type !== release.media_type || current.info_hash !== release.info_hash ||
+        (current.status === "failed" && (release.status !== "failed" || !options.canResumeFailed?.())))
+      throw new Error("Book release changed during import");
+    if (current.status !== "imported") repo.bookReleases.setStatus(current.id, "imported");
+    return scheduleBookCopies(repo, release);
+  };
+  const afterCommit = async (assetId: number, dispatchId?: string) => {
+    try {
+      await reconcileBookView(repo, libraryRoot, assertActive, assetId);
+    } catch (error) {
+      assertActive();
+      if (!options.onViewFailure) throw error;
+      options.onViewFailure();
+    }
+    assertActive();
+    runCopyDispatch(repo, dispatchId);
+  };
+  const itemId = `${release.media_type}:${book.id}`;
+  const existing = committed();
+  if (existing) {
+    const files = await recoverCommitted({
+      assertActive,
+      transaction: commit => repo.transaction(commit),
+      read() {
+        const asset = committed();
+        if (!asset || asset.id !== existing.id) return [];
+        return [{ itemId, identity: JSON.stringify(asset), files: repo.assets.getAssetFiles(asset.id) }];
+      },
+      verify: async files => files.reduce((sum, file) => sum + file.size, 0) === existing.total_size &&
+        await physicalFileProof(files) !== null,
+      changed: "Import changed during recovery",
+      unavailable: "Committed import files are unavailable",
+      acknowledge: finish,
+      reconcile: dispatchId => afterCommit(existing.id, dispatchId),
+    });
+    if (!files) throw new Error("Import changed during recovery");
+    return { assetId: existing.id, linkedFiles: files.map(file => file.path) };
+  }
+  if (!basePath) throw new Error("Missing committed import");
+
+  const prepared = typeof basePath === "string" ? await prepareBookImport(repo,release,basePath,libraryRoot,options) : basePath;
+  if (prepared.release !== release || prepared.libraryRoot !== libraryRoot || prepared.options !== options)
+    throw new Error("Book import changed after inspection");
+  const {selected,assetFiles,files,linkedFiles,totalSize,durationMsTotal,existingCover,coverRoot,wordCount} = prepared;
   // Publish the container, files, and derived book metadata together. The
   // import identity reconciles a crash after commit but before step checkpoint.
   const { asset, dispatchId } = await activateVerified({

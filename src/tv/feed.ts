@@ -1,13 +1,11 @@
-import { admitItem } from "@podible/engine/rules";
-import { allocateItems } from "@podible/engine/demand";
+import { feedBatches } from "@podible/engine/feed";
+import { episodeBatches } from "@podible/tv/episodes";
+import { feedRouting, isAired, jointMatches, wantedMatches } from "@podible/tv/feed";
 import { createHash } from "node:crypto";
-import { z } from "zod";
 import type { JobRow } from "../app-types";
-import type { BooksRepo } from "../repo";
 import type { ReleaseOffer } from "../media/release-offer";
 import type { WorkerContext } from "../worker/context";
 import { queueTvAcquisition } from "./acquisition-input";
-import { eligibleFeedSeason, episodeBatches, plausibleEpisodes, tvSeasonPackHint } from "@podible/tv/episodes";
 import type { TvEntry, TvEpisode } from "./types";
 import type { TvFeedInventory } from "./repo";
 import { createTvFeedMatcher, seriesIdentity } from "./feed-agent";
@@ -40,99 +38,60 @@ export type TvFeedMatcher = (input: {
 }) => Promise<TvFeedMatch[]>;
 export type TvFeedContext = WorkerContext & { tvFeedMatcher?: TvFeedMatcher };
 
-const matchesSchema = z.array(z.object({
-  targetId: z.number().int().positive(),
-  releaseIndexes: z.array(z.number().int().nonnegative()).min(1).max(100),
-  reason: z.string().trim().min(1).max(2000),
-}).strict()).max(1000);
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-const isAired = (episode: TvEpisode) => Boolean(episode.airDate &&
-  Number.isFinite(Date.parse(episode.airDate)) && Date.parse(episode.airDate) <= Date.now());
-
-function publicOffer(offer: ReleaseOffer): TvFeedOffer {
-  const attributes = Array.isArray(offer.attributes.attr) ? offer.attributes.attr
-    : offer.attributes.attr ? [offer.attributes.attr] : [];
-  return { title: offer.title.slice(0, 512), provider: offer.provider.slice(0, 120),
-    sizeBytes: offer.sizeBytes, seeders: offer.seeders,
-    attributes: attributes.filter((a): a is Record<string, unknown> => Boolean(a && typeof a === "object"))
-      .filter(a => ["tvdb", "tvdbid", "tmdb", "tmdbid", "anidb", "anidbid", "anilist", "anilistid", "year", "category"]
-        .includes(String(a.name).toLowerCase()))
-      .slice(0, 20).map(a => ({ name: String(a.name).slice(0, 80), value: String(a.value).slice(0, 120) })) };
-}
-
 type Scope = TvFeedTarget & {
   requests: { requestId: number; episodeIds: number[]; promotion?: TvSeasonPromotion }[];
   revision: string;
 };
-function acquisitionBatches(target: Scope) {
-  const reserved: { job: number; items: number[] }[] = [];
-  return target.requests.flatMap(request => {
-    const { needed } = allocateItems(request.episodeIds,reserved);
-    const requested = new Set(needed);
-    const selected = target.episodes.filter(ep => requested.has(ep.id));
-    if (!selected.length) return [];
-    if (!request.promotion) reserved.push({ job: request.requestId, items: needed });
-    return (request.promotion ? [selected] : episodeBatches(selected)).map(episodes =>
-      ({ ...request, episodes, ids:episodes.map(ep => ep.id) }));
-  });
-}
+type Batch = Scope["requests"][number] & { ids: number[]; episodes: TvEpisode[] };
+const exclusive = (scope: Scope) => !!scope.promotionSeasons;
 
-function scope(ctx: TvFeedContext, item: TvFeedInventory, seasons: readonly number[]): Scope | null {
-  const { target,demand,active,retention } = item;
-  const packSeasons = item.optedIn ? seasons : [];
-  const targetId = target.id;
-  if (!demand.length) return null;
-  if (retention?.desiredPresence === "evicted") return null;
-  const missing = demand.map(request => ({
-    requestId: request.requestId,
-    episodeIds: request.episodeIds.filter(id => admitItem({ item: { media: "tv", id }, claims: [request], evicted: false }, {
-      available: active.has(id), allowReplacement: () => false,
-    })),
-  }));
-  if (!packSeasons.length && !missing.some(request => request.episodeIds.length)) return null;
-  const catalog = ctx.repo.tv.entry(target.entry_id);
-  if (!catalog) throw new Error("TV target catalog entry is missing");
-  const catalogEpisodes = new Map(catalog.episodes.map(episode => [episode.id, episode]));
-  const requests = missing.map(request => ({ requestId: request.requestId, episodes: request.episodeIds
-    .map(id => catalogEpisodes.get(id)).filter((episode): episode is TvEpisode => Boolean(episode && isAired(episode))) }))
-    .filter(request => request.episodes.length);
-  if (!requests.length) {
-    const ready = packSeasons.flatMap(season => {
-      const selected = captureTvSeasonScope(ctx.repo, target, catalog, demand, active, season, retention);
-      return selected ? [selected] : [];
-    });
-    if (!ready.length) return null;
-    const episodes = ready.flatMap(season => season.episodes).sort((a, b) => a.id - b.id);
-    const cohorts = ready.map(({ requestId, intent }) => ({ requestId, episodeIds: intent.episodeIds, promotion: intent }));
-    return { targetId, entry: { ...ready[0]!.entry, episodes }, episodes, requests: cohorts,
-      promotionSeasons: ready.map(({ intent }) => intent.season), revision: hash(cohorts) };
-  }
-  const episodes = [...new Map(requests.flatMap(r => r.episodes).map(ep => [ep.id, ep])).values()]
-    .sort((a, b) => a.id - b.id);
-  const requestIds = requests.map(r => ({ requestId: r.requestId, episodeIds: r.episodes.map(ep => ep.id).sort((a, b) => a - b) }));
-  // Do not expose unrequested episode metadata or let aggregate numbering define work identity.
-  const entry = { ...catalog, episodes };
-  return { targetId, entry, episodes, requests: requestIds,
-    revision: hash([target.policy_json, target.revision, retention?.revision ?? 0, requestIds, entry]) };
-}
 /** Shared feed intake only. No per-title search, quality decision, or publication occurs here. */
 export async function matchTvFeed(ctx: TvFeedContext, job: JobRow, injectedMatcher?: TvFeedMatcher): Promise<"done"> {
   const feed = readVideoFeed(ctx, job, "tv");
   const { entries, shareIdentity, offers } = feed;
-  const seasonHints = offers.map(offer => tvSeasonPackHint(offer.title));
-  const packSeasons = [...new Set(seasonHints.filter(season => season !== null))].sort((a, b) => a - b);
-  const projectedOffers = offers.map(publicOffer);
+  const { packSeasons, projectedOffers, coverage } = feedRouting(offers);
   const releaseRevision = hash([offers.map(o => [o.inboxId, o.key]), projectedOffers]);
   const matcher = injectedMatcher ?? ctx.tvFeedMatcher ?? createTvFeedMatcher(ctx.getSettings(), ctx.modelProvider);
   const joint = shareIdentity && (injectedMatcher ?? ctx.tvFeedMatcher ?? createTvFeedMatcher(ctx.getSettings(), ctx.modelProvider, "joint"));
-  return matchFeedItems<TvFeedInventory, TvFeedTarget, TvFeedMatch, Scope, ReturnType<typeof acquisitionBatches>[number]>(ctx, {
+  return matchFeedItems<TvFeedInventory, TvFeedTarget, TvFeedMatch, Scope, Batch>(ctx, {
     ...feed, kind: () => "tv", adapter: seriesIdentity,
     inventory: ctx.repo.tv.feedInventory(packSeasons.length > 0).values(),
     lookup: ({ targetId }) => ctx.repo.tv.feedInventory(packSeasons.length > 0, targetId).get(targetId),
-    evaluate(item) {
-      const current = scope(ctx, item, packSeasons);
-      if (current?.promotionSeasons && !tvSeasonPackPromotionTargets(ctx.repo).has(current.targetId)) return null;
-      return current;
+    *demand({ demand, active, retention, optedIn }) {
+      const evicted = retention?.desiredPresence === "evicted";
+      const replacementEligible = optedIn && packSeasons.length > 0;
+      for (const request of demand) for (const id of request.episodeIds) {
+        yield { demand: { item: { media: "tv", id }, claims: [request], evicted },
+          available: active.has(id), replacementEligible };
+      }
+    },
+    evaluateAdmitted({ target, retention, active, demand }, { initial, replacement }) {
+      const targetId = target.id;
+      const catalog = ctx.repo.tv.entry(target.entry_id);
+      if (!catalog) throw new Error("TV target catalog entry is missing");
+      const now = Date.now();
+      // Never expose metadata for unrequested or future episodes to the matcher.
+      const episodes = catalog.episodes.filter(ep => initial.has(ep.id) && isAired(ep, now)).sort((a, b) => a.id - b.id);
+      if (episodes.length) {
+        const aired = new Set(episodes.map(ep => ep.id));
+        const requests = demand.map(({ requestId, episodeIds }) =>
+          ({ requestId, episodeIds: episodeIds.filter(id => aired.has(id)).sort((a, b) => a - b) }))
+          .filter(request => request.episodeIds.length);
+        const entry = { ...catalog, episodes };
+        return { targetId, entry, episodes, requests,
+          revision: hash([target.policy_json, target.revision, retention?.revision ?? 0, requests, entry]) };
+      }
+      if (!replacement.size || !tvSeasonPackPromotionTargets(ctx.repo).has(targetId)) return null;
+      const ready = packSeasons.flatMap(season => {
+        const scope = captureTvSeasonScope(ctx.repo, target, catalog, demand, active, season, retention);
+        return scope && scope.intent.episodeIds.every(id => replacement.has(id)) ? [scope] : [];
+      });
+      if (!ready.length) return null;
+      const roster = ready.flatMap(scope => scope.episodes).sort((a, b) => a.id - b.id);
+      const requests = ready.map(({ requestId, intent }) => ({ requestId, episodeIds: intent.episodeIds, promotion: intent }));
+      return { targetId, entry: { ...catalog, episodes: roster }, episodes: roster, requests,
+        promotionSeasons: ready.map(({ intent }) => intent.season), revision: hash(requests) };
     },
     project: ({ targetId, entry, episodes, promotionSeasons }) =>
       ({ targetId, entry, episodes, ...(promotionSeasons ? { promotionSeasons } : {}) }),
@@ -140,19 +99,12 @@ export async function matchTvFeed(ctx: TvFeedContext, job: JobRow, injectedMatch
     async match(targets, shared) {
       const input = { targets, offers: structuredClone(projectedOffers) };
       return shared && joint
-        ? z.array(matchesSchema.element.extend({ reuseOnly: z.boolean().optional() })).max(1000).parse(await joint(input))
-        : matchesSchema.parse(await matcher(input));
+        ? jointMatches.parse(await joint(input))
+        : wantedMatches.parse(await matcher(input));
     },
-    batches: acquisitionBatches,
-    // All seasons share one revision. Only one promotion can replace it.
-    exclusive: current => !!current.promotionSeasons,
-    coverage(current, index) {
-      const season = seasonHints[index] ?? null;
-      if (!eligibleFeedSeason(current.promotionSeasons, season)) return () => false;
-      const members = plausibleEpisodes(offers[index]!.title, current.episodes);
-      return batch => batch.promotion ? season === batch.promotion.season
-        : !members || batch.ids.some(id => members.has(id));
-    },
+    batches: scope => feedBatches(scope.requests.map(owner => ({ owner, ids: owner.episodeIds })),
+      scope.episodes, exclusive(scope), episodeBatches).map(({ owner, items, ids }) => ({ ...owner, episodes: items, ids })),
+    exclusive, coverage,
     busy: (batch, { targetId }) =>
       !!(batch.promotion && ctx.repo.tv.openJobs(targetId).some(row => row.active)) ||
       ctx.repo.tv.allocate(targetId, batch.requestId, batch.ids).joined.length > 0,

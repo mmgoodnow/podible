@@ -119,6 +119,22 @@ export function planAdmission<Id, Job>(ids: readonly Id[], candidates: readonly 
   return { needed: [...needed], joined: [...new Set(joined.map(row => row.job))], actions: [...actions.values()] };
 }
 
+// The catalog supplies ordered grouping facts, never an allocation function.
+// Slice after joining, so a shared member cannot leave an oversized remainder.
+export function admissionGroups(needed:readonly string[], groups:ReadonlyMap<string,string>, limit:number) {
+  if (!Number.isSafeInteger(limit) || limit < 1) throw Error("Invalid acquisition limit");
+  const result:string[][] = [];
+  let last:string|undefined;
+  for (const item of needed) {
+    const group = groups.get(item);
+    if (group === undefined) throw Error("Unknown acquisition member");
+    if (last !== group || result.at(-1)!.length === limit) result.push([]);
+    result.at(-1)!.push(item);
+    last = group;
+  }
+  return result;
+}
+
 // Run inside the same transaction that read the reservations. A named
 // approval covers a whole roster, never a smaller job inferred after joining.
 export function dispatchAdmission<Id, Job>(

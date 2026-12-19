@@ -29,9 +29,9 @@ export async function providerStep<T>(ctx: Context, action: () => Promise<T>, st
   }
 }
 
-type Deadline = {provider:string;retryAt:string} | IndexerFailure;
+export type Deadline = {provider:string;retryAt:string} | IndexerFailure;
 type Batch = {offers:readonly unknown[]; limited?:boolean; deferred?:Deadline[]; warnings?:string[]};
-type Ranking = {selections:readonly unknown[]; deferred?:Deadline[]; invalidated?:boolean};
+export type Ranking = {selections:readonly unknown[]; deferred?:Deadline[]; invalidated?:boolean};
 
 // Discovery may suspend a job. A replacement probe must instead return
 // the cooldown to the existing transfer's observer without losing its cursor.
@@ -48,7 +48,7 @@ export function discoverReleases<B extends Batch, R extends Ranking>(
     search:wave => providerStep(lease, () => input.search(wave), 0),
     async review(batch,wave) {
       const complete = !wave && !input.probe && !batch.limited && !batch.deferred?.length && !batch.warnings?.length;
-      const ranking = await input.review(batch,complete);
+      const ranking = await providerStep(lease, () => input.review(batch,complete), 0);
       lease.assertOperationActive?.();
       const {deferred,invalidated,selections} = ranking;
       const delay = input.probe && nextProviderDelay([...(batch.deferred ?? []),...(deferred ?? [])]);

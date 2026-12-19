@@ -1,6 +1,12 @@
 import type { Database } from "bun:sqlite";
 import { AttemptStore, attemptScope } from "./attempts";
 
+export function equalCoverage(expected: readonly string[], actual: readonly string[]) {
+  const ids = new Set(actual);
+  if (!ids.size || ids.size !== actual.length || ids.size !== expected.length ||
+      expected.some(id => !ids.delete(id))) throw Error("Incomplete or ambiguous item coverage");
+}
+
 type FileRef = { id: string; sequence: number; sourceId?: string | null; part?: number };
 type Coverage = { itemId: string; files: readonly FileRef[] };
 
@@ -91,15 +97,40 @@ export class VersionStore {
     this.db.run("DELETE FROM lifecycle_publication_scopes WHERE id=?",[scope]);
   }
 
+  // Omitted coverage resumes the committed selection. Only an explicit
+  // selection can conflict with it; never infer a replay from all version files.
+  isPublicationReplay(scope:string, version:string, items:readonly string[]|undefined, publisher:string|null, expectedRevision?:number) {
+    const prior = VersionStore.batch(this.db,scope,version);
+    if (!prior) return false;
+    if (publisher !== null && prior.publisher !== publisher) throw Error("Another publication is pending");
+    if (expectedRevision !== undefined && prior.revision !== expectedRevision)
+      throw Error("Publication revision conflicts with staged intent");
+    if (items !== undefined) equalCoverage(prior.items,items);
+    assertVersionMembership(this.db,version);
+    return true;
+  }
+
   // One fence per independently publishable group, not per file. A stale
   // worker must not promote even part of a group after eviction or repair.
-  begin(scope: string, revision: number, at: string, version: string, items: readonly string[], publisher: string | null = null) {
+  begin(scope: string, revision: number, at: string, version: string, items: readonly string[], publisher: string | null = null,
+    expectedRevision?:number) {
+    if (this.isPublicationReplay(scope,version,items,publisher,expectedRevision)) return;
+    if (expectedRevision !== undefined && revision !== expectedRevision)
+      throw Error("Selection changed during publication");
     if (!items.length) throw new Error("Missing publication coverage");
     assertVersionMembership(this.db,version);
     if (!this.db.run(`INSERT INTO lifecycle_publication_intents
       SELECT id,revision,?,?,?,? FROM lifecycle_publication_scopes WHERE id=? AND revision=?`,
       [at,version,items.length,publisher,scope,revision]).changes) throw new Error("Stale publication revision");
     for (const item of items) this.stageItem(item,version,scope);
+  }
+
+  deselect(scope:string, revision:number, item:string) {
+    if (this.db.query("SELECT 1 FROM lifecycle_publication_intents WHERE scope=?").get(scope))
+      throw Error("Another publication is pending");
+    const changed = this.advance(scope,revision);
+    if (changed.changes) this.unpublish(item);
+    return changed;
   }
 
   advance(scope: string, revision: number) {
@@ -143,11 +174,10 @@ export class VersionStore {
     {scope, revision}: { scope:string; revision:number }) {
     const batch = VersionStore.batch(this.db,scope,version);
     if (batch?.revision !== revision) throw new Error("Scope changed during publication");
-    const staged = batch.items;
-    const expected = new Set(members);
-    if (!verified.length || expected.size !== members.length || staged.length !== members.length ||
-        staged.some(id => !expected.has(id)) || new Set(verified).size !== verified.length || verified.some(id => !expected.has(id)))
-      throw new Error("Incomplete or ambiguous item coverage");
+    equalCoverage(batch.items,members);
+    const staged = new Set(batch.items);
+    if (!verified.length || verified.some(id => !staged.delete(id)))
+      throw Error("Incomplete or ambiguous item coverage");
     assertVersionMembership(this.db,version);
     if (!this.advance(scope,revision).changes) throw new Error("Scope changed during publication");
     // The attempt selecting a reused version need not have supplied its files.
@@ -226,6 +256,29 @@ export class VersionStore {
     if (verified) this.seal(version);
   }
 
+  publishPolicy(version:string, from:string, to:string, publisher:string) {
+    const attempts = new AttemptStore(this.db);
+    const sources = this.db.query<{id:string},[string,string,string]>(`
+      SELECT acquisition_id AS id FROM lifecycle_file_sources WHERE version_id=? AND item_id=? UNION SELECT ?`)
+      .all(version,from,publisher);
+    for (const {id} of sources) attempts.cover(id,[to],"evidence");
+    this.share(version,from,to);
+    return this.publish(to,version,publisher);
+  }
+
+  sourceChanged(item:string, release:string, failed:boolean) {
+    const affected = `SELECT s.version_id FROM lifecycle_file_sources s
+      JOIN lifecycle_release_sources r USING(acquisition_id,part) WHERE r.release_id=? AND s.item_id=?`;
+    if (failed) this.db.run(`DELETE FROM lifecycle_publications WHERE status='active' AND item_id<>?
+      AND version_id IN (SELECT version_id FROM lifecycle_file_sources
+        JOIN lifecycle_release_sources USING(acquisition_id,part) WHERE release_id=?)`,[item,release]);
+    // Reconsider a failed incumbent or a newly available vacant slot, never an alternate.
+    return !!this.db.query(`SELECT 1 FROM (${affected}) s LEFT JOIN lifecycle_publications p
+      ON p.item_id=? AND p.status='active'
+      WHERE CASE WHEN ? THEN p.version_id=s.version_id ELSE p.version_id IS NULL END LIMIT 1`)
+      .get(release,item,item,Number(failed));
+  }
+
   private requireFiles(item: string, version: string) {
     if (!this.db.query("SELECT 1 FROM lifecycle_version_files WHERE version_id=? AND item_id=?").get(version,item))
       throw new Error("Missing item files");
@@ -241,13 +294,13 @@ export class VersionStore {
       AND (?2 IS NULL OR version_id=?2)`,[item,expected]);
   }
 
-  publish(item: string, version: string | null, publisher: string | null = null) {
+  publish(item: string, version: string | null, publisher: string | null = null, intent:"select"|"refresh" = "select") {
     if (version === null) {
       this.unpublish(item);
       return false;
     }
     assertVersionMembership(this.db,version);
-    return this.publishItem(item,version,publisher);
+    return this.publishItem(item,version,publisher,intent === "refresh" && publisher === null);
   }
 
   // Reopening after interrupted cleanup is not a new publication. The old
@@ -273,15 +326,16 @@ export class VersionStore {
     return selected;
   }
 
-  private publishItem(item: string, version: string, publisher: string | null) {
+  private publishItem(item: string, version: string, publisher: string | null, refresh = false) {
     this.requireFiles(item,version);
     // Only the write that fills an empty slot announces availability.
     // A replay or replacement changes the active copy, not availability.
     const added = this.db.run(`INSERT INTO lifecycle_publications(item_id,version_id,status,publisher_id)
       VALUES(?,?,'active',?) ON CONFLICT(item_id,status) DO NOTHING`,[item,version,publisher]);
     if (added.changes) return true;
-    if (!this.db.run(`UPDATE lifecycle_publications SET version_id=?,publisher_id=?
-      WHERE item_id=? AND status='active'`,[version,publisher,item]).changes) throw Error("Publication disappeared");
+    if (!this.db.run(`UPDATE lifecycle_publications SET
+      publisher_id=CASE WHEN ? AND version_id=? THEN publisher_id ELSE ? END, version_id=?
+      WHERE item_id=? AND status='active'`,[Number(refresh),version,publisher,version,item]).changes) throw Error("Publication disappeared");
     return false;
   }
 

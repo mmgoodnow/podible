@@ -60,6 +60,10 @@ export class DemandStore {
     if (!this.db.inTransaction) throw new Error("Item writes require a transaction");
     this.db.run("INSERT INTO lifecycle_items(id,work_id,format,policy_key) VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING",
       [item.id,workId,item.format,item.policyKey]);
+    this.requireIdentity(workId,item);
+  }
+
+  private requireIdentity(workId:string, item:Item) {
     if (!this.db.query("SELECT 1 FROM lifecycle_items WHERE id=? AND work_id=? AND format=? AND policy_key=?")
       .get(item.id,workId,item.format,item.policyKey)) throw new Error("Item identity conflict");
   }
@@ -90,24 +94,17 @@ export class DemandStore {
     const itemIds = submission.items.map(item => item.id);
     if (!itemIds.length || new Set(itemIds).size !== itemIds.length)
       throw new Error("Incomplete or ambiguous item coverage");
-    const receipt = (requestId:string) => {
-      if (submission.mode === "exact") {
-        const owned = this.owned(requestId,submission.userId);
-        if (owned.workId !== submission.workId ||
-            !this.db.query("SELECT 1 FROM lifecycle_works WHERE id=? AND family=?").get(submission.workId,submission.family))
-          throw new Error("Conflicting work identity");
-        const members = new Set(owned.itemIds);
-        if (members.size !== itemIds.length || itemIds.some(id => !members.has(id)))
-          throw new Error("Conflicting request membership");
-      }
-      return { requestId,itemIds };
-    };
     return this.db.transaction(() => {
       const { mode } = submission;
       // Only an exact active retry is a no-op. Never renew a withdrawn UUID.
       if (mode === "exact") {
         const requestId = this.exactRequest(submission.userId,itemIds);
-        if (requestId) return receipt(requestId);
+        if (requestId) {
+          if (!this.db.query("SELECT 1 FROM lifecycle_works WHERE id=? AND family=?").get(submission.workId,submission.family))
+            throw new Error("Conflicting work identity");
+          for (const item of submission.items) this.requireIdentity(submission.workId,item);
+          return {requestId,itemIds};
+        }
       }
       const input = mode === "exact" ? {...submission,id:crypto.randomUUID()} : submission;
       assertNoRetirement(this.db,itemIds);
@@ -141,7 +138,14 @@ export class DemandStore {
         if (!inserted.changes) continue;
         this.event(item.id,mode === "extend" ? "extended" : "requested",input.id,at);
       }
-      return receipt(input.id);
+      if (mode === "exact") {
+        const owned = this.owned(input.id,submission.userId);
+        if (owned.workId !== input.workId) throw Error("Conflicting work identity");
+        const members = new Set(owned.itemIds);
+        if (members.size !== itemIds.length || itemIds.some(id => !members.has(id)))
+          throw Error("Conflicting request membership");
+      }
+      return {requestId:input.id,itemIds};
     }).immediate();
   }
 

@@ -1,13 +1,9 @@
 import type { ModelProvider } from "@openai/agents-core";
 
-import type { AppSettings } from "../app-types";
-import type { BooksRepo } from "../repo";
+import type { Lease, LogSink, MaintenanceReceipts, Repository, Settings } from "../runtime/capabilities";
 
-export type WorkerContext = {
+export type WorkerContext = Repository & Settings & Lease & LogSink & {
   itemServices?: import("../media/item-family").ItemServices;
-  repo: BooksRepo;
-  getSettings: () => AppSettings;
-  onLog?: (message: string) => void;
   onAcquisitionChange?: () => void;
   shouldStop?: () => boolean;
   /** Override the agent model provider (e.g. a fake for tests). */
@@ -31,13 +27,11 @@ export type WorkerContext = {
   indexerFeedMediaSources?: (media: import("../media/indexer-gateway").IndexerMedia) => Promise<import("../media/prowlarr").DiscoveredIndexer[]>;
   indexerFeedSources?: () => Promise<import("../media/prowlarr").DiscoveredIndexer[]>;
   indexerFeedGateway?: Pick<import("../media/indexer-gateway").IndexerGateway, "page">;
-  /** In-process resource lanes; sibling steps share execution ownership. */
-  maintenance?: ReturnType<typeof import("./maintenance-operation").maintenanceReceipts>;
+  maintenance?: MaintenanceReceipts;
   activeLocks?: Set<string>;
   recentWorkMatches?: import("../media/feed-identity").RecentWorkMatches;
   syncReceipts?: import("./operation-dispatcher").SyncReceipts;
   feedDecisions?: import("./feed-matching").FeedDecisions;
-  assertOperationActive?: () => void;
   deferProvider?: (delayMs: number) => never;
   onPlexChange?: (section: string, wake: () => void) => () => void;
   connectPublisher?: () => void;
@@ -45,14 +39,4 @@ export type WorkerContext = {
   transferWait?: import("./transfer-wait").TransferWait;
 };
 
-export function assertWorkerActive(ctx?: Pick<WorkerContext, "assertOperationActive">) {
-  ctx?.assertOperationActive?.();
-}
-
-export function workerLog(ctx: WorkerContext, message: string): void {
-  if (ctx.onLog) {
-    ctx.onLog(message);
-    return;
-  }
-  console.log(message);
-}
+export { assertActive as assertWorkerActive, log as workerLog } from "../runtime/capabilities";

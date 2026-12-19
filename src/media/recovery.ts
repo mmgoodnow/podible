@@ -2,9 +2,7 @@ import path from "node:path";
 import type { BooksRepo } from "../repo";
 import { movieViewEntries } from "../movies/publication";
 import type { MovieAcquisition } from "../movies/repo";
-import { queueMovieAcquisition } from "../movies/service";
 import { tvRoots, tvViewEntries } from "../tv/publication";
-import { queueTvSeasons } from "../tv/acquisition-input";
 import { publicationRepair } from "@podible/engine/activation";
 import type { LibraryViewEntry } from "./library-view";
 import {
@@ -106,15 +104,14 @@ export class RecoveryService {
         if (command.action === "repair-view") {
           repairRecoveryView(fresh.mount, fresh.entries, fresh.view);
         } else if (command.key.namespace === "movie-target") {
-          const queued = queueMovieAcquisition(this.repo, Number(command.key.id), "recovery");
-          if (!queued.acquisition.job_id) throw new Error("Recovery acquisition has no durable job");
-          jobIds.push(queued.acquisition.job_id);
+          const queued = this.repo.admit({kind:"movie",targetId:Number(command.key.id),reason:"recovery",
+            commandId:"recovery:"+params.operationId+":"+keyString(command.key)});
+          jobIds.push(queued.primary!.acquisition.jobId);
         } else {
           for (const requestId of fresh.queueRequestIds) {
-            for (const { acquisition } of queueTvSeasons(this.repo, requestId, "recovery")) {
-              if (!acquisition.job_id) throw new Error("Recovery acquisition has no durable job");
-              jobIds.push(acquisition.job_id);
-            }
+            const queued = this.repo.admit({kind:"tv",requestId,reason:"recovery",seasons:true,
+              commandId:"recovery:"+params.operationId+":"+keyString(command.key)+":"+requestId});
+            jobIds.push(...queued.all.map(row=>row.acquisition.jobId));
           }
           if (!jobIds.length) throw new Error("Recovery has no actionable TV request");
         }

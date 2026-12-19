@@ -10,7 +10,8 @@ import { requests } from "../db/lifecycle/demand";
 import { promoteVideo, publicationScope, stagePublication, clearPublication, stagedEpisodes } from "../db/lifecycle/publications";
 import { attributedVideoVersions, recordTvVersion, versionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
 import { recordTvRejectionRelease, recordTvVersionReleases } from "../db/lifecycle/releases";
-import { allocateVideo, latestTvJob, recordVideoDecision, sharedVideoHistory, startVideoAttempts, tvAttemptDemand, videoHistory, type ResumeVideo } from "../db/lifecycle/video-attempts";
+import { admit } from "../db/lifecycle/admission";
+import { previewVideo, latestTvJob, recordVideoDecision, sharedVideoHistory, tvAttemptDemand, videoHistory, type ResumeVideo } from "../db/lifecycle/video-attempts";
 import { VideoRepo } from "../db/lifecycle/video-repo";
 import { bindTvSource } from "../db/lifecycle/file-proofs";
 import { originColumns, videoOrigins } from "../db/lifecycle/origins";
@@ -654,48 +655,17 @@ export class TvRepo extends VideoRepo<"tv", TvStage> {
     return attempts.filter(a => a.request_id === request.id || shared.has(a.id));
   }
 
-  private allocation(targetId: number, requestId: number | null, ids: number[] | undefined) {
-    // An unscoped search joins one existing reservation for this request.
-    const requested = ids ?? [targetId];
-    return allocateVideo(this.db, "tv", targetId, requested, attempt => {
-      const reservation = this.reservedEpisodes(attempt, requestId);
-      if (!reservation) return null;
-      return ids && reservation.items ? reservation.items : requested;
-    });
-  }
+
 
   allocate(targetId: number, requestId: number | null, ids: number[] | undefined) {
-    const {joined,needed} = this.allocation(targetId,requestId,ids);
-    return {joined,needed};
+    return previewVideo(this.db,"tv",targetId,requestId,ids);
   }
 
   startAcquisition(targetId: number, reason: TvAcquisition["reason"], enqueue: (id: number) => number,
     requestId?: number, batchEpisodeIds?: number[], resume?: ResumeVideo) {
-    return this.startBatches(targetId,reason,enqueue,requestId,batchEpisodeIds,resume).primary!;
-  }
-
-  startBatches(targetId:number, reason:TvAcquisition["reason"], enqueue:(id:number)=>number,
-    requestId?:number, batchEpisodeIds?:number[], resume?:ResumeVideo,
-    grouping?:{searchGroup:string; partition(items:readonly number[]):number[][]}) {
     return this.transaction(() => {
-      if (!this.target(targetId)) throw new Error("Unknown TV target");
-      if (requestId !== undefined) {
-        const request = this.requestById(requestId);
-        if (!request || request.target_id !== targetId || request.withdrawn_at !== null)
-          throw new Error("Acquisition request does not belong to the active target");
-      }
-      if (batchEpisodeIds) {
-        batchEpisodeIds = ids(z.array(z.number().int().positive()).min(1).parse(batchEpisodeIds));
-        const requested = new Set(requestId ? this.wantedEpisodeIds(requestId) : []);
-        if (batchEpisodeIds.some(id => !requested.has(id))) throw new Error("Episode batch is outside this request");
-      }
-      return startVideoAttempts(this.db,{kind:"tv",targetId,reason,requestId},
-        this.allocation(targetId,requestId ?? null,batchEpisodeIds),
-        key => z.number().int().positive().parse(enqueue(key)),resume,
-        batchEpisodeIds ? (id,items) => this.decision(id,{
-          batchEpisodeIds:z.array(z.number().int().positive()).min(1).max(64).parse(items),
-          searchGroup:grouping?.searchGroup,
-        }) : undefined,grouping?.partition);
+      const row = admit(this.db,{kind:"tv",targetId,reason,requestId,episodes:batchEpisodeIds},{project:enqueue,resume}).primary!;
+      return {shared:row.shared,acquisition:this.acquisition(row.acquisition.key!)!};
     });
   }
 

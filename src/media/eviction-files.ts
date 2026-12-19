@@ -4,9 +4,31 @@ import type { EvictionStorage } from "@podible/engine/eviction";
 import { inspectRetentionFile, matchesRetentionFile, ext4ReclaimableAllocation } from "./retention-filesystem";
 import type { RetentionFilePlan as File } from "./retention-policy-types";
 import { assertStagingOwner, stagingDirectory, syncDirectory } from "./retention-staging";
-import { recoveryDirectory } from "./recovery-filesystem";
+import { recoveryDirectory, recoveryJson } from "./recovery-filesystem";
+import { closeSync, fsyncSync, openSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 
 type Digest = (path: string) => Promise<string>;
+
+// Called only inside the restore transaction after assertRestored has
+// rechecked the digest-proven inode. Link/unlink changes ctime, not content.
+export function refreshFinalization(root:string,owner:string,file:File) {
+  const canonical = path.join(root,file.relativePath);
+  const name = canonical+".podible-finalized.json";
+  const proof = recoveryJson(name) as Record<string,unknown>|null;
+  const ctimeNs = String(lstatSync(canonical,{bigint:true}).ctimeNs);
+  if (proof?.version!==2 || proof.contentOwner!==owner || proof.id!==file.id ||
+      proof.relativePath!==file.relativePath || proof.device!==file.device || proof.inode!==file.inode ||
+      proof.sizeBytes!==file.sizeBytes || proof.mtimeNs!==file.mtimeNs ||
+      (proof.ctimeNs!==file.ctimeNs && proof.ctimeNs!==ctimeNs)) throw Error("Finalization identity changed");
+  if (proof.ctimeNs===ctimeNs) return;
+  const temporary = name+"."+randomUUID();
+  const fd = openSync(temporary,"wx",0o600);
+  try { writeFileSync(fd,JSON.stringify({...proof,ctimeNs})); fsyncSync(fd); } finally { closeSync(fd); }
+  renameSync(temporary,name);
+  const directory = openSync(path.dirname(name),"r");
+  try { fsyncSync(directory); } finally { closeSync(directory); }
+}
 type Found = { path: string; stat: BigIntStats };
 type Directory = Parameters<typeof stagingDirectory>[1];
 type Options = {

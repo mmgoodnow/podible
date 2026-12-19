@@ -152,11 +152,25 @@ export function candidateHistory(db: Database, beforeWrite: () => void, jobId: n
       throw new Error("Mismatched selection checkpoint");
     const key = transferId ? releaseId : releaseId.slice(6);
     if (event === "candidate-selected" || transferId) {
+      if (event === "candidate-rejected" && latest && !latest.transferId)
+        throw new Error("Mismatched selection checkpoint");
       const {releaseId:_,...row} = selected.parse(value);
       latest = {key,...row};
     }
     if (event === "candidate-rejected") {
       const row = rejected.parse(value);
+      // A stalled offer can acquire a new tail, never a new identity.
+      // Plain rejections carry no checkpoint, including historical rows.
+      if (!transferId && ["rankingId","cursor","position","baseline","choiceId","part"].some(field => field in value)) {
+        const receipt = selected.parse(value);
+        if (row.reason !== "stalled" || row.action !== "next" || !receipt.rankingId ||
+            !latest?.rankingId || latest.transferId || latest.key !== key ||
+            latest.position !== receipt.position || latest.baseline !== receipt.baseline ||
+            latest.choiceId !== receipt.choiceId || latest.part !== receipt.part ||
+            previous.some(entry => entry.offer.key === key))
+          throw new Error("Mismatched selection checkpoint");
+        latest = {...latest,rankingId:receipt.rankingId,cursor:receipt.cursor};
+      }
       previous.push({offer:new RejectedRelease(row.reason,key,row.hash),action:row.action});
     }
   }

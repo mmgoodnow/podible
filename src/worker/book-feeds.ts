@@ -1,3 +1,4 @@
+import { bookCandidates, bookFeedScope, bookFeedTarget } from "@podible/books/feed";
 import { bookFormats, bookJobs } from "../media/formats";
 import { createHash } from "node:crypto";
 import { matchFeedItems, readFeed } from "./feed-matching";
@@ -30,13 +31,8 @@ function bookScope(ctx: WorkerContext, book: LibraryBook, media: MediaType) {
   const demand = bookDemand(ctx.repo, book, media, !!ctx.modelProvider || !!agents.apiKey.trim());
   if (!demand) return null;
   const releases = ctx.repo.bookReleases.forBook(bookId).filter(row => row.media_type === media);
-  const revision = createHash("sha256").update(JSON.stringify({
-    title: book.title, author: book.author, language: book.language, identifiers: book.identifiers,
-    media, editionPreference: agents.editionPreference,
-    releases: releases.map(row => [row.id, row.status, row.info_hash]),
-    manifestations: ctx.repo.assets.listManifestationsByBook(bookId)
-      .filter(row => row.kind === media).map(row => [row.id, row.preferred_score, row.language]),
-  })).digest("hex");
+  const facts = bookFeedScope(book, media, agents.editionPreference, releases, ctx.repo.assets.listManifestationsByBook(bookId));
+  const revision = createHash("sha256").update(JSON.stringify(facts)).digest("hex");
   return { bookId, media, book, revision, releases, upgrade: demand.purpose === "replacement" };
 }
 
@@ -58,7 +54,7 @@ export async function matchBookFeed(ctx: BookFeedContext, job: JobRow): Promise<
       return book && { book, media };
     },
     evaluate: ({ book, media }) => bookScope(ctx, book, media),
-    project: ({ bookId, media, book }) => ({ bookId, media, title: book.title, author: book.author, language: book.language }),
+    project: bookFeedTarget,
     match: batch => (ctx.bookFeedMatcher ?? createBookFeedMatcher(ctx.getSettings(), ctx.modelProvider))({
       targets: batch, releases: structuredClone(releases),
     }),
@@ -66,20 +62,14 @@ export async function matchBookFeed(ctx: BookFeedContext, job: JobRow): Promise<
     busy: ({ bookId, media }) => ctx.repo.bookReservations(bookId, [media]).length > 0,
     job(target, ids, reasons) {
       const { bookId, media } = target;
-      // A prior poll may have seen only some parts of this edition.
       const prior = ctx.repo.releaseInbox.consideredEntries(kind(target), bookId);
-      const pool = new Set([...ids, ...prior.map(entry => entry.id)]);
-      const rejected = target.releases.filter(row => row.status === "failed");
       return {
         type: bookJobs.acquire, bookId,
         payload: {
-          bookId, media: [media], feedCandidateIds: [...pool].slice(0, 1000),
+          bookId, media: [media], ...bookCandidates(ids, prior, target.releases),
           feedRoutingNote: reasons.join("\n").slice(0, 4000),
           considerUpgrade: target.upgrade,
           forceAgent: true,
-          rejectedUrls: rejected.map(release => release.url),
-          rejectedGuids: rejected.flatMap(release => release.provider_guid ? [release.provider_guid] : []),
-          rejectedInfoHashes: rejected.map(release => release.info_hash),
         },
         idempotencyKey: `rss-book-acquire:${job.id}:${bookId}:${media}`,
       };

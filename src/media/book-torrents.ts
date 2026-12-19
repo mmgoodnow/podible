@@ -9,19 +9,19 @@ import { bookRegistrationSql } from "../db/lifecycle/transfer-links";
 import { dbSql, typedGet } from "../db/typed";
 import { bookReleaseRows } from "../db/lifecycle/book-attempts";
 import { initializeManagedContent } from "./library-view";
-import { observePinnedDownload, type DownloadStep } from "./transfer-manager";
+import { inspectPinnedDownload, type DownloadStep } from "./transfer-manager";
 import type { AppSettings, MediaType } from "../app-types";
 import type { BooksRepo } from "../repo";
 import { inspectMetainfo } from "./metainfo";
 import { adoptReservedMembers, inspectDownloadMembers } from "./download-members";
 import { managedBookTransmission } from "./managed-transmission";
 import { bookContentRoot, prepareBookStorage } from "../library/book-storage";
-import { sealObservedDownload, type SealedSource } from "./download-observation";
-import { resolveDownloadFile, readCanonicalDownload } from "./canonical-download";
+import { sealObservedDownload, verifyCompletion, type SealedSource } from "./download-observation";
+import { resolveDownloadMembers, readCanonicalDownload } from "./canonical-download";
 import { assertTorrentUseWritable } from "./torrent-use";
 import { TorrentRecordsRepo } from "./torrent-records";
 import { bindTransfer } from "../db/lifecycle/bindings";
-import { downloadComplete, matchesTorrent } from "./download-lifecycle";
+import { downloadComplete, assertDownloadIdentity } from "./download-lifecycle";
 import type {
   DownloadLocation,
   TorrentClient,
@@ -329,15 +329,12 @@ async function validateDownloadTree(
   metadata: ReturnType<typeof inspectMetainfo>,
   contentRoot: string,
 ) {
-  const files = new Set(metadata.files.map((file) => file.path));
-  const directories = new Set(
-    metadata.files.flatMap((file) => {
-      const parts = file.path.split("/");
-      return parts
-        .slice(0, -1)
-        .map((_, index) => parts.slice(0, index + 1).join("/"));
-    }),
-  );
+  const plan = await readCanonicalDownload(contentRoot,directory);
+  const resolve = resolveDownloadMembers(contentRoot,directory,plan);
+  const files = new Map(metadata.files.map(file => [file.path,file.size]));
+  const directories = new Set<string>();
+  for (const name of files.keys())
+    for (let i=name.indexOf("/"); i>=0; i=name.indexOf("/",i+1)) directories.add(name.slice(0,i));
   const walk = async (relative: string) => {
     for (const entry of await fs.readdir(path.join(directory, relative), {
       withFileTypes: true,
@@ -346,10 +343,8 @@ async function validateDownloadTree(
       const name = relative ? relative + "/" + entry.name : entry.name;
       const absolute = path.join(directory, name);
       if (entry.isSymbolicLink()) {
-        const file = metadata.files.find(file => file.path === name);
-        const plan = await readCanonicalDownload(contentRoot, directory);
-        if (!file || !plan) throw new Error("Unsafe managed book download file");
-        await resolveDownloadFile(contentRoot, directory, absolute, plan.sealed ? file.size : undefined);
+        if (!files.has(name) || !plan) throw new Error("Unsafe managed book download file");
+        await resolve(absolute,plan.sealed ? files.get(name) : undefined);
         continue;
       }
       if ((await fs.realpath(absolute)) !== absolute) throw new Error("Unsafe managed book download file");
@@ -368,16 +363,8 @@ function clientFor(binding: BookTorrentBinding, override?: TorrentClient) {
   return client;
 }
 
-function validateSnapshot(
-  binding: BookTorrentBinding,
-  snapshot: TorrentSnapshot,
-) {
-  if (!matchesTorrent(snapshot, refFor(binding), locationFor(binding)))
-    throw new Error("Book torrent identity or location changed");
-}
-
 // The caller holds the registration lock until the observation commits.
-export function bookAddObservation(repo: BookRepo, client: TorrentClient | undefined, bookId: number,
+export function bookAddObservation(repo: BookRepo & Pick<BooksRepo,"reuseTorrent">, client: TorrentClient | undefined, bookId: number,
   intent: { infoHash:string; clientId:string; rootToken:string; rootPath:string; admissionFormat?:MediaType },
   active: () => void, files: () => import("./torrent-client").TorrentManifest) {
   const current = () => {
@@ -393,17 +380,24 @@ export function bookAddObservation(repo: BookRepo, client: TorrentClient | undef
     async observe() {
       const binding = current();
       await validateDirectory(binding);
-      const seen = await observePinnedDownload(clientFor(binding,client),refFor(binding),locationFor(binding),active,files());
-      return seen === "absent" ? null : refFor(binding);
+      return inspectPinnedDownload({
+        layout:bookLayout(binding),client:clientFor(binding,client),assertActive:current,
+        records:{torrent:(clientId,nativeId) => repo.reuseTorrent({clientId,nativeId})},
+      },locationFor(binding),{infoHash:intent.infoHash,files:files()},{canonical:repo.bookTorrents.layout(binding)==="canonical"});
     },
   };
+}
+
+function bookLayout(binding:BookTorrentBinding) {
+  return {rootId:binding.root_id,downloadRoot:binding.root_path,owner:"Podible Books",
+    contentRoot:bookContentRoot(path.resolve(binding.root_path,"../.."))};
 }
 
 type AddOptions = {
   assertWanted?: () => void;
   offerKey?: string;
   beforeAdd?: (binding: BookTorrentBinding) => void;
-  retainedReleaseId?: number;
+  priorRelease?: {id:number; retained:boolean};
   bookTorrentClient?: TorrentClient;
   assertActive?: () => void;
   currentMetainfo?: () => Uint8Array;
@@ -434,7 +428,8 @@ export async function prepareBookDownload<T>(
   assertActive();
   let binding = repo.bookTorrents.get(metadata.infoHash);
   let priorReservation = !!binding;
-  if (!binding && repo.bookReleases.forHash(metadata.infoHash).length)
+  const {priorRelease} = options;
+  if (!binding && (priorRelease || repo.bookReleases.forHash(metadata.infoHash).length))
     throw new Error("Cannot share a book transfer without an exact binding");
   if (!binding) {
     const { rootPath, rootToken } = await managedRoot(settings.libraryRoot);
@@ -457,16 +452,17 @@ export async function prepareBookDownload<T>(
   const client = clientFor(reserved, options.bookTorrentClient);
   const canonical = repo.bookTorrents.layout(reserved) === "canonical";
   const libraryRoot = path.resolve(reserved.root_path, "../..");
-  const contentRoot = bookContentRoot(libraryRoot);
+  const layout = bookLayout(reserved);
   const location = locationFor(reserved);
   const current = () => {
     const row = repo.bookTorrents.get(metadata.infoHash);
-    if (!row || row.client_id !== reserved.client_id || row.root_token !== reserved.root_token ||
+    if (!row || row.registrationId !== reserved.registrationId || row.transferId !== reserved.transferId ||
+        row.client_id !== reserved.client_id || row.root_token !== reserved.root_token ||
         row.root_path !== reserved.root_path) throw new Error("Book torrent ownership changed");
     return row;
   };
   let owner = reserved;
-  const shared = () => owner.releaseIds.some(id => id !== options.retainedReleaseId);
+  const shared = () => owner.releaseIds.some(id => !priorRelease?.retained || id !== priorRelease.id);
   const validateConsumers = () => {
     const siblings = repo.bookReleases.forHash(metadata.infoHash);
     if (siblings.some(row => row.book_id !== bookId)) throw new Error("Book torrent belongs to another book");
@@ -478,7 +474,7 @@ export async function prepareBookDownload<T>(
     }
     if (owner.book_id !== bookId && (owner.releaseIds.length || repo.catalog.getBookRow(owner.book_id)))
       throw new Error(`Torrent intent already belongs to book ${owner.book_id}`);
-    if (options.retainedReleaseId !== undefined && !owner.releaseIds.includes(options.retainedReleaseId))
+    if (priorRelease && !owner.releaseIds.includes(priorRelease.id))
       throw new Error("Retained book registration changed ownership");
   };
   const unchanged = () => {
@@ -495,7 +491,7 @@ export async function prepareBookDownload<T>(
     currentMetainfo: options.currentMetainfo ?? (() => metainfo),
     blocked: () => repo.releaseHealth.isOfferBlocked({key:options.offerKey ?? "",infoHash:metadata.infoHash}),
     intent: { location, canonicalDownload: canonical },
-    layout: { rootId: location.rootId, downloadRoot: reserved.root_path, contentRoot, owner: "Podible Books" },
+    layout,
     async checkStorage() {
       options.assertWanted?.();
       owner = current();
@@ -509,13 +505,8 @@ export async function prepareBookDownload<T>(
         options.assertWanted?.();
         unchanged();
       },
-      state() {
-        if (shared()) return "join";
-        if (owner.book_id !== bookId) return "reclaim";
-        if (!priorReservation) return "fresh";
-        return owner.releaseIds.length ? "retry" : "unbound";
-      },
-      validateTree: () => validateDownloadTree(directoryFor(owner), metadata, contentRoot),
+      evidence: () => ({prior:priorReservation,shared:shared(),consumers:owner.releaseIds.length,sameOwner:owner.book_id===bookId}),
+      validateTree: () => validateDownloadTree(directoryFor(owner), metadata, layout.contentRoot),
     },
     beforeAdd() {
       options.assertWanted?.();
@@ -599,7 +590,7 @@ export function bookDownloadClient(
       const snapshot = await clientFor(binding, override).inspect(
         refFor(binding),
       );
-      validateSnapshot(binding, snapshot);
+      assertDownloadIdentity(snapshot,refFor(binding),locationFor(binding));
       return snapshot;
     },
     async getImportSource(hash, assertActive, sealed) {
@@ -607,18 +598,15 @@ export function bookDownloadClient(
       const binding = bindingFor(hash);
       const client = clientFor(binding, override);
       const snapshot = await client.inspect(refFor(binding));
-      validateSnapshot(binding, snapshot);
+      assertDownloadIdentity(snapshot,refFor(binding),locationFor(binding));
       if (!downloadComplete(snapshot))
         throw new Error("Managed book download is not complete");
       const {sourceRoot:directory,contentRoot} = await bookStorage(binding,client);
       assertActive?.();
-      // A receipt can cross a sibling's import, but not a registration or layout change.
       if (sealed) {
-        validateSnapshot(binding,sealed.row);
-        if (sealed.sourceRoot !== directory || sealed.contentRoot !== contentRoot || !downloadComplete(sealed.row) ||
-            sealed.row.registrationDigest !== snapshot.registrationDigest || sealed.row.sizeBytes !== snapshot.sizeBytes ||
-            ((sealed.row.seedOnly || sealed.reservation && snapshot.registrationDigest) && !snapshot.seedOnly))
-          throw Error("Book registration changed after sealing");
+        const changed = "Book registration changed after sealing";
+        if (sealed.sourceRoot !== directory || sealed.contentRoot !== contentRoot) throw Error(changed);
+        verifyCompletion(snapshot,sealed.row,!!(sealed.row.seedOnly || sealed.reservation && snapshot.registrationDigest),changed);
       }
       const canonical = sealed ? await readCanonicalDownload(contentRoot,directory)
         : await sealObservedDownload(contentRoot,directory,client,snapshot,assertActive);

@@ -4,12 +4,45 @@ import { reservationAction } from "@podible/engine/demand";
 import { DemandStore, type ClaimInput } from "./demand";
 import { AttemptStore, attemptScope } from "./attempts";
 import { InventoryStore, provenFiles, reservedOrigins } from "./inventory";
-import { VersionStore } from "./versions";
+import { equalCoverage, VersionStore } from "./versions";
 import { ReleaseStore } from "./releases";
 import { RegistrationJournal } from "./registration";
 import { assertEligible, hasDefects } from "./defects";
 export { assertEligible, blockedOffer, hasDefects, evidenceSchema, sourceSchema, stateKey } from "./defects";
 export { ReleaseStore };
+export type Owner = {id:string;jobId:number;key?:number};
+type Allocation = {acquisition:Owner;shared:boolean};
+export type Receipt = {
+  commandId:string;
+  primary?:Allocation;
+  all:Allocation[];
+  satisfied:string[];
+  deferred:string[];
+};
+
+// Keep the receipt in the work's history. Neither mutable execution checkpoints
+// nor provider payloads are part of the idempotency record.
+export function admitOnce(db:Database, commandId:string|undefined, digest:string, anchor:string,
+  commit:(id:string)=>Receipt):Receipt {
+  if (!db.inTransaction) throw Error("Admission requires a transaction");
+  const id = commandId ?? crypto.randomUUID();
+  const event = "admission:"+id;
+  if (commandId !== undefined) {
+    if (!id.length) throw Error("Missing admission identity");
+    const rows = db.query<{reference:string},[string]>(
+      "SELECT reference FROM lifecycle_events WHERE event=? LIMIT 2").all(event);
+    if (rows.length) {
+      const saved = JSON.parse(rows[0]!.reference);
+      if (rows.length !== 1 || saved.digest !== digest || saved.receipt.commandId !== id)
+        throw Error("Admission identity conflict");
+      return saved.receipt;
+    }
+  }
+  const receipt = commit(id);
+  db.run("INSERT INTO lifecycle_events(item_id,event,reference,occurred_at) VALUES(?,?,?,?)",
+    [anchor,event,JSON.stringify({digest,receipt}),new Date().toISOString()]);
+  return receipt;
+}
 export { recordImports, confirmImport, importEvidence, type Incoming } from "./imports";
 export { choiceSlots, consumerManifest, provenConsumers, provenFiles, provenOrigins, unprovenSources, versionsWithOrigins } from "./inventory";
 export { migrateDecisions, attemptDemand, transferClaims, reservationManifest, type Authority } from "./attempts";
@@ -34,12 +67,6 @@ type Stage = {
 
 const sourceFiles = z.array(z.string()).min(1);
 
-function equalCoverage(expected: readonly string[], actual: readonly string[]) {
-  const ids = new Set(actual);
-  if (!ids.size || ids.size !== actual.length || ids.size !== expected.length || !expected.every(id => ids.has(id)))
-    throw new Error("Incomplete or ambiguous item coverage");
-}
-
 /** All commands run after, never across, external I/O. Staging records exactly
  * what must be verified. Only activation can replace a current publication. */
 export class LifecycleStore {
@@ -49,9 +76,6 @@ export class LifecycleStore {
 
   private row(sql: string, ...args: (string | number)[]) {
     return this.db.query<Record<string, unknown>, (string | number)[]>(sql).get(...args);
-  }
-  private ids(sql: string, ...args: (string | number)[]) {
-    return this.db.query<{ id: string }, (string | number)[]>(sql).all(...args).map(row => row.id);
   }
   private record(items: readonly string[], event: string, reference: string, at: string) {
     for (const id of items) this.db.run(
@@ -144,7 +168,10 @@ export class LifecycleStore {
     if (!batch || batch.publisher !== id || batch.revision !== 0) throw new Error("Publication no longer staged");
     if (!this.row("SELECT 1 FROM lifecycle_publication_scopes WHERE id=? AND revision=?",attemptScope(id),batch.revision))
       throw new Error("Scope changed during publication");
-    equalCoverage(this.members(id),batch.items);
+    const scope = new AttemptStore(this.db).scope(id);
+    const members = scope.map(item => item.id);
+    equalCoverage(members,batch.items);
+    return {members,wanted:scope.filter(item => item.wanted).map(item => item.id)};
   }
   cancelStaged(id: string, versionId: string) {
     this.transaction(at => {
@@ -156,31 +183,34 @@ export class LifecycleStore {
       attempts.finish(id,at,"cancelled");
     });
   }
-  private members(id: string) {
-    return this.ids("SELECT item_id AS id FROM lifecycle_acquisition_items WHERE reserved=1 AND acquisition_id=?",id);
-  }
   private open(id: string, transferId?: string) {
-    const members = this.members(id);
-    if (this.status(id) !== "open" || !new AttemptStore(this.db).wanted(id).length)
+    const members = new AttemptStore(this.db).scope(id);
+    if (!members.some(item => item.wanted))
       throw new Error("Acquisition is no longer active");
     if (transferId !== undefined && !this.row(`SELECT 1 FROM lifecycle_acquisition_transfers
       WHERE acquisition_id=? AND transfer_id=?`,id,transferId)) throw new Error("Unrelated transfer");
-    return members;
+    return members.map(item => item.id);
+  }
+
+  qualify(input:Omit<Attempt,"id">, facts?:{independent:boolean;exclusive:boolean;availability:"any"|"present"|"missing"}) {
+    equalCoverage(input.itemIds,input.itemIds);
+    const availability = facts?.availability ?? (input.reason==="initial" ? "missing" :
+      input.reason==="upgrade" || input.reason==="reuse" ? "present" : "any");
+    for (const id of input.itemIds) {
+      const item = this.item(id);
+      if ((!facts?.independent && (!item.claims || item.evicted)) ||
+          (availability==="missing" && item.active) || (availability==="present" && !item.active))
+        throw new Error("Acquisition conflicts with current demand or availability");
+      if ((facts?.exclusive ?? input.reason!=="reuse") && this.row(`SELECT 1 FROM lifecycle_acquisition_items ai
+        JOIN lifecycle_acquisitions a ON ai.acquisition_id=a.id
+        WHERE ai.reserved=1 AND ai.item_id=? AND a.status='open' AND a.reason!='reuse'`,id))
+        throw new Error("An acquisition already owns this item");
+    }
   }
 
   begin(input: Attempt) {
     this.transaction(at => {
-      equalCoverage(input.itemIds,input.itemIds);
-      for (const id of input.itemIds) {
-        const item = this.item(id);
-        if (!item.claims || item.evicted || (input.reason === "initial" && item.active) ||
-            ((input.reason === "upgrade" || input.reason === "reuse") && !item.active))
-          throw new Error("Acquisition conflicts with current demand or availability");
-        if (input.reason !== "reuse" && this.row(`SELECT 1 FROM lifecycle_acquisition_items ai
-          JOIN lifecycle_acquisitions a ON ai.acquisition_id=a.id
-          WHERE ai.reserved=1 AND ai.item_id=? AND a.status='open' AND a.reason!='reuse'`,id))
-          throw new Error("An acquisition already owns this item");
-      }
+      this.qualify(input);
       new AttemptStore(this.db).start({ ...input, createdAt: at });
     });
   }
@@ -265,16 +295,15 @@ export class LifecycleStore {
     return this.transaction(at => {
       const id = this.row("SELECT acquisition_id FROM lifecycle_versions WHERE id=?",versionId)?.acquisition_id;
       if (typeof id !== "string") throw new Error("Unknown acquisition version");
-      const members = this.open(id);
+      const {members,wanted} = this.assertStaged(id,versionId);
       // A pack's file inventory stays intact even if only part is still
       // requested. Never activate a member added back during verification.
-      const wanted = new AttemptStore(this.db).wanted(id);
       equalCoverage(wanted,verifiedItems);
       const sources = this.versionSources(versionId,id);
       for (const {source} of sources) assertEligible(this.db,source.key,source.infoHash);
-      this.assertStaged(id,versionId);
-      const first = new VersionStore(this.db).promote(versionId,members,wanted,{scope:attemptScope(id),revision:0});
-      new VersionStore(this.db).closeAttempt(id,versionId);
+      const versions = new VersionStore(this.db);
+      const first = versions.promote(versionId,members,wanted,{scope:attemptScope(id),revision:0});
+      versions.closeAttempt(id,versionId);
       this.record(wanted,"activated",versionId,at);
       new AttemptStore(this.db).finish(id,at);
       return first;

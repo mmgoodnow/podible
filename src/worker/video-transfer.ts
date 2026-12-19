@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import type { MovieRun } from "../movies/acquisition-input";
 import type { TvRegistration } from "../tv/inspection";
 import { playableVideoMember } from "@podible/video/containers";
-import { assertDownloadObservation, matchesTorrent } from "../media/download-lifecycle";
+import { assertDownloadObservation } from "../media/download-lifecycle";
 import { ChangedVideoSource } from "../media/download-members";
 import { TorrentNotFoundError, type DownloadLocation, type TorrentRef, type TorrentSnapshot } from "../media/torrent-client";
 import path from "node:path";
@@ -20,10 +20,10 @@ import { prepareLocalReuse, type Watch, type WatchedMember } from "../media/down
 import { assertWorkerActive } from "./context";
 import { registrationReference, type ReleaseOffer } from "../media/offers";
 import { type Evidence, RejectedRelease } from "@podible/engine/acquisition";
-import { attachDownload, joinDownload, type restoreDownload } from "./attach-download";
+import { attachDownload, type restoreDownload } from "./attach-download";
 
 type Registration = Parameters<typeof attachDownload>[1];
-type Metadata = Registration["metadata"];
+type Metadata = Extract<Registration,{metainfo:Uint8Array}>["metadata"];
 
 type MovieChoices = ReturnType<typeof movieSelection>;
 type Packs = ReturnType<typeof tvSelection>;
@@ -37,7 +37,6 @@ export type MovieDownload = Bound & Pick<MovieRelease, "attempt" | "prefix" | "s
 };
 type PackOffer = Pick<ReleaseOffer, "key" | "title" | "provider">;
 type PackDownload = Bound & { kind: "new" | "sibling"; plan: Attempt; offer: PackOffer; reason: string };
-type Retained = Extract<PackRelease, { kind: "reuse" }>;
 export type TvDownload = Omit<Attempt, "source"> & {
   source: TvSource;
   releaseEvidence: PackOffer;
@@ -47,9 +46,10 @@ export type TvDownload = Omit<Attempt, "source"> & {
 type Descriptor = Parameters<typeof downloadDescriptor>;
 type Position = Pick<Attempt, "prefix" | "attempt">;
 type Refusal = RejectedRelease | "done";
-type Intent<A> = { retained: A } | { join: Pick<Parameters<typeof joinDownload>[1],
-  "ref" | "location" | "offerKey" | "downloadId" | "eligible" | "linked" | "checkpoint">;
-  joined(link: NonNullable<Awaited<ReturnType<typeof joinDownload>>>): A;
+type Intent<A> = RejectedRelease | {
+  join:Pick<Extract<Registration,{join:unknown}>,"join"|"intent"|"metadata"|"eligible"|"recordPick"|"offerKey"|"attempt">;
+  joined(link:Awaited<ReturnType<typeof restoreDownload>>):A;
+  unavailable?():void;
 } | {
   release: Descriptor[2]; plan: Position;
   checkpoint(metadata: Metadata): Checkpoint | Promise<Checkpoint | Refusal>;
@@ -73,27 +73,60 @@ export function movieTransfer(run: MovieRun, canReplace: MovieChoices["canReplac
 
 export function tvTransfer(run: TvRun, packs: Packs) {
   const { repo, target, inspections } = run;
-  return videoTransfer<PackRelease, PackDownload | Retained, TvDownload>(run, {
+  return videoTransfer<PackRelease, PackDownload | {ready:TvDownload[]}, TvDownload>(run, {
     media: "tv", settings: run.settings.tv, rootId: "tv", owner: "Podible TV",
     rediscover: () => run.services.search(run.entry, undefined, run.episodes),
     intent(release) {
-      if (release.kind === "reuse") return { retained: release };
       if (release.kind === "new") return { release, plan: release.plan,
         checkpoint: metadata => packRegistration(run, release, metadata), bound: binding => ({ ...release, ...binding }) };
-      const { source, plan, downloadId, reason, evidence, jobs } = release;
-      const { ref, location, offerKey, title, provider, manifest: metadata } = source;
+      const {plan} = release;
+      const source = release.kind === "reuse" ? release.reusable : release.source;
+      const {ref,location,offerKey,title,provider,manifest:metadata} = source;
+      const offer = {key:offerKey,title,provider};
+      const linked = () => repo.downloads(target.id).find(row => row.offer_key === offerKey &&
+        row.client_id === ref.clientId && row.native_id === ref.nativeId);
+      const downloadId = release.kind === "reuse" ? linked()?.id : release.downloadId;
+      if (!downloadId) return new RejectedRelease("reuse",offerKey,ref.nativeId);
+      const common = {intent:{location},metadata,offerKey,attempt:plan.attempt};
+      if (release.kind === "sibling") {
+        const {reason,evidence,jobs} = release;
+        return {
+          join:{...common,join:{downloadId,ref},
+            eligible:() => linked()?.id === downloadId && packs.livePacks().some(row =>
+              row.id === downloadId && row.evidence === evidence && row.jobs.some(id => jobs.includes(id))),
+            recordPick:() => inspections.bind({...checkpoint(run,plan.attempt),source,
+              downloadId,reason,shared:true,coverageVerified:true}),
+          },
+          joined:link => ({...release,...link,metadata,offer}),
+        };
+      }
+      let verified:TvSource | undefined;
+      const ready:TvDownload[] = [];
       return {
-        join: { ref, location, offerKey, downloadId,
-          eligible: () => packs.livePacks().some(row => row.id === downloadId && row.evidence === evidence &&
-            row.jobs.some(id => jobs.includes(id))),
-          linked: () => repo.downloads(target.id).filter(row => row.offer_key === offerKey),
-          checkpoint: () => inspections.bind({ ...checkpoint(run, plan.attempt), source,
-            downloadId, reason, shared: true, coverageVerified: true }),
+        join:{...common,eligible:() => linked()?.id === downloadId,
+          join:{downloadId,ref,completed:{
+            accepts:seen => completeTvSource(source,seen),
+            async verifyFiles() {
+              try {
+                verified = (await tvSourceFiles(source,run.services.client,run.settings.tv.managedRoot)).source;
+                return true;
+              } catch (error) {
+                if (error instanceof ChangedVideoSource || error instanceof TorrentNotFoundError) return false;
+                throw error;
+              }
+            },
+            record:seen => repo.observeDownload(downloadId,seen),
+          }},
+          recordPick() {
+            if (!verified) throw Error("Missing verified pack members");
+            ready.push({...plan,source:verified,releaseEvidence:offer,reusable:true});
+          },
         },
-        joined: link => ({ ...release, ...link, metadata, offer: { key: offerKey, title, provider } }),
+        joined:() => ({ready}),
+        unavailable:() => run.emit(plan.prefix+":unavailable","replacing","Previously verified pack is no longer safely reusable"),
       };
     },
-    observation: source => packWatch(run, packs, source),
+    observation: async source => "ready" in source ? source : packWatch(run,packs,source),
   });
 }
 
@@ -112,11 +145,9 @@ function videoTransfer<R, A, S>(run: MovieRun | TvRun, input: {
 
   async function registration(choice: R) {
     const intent = input.intent(choice);
-    if ("retained" in intent) return intent;
-    if ("join" in intent) {
-      const link = await joinDownload(ctx.repo, { ...transfer, ...intent.join });
-      return link ? { retained:intent.joined(link) } : new RejectedRelease("reuse", intent.join.offerKey, intent.join.ref.nativeId);
-    }
+    if (intent instanceof RejectedRelease) return intent;
+    if ("join" in intent)
+      return attachDownload(ctx,{...transfer,...intent.join},intent.joined,intent.unavailable);
     const { release, plan: { prefix, attempt } } = intent;
     const { key, provider, inboxId } = release.offer;
     // A pinned add must reach reconciliation even if the release was since blocked.
@@ -207,52 +238,20 @@ async function videoWatch<S>(run:MovieRun | TvRun, source:Bound & {offer:Pick<Re
   };
 }
 
-async function packWatch(run: TvRun, packs: Packs, source: PackDownload | Retained):
+async function packWatch(run: TvRun, packs: Packs, source: PackDownload):
   Promise<Observation<TvDownload>> {
   const { ctx, services: { client }, pending, inspections, episodes, intake, repo, snapshot, active, acquisition } = run;
   const { plan } = source;
   const { attempt, prefix, skipFileIndexes } = plan;
-  const { ref, location } = source.kind === "reuse" ? source.reusable : source;
-  const offer = source.kind === "reuse" ? {
-    key: source.reusable.offerKey, title: source.reusable.title, provider: source.reusable.provider,
-  } : source.offer;
+  const {ref,location,offer} = source;
   const reject = (reason: "blocked" | "reuse" | "coverage") => new RejectedRelease(reason, offer.key, ref.nativeId);
   const health = ctx.repo.releaseHealth;
   active();
   if (health.isOfferBlocked({ key: offer.key, infoHash: ref.nativeId })) return reject("blocked");
-  const inspect = async () => {
-    const seen = await client.inspect(ref);
-    active();
-    if (!matchesTorrent(seen, ref, location)) throw new Error("TV torrent observation changed identity or layout");
-    return seen;
-  };
-  const prepare = async (pack: Retained["reusable"]) => ({
-    attempt, prefix, skipFileIndexes, releaseEvidence: offer, reusable: source.kind === "reuse",
+  const prepare = async (pack: TvSource) => ({
+    attempt, prefix, skipFileIndexes, releaseEvidence: offer, reusable: false,
     source: (await tvSourceFiles(pack, client, run.settings.tv.managedRoot)).source,
   });
-  if (source.kind === "reuse") {
-    const unavailable = (message: string) => {
-      run.emit(`${prefix}:unavailable`, "replacing", message);
-      return reject("reuse");
-    };
-    const seen = await inspect().catch(missingTorrent);
-    active();
-    if (!seen) return unavailable("Previously verified pack was removed");
-    assertDownloadObservation(seen, ref, location);
-    if (!completeTvSource(source.reusable, seen)) return unavailable("Previously verified pack is no longer complete");
-    let ready;
-    try {
-      ready = await prepare(source.reusable);
-    } catch (error) {
-      if (!(error instanceof ChangedVideoSource || error instanceof TorrentNotFoundError)) throw error;
-      active();
-      return unavailable("Previously verified pack is no longer safely reusable; its files changed");
-    }
-    active();
-    health.assertEligible(offer.key, ref.nativeId);
-    repo.observeDownload(repo.bindDownload(acquisition.id, ref, location, offer.key), seen);
-    return { ready:[ready] };
-  }
   const { control, metadata, reason } = source;
   const resume = run.promotion ? await promotionResume(run, source) : undefined;
   if (resume === "done" || resume instanceof RejectedRelease) return resume;
@@ -267,7 +266,8 @@ async function packWatch(run: TvRun, packs: Packs, source: PackDownload | Retain
   let verified = source.kind === "sibling" || !!(pending?.coverageVerified &&
     pending.attempt === attempt && pending.downloadId === control.downloadId);
   if (!verified) {
-    const seen = await inspect().catch(missingTorrent);
+    const seen = await client.inspect(ref).catch(missingTorrent);
+    active();
     if (!seen) return reject("reuse");
     assertDownloadObservation(seen, ref, location);
     if (!completeTvSource(pack, seen)) {

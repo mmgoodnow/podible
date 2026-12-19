@@ -4,7 +4,8 @@ import { claimColumns, requestReads } from "../db/lifecycle/request-reads";
 import { requests } from "../db/lifecycle/demand";
 import { publicationScope, promoteVideo, stagePublication, clearPublication } from "../db/lifecycle/publications";
 import { attributedVideoVersions, recordMovieVersion, versionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
-import { allocateVideo, recordVideoDecision, startVideoAttempts, videoAttempts, type ResumeVideo } from "../db/lifecycle/video-attempts";
+import { admit } from "../db/lifecycle/admission";
+import { previewVideo, recordVideoDecision, videoAttempts, type ResumeVideo } from "../db/lifecycle/video-attempts";
 import type { VideoAttempt } from "../media/video-attempt";
 import { VideoRepo } from "../db/lifecycle/video-repo";
 import type { ItemDemand, RequestClaim } from "@podible/engine/demand";
@@ -251,12 +252,9 @@ export class MovieRepo extends VideoRepo<"movie", MovieStage> {
   latestAcquisition(targetId: number): MovieAcquisition | null {
     return videoAttempts(this.db,"movie",{targetId,latest:true})[0] ?? null;
   }
-  private allocation(targetId: number, exclude?: number) {
-    return allocateVideo(this.db, "movie", targetId, [targetId],
-      attempt => attempt.id === exclude ? null : [targetId]);
-  }
+
   currentAcquisition(targetId: number) {
-    return this.allocation(targetId).joined[0];
+    return previewVideo(this.db,"movie",targetId,null).joined[0];
   }
   latestTransferStage(targetId: number, acquisitionId: number): MovieStage | undefined {
     return this.db.query<{ stage: MovieStage }, [number, number]>(
@@ -271,9 +269,8 @@ export class MovieRepo extends VideoRepo<"movie", MovieStage> {
     resume?: ResumeVideo,
   ) {
     return this.transaction(() => {
-      if (!this.target(targetId)) throw new Error("Unknown movie target");
-      return startVideoAttempts(this.db,{kind:"movie",targetId,reason},
-        this.allocation(targetId,excludeAcquisitionId),enqueue,resume).primary!;
+      const row = admit(this.db,{kind:"movie",targetId,reason,exclude:excludeAcquisitionId},{project:enqueue,resume}).primary!;
+      return {shared:row.shared,acquisition:this.acquisition(row.acquisition.key!)!};
     });
   }
   decision(id: number, value: unknown): void {

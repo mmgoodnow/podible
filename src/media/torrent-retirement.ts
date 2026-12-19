@@ -1,13 +1,11 @@
+import { globalMaintenanceHeld, ownsMaintenance, type Maintenance, type Repository } from "../runtime/capabilities";
 import { retireDaemonRecord, type Qualification } from "./transfer-controls";
-import { ownsMaintenance } from "../worker/maintenance-operation";
 import { testItemSchema, type TestItem } from "./torrent-retirement-types";
-import { completeDaemonRecord, daemonRemovalProof } from "./torrent-retirement-transmission";
-import { permitsRemoval, unusedRegistration } from "@podible/engine/retirement";
-import { assertWorkerActive } from "../worker/context";
+import { completeDaemonRecord } from "./torrent-retirement-transmission";
+import { unusedRegistration } from "@podible/engine/retirement";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import type { JobRow } from "../app-types";
-import type { WorkerContext } from "../worker/context";
 import { observedSeedFloor, findBinding, stewardshipBindingPage, stewardshipPageTitles, stewardshipConnection, verifyStewardshipDirectory } from "./torrent-stewardship";
 import { qualifiedRetirementEvidence, readRetirementEvidence, retirementDigest } from "./torrent-retirement-evidence";
 import { eligibleDaemonRecord, privateRetirementDaemon, type RetirementDaemon, type RetirementDaemonSnapshot } from "./torrent-retirement-transmission";
@@ -45,10 +43,6 @@ function assertSameSession(intent: RetirementIntent, snapshot: RetirementDaemonS
 }
 export class TorrentRetirement {
   constructor(private repo: BooksRepo, private adapters: TorrentRetirementAdapters = {}) {}
-  canWithdraw(binding: RetirementBinding, snapshot: RetirementDaemonSnapshot) {
-    return permitsRemoval(daemonRemovalProof(binding,snapshot,(this.adapters.now ?? Date.now)()),null,
-      observedSeedFloor(this.repo,binding),"minimum");
-  }
   intent(operationId: string) {
     return this.repo.registrations.intent(operationId,maintenanceContract);
   }
@@ -98,10 +92,10 @@ export class TorrentRetirement {
       }) });
   }
   /** The concrete default may remove only under owned durable execution and the participating global writer fence. */
-  async execute(ctx: WorkerContext, job: JobRow, raw: RetirementLocator & { operationId: string; packNomination?: PackRetirementLocator; testItem?: TestItem }) {
+  async execute(ctx: Repository & Maintenance<"key">, job: JobRow, raw: RetirementLocator & { operationId: string; packNomination?: PackRetirementLocator; testItem?: TestItem }) {
     const input = locatorSchema.parse(raw);
-    if (!ownsMaintenance(ctx) || ctx.repo !== this.repo || !ctx.activeLocks?.has("*")) throw new Error("Record retirement requires owned durable execution in the global maintenance lane");
-    const active = () => assertWorkerActive(ctx); active();
+    if (!ownsMaintenance(ctx) || ctx.repo !== this.repo) throw new Error("Record retirement requires owned durable execution in the global maintenance lane");
+    const active = ctx.assertOperationActive;
     const intent = this.intent(input.operationId);
     const { packNomination, testItem } = input;
     if (intent && retirementDigest(intent.testItem ?? null) !== retirementDigest(testItem ?? null))
@@ -112,7 +106,7 @@ export class TorrentRetirement {
     if (intent?.phase === "retired" || intent?.phase === "aborted") return { status: intent.phase, intent: view(intent), blockers: [] };
     const blocked = (reason:string) => ({status:"blocked" as const,intent:intent ? view(intent) : null,blockers:[reason]});
     if (packNomination && (input.source !== "screen" || (intent && !intent.packProof))) throw new Error("Invalid pack retirement intent");
-    const concreteFence = createOrphanRetirementFence(this.repo, { globalMaintenanceHeld: () => ctx.activeLocks?.has("*") === true,
+    const concreteFence = createOrphanRetirementFence(this.repo, { globalMaintenanceHeld: () => globalMaintenanceHeld(ctx),
       readIdentityDigest: this.adapters.readIdentityDigest, testItem,
       ...(packNomination && { retainedTvHistory: (binding: RetirementBinding) => inspectTvPackRetirement(this.repo, packNomination, binding) }) });
     const fence = packNomination || testItem ? concreteFence : this.adapters.fence ?? concreteFence;
@@ -155,6 +149,7 @@ export class TorrentRetirement {
       const packCheck = packNomination && (() => inspectTvPackRetirement(this.repo, packNomination, binding));
       const seedFloor = Math.max(intent?.packProof?.seedSeconds ?? 0, intent?.testSeedSeconds ?? 0,
         observedSeedFloor(this.repo, binding, evidence));
+      let verifyFiles: (() => Promise<boolean>) | undefined;
       if (testItem) {
         row = completeDaemonRecord(binding,snapshot);
         consumer = inspectConsumers();
@@ -164,12 +159,16 @@ export class TorrentRetirement {
           consumer = inspectConsumers();
           if (intent) assertIntent(intent);
           const pack = packCheck();
-          row = verifyPackCandidate(pack, snapshot, seedFloor);
-          const anchorDigest = await verifyTvPackRetirement(this.repo, pack, snapshot, daemon, active, this.adapters.packLibrary);
-          if ((!intent && retirementDigest(inspectConsumers()) !== retirementDigest(consumer)) ||
-              (intent?.packProof && intent.packProof.anchorDigest !== anchorDigest)) throw new Error("Pack proof changed");
-          packProof = { anchorDigest, seedSeconds: row.secondsSeeding };
-          if (intent) assertIntent(intent);
+          row = verifyPackCandidate(pack, snapshot);
+          verifyFiles = async () => {
+            try {
+              const anchorDigest = await verifyTvPackRetirement(this.repo, pack, snapshot, daemon, active, this.adapters.packLibrary);
+              if (intent) assertIntent(intent);
+              if (intent?.packProof && intent.packProof.anchorDigest !== anchorDigest) return false;
+              packProof = { anchorDigest, seedSeconds: row.secondsSeeding };
+              return true;
+            } catch { active(); return false; }
+          };
         } catch {
           active();
           if (intent?.phase === "planned") {
@@ -189,7 +188,7 @@ export class TorrentRetirement {
       }
       const obligation = packCheck || testItem ? "minimum" : "confirmed-unregistered-orphan";
       return {
-        kind:"present",obligation,
+        kind:"present",obligation,verifyFiles,
         seedFloor:() => Math.max(seedFloor,observedSeedFloor(this.repo,binding)),
         plan:proof => this.repo.registrations.plan(maintenanceContract,proof,() => {
           active(); const current = findBinding(this.repo, input);
@@ -211,6 +210,10 @@ export class TorrentRetirement {
               : packProof ? "Exact single episode displaced by a verified selected season pack; files must not be deleted."
               : "Durable orphan-only record retirement intent; files must not be deleted." };
         }),
+        eligible:value => {
+          assertIntent(value);
+          return !originCancelled(value);
+        },
         verify:async value => {
           if (!packCheck) { assertIntent(value); return true; }
           try {
@@ -222,7 +225,7 @@ export class TorrentRetirement {
         },
         validateCandidate:packCheck ? async (value,fresh) => {
           const pack = packCheck();
-          verifyPackCandidate(pack,fresh,Math.max(seedFloor,row.secondsSeeding));
+          verifyPackCandidate(pack,fresh);
           if (await verifyPackAnchor(pack,fresh,daemon,active) !== value.packProof!.anchorDigest)
             throw new Error("Pack daemon record changed immediately before dispatch");
         } : undefined,

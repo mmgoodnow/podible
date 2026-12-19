@@ -1,9 +1,9 @@
+import { assertActive, type Lease } from "../runtime/capabilities";
 import { downloadCover } from "./covers";
 import { queueMissingCoverGeneration } from "./cover-generation";
 import { fetchOpenLibraryMetadata } from "./openlibrary";
 import type { BookRow, LibraryBook } from "../app-types";
 import type { BooksRepo } from "../repo";
-import { assertWorkerActive, type WorkerContext } from "../worker/context";
 import { runEffectId } from "../runtime/execution-effects";
 
 export const CURRENT_OPENLIBRARY_METADATA_VERSION = 4;
@@ -18,15 +18,15 @@ export function openLibraryMetadataStatus(book: BookRow): OpenLibraryMetadataSta
 export async function hydrateBookFromOpenLibrary(
   repo: BooksRepo,
   book: LibraryBook,
-  ctx?: WorkerContext
+  ctx?: Lease
 ): Promise<boolean> {
-  assertWorkerActive(ctx);
+  assertActive(ctx);
   const metadata = await fetchOpenLibraryMetadata({
     title: book.title,
     author: book.author,
     openLibraryKey: book.identifiers.openlibrary ?? null,
   }).catch(() => null);
-  assertWorkerActive(ctx);
+  assertActive(ctx);
   if (!metadata) return false;
 
   const mergedIdentifiers = {
@@ -46,7 +46,7 @@ export async function hydrateBookFromOpenLibrary(
   }
 
   repo.transaction(() => {
-    assertWorkerActive(ctx);
+    assertActive(ctx);
     const latest = repo.catalog.getBookRow(book.id);
     if (!latest) return;
     repo.catalog.updateBookMetadata(book.id, {

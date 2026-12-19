@@ -1,6 +1,6 @@
 import { Agent, OpenAIProvider, Runner } from "@openai/agents";
 import type { ModelProvider } from "@openai/agents-core";
-import { z } from "zod";
+import { output, jointOutput, unpackJoint } from "@podible/tv/feed";
 import type { AppSettings } from "../app-types";
 import { TEXT_AGENT_MODEL } from "../ai-models";
 import { meterAgentProvider } from "../agent-usage";
@@ -10,28 +10,6 @@ import { DECISION_MAX_CANDIDATES, routeFeedWithDecisions, type DecisionsTranspor
 import type { IdentityAdapter } from "../media/feed-identity";
 import type { TvFeedMatcher, TvFeedMatch, TvFeedTarget } from "./feed";
 import { defaultTvFeedRoutingPolicy } from "./feed-routing-policy";
-
-const output = z.object({ matches: z.array(z.object({
-  targetId: z.number().int().positive(), releaseIndexes: z.array(z.number().int().nonnegative()).min(1).max(100),
-  reason: z.string().trim().min(1).max(2000),
-})) });
-const indexes = z.array(z.number().int().nonnegative()).max(50);
-const jointOutput = z.object({ matches: z.array(z.object({
-  targetId: z.number().int().positive(), wanted: indexes, reuseOnly: indexes, reason: output.shape.matches.element.shape.reason,
-})) });
-
-function unpackJoint(raw: unknown): TvFeedMatch[] {
-  const shows = new Set<number>();
-  return jointOutput.parse(raw).matches.flatMap(({ targetId, wanted, reuseOnly, reason }) => {
-    const all = [...wanted, ...reuseOnly];
-    if (shows.has(targetId) || !all.length || new Set(all).size !== all.length) throw new Error("Ambiguous TV release assignment");
-    shows.add(targetId);
-    return [
-      ...(wanted.length ? [{ targetId, releaseIndexes: wanted, reuseOnly: false, reason }] : []),
-      ...(reuseOnly.length ? [{ targetId, releaseIndexes: reuseOnly, reuseOnly: true, reason }] : []),
-    ];
-  });
-}
 
 // Series identity survives changes to requested episodes. It is never a claim of coverage.
 export const seriesIdentity: IdentityAdapter<TvFeedTarget, TvFeedMatch> = {

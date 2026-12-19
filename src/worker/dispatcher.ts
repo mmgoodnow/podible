@@ -17,7 +17,7 @@ import { reconcileTv } from "../tv/maintenance";
 import { runRetentionCleanup } from "../media/retention-execution";
 import { processStewardshipCollection } from "../media/torrent-stewardship-worker";
 import { discoverCrossSeeds } from "../media/cross-seed-feed";
-import { processTransferMetrics } from "../media/transfer-metrics-collect";
+import { collectTransferMetrics } from "../media/transfer-metrics-collect";
 
 export type JobProcessResult = "done";
 
@@ -27,7 +27,10 @@ type Handler = (ctx: WorkerContext, job: JobRow) => Promise<JobProcessResult>;
 export const handlers: Record<Exclude<JobType,MachineJob>, Handler> = {
   ...mediaJobs,
   screen_issue_diagnosis: processScreenIssueDiagnosisJob,
-  torrent_metrics_collect: processTransferMetrics,
+  async torrent_metrics_collect(ctx) {
+    await collectTransferMetrics(ctx.repo, { ...ctx.transferMetricsAdapters, assertActive: ctx.assertOperationActive });
+    return "done";
+  },
   torrent_reuse_feed: discoverCrossSeeds,
   torrent_stewardship_collect: (ctx, job) => processStewardshipCollection(ctx, job, ctx.stewardshipAdapters),
   retention_cleanup: (ctx, job) => runRetentionCleanup(ctx, job, ctx.retentionAdapters),

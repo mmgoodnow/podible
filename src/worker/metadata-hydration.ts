@@ -6,7 +6,7 @@ import {
 } from "../library/hydration";
 import type { BooksRepo } from "../repo";
 
-import { assertWorkerActive, workerLog, type WorkerContext } from "./context";
+import { assertActive, type Lease, type Repository, log, type LogSink } from "../runtime/capabilities";
 
 export function queueStaleMetadataHydration(repo: BooksRepo): JobRow | null {
   const stale = repo.catalog.listBooksWithStaleOpenLibraryMetadata(CURRENT_OPENLIBRARY_METADATA_VERSION);
@@ -24,8 +24,8 @@ export function queueStaleMetadataHydration(repo: BooksRepo): JobRow | null {
   });
 }
 
-export async function processMetadataHydrationJob(ctx: WorkerContext, job: JobRow): Promise<"done"> {
-  assertWorkerActive(ctx);
+export async function processMetadataHydrationJob<C extends Repository & Lease & LogSink>(ctx: C, job: JobRow): Promise<"done"> {
+  assertActive(ctx);
   const stale = ctx.repo.catalog.listBooksWithStaleOpenLibraryMetadata(CURRENT_OPENLIBRARY_METADATA_VERSION);
   const failed: number[] = [];
 
@@ -39,18 +39,18 @@ export async function processMetadataHydrationJob(ctx: WorkerContext, job: JobRo
       }
     } catch (error) {
       if (isExecutionInterruption(error)) throw error;
-      assertWorkerActive(ctx);
+      assertActive(ctx);
       failed.push(row.id);
-      workerLog(ctx, `[metadata-hydration] book=${row.id} hydrated=0`);
+      log(ctx, `[metadata-hydration] book=${row.id} hydrated=0`);
       continue;
     }
-    workerLog(ctx, `[metadata-hydration] book=${row.id} version=${CURRENT_OPENLIBRARY_METADATA_VERSION} hydrated=1`);
+    log(ctx, `[metadata-hydration] book=${row.id} version=${CURRENT_OPENLIBRARY_METADATA_VERSION} hydrated=1`);
   }
 
   if (failed.length > 0) {
     throw new Error(`Open Library metadata hydration failed for book ids: ${failed.join(", ")}`);
   }
 
-  workerLog(ctx, `[metadata-hydration] job=${job.id} hydrated=${stale.length}`);
+  log(ctx, `[metadata-hydration] job=${job.id} hydrated=${stale.length}`);
   return "done";
 }

@@ -1,7 +1,7 @@
 import { AttemptStore, attemptDemand } from "@podible/lifecycle/store";
-import { dispatchAdmission, planAdmission, type Resume } from "@podible/engine/demand";
+import { planAdmission, type Resume } from "@podible/engine/demand";
 import { recordDecisionReleases } from "./releases";
-import { linkJob, reservedJobs } from "./job-links";
+import { reservedJobs } from "./job-links";
 import { formatJobs } from "../../media/formats";
 import type { Database } from "bun:sqlite";
 import { dbSql, typedGet } from "../typed";
@@ -80,11 +80,26 @@ export type ResumeVideo = (actions: readonly Resume[]) => void;
 
 // Feed previews use the same reservations as explicit admission, without
 // touching the execution. History and withdrawal still use openVideoJobs.
-export function allocateVideo<K extends Video>(db: Database, kind: K, targetId: number,
-  ids: number[],
-  coverage: (attempt: VideoAttempt<K>) => number[] | null) {
-  return planAdmission(ids,videoWriters(db,kind,targetId).map(({attempt,...binding}) =>
-    ({...binding,job:attempt,items:coverage(attempt) ?? []})));
+export function videoAllocation(db:Database, kind:Video, targetId:number, requestId:number|null,
+  ids:readonly string[], unscoped:boolean, exclude?:number) {
+  return videoWriters(db,kind,targetId).map(({attempt,footprint,writers}) => {
+    const id = kind+":"+attempt.id;
+    const same = kind === "movie" || ("request_id" in attempt && attempt.request_id === requestId);
+    const batch = kind === "tv" && attempt.reason !== "upgrade" ? tvAttemptDemand(db,attempt.id,targetId) : null;
+    const covered = batch ? [...batch].filter(([,claims]) => requestId !== null && claims.includes(requestId))
+      .map(([episode]) => "tv:"+targetId+":"+episode) : same ? footprint : [];
+    const items = attempt.id === exclude ? [] :
+      (unscoped && covered.length) || (same && !footprint.length) ? ids : covered;
+    return {job:{id,jobId:attempt.job_id!,key:attempt.id},footprint,writers,items};
+  });
+}
+
+export function previewVideo<K extends Video>(db:Database,kind:K,target:number,request:number|null,episodes?:number[]) {
+  const scope = kind+":"+target;
+  const ids = episodes?.map(ep=>scope+":"+ep) ?? [scope];
+  const plan = planAdmission(ids,videoAllocation(db,kind,target,request,ids,!episodes));
+  return {joined:plan.joined.map(job=>videoAttempts(db,kind,{id:job.key})[0]!),
+    needed:plan.needed.map(id=>Number(id.split(":").at(-1)))};
 }
 
 export function latestTvJob(db: Database) {
@@ -113,46 +128,19 @@ export function tvAttemptDemand(db: Database, id: number, target: number) {
   }
   return members;
 }
-type Start = {
-  targetId: number;
-  reason: "initial" | "upgrade" | "recovery";
-} & ({ kind: "movie" } | { kind: "tv"; requestId?: number });
-
-// The repo owns the guarded transaction, including sharing checks and enqueue.
 function storage(db: Database, kind: Video) {
   if (!db.inTransaction) throw new Error("Video attempts require a transaction");
   return { table: `${kind}_attempt_keys` as const, store: new AttemptStore(db) };
 }
 
-export function startVideoAttempts<K extends Video>(db: Database, input: Start & {kind:K},
-  plan: ReturnType<typeof allocateVideo<K>>, enqueue:(id:number)=>number, resume?:ResumeVideo,
-  reserve?:(id:number,items:number[])=>void, partition?:(items:readonly number[])=>number[][]) {
-  if (!db.inTransaction) throw new Error("Video attempts require a transaction");
-  return dispatchAdmission(plan,{
-    resume, partition, wholeRoster:input.reason === "upgrade",
-    start(items) {
-      const id = insertAttempt(db,input,enqueue);
-      reserve?.(id,items);
-      return videoAttempts<K>(db,input.kind,{id})[0]!;
-    },
-  });
-}
-
-function insertAttempt(db: Database, input: Start, enqueue: (id: number) => number): number {
-  const { kind, targetId, reason } = input;
-  const { table, store } = storage(db, kind);
-  const createdAt = new Date().toISOString();
-  const key = input.kind === "tv"
-    ? { target_id: targetId, request_id: input.requestId ?? null }
+export function videoKey(db:Database,kind:Video,targetId:number,requestId?:number) {
+  const {table} = storage(db,kind);
+  const key = kind === "tv"
+    ? { target_id: targetId, request_id: requestId ?? null }
     : { target_id: targetId };
   const row = typedGet(db, dbSql.insertInto(table).values(key).returning("id"));
   if (!row) throw new Error("Failed to record video attempt");
-  const { id } = row;
-  store.start({ id: `${kind}:${id}`, reason, createdAt, itemIds: kind === "movie" ? [`movie:${targetId}`] : [],
-    requiredRequest: input.kind === "tv" && input.requestId !== undefined ? "tv:" + input.requestId : undefined });
-  const jobId = enqueue(id);
-  linkJob(db,jobId,`${kind}:${id}`);
-  return id;
+  return row.id;
 }
 
 export function recordVideoDecision(db: Database, kind: Video, id: number, decisionJson: string, episodeIds?: number[]): void {
@@ -163,16 +151,8 @@ export function recordVideoDecision(db: Database, kind: Video, id: number, decis
     throw new Error("Unknown TV acquisition");
   }
   const attempt = kind + ":" + id;
-  store.saveDecision(attempt, decisionJson);
-  if (kind === "movie") {
-    recordDecisionReleases(db, kind, id, decisionJson);
-    return;
-  }
-  // A request can span many batches. Only the persisted batch proves coverage.
-  if (episodeIds?.length) {
-    const approval = db.query("SELECT 1 FROM lifecycle_acquisitions WHERE id=? AND reason='upgrade'").get(attempt);
-    store.reserve(attempt, [...new Set(episodeIds)].map(ep => `tv:${row.target_id}:${ep}`), approval ? "keep" : "share");
-  }
+  store.saveDecision(attempt,decisionJson,kind === "tv" ? episodeIds?.map(ep => `tv:${row.target_id}:${ep}`) : undefined);
+  if (kind === "movie") recordDecisionReleases(db,kind,id,decisionJson);
 }
 
 export function finishVideoAttempt(db: Database, kind: Video, id: number, status: "finished" | "cancelled"): void {

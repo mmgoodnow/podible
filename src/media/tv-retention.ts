@@ -8,8 +8,7 @@ import { configuredTvCatalog, type TvCatalog } from "../tv/catalog";
 import { observeRecoveryFile, observeRecoveryMount, observeRecoveryView } from "./recovery-filesystem";
 import { ext4ReclaimableAllocation, freezeRetentionFile, inspectRetentionFile } from "./retention-filesystem";
 import type { PhysicalFile } from "./retention-service";
-import { auditDeletion } from "./retention";
-import { pastRequestGrace } from "@podible/engine/retention";
+import { auditProposal, verifiedUsage, pastRequestGrace } from "@podible/engine/retention";
 import { createTvRetentionPlexReader, unknownTvRetentionWatch, type TvRetentionWatchInput, type TvRetentionWatch } from "./tv-retention-plex";
 import { observeIndependentSeeds, type SeedReader } from "./retention-seeds";
 import {
@@ -50,11 +49,10 @@ export function seasonBudget(adapters: TvRetentionAdapters) {
 }
 
 export function verifiedEpisodeHistory(watch: TvRetentionWatch, episodes: readonly {id:number; key:string}[], now:number) {
-  return watch.coverage === "global-all-users" && watch.episodes.length === episodes.length &&
+  return verifiedUsage({...watch, history:watch.episodes, now}) && watch.episodes.length === episodes.length &&
     new Set(watch.episodes.map(episode => episode.episodeId)).size === episodes.length &&
     episodes.every(episode => watch.episodes.some(watched => watched.episodeId === episode.id && watched.episodeKey === episode.key &&
-      watched.state === "watched" && Number.isSafeInteger(watched.playCount) && (watched.playCount ?? 0) > 0 &&
-      Number.isFinite(Date.parse(watched.lastViewedAt ?? "")) && Date.parse(watched.lastViewedAt!) <= now + 300_000));
+      watched.state === "watched"));
 }
 
 export function exactSeason(membership: TvRetentionMembership, workKey:string, episodes: readonly {key:string}[]) {
@@ -206,7 +204,6 @@ export class TvRetentionService {
       }
       if (!verifiedEpisodeHistory(result.watch, episodes, now))
         block("whole-season-watch-unverified", "Every exact canonical episode needs retained global Plex history; owner counters or a watched subset cannot authorize the whole season.");
-      if (result.watch.state !== "watched" || result.watch.activePlayback !== "none") block("playback-active-or-unknown", "Global playback must be freshly verified inactive for every season member and duplicate copy.");
       if (result.seeding.state !== "verified-independent-seed-store") block("seed-safety-unverified", "Exact owned seed bindings and independent matching bytes for every object are unverified or exceed the proof budget; last-copy deletion remains blocked.");
       const current = this.inventory(season);
       const latestMount = observeRecoveryMount(this.repo, mount.root, "tv");
@@ -219,9 +216,10 @@ export class TvRetentionService {
             String(found.stat.ctimeNs) !== object.ctimeNs || String(found.stat.mtimeNs) !== object.mtimeNs || Number(found.stat.nlink) !== object.linkCount)
           throw new Error("Canonical season bytes changed during observation");
       }
-      const audit = auditDeletion({ resource: targetIntent ? { ...targetIntent, key, desiredPresence: "evicted", actualPresence: "present" } : null,
+      const audit = auditProposal({ resource: targetIntent ? { ...targetIntent, actualPresence: "present" } : null,
         files: result.files.map((file) => ({ fileId: file.physicalId ?? file.id, ownership: file.ownership, references: file.references, verifiedReclaimableBytes: file.verifiedReclaimableBytes })),
-        claims: inventory.claims, watchState: result.watch.state, seeding: { kind: "obligations", obligations: result.seeding.obligations } });
+        claims: inventory.claims, watchState: result.watch.state, seeding: { kind: "obligations", obligations: result.seeding.obligations } },
+        { coverage:result.watch.coverage, activePlayback:result.watch.activePlayback, history:result.watch.episodes, now });
       for (const blocker of audit.blockers) block(blocker.code, blocker.message);
       result.safetyEligible = result.blockers.length === 0 && audit.eligible;
       result.eligible = result.safetyEligible && result.removalSupported;

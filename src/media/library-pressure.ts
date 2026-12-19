@@ -1,12 +1,12 @@
-import { type PressureGuard, type PressureSource } from "@podible/engine/retention";
+import { assertActive, type Lease, type Maintenance, type Repository } from "../runtime/capabilities";
+import { auditPressurePage, type PressureSource } from "@podible/engine/retention";
 import { requesterCount } from "@podible/engine/demand";
 import path from "node:path";
-import { assertWorkerActive, type WorkerContext } from "../worker/context";
 import { observeRecoveryMount } from "./recovery-filesystem";
 import { observeRetentionDisk } from "./retention-filesystem";
 import { createPlexWatchHistoryReader } from "./plex-watch-history";
-import { prepareMovieEviction, movieRemoval, movieRetentionPage, retentionConfiguration, type RetentionAdapters } from "./retention-policy";
-import { TvRetentionService } from "./tv-retention";
+import { prepareMovieEviction, movieRemoval, movieRetentionTargets, inspectRetentionCandidate, retentionConfiguration, type RetentionAdapters } from "./retention-policy";
+import { TvRetentionService, type TvRetentionAdapters } from "./tv-retention";
 
 export const freshWatch = createPlexWatchHistoryReader({ cacheTtlMs: 0 });
 
@@ -14,8 +14,8 @@ function cursor(value: unknown) {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
 }
 
-export function seasons(ctx: WorkerContext, job:number): PressureSource {
-  const { repo, tvRetentionAdapters: adapters = {} } = ctx;
+export function seasons(ctx: Repository & Maintenance<"id">, job: number, adapters: TvRetentionAdapters = {}): PressureSource {
+  const { repo } = ctx;
   const service = new TvRetentionService(repo, adapters);
   return {
     async observe() {
@@ -28,31 +28,27 @@ export function seasons(ctx: WorkerContext, job:number): PressureSource {
       const key = "tv-retention-pressure-cursor";
       const after = repo.getJsonState<{ targetId: number; seasonNumber: number }>(key);
       const page = repo.tvRetention.pressureCandidates(cursor(after?.targetId), cursor(after?.seasonNumber));
-      const plans = [];
-      for (const scope of page.scopes) {
-        if (repo.testRequests.get("tv", scope.targetId)) continue;
+      return auditPressurePage(page.scopes, () => assertActive(ctx), async scope => {
+        if (repo.testRequests.get("tv", scope.targetId)) return;
         const audit = await service.audit(scope);
-        assertWorkerActive(ctx);
-        plans.push({
+        return {
           key: `tv:${scope.targetId}:${scope.seasonNumber}`, eligible: audit.eligible,
           items: audit.membership.episodeIds.map(id=>`tv:${scope.targetId}:${id}`),
           requests: requesterCount(repo.tv.episodeClaims(scope.targetId, audit.membership.episodeIds)),
           reclaimableBytes: audit.planReclaimableBytes, history: audit.watch.episodes,
-          async commit(stillNeeded: PressureGuard) {
+          async commit(stillNeeded) {
             const operationId = ctx.maintenance!.id("pressure");
             if (!await stillNeeded(device)) return;
             await service.evict({ ...scope, expectedRevision: audit.revision, operationId,
               reason: "Free disk space by removing a watched season" }, stillNeeded,job);
           },
-        });
-      }
-      repo.setJsonState(key, page.hasMore ? page.scopes.at(-1)! : null);
-      return plans;
+        };
+      }, () => repo.setJsonState(key, page.hasMore ? page.scopes.at(-1)! : null));
     },
   };
 }
 
-export function films(ctx: WorkerContext, job: number, adapters: RetentionAdapters): PressureSource {
+export function films(ctx: Repository & Lease, job: number, adapters: RetentionAdapters): PressureSource {
   const { repo } = ctx;
   return {
     async observe() {
@@ -63,23 +59,23 @@ export function films(ctx: WorkerContext, job: number, adapters: RetentionAdapte
     },
     async audit(device) {
       const key = "retention-pressure-cursor";
-      const page = await movieRetentionPage(repo, adapters, device, { afterTargetId: cursor(repo.getJsonState(key)) });
-      assertWorkerActive(ctx);
-      if (page.nextAfterTargetId !== null) repo.setJsonState(key, page.nextAfterTargetId);
-      return page.candidates.flatMap(row => {
+      const page = movieRetentionTargets(repo, { afterTargetId: cursor(repo.getJsonState(key)) });
+      return auditPressurePage(page, () => assertActive(ctx), async target => {
+        if (repo.testRequests.get("movie", target.id)) return;
+        const {candidate:row} = await inspectRetentionCandidate(repo,target.id,adapters);
         const revision = row.expectedRevision;
-        if (revision === null || repo.testRequests.get("movie", row.targetId)) return [];
-        return [{ ...movieRemoval(repo, device, row),
-          async commit(stillNeeded: PressureGuard) {
+        if (revision === null) return;
+        return { ...movieRemoval(repo, device, row),
+          async commit(stillNeeded) {
             const plan = await prepareMovieEviction(repo, { targetId: row.targetId, expectedRevision: revision,
               reason: "Free disk space by removing a watched movie", mode: "pressure" },
             { ...adapters, watchHistory: adapters.watchHistory ?? freshWatch });
             if (!await stillNeeded(plan.device)) return;
-            assertWorkerActive(ctx);
+            assertActive(ctx);
             repo.retention.queueEviction(plan, () => job);
           },
-        }];
-      });
+        };
+      }, () => { if (page.length) repo.setJsonState(key, page.at(-1)!.id); });
     },
   };
 }

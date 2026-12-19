@@ -368,7 +368,7 @@ function acceptanceView(matrix, data, select) {
     if (!a) return;
     const b = el("button",sha.slice(0,8)+" · "+a.rows.filter(r=>r.pass).length+"/"+a.rows.length);
     b.title = a.measured+" · checks "+a.contract;
-    b.dataset.tree = tree;
+    b.dataset.index = i;
     b.onclick = () => select(i);
     auditRuns.append(b);
   });
@@ -381,8 +381,10 @@ function acceptanceView(matrix, data, select) {
     }
     const table = el("table","");
     const states = rows.flatMap(row => Object.values(row.states));
+    const excluded = states.filter(s => s === "inapplicable").length;
     table.createCaption().textContent = "Local lifecycle journeys · "+
-      states.filter(s => s === "passed").length+" / "+states.length+" passed";
+      states.filter(s => s === "passed").length+" / "+(states.length-excluded)+" applicable passed"+
+      (excluded ? " · "+excluded+" not applicable" : " · Additional recovery coverage not measured");
     const header = table.createTHead().insertRow();
     const families = Object.keys(rows[0].states);
     for (const name of ["Scenario",...families]) {
@@ -401,25 +403,32 @@ function acceptanceView(matrix, data, select) {
         const cell = tr.insertCell();
         const state = row.states[family];
         cell.className = state;
-        cell.textContent = state === "passed" ? "Pass" : state === "failed" ? "Fail" : "Missing";
+        cell.textContent = state === "passed" ? "Pass" : state === "failed" ? "Fail" :
+          state === "inapplicable" ? "N/A" : "Missing";
+        if (state === "inapplicable") cell.title = row.reasons[family];
       }
     }
     host.append(table,el("small","Real worker, local test services. These are not Cyprus results."));
+    for (const row of rows) for (const [family, reason] of Object.entries(row.reasons || {})) {
+      host.append(el("div",row.label+" · "+family+" · N/A: "+reason));
+    }
   }
-  function audit([sha,,,tree]) {
+  function audit([sha,,,tree], index) {
     const a = audits[tree], grid = $("#audit-grid");
     showJourneys(a?.journeys);
     grid.replaceChildren();
-    for (const b of auditRuns.children) b.setAttribute("aria-pressed",String(b.dataset.tree===tree));
+    for (const b of auditRuns.children) b.setAttribute("aria-pressed",String(+b.dataset.index===index));
     $("#audit-summary").textContent = sha.slice(0,8)+" · "+(!a ? "Not measured. No result inferred." :
-      a.rows.filter(r=>r.pass).length+" / "+a.rows.length+" checks passed · "+number(a.sizes.app)+
+      a.rows.filter(r=>r.pass).length+" / "+a.rows.length+" checks passed · "+
+      a.rows.filter(r=>r.pass===false).length+" failed · "+a.rows.filter(r=>r.pass===null).length+" missing · "+
+      (a.rows.some(r=>r.id==="CT01") ? "" : "Controller traces not measured · ")+number(a.sizes.app)+
       " app lines ("+(a.sizes.app-83421).toLocaleString("en-US",{signDisplay:"always"})+
       " vs baseline) · "+number(a.sizes.tests)+" test lines");
     for (const row of a?.rows || []) {
       const item = el("details","");
       const label = row.label.replace("use the album item workflow","use the same dispatcher as the album");
-      const title = el("summary",(row.pass ? "Pass" : "Fail")+" · "+row.id+" · "+label);
-      title.style.color = row.pass ? "#14665d" : "#a03927";
+      const title = el("summary",(row.pass===null ? "Missing" : row.pass ? "Pass" : "Fail")+" · "+row.id+" · "+label);
+      title.style.color = row.pass===null ? "#666" : row.pass ? "#14665d" : "#a03927";
       item.append(title,el("pre",row.detail));
       grid.append(item);
     }
@@ -441,7 +450,7 @@ function acceptanceView(matrix, data, select) {
     buttons.append(b);
   }
   function show(i) {
-    audit(data[i].commit);
+    audit(data[i].commit,i);
     const pos = samples.findIndex(s => s.i===i), run = samples[pos];
     const previous = samples[pos-1];
     const expanded = new Set([...grid.querySelectorAll("details[open]")].map(n=>n.dataset.id));

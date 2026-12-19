@@ -3,7 +3,7 @@ import { inspectIfPresent, type DownloadLocation, type TorrentClient, type Torre
 import { withRegistrationLock } from "./torrent-use";
 import { type DownloadClaim, pauseIfUnneeded, recheckDownload, resumeDownload } from "./transfer-controls";
 import { inspectCanonicalDownload, readCanonicalDownload, sealCanonicalDownload } from "./canonical-download";
-import { assertDownloadIdentity, downloadComplete } from "./download-lifecycle";
+import { assertDownloadIdentity, downloadComplete, matchesTorrent } from "./download-lifecycle";
 import { RejectedRelease } from "@podible/engine/acquisition";
 import { advanceDownloadProgress, type ObservationWait, observeTransfers, retainsPrefill, verifyPrefill } from "@podible/engine/observation";
 
@@ -180,34 +180,39 @@ export async function watchDownloads<P extends WatchedMember,S>(input:Watch<P,S>
   return {ready};
 }
 
+// A receipt can cross a sibling's import, but not a client or layout change.
+export function verifyCompletion(row:TorrentSnapshot, prior:TorrentSnapshot, protectedOnly:boolean, message:string) {
+  if (!matchesTorrent(row,prior.ref,prior.location) || !downloadComplete(row) || !downloadComplete(prior) ||
+      row.registrationDigest !== prior.registrationDigest || row.sizeBytes !== prior.sizeBytes ||
+      (protectedOnly && !row.seedOnly)) throw Error(message);
+}
+
 // The same info hash can be removed and re-added while a worker is waiting.
 // Bind the stop, file selection and restart to the registration we observed.
 export function sealObservedDownload(contentRoot:string, sourceRoot:string, client:TorrentClient,
   seen:TorrentSnapshot, active:()=>void = () => {}, metadata?:Parameters<typeof inspectCanonicalDownload>[0]["metadata"]) {
-  const {ref,location,registrationDigest} = seen;
+  const {ref,registrationDigest} = seen;
+  const changed = "Canonical registration changed during sealing";
   return withRegistrationLock({clientId:ref.clientId,infoHash:ref.nativeId},async () => {
     active();
     const plan = metadata
       ? await inspectCanonicalDownload({contentRoot,sourceRoot,clientId:client.id,metadata,assertActive:active})
       : await readCanonicalDownload(contentRoot,sourceRoot);
+    guard(seen);
     if (!plan) {
       if (metadata) throw Error("Missing canonical reservation");
       return null;
     }
-    if (!plan.ready || plan.clientId !== client.id || client.id !== ref.clientId || plan.infoHash !== ref.nativeId)
-      throw Error("Canonical registration changed during sealing");
-    function guard(row:TorrentSnapshot) {
+    if (!plan.ready || plan.clientId !== client.id || client.id !== ref.clientId || plan.infoHash !== ref.nativeId ||
+        (seen.sizeBytes !== null && seen.sizeBytes !== plan.files.reduce((n,file)=>n+file.size,0)))
+      throw Error(changed);
+    function guard(row:TorrentSnapshot, protectedOnly=false) {
       active();
-      assertDownloadIdentity(row,ref,location);
-      if (!downloadComplete(row) || row.registrationDigest !== registrationDigest || row.sizeBytes !== seen.sizeBytes)
-        throw Error("Canonical registration changed during sealing");
+      verifyCompletion(row,seen,protectedOnly,changed);
     }
     async function verify(protectedOnly:boolean) {
-      const row = await client.inspect(ref,metadata?.files);
-      guard(row);
-      if (protectedOnly && !row.seedOnly) throw Error("Canonical registration changed during sealing");
+      guard(await client.inspect(ref,metadata?.files),protectedOnly);
     }
-    guard(seen);
     if (registrationDigest) await verify(plan.sealed || !!seen.seedOnly);
     if (!plan.sealed) {
       await sealCanonicalDownload(contentRoot,sourceRoot,client,ref,active,{

@@ -84,17 +84,21 @@ export function migrateContributions(db:Database, producers:readonly number[]) {
 export class SourceStore {
   constructor(private db:Database) {}
 
-  add(acquisition:string,release:string,reason:string,phase:string,at:string) {
-    if (!this.db.inTransaction) throw Error("Source requires acquisition transaction");
+  add(owner:string, release:string, reason:string, phase:string, at:string) {
+    if (!this.db.inTransaction) throw Error("Expected source transaction");
     this.db.run(`INSERT INTO lifecycle_release_sources(release_id,acquisition_id,part,reason,phase,created_at,updated_at)
       SELECT ?1,?2,coalesce(max(part)+1,0),?3,?4,?5,?5 FROM lifecycle_release_sources WHERE acquisition_id=?2`,
-      [release,acquisition,reason,phase,at]);
+      [release,owner,reason,phase,at]);
   }
 
   progress(release:string,phase:string,error:string|null,at:string) {
-    if (!this.db.inTransaction || !this.db.run(`UPDATE lifecycle_release_sources SET phase=?,error=?,updated_at=?
-      WHERE release_id=? AND (phase<>'cancelled' OR ?='snatched')`,[phase,error,at,release,phase]).changes)
-      throw Error("Missing or cancelled release");
+    if (!this.db.inTransaction) throw Error("Expected source transaction");
+    const row = this.db.query<{id:string},[string,string|null,string,string,string]>(`
+      UPDATE lifecycle_release_sources SET phase=?,error=?,updated_at=?
+      WHERE release_id=? AND (phase<>'cancelled' OR ?='snatched') RETURNING acquisition_id AS id`)
+      .get(phase,error,at,release,phase);
+    if (!row) throw Error("Missing or cancelled release");
+    return row.id;
   }
 
   authorize(release:string, authority:"request"|"independent") {

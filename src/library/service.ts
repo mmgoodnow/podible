@@ -1,6 +1,5 @@
 import { bookFormats, bookJobs } from "../media/formats";
-import { directedSearch, type AutoAcquireOptions } from "../media/book-search";
-import { dispatchAdmission, planAdmission } from "@podible/engine/demand";
+import { type AutoAcquireOptions } from "../media/book-search";
 import { ownsPart, resumeParts, type PartEvidence } from "@podible/engine/parts";
 import { BooksRepo } from "../repo";
 import type { DownloadStep } from "../media/transfer-manager";
@@ -171,9 +170,9 @@ function resumeSelectedEdition(repo: BooksRepo, release: ReleaseRow) {
     return repo.retryJob(writer.id).id;
   }
   if (writer.status !== "succeeded") throw new Error("Cannot resume the selected edition");
-  const job = repo.createJob({type:bookJobs.acquire,bookId,idempotencyKey:"book:publish:"+edition,
-    payload:{bookId,media:[media],oneShot:true,publicationOnly:{edition,release:release.id}}});
-  return repo.retryJob(job.id).id;
+  const job = repo.admit({kind:"book",bookId,formats:[media],commandId:"book:publish:"+edition,
+    publication:{edition,release:release.id}}).primary!;
+  return repo.retryJob(job.acquisition.jobId).id;
 }
 
 function idempotentResult(repo: BooksRepo, existing: ReleaseRow, runtime: SnatchRuntimeOptions, single:boolean, assigned?:JobRow): SnatchResult {
@@ -491,6 +490,12 @@ export async function planSnatchGroup(
         throw new Error("Retained book registration changed ownership");
       return true;
     };
+    const retainExisting = (existing:ReleaseRow) => {
+      retain(existing.id);
+      for (const evidence of retainedEvidence) retainBookSelectedCopies(repo, existing, evidence);
+      if (repo.assets.listAssetsByBook(existing.book_id).some(asset => asset.source_release_id === existing.id))
+        scheduleBookCopies(repo, existing);
+    };
     // An existing torrent is not a handoff. Its writer must actually be
     // supplying this position, including when it finished before we resumed.
     const join = (existing:ReleaseRow): SnatchResult => {
@@ -516,21 +521,23 @@ export async function planSnatchGroup(
           return {release:existing,jobId:null,idempotent:true,conflict:"other-edition"};
         }
       }
-      retain(existing.id);
-      for (const evidence of retainedEvidence) retainBookSelectedCopies(repo, existing, evidence);
-      if (repo.assets.listAssetsByBook(existing.book_id).some(asset => asset.source_release_id === existing.id))
-        scheduleBookCopies(repo, existing);
+      retainExisting(existing);
       registration.bound(selectionIndex, existing.id);
       return idempotentResult(repo, existing, runtime, !choiceId, assigned);
     };
     const existingByDerived = repo.bookReleases.byInfoHash(derivedHash,request.mediaType);
     if (returningPart && existingByDerived?.id !== returningPart.releaseId)
       throw new Error("Returning book part changed ownership");
-    if (existingByDerived && !held(existingByDerived)) {
-      snatchLog(
-        `[snatch] dedupe reason=derived_hash release=${existingByDerived.id} info_hash=${existingByDerived.info_hash} provider_guid=${JSON.stringify(existingByDerived.provider_guid)}`
-      );
-      return {result:repo.transaction(() => join(existingByDerived))};
+    const priorRelease = existingByDerived ? {id:existingByDerived.id, retained:held(existingByDerived)} : undefined;
+    // An unmanaged historical listing has no transfer or writer to join.
+    // Keep it as evidence of a previous choice, never permission to add.
+    if (existingByDerived && !pinned && !repo.bookTorrents.get(derivedHash) &&
+        (existingByDerived.status === "failed" || existingByDerived.status === "imported") &&
+        !repo.listReleaseDownloadJobs(existingByDerived.id).some(job => job.status === "queued" || job.status === "running")) {
+      checkEditionReplay(existingByDerived);
+      if (choiceId && !runtime.automatic) throw new Error("This release already belongs to a different edition");
+      if (!choiceId) repo.transaction(() => retainExisting(existingByDerived));
+      return {history:{release:existingByDerived,jobId:null,idempotent:true,conflict:choiceId ? "other-edition" : undefined}};
     }
 
     let journaled = !!pinned;
@@ -538,9 +545,10 @@ export async function planSnatchGroup(
       assertWanted();
       repo.releaseHealth.assertEligible(offer.key, derivedHash);
       const existing = repo.bookReleases.byInfoHash(derivedHash,request.mediaType);
-      if (returningPart && existing?.id !== returningPart.releaseId)
+      const retained = existing && held(existing);
+      if (priorRelease && (existing?.id !== priorRelease.id || retained !== priorRelease.retained))
         throw new Error("Returning book part changed ownership");
-      if (existing && !held(existing)) return join(existing);
+      if (existing && !retained) return join(existing);
       // Only a new writer starts a review. A duplicate registration joins
       // its existing writer and must not leave a second publication intent.
       if (initial && selected == null && selectionIndex === 0) stageBookUpgrade(repo, {
@@ -592,7 +600,7 @@ export async function planSnatchGroup(
     return prepareBookDownload(repo, settings, request.bookId, torrentBytes, {
       assertWanted,
       offerKey: offer.key,
-      retainedReleaseId: existingByDerived?.id,
+      priorRelease,
       beforeAdd: binding => {
         registration.pin(selectionIndex, offer, binding, torrentBytes);
         journaled = true;
@@ -655,31 +663,6 @@ export async function planSnatchGroup(
 
 export function admitBookFormats(repo: BooksRepo, bookId:number, media:MediaType[] = [...bookFormats],
   options:AutoAcquireOptions = {}) {
-  return repo.transaction(() => {
-    const requested = media.length ? media : bookFormats;
-    const pending = directedSearch(options) ? [] : repo.bookWriters(bookId,requested).filter(row => !row.specific);
-    const plan = planAdmission(requested,pending);
-    const {primary,all} = dispatchAdmission(plan,{
-      partition: items => items.map(item => [item]),
-      resume: actions => repo.resumeWriters(actions),
-      start: needed => repo.createJob({
-        type: bookJobs.acquire,
-        bookId,
-        payload: {
-          bookId,
-          media: needed,
-          ...(options.oneShot ? { oneShot:true } : {}),
-          forceAgent: options.forceAgent === true,
-          priorFailure: options.priorFailure === true,
-          requireResult: options.requireResult === true,
-          notifyOnFailure: options.notifyOnFailure === true,
-          failureContext: options.failureContext ?? null,
-          rejectedUrls: options.rejectedUrls ?? [],
-          rejectedGuids: options.rejectedGuids ?? [],
-          rejectedInfoHashes: options.rejectedInfoHashes ?? []
-        }
-      }).id,
-    });
-    return {jobId:primary!.acquisition, jobIds:all.map(row => row.acquisition)};
-  });
+  const {primary,all} = repo.admit({kind:"book",bookId,formats:media,options});
+  return {jobId:primary!.acquisition.jobId,jobIds:all.map(row=>row.acquisition.jobId)};
 }

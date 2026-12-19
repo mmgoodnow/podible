@@ -13,10 +13,10 @@ import { z } from "zod";
 import { refreshFeedOffer, refreshFeedOffers } from "../media/feed-offers";
 import { releaseOfferSchema, type ReleaseOffer } from "../media/release-offer";
 import type { ReleaseSearch } from "../media/offers";
-import { discoverReleases } from "./provider-step";
 import { rememberSelectedCopies } from "../media/selected-copies";
+import { nextProviderDelay } from "../media/indexer-errors";
 import { rankings } from "../media/ranking";
-import { probeReplacement, selectionCheckpoint, sourceMember, sourcePolicy } from "./selection";
+import { reviewedChoices, searchRanked, selectionCheckpoint, sourceMember, sourcePolicy } from "./selection";
 
 type Alternative<T> = { offer:ReleaseOffer; review:T };
 
@@ -31,6 +31,7 @@ type Picked<T> = {
 export type Attempt = {source:TvSource | null; skipFileIndexes:number[]; attempt:number; prefix:string};
 type ReviewRules = {allowDecisions:boolean; limited:boolean; repair:number|null; discovered?(offers:ReleaseOffer[]):void};
 type Search<T> = {
+  titleWide?:boolean;
   search(wave:number):Promise<ReleaseSearch>;
   review(offers:ReleaseOffer[], options:ReviewRules):Promise<Picked<T>>;
   starting?(source:SearchInput<ReleaseOffer>["kind"]):void;
@@ -66,49 +67,46 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
   const checkpoint = selectionCheckpoint(history, [scope, acquisitionId, rules]);
   const owner = scope.media + ":" + acquisitionId;
   const entry = z.strictObject({offer:releaseOfferSchema,review:schema});
-  const plans = rankings(entry,z.null(), ({offer}) => [sourceMember(offer)]);
+  const plans = rankings(entry,releaseOfferSchema.array().max(50).nullable(), ({offer}) => [sourceMember(offer)]);
   function readRanking(key: string, id: string, position?: number) {
     const saved = plans.read(repo.rankings,id,owner,{member:{key},position,baseline:position === undefined ? undefined : checkpoint.baseline});
-    return { ...saved.current, alternatives: saved.remaining, rankingId:id };
+    return { ...saved.current, alternatives: saved.remaining, unreviewed:saved.context, rankingId:id };
   }
-  function save(position:number, offer:ReleaseOffer, review:T, copies:ReleaseOffer[] | "defer", alternatives:Alternative<T>[] = []) {
+  function save(position:number, offer:ReleaseOffer, review:T, copies:ReleaseOffer[] | "defer", alternatives:Alternative<T>[] = [], unreviewed:ReleaseOffer[] = []) {
     const attempts = plans.rank([{offer,review},...alternatives],position);
     if (copies !== "defer") rememberSelectedCopies(repo, scope, acquisitionId, offer, copies);
-    return plans.save(repo.rankings,{acquisitionId:owner,baseline:checkpoint.baseline,first:position,position,attempts,context:null});
+    return plans.save(repo.rankings,{acquisitionId:owner,baseline:checkpoint.baseline,first:position,position,attempts,context:unreviewed.length ? unreviewed : null});
   }
   const fixed = input.kind === "fixed";
   const {reason,eligible,review:reviewSources} = sourcePolicy(repo,history,active,fixed ? undefined : maximumBytes);
-  function search<U>(query:Search<U>, position:number,
-    source:{kind:"search"}|{kind:"fixed"|"feed"|"feed-only";offers:ReleaseOffer[]},
-    distinct?:(member:Member)=>boolean) {
-    active();
-    query.starting?.(source.kind);
-    const limited = source.kind !== "search";
-    return discoverReleases(ctx,{
-      probe:!!distinct,waiting:distinct ? undefined : query.waiting,
-      search:async (wave):Promise<ReleaseSearch & {limited?:boolean}> =>
-        limited ? {offers:source.offers,warnings:[],limited} : query.search(wave),
-      async review(batch,complete) {
-        const repair = spec.repair?.() ?? null;
-        return reviewSources(refreshFeedOffers(repo,scope.media,batch.offers),{
-          position,distinct,complete:complete && input.kind === "search" && repair === null,
-        },async (pool,allowDecisions) => {
-          if (distinct && !pool.offers.length) return {selections:[],pick:undefined};
-          const picked = await query.review(pool.offers,{
-            discovered:limited ? undefined : pool.discovered,limited,repair,allowDecisions,
-          });
-          const pick = pool.resolve(picked,fixed ? input.offer : undefined);
-          const {offer,review,alternatives} = pick;
-          if (offer && history.excludes(offer.key,offer.infoHash)) throw new Error("Selection repeated a retained failed release");
-          return {pick,selections:offer ? [{offer,review},...alternatives] : [],deferred:picked.deferred,
-            invalidated:!distinct && !offer && repair === null && spec.repair?.() != null};
+  const sources = () => searchSources(input,history,eligible);
+  function reviewBatch<U>(query:Search<U>, position:number, distinct?:(member:Member)=>boolean) {
+    return (offers:ReleaseOffer[],complete:boolean,limited:boolean) => {
+      const repair = spec.repair?.() ?? null;
+      return reviewSources(refreshFeedOffers(repo,scope.media,offers),{
+        position,distinct,complete:complete && input.kind === "search" && repair === null,
+      },async (pool,allowDecisions) => {
+        if (distinct && !pool.offers.length) return {selections:[],pick:undefined};
+        const picked = await query.review(pool.offers,{
+          discovered:limited ? undefined : pool.discovered,limited,repair,allowDecisions,
         });
-      },
-    });
+        const pick = pool.resolve(picked,fixed ? input.offer : undefined);
+        const {offer,review,alternatives} = pick;
+        if (offer && history.excludes(offer.key,offer.infoHash)) throw Error("Selection repeated a retained failed release");
+        return {pick,selections:offer ? [{offer,review},...alternatives] : [],deferred:picked.deferred,
+          invalidated:!distinct && !offer && repair === null && spec.repair?.() != null};
+      });
+    };
   }
+  function search<U>(query:Search<U>, position:number, distinct?:(member:Member)=>boolean,
+    plan?:ReturnType<typeof sources>) {
+    active();
+    return searchRanked(ctx,{sources:plan, probe:!!distinct, ...query, review:reviewBatch(query,position,distinct)});
+  }
+
   async function choose(position:number, cursor:Alternatives<P>["cursor"]) {
-    const sources = searchSources(input,history,eligible);
-    const saved = savedChoice<ReleaseOffer,Alternative<T>>(input,sources,cursor,position,readRanking,reason);
+    const plan = sources();
+    const saved = savedChoice<ReleaseOffer,Alternative<T>>(input,plan,cursor,position,readRanking,reason);
     if (saved) {
       const {selected:{offer,review},failure,existing,remaining} = saved;
       if (failure === "excluded") return "retry" as const;
@@ -117,61 +115,56 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
         {checkpoint,position,pin:() => save(position,offer,review,[],remaining)};
       return {offer:refreshFeedOffer(repo,scope.media,offer),review,restored:true,approval};
     }
-    const options = spec.query(position,false);
-    for (const [index,source] of sources.entries()) {
-      const {pick} = await search(options,position,source);
-      if (!pick) throw new Error("Missing source review");
-      const {offer,review,matchingOffers:copies,alternatives} = pick;
-      const pin = () => {
-        active();
-        const id = !offer ? undefined : promotion
-          ? save(position,offer,promotion.defer(review,copies),"defer")
-          : save(position,offer,review,copies,alternatives);
-        run.repo.decision(acquisitionId,{...spec.decision(pick,id),attempt:position});
-        return id;
-      };
-      if (!offer) repo.transaction(pin);
-      if (offer || index === sources.length-1) return {offer,review,approval:{checkpoint,position,pin},restored:false};
-    }
-    throw new Error("Missing search scope");
+    const query = spec.query(position,false);
+    const {pick} = await search(query,position,undefined,plan);
+    if (!pick) throw Error("Missing source review");
+    const {offer,review,matchingOffers:copies,alternatives} = pick;
+    const pin = () => {
+      active();
+      const id = !offer ? undefined : promotion
+        ? save(position,offer,promotion.defer(review,copies),"defer")
+        : save(position,offer,review,copies,alternatives,query.titleWide && input.kind === "search" ? pick.unreviewed : []);
+      run.repo.decision(acquisitionId,{...spec.decision(pick,id),attempt:position});
+      return id;
+    };
+    if (!offer) repo.transaction(pin);
+    return {offer,review,approval:{checkpoint,position,pin},restored:false};
   }
-  // A stalled choice still owns its download. Do not advance the cursor,
-  // consume a position or quiesce the client just to find out what else exists.
-  async function canReplace(plan:P, hash:string) {
-    const position = spec.position(plan);
-    const cursor = checkpoint.cursor();
-    if (cursor.kind !== "resume" || cursor.position !== position) return false;
-    const current = readRanking(cursor.choice.key,cursor.choice.rankingId,position);
-    return probeReplacement<Alternative<T>,Episode>({
-      allowed:input.kind !== "fixed" && input.kind !== "feed-only",
-      position,end:discovery.end,current:[{...sourceMember(current.offer),hash}],
-      remaining:current.alternatives,members:row => [sourceMember(row.offer)],
-      eligible:row => eligible(row.offer) && !spec.reject?.(row.review),
-      search:async distinct => {
-        const {selections:choices,retryInMs} = await search(spec.query(position,true),position,{kind:"search"},distinct);
-        return {choices,retryInMs};
-      },
-      coverage:packs && packs.count > 1 ? {
-        missing:packs.missing(),
-        async covers({offer},item) {
-          const result = await packs.single(item).review([offer],{allowDecisions:false,limited:false,repair:null});
-          active();
-          return result.offer?.key === offer.key;
-        },
-        separately:!packs.splittable ? undefined : async (item,distinct) => {
-          const {selections:choices,retryInMs} = await search(packs.single(item),position,{kind:"search"},distinct);
-          return choices.some(row => eligible(row.offer)) || (retryInMs ? {retryInMs} : false);
-        },
-      } : undefined,
-      retain(backups) {
+
+  const ranked = reviewedChoices<Alternative<T>,Episode>(({key,rankingId,position}) => {
+    const current = readRanking(key,rankingId,position);
+    const saved = current.unreviewed;
+    const reviewSaved = saved?.length ? async (distinct:(member:Member)=>boolean) => {
+      const review = reviewBatch(spec.query(position,true),position,distinct);
+      const result = await review(saved,false,true);
+      return {choices:result.selections,retryInMs:nextProviderDelay(result.deferred ?? []) ?? undefined};
+    } : undefined;
+    return {current,remaining:current.alternatives,reviewSaved,retain(backups) {
+      active();
+      const rankingId = save(position,current.offer,current.review,"defer",backups);
+      return checkpoint.receipt({position,key,rankingId},undefined);
+    }};
+  },{
+    history,resume:checkpoint.cursor,offset:0,fixed:fixed || input.kind === "feed-only",end:() => discovery.end,
+    members:row => [sourceMember(row.offer)],
+    eligible:row => eligible(row.offer) && !spec.reject?.(row.review),
+    async search(distinct,first) {
+      const {selections:choices,retryInMs} = await search(spec.query(first-1,true),first-1,distinct);
+      return {choices,retryInMs};
+    },
+    coverage:position => packs && packs.count > 1 ? {
+      missing:packs.missing(),
+      async covers({offer},item) {
+        const result = await packs.single(item).review([offer],{allowDecisions:false,limited:false,repair:null});
         active();
-        repo.transaction(() => {
-          const rankingId = save(position,current.offer,current.review,"defer",backups);
-          checkpoint.save({position,key:current.offer.key,rankingId});
-        });
+        return result.offer?.key === offer.key;
       },
-    });
-  }
+      separately:!packs.splittable ? undefined : async (item,distinct) => {
+        const {selections:choices,retryInMs} = await search(packs.single(item),position,distinct);
+        return choices.some(row => eligible(row.offer)) || (retryInMs ? {retryInMs} : false);
+      },
+    } : undefined,
+  });
 
   async function finish(reason?:string) {
     if (promotion) return promotion.stop(promotion.exhausted);
@@ -186,13 +179,22 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
     return "done" as const;
   }
 
+  let pending: {position:number; result:Awaited<ReturnType<typeof choose>>} | undefined;
+  async function prepare(plan:P,cursor:Alternatives<P>["cursor"]) {
+    if (packs?.source(plan) || (promotion && !promotion.valid())) return;
+    const position = spec.position(plan);
+    pending = {position,result:await choose(position,cursor)};
+  }
+
   async function select(plan:P, alternatives:Alternatives<P>) {
     if (promotion && !promotion.valid()) return promotion.stop(promotion.stale);
     const source = packs?.source(plan);
     if (packs && source) return history.excludes(source.offerKey,source.ref.nativeId) ? "retry" as const :
       {release:packs.retained(plan,source),approval:{retained:true} as const,parts:[{key:source.offerKey,infoHash:source.ref.nativeId}]};
     const position = spec.position(plan);
-    const choice = await choose(position,alternatives.cursor);
+    if (pending?.position !== position) throw Error("Missing prepared ranking");
+    const choice = pending.result;
+    pending = undefined;
     if (choice === "retry") return choice;
     if (choice instanceof RejectedRelease) {
       if (choice.reason === "blocked" && spec.repair)
@@ -222,7 +224,8 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
     }
     return finish(review.reason);
   }
-  return {select,canReplace,discovery:{...discovery,resume:checkpoint.cursor},readRanking,exhausted:() => finish()};
+  return {select,canReplace:(plan:P,hash:string) => ranked.canReplace(spec.position(plan),[{hash}]),
+    discovery:{...discovery,prepare,resume:ranked.discovery.resume},readRanking,exhausted:() => finish()};
 }
 
 const movieReview = z.object({facts:videoFactsSchema,reason:z.string()});
@@ -239,6 +242,7 @@ export function movieSelection(run:MovieRun) {
       manual.feedOffers ? {kind:"feed",offers:manual.feedOffers} : {kind:"search"},
     repair:() => run.replacingNukedCurrent() ? initial.currentVersionId ?? target.active_version_id : null,
     query:(attempt,replacing) => ({
+      titleWide:true,
       search:() => services.search(movie),
       starting(source) {
         emit(`${attempt}:${replacing ? "backup" : "search"}`,source === "feed" ? "selecting" : "searching",
@@ -415,6 +419,9 @@ export function tvSelection(run:TvRun) {
       exhausted:"No complete non-regressing TV season pack found in this feed batch",
     } : undefined,
     query:(attempt,replacing) => ({
+      // Only the shared title wave is reusable inventory. Episode queries
+      // carry their reviewed groups, not raw hits from a prior missing set.
+      titleWide:!!intake.searchGroup && !replacing && attempt === 0,
       starting:() => run.emit(attempt+":searching","searching","Searching releases for "+entry.title),
       search:wave => sharedSearch(wave ? attempt+":retry:"+(wave-1) : attempt+":initial",
         replacing || attempt > 0,packProbes[attempt] ? [packProbes[attempt]] : episodes),

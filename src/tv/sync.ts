@@ -5,7 +5,6 @@ import { seerrDemand, seerrInstance } from "../media/seerr";
 import { ensurePresentIntent } from "../media/retention-service";
 import { assertWorkerActive, workerLog, type WorkerContext } from "../worker/context";
 import { providerStep } from "../worker/provider-step";
-import { queueTvSeasons } from "./acquisition-input";
 import { enrichAnimeEntry, type AnimeCatalogProjection } from "./anime";
 import { SonarrCatalog, MissingSonarrSeries } from "./sonarr";
 import { approvedSeerrTv, selectedSeerrTvSeasons, SeerrTvClient, TvUpstreamError, type SeerrTvRequest, type SeerrTvSource, type SeerrTvSeason } from "./upstream";
@@ -277,7 +276,7 @@ export async function syncTvRequests(ctx: WorkerContext, job: JobRow,
         if (!ctx.repo.retention.get(key)) ensurePresentIntent(ctx.repo, key, "Approved Seerr TV request");
         if (ctx.repo.retention.get(key)?.desiredPresence === "evicted") continue;
         if (ctx.repo.tv.missingEpisodes(native.requestId).some((episode) => !previouslyAired.has(episode.id) && episode.airDate && Date.parse(episode.airDate) <= Date.now()))
-          queueTvSeasons(ctx.repo, native.requestId);
+          ctx.repo.admit({kind:"tv",requestId:native.requestId,reason:"initial",seasons:true});
       }
       if (covered.size !== wantedKeys.size) throw new Error("Anime projection lost requested episode identities");
       active(); ctx.repo.setJsonState(tvSeerrMappingKey(instance), tvSeerrMappingIssues(ctx.repo, instance).filter(issue => issue.requestId !== request.id));

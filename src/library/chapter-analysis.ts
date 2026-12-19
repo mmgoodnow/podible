@@ -1,3 +1,4 @@
+import { assertActive, log, type LogSink, type Repository, type Settings } from "../runtime/capabilities";
 import { checkChunk, chunkDigest, type EpubChapterEntry, type EpubTextKind, type EpubWord, type StoredTranscriptPayload,
   type StoredTranscriptUtterance, type TranscriptChunkPlan, type TranscriptSegment, type TranscriptWord,
   type PersistedTranscriptChunk, type TranscribedChunk } from "./chapter-evidence";
@@ -21,10 +22,9 @@ import { configDir, ensureConfigDirSync } from "../config";
 import type { AppSettings, AssetFileRow, AssetRow, BookRow, JobRow, ManifestationRow } from "../app-types";
 import { readFfprobeChapters } from "../media/probe-cache";
 import type { BooksRepo } from "../repo";
-import type { WorkerContext } from "../worker/context";
 import { slugify } from "../utils/strings";
 import { runAgenticChapterCurationDetailed } from "./chapter-curation";
-import { assertChapterActive, rethrowChapterExecutionError, type ChapterExecutionContext } from "./chapter-execution";
+import { rethrowChapterExecutionError, type ChapterExecutionContext } from "./chapter-execution";
 import type { ChapterCurationTiming } from "./chapter-curation";
 
 const CHAPTER_ANALYSIS_SOURCE = "whisper_transcript";
@@ -214,7 +214,7 @@ type GlossaryTermStats = {
   chapterHits: Set<number>;
 };
 
-type ChapterAnalysisContext = ChapterExecutionContext & Pick<WorkerContext, "repo" | "getSettings" | "onLog" | "modelProvider"> & {
+type ChapterAnalysisContext = ChapterExecutionContext & Repository & Settings & LogSink & {
   chapterStage?: { fingerprint: string; ebookAssetId: number | null; transcript: string | null; ready: (path: string) => void };
 };
 
@@ -235,14 +235,6 @@ type ExtractChunkArgs = {
 };
 
 let ordinaryWordsCache: Set<string> | null | undefined;
-
-function log(ctx: ChapterAnalysisContext, message: string): void {
-  if (ctx.onLog) {
-    ctx.onLog(message);
-    return;
-  }
-  console.log(message);
-}
 
 function createAsyncLimiter(limit: number) {
   let active = 0;
@@ -1302,7 +1294,7 @@ async function transcribeAssetWithDeps(
     );
     const persistedChunks = await Promise.all(
       plans.map(async (plan) => {
-        assertChapterActive(ctx);
+        assertActive(ctx);
         const cached = await loadCachedTranscriptChunk(chunkCacheDir, plan);
         if (cached) {
           log(
@@ -1315,7 +1307,7 @@ async function transcribeAssetWithDeps(
         let clipPath: string | null = null;
         try {
           clipPath = await limitExtract(async () => {
-            assertChapterActive(ctx);
+            assertActive(ctx);
             log(
               ctx,
               `[chapter-analysis] job=${job.id} asset=${asset.id} chunk=${plan.index + 1}/${plans.length} stage=extract start_ms=${plan.startMs} duration_ms=${plan.durationMs}`
@@ -1330,16 +1322,16 @@ async function transcribeAssetWithDeps(
             });
           });
           const transcribed = await limitTranscribe(async () => {
-            assertChapterActive(ctx);
+            assertActive(ctx);
             log(
               ctx,
               `[chapter-analysis] job=${job.id} asset=${asset.id} chunk=${plan.index + 1}/${plans.length} stage=transcribe clip=${JSON.stringify(clipPath)}`
             );
             return deps.transcribeChunk(settings, clipPath!, prompt, book, manifestation);
           });
-          assertChapterActive(ctx);
+          assertActive(ctx);
           const persisted = await persistTranscriptChunk(chunkCacheDir, plan, transcribed);
-          assertChapterActive(ctx);
+          assertActive(ctx);
           log(
             ctx,
             `[chapter-analysis] job=${job.id} asset=${asset.id} chunk=${plan.index + 1}/${plans.length} stage=done words=${transcribed.words.length} segments=${transcribed.segments.length}`
@@ -1619,7 +1611,7 @@ async function tryAgenticCuration(
 
   let epubEntries: EpubChapterEntry[];
   try {
-    assertChapterActive(ctx);
+    assertActive(ctx);
     epubEntries = await loadEntries(ebookFile.path);
   } catch (error) {
     rethrowChapterExecutionError(ctx, error);
@@ -1709,7 +1701,7 @@ export async function processChapterAnalysisJob(
     ...deps,
   };
   const jobStartedAt = performance.now();
-  assertChapterActive(ctx);
+  assertActive(ctx);
   if (!job.payload_json) return "done";
   const inputs = chapterInputs(ctx.repo, job);
   if (!inputs) return "done";
@@ -1727,7 +1719,7 @@ export async function processChapterAnalysisJob(
   }
 
   // Compute the combined manifestation fingerprint.
-  assertChapterActive(ctx);
+  assertActive(ctx);
   const combinedFingerprint = await computeManifestationFingerprint(audioContainers);
   const row = ctx.repo.chapters.transcript(manifestationId);
   const existingCachedPayload = row?.status === "succeeded" && row.fingerprint === combinedFingerprint && row.transcript_path
@@ -1738,7 +1730,7 @@ export async function processChapterAnalysisJob(
     throw new Error("Chapter inputs changed or the completed transcript is missing");
   if (await computeManifestationFingerprint(audioContainers) !== combinedFingerprint)
     throw new Error("Chapter audio changed during analysis; request a new analysis job");
-  assertChapterActive(ctx);
+  assertActive(ctx);
   const allCached = Boolean(existingCachedPayload);
 
   const settings = ctx.getSettings();
@@ -1771,7 +1763,7 @@ export async function processChapterAnalysisJob(
   let transcriptSource: "new" | "cached" = allCached ? "cached" : "new";
 
   try {
-    assertChapterActive(ctx);
+    assertActive(ctx);
     if (allCached && existingCachedPayload) {
       // Reuse existing manifestation transcript — count words for logging.
       totalWordCount = transcriptWordsFromStoredPayload(existingCachedPayload).length;
@@ -1814,11 +1806,11 @@ export async function processChapterAnalysisJob(
       // Combine per-asset payloads with time offsets into one manifestation transcript.
       const combinedPayload = combineStoredTranscriptPayloads(perAssetPayloads);
       const transcriptJson = JSON.stringify(combinedPayload);
-      assertChapterActive(ctx);
+      assertActive(ctx);
       const newTranscriptPath = await persistTranscriptArtifact(manifestationId, combinedFingerprint, transcriptJson);
       if (await computeManifestationFingerprint(audioContainers) !== combinedFingerprint)
         throw new Error("Audio changed before transcript publication");
-      assertChapterActive(ctx);
+      assertActive(ctx);
       ctx.repo.chapters.saveTranscript({
         manifestationId,
         status: "succeeded",
@@ -1850,7 +1842,7 @@ export async function processChapterAnalysisJob(
       transcriptPath
     );
 
-    assertChapterActive(ctx);
+    assertActive(ctx);
     ctx.repo.chapters.saveAnalysis({
       manifestationId,
       status: "succeeded",
@@ -1869,7 +1861,7 @@ export async function processChapterAnalysisJob(
       totalBoundaryCount: curationResult?.totalBoundaryCount ?? 0,
       error: null,
     });
-    assertChapterActive(ctx);
+    assertActive(ctx);
     const totalJobMs = Math.round((performance.now() - jobStartedAt) * 100) / 100;
     log(
       ctx,

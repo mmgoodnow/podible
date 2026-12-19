@@ -17,6 +17,21 @@ import consolidation
 
 
 class AcceptanceTest(unittest.TestCase):
+    def test_only_applicable_journeys_count_and_absence_never_passes(self):
+        blank = consolidation.coverage_rows({})
+        self.assertEqual(consolidation.applicable(blank), ["missing"] * 21)
+        self.assertEqual(sum(len(row["reasons"]) for row in blank), 3)
+        cleanup = next(row for row in blank if row["label"] == "Recover disk cleanup")
+        self.assertEqual(cleanup["states"], dict.fromkeys(consolidation.FAMILIES, "missing"))
+        for row in blank:
+            for family, reason in row["reasons"].items():
+                self.assertTrue(reason)
+                self.assertEqual(row["states"][family], "inapplicable")
+        key = consolidation.COVERAGE + "#movie: " + blank[0]["scenario"]
+        rows = consolidation.coverage_rows({key:"failed"})
+        self.assertEqual(rows[0]["states"]["movie"], "failed")
+        self.assertEqual(consolidation.applicable(rows).count("missing"), 20)
+
     def test_journey_evidence_is_specific_to_each_family_and_scenario(self):
         scenario = next(iter(consolidation.SCENARIOS.values()))
         rows = consolidation.journey_rows({
@@ -109,6 +124,58 @@ class SourceSelectionTest(unittest.TestCase):
 
 
 class ArchitectureTest(unittest.TestCase):
+    def test_pre_consolidation_execution(self):
+        # Do not import workspace packages via node_modules/@podible: they
+        # can change or disappear independently of the archived controllers.
+        root = acceptance.ROOT
+        rev = "fd606443"
+        if subprocess.run(["git","cat-file","-e",rev], cwd=root, capture_output=True).returncode:
+            self.skipTest("requires fd606443 history")
+        with TemporaryDirectory() as tmp:
+            archived = Path(tmp).resolve()
+            archive = subprocess.check_output(["git","archive",rev], cwd=root)
+            subprocess.run(["tar","-xf","-"], input=archive, cwd=archived, check=True)
+            modules = archived / "node_modules"
+            modules.mkdir()
+            for dep in (root / "node_modules").iterdir():
+                if dep.name != "@podible":
+                    (modules / dep.name).symlink_to(dep)
+            (modules / "@podible").symlink_to(archived / "packages")
+            for name in ("journeys.test.ts", "trace-preload.ts", "execution.ts", "upgrade.ts"):
+                shutil.copyfile(consolidation.ARCH / name, archived / "test/architecture" / name)
+            rows, journeys = consolidation.execution(archived)
+            self.assertTrue(all(state == "passed" for row in journeys for state in row["states"].values()))
+            checks = {row["id"]:row for row in rows}
+            self.assertTrue(all(checks[f"EX0{i}"]["pass"] for i in range(1,5)))
+            for key in ("CT02", "CT03"):
+                self.assertIs(checks[key]["pass"], False)
+                self.assertIn("synthetic album", checks[key]["detail"])
+                self.assertNotIn("not executed", checks[key]["detail"])
+            self.assertIs(checks["CT01"]["pass"], True, checks["CT01"]["detail"])
+            self.assertIs(checks["CT04"]["pass"], False)
+            self.assertIs(checks["CT05"]["pass"], False)
+
+            worker = archived / "src/worker/acquisition-operation.ts"
+            worker.rename(worker.with_name("original-acquisition.ts"))
+            shutil.copyfile(consolidation.HERE / "alternate-runner.ts", worker)
+            with TemporaryDirectory() as out:
+                traced, traces = consolidation.trace_journeys(archived, out)
+                self.assertEqual(len(traces), 8)
+                self.assertTrue(all(state == "passed" for row in traced[:2] for state in row["states"].values()))
+                mutant = consolidation.execution_rows({}, journeys, traced, traces)
+                dispatch = next(row for row in mutant if row["id"] == "CT01")
+                self.assertIs(dispatch["pass"], False)
+                self.assertIn("generators (synthetic album):", dispatch["detail"])
+
+    def test_unknown_execution_does_not_count_as_failure(self):
+        checks = consolidation.execution_rows({}, [], [], {})
+        self.assertTrue(all(row["pass"] is None for row in checks))
+        with TemporaryDirectory() as tmp, patch.object(acceptance, "STORE", Path(tmp)):
+            audit = dict(tree="exact", rows=checks)
+            (Path(tmp) / "exact.architecture.json").write_text(json.dumps(audit))
+            report = server.matrix({"data":[{"commit":["sha","date","title","exact"]}]})
+            self.assertEqual(report["audits"]["exact"], audit)
+
     def test_independent_of_behavior_and_never_inherited(self):
         with TemporaryDirectory() as tmp, patch.object(acceptance, "STORE", Path(tmp)):
             audit = dict(tree="first",rows=[{"pass":False}])

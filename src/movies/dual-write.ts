@@ -9,7 +9,6 @@ import {
   type SeerrSource,
   type SeerrRequest,
 } from "./seerr";
-import { queueMovieAcquisition } from "./service";
 import { seerrDemand } from "../media/seerr";
 
 export const dualWritePayloadSchema = z
@@ -65,7 +64,7 @@ export async function syncSeerrRequests(
       const {user,policy} = seerrDemand(ctx.repo.identity,instance,request,qualityPolicy);
       const native = ctx.repo.movies.request(user.id, movie, policy,{instance,externalRequestId:request.id});
       ctx.repo.movieSeerr.attach(instance, request, native.requestId);
-      queueMovieAcquisition(ctx.repo, native.targetId, "initial");
+      ctx.repo.admit({kind:"movie",targetId:native.targetId,requestId:native.requestId,reason:"initial"});
     });
   };
   if (input.backfillRequestIds) {

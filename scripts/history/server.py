@@ -159,7 +159,7 @@ def matrix(architecture):
         try:
             audit = json.loads((acceptance.STORE / (tree + ".architecture.json")).read_text())
             if (audit["tree"] == tree and audit["rows"] and
-                    all(type(row["pass"]) is bool for row in audit["rows"])):
+                    all(row["pass"] is None or type(row["pass"]) is bool for row in audit["rows"])):
                 audits[tree] = audit
         except FileNotFoundError:
             pass

@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { Claim } from "../db/operations";
 import { chapterInputs, computeManifestationFingerprint, processChapterAnalysisJob } from "../library/chapter-analysis";
-import type { WorkerContext } from "./context";
+import type { LogSink, Repository, Settings } from "../runtime/capabilities";
 import { runJobOperation } from "./job-operation";
 
 const cursor = z.object({
@@ -9,7 +9,7 @@ const cursor = z.object({
   transcript: z.string().nullable(), decisions: z.record(z.string(), z.json()),
 }).strict();
 
-export async function advanceChapters(ctx: Pick<WorkerContext, "repo" | "getSettings" | "onLog" | "modelProvider">,
+export async function advanceChapters(ctx: Repository & Settings & LogSink,
   claim: Claim, deps?: Parameters<typeof processChapterAnalysisJob>[2]) {
   if (claim.kind !== "chapter_analysis")
     throw new Error("Invalid chapter operation");
@@ -26,7 +26,7 @@ export async function advanceChapters(ctx: Pick<WorkerContext, "repo" | "getSett
         (claim.stage === "curate") !== Boolean(state.transcript)) throw new Error("Chapter inputs changed");
     let ready = false;
     await processChapterAnalysisJob({
-      repo, getSettings: ctx.getSettings, onLog: ctx.onLog, modelProvider: ctx.modelProvider,
+      repo, getSettings: ctx.getSettings, onLog: ctx.onLog,
       assertOperationActive: active,
       chapterStage: { fingerprint, ebookAssetId: text?.asset.id ?? null, transcript: state.transcript, ready(path) {
         state.transcript = path;

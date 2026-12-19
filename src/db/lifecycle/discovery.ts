@@ -1,11 +1,11 @@
-import { sourceOrigin, SourceStore } from "@podible/lifecycle/contributions";
+import { sourceOrigin } from "@podible/lifecycle/contributions";
 import { AttemptStore, reservationManifest } from "@podible/lifecycle/store";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { bookFormats, bookJobs, type BookFormat } from "../../media/formats";
 import { bookSearchOptions, bookTransferIntent, directedSearch } from "../../media/book-search";
 import { bookDownloads } from "./book-attempts";
-import { linkJob, reservedJobs, pendingRegistration } from "./job-links";
+import { reservedJobs, pendingRegistration } from "./job-links";
 import type { AcquisitionParts } from "./parts";
 import type { JobRow } from "../../app-types";
 
@@ -23,7 +23,7 @@ function specificAttachment(input: z.infer<typeof attachment>) {
   return input.audioEditionRequestId !== undefined || input.repairReviewJobId !== undefined;
 }
 
-function scope(payload: string|null) {
+export function bookScope(payload: string|null) {
   const input = request.parse(JSON.parse(payload ?? "{}"));
   return {
     media: input.media?.length ? [...new Set(input.media)] : bookFormats,
@@ -36,20 +36,13 @@ function scope(payload: string|null) {
 }
 
 export function reservation(job: Pick<Search, "id" | "book_id" | "payload_json">) {
-  const { media, specific, independent } = scope(job.payload_json);
+  const { media, specific, independent } = bookScope(job.payload_json);
   return {
     id: "discovery:" + job.id,
     reason: specific ? "specific-discovery" : "discovery",
     authority: independent ? "independent" as const : "request" as const,
     itemIds: media.map(format => format + ":" + job.book_id),
   };
-}
-
-// Discovery owns the format; each source has its own transfer attempt.
-export function linkDiscovery(db: Database, job: Search) {
-  const attempt = reservation(job);
-  new AttemptStore(db).start({ ...attempt, createdAt:job.created_at });
-  linkJob(db,job.id,attempt.id);
 }
 
 export function assertDiscovery(db: Database, job: Search, settling = false) {
@@ -117,8 +110,7 @@ function cancelSources(db:Database, writer:number, at:string) {
     const source = sourceOrigin(db,id);
     if (!row.registration_id || source.authority === "unknown")
       throw new Error("Missing book transfer authorization");
-    new SourceStore(db).progress(id,"cancelled",null,at);
-    if (source.acquisition_id === id) attempts.finish(id,at,"cancelled");
+    attempts.sourceProgress(id,"cancelled",null,at);
   }
 }
 
@@ -153,8 +145,8 @@ export function syncDiscovery(db: Database, runId: string, kind: string,
 
 export function retryReservation(db: Database, job: JobRow, choices:AcquisitionParts, at: string) {
   const jobId = job.id;
-  const attempt = db.query<{id:string;reason:string;phase:string|null;status:string;state_json:string|null;stage:string;specific:number;items:string},[number]>(`
-    SELECT a.id,a.reason,a.phase,a.status,o.state_json,o.stage,${specific} AS specific,
+  const attempt = db.query<{id:string;reason:string;status:string;state_json:string|null;stage:string;specific:number;items:string},[number]>(`
+    SELECT a.id,a.reason,a.status,o.state_json,o.stage,${specific} AS specific,
       ${reservationManifest} AS items
     FROM jobs j
     JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
@@ -172,7 +164,7 @@ export function retryReservation(db: Database, job: JobRow, choices:AcquisitionP
       (row.attempt === attempt.id || (!attempt.specific && !row.specific))))
     throw new Error("Another job already owns this item");
   if (!search) {
-    if (job.release_id && attempt.id === "book:"+job.release_id && attempt.phase === "failed" && attempt.status === "finished") store.reopen(attempt.id,at);
+    if (job.release_id && attempt.id === "book:"+job.release_id && attempt.status === "finished") store.retrySource(attempt.id,at);
     return;
   }
   if (attempt.status !== "open") store.reopen(attempt.id,at);
@@ -184,13 +176,7 @@ export function retryReservation(db: Database, job: JobRow, choices:AcquisitionP
       if (!row || choices.source(job,part.release)?.part !== part.part ||
           (row.release_status === "cancelled" && job.status !== "cancelled"))
         throw new Error("Book inspection source changed");
-      const id = "book:"+part.release;
-      if (row.release_status === "cancelled") new SourceStore(db).progress(id,"snatched",null,at);
-      if (sourceOrigin(db,id).acquisition_id !== id) continue;
-      if (row.release_status === "cancelled") store.reopen(id,at);
-      if (row.release_status === "failed" && db.query(
-        "SELECT 1 FROM lifecycle_acquisitions WHERE id=? AND status='finished' AND phase='failed'").get(id))
-        store.reopen(id,at);
+      store.retrySource("book:"+part.release,at);
     }
   }
 }

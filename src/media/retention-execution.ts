@@ -1,16 +1,18 @@
+import type { Maintenance, Repository, Settings } from "../runtime/capabilities";
+import { verifiedUsage } from "@podible/engine/retention";
 import path from "node:path";
+import type { BooksRepo } from "../repo";
 import type { JobRow } from "../app-types";
-import type { WorkerContext } from "../worker/context";
 import { movieProjection, reconcileMovieView } from "../movies/publication";
 import { RetentionService } from "./retention-service";
 import { executeFileEviction, videoMount, type EvictionPolicy } from "./eviction";
 import { retentionAdapters, retentionConfiguration, type RetentionAdapters } from "./retention-policy";
 import { films, freshWatch, seasons } from "./library-pressure";
 import { seasonPolicy } from "./season-policy";
-import { books, bookPolicy } from "./book-pressure";
+import { holdings, holdingPolicy } from "./book-pressure";
 
-function moviePolicy(ctx: WorkerContext, id: string, adapters: RetentionAdapters): EvictionPolicy {
-  const repo = ctx.repo, eviction = repo.retention.eviction(id);
+function moviePolicy(repo: BooksRepo, id: string, adapters: RetentionAdapters): EvictionPolicy {
+  const eviction = repo.retention.eviction(id);
   if (!eviction) throw new Error("Unknown eviction plan");
   const { plan } = eviction, configuration = retentionConfiguration(repo);
   const root = path.join(configuration.movies.managedRoot, "objects");
@@ -22,7 +24,7 @@ function moviePolicy(ctx: WorkerContext, id: string, adapters: RetentionAdapters
   if (!movie) throw new Error("Movie identity is unavailable");
   return {
     reservation: eviction, intentRevision: plan.intentRevision, intent: () => repo.retention.reconcileDemand(plan.id),
-    mount: videoMount(ctx,configuration.movies.managedRoot,"movies"), checkpoint: "retention", directory: ".podible-retention",
+    mount: videoMount(repo,configuration.movies.managedRoot,"movies"), checkpoint: "retention", directory: ".podible-retention",
     afterCheckpoint: adapters.afterCheckpoint, observeDisk: adapters.observeDisk,
     reclaimableAllocation: actionAdapters.reclaimableAllocation,
     assertCurrent: () => repo.retention.assertEviction(plan.id),
@@ -34,19 +36,13 @@ function moviePolicy(ctx: WorkerContext, id: string, adapters: RetentionAdapters
     },
     safety: {
       kind: "independent", scope: "set",
-      async inventory() {
-        const detail = await service.audit({ namespace: "movie-target", id: String(plan.targetId) }, { wholeResource: true });
-        if (detail.activeAcquisitions !== 0 || detail.files.some((file) => file.presence === "unknown" ||
-            (file.presence === "present" && file.references !== "verified-unshared"))) throw new Error("Retention file or acquisition evidence changed");
-        if (detail.watch.state !== "watched" || detail.watch.coverage !== "global-all-users" || detail.watch.activePlayback !== "none" ||
-            !detail.watch.playCount || !detail.watch.lastViewedAt) throw new Error("Retention watch or playback evidence is no longer eligible");
-      },
+      inventory: () => service.assertInventory(plan.targetId),
       seeds: objects => service.seedEvidence(plan.targetId, configuration.movies.managedRoot, objects),
       async playback() {
         const watch = await actionAdapters.watchHistory!({ tmdbId: movie.tmdbId, imdbId: movie.imdbId,
           plexUrl: configuration.movies.plexUrl, plexToken: configuration.movies.plexToken, plexSectionId: configuration.movies.plexSectionId });
-        return watch.state === "watched" && watch.coverage === "global-all-users" && watch.activePlayback === "none" &&
-          Number.isSafeInteger(watch.playCount) && (watch.playCount ?? 0) > 0 && Number.isFinite(Date.parse(watch.lastViewedAt ?? ""));
+        return watch.state === "watched" && watch.activePlayback === "none" &&
+          verifiedUsage({ ...watch, history:[watch], now:adapters.now?.() ?? Date.now() });
       },
     },
     resource:{namespace:"movie-target",id:String(plan.targetId)},
@@ -54,24 +50,29 @@ function moviePolicy(ctx: WorkerContext, id: string, adapters: RetentionAdapters
   };
 }
 
-export function runRetentionCleanup(ctx: WorkerContext, job: JobRow, adapters: RetentionAdapters = {}) {
+type Cleanup = Repository & Settings<"libraryRoot"> & Maintenance<"disk" | "proof" | "id"> & {
+  itemServices?: import("./item-family").ItemServices;
+  tvRetentionAdapters?: import("./tv-retention").TvRetentionAdapters;
+};
+
+export function runRetentionCleanup(ctx: Cleanup, job: JobRow, adapters: RetentionAdapters = {}) {
   return executeFileEviction(ctx, job, {
     afterCheckpoint: adapters.afterCheckpoint,
     sources: [
       {
         namespaces: ["tv-season", "tv-target"],
-        pressure: () => seasons(ctx, job.id),
-        load: id => seasonPolicy(ctx, id, ctx.tvRetentionAdapters),
+        pressure: () => seasons(ctx, job.id, ctx.tvRetentionAdapters),
+        load: id => seasonPolicy(ctx.repo, id, ctx.tvRetentionAdapters),
       },
       {
         namespaces: ["movie-target"],
         pressure: () => films(ctx, job.id, adapters),
-        load: id => moviePolicy(ctx, id, adapters),
+        load: id => moviePolicy(ctx.repo, id, adapters),
       },
       {
         namespaces: ["item"],
-        pressure: () => books(ctx, job.id, adapters),
-        load: id => bookPolicy(ctx, id, adapters),
+        pressure: () => holdings(ctx, job.id, adapters),
+        load: id => holdingPolicy(ctx, id, adapters),
       },
     ],
   });

@@ -20,6 +20,25 @@ export type Plan<A,R,D,S,I,V,P,T,M extends WatchedMember> =
     observation(attachment:D):Promise<Finish<Watch<M,S>|{ready:readonly S[]}|SeedIntent>>;
   };
 
+// Both singleton and ordered registrations stop at the first refused
+// member. No attachment exists until the entire reservation is assigned.
+export function assignedGroup<P,T,D>(group:Omit<DownloadGroup<P,T|RejectedRelease>,"rejected">,
+  bound:(results:T[])=>D, refused?:(failure:RejectedRelease)=>void):Registration<P,T|RejectedRelease,D> {
+  return {
+    ...group,rejected:result=>result instanceof RejectedRelease,
+    complete({results,assertAssigned}) {
+      const assigned:T[] = [];
+      for (const result of results) {
+        if (!(result instanceof RejectedRelease)) { assigned.push(result); continue; }
+        refused?.(result);
+        return result;
+      }
+      assertAssigned();
+      return bound(assigned);
+    },
+  };
+}
+
 export async function registerGroup<P,T,D>(repo:Parameters<typeof submitDownloads>[0], group:Registration<P,T,D>) {
   try {
     const dispatch = await submitDownloads(repo,group);

@@ -1,14 +1,12 @@
 import type { Database } from "bun:sqlite";
-import { dispatchAdmission, planAdmission } from "@podible/engine/demand";
 import { AttemptStore, InventoryStore, DemandStore, LifecycleStore, retainedVersionFiles } from "@podible/lifecycle/store";
 import { RetirementStore } from "@podible/lifecycle/retirement";
 import type { JobStore } from "../job-store";
 import type { RetentionRepo } from "../../media/retention-repo";
-import { linkJob, relinquishFailed, reservedJobs } from "./job-links";
 import type { FileRecord, ItemCommand, ItemScope, Selection, Work } from "../../media/item-family";
 import { itemCommand } from "../../media/item-family";
 
-type Jobs = Pick<JobStore,"transaction" | "createJob" | "withdrawWork" | "resumeWriters" | "acquisitionParts">;
+type Jobs = Pick<JobStore,"transaction" | "createJob" | "withdrawWork" | "admit" | "acquisitionParts">;
 type OrderedChoice = {id:string; writer:number};
 type Action = ItemCommand["action"];
 const jobKey = (id: string) => "item-job:" + id;
@@ -53,45 +51,22 @@ export class ItemJobs {
     return new DemandStore(this.db).owned(requestId,userId);
   }
 
-  private enqueue(workId: string, action: Action, itemIds: string[], reviewAt?: number) {
-    const id = crypto.randomUUID();
-    if (action !== "retire") this.store.begin({ id, reason: action, itemIds });
-    const command: ItemCommand = { v:1, id, workId, action };
-    const job = this.jobs.createJob({ type: jobType(action), payload: command, idempotencyKey: jobKey(id),
-      nextRunAt: reviewAt === undefined ? undefined : new Date(reviewAt).toISOString() }).id;
-    if (action !== "retire") linkJob(this.db,job,id);
-    return job;
-  }
-
-  private admit(workId:string, action:Action, ids:string[]) {
-    const satisfied = new Set(action === "initial" ? ids.filter(id => this.store.item(id).active) : []);
-    const candidates = reservedJobs(this.db,ids)
-      .filter(({kind,reason}) => kind === jobType(reason) && (action === "initial" ? reason !== "reuse" : reason === action));
-    return dispatchAdmission(planAdmission(ids,candidates,satisfied),{
-      resume: actions => this.jobs.resumeWriters(actions),
-      start: items => {
-        relinquishFailed(this.db,candidates,items);
-        return this.enqueue(workId,action,items);
-      },
-    }).primary?.acquisition ?? null;
-  }
-
   request(userId: number, family: string, work: Work) {
     return this.jobs.transaction(() => {
       const { requestId,itemIds } = new DemandStore(this.db).submit({
         ...work, family, userId, source:"direct", mode:"exact",
       },new Date().toISOString());
       this.retention.restoreRequestedItems(itemIds);
-      const jobId = this.admit(work.workId,"initial",itemIds);
+      const jobId = this.jobs.admit({kind:"items",requestId,userId,reason:"initial"}).primary?.acquisition.jobId ?? null;
       return { requestId,jobId };
     });
   }
 
   change(requestId: string, userId: number, action: "upgrade" | "reuse" | "withdraw") {
     return this.jobs.transaction(() => {
-      const { workId,itemIds } = this.owned(requestId,userId);
+      const { workId } = this.owned(requestId,userId);
       if (action !== "withdraw") {
-        const jobId = this.admit(workId,action,itemIds);
+        const jobId = this.jobs.admit({kind:"items",requestId,userId,reason:action}).primary?.acquisition.jobId ?? null;
         return { requestId,jobId };
       }
       const plan = this.store.withdraw(requestId,userId);
@@ -103,7 +78,11 @@ export class ItemJobs {
             return command.id === id && command.workId === workId && command.action === reason && key === jobKey(id);
           },
         },
-        review: at => this.enqueue(workId,"retire",[],at),
+        review: at => {
+          const id = crypto.randomUUID();
+          return this.jobs.createJob({type:"item_lifecycle",payload:{v:1,id,workId,action:"retire"},
+            idempotencyKey:jobKey(id),nextRunAt:new Date(at).toISOString()}).id;
+        },
       });
       return { requestId,jobId };
     });
@@ -199,26 +178,13 @@ export class ItemJobs {
   scope({ id, workId, action }: ItemCommand, phase: "acquire" | "reconcile" | "settle-add" = "acquire",
     position?:(itemId:string)=>number): ItemScope {
     const settling = phase === "settle-add";
-    if (settling && this.db.query("SELECT 1 FROM lifecycle_versions WHERE acquisition_id=?").get(id))
-      throw new Error("Cannot settle registration after staging");
-    const items = this.db.query<{ id:string; workId:string; format:string; policyKey:string; reason:string },[string,string]>(`
-      SELECT i.id,i.work_id AS workId,i.format,i.policy_key AS policyKey,a.reason
-      FROM lifecycle_acquisition_items m JOIN lifecycle_items i ON i.id=m.item_id
-      JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id WHERE m.reserved=1 AND a.id=? AND a.status=? ORDER BY i.id`)
-      .all(id,settling ? "cancelled" : "open");
-    if (action === "retire" || !items.length || items.some(item => item.workId !== workId || item.reason !== action))
-      throw new Error("Missing or mismatched acquisition coverage");
-    // Validate before interpreting absent membership as permission to
-    // shrink a publication, including when resuming a saved checkpoint.
-    const reservation = new AttemptStore(this.db).reservation(id);
-    if (reservation.authority !== "request" || reservation.uncertain)
-      throw new Error("Incomplete acquisition authorization");
+    if (action === "retire") throw Error("Missing or mismatched acquisition coverage");
+    const items = new AttemptStore(this.db).scope(id,{workId,reason:action,settling});
     const reuse = action === "reuse" && phase === "acquire"
       ? this.store.reuseFiles(items.map(item => item.id)) : null;
-    const members = items.map(({ id,format,policyKey }) => {
-      const { active,claims,evicted } = this.store.item(id);
+    const members = items.map(({ id,format,policyKey,active,wanted }) => {
       const files = reuse?.get(id) ?? (active ? this.files(active,id) : []);
-      return { id,format,policyKey,wanted:claims > 0 && !evicted,active,files };
+      return { id,format,policyKey,wanted:!!wanted,active,files };
     });
     if (phase === "acquire" && !members.some(item => item.wanted)) throw new Error("Item demand changed");
     if (position) {

@@ -1,3 +1,4 @@
+import { auditProposal, type DeletionAuditInput } from "@podible/engine/retention";
 import { isVideoExtension } from "@podible/video/containers";
 import { promises as fs } from "node:fs";
 import path from "node:path";
@@ -147,7 +148,19 @@ export class RetentionService {
     };
   }
 
-  async audit(rawKey: ResourceKey, options: { wholeResource?: boolean } = {}): Promise<RetentionResourceDetail> {
+  async audit(rawKey: ResourceKey, options: { wholeResource?: boolean; now?: number } = {}): Promise<RetentionResourceDetail> {
+    return this.inspect(rawKey, options, false);
+  }
+
+  // Execution proves the frozen seed set (including staged members) separately.
+  async assertInventory(targetId: number) {
+    const detail = await this.inspect({ namespace: "movie-target", id: String(targetId) }, { wholeResource: true }, true);
+    if (detail.activeAcquisitions !== 0 || detail.files.some(file => file.presence === "unknown" ||
+        (file.presence === "present" && file.references !== "verified-unshared")))
+      throw new Error("Retention file or acquisition evidence changed");
+  }
+
+  private async inspect(rawKey: ResourceKey, options: { wholeResource?: boolean; now?: number }, inventoryOnly: boolean): Promise<RetentionResourceDetail> {
     validateResourceKey(rawKey);
     const key = retentionAuditParamsSchema.parse(rawKey);
     const targetId = Number(key.id);
@@ -274,9 +287,12 @@ export class RetentionService {
         else actualPresence = required.some((file) => file.presence === "missing") ? "missing" : "present";
       } else reasons.push("Selected version has no complete canonical file manifest.");
     }
+    const seeding: RetentionResourceDetail["seeding"] = inventoryOnly
+      ? {state:"last-copy-or-unknown", reason:"Separate frozen inventory proof required.", obligations:[]}
+      : await this.seedEvidence(targetId, settings.managedRoot, [...physical.values()]);
     const watch: RetentionResourceDetail["watch"] = { state: "unknown", coverage: "unknown", reason: "Global Plex history across users is unverified; owner viewCount is not all-user evidence.",
       playCount: null, lastViewedAt: null, activePlayback: "unknown" };
-    if (this.adapters.watchHistory) {
+    if (!inventoryOnly && this.adapters.watchHistory) {
       try {
         const evidence = await this.adapters.watchHistory({ tmdbId: movie.tmdbId, imdbId: movie.imdbId,
           plexUrl: settings.plexUrl, plexToken: settings.plexToken, plexSectionId: settings.plexSectionId });
@@ -290,7 +306,6 @@ export class RetentionService {
       } catch { watch.reason = "Global Plex history lookup failed; consumption remains unknown."; }
     }
     if (options.wholeResource && !ownsSelected) { actualPresence = "unknown"; reasons.push("Selected version does not belong to this movie target."); }
-    const seeding = await this.seedEvidence(targetId, settings.managedRoot, [...physical.values()]);
     let claims = snapshot?.claims ?? null;
     try {
       if (!mountVerified) throw new Error("Unverified mount");
@@ -324,9 +339,9 @@ export class RetentionService {
       fileId: file.physicalId ?? `unverified:${file.id}`, ownership: file.ownership,
       references: file.references, verifiedReclaimableBytes: file.verifiedReclaimableBytes,
     }));
-    const projectedIntent = options.wholeResource && observed ? { ...observed, desiredPresence: "evicted" as const } : observed;
-    const audit = auditDeletion({ resource: projectedIntent, files: evidence, claims, watchState: watch.state,
-      seeding: seeding.obligations.length ? { kind: "obligations", obligations: seeding.obligations } : { kind: "unknown" } });
+    const input: DeletionAuditInput = { resource: observed, files: evidence, claims, watchState: watch.state,
+      seeding: seeding.obligations.length ? { kind: "obligations", obligations: seeding.obligations } : { kind: "unknown" } };
+    const audit = options.wholeResource ? auditProposal(input, { ...watch, history:[watch], now:options.now ?? Date.now() }) : auditDeletion(input);
     const verifiedBytes = files.length && files.every((file) => file.verifiedReclaimableBytes !== null)
       ? files.reduce((sum, file) => sum + file.verifiedReclaimableBytes!, 0) : null;
     return {

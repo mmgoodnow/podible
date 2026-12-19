@@ -26,19 +26,65 @@ SCENARIOS = {
 }
 
 
+COVERAGE = "architecture/coverage.test.ts"
+ADDITIONAL = {
+    "Join an outstanding add": ("join during add and withdraw the first requester before reconciliation", {}),
+    "Withdraw during recovery": ("settle a lost add after final withdrawal without publishing", {}),
+    "Incomplete coverage": ("keep incomplete coverage pending and expose only verified items", {
+        "movie": "A movie target is one playable copy; another resolution is a separate request.",
+    }),
+    "Ordered multipart recovery": ("reconcile the second part and wait for the first before publishing", {
+        "movie": "A movie release does not assemble ordered parts from separate transfers.",
+        "TV pack": "Episodes are independently publishable; a pack is not an ordered multi-transfer edition.",
+    }),
+    "Replay upgrade completion": ("recover an upgrade interrupted at durable job acknowledgement", {}),
+    "Recover disk cleanup": ("reconcile interrupted disk cleanup without losing demand or seed bytes", {}),
+}
+
+
+def coverage_rows(results):
+    return [dict(label=label, scenario=scenario, reasons=reasons, states={
+        family: "inapplicable" if family in reasons else results.get(f"{COVERAGE}#{family}: {scenario}", "missing")
+        for family in FAMILIES}) for label, (scenario, reasons) in ADDITIONAL.items()]
+
+
+def run_coverage():
+    checks = {f"{COVERAGE}#{family}: {scenario}" for scenario, reasons in ADDITIONAL.values()
+              for family in FAMILIES if family not in reasons}
+    with tempfile.TemporaryDirectory() as tmp:
+        xml = Path(tmp) / "coverage.xml"
+        proc = subprocess.run(["bun", "test", "--isolate", "--only-failures", "--reporter=junit",
+                               "--reporter-outfile=" + str(xml), "./test/" + COVERAGE],
+                              cwd=acceptance.ROOT, timeout=300)
+        results = acceptance.outcomes(xml, checks)
+    if proc.returncode and "failed" not in results.values():
+        raise RuntimeError("Coverage runner failed outside the mapped scenarios")
+    return coverage_rows(results)
+
+
+def applicable(rows):
+    return [state for row in rows for state in row["states"].values() if state != "inapplicable"]
+
+
 def journey_rows(results):
     return [dict(label=label, scenario=scenario, states={
         family: results.get(f"{JOURNEYS}#{family}: {scenario}", "missing")
         for family in FAMILIES}) for label, scenario in SCENARIOS.items()]
 
 
-def run_journeys():
+def run_journeys(root=acceptance.ROOT, trace=None):
     checks = {f"{JOURNEYS}#{family}: {scenario}" for family in FAMILIES for scenario in SCENARIOS.values()}
     with tempfile.TemporaryDirectory() as tmp:
         xml = Path(tmp) / "journeys.xml"
-        proc = subprocess.run(["bun", "test", "--isolate", "--only-failures", "--reporter=junit",
+        flags = ["--isolate"] if trace is None else [
+            "--preload", "./test/architecture/trace-preload.ts", "-t", "stall"]
+        env = os.environ.copy()
+        env.pop("PODIBLE_TRACE_DIR", None)
+        if trace is not None:
+            env["PODIBLE_TRACE_DIR"] = str(trace)
+        proc = subprocess.run(["bun", "test", *flags, "--only-failures", "--reporter=junit",
                                "--reporter-outfile=" + str(xml), "./test/" + JOURNEYS],
-                              cwd=acceptance.ROOT, timeout=300)
+                              cwd=root, timeout=300, env=env)
         results = acceptance.outcomes(xml, checks)
     if proc.returncode and "failed" not in results.values():
         raise RuntimeError("Journey runner failed outside the mapped scenarios")
@@ -46,11 +92,19 @@ def run_journeys():
 
 BASE = "f005bc1ccb597a6c803dd890af297bed6008501f"
 HERE = acceptance.HERE
-PROBES = {"BD": HERE / "boundaries.ts", "WR": HERE / "writers.ts",
-          "EX": acceptance.ROOT / "test/architecture/execution.ts"}
+PROBES = {"BD": HERE / "boundaries.ts", "WR": HERE / "writers.ts"}
+ARCH = acceptance.ROOT / "test/architecture"
+ROUTES = ("synthetic album", "book", "movie", "TV pack")
+CONTROLS = {
+    "CT01": ("Dispatcher and emitting transition sites", ("drive", "generators")),
+    "CT02": ("Discovery controller", ("discover",)),
+    "CT03": ("Stall replacement controller", ("replace",)),
+    "CT04": ("Committed selection and client submission", ("select", "add")),
+    "CT05": ("Controller transitions and ordered effects through promotion", ("sequence",)),
+}
 EXPECTED = [f"DL{i}" for i in range(1, 5)] + [
     f"{prefix}{i:02}" for prefix, count in (("BD", 8), ("WR", 6), ("EX", 4))
-    for i in range(1, count + 1)]
+    for i in range(1, count + 1)] + list(CONTROLS)
 CONTROLLERS = {
     "Book": ["worker/" + name for name in ("acquire", "book-operation", "book-registration", "downloads", "imports")],
     "Movie": ["movies/acquisition" + suffix for suffix in ("", "-transfer", "-search", "-publication", "-import")],
@@ -124,6 +178,112 @@ def retirements(tree):
             for i, (name, matches) in enumerate(remaining.items(), 1)]
 
 
+def transitions(sequence):
+    # The client may need another observation after restart. Only collapse
+    # an idle self-loop; never drop decisions, submissions or replacements.
+    result = []
+    for event in sequence:
+        result.append(event)
+        if result[-4:] == ["stage:observe", "drive", "stage:resume", "stage:observe"]:
+            del result[-3:]
+    return tuple(result)
+
+
+def execution_rows(entries, journeys, traced, traces):
+    rows = []
+    for n, family in enumerate(ROUTES, 1):
+        key = f"EX{n:02}"
+        entry = entries.get(key, {})
+        states = {row["label"]: row["states"][family] for row in journeys}
+        failures = [label for label, state in states.items() if state == "failed"]
+        incomplete = len(states) != len(SCENARIOS) or "missing" in states.values()
+        if entry.get("entry") is False or failures:
+            passed = False
+        elif incomplete or entry.get("entry") is not True:
+            passed = None
+        else:
+            passed = True
+        detail = entry.get("detail", "No entry evidence") + "\n" + json.dumps(states, indent=2)
+        rows.append({"id": key, "label": family + ": dispatch through verified lifecycle journeys",
+                     "pass": passed, "detail": detail})
+
+    # Compare sets, not counts: a pack may have more members and a restart
+    # more turns. Never pool the saved and fresh replacement paths.
+    for key, (label, effects) in CONTROLS.items():
+        failed = missing = False
+        detail = []
+        for index, scenario in enumerate(("saved", "late")):
+            for effect in effects:
+                observed = {}
+                for family in ROUTES:
+                    state = traced[index]["states"][family] if traced else "missing"
+                    trace = traces.get((family, scenario))
+                    if state != "passed" or trace is None:
+                        failed |= state == "failed"
+                        missing |= state != "failed"
+                        detail.append(f"{scenario} {family}: {state if state != 'passed' else 'missing trace'}")
+                        continue
+                    paths = trace.get(effect, [])
+                    if effect == "sequence":
+                        observed[family] = transitions(paths)
+                        if not trace.get("promote") or any(not p["driven"] for p in trace["promote"]):
+                            failed = True
+                            detail.append(f"{scenario} {family}: promotion missing or outside driver")
+                    elif effect == "generators":
+                        observed[family] = tuple(paths)
+                    else:
+                        # The caller issuing the decision/effect must be shared.
+                        # Intermediate injectors and domain factories may differ.
+                        observed[family] = tuple(sorted({p["path"][-1] for p in paths if p["path"]}))
+                        if any(not p["path"] or p["driven"] != (effect != "drive") for p in paths):
+                            failed = True
+                            detail.append(f"{scenario} {family}: {effect} outside expected driver scope")
+                    if not paths:
+                        failed = True
+                        detail.append(f"{scenario} {family}: {effect} not executed")
+                groups = defaultdict(list)
+                for family, paths in observed.items():
+                    groups[paths].append(family)
+                failed |= len(groups) > 1
+                for paths, families in groups.items():
+                    detail.append(f"{scenario} {effect} ({', '.join(families)}): " + " > ".join(paths))
+        rows.append({"id": key, "label": label, "pass": False if failed else None if missing else True,
+                     "detail": "\n".join(detail)})
+    return rows
+
+
+def trace_journeys(root, tmp):
+    traced = run_journeys(root, tmp)
+    traces = {}
+    for family in ROUTES:
+        for scenario in ("saved", "late"):
+            path = Path(tmp) / f"{family}-{scenario}.json"
+            if path.exists():
+                traces[family, scenario] = json.loads(path.read_text())
+    return traced, traces
+
+
+def execution(root=acceptance.ROOT):
+    output = subprocess.check_output(["bun", "test/architecture/execution.ts"], cwd=root, timeout=300, text=True)
+    entries = json.loads(output.strip().splitlines()[-1])
+    if [row["id"] for row in entries] != [f"EX{i:02}" for i in range(1,5)]:
+        raise ValueError("Invalid entry evidence")
+    journeys = run_journeys(root)
+    with tempfile.TemporaryDirectory() as tmp:
+        traced, traces = trace_journeys(root, tmp)
+    rows = execution_rows({r["id"]: r for r in entries}, journeys, traced, traces)
+    for row, family in zip(rows, ROUTES):
+        for scenario in ("saved", "late"):
+            trace = traces.get((family, scenario), {})
+            row["detail"] += "\n" + scenario + " raw paths:"
+            row["detail"] += "\n" + " > ".join(trace.get("sequence", []))
+            for effect, paths in trace.items():
+                if effect not in ("generators", "sequence"):
+                    for path in paths:
+                        row["detail"] += "\n" + effect + ": " + " > ".join(path["path"])
+    return rows, journeys
+
+
 def measure(baseline=False):
     checkout = acceptance.checkout()
     tree = git("rev-parse", BASE + "^{tree}") if baseline else checkout
@@ -139,29 +299,55 @@ def measure(baseline=False):
                              or not row["label"] or not isinstance(row["detail"], str) for row in checks):
             raise ValueError(f"Invalid architecture result from {path}")
         rows.extend(checks)
+    if baseline:
+        # The historical baseline has no equivalent four-family journeys.
+        # Never overwrite its original evidence with today's contract.
+        rows.extend(execution_rows({}, [], [], {}))
+        journeys = []
+    else:
+        checks, journeys = execution()
+        rows.extend(checks)
+        journeys.extend(run_coverage())
     ids = [row["id"] for row in rows]
     if ids != EXPECTED:
         raise ValueError(f"Incomplete architecture evidence: {ids}")
-    journeys = [] if baseline else run_journeys()
     if checkout != acceptance.checkout():
         raise RuntimeError("Checkout changed during architecture measurement")
     revision = hashlib.sha256()
-    for path in [HERE / "consolidation.py", *PROBES.values()]:
+    for path in [HERE / "consolidation.py", *PROBES.values(), ARCH / "execution.ts",
+                 ARCH / "trace-preload.ts", ARCH / "journeys.test.ts", ARCH / "upgrade.ts",
+                 ARCH / "coverage.test.ts"]:
         revision.update(path.read_bytes())
     record = dict(tree=tree, rows=rows, journeys=journeys, sizes=sizes(tree), contract=revision.hexdigest()[:12],
                   measured=datetime.now(timezone.utc).isoformat(timespec="seconds"))
     acceptance.STORE.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(dir=acceptance.STORE, mode="w", delete=False) as f:
         json.dump(record, f)
-    os.replace(f.name, acceptance.STORE / (tree + ".architecture.json"))
+    target = acceptance.STORE / (tree + ".architecture.json")
+    if baseline and target.exists():
+        Path(f.name).unlink()
+    else:
+        os.replace(f.name, target)
     for row in rows:
-        print(row["id"], "pass" if row["pass"] else "FAIL", row["label"], row["detail"][:120])
+        print(row["id"], {True:"pass", False:"FAIL", None:"missing"}[row["pass"]], row["label"], row["detail"][:120])
     print(tree[:12], record["sizes"])
-    states = [status for row in journeys for status in row["states"].values()]
+    states = applicable(journeys)
     if states:
         print(f'{states.count("passed")}/{len(states)} local lifecycle journeys passed')
     return all(row["pass"] for row in rows) and all(state == "passed" for state in states)
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--execution-only"]:
+        # Diagnostic only: no staged-tree check, cache write or score attribution.
+        rows, journeys = execution()
+        journeys.extend(run_coverage())
+        for row in rows:
+            print(row["id"], {True:"pass", False:"FAIL", None:"missing"}[row["pass"]], row["label"])
+            print(row["detail"])
+        for journey in journeys:
+            print(journey["label"], journey["states"])
+        states = applicable(journeys)
+        print(f'{states.count("passed")}/{len(states)} applicable local journeys passed')
+        sys.exit(0 if all(row["pass"] for row in rows) and all(s == "passed" for s in states) else 1)
     sys.exit(0 if measure("--baseline" in sys.argv) else 1)

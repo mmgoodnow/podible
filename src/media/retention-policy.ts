@@ -44,11 +44,8 @@ export async function inspectRetentionCandidate(repo: BooksRepo, targetId: numbe
   const base: RetentionCandidate = { targetId, title, eligible: false, blockers, expectedRevision: intent?.revision ?? null,
     expectedTargetRevision: target.revision, reclaimableBytes: null, playCount: null, lastViewedAt: null };
   if (blockers.length) return { candidate: base, detail: null as RetentionResourceDetail | null };
-  const detail = await new RetentionService(repo, retentionAdapters(adapters)).audit(key, { wholeResource: true });
+  const detail = await new RetentionService(repo, retentionAdapters(adapters)).audit(key, { wholeResource: true, now: adapters.now?.() });
   blockers.push(...detail.audit.blockers.map((blocker) => blocker.code));
-  if (detail.watch.coverage !== "global-all-users" || detail.watch.state !== "watched" ||
-      detail.watch.playCount === null || detail.watch.playCount < 1 || detail.watch.lastViewedAt === null) blockers.push("watch-history-unknown-or-unwatched");
-  if (detail.watch.activePlayback !== "none") blockers.push("playback-active-or-unknown");
   return { candidate: { ...base, blockers: [...new Set(blockers)], eligible: blockers.length === 0,
     reclaimableBytes: detail.verifiedReclaimableBytes, playCount: detail.watch.playCount, lastViewedAt: detail.watch.lastViewedAt }, detail };
 }
@@ -70,10 +67,7 @@ export async function previewRetention(repo: BooksRepo, adapters: RetentionAdapt
 
 export async function movieRetentionPage(repo: BooksRepo, adapters: RetentionAdapters, device: string,
   input: { targetId?: number; afterTargetId?: number; limit?: number }) {
-  const limit = Math.max(1, Math.min(100, input.limit ?? 20));
-  const all = repo.movies.targets().filter((target) => target.active_version_id !== null).sort((a, b) => a.id - b.id);
-  const after = all.filter((target) => target.id > (input.afterTargetId ?? 0));
-  const targets = input.targetId === undefined ? (after.length ? after : all).slice(0, limit) : all.filter((target) => target.id === input.targetId);
+  const targets = movieRetentionTargets(repo,input);
   const candidates: RetentionCandidate[] = [];
   for (const target of targets) candidates.push((await inspectRetentionCandidate(repo, target.id, adapters)).candidate);
   const ordered = rankForRemoval(candidates.map(row => movieRemoval(repo, device, row)));
@@ -97,6 +91,7 @@ export async function prepareMovieEviction(repo: BooksRepo, input: { targetId: n
   }
   if (retentionConfiguration(repo).hash !== configuration.hash) throw new Error("Retention configuration changed during preview");
   const target = repo.movies.target(input.targetId)!;
+  if (target.revision !== candidate.expectedTargetRevision) throw new Error("Movie selection changed during preview");
   return retentionEvictionPlanSchema.parse({ id: randomUUID(), targetId: input.targetId, mode: input.mode, reason: input.reason,
     expectedRevision: input.expectedRevision, expectedTargetRevision: target.revision, activeVersionId: target.active_version_id,
     intentRevision: input.expectedRevision + 1, targetRevision: target.revision + 1, settingsHash: configuration.hash,
@@ -110,4 +105,11 @@ export async function queueMovieEviction(repo: BooksRepo, input: { targetId: num
     type: "retention_cleanup", payload: { evictionId }, idempotencyKey: `retention-eviction:${evictionId}`, maxAttempts: 5,
   }).id);
   return { evictionId: eviction.id, jobId: eviction.jobId };
+}
+
+export function movieRetentionTargets(repo: BooksRepo, input: { targetId?: number; afterTargetId?: number; limit?: number }) {
+  const limit = Math.max(1, Math.min(100, input.limit ?? 20));
+  const all = repo.movies.targets().filter((target) => target.active_version_id !== null).sort((a, b) => a.id - b.id);
+  const after = all.filter((target) => target.id > (input.afterTargetId ?? 0));
+  return input.targetId === undefined ? (after.length ? after : all).slice(0, limit) : all.filter((target) => target.id === input.targetId);
 }

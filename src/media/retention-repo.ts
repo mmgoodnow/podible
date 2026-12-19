@@ -5,6 +5,7 @@ import { bookReferences } from "./file-inventory";
 import type { Database } from "bun:sqlite";
 import { EvictionStore, removalResult } from "@podible/lifecycle/evictions";
 import { BookRemovalInventory } from "../db/lifecycle/evictions";
+import { fileManifest } from "@podible/lifecycle/store";
 import { clearMovie, restoreVideo } from "../db/lifecycle/publications";
 import { retentionClaims } from "../db/lifecycle/retention-claims";
 import { assertRetentionIdle, pastRequestGrace } from "@podible/engine/retention";
@@ -168,6 +169,50 @@ export class RetentionRepo implements TransactionalRepository {
   }
 
   get journal() { return new BookRemovalInventory(this.db); }
+
+  publishedVersions(family:string, after="") {
+    return this.db.query<{version:string},[string,string]>(`
+      SELECT DISTINCT p.version_id version FROM lifecycle_publications p
+      JOIN lifecycle_items i ON i.id=p.item_id JOIN lifecycle_works w ON w.id=i.work_id
+      WHERE w.family=? AND p.status='active' AND p.version_id>? ORDER BY version LIMIT 20`).all(family,after);
+  }
+
+  // Audit the sealed set, not just the still-visible subset. Re-read the
+  // same relationships after detachment, under the filesystem write fence.
+  holding(family:string,version:string) {
+    const header = this.db.query<{created:string},[string,string]>(`
+      SELECT v.created_at created FROM lifecycle_versions v WHERE v.id=?1 AND v.file_manifest=${fileManifest}
+      AND NOT EXISTS (SELECT 1 FROM lifecycle_origin_holds WHERE version_id=v.id)
+      AND NOT EXISTS (SELECT 1 FROM lifecycle_version_items m
+        LEFT JOIN lifecycle_items i ON i.id=m.item_id LEFT JOIN lifecycle_works w ON w.id=i.work_id
+        WHERE m.version_id=v.id AND (w.family IS NOT ?2
+          OR EXISTS (SELECT 1 FROM lifecycle_transfer_custody WHERE work_id=w.id)
+          OR EXISTS (SELECT 1 FROM lifecycle_publications WHERE item_id=i.id AND status='staged')
+          OR EXISTS (SELECT 1 FROM lifecycle_acquisition_items a JOIN lifecycle_acquisitions x ON x.id=a.acquisition_id
+            WHERE a.item_id=i.id AND a.reserved=1 AND x.finished_at IS NULL)
+          OR NOT EXISTS (SELECT 1 FROM lifecycle_version_files WHERE item_id=i.id AND version_id=v.id)))
+      AND NOT EXISTS (SELECT 1 FROM lifecycle_version_files f JOIN lifecycle_files l ON l.id=f.file_id
+        WHERE f.version_id=v.id AND (
+          EXISTS (SELECT 1 FROM lifecycle_version_files x WHERE x.file_id=l.id AND x.version_id<>v.id)
+          OR EXISTS (SELECT 1 FROM lifecycle_files x WHERE x.path=l.path AND x.id<>l.id)
+          OR EXISTS (SELECT 1 FROM asset_file_keys WHERE identity_path=l.path OR source_path=l.path)
+          OR EXISTS (SELECT 1 FROM lifecycle_seed_files WHERE file_id=l.id OR pending_file=l.id)
+          OR EXISTS (SELECT 1 FROM lifecycle_imports WHERE file_id=l.id OR matched_file=l.id)))`).get(version,family);
+    if (!header) return;
+    const rows = this.db.query<{item:string;id:string;path:string;size:number;clientId:string;nativeId:string;location:string;registration:number},[string]>(`
+      SELECT f.item_id item,l.id,l.path,l.size_bytes size,t.client_id clientId,t.native_id nativeId,t.location_json location,t.registration_id registration
+      FROM lifecycle_version_files f JOIN lifecycle_files l ON l.id=f.file_id
+      LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id)
+      LEFT JOIN lifecycle_version_origins o USING(version_id,acquisition_id,part)
+      LEFT JOIN lifecycle_transfers t ON t.id=o.transfer_id AND t.registration_id IS NOT NULL
+      WHERE f.version_id=? ORDER BY f.item_id,f.sequence,f.file_id`).all(version);
+    if (!rows.length || rows.some(row=>!row.clientId || !row.nativeId || !row.location)) return;
+    const claims = this.db.query<{userId:number|null;createdAt:string},[string]>(`
+      SELECT DISTINCT d.user_id userId,d.created_at createdAt FROM lifecycle_demands d
+      JOIN lifecycle_version_items m USING(item_id) WHERE m.version_id=? AND d.withdrawn_at IS NULL
+      ORDER BY userId,createdAt`).all(version);
+    return {...header,rows,claims};
+  }
   get removals() { return new EvictionStore(this.db); }
 
   eviction(id: string): RetentionEviction | null {

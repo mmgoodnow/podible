@@ -1,7 +1,6 @@
 # Library lifecycle: product contract
 
-Draft for the replacement engine, 2026-12-16. Read this before reading old
-workers. A person wants the right copy, available when promised, without
+A person wants the right copy, available when promised, without
 losing the current one, wasting downloads or jeopardizing their seeds.
 An operator needs to understand and reverse a bad change. Those are the
 reasons to keep behavior. Existing tests can reveal failure cases; they
@@ -17,92 +16,82 @@ The lifecycle still owns when those consumers can see or act on a change.
 Each numbered line is an observable acceptance scenario, not a proposed
 class or a claim that it passes. Apply it to every supported family where
 the situation can arise. Exceptions need a product reason, not a precedent.
-The policy decisions below are explicit proposals where intent is unclear.
+The 51 outcomes reproduce the [reviewed requirements](../scripts/history/requirements.json).
 
 ## Who wants what?
 
-- D01. Two people request the same item, including concurrently. Both can see their request; one fulfillment serves both. Repeating the same request does not multiply work or notifications.
-- D02. A native and a synced request overlap. Removing either removes only that reason. A failed or incomplete sync cannot stand in for an explicit withdrawal. Do not count one person twice when ranking interest.
-- D03. Two seasons or packs overlap. Share only covered items. A late request for another episode remains actionable even if the current search has already narrowed its scope.
-- D04. The last person withdraws during search, transfer or publication. Stop new work for that request, settle outstanding writes and remove unwanted visibility according to grace. Do not cancel another consumer's work or infer permission to delete bytes.
-- D05. Demand returns during cleanup. Re-evaluate before the next effect; preserve or restore availability. If removal already happened, reconcile it before reacquiring. An old cancellation cannot cancel the new request.
-- D06. Import existing media and seeds without redownloading or commandeering the client. Preserve catalog identity, history, reader progress and existing links. Missing ownership information means unmanaged, not disposable.
-- D07. Only authorized callers can change a request, choose a release, mark a test or remove content. Never reinterpret an unknown family, stale item ID or invalid command as another item.
+- D01. If two people request the same item, both can see their request, but Podible only needs to get one copy. Asking twice doesn’t start another download or send another notice.
+- D02. If you ask for a season in Podible and also through Seerr, either request keeps it wanted. Deleting one leaves the other intact. A Seerr outage never counts as a cancellation. Count one viewer, not two, when deciding what to keep.
+- D03. If Alice wants episodes 1–5 and Bob wants 4–8, download 4 and 5 only once. If the first download covers only 1–5, keep looking for 6–8.
+- D04. Withdrawing a request removes your interest and stops your notifications. If nobody else wants it, don’t start new searches. Let an existing download finish and let routine cleanup handle it. Don’t delete files when someone clicks Withdraw.
+- D05. If someone requests the item again, keep it if it’s still there. If cleanup has already removed it, restore it through the usual request process. Check for new requests before removal.
+- D06. Bring every discovered file and torrent into Podible’s inventory, including existing cross-seeds. Link known matches automatically. Show uncertain matches under Needs review with a way to confirm them. Keep them seeding and protect them from removal while unresolved. Preserve IDs, history, reader progress and links.
+- D07. All library information and actions are private. Check what the signed-in person or connected service may see and do. A viewer may withdraw their own request, not somebody else’s. Reject unknown or outdated item identifiers.
 
 ## What counts as the right copy?
 
-- F01. Adding a book seeks audio and ebook independently. A missing format must not hide the available one. Preserve the requested language, edition constraints and explicit narrator or recording; no silent alternative.
+- F01. Treat every copy someone wants to keep separately as its own item under the same work. Audio and ebook are independent. A GraphicAudio adaptation, a particular narrator or another language can be requested alongside the existing recording. Never silently substitute one for another.
 - F02. One edition can require several ordered parts from several transfers. Present the complete reviewed sequence once, never a partial audiobook or a mixture of performances. One failed part must not start competing replacements.
-- F03. A separately requested movie resolution can coexist with the ordinary copy. An upgrade to one must not evict the other or downgrade either. Respect the configured quality ladder, including permitted fallbacks.
+- F03. Use the same item model for movies. A request for an additional 4K copy leaves the normal 1080p copy in place. A separately requested cut also stays distinct. A better encode of the same requested copy is an upgrade, not another item. Apply quality preferences separately to each.
 - F04. Honor exact seasons, episodes, specials, numbering and air dates. Upcoming episodes wait and become eligible without another request. No accidental whole-series request or widening of consent.
-- F05. A pack can satisfy many items; one file can cover several. Verify coverage individually. A partial pack leaves gaps wanted; do not advertise extra episodes, split indivisible files or remove a still-needed member.
-- F06. A synthetic album must represent ordered tracks, a shared disc and a missing track using the same operations as real media. No album-specific worker, database, scheduler or recovery implementation.
+- F05. A pack can contain several episodes, and one file can hold more than one episode. Mark only complete, requested episodes ready. Keep looking for any missing ones. Don’t split or delete a file that another episode still needs.
+- F06. Test extensibility with a fictional album fixture only. Test ordered tracks, a shared file and a missing track through the usual server and worker. Ship no music catalog, player, workflow or album-specific application logic.
 
 ## Finding and choosing releases
 
 - S01. Search all eligible configured sources, deduplicating manual and discovered endpoints. A broken source must not hide good results from another. Distinguish temporarily unavailable, disallowed and genuinely empty.
-- S02. Direct search, saved alternatives, feed, backfill and local holdings can identify the same offer. Preserve discovery attribution, avoid duplicate effects across aliases and rotating URLs, and never silently change the selected torrent.
-- S03. Prefer a usable local version over a new download. A feed miss does not authorize an unrelated broad search. On completion consider saved matching copies without repeating the original search.
-- S04. Enforce hard coverage, compatibility, capacity, approval and defect rules before soft ranking. A model suggestion cannot invent a candidate or override them. Invalid optional mirrors must not discard a good primary.
-- S05. A fixed choice fails visibly if unsafe or unavailable. For automatic choices try bounded distinct alternatives, remembering failures across restarts. Exhaustion leaves an understandable pending or blocked state, not a tight loop.
-- S06. An upgrade needs a demonstrably better eligible version under current policy. Equal, uncertain or stale comparisons leave the incumbent alone. A confirmed wrong copy can be repaired without a quality increase.
-- S07. Recheck manual overrides, demand, chosen edition, defects and current version after slow work. Two simultaneous upgrades cannot both win against the same baseline.
-- S08. An issue report identifies the affected version and evidence. Diagnosis alone does not replace anything. A confirmed bad source excludes its actual contributions, not every sibling or a later healthy replacement.
+- S02. The same discovery system handles search, RSS, rescans and existing files for every media type. Remember where each offer came from. A changed download link shouldn’t start another download, and a link that now points at different content must not silently replace what we selected.
+- S03. If the actual media files already meet the request, use them instead of downloading them again. A better release may still qualify as an upgrade. An RSS miss doesn’t trigger a full search. After download, use saved alternatives for cross-seeding without searching again.
+- S04. First rule out releases that are wrong, incompatible, known bad, too large for available space or missing required approval. Rank the rest. An AI recommendation can’t waive those checks. If an extra tracker offers the wrong file, keep the good original download.
+- S05. If you pick a specific release or recording and Podible can’t use it, it should tell you why instead of silently picking another. For automatic requests, try a limited number of alternatives. Remember failed attempts after restart and explain why the search stopped.
+- S06. Replace a working copy only when the new one is clearly better under the current preferences. If the comparison is a tie or uncertain, keep what you have. A confirmed wrong copy can be replaced even if the replacement isn’t higher quality.
+- S07. Before starting a download or replacing a copy, check that the request, manual selection and current best copy haven’t changed since the search or review began. If two upgrades finish together, compare the second with the new winner.
+- S08. A report should identify the exact copy and what went wrong. Don’t replace it on suspicion alone. If one part is confirmed bad, don’t reject unrelated parts or a newer copy that fixed the problem.
 
 ## Download and inspection
 
-- T01. Record intent before adding to the client. If the reply is lost, locate the exact client, torrent, destination and ownership before proceeding. No second add, substitution or control of a stranger's torrent while uncertain.
-- T02. One choice may require many transfers and one transfer may serve many choices. Preserve exact release, part, file and item associations, even after retry or replacement. Recovery of the group has one owner.
-- T03. Completion during the first read, a lost event and a restart must all converge. Check current location, selected bytes, activity, last progress and errors. Checking or moving is not ready. A moving sibling must not mask a stalled one.
+- T01. Before asking the torrent client to add a download, save which torrent should go where. If the reply gets lost, check that same client for the torrent and its folder. Until Podible knows what happened and whether it manages that torrent, don’t add it again, choose a replacement or change the existing torrent.
+- T02. One requested edition can require three torrents. One season torrent can satisfy ten episode requests. Remember exactly which files and torrents supply each item, and coordinate retries so they don’t start competing downloads.
+- T03. Notice when a download finishes even if Podible missed the notification or restarted. Check where the files are, how much of each requested part arrived, when it last made progress and whether the client reported errors. Wait for checks and moves to finish. One active part must not hide another that’s stuck.
 - T04. While viewed, show useful live progress, rate and ETA where known. Unknown is not zero. A progress estimate cannot declare completion. Keep waiting work cheap when nobody is watching.
-- T05. While offline, out of space or waiting for a provider, defer and resume without burning release choices. A genuine stall can justify a better alternative, not abandoning the only viable copy.
-- T06. Before pausing, changing, checking or removing a transfer, prove exclusive authority for that effect. Missing bindings, mixed consumers or a new owner block it. A stalled shared pack is not an exclusive download.
+- T05. When the internet is down, disk is full or an indexer asks us to wait, resume when conditions improve. Don’t mark the release bad or use up retries. If one torrent stops progressing while the connection works, try another eligible release if available. Keep the only viable download alive.
+- T06. Before controlling a torrent, check that Podible manages it and what else relies on it. Don’t pause a season pack to fix one episode while another viewer still needs the rest. If the torrent or its file links can’t be identified, leave it running and flag it for review.
 - T07. Inspect actual files against approved contents, size, location and completeness. Reject wrong, missing, substituted or unsafe paths. Use client completion and file identity rather than routinely hashing payloads in Podible.
 
 ## Availability and replacement
 
-- P01. Stage output privately. Prove each published item against the actual chosen files. A scan request, title match, previous path or stale callback is not verification.
-- P02. For video, verify the correct Plex library identity and exact playable paths. For books, prove accessible ordered files and usable reader views. Plex delay retries verification, not acquisition.
-- P03. Keep the previous good version usable until promotion. Recheck bindings and eligibility at commit. A failed upgrade or crash between publisher success and local acknowledgement must not cause a gap or duplicate publication.
+- P01. Keep a new copy private until the destination confirms it can serve the exact files Podible selected. Starting a scan, finding the same title or hearing that an older copy is ready isn’t enough.
+- P02. The engine asks each publishing destination the same question: can the user access this exact version yet? The destination reports ready, still processing or failed, with evidence tied to the selected files. The engine decides when to retry, when to notify and when to keep the previous copy. A slow destination never triggers a fresh download.
+- P03. Keep the working copy available until the replacement is ready. Just before switching, confirm the files and request still match. If the destination accepted the new copy before Podible crashed, resume from there without publishing it twice.
 - P04. Preserve stable links and paid work for unchanged content. Never attach an old transcript to different audio. Run independent covers, thumbnails, chapters and analysis off the readiness path.
-- P05. Notify only interested recipients for verified items, once per availability event. Respect delivery settings and dry run. A notification failure cannot reverse publication or start a download.
+- P05. Notify the requester once when the specific item they asked for first becomes available. A routine upgrade is silent. A separately requested edition, cut or 4K copy gets its own notice. Respect delivery preferences and dry run. Delivery failures never restart downloads.
 - P06. A missing view with intact files is rebuilt locally. If content is lost, identify all affected versions, suppress false readiness and repair only where authorized. A transient mount outage cannot authorize destructive cleanup.
 
 ## Reuse and cross-seeding
 
-- X01. Reuse never changes the selected edition. Discover matches from saved choices, feeds and backfill. Repeated sightings of the same offer and file set must not create another registration.
-- X02. Check the complete source inventory, exact pinned origins, defect status, reuse threshold and extra-byte budget. Recheck after registration. Different names alone are not a mismatch; equal sizes alone are not proof.
-- X03. Seed-only means no repair downloads into shared files. If protection disappears or verification fails, quiesce only the exact owned registration, preserve originals and reconcile uncertain writes. Tracker downtime is not evidence of a bad file.
-- X04. If a defect arrives after a client accepts a registration, rejecting the local receipt is insufficient. Track and settle the external registration across restart. Never leave an untracked writer.
-- X05. Multiple independent seeds may share bytes. Count actual registrations against their files and covered items, not possible matches. Removing one must not impair another.
+- X01. Cross-seeding means using files we already have to seed another torrent without changing the edition people see. Find matches from saved search results, RSS or rescans. Add each matching torrent to the client only once.
+- X02. Match using existing file names, sizes, layout and known sources within reuse and download limits. Use one matcher across media types. It should recognize renamed files and reorganized folders, explain uncertain matches and leave them out rather than guess. Keep matching separate from searching, adding torrents and monitoring them. Do not reread or hash the files before or after adding a torrent. Only investigate the affected data if Transmission actually tries to transfer it and reports a mismatch.
+- X03. Never download repair pieces into shared files for a seed-only torrent. If that protection disappears or Transmission reports bad data, stop only the affected managed torrent. Keep the originals. A tracker outage is not evidence of bad data.
+- X04. Keep track of every torrent Transmission accepts, even if Podible crashes before saving the reply. If a source is later confirmed wrong or corrupt, stop relying on that source and account for affected torrents. Don’t kick off a full disk check.
+- X05. Several torrents can seed the same files. Count torrents actually added to the client, not possible matches. Removing one must leave the others working.
 
 ## Keeping, evicting and retiring
 
-- R01. Interest, permission to keep a copy available, a client registration and physical ownership are distinct. Withdrawal, hiding a view, removing a torrent record and reclaiming bytes are not interchangeable.
-- R02. Observe configured grace and protection. Under pressure compare eligible holdings on the affected device using distinct demand, viewing, recency and real reclaimable space. Unknown space or missing eligibility cannot authorize eviction.
-- R03. Coordinate removals per device and remeasure free space. Never count shared bytes twice. Recheck actual identity, other versions, pending writers, links and obligations immediately before removal. Recover interrupted work without repeating destructive actions.
-- R04. An eviction preserves interest but prevents automatic reacquisition loops. A new explicit request restores intent. Do not silently extend automatic eviction to families without a policy.
-- R05. A verified season pack may supersede a single episode. Require continuing coverage, exclusive ownership and at least 30 actual seed days before retiring its old client record. Wall time is not seed time. Keep the data.
-- R06. Operator test requests use real acquisition. Never relabel existing holdings. After the minimum age and actual seed obligations for every affected registration, withdraw and retire eligible test records. Real demand adopts the item; shared or uncertain records stay protected.
-- R07. Repeated evidence of an orphan may justify record-only retirement under policy. Never infer ownership from a name or label. Reconcile a lost removal reply against the client before issuing another action.
+- R01. Withdrawing a request, hiding an item from the library, removing a torrent from Transmission and deleting the files are four different actions. For example, a movie can disappear from Plex and still need to stay on disk for seeding.
+- R02. Before making space on a device, rule out anything still protected by a grace period, an active writer, a seeding commitment or another item that needs the files. If free space or permission to remove an item is unknown, leave it alone.
+- R03. Clean up one device at a time and measure free space after each removal. Count shared files only once. Just before deleting anything, confirm it’s still the same file, no other copy or active job needs it and all seeding commitments are met. After a crash, check what’s already gone before continuing.
+- R04. All media types participate in automatic cleanup. Each reports use, such as a watch or book download. When space is tight, one collector compares eligible items on the same device by distinct requesters, frequency and recency of use, bytes actually freed, difficulty of replacing the copy and what else we could seed with that space. Keep request history after removal. Only an explicit new request brings the item back.
+- R05. When a verified season pack replaces a single episode, keep the old torrent until it has actually seeded for at least 30 days. Time spent paused doesn’t count. Before removing just that torrent from the client, confirm the pack still supplies the episode and nothing else needs the old torrent. Keep the files.
+- R06. Test requests follow the normal download and publication process. Once the test finishes or is abandoned, release its temporary request. Ordinary cleanup handles the files and torrents, respecting actual seed time and other requests. A real request keeps the item. Never turn existing holdings into test data.
+- R07. If a tracker repeatedly confirms it no longer lists a torrent, Podible may remove that torrent from Transmission when policy allows. Leave its files alone. A timeout or a missing label isn’t enough. If the removal reply gets lost, check the client before trying again.
 
 ## Operation and support
 
-- O01. Persist accepted commands and required work together. A crash before acknowledgement must not lose the request or duplicate an effect. Preserve IDs, history and in-flight choices across conversion.
-- O02. Bound concurrency, retries and inactivity. Waiting work must not starve unrelated requests. A timeout is not proof the old writer stopped. Fence stale claims and reconcile external effects before allowing a successor.
-- O03. Activity, feed, diagnostics and metrics must agree on why an item was chosen, deferred, rejected, replaced or reused. Link outcomes to items; count one choice once across a pack. Expose stalls and queue age without leaking credentials or other users' private data.
-- O04. Measure completion to verified availability, not queue submission. Track the 12 s movie and 20 s TV batch goals separately from correctness. Never skip verification to hit them.
-- O05. One service, one SQLite authority, private statically composed families. Restart and restore must not depend on old writers or live dual execution. Preserve the previous image and original database as a rollback pair.
-
-## Decisions for the rewrite
-
-| Question | Proposed default and reason |
-|---|---|
-| Which differences deserve separate behavior? | Coverage, completeness, consent, quality and publisher proof. Use the same scheduling, observation, recovery and ownership rules otherwise. |
-| Must every valid mirror wait for Plex? | No. After source approval and proof, independent safe reuse may proceed. Consumers still wait for their own verification. Neither relative call order nor a precise queue timestamp is a promise. |
-| Does every retry need three attempts? | No. Preserve bounded cost and avoid repeated losers. A fixed selection cannot substitute. Test those limits, not a historical loop counter. |
-| Does test cleanup promise free disk? | No. Automatically withdraw and retire eligible records. Only separately authorized file reclamation can promise space. Do not treat a failed cleanup as success. |
-| What if safety and progress conflict? | Preserve the files and explain what evidence is missing. Do not retry forever without a visible state and a way to resume. |
+- O01. Save the request and the work it needs together. If Podible crashes before replying, trying again must neither lose the request nor start a second download. Moving to the new system must preserve IDs, history and work in progress.
+- O02. Limit how many jobs run at once, how long they can go without progress and how often they retry. A job waiting for Plex shouldn’t hold up unrelated requests. A timeout doesn’t mean the old job stopped. Before another job takes over, prevent the old one from making further changes and check what it already did.
+- O03. Activity, the release feed and diagnostics should tell the same story: which item a release was for and why Podible used it, skipped it or decided to wait. Count one season pack once in the metrics, not once per episode. Show how long jobs have waited and which are stuck. Keep credentials and other people’s private data out of these views.
+- O04. Start the clock when the download finishes. Stop when the requested copy is available, not when Podible asks Plex to scan. Aim for 12 seconds for a movie and 20 seconds for a batch of episodes. Don’t skip checks to hit those times.
+- O05. Run one service with one SQLite database. Build media support into the app rather than loading plugins. The new system must restart without the old workers. Keep the previous app and its original database together so we can restore them as a pair.
 
 ## How to evaluate the replacement
 
@@ -126,24 +115,6 @@ The policy decisions below are explicit proposals where intent is unclear.
    A different job count, SQL layout, internal label or helper call is not a
    regression unless it changes an outcome above. Never discard a failing
    safety case simply because its test uses old internals.
-
-### Current entry points to account for at the switch
-
-This is a completeness check on inputs, not a list of replacement jobs.
-Apply O01-O05 throughout. Preserve effects and outstanding work, not names.
-
-| Current job keys | Contract or boundary |
-|---|---|
-| item_lifecycle, movie_acquire, tv_acquire, acquire, download, import | D01-D07, F01-F06, S01-S08, T01-T07, P01-P06. One flow including local import, upgrade and recovery. |
-| tv_sync, movie_dual_write_sync | D01-D05, F03-F05. Sync requests, not a second fulfillment path. |
-| tv_shadow_sync, movie_shadow_sync, tv_shadow_evaluate, movie_shadow_evaluate | Comparison only; no authority to acquire or delete. No requirement to retain a shadow runner. |
-| indexer_feed_sync, tv_feed_match, movie_feed_match, book_feed_match | S01-S08. Feed observations enter ordinary selection. |
-| torrent_reuse_feed, torrent_reuse_backfill, torrent_reuse | X01-X05, T01-T07. Independent discovery triggers, same ownership and client protections. |
-| movie_reconcile, tv_reconcile, reconcile, full_library_refresh | D06, P01-P06, R01-R04. Restore desired views without resurrecting evicted content. |
-| screen_issue_diagnosis | S08, P06. Diagnosis is not authorization. |
-| retention_cleanup, tv_retention_cleanup, tv_retention_pressure, torrent_stewardship_collect | R01-R07, X03-X05. Separate record retirement from space reclamation. |
-| torrent_metrics_collect | T03-T04, O03. Observation alone cannot mutate transfers. |
-| chapter_analysis, cover_generation, metadata_hydration | P04, F04. Keep downstream work independent; catalog updates can change eligibility, not grant consent. |
 
 ### Evidence to mine, not the specification
 

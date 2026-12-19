@@ -1,5 +1,6 @@
 import { admitBookFormats } from "../../src/library/service";
-// Opt in with bun test/architecture/execution.ts
+// Entry prerequisites only. History joins these with completed journeys and
+// downstream traces; never report a plan interception as execution evidence.
 import { spyOn } from "bun:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -137,4 +138,4 @@ for (const [id,label,kind] of routes) {
     results.push({id,label,pass:false,detail:kind + ": " + String(error)});
   }
 }
-console.log(JSON.stringify(results));
+console.log(JSON.stringify(results.map(({id,pass,detail})=>({id,entry:pass,detail}))));

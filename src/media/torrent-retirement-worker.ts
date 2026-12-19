@@ -1,116 +1,103 @@
-import { ownsMaintenance } from "../worker/maintenance-operation";
-import { beginRetirementPass } from "@podible/engine/retirement";
-import { assertWorkerActive } from "../worker/context";
+import { log, ownsMaintenance, type LogSink, type Maintenance, type Repository } from "../runtime/capabilities";
+import { beginRetirementPass, type RetirementGroup } from "@podible/engine/retirement";
 import type { JobRow } from "../app-types";
-import { workerLog, type WorkerContext } from "../worker/context";
-import { findBinding, stewardshipBindingPage, verifyStewardshipDirectory } from "./torrent-stewardship";
-import { privateRetirementDaemon, type RetirementDaemon } from "./torrent-retirement-transmission";
+import { observedSeedFloor, findBinding, stewardshipBindingPage, verifyStewardshipDirectory } from "./torrent-stewardship";
+import { daemonRemovalProof, privateRetirementDaemon, type RetirementDaemon } from "./torrent-retirement-transmission";
 import { TorrentRetirement, type TorrentRetirementAdapters } from "./torrent-retirement";
-import { createOrphanRetirementFence, idleTorrentUseRevision } from "./torrent-retirement-admission";
-import { MINIMUM_SEED_SECONDS } from "./torrent-stewardship-types";
+import { idleTorrentUseRevision } from "./torrent-retirement-admission";
 import type { TestRequest } from "./test-requests";
 import { nextPackRetirementCandidate } from "../tv/pack-retirement-discovery";
 
 type Operation = Parameters<TorrentRetirement["execute"]>[2];
 
-function registrationReview(ctx:WorkerContext, job:JobRow, service:TorrentRetirement, operation:Operation) {
-  const {clientId,infoHash} = operation;
-  return {
-    clientId,nativeId:infoHash,
-    busy:() => idleTorrentUseRevision(ctx.repo,{clientId,infoHash}) === null,
-    run:() => service.execute(ctx,job,operation),
-  };
-}
-
 /** Bounded discovery and reconciliation; all claims occur within the global maintenance lock. */
-export async function processTorrentRetirements(ctx: WorkerContext, job: JobRow,
+export async function processTorrentRetirements(ctx: Repository & LogSink & Maintenance<"key" | "reserve">, job: JobRow,
   batch: { source: "books" | "screen"; offset: number }, adapters: TorrentRetirementAdapters = {}): Promise<void> {
   if (!ownsMaintenance(ctx)) return;
-  assertWorkerActive(ctx);
-  if (ctx.activeLocks?.has("*")) for (const test of ctx.repo.testRequests?.pending() ?? []) {
+  const active = ctx.assertOperationActive;
+  for (const test of ctx.repo.testRequests?.pending() ?? []) {
     if (test.phase !== "testing") continue;
-    assertWorkerActive(ctx);
+    active();
     ctx.repo.testRequests.release(test);
   }
   if (adapters.daemon === null) return;
-  const fence = adapters.fence ?? createOrphanRetirementFence(ctx.repo, { globalMaintenanceHeld: () => ctx.activeLocks?.has("*") === true,
-    readIdentityDigest: adapters.readIdentityDigest });
   let daemon: RetirementDaemon;
   try { daemon = adapters.daemon ?? privateRetirementDaemon(); } catch { return; }
-  const service = new TorrentRetirement(ctx.repo, { ...adapters, fence, daemon });
-  const review = (operation:Operation) => registrationReview(ctx,job,service,operation);
+  const service = new TorrentRetirement(ctx.repo, { ...adapters, daemon });
+  const {maintenance} = ctx;
+  const limit = 2;
+  function review(operation: Omit<Operation,"operationId">, key: string, prior?: string) {
+    const {clientId,infoHash} = operation;
+    return {
+      clientId, nativeId:infoHash,
+      busy:() => idleTorrentUseRevision(ctx.repo,{clientId,infoHash}) === null,
+      async run() {
+        const operationId = prior ?? maintenance.reserve(key,limit);
+        if (!operationId) return {status:"blocked" as const};
+        return service.execute(ctx,job,{...operation,operationId});
+      },
+    };
+  }
   const deferred = (message:string) => () => {
-    assertWorkerActive(ctx);
-    workerLog(ctx, `[stewardship] ${message}`);
+    active();
+    log(ctx, `[stewardship] ${message}`);
   };
   const now = adapters.now ?? Date.now;
-  let attempts = 0;
   await beginRetirementPass(service.pending().map(({operationId,source,clientId,infoHash,testItem,packNomination}) => ({
-    ...review({operationId,source,clientId,infoHash,...(testItem && {testItem}),...(packNomination && {packNomination})}),
+    ...review({source,clientId,infoHash,testItem,packNomination},"",operationId),
     deferred:deferred(`Retirement ${operationId} could not be reconciled; its admission fence remains closed.`),
   })),now,[
-    async function* tests() {
-      for (const test of ctx.repo.testRequests?.pending() ?? []) {
-        if (now() - Date.parse(test.createdAt) < MINIMUM_SEED_SECONDS * 1000) continue;
-        const failed = deferred(`Test retirement deferred for ${test.kind} #${test.itemId}.`);
-        const candidate = await testCandidate(ctx,job,test,service,daemon).catch(failed);
-        if (candidate) yield {...candidate,deferred:failed};
-      }
-    },
+    () => (ctx.repo.testRequests?.pending() ?? []).map((test: TestRequest): RetirementGroup => {
+      const {kind, itemId, createdAt} = test;
+      const source = kind === "book" ? "books" : "screen";
+      const failed = deferred(`Test retirement deferred for ${kind} #${itemId}.`);
+      return {
+        createdAt, withdrawn:test.phase === "withdrawn", deferred:failed,
+        inventory() {
+          active();
+          const registrations = ctx.repo.testRequests.inventory(test);
+          if (!registrations) return null;
+          const members = registrations.map(({clientId, hash}) => {
+            const locator = { source, clientId, infoHash:hash } as const;
+            const binding = findBinding(ctx.repo,locator);
+            if (!binding || clientId !== daemon.clientId || binding.media !== ({book:"books",movie:"movies",tv:"tv"})[kind])
+              throw Error("Test registration ownership changed");
+            return {
+              ...review({...locator,testItem:{kind,itemId}},"test:" + binding.key), deferred:failed,
+              retired:() => ctx.repo.registrations.review(locator).status === "retired",
+              seedFloor:() => observedSeedFloor(ctx.repo,binding),
+              async observe() {
+                await verifyStewardshipDirectory(ctx.repo,binding);
+                active();
+                return daemonRemovalProof(binding,await daemon.read(binding),now());
+              },
+            };
+          });
+          return {
+            members,
+            transaction(effect) { active(); ctx.repo.transaction(effect); },
+            withdraw: () => ctx.repo.testRequests.withdraw(ctx.repo,test,registrations),
+            finish: () => ctx.repo.testRequests.finish(test),
+          };
+        },
+      };
+    }),
     () => {
       const pending = service.pending();
       if (pending.length >= 5 || pending.filter(intent => intent.packNomination).length >= 2) return [];
       const candidate = nextPackRetirementCandidate(ctx.repo,daemon.clientId);
       if (!candidate) return [];
-      const operationId = ctx.maintenance.reserve("pack:" + candidate.infoHash,2);
-      if (!operationId) return [];
-      attempts++;
       return [{
-        ...review({...candidate,operationId}),
-        deferred:deferred(`Pack retirement ${operationId} was deferred; no broader removal will be attempted.`),
+        ...review(candidate,"pack:" + candidate.infoHash),
+        deferred:deferred("Pack retirement was deferred; no broader removal will be attempted."),
       }];
     },
     function* bindings() {
       const current = stewardshipBindingPage(ctx.repo, batch.source, batch.offset, 50, daemon.clientId);
       for (const binding of current.bindings) {
-        if (attempts >= 2 || service.pending().length >= 5) break;
-        if (!service.reviewOrphan(binding, now()).eligible) continue;
-        const operationId = ctx.maintenance.reserve("binding:" + binding.key,2);
-        if (!operationId) break;
-        attempts++;
-        yield review({operationId,source:batch.source,clientId:binding.clientId,infoHash:binding.hash});
+        if (service.reviewOrphan(binding, now()).eligible)
+          yield review({source:batch.source,clientId:binding.clientId,infoHash:binding.hash},"binding:" + binding.key);
       }
     },
-  ]);
-}
-
-async function testCandidate(ctx: WorkerContext, job: JobRow, test: TestRequest,
-  service: TorrentRetirement, daemon: RetirementDaemon) {
-  if (!ownsMaintenance(ctx) || !ctx.activeLocks?.has("*")) throw new Error("Test retirement requires exclusive maintenance");
-  assertWorkerActive(ctx);
-  const repo = ctx.repo, registrations = repo.testRequests.inventory(test);
-  if (!registrations) return;
-  const source = test.kind === "book" ? "books" : "screen";
-  const testItem = { kind: test.kind, itemId: test.itemId };
-  for (const { clientId, hash } of registrations) {
-    const locator = { source, clientId, infoHash: hash } as const;
-    const binding = findBinding(repo, locator);
-    if (!binding || clientId !== daemon.clientId || binding.media !== ({ book: "books", movie: "movies", tv: "tv" })[test.kind]) return;
-    if (test.phase === "withdrawn") {
-      const registration = repo.registrations.review(locator);
-      if (registration.status === "retired") continue;
-      if (registration.status !== "idle") return;
-      const operationId = ctx.maintenance.reserve("test:" + binding.key, 2);
-      if (operationId) return registrationReview(ctx,job,service,{ ...locator, operationId, testItem });
-      return;
-    }
-    await verifyStewardshipDirectory(repo, binding);
-    if (!service.canWithdraw(binding,await daemon.read(binding))) return;
-  }
-  repo.transaction(() => {
-    assertWorkerActive(ctx);
-    if (test.phase === "withdrawn") repo.testRequests.finish(test);
-    else if (registrations.every(r => idleTorrentUseRevision(repo, { clientId: r.clientId, infoHash: r.hash }) !== null))
-      repo.testRequests.withdraw(repo, test, registrations);
-  });
+  ], {limit, available: () => service.pending().length < 5});
 }

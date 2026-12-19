@@ -1,9 +1,7 @@
-import { ownsMaintenance } from "../worker/maintenance-operation";
-import { assertWorkerActive } from "../worker/context";
+import { assertActive, log, ownsMaintenance, type Lease, type LogSink, type Maintenance, type Stores, type Settings } from "../runtime/capabilities";
 import path from "node:path";
 import { constants, promises as fs } from "node:fs";
 import { z } from "zod";
-import { workerLog, type WorkerContext } from "../worker/context";
 import { managedClient } from "./managed-transmission";
 import { formatJobs, managedRoots } from "./formats";
 import { managedPaths } from "./managed-storage";
@@ -76,9 +74,9 @@ export async function readTvCrossSeedLayoutCoverage(managedRoot: string, clientI
   return [...paths].sort();
 }
 
-export async function reconcileTvCrossSeedCoverage(ctx: WorkerContext) {
+export async function reconcileTvCrossSeedCoverage(ctx: Stores<"crossSeed" | "getJsonState" | "setJsonState"> & Settings<"tv"> & Maintenance) {
   if (!ownsMaintenance(ctx)) throw new Error("Coverage repair requires durable execution");
-  const active = () => assertWorkerActive(ctx);
+  const active = ctx.assertOperationActive;
   const cursor = ctx.repo.getJsonState<string>(coverageCursorKey) ?? "";
   const limit = 10, candidates = ctx.repo.crossSeed.tvLayoutCoverageCandidates(cursor, limit);
   for (const candidate of candidates) {
@@ -98,7 +96,7 @@ export async function reconcileTvCrossSeedCoverage(ctx: WorkerContext) {
 }
 
 /** Opens only ownership metadata and stats. Never hashes or reads media payloads. */
-export async function validateSeedLayout(ctx: WorkerContext, registration: OptimisticRegistration) {
+export async function validateSeedLayout(ctx: Stores<"crossSeed"> & Settings & Lease, registration: OptimisticRegistration) {
   const receipt = ctx.repo.crossSeed.receipt(registration.operationId)!;
   const settings = ctx.getSettings(), scope = receipt.command.scope;
   const expectedRoot = formatJobs[scope.media].rootId;
@@ -120,7 +118,7 @@ export function assertSeedMembers(downloads:string, registration:Pick<Optimistic
     throw Error("Reuse requires the exact active files");
 }
 
-export async function verifySeedLayout(ctx:WorkerContext, registration:Pick<OptimisticRegistration,"ref"|"location"|"planId"|"plan">,
+export async function verifySeedLayout(ctx: Lease, registration:Pick<OptimisticRegistration,"ref"|"location"|"planId"|"plan">,
   expectedRoot:string, downloads:string) {
   if (registration.location.rootId !== expectedRoot || path.isAbsolute(registration.location.relativePath) ||
     registration.location.relativePath.split(/[\\/]/).some(part => !part || part === "." || part === ".."))
@@ -140,7 +138,7 @@ export async function verifySeedLayout(ctx:WorkerContext, registration:Pick<Opti
     layout.definitionDigest !== reuseDigest({ id: registration.planId, root, capabilities }) ||
     layout.files.length !== registration.plan.files.length) throw new Error("Optimistic layout receipt changed");
   for (const [index, file] of registration.plan.files.entries()) {
-    assertWorkerActive(ctx);
+    assertActive(ctx);
     if (!file.source || file.size !== file.source.size) throw new Error("Optimistic member is not fully mapped");
     const current = await captureReuseFile({ root: file.source.root, sourceId: file.source.id, sourcePath: file.source.path,
       sourceTorrentId: file.source.sourceTorrentId, sha256: file.source.identity.sha256, hash: false });
@@ -162,15 +160,20 @@ export async function verifySeedLayout(ctx:WorkerContext, registration:Pick<Opti
   return downloads;
 }
 
+export type SeedMonitor = Stores<"getJsonState" | "setJsonState" | "crossSeed" | "getJobStatus" |
+  "itemJobs" | "reuseTorrent" | "releaseHealth"> & Settings & LogSink & Maintenance & {
+  itemServices?: Pick<import("./item-family").ItemServices, "client" | "storage">;
+};
+
 /** Scheduled stewardship invokes this after completed acquisition jobs have left execution. */
-export async function processOptimisticCrossSeeds(ctx: WorkerContext, adapters: CrossSeedMonitorAdapters = {}): Promise<void> {
+export async function processOptimisticCrossSeeds(ctx: SeedMonitor, adapters: CrossSeedMonitorAdapters = {}): Promise<void> {
   if (!ownsMaintenance(ctx)) throw new Error("Optimistic monitoring requires durable execution");
+  const active = ctx.assertOperationActive;
   const cursor = ctx.repo.getJsonState<string>(cursorKey) ?? "";
   const batch = ctx.repo.crossSeed.optimisticRegistrations(25, cursor);
   for (const registration of batch) {
     await withRegistrationLock(
       { clientId: registration.ref.clientId, infoHash: registration.ref.nativeId }, async () => {
-        const active = () => assertWorkerActive(ctx);
         active();
         const current = ctx.repo.crossSeed.optimisticRegistration(registration.operationId);
         const receipt = ctx.repo.crossSeed.seedReceipt(registration.operationId);
@@ -199,10 +202,10 @@ export async function processOptimisticCrossSeeds(ctx: WorkerContext, adapters: 
               current.plan.files.some(({ source }) => source && ctx.repo.releaseHealth.isContentFileBlocked(source.id, source.sourceTorrentId));
           },item).reconcileMismatch();
         } catch {
-          active(); workerLog(ctx, `[cross-seed-monitor] operation=${registration.operationId} retained for ownership/layout/removal reconciliation`);
+          active(); log(ctx, `[cross-seed-monitor] operation=${registration.operationId} retained for ownership/layout/removal reconciliation`);
         }
       });
   }
-  assertWorkerActive(ctx);
+  active();
   ctx.repo.setJsonState(cursorKey, batch.length === 25 ? batch.at(-1)!.operationId : "");
 }

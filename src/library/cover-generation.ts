@@ -1,3 +1,4 @@
+import { assertActive, log, type Lease, type LogSink, type Repository, type Settings } from "../runtime/capabilities";
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -8,7 +9,6 @@ import { createHash } from "node:crypto";
 
 import type { BookRow, JobRow } from "../app-types";
 import type { BooksRepo } from "../repo";
-import { assertWorkerActive, type WorkerContext } from "../worker/context";
 import { htmlToPlainText } from "../utils/strings";
 
 import { coverDirectoryForBook } from "./covers";
@@ -78,12 +78,12 @@ export async function generateCoverForBook(
   repo: BooksRepo,
   bookId: number,
   apiKey: string,
-  options?: { ctx: WorkerContext; deps?: CoverGenerationDeps }
+  options?: { ctx: Lease; deps?: CoverGenerationDeps }
 ): Promise<string> {
   const book = repo.catalog.getBookRow(bookId);
   if (!book) throw new Error(`Book ${bookId} not found`);
   if (book.cover_path) return book.cover_path;
-  assertWorkerActive(options?.ctx);
+  assertActive(options?.ctx);
 
   const coverDir = coverDirectoryForBook(repo, book);
   await mkdir(coverDir, { recursive: true });
@@ -93,7 +93,7 @@ export async function generateCoverForBook(
   const writeArtifact = async (target: string, bytes: Uint8Array) => {
     const temporary = `${target}.tmp`;
     await writeFile(temporary, bytes);
-    assertWorkerActive(options?.ctx);
+    assertActive(options?.ctx);
     await rename(temporary, target);
     return target;
   };
@@ -105,31 +105,31 @@ export async function generateCoverForBook(
       throw error;
     }
   };
-  assertWorkerActive(options?.ctx);
+  assertActive(options?.ctx);
   if (!(await hasArtifact(rawPath))) {
     const bytes = await (options?.deps?.generateImage ?? generateImage)(book, apiKey, repo);
     await writeArtifact(rawPath, bytes);
   }
-  assertWorkerActive(options?.ctx);
+  assertActive(options?.ctx);
   if (!(await hasArtifact(markedPath))) {
     const bytes = await (options?.deps?.watermark ?? watermarkGeneratedCover)(await readFile(rawPath));
     await writeArtifact(markedPath, bytes);
   }
   const publicationDirectory = path.join(coverDir, ".generated-covers", identity);
   const coverPath = path.join(publicationDirectory, GENERATED_COVER_FILENAME);
-  assertWorkerActive(options?.ctx);
+  assertActive(options?.ctx);
   const current = repo.catalog.getBookRow(bookId);
   if (!current) throw new Error(`Book ${bookId} no longer exists`);
   if (current.cover_path) return current.cover_path;
   const bytes = await readFile(markedPath);
   // Publication never overwrites an image another execution has already selected.
-  assertWorkerActive(options?.ctx);
+  assertActive(options?.ctx);
   const latest = repo.catalog.getBookRow(bookId);
   if (latest?.cover_path) return latest.cover_path;
   await mkdir(publicationDirectory, { recursive: true });
   await writeArtifact(coverPath, bytes);
   repo.transaction(() => {
-    assertWorkerActive(options?.ctx);
+    assertActive(options?.ctx);
     if (!repo.catalog.getBookRow(bookId)?.cover_path) repo.catalog.updateBookMetadata(bookId, { coverPath });
   });
   return repo.catalog.getBookRow(bookId)?.cover_path ?? coverPath;
@@ -283,8 +283,8 @@ export function queueMissingCoverGeneration(repo: BooksRepo, bookId: number): Jo
   });
 }
 
-export async function processCoverGenerationJob(ctx: WorkerContext, job: JobRow, deps?: CoverGenerationDeps): Promise<"done"> {
-  assertWorkerActive(ctx);
+export async function processCoverGenerationJob(ctx: Repository & Settings<"agents"> & Lease & LogSink, job: JobRow, deps?: CoverGenerationDeps): Promise<"done"> {
+  assertActive(ctx);
   if (!job.book_id) {
     return "done";
   }
@@ -309,12 +309,4 @@ function safeJsonRecord(value: string): Record<string, unknown> {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
-}
-
-function log(ctx: WorkerContext, message: string): void {
-  if (ctx.onLog) {
-    ctx.onLog(message);
-    return;
-  }
-  console.log(message);
 }

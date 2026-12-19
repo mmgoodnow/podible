@@ -94,7 +94,7 @@ async function serialized<T>(key: string, action: () => Promise<T>): Promise<T> 
 export function prepareCanonicalDownload(input: PrepareInput): Promise<CanonicalDownload | null> {
   return serialized(input.sourceRoot, () => prepare(input));
 }
-type Inspection = Omit<PrepareInput,"allowCreate"|"prefill"|"metainfo"> & {metadata:ReturnType<typeof inspectMetainfo>};
+type Inspection = Omit<PrepareInput,"allowCreate"|"prefill"|"metainfo"> & {metadata:{infoHash:string;files:readonly {path:string;size:number}[]}};
 export function inspectCanonicalDownload(input: Inspection) {
   return serialized(input.sourceRoot, () => prepare({...input,allowCreate:false}));
 }

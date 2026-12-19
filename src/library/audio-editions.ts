@@ -1,12 +1,10 @@
 import { activateSelection } from "@podible/engine/activation";
-import { dispatchAdmission, planAdmission } from "@podible/engine/demand";
 import {
   audioEditionLabels, audioEditionSchema, performancePolicy as policy, performanceSchema as constraints,
   type AudioEdition, type PerformanceConstraints as Constraints,
 } from "@podible/books/performance";
 import { physicalFileProof } from "../media/file-inventory";
 import { bookPartWriters } from "./book-parts";
-import { bookJobs } from "../media/formats";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
 
@@ -61,23 +59,11 @@ export function queueAudioEditionRequest(repo: BooksRepo, bookId: number, editio
     if (userId != null) repo.catalog.recordRequest(bookId,userId,undefined,policy(edition,spec));
     const existing = readAudioEditionStatus(repo, bookId, edition,spec);
     if (existing.status === "ready" || existing.status === "importing") return existing;
-    // Only the exact performance may settle its interrupted add. A different
-    // recording for the same title is neither a substitute nor a conflict.
-    const owners = existing.jobId === null ? [] : repo.bookWriters(bookId,["audio"])
-      .filter(row => row.job === existing.jobId && row.specific);
-    const plan = planAdmission(["audio"],owners);
-    if (plan.needed.length && (existing.status === "queued" || existing.status === "searching"))
-      throw Error("Missing audiobook request reservation");
-    dispatchAdmission(plan,{
-      resume:actions=>repo.resumeWriters(actions),
-      start(media) {
-        const job = repo.createJob({ type: bookJobs.acquire, bookId, payload: { bookId, media, audioEdition: edition } });
-        repo.saveDiscoveryDecision(job.id,decision.parse({
-          bookId,edition,policy:policy(edition,spec),spec:userId == null ? undefined : spec,
-        }));
-        return job.id;
-      },
-    });
+    repo.admit({kind:"book",bookId,formats:["audio"],performance:{
+      policy:policy(edition,spec),edition,existing:existing.jobId,
+      required:existing.status==="queued" || existing.status==="searching",
+      decision:decision.parse({bookId,edition,policy:policy(edition,spec),spec:userId == null ? undefined : spec}),
+    }});
     return readAudioEditionStatus(repo,bookId,edition,spec);
   });
 }

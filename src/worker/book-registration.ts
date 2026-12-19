@@ -99,10 +99,13 @@ export async function reconcileBookRegistration(ctx: WorkerContext, progress: Bo
   const plan = progress.read();
   if (!plan || !plan.adding) return;
   const {bind} = journal(progress,plan);
-  let stopped: ReturnType<typeof bind>;
+  const {adding} = plan;
+  let receipt: {proof:"bound"|"absent"; stopped:ReturnType<typeof bind>} | undefined;
   const check = pendingBookRegistration(ctx,writer,bookId,media,plan,reason,(release,eligible) => {
-    stopped = bind(plan.adding!.part,release,{baseline,eligible:release !== null && allowed() && eligible});
+    const stopped = bind(adding.part,release,{baseline,eligible:release !== null && allowed() && eligible});
+    receipt = {proof:release === null ? "absent" : "bound",stopped};
   });
   await reconcileRegistration(ctx.repo,check);
-  return stopped;
+  if (!receipt) throw Error("Missing book registration settlement");
+  return {...receipt,key:adding.key,infoHash:adding.cache.infoHash};
 }

@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./feed": "./feed.ts",
     "./import": "./import.ts",
     "./identity": "./identity.ts",
     "./plex": "./plex.ts",

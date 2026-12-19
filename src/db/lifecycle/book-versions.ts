@@ -1,4 +1,4 @@
-import { AttemptStore, VersionStore } from "@podible/lifecycle/store";
+import { VersionStore } from "@podible/lifecycle/store";
 import { sourceOrigin } from "@podible/lifecycle/contributions";
 import type { Database } from "bun:sqlite";
 import type { Insertable } from "kysely";
@@ -73,32 +73,11 @@ export class BookVersions {
     const from = itemId(edition), to = from+":"+policy;
     if (edition.kind !== "audio" || publisher.item !== from || publisher.version !== version)
       throw new Error("Performance does not match the verified recording");
-    const attempts = new AttemptStore(this.db);
-    attempts.cover(publisher.acquisition,[to],"evidence");
-    for (const {id} of this.db.query<{id:string},[string,string]>(`
-      SELECT DISTINCT acquisition_id AS id FROM lifecycle_file_sources WHERE version_id=? AND item_id=?
-    `).all(version,from)) attempts.cover(id,[to],"evidence");
-    this.store.share(version,from,to);
-    return this.store.publish(to,version,publisher.acquisition) ? to : null;
+    return this.store.publishPolicy(version,from,to,publisher.acquisition) ? to : null;
   }
 
   sourceChanged(item: Item, releaseId: number, failed: boolean) {
-    if (failed) {
-      const shared = this.db.query<{item_id:string;version_id:string},[string,number]>(`
-        SELECT item_id,version_id FROM lifecycle_publications WHERE status='active' AND item_id<>?
-        AND version_id IN (SELECT version_id FROM lifecycle_file_sources
-          JOIN lifecycle_release_sources USING(acquisition_id,part) WHERE release_id='book:' || ?)`)
-        .all(itemId(item),releaseId);
-      for (const row of shared) this.store.unpublish(row.item_id,row.version_id);
-    }
-    // A change to an alternate must not silently override a saved selection.
-    const affected = this.db.query(`
-      SELECT 1 FROM lifecycle_file_sources s JOIN lifecycle_release_sources r USING(acquisition_id,part)
-      LEFT JOIN lifecycle_publications p ON p.item_id=s.item_id AND p.status='active'
-      WHERE s.item_id=? AND r.release_id='book:' || ? AND
-        CASE WHEN ? THEN p.version_id=s.version_id ELSE p.version_id IS NULL END LIMIT 1
-    `).get(itemId(item), releaseId, Number(failed));
-    if (affected) this.publish(item);
+    if (this.store.sourceChanged(itemId(item),"book:"+releaseId,failed)) this.publish(item);
   }
 
   publish(item: Item, publisher?:EditionPublisher|null) {
@@ -107,10 +86,6 @@ export class BookVersions {
     const version = winner == null ? null : "book:" + winner;
     if (publisher && (publisher.version !== version || publisher.item !== id))
       throw new Error("Verified book publisher does not match the selected edition");
-    // Editing an alternate does not republish the incumbent. A new manual
-    // selection or replacing its files cannot inherit the old grant.
-    if (!publisher && this.db.query(`SELECT 1 FROM lifecycle_publications
-      WHERE item_id=? AND status='active' AND version_id=?`).get(id,version)) return;
-    return this.store.publish(id,version,publisher?.acquisition);
+    return this.store.publish(id,version,publisher?.acquisition,"refresh");
   }
 }

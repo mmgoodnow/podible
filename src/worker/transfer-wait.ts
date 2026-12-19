@@ -4,6 +4,7 @@ import { z } from "zod";
 import type { OperationStore, Claim, Transition } from "../db/operations";
 import type { ObservationWait, SavedProgress } from "@podible/engine/observation";
 import type { TorrentRef, DownloadLocation } from "../media/torrent-client";
+import { verificationStage } from "../media/publication-cursor";
 import { publicationWait, type PublicationWait } from "./publication-wait";
 
 const progress = z.object({
@@ -86,60 +87,61 @@ export type AcquisitionWaits = {
   group(transfers: Registration[], attachment: Json): ObservationWait;
 };
 
-export type InspectionProgress<I> = {
-  resume?: I;
-  save(value: I): void;
-  clear(nextStage: string): void;
-};
-
-export function inspectionProgress<I>(ops: OperationStore, claim: Claim, schema: z.ZodType<I>): InspectionProgress<I> {
-  let resume = claim.stage === "inspect" ? schema.parse(JSON.parse(claim.state_json ?? "null")) : undefined;
+// Only this journal maps evidence to operation stages. An observation
+// envelope authenticates the members; it isn't itself a selection receipt.
+export function acquisitionJournal(ops:OperationStore, claim:Claim, initial:string, waits:AcquisitionWaits) {
+  const observing = claim.stage === stage;
+  const cursor = observing ? {...claim,state_json:JSON.stringify(transferAttachment(claim))} : claim;
+  const phase = observing || claim.stage === "attached" ? "transfer" :
+    claim.stage === "register" ? "registration" : claim.stage === "inspect" ? "inspection" :
+    claim.stage === "verify" || claim.stage === verificationStage ? "publication" : undefined;
+  function save(next:string,value:unknown) {
+    ops.checkpoint(claim,z.json().parse(value),next);
+  }
   return {
-    get resume() { return resume; },
-    save(value) {
-      ops.checkpoint(claim, z.json().parse(schema.parse(value)), "inspect");
-    },
-    clear(nextStage) {
+    cursor,phase,initial,
+    validateSubscription(members:()=>Registration[]) { if (observing) waits.resumeGroup(members()); },
+    selection:(value:unknown) => save(initial,value),
+    registration:(value:unknown) => save("register",value),
+    attached:(value:unknown) => save("attached",value),
+    inspected:(value:unknown) => save("inspect",value),
+    staged:(value:unknown) => save("verify",value),
+    clear() {
       const current = ops.get(claim.id)?.stage;
-      if (current === "inspect" || current === "attached" || current === stage)
-        ops.checkpoint(claim, null, nextStage);
-      resume = undefined;
+      if (current === "inspect" || current === "attached" || current === stage) save(initial,null);
+    },
+    clearRegistration() {
+      const current = ops.get(claim.id);
+      if (phase !== "registration" || current?.stage !== "register" || current.state_json !== claim.state_json)
+        throw new Error("Registration changed during reconciliation");
+      save(initial,null);
     },
   };
 }
 
-// The adapter owns the evidence; the worker owns where to persist it and
-// how to carry the exact attachment through a sleeping transfer.
-export function acquisitionProgress<R, A, I>(ops: OperationStore, claim: Claim, waits: AcquisitionWaits,
-  schemas: { registration: z.ZodType<R>; attachment: z.ZodType<A>; inspection: z.ZodType<I> }) {
-  const saved = claim.state_json ? JSON.parse(claim.state_json) : null;
-  let attachment = claim.stage === "attached" ? schemas.attachment.parse(saved)
-    : claim.stage === stage ? schemas.attachment.parse(transferAttachment(claim)) : undefined;
+export function acquisitionProgress<R,A,I>(journal:ReturnType<typeof acquisitionJournal>, waits:AcquisitionWaits,
+  schemas:{registration:z.ZodType<R>;attachment:z.ZodType<A>;inspection:z.ZodType<I>}) {
+  const {cursor,phase} = journal;
+  const saved = cursor.state_json ? JSON.parse(cursor.state_json) : null;
+  let attachment = phase === "transfer" ? schemas.attachment.parse(saved) : undefined;
+  let resume = phase === "inspection" ? schemas.inspection.parse(saved) : undefined;
   if (attachment !== undefined) waits.carry(z.json().parse(attachment));
-  const inspection = inspectionProgress(ops,claim,schemas.inspection);
   return {
-    adding: claim.stage === "register" ? schemas.registration.parse(saved) : undefined,
+    adding:phase === "registration" ? schemas.registration.parse(saved) : undefined,
     get attachment() { return attachment; },
-    get resume() { return inspection.resume; },
-    save:inspection.save,
-    clear(nextStage:string) {
-      inspection.clear(nextStage);
-      attachment = undefined;
+    get resume() { return resume; },
+    save(value:I) { journal.inspected(schemas.inspection.parse(value)); },
+    clear(_nextStage?:string) {
+      journal.clear();
+      resume = attachment = undefined;
       waits.carry(null);
     },
-    beforeAdd(value: R) {
-      ops.checkpoint(claim, z.json().parse(schemas.registration.parse(value)), "register");
-    },
-    clearRegistration(nextStage: string) {
-      const current = ops.get(claim.id);
-      if (claim.stage !== "register" || current?.stage !== "register" || current.state_json !== claim.state_json)
-        throw new Error("Registration changed during reconciliation");
-      ops.checkpoint(claim, null, nextStage);
-    },
-    bind(value: A) {
+    beforeAdd(value:R) { journal.registration(schemas.registration.parse(value)); },
+    clearRegistration:journal.clearRegistration,
+    bind(value:A) {
       attachment = schemas.attachment.parse(value);
       const receipt = z.json().parse(attachment);
-      ops.checkpoint(claim, receipt, "attached");
+      journal.attached(receipt);
       waits.carry(receipt);
     },
   };

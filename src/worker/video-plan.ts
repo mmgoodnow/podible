@@ -35,7 +35,7 @@ function videoPlan<A,R,D,S,I,V,P,T>(run: MovieRun | TvRun, ports:Plan<A,R,D,S,I,
   inspection?:Checkpoints<A,R,D,S>["inspection"];
   resumeInspection?(attachment:Attachment):S;
   clear():void;
-  progress: Pick<MovieProgress,"clear" | "clearRegistration">;
+  progress: {clear(stage:string):void;clearRegistration(stage:string):void};
   fixed?:boolean;
   stop?():void;
 }) {

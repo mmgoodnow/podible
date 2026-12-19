@@ -9,7 +9,7 @@ import { retirementDigest } from "./torrent-retirement-evidence";
 import type { RetirementBinding, RetirementConsumerSnapshot, TorrentRetirementFence } from "./torrent-retirement-types";
 
 export type TorrentRecordRef = { clientId: string; infoHash: string };
-type AdmissionRepo = Pick<BooksRepo, "transaction" | "registrations">;
+type AdmissionRepo = Pick<BooksRepo, "registrations">;
 const refSchema = z.object({ clientId: z.string().regex(/^transmission:[a-f0-9-]{36}$/), infoHash: z.string().regex(/^[a-f0-9]{40}$/) }).strict();
 export function idleTorrentUseRevision(repo: AdmissionRepo, ref: TorrentRecordRef): number | null {
   const review = repo.registrations.review(refSchema.parse(ref));
@@ -17,9 +17,6 @@ export function idleTorrentUseRevision(repo: AdmissionRepo, ref: TorrentRecordRe
 }
 export function assertTorrentDatabaseWritable(db: Database, ref: TorrentRecordRef): void {
   new RegistrationJournal(db).assertWritable(refSchema.parse(ref));
-}
-export function assertTorrentAdmitted(db: Database, clientId: string, infoHash: string): void {
-  assertTorrentDatabaseWritable(db, { clientId, infoHash });
 }
 export function assertNoPendingTorrentRetirements(repo: AdmissionRepo): void {
   if (repo.registrations.pending().length) throw new Error("Torrent record retirement is unresolved; configuration changes are fenced");

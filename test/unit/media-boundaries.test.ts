@@ -107,9 +107,18 @@ test("media workflows share the attempt loop and screen registration checkpoints
   }
   const selection = await Bun.file(path.join(src, "worker/video-selection.ts")).text();
   expect(selection).not.toMatch(/\b(?:discover|waitForIndexers|deferProvider)\s*\(/);
-  for (const step of ["searchSources","discoverReleases"]) {
-    expect(selection.match(new RegExp("\\b"+step+"\\s*\\(","g"))).toHaveLength(1);
+  expect(selection).not.toMatch(/\bdiscoverReleases\b/);
+  expect(selection.match(/\bsearchSources\s*\(/g)).toHaveLength(1);
+  expect(selection.match(/\bsearchRanked\s*\(/g)).toHaveLength(1);
+  const discoveryOwners: string[] = [];
+  for await (const file of new Bun.Glob("**/*.ts").scan(src)) {
+    const source = await Bun.file(path.join(src, file)).text();
+    if (/\bdiscoverReleases\b/.test(source)) discoveryOwners.push(file);
   }
+  expect(discoveryOwners.sort()).toEqual(["worker/provider-step.ts", "worker/selection.ts"]);
+  const shared = await Bun.file(path.join(src, "worker/selection.ts")).text();
+  expect(shared.match(/\bdiscoverReleases\s*\(/g)).toHaveLength(1);
+  expect(shared).toMatch(/export async function searchRanked\b[^]*?await discoverReleases\s*\(ctx,/);
   expect(await Bun.file(path.join(src,"worker/downloads.ts")).exists()).toBe(false);
   const downloads = await Bun.file(path.join(src, "worker/book-operation.ts")).text();
   expect(downloads).not.toContain('resume({stage:"resume"');

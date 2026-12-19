@@ -1,14 +1,14 @@
+import { assertActive, ownsMaintenance, type Lease, type Maintenance, type Stores } from "../runtime/capabilities";
 import { relievePressure, type PressureSource } from "@podible/engine/retention";
 import { lstatSync, readFileSync, unlinkSync, readlinkSync as readFileLink, openSync, fsyncSync, closeSync } from "node:fs";
 import path from "node:path";
 import type { RemovalResult } from "@podible/lifecycle/evictions";
 import type { ResourceKey } from "./retention";
 import { z } from "zod";
-import { evict, type EvictionOutcome, type RemovalSafety } from "@podible/engine/eviction";
+import { evict, type RemovalSafety } from "@podible/engine/eviction";
+import type { BooksRepo } from "../repo";
 import type { JobRow } from "../app-types";
 import type { PhysicalFile } from "./retention-service";
-import { assertWorkerActive, type WorkerContext } from "../worker/context";
-import { ownsMaintenance } from "../worker/maintenance-operation";
 import { evictionFiles, originalProof } from "./eviction-files";
 import { observeRecoveryMount, observeRecoveryView, repairRecoveryView, recoveryContained, recoveryDirectory, type RecoveryMount } from "./recovery-filesystem";
 import { withPublicationLock } from "./publication";
@@ -54,6 +54,8 @@ export type EvictionPolicy = Pick<Parameters<typeof evictionFiles>[0], "director
   demandChanged?(): boolean;
   retireView(fence: Fence, active: () => void): void | Promise<void>;
   resource: ResourceKey;
+  siblings?: {resource:ResourceKey;intentRevision:number}[];
+  reconcilePublisher?():Promise<void>;
   restore(present: string[]): Record<string,unknown>;
   selectedEntries(): LibraryViewEntry[];
 };
@@ -87,35 +89,36 @@ export function retireLinks(plan:{contentId:string;views:{relativePath:string;co
   // after newer demand; unrelated manifest entries are never rewritten or retired here.
 }
 
-export function videoMount(ctx: WorkerContext, root:string, view:"movies"|"tv") {
+export function videoMount(repo: BooksRepo, root:string, view:"movies"|"tv") {
   return () => {
-    if (ctx.repo.readSettings()?.[view].managedRoot!==root) throw new Error("Retention mount changed");
-    return observeRecoveryMount(ctx.repo,root,view);
+    if (repo.readSettings()?.[view].managedRoot!==root) throw new Error("Retention mount changed");
+    return observeRecoveryMount(repo,root,view);
   };
 }
 
 type Allocation = {
   sources: readonly {
     namespaces: readonly [string,...string[]];
-    pressure(): PressureSource;
+    pressure(): PressureSource | PressureSource[];
     load(id:string): EvictionPolicy;
   }[];
   afterCheckpoint?: EvictionPolicy["afterCheckpoint"];
 };
 
-async function reserve(ctx: WorkerContext, allocation: Allocation) {
+type EvictionStore = Stores<"readSettings" | "retention" | "transferMetrics" | "transaction">;
+async function reserve(ctx: EvictionStore & Lease, allocation: Allocation) {
   const settings = ctx.repo.readSettings();
   if (!settings) return;
   const snapshot = JSON.stringify(settings);
-  await relievePressure(allocation.sources.map(source => source.pressure()), settings.retention.minimumFreeBytes, () => {
-    assertWorkerActive(ctx);
+  await relievePressure(allocation.sources.flatMap(source => source.pressure()), settings.retention.minimumFreeBytes, () => {
+    assertActive(ctx);
     return JSON.stringify(ctx.repo.readSettings()) === snapshot;
   },device => ctx.repo.retention.unfinishedOn(device), () => ctx.repo.transferMetrics.pressureEvidence());
 }
 
 // An explicit removal must match its reservation. A pressure job can choose
 // only once, even after losing acknowledgement of a completed removal.
-export async function executeFileEviction(ctx: WorkerContext, job: JobRow, allocation: Allocation): Promise<"done"> {
+export async function executeFileEviction(ctx: EvictionStore & Maintenance<"disk" | "proof">, job: JobRow, allocation: Allocation): Promise<"done"> {
   if (!ownsMaintenance(ctx)) throw new Error("Retention cleanup requires durable execution");
   const {evictionId} = z.object({evictionId:z.string().uuid().optional()}).strict().parse(JSON.parse(job.payload_json ?? "{}"));
   const namespaces = allocation.sources.flatMap(source => source.namespaces);
@@ -138,7 +141,7 @@ export async function executeFileEviction(ctx: WorkerContext, job: JobRow, alloc
   return "done";
 }
 
-async function executeReservation(ctx: WorkerContext, policy: EvictionPolicy) {
+async function executeReservation(ctx: EvictionStore & Maintenance<"disk" | "proof">, policy: EvictionPolicy) {
   const {reservation, safety} = policy;
   if (!ownsMaintenance(ctx)) throw new Error("Retention deletion requires durable execution");
   const { plan } = reservation;
@@ -150,7 +153,7 @@ async function executeReservation(ctx: WorkerContext, policy: EvictionPolicy) {
   // Removal also checks the entire policy snapshot in the repository.
   // Restoration needs the same pinned storage, not unchanged unrelated settings.
   const mount = () => {
-    assertWorkerActive(ctx);
+    assertActive(ctx);
     const current = policy.mount();
     if (current.state !== "verified" || current.contentId !== plan.contentId ||
         current.contentRoot!==contentRoot || current.viewRoot!==viewRoot ||
@@ -185,8 +188,12 @@ async function executeReservation(ctx: WorkerContext, policy: EvictionPolicy) {
     policy.checkProof?.(file, sha256);
     proofs.set(file.id, sha256);
   };
-  const reconcile = async (outcome: EvictionOutcome) => {
-    if (outcome === "evicted") return;
+  const reconcile = async () => {
+    if (policy.reconcilePublisher) {
+      mount();
+      storage.assertRestored();
+      return policy.reconcilePublisher();
+    }
     // Only repair links for these proven files that are still selected.
     // Another season or a replacement version needs its own evidence.
     await withPublicationLock(mount().viewRoot, async () => ctx.repo.transaction(() => {
@@ -198,24 +205,19 @@ async function executeReservation(ctx: WorkerContext, policy: EvictionPolicy) {
     }));
   };
   mount();
-  if (reservation.finishedAt) {
-    const { result } = reservation;
-    if (result?.outcome !== "superseded") return reconcile("evicted");
-    for (const file of plan.files.filter(file => result.present.includes(file.id))) {
-      await readProof(file);
-      await storage.verifyRestored(file);
-    }
-    return reconcile("superseded");
-  }
-
-  // Save all original proofs before the first rename. These checkpoint names
-  // and the staging directory must survive upgrades with work in flight.
-  const before = measurement(await ctx.maintenance.disk(key + ":disk-before", async () => {
-    if (revision() === null) policy.assertCurrent();
-    return observe();
-  }),plan.device);
-  for (const file of plan.files) await readProof(file);
-  const outcome = await evict({
+  let before: ReturnType<typeof measurement>;
+  await evict({
+    journal: {
+      finished: reservation.finishedAt !== null, result: reservation.result,
+      async measureBefore() {
+        before = measurement(await ctx.maintenance.disk(key + ":disk-before", async () => {
+          if (revision() === null) policy.assertCurrent();
+          return observe();
+        }),plan.device);
+      },
+      loadProof: readProof, verifyRestored: file => storage.verifyRestored(file), reconcile,
+      async restored() { await afterCheckpoint?.("demand-superseded"); },
+    },
     files: plan.files, storage, assertCurrent: active, supersedingRevision: revision,
     async retireView() {
       await policy.retireView(removeFence, active);
@@ -235,8 +237,9 @@ async function executeReservation(ctx: WorkerContext, policy: EvictionPolicy) {
       const after = await observe();
       removeFence(() => {
         storage.assertAbsent(plan.files);
-        ctx.repo.retention.observe(policy.resource,{expectedRevision:policy.intentRevision,actualPresence:"missing",
-          reason:"Verified planned files absent; independent seeds retained"});
+        for (const {resource,intentRevision} of [policy,...policy.siblings ?? []])
+          ctx.repo.retention.observe(resource,{expectedRevision:intentRevision,actualPresence:"missing",
+            reason:"Verified planned files absent; independent seeds retained"});
         ctx.repo.retention.removals.finish(plan.id,{...removalReceipt(before,after),present:[],absent});
       });
     },
@@ -247,6 +250,4 @@ async function executeReservation(ctx: WorkerContext, policy: EvictionPolicy) {
       });
     },
   });
-  if (outcome === "superseded") await afterCheckpoint?.("demand-superseded");
-  await reconcile(outcome);
 }

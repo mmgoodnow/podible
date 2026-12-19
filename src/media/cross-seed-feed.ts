@@ -1,11 +1,13 @@
+import { bookFeedTarget } from "@podible/books/feed";
+import { discoverFeed } from "@podible/engine/feed";
 import { feedBatch, feedEvidence, identityReceipt, type FeedMatch } from "./feed-identity";
-import { matchWithRetry } from "../worker/feed-matching";
+import { inboxEntries, matchWithRetry } from "../worker/feed-matching";
 import type { JobRow } from "../app-types";
 import { assertWorkerActive, type WorkerContext } from "../worker/context";
 import { matchRetainedBooks, matchRetainedVideo, type ReuseMatching } from "./reuse-matching";
 import { canReuse } from "./reuse-policy";
 import { queueMatchedReuse } from "./cross-seed";
-import type { IndexerMedia } from "./indexer-gateway";
+import { bookIdentity } from "../library/feed-matcher";
 import { AUTOBRR_ID_PREFIX } from "./autobrr";
 
 type Context = ReuseMatching & Pick<WorkerContext, "assertOperationActive" | "deferProvider">;
@@ -15,44 +17,30 @@ const feedOrigin = (feedId: string) => feedId.startsWith(AUTOBRR_ID_PREFIX) ? "a
 /** New feed events route to retained content too, independently of missing/upgrade requests. */
 export async function discoverCrossSeeds(ctx: Context, job: JobRow): Promise<"done"> {
   const input = payload.parse(JSON.parse(job.payload_json ?? "{}"));
-  const entries = ctx.repo.releaseInbox.entries(input.releaseIds);
-  if (entries.length !== new Set(input.releaseIds).size) throw new Error("Reuse feed batch is missing retained entries");
+  const entries = inboxEntries(ctx, input.releaseIds);
   const media = entries[0]!.result.mediaType;
   const receipt = input.identity?.evidence === feedEvidence(entries) ? input.identity : undefined;
   if (entries.some(entry => entry.result.mediaType !== media)) throw new Error("Mixed reuse feed media");
   const eligible = (targetId: number) => canReuse(ctx.repo, { media, targetId });
+  function reuse(targetId: number, index: number) {
+    assertWorkerActive(ctx);
+    const entry = entries[index]!;
+    queueMatchedReuse(ctx.repo, { media, targetId }, [{ releaseId: entry.id, origin: feedOrigin(entry.feed_id) }]);
+  }
   if (media === "audio" || media === "ebook") {
-    const books = ctx.repo.catalog.listAllBooks()
-      .filter(book => eligible(book.id))
-      .map(book => ({ bookId: book.id, media, title: book.title, author: book.author, language: book.language }));
-    return queueMatches(ctx, media, entries, books, batch => matchRetainedBooks(ctx, media, batch, entries, receipt),
-      row => row.media === media ? row.bookId : null);
+    const items = ctx.repo.catalog.listAllBooks().filter(book => eligible(book.id))
+      .map(book => bookFeedTarget({ book, media }));
+    return discoverFeed({
+      entries, items, reference: bookIdentity.reference,
+      match: batch => matchWithRetry(ctx, () => matchRetainedBooks(ctx, media, batch, entries, receipt)),
+      reuse: (item, index) => reuse(item.bookId, index),
+    });
   }
-  const scopes = (media === "movie" ? ctx.repo.movies.targets() : ctx.repo.tv.targets())
-      .filter(item => eligible(item.id)).map(item => ({ media, targetId: item.id }));
-  return queueMatches(ctx, media, entries, scopes, batch => matchRetainedVideo(ctx, media, batch, entries, receipt),
-    row => row.targetId);
-}
-
-async function queueMatches<T, M extends FeedMatch>(ctx: Context, media: IndexerMedia,
-  entries: { id: number; feed_id: string }[], items: T[], match: (batch: T[]) => Promise<M[]>,
-  identify: (row: T | M) => number | null): Promise<"done"> {
-  for (let offset = 0; offset < items.length; offset += 50) {
-    const batch = items.slice(offset, offset + 50);
-    const allowed = new Set(batch.map(identify));
-    const matches = await matchWithRetry(ctx, () => match(batch));
-    for (const row of matches) {
-      const targetId = identify(row);
-      if (!targetId || !allowed.has(targetId) || !row.releaseIndexes.length ||
-          row.releaseIndexes.some(index => !Number.isInteger(index) || !entries[index]))
-        throw new Error("Reuse matcher returned an unknown scope/release");
-      const scope = { media, targetId };
-      for (const index of new Set(row.releaseIndexes)) {
-        const entry = entries[index]!;
-        assertWorkerActive(ctx);
-        queueMatchedReuse(ctx.repo, scope, [{ releaseId: entry.id, origin: feedOrigin(entry.feed_id) }]);
-      }
-    }
-  }
-  return "done";
+  const items = (media === "movie" ? ctx.repo.movies.targets() : ctx.repo.tv.targets())
+    .filter(item => eligible(item.id)).map(item => ({ media, targetId: item.id }));
+  return discoverFeed<typeof items[number], FeedMatch & { targetId: number }>({
+    entries, items, reference: row => ({ media, id: row.targetId }),
+    match: batch => matchWithRetry(ctx, () => matchRetainedVideo(ctx, media, batch, entries, receipt)),
+    reuse: (item, index) => reuse(item.targetId, index),
+  });
 }

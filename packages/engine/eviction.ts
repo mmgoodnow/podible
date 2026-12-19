@@ -21,6 +21,15 @@ export type RemovalSafety<File> = { kind: "exclusive" } | {
 };
 
 export interface Eviction<File, Witness> {
+  journal?: {
+    finished: boolean;
+    result: (Restoration & { outcome: EvictionOutcome }) | null;
+    measureBefore(): Promise<void>;
+    loadProof(file: File): Promise<void>;
+    verifyRestored(file: File): Promise<void>;
+    reconcile(): Promise<void>;
+    restored(): Promise<void>;
+  };
   safety: RemovalSafety<File>;
   files: readonly File[];
   storage: EvictionStorage<File, Witness>;
@@ -38,6 +47,25 @@ export async function evict<File extends { id: string }, Witness>(job: Eviction<
   const { files, storage } = job;
   const ids = files.map(file => file.id);
   if (!ids.length || new Set(ids).size !== ids.length) throw new Error("Invalid eviction membership");
+  const {journal} = job;
+  if (journal?.finished) {
+    const {result} = journal;
+    if (!result) throw Error("Completed eviction has no outcome");
+    if (result.outcome === "superseded") {
+      for (const file of files) {
+        if (!result.present.includes(file.id)) continue;
+        await journal.loadProof(file);
+        await journal.verifyRestored(file);
+      }
+      await journal.reconcile();
+    }
+    return result.outcome;
+  }
+  if (journal) {
+    // Checkpoint every original before the first view change or rename.
+    await journal.measureBefore();
+    for (const file of files) await journal.loadProof(file);
+  }
   async function revalidate(file: File) {
     job.assertCurrent();
     const { safety } = job;
@@ -85,5 +113,7 @@ export async function evict<File extends { id: string }, Witness>(job: Eviction<
   const evidence: Restoration = { present: [], absent: [] };
   for (const file of files) evidence[await storage.restore(file, revision)].push(file.id);
   job.supersede(evidence, revision);
+  await journal?.restored();
+  await journal?.reconcile();
   return "superseded";
 }

@@ -1,6 +1,5 @@
 import { failureMessage, jobActive } from "../job-outcome";
 import { movieDownload, movieProgress } from "./acquisition-state";
-import { formatJobs } from "../media/formats";
 import type { BooksRepo } from "../repo";
 import type { MovieAcquisition } from "./repo";
 import type { ReleaseOffer } from "../media/offers";
@@ -15,36 +14,9 @@ export function queueMovieAcquisition(
   feedOffers?: ReleaseOffer[],
   excludeAcquisitionId?: number,
 ) {
-  return repo.transaction(() => {
-    const queued = repo.movies.startAcquisition(
-      targetId,
-      reason,
-      (id) =>
-        repo.createJob({
-          type: formatJobs.movie.acquire,
-          payload: { acquisitionId: id },
-          idempotencyKey: `movie-acquisition:${id}`,
-        }).id,
-      excludeAcquisitionId,
-      actions => repo.resumeWriters(actions),
-    );
-    if (!queued.shared) {
-      repo.movies.event(
-        targetId,
-        queued.acquisition.id,
-        `acquisition:${queued.acquisition.id}:queued`,
-        "requested",
-        reason === "upgrade"
-          ? "Upgrade check queued; current version remains available"
-          : "Acquisition queued",
-      );
-      if (manualOffer)
-        repo.movies.decision(queued.acquisition.id, { manualOffer });
-      else if (feedOffers)
-        repo.movies.decision(queued.acquisition.id, { feedOffers });
-    }
-    return queued;
-  });
+  const {shared,acquisition} = repo.admit({kind:"movie",targetId,reason,exclude:excludeAcquisitionId,
+    decision:manualOffer ? {manualOffer} : feedOffers ? {feedOffers} : undefined}).primary!;
+  return {shared,acquisition:repo.movies.acquisition(acquisition.key!)!};
 }
 export function movieRequestView(repo: BooksRepo, requestId: number) {
   const request = repo.movies.requestById(requestId);

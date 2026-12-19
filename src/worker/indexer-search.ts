@@ -1,5 +1,6 @@
 import { feedInventory } from "../media/feed-offers";
-import { discoverReleases } from "./provider-step";
+import type { CandidateHistory } from "@podible/engine/choices";
+import { searchRanked } from "./selection";
 import type { MediaType } from "../app-types";
 import { runSearchBatch } from "../library/service";
 import type { TorznabResult } from "../media/indexer-gateway";
@@ -9,19 +10,20 @@ import { recordIndexerTraffic } from "../media/indexer-traffic";
 
 export function selectWithIndexerRecovery<T extends { selections: unknown[] }>(
   ctx: WorkerContext,
-  request: { query: string; media: MediaType; jobId: number; bookId: number; feedCandidateIds?: number[]; probe?:boolean },
+  request: { query: string; media: MediaType; jobId: number; bookId: number; feedCandidateIds?: number[]; probe?:boolean; history?:CandidateHistory },
   select: (results: TorznabResult[], completeFreshBatch: boolean, inbox?: Map<TorznabResult,number>) => Promise<T>,
 ) {
-  const {probe,...params} = request;
-  return discoverReleases(ctx,{
-    probe,
+  const {probe,history,feedCandidateIds,...params} = request;
+  const inbox = new Map<TorznabResult,number>();
+  function loadInbox() {
+    const ids = [...new Set(feedCandidateIds)];
+    const lookup = feedInventory(ctx.repo,request.media,ids);
+    for (const id of ids) inbox.set(lookup(id).result,id);
+    return [...inbox.keys()];
+  }
+  return searchRanked(ctx,{
+    probe, sources:feedCandidateIds ? {inbox:loadInbox,history} : undefined,
     async search() {
-      if (request.feedCandidateIds) {
-        const ids = [...new Set(request.feedCandidateIds)];
-        const lookup = feedInventory(ctx.repo,request.media,ids);
-        const offers = ids.map(id => lookup(id).result);
-        return {offers, limited:true, inbox:new Map(offers.map((offer,i) => [offer,ids[i]!]))};
-      }
       const settings = ctx.getSettings();
       const book = ctx.repo.catalog.getBookRow(request.bookId);
       const plan = await planIndexerQuery(settings, {
@@ -35,6 +37,6 @@ export function selectWithIndexerRecovery<T extends { selections: unknown[] }>(
       workerLog(ctx,`[acquire] job=${request.jobId} book=${request.bookId} media=${request.media} results=${results.length}`);
       return {offers:results,deferred:failures};
     },
-    review:({offers,inbox},complete) => select(offers,complete,inbox),
+    review:(offers,complete,limited) => select(offers,complete,limited ? inbox : undefined),
   });
 }

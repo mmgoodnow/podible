@@ -1,0 +1,34 @@
+import {test,expect} from "bun:test";
+import {fixture,claimMaintenance} from "../fixtures/pressure";
+import {runRetentionCleanup} from "../../src/media/retention-execution";
+import {finalizedCanonicalObject} from "../../src/media/canonical-download";
+import {albumClients,album,day} from "../fixtures/album";
+import {dispatchUntil} from "../architecture/upgrade";
+import * as fs from "node:fs";
+
+test("registered shared file survives interrupted pressure and renewed demand",async()=>{
+  await using f = await fixture();
+  const disc = albumClients(f.root), services = {itemServices:disc.services};
+  const work = await disc.services.families[0]!.resolve(album.catalogId);
+  const request = () => f.repo.itemJobs.request(f.user.id,album.family,work);
+  const {jobId} = request();
+  await dispatchUntil(f,services,()=>f.repo.getJobStatus(jobId!)==="succeeded");
+  const version = [...disc.published.keys()][0]!;
+  for (const {id} of work.items) f.repo.itemJobs.store.accessed(id,version);
+  f.adapters.now = ()=>Date.now()+91*day*1000;
+  const canonical = disc.disc("original").path, seed = [...disc.downloads.values()][0]!;
+  fs.copyFileSync(canonical,seed+".new");
+  fs.renameSync(seed+".new",seed);
+  const job = f.repo.createJob({type:"retention_cleanup",maxAttempts:1});
+  const run = ()=>dispatchUntil(f,{...services,retentionAdapters:f.adapters},()=>f.repo.getJobStatus(job.id)==="succeeded");
+  f.adapters.afterCheckpoint = step=>{if(step==="file-staged") throw Error("power loss");};
+  await expect(run()).rejects.toThrow("power loss");
+  await f.reopen();
+  f.repo.retryJob(job.id);
+  request();
+  delete f.adapters.afterCheckpoint;
+  await runRetentionCleanup({...claimMaintenance(f.repo,job.id)(),...services},job,f.adapters);
+  expect(fs.existsSync(canonical)).toBe(true);
+  expect(disc.published.get(version)).toHaveLength(work.items.length);
+  expect(await finalizedCanonicalObject(disc.services.storage.contentRoot,canonical)).toBeTruthy();
+});

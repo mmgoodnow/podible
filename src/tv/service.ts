@@ -2,7 +2,6 @@ import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import { ensurePresentIntent } from "../media/retention-service";
 import { withdrawMediaRequest } from "../media/request-lifecycle";
-import { queueTvSeasons } from "./acquisition-input";
 import { canonicalTvSeasons, configuredTvCatalog, tvSpecialEpisodeKeySchema, verifiedTvSpecials, TvCatalogError, type TvCatalog } from "./catalog";
 import { nativeTvRequestKey } from "./repo";
 import type { TvRequest } from "./types";
@@ -30,7 +29,6 @@ export function nativeTvRequestSeasonNumbers(scope: NativeTvScope | null): numbe
   return scope?.specialEpisodeKeys?.length ? [0, ...scope.seasonNumbers] : scope?.seasonNumbers;
 }
 
-const aired = (episode: { airDate: string | null }) => !!episode.airDate && Date.parse(episode.airDate) <= Date.now();
 
 function selectedEpisodeKeys(scope: NativeTvScope, seasons: ReturnType<typeof canonicalTvSeasons>["seasons"]) {
   for (const season of scope.seasonNumbers)
@@ -78,7 +76,7 @@ export async function requestTvSelection(repo: BooksRepo, catalog: TvCatalog, us
       ensurePresentIntent(repo, key, "User explicitly requested TV episodes");
     if (options.testOnly) repo.testRequests.mark("tv", request.targetId, request.requestId, userId);
     else repo.testRequests.adopt("tv", request.targetId);
-    if (repo.tv.missingEpisodes(request.requestId).some(aired)) queueTvSeasons(repo, request.requestId);
+    repo.admit({kind:"tv",requestId:request.requestId,reason:"initial",seasons:true});
     return request;
   });
 }

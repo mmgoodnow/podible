@@ -1,5 +1,5 @@
+import type { BooksRepo } from "../repo";
 import path from "node:path";
-import type { WorkerContext } from "../worker/context";
 import { type EvictionPolicy, retireLinks, videoMount } from "./eviction";
 import { retentionDigest } from "./retention-filesystem";
 import { exactSeason, verifiedEpisodeHistory, seasonBudget, seasonSeeds, TvRetentionService, type TvRetentionAdapters } from "./tv-retention";
@@ -10,18 +10,18 @@ import { tvRoots, tvViewEntries } from "../tv/publication";
 
 const plex = createTvRetentionPlexReader();
 
-export function seasonPolicy(ctx: WorkerContext, id:string, adapters: TvRetentionAdapters = {}): EvictionPolicy {
-  const repository = adapters.repository ?? ctx.repo.tvRetention;
+export function seasonPolicy(repo: BooksRepo, id:string, adapters: TvRetentionAdapters = {}): EvictionPolicy {
+  const repository = adapters.repository ?? repo.tvRetention;
   const eviction = repository.eviction(id);
   if (!eviction) throw new Error("TV eviction does not belong to this durable job");
-  const plan = eviction.plan, root = ctx.repo.readSettings()?.tv.managedRoot;
+  const plan = eviction.plan, root = repo.readSettings()?.tv.managedRoot;
   if (!root) throw new Error("TV storage configuration missing");
   const contentRoot = path.join(root, "objects");
   const budget = () => seasonBudget(adapters);
   return {
-    reservation: eviction, intentRevision: plan.intentRevision, intent: () => ctx.repo.retention.get(tvEvictionKey(plan)),
+    reservation: eviction, intentRevision: plan.intentRevision, intent: () => repo.retention.get(tvEvictionKey(plan)),
     demandChanged: () => repository.demandChanged(plan),
-    mount: videoMount(ctx,root,"tv"), checkpoint: "tv-retention", directory: ".podible-tv-retention",
+    mount: videoMount(repo,root,"tv"), checkpoint: "tv-retention", directory: ".podible-tv-retention",
     afterCheckpoint: adapters.afterCheckpoint, reclaimableAllocation: adapters.reclaimableAllocation, observeDisk: adapters.observeDisk,
     digest: name => retentionDigest(name, budget()),
     checkProof(file, sha256) {
@@ -34,7 +34,7 @@ export function seasonPolicy(ctx: WorkerContext, id:string, adapters: TvRetentio
     safety: {
       kind: "independent", scope: "member",
       async inventory() {
-        const membership = await new TvRetentionService(ctx.repo, adapters).membership(plan.work, plan.scope);
+        const membership = await new TvRetentionService(repo, adapters).membership(plan.work, plan.scope);
         if (!membership.fullyAired || !exactSeason(membership, plan.work.key, plan.episodes))
           throw new Error("Whole TV season membership changed");
       },
@@ -42,7 +42,7 @@ export function seasonPolicy(ctx: WorkerContext, id:string, adapters: TvRetentio
         downloads: plan.downloads.filter(d => d.fileIds.includes(file.id)).map(d => ({ ...d, fileIds: [file.id] })),
         memberProofs: plan.seedProofs.filter(proof => proof.fileId === file.id), budget: budget(), transmission: adapters.transmission }),
       async playback() {
-        const settings = ctx.repo.readSettings()!;
+        const settings = repo.readSettings()!;
         const watch = await (adapters.watchHistory ?? plex)({ tvdbId: plan.work.tvdbId ?? 0,
           episodes: plan.episodes.map(episode => ({ ...episode, providerId: /^tvdb:([1-9]\d*)$/.exec(episode.key)?.[1] ?? "" })),
           plexUrl: settings.movies.plexUrl, plexToken: settings.movies.plexToken, plexSectionId: settings.tv.plexSectionId });
@@ -52,8 +52,8 @@ export function seasonPolicy(ctx: WorkerContext, id:string, adapters: TvRetentio
     resource:tvEvictionKey(plan),
     restore:present => repository.restoreSelection(plan,present),
     selectedEntries() {
-      const settings = ctx.repo.readSettings()!;
-      return tvViewEntries(ctx.repo.tv, tvRoots(root, settings.tv.plexViewPath),
+      const settings = repo.readSettings()!;
+      return tvViewEntries(repo.tv, tvRoots(root, settings.tv.plexViewPath),
         { targetId: plan.scope.targetId, includeStaged: false });
     },
   };

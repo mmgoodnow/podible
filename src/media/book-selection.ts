@@ -37,15 +37,8 @@ export function queueBookSelection(repo: BooksRepo, input: {
     if (manifestationId ? (!edition || edition.book_id !== bookId || edition.kind !== mediaType || parts.length !== 1) : sequenceInManifestation)
       throw new Error("Invalid book destination");
     const fixedSelection = repo.rankings.save(plan);
-    const previous = repo.latestSelection(bookId,fixedSelection);
-    if (previous && previous.status !== "failed" && previous.status !== "cancelled") {
-      const active = repo.bookReleases.forBook(bookId).filter(r => r.media_type === mediaType && r.status !== "failed" && r.status !== "cancelled");
-      if (previous.status !== "succeeded" || parts.every(p => active.some(r =>
-        p.infoHash ? r.info_hash === p.infoHash.toLowerCase() : r.url === p.url)))
-        return {jobId:previous.id,idempotent:true,parts:parts.length};
-    }
-    const job = repo.createJob({type:"acquire",bookId,payload:{bookId,media:[mediaType],oneShot:true,requireResult:true,fixedSelection}});
-    return {jobId:job.id,idempotent:false,parts:parts.length};
+    const job = repo.admit({kind:"book",bookId,formats:[mediaType],selection:{id:fixedSelection,parts}}).primary!;
+    return {jobId:job.acquisition.jobId,idempotent:job.shared,parts:parts.length};
   });
 }
 

@@ -1,7 +1,6 @@
 import type { TvInspectionStore } from "./inspection";
-import { formatJobs } from "../media/formats";
 import { openVideoAttempt, startReview } from "../worker/video-attempt";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import type { JobRow } from "../app-types";
 import type { BooksRepo } from "../repo";
 import { type WorkerContext } from "../worker/context";
@@ -17,38 +16,22 @@ import { tvSeasonPackPromotionTargets } from "./season-promotion-pilot";
 import { matchesTvSeasonRoster, readTvSeasonPromotion, readTvSeasonSelection, tvSeasonPromotionSchema, type TvSeasonSelection } from "./season-promotion";
 import { episodeBatches, tvSeasonPackHint } from "@podible/tv/episodes";
 
-function enqueueTv(repo:BooksRepo) {
-  return (acquisitionId:number) => repo.createJob({
-    type: formatJobs.tv.acquire, payload: { acquisitionId }, idempotencyKey: `tv-acquire:${acquisitionId}`,
-  }).id;
+function tvJobs(repo:BooksRepo, requestId:number, reason:"initial"|"recovery"|"upgrade",
+  episodes?:number[],seasons=false,decision?:object) {
+  const receipt = repo.admit({kind:"tv",requestId,reason,episodes,seasons,decision});
+  const rows = seasons ? receipt.all : receipt.primary ? [receipt.primary] : [];
+  return rows.map(({shared,acquisition})=>({shared,acquisition:repo.tv.acquisition(acquisition.key!)!}));
 }
+
 export function queueTvAcquisition(repo: BooksRepo, requestId: number, reason: "initial" | "recovery" | "upgrade" = "initial", batchEpisodeIds?: number[]) {
-  const request = repo.tv.requestById(requestId);
-  if (!request || request.withdrawn_at) throw new Error("Unknown active TV request");
-  return repo.tv.startAcquisition(request.target_id,reason,enqueueTv(repo),requestId,batchEpisodeIds,actions => repo.resumeWriters(actions));
+  return tvJobs(repo,requestId,reason,batchEpisodeIds)[0]!;
 }
 type StalledPack = { key: string; hash: string };
 export function queueTvPackFallback(repo: BooksRepo, requestId: number, ids: number[], stalledPacks: StalledPack[]) {
-  const work = queueTvAcquisition(repo, requestId, "recovery", ids);
-  if (!work.shared) repo.tv.decision(work.acquisition.id, { ...JSON.parse(work.acquisition.decision_json!), stalledPacks });
-  return work;
+  return tvJobs(repo,requestId,"recovery",ids,false,{stalledPacks})[0]!;
 }
-/** Explicit requests/retries fan out once. A failed season waits for RSS, not a title-search timer. */
 export function queueTvSeasons(repo: BooksRepo, requestId: number, reason: "initial" | "recovery" = "initial", episodeIds?: number[]) {
-  return repo.transaction(() => {
-    const request = repo.tv.requestById(requestId);
-    if (!request || request.withdrawn_at) throw new Error("Unknown active TV request");
-    const missing = repo.tv.missingEpisodes(requestId).filter(ep => (!episodeIds || episodeIds.includes(ep.id)) && ep.airDate && Date.parse(ep.airDate) <= Date.now());
-    if (!missing.length) return [];
-    return repo.tv.startBatches(request.target_id,reason,enqueueTv(repo),requestId,missing.map(ep=>ep.id),
-      actions=>repo.resumeWriters(actions),{
-        searchGroup:randomUUID(),
-        partition(items) {
-          const uncovered = new Set(items);
-          return episodeBatches(missing.filter(ep=>uncovered.has(ep.id))).map(batch=>batch.map(ep=>ep.id));
-        },
-      }).all;
-  });
+  return tvJobs(repo,requestId,reason,episodeIds,true);
 }
 /** Bound execution, not request intent. Remaining episodes continue after publication. */
 export function tvAcquisitionBatch(episodes: TvEpisode[]): TvEpisode[] {

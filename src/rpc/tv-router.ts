@@ -6,7 +6,6 @@ import { RpcError, type RpcContext } from "./shared";
 import { seerrInstance } from "../media/seerr";
 import { tvCatalogEntrySchema } from "../tv/types";
 import { tvSeerrFeedKey } from "../tv/sync";
-import { queueTvSeasons } from "../tv/acquisition-input";
 import { ensurePresentIntent } from "../media/retention-service";
 import { configuredTvCatalog, TvCatalogError, tvSearchResultSchema, tvSeriesDetailsSchema, tvSpecialEpisodeKeySchema, tvSpecialSchema, type TvCatalog } from "../tv/catalog";
 import { nativeTvRequestScope, nativeTvRequestSeasonNumbers, requestTvSelection, tvRequestSelectionSchema, withdrawTvRequest } from "../tv/service";
@@ -163,12 +162,11 @@ export function createTvRouter(services: { catalog?: TvCatalog } = {}) {
       if (request.withdrawn_at) throw new RpcError(-32602, "This request has been withdrawn");
       return ctx.repo.transaction(() => {
         ctx.repo.tvRetention.restoreDemand(request.target_id, p.episodeId === undefined ? ctx.repo.tv.requestedEpisodeIds(p.requestId) : [p.episodeId]);
-        if (p.episodeId !== undefined && !ctx.repo.tv.missingEpisodes(p.requestId).some(ep =>
-          ep.id === p.episodeId && ep.airDate && Date.parse(ep.airDate) <= Date.now())) {
-          throw new RpcError(-32602, "Only missing, aired episodes in this request can be searched");
-        }
         ensurePresentIntent(ctx.repo, { namespace: "tv-target", id: String(request.target_id) }, "User explicitly resumed their TV request");
-        queueTvSeasons(ctx.repo, p.requestId, "recovery", p.episodeId === undefined ? undefined : [p.episodeId]);
+        const queued = ctx.repo.admit({kind:"tv",requestId:p.requestId,reason:"recovery",seasons:true,
+          episodes:p.episodeId === undefined ? undefined : [p.episodeId]});
+        if (p.episodeId !== undefined && !queued.primary)
+          throw new RpcError(-32602, "Only missing, aired episodes in this request can be searched");
         return { request: requestView(ctx, p.requestId, true, true) };
       });
     } }),
@@ -203,9 +201,9 @@ export function createTvRouter(services: { catalog?: TvCatalog } = {}) {
       return ctx.repo.transaction(() => {
         ctx.repo.tvRetention.restoreDemand(request.target_id, ctx.repo.tv.requestedEpisodeIds(p.requestId));
         ensurePresentIntent(ctx.repo, { namespace: "tv-target", id: String(request.target_id) }, "Administrator explicitly re-requested TV seasons");
-        const queued = queueTvSeasons(ctx.repo, p.requestId, "recovery");
-        if (!queued.length) throw new RpcError(-32602, "All aired requested episodes are already available");
-        return { jobId: queued[0]!.acquisition.job_id! };
+        const queued = ctx.repo.admit({kind:"tv",requestId:p.requestId,reason:"recovery",seasons:true});
+        if (!queued.primary) throw new RpcError(-32602, "All aired requested episodes are already available");
+        return { jobId: queued.primary.acquisition.jobId };
       });
     } }),
   });

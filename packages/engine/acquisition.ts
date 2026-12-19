@@ -87,6 +87,11 @@ type Downloads<D,S,I,V> = Import<S,I,V> & {
 type Registration<R,D,S,I,V> = Scope & { attach(release:R):Outcome<D> } & Downloads<D,S,I,V>;
 
 type Source = { key: string; infoHash: string };
+type Pending = Source & {
+  // Some stores must bind an interrupted member before the group can
+  // continue. Others return the reconciliation with the attachment.
+  reconcile?():Promise<Source & {proof:"bound"|"absent"}>;
+};
 type Eligibility = {
   isBlocked(source: Source): boolean;
   history?: Pick<CandidateHistory,"find" | "assertSelection">;
@@ -99,10 +104,9 @@ type Located<A,T> = Source & { position: number; read(attempt: A): T | Promise<T
 type Inspected<A,S> = Source & {
   position: number | { retained(attempt: A): boolean };
   validate?(): void;
-  read(): S | Promise<S>;
-};
+} & ({read(): S | Promise<S>} | {inventory():readonly S[]});
 export type Checkpoints<A,R,D,S> = Eligibility & {
-  registration?: Located<A,R> | null;
+  registration?: Located<A,R> & Pending | null;
   transfer?: Located<A,D> | null;
   inspection?: Inspected<A,S> | null;
 };
@@ -179,18 +183,13 @@ function checkScope(scope: Scope) {
 
 // The entry point names the earliest uncommitted effect. A child writer
 // gets no selector, and an import cannot get back to the torrent client.
-type Resume<S,D> = Source & ({attachment:D} | {read():S | Promise<S>; validate?():void});
-type Phase<R,D,S,I,V> =
-  | {stage:"register"; ports:Registration<R,D,S,I,V>; release:R; pending?:Source}
+type Resume<S,D> = Source & ({attachment:D} | ({read():S | Promise<S>} | {inventory():readonly S[]}) & {validate?():void});
+type Entry<R,D,S,I,V> =
+  | {stage:"register"; ports:Registration<R,D,S,I,V>; release:R; pending?:Pending}
   | {stage:"resume"; ports:Scope & Downloads<D,S,I,V>; saved:Resume<S,D>; eligibility:Eligibility}
-  | {stage:"observe"; ports:Scope & Downloads<D,S,I,V>; attachment:D}
   | {stage:"inspect"; ports:Scope & Import<S,I,V>; source:S};
 
-// Callers may start a transfer or resume durable work, never promote an
-// arbitrary version. Claim and publication are engine-internal transitions.
-type Entry<R,D,S,I,V> = Exclude<Phase<R,D,S,I,V>,{stage:"observe"}>;
-
-type Stage = Phase<never,never,never,never,never>["stage"] | "select" | "claim" | "publish";
+type Stage = Entry<never,never,never,never,never>["stage"] | "observe" | "select" | "claim" | "publish";
 export type Program<T = "done"> = AsyncGenerator<Stage,T,void>;
 
 // Yield the actual transitions, never executable callbacks supplied by a family.
@@ -203,73 +202,68 @@ export async function drive<T>(program: Program<T>, observe?: (stage:Stage) => v
   return next.value;
 }
 
-export function resume<D,S,I,V>(entry:Exclude<Entry<never,D,S,I,V>,{stage:"register"}>) {
-  return { [unit]: async function* (): Program {
-    if ((yield* execute<never,D,S,I,V>(entry)) === "retry")
-      throw new Error("A delegated writer cannot select a replacement");
-    return "done";
-  }};
-}
-
 export function advance<R,D,S,I,V>(entry:Entry<R,D,S,I,V>) {
   return drive(execute<R,D,S,I,V>(entry));
 }
 
-async function* execute<R,D,S,I,V>(entry:Phase<R,D,S,I,V>): Program<"done" | "retry"> {
-  checkScope(entry.ports);
-  let phase = entry;
-  for (;;) {
-    yield phase.stage;
-    phase.ports.assertActive();
-    switch (phase.stage) {
-      case "register": {
-        const {ports,release,pending} = phase;
-        const attachment = await ports.attach(release);
-        if (attachment === "done") return "done";
-        if (attachment instanceof RejectedRelease) {
-          if (pending && (!(attachment instanceof ReconciledRejection) || attachment.key !== pending.key ||
-              attachment.hash?.toLowerCase() !== pending.infoHash.toLowerCase()))
-            throw new Error("Cannot reconcile pending registration");
-          return recover(ports,attachment);
-        }
-        phase = {stage:"observe",ports,attachment};
-        break;
+async function* execute<R,D,S,I,V>(entry:Entry<R,D,S,I,V>): Program<"done" | "retry"> {
+  const {ports} = entry;
+  checkScope(ports);
+  let batch: {ready:readonly S[];park?:()=>never};
+  if (entry.stage === "inspect") batch = {ready:[entry.source]};
+  else {
+    yield entry.stage;
+    ports.assertActive();
+    let attachment:D;
+    if (entry.stage === "register") {
+      const {pending} = entry;
+      const settled = await pending?.reconcile?.();
+      if (pending?.reconcile) {
+        if (!settled || settled.key !== pending.key || settled.infoHash.toLowerCase() !== pending.infoHash.toLowerCase() ||
+            (settled.proof !== "absent" && settled.proof !== "bound"))
+          throw Error("Cannot reconcile pending registration");
+        ports.assertActive();
       }
-      case "resume": {
-        const {ports,saved,eligibility} = phase;
-        const {key,infoHash} = saved;
-        if ("read" in saved) saved.validate?.();
-        const previous = eligibility.history?.find(key,infoHash);
-        if (previous) return recover(ports,previous);
-        if (eligibility.isBlocked({key,infoHash}))
-          return recover(ports,new RejectedRelease("blocked",key,infoHash));
-        if ("attachment" in saved) phase = {stage:"observe",ports,attachment:saved.attachment};
-        else {
-          phase = {stage:"inspect",ports,source:await saved.read()};
-        }
-        break;
+      const result = await entry.ports.attach(entry.release);
+      if (result === "done") return "done";
+      if (result instanceof RejectedRelease) {
+        if (pending && !settled && (!(result instanceof ReconciledRejection) || result.key !== pending.key ||
+            result.hash?.toLowerCase() !== pending.infoHash.toLowerCase()))
+          throw new Error("Cannot reconcile pending registration");
+        return recover(ports,result);
       }
-      case "observe": {
-        const {ports,attachment} = phase;
-        const batch = await ports.download(attachment);
-        if (batch instanceof RejectedRelease) return recover(ports,batch);
-        if (batch === "done") return "done";
-        if (!batch.ready.length) throw new Error("No acquisition outputs");
-        for (const source of batch.ready) {
-          yield "inspect";
-          checkScope(ports);
-          const result = yield* importSource(ports,source);
-          if (result instanceof RejectedRelease) return recover(ports,result);
-        }
-        if (batch.park) return batch.park();
-        return "done";
-      }
-      case "inspect": {
-        const result = yield* importSource(phase.ports,phase.source);
-        return result instanceof RejectedRelease ? recover(phase.ports,result) : result;
-      }
+      attachment = result;
+    } else {
+      const {saved,eligibility} = entry;
+      const {key,infoHash} = saved;
+      if (!("attachment" in saved)) saved.validate?.();
+      const previous = eligibility.history?.find(key,infoHash);
+      if (previous) return recover(ports,previous);
+      if (eligibility.isBlocked({key,infoHash})) return recover(ports,new RejectedRelease("blocked",key,infoHash));
+      if (!("attachment" in saved))
+        return yield* inspectBatch(ports,{ready:"inventory" in saved ? saved.inventory() : [await saved.read()]});
+      attachment = saved.attachment;
     }
+    yield "observe";
+    ports.assertActive();
+    const result = await entry.ports.download(attachment);
+    if (result instanceof RejectedRelease) return recover(ports,result);
+    if (result === "done") return result;
+    batch = result;
   }
+  return yield* inspectBatch(ports,batch);
+}
+
+async function* inspectBatch<S,I,V>(ports:Scope & Import<S,I,V>,batch:{ready:readonly S[];park?:()=>never}):Program<"done"|"retry"> {
+  if (!batch.ready.length) throw new Error("No acquisition outputs");
+  for (const source of batch.ready) {
+    yield "inspect";
+    checkScope(ports);
+    const result = yield* importSource(ports,source);
+    if (result instanceof RejectedRelease) return recover(ports,result);
+  }
+  if (batch.park) return batch.park();
+  return "done";
 }
 
 // A rejected part disqualifies the whole selection. Only the outer controller
@@ -307,13 +301,9 @@ async function* importSource<S,I,V>(ports:Scope & Import<S,I,V>,source:S):Progra
 }
 
 export function acquire<A,R,D,S,I,V>(adapter: MediaAdapter<A,R,D,S,I,V>) {
-  return drive(fulfill(async () => prepared(adapter)));
+  return drive(fulfill(prepared(adapter)));
 }
 
-// Only the engine constructs executable units. Independent units can run in
-// parallel, while a release covering many items still has one ordered writer.
-const unit = Symbol("unit");
-export type Unit<T> = { [unit](): Program<T> };
 
 type Publisher<V,T> = Scope & { publish(version:V): Promise<T> };
 
@@ -323,86 +313,86 @@ async function* publish<V,T>(ports:Publisher<V,T>, version:V): Program<T> {
   return ports.publish(version);
 }
 
-// A durable receipt can resume publication, but cannot restart discovery.
-export function resumePublication<V,T>(ports:Publisher<V,T>, version:V): Unit<T> {
-  return { [unit]: () => publish(ports,version) };
+// The intermediate types are paired at construction. The dispatcher only
+// needs the terminal type; no plan can supply a generator or continuation.
+type Page = MediaAdapter<unknown,unknown,unknown,unknown,unknown,unknown>;
+type Ranking = { page:Page; refill?(first:number):Promise<Page|null> };
+type Inspection = Extract<Entry<never,never,unknown,unknown,unknown>,{stage:"inspect"}>;
+type Receipt<T> = { intent:"verify"; publisher:Publisher<unknown,T>; version:unknown };
+export type AcquisitionPlan<T> = Receipt<T> | (
+  (({intent:"offers"} & (Ranking | {
+    local?: Publisher<unknown,"done"|undefined> & {versions:Iterable<unknown>};
+    ranking():Promise<Ranking|null>;
+  })) | (Inspection & {intent:"inspect"})) & {finish?():T}
+);
+
+export function resume<S,I,V>(entry:Extract<Entry<never,never,S,I,V>,{stage:"inspect"}>) {
+  return {intent:"inspect" as const,...entry};
 }
 
-// A local version may lose review (quality, withdrawn demand, or missing
-// files). Only exhaust local holdings before fetching a new ranking.
-async function* localVersions<V,T>(ports:Publisher<V,T | undefined>, versions:Iterable<V>): Program<T | undefined> {
-  for (const version of versions) {
-    const outcome = yield* publish(ports,version);
-    if (outcome !== undefined) return outcome;
+export function resumePublication<V,T>(publisher:Publisher<V,T>, version:V):Receipt<T> {
+  return {intent:"verify",publisher,version};
+}
+
+export function prepared<A,R,D,S,I,V,T = "done">(page:MediaAdapter<A,R,D,S,I,V>,finish?:()=>T,
+  refill?:(first:number)=>Promise<MediaAdapter<A,R,D,S,I,V>|null>) {
+  return {intent:"offers" as const,page,finish,refill};
+}
+
+async function* ranked({page,refill}:Ranking):Program<void> {
+  let remaining = refill;
+  for (;;) {
+    try {
+      if ((yield* candidates(page)) !== "exhausted") break;
+    } catch (error) {
+      if (error instanceof AcquisitionSuspended || !page.failed) throw error;
+      await page.failed(error);
+      break;
+    }
+    // Only a rejected saved ranking can spend the remaining positions.
+    // A fresh search, fixed choice or interrupted turn cannot recurse.
+    if (remaining && page.recovery?.substitution === "allowed") {
+      const {first = 0,end} = page.discovery;
+      if (end === undefined || end <= first || end-first > remainingPositions(first))
+        throw Error("Invalid reviewed ranking length");
+      page.assertActive();
+      const next = remainingPositions(end) ? await remaining(end) : null;
+      if (next) {
+        if (next.discovery.first !== end) throw Error("Replacement ranking changed search position");
+        page = next;
+        remaining = undefined;
+        continue;
+      }
+    }
+    await page.exhausted?.();
+    break;
   }
 }
 
-type Input<T> = Unit<T> | { result:T };
-
-export function preferLocal<V,T>(ports:Publisher<V,T | undefined>, versions:Iterable<V>,
-  discover:() => Promise<Input<T>>):Unit<T> {
-  return { [unit]: async function* () {
-    const local = yield* localVersions(ports,versions);
-    if (local !== undefined) return local;
-    ports.assertActive();
-    const next = await discover();
-    return "result" in next ? next.result : yield* next[unit]();
-  }};
-}
-
-export function prepared<A,R,D,S,I,V>(adapter:MediaAdapter<A,R,D,S,I,V>):Unit<"done">;
-export function prepared<A,R,D,S,I,V,T>(adapter:MediaAdapter<A,R,D,S,I,V>,finish:()=>T,
-  refill?:(first:number)=>Promise<MediaAdapter<A,R,D,S,I,V>|null>):Unit<T>;
-export function prepared<A,R,D,S,I,V,T>(adapter: MediaAdapter<A,R,D,S,I,V>,
-  finish?: () => T, refill?: (first:number) => Promise<MediaAdapter<A,R,D,S,I,V> | null>): Unit<T | "done"> {
-  return { [unit]: async function* () {
-    let page = adapter;
-    let remaining = refill;
-    for (;;) {
-      try {
-        if ((yield* candidates(page)) !== "exhausted") break;
-      } catch (error) {
-        if (error instanceof AcquisitionSuspended || !page.failed) throw error;
-        await page.failed(error);
-        break;
-      }
-      // Only a rejected saved ranking can spend the remaining positions.
-      // A fresh search, fixed choice or interrupted turn cannot recurse.
-      if (remaining && page.recovery?.substitution === "allowed") {
-        const {first = 0,end} = page.discovery;
-        if (end === undefined || end <= first || end-first > remainingPositions(first))
-          throw Error("Invalid reviewed ranking length");
-        page.assertActive();
-        const next = remainingPositions(end) ? await remaining(end) : null;
-        if (next) {
-          if (next.discovery.first !== end) throw Error("Replacement ranking changed search position");
-          page = next;
-          remaining = undefined;
-          continue;
-        }
-      }
-      await page.exhausted?.();
-      break;
+export async function* fulfill<T>(input:AcquisitionPlan<T> | (()=>Promise<AcquisitionPlan<T>|null>)):Program<T|"done"> {
+  const plan = typeof input === "function" ? await input() : input;
+  if (!plan) return "done";
+  if (plan.intent === "verify") return yield* publish(plan.publisher,plan.version);
+  if (plan.intent === "inspect") {
+    if ((yield* execute(plan)) === "retry") throw new Error("A delegated writer cannot select a replacement");
+  } else if ("page" in plan) {
+    yield* ranked(plan);
+  } else {
+    if (plan.local) {
+      if ((yield* localVersions(plan.local,plan.local.versions)) === "done")
+        return plan.finish ? plan.finish() : "done";
+      plan.local.assertActive();
     }
-    return finish ? finish() : "done" as const;
-  }};
+    const ranking = await plan.ranking();
+    if (ranking) yield* ranked(ranking);
+  }
+  return plan.finish ? plan.finish() : "done";
 }
 
-export function mapResult<T,U>(input:Input<T>, finish:(result:T)=>U):Unit<U> {
-  return { [unit]: async function* () {
-    return finish("result" in input ? input.result : yield* input[unit]());
-  }};
-}
-
-export async function* fulfill<T,U = never,V = never>(
-  load: () => Promise<Unit<T> | {result:U} | null>,
-  complete?: () => V,
-): Program<T | U | V | "done"> {
-  const input = await load();
-  if (!input) return complete ? complete() : "done";
-  if ("result" in input) return input.result;
-  const result = yield* input[unit]();
-  return complete ? complete() : result;
+async function* localVersions<V>(ports:Publisher<V,"done"|undefined>, versions:Iterable<V>): Program<"done"|undefined> {
+  for (const version of versions) {
+    if ((yield* publish(ports,version)) === "done") return "done";
+  }
 }
 
 async function* candidates<A,R,D,S,I,V>(adapter:MediaAdapter<A,R,D,S,I,V>): Program<"done"|"exhausted"> {
@@ -481,6 +471,10 @@ async function* candidates<A,R,D,S,I,V>(adapter:MediaAdapter<A,R,D,S,I,V>): Prog
         throw new Error("Unsettled release selection");
     }
     adapter.assertActive();
+    if (adapter.discovery.prepare) {
+      await adapter.discovery.prepare(entry.attempt,cursor);
+      adapter.assertActive();
+    }
     yield "select";
     adapter.assertActive();
     const selected = await adapter.select(entry.attempt, {

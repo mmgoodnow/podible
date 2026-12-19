@@ -1,4 +1,5 @@
 import { sourceOrigin, SourceStore } from "./contributions";
+import { ReleaseStore } from "./releases";
 import type { Database } from "bun:sqlite";
 import { decisionEvents, decisionOwner } from "./schema";
 
@@ -82,8 +83,11 @@ export const attemptDemand = `
 export class AttemptStore {
   constructor(private readonly db: Database) {}
 
-  saveDecision(id: string, json: string) {
+  saveDecision(id: string, json: string, batch?: readonly string[]) {
     if (!this.db.inTransaction) throw new Error("Expected acquisition decision transaction");
+    // Freeze coverage before writing the receipt. A rejected batch must
+    // not leave a decision behind even if the enclosing command catches it.
+    if (batch?.length) this.reserve(id,batch,"share");
     if (!this.db.run("UPDATE lifecycle_acquisitions SET decision_json=? WHERE id=?", [json,id]).changes)
       throw new Error("Missing acquisition for decision");
   }
@@ -195,6 +199,27 @@ export class AttemptStore {
         )`).all(request).map(row => this.reservation(row.id));
   }
 
+  // Read every reserved member, including withdrawn parts. Claim counts on
+  // the item alone cannot establish permission for a directed acquisition.
+  scope(id:string, expected?:{workId:string;reason:string;settling:boolean}) {
+    if (this.authority(id) !== "request") throw Error("Incomplete acquisition authorization");
+    if (expected?.settling && this.db.query("SELECT 1 FROM lifecycle_versions WHERE acquisition_id=?").get(id))
+      throw Error("Cannot settle registration after staging");
+    const members = this.db.query<{
+      id:string;workId:string;reason:string;format:string;policyKey:string;active:string|null;wanted:number;uncertain:number;
+    },[string,string]>(`
+      SELECT i.id,i.work_id AS workId,a.reason,i.format,i.policy_key AS policyKey,
+        p.version_id AS active,max(m.request_id IS NOT NULL) AS wanted,${uncertainClaim} AS uncertain
+      FROM (${attemptDemand}) m LEFT JOIN lifecycle_items i ON i.id=m.item_id
+      JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id
+      LEFT JOIN lifecycle_publications p ON p.item_id=i.id AND p.status='active'
+      WHERE a.id=? AND a.status=? GROUP BY m.item_id ORDER BY i.id`).all(id,expected?.settling ? "cancelled" : "open");
+    if (members.some(m => !m.id || m.uncertain)) throw Error("Incomplete acquisition authorization");
+    if (expected && (!members.length || members.some(m => m.workId !== expected.workId || m.reason !== expected.reason)))
+      throw Error("Missing or mismatched acquisition coverage");
+    return members;
+  }
+
   wanted(id: string) {
     return this.db.query<{ item_id: string }, [string]>(`
       SELECT DISTINCT item_id FROM (${attemptDemand}) WHERE acquisition_id=? AND request_id IS NOT NULL`)
@@ -219,7 +244,8 @@ export class AttemptStore {
       this.authority(id);
       if (authorization === "share") {
         if (!itemIds.length) throw new Error("Cannot share an empty reservation");
-        this.db.run("UPDATE lifecycle_acquisitions SET required_request_id=NULL WHERE id=?",[id]);
+        // An upgrade is never transferable to another viewer.
+        this.db.run("UPDATE lifecycle_acquisitions SET required_request_id=NULL WHERE id=? AND reason<>'upgrade'",[id]);
       }
       this.db.run(`UPDATE lifecycle_acquisition_items SET reserved=0 WHERE acquisition_id=? AND reserved=1
         AND item_id NOT IN (SELECT value FROM json_each(?))`,[id,JSON.stringify(itemIds)]);
@@ -261,11 +287,52 @@ export class AttemptStore {
         AND id GLOB 'book:*'`);
   }
 
-  progress(id: string, state: { phase: string; error: string | null; updatedAt: string; finished: boolean }) {
-    const result = this.db.run(`UPDATE lifecycle_acquisitions SET phase=?,error=?,updated_at=?,status=?,finished_at=?
-      WHERE id=? AND status!='cancelled'`, [state.phase,state.error,state.updatedAt,
-      state.finished ? "finished" : "open",state.finished ? state.updatedAt : null,id]);
-    if (!result.changes) throw new Error("Missing or cancelled acquisition");
+  recordSource(release:Parameters<ReleaseStore["register"]>[0], item:string, reason:string,
+    phase:string, at:string, writer?:number) {
+    const releases = new ReleaseStore(this.db);
+    let owner = release.id;
+    if (writer === undefined) {
+      this.start({id:owner,reason,createdAt:at,authority:"unknown",itemIds:[item]});
+    } else {
+      const row = this.db.query<{id:string},[number,string,string]>(`
+        SELECT a.id FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
+        JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id AND m.reserved=1
+        WHERE j.id=? AND m.item_id=? AND (a.status='open' OR ?='cancelled')`).get(writer,item,phase);
+      if (!row || this.authority(row.id)==="unknown") throw Error("Missing release writer");
+      owner = row.id;
+    }
+    releases.register(release);
+    releases.attach(owner,release.id);
+    new SourceStore(this.db).add(owner,release.id,reason,phase,at);
+    if (writer === undefined) this.settleSource(owner,phase,null,at);
+  }
+
+  // An independently imported source has no coordinator to close its grant.
+  // Never let an individual part close or reopen a shared acquisition.
+  sourceProgress(release:string, phase:string, error:string|null, at:string) {
+    if (new SourceStore(this.db).progress(release,phase,error,at) === release)
+      this.settleSource(release,phase,error,at);
+  }
+
+  private settleSource(id:string, phase:string, error:string|null, at:string) {
+    if (phase !== "snatched" && phase !== "cancelled" &&
+        this.db.query("SELECT 1 FROM lifecycle_acquisitions WHERE id=? AND status='cancelled'").get(id))
+      throw Error("Missing or cancelled acquisition");
+    // Standalone imports retain their original receipt for inventory conversion.
+    this.db.run("UPDATE lifecycle_acquisitions SET phase=?,error=?,updated_at=? WHERE id=?",[phase,error,at,id]);
+    if (phase === "cancelled") this.finish(id,at,"cancelled");
+    else if (phase === "imported" || phase === "failed") this.finish(id,at);
+    else if (this.db.query("SELECT 1 FROM lifecycle_acquisitions WHERE id=? AND status<>'open'").get(id))
+      this.reopen(id,at);
+  }
+
+  retrySource(release:string, at:string) {
+    const source = this.db.query<{phase:string;status:string;id:string},[string]>(`
+      SELECT s.phase,a.status,a.id FROM lifecycle_release_sources s JOIN lifecycle_acquisitions a ON a.id=s.acquisition_id
+      WHERE s.release_id=?`).get(release);
+    if (!source) throw Error("Missing release origin");
+    if (source.phase === "cancelled") this.sourceProgress(release,"snatched",null,at);
+    else if (source.id === release && source.phase === "failed" && source.status === "finished") this.reopen(release,at);
   }
 
   finish(id: string, at: string, status: "finished" | "cancelled" = "finished") {

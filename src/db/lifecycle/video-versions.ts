@@ -1,3 +1,4 @@
+import { evaluateVideoQuality, videoFactsSchema, videoQualityPolicySchema } from "@podible/video/quality";
 import { DemandStore, VersionStore } from "@podible/lifecycle/store";
 import type { Database } from "bun:sqlite";
 import type { TvContentFile, TvTarget } from "../../tv/types";
@@ -36,6 +37,17 @@ export function attributedVideoVersions(db: Database, kind: Video) {
       WHERE f.version_id=h.storage_id AND (s.acquisition_id IS NOT ('${kind}:' || h.acquisition_id)
         ${kind === "tv" ? "OR i.item_id IS NULL" : ""}
         OR k.id IS NULL OR inventory.id IS NULL)))`;
+}
+
+export function satisfactoryMovie(db:Database, target:number) {
+  const row = db.query<{policy_json:string;facts_json:string},[number]>(`
+    SELECT t.policy_json,v.facts_json FROM movie_target_keys t
+    JOIN lifecycle_publications p ON p.item_id=t.scope AND p.status='active'
+    JOIN movie_version_keys v ON v.version_id=p.version_id AND v.movie_id=t.movie_id
+    JOIN ${attributedVideoVersions(db,"movie")} h ON h.version_id=v.id
+    WHERE t.id=?`).get(target);
+  return !!row && evaluateVideoQuality(videoQualityPolicySchema.parse(JSON.parse(row.policy_json)),
+    videoFactsSchema.parse(JSON.parse(row.facts_json))).eligibility==="eligible";
 }
 
 export function recordMovieVersion(db: Database, target: { id: number; movie_id: number },

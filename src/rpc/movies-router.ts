@@ -5,7 +5,7 @@ import { positiveIntSchema, emptyParamsSchema } from "./schemas";
 import { catalogMovieSchema, moviePageExtrasSchema } from "../movies/types";
 import { movieRequestViewSchema } from "../movies/contracts";
 import { movieCatalog, searchMovieReleases } from "../movies/runtime";
-import { movieRequestView, queueMovieAcquisition } from "../movies/service";
+import { movieRequestView } from "../movies/service";
 import { withdrawMediaRequest } from "../media/request-lifecycle";
 import { movieVersionSpecSchema, policyForMovieVersion } from "@podible/movies/versions";
 
@@ -108,9 +108,7 @@ export const moviesRouter = defineRouter({
           input.version ? policyForMovieVersion(ctx.repo.getSettings().movies.qualityPolicy, input.version)
             : ctx.repo.getSettings().movies.qualityPolicy,
         );
-        const view = movieRequestView(ctx.repo, request.requestId);
-        if (!view.available)
-          queueMovieAcquisition(ctx.repo, request.targetId, "initial");
+        ctx.repo.admit({kind:"movie",targetId:request.targetId,requestId:request.requestId,reason:"initial"});
         return movieRequestView(ctx.repo, request.requestId);
       });
       return { request: result };
@@ -156,7 +154,7 @@ export const movieRequestsRouter = defineRouter({
           -32602,
           "Request was withdrawn; request the movie again to resume",
         );
-      queueMovieAcquisition(ctx.repo, request.target_id, "recovery");
+      ctx.repo.admit({kind:"movie",targetId:request.target_id,requestId:request.id,reason:"recovery"});
       return { request: movieRequestView(ctx.repo, input.requestId) };
     },
   }),
@@ -170,7 +168,7 @@ export const movieRequestsRouter = defineRouter({
       const request = owned(ctx, input.requestId);
       if (request.withdrawn_at)
         throw new RpcError(-32602, "Request was withdrawn");
-      queueMovieAcquisition(ctx.repo, request.target_id, "upgrade");
+      ctx.repo.admit({kind:"movie",targetId:request.target_id,requestId:request.id,reason:"upgrade"});
       return { request: movieRequestView(ctx.repo, input.requestId) };
     },
   }),
@@ -255,18 +253,13 @@ export const movieRequestsRouter = defineRouter({
           -32602,
           "Release search expired or is not accessible; search again",
         );
-      const queued = queueMovieAcquisition(
-        ctx.repo,
-        request.target_id,
-        "recovery",
-        offer,
-      );
-      if (queued.shared)
-        throw new RpcError(
-          -32602,
-          "An acquisition is already in progress for this movie",
-        );
-      return { request: movieRequestView(ctx.repo, input.requestId) };
+      return ctx.repo.transaction(() => {
+        const queued = ctx.repo.admit({kind:"movie",targetId:request.target_id,requestId:request.id,
+          reason:"recovery",decision:{manualOffer:offer}});
+        if (queued.primary?.shared)
+          throw new RpcError(-32602,"An acquisition is already in progress for this movie");
+        return { request: movieRequestView(ctx.repo, input.requestId) };
+      });
     },
   }),
 });

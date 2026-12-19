@@ -530,11 +530,20 @@ test("enqueue failure rolls back trusted evidence and report receipt rather than
   try {
     const old = await s.initial();
     const command = { reportId: randomUUID(), sourceTorrentId: old.source.id, reason: "Confirmed defective release" };
-    s.repo.createJob = () => { throw new Error("Outbox unavailable"); };
+    const before = s.repo.movies.acquisitions(s.request.targetId);
+    s.db.exec(`CREATE TEMP TRIGGER reject_replacement BEFORE INSERT ON job_executions
+      WHEN EXISTS (SELECT 1 FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
+        WHERE j.id=NEW.job_id AND j.type='movie_acquire' AND a.reason='recovery')
+      BEGIN SELECT RAISE(ABORT,'Outbox unavailable'); END`);
     expect(() => reportConfirmedReleaseNuke(s.repo, command, s.admin.id)).toThrow("Outbox unavailable");
+    expect(s.repo.movies.acquisitions(s.request.targetId)).toEqual(before);
     expect(s.repo.releaseHealth.evidence(old.source.id)).toBeNull();
     expect(s.repo.getJsonState(`release-health:report:${command.reportId}`)).toBeNull();
     expect(s.repo.movies.target(s.request.targetId)?.active_version_id).toBe(old.versionId);
+    s.db.exec("DROP TRIGGER reject_replacement");
+    const retry = reportConfirmedReleaseNuke(s.repo, command, s.admin.id);
+    expect(retry.replacements).toHaveLength(1);
+    expect(s.repo.getJobExecution(retry.replacements[0]!.jobId)).toBeTruthy();
   } finally { await s.close(); }
 });
 

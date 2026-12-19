@@ -50,35 +50,6 @@ Remove old entry points and state readers in the same slices as their callers.
 
 ## Evidence
 
-At `0042ad2c`, 51 requirements, 22 architecture checks and 28 local
-journeys passed. The four added journeys checked retirement on either
-side of the seed-time limit without deleting the files. App size was
-83,293 lines, just 128 below baseline. The checks do not establish that
-every family uses the same controller or that Cyprus runs this build.
-
-At `c1163069`, the shared observer took over sealing completed downloads.
-All 51 requirements, 22 architecture checks and 24 local journeys passed.
-The app was 83,201 lines. The next journey checks retirement separately:
-an early attempt must leave the seed alone, and an eligible removal must
-preserve the files. Earlier revisions have no result for this journey.
-
-At `ab61711c`, all 51 product requirements, 22 architecture checks and 24
-local journeys pass. The app is 83,029 lines, only 392 below the baseline.
-Moving quality rules out of the book service and removing duplicate waits
-did not offset most of the new ownership, restart and storage checks.
-The family workers still assemble their own acquisition and publication
-inputs. The package-only extension goal and code reduction are not met.
-Local journeys are not Cyprus verification.
-
-At `e6d4f1b2` the 20 local journeys include a late piece mismatch after
-each family's successful seed job. The scheduled monitor removes the bad
-registration and leaves published bytes intact. This is not evidence of
-age-based retirement or of handling a mismatch before the job finishes.
-The tree has 82,590 app lines (831 below baseline). The size target remains
-open. The common acquisition runner still receives independently assembled
-plans from book, video and item workers. Passing through that runner alone
-does not prove those adapters contain only domain knowledge.
-
 Run `bun run acceptance` on the staged tree. It records the existing behavioral
 gate and the separate architecture matrix. `python3 -B scripts/history/consolidation.py`
 returns nonzero until all architecture checks pass. See History at
@@ -96,6 +67,19 @@ The runtime comparison checks program identity at entry. It does not rule out
 delegation after entry. Review downstream effects, not just the entry point.
 The deletion scanner detects substantial matching blocks, not semantic clones.
 Check the ledger against the diff and the independent review.
+
+## Verified file deletions
+
+Git deletion history from baseline through `fd606443`:
+
+- `aaae8707`: movie version-target module.
+- `0c8529ef`: movie and TV acquisition search, ports, transfer, import and publication modules (ten files).
+- `83b17483`: standalone worker downloads runner.
+- `dc316117`: worker transfer-group module.
+- `b264c38e`: worker item-selection and item-publication modules.
+
+File removal alone does not prove control flow was retired. The ledger records
+historical changes and limitations at each revision, not current guarantees.
 
 ## Retirement ledger
 
@@ -183,77 +167,53 @@ Check the ledger against the diff and the independent review.
 | Fourth-family torrent client contract, obsolete book asset picker and unused metadata module | Standard client snapshots and canonical files, with book quality and file selection in the book package. | `a76a93d8` |
 | Video-only wait and completion layers, independent multipart submission loops | The worker observes the entire group before allowing partial output. One registration controller revalidates every slot and reconciles the last reply. | `e13111af` |
 | Separate interpretations of missing or stalled transfers | One observer preserves the cause for recovery. A missing transfer can widen an eligible search without changing a fixed choice. | `ab61711c` |
+| Group submission and observation in callers | Shared download plan; restart compares submitted and dispatched groups after a lost reply | `aadd756d` |
+| Separate pressure discovery and restart cleanup wiring | One policy registry; album fixture answers Transmission RPC instead of implementing removal | `b70d5f2b` |
+| Item-specific removal | Production Transmission session and tracker checks | `8fc15231` |
+| Separate book and video provider retries | Shared discovery and cooldown policy | `10afd33e` |
+| Caller-side completion sealing | Observer secures partial groups and checks local reuse before resume; imports revalidate files and torrent and can recover missing receipts | `c1163069` |
+| Separate member file checks | Shared inspection, adoption and daemon identity checks for record-only removal | `afcde9c0` |
+| Caller-selected restart offsets | Ordered receipts must match every position, including the final add | `0042ad2c` |
+| Divergent seed recovery and control checks | Verify manifests and receipt identity across families | `9b18b969` |
+| Duplicate replay, interrupted download inspection and promotion decisions | Shared ranking replay, transfer inspection and verified publication decisions | `7675a1c7` |
+| Separate seed recovery waits | Shared provider and transfer waits | `fd606443` |
 
-At `0d0eacb3`, 82,989 application lines remain. The four lost-reply
-journeys check the database registration and location. The album fixture
-was still creating the download layout instead of checking it at that
-revision. Its read-only replacement now requires the worker to prepare
-the files before the client writes anything.
+## Historical local results
 
-At `b264c38e`, 82,967 app lines remained (454 below baseline). The fourth
-family now rejects truncated and redirected files in the inspection test.
-Neither moving selection and publication code nor testing actual file adoption
-constitutes retirement of its independent command path.
+Checks are behavior / architecture. A dash means not reported here.
+Journey counts refer to local substitutes, not deployed integrations.
 
-The isolated Cyprus revision 38 to 55 rehearsal matched all 347 source
-records in both directions. It retained 606 acquisitions, 486 transfers,
-2,616 files, 379 versions, 1,966 publications and 140 requests. The candidate
-dispatcher initialized and the previous build reopened the restored revision
-38 backup. The rehearsal opened the live database read-only.
+| Revision | App lines | Checks | Evidence and limits |
+| --- | ---: | --- | --- |
+| `5293da15` | 83,872 | 51/17 | Four paths enter one program; video ports (`a7b5805e`) and book routing (`1cccfa7b`) still delegate control. |
+| `202b06e1` | 84,260 | 51/18 | Six writer checks passed; checkpoint schema, generated types and settings conversion added code. |
+| `0c8529ef` | 84,153 | 51/20 | Video choices remain; book and album controller checks outstanding. |
+| `83b17483` | 83,644 | 51/20 | Seven flagged controllers down to five; multipart delegation and album checkpoints remain. |
+| `4e092b3` | 83,535 | 51/22 | First joint pass. Four [journeys](../test/architecture/journeys.test.ts) lose an add reply, reopen SQLite and verify transfer and item IDs. |
+| `e0d17b08` | 82,788 | 51/22 | Four duplicate and shared demand journeys; TV admission below public catalog UI. |
+| `967eff3d` | 83,019 | 51/22 | Four upgrades verify partial progress across two restarts, prior access and replacement bytes. Disc attachment requires client confirmation; album wiring separate. |
+| `5249d53c` | 83,141 | 51/22 | Table and delete trigger retired. |
+| `72f7f34b` | 83,243 | 51/22 | Revision 47 rehearsal below. |
+| `b1e83562` | 83,316 | - | Stall, restart, lost replacement reply and restart; verify bytes, origin and one add per offer. |
+| `8f9e5b07` | 83,265 | - | Book ranking through import; stalled volume advances without sibling search. Interrupted first-file import retries without search or add. |
+| `64adaf6d` | 82,457 | - | Chapter matcher exceeded net reduction. Four families retained one ambiguous-add guard across reopen and none after reconciliation. |
+| `920d7033` | 82,572 | 51/22 | Separate planning and publication still possible; album not registration-only. |
+| `8a9b0edf` | 82,577 | 51/22 | 214 checks; 86,370 test lines. Mostly tooling and test deletions. |
+| `e6d4f1b2` | 82,590 | 20 journeys | Monitor removes late mismatches without touching published bytes; not early mismatch or age retirement. Plans still separate. |
+| `cc9e9380` | 82,783 | 24 journeys | Local pass only. |
+| `b264c38e` | 82,967 | - | Album rejects truncated and redirected files; adoption does not prove command consolidation. |
+| `0d0eacb3` | 82,989 | - | Four lost replies verify registration and location; album fixture still created layout until worker preparation became mandatory. |
+| `ab61711c` | 83,029 | 51/22 | 24 journeys; quality extraction and wait removal offset by ownership, restart and storage checks. Family inputs still separate. |
+| `c1163069` | 83,201 | 51/22 | 24 journeys before retirement coverage. |
+| `0042ad2c` | 83,293 | 51/22 | 28 journeys including four retirement checks on both sides of minimum seed time, preserving files. Only 128 lines below baseline. |
 
-At `cc9e9380`, all 24 local journeys passed. App size was 82,783 lines,
-638 below baseline. Local execution still does not establish live rollout.
+From `5e315ec3`, History tracked five scenarios per family separately from
+the entry checks. Earlier blanks are unknown. Standalone book child jobs,
+sibling recovery and ranking handoff were removed; historical job IDs still
+identify files. Returning readers can publish committed sets without search,
+but partial imports are not complete editions.
 
-At `8a9b0edf`, the unchanged matrix passed 214 checks covering 51
-requirements and 22 architectural checks. The deletion mostly affected
-test and migration tooling: 86,370 test lines and 82,577 app lines remained.
-
-At `920d7033`, 82,572 app lines remained, 849 below baseline. All 22
-architecture checks and 51 behavior checks passed locally. These checks
-still allow separate planning and publication wiring behind the shared
-controller. The fourth family is not yet a registration-only change.
-
-At `64adaf6d`, 82,457 app lines remained, 964 fewer than baseline. The
-chapter matcher alone accounted for more than the entire reduction. The
-four-family stalled transfer test now observes one guard after an ambiguous
-add, the same guard after reopening SQLite and none after reconciliation.
-
-At `72f7f34b` the isolated Cyprus rehearsal upgraded revision 38 to 47,
-initialized the dispatcher and restored revision 38. The copy retained 605
-acquisitions, 486 transfers, 2,616 files, 379 versions, 1,966 publications,
-140 requests, 326 admissions and one removal intent. This was not a live
-cutover. The local checks passed (22/22 and 51/51); app size was 83,243
-lines, only 178 below baseline.
-
-At `4e092b3`, all 22 architecture checks and all 51 behavior requirements
-passed together for the first time. The app still had 83,535 lines (+114).
-The four local [request journeys](../test/architecture/journeys.test.ts)
-lose an add reply, reopen the database and check the actual transfer and
-verified item IDs. They substitute external clients. They do not establish
-production rollout or rule out independent control inside worker callbacks.
-
-At `5293da15`, 51/51 behaviors and 17/22 architecture checks passed.
-The four acquisition paths enter the same program, but substantial control
-flow still lives in the callbacks. Moving movie and TV code to ports in
-`a7b5805e` and routing books through the program in `1cccfa7b` did not retire
-those controllers. App size was 83,872 lines (+451).
-
-At `202b06e1` all six writer checks passed, moving architecture to 18/22.
-All 51 behavior checks passed. Checkpoint schema, generated types and the
-conversion from settings storage raised app size to 84,260 (+839). This is
-not a retirement of the controllers or of all conversion code.
-
-At `0c8529ef`, 20/22 architecture checks and 51/51 behaviors passed.
-Ten movie and TV modules were removed. The app still had 84,153 lines
-(+732). The video pipeline still contains format-specific choices. The
-execution probes show a common program at entry, not full end-to-end parity.
-The two remaining controller checks cover books and the synthetic family.
-
-At `83b17483`, all 51 behaviors passed. Architecture remained 20/22, with
-five flagged controllers instead of seven. The app measured 83,644 lines
-(+223). Removing the standalone download runner does not eliminate book
-coordination: delegating a multipart transfer still has a separate path.
-The album still has separate selection and registration checkpoints.
+## Isolated migration and rollback evidence
 
 Isolated Cyprus rehearsal: the revision 38 snapshot upgraded to 39 and
 reopened successfully. A separate snapshot went directly from 38 to 40.
@@ -269,74 +229,15 @@ revision 38 under the old image. The four local journeys now lose the worker
 lease after publication proof and restart before promotion. Each requires the
 same verified files and only one version after restart.
 
-At `e0d17b08`, the 51 behavior and 22 architecture checks pass. The
-82,788 app lines are down only 633 from baseline, not a material reduction.
-All four local journeys now exercise duplicate demand and a second person
-sharing the published files. The TV test uses request admission below the
-catalog selector; it does not prove a second viewer can use the public UI.
+At `5249d53c`, revision 38 to 45 compared registrations both ways,
+preserved the ID sequence and both TV references, reopened the worker
+and restored the old database on the original image.
 
-At `967eff3d`, the checks still pass but app code grew to 83,019 lines,
-only 402 below baseline. The four local upgrade journeys now check partial
-progress through two restarts, continued access to the previous version and
-the contents of the replacement. A selected disc is no longer counted as
-attached until the client confirms it. The fourth family still supplies its
-own client interface, selection and publication wiring.
-
-At `5249d53c`, all 51 behavior and 22 architecture checks passed.
-Application code measured 83,141 lines, just 280 below baseline. The missing
-table and its delete trigger are progress on ownership, not a substantial
-reduction in size. The isolated upgrade from revision 38 to 45 compared
-registrations both ways, preserved the ID sequence and both TV references,
-reopened the worker, and restored the old database on the original image.
-
-At `b1e83562`, 83,316 app lines remained, down 105 from baseline.
-The local recovery journeys exercise a stalled transfer and worker restart,
-then lose the reply to the replacement add and restart again. They check
-the published bytes and their transfer of origin, and require exactly one
-add for each offer. The external clients are substitutes, not Cyprus.
-
-At `8f9e5b07` (83,265 app lines), new book requests no longer finish at torrent registration. One worker owns
-the ranking, downloads and imported files, including partially finished sets.
-A stalled volume can advance the same ranking, not schedule a second search
-in competition with its siblings. The interrupted import test cancels after
-the first file and retries without another search or torrent add.
-
-The worker no longer accepts standalone book downloads. Removed the child
-job, sibling recovery queue, and ranking handoff. Historical job IDs still
-identify imported files. A reader returning after all files were committed
-can publish them without another search. Partial imports are not complete
-editions. This does not yet unify book and video selection.
-
-As of `5e315ec3`, History displays five local scenarios for each of four
-families, separately from the original 22 architecture checks. The entry
-checks only compare generator identity. The journeys run the worker across
-restarts and check actual outcomes. A blank history before that commit is
-not a failure or a pass. Neither suite proves the absence of a second
-implementation, or that any particular build is running on Cyprus.
-
-At `aadd756d`, the common download plan became the sole caller of group
-submission and observation. Restart tests compare the actual submitted
-group with the one dispatched by the shared plan, including a lost reply.
-At `b70d5f2b`, pressure discovery and restart cleanup use a single registry.
-The album fixture now answers Transmission RPC rather than supplying its
-own removal proof and removal implementation. Its separate item selection
-and retirement inventory still need consolidation.
-
-At `8fc15231`, the fourth family stopped implementing removal itself.
-At `10afd33e`, provider outages stopped taking separate book and video
-retry paths. The shared observer now secures completed downloads before
-inspection, including partial batches. It also owns the checks before
-resuming a download that reuses local bytes. Imports still validate that
-the files and torrent have not changed since observation. A restart or
-direct import without a receipt can recover it from storage.
-
-At `afcde9c0`, shared member inspection and adoption replaced separate
-file checks, and removal uses the same daemon identity check for all four
-families. At `0042ad2c`, the shared transfer group took over restart
-position. Callers no longer choose how many transfers to skip: each saved
-receipt must match its position, including after the final add.
-
-## Production evidence required after rollout
+At `72f7f34b` the isolated Cyprus rehearsal upgraded revision 38 to 47,
+initialized the dispatcher and restored revision 38. The copy retained 605
+acquisitions, 486 transfers, 2,616 files, 379 versions, 1,966 publications,
+140 requests, 326 admissions and one removal intent. This was not a live
+cutover.
 
 The isolated revision 38 to 54 rehearsal compared both directions of
 job-to-asset history and active destination grants, verified test markers,
@@ -348,6 +249,21 @@ command fingerprint. The four local seed journeys check that file matching
 happens inside the shared executor, not just that registration passes through
 it. The selected-release path still uses its own job discovery and settlement.
 No live rollout is implied by a rehearsal or local checks.
+
+The isolated Cyprus revision 38 to 55 rehearsal matched all 347 source
+records in both directions. It retained 606 acquisitions, 486 transfers,
+2,616 files, 379 versions, 1,966 publications and 140 requests. The candidate
+dispatcher initialized and the previous build reopened the restored revision
+38 backup. The rehearsal opened the live database read-only.
+
+## Pending: current tree
+
+Changes after `fd606443` are unmeasured here. Verify controller ownership,
+deletions, size, all requirements and journeys against the integrated tree.
+Migration, independent review and deployment evidence must match the candidate.
+No production journey is credited here.
+
+## Production evidence required after rollout
 
 Record revision, safe request identifier, verified outcome and cleanup state.
 Count each scenario once. An external outage or unavailable source is not a pass.

@@ -2,13 +2,13 @@ import type { BooksRepo } from "../repo";
 import { realpath } from "node:fs/promises";
 import { torrentLocation, type TorrentRecord } from "../media/torrent-records-schema";
 import { ReconciledRejection, RejectedRelease } from "@podible/engine/acquisition";
-import { downloadDirectory, type Download } from "../media/transfer-manager";
-import type { Registration } from "./download-plan";
+import { downloadDirectory, type Download, type Join } from "../media/transfer-manager";
+import { assignedGroup, type Registration } from "./download-plan";
 import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "../media/torrent-client";
 import type { DownloadClaim } from "../media/transfer-controls";
-import { withRegistrationLock } from "../media/torrent-use";
 
-type Attachment = Omit<Download, "intent" | "records" | "blocked"> & {
+type Attachment = (Omit<Download, "intent" | "records" | "blocked"> |
+  Omit<Join,"records"|"blocked"> & {eligible():boolean}) & {
   records: Download["records"] & DownloadClaim["records"] & { observeDownload(id: number, seen: TorrentSnapshot): void };
   attempt: number;
 };
@@ -19,11 +19,14 @@ export function attachDownload<D>(ctx: {repo:Pick<BooksRepo,"releaseHealth">}, i
   const { attempt, records, client, metadata, layout, acquisitionId, assertActive } = input;
   assertActive();
   const previous = records.torrent(client.id, metadata.infoHash);
-  const locationIntent: DownloadLocation = previous ? JSON.parse(previous.location_json)
-    : { rootId: layout.rootId, relativePath: `acquisition-${acquisitionId}-${attempt}` };
-  const intent = { location: locationIntent, canonicalDownload: !previous && Boolean(client.capabilities.canonicalDownloads) };
+  const intent = "join" in input ? input.intent : {
+    location:previous ? torrentLocation(JSON.parse(previous.location_json))
+      : {rootId:layout.rootId,relativePath:`acquisition-${acquisitionId}-${attempt}`},
+    canonicalDownload:!previous && Boolean(client.capabilities.canonicalDownloads),
+  };
   const blocked = () => ctx.repo.releaseHealth.isOfferBlocked({key:input.offerKey,infoHash:metadata.infoHash});
   const reject = (reason: "blocked" | "reuse" | "capacity", proof?: "bound" | "absent", detail?: string) => {
+    if ("join" in input && !blocked()) reason = "reuse";
     if (reason !== "blocked" && blocked()) {
       reason = "blocked";
       detail = undefined;
@@ -33,13 +36,13 @@ export function attachDownload<D>(ctx: {repo:Pick<BooksRepo,"releaseHealth">}, i
     }
     return new RejectedRelease(reason, input.offerKey, metadata.infoHash, detail);
   };
-  return {
+  return assignedGroup<Attachment,Binding,D>({
     parts:[input],
     prepare:part => ({
-      download:{...part,intent,blocked}, reject,
+      download:{...part,intent,blocked:() => blocked() || ("join" in part && !part.eligible())}, reject,
       registered({ref,location,existingId,reconciliation}) {
         if (blocked()) return reject("blocked",reconciliation);
-        const shared = existingId !== null && !records.canInterruptDownload(existingId, acquisitionId);
+        const shared = "join" in part || existingId !== null && !records.canInterruptDownload(existingId, acquisitionId);
         const sourceRoot = downloadDirectory(layout, location);
         const row = records.torrent(ref.clientId, ref.nativeId);
         if (!row) throw new Error("Attached download no longer has a library binding");
@@ -47,17 +50,7 @@ export function attachDownload<D>(ctx: {repo:Pick<BooksRepo,"releaseHealth">}, i
         return { ref, location, sourceRoot, control, shared };
       },
     }),
-    rejected:result => result instanceof RejectedRelease,
-    complete({results,assertAssigned}) {
-      const result = results[0]!;
-      if (result instanceof RejectedRelease) {
-        refused?.(result);
-        return result;
-      }
-      assertAssigned();
-      return bound(result);
-    },
-  };
+  }, results=>bound(results[0]!), refused);
 }
 
 export function assertDownloadBinding(input: {
@@ -71,35 +64,6 @@ export function assertDownloadBinding(input: {
       !location || location.rootId !== input.location.rootId || location.relativePath !== input.location.relativePath)
     throw new Error("Transfer no longer matches its saved binding");
   return location;
-}
-
-/** An existing transfer needs a consumer, never another daemon add. Check
- * the original ownership and commit the new link and checkpoint together. */
-export async function joinDownload(repo: BooksRepo, input: {
-  records: Attachment["records"]; client: Attachment["client"]; layout: Attachment["layout"];
-  acquisitionId: number; downloadId: number; ref: TorrentRef; location: DownloadLocation;
-  offerKey: string; assertActive(): void; eligible(): boolean; linked(): TorrentRecord[]; checkpoint(): void;
-}) {
-  const {ref,location,records,client,layout,acquisitionId,downloadId,assertActive,offerKey} = input;
-  const identity = {clientId:ref.clientId,infoHash:ref.nativeId};
-  return withRegistrationLock(identity, async () => {
-    assertActive();
-    if (ref.clientId !== client.id) throw new Error("Cannot join a different torrent client");
-    const sourceRoot = downloadDirectory(layout,location);
-    if (await realpath(sourceRoot) !== sourceRoot) throw new Error("Transfer directory changed");
-    return repo.transaction(() => {
-      assertActive();
-      if (!input.eligible()) return null;
-      repo.registrations.assertWritable(identity);
-      repo.releaseHealth.assertEligible(offerKey,ref.nativeId);
-      assertDownloadBinding({...input,owner:layout.owner,infoHash:ref.nativeId});
-      if (records.bindDownload(acquisitionId,ref,location,offerKey) !== downloadId)
-        throw new Error("Shared transfer changed while attaching");
-      input.checkpoint();
-      const control = {ref,location,records,owner:layout.owner,downloadId,acquisitionId,assertActive};
-      return {ref,location,control,sourceRoot,shared:true as const};
-    });
-  });
 }
 
 /** A saved attachment authorizes observation only after both the acquisition

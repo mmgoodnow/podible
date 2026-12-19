@@ -1,6 +1,5 @@
-import { sourceOrigin, SourceStore } from "@podible/lifecycle/contributions";
 import type { Database } from "bun:sqlite";
-import { AttemptStore, ReleaseStore } from "@podible/lifecycle/store";
+import { AttemptStore } from "@podible/lifecycle/store";
 import type { DownloadView, ReleaseStatus } from "../../app-types";
 import type { DB } from "../schema";
 import { sql, type Selectable } from "kysely";
@@ -86,39 +85,14 @@ class BookAttempts {
     if (!row) throw new Error("Failed to record book offer");
     const id = "book:" + row.id;
     const item = offer.media_type + ":" + offer.book_id;
-    let acquisition = id;
-    if (writer === undefined) {
-      this.store.start({id,reason,createdAt,authority:"unknown",itemIds:[item]});
-    } else {
-      const origin = this.db.query<{id:string},[number,string,number,number]>(`
-        SELECT a.id FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
-        JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id AND m.reserved=1
-        WHERE j.id=? AND j.type='acquire' AND m.item_id=? AND j.book_id=? AND (a.status='open' OR ?=1)`)
-        .get(writer,item,offer.book_id,Number(phase==="cancelled"));
-      if (!origin || this.store.authority(origin.id)==="unknown") throw Error("Missing release writer");
-      acquisition = origin.id;
-    }
-    const releases = new ReleaseStore(this.db);
-    releases.register({id,provider,externalId:provider_guid});
-    releases.attach(acquisition,id);
-    new SourceStore(this.db).add(acquisition,id,reason,phase,createdAt);
-    if (writer === undefined) this.progress(row.id,phase,null,createdAt);
+    if (writer !== undefined && !this.db.query("SELECT 1 FROM jobs WHERE id=? AND type='acquire' AND book_id=?")
+      .get(writer,offer.book_id)) throw Error("Missing release writer");
+    this.store.recordSource({id,provider,externalId:provider_guid},item,reason,phase,createdAt,writer);
     return row.id;
   }
 
   progress(id: number, phase: ReleaseStatus, error: string | null, updatedAt: string) {
-    const release = "book:"+id;
-    const source = sourceOrigin(this.db,release);
-    // Only a standalone import has no acquisition worker to close its attempt.
-    if (source.acquisition_id === release) {
-      if (phase === "cancelled") this.store.finish(release,updatedAt,"cancelled");
-      else {
-        if (phase==="snatched" && this.db.query("SELECT 1 FROM lifecycle_acquisitions WHERE id=? AND status='cancelled'").get(release))
-          this.store.reopen(release,updatedAt);
-        this.store.progress(release,{phase,error,updatedAt,finished:phase==="imported" || phase==="failed"});
-      }
-    }
-    new SourceStore(this.db).progress(release,phase,error,updatedAt);
+    this.store.sourceProgress("book:"+id,phase,error,updatedAt);
   }
 }
 

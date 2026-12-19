@@ -88,32 +88,22 @@ function publicationItems(db: Database, family: Family, target: number, version:
 
 export function stagePublication(db: Database, family: Family, target: number, id: number, revision: number,
   selected?: readonly string[], publisherId?: number, expectedRevision?: number) {
-  const prior = db.query<PendingPublication,[number]>(`
-    SELECT * FROM ${pendingPublications(db,family)} WHERE target_id=?`).get(target);
-  if (prior) {
-    if (prior.version_id !== id || (publisherId !== undefined && publicationOwner(db,family,target) !== publisherId))
-      throw new Error("Another publication is pending");
-    if (expectedRevision !== undefined && prior.expected_revision !== expectedRevision)
-      throw new Error("Publication revision conflicts with staged intent");
-    return;
-  }
-  if (expectedRevision !== undefined && revision !== expectedRevision)
-    throw new Error("Selection changed during publication");
-  const at = new Date().toISOString();
-
-  const table = family + ("_attempt_keys");
-  if (publisherId !== undefined && !db.query(`SELECT 1 FROM ${table} WHERE id=? AND target_id=?`).get(publisherId,target))
-    throw new Error("Publisher does not own this scope");
-
   const scope = family + ":" + target;
   const version = family + ":" + id;
   const store = new VersionStore(db);
+  const publisher = publisherId === undefined ? null : family + ":" + publisherId;
+  const replay = store.isPublicationReplay(scope,version,selected,publisher,expectedRevision);
+  const table = family + "_attempt_keys";
+  if (publisherId !== undefined && !db.query(`SELECT 1 FROM ${table} WHERE id=? AND target_id=?`).get(publisherId,target))
+    throw new Error("Publisher does not own this scope");
+  if (replay) return;
+  const at = new Date().toISOString();
   if (family === "movie") coverMovie(db,version,scope);
   const owner = publisherId ?? db.query<{id:number},[string,number]>(`
     SELECT a.id FROM lifecycle_versions v JOIN ${table} a ON '${family}:' || a.id=+v.acquisition_id
     WHERE v.id=? AND a.target_id=?`).get(version,target)?.id;
   store.begin(scope,revision,at,version,selected ?? publicationItems(db,family,target,version),
-    owner === undefined ? null : family + ":" + owner);
+    owner === undefined ? null : family + ":" + owner,expectedRevision);
   // Check the new links before this transaction commits, including the
   // first publication for an item with no previous selection to validate.
   checkSharedLinks(db,family,target);
@@ -134,12 +124,7 @@ export function clearPublication(db: Database, family: Family, target: number, i
 
 export function clearMovie(db:Database, target:number, revision:number) {
   const scope = "movie:" + target;
-  const store = new VersionStore(db);
-  if (db.query("SELECT 1 FROM lifecycle_publication_intents WHERE scope=?").get(scope))
-    throw new Error("Another publication is pending");
-  const changed = store.advance(scope,revision);
-  if (changed.changes) store.unpublish(scope);
-  return changed;
+  return new VersionStore(db).deselect(scope,revision,scope);
 }
 
 export function promoteVideo(db:Database, family:Family, target:number, version:number, revision:number,

@@ -1,24 +1,23 @@
+import { ReuseStepFailure } from "../media/reuse-failure";
+import { reuseSource } from "./locks";
+import { bookFacts, bookImport, bookSettlement } from "./book-operation";
+import { itemFacts, itemOffers, itemSettlement, retire } from "./item-operation";
 import { movieInputs, tvInputs } from "./video-plan";
-import type { JobRow } from "../app-types";
-import { bookJobs, formatJobs } from "../media/formats";
-import type { WorkerContext } from "./context";
 import { configuredMovieServices } from "../movies/runtime";
-import { matchMovieFeed } from "../movies/feed";
-import { matchBookFeed } from "./book-feeds";
-import { matchTvFeed } from "../tv/feed";
 import { addIntent, movieInspection, transferIntent } from "../movies/acquisition-state";
 import { movieConfigurationIdentity } from "../movies/acquisition-input";
 import { inspectionSchema, tvAttachment, tvRegistration, type TvInspectionStore } from "../tv/inspection";
 import { configuredTvServices } from "../tv/runtime";
 import { assertTvRegistration } from "../tv/acquisition-input";
 import { withdrawnRegistration } from "./settle-add";
-import { acquisitionProgress, transferAttachment, transferStage } from "./transfer-wait";
-import { reuseSource } from "./locks";
-import { stepSeed } from "../media/cross-seed";
-import { ReuseStepFailure } from "../media/reuse-failure";
-import { acquisitionPlan, advanceAcquisition, type AcquisitionAdapter } from "./acquisition-operation";
-import { bookAcquisition, bookImport } from "./book-operation";
-import { itemAcquisition } from "./item-operation";
+import { acquisitionProgress } from "./transfer-wait";
+import { advanceAcquisition, acquisitionProgram, type Binding } from "./acquisition-operation";
+import type { JobRow } from "../app-types";
+import { bookJobs, formatJobs } from "../media/formats";
+import type { WorkerContext } from "./context";
+import { matchMovieFeed } from "../movies/feed";
+import { matchBookFeed } from "./book-feeds";
+import { matchTvFeed } from "../tv/feed";
 import type { JobClaim } from "./job-operation";
 
 type Route = (typeof formatJobs)[keyof typeof formatJobs];
@@ -32,7 +31,35 @@ export const mediaJobs = {
   [bookJobs.feed]: matchBookFeed,
 } satisfies Record<MediaJob, Handler>;
 
-const movie: AcquisitionAdapter = {
+const items:Binding = {
+  failure:"item-lifecycle-failed",
+  settlement:itemSettlement,
+  facts(scope) {
+    const {ctx,waits,journal:{phase,cursor}} = scope;
+    const facts = itemFacts(scope);
+    const {command,jobs,services,family,active,publish} = facts;
+    if (command.action === "retire") return retire(ctx,jobs,command,services,active);
+    if (phase === "publication") {
+      const items = jobs.scope(command,"reconcile",family.position).items.map(item => item.id);
+      return {intent:"verify",publisher:{items,assertActive:active,publish},
+        version:waits.publicationWait.pending ?? JSON.parse(cursor.state_json ?? "null"),requiresCommit:true};
+    }
+    return itemOffers(scope,facts);
+  },
+};
+
+const reuse:Binding = {
+  failure:error => error instanceof ReuseStepFailure ? error.code : "seed-failed",
+  settlement:itemSettlement,
+  facts(scope) {
+    const owner = reuseSource(scope.ctx.repo,scope.job);
+    if (!owner) throw Error("Unknown reuse execution");
+    return owner.source === "selected" ? items.facts(scope) :
+      {intent:"reuse",receipt:JSON.parse(scope.journal.cursor.state_json ?? "null")};
+  },
+};
+
+const movie: Binding = {
   failure: "movie-acquisition-failed",
   settlement({ctx,job,claim,active}) {
     const { repo } = ctx;
@@ -47,14 +74,14 @@ const movie: AcquisitionAdapter = {
       },
     });
   },
-  prepare({ctx,job,claim},waits) {
-    return {load: () => movieInputs(ctx,job,
+  facts({ctx,job,journal,waits}) {
+    return movieInputs(ctx,job,
       ctx.movieServices ?? configuredMovieServices(ctx.getSettings(),ctx.modelProvider,ctx.repo),
-      acquisitionProgress(ctx.repo.operations,claim,waits,{registration:addIntent,attachment:transferIntent,inspection:movieInspection}))};
+      acquisitionProgress(journal,waits,{registration:addIntent,attachment:transferIntent,inspection:movieInspection}));
   },
 };
 
-function television(afterBatch?: TvInspectionStore["afterBatch"]): AcquisitionAdapter {
+function television(afterBatch?: TvInspectionStore["afterBatch"]): Binding {
   return {
     failure:"tv-acquisition-failed",
     settlement({ctx,job,claim,active}) {
@@ -66,11 +93,11 @@ function television(afterBatch?: TvInspectionStore["afterBatch"]): AcquisitionAd
         validate() { assertTvRegistration(ctx,services,pin); },
       });
     },
-    prepare({ctx,job,claim}, waits) {
-      const progress = acquisitionProgress(ctx.repo.operations,claim,waits,{
+    facts({ctx,job,journal,waits}) {
+      const progress = acquisitionProgress(journal,waits,{
         registration:tvRegistration, attachment:tvAttachment, inspection:inspectionSchema,
       });
-      return {load: () => tvInputs(ctx,job,ctx.tvServices,{
+      return tvInputs(ctx,job,ctx.tvServices,{
         ...progress,
         get resume() { return progress.resume; },
         get attachment() { return progress.attachment; },
@@ -81,41 +108,21 @@ function television(afterBatch?: TvInspectionStore["afterBatch"]): AcquisitionAd
           progress.bind({...attachment,...state});
         },
         afterBatch,
-      })};
+      });
     },
   };
 }
 
-const reuse: AcquisitionAdapter = {
-  settlement:itemAcquisition.settlement,
-  failure: (_ctx, _claim, error) => error instanceof ReuseStepFailure ? error.code : "seed-failed",
-  prepare(turn,waits) {
-    const {ctx,job,claim} = turn;
-    const owner = reuseSource(ctx.repo,job);
-    if (!owner) throw new Error("Unknown reuse execution");
-    if (owner.source === "selected") return itemAcquisition.prepare(turn,waits);
-    return { async load() {
-      const watching = claim.stage === transferStage;
-      const receipt = watching ? transferAttachment(claim) : JSON.parse(claim.state_json ?? "null");
-      await stepSeed(ctx,job,claim.stage,receipt,waits);
-      return null;
-    }};
-  },
-};
-
-export function mediaOperations(ctx: WorkerContext, afterBatch?: TvInspectionStore["afterBatch"]) {
-  const adapters: Record<AcquisitionKind,AcquisitionAdapter> = {
-    item_lifecycle: itemAcquisition,
-    torrent_reuse: reuse,
-    [formatJobs.movie.acquire]: movie,
-    [formatJobs.tv.acquire]: television(afterBatch),
-    [bookJobs.acquire]: bookAcquisition,
-    [bookJobs.import]: bookImport,
+export function mediaOperations(ctx:WorkerContext, afterBatch?:TvInspectionStore["afterBatch"]) {
+  const bindings:Record<AcquisitionKind,Binding> = {
+    item_lifecycle:items, torrent_reuse:reuse,
+    [formatJobs.movie.acquire]:movie,
+    [formatJobs.tv.acquire]:television(afterBatch),
+    [bookJobs.acquire]:{failure:"book-acquisition-failed",settlement:bookSettlement,facts:bookFacts},
+    [bookJobs.import]:{failure:"import-failed",facts:bookImport},
   };
   const handlers = {} as Record<AcquisitionKind,(claim:JobClaim) => Promise<void>>;
-  for (const kind of Object.keys(adapters) as AcquisitionKind[]) {
-    const adapter = acquisitionPlan(adapters[kind]);
-    handlers[kind] = claim => advanceAcquisition(ctx,claim,kind,adapter);
-  }
+  for (const kind of Object.keys(bindings) as AcquisitionKind[])
+    handlers[kind] = claim => advanceAcquisition(ctx,claim,kind,{...bindings[kind],plan:acquisitionProgram});
   return handlers;
 }

@@ -1,3 +1,4 @@
+import { admit, type AdmissionCommand } from "./lifecycle/admission";
 import { sourceOrigin, SourceStore } from "@podible/lifecycle/contributions";
 import type { Database } from "bun:sqlite";
 import type { Resume, WithdrawalPlan } from "@podible/engine/demand";
@@ -11,7 +12,7 @@ import { AcquisitionParts } from "./lifecycle/parts";
 import { assignDestination, splitDestination } from "./lifecycle/writer-destinations";
 import { applyWithdrawal, type WithdrawalService } from "./lifecycle/withdrawal";
 import { bookDownloads, reviewProducer } from "./lifecycle/book-attempts";
-import { assertDiscovery, attachedSources, bookSelection, bookWriters, linkDiscovery, retryReservation,
+import { assertDiscovery, attachedSources, bookSelection, bookWriters, bookScope, retryReservation,
   selectedSources } from "./lifecycle/discovery";
 import { bookJobs, type BookFormat } from "../media/formats";
 import { candidateHistory } from "./lifecycle/decisions";
@@ -23,7 +24,7 @@ import { nowIso } from "../db";
 import type { JobRow, JobStatus, JobType } from "../app-types";
 import { immediateTransaction, type SyncTransactionCallback } from "../db-transaction";
 
-type CreateJobInput = {
+export type CreateJobInput = {
   type: JobType;
   previousJobId?: number;
   reviewAssetIds?: number[];
@@ -134,6 +135,10 @@ export class JobStore {
       return [row.id, status];
     }));
   }
+  admit(command:AdmissionCommand) {
+    return this.transaction(()=>admit(this.db,command,this));
+  }
+
   createJob(input: CreateJobInput): JobRow {
     return this.transaction(() => {
       const now = nowIso();
@@ -142,27 +147,36 @@ export class JobStore {
       const payload = destination?.options ?? input.payload;
       if (input.status && input.status !== "queued")
         throw new Error("New jobs must be enqueued, not assigned an execution status");
+      if (input.type === bookJobs.acquire && input.bookId != null && input.releaseId == null) {
+        const formats = bookScope(JSON.stringify(payload) ?? null).media;
+        const receipt = this.admit({kind:"book",bookId:input.bookId,formats,job:input,
+          commandId:input.idempotencyKey && "book-job:"+input.idempotencyKey});
+        return this.getJob(receipt.primary!.acquisition.jobId)!;
+      }
       const row = ensureJob(this.db, input, payload, now);
       if (input.releaseId != null) linkJob(this.db,row.id,sourceOrigin(this.db,"book:"+input.releaseId).acquisition_id);
       if (!this.getJobExecution(row.id)) {
         if (destination && !assignDestination(this.db,row.id,destination.grant))
           throw new Error("Cannot assign writer destination");
-        if (row.type === bookJobs.acquire && row.book_id !== null && row.release_id === null)
-          linkDiscovery(this.db,{...row,book_id:row.book_id});
-        if (input.previousJobId !== undefined) {
-          const previous = this.getJob(input.previousJobId);
-          if (row.type !== bookJobs.acquire || previous?.type !== bookJobs.import || previous.book_id !== row.book_id)
-            throw new Error("Recovery requires an import for the same book");
-          this.linkContinuation(previous.id,row.id);
-        }
-        if (input.reviewAssetIds?.length) {
-          const producer = reviewProducer(this.db,row.id,input.reviewAssetIds);
-          if (producer) this.linkContinuation(producer,row.id);
-        }
-        this.lifecycle.control(row.id, "enqueue", input.nextRunAt);
+        this.enqueueExecution(row.id,input);
       }
       return this.getJob(row.id)!;
     });
+  }
+
+  enqueueExecution(id:number,input:CreateJobInput) {
+    if (!this.db.inTransaction) throw Error("Job scheduling requires a transaction");
+    if (input.previousJobId !== undefined) {
+      const previous = this.getJob(input.previousJobId);
+      if (input.type !== bookJobs.acquire || previous?.type !== bookJobs.import || previous.book_id !== input.bookId)
+        throw new Error("Recovery requires an import for the same book");
+      this.linkContinuation(previous.id,id);
+    }
+    if (input.reviewAssetIds?.length) {
+      const producer = reviewProducer(this.db,id,input.reviewAssetIds);
+      if (producer) this.linkContinuation(producer,id);
+    }
+    this.lifecycle.control(id, "enqueue", input.nextRunAt);
   }
 
   latestDiscovery(bookId:number, policy:string) {
@@ -185,12 +199,8 @@ export class JobStore {
     this.transaction(()=>new AttemptStore(this.db).saveDecision("discovery:"+job,JSON.stringify(decision)));
   }
 
-  bookWriters(bookId: number, formats: readonly BookFormat[]) {
-    return bookWriters(this.db,bookId,formats);
-  }
-
   bookReservations(bookId: number, formats: readonly BookFormat[]) {
-    return this.bookWriters(bookId,formats).filter(row => row.items.length).map(({job,items,specific}) => ({job,items,specific}));
+    return bookWriters(this.db,bookId,formats).filter(row => row.items.length).map(({job,items,specific}) => ({job,items,specific}));
   }
 
   protected hasEditionWork(id:number) {

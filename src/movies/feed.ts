@@ -1,15 +1,10 @@
-import { admitItem } from "@podible/engine/rules";
+import { movieFeedFacts } from "@podible/movies/feed";
 import { createHash } from "node:crypto";
 import { matchFeedItems, readVideoFeed } from "../worker/feed-matching";
 import type { JobRow } from "../app-types";
 import type { WorkerContext } from "../worker/context";
 import { createMovieFeedMatcher, filmIdentity } from "./agents";
 import { queueMovieAcquisition } from "./service";
-
-function revision(policy: string, version: number, nukedSourceId?: number) {
-  return createHash("sha256").update(policy).digest("hex") + ":" + version +
-    (nukedSourceId === undefined ? "" : `:nuke:${nukedSourceId}`);
-}
 
 /** RSS is candidate intake, not authority to replace a movie or bypass the existing agent/policy. */
 export async function matchMovieFeed(
@@ -23,15 +18,13 @@ export async function matchMovieFeed(
     match: batch => matcher({ targets: batch, offers: structuredClone(feed.offers) }),
     inventory: ctx.repo.movies.targets(),
     lookup: ({ targetId }) => ctx.repo.movies.target(targetId),
-    evaluate(target) {
-      const admitted = admitItem(ctx.repo.movies.demand(target), {
-        available: target.active_version_id !== null, allowReplacement: () => true,
-      });
-      if (!admitted) return null;
-      const targetId = target.id;
-      const nuke = ctx.repo.releaseHealth.currentMovieNuke(targetId);
-      return { targetId, movieId: target.movie_id, revision: revision(target.policy_json, target.revision, nuke?.evidence.source.id),
-        upgrade: admitted.purpose === "replacement" && !nuke };
+    demand: target => [{
+      demand: ctx.repo.movies.demand(target), available: target.active_version_id !== null, replacementEligible: true,
+    }],
+    evaluateAdmitted(target, admitted) {
+      const { revision, repair } = movieFeedFacts(createHash("sha256").update(target.policy_json).digest("hex"),
+        target.revision, ctx.repo.releaseHealth.currentMovieNuke(target.id)?.evidence.source.id);
+      return { targetId: target.id, movieId: target.movie_id, revision, upgrade: admitted.replacement.size > 0 && !repair };
     },
     project: ({ targetId, movieId }) => ({ targetId, movie: ctx.repo.movies.movie(movieId)! }),
     batches: current => [current],

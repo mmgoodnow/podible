@@ -30,8 +30,7 @@ export function sameFiles(files: FileRecord[], expected: FileRecord[]) {
 
 export type Qualification<T extends RetirementReceipt> =
   | Extract<RetirementEvidence<T>,{kind:"blocked"|"abort"}>
-  | (Pick<Extract<RetirementEvidence<T>,{kind:"present"}>,"kind"|"obligation"|"seedFloor"|"plan"|"eligible"|"verify"> & {
-      verifyFiles?():Promise<void>;
+  | (Pick<Extract<RetirementEvidence<T>,{kind:"present"}>,"kind"|"obligation"|"seedFloor"|"plan"|"eligible"|"verify"|"verifyFiles"> & {
       validateCandidate?(intent:T,fresh:RetirementDaemonSnapshot):Promise<void>;
     });
 
@@ -67,9 +66,8 @@ export function retireDaemonRecord<T extends RetirementReceipt & {daemonIdentity
       if (snapshot.record === null && prior && prior.phase !== "planned") return {kind:"absent"};
       const review = await input.qualify(snapshot);
       if (review.kind !== "present") return review;
-      const {validateCandidate,verifyFiles,...claim} = review;
+      const {validateCandidate,...claim} = review;
       const observed = daemonRemovalProof(binding,snapshot,(input.now ?? Date.now)());
-      if (observed && verifyFiles) await verifyFiles();
       return {
         ...claim,observed,
         notSent:error => error instanceof RemovalNotSent,
