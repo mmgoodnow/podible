@@ -1,7 +1,7 @@
 import { promises as fs } from "node:fs";
 import { ensureRegistration } from "@podible/engine/parts";
 import path from "node:path";
-import { prepareCanonicalDownload, inspectCanonicalDownload } from "./canonical-download";
+import { prepareCanonicalDownload, inspectCanonicalDownload, readCanonicalDownload } from "./canonical-download";
 import { downloadCapacityProblem } from "./download-capacity";
 import { inspectMetainfo } from "./metainfo";
 import type { ReuseSourceFile } from "./reuse-plan";
@@ -285,9 +285,10 @@ export function registerLibraryDownload(
     assertActive();
     if (requireReuse && !requireReuse.eligible()) return skipPromotion();
     if (input.blocked()) return rejected(landed);
-    const plan = metainfo && await prepareCanonicalDownload({ contentRoot, sourceRoot, clientId: client.id, metainfo,
-      allowCreate: canonical && !landed, prefill, assertActive: requireReuse?.assertActive ?? assertActive });
-    if (canonical && !plan) throw new Error("Missing canonical download reservation");
+    const plan = metainfo ? await prepareCanonicalDownload({ contentRoot, sourceRoot, clientId: client.id, metainfo,
+      allowCreate: canonical && !landed, prefill, assertActive: requireReuse?.assertActive ?? assertActive })
+      : canonical ? await readCanonicalDownload(contentRoot,sourceRoot) : null;
+    if (canonical && (!plan?.ready || plan.clientId !== client.id || plan.infoHash !== infoHash)) throw new Error("Missing canonical download reservation");
     if (reservation) await reservation.validateTree();
     assertActive();
     if (requireReuse && !requireReuse.eligible()) return skipPromotion();

@@ -274,7 +274,7 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
                 torrent:(clientId,nativeId) => repo.reuseTorrent({clientId,nativeId}),
                 bindDownload:() => jobs.registerDownload(part,location),
               },
-              intent:{location},layout:{...services.storage,rootId:location.rootId,owner:acquisitionId},
+              intent:{location,canonicalDownload:services.client.capabilities.canonicalDownloads},layout:{...services.storage,rootId:location.rootId,owner:acquisitionId},
               assertActive:guard,recordPick:confirm,
               blocked() { failure = blocked(choice); return !!failure; },
               descriptor:()=>descriptor(part),

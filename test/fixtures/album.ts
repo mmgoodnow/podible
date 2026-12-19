@@ -1,6 +1,6 @@
 import bencode from "bencode";
 import { createHash, randomUUID } from "node:crypto";
-import { prepareCanonicalDownload } from "../../src/media/canonical-download";
+import { inspectCanonicalDownload } from "../../src/media/canonical-download";
 import { TorrentNotFoundError } from "../../src/media/torrent-client";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { existsSync, mkdirSync, realpathSync, readFileSync, utimesSync } from "node:fs";
@@ -121,8 +121,8 @@ export function albumClients(parent:string) {
           assert.deepEqual(staged, Buffer.alloc(4096, source));
           assert.deepEqual(staged, readFileSync(disc(source).path));
         } else {
-          const plan = await prepareCanonicalDownload({ contentRoot:root, sourceRoot:dataPath,
-            clientId:"fixture", metainfo, allowCreate:true });
+          const plan = await inspectCanonicalDownload({ contentRoot:root, sourceRoot:dataPath,
+            clientId:"fixture", metadata });
           const relative = plan?.files[0]?.relativePath;
           assert(relative);
           const member = join(dataPath, path);

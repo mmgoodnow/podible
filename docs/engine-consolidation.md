@@ -156,6 +156,14 @@ Check the ledger against the diff and the independent review.
 | Separate transfer and release lists for each version | A single ordered origin links each part to its exact acquisition, transfer and release. The database rejects mismatched pairs. | `f2b04906` |
 | Separate direct item claim lookup and unprotected seeds awaiting first observation | One demand submission store. Every registered seed holds its file links before confirmation; a mismatch can remove the record without removing content. | `bb4eed7b` |
 | First availability inferred from separate movie, TV, performance and item reads | The active publication write reports the exact newly available items. Replays and upgrades do not send another availability event. | `f1c7123f` |
+| Unguarded replay of torrent changes after session expiry | Real Transmission and rTorrent clients revalidate at dispatch. | `bd0b9b9e` |
+| Unrecorded download locations for item jobs and a second book edition constructor | Lost replies restore a durable transfer registration for every family. Single releases and ordered groups reserve an edition before dispatch. | `0d0eacb3` |
+
+At `0d0eacb3`, 82,989 application lines remain. The four lost-reply
+journeys check the database registration and location. The album fixture
+was still creating the download layout instead of checking it at that
+revision. Its read-only replacement now requires the worker to prepare
+the files before the client writes anything.
 
 At `b264c38e`, 82,967 app lines remained (454 below baseline). The fourth
 family now rejects truncated and redirected files in the inspection test.
