@@ -69,7 +69,7 @@ for (const { boundary, mode, layout } of scenarios.flatMap(scenario =>
       })
     );
     const book = repo.catalog.createBook({ title: "Red Rising", author: "Pierce Brown" });
-    repo.createJob({ type: "acquire", bookId: book.id, payload: { bookId: book.id, media: ["audio"] } });
+    const acquire = repo.createJob({ type: "acquire", bookId: book.id, payload: { bookId: book.id, media: ["audio"] } });
     const launch = (stop: string) =>
       Bun.spawn([process.execPath, "run", "test/fixtures/media-execution-process.ts", root, stop], {
         cwd: path.resolve(import.meta.dir, "../.."),
@@ -88,27 +88,25 @@ for (const { boundary, mode, layout } of scenarios.flatMap(scenario =>
           .toMatchObject({ state: "inactive", complete: false });
       }
       if (mode === "cancel" || mode === "cancel-retry") {
-        const target =
-          boundary === "asset-publication"
-            ? repo
-                .listJobsByType("download")
-                .find((job) => job.release_id === repo.assets.listAssetsByBook(book.id)[0]!.source_release_id)!.id
-            : 1;
-        repo.markJobCancelled(target, "User cancelled");
+        if (boundary === "asset-publication") {
+          const asset = repo.assets.listAssetsByBook(book.id)[0]!;
+          expect(repo.assets.producerForAsset(asset.id)).toBe(acquire.id);
+        }
+        repo.markJobCancelled(acquire.id, "User cancelled");
         await writeFile(`${root}/resume`, "yes");
         first.kill("SIGCONT");
         const exit = await Promise.race([first.exited, Bun.sleep(5_000).then(() => -1)]);
         if (exit === -1) throw new Error(JSON.stringify({ jobs: repo.listRecentJobs(100),
           log: await readFile(`${root}/worker.log`, "utf8").catch(() => "") }));
         expect(exit).toBe(0);
-        expect(repo.getJob(target)?.status).toBe("cancelled");
+        expect(repo.getJob(acquire.id)?.status).toBe("cancelled");
         if (boundary !== "asset-publication") {
           expect(repo.bookReleases.forBook(book.id)).toHaveLength(0);
           expect(repo.assets.listAssetsByBook(book.id)).toHaveLength(0);
           expect(bookTorrentClient.adds).toHaveLength(0);
         }
         if (mode === "cancel") return;
-        repo.retryJob(target);
+        repo.retryJob(acquire.id);
       }
       // Takeover boundaries suspend the first worker at the checkpoint itself.
       if (mode !== "takeover") first.kill("SIGKILL");
@@ -145,16 +143,15 @@ for (const { boundary, mode, layout } of scenarios.flatMap(scenario =>
       expect(repo.bookReleases.forBook(book.id)).toHaveLength(2);
       const manifestations = repo.assets.listManifestationsByBook(book.id);
       expect(manifestations).toHaveLength(1);
-      expect(
-        repo.assets.listAssetsByManifestation(manifestations[0]!.id).map((asset) => asset.sequence_in_manifestation)
-      ).toEqual([0, 1]);
-      expect(
-        repo.assets.listAssetsByManifestation(manifestations[0]!.id)
-          .map((asset) => repo.bookReleases.get(asset.source_release_id!)!.info_hash)
-      ).toEqual(hashes);
-      expect(repo.listJobsByType("download")).toHaveLength(2);
-      expect(repo.listJobsByType("import")).toHaveLength(0);
-      expect(repo.listRecentJobs(100).every((job) => job.status === "succeeded")).toBe(true);
+      const assets = repo.assets.listAssetsByManifestation(manifestations[0]!.id);
+      expect(assets.map(asset => asset.sequence_in_manifestation)).toEqual([0, 1]);
+      expect(assets.map(asset => repo.bookReleases.get(asset.source_release_id!)!.info_hash)).toEqual(hashes);
+      expect(assets.map(asset => repo.assets.producerForAsset(asset.id))).toEqual([acquire.id, acquire.id]);
+      expect(repo.listDownloads().map(({ job_id, part, info_hash }) => ({ job_id, part, info_hash })))
+        .toEqual(hashes.map((info_hash, part) => ({ job_id: acquire.id, part, info_hash })));
+      expect(repo.listRecentJobs(100)).toEqual([
+        expect.objectContaining({ id: acquire.id, type: "acquire", status: "succeeded" })
+      ]);
       expect(repo.bookReservations(book.id,["audio"])).toEqual([]);
       expect(db.query("SELECT id FROM lifecycle_acquisitions WHERE status='open'").all()).toEqual([]);
       expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);

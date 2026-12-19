@@ -4,7 +4,7 @@ import type { BooksRepo } from "../repo";
 import type { MediaType, LibraryBook } from "../app-types";
 
 export function requestedForJob(repo: BooksRepo, jobId: number, bookId: number, media: MediaType) {
-  return repo.reservationWanted(jobId, media + ":" + bookId);
+  return repo.reservationWanted(jobId, media + ":" + bookId) || repo.manuallyJoined(jobId,bookId,media);
 }
 
 export function bookDemand(repo: Pick<BooksRepo, "getJsonState"> & {

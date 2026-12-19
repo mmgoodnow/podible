@@ -95,7 +95,7 @@ export abstract class ChoiceStore extends Coordination {
         OR (?6='inline' AND EXISTS (
           SELECT 1 FROM lifecycle_contributions d JOIN lifecycle_choices c ON c.version_id=d.version_id
           JOIN lifecycle_source_pairs s ON s.acquisition_id=d.acquisition_id AND s.transfer_id=d.transfer_id
-          WHERE c.id=?4 AND c.owner_job_id=?1 AND d.job_id=?1 AND d.position=?5 AND d.part=?5
+          WHERE c.id=?4 AND c.owner_job_id=?1 AND d.job_id=?1 AND d.position=?5
             AND s.release_id=?2 AND s.transfer_id=?3)))`,[writer,release,transfer,id,position,role]).changes)
       throw new Error("Unbound ordered choice writer");
   }

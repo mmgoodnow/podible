@@ -200,7 +200,7 @@ describe("worker acquire auto-acquire retries", () => {
       const started = Date.now();
       for (;;) {
         const current = repo.getJob(acquireJob.id);
-        if (current?.status === "failed" && repo.getJobStatus(jobIds[1]!) === "succeeded") break;
+        if (current?.status === "failed" && repo.operations.get(repo.getJobExecution(jobIds[1]!)!.run_id)?.stage === "observe-transfer") break;
         db.query("UPDATE operations SET due_ms=? WHERE kind='acquire' AND status='ready' AND failures>0").run(Date.now());
         if (Date.now() - started > 4_000) {
           throw new Error("Timed out waiting for partial acquire retry");
@@ -216,7 +216,7 @@ describe("worker acquire auto-acquire retries", () => {
       const releases = repo.bookReleases.forBook(book.id);
       expect(releases.length).toBe(1);
       expect(releases[0]?.media_type).toBe("ebook");
-      expect(repo.listJobsByType("download").length).toBe(1);
+      expect(repo.listReleaseDownloadJobs(releases[0]!.id).map(j=>j.id)).toEqual([jobIds[1]!]);
 
       expect(logs.some((line) => line.includes("media=audio") && line.includes("snatch_error="))).toBe(true);
       expect(logs.some((line) => line.includes("media=ebook") && line.includes("download_job="))).toBe(true);
@@ -309,10 +309,9 @@ describe("worker acquire auto-acquire retries", () => {
         "Red Rising GraphicAudio Part 1 [MP3]",
         "Red Rising GraphicAudio Part 2 [MP3]"
       ]);
-      const downloadPayloads = repo
-        .listJobsByType("download")
-        .map((job) => repo.acquisitionParts!.requireDestination(job))
-        .sort((a, b) => a.sequenceInManifestation! - b.sequenceInManifestation!);
+      expect(repo.listJobsByType("download")).toHaveLength(0);
+      const downloadPayloads = releases.map(release=>repo.acquisitionParts.source(acquireJob,release.id)!)
+        .sort((a,b)=>a.part-b.part);
       expect(downloadPayloads).toMatchObject([
         { manifestationId: manifestations[0]?.id, sequenceInManifestation: 0, preferAgentImport: true },
         { manifestationId: manifestations[0]?.id, sequenceInManifestation: 1, preferAgentImport: true }

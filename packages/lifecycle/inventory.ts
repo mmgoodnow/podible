@@ -3,6 +3,7 @@ import { z } from "zod";
 import { installRegistrations, transferCustodySchema } from "./schema";
 import { reservationManifest } from "./attempts";
 import { RegistrationJournal } from "./registration";
+import { contributionOffer } from "./contributions";
 import { assertVersionMembership, fileManifest } from "./versions";
 
 export const consumerManifest = `(SELECT json_group_array(x.acquisition_id ORDER BY x.acquisition_id)
@@ -16,12 +17,12 @@ export const choiceSlots = `
     (p.release_id IS NULL OR x.release_id IS NOT NULL) AS valid
   FROM lifecycle_choice_parts p LEFT JOIN jobs j ON j.id=p.writer_job_id
   LEFT JOIN lifecycle_choices c ON c.id=p.choice_id AND c.owner_job_id=j.id AND p.role='inline'
-  LEFT JOIN lifecycle_contributions d ON d.job_id=j.id AND d.part=p.position AND d.position=p.position
+  LEFT JOIN lifecycle_contributions d ON d.job_id=j.id AND d.position=p.position
     AND d.version_id=c.version_id AND d.transfer_id=p.transfer_id AND d.acquisition_id=p.release_id
   LEFT JOIN lifecycle_source_pairs x ON x.acquisition_id=coalesce(d.acquisition_id,j.acquisition_id)
     AND x.release_id=p.release_id AND x.transfer_id=p.transfer_id
     AND (p.role<>'inline' OR p.offer=CASE WHEN d.id IS NULL THEN p.release_id
-      ELSE (SELECT offer_key FROM lifecycle_transfers WHERE id=d.transfer_id) END)`;
+      ELSE ${contributionOffer} END)`;
 
 // One writer reserves the union. Each additional contributor reserves
 // exactly the items served by its own files, not the entire edition.

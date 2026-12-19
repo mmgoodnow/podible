@@ -48,12 +48,12 @@ export function readAudioEditionStatus(repo: BooksRepo, bookId: number, edition:
       option.containers.length === candidate.count ? status("ready", candidate.id) : status("failed");
   }
   const parent = repo.getJobStatus(jobId);
-  if (parent === "queued") return status("queued");
+  if (parent === "queued") return status(candidate ? "importing" : "queued");
   if (parent === "running") return status(candidate ? "importing" : "searching");
   const downstream = Object.values(candidate ? repo.acquisitionParts.requestedParts(jobId,candidate.id) : {}).map(part=>part.writer);
   if ([...repo.getJobs(downstream).values()].some((job) => job.status === "queued" || job.status === "running"))
     return status("importing");
-  return status(request.noMatch && parent === "succeeded" ? "no_match" : "failed");
+  return status(!downstream.length && request.noMatch && parent === "succeeded" ? "no_match" : "failed");
 }
 
 export function queueAudioEditionRequest(repo: BooksRepo, bookId: number, edition: AudioEdition, userId?:number, spec:Constraints={}): Status {
@@ -91,7 +91,9 @@ export function requireAudioEditionRequest(repo: BooksRepo, jobId: number, bookI
 }
 
 export function markAudioEditionNoMatch(repo: BooksRepo, jobId: number): void {
-  repo.saveDiscoveryDecision(jobId, { ...getRequest(repo, jobId), noMatch: true });
+  const request = getRequest(repo, jobId);
+  // A failed import with assigned parts takes precedence over this search outcome.
+  repo.saveDiscoveryDecision(jobId, { ...request, noMatch: true });
 }
 
 export function stageAudioEdition(repo: BooksRepo, jobId: number, id: number, count: number): void {

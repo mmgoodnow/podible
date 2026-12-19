@@ -24,10 +24,10 @@ test("requesting the same performance resumes its lost add without a second sear
     expect(sends).toBe(1);
     const searches = f.prompts.length;
     expect((await f.queue("narrated")).jobId).toBe(jobId);
-    await f.until(()=>f.repo.getJobStatus(jobId!)==="succeeded");
+    await f.observing(jobId!);
     expect(f.prompts).toHaveLength(searches);
     await f.complete("reading");
-    await f.until(async ()=>(await f.status("narrated")).status==="ready");
+    await f.published("narrated",jobId!);
     expect(sends).toBe(1);
   } finally { await f.close(); }
 },15000);
@@ -37,9 +37,9 @@ test("reader requests both performances, publishes ordered parts, and preserves 
     ? matching(prompt, "narrated", [releases[2]!.title]) : matching(prompt, "dramatized", releases.slice(0, 2).map((r) => r.title)));
   try {
     const narrated = await f.queue("narrated");
-    await f.until(() => f.repo.getJobStatus(narrated.jobId!) === "succeeded");
+    await f.observing(narrated.jobId!);
     await f.complete("reading");
-    await f.until(async () => (await f.status("narrated")).status === "ready");
+    await f.published("narrated",narrated.jobId!);
     const current = (await f.playback()).audio!;
     expect(current.label).toBe("Narrated audiobook");
     const selected = () => f.db.query("SELECT version_id,publisher_id FROM lifecycle_publications WHERE status='active' AND item_id=?").values("audio:"+f.book.id);
@@ -51,11 +51,14 @@ test("reader requests both performances, publishes ordered parts, and preserves 
 
     const [drama, repeat] = await Promise.all([f.queue("dramatized"), f.queue("dramatized")]);
     expect(repeat.jobId).toBe(drama.jobId);
-    await f.until(() => f.repo.getJobStatus(drama.jobId!) === "succeeded");
+    await f.observing(drama.jobId!);
     const staged = f.repo.assets.listManifestationsByBook(f.book.id).find((row) => row.preferred_score === PENDING_EDITION_SCORE)!;
     expect(staged.label).toBe("Dramatized / GraphicAudio");
     await f.complete("drama2");
     await f.until(() => f.repo.assets.listAssetsByManifestation(staged.id).length === 1);
+    expect(f.repo.assets.findAssetByProducer(drama.jobId!,1)).toMatchObject({
+      manifestation_id:staged.id,sequence_in_manifestation:1,
+    });
     expect((await f.status("dramatized")).status).toBe("importing");
     expect((await f.queue("dramatized")).jobId).toBe(drama.jobId);
     expect((await f.playback()).audioOptions.map((row) => row.manifestationId)).toEqual([current.manifestationId]);
@@ -67,11 +70,14 @@ test("reader requests both performances, publishes ordered parts, and preserves 
     expect((await streamAudioManifestation(stream, f.repo, staged, pending)).status).toBe(404);
 
     await f.complete("drama1");
-    await f.until(async () => (await f.status("dramatized")).status === "ready");
+    await f.published("dramatized",drama.jobId!);
     expect(f.db.query("SELECT key FROM app_state WHERE key GLOB 'book-audio-edition*'").all()).toEqual([]);
     expect(f.repo.discoveryDecision(drama.jobId!)).toMatchObject({ candidate: { id: staged.id, count: 2, ready: true } });
     expect(f.repo.discoveryDecision(drama.jobId!)).not.toHaveProperty("candidate.parts");
-    expect(Object.keys(f.repo.acquisitionParts.requestedParts(drama.jobId!, staged.id))).toEqual(["0", "1"]);
+    expect(f.repo.acquisitionParts.requestedParts(drama.jobId!, staged.id)).toEqual({
+      0:{writer:drama.jobId!,releaseId:f.repo.bookReleases.byInfoHash(infoHashFromTorrentBytes(f.torrents.drama1!))!.id},
+      1:{writer:drama.jobId!,releaseId:f.repo.bookReleases.byInfoHash(infoHashFromTorrentBytes(f.torrents.drama2!))!.id},
+    });
     const playback = await f.playback();
     expect(playback.audio).toEqual(current);
     expect(playback.audioOptions.map((row) => row.manifestationId)).toEqual([current.manifestationId, staged.id]);
@@ -98,7 +104,7 @@ test.each(["intact","missing"])("requested audio verifies the first file when th
   const f = await fixture(prompt => matching(prompt, "dramatized", releases.slice(0, 2).map(r => r.title)));
   try {
     const request = await f.queue("dramatized");
-    await f.until(() => f.repo.getJobStatus(request.jobId!) === "succeeded");
+    await f.observing(request.jobId!);
     await f.complete("drama1");
     await f.until(() => f.repo.assets.listAssetsByBook(f.book.id).length === 1);
     const first = f.repo.assets.listAssetsByBook(f.book.id)[0]!;
@@ -107,7 +113,7 @@ test.each(["intact","missing"])("requested audio verifies the first file when th
     await f.complete("drama2");
     await f.until(() => f.repo.assets.listAssetsByBook(f.book.id).length === 2);
     if (state === "intact") {
-      await f.until(async () => (await f.status("dramatized")).status === "ready");
+      await f.published("dramatized",request.jobId!);
       expect((await f.playback()).audioOptions).toHaveLength(1);
       expect(f.db.query(`SELECT p.publisher_id,v.acquisition_id IS NULL,count(DISTINCT s.acquisition_id)
         FROM lifecycle_publications p JOIN lifecycle_versions v ON v.id=p.version_id
@@ -116,7 +122,13 @@ test.each(["intact","missing"])("requested audio verifies the first file when th
           ["discovery:"+request.jobId,1,2], ["discovery:"+request.jobId,1,2],
         ]);
     } else {
-      await f.until(async () => (await f.status("dramatized")).status === "failed");
+      const run = f.repo.getJobExecution(request.jobId!)!.run_id;
+      await f.until(async () => {
+        expect((await f.playback()).audioOptions).toEqual([]);
+        f.db.run("UPDATE operations SET due_ms=0 WHERE id=? AND status='ready' AND failures>0",[run]);
+        return (await f.status("dramatized")).status === "failed";
+      });
+      expect(f.repo.getJobStatus(request.jobId!)).toBe("failed");
       expect((await f.playback()).audioOptions).toEqual([]);
     }
     expect(f.torrentClient.adds).toHaveLength(2);
@@ -129,7 +141,7 @@ test("explicit performance keeps only the matched part's reuse evidence and disp
   const f = await fixture(prompt => matching(prompt, "dramatized", releases.slice(0, 2).map(r => r.title), [[], copies]), { copies });
   try {
     const request = await f.queue("dramatized");
-    await f.until(() => f.repo.getJobStatus(request.jobId!) === "succeeded");
+    await f.observing(request.jobId!);
     const scope = { media: "audio" as const, targetId: f.book.id };
     const rows = f.repo.bookReleases.forBook(f.book.id);
     expect(rows).toHaveLength(2);
@@ -145,12 +157,15 @@ test("explicit performance keeps only the matched part's reuse evidence and disp
     await f.until(() => f.repo.assets.listAssetsByBook(f.book.id).length === 1);
     expect(f.repo.crossSeed.receipts()).toEqual([]);
     await f.complete("drama2");
-    await f.until(async () => (await f.status("dramatized")).status === "ready");
+    await f.published("dramatized",request.jobId!);
     const receipts = f.repo.crossSeed.receipts();
     expect(receipts).toHaveLength(1);
     expect(receipts[0]!.command).toMatchObject({ scope, selectionCopyId: group.copies[0]!.id });
     expect(crossSeedOffer(f.repo, receipts[0]!.command).title).toBe(copies[0]!);
-    expect(f.repo.listJobsByType("download")).toHaveLength(2);
+    expect(f.repo.listJobsByType("download")).toEqual([]);
+    expect(f.repo.listDownloads().map(row=>[row.job_id,row.part,row.release_id])).toEqual([
+      [request.jobId!,0,part(0).id],[request.jobId!,1,part(1).id],
+    ]);
     expect(f.prompts[0]).not.toContain("Do not return matching copies");
   } finally { await f.close(); }
 }, 15_000);
@@ -200,11 +215,11 @@ test("targeted import failure does not fall back to another performance or publi
   const f = await fixture((prompt) => matching(prompt, "narrated", [releases[2]!.title]), { badImport: "reading" });
   try {
     const request = await f.queue("narrated");
-    await f.until(() => f.repo.getJobStatus(request.jobId!) === "succeeded");
+    await f.observing(request.jobId!);
     await f.complete("reading");
     await f.until(async () => (await f.status("narrated")).status === "failed");
-    const [job] = f.repo.listJobsByType("download");
-    expect(f.repo.activityReads.decisions([job!.id]).get(job!.id)?.[0]).toMatchObject({outcome:"stop",reason:"invalid-files"});
+    expect(f.repo.listJobsByType("download")).toEqual([]);
+    expect(f.repo.activityReads.decisions([request.jobId!]).get(request.jobId!)?.[0]).toMatchObject({outcome:"stop",reason:"invalid-files"});
     expect(f.repo.bookReleases.forBook(f.book.id).map(row => row.status)).toEqual(["failed"]);
     expect(f.repo.listJobsByType("import")).toEqual([]);
     expect(f.repo.listJobsByType("acquire").map((job) => job.id)).toEqual([request.jobId!]);
@@ -217,11 +232,10 @@ test("targeted download failure cannot enqueue generic recovery or leak private 
   const f = await fixture((prompt) => matching(prompt, "narrated", [releases[2]!.title], [[copyTitle]]), { stalled: "reading", copies: [copyTitle] });
   try {
     const request = await f.queue("narrated");
-    await f.until(() => f.repo.getJobStatus(request.jobId!) === "succeeded");
+    await f.observing(request.jobId!);
     await f.complete("reading");
     await f.until(() => {
-      const job = f.repo.listJobsByType("download")[0]!;
-      const op = f.repo.operations.get(f.repo.getJobExecution(job.id)!.run_id);
+      const op = f.repo.operations.get(f.repo.getJobExecution(request.jobId!)!.run_id);
       return op?.status === "waiting" && !!JSON.parse(op.state_json!).members?.[0]?.saved?.reconsiderAt;
     });
     expect(f.repo.selections.keys("audio",f.repo.bookReleases.forBook(f.book.id)[0]!.id)).toHaveLength(1);

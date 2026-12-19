@@ -32,8 +32,8 @@ import {
   type BookFeedContext,
 } from "../../src/worker/book-feeds";
 import { processAcquireJob } from "../fixtures/acquisition-plans";
-import { finalizeBookUpgrade } from "../../src/library/quality-state";
-import { processDownloadJob } from "../fixtures/acquisition-plans";
+import { bookImportStages } from "../../src/worker/imports";
+import { RejectedRelease } from "@podible/engine/acquisition";
 import { testWorker } from "../fixtures/native-worker";
 import { ProwlarrDiscovery } from "../../src/media/prowlarr";
 
@@ -624,17 +624,17 @@ test("book routing rejects invented targets, category crossover and missing evid
   }
 });
 
-function model(reply: () => unknown): ModelProvider {
+function model(reply: (prompt:string) => unknown): ModelProvider {
   return {
     getModel: () => ({
-      getResponse: async () => ({
+      getResponse: async request => ({
         usage: new Usage(),
         output: [
           {
             type: "message",
             role: "assistant",
             status: "completed",
-            content: [{ type: "output_text", text: JSON.stringify(reply()) }],
+            content: [{ type: "output_text", text: JSON.stringify(reply(JSON.stringify(request.input))) }],
           },
         ],
       }),
@@ -691,9 +691,9 @@ test("later RSS parts reuse earlier incomplete candidates and preserve agent par
     inspect: async (ref) => ({
       ref,
       location: locations.get(ref.nativeId)!,
-      state: "seeding",
-      complete: true,
-      bytesDone: 100,
+      state: "downloading",
+      complete: false,
+      bytesDone: 50,
       sizeBytes: 100,
       downloadBytesPerSecond: 0,
       message: null,
@@ -772,10 +772,11 @@ test("later RSS parts reuse earlier incomplete candidates and preserve agent par
     const manifestations = f.repo.assets.listManifestationsByBook(book.id);
     expect(manifestations).toHaveLength(1);
     expect(manifestations[0].label).toBe("Two-part narration");
-    const downloads = f.repo
-      .listJobsByType("download")
-      .reverse()
-      .map((job) => f.repo.acquisitionParts!.requireDestination(job));
+    expect(f.repo.listJobsByType("download")).toEqual([]);
+    expect(f.repo.operations.get(f.repo.getJobExecution(acquisition.id)!.run_id))
+      .toMatchObject({status:"waiting",stage:"observe-transfer"});
+    const downloads = added.map(hash =>
+      f.repo.acquisitionParts.source(acquisition,f.repo.bookReleases.byInfoHash(hash)!.id)!);
     expect(downloads.map((payload) => payload.manifestationId)).toEqual([
       manifestations[0].id,
       manifestations[0].id,
@@ -814,13 +815,17 @@ test("multipart RSS replay completes remaining parts after its first part has al
   const root = await fs.realpath(
     await fs.mkdtemp(path.join(os.tmpdir(), "book-rss-part-replay-")),
   );
+  const audio = Bun.spawnSync(["ffmpeg","-loglevel","error","-f","lavfi","-i","sine=duration=0.3",
+    "-c:a","aac","-movflags","frag_keyframe+empty_moov","-f","mp4","pipe:1"]);
+  expect(audio.exitCode).toBe(0);
+  const bytes = audio.stdout;
   const torrents = [1, 2].map(
     (part) =>
       new Uint8Array(
         bencode.encode({
           info: {
             name: `Foundation-Part-${part}.m4b`,
-            length: 100,
+            length: bytes.length,
             "piece length": 16384,
             pieces: new Uint8Array(20),
           },
@@ -830,6 +835,8 @@ test("multipart RSS replay completes remaining parts after its first part has al
   const hashes = torrents.map((torrent) => inspectMetainfo(torrent).infoHash);
   const locations = new Map<string, DownloadLocation>();
   const attempts: string[] = [];
+  const file = (hash:string) => path.join(root,".podible","downloads",locations.get(hash)!.relativePath,
+    `Foundation-Part-${hashes.indexOf(hash)+1}.m4b`);
   let failSecond = true,
     selections = 0;
   const server = Bun.serve({
@@ -855,6 +862,8 @@ test("multipart RSS replay completes remaining parts after its first part has al
       if (hash === hashes[1] && failSecond)
         throw new Error("Second-part transport interrupted");
       locations.set(hash, location);
+      await fs.mkdir(path.dirname(file(hash)),{recursive:true});
+      await fs.writeFile(file(hash),bytes);
       return { clientId: client.id, nativeId: hash };
     },
     inspect: async (ref) => {
@@ -864,14 +873,14 @@ test("multipart RSS replay completes remaining parts after its first part has al
       ref, location,
       state: "seeding",
       complete: true,
-      bytesDone: 100,
-      sizeBytes: 100,
+      bytesDone: bytes.length,
+      sizeBytes: bytes.length,
       downloadBytesPerSecond: 0,
       message: null,
       observedAt: new Date().toISOString(),
       };
     },
-    files: async () => [],
+    files: async ref => [{index:0,path:file(ref.nativeId)}],
     resume: async () => {},
     quiesce: async () => {},
     recheck: async () => {},
@@ -907,11 +916,14 @@ test("multipart RSS replay completes remaining parts after its first part has al
         ...release(`Part ${part}`),
         title: `Foundation Isaac Asimov Part ${part} [M4B]`,
         url: server.url.origin + "/" + part,
+        sizeBytes:bytes.length,
         infoHash: hashes[part - 1],
       })),
     );
     f.ctx.bookTorrentClient = client;
-    f.ctx.modelProvider = model(() => {
+    f.ctx.modelProvider = model(prompt => {
+      if (prompt.includes("Files [index, path, size]"))
+        return {selectedIndices:[0],confidence:1,reason:"Sole audio file for the second part"};
       selections++;
       return {
         selections: [
@@ -935,25 +947,19 @@ test("multipart RSS replay completes remaining parts after its first part has al
     await expect(run()).rejects.toThrow(
       "Second-part transport interrupted",
     );
-    const firstDownload = f.repo.listJobsByType("download")[0];
-    const firstPayload = f.repo.acquisitionParts!.requireDestination(firstDownload);
+    const firstRelease = f.repo.bookReleases.byInfoHash(hashes[0])!;
+    const firstPayload = f.repo.acquisitionParts.source(acquire,firstRelease.id)!;
     if (firstPayload.manifestationId == null) throw new Error("Expected a multipart selection");
     const edition = firstPayload.manifestationId;
-    const finishPart = async (job: typeof firstDownload) => {
-      const {manifestationId, sequenceInManifestation} = f.repo.acquisitionParts!.requireDestination(job);
-      if (manifestationId == null || sequenceInManifestation == null) throw new Error("Expected an assigned part");
-      expect(manifestationId).toBe(edition);
-      const file = path.join(root, `part-${sequenceInManifestation}.m4b`);
-      await fs.writeFile(file, Buffer.alloc(100));
-      f.repo.assets.addAsset({
-        bookId: book.id, sourceReleaseId: job.release_id!, producerJobId: job.id,
-        manifestationId, sequenceInManifestation, kind: "single", mime: "audio/mp4", totalSize: 100,
-        files: [{path:file,size:100,start:0,end:99,durationMs:1000}],
-      });
-      f.repo.bookReleases.setStatus(job.release_id!, "imported");
-      return finalizeBookUpgrade(f.repo, f.repo.getSettings(), manifestationId);
-    };
-    expect(await finishPart(firstDownload)).toBe("waiting");
+    const stages = bookImportStages(f.ctx,acquire,firstRelease,firstPayload);
+    const inspected = await stages.inspect(firstRelease);
+    if (inspected instanceof RejectedRelease) throw inspected;
+    const version = await stages.claim(inspected);
+    if (version === "done" || version instanceof RejectedRelease) throw Error("Missing first part");
+    await stages.publish(version);
+    const firstAsset = f.repo.assets.findAssetByProducer(acquire.id,firstPayload.part)!;
+    expect(firstAsset).toMatchObject({manifestation_id:edition,sequence_in_manifestation:0});
+    expect(f.repo.bookReleases.get(firstRelease.id)?.status).toBe("imported");
     expect(f.repo.catalog.getBook(book.id)?.audioStatus).toBe("wanted");
     expect(f.repo.assets.editions(book.id).options).toHaveLength(0);
     failSecond = false;
@@ -963,14 +969,12 @@ test("multipart RSS replay completes remaining parts after its first part has al
     expect(attempts).toEqual([hashes[0], hashes[1], hashes[1]]);
     expect(selections).toBe(1);
     expect(f.repo.assets.listManifestationsByBook(book.id)).toHaveLength(1);
-    const downloads = f.repo.listJobsByType("download").reverse();
-    expect(downloads).toHaveLength(2);
-    expect(
-      downloads.map(
-        (job) => f.repo.acquisitionParts!.requireDestination(job).sequenceInManifestation,
-      ),
-    ).toEqual([0, 1]);
-    expect(await finishPart(downloads[1]!)).toBe("active");
+    expect(f.repo.listJobsByType("download")).toEqual([]);
+    expect(f.repo.assets.editions(book.id).audio?.manifestation.id).toBe(edition);
+    const assets = f.repo.assets.listAssetsByManifestation(edition);
+    expect(assets[0]?.id).toBe(firstAsset.id);
+    expect(assets.map(asset=>[asset.sequence_in_manifestation,asset.source_release_id,f.repo.assets.producerForAsset(asset.id)]))
+      .toEqual(hashes.map((hash,i)=>[i,f.repo.bookReleases.byInfoHash(hash)!.id,acquire.id]));
     expect(f.repo.catalog.getBook(book.id)?.audioStatus).toBe("imported");
     expect(
       f.repo
@@ -1184,12 +1188,11 @@ test("RSS ebook proceeds through selection, private-client snatch and import wit
     await matchBookFeed(f.ctx, f.job(ids));
     const acquire = f.repo.listJobsByType("acquire")[0];
     await processAcquireJob(f.ctx, acquire,"before-completion");
-    const download = f.repo.listJobsByType("download")[0];
-    await processDownloadJob(f.ctx, download);
-    f.finish(download.id);
+    expect(f.repo.listJobsByType("download")).toEqual([]);
     expect(f.repo.listJobsByType("import")).toEqual([]);
     expect(f.repo.catalog.getBook(book.id)?.ebookStatus).toBe("imported");
     const asset = f.repo.assets.listAssetsByBook(book.id)[0];
+    expect(f.repo.assets.producerForAsset(asset.id)).toBe(acquire.id);
     expect(await fs.readFile(f.repo.assets.getAssetFiles(asset.id)[0].path)).toEqual(
       bytes,
     );
@@ -1206,6 +1209,8 @@ test("RSS ebook proceeds through selection, private-client snatch and import wit
       freshFetches: 1,
     });
     await processAcquireJob(f.ctx, acquire);
+    expect(f.repo.getJobStatus(acquire.id)).toBe("succeeded");
+    expect(f.repo.assets.listAssetsByBook(book.id).map(row=>row.id)).toEqual([asset.id]);
     expect(added).toHaveLength(1);
   } finally {
     await server.stop(true);

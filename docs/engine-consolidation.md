@@ -220,6 +220,14 @@ then lose the reply to the replacement add and restart again. They check
 the published bytes and their transfer of origin, and require exactly one
 add for each offer. The external clients are substitutes, not Cyprus.
 
+New book requests no longer finish at torrent registration. One worker owns
+the ranking, downloads and imported files, including partially finished sets.
+A stalled volume can advance the same ranking, not schedule a second search
+in competition with its siblings. The interrupted import test cancels after
+the first file and retries without another search or torrent add. The old
+download job, its registration branch and its recovery queue still exist for
+direct fixtures and previously delegated work. This is not their deletion.
+
 ## Production evidence required after rollout
 
 The isolated revision 38 to 50 rehearsal compared both directions of

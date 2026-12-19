@@ -14,30 +14,23 @@ import { transferIntervalMs } from "../../src/runtime/acquisition-transfer-contr
 import type { AdminTransmissionReader } from "../../src/rpc/admin-torrents";
 import { fixtureMovie } from "../fixtures/movie-services";
 import { threeVolumes } from "../fixtures/three-volumes";
-import { stageBookUpgrade } from "../../src/library/quality-state";
-import { bookDownloadClient, registerBookDownload } from "../../src/media/book-torrents";
+import { queueBookSelection } from "../../src/media/book-selection";
+import { bookDownloadClient } from "../../src/media/book-torrents";
 import { enrichLibraryBookProgress, type RpcContext } from "../../src/rpc/shared";
 import { createAdminWebRouter } from "../../src/rpc/admin-web-router";
 import { executeMethod } from "../../src/rpc/framework";
 
 test("one book writer reports distinct registrations and drops a sample if any part changes", async () => {
   using f = threeVolumes();
-  const {repo,client,parts,settings} = f;
-  const bookId = f.book.id, writer = f.renew();
-  const candidateId = repo.assets.addManifestation({bookId,kind:"ebook"}).id;
-  const id = "book:"+candidateId, offers = parts.map(p => p.providerGuid);
-  stageBookUpgrade(repo,{bookId,media:"ebook",candidateId,parts:offers.length,baseline:null,preflight:null});
-  repo.transaction(() => repo.acquisitionParts.start({id,owner:writer,version:id,offers}));
+  const {repo,client,parts} = f;
+  const bookId = f.book.id;
+  const {jobId:writer} = queueBookSelection(repo,{bookId,mediaType:"ebook",
+    parts:parts.map(part=>({...part,guid:part.providerGuid,mediaType:"ebook"}))});
+  expect(repo.readBookActivity(bookId)).toMatchObject({activeDownload:false,activeAcquisition:true});
+  expect(await f.tick()).toBe(true);
+  expect(f.op(0)).toMatchObject({stage:"observe-transfer",status:"waiting"});
   for (const [position,part] of parts.entries()) {
-    const offer = part.providerGuid;
-    await registerBookDownload(repo,settings,bookId,part.torrentBytes,{offerKey:offer,bookTorrentClient:client},
-      () => repo.transaction(() => {
-        const release = repo.bookReleases.create({...part,bookId,mediaType:"ebook",status:"downloading"});
-        repo.bookTorrents.attach(part.infoHash,release.id);
-        const {transfer} = repo.acquisitionParts.delegatedReceipt(null,"book:"+release.id,part.infoHash);
-        repo.acquisitionParts.assignSource({id,writer,position,offer,releaseId:release.id,transfer},
-          {infoHash:part.infoHash,manifestationId:candidateId,sequenceInManifestation:position});
-      }),"ebook");
+    expect(f.job(position).id).toBe(writer);
     Object.assign(client.records.get(part.infoHash)!.snapshot,{state:"downloading",bytesDone:5,
       sizeBytes:10*(position+1),downloadBytesPerSecond:1});
   }
@@ -51,12 +44,15 @@ test("one book writer reports distinct registrations and drops a sample if any p
     request:new Request("https://fixture.invalid"),session:{user_id:f.reader.id,is_admin:1} as RpcContext["session"]},{});
   expect(ops.downloads.map(d => [d.job.id,d.telemetry,d.sizeBytes])).toEqual([[writer,"live",10],[writer,"live",20],[writer,"live",30]]);
   const inspect = client.inspect.bind(client);
+  let changed = 0;
   client.inspect = async ref => {
     const result = await inspect(ref);
-    if (ref.nativeId === parts[2]!.infoHash) f.db.run("UPDATE lifecycle_choice_parts SET offer='changed' WHERE position=0");
+    if (ref.nativeId === parts[2]!.infoHash)
+      changed += f.db.run("UPDATE lifecycle_choice_parts SET offer='changed' WHERE position=0").changes;
     return result;
   };
   expect(await sample()).toBeNull();
+  expect(changed).toBe(1);
 });
 
 test("movie transfer samples stay scoped to an owned active download, dedupe subscribers, and stop on revocation", async () => {

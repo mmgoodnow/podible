@@ -1,11 +1,11 @@
 import { BookVersions } from "../db/lifecycle/book-versions";
 import { bookPublicationGuard } from "../db/lifecycle/book-editions";
 import type { Database } from "bun:sqlite";
-import type { InferResult } from "kysely";
+import { sql, type InferResult } from "kysely";
 import { z } from "zod";
 import type { MediaType, ReleaseRow, ReleaseStatus } from "../app-types";
 import { nowIso } from "../db";
-import { bookReleaseRows, importReopened, writeBookRelease } from "../db/lifecycle/book-attempts";
+import { bookDownloads, bookReleaseRows, importReopened, writeBookRelease } from "../db/lifecycle/book-attempts";
 import { dbSql, typedAll, typedGet } from "../db/typed";
 
 type CreateReleaseInput = {
@@ -77,7 +77,10 @@ export class BookReleases {
   }
 
   importReopened(releaseId: number, jobId: number) {
-    return importReopened(this.db, id(releaseId), id(jobId));
+    if (importReopened(this.db, id(releaseId), id(jobId))) return true;
+    return bookDownloads(this.db,jobId).some(row => row.job_type === "acquire" && row.current &&
+      row.release_id === releaseId && row.release_status === "failed") &&
+      !!this.db.query("SELECT 1 FROM lifecycle_acquisitions WHERE id=? AND status='open'").get("book:"+releaseId);
   }
 
   private requireRelease(releaseId: number) {
@@ -115,6 +118,8 @@ export class BookReleases {
     return dbSql.selectFrom(bookReleaseRows(this.db)).leftJoin("assets as a", "a.source_release_id", "r.id")
       .leftJoin("jobs as j", join => join.onRef("j.release_id", "=", "r.id").on("j.type", "in", ["import", "download"]))
       .where("r.status", "=", "downloaded").where("r.provider", "!=", "manual")
+      .where(sql<boolean>`NOT EXISTS (SELECT 1 FROM lifecycle_contributions d JOIN jobs w ON w.id=d.job_id
+        WHERE w.type='acquire' AND d.acquisition_id='book:'||r.id)`)
       .where("a.id", "is", null).where("j.id", "is", null);
   }
 

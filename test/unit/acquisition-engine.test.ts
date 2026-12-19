@@ -170,7 +170,7 @@ for (const stage of ["select","attach"] as const) test("a fixed choice cannot su
       events.push("submit"+id);
       return id === 1 ? new RejectedRelease("blocked","1") : {id};
     },
-    handoff() { throw new Error("Unexpected handoff"); },
+    async downloadParts() { throw new Error("Unexpected observation"); },
     exhausted:adapter.exhausted,
   });
   expect(events).toEqual(stage === "select" ? ["select1","exhausted"] : ["select1","submit1"]);
@@ -403,13 +403,36 @@ test("publication failure propagates without selecting another release", async (
   expect(events).toEqual(["select1", "attach1", "download1", "inspect1", "claim1"]);
 });
 
-test("delegating observation cannot bypass the original registration or hand off under a lost lease", async () => {
+function multipart(events:string[], reject?:number) {
+  const {download, inspect, claim, publish, ...adapter} = example("audio",events);
+  const parts = (id:number) => [id*10+1,id*10+2,id*10+3];
+  return {
+    ...adapter,
+    async select(id:number) {
+      const proposal = await adapter.select(id);
+      return {...proposal, parts:parts(id).map(part => ({key:String(part)}))};
+    },
+    async downloadParts(input:{id:number}) {
+      const {id} = await download(input);
+      return parts(id).map(part => ({
+        source:{id:part},
+        stages:{
+          async inspect(source:{id:number}) {
+            const evidence = await inspect(source);
+            return source.id === reject ? new RejectedRelease("invalid-files",String(source.id)) : evidence;
+          },
+          claim, publish,
+        },
+      }));
+    },
+  };
+}
+
+test("multipart observation cannot bypass the original registration or run under a lost lease", async () => {
   const events:string[] = [];
-  const {items,assertActive,discovery,select,exhausted,recovery,admission} = example("audio",events);
   const adapter = {
-    items,assertActive,discovery,select,exhausted,recovery,admission,
+    ...multipart(events),
     checkpoints:{...eligible,registration:receipt(1)},
-    handoff({id}:{id:number}) { events.push("handoff" + id); },
   };
   await expect(acquire({...adapter,async attach() { return new RejectedRelease("blocked","offer"); }}))
     .rejects.toThrow("Cannot reconcile pending registration");
@@ -420,21 +443,55 @@ test("delegating observation cannot bypass the original registration or hand off
   await acquire({...adapter,async attach(input) {
     return input.id === 2 ? new ReconciledRejection("blocked",offer.key,offer.infoHash,"absent") : input;
   }});
-  expect(events).toEqual(["select3","handoff3"]);
+  expect(events).toEqual(["select3","download3",
+    "inspect31","claim31","publish31","inspect32","claim32","publish32","inspect33","claim33","publish33"]);
 });
 
-test("independent book jobs resume without running earlier phases or exhausting a queued request", async () => {
-  const events: string[] = [];
-  const { items, assertActive, discovery, select, exhausted, download, inspect, claim, publish, admission } = example("audio", events);
-  const scope = { items, assertActive };
-  await acquire({
-    ...scope, discovery, select, exhausted, admission,
-    async attach(input) { return input; },
-    handoff({id}) {
-      events.push("queue" + id);
-    },
+for (const substitution of ["fixed","allowed"] as const)
+  test("a rejected part aborts the remaining outputs and recovers on the original ranking: "+substitution, async () => {
+    const events:string[] = [];
+    const adapter = multipart(events,22);
+    const rankingId = "a".repeat(64);
+    const history = new CandidateHistory([],{key:"22",position:1,baseline:"policy",cursor:"approved",rankingId});
+    await acquire({
+      ...adapter,
+      discovery:{...adapter.discovery,resume() {
+        const cursor = history.cursor("policy",choice => choice.rankingId === rankingId);
+        events.push(cursor.kind);
+        return cursor;
+      }},
+      checkpoints:{...eligible,transfer:{...receipt(1),key:"22"}},
+      recovery:{transaction,substitution,record(rejection,action) {
+        history.record(rejection,action);
+        events.push(action+rejection.key);
+        return action;
+      }},
+    });
+    expect(events).toEqual([
+      "download2","inspect21","claim21","publish21","inspect22",
+      ...(substitution === "fixed" ? ["stop22"] : [
+        "next22","advance","select3","attach3","download3",
+        "inspect31","claim31","publish31","inspect32","claim32","publish32","inspect33","claim33","publish33",
+      ]),
+    ]);
   });
-  expect(events).toEqual(["select1", "queue1"]);
+
+test("multipart transfers resume without rerunning earlier phases or exhausting the request", async () => {
+  const events: string[] = [];
+  const { items, assertActive, download, inspect, claim, publish } = example("audio", events);
+  const scope = { items, assertActive };
+  const adapter = multipart(events);
+  await acquire(adapter);
+  expect(events).toEqual(["select1","attach1","download1",
+    "inspect11","claim11","publish11","inspect12","claim12","publish12","inspect13","claim13","publish13"]);
+  events.length = 0;
+  await acquire({...adapter,checkpoints:{...eligible,transfer:receipt(1)}});
+  expect(events).toEqual(["download2",
+    "inspect21","claim21","publish21","inspect22","claim22","publish22","inspect23","claim23","publish23"]);
+  events.length = 0;
+  await expect(acquire({...adapter,checkpoints:{...eligible,inspection:{...offer,position:1,read:() => ({id:2})}}}))
+    .rejects.toThrow("Missing part receipts");
+  expect(events).toEqual([]);
   events.length = 0;
   await advance({stage:"resume",ports:{...scope, download, inspect, claim, publish},
     eligibility:{isBlocked:() => false},saved:{...offer,attachment:{id:3}}});

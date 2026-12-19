@@ -46,6 +46,13 @@ export const writerSource = (source:'?2'|'d.acquisition_id') => `LEFT JOIN lifec
     AND p.transfer_id=x.transfer_id AND p.release_id=x.acquisition_id
   LEFT JOIN lifecycle_transfers t ON t.id=p.transfer_id`;
 
+// A shared registration keeps its first offer. A later consumer may have
+// selected a different offer for the same transfer; pin that exact alias.
+export const contributionOffer = `coalesce((SELECT substr(alias.release_id,7)
+  FROM lifecycle_source_pairs alias WHERE alias.acquisition_id=d.acquisition_id
+    AND alias.transfer_id=d.transfer_id AND alias.release_id GLOB 'offer:*'),
+  (SELECT offer_key FROM lifecycle_transfers WHERE id=d.transfer_id))`;
+
 export function grantDestination(db:Database, grant:{
   writer:number; part:number; acquisition:string; item:string; version:string|null; native:string; position:number|null;
   purpose:"allocate"|"report"|"selection"|"specific"|"repair"; request:number|null; review:boolean;
@@ -58,11 +65,13 @@ export function grantDestination(db:Database, grant:{
     ${writerSource("?2")} AND t.native_id=?5
     WHERE j.id=?1 AND x.transfer_id IS t.id
       AND (j.acquisition_id=?2 OR EXISTS (
-        SELECT 1 FROM lifecycle_choices c JOIN lifecycle_choice_parts slot ON slot.choice_id=c.id
-        JOIN lifecycle_acquisition_items owner ON owner.acquisition_id=j.acquisition_id AND owner.item_id=i.item_id
+        SELECT 1 FROM lifecycle_acquisition_items owner
         JOIN lifecycle_acquisitions a ON a.id=owner.acquisition_id
-        WHERE c.version_id=?4 AND c.owner_job_id=j.id AND slot.position=?6 AND ?6=?10
-          AND owner.reserved=1 AND a.status='open' AND slot.offer=t.offer_key AND slot.role IS NULL))
+        WHERE owner.acquisition_id=j.acquisition_id AND owner.item_id=i.item_id
+          AND owner.reserved=1 AND a.status='open' AND ?4 IS NOT NULL
+          AND (NOT EXISTS (SELECT 1 FROM lifecycle_choices WHERE version_id=?4 OR id=?4)
+            OR EXISTS (SELECT 1 FROM lifecycle_choices c JOIN lifecycle_choice_parts slot ON slot.choice_id=c.id
+              WHERE c.version_id=?4 AND c.owner_job_id=j.id AND slot.position=?6 AND slot.role IS NULL))))
       AND (?4 IS NULL OR (t.id IS NOT NULL AND EXISTS (
         SELECT 1 FROM lifecycle_version_items v WHERE v.version_id=?4 AND v.item_id=i.item_id)))`,
     [grant.writer,grant.acquisition,grant.item,grant.version,grant.native,grant.position,grant.purpose,

@@ -47,12 +47,29 @@ const journeys = [
 
 type Host = Awaited<ReturnType<typeof pressure.fixture>>;
 
+function expectBookWriter(f:Host, writer:number, hashes:string[]) {
+  expect(f.db.query("SELECT id FROM jobs WHERE type IN ('download','import')").all()).toEqual([]);
+  const job = f.repo.getJob(writer)!;
+  expect(job.type).toBe("acquire");
+  for (const [part,hash] of hashes.entries()) {
+    const release = f.repo.bookReleases.byInfoHash(hash)!;
+    const grant = f.repo.acquisitionParts.source(job,release.id)!;
+    expect(grant).toMatchObject({part,infoHash:hash,sequenceInManifestation:0});
+    expect(f.repo.acquisitionParts.get("book:"+grant.manifestationId)).toBeNull();
+    const output = f.repo.assets.findAssetByProducer(writer,part);
+    if (part === hashes.length-1)
+      expect(output).toMatchObject({source_release_id:release.id,manifestation_id:grant.manifestationId});
+    else expect(output).toBeNull();
+  }
+}
+
 // Restart during the first download, then again after the client accepts the alternate.
 
 for (const { family } of journeys) test(family + ": recover a stalled offer and reconcile the alternate after restart", async () => {
   await using f = await pressure.fixture();
   const { services:ports, failed, alternate, items, root, bytes } = await recoveryOffers(f, family);
   const services: Partial<WorkerContext> = ports;
+  const writer = family === "book" ? f.repo.listJobsByType("acquire")[0]!.id : null;
   const client = journeyClient(services);
   // A checkpoint constructed only for restoration is not evidence of selection.
   // Attribute only rows actually written by save, across both database reopens.
@@ -167,6 +184,7 @@ for (const { family } of journeys) test(family + ": recover a stalled offer and 
     JOIN lifecycle_transfers t ON t.id=v.transfer_id WHERE p.status='active' ORDER BY p.item_id`).values())
     .toEqual([...items].sort().map(id => [id,alternate]));
   const after = inventory(f);
+  if (writer !== null) expectBookWriter(f,writer,[failed,alternate]);
   expect(after.files.map(row => row[0])).toEqual([...items].sort());
   for (const [item,,file] of after.files) {
     const row = f.db.query<{path:string}, [string]>("SELECT path FROM lifecycle_files WHERE id=?").get(String(file))!;
@@ -289,6 +307,11 @@ for (const { family, run } of journeys) test(family + ": recover a lost add and 
   expect([...new Set(verified)].sort()).toEqual([...items].sort());
 
   const before = inventory(f);
+  if (family === "book") {
+    const jobs = f.repo.listJobsByType("acquire");
+    expect(jobs).toHaveLength(1);
+    expectBookWriter(f,jobs[0]!.id,[nativeId]);
+  }
   expect(before.transfers).toEqual([[nativeId]]);
   expect(f.db.query("SELECT id FROM lifecycle_versions").values()).toHaveLength(1);
   expect(f.db.query("SELECT item_id FROM lifecycle_publications WHERE status='staged'").values()).toEqual([]);
@@ -609,6 +632,7 @@ for (const { family } of journeys) test(family + ": resume a partial upgrade acr
   expect(progress()).toBeNull();
   expect(observe).toHaveBeenCalled();
   expect(add.mock.calls).toHaveLength(1);
+  if (family === "book") expectBookWriter(f,job,[nativeId]);
   const after = inventory(f);
   expect(after.attempts).toEqual(pending.attempts);
   expect(after.transfers).toEqual(pending.transfers);
@@ -661,6 +685,7 @@ for (const { family } of journeys) test(family + ": keep the original through in
   expect(proofs[1]).toEqual(proofs[0]);
   expect(registration.mock.calls.map(([input]) => input.identity.nativeId)).toEqual([nativeId]);
   await f.reopen();
+  if (family === "book") expectBookWriter(f,job,[nativeId]);
   const after = inventory(f);
   expect(after.transfers).toEqual(pending.transfers);
   expect(after.attempts).toEqual(pending.attempts);

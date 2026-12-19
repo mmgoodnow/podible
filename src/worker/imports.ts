@@ -13,11 +13,13 @@ import { assertWorkerActive, workerLog, type WorkerContext } from "./context";
 
 function contribution(job:JobRow, payload:ImportJobPayload) {
   if (job.type !== "acquire") return 0;
+  if (payload.part !== undefined) return payload.part;
   if (payload.sequenceInManifestation == null) throw Error("Missing acquisition part");
   return payload.sequenceInManifestation;
 }
 
 type ImportJobPayload = {
+  part?:number;
   basePath?: string | null;
   selectedPaths?: string[];
   userReportedIssue?: boolean;
@@ -59,7 +61,7 @@ async function inspectBookSource(ctx: WorkerContext, job: JobRow, payload: Impor
   if (!payload.userReportedIssue) {
     // Only the download owns its remaining alternatives. A standalone
     // import of an explicit path cannot change the user's selection.
-    if (job.type !== bookJobs.download) ctx.repo.releaseHealth.assertEligible("",release.info_hash);
+    if (job.type !== bookJobs.download && job.type !== bookJobs.acquire) ctx.repo.releaseHealth.assertEligible("",release.info_hash);
     else if (ctx.repo.releaseHealth.isOfferBlocked({key:"",infoHash:release.info_hash}))
       return new RejectedRelease("blocked",String(release.id),release.info_hash);
   }

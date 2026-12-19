@@ -188,7 +188,7 @@ test("typed book RPC creates ordered manual editions through the private client 
       repo: data.repo, getSettings: () => data.repo.getSettings(), bookTorrentClient,
       downloadNetworkAvailable: async () => true,
     });
-    for (let turn = 0; turn < 10 && data.repo.listJobsByType("download").length < 2; turn++) {
+    for (let turn = 0; turn < 10 && bookTorrentClient.adds.length < 2; turn++) {
       expect(await tick()).toBe(true);
     }
     expect(bookTorrentClient.adds).toEqual(hashes);
@@ -204,7 +204,8 @@ test("typed book RPC creates ordered manual editions through the private client 
       });
       const writers = data.repo.listReleaseDownloadJobs(release.id);
       expect(writers).toHaveLength(1);
-      expect(data.repo.acquisitionParts!.requireDestination(writers[0]!)).toMatchObject({
+      expect(writers[0]!.id).toBe(result.jobId);
+      expect(data.repo.acquisitionParts.source(writers[0]!,release.id)).toMatchObject({
         manifestationId: edition.id, sequenceInManifestation: index,
       });
     }

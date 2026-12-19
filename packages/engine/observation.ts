@@ -188,6 +188,7 @@ export async function observeTransfers<P,T extends Observed,F = never>(input:Obs
   read():Promise<readonly (T|null)[]>;
   validate(part:P,row:T):void;
   blocked?():F|undefined;
+  partial?(complete:readonly P[],park:()=>never):F|undefined;
   record?(row:T,index:number):void;
 }) {
   const {parts,wait,assertActive} = input;
@@ -204,7 +205,16 @@ export async function observeTransfers<P,T extends Observed,F = never>(input:Obs
   if (next.kind === "complete") return next;
   if (next.kind !== "wait")
     return {kind:next.kind,part:parts[next.index]!,seen:snapshot[next.index] ?? null} as const;
-  return wait.park(next.saved,next.delay);
+  const park = () => wait.park(next.saved,next.delay);
+  if (input.partial && !input.readyForInspection) {
+    const complete = parts.filter((_,i) => downloadComplete(next.rows[i]!) &&
+      (!input.isComplete || input.isComplete(next.rows[i]!)));
+    if (complete.length) {
+      const batch = input.partial(complete,park);
+      if (batch !== undefined) return batch;
+    }
+  }
+  return park();
 }
 
 export async function scheduleObservation<T extends Observed>(

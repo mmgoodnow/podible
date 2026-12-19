@@ -66,7 +66,7 @@ test("retry of a pre-split search leaves the handed-off ebook alone", async () =
   }
 });
 
-test("a queued ebook outage survives restart while completed audio work is preserved", async () => {
+test("a queued ebook outage survives restart while the audio transfer stays attached", async () => {
   const f = await fixture();
   const calls = { audio: 0, ebook: 0, torrents: 0 };
   let recovered = false;
@@ -92,7 +92,8 @@ test("a queued ebook outage survives restart while completed audio work is prese
     const job = f.repo.getJob(jobIds[1]!)!;
     f.db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [job.id]);
     expect(await operationDispatcher(f.context)()).toBe(true);
-    expect(f.repo.getJobStatus(jobIds[0]!)).toBe("succeeded");
+    const audio = f.repo.getJobExecution(jobIds[0]!)!.run_id;
+    expect(f.repo.operations.get(audio)).toMatchObject({stage:"observe-transfer",status:"waiting",failures:0});
       const id = f.repo.getJobExecution(job.id)!.run_id;
       expect(await operationDispatcher(f.context)()).toBe(true);
       expect(f.repo.operations.get(id)).toMatchObject({ stage: "wait-provider", status: "waiting", failures: 0 });
@@ -103,12 +104,15 @@ test("a queued ebook outage survives restart while completed audio work is prese
       const realNow = Date.now.bind(Date);
       clock = spyOn(Date, "now").mockImplementation(() => realNow() + 61_000);
       const next = operationDispatcher({ ...f.context, repo: reopened });
-      expect(await next()).toBe(true);
-      expect(reopened.getJobStatus(job.id)).toBe("succeeded");
+      for (let i=0;i<2 && reopened.operations.get(id)?.stage==="wait-provider";i++)
+        expect(await next()).toBe(true);
+      for (const run of [audio,id])
+        expect(reopened.operations.get(run)).toMatchObject({stage:"observe-transfer",status:"waiting",failures:0});
       expect(calls).toEqual({ audio: 1, ebook: 2, torrents: 2 });
-      expect(reopened.listJobsByType("download")).toHaveLength(2);
+      expect(reopened.listJobsByType("download")).toHaveLength(0);
       expect(reopened.jobWaits([job.id]).size).toBe(0);
       expect(reopened.listExecutionJobs().every(job => reopened.getJobExecution(job.id) !== null)).toBe(true);
+      expect(f.bookTorrentClient.adds).toHaveLength(2);
       expect(new Set(f.bookTorrentClient.adds).size).toBe(2);
       expect(f.logs.join("\n")).not.toContain("upstream credential details");
   } finally {

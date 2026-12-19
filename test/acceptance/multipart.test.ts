@@ -14,6 +14,21 @@ import { preferredAudioManifestationsForBooks } from "../../src/library/media";
 import { createPodibleFetchHandler } from "../../src/http";
 import { hashSessionToken } from "../../src/auth";
 
+function expectProgress(f:ReturnType<typeof threeVolumes>, owner:number, completed:number[]) {
+  const downloads = f.repo.listDownloads(owner);
+  expect(downloads.map(row=>row.info_hash)).toEqual(f.hashes);
+  expect(downloads.map(row=>JSON.parse(f.repo.transfers.byId(row.registration_id!)!.observation_json!).complete))
+    .toEqual(f.hashes.map((_,i)=>completed.includes(i)));
+  if (completed.length === f.hashes.length) {
+    expect(f.repo.getJob(owner)).toMatchObject({type:"acquire",status:"succeeded"});
+    for (const row of downloads)
+      expect(f.repo.assets.findAssetByProducer(owner,row.part)?.source_release_id).toBe(row.release_id);
+  } else {
+    const run = f.repo.getJobExecution(owner)!.run_id;
+    expect(f.repo.operations.get(run)).toMatchObject({stage:"observe-transfer",status:"waiting"});
+  }
+}
+
 test("the reader hears each part once in edition order after the middle transfer returns", async () => {
   const audio = [220,440,660].map(frequency=>{
     const result = Bun.spawnSync(["ffmpeg","-loglevel","error","-f","lavfi","-i",
@@ -37,17 +52,19 @@ test("the reader hears each part once in edition order after the middle transfer
   const tick = () => operationDispatcher({repo:f.repo,getSettings:()=>f.settings,
     bookTorrentClient:f.client,modelProvider:review.provider,downloadNetworkAvailable:async()=>true,onLog(){}})();
   try {
-    service.admitBookFormats(f.repo,f.book.id,["audio"]);
+    const owner = service.admitBookFormats(f.repo,f.book.id,["audio"]).jobId;
     expect(await tick()).toBe(true);
+    f.reopen();
+    const completed:number[] = [];
     for (const i of [2,0,1]) {
-      f.reopen();
       expect(preferredAudioManifestationsForBooks(f.repo)).toHaveLength(0);
       f.complete(i);
-      f.signal(i);
-      for (let j=0;j<12 && f.job(i).status!=="succeeded";j++) expect(await tick()).toBe(true);
-      expect(f.job(i).status).toBe("succeeded");
+      expect(f.signal(i)).toBe(1);
+      expect(await tick()).toBe(true);
+      f.reopen();
+      completed.push(i);
+      expectProgress(f,owner,completed);
     }
-    f.reopen();
     const available = preferredAudioManifestationsForBooks(f.repo);
     expect(available).toHaveLength(1);
     const {manifestation,containers} = available[0]!;
@@ -134,20 +151,25 @@ test("three torrents supply one edition while one pack supplies ten episodes acr
     expect(f.client.adds).toEqual(f.hashes);
     expect(tv.sourceAdds).toBe(1);
     f.reopen();
+    const completed:number[] = [];
     for (const i of [2,0,1]) {
       expect(f.repo.assets.editions(f.book.id).ebook).toBeNull();
       f.complete(i);
       expect(f.signal(i)).toBe(1);
       await drain();
       f.reopen();
-      expect(f.job(i).status).toBe("succeeded");
+      completed.push(i);
+      expectProgress(f,owner,completed);
     }
     const edition = f.repo.assets.editions(f.book.id).ebook!;
     expect(edition.containers).toHaveLength(3);
     const version = "book:"+edition.manifestation.id;
-    expect(f.db.query(`SELECT c.owner_job_id,r.coordinator_job_id,r.successor_job_id IS NULL
-      FROM lifecycle_choices c JOIN lifecycle_choice_recovery r ON r.choice_id=c.id
-      WHERE c.version_id=?`).values(version)).toEqual([[owner,owner,1]]);
+    expect(f.db.query(`SELECT c.owner_job_id,p.position,p.writer_job_id,p.role,
+        r.choice_id IS NULL OR r.coordinator_job_id=c.owner_job_id,r.successor_job_id IS NULL
+      FROM lifecycle_choices c JOIN lifecycle_choice_parts p ON p.choice_id=c.id
+      LEFT JOIN lifecycle_choice_recovery r ON r.choice_id=c.id
+      WHERE c.version_id=? ORDER BY p.position`).values(version))
+      .toEqual(f.hashes.map((_,i)=>[owner,i,owner,"inline",1,1]));
     expect(f.db.query("SELECT publisher_id FROM lifecycle_publications WHERE version_id=? AND status='active'")
       .values(version)).toEqual([["discovery:"+owner]]);
     const origins = () => f.db.query(`SELECT item_id,file_id,native_id FROM (${provenFiles})

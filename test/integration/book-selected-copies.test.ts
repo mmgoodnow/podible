@@ -1,13 +1,14 @@
-import { runSnatchGroup } from "../fixtures/snatch";
+import { queueBookSelection } from "../../src/media/book-selection";
 import { runCopyDispatch } from "../../src/media/reuse-dispatch";
 import { expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { Usage, type ModelProvider } from "@openai/agents-core";
+import { model } from "../fixtures/model";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import bencode from "bencode";
 import { initializeApplication } from "../../src/db";
+import { AcquisitionParts } from "../../src/db/lifecycle/parts";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { runSnatch } from "../../src/library/service";
@@ -40,67 +41,89 @@ async function fixture() {
       name: `${url.pathname.slice(1)}.pdf`, length: 10, "piece length": 16384, pieces: Buffer.alloc(20, 1),
     } }));
   }) as typeof fetch;
-  return { db, repo, book, root, settings, client, primary, copy, result,
+  const context = {repo,getSettings:()=>settings,bookTorrentClient:client};
+  function automatic(mode:"search"|"rss", selected=[primary], alternatives=[copy]) {
+    const now = new Date().toISOString();
+    if (mode === "rss") repo.releaseInbox.ensureFeed("copy-feed","fixture","ebook",now);
+    const feedCandidateIds = mode === "rss" ? repo.releaseInbox.ingest("copy-feed",[...selected,...alternatives],now) : undefined;
+    const job = repo.createJob({type:"acquire",bookId:book.id,payload:{
+      bookId:book.id,media:["ebook"],forceAgent:true,feedCandidateIds,
+    }});
+    const reviewer = model([...(mode==="search" ? [{primaryQuery:"Dune Frank Herbert",alternateQuery:null}] : []),
+      {selections:[{parts:selected.map((_,i)=>i),
+      matchingIndexes:alternatives.map((_,i)=>[selected.length+i])}],confidence:0.95,reason:"Equivalent copies of each PDF"}]);
+    return {job,run:()=>processAcquireJob({...context,modelProvider:reviewer.provider},job)};
+  }
+  return { db, repo, book, root, settings, client, primary, copy, result, context, automatic,
     request: (selected = primary) => ({ bookId: book.id, provider: selected.provider, providerGuid: selected.guid,
       title: selected.title, mediaType: selected.mediaType, url: selected.url, sizeBytes: selected.sizeBytes }),
     async close() { globalThis.fetch = originalFetch; db.close(); await fs.rm(root, { recursive: true, force: true }); },
   };
 }
 
-test("book snatch publishes retained copies atomically before its download job; rollback/retry is safe", async () => {
+test("book snatch publishes retained copies atomically before writer assignment; rollback/retry is safe", async () => {
   const f = await fixture();
   try {
-    const resume = f.client.resume.bind(f.client);
-    const resumeCheck = spyOn(f.client, "resume").mockImplementation(async ref => {
-      const key = `book-selected-intent:${f.book.id}:ebook:${ref.nativeId}:${releaseOfferFromResult(f.primary).key}`;
+    const checkIntent = (hash:string) => {
+      const key = `book-selected-intent:${f.book.id}:ebook:${hash}:${releaseOfferFromResult(f.primary).key}`;
       expect(f.repo.getJsonState(key)).toMatchObject({ selected: f.primary, alternatives: [f.copy] });
+    };
+    f.client.beforeAdd = checkIntent;
+    const resume = f.client.resume.bind(f.client);
+    using resumeCheck = spyOn(f.client, "resume").mockImplementation(async ref => {
+      checkIntent(ref.nativeId);
       return resume(ref);
     });
-    const original = f.repo.createJob.bind(f.repo);
-    const inspected = spyOn(f.repo, "createJob").mockImplementation(input => {
-      if (input.type === "download") {
-        const release = f.repo.bookReleases.get(input.releaseId!)!;
-        const copies = selectedCopies(f.repo, { media: "ebook", targetId: f.book.id }, release.id, releaseOfferFromResult(f.primary).key);
-        expect(copies.map(copy => copy.offer.url)).toEqual([f.copy.url]);
-      }
-      return original(input);
+    const {job,run} = f.automatic("rss");
+    const original = AcquisitionParts.prototype.assignSource;
+    using inspected = spyOn(AcquisitionParts.prototype,"assignSource").mockImplementation(function(this:AcquisitionParts,binding,destination) {
+      expect(binding.writer).toBe(job.id);
+      const copies = selectedCopies(f.repo, { media: "ebook", targetId: f.book.id }, binding.releaseId, releaseOfferFromResult(f.primary).key);
+      expect(copies.map(copy => copy.offer.url)).toEqual([f.copy.url]);
+      return original.call(this,binding,destination);
     });
-    f.db.exec("CREATE TRIGGER fail_copy_download BEFORE INSERT ON jobs WHEN NEW.type='download' BEGIN SELECT RAISE(ABORT,'publication failed'); END");
-    const options = { bookTorrentClient: f.client, selectedCopies: { selected: f.primary, alternatives: [f.copy] } };
-    await expect(runSnatch(f.repo, f.settings, f.request(), options)).rejects.toThrow("publication failed");
+    f.db.exec("CREATE TRIGGER fail_copy_download BEFORE INSERT ON lifecycle_contributions BEGIN SELECT RAISE(ABORT,'publication failed'); END");
+    await expect(run()).rejects.toThrow("publication failed");
+    expect(inspected).toHaveBeenCalled();
     expect(f.repo.bookReleases.forBook(f.book.id)).toHaveLength(0);
+    expect(f.db.query("SELECT id FROM lifecycle_contributions").all()).toEqual([]);
     expect(f.db.query("SELECT selected_key FROM lifecycle_selections").all()).toHaveLength(0);
     f.db.exec("DROP TRIGGER fail_copy_download");
-    // Simulate an internal caller retrying without its lost in-memory evidence.
-    await runSnatch(f.repo, f.settings, f.request(), { bookTorrentClient: f.client });
+    // Reclaim with no in-memory selection or reviewer response.
+    f.db.run("UPDATE operations SET due_ms=0 WHERE id=?",[f.repo.getJobExecution(job.id)!.run_id]);
+    const repo = new BooksRepo(f.db);
+    await processAcquireJob({...f.context,repo,modelProvider:model([]).provider},repo.getJob(job.id)!);
     expect(f.repo.assets.listManifestationsByBook(f.book.id)).toHaveLength(1);
     expect(f.client.adds).toHaveLength(1);
-    expect(f.repo.listJobsByType("download")).toHaveLength(1);
-    inspected.mockRestore();
-    resumeCheck.mockRestore();
+    expect(f.repo.listJobsByType("download")).toHaveLength(0);
+    const [release] = repo.bookReleases.forBook(f.book.id);
+    expect(repo.acquisitionParts.source(job,release!.id)).toMatchObject({part:0});
+    expect(selectedCopies(repo,{media:"ebook",targetId:f.book.id},release!.id,releaseOfferFromResult(f.primary).key)
+      .map(copy=>copy.offer.url)).toEqual([f.copy.url]);
+    expect(resumeCheck).toHaveBeenCalled();
   } finally { await f.close(); }
 });
 
 test("a failed reuse enqueue cannot invalidate a canonical book import or its replay", async () => {
   const f = await fixture();
   try {
-    const snatch = await runSnatch(f.repo, f.settings, f.request(), { bookTorrentClient: f.client,
-      selectedCopies: { selected: f.primary, alternatives: [f.copy] } });
+    await f.automatic("rss").run();
+    const release = f.repo.bookReleases.forBook(f.book.id)[0]!;
     const source = path.join(f.root, "source.pdf"); await fs.writeFile(source, "%PDF-test!");
     f.db.exec("CREATE TRIGGER fail_reuse BEFORE INSERT ON jobs WHEN NEW.type='torrent_reuse' BEGIN SELECT RAISE(ABORT,'reuse queue failed'); END");
-    const publish = () => importReleaseFromPath(f.repo, snatch.release, source, f.settings.libraryRoot, { importKey: "book-copy-import" });
+    const publish = () => importReleaseFromPath(f.repo, release, source, f.settings.libraryRoot, { importKey: "book-copy-import" });
     const first = await publish();
     expect(await publish()).toEqual(first);
     expect(f.repo.listJobsByType("torrent_reuse")).toHaveLength(0);
     expect(f.repo.assets.listAssetsByBook(f.book.id)).toHaveLength(1);
-    expect(f.db.query("SELECT status, failures, failure FROM operations").get())
+    expect(f.db.query("SELECT status, failures, failure FROM operations WHERE id LIKE 'dispatch-selected-copies:%'").get())
       .toEqual({ status: "ready", failures: 1, failure: "reuse-enqueue-failed" });
     expect(runCopyDispatch(f.repo)).toBe(false);
     f.db.exec("DROP TRIGGER fail_reuse; UPDATE operations SET due_ms = 0");
     expect(runCopyDispatch(new BooksRepo(f.db))).toBe(true);
     expect(f.repo.listJobsByType("torrent_reuse")).toHaveLength(1);
-    const imported = await importReleaseFromPath(f.repo, snatch.release, source, f.settings.libraryRoot, { importKey: "book-copy-import" });
-    await importReleaseFromPath(f.repo, snatch.release, source, f.settings.libraryRoot, { importKey: "book-copy-import" });
+    const imported = await publish();
+    await publish();
     expect(f.repo.assets.listAssetsByBook(f.book.id)).toHaveLength(1);
     expect(f.repo.crossSeed.receipts()).toHaveLength(1);
     expect(f.repo.listJobsByType("torrent_reuse")).toHaveLength(1);
@@ -129,18 +152,20 @@ test("ordered book parts retain only their own equivalent candidates; manual sna
   const f = await fixture();
   try {
     const selected = [f.result("part1"), f.result("part2")], copies = [f.result("copy1"), f.result("copy2")];
-    const group = await runSnatchGroup(f.repo, f.settings, { bookId: f.book.id, mediaType: "ebook",
-      manifestation: { label: null, editionNote: null }, parts: selected.map(row => ({
-        provider: row.provider, providerGuid: row.guid, title: row.title, url: row.url,
-      })) }, { bookTorrentClient: f.client, selectedCopiesByPart: selected.map((row, index) => ({ selected: row, alternatives: [copies[index]!] })) });
-    expect(group.results).toHaveLength(2);
-    for (const [index, snatch] of group.results.entries()) {
-      expect(selectedCopies(f.repo, { media: "ebook", targetId: f.book.id }, snatch.release.id, releaseOfferFromResult(selected[index]!).key)
+    const group = f.automatic("rss",selected,copies);
+    await group.run();
+    expect(f.repo.bookReleases.forBook(f.book.id)).toHaveLength(2);
+    for (const [index, row] of selected.entries()) {
+      const release = f.repo.bookReleases.byProviderGuid(row.provider,row.guid!)!;
+      expect(f.repo.acquisitionParts.source(group.job,release.id)).toMatchObject({part:index,sequenceInManifestation:index});
+      expect(selectedCopies(f.repo, { media: "ebook", targetId: f.book.id }, release.id, releaseOfferFromResult(row).key)
         .map(copy => copy.offer.url)).toEqual([copies[index]!.url]);
     }
     const manual = f.result("manual");
-    const snatch = await runSnatch(f.repo, f.settings, f.request(manual), { bookTorrentClient: f.client });
-    expect(f.repo.selections.keys(snatch.release.media_type,snatch.release.id)).toEqual([]);
+    const {jobId} = queueBookSelection(f.repo,{bookId:f.book.id,mediaType:"ebook",parts:[manual]});
+    await processAcquireJob(f.context,f.repo.getJob(jobId)!);
+    const release = f.repo.bookReleases.byProviderGuid(manual.provider,manual.guid!)!;
+    expect(f.repo.selections.keys(release.media_type,release.id)).toEqual([]);
     expect(f.repo.listJobsByType("torrent_reuse")).toHaveLength(0);
   } finally { await f.close(); }
 });
@@ -148,23 +173,12 @@ test("ordered book parts retain only their own equivalent candidates; manual sna
 for (const mode of ["search", "rss"] as const) test(`automatic ${mode} selection carries server-owned copy evidence into book snatch`, async () => {
   const f = await fixture();
   try {
-    const modelProvider: ModelProvider = { getModel: () => ({
-      getResponse: async () => ({ usage: new Usage(), output: [{ type: "message" as const, role: "assistant" as const,
-        status: "completed" as const, content: [{ type: "output_text" as const, text: JSON.stringify({
-          selections: [{ parts: [0], matchingIndexes: [[1]] }], confidence: 0.95, reason: "Equivalent copies of the same PDF",
-        }) }] }] }),
-      getStreamedResponse: async function* () { throw new Error("No streaming"); },
-    }) };
-    let ids: number[] | undefined;
-    if (mode === "rss") {
-      f.repo.releaseInbox.ensureFeed("copy-feed", "fixture", "ebook", new Date().toISOString());
-      ids = f.repo.releaseInbox.ingest("copy-feed", [f.primary, f.copy], new Date().toISOString());
-    }
-    const job = f.repo.createJob({ type: "acquire", bookId: f.book.id, payload: { bookId: f.book.id,
-      media: ["ebook"], forceAgent: true, ...(ids ? { feedCandidateIds: ids } : {}) } });
-    await processAcquireJob({ repo: f.repo, getSettings: () => f.settings, modelProvider, bookTorrentClient: f.client }, job);
+    const {job,run} = f.automatic(mode);
+    await run();
     const [release] = f.repo.bookReleases.forBook(f.book.id);
     expect(release).toBeDefined();
+    expect(f.repo.acquisitionParts.source(job,release!.id)).toMatchObject({part:0});
+    expect(f.repo.listJobsByType("download")).toEqual([]);
     // Search normalizes GUIDs; the persisted association is deliberately the authoritative key.
     const keys = f.repo.selections.keys(release!.media_type,release!.id);
     expect(keys).toHaveLength(1);

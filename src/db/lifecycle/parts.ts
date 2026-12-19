@@ -1,8 +1,9 @@
 import { assignPart, completeParts, resumeParts, type PartOutput } from "@podible/engine/parts";
 import { ChoiceStore } from "@podible/lifecycle/coordination";
-import { fileManifest, provenFiles } from "@podible/lifecycle/store";
+import { fileManifest, InventoryStore, provenFiles, ReleaseStore } from "@podible/lifecycle/store";
+import { contributionOffer } from "@podible/lifecycle/contributions";
 import { cancelledExecution, executionJoin } from "../execution-link";
-import { assignDestination, writerDestination, requireDestination } from "./writer-destinations";
+import { assignDestination, writerDestination, requireDestination, selfRequest } from "./writer-destinations";
 
 export class AcquisitionParts extends ChoiceStore {
   protected readonly assignment = assignPart;
@@ -10,14 +11,16 @@ export class AcquisitionParts extends ChoiceStore {
   requestedParts(request:number, version:number) {
     const parts:Record<number,{releaseId:number;writer:number}> = {};
     const rows = this.db.query<{position:number;releaseId:number;writer:number;type:string;key:string|null},[number,string]>(`
-      SELECT d.position,j.release_id AS releaseId,j.id AS writer,j.type,j.dedupe_key AS key
-      FROM lifecycle_contributions d JOIN jobs j ON j.id=d.job_id AND j.acquisition_id=d.acquisition_id
-      WHERE d.requested_by=? AND d.version_id=? AND d.purpose='specific'
-        AND d.acquisition_id='book:'||j.release_id ORDER BY j.id`).all(request,"book:"+version);
+      SELECT d.position,b.id AS releaseId,j.id AS writer,j.type,j.dedupe_key AS key
+      FROM lifecycle_contributions d JOIN jobs j ON j.id=d.job_id
+      JOIN book_offers b ON 'book:'||b.id=d.acquisition_id AND b.book_id=j.book_id AND b.media_type='audio'
+      WHERE d.version_id=?2 AND ((d.requested_by=?1 AND d.purpose='specific'
+        AND j.acquisition_id=d.acquisition_id AND j.release_id=b.id)
+        OR (j.id=?1 AND ${selfRequest})) ORDER BY j.id`).all(request,"book:"+version);
     for (const {position,type,key,...writer} of rows) {
       const prior = parts[position];
       if (prior ? type !== "import" || key !== "download:"+prior.writer+":import" || prior.releaseId !== writer.releaseId
-                : type !== "download") throw Error("Conflicting part writers");
+                : type !== "download" && type !== "acquire") throw Error("Conflicting part writers");
       parts[position] = writer;
     }
     return parts;
@@ -31,14 +34,45 @@ export class AcquisitionParts extends ChoiceStore {
   assignSource(binding:{id:string;writer:number;position:number;offer:string;releaseId:number;transfer:string},
     destination:Parameters<typeof assignDestination>[2]) {
     this.writing();
-    const {writer,position,releaseId,id} = binding;
+    const {writer,position,releaseId,id,offer,transfer} = binding;
+    const release = "book:"+releaseId;
     this.db.transaction(() => {
-      if (id !== "book:"+destination.manifestationId ||
-          !assignDestination(this.db,writer,destination,position,releaseId))
+      const group = this.get(id);
+      // A fallback restarts its slot numbering, not the writer's output numbering.
+      const next = this.db.query<{part:number},[number,string]>(`
+        SELECT coalesce(max(part)+1,0) AS part FROM lifecycle_contributions WHERE job_id=?
+        HAVING count(*) FILTER (WHERE acquisition_id=? AND purpose<>'history')=0`).get(writer,release);
+      if (!next || id !== "book:"+destination.manifestationId ||
+          (group ? group.version !== id || group.owner !== writer || destination.sequenceInManifestation !== position : position !== 0) ||
+          !offer || !assignDestination(this.db,writer,destination,next.part,releaseId))
         throw Error("Unbound contribution");
-      this.bind({...binding,release:"book:"+releaseId});
-      if (!position) this.pinCoordinator(id,writer,writer);
+      const registered = this.db.query<{key:string;shared:number},[number,number,string]>(`
+        SELECT ${contributionOffer} AS key,EXISTS (SELECT 1 FROM lifecycle_acquisition_transfers x
+          WHERE x.transfer_id=d.transfer_id AND x.acquisition_id<>d.acquisition_id) AS shared
+        FROM lifecycle_contributions d WHERE d.job_id=? AND d.part=? AND d.transfer_id=?`).get(writer,next.part,transfer);
+      if (!registered) throw Error("Unbound contribution");
+      if (registered.key !== offer) {
+        if (!registered.shared || this.db.query(`SELECT 1 FROM lifecycle_source_pairs
+          WHERE acquisition_id=? AND transfer_id=? AND release_id GLOB 'offer:*'`).get(release,transfer))
+          throw Error("Unbound contribution");
+        const releases = new ReleaseStore(this.db);
+        releases.reserve("offer:"+offer);
+        releases.attach(release,"offer:"+offer);
+        new InventoryStore(this.db).pair(release,transfer,"offer:"+offer);
+      }
+      if (group) this.bind({...binding,release});
+      if (destination.sequenceInManifestation === 0) this.pinCoordinator(id,writer,writer);
     })();
+  }
+
+  source(job:Parameters<typeof writerDestination>[1], releaseId:number) {
+    const rows = this.db.query<{part:number},[number,string]>(`
+      SELECT part FROM lifecycle_contributions WHERE job_id=? AND acquisition_id=? AND purpose<>'history'
+      LIMIT 2`).all(job.id,"book:"+releaseId);
+    if (rows.length !== 1) return null;
+    const {part} = rows[0]!;
+    const grant = this.destination(job,part);
+    return grant?.releaseId === releaseId ? {...grant,part} : null;
   }
 
   destination(job:Parameters<typeof writerDestination>[1], part=0) {
@@ -56,11 +90,14 @@ export class AcquisitionParts extends ChoiceStore {
     // An inline writer can have discarded an earlier multipart offer.
     const authorized = this.db.query(`
       SELECT 1
-      FROM lifecycle_versions v JOIN jobs j USING(acquisition_id)
-      WHERE v.id=?1 AND j.id=?2
+      FROM lifecycle_versions v JOIN jobs j ON j.id=?2
+      WHERE v.id=?1
+        AND (j.acquisition_id=v.acquisition_id OR (j.type='acquire' AND j.acquisition_id=v.coordinator_id
+          AND EXISTS (SELECT 1 FROM lifecycle_contributions d WHERE d.version_id=v.id AND d.job_id=j.id
+            AND d.position=0 AND d.acquisition_id=v.acquisition_id AND d.acquisition_id=?3 AND d.transfer_id=?4)))
         AND NOT EXISTS (SELECT 1 FROM lifecycle_choice_parts WHERE writer_job_id=j.id AND role<>'inline')
         AND NOT EXISTS (SELECT 1 FROM lifecycle_choices WHERE version_id=v.id OR id=v.id)
-    `).get(version,writer);
+    `).get(version,writer,origin.release,origin.transfer);
     return authorized ? {id:version,writer,release:origin.release,transfer:origin.transfer} : null;
   }
 

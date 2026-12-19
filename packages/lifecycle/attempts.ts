@@ -120,6 +120,16 @@ export class AttemptStore {
       this.db.run("UPDATE lifecycle_acquisitions SET authority=? WHERE id=?", [prior === "unknown" ? authority : "both",id]);
   }
 
+  joinTransfer(owner:string, source:string, item:string, reference:string, at:string) {
+    if (!this.db.inTransaction) throw new Error("Expected transfer authorization transaction");
+    const result = this.db.run(`INSERT INTO lifecycle_events(item_id,event,reference,occurred_at)
+      SELECT i.item_id,'manual-join',?,? FROM lifecycle_acquisition_items i
+      JOIN lifecycle_acquisition_items s ON s.item_id=i.item_id AND s.acquisition_id=?
+      WHERE i.acquisition_id=? AND i.reserved=1 AND i.item_id=?`,[reference,at,source,owner,item]);
+    if (result.changes !== 1) throw new Error("Invalid download authorization");
+    this.authorize(source,"independent");
+  }
+
   // A batch has one decision, visible in each participating item's history.
   // A job searching independently for several formats can narrow it to one.
   decision(id: string, choice: Decision, at: string, itemId: string | null = null) {

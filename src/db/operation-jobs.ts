@@ -36,7 +36,7 @@ export const metricsWork: IndependentWork = {
   accepts: row => row.id === metricsId && row.stage === "observe" && row.input_json === '{"v":1}',
 };
 
-type JobOperations = Pick<Operations, "get" | "enqueue" | "cancel" | "retryFailed">;
+type JobOperations = Pick<Operations, "get" | "enqueue" | "cancel" | "retryFailed" | "redirect">;
 
 export function operationJobs(db: Database, ops: JobOperations, extra: readonly IndependentWork[] = []) {
   const pending = typedGet(db, dbSql.selectFrom("job_commands").select("id").limit(1));
@@ -80,6 +80,7 @@ export function operationJobs(db: Database, ops: JobOperations, extra: readonly 
     const kind = job.type;
     if (!isOperationJob(kind)) throw new Error("Unsupported operation job");
     let generation = job.execution_generation;
+    let inspection: string | null = null;
     if (command !== "enqueue") {
       const id = operationId(kind, jobId, generation);
       const historical = job.run_id !== null && archive?.read([job.run_id]).get(job.run_id);
@@ -94,7 +95,13 @@ export function operationJobs(db: Database, ops: JobOperations, extra: readonly 
           return;
         }
         if (ops.retryFailed(kind, id)) return;
-        if (ops.get(id)?.status !== "cancelled") throw new Error("Operation not retryable");
+        const prior = ops.get(id);
+        if (prior?.status !== "cancelled") throw new Error("Operation not retryable");
+        // Cancellation revokes the lease, not the files already imported.
+        if (kind === "acquire" && prior.stage === "inspect") {
+          if (!prior.state_json) throw Error("Missing inspection checkpoint");
+          inspection = prior.state_json;
+        }
       }
       generation++;
     } else if (job.run_id !== null) throw new Error("Job already scheduled");
@@ -104,6 +111,7 @@ export function operationJobs(db: Database, ops: JobOperations, extra: readonly 
     if (!ops.enqueue(id, kind, stage, jobOperationInput.parse({ v: 1, jobId, generation }), { notBefore }))
       throw new Error("Job already scheduled");
     bindExecution(db, jobId, job.execution_generation, job.run_id, id);
+    if (inspection) ops.redirect(id,stage,"inspect",JSON.parse(inspection));
   }
   return { control, reader: operationJobReader(db, archive) };
 }

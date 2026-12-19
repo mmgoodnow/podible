@@ -33,7 +33,7 @@ export const jobPolicy = {
     { registration:{stage:"register"}, resume: ["observe","observe-transfer","verify","verify-publication","retire"], completionEvents:true, refreshLibrary: true }),
   movie_acquire: job("machine", "acquire", writers, "movie", video),
   tv_acquire: job("machine", "acquire", writers, "tv", video),
-  acquire: job("machine", "select", writers, "book", { registration:"parts", resume: ["wait-provider"], activity: "acquisition" }),
+  acquire: job("machine", "select", writers, "book", { registration:"parts", resume: ["wait-provider","attached","observe-transfer","inspect"], activity: "acquisition", completionEvents:true, refreshLibrary:true }),
   download: job("machine", "download", writers, "release", { resume: ["observe-transfer", "inspect"], activity: "download", completionEvents: true, refreshLibrary: true }),
   import: job("machine", "import", writers, "release", { activity: "acquisition" }),
   torrent_reuse_backfill: job("machine", "inventory", 1, "none", { resume: ["providers"] }),

@@ -54,5 +54,5 @@ test("job definitions have handlers, real limits and unambiguous periodic keys",
       periodic.add(key);
     }
   }
-  expect(JOB_TYPES.filter(type => jobPolicy[type].completionEvents).sort()).toEqual(["download", "item_lifecycle", "movie_acquire", "torrent_reuse", "tv_acquire"]);
+  expect(JOB_TYPES.filter(type => jobPolicy[type].completionEvents).sort()).toEqual(["acquire", "download", "item_lifecycle", "movie_acquire", "torrent_reuse", "tv_acquire"]);
 });

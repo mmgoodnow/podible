@@ -1,4 +1,4 @@
-import { grantDestination, writerSource } from "@podible/lifecycle/contributions";
+import { contributionOffer, grantDestination, writerSource } from "@podible/lifecycle/contributions";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { bookTransferIntent } from "../../media/book-search";
@@ -22,49 +22,61 @@ export function assignDestination(db:Database, writer:number, input:Destination,
   if (!db.inTransaction) throw new Error("Writer destination requires a transaction");
   const {manifestationId:edition, sequenceInManifestation:index, audioEditionRequestId:specific,
     repairReviewJobId:repair, userReportedIssue:report} = input;
-  const request = specific ?? repair;
+  const self = source != null && specific === writer;
+  const request = self ? undefined : specific ?? repair;
   if ((specific != null && repair != null) || (request != null && (!Number.isSafeInteger(request) || request < 1 || request >= writer)) ||
       (edition == null && (index != null || request != null)) || (edition != null && (report || index == null || !input.infoHash))) return false;
-  const purpose = report ? "report" : specific ? "specific" : repair ? "repair" : edition ? "selection" : "allocate";
+  const purpose = report ? "report" : specific && !self ? "specific" : repair ? "repair" : edition ? "selection" : "allocate";
   const facts = db.query<{acquisition:string; item:string; version:string|null; native:string},
-    [number,number|null,string,number|null,string|null,number|null]>(`
+    [number,number|null,string,number|null,string|null,number|null,number]>(`
     SELECT 'book:'||b.id AS acquisition,b.media_type||':'||b.book_id AS item,m.version_id AS version,lower(b.info_hash) AS native
     FROM jobs j JOIN book_offers b ON b.id=coalesce(?6,j.release_id) AND b.book_id=j.book_id
     LEFT JOIN manifestation_keys m ON m.id=?2 AND m.book_id=b.book_id AND m.kind=b.media_type
     WHERE j.id=?1 AND ((?6 IS NULL AND j.type IN ('download','import') AND j.acquisition_id='book:'||b.id)
-      OR (?6 IS NOT NULL AND j.type='acquire' AND ?2 IS NOT NULL))
+      OR (?6 IS NOT NULL AND j.type='acquire' AND j.acquisition_id='discovery:'||j.id AND ?2 IS NOT NULL
+        AND ?7=(json_extract(j.payload_json,'$.audioEdition') IS NOT NULL) AND (?7=0 OR b.media_type='audio')))
       AND (?3<>'report' OR j.type='import')
       AND (?2 IS NULL OR (m.version_id IS NOT NULL AND b.info_hash=?5))
       AND (?4 IS NULL OR EXISTS (SELECT 1 FROM jobs p WHERE p.id=?4 AND p.book_id=j.book_id AND
         ((?3='specific' AND p.type='acquire' AND b.media_type='audio') OR (?3='repair' AND p.type='import'))))`)
-    .get(writer,edition ?? null,purpose,request ?? null,input.infoHash ?? null,source ?? null);
+    .get(writer,edition ?? null,purpose,request ?? null,input.infoHash ?? null,source ?? null,Number(self));
   return !!facts && grantDestination(db,{...facts,writer,part,position:index ?? null,purpose,request:request ?? null,
     review:!!(input.preferAgentFirst || input.preferAgentImport)});
 }
+
+export const inlineDestination = `(j.type='acquire' AND j.acquisition_id='discovery:'||j.id
+  AND d.transfer_id=t.id AND d.version_id IS NOT NULL AND (
+    (NOT EXISTS (SELECT 1 FROM lifecycle_choices WHERE version_id=d.version_id OR id=d.version_id)
+      AND (d.position>0 OR EXISTS (SELECT 1 FROM lifecycle_versions v
+        WHERE v.id=d.version_id AND v.coordinator_id=j.acquisition_id)))
+    OR EXISTS (SELECT 1 FROM lifecycle_choices c JOIN lifecycle_choice_parts slot ON slot.choice_id=c.id
+      WHERE c.owner_job_id=j.id AND c.version_id=d.version_id AND slot.position=d.position
+        AND slot.writer_job_id=j.id AND slot.role='inline' AND slot.transfer_id=t.id
+        AND slot.offer=${contributionOffer} AND slot.release_id=d.acquisition_id)))`;
+
+export const selfRequest = `j.type='acquire' AND d.purpose='selection'
+  AND json_extract(j.payload_json,'$.audioEdition') IS NOT NULL`;
 
 type RecordRow = {transfer:string|null; releaseId:number; contributionId:number; purpose:string; edition:number|null; position:number|null; request:number|null; hash:string; review_first:number};
 
 export function writerDestination(db:Database, job:Writer, part=0) {
   const row = db.query<RecordRow,[number,number,string,number|null,number|null]>(`SELECT d.transfer_id AS transfer,b.id AS releaseId,d.id AS contributionId,d.purpose,m.id AS edition,
-    d.position,d.requested_by AS request,b.info_hash AS hash,d.review_first FROM lifecycle_contributions d
+    d.position,CASE WHEN ${selfRequest} AND b.media_type='audio' THEN j.id ELSE d.requested_by END AS request,
+    b.info_hash AS hash,d.review_first FROM lifecycle_contributions d
     JOIN jobs j ON j.id=d.job_id
     JOIN book_offers b ON b.book_id=j.book_id AND 'book:'||b.id=d.acquisition_id
     JOIN lifecycle_acquisition_items i ON i.acquisition_id=d.acquisition_id AND i.item_id=b.media_type||':'||b.book_id
     LEFT JOIN manifestation_keys m ON m.version_id=d.version_id AND m.book_id=b.book_id AND m.kind=b.media_type
     ${writerSource("d.acquisition_id")} AND t.native_id=lower(b.info_hash)
     WHERE d.purpose<>'history' AND d.part=? AND j.id=? AND j.type=? AND j.book_id=? AND j.release_id IS ?
-      AND ((j.release_id=b.id AND j.acquisition_id=d.acquisition_id) OR (j.type='acquire' AND EXISTS (
-        SELECT 1 FROM lifecycle_choices c JOIN lifecycle_choice_parts slot ON slot.choice_id=c.id
-        WHERE c.owner_job_id=j.id AND c.version_id=d.version_id AND slot.position=d.position AND d.position=d.part
-        AND slot.writer_job_id=j.id AND slot.role='inline' AND slot.transfer_id=t.id AND slot.offer=t.offer_key
-        AND slot.release_id=d.acquisition_id)))
+      AND ((j.release_id=b.id AND j.acquisition_id=d.acquisition_id) OR ${inlineDestination})
       AND x.transfer_id IS t.id AND d.transfer_id IS t.id AND (d.version_id IS NULL OR (
       t.id IS NOT NULL AND m.id IS NOT NULL AND EXISTS (SELECT 1 FROM lifecycle_version_items v WHERE v.version_id=m.version_id AND v.item_id=i.item_id)
     ))`).get(part,job.id,job.type,job.book_id,job.release_id);
   if (!row) return null;
   const grant = {
     transfer:row.transfer ?? undefined,releaseId:row.releaseId,contributionId:row.contributionId,infoHash:row.hash, manifestationId:row.edition, sequenceInManifestation:row.position,
-    audioEditionRequestId:row.purpose==="specific" ? row.request! : undefined,
+    audioEditionRequestId:row.purpose==="specific" || row.request===job.id ? row.request! : undefined,
     repairReviewJobId:row.purpose==="repair" ? row.request! : undefined,
     userReportedIssue:row.purpose==="report",
     preferAgentFirst:!!row.review_first, preferAgentImport:!!row.review_first,

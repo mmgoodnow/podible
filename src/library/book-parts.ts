@@ -39,7 +39,7 @@ export function bookPartWriters(repo:Reader, intent:Publication,
     const release = repo.bookReleases.get(asset.source_release_id);
     if (!writer || (writer.type !== "download" && writer.type !== "import" && writer.type !== "acquire") || writer.book_id !== intent.bookId ||
         !release) return mismatch;
-    const grant = choices.destination(writer,writer.type === "acquire" ? index : 0);
+    const grant = writer.type === "acquire" ? choices.source(writer,release.id) : choices.destination(writer);
     if (!grant || grant.releaseId !== release.id || !assigned(grant,writer,intent,index,release.info_hash)) return mismatch;
     writers.push(writer);
     outputs.push({writer:writer.id,transfer:grant.transfer,
@@ -55,7 +55,7 @@ export function bookPartWriters(repo:Reader, intent:Publication,
   const publisher = repo.assets.editionPublisher({
     edition:intent.candidateId, writers:writers.map(writer => writer.id),
     owner:"owner" in choice ? choice.owner : undefined, request:intent.audioEditionRequestId,
-    direct:report ? "report" : intent.manual ? "manual" : null,
+    direct:report ? "report" : intent.manual && writers[0]?.type !== "acquire" ? "manual" : null,
   });
   return {kind:"mapped",writers,choice:{...choice,publisher}} as const;
 }

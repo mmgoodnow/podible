@@ -187,12 +187,20 @@ export async function finalizeBookUpgrade(repo: BookQualityStore, settings: AppS
         if (intent.manualStamp !== JSON.stringify(repo.getJsonState(bookManualSelectionKey(bookId, media)))) rejection = changed;
       } else if (intent.baseline === null) {
         // A verified initial edition may become an alternate, never replace a concurrent selection.
-        const choice = repo.getJsonState<{releaseId?:number}>(bookManualSelectionKey(bookId,media));
-        // Choosing the very same release joins its automatic writer. A
-        // single selected part cannot authorize an entire automatic set.
-        const selected = choice?.releaseId !== undefined
-          ? (intent.manual || intent.parts === 1) && outcome.assets.some(a => a.source_release_id === choice.releaseId)
-          : intent.manual;
+        const choice = repo.getJsonState<{releaseId?:number;writerJobId?:number;releaseIds?:number[]}>(
+          bookManualSelectionKey(bookId,media));
+        // A manual join authorizes the original writer's entire ordered set,
+        // never just the last release or a later writer of the same files.
+        let selected = !!intent.manual;
+        if (choice && (choice.writerJobId !== undefined || choice.releaseIds !== undefined)) {
+          const {writerJobId,releaseIds} = choice;
+          selected = intent.parts > 1 && !!writerJobId && Array.isArray(releaseIds) &&
+            releaseIds.length === intent.parts && choice.releaseId === releaseIds.at(-1) &&
+            outcome.assets.every((asset,i) => asset.source_release_id === releaseIds[i] &&
+              repo.assets.producerForAsset(asset.id) === writerJobId);
+        } else if (choice?.releaseId !== undefined) {
+          selected = (intent.manual || intent.parts === 1) && outcome.assets.some(a => a.source_release_id === choice.releaseId);
+        }
         if (repo.assets.editions(bookId)[media] || (choice !== null && !selected)) {
           repo.assets.setManifestationPreference(candidateId, -1);
           rejection = selected ? "Verified manual alternate" : changed;

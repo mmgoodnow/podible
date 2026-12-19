@@ -42,9 +42,10 @@ test("two readers and a simultaneous repeat share one recording and receive one 
     const result=await Promise.all(requests.map(ctx=>executeMethod(bookWebRouter.routes.requestAudioEdition,
       ctx,{...f.params,edition:"narrated"})));
     expect(new Set(result.map(r=>r.jobId)).size).toBe(1);
-    await f.until(()=>f.repo.getJobStatus(result[0]!.jobId!)==="succeeded");
+    await f.observing(result[0]!.jobId!);
     await f.complete("reading");
     await f.until(async()=> (await f.status("narrated")).status==="ready");
+    await f.until(()=>f.repo.getJobStatus(result[0]!.jobId!)==="succeeded");
     expect(f.torrentClient.adds).toHaveLength(1);
     expect(f.repo.catalog.claims(f.repo.catalog.getBook(f.book.id)!)).toHaveLength(2);
     await verify(f.repo);

@@ -1289,7 +1289,7 @@ describe("json-rpc handler", () => {
     expect(client.resumes).toEqual([]);
     const tick = operationDispatcher({ repo, getSettings: () => repo.getSettings(), bookTorrentClient: client,
       downloadNetworkAvailable: async () => true });
-    for (let turn = 0; turn < 10 && !repo.listJobsByType("download").length; turn++) {
+    for (let turn = 0; turn < 10 && !client.adds.length; turn++) {
       expect(await tick()).toBe(true);
     }
     const manifestations = repo.assets.listManifestationsByBook(book.id);
@@ -1304,7 +1304,8 @@ describe("json-rpc handler", () => {
     expect(client.adds).toEqual([releases[0]!.info_hash]);
     const writers = repo.listReleaseDownloadJobs(releases[0]!.id);
     expect(writers).toHaveLength(1);
-    expect(repo.acquisitionParts!.requireDestination(writers[0]!)).toMatchObject({
+    expect(writers[0]!.id).toBe(created.result.jobId);
+    expect(repo.acquisitionParts.source(writers[0]!,releases[0]!.id)).toMatchObject({
       manifestationId: manifestation.id, sequenceInManifestation: 0,
     });
 

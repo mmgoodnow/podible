@@ -30,8 +30,12 @@ fs.readdir = (async (...args: Parameters<typeof fs.readdir>) => {
   return result;
 }) as typeof fs.readdir;
 const transaction = BooksRepo.prototype.transaction;
-let approvalPending = false;
-let selectionPending = false;
+const pending = new Set<string>();
+function observeCommitted() {
+  if (db.inTransaction) return;
+  for (const name of pending) observe(name);
+  pending.clear();
+}
 const transactionDepth = new WeakMap<BooksRepo, number>();
 BooksRepo.prototype.transaction = function <T>(fn: SyncTransactionCallback<T>): T {
   const depth = (transactionDepth.get(this) ?? 0) + 1;
@@ -42,16 +46,7 @@ BooksRepo.prototype.transaction = function <T>(fn: SyncTransactionCallback<T>): 
   } finally {
     transactionDepth.set(this, depth - 1);
   }
-  if (depth === 1 && value && typeof value === "object" && "status" in value && value.status === "downloaded")
-    observe("download:inspect");
-  if (selectionPending && !db.inTransaction) {
-    selectionPending = false;
-    observe("audio:selection");
-  }
-  if (approvalPending && !db.inTransaction) {
-    approvalPending = false;
-    observe("before-snatch");
-  }
+  observeCommitted();
   if (depth === 1 && value && typeof value === "object" && "mime" in value && "source_release_id" in value) {
     appendFileSync(`${root}/events`, "asset-publication\n");
     if (boundary === "asset-publication" && !existsSync(`${root}/resume`)) process.kill(process.pid, "SIGSTOP");
@@ -132,11 +127,14 @@ const { OperationStore } = await import("../../src/db/operations");
 const persist = OperationStore.prototype.checkpoint;
 OperationStore.prototype.checkpoint = function(claim, state, stage) {
   persist.call(this,claim,state,stage);
-  if (claim.kind === "acquire" && state && typeof state === "object" && "audio" in state &&
+  if (claim.kind !== "acquire") return;
+  // Each completed part checkpoints the selection again before import.
+  if (stage === "inspect") pending.add("download:inspect");
+  if (stage === "select" && state && typeof state === "object" && "audio" in state &&
       state.audio && typeof state.audio === "object" && "rankingId" in state.audio) {
-    if ("approved" in state.audio) approvalPending = true;
-    else selectionPending = true;
+    pending.add("approved" in state.audio ? "before-snatch" : "audio:selection");
   }
+  observeCommitted();
 };
 const runtime = await testWorker({
     repo,
@@ -149,15 +147,8 @@ const deadline = Date.now() + 12_000;
 while (Date.now() < deadline) {
   await runtime.reconcile();
   const jobs = repo.listRecentJobs(100);
-  if (jobs.length === 1 && jobs[0]!.status === "cancelled") {
-    await runtime.stop();
-    db.close();
-    process.exit(0);
-  }
-  if (
-    jobs.length >= 3 &&
-    jobs.every((job) => job.status === "succeeded" || job.status === "cancelled")
-  ) {
+  const [job] = jobs;
+  if (jobs.length === 1 && job?.type === "acquire" && (job.status === "succeeded" || job.status === "cancelled")) {
     await runtime.stop();
     db.close();
     process.exit(0);

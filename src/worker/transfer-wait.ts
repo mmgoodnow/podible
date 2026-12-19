@@ -1,3 +1,4 @@
+import { AcquisitionSuspended } from "@podible/engine/acquisition";
 import { z } from "zod";
 import type { OperationStore, Claim, Transition } from "../db/operations";
 import type { ObservationWait, SavedProgress } from "@podible/engine/observation";
@@ -147,7 +148,7 @@ export function acquisitionProgress<R, A, I>(ops: OperationStore, claim: Claim, 
 export async function acquisitionTurn<T>(ops: Pick<OperationStore,"checkpoint" | "wake">, claim: Claim,
   run: (waits: AcquisitionWaits) => Promise<T>, now = Date.now
 ): Promise<{ parked: true; next: Wait } | { parked: false; result: T }> {
-  const suspended = new Error("Acquisition suspended");
+  const suspended = new AcquisitionSuspended("Acquisition suspended");
   let next: Wait | undefined;
   let attachment: Json | undefined;
   let current: Subscription | undefined;

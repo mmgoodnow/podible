@@ -11,7 +11,8 @@ import { assignDestination, splitDestination } from "./lifecycle/writer-destinat
 import { applyWithdrawal, type WithdrawalService } from "./lifecycle/withdrawal";
 import { ChoiceRecovery } from "./lifecycle/recovery";
 import { bookDownloads, reviewProducer } from "./lifecycle/book-attempts";
-import { assertDiscovery, bookChoice, bookWriters, linkDiscovery, retryReservation } from "./lifecycle/discovery";
+import { assertDiscovery, attachedSources, bookChoice, bookSelection, bookWriters, linkDiscovery, retryReservation,
+  selectedSources } from "./lifecycle/discovery";
 import { bookJobs, type BookFormat } from "../media/formats";
 import { candidateHistory } from "./lifecycle/decisions";
 import type { RejectionReason } from "@podible/engine/acquisition";
@@ -292,17 +293,30 @@ export class JobStore {
   }
   private pendingDownloads(ids: number[]) {
     if (!ids.length) return [];
-    return bookDownloads(this.db,ids).filter(row => row.current &&
-      (row.release_status === "snatched" || row.release_status === "downloading"));
+    const filters = new Map<number,ReturnType<typeof selectedSources>>();
+    return bookDownloads(this.db,ids).filter(row => {
+      if (!row.current || (row.release_status !== "snatched" && row.release_status !== "downloading")) return false;
+      if (row.job_type !== bookJobs.acquire) return true;
+      let selected = filters.get(row.job_id);
+      if (!selected) {
+        selected = selectedSources(this.selectionState(row.job_id),row.book_id);
+        filters.set(row.job_id,selected);
+      }
+      return selected(row);
+    });
   }
   readBookActivity(bookId: number) {
     const jobs = this.jobRows("WHERE j.book_id=? AND j.type IN ('acquire','download','import') ORDER BY j.id DESC LIMIT 12", [bookId]);
     const active = this.activeBookJobs(bookId);
+    const downloads = this.pendingDownloads(active.map(row => row.id)).filter(row => row.registration_id !== null);
     return { jobs, activeAcquisition:active.some(row => row.type === "acquire"),
-      activeDownload:this.pendingDownloads(active.map(row => row.id)).some(row => row.registration_id !== null) };
+      activeDownload:downloads.length > 0 };
   }
   listReleaseDownloadJobs(releaseId: number): JobRow[] {
-    return this.jobRows("WHERE j.release_id=? AND j.type='download' ORDER BY j.id DESC", [releaseId]);
+    return this.jobRows(`WHERE (j.release_id=? AND j.type='download') OR
+      (j.type='acquire' AND j.acquisition_id='discovery:'||j.id AND EXISTS (
+        SELECT 1 FROM lifecycle_contributions d WHERE d.job_id=j.id AND d.acquisition_id=?))
+      ORDER BY j.id DESC`, [releaseId,"book:"+releaseId]);
   }
   private boundAcquisition(job:JobRow) {
     const row = this.db.query<{id:string},[number,string,number|null,number|null]>(`
@@ -322,12 +336,69 @@ export class JobStore {
     const authority = this.jobAuthority(job);
     return authority !== "independent" && authority !== "both";
   }
+  authorizeBookSource(job:JobRow, releaseId:number) {
+    if (!this.db.inTransaction || job.type !== bookJobs.acquire || this.boundAcquisition(job) !== "discovery:"+job.id ||
+        !this.acquisitionParts.source(job,releaseId)) throw new Error("Invalid book source");
+    const authority = this.jobAuthority(job);
+    if (authority === "unknown") throw new Error("Missing acquisition authorization");
+    new AttemptStore(this.db).authorize("book:"+releaseId,authority === "request" ? "request" : "independent");
+  }
+
+  // A release can be reopened by a different selection. Its transfer authority
+  // protects the client, but only this writer's grant can keep the choice alive.
+  private manualSource(job:JobRow, releaseId:number) {
+    const source = this.acquisitionParts.source(job,releaseId);
+    if (!source) return null;
+    const row = bookDownloads(this.db,job.id,source.contributionId)[0];
+    if (!row?.current || row.release_id !== releaseId || row.release_status === "cancelled" ||
+        row.release_status === "failed" || !row.registration_id) return null;
+    return {source,row,reference:JSON.stringify([job.id,this.jobExecutionGeneration(job.id),source.contributionId,releaseId,
+      source.manifestationId,source.part,source.transfer,row.registration_id])};
+  }
+
+  private selectionState(jobId:number) {
+    const link = this.getJobExecution(jobId);
+    const op = link && new OperationStore(this.db,this.beforeWrite).get(link.run_id);
+    return op ? bookSelection(op.stage,op.state_json) : null;
+  }
+
+  manuallyJoined(jobId:number, bookId:number, media:BookFormat) {
+    const job = this.getJob(jobId);
+    if (!job || job.type !== bookJobs.acquire || job.book_id !== bookId) return false;
+    const parts = attachedSources(this.selectionState(jobId),bookId);
+    if (!parts.length) return false;
+    const item = media+":"+bookId;
+    const attempts = new AttemptStore(this.db);
+    const receipt = this.db.query("SELECT 1 FROM lifecycle_events WHERE item_id=? AND event='manual-join' AND reference=?");
+    return parts.every(({release,part,hash,registration},position) => {
+      const current = this.manualSource(job,release);
+      if (!current || current.row.media_type !== media || current.row.registration_id !== registration ||
+          current.source.part !== part || current.source.infoHash !== hash || !receipt.get(item,current.reference)) return false;
+      const authority = attempts.authority("book:"+release);
+      if (authority !== "both" && authority !== "independent") return false;
+      if (current.source.sequenceInManifestation !== position) return false;
+      const choice = this.acquisitionParts.get("book:"+current.source.manifestationId);
+      if (!choice) return parts.length === 1;
+      return choice.owner === job.id && choice.slots.length === parts.length &&
+        choice.slots.every((slot,i) => slot.writer === job.id && slot.release === "book:"+parts[i]?.release);
+    });
+  }
+
   // A direct choice joining a background download grants independent
   // permission to finish. Never revoke it when an automatic search joins.
   authorizeDownload(jobId: number, releaseId: number) {
     this.transaction(() => {
       const job = this.getJob(jobId);
-      if (!job || job.type !== "download" || job.release_id !== releaseId || !this.jobAuthority(job))
+      if (!job || job.status === "cancelled" || job.status === "succeeded")
+        throw new Error("Invalid download authorization");
+      if (job.type === bookJobs.acquire) {
+        this.assertBookReservation(job);
+        const current = this.manualSource(job,releaseId);
+        if (!current || !selectedSources(this.selectionState(jobId),job.book_id)(current.row))
+          throw new Error("Invalid download authorization");
+        return new AttemptStore(this.db).joinTransfer(this.boundAcquisition(job),"book:"+releaseId,
+          current.row.media_type+":"+job.book_id,current.reference,nowIso());
+      } else if (job.type !== bookJobs.download || job.release_id !== releaseId || !this.jobAuthority(job))
         throw new Error("Invalid download authorization");
       new AttemptStore(this.db).authorize("book:"+releaseId,"independent");
     });
@@ -386,8 +457,9 @@ export class JobStore {
       const registration = jobPolicy[job.type].registration;
       if (!current || current.kind !== job.type || !registration) throw new Error("Invalid acquisition operation");
       if (current.stage === "settle-add") return;
-      if (pendingRegistration(job.type,current.stage,current.state_json)) {
-        ops.redirect(current.id,current.stage,"settle-add");
+      const raw = job.type === bookJobs.acquire ? bookSelection(current.stage,current.state_json) : current.state_json;
+      if (pendingRegistration(job.type,current.stage,raw)) {
+        ops.redirect(current.id,current.stage,"settle-add",raw === null ? undefined : JSON.parse(raw));
       } else if (job.status !== "failed") this.markJobCancelled(jobId);
     });
   }

@@ -8,6 +8,8 @@ export const rejectionReasons = ["blocked","oversize","capacity","coverage","uns
   "reuse","stalled","missing-transfer","invalid-files","wrong-file","not-improved"] as const;
 export type RejectionReason = typeof rejectionReasons[number];
 
+export class AcquisitionSuspended extends Error {}
+
 export class RejectedRelease {
   constructor(readonly reason: RejectionReason, readonly key: string, readonly hash?: string, readonly detail?: string) {
     if (!key.trim()) throw new Error("Missing rejected release identity");
@@ -109,10 +111,12 @@ type Transfer<D, S, I, V> = {
   download(attachment: D): Outcome<S>;
 } & Import<S, I, V>;
 
-// Register first, then either continue under this lease or acknowledge the
-// committed writers. Delegating observation must not bypass reconciliation.
-type Registration<R, D, S, I, V> = Scope & { attach(release: R): Outcome<D> } &
-  (Transfer<D, S, I, V> | { handoff(attachment: D): void });
+type Output<S,I,V> = {source:S; stages:Import<S,I,V>};
+type Downloads<D,S,I,V> = Transfer<D,S,I,V> | {
+  downloadParts(attachment:D):Outcome<readonly Output<S,I,V>[] | {ready:readonly Output<S,I,V>[]; park():never}>;
+};
+
+type Registration<R,D,S,I,V> = Scope & { attach(release:R):Outcome<D> } & Downloads<D,S,I,V>;
 
 type Source = { key: string; infoHash: string };
 type Eligibility = {
@@ -209,8 +213,8 @@ function checkScope(scope: Scope) {
 type Resume<S,D> = Source & ({attachment:D} | {read():S | Promise<S>; validate?():void});
 type Phase<R,D,S,I,V> =
   | {stage:"register"; ports:Registration<R,D,S,I,V>; release:R; pending?:Source}
-  | {stage:"resume"; ports:Scope & Transfer<D,S,I,V>; saved:Resume<S,D>; eligibility:Eligibility}
-  | {stage:"observe"; ports:Scope & Transfer<D,S,I,V>; attachment:D}
+  | {stage:"resume"; ports:Scope & Downloads<D,S,I,V>; saved:Resume<S,D>; eligibility:Eligibility}
+  | {stage:"observe"; ports:Scope & Downloads<D,S,I,V>; attachment:D}
   | {stage:"inspect"; ports:Scope & Import<S,I,V>; source:S}
   | {stage:"claim"; ports:Scope & Import<S,I,V>; evidence:I; reviewInvalid?:boolean};
 
@@ -260,11 +264,6 @@ async function* execute<R,D,S,I,V>(entry:Phase<R,D,S,I,V>): Program<"done" | "re
             throw new Error("Cannot reconcile pending registration");
           return recover(ports,attachment);
         }
-        if ("handoff" in ports) {
-          ports.assertActive();
-          ports.handoff(attachment);
-          return "done";
-        }
         phase = {stage:"observe",ports,attachment};
         break;
       }
@@ -276,12 +275,36 @@ async function* execute<R,D,S,I,V>(entry:Phase<R,D,S,I,V>): Program<"done" | "re
         if (previous) return recover(ports,previous);
         if (eligibility.isBlocked({key,infoHash}))
           return recover(ports,new RejectedRelease("blocked",key,infoHash));
-        phase = "read" in saved ? {stage:"inspect",ports,source:await saved.read()}
-          : {stage:"observe",ports,attachment:saved.attachment};
+        if ("attachment" in saved) phase = {stage:"observe",ports,attachment:saved.attachment};
+        else {
+          if (!("inspect" in ports)) throw new Error("Missing part receipts");
+          phase = {stage:"inspect",ports,source:await saved.read()};
+        }
         break;
       }
       case "observe": {
         const {ports,attachment} = phase;
+        if ("downloadParts" in ports) {
+          const outputs = await ports.downloadParts(attachment);
+          if (outputs instanceof RejectedRelease) return recover(ports,outputs);
+          if (outputs === "done") return "done";
+          const ready = "ready" in outputs ? outputs.ready : outputs;
+          if (!ready.length) throw new Error("No acquisition outputs");
+          // A part can reject the entire choice, never advance its own ranking.
+          for (const {source,stages} of ready) {
+            let failed = false;
+            const recovery = ports.recovery;
+            const child = {...stages,items:ports.items,assertActive:ports.assertActive,
+              recovery: recovery && {...recovery,record(r:RejectedRelease,a:RecoveryAction) {
+                failed = true;
+                return recovery.record(r,a);
+              }}};
+            const next = yield* execute<never,never,S,I,V>({stage:"inspect",source,ports:child});
+            if (failed) return next;
+          }
+          if ("ready" in outputs) return outputs.park();
+          return "done";
+        }
         const source = await ports.download(attachment);
         if (source instanceof RejectedRelease) return recover(ports,source);
         if (source === "done") return "done";
@@ -397,6 +420,7 @@ export function rankedUnit<R,T,A,L,D,S,I,V>(input: Parameters<typeof reviewSeque
       try {
         if ((yield* candidates(page.selection)) !== "exhausted") break;
       } catch (error) {
+        if (error instanceof AcquisitionSuspended) throw error;
         await page.failed(error);
         break;
       }
@@ -475,8 +499,6 @@ async function* candidates<A,R,D,S,I,V>(adapter:MediaAdapter<A,R,D,S,I,V>): Prog
     let outcome: "done" | "retry";
     if (registration) {
       outcome = yield* execute({stage:"register",ports:adapter,release:await registration.read(attempts[0]!),pending:registration});
-    } else if ("handoff" in adapter) {
-      throw new Error("Transfer belongs to its delegated writer");
     } else if (transfer) {
       const attachment = await transfer.read(attempts[0]!);
       outcome = yield* execute({stage:"resume",ports:adapter,eligibility:checkpoints,saved:{key:transfer.key,infoHash:transfer.infoHash,attachment}});

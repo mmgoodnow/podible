@@ -4,6 +4,7 @@ import type { DownloadView, ReleaseStatus } from "../../app-types";
 import type { DB } from "../schema";
 import { sql, type Selectable } from "kysely";
 import { dbSql, typedAll, typedGet } from "../typed";
+import { inlineDestination } from "./writer-destinations";
 
 // A wrong-file review continues the job that published the reported assets,
 // never whichever job most recently touched the release.
@@ -27,11 +28,11 @@ type BookOffer = Selectable<DB["book_offers"]> & { provider: string; provider_gu
 const bound = sql<boolean>`d.purpose<>'history' AND (
   (j.type='download' AND j.acquisition_id=d.acquisition_id AND 'book:'||j.release_id=d.acquisition_id
     AND NOT EXISTS (SELECT 1 FROM lifecycle_choices WHERE version_id=d.version_id OR id=d.version_id))
+  OR ${sql.raw(inlineDestination)}
   OR EXISTS (SELECT 1 FROM lifecycle_choices c JOIN lifecycle_choice_parts s ON s.choice_id=c.id
     WHERE c.version_id=d.version_id AND s.position=d.position AND s.writer_job_id=j.id
       AND s.release_id=d.acquisition_id AND s.transfer_id=d.transfer_id
-      AND ((s.role='inline' AND j.type='acquire' AND c.owner_job_id=j.id AND d.part=s.position AND s.offer=t.offer_key)
-        OR (s.role='delegate' AND j.type='download'))))`;
+      AND s.role='delegate' AND j.type='download'))`;
 
 type DownloadRow = Omit<DownloadView,"job_status"|"job_error"|"current"> & {current:number};
 export function bookDownloads(db:Database, jobId?:number|number[], contributionId?:number) {

@@ -97,10 +97,20 @@ export async function fixture(reply: (prompt: string) => unknown, options: { sta
       await Bun.sleep(30);
     }
   }
+  async function observing(jobId:number) {
+    const run = repo.getJobExecution(jobId)!.run_id;
+    await until(() => {
+      const operation = repo.operations.get(run);
+      return operation?.status === "waiting" && operation.stage === "observe-transfer";
+    });
+  }
+  async function published(edition:AudioEdition, jobId:number) {
+    await until(async () => repo.getJobStatus(jobId) === "succeeded" && (await status(edition)).status === "ready");
+  }
   const params = { bookId: book.id };
   const status = async (edition: AudioEdition) => (await caller.book.audioEditionRequests(params)).requests.find((entry) => entry.edition === edition)!;
   const queue = (edition: AudioEdition) => caller.book.requestAudioEdition({ ...params, edition });
   const playback = async () => (await caller.library.get(params)).book.playback;
-  return { db, repo, reader, book, caller, anonymous, params, status, queue, playback, complete, until, prompts, torrentClient, torrents,
+  return { db, repo, reader, book, caller, anonymous, params, status, queue, playback, complete, until, observing, published, prompts, torrentClient, torrents,
     async close() { await runtime.stop(); torznab.stop(); db.close(); await rm(root, { recursive: true, force: true }); } };
 }

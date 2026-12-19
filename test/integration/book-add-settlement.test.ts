@@ -10,6 +10,7 @@ import { adoptBookContent } from "../../src/library/book-storage";
 import * as service from "../../src/library/service";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
+import { TorrentRecordsRepo } from "../../src/media/torrent-records";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import * as registration from "../../src/worker/book-registration";
@@ -17,8 +18,9 @@ import { machineHandlers } from "../../src/worker/operation-dispatcher";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
 
 test.each(["present", "absent", "disappears"])(
-  "book child rejects after the parent observes an interrupted sibling add: %s", interruptedAdd);
+  "book selection rejected after observing an interrupted sibling add: %s", interruptedAdd);
 test.each(["withdrawal with another writer", "approved part disappears", "prefix replaced during inspection", "retryable first writer",
+  "manual join after restart", "one manual part only",
   "first output committed before acknowledgement failure", "prefix replaced during final handoff",
   "prefix replaced before acknowledgement","sibling replaced during recovery"])(
   "book registration handoff: %s", interruptedAdd);
@@ -56,7 +58,8 @@ async function interruptedAdd(outcome: string) {
       });
       search.mockResolvedValue({ results: offers, failures: [] });
       const withdrawal = outcome === "withdrawal with another writer";
-      const selections = withdrawal ? [{ parts: [1] }] : [{ parts: [0, 1, 2] }, { parts: [3] }];
+      const single = withdrawal || outcome === "manual join after restart";
+      const selections = single ? [{ parts: [1] }] : [{ parts: [0, 1, 2] }, { parts: [3] }];
       const replies = [{ primaryQuery: "A complete book Author", alternateQuery: null },
         { selections, confidence: 1, reason: "Complete editions" }];
       const modelProvider: ModelProvider = { getModel: () => ({
@@ -70,7 +73,8 @@ async function interruptedAdd(outcome: string) {
       const client = new MockBookTorrentClient(join(root, ".podible", "downloads"), "transmission:" + randomUUID());
       const run = (job: number) => repo.getJobExecution(job)!.run_id;
       let onLog = (_message:string) => {};
-      async function turn(kind: "acquire" | "download", job: number) {
+      async function turn(job: number) {
+        const kind = "acquire";
         const claim = repo.operations.claim(kind, { id: run(job), concurrency: 2, leaseMs: 30_000 });
         expect(claim).not.toBeNull();
         await machineHandlers({ repo, getSettings: () => settings, modelProvider, bookTorrentClient: client,
@@ -86,8 +90,8 @@ async function interruptedAdd(outcome: string) {
       };
       const parent = service.admitBookFormats(repo, book.id, ["ebook"]).jobId;
       if (withdrawal) db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [parent]);
-      await expect(turn("acquire", parent)).rejects.toThrow("Lost add acknowledgment");
-      expect(client.adds).toEqual(withdrawal ? [second] : [first, second]);
+      await expect(turn(parent)).rejects.toThrow("Lost add acknowledgment");
+      expect(client.adds).toEqual(single ? [second] : [first, second]);
       expect(bindings()).toEqual([]);
       const original = users();
       expect(original).toHaveLength(1);
@@ -101,7 +105,7 @@ async function interruptedAdd(outcome: string) {
         reopen();
         repo.catalog.recordRequest(book.id, reader.id);
         service.admitBookFormats(repo, book.id, ["ebook"]);
-        await turn("acquire", parent);
+        await turn(parent);
         reopen();
         expect(repo.listJobsByType("download").map(job => job.id)).toEqual([other.jobId!]);
         expect(repo.getJobStatus(other.jobId!)).toBe("queued");
@@ -115,11 +119,48 @@ async function interruptedAdd(outcome: string) {
         return;
       }
 
-      const child = repo.listJobsByType("download")[0]!;
+      const writer = () => repo.getJob(parent)!;
+      const release = (hash:string) => repo.bookReleases.byInfoHash(hash)!;
+      const source = (hash:string) => repo.acquisitionParts.source(writer(),release(hash).id)!;
+      const choice = () => repo.acquisitionParts.get("book:"+source(first).manifestationId)!;
+      function assertBound(count:number) {
+        expect(repo.listJobsByType("download")).toEqual([]);
+        expect(repo.listJobsByType("acquire").map(job => job.id)).toEqual([parent]);
+        const slots = choice().slots;
+        for (const [i,offer] of offers.slice(0,count).entries()) {
+          const id = release(offer.infoHash).id;
+          expect(slots[i]).toMatchObject({role:"inline",writer:parent,release:"book:"+id});
+          expect(source(offer.infoHash)).toMatchObject({releaseId:id,part:i,sequenceInManifestation:i});
+          expect(repo.listReleaseDownloadJobs(id).map(job=>job.id)).toEqual([parent]);
+        }
+        expect(repo.bookReservations(book.id,["ebook"]).map(row=>row.job)).toEqual([parent]);
+      }
       async function retryParent() {
         db.run("UPDATE operations SET due_ms=0 WHERE id=?", [run(parent)]);
-        await turn("acquire", parent);
+        await turn(parent);
       }
+      if (single || outcome === "one manual part only") {
+        await retryParent();
+        reopen();
+        expect(repo.operations.get(run(parent))).toMatchObject({status:"waiting",stage:"observe-transfer"});
+        expect(service.admitBookFormats(repo,book.id,["ebook"]).jobId).toBe(parent);
+        await turn(parent);
+        const id = release(second).id;
+        expect(() => repo.authorizeDownload(parent,id+100)).toThrow("Invalid download authorization");
+        repo.authorizeDownload(parent,id);
+        reopen();
+        expect(repo.catalog.withdrawRequest(book.id,reader.id)).toBe(true);
+        reopen();
+        await turn(parent);
+        expect(repo.getJobStatus(parent)).toBe(single ? "queued" : "cancelled");
+        expect(repo.bookReservations(book.id,["ebook"]).map(row=>row.job)).toEqual(single ? [parent] : []);
+        if (!single) expect(release(first).status).toBe("cancelled");
+        expect(submissions).toEqual(single ? [second] : [first,second,offers[2]!.infoHash]);
+        expect(users()).toEqual([]);
+        expect(search).toHaveBeenCalledTimes(1);
+        return;
+      }
+      assertBound(1);
       if (outcome === "prefix replaced during final handoff" || outcome === "prefix replaced before acknowledgement") {
         if (outcome === "prefix replaced before acknowledgement") {
           onLog = message => {
@@ -132,18 +173,18 @@ async function interruptedAdd(outcome: string) {
           WHEN new.position=2 BEGIN
             UPDATE lifecycle_choice_parts SET role='replaced' WHERE choice_id=new.choice_id AND position=0;
           END`);
-        await expect(retryParent()).rejects.toThrow("Ordered choice changed");
+        await expect(retryParent()).rejects.toThrow("Incomplete ordered choice ownership");
         expect(repo.getJobStatus(parent)).toBe("queued");
         expect(client.adds).toEqual([first,second,offers[2]!.infoHash]);
-        expect(repo.listJobsByType("download")).toHaveLength(3);
+        expect(db.query("SELECT count(*) AS n FROM lifecycle_contributions WHERE job_id=?").get(parent)).toEqual({n:3});
         reopen();
         // Once ownership is restored the worker can acknowledge the same
-        // three writers without another search or client submission.
-        expect(db.run("UPDATE lifecycle_choice_parts SET role='delegate' WHERE role='replaced'").changes).toBe(1);
+        // three contributions without another search or client submission.
+        expect(db.run("UPDATE lifecycle_choice_parts SET role='inline' WHERE role='replaced'").changes).toBe(1);
         await retryParent();
-        expect(repo.getJobStatus(parent)).toBe("succeeded");
+        expect(repo.operations.get(run(parent))).toMatchObject({status:"waiting",stage:"observe-transfer"});
         expect(submissions).toEqual([first,second,offers[2]!.infoHash]);
-        expect(repo.listJobsByType("download")).toHaveLength(3);
+        assertBound(3);
         expect(search).toHaveBeenCalledTimes(1);
         return;
       }
@@ -163,9 +204,9 @@ async function interruptedAdd(outcome: string) {
           return result;
         });
         if (outcome === "prefix replaced during inspection") {
-          await expect(retryParent()).rejects.toThrow("Ordered choice changed");
+          await expect(retryParent()).rejects.toThrow("Incomplete ordered choice ownership");
           expect(submissions).toEqual([first,second]);
-          expect(repo.listJobsByType("download")).toHaveLength(1);
+          expect(db.query("SELECT count(*) AS n FROM lifecycle_contributions WHERE job_id=?").get(parent)).toEqual({n:1});
           return;
         }
         // The handoff may detect the disappearance inline or defer to the next lease.
@@ -173,80 +214,76 @@ async function interruptedAdd(outcome: string) {
           if (repo.operations.get(run(parent))?.status !== "ready") throw error;
         }
         reopen();
-        if (repo.getJobStatus(parent) === "queued") await retryParent();
-        expect(repo.getJobStatus(parent)).toBe("succeeded");
+        if (repo.operations.get(run(parent))?.status === "ready") await retryParent();
+        expect(repo.operations.get(run(parent))).toMatchObject({status:"waiting",stage:"observe-transfer"});
         expect(submissions).toEqual([first, second, second, offers[2]!.infoHash]);
         expect(client.adds).toEqual(submissions);
-        const choice = repo.bookChoice(repo.getJob(child.id)!)!;
-        expect(choice.slots.map(slot => repo.getJob(slot.writer!)!.release_id))
-          .toEqual(offers.slice(0,3).map(offer => repo.bookReleases.byInfoHash(offer.infoHash)!.id));
-        expect(repo.listJobsByType("download")).toHaveLength(3);
+        assertBound(3);
         expect(users()).toEqual([]);
         expect(search).toHaveBeenCalledTimes(1);
         return;
       }
       const committed = outcome === "first output committed before acknowledgement failure";
       if (outcome === "retryable first writer" || committed) {
-        const claim = repo.operations.claim("download", { id: run(child.id), concurrency: 1, leaseMs: 30_000 })!;
+        await retryParent();
+        assertBound(3);
+        const op = repo.operations.get(run(parent))!;
+        expect(op).toMatchObject({status:"waiting",stage:"observe-transfer"});
+        expect(repo.operations.signalTransfers("torrent:" + first)).toBe(1);
+        const claim = repo.operations.claim("acquire", { id: run(parent), concurrency: 1, leaseMs: 30_000 })!;
+        const firstId = release(first).id;
+        const grant = source(first);
         if (committed) {
-          // Import closes the transfer reservation before the worker acknowledges A.
-          const source = join(root, "first.pdf");
-          await writeFile(source, "%PDF-1.4".padEnd(100, " "));
-          const path = await adoptBookContent(root, source);
-          const { manifestationId, sequenceInManifestation } = repo.acquisitionParts!.requireDestination(child);
-          repo.operations.checkpoint(claim, { v: 1, release: child.release_id, hash: first }, "inspect");
+          const input = join(root, "first.pdf");
+          await writeFile(input, "%PDF-1.4".padEnd(100, " "));
+          const path = await adoptBookContent(root, input);
+          repo.operations.checkpoint(claim, JSON.parse(claim.state_json!).attachment, "inspect");
           repo.transaction(() => {
-            repo.bookReleases.setStatus(child.release_id!, "imported");
-            repo.assets.addAsset({ bookId: book.id, manifestationId:manifestationId!, sequenceInManifestation:sequenceInManifestation!,
-              sourceReleaseId: child.release_id, producerJobId: child.id, kind: "single",
-              mime: "application/pdf", totalSize: 100, durationMs: null,
-              files: [{ path, sourcePath: source, size: 100, start: 0, end: 99, durationMs: 0 }] });
+            repo.bookReleases.setStatus(firstId, "imported");
+            repo.assets.addAsset({bookId:book.id, manifestationId:grant.manifestationId!,
+              sequenceInManifestation:grant.sequenceInManifestation!, sourceReleaseId:firstId,
+              producerJobId:parent, producerPart:grant.part, kind:"single", mime:"application/pdf",
+              totalSize:100, durationMs:null,
+              files:[{path,sourcePath:input,size:100,start:0,end:99,durationMs:0}]});
           });
         }
-        repo.operations.advance(claim, () => ({ to: "retry", reason: "temporary outage", at: Date.now(), limit: 1 }));
+        repo.operations.advance(claim, () => ({ to:"retry", reason:"temporary outage", at:Date.now(), limit:1 }));
         reopen();
-        expect(repo.getJobStatus(child.id)).toBe("failed");
-        expect(repo.bookReservations(book.id, ["ebook"])!.some(row => row.job === child.id)).toBe(!committed);
-        const output = repo.assets.findAssetByProducer(child.id);
-        if (committed) expect(output?.source_release_id).toBe(child.release_id);
-        await retryParent();
+        expect(repo.getJobStatus(parent)).toBe("failed");
+        assertBound(3);
+        const output = repo.assets.findAssetByProducer(parent,grant.part);
+        if (committed) expect(output?.source_release_id).toBe(firstId);
+        expect(service.admitBookFormats(repo,book.id,["ebook"]).jobId).toBe(parent);
         reopen();
-        expect(submissions).not.toContain(backup);
-        if (committed) {
-          expect(submissions).toEqual([first, second, offers[2]!.infoHash]);
-          expect(repo.getJobStatus(parent)).toBe("succeeded");
-          expect(repo.assets.findAssetByProducer(child.id)?.id).toBe(output!.id);
-        }
-        expect(repo.listJobsByType("acquire").map(job => job.id)).toEqual([parent]);
-        expect(repo.listReleaseDownloadJobs(child.release_id!).map(job => job.id)).toEqual([child.id]);
-        expect(repo.bookChoice(repo.getJob(child.id)!)!.slots[0]!.writer).toBe(child.id);
+        expect(repo.operations.get(run(parent))).toMatchObject({status:"ready",stage:committed?"inspect":"observe-transfer"});
+        if (!committed) await turn(parent);
+        else expect(repo.assets.findAssetByProducer(parent,grant.part)?.id).toBe(output!.id);
+        assertBound(3);
+        expect(submissions).toEqual([first,second,offers[2]!.infoHash]);
         expect(bindings()).toHaveLength(1);
         expect(users()).toEqual([]);
         expect(search).toHaveBeenCalledTimes(1);
         return;
       }
-      const stale = outcome === "sibling replaced during recovery";
-      if (stale) {
-        await retryParent();
-        expect(repo.getJobStatus(parent)).toBe("succeeded");
-      }
-      await turn("download", child.id);
-      const { snapshot } = client.records.get(first)!;
-      snapshot.observedAt = new Date(Date.parse(snapshot.observedAt) + 11 * 60_000).toISOString();
-      expect(repo.operations.signalTransfers("torrent:" + first)).toBe(1);
-      if (outcome === "absent") client.records.delete(second);
       const inspect = client.inspect.bind(client);
-      if (stale) {
+      if (outcome === "sibling replaced during recovery") {
+        await retryParent();
+        assertBound(3);
+        const { snapshot } = client.records.get(first)!;
+        snapshot.observedAt = new Date(Date.parse(snapshot.observedAt) + 11 * 60_000).toISOString();
+        expect(repo.operations.signalTransfers("torrent:" + first)).toBe(1);
         client.inspect = async ref => {
-          expect(db.run("UPDATE lifecycle_choice_parts SET role='replaced' WHERE position=1").changes).toBe(1);
+          if (ref.nativeId === first)
+            expect(db.run("UPDATE lifecycle_choice_parts SET role='replaced' WHERE position=1").changes).toBe(1);
           return inspect(ref);
         };
-        const error = await turn("download",child.id).catch((cause:unknown) => cause);
+        await expect(turn(parent)).rejects.toThrow("Missing acquisition output");
         expect(repo.listJobsByType("acquire").map(job => job.id)).toEqual([parent]);
-        expect(error).toBeInstanceOf(Error);
-        expect(repo.bookReleases.byInfoHash(first)?.status).not.toBe("failed");
+        expect(release(first).status).not.toBe("failed");
+        expect(submissions).not.toContain(backup);
         return;
       }
+      if (outcome === "absent") expect(client.records.delete(second)).toBe(true);
       const observations: boolean[] = [];
       client.inspect = async ref => {
         if (ref.nativeId === second) {
@@ -255,7 +292,6 @@ async function interruptedAdd(outcome: string) {
         }
         return inspect(ref);
       };
-      const successors = () => repo.listJobsByType("acquire").filter(job => job.id !== parent);
       function assertSettled() {
         expect(users()).toEqual([]);
         const release = repo.bookReleases.byInfoHash(second);
@@ -272,32 +308,32 @@ async function interruptedAdd(outcome: string) {
         return ids;
       }
       let observedBindings: number[] = [];
-      // Interleave after the observation transaction, not inside inspect:
-      // the parent considered the selection eligible when it saw B.
+      // Reject the prefix after the uncertain add was observed, before the
+      // same writer can consume its settlement or submit the next part.
       observation.mockImplementationOnce(async (...args) => {
         const result = await reconcile(...args);
         expect(observations).toEqual([outcome !== "absent"]);
         observedBindings = assertSettled();
         if (outcome === "disappears") expect(client.records.delete(second)).toBe(true);
-        await turn("download", child.id);
-        expect(repo.bookReleases.byInfoHash(first)?.status).toBe("failed");
-        expect(successors()).toHaveLength(1);
+        const admin = repo.identity.upsertUser({provider:"local",providerUserId:"admin",username:"admin",isAdmin:true});
+        const torrent = new TorrentRecordsRepo(db).get(client.id,first)!;
+        repo.releaseHealth.recordConfirmedNuke({reportId:randomUUID(),sourceTorrentId:torrent.id,reason:"Defective"},admin.id);
         expect(client.adds).toEqual([first, second]);
         return result;
       });
       await retryParent();
-      expect(repo.getJobStatus(parent)).toBe("succeeded");
+      expect(observations).toEqual([outcome !== "absent"]);
       reopen();
       expect(assertSettled()).toEqual(observedBindings);
-      expect(successors()).toHaveLength(1);
-      const successor = successors()[0]!;
-      db.run("UPDATE operations SET due_ms=0 WHERE id=?", [run(successor.id)]);
-      await turn("acquire", successor.id);
-      expect(repo.getJobStatus(successor.id)).toBe("succeeded");
-      expect(assertSettled()).toEqual(observedBindings);
+      expect(repo.listJobsByType("acquire").map(job=>job.id)).toEqual([parent]);
+      expect(repo.listJobsByType("download")).toEqual([]);
+      expect(repo.operations.get(run(parent))).toMatchObject({status:"waiting",stage:"observe-transfer"});
+      expect(source(backup).releaseId).toBe(release(backup).id);
+      expect(() => repo.authorizeDownload(parent,release(first).id)).toThrow("Invalid download authorization");
+      expect(repo.activeBookDownloads(book.id).map(row=>row.info_hash)).toEqual([backup]);
       expect(client.adds).toEqual([first, second, backup]);
       expect(submissions).toEqual(client.adds);
-      expect(client.resumes).toEqual([first]);
+      expect(client.resumes).toEqual([backup]);
       expect(search).toHaveBeenCalledTimes(1);
       expect(offline).not.toHaveBeenCalled();
     } finally {

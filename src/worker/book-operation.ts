@@ -15,13 +15,15 @@ import type { AcquisitionAdapter } from "./acquisition-operation";
 import { resume, RejectedRelease } from "@podible/engine/acquisition";
 import type { JobRow } from "../app-types";
 import type { TorrentSnapshot } from "../media/torrent-client";
-import { downloadRemainingBytes } from "../media/download-lifecycle";
+import { observeTransfers } from "@podible/engine/observation";
+import { TorrentNotFoundError } from "../media/torrent-client";
+import { matchesTorrent, downloadRemainingBytes } from "../media/download-lifecycle";
 import { bookImportStages } from "./imports";
 import { completeAttachment } from "./media-completion";
 import { assertWorkerActive, type WorkerContext } from "./context";
 import { bookDownloadClient, bookTransfer, bookGroupReader, type BookTorrentBinding } from "../media/book-torrents";
 import { groupObservation } from "./transfer-group";
-import { inspectionProgress } from "./transfer-wait";
+import { inspectionProgress, transferStage, transferAttachment } from "./transfer-wait";
 import { bookFormats } from "../media/formats";
 import { pendingBookRegistration } from "./book-registration";
 
@@ -48,11 +50,26 @@ const offer = reviewedBooks.extend({
 });
 const pinned = offer.omit({ranking:true,decision:true,partIds:true}).extend({rankingId}).strict();
 const stored = z.union([pinned,z.literal("queued")]);
+const inspectionBinding = z.strictObject({
+  clientId: z.string(), rootId: z.string(), rootPath: z.string(), rootToken: z.string(), relativePath: z.string(),
+}).nullable();
+
+const attached = z.strictObject({
+  key:z.string().min(1), position:z.int().nonnegative(),
+  parts:z.array(z.strictObject({v:z.literal(2),release:z.int().positive(),hash:z.string(),
+    binding:inspectionBinding,part:z.int().nonnegative(),registration:z.int().positive()})).min(1),
+});
+type Attachment = z.infer<typeof attached>;
 const selection = z.object({ v: z.literal(1), book: z.number().int().positive(),
+  attached: attached.optional(),
   waiting: z.array(z.enum(["audio","ebook"])).max(2).optional(),
   audio: stored.optional(), ebook: stored.optional() }).strict();
 
 export interface BookProgress {
+  readonly attachment?:Attachment;
+  bind(key:string,position:number,releases:ReleaseRow[]):Attachment;
+  downloadParts(pin:Attachment,wanted:()=>void,canReplace:()=>Promise<boolean | {retryInMs:number}>):ReturnType<typeof downloadParts>;
+  clear():void;
   withdrawn(formats: MediaType[], all: boolean): void;
   read(media: MediaType): z.infer<typeof offer> | "queued" | undefined;
   save(media: MediaType, value: unknown, settled?: z.infer<typeof offer>["adding"]): string | undefined;
@@ -114,12 +131,37 @@ export const bookAcquisition: AcquisitionAdapter = {
   },
   prepare({ctx,claim,job,active}, waitsFor) {
     const {repo} = ctx;
-    const state = checkpoint(job,claim.state_json);
+    const observing = claim.stage === transferStage;
+    const state = checkpoint(job,observing ? JSON.stringify(transferAttachment(claim)) : claim.state_json);
+    if ((observing || claim.stage === "inspect") && !state.attached) throw Error("Missing acquisition outputs");
+    let resumeWatch = observing;
+    let inspecting = claim.stage === "inspect";
     repo.assertBookReservation(job);
     delete state.waiting;
     let format: MediaType | undefined;
     let skipped: MediaType[] = [], cancelled = false;
     const progress: BookProgress = {
+      get attachment() { return state.attached; },
+      bind(key,position,releases) {
+        active();
+        const parts = releases.map(release => pinSource(ctx,job,release));
+        state.attached = attached.parse({key,position,parts});
+        repo.operations.checkpoint(claim,z.json().parse(state),"attached");
+        return state.attached;
+      },
+      clear() {
+        delete state.attached;
+        inspecting = false;
+        repo.operations.checkpoint(claim,z.json().parse(state),"select");
+      },
+      downloadParts(pin,wanted,canReplace) {
+        if (!isDeepStrictEqual(state.attached,pin)) throw Error("Book choice changed");
+        return downloadParts(ctx,job,pin,wanted,canReplace,inspecting,transfers => {
+          if (resumeWatch) waitsFor.resumeGroup(transfers);
+          resumeWatch = false;
+          return waitsFor.group(transfers,z.json().parse(state));
+        },() => repo.operations.checkpoint(claim,z.json().parse(state),"inspect"));
+      },
       withdrawn(formats, all) { skipped = formats; cancelled = all; },
       read(media) {
         const saved = state[media];
@@ -140,6 +182,7 @@ export const bookAcquisition: AcquisitionAdapter = {
             if (approved && !approved.submitted?.length) approved.remainingChoices = id;
             receipt = pinned.parse({rankingId:id,...(approved && {approved}),...(adding && {adding})});
           }
+          if (value === "queued") delete state.attached;
           repo.operations.checkpoint(claim, z.json().parse({...state, [media]: receipt}), "select");
           state[media] = receipt;
           return receipt === "queued" ? undefined : receipt.rankingId;
@@ -181,10 +224,6 @@ function initialDownloadProgress(job: JobRow, seen: TorrentSnapshot) {
   };
 }
 
-const inspectionBinding = z.strictObject({
-  clientId: z.string(), rootId: z.string(), rootPath: z.string(), rootToken: z.string(), relativePath: z.string(),
-}).nullable();
-
 function inspectionReceipt(release:ReleaseRow, row:BookTorrentBinding|null) {
   if (row && (row.book_id !== release.book_id || !row.releaseIds.includes(release.id)))
     throw new Error("Book inspection binding changed");
@@ -192,6 +231,75 @@ function inspectionReceipt(release:ReleaseRow, row:BookTorrentBinding|null) {
     clientId:row.client_id,rootId:row.root_id,rootPath:row.root_path,
     rootToken:row.root_token,relativePath:row.relative_path,
   }};
+}
+
+function pinSource(ctx:WorkerContext,job:JobRow,release:ReleaseRow) {
+  const grant = ctx.repo.acquisitionParts.source(job,release.id);
+  if (!grant || grant.infoHash !== release.info_hash || release.book_id !== job.book_id)
+    throw Error("Missing acquisition output");
+  const {binding} = bookTransfer(ctx.repo,release);
+  return {...inspectionReceipt(release,binding),part:grant.part,registration:binding.registrationId};
+}
+
+async function downloadParts(ctx:WorkerContext,job:JobRow,pin:Attachment,wanted:()=>void,canReplace:()=>Promise<boolean | {retryInMs:number}>,
+  inspecting:boolean, subscribe:(members:{id:string;clientId:string;nativeId:string}[]) =>
+    import("@podible/engine/observation").ObservationWait, inspect:()=>void) {
+  const {repo} = ctx;
+  const parts = pin.parts.map(saved => {
+    const source = repo.bookReleases.get(saved.release);
+    const grant = repo.acquisitionParts.source(job,saved.release);
+    if (!source || !grant || grant.part !== saved.part || source.info_hash !== saved.hash ||
+        grant.infoHash !== saved.hash || source.book_id !== job.book_id) throw Error("Book source changed");
+    const current = () => {
+      assertWorkerActive(ctx);
+      wanted();
+      if (!repo.assets.findAssetByProducer(job.id,saved.part) && !isDeepStrictEqual(saved,pinSource(ctx,job,source)))
+        throw Error("Book transfer changed");
+    };
+    current();
+    return {source,stages:bookImportStages(ctx,job,source,grant,undefined,current),current};
+  });
+  // Don't repeat an earlier import before saving its newly finished siblings.
+  // If the final write committed before a crash, replay publication from disk.
+  const outstanding = parts.filter((_,i)=>!repo.assets.findAssetByProducer(job.id,pin.parts[i]!.part));
+  const outputs = outstanding.length ? outstanding : parts;
+  if (inspecting) return outputs;
+  const members = parts.map(({source},i) => {
+    const {binding,ref,location} = bookTransfer(repo,source);
+    return {part:pin.parts[i]!.part,output:parts[i]!,binding,ref,location,source,client:bookDownloadClient(repo,ctx.bookTorrentClient,source.id),
+      transfer:{...ref,id:"torrent:"+pin.parts[i]!.registration}};
+  });
+  const first = members[0]!;
+  const batch = members.length>1 && members.every(m=>m.ref.clientId===first.ref.clientId)
+    ? bookGroupReader(first.binding,ctx.bookTorrentClient) : undefined;
+  const active = () => parts.forEach(part=>part.current());
+  const resume = (i:number) => members[i]!.client.resumeDownload(members[i]!.source.info_hash,active);
+  type Batch = {ready:typeof parts;park:()=>never};
+  const next = await observeTransfers<typeof first,TorrentSnapshot,RejectedRelease|Batch>({
+    parts:members,wait:subscribe(members.map(m=>m.transfer)),assertActive:active,
+    read:async () => batch ? batch(members.map(m=>m.ref)) : Promise.all(members.map(async m=>{
+      try { return await m.client.inspect(m.source.info_hash); }
+      catch(error) { if (error instanceof TorrentNotFoundError) return null; throw error; }
+    })),
+    validate(m,row) {
+      if (!matchesTorrent(row,m.ref,m.location)) throw Error("Book transfer changed location");
+    },
+    record(row,i) { repo.transfers.observe(members[i]!.binding.registrationId,row); },
+    blocked() {
+      const part = members.find(m=>repo.releaseHealth.isOfferBlocked({key:"",infoHash:m.source.info_hash}));
+      if (part) return new RejectedRelease("blocked",String(part.source.id),part.source.info_hash);
+    },
+    partial(complete,park) {
+      const ready = complete.filter(m=>!repo.assets.findAssetByProducer(job.id,m.part)).map(m=>m.output);
+      if (ready.length) return {ready,park};
+    },
+    online:ctx.downloadNetworkAvailable,canReplace,resume,resumeWhenStable:resume,
+  });
+  if (next instanceof RejectedRelease || "ready" in next) return next;
+  if (next.kind !== "complete")
+    return new RejectedRelease(next.kind,String(next.part.source.id),next.part.source.info_hash);
+  repo.transaction(() => { active(); inspect(); });
+  return outputs;
 }
 
 function observeEdition({ctx,job,claim,active}:Parameters<AcquisitionAdapter["prepare"]>[0], release:ReleaseRow,
