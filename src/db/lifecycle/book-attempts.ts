@@ -24,15 +24,8 @@ export function reviewProducer(db: Database, reviewId: number, assets: number[])
 
 type BookOffer = Selectable<DB["book_offers"]> & { provider: string; provider_guid: string | null };
 
-// A superseded grant is history, even if the old owner is still running.
-const bound = sql<boolean>`d.purpose<>'history' AND (
-  (j.type='download' AND j.acquisition_id=d.acquisition_id AND 'book:'||j.release_id=d.acquisition_id
-    AND NOT EXISTS (SELECT 1 FROM lifecycle_choices WHERE version_id=d.version_id OR id=d.version_id))
-  OR ${sql.raw(inlineDestination)}
-  OR EXISTS (SELECT 1 FROM lifecycle_choices c JOIN lifecycle_choice_parts s ON s.choice_id=c.id
-    WHERE c.version_id=d.version_id AND s.position=d.position AND s.writer_job_id=j.id
-      AND s.release_id=d.acquisition_id AND s.transfer_id=d.transfer_id
-      AND s.role='delegate' AND j.type='download'))`;
+// Historical download contributions identify published files but never own live progress.
+const bound = sql<boolean>`d.purpose<>'history' AND ${sql.raw(inlineDestination)}`;
 
 type DownloadRow = Omit<DownloadView,"job_status"|"job_error"|"current"> & {current:number};
 export function bookDownloads(db:Database, jobId?:number|number[], contributionId?:number) {
@@ -45,7 +38,7 @@ export function bookDownloads(db:Database, jobId?:number|number[], contributionI
     JOIN ${bookReleaseRows(db)} ON 'book:'||r.id=d.acquisition_id AND r.book_id=j.book_id
     LEFT JOIN lifecycle_transfers t ON t.id=d.transfer_id
     LEFT JOIN job_executions e ON e.job_id=j.id LEFT JOIN operations op ON op.id=e.run_id
-    WHERE j.type IN ('acquire','download')
+    WHERE j.type='acquire'
       ${Array.isArray(jobId) ? sql`AND d.job_id IN (SELECT value FROM json_each(${JSON.stringify(jobId)}))`
         : jobId === undefined ? sql`` : sql`AND d.job_id=${jobId}`}
       ${contributionId === undefined ? sql`` : sql`AND d.id=${contributionId}`}
@@ -73,7 +66,7 @@ export function bookReleaseRows(db: Database) {
         FROM lifecycle_contributions d JOIN jobs j ON j.id=d.job_id
         LEFT JOIN lifecycle_transfers t ON t.id=d.transfer_id
         LEFT JOIN job_executions e ON e.job_id=j.id LEFT JOIN operations op ON op.id=e.run_id
-        WHERE j.type IN ('download','acquire') AND d.acquisition_id=a.id
+        WHERE j.type='acquire' AND d.acquisition_id=a.id
         ORDER BY d.id DESC LIMIT 1),a.phase) ELSE a.phase END`.as("status"), "a.error", "a.updated_at"]).as("r");
 }
 
@@ -81,7 +74,7 @@ export function bookReleaseRows(db: Database) {
 // its files have passed verification and publication commits.
 export function importReopened(db: Database, releaseId: number, jobId: number) {
   return !!db.query(`SELECT 1 FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
-    WHERE j.id=? AND j.type IN ('download','import') AND j.release_id=? AND a.id='book:' || j.release_id
+    WHERE j.id=? AND j.type='import' AND j.release_id=? AND a.id='book:' || j.release_id
       AND a.status='open' AND a.phase='failed'`).get(jobId, releaseId);
 }
 

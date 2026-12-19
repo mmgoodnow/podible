@@ -121,8 +121,8 @@ describe("books repo", () => {
   test("execution outbox preserves running state and stable public IDs", () => {
     const { db, repo } = setupRepo();
 
-    const running = seedJob(repo, { type: "download", status: "running" });
-    const first = repo.createJob({ type: "download", status: "queued" });
+    const running = seedJob(repo, { type: "acquire", status: "running" });
+    const first = repo.createJob({ type: "import", status: "queued" });
     const second = repo.createJob({ type: "import", status: "queued" });
 
     expect(repo.listExecutionJobs().map((job) => job.id)).toEqual([running.id, first.id, second.id]);
@@ -207,7 +207,7 @@ describe("books repo", () => {
     const infoHash = "a".repeat(40);
     const release = repo.bookReleases.create({bookId:book.id,mediaType:"audio",title:"Retry",provider:"mock",
       infoHash,url:"https://example.invalid/retry",status:"downloading"});
-    const job = repo.createJob({type:"download",bookId:book.id,releaseId:release.id,authorization:"independent",payload:{infoHash}});
+    const job = repo.createJob({type:"import",bookId:book.id,releaseId:release.id,payload:{infoHash}});
     setJob(repo, job.id, {
         status: "failed" as const, error: "temporary socket error", attempt_count: 1,
         next_run_at: null, updated_at: job.updated_at,
@@ -387,7 +387,7 @@ describe("books repo", () => {
     });
     repo.catalog.updateBookMetadata(book1.id, { coverPath: "/tmp/cover-shared.jpg" });
     repo.catalog.updateBookMetadata(book2.id, { coverPath: "/tmp/cover-shared.jpg" });
-    const linkedJob = repo.createJob({ type: "download", releaseId: release.id, bookId: book1.id });
+    const linkedJob = repo.createJob({ type: "import", releaseId: release.id, bookId: book1.id });
 
     const artifacts = repo.catalog.getBookDeleteArtifacts(book1.id);
     expect(artifacts.assetPaths).toContain("/tmp/book-one-only.mp3");

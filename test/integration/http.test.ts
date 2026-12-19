@@ -640,7 +640,7 @@ describe("podible http", () => {
     });
     repo.bookReleases.setStatus(failedRelease.id, "failed", "boom");
     const runningJob = seedJob(repo, { type: "acquire", bookId: book.id, status: "running" });
-    const failedJob = seedJob(repo, { type: "download", bookId: failed.id, status: "failed" });
+    const failedJob = seedJob(repo, { type: "acquire", bookId: failed.id, payload: { bookId: failed.id, media: ["audio"] }, status: "failed" });
 
     const fetchHandler = createPodibleFetchHandler(repo, Date.now());
     const userCookie = createBrowserSessionCookie(repo, { username: "reader" });
@@ -676,7 +676,7 @@ describe("podible http", () => {
     expect(working.jobs).toHaveLength(1);
     const broken = await browser.book.activity.query({ bookId: failed.id });
     expect(broken.activeAcquisition).toBe(false);
-    expect(broken.jobs).toMatchObject([{ id: failedJob.id, type: "download", status: "failed", state: "failed" }]);
+    expect(broken.jobs).toMatchObject([{ id: failedJob.id, type: "acquire", status: "failed", state: "failed" }]);
     expect(broken.jobs).toHaveLength(1);
     expect(broken.jobs[0]?.message).toContain("could not finish");
     const ready = await rpc(fetchHandler, "library.get", { bookId: book.id }, 1, { cookie: userCookie });

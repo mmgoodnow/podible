@@ -1,3 +1,4 @@
+import { queueBookSelection } from "../../src/media/book-selection";
 import { Database } from "bun:sqlite";
 import { journalDigest } from "@podible/lifecycle/registration";
 import { expect, test } from "bun:test";
@@ -261,15 +262,21 @@ test("ending a discovery and handing its item to a transfer are fenced by the sa
   const retry = claim();
   db.exec(`CREATE TRIGGER interrupt BEFORE UPDATE OF status ON lifecycle_acquisitions
     WHEN NEW.status='finished' BEGIN SELECT RAISE(ABORT,'interrupted handoff'); END`);
-  expect(() => repo.operations.advance(retry,() => ({to:"done"}))).toThrow(/interrupted handoff/);
+  const handoff = () => repo.transaction(() => {
+    const transfer = queueBookSelection(repo,{bookId:id,mediaType:"ebook",parts:[
+      {mediaType:"ebook",title:"Atlas",provider:"fixture",infoHash:"a".repeat(40),url:"https://fixture.invalid/atlas"},
+    ]});
+    repo.operations.advance(retry,() => ({to:"done"}));
+    return transfer.jobId;
+  });
+  expect(handoff).toThrow(/interrupted handoff/);
+  expect(repo.listJobsByType("acquire").map(job => job.id)).toEqual([search]);
   expect(repo.operations.get(run)?.status).toBe("running");
   expect(admitBookFormats(repo,id,["ebook"]).jobId).toBe(search);
   db.exec("DROP TRIGGER interrupt");
-  const release = repo.bookReleases.create({bookId:id,mediaType:"ebook",title:"Atlas",provider:"fixture",
-    infoHash:"a".repeat(40),url:"fixture",status:"snatched"});
-  const download = repo.createJob({type:"download",bookId:id,releaseId:release.id,authorization:"request"});
-  repo.operations.advance(retry,() => ({to:"done"}));
-  expect(admitBookFormats(repo,id,["ebook"]).jobId).toBe(download.id);
+  const transfer = handoff();
+  expect(repo.bookReservations(id,["ebook"]).map(row => row.job)).toEqual([transfer]);
+  expect(admitBookFormats(repo,id,["ebook"]).jobId).toBe(transfer);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
@@ -334,25 +341,24 @@ test("upgrade distinguishes retained registrations from rejected releases", () =
     .toEqual({status:"cancelled"});
 });
 
-test("transfer retries reserve a failed release and exclude a competing search retry", () => {
+test("manual selection retries reserve the format and exclude a competing search retry", () => {
   using f = fixture();
   using db = openDatabase(f.file);
   const { repo,id } = readers(db);
   const search = admitBookFormats(repo,id,["audio"]).jobId;
   repo.markJobCancelled(search);
-  const release = repo.bookReleases.create({bookId:id,mediaType:"audio",title:"Atlas",provider:"fixture",
-    infoHash:"a".repeat(40),url:"fixture",status:"snatched"});
-  const download = repo.createJob({type:"download",bookId:id,releaseId:release.id,authorization:"request"});
-  repo.markJobCancelled(download.id);
-  repo.bookReleases.setStatus(release.id,"failed");
-  repo.retryJob(download.id);
-  expect(admitBookFormats(repo,id,["audio"]).jobId).toBe(download.id);
+  const {jobId:selection} = queueBookSelection(repo,{bookId:id,mediaType:"audio",parts:[
+    {mediaType:"audio",title:"Atlas",provider:"fixture",infoHash:"a".repeat(40),url:"https://fixture.invalid/atlas"},
+  ]});
+  repo.markJobCancelled(selection);
+  repo.retryJob(selection);
+  expect(admitBookFormats(repo,id,["audio"]).jobId).toBe(selection);
   expect(() => repo.retryJob(search)).toThrow(/already owns/);
   expect(repo.getJob(search)?.status).toBe("cancelled");
-  repo.markJobCancelled(download.id);
+  repo.markJobCancelled(selection);
   repo.retryJob(search);
-  expect(() => repo.retryJob(download.id)).toThrow(/already owns/);
-  expect(repo.getJob(download.id)?.status).toBe("cancelled");
+  expect(() => repo.retryJob(selection)).toThrow(/already owns/);
+  expect(repo.getJob(selection)?.status).toBe("cancelled");
 });
 
 test("neither a limited feed batch nor operator exclusions replace a full search", () => {

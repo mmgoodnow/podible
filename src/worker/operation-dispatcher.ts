@@ -123,7 +123,7 @@ export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
       if (jobPolicy[kind].periodic && !claim.failures && !claim.state_json && !ctx.repo.jobExecutionGeneration(jobId)) {
         const job = ctx.repo.getJob(jobId)!;
         const prefix = periodicPrefix({ ...job, dedupe_key: ctx.repo.jobDedupeKey(jobId) });
-        const latest = prefix && ctx.repo.latestJobByDedupePrefix(job.type, prefix);
+        const latest = prefix && ctx.repo.latestJobByDedupePrefix(kind, prefix);
         if (latest && latest.id > jobId && (latest.status === "queued" || latest.status === "succeeded")) {
           ctx.repo.operations.advance(claim, () => ({ to: "done" }));
           return true;

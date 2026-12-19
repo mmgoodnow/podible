@@ -32,7 +32,7 @@ export function assignDestination(db:Database, writer:number, input:Destination,
     SELECT 'book:'||b.id AS acquisition,b.media_type||':'||b.book_id AS item,m.version_id AS version,lower(b.info_hash) AS native
     FROM jobs j JOIN book_offers b ON b.id=coalesce(?6,j.release_id) AND b.book_id=j.book_id
     LEFT JOIN manifestation_keys m ON m.id=?2 AND m.book_id=b.book_id AND m.kind=b.media_type
-    WHERE j.id=?1 AND ((?6 IS NULL AND j.type IN ('download','import') AND j.acquisition_id='book:'||b.id)
+    WHERE j.id=?1 AND ((?6 IS NULL AND j.type='import' AND j.acquisition_id='book:'||b.id)
       OR (?6 IS NOT NULL AND j.type='acquire' AND j.acquisition_id='discovery:'||j.id AND ?2 IS NOT NULL
         AND ?7=(json_extract(j.payload_json,'$.audioEdition') IS NOT NULL) AND (?7=0 OR b.media_type='audio')))
       AND (?3<>'report' OR j.type='import')
@@ -44,11 +44,22 @@ export function assignDestination(db:Database, writer:number, input:Destination,
     review:!!(input.preferAgentFirst || input.preferAgentImport)});
 }
 
+// A single manually selected volume can target a nonzero position without
+// owning the edition. A multipart writer must instead prove its exact slot.
 export const inlineDestination = `(j.type='acquire' AND j.acquisition_id='discovery:'||j.id
   AND d.transfer_id=t.id AND d.version_id IS NOT NULL AND (
     (NOT EXISTS (SELECT 1 FROM lifecycle_choices WHERE version_id=d.version_id OR id=d.version_id)
-      AND (d.position>0 OR EXISTS (SELECT 1 FROM lifecycle_versions v
-        WHERE v.id=d.version_id AND v.coordinator_id=j.acquisition_id)))
+      AND NOT EXISTS (SELECT 1 FROM lifecycle_choice_parts slot
+        WHERE slot.writer_job_id=j.id AND slot.release_id=d.acquisition_id)
+      AND ((d.position=0 AND EXISTS (SELECT 1 FROM lifecycle_versions v
+        WHERE v.id=d.version_id AND v.coordinator_id=j.acquisition_id))
+        OR (d.position>0 AND EXISTS (SELECT 1 FROM lifecycle_rankings r
+          WHERE r.ranking_id=json_extract(j.payload_json,'$.fixedSelection')
+            AND json_extract(r.plan_json,'$.acquisitionId')='manual-book'
+            AND json_extract(r.plan_json,'$.bookId')=j.book_id
+            AND json_array_length(r.plan_json,'$.selection.parts')=1
+            AND 'book:'||json_extract(r.plan_json,'$.manifestationId')=d.version_id
+            AND json_extract(r.plan_json,'$.sequenceInManifestation')=d.position))))
     OR EXISTS (SELECT 1 FROM lifecycle_choices c JOIN lifecycle_choice_parts slot ON slot.choice_id=c.id
       WHERE c.owner_job_id=j.id AND c.version_id=d.version_id AND slot.position=d.position
         AND slot.writer_job_id=j.id AND slot.role='inline' AND slot.transfer_id=t.id
@@ -92,6 +103,7 @@ export function writerDestination(db:Database, job:Writer, part=0) {
 }
 
 export function requireDestination(db:Database, job:Writer, part=0) {
+  if (job.type !== "import" && job.type !== "acquire") throw new Error("Not an active writer type");
   const assigned = writerDestination(db,job,part);
   if (!assigned) throw new Error("Missing or conflicting writer destination");
   return assigned;

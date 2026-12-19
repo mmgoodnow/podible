@@ -108,7 +108,8 @@ test("media workflows share the attempt loop and screen registration checkpoints
   }
   expect(await Bun.file(path.join(src,"worker/downloads.ts")).exists()).toBe(false);
   const downloads = await Bun.file(path.join(src, "worker/book-operation.ts")).text();
-  expect(downloads).toContain('return resume({stage:"resume"');
+  expect(downloads).not.toContain('resume({stage:"resume"');
+  expect(downloads).toContain("observeTransfers");
   expect(downloads).not.toMatch(/\b(?:drive|advance)\s*\(/);
   expect(downloads).toContain("bookImportStages(");
   expect(downloads).not.toContain("createJob(");

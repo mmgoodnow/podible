@@ -16,13 +16,17 @@ import { hashSessionToken } from "../../src/auth";
 
 function expectProgress(f:ReturnType<typeof threeVolumes>, owner:number, completed:number[]) {
   const downloads = f.repo.listDownloads(owner);
+  expect(f.db.query("SELECT id,type FROM jobs WHERE type IN ('acquire','download')").values()).toEqual([[owner,"acquire"]]);
   expect(downloads.map(row=>row.info_hash)).toEqual(f.hashes);
   expect(downloads.map(row=>JSON.parse(f.repo.transfers.byId(row.registration_id!)!.observation_json!).complete))
     .toEqual(f.hashes.map((_,i)=>completed.includes(i)));
+  for (const row of downloads) {
+    const output = f.repo.assets.findAssetByProducer(owner,row.part);
+    if (completed.includes(row.part)) expect(output?.source_release_id).toBe(row.release_id);
+    else expect(output).toBeNull();
+  }
   if (completed.length === f.hashes.length) {
     expect(f.repo.getJob(owner)).toMatchObject({type:"acquire",status:"succeeded"});
-    for (const row of downloads)
-      expect(f.repo.assets.findAssetByProducer(owner,row.part)?.source_release_id).toBe(row.release_id);
   } else {
     const run = f.repo.getJobExecution(owner)!.run_id;
     expect(f.repo.operations.get(run)).toMatchObject({stage:"observe-transfer",status:"waiting"});

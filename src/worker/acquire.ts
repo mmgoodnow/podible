@@ -6,11 +6,10 @@ import { mapResult, preferLocal, resumePublication, rankedUnit, RejectedRelease,
 import type { BookProgress } from "./book-operation";
 import { fingerprint } from "../media/ranking";
 import { admission, selectionCheckpoint } from "./selection";
-import { readBookChoices } from "./book-selection";
 import { replacementAvailable, rankedChoices, type CandidateHistory } from "@podible/engine/choices";
 import { bookRegistration, reconcileBookRegistration } from "./book-registration";
 import { bookDemand, requestedForJob } from "./book-demand";
-import { bookOfferHistory, selectSearchCandidates } from "../library/agents";
+import { selectSearchCandidates } from "../library/agents";
 import { dispatchSnatchGroup, rejectedSnatch, snatchPart } from "../library/service";
 import { currentBookQualityBaseline, bookAutomaticUpgradeAllowed, pendingBookReview, finalizeBookUpgrade, validateBookRepair } from "../library/quality-state";
 import { importedBookWriters } from "../library/book-parts";
@@ -30,7 +29,6 @@ import { releaseOfferFromResult } from "../media/release-offer";
 export type AcquirePayload = AutoAcquireOptions & {
   fixedSelection?: string;
   publicationOnly?: {edition:number;release:number};
-  remainingChoices?: string;
   bookId?: number;
   media?: MediaType[];
   /** Server-owned durable inbox references; never accepted from search/snatch RPC payloads. */
@@ -57,8 +55,11 @@ function* pendingEditions(ctx:WorkerContext, bookId:number, media:MediaType, sel
     const intent = pendingBookReview(repo,bookId,media,id);
     if (!intent || (!selected && !intent.baseline && current)) continue;
     const writers = importedBookWriters(repo,intent);
-    if (!writers?.every(writer => writer.status === "succeeded" && (selected || repo.requiresRequest(writer)))) continue;
-    if (selected && (intent.baseline || intent.parts !== 1 || writers[0]?.release_id !== selected.release))
+    if (!writers?.every(writer => writer.status === "succeeded" &&
+        (selected || repo.requiresRequest(writer)))) continue;
+    if (selected && (intent.baseline || intent.parts !== 1 || !writers[0] ||
+        (writers[0].type === "acquire" ? repo.acquisitionParts.source(writers[0],selected.release)?.manifestationId !== id
+          : writers[0].release_id !== selected.release)))
       throw new Error("Selected edition changed before review");
     yield id;
   }
@@ -107,7 +108,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
   const payload = job.payload_json ? (JSON.parse(job.payload_json) as AcquirePayload) : {};
   if (payload.fixedSelection !== undefined && (!payload.oneShot || !payload.requireResult ||
       !payload.bookId || payload.bookId !== job.book_id || payload.media?.length !== 1 ||
-      payload.audioEdition || payload.feedCandidateIds || payload.remainingChoices || payload.repairReviewJobId || payload.publicationOnly))
+      payload.audioEdition || payload.feedCandidateIds || payload.repairReviewJobId || payload.publicationOnly))
     throw new Error("Invalid fixed book request");
   const fixed = payload.fixedSelection === undefined ? undefined :
     readBookSelection(ctx.repo,payload.fixedSelection,payload.bookId!,payload.media![0]!);
@@ -254,21 +255,13 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
         saved = undefined;
       }
 
-      // Only unstarted continuations follow the current coordinator's
-      // ranking. Never replace a selection this job has already begun.
-      const previousPlan = !saved && payload.remainingChoices && !audioEdition && !payload.feedCandidateIds
-        ? readBookChoices(ctx.repo,ctx.repo.recoveries.successor(job.id)?.ranking ?? payload.remainingChoices,rules)
-        : undefined;
       const recovering = rejected.entries.some(r=>rejected.downloadFailed(r.key));
-      const initialPosition = saved ? saved.ranking.first ?? 0 : previousPlan?.first ??
+      const initialPosition = saved ? saved.ranking.first ?? 0 :
         (recovering ? rejected.checkpoint?.position ?? 0 : 0);
-      const retained = previousPlan?.review;
-      const previouslyRejected = payload.remainingChoices &&
-        bookOfferHistory(ctx.repo.bookReleases.forBook(book.id), media, exclusions).rejected;
       const substitution = fixed || audioEdition ? "fixed" : "allowed";
       return rankedUnit({
-        first: initialPosition, saved: saved ?? retained, substitution,
-        continuation: !!(saved?.ranking?.backup || retained || (!saved?.ranking.first && (progress.attachment || recovering))),
+        first: initialPosition, saved, substitution,
+        continuation: !!(saved?.ranking?.backup || (!saved?.ranking.first && (progress.attachment || recovering))),
       }, result, async ({ranking, backup, position:first}) => {
         const { partIds, ...decision } = ranking ? { ...ranking.decision, partIds: ranking.partIds }
           : fixed ? {
@@ -313,8 +306,6 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
           if (ranking && stopped?.position === selectionIndex) return new RejectedRelease("blocked",key,stopped.infoHash);
           const previous = rejected.find(key,hash);
           if (previous) return previous;
-          if (!pinned && previouslyRejected && parts.some(previouslyRejected))
-            return new RejectedRelease("blocked",key,hash);
           if (offers.some(offer => ctx.repo.releaseHealth.isOfferBlocked(offer))) return new RejectedRelease("blocked",key,hash);
           workerLog(
             ctx,
@@ -475,7 +466,7 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
       });
     };
     if (checkpoint || !requiresDemand || directedSearch(payload) || payload.feedCandidateIds ||
-        payload.remainingChoices || payload.considerUpgrade || audioEdition || payload.repairReviewJobId)
+        payload.considerUpgrade || audioEdition || payload.repairReviewJobId)
       return discover();
     return preferLocal({
       items:[{media,id:book.id}], assertActive:() => assertWorkerActive(ctx),

@@ -1,6 +1,6 @@
 import { FairAdmission, Reservations } from "@podible/operations/admission";
 import { metricsId } from "../db/operations";
-import { JOB_TYPES, jobPolicy, type JobName } from "../job-types";
+import { JOB_TYPES, isOperationJob, jobPolicy, type JobName } from "../job-types";
 import type { BooksRepo } from "../repo";
 import { jobResources } from "./locks";
 
@@ -25,7 +25,8 @@ export function createAdmission(repo: BooksRepo, locks: Set<string>, leaseMs?: n
   };
 }
 
-export function claimJob(repo: BooksRepo, kind: JobName, leaseMs?: number, local = new Set<string>()) {
+export function claimJob(repo: BooksRepo, kind: import("../app-types").JobRow["type"], leaseMs?: number, local = new Set<string>()) {
+  if (!isOperationJob(kind)) throw Error("Retired operation");
   const result = attemptJob(repo, kind, workers.get(local)?.slots ?? new Reservations(local), leaseMs);
   return result && result !== "drain" ? result.claim : null;
 }
@@ -35,7 +36,7 @@ function attemptJob(repo: BooksRepo, kind: JobName, slots: Reservations, leaseMs
   return repo.operations.claimJob(kind, { concurrency, leaseMs }, busy => {
     const admit = slots.window(pool ?? kind, concurrency, busy, id => {
       const job = repo.getJob(id);
-      if (!job) throw new Error("Missing running operation job");
+      if (!job || !isOperationJob(job.type)) throw new Error("Missing running operation job");
       const { keys } = jobResources(repo, job);
       return { id, pool: jobPolicy[job.type].pool ?? job.type, keys };
     }, () => {

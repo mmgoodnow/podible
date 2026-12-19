@@ -61,7 +61,7 @@ async function inspectBookSource(ctx: WorkerContext, job: JobRow, payload: Impor
   if (!payload.userReportedIssue) {
     // Only the download owns its remaining alternatives. A standalone
     // import of an explicit path cannot change the user's selection.
-    if (job.type !== bookJobs.download && job.type !== bookJobs.acquire) ctx.repo.releaseHealth.assertEligible("",release.info_hash);
+    if (job.type !== bookJobs.acquire) ctx.repo.releaseHealth.assertEligible("",release.info_hash);
     else if (ctx.repo.releaseHealth.isOfferBlocked({key:"",infoHash:release.info_hash}))
       return new RejectedRelease("blocked",String(release.id),release.info_hash);
   }

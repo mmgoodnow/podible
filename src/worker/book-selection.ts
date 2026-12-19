@@ -39,12 +39,3 @@ export function restoreBookRanking(repo:BooksRepo, sourceJob:number, id:string, 
   const rules = plan.baseline, backup = plan.context.backup;
   return {...review, ranking:{rules,backup,...(plan.first && {first:plan.first})}};
 }
-
-export function readBookChoices(repo:BooksRepo, id:string, rules?:string) {
-  const plan = plans.read(repo.rankings,id);
-  const sourceJob = Number(plan.acquisitionId.slice("discovery:".length));
-  if (!Number.isSafeInteger(sourceJob) || sourceJob <= 0 || plan.acquisitionId !== "discovery:"+sourceJob)
-    throw new Error("Missing source of saved choices");
-  return { sourceJob, first:plan.position + 1, review:plan.baseline === rules && plan.remaining.length
-    ? reviewOf(plan.context.review,plan.remaining) : undefined };
-}

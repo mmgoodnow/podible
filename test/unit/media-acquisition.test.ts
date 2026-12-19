@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { acceptCandidate, admitItem, candidateRejection, fileClaims, resolveReleaseIndexes } from "@podible/engine/rules";
 import { bookDemand } from "../../src/worker/book-demand";
 import { rankedGroups } from "@podible/engine/choices";
-import { assignPart, readPartSnapshot, recoveryReservation, resumeParts, submitParts, type RecoveryOwner } from "@podible/engine/parts";
+import { assignPart, readPartSnapshot, resumeParts, submitParts } from "@podible/engine/parts";
 
 test.each(["inline","delegate"] as const)("a %s group cannot resume a gap or substitute another transfer", role => {
   const inline = role === "inline";
@@ -109,14 +109,6 @@ test("a group read never combines parts from different snapshots", async () => {
   await expect(read([rows[0]!])).rejects.toThrow("Incomplete registration snapshot");
 });
 
-test("neither a sibling nor a restarted parent can override a fixed choice", () => {
-  let state: RecoveryOwner | undefined;
-  const open = () => recoveryReservation(() => state, owner => { state = owner; });
-  expect(open().claim("child","stop")).toBe("stop");
-  expect(open().claim("child","next")).toBe("stop");
-  expect(open().claim("parent","next")).toBe("stop");
-  expect(state).toBe("stop");
-});
 
 test("compare the former feed admission rules across presence, demand and manual choice", () => {
   const bits = [false, true];

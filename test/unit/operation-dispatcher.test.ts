@@ -236,7 +236,7 @@ test("dispatch honors exclusive view repairs, rejects unsupported jobs and stops
   const { ctx, repo } = setup(db);
   let stopping = false;
   const tick = operationDispatcher({ ...ctx, shouldStop: () => stopping });
-  expect(() => repo.createJob({ type: "unknown" as never })).toThrow("Unsupported");
+  for (const type of ["unknown", "download"]) expect(() => repo.createJob({ type: type as never })).toThrow();
   expect(repo.listExecutionJobs()).toEqual([]);
   const movie = repo.createJob({ type: "movie_reconcile" });
   const tv = repo.createJob({ type: "tv_reconcile" });
@@ -290,7 +290,7 @@ test("acquisition adapters cannot consume another route's lease", async () => {
   const handlers = machineHandlers(ctx);
   repo.createJob({type:"metadata_hydration"});
   const claim = claimJob(repo,"metadata_hydration")!;
-  for (const kind of ["acquire","download","item_lifecycle","movie_acquire","tv_acquire"] as const) {
+  for (const kind of ["acquire","item_lifecycle","movie_acquire","tv_acquire"] as const) {
     await expect(handlers[kind](claim)).rejects.toThrow("does not match its handler");
     expect(repo.operations.get(claim.id)).toEqual(claim);
   }

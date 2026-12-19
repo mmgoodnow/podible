@@ -6,12 +6,13 @@ import os from "node:os";
 import path from "node:path";
 import { previousBook } from "../fixtures/application";
 import { openDatabase, initializeApplication } from "../../src/db";
-import { runSnatch } from "../../src/library/service";
+import { queueBookSelection } from "../../src/media/book-selection";
+import { threeVolumes } from "../fixtures/three-volumes";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
-import { processDownloadJob } from "../fixtures/acquisition-plans";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { bookDemand } from "../../src/worker/book-demand";
 import { bookTorrentMetainfo, FakeBookTorrentClient } from "../mocks/book-torrent";
 
@@ -139,25 +140,19 @@ test("books keep other readers' demand, stop after the last withdrawal and can b
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
-test("withdrawal wakes only the last reader's transfer writer, not other observers of the torrent", () => {
-  using db = new Database(":memory:");
-  const { repo, reader } = fixture(db);
-  const other = repo.identity.upsertUser({ provider: "local", providerUserId: "other", username: "other" });
-  const bookId = repo.catalog.createBook({ title: "Shared", author: "A. Writer", addedByUserId: reader.id }).id;
+test("withdrawal wakes only the last reader's transfer writer, not other observers of the torrent", async () => {
+  using f=threeVolumes();
+  const {repo,reader,book:{id:bookId}}=f;
+  const other = repo.identity.upsertUser({ provider:"local",providerUserId:"other",username:"other" });
   repo.catalog.recordRequest(bookId, other.id);
-  const infoHash = "b".repeat(40);
-  const release = repo.bookReleases.create({ bookId, provider: "fixture", title: "Shared", mediaType: "audio",
-    infoHash, url: "fixture", status: "downloading" });
-  const download = repo.createJob({ type: "download", bookId, releaseId: release.id, authorization: "request" });
+  const writer = await f.automatic();
+  const owner = () => f.op(0);
   const observer = repo.createJob({ type: "item_lifecycle" });
-  const park = (job: typeof download) => {
-    const id = repo.getJobExecution(job.id)!.run_id;
-    const claim = repo.operations.claim(job.type, { id, concurrency: 1, leaseMs: 30_000 })!;
-    repo.operations.advance(claim, () => ({ to: "waiting", stage: "observe-transfer",
-      deadline: Date.now() + 60_000, state: { source: "torrent:" + infoHash } }));
-    return () => repo.operations.get(id)!;
-  };
-  const owner = park(download), unrelated = park(observer);
+  const id = repo.getJobExecution(observer.id)!.run_id;
+  const claim = repo.operations.claim("item_lifecycle",{id,concurrency:1,leaseMs:30_000})!;
+  repo.operations.advance(claim,()=>({to:"waiting",stage:"observe-transfer",
+    deadline:Date.now()+60_000,state:JSON.parse(owner().state_json!)}));
+  const unrelated = () => repo.operations.get(id)!;
   const before = owner(), untouched = unrelated();
   expect(repo.catalog.withdrawRequest(bookId, reader.id)).toBe(true);
   expect(owner()).toEqual(before);
@@ -165,7 +160,7 @@ test("withdrawal wakes only the last reader's transfer writer, not other observe
   expect(owner().wake_seq).toBe(before.wake_seq + 1);
   expect(owner().due_ms).toBeLessThanOrEqual(Date.now());
   expect(unrelated()).toEqual(untouched);
-  expect(repo.getJobStatus(download.id)).toBe("queued");
+  expect(repo.getJobStatus(writer)).toBe("queued");
   repo.catalog.recordRequest(bookId,reader.id);
   expect(owner().wake_seq).toBe(before.wake_seq + 2);
   expect(unrelated()).toEqual(untouched);
@@ -191,12 +186,15 @@ test("a requested book keeps both format claims through download and ebook impor
       contents: { [infoHash]: { "atlas.pdf": contents } }, completeAfterPolls: 1,
     });
     const ctx = { repo, getSettings: () => settings, bookTorrentClient, onLog() {} };
-    const { jobId, release } = await runSnatch(repo, settings, {
-      ...offer, bookId: book.id, mediaType: "ebook", title: "The Atlas PDF",
-    }, { bookTorrentClient });
+    const {jobId} = queueBookSelection(repo,{bookId:book.id,mediaType:"ebook",
+      parts:[{...offer,guid:offer.providerGuid,mediaType:"ebook",title:"The Atlas PDF"}]});
     expect(bookTorrentClient.resumes).toEqual([]);
     await drainDeliveries(repo,0);
-    await processDownloadJob(ctx, repo.getJob(jobId!)!);
+    const tick=operationDispatcher({...ctx,downloadNetworkAvailable:async()=>true});
+    expect(await tick()).toBe(true);
+    expect(repo.operations.signalTransfers("torrent:"+infoHash)).toBe(1);
+    expect(await tick()).toBe(true);
+    expect(repo.getJobStatus(jobId)).toBe("succeeded");
     expect((await drainDeliveries(repo,2)).emails).toEqual([{to:[addressFor(reader)],
       subject:"Available in Podible: The Atlas (ebook)",text:"The Atlas (ebook) is now available in Podible."}]);
     expect(bookTorrentClient.resumes).toEqual([infoHash]);
@@ -206,10 +204,13 @@ test("a requested book keeps both format claims through download and ebook impor
     expect(db.query(`SELECT t.native_id,f.size_bytes FROM lifecycle_transfer_files x
       JOIN lifecycle_transfers t ON t.id=x.transfer_id JOIN lifecycle_files f ON f.id=x.file_id`).values())
       .toEqual([[infoHash,contents.length]]);
-    expect(repo.bookReleases.get(release.id)?.status).toBe("imported");
-    expect(db.query(`SELECT a.status,a.phase,m.item_id FROM lifecycle_acquisitions a
-      JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id`).values())
-      .toEqual([["finished", "imported", "ebook:" + book.id]]);
+    expect(repo.bookReleases.byInfoHash(infoHash)?.status).toBe("imported");
+    expect(db.query<{id:string;status:string;phase:string|null;item_id:string},[]>(
+      `SELECT a.id,a.status,a.phase,m.item_id FROM lifecycle_acquisitions a
+       JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id ORDER BY a.id`).all()).toEqual([
+      {id:"book:"+repo.bookReleases.byInfoHash(infoHash)!.id,status:"finished",phase:"imported",item_id:"ebook:"+book.id},
+      {id:"discovery:"+jobId,status:"finished",phase:null,item_id:"ebook:"+book.id},
+    ]);
     const [asset] = repo.assets.listAssetsByBook(book.id);
     expect(await fs.readFile(repo.assets.getAssetFiles(asset!.id)[0]!.path, "utf8")).toBe(contents);
     expect(repo.catalog.claims(repo.catalog.getBook(book.id)!)).toMatchObject([{ userId: reader.id, source: "direct" }]);

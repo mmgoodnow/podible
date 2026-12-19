@@ -17,12 +17,12 @@ import { isItemJobKey } from "../db/lifecycle/item-jobs";
 import { stepSeed } from "../media/cross-seed";
 import { ReuseStepFailure } from "../media/reuse-failure";
 import { acquisitionPlan, advanceAcquisition, type AcquisitionAdapter } from "./acquisition-operation";
-import { bookAcquisition, bookWriter } from "./book-operation";
+import { bookAcquisition, bookImport } from "./book-operation";
 import { itemAcquisition } from "./item-operation";
 import type { JobClaim } from "./job-operation";
 
 type Route = (typeof formatJobs)[keyof typeof formatJobs];
-type AcquisitionKind = Route["acquire"] | typeof bookJobs.download | typeof bookJobs.import | "item_lifecycle" | "torrent_reuse";
+type AcquisitionKind = Route["acquire"] | typeof bookJobs.import | "item_lifecycle" | "torrent_reuse";
 type MediaJob = Route["feed"];
 type Handler = (ctx: WorkerContext, job: JobRow) => Promise<"done">;
 
@@ -112,8 +112,7 @@ export function mediaOperations(ctx: WorkerContext, afterBatch?: TvInspectionSto
     [formatJobs.movie.acquire]: movie,
     [formatJobs.tv.acquire]: television(afterBatch),
     [bookJobs.acquire]: bookAcquisition,
-    [bookJobs.download]: bookWriter,
-    [bookJobs.import]: bookWriter,
+    [bookJobs.import]: bookImport,
   };
   const handlers = {} as Record<AcquisitionKind,(claim:JobClaim) => Promise<void>>;
   for (const kind of Object.keys(adapters) as AcquisitionKind[]) {

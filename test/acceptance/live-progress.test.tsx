@@ -9,7 +9,7 @@ import { threeVolumes } from "../fixtures/three-volumes";
 test("live multipart progress shares reads, distinguishes missing values and stops with the viewer",async()=>{
   using f=threeVolumes();
   await f.start();
-  expect(f.repo.readBookActivity(f.book.id)).toMatchObject({activeAcquisition:false,activeDownload:true});
+  expect(f.repo.readBookActivity(f.book.id)).toMatchObject({activeAcquisition:true,activeDownload:true});
   const scope = {media:"book" as const,id:f.book.id};
   const visible=()=>canWatchTransfer(f.repo,f.reader.id,scope);
   expect(visible()).toBe(true);

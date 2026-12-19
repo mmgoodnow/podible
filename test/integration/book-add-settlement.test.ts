@@ -1,3 +1,4 @@
+import { queueBookSelection } from "../../src/media/book-selection";
 import { expect, spyOn, test } from "bun:test";
 import { Usage, type ModelProvider } from "@openai/agents-core";
 import bencode from "bencode";
@@ -99,16 +100,19 @@ async function interruptedAdd(outcome: string) {
 
       if (withdrawal) {
         expect(repo.getJobStatus(parent)).toBe("failed");
-        const other = await service.runSnatch(repo, settings, { ...offers[3]!, bookId: book.id }, { bookTorrentClient: client });
-        expect(() => repo.retryJob(parent)).toThrow();
+        const other = queueBookSelection(repo, { bookId: book.id, mediaType: "ebook", parts: [offers[3]!] });
+        await turn(other.jobId);
+        expect(repo.operations.get(run(other.jobId))).toMatchObject({status:"waiting",stage:"observe-transfer"});
+        expect(() => repo.retryJob(parent)).toThrow(/already owns/);
+        expect(repo.getJobStatus(parent)).toBe("failed");
         expect(repo.catalog.withdrawRequest(book.id, reader.id)).toBe(true);
         reopen();
         repo.catalog.recordRequest(book.id, reader.id);
-        service.admitBookFormats(repo, book.id, ["ebook"]);
+        expect(service.admitBookFormats(repo, book.id, ["ebook"]).jobId).toBe(other.jobId);
         await turn(parent);
         reopen();
-        expect(repo.listJobsByType("download").map(job => job.id)).toEqual([other.jobId!]);
-        expect(repo.getJobStatus(other.jobId!)).toBe("queued");
+        expect(repo.listJobsByType("acquire").map(job => job.id).sort()).toEqual([parent, other.jobId].sort());
+        expect(repo.operations.get(run(other.jobId))).toMatchObject({status:"waiting",stage:"observe-transfer"});
         expect(repo.getJobStatus(parent)).toBe("cancelled");
         const settled = repo.bookReleases.byInfoHash(second)!;
         expect(settled).toMatchObject({status:"cancelled",error:null});

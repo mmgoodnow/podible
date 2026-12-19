@@ -2,7 +2,7 @@ import { mediaJobs } from "./media-adapters";
 import { processCoverGenerationJob } from "../library/cover-generation";
 import { processScreenIssueDiagnosisJob } from "../issues/diagnosis-job";
 import type { JobRow, JobType } from "../app-types";
-import { isMachineJob, type MachineJob } from "../job-types";
+import { isOperationJob, isMachineJob, type MachineJob } from "../job-types";
 
 import type { WorkerContext } from "./context";
 import { processFullLibraryRefreshJob, processReconcileJob } from "./maintenance";
@@ -47,6 +47,7 @@ export const handlers: Record<Exclude<JobType,MachineJob>, Handler> = {
 };
 
 export async function processJob(ctx: WorkerContext, job: JobRow): Promise<JobProcessResult> {
+  if (!isOperationJob(job.type)) throw Error("Retired operation");
   if (isMachineJob(job.type)) throw new Error("Durable jobs require an operation claim");
   const handler = Object.hasOwn(handlers, job.type) && handlers[job.type];
   if (!handler) throw new Error(`Unsupported job type: ${job.type}`);

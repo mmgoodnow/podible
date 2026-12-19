@@ -6,10 +6,12 @@ import path from "node:path";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { runSnatch } from "../../src/library/service";
-import { queueAudioEditionRequest, stageAudioEdition } from "../../src/library/audio-editions";
-import { PENDING_EDITION_SCORE } from "../../src/library/asset-selection";
-import { setJob } from "../fixtures/jobs";
+import * as service from "../../src/library/service";
+import { queueAudioEditionRequest } from "../../src/library/audio-editions";
+import { queueBookSelection } from "../../src/media/book-selection";
+import { infoHashFromTorrentBytes } from "../../src/media/torrent";
+import { model } from "../fixtures/model";
+import { manualSnatch } from "../fixtures/snatch";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
 import { randomUUID } from "node:crypto";
 import { defaultSettings } from "../../src/settings";
@@ -113,8 +115,10 @@ test("a confirmed book defect blocks advertised and derived aliases, resume and 
     const request = { bookId: f.book.id, provider: "alias", title: "Other", mediaType: "audio" as const, url: "https://fixture.invalid/alias" };
     f.repo.registrationCache.put({ ...request, key: torrentCacheKeyFor(request), infoHash: binding.info_hash, torrentBytes: metainfo() });
     for (const infoHash of [binding.info_hash.toUpperCase(), null]) {
-      await expect(runSnatch(f.repo, f.settings, { ...request, infoHash }, { bookTorrentClient: f.client }))
-        .rejects.toThrow("confirmed defective");
+      await expect(manualSnatch(f.repo, f.settings, { ...request, infoHash }, { bookTorrentClient: f.client }))
+        .rejects.toThrow(infoHash ? "no usable release" : "confirmed defective");
+      expect(f.client.adds).toEqual([binding.info_hash]);
+      expect(f.client.resumes).toEqual([]);
     }
     await expect(f.reserve()).rejects.toThrow("confirmed defective");
     const downloads = bookDownloadClient(f.repo, f.client);
@@ -123,45 +127,60 @@ test("a confirmed book defect blocks advertised and derived aliases, resume and 
   } finally { await f.close(); }
 });
 
-test.each(["complete", "ordinary stall", "explicit stall", "manual stall"])("application-owned book transfer: %s", async scenario => {
+async function acquire(f: Awaited<ReturnType<typeof fixture>>, mode: "manual" | "ordinary" | "explicit" = "manual") {
+  const torrentBytes = metainfo();
+  const infoHash = infoHashFromTorrentBytes(torrentBytes);
+  const part = { provider: "fixture", title: "A book An author English book.mp3", mediaType: "audio" as const,
+    url: "https://fixture.invalid/book", infoHash };
+  f.repo.registrationCache.put({ ...part, key: torrentCacheKeyFor(part), torrentBytes });
+  const search = spyOn(service, "runSearchBatch").mockResolvedValue({ results: [
+    { ...part, guid: null, sizeBytes: 10, seeders: 10, leechers: 0, raw: {} }
+  ], failures: [] });
+  try {
+    f.settings.agents.apiKey = "fixture";
+    f.repo.updateSettings(f.settings);
+    const review = model([{ primaryQuery: "A book An author", alternateQuery: null },
+      { selections: [{ parts: [0], audioEdition: "narrated" }], confidence: 1, reason: "Only edition" }]);
+    const jobId = mode === "manual"
+      ? queueBookSelection(f.repo, { bookId: f.book.id, mediaType: "audio", parts: [part] }).jobId
+      : mode === "explicit" ? queueAudioEditionRequest(f.repo, f.book.id, "narrated").jobId!
+      : service.admitBookFormats(f.repo, f.book.id, ["audio"]).jobId;
+    const step = () => operationDispatcher({ repo: new BooksRepo(f.db), getSettings: () => f.settings,
+      modelProvider: review.provider, bookTorrentClient: f.client, onLog() {}, downloadNetworkAvailable: async () => true })();
+    const id = f.repo.getJobExecution(jobId)!.run_id;
+    expect(await step()).toBe(true);
+    expect(f.repo.operations.get(id)).toMatchObject({ stage: "observe-transfer", status: "waiting" });
+    const release = f.repo.bookReleases.forBook(f.book.id)[0]!;
+    const record = f.client.records.get(infoHash)!;
+    const wake = (stalled = false) => {
+      if (stalled) {
+        const since = Date.now() - 11 * 60_000;
+        f.db.run(`UPDATE operations SET state_json=json_set(state_json,
+          '$.members[0].saved.progress.startedAt', ?, '$.members[0].saved.progress.progressedAt', ?) WHERE id=?`,
+          [since, since, id]);
+      }
+      expect(f.repo.operations.signalTransfers("torrent:" + infoHash)).toBe(1);
+    };
+    return { jobId, id, release, record, step, wake };
+  } finally { search.mockRestore(); }
+}
+
+test.each(["ordinary", "explicit", "manual"] as const)("application-owned book transfer survives a stall: %s", async mode => {
   const f = await fixture();
   try {
-    const { release, record } = await f.attach();
-    if (scenario === "manual stall") {
-      const { bookManualSelectionKey } = await import("../../src/library/quality-state");
-      f.repo.setJsonState(bookManualSelectionKey(f.book.id, release.media_type), { releaseTitle: release.title });
-    }
-    let edition: { audioEditionRequestId: number; manifestationId: number; sequenceInManifestation: number; infoHash: string } | undefined;
-    if (scenario === "explicit stall") {
-      const request = queueAudioEditionRequest(f.repo, f.book.id, "narrated").jobId!;
-      const candidate = f.repo.assets.addManifestation({ bookId: f.book.id, kind: "audio", preferredScore: PENDING_EDITION_SCORE });
-      stageAudioEdition(f.repo, request, candidate.id, 1);
-      edition = { audioEditionRequestId: request, manifestationId: candidate.id, sequenceInManifestation: 0, infoHash: release.info_hash };
-    }
-    const job = f.repo.createJob({ type: "download", releaseId: release.id, bookId: f.book.id,
-      payload: scenario === "complete" ? {} : {
-        telemetry: { stagnantSince: new Date(Date.now() - 11 * 60_000).toISOString() },
-        ...edition,
-      } });
-    if (edition) {
-      setJob(f.repo, edition.audioEditionRequestId, { status: "succeeded" });
-    }
-    const ctx = { getSettings: () => f.settings, bookTorrentClient: f.client, onLog() {},
-      downloadNetworkAvailable: async () => true };
-    const step = () => operationDispatcher({ ...ctx, repo: new BooksRepo(f.db) })();
+    const { jobId, id, release, record, step, wake } = await acquire(f, mode);
+    wake(true);
     expect(await step()).toBe(true);
-    if (scenario !== "complete") {
-      expect(f.repo.operations.get(f.repo.getJobExecution(job.id)!.run_id)?.status).toBe("waiting");
-      expect(f.repo.listJobsByType("acquire").filter(j => j.id !== edition?.audioEditionRequestId)).toHaveLength(0);
-      expect(f.client.controls).toHaveLength(0);
-      if (edition) return;
-    }
+    expect(f.repo.operations.get(id)?.status).toBe("waiting");
+    expect(f.repo.listJobsByType("acquire").map(j => j.id)).toEqual([jobId]);
+    expect(f.client.controls).toHaveLength(0);
     expect(f.repo.listJobsByType("import")).toHaveLength(0);
+    if (mode === "explicit") return;
     await fs.writeFile(record.files[0]!.path, "0123456789");
     Object.assign(record.snapshot, { complete: true, state: "seeding", bytesDone: 10 });
-    expect(f.repo.operations.signalTransfers("torrent:" + release.info_hash)).toBe(1);
+    wake();
     expect(await step()).toBe(true);
-    expect(f.repo.getJobStatus(job.id)).toBe("succeeded");
+    expect(f.repo.getJobStatus(jobId)).toBe("succeeded");
     expect(f.repo.listJobsByType("import")).toHaveLength(0);
     expect(f.repo.bookReleases.get(release.id)?.status).toBe("imported");
     expect(f.repo.assets.listAssetsByBook(f.book.id)).toHaveLength(1);
@@ -169,30 +188,22 @@ test.each(["complete", "ordinary stall", "explicit stall", "manual stall"])("app
   } finally { await f.close(); }
 });
 
-test.each(["removed", "client", "root token", "root path", "unchanged", "legacy receipt"])(
+test.each(["removed", "client", "root token", "root path", "unchanged"])(
   "book inspection replay checks the original download binding: %s", async change => {
     const f = await fixture();
     const legacy = spyOn(RtorrentClient.prototype, "getImportSource").mockRejectedValue(new Error("Unexpected legacy lookup"));
     try {
-      const { release, record } = await f.attach();
-      const job = f.repo.createJob({ type: "download", releaseId: release.id, bookId: f.book.id, payload: {}, maxAttempts: 3 });
-      const id = f.repo.getJobExecution(job.id)!.run_id;
-      const step = () => operationDispatcher({ repo: new BooksRepo(f.db), getSettings: () => f.settings,
-        bookTorrentClient: f.client, onLog() {} })();
+      const { jobId, id, record, step, wake } = await acquire(f);
+      wake();
       await fs.writeFile(record.files[0]!.path, "0123456789");
       Object.assign(record.snapshot, { complete: true, state: "seeding", bytesDone: 10 });
       spyOn(f.client, "files").mockRejectedValueOnce(new Error("Interrupted inspection"));
       await expect(step()).rejects.toThrow("Interrupted inspection");
       expect(f.repo.operations.get(id)).toMatchObject({ stage: "inspect", status: "ready" });
       f.db.run("UPDATE operations SET due_ms=0 WHERE id=?", [id]);
-      if (change === "legacy receipt") {
-        f.db.run("UPDATE operations SET state_json=? WHERE id=?", [
-          JSON.stringify({ v: 1, release: release.id, hash: release.info_hash }), id,
-        ]);
-      }
-      if (change === "unchanged" || change === "legacy receipt") {
+      if (change === "unchanged") {
         expect(await step()).toBe(true);
-        expect(f.repo.getJobStatus(job.id)).toBe("succeeded");
+        expect(f.repo.getJobStatus(jobId)).toBe("succeeded");
         return;
       }
       if (change === "removed") f.db.exec("DELETE FROM lifecycle_transfer_custody WHERE work_id GLOB 'book:*'");
@@ -200,11 +211,11 @@ test.each(["removed", "client", "root token", "root path", "unchanged", "legacy 
       if (change === "root token") f.db.run("UPDATE lifecycle_transfers SET root_token=? WHERE registration_id IS NOT NULL", [randomUUID()]);
       if (change === "root path") f.db.exec("UPDATE lifecycle_transfers SET root_path=root_path || '/other' WHERE registration_id IS NOT NULL");
       const inspect = spyOn(f.client, "inspect");
-      await expect(step()).rejects.toThrow("Book inspection binding changed");
+      await expect(step()).rejects.toThrow(/Book transfer changed|binding/i);
       expect(inspect).not.toHaveBeenCalled();
       expect(legacy).not.toHaveBeenCalled();
       expect(f.repo.assets.listAssetsByBook(f.book.id)).toEqual([]);
-      expect(f.repo.listJobsByType("acquire")).toEqual([]);
+      expect(f.repo.listJobsByType("acquire").map(j => j.id)).toEqual([jobId]);
       expect(f.repo.operations.get(id)).toMatchObject({ stage: "inspect", status: "ready" });
     } finally { legacy.mockRestore(); await f.close(); }
   });
@@ -212,12 +223,11 @@ test.each(["removed", "client", "root token", "root path", "unchanged", "legacy 
 test("interrupted completion resumes the same verified import without polling the client again", async () => {
   const f = await fixture();
   try {
-    const { release, record } = await f.attach();
-    f.repo.createJob({ type: "download", releaseId: release.id, bookId: f.book.id, payload: {} });
-    const step = operationDispatcher({ repo: f.repo, getSettings: () => f.settings, bookTorrentClient: f.client, onLog() {} });
+    const { release, record, step, wake, jobId } = await acquire(f);
+    wake();
     await fs.writeFile(record.files[0]!.path, "0123456789");
     Object.assign(record.snapshot, { complete: true, state: "seeding", bytesDone: 10 });
-    f.db.exec(`CREATE TRIGGER interrupt BEFORE UPDATE ON operations WHEN NEW.kind='download' AND NEW.status='done'
+    f.db.exec(`CREATE TRIGGER interrupt BEFORE UPDATE ON operations WHEN NEW.kind='acquire' AND NEW.status='done'
       BEGIN SELECT RAISE(ABORT,'interrupted completion'); END`);
     const inspect = spyOn(f.client, "inspect");
     await expect(step()).rejects.toThrow("interrupted completion");
@@ -228,8 +238,9 @@ test("interrupted completion resumes the same verified import without polling th
     f.db.exec("DELETE FROM lifecycle_transfer_custody WHERE work_id GLOB 'book:*'");
     f.client.records.clear();
     f.db.exec("DROP TRIGGER interrupt");
-    f.db.exec("UPDATE operations SET due_ms=0 WHERE kind='download'");
-    await step();
+    f.db.exec("UPDATE operations SET due_ms=0 WHERE kind='acquire'");
+    expect(await step()).toBe(true);
+    expect(f.repo.getJobStatus(jobId)).toBe("succeeded");
     expect(inspect).not.toHaveBeenCalled();
     expect(f.repo.assets.listAssetsByBook(release.book_id).map(row => row.id)).toEqual([asset.id]);
     expect(f.repo.listJobsByType("import")).toHaveLength(0);
@@ -683,19 +694,14 @@ test("a missing binding never redirects the worker to another torrent client", a
 test("managed progress reaches both download and library views", async () => {
   const f = await fixture();
   try {
-    const { release, record } = await f.attach();
+    const { jobId, record } = await acquire(f);
     Object.assign(record.snapshot, {
       state: "downloading",
       bytesDone: 4,
       downloadBytesPerSecond: 2,
     });
-    const job = f.repo.createJob({
-      type: "download",
-      releaseId: release.id,
-      bookId: f.book.id,
-    });
     const client = bookDownloadClient(f.repo, f.client);
-    const download = await enrichDownload(f.repo.getDownload(job.id)!, client);
+    const download = await enrichDownload(f.repo.getDownload(jobId)!, client);
     expect(download.downloadProgress).toMatchObject({
       bytesDone: 4,
       sizeBytes: 10,
@@ -715,29 +721,28 @@ test("managed progress reaches both download and library views", async () => {
 
 test("managed books subscribe before inspecting and confirm completion before one import", async () => {
   const f = await fixture();
-  const file = path.join(f.root, "execution.sqlite"), events = path.join(f.root, "events");
-  const { release, record } = await f.attach();
+  const events = path.join(f.root, "events");
+  const { jobId, release, record } = await acquire(f);
   record.snapshot.message = "Tracker temporarily unavailable";
   const runtime = await testWorker({
     repo: f.repo, getSettings: () => f.settings, bookTorrentClient: f.client, onLog() {},
   }, { torrentCompletionDirectory: events });
   try {
-    const job = f.repo.createJob({ type: "download", bookId: f.book.id, releaseId: release.id });
     const inspect = f.client.inspect.bind(f.client);
     let subscribed = false;
     f.client.inspect = async ref => {
       if (!record.snapshot.complete) {
-        const current = f.repo.operations.get(f.repo.getJobExecution(job.id)!.run_id);
+        const current = f.repo.operations.get(f.repo.getJobExecution(jobId)!.run_id);
         subscribed = current?.stage === "observe-transfer" && !!current.state_json?.includes(ref.nativeId);
       }
       return inspect(ref);
     };
     await runtime.reconcile();
-    const runId = f.repo.getJobExecution(job.id)!.run_id;
+    const runId = f.repo.getJobExecution(jobId)!.run_id;
     const until = async (ready: () => boolean) => {
       const deadline = Date.now() + 4000;
       while (!ready()) {
-        if (Date.now() > deadline) throw new Error("Book completion timed out");
+        if (Date.now() > deadline) throw new Error("Book completion timed out: " + JSON.stringify(f.repo.operations.get(runId)));
         await Bun.sleep(10);
       }
     };
@@ -745,53 +750,44 @@ test("managed books subscribe before inspecting and confirm completion before on
       const run = f.repo.operations.get(runId);
       return run?.status === "waiting" && run.wake_seq >= slot;
     };
-    await until(() => waiting(0));
+    await until(() => waiting(1));
     expect(subscribed).toBe(true);
     await fs.writeFile(path.join(events, release.info_hash + ".early.done"), "");
-    await until(() => waiting(1));
-    expect(f.repo.listJobsByType("acquire")).toHaveLength(0);
+    await until(() => waiting(2));
+    expect(f.repo.listJobsByType("acquire").map(j => j.id)).toEqual([jobId]);
     expect(f.repo.listJobsByType("import")).toHaveLength(0);
     await fs.writeFile(record.files[0]!.path, "0123456789");
     Object.assign(record.snapshot, { complete: true, state: "seeding", bytesDone: 10 });
     await fs.writeFile(path.join(events, release.info_hash + ".final.done"), "");
-    await until(() => f.repo.getJobStatus(job.id) === "succeeded");
+    await until(() => f.repo.getJobStatus(jobId) === "succeeded");
     expect(f.repo.listJobsByType("import")).toHaveLength(0);
     expect(f.repo.bookReleases.get(release.id)?.status).toBe("imported");
-    expect(waiting(1)).toBe(false);
+    expect(waiting(2)).toBe(false);
   } finally { await runtime.stop(); await f.close(); }
 }, 15_000);
 
 test("book recovery rechecks client state rather than trusting a saved stall", async () => {
   const f = await fixture();
   try {
-    const {release,record} = await f.attach();
-    const job = f.repo.createJob({type:"download",releaseId:release.id,bookId:f.book.id,
-      payload:{telemetry:{stagnantSince:new Date(Date.now()-11*60_000).toISOString(),lastBytesDone:0}}});
+    const { jobId, record, step, wake } = await acquire(f);
+    wake(true);
     const inspect = spyOn(f.client,"inspect");
     Object.assign(record.snapshot,{bytesDone:5,complete:false,state:"downloading"});
-    const tick = operationDispatcher({ repo: f.repo, bookTorrentClient: f.client, getSettings: () => f.settings,
-      downloadNetworkAvailable: async () => true, onLog() {} });
-    expect(await tick()).toBe(true);
-    expect(f.repo.operations.get(f.repo.getJobExecution(job.id)!.run_id)).toMatchObject({ status: "waiting", failures: 0 });
+    expect(await step()).toBe(true);
+    expect(f.repo.operations.get(f.repo.getJobExecution(jobId)!.run_id)).toMatchObject({ status: "waiting", failures: 0 });
     expect(inspect).toHaveBeenCalled();
-    expect(f.repo.listJobsByType("acquire")).toHaveLength(0);
+    expect(f.repo.listJobsByType("acquire").map(j => j.id)).toEqual([jobId]);
     expect(f.client.controls).toHaveLength(0);
   } finally { await f.close(); }
 });
 
-for (const demand of ["library", "withdrawn", "shared", "renewed"] as const)
+for (const demand of ["library", "withdrawn", "shared", "renewed", "tracker warning"] as const)
 test(`stalled private downloads without alternatives stay active and never stop or delete the original: ${demand}`, async () => {
   const f = await fixture();
   try {
-    const { release, record } = await f.attach();
-    await f.client.resume({ clientId: f.client.id, nativeId: release.info_hash! });
-    const job = f.repo.createJob({
-      type: "download",
-      releaseId: release.id,
-      bookId: f.book.id,
-      payload: { telemetry: { stagnantSince: new Date(Date.now() - 11 * 60_000).toISOString() } },
-    });
-    if (demand !== "library") {
+    const { jobId, record, release, step, wake } = await acquire(f);
+    if (demand === "tracker warning") record.snapshot.message = "tracker status: torrent no longer registered";
+    else if (demand !== "library") {
       const reader = f.repo.identity.upsertUser({provider:"local",providerUserId:"1",username:"Reader"});
       f.repo.catalog.recordRequest(f.book.id,reader.id);
       if (demand === "shared") {
@@ -801,10 +797,11 @@ test(`stalled private downloads without alternatives stay active and never stop 
       expect(f.repo.catalog.withdrawRequest(f.book.id,reader.id)).toBe(true);
       if (demand === "renewed") f.repo.catalog.recordRequest(f.book.id,reader.id);
     }
-    await operationDispatcher({repo:f.repo,getSettings:()=>f.settings,bookTorrentClient:f.client,
-      downloadNetworkAvailable:async()=>true})();
-    expect(f.repo.operations.get(f.repo.getJobExecution(job.id)!.run_id)?.status).toBe("waiting");
-    expect(f.repo.listJobsByType("acquire")).toHaveLength(0);
+    wake(true);
+    expect(await step()).toBe(true);
+    expect(f.repo.bookReleases.get(release.id)?.status).toBe("downloading");
+    expect(f.repo.operations.get(f.repo.getJobExecution(jobId)!.run_id)?.status).toBe("waiting");
+    expect(f.repo.listJobsByType("acquire").map(j => j.id)).toEqual([jobId]);
     expect(f.client.controls).toHaveLength(0);
     expect(record.snapshot.state).toBe("downloading");
   } finally {

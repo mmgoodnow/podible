@@ -1,6 +1,5 @@
 import { itemKey, type LibraryItemRef } from "./item";
 import { reviewSequence, searchWindow, type CandidateHistory, type RankingCursor, type Discovery } from "./choices";
-import type { recoveryReservation } from "./parts";
 
 // These are in-memory transitions, not new journal entries. An exception (including
 // a suspended workflow) must escape, never become a reason to try another release.
@@ -31,31 +30,13 @@ type Selection<T> = Promise<T | "retry" | "done">;
 export type Evidence<F extends (...args: never[]) => unknown> = Exclude<Awaited<ReturnType<F>>, string | RejectedRelease>;
 
 export type RecoveryAction = "next" | "stop";
-type Reservation = ReturnType<typeof recoveryReservation>;
-type RecoveryRoute = {
-  coordinator?(rejection:RejectedRelease): Reservation | undefined;
-  continuation?: never;
-} | {
-  // A part can report failure but cannot advance the selection itself.
-  coordinator?: never;
-  continuation: {
-    writer:number;
-    owner(): {
-      reservation:Reservation;
-      ranking?:string;
-      bind(previous:number,next:number):void;
-    } | undefined;
-    enqueue(rejection:RejectedRelease,ranking?:string):number;
-    finish(action:RecoveryAction,ranking?:string):void;
-  };
-};
-
 export type RejectionPolicy = {
   transaction(decide: () => "done" | "retry"): "done" | "retry";
   substitution: "fixed" | "allowed";
   clearAbsentRegistration?(): void;
   record(rejection: RejectedRelease, action: RecoveryAction): RecoveryAction;
-} & RecoveryRoute;
+  finish?(failure:RejectedRelease,action:RecoveryAction):void;
+};
 
 type Scope = {
   items: readonly (LibraryItemRef | string)[];
@@ -70,25 +51,15 @@ export async function recover(scope: Scope, rejection: RejectedRelease): Promise
   // it already released. Never read permission outside the decision write.
   return policy.transaction(() => {
     scope.assertActive();
-    const permission = policy.substitution === "allowed" ? "next" : "stop";
-    const continuation = policy.continuation;
-    const group = continuation?.owner();
-    const reservation = group?.reservation ?? policy.coordinator?.(rejection);
-    const action = reservation?.claim(continuation ? "child" : "parent",permission) ?? permission;
+    const action = policy.substitution === "allowed" ? "next" : "stop";
     const committed = policy.record(rejection,action);
     if (committed === "next" && action !== "next") throw new Error("Unauthorized acquisition replacement");
     // Once the client proves absence, consume the pending add with the
     // rejection. A restart must not treat it as another instruction to add.
     if (rejection instanceof ReconciledRejection && rejection.reconciliation === "absent")
       policy.clearAbsentRegistration?.();
-    if (!continuation) return committed === "next" ? "retry" : "done";
-    if (committed !== action) throw new Error("Inconsistent part recovery");
-    if (action === "next") {
-      const next = continuation.enqueue(rejection,group?.ranking);
-      if (!Number.isSafeInteger(next) || next <= continuation.writer) throw new Error("Invalid recovery successor");
-      group?.bind(continuation.writer,next);
-    }
-    continuation.finish(action,group?.ranking);
+    if (!policy.finish) return committed === "next" ? "retry" : "done";
+    policy.finish(rejection,committed);
     return "done";
   });
 }

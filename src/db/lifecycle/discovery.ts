@@ -1,6 +1,5 @@
 import { AttemptStore } from "@podible/lifecycle/store";
 import { reservationAction } from "@podible/engine/demand";
-import { ownsPart } from "@podible/engine/parts";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { bookFormats, bookJobs, type BookFormat } from "../../media/formats";
@@ -15,6 +14,7 @@ const attachment = bookTransferIntent.pick({audioEditionRequestId:true,repairRev
 const request = bookSearchOptions.extend({
   ...attachment.shape,
   media: z.array(z.enum(bookFormats)).optional(),
+  fixedSelection: z.string().min(1).optional(),
   audioEdition: z.unknown().optional(),
   feedCandidateIds: z.unknown().optional(),
 });
@@ -28,7 +28,9 @@ function scope(payload: string|null) {
   const input = request.parse(JSON.parse(payload ?? "{}"));
   return {
     media: input.media?.length ? [...new Set(input.media)] : bookFormats,
-    specific: directedSearch(input) || specificAttachment(input) || input.audioEdition !== undefined ||
+    // A manually selected copy fulfills the ordinary format. A limited
+    // search, repair or requested performance cannot promise that.
+    specific: (!input.fixedSelection && directedSearch(input)) || specificAttachment(input) || input.audioEdition !== undefined ||
       input.feedCandidateIds !== undefined,
     independent: input.oneShot === true || specificAttachment(input) || input.audioEdition !== undefined,
   };
@@ -102,7 +104,7 @@ function pendingAdd(row:Owner) {
   return state.v === 1 && state.book === row.book_id;
 }
 
-// Wake the exact discovery or legacy observer, never other jobs on the hash.
+// Wake the exact discovery, never other jobs on the hash.
 export function bookWithdrawalOwners(db: Database, bookId: number, attempt: string) {
   const failed = db.query<Owner,[number,string]>(`${registrationOwners}
     AND j.book_id=? AND a.id=? AND o.status='failed'`).all(bookId,attempt);
@@ -115,11 +117,9 @@ export function bookWithdrawalOwners(db: Database, bookId: number, attempt: stri
 export function bookTransferObservers(db: Database, bookId: number, attempt?: string) {
   return db.query<{id:number},[number,string|null]>(`
     SELECT j.id FROM jobs j JOIN job_executions e ON e.job_id=j.id JOIN operations o ON o.id=e.run_id
-    LEFT JOIN book_offers b ON b.id=j.release_id AND b.book_id=j.book_id
     JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id AND a.status='open' AND a.authority='request'
     WHERE j.book_id=?1 AND (?2 IS NULL OR j.acquisition_id=?2) AND o.status IN ('waiting','running')
-      AND ((j.type='download' AND j.acquisition_id='book:' || b.id AND o.stage='observe-transfer')
-        OR (j.type='acquire' AND j.acquisition_id='discovery:' || j.id AND o.stage IN ('observe-transfer','inspect')))
+      AND j.type='acquire' AND j.acquisition_id='discovery:' || j.id AND o.stage IN ('observe-transfer','inspect')
       AND ${validExecutionLink(false)}`).all(bookId,attempt ?? null).map(row => row.id);
 }
 
@@ -197,78 +197,8 @@ export function syncDiscovery(db: Database, runId: string, kind: string,
     new AttemptStore(db).finish(link.id,at,status === "cancelled" ? "cancelled" : "finished");
 }
 
-type ChoiceJob = Pick<JobRow,"id"|"type"|"book_id"|"release_id"|"payload_json">;
-
-// The worker's serialized instructions are not authority to change a
-// durable writer's destination, or to reclaim a slot after replacement.
-export function bookChoice(db:Database, choices:AcquisitionParts, job:ChoiceJob) {
-  if (job.type !== bookJobs.download) return null;
-  const current = choices.delegateFor("book:"+job.release_id);
-  if (current && current.writer !== job.id) throw new Error("Ordered part has been replaced");
-  const intent = choices.requireDestination(job);
-  const group = choices.delegated(job.id) ?? (intent.manifestationId ? choices.get("book:"+intent.manifestationId) : null);
-  if (!group) return null;
-  const position = intent.sequenceInManifestation ?? -1;
-  const slot = group.slots[position];
-  if (!slot || !ownsPart(group,"delegate",position,{writer:job.id,release:"book:"+job.release_id}) ||
-      group.version !== "book:"+intent.manifestationId || !intent.infoHash ||
-      !db.query(`SELECT 1 FROM book_offers b JOIN lifecycle_transfers t ON t.native_id=b.info_hash
-        JOIN manifestation_keys m ON m.book_id=b.book_id AND m.kind=b.media_type
-        WHERE b.id=? AND b.book_id=? AND b.info_hash=? AND t.id=? AND m.version_id=?`)
-        .get(job.release_id,job.book_id,intent.infoHash,slot.transfer,group.version))
-    throw new Error("Ordered part no longer owns this destination");
-  return group;
-}
-
-// A handoff records ancestry. The current coordinator may have inherited
-// a live writer from a cancelled search of the same ordered edition.
-function ownPart(db:Database, choices:AcquisitionParts, parent:JobRow,
-  attempt:{id:string;state_json:string|null}, row:ReturnType<typeof reservedJobs>[number]) {
-  if (parent.type !== bookJobs.acquire || parent.status !== "failed" ||
-      attempt.id !== "discovery:"+parent.id || !attempt.state_json || row.kind !== bookJobs.download) return false;
-  const child = db.query<ChoiceJob,[number,number|null]>(`
-    SELECT j.id,j.type,j.book_id,j.release_id,j.payload_json FROM jobs j
-    WHERE j.id=? AND j.book_id=? AND j.acquisition_id='book:'||j.release_id`).get(row.jobId,parent.book_id);
-  if (!child) return false;
-  const group = bookChoice(db,choices,child);
-  if (!group || group.id !== group.version) return false;
-  return !!db.query(`SELECT 1 FROM book_offers b
-    JOIN lifecycle_version_items v ON v.item_id=b.media_type||':'||b.book_id
-    JOIN lifecycle_choice_recovery r ON r.choice_id=v.version_id
-    WHERE b.id=? AND v.version_id=? AND v.item_id=?
-      AND r.coordinator_job_id=? AND r.ranking_id=json_extract(?, '$.'||b.media_type||'.approved.remainingChoices')`)
-    .get(child.release_id,group.version,row.item,parent.id,attempt.state_json);
-}
-
-// A request-backed search checks reserved membership before starting a format.
-// Never surrender a saved selection or an unresolved registration to a different writer.
-function canYieldFormat(db:Database, store:AttemptStore, choices:AcquisitionParts, parent:JobRow,
-  attempt:{id:string;state_json:string|null}, items:readonly string[], row:ReturnType<typeof reservedJobs>[number]) {
-  if (parent.type !== bookJobs.acquire || parent.status !== "failed" || attempt.id !== "discovery:"+parent.id ||
-      !attempt.state_json || row.kind !== bookJobs.download || store.authority(attempt.id) !== "request") return false;
-  const state = z.record(z.string(),z.unknown()).parse(JSON.parse(attempt.state_json));
-  const format = bookFormats.find(media => media+":"+parent.book_id === row.item);
-  if (!format || state.v !== 1 || state.book !== parent.book_id || state[format] !== undefined ||
-      !bookFormats.some(media => {
-        const plan = state[media];
-        return items.includes(media+":"+parent.book_id) && typeof plan === "object" && plan !== null && "adding" in plan;
-      })) return false;
-  const writer = db.query<ChoiceJob & {hash:string},[number,string,number|null,string]>(`
-    SELECT j.id,j.type,j.book_id,j.release_id,j.payload_json,b.info_hash AS hash
-    FROM jobs j JOIN book_offers b ON b.id=j.release_id AND b.book_id=j.book_id
-    JOIN lifecycle_source_pairs x ON x.acquisition_id=j.acquisition_id AND x.release_id='book:'||b.id
-    JOIN lifecycle_transfers t ON t.id=x.transfer_id AND t.native_id=b.info_hash
-    WHERE j.id=? AND j.acquisition_id=? AND j.acquisition_id=x.release_id AND j.book_id=? AND b.media_type=?`)
-    .get(row.jobId,row.attempt,parent.book_id,format);
-  if (!writer || choices.requireDestination(writer).infoHash !== writer.hash ||
-      store.authority(row.attempt) === "unknown") return false;
-  bookChoice(db,choices,writer);
-  return true;
-}
-
 export function retryReservation(db: Database, job: JobRow, choices:AcquisitionParts, at: string) {
   const jobId = job.id;
-  const siblings = bookChoice(db,choices,job)?.slots;
   const attempt = db.query<{id:string;reason:string;phase:string|null;status:string;state_json:string|null;stage:string},[number]>(`
     SELECT a.id,a.reason,a.phase,a.status,o.state_json,o.stage FROM jobs j
     JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
@@ -290,21 +220,13 @@ export function retryReservation(db: Database, job: JobRow, choices:AcquisitionP
   const competing = reservedJobs(db,itemIds).filter(row => row.live && row.jobId !== jobId);
   if (!search) {
     // Sharing an item does not imply that two releases belong together.
-    if (competing.some(row => row.attempt === attempt.id || (!specificTransfer(db,jobId) && !specificJob(db,row) &&
-        !siblings?.some(slot => slot.writer === row.jobId))))
+    if (competing.some(row => row.attempt === attempt.id || (!specificTransfer(db,jobId) && !specificJob(db,row))))
       throw new Error("Another job already owns this item");
     if (attempt.phase === "failed" && attempt.status === "finished") store.reopen(attempt.id,at);
     return;
   }
-  if (attempt.reason === "discovery") {
-    const released = new Set<string>();
-    for (const row of competing) {
-      if (specificJob(db,row) || ownPart(db,choices,job,attempt,row)) continue;
-      if (!canYieldFormat(db,store,choices,job,attempt,itemIds,row)) throw new Error("Another job already owns this item");
-      released.add(row.item);
-    }
-    if (released.size) store.handoff(attempt.id,[...released]);
-  }
+  if (attempt.reason === "discovery" && competing.some(row => !specificJob(db,row)))
+    throw new Error("Another job already owns this item");
   if (attempt.status !== "open") store.reopen(attempt.id,at);
   if (attempt.stage === "inspect") {
     const rows = bookDownloads(db,jobId);
@@ -336,7 +258,7 @@ export function bookWriters(db: Database, bookId:number, formats:readonly BookFo
   const jobs = reservedJobs(db,[...keys.keys()]);
   return jobs.flatMap(row => {
     const {kind} = row;
-    if (kind !== bookJobs.acquire && kind !== bookJobs.download && kind !== bookJobs.import) return [];
+    if (kind !== bookJobs.acquire && kind !== bookJobs.import) return [];
     if (kind === bookJobs.acquire && row.status === "failed") {
       row.state_json = bookSelection(row.stage,row.state_json);
       if (outstandingSource(db,row.jobId,bookId,row.state_json)) row.effect = 1;

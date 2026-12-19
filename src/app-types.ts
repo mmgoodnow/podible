@@ -195,7 +195,7 @@ export type AssetFileRow = {
 
 export type JobRow = {
   id: number;
-  type: JobType;
+  type: JobType | "download";
   status: JobStatus;
   book_id: number | null;
   book_title?: string | null;

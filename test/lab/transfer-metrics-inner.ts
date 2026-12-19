@@ -11,7 +11,7 @@ import { managedRoots } from "../../src/media/formats";
 import { managedTransmission, managedTvTransmission, managedBookTransmission, prepareTransmission } from "../../src/media/managed-transmission";
 import { TransmissionRpc } from "../../src/media/transmission-client";
 import { collectTransferMetrics } from "../../src/media/transfer-metrics-collect";
-import { runSnatch } from "../../src/library/service";
+import { manualSnatch } from "../fixtures/snatch";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 
 const root = await fs.realpath(await fs.mkdtemp("/tmp/transfer-metrics-lab-"));
@@ -58,7 +58,7 @@ try {
   await movie.resume(movieRef); await tv.resume(tvRef);
   metainfo("fixture.pdf", 30);
   const bookRow = repo.catalog.createBook({ title: "Telemetry fixture", author: "Synthetic" });
-  const snatch = await runSnatch(repo, settings, { bookId: bookRow.id, provider: "Local fixture", title: "Telemetry fixture PDF", mediaType: "ebook",
+  const snatch = await manualSnatch(repo, settings, { bookId: bookRow.id, provider: "Local fixture", title: "Telemetry fixture PDF", mediaType: "ebook",
     url: `http://127.0.0.1:${webseed.port}/torrents/fixture.pdf`, sizeBytes: 65536 }, { bookTorrentClient: book });
   const bookRef = { clientId: movieRef.clientId, nativeId: snatch.release.info_hash };
   const dispatch = operationDispatcher({repo, getSettings: () => settings, bookTorrentClient: book});

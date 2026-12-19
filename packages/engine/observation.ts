@@ -295,13 +295,3 @@ export async function scheduleObservation<T extends Observed>(
   }
   return {kind:"wait" as const,rows,saved,remaining,delay:parkDelay(remaining,awaitingSeal)};
 }
-
-// An unleased peer can advance on settled evidence or record ordinary
-// progress. Recovery, including reconnects, requires its own fresh read.
-export async function peerObservation<T extends Observed>(seen:T|null, saved:SavedProgress|undefined,
-  assertActive:()=>void, initialProgress?:ObservationPolicy<T>["initialProgress"]) {
-  if (!seen || (!downloadComplete(seen) && (seen.state !== "downloading" || seen.complete ||
-      seen.errorKind === "storage" || saved?.offline || saved?.storageBlocked))) return;
-  const next = await scheduleObservation([seen],[saved],{initialProgress,assertActive});
-  if (next.kind === "wait" || next.kind === "complete") return next;
-}

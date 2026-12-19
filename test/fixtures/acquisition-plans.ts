@@ -60,17 +60,3 @@ async function runWriter(ctx:WorkerContext, job:JobRow, kind:"acquire"|"import",
   await run(claim);
   if (!last.mock.calls.some(([owner]) => owner.id === id)) throw new Error("Worker did not reach completion");
 }
-export async function processDownloadJob(ctx:WorkerContext, job:JobRow) {
-  const ops = ctx.repo.operations;
-  const id = ctx.repo.getJobExecution(job.id)!.run_id;
-  for (let turn = 0; turn < 10; turn++) {
-    const claim = ops.claim("download",{id,concurrency:1,leaseMs:30_000});
-    if (!claim) throw new Error("Expected a runnable download");
-    await mediaOperations(ctx).download(claim);
-    const result = ops.get(id)!;
-    if (result.status === "done") return result.status;
-    if (result.status !== "waiting" || result.stage !== "observe-transfer" || !ops.wake(id))
-      throw new Error("Unexpected download transition: " + result.stage);
-  }
-  throw new Error("Fixture download never completed");
-}

@@ -1,4 +1,10 @@
 import { publishFixtureMovie } from "../fixtures/movie-publication";
+import { manualSnatch } from "../fixtures/snatch";
+import { MockBookTorrentClient } from "../mocks/book-torrents";
+import { bookTorrentMetainfo, silentMp3 } from "../mocks/book-torrent";
+import { getOrFetchCachedTorrentBytes } from "../../src/media/torrent-cache";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
+import type { AdminWebOps } from "../../src/rpc/admin-web-router";
 import { setJob, seedJob } from "../fixtures/jobs";
 import { movieRequestView } from "../../src/movies/service";
 import { describe, expect, test } from "bun:test";
@@ -74,6 +80,15 @@ async function fixture() {
   };
 }
 type Fixture = Awaited<ReturnType<typeof fixture>>;
+async function activeAudio(f: Fixture, bookId: number) {
+  const client = new MockBookTorrentClient(path.join(f.settings.libraryRoot, ".podible", "downloads"));
+  const part = { provider: "Fixture", title: "Fixture audiobook", url: "https://provider.invalid/audio" };
+  const bytes = silentMp3();
+  await getOrFetchCachedTorrentBytes(f.repo, part, { fetchBytes: async () => bookTorrentMetainfo("audio.mp3", bytes) });
+  const { jobId, release } = await manualSnatch(f.repo, f.settings, { ...part, bookId, mediaType: "audio" },
+    { bookTorrentClient: client });
+  return { jobId, client, bytes, hash: release.info_hash };
+}
 function movieAcquisition(f: Fixture, n: number, status: JobLifecycle["status"] = "running") {
   const requested = f.repo.movies.request(f.user.id, { tmdbId: n, title: `Movie ${n}`, originalTitle: `Movie ${n}`, year: 2024,
     overview: "", originalLanguage: "en", imdbId: null, posterUrl: null }, defaultVideoQualityPolicy);
@@ -296,8 +311,7 @@ describe("operational facts from the execution authority", () => {
     await using f = await fixture();
     const book = f.repo.catalog.createBook({ title: "Book in flight", author: "Writer" });
     const wake = new Date(NOW + 60_000).toISOString();
-    f.job({ type: "acquire", bookId: book.id }, { status: "running" });
-    const download = f.job({ type: "download", bookId: book.id }, { next_run_at: wake });
+    const download = await activeAudio(f, book.id);
     const failed = f.job({ type: "import", bookId: book.id }, { status: "failed", error: `bad import ${secretUrl}`, attempt_count: 2 });
     const retry = f.job({ type: "metadata_hydration" }, { status: "queued", next_run_at: wake, error: `HTTP 503 ${secretUrl}`, attempt_count: 1 });
     const movie = movieAcquisition(f, 101);
@@ -310,7 +324,7 @@ describe("operational facts from the execution authority", () => {
     const result = await executeMethod(f.router.routes.ops, f.ctx, {});
     expect(result.activeAcquisitions.map((item) => item.title)).toContain("Book in flight");
     expect(result.activeAcquisitions.map((item) => item.media)).toContain("movie");
-    expect(result.downloads.find((item) => item.job.id === download.id)).toMatchObject({ telemetry: "unknown", bytesDone: null });
+    expect(result.downloads.find((item) => item.job.id === download.jobId)).toMatchObject({ telemetry: "unknown", bytesDone: null });
     expect(result.downloads.find((item) => item.media === "movie")).toBeUndefined();
     expect(result.diagnostics.warnings.join(" ")).toContain("recorded observations are not counted");
     expect(result.incidents.find((item) => item.jobId === failed.id)).toMatchObject({ recovery: "manual-retry", nextWakeAt: null });
@@ -328,13 +342,28 @@ describe("operational facts from the execution authority", () => {
   test("a completed transfer shows as importing, not a second download", async () => {
     await using f = await fixture();
     const book = f.repo.catalog.createBook({ title: "In progress", author: "Writer" });
-    const job = f.repo.createJob({ type: "download", bookId: book.id });
-    const run = f.repo.getJobExecution(job.id)!.run_id;
-    const claim = f.repo.operations.claim("download", { id: run, leaseMs: 10000, concurrency: 1 })!;
-    f.repo.operations.checkpoint(claim, {}, "inspect");
-    const result = await executeMethod(f.router.routes.ops, f.ctx, {});
-    expect(result.downloads.some(row => row.job.id === job.id)).toBe(false);
-    expect(result.activeAcquisitions.find(row => row.job.id === job.id)?.stage).toStartWith("Importing");
+    const { jobId, client, bytes, hash } = await activeAudio(f, book.id);
+    const record = client.records.get(hash)!;
+    const filename = record.files[0]!.path;
+    await fs.mkdir(path.dirname(filename), { recursive: true });
+    await fs.writeFile(filename, bytes);
+    Object.assign(record.snapshot, { complete: true, state: "seeding", bytesDone: bytes.length });
+    const run = f.repo.getJobExecution(jobId)!.run_id;
+    const views: AdminWebOps[] = [];
+    const files = client.files.bind(client);
+    client.files = async ref => {
+      if (f.repo.operations.get(run)?.stage === "inspect")
+        views.push(await executeMethod(f.router.routes.ops, { ...f.ctx, bookTorrentClient: client }, {}));
+      return files(ref);
+    };
+    const tick = operationDispatcher({ repo: f.repo, getSettings: () => f.settings, bookTorrentClient: client });
+    expect(f.repo.operations.signalTransfers()).toBe(1);
+    await tick();
+    expect(views.length).toBeGreaterThan(0);
+    for (const result of views) {
+      expect(result.downloads.some(row => row.job.id === jobId)).toBe(false);
+      expect(result.activeAcquisitions.find(row => row.job.id === jobId)?.stage).toStartWith("Importing");
+    }
   });
 
   test("a second request does not reset the shared movie download", async () => {

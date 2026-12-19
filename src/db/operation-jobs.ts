@@ -47,7 +47,7 @@ export function operationJobs(db: Database, ops: JobOperations, extra: readonly 
     .select("j.id")
     .where(eb => eb.or([
       // A completed job needs a valid identity, not an executable handler.
-      eb.and([eb("o.status","!=","done"),eb("o.kind","not in",JOB_TYPES)]),
+      eb.and([eb("o.status","not in",["done","cancelled"]),eb("o.kind","not in",JOB_TYPES)]),
       sql<boolean>`NOT ${sql.raw(validExecutionLink(!!archive))}`,
     ])).limit(1));
   // A format can supply independent work, but never take over a job or reserved lane.

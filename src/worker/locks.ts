@@ -1,4 +1,4 @@
-import { jobPolicy } from "../job-types";
+import { isOperationJob, jobPolicy } from "../job-types";
 import { IncompletePublication } from "@podible/lifecycle/store";
 import { itemCommand } from "../media/item-family";
 import { isItemJobKey } from "../db/lifecycle/item-jobs";
@@ -41,6 +41,7 @@ export { lockSetsConflict } from "@podible/operations/admission";
 type Resources = { keys: string[]; blocked?: () => boolean };
 
 export function jobResources(repo: BooksRepo, job: JobRow): Resources {
+  if (!isOperationJob(job.type)) throw Error("Retired operation");
   const { resource, exclusive } = jobPolicy[job.type];
   if (exclusive || resource === "exclusive" || resource === "stewardship") return { keys: [GLOBAL_LOCK_KEY] };
   if (resource === "metrics") return { keys: [metricsLane] };

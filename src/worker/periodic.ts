@@ -1,8 +1,9 @@
-import { jobPolicy } from "../job-types";
+import { isOperationJob, jobPolicy } from "../job-types";
 import type { JobRow } from "../app-types";
 import type { BooksRepo } from "../repo";
 
 export function periodicPrefix(job: Pick<JobRow, "type" | "payload_json" | "book_id" | "release_id"> & { dedupe_key?: string | null }): string | null {
+  if (!isOperationJob(job.type)) return null;
   const prefix = jobPolicy[job.type]?.periodic?.find(value => job.dedupe_key?.startsWith(value));
   return prefix && !job.book_id && !job.release_id &&
     (job.payload_json === null || job.payload_json === "{}") ? prefix : null;

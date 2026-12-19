@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { TorrentRecordsRepo } from "../../src/media/torrent-records";
 import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { runSnatch } from "../../src/library/service";
+import { dispatchSelection, manualSnatch } from "../fixtures/snatch";
 import { bookDownloadClient } from "../../src/media/book-torrents";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { bookViewEntries } from "../../src/library/book-storage";
@@ -241,26 +241,26 @@ try {
     path.join(libraryRoot, ".podible", "downloads"),
     directory,
   );
-  const snatch = await runSnatch(
+  const selection = {
+    bookId: book.id,
+    provider: "Loopback webseed",
+    title: "Transmission fixture PDF",
+    mediaType: "ebook",
+    url: "http://127.0.0.1:18080/torrent/book",
+    sizeBytes: bookBytes.length,
+  } as const;
+  const snatch = await manualSnatch(
     bookRepo,
     settings,
-    {
-      bookId: book.id,
-      provider: "Loopback webseed",
-      title: "Transmission fixture PDF",
-      mediaType: "ebook",
-      url: "http://127.0.0.1:18080/torrent/book",
-      sizeBytes: bookBytes.length,
-    },
+    selection,
     { bookTorrentClient: bookClient },
   );
   const downloadClient = bookDownloadClient(bookRepo, bookClient);
   const bookDeadline = Date.now() + 90_000;
-  // The registration stays paused until its committed job holds the lease.
   const dispatch = operationDispatcher({
     repo: bookRepo, getSettings: () => settings, bookTorrentClient: bookClient,
   });
-  while (bookRepo.getJob(snatch.jobId!)!.status !== "succeeded") {
+  while (bookRepo.getJob(snatch.jobId)!.status !== "succeeded") {
     if (Date.now() > bookDeadline)
       throw new Error("Book webseed transfer and import timed out");
     if (!await dispatch()) {
@@ -314,21 +314,24 @@ try {
     ).complete
   )
     throw new Error("Daemon restart lost the book's download binding");
-  const repeated = await runSnatch(
+  const repeated = await manualSnatch(
     bookRepo,
     settings,
-    {
-      bookId: book.id,
-      provider: "Loopback webseed",
-      title: "Transmission fixture PDF",
-      mediaType: "ebook",
-      url: "http://127.0.0.1:18080/torrent/book",
-      infoHash: snatch.release.info_hash,
-    },
+    selection,
     { bookTorrentClient: restartedBookClient },
   );
-  if (!repeated.idempotent || repeated.release.id !== snatch.release.id)
+  if (!repeated.idempotent || repeated.jobId !== snatch.jobId || repeated.release.id !== snatch.release.id ||
+      bookRepo.bookReleases.forBook(book.id).length !== 1)
     throw new Error("Book retry duplicated its release");
+  // A newly advertised hash changes the selection, but not the source.
+  const retry = await dispatchSelection(bookRepo, settings, {
+    bookId: book.id, mediaType: "ebook",
+    parts: [{ provider: selection.provider, title: selection.title, url: selection.url, infoHash: snatch.release.info_hash }],
+  }, { bookTorrentClient: restartedBookClient });
+  const releases = bookRepo.bookReleases.forBook(book.id);
+  if (retry.job.status !== "succeeded" || releases.length !== 1 || releases[0]?.id !== snatch.release.id ||
+      bookRepo.assets.listAssetsByBook(book.id).length !== 1)
+    throw new Error("Book retry with a known hash did not reuse the committed release");
   console.log(
     "Book Transmission acceptance: real webseed transfer, private client binding, download/import handoff, zero-copy hardlink, restart and idempotency passed",
   );

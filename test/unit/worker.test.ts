@@ -1,4 +1,4 @@
-import { mkdtempDisposable, mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -13,10 +13,11 @@ import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
-import { registerBookDownload } from "../../src/media/book-torrents";
+import { manualSnatch } from "../fixtures/snatch";
+import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { runWorker } from "../../src/worker";
 import { processAcquireJob } from "../fixtures/acquisition-plans";
-import { processDownloadJob } from "../fixtures/acquisition-plans";
 import { processImportJob } from "../fixtures/acquisition-plans";
 import { startMockRtorrent } from "../mocks/rtorrent";
 import { startMockTorznab } from "../mocks/torznab";
@@ -309,7 +310,7 @@ describe("worker acquire auto-acquire retries", () => {
         "Red Rising GraphicAudio Part 1 [MP3]",
         "Red Rising GraphicAudio Part 2 [MP3]"
       ]);
-      expect(repo.listJobsByType("download")).toHaveLength(0);
+      expect(repo.listExecutionJobs().map(job => job.id)).toEqual([acquireJob.id]);
       const downloadPayloads = releases.map(release=>repo.acquisitionParts.source(acquireJob,release.id)!)
         .sort((a,b)=>a.part-b.part);
       expect(downloadPayloads).toMatchObject([
@@ -338,52 +339,27 @@ describe("worker import recovery", () => {
     const client = new MockBookTorrentClient(path.join(root,".podible","downloads"));
     repo.updateSettings(defaultSettings({libraryRoot:root}));
     const book = repo.catalog.createBook({ title: "Red Rising", author: "Pierce Brown" });
-    await registerBookDownload(repo,repo.getSettings(),book.id,metainfo,{bookTorrentClient:client},binding=>binding,"audio");
-    const record = client.records.get(infoHash)!;
-    await writeFile(record.files[0]!.path,Buffer.alloc(10));
-    Object.assign(record.snapshot,{state:"seeding",complete:true,bytesDone:10});
     const manifestation = repo.assets.addManifestation({
       bookId: book.id,
       kind: "audio",
       label: "GraphicAudio dramatization"
     });
-    const release = repo.bookReleases.create({
-      bookId: book.id,
-      provider: "mock",
-      providerGuid: "guid-red-part-2",
-      title: "Red Rising GraphicAudio Part 2",
-      mediaType: "audio",
-      infoHash,
-      url: "https://example.com/red-rising-part-2.torrent",
-      status: "downloading"
-    });
-    repo.bookTorrents.attach(infoHash,release.id);
-    const downloadJob = repo.createJob({
-      type: "download",
-      bookId: book.id,
-      releaseId: release.id,
-      payload: {
-        infoHash,
-        preferAgentImport: true,
-        manifestationId: manifestation.id,
-        sequenceInManifestation: 1
-      }
-    });
-
+    const part = { provider: "mock", title: "Red Rising GraphicAudio Part 2", mediaType: "audio" as const,
+      infoHash, url: "https://example.com/red-rising-part-2.torrent" };
+    repo.registrationCache.put({ ...part, key: torrentCacheKeyFor(part), torrentBytes: metainfo });
+    const step = operationDispatcher({ repo, bookTorrentClient: client, getSettings: () => repo.getSettings(), onLog() {} });
     try {
-      const result = await processDownloadJob(
-        {
-          repo,
-          bookTorrentClient: client,
-          getSettings: () => repo.getSettings(),
-          onLog: () => {}
-        },
-        downloadJob
-      );
-
-      expect(result).toBe("done");
+      const { jobId, release } = await manualSnatch(repo, repo.getSettings(), {
+        ...part, bookId: book.id, manifestationId: manifestation.id, sequenceInManifestation: 1,
+      }, { bookTorrentClient: client });
+      const record = client.records.get(infoHash)!;
+      await writeFile(record.files[0]!.path, Buffer.alloc(10));
+      Object.assign(record.snapshot, { state: "seeding", complete: true, bytesDone: 10 });
+      expect(repo.operations.signalTransfers("torrent:" + infoHash)).toBe(1);
+      expect(await step()).toBe(true);
+      expect(repo.getJobStatus(jobId)).toBe("succeeded");
       expect(repo.listJobsByType("import")).toHaveLength(0);
-      expect(repo.assets.findAssetByImportKey(`import:${downloadJob.id}`)).toMatchObject({
+      expect(repo.assets.findAssetByProducer(jobId, 0)).toMatchObject({
         manifestation_id: manifestation.id, sequence_in_manifestation: 1, source_release_id: release.id,
       });
     } finally {
@@ -549,7 +525,7 @@ describe("worker import recovery", () => {
       const acquireJobs = repo
         .listJobsByType("acquire")
         .filter((job) => job.book_id === book.id && job.id !== importJob.id);
-      expect(acquireJobs.length).toBeGreaterThan(0);
+      expect(acquireJobs).toHaveLength(1);
       const recoveryAcquire = acquireJobs[acquireJobs.length - 1];
       const payload = JSON.parse(recoveryAcquire.payload_json ?? "{}");
       expect(payload.bookId).toBe(book.id);
@@ -561,7 +537,6 @@ describe("worker import recovery", () => {
       expect(payload.rejectedInfoHashes).toEqual([release.info_hash]);
       expect(payload.requireResult).toBe(true);
       expect(payload.notifyOnFailure).toBe(true);
-      expect(logs.some((line) => line.includes("queued_acquire_forced_agent=1"))).toBe(true);
     } finally {
       stopWorker = true;
       await Promise.race([worker, sleep(1000)]);
@@ -572,43 +547,6 @@ describe("worker import recovery", () => {
 });
 
 describe("worker stalled torrent recovery", () => {
-  for (const warning of ["","tracker status: torrent no longer registered"]) test(
-    warning ? "a tracker warning does not disqualify the only stalled torrent" : "keeps the only download past the shared stall deadline",async()=>{
-    const db=new Database(":memory:");
-    initializeApplication(db);
-    const repo=new BooksRepo(db);
-    await using root=await mkdtempDisposable(path.join(os.tmpdir(),"managed-stall-"));
-    const libraryRoot=await realpath(root.path);
-    const bookTorrentClient=new MockBookTorrentClient(path.join(libraryRoot,".podible","downloads"));
-    repo.updateSettings(defaultSettings({libraryRoot}));
-    const book=repo.catalog.createBook({title:"Dune",author:"Frank Herbert"});
-    const torrent=makeTorrentBytes("stalled.m4b"), infoHash=infoHashFromTorrentBytes(torrent);
-    await registerBookDownload(repo,repo.getSettings(),book.id,torrent,{bookTorrentClient},binding=>binding,"audio");
-    const release=repo.bookReleases.create({bookId:book.id,provider:"mock",title:"Dune Audio",mediaType:"audio",
-      infoHash,url:"https://example.com/dune-audio.torrent",status:"downloading"});
-    repo.bookTorrents.attach(infoHash,release.id);
-    Object.assign(bookTorrentClient.records.get(infoHash)!.snapshot,{state:"downloading",complete:false,
-      bytesDone:1,sizeBytes:10,downloadBytesPerSecond:0,message:warning});
-    const downloadJob=repo.createJob({type:"download",bookId:book.id,releaseId:release.id,
-      payload:{infoHash,telemetry:{stagnantSince:new Date(Date.now()-660_000).toISOString(),lastBytesDone:1}}});
-    let stopWorker=false;
-    const worker=runWorker({repo,bookTorrentClient,getSettings:()=>repo.getSettings(),shouldStop:()=>stopWorker,
-      downloadNetworkAvailable:async()=>true});
-    try {
-      const run = repo.getJobExecution(downloadJob.id)!.run_id;
-      const started = Date.now();
-      while (repo.operations.get(run)?.status !== "waiting") {
-        if (Date.now()-started > 4000) throw new Error("Expected download to wait for progress");
-        await sleep(50);
-      }
-      expect(repo.listJobsByType("acquire").filter(job=>job.book_id===book.id)).toHaveLength(0);
-      expect(repo.bookReleases.get(release.id)?.status).toBe("downloading");
-    } finally {
-      stopWorker = true;
-      await Promise.race([worker, sleep(1000)]);
-      db.close();
-    }
-  });
 
   test("notifies when an auto-reacquire job exhausts its retries", async () => {
     const db = new Database(":memory:");

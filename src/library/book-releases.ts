@@ -78,7 +78,7 @@ export class BookReleases {
 
   importReopened(releaseId: number, jobId: number) {
     if (importReopened(this.db, id(releaseId), id(jobId))) return true;
-    return bookDownloads(this.db,jobId).some(row => row.job_type === "acquire" && row.current &&
+    return bookDownloads(this.db,jobId).some(row => row.current &&
       row.release_id === releaseId && row.release_status === "failed") &&
       !!this.db.query("SELECT 1 FROM lifecycle_acquisitions WHERE id=? AND status='open'").get("book:"+releaseId);
   }
@@ -113,8 +113,7 @@ export class BookReleases {
   }
 
   private missingImports() {
-    // Only repair a missing handoff. Even a terminal job owns its edition,
-    // part and file selections; an explicit retry must resume that same job.
+    // Never allocate a fresh import over a recorded writer, including historical downloads.
     return dbSql.selectFrom(bookReleaseRows(this.db)).leftJoin("assets as a", "a.source_release_id", "r.id")
       .leftJoin("jobs as j", join => join.onRef("j.release_id", "=", "r.id").on("j.type", "in", ["import", "download"]))
       .where("r.status", "=", "downloaded").where("r.provider", "!=", "manual")

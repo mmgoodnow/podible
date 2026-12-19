@@ -1,6 +1,8 @@
 import { setJob, seedJob } from "../fixtures/jobs";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { registerBookDownload } from "../../src/media/book-torrents";
+import { manualSnatch } from "../fixtures/snatch";
+import { getOrFetchCachedTorrentBytes } from "../../src/media/torrent-cache";
 import { bookTorrentMetainfo } from "../mocks/book-torrent";
 import { mkdir, mkdtempDisposable, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -1619,6 +1621,18 @@ describe("json-rpc handler", () => {
     db.close();
   });
 
+  async function audioDownload(repo: BooksRepo, bookId: number, client: MockBookTorrentClient) {
+    const part = { provider: "test", title: "Audio fixture", url: "https://example.com/audio.torrent" };
+    await getOrFetchCachedTorrentBytes(repo, part, {
+      fetchBytes: async () => bookTorrentMetainfo("audio.mp3", Buffer.alloc(1000)),
+    });
+    const result = await manualSnatch(repo, repo.getSettings(), { ...part, bookId, mediaType: "audio" },
+      { bookTorrentClient: client });
+    Object.assign(client.records.get(result.release.info_hash)!.snapshot,
+      { state: "downloading", bytesDone: 500, downloadBytesPerSecond: 100 });
+    return result;
+  }
+
   test("downloads.get returns live progress while downloading", async () => {
     await using root=await mkdtempDisposable(path.join(os.tmpdir(),"rpc-progress-"));
     using db=new Database(":memory:");
@@ -1628,37 +1642,23 @@ describe("json-rpc handler", () => {
     const client=new MockBookTorrentClient(path.join(libraryRoot,".podible","downloads"));
     repo.updateSettings(defaultSettings({libraryRoot}));
     const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
-    const binding=await registerBookDownload(repo,repo.getSettings(),book.id,
-      bookTorrentMetainfo("audio.mp3",Buffer.alloc(1000)),{bookTorrentClient:client},binding=>binding,"audio");
-    Object.assign(client.records.get(binding.info_hash)!.snapshot,{state:"downloading",bytesDone:500,downloadBytesPerSecond:100});
-    const release = repo.bookReleases.create({
-        bookId: book.id,
-        provider: "test",
-        title: "Dune Audio",
-        mediaType: "audio",
-        infoHash: binding.info_hash,
-        url: "https://example.com/dune.torrent",
-        status: "downloading",
-      });
-    repo.bookTorrents.attach(binding.info_hash,release.id);
-      const job = repo.createJob({ type: "download", releaseId: release.id, bookId: book.id });
+    const { jobId } = await audioDownload(repo, book.id, client);
 
-      const result = await callRpc(repo, {
-        jsonrpc: "2.0",
-        id: 1,
-        method: "downloads.get",
-        params: { jobId: job.id },
-      },"admin",client);
-      expect(result.result.release_status).toBe("downloading");
-      expect(result.result.downloadProgress.bytesDone).toBe(500);
-      expect(result.result.downloadProgress.sizeBytes).toBe(1000);
-      expect(result.result.downloadProgress.fraction).toBe(0.5);
-      expect(result.result.downloadProgress.percent).toBe(50);
-      expect(result.result.fullPseudoProgress).toBe(55);
-
+    const result = await callRpc(repo, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "downloads.get",
+      params: { jobId },
+    },"admin",client);
+    expect(result.result.release_status).toBe("downloading");
+    expect(result.result.downloadProgress.bytesDone).toBe(500);
+    expect(result.result.downloadProgress.sizeBytes).toBe(1000);
+    expect(result.result.downloadProgress.fraction).toBe(0.5);
+    expect(result.result.downloadProgress.percent).toBe(50);
+    expect(result.result.fullPseudoProgress).toBe(55);
   });
 
-  test("library.get and library.inProgress use live download fraction for book fullPseudoProgress", async () => {
+  test.each([false, true])("library.get and library.inProgress use live download fraction only with an owner (owned=%s)", async (owned) => {
     await using root=await mkdtempDisposable(path.join(os.tmpdir(),"rpc-progress-"));
     using db=new Database(":memory:");
     initializeApplication(db);
@@ -1667,80 +1667,75 @@ describe("json-rpc handler", () => {
     const client=new MockBookTorrentClient(path.join(libraryRoot,".podible","downloads"));
     repo.updateSettings(defaultSettings({libraryRoot}));
     const book = repo.catalog.createBook({ title: "Twilight", author: "Stephenie Meyer" });
-    const binding=await registerBookDownload(repo,repo.getSettings(),book.id,
-      bookTorrentMetainfo("audio.mp3",Buffer.alloc(1000)),{bookTorrentClient:client},binding=>binding,"audio");
-    Object.assign(client.records.get(binding.info_hash)!.snapshot,{state:"downloading",bytesDone:500,downloadBytesPerSecond:100});
-    const release = repo.bookReleases.create({
-        bookId: book.id,
-        provider: "test",
-        title: "Twilight Audio",
-        mediaType: "audio",
-        infoHash: binding.info_hash,
-        url: "https://example.com/twilight-audio.torrent",
-        status: "downloading",
+    if (owned) {
+      await audioDownload(repo, book.id, client);
+    } else {
+      const binding = await registerBookDownload(repo, repo.getSettings(), book.id,
+        bookTorrentMetainfo("audio.mp3", Buffer.alloc(1000)), { bookTorrentClient: client }, binding => binding, "audio");
+      Object.assign(client.records.get(binding.info_hash)!.snapshot,
+        { state: "downloading", bytesDone: 500, downloadBytesPerSecond: 100 });
+      const release = repo.bookReleases.create({
+        bookId: book.id, provider: "test", title: "Audio fixture", mediaType: "audio",
+        infoHash: binding.info_hash, url: "https://example.com/audio.torrent", status: "downloading",
       });
-    repo.bookTorrents.attach(binding.info_hash,release.id);
-      const ebookRelease = repo.bookReleases.create({
-        bookId: book.id,
-        provider: "test",
-        title: "Twilight Ebook",
-        mediaType: "ebook",
-        infoHash: "def123def123def123def123def123def123def1",
-        url: "https://example.com/twilight-ebook.torrent",
-        status: "imported",
-      });
-      const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "ebook" });
-      repo.assets.addAsset({
-        bookId: book.id,
-        kind: "single",
-        mime: "application/epub+zip",
-        totalSize: 123,
-        sourceReleaseId: ebookRelease.id,
-        manifestationId: manifestation.id,
-        files: [
-          {
-            path: "/tmp/twilight.epub",
-            size: 123,
-            start: 0,
-            end: 122,
-            durationMs: 0,
-            title: null,
-          },
-        ],
-      });
+      repo.bookTorrents.attach(binding.info_hash, release.id);
+    }
+    const ebookRelease = repo.bookReleases.create({
+      bookId: book.id,
+      provider: "test",
+      title: "Twilight Ebook",
+      mediaType: "ebook",
+      infoHash: "def123def123def123def123def123def123def1",
+      url: "https://example.com/twilight-ebook.torrent",
+      status: "imported",
+    });
+    const manifestation = repo.assets.addManifestation({ bookId: book.id, kind: "ebook" });
+    repo.assets.addAsset({
+      bookId: book.id,
+      kind: "single",
+      mime: "application/epub+zip",
+      totalSize: 123,
+      sourceReleaseId: ebookRelease.id,
+      manifestationId: manifestation.id,
+      files: [
+        {
+          path: "/tmp/twilight.epub",
+          size: 123,
+          start: 0,
+          end: 122,
+          durationMs: 0,
+          title: null,
+        },
+      ],
+    });
 
-      const baseline = repo.catalog.getBook(book.id);
-      expect(baseline?.status).toBe("partial");
-      expect(baseline?.audioStatus).toBe("downloading");
-      expect(baseline?.ebookStatus).toBe("imported");
-      expect(baseline?.fullPseudoProgress).toBe(60);
-      const unowned = await callRpc(repo, {
-        jsonrpc: "2.0", id: 0, method: "library.get", params: { bookId: book.id },
-      }, "admin", client);
-      expect(unowned.result.book.fullPseudoProgress).toBe(60);
-      repo.createJob({ type: "download", bookId: book.id, releaseId: release.id });
+    const baseline = repo.catalog.getBook(book.id);
+    expect(baseline?.status).toBe("partial");
+    expect(baseline?.audioStatus).toBe("downloading");
+    expect(baseline?.ebookStatus).toBe("imported");
+    expect(baseline?.fullPseudoProgress).toBe(60);
+    const expectedProgress = owned ? 77.5 : 60;
 
-      const getResult = await callRpc(repo, {
-        jsonrpc: "2.0",
-        id: 1,
-        method: "library.get",
-        params: { bookId: book.id },
-      },"admin",client);
-      expect(getResult.result.book.status).toBe("partial");
-      expect(getResult.result.book.audioStatus).toBe("downloading");
-      expect(getResult.result.book.ebookStatus).toBe("imported");
-      expect(getResult.result.book.fullPseudoProgress).toBe(77.5);
+    const getResult = await callRpc(repo, {
+      jsonrpc: "2.0",
+      id: 1,
+      method: "library.get",
+      params: { bookId: book.id },
+    },"admin",client);
+    expect(getResult.result.book.status).toBe("partial");
+    expect(getResult.result.book.audioStatus).toBe("downloading");
+    expect(getResult.result.book.ebookStatus).toBe("imported");
+    expect(getResult.result.book.fullPseudoProgress).toBe(expectedProgress);
 
-      const inProgressResult = await callRpc(repo, {
-        jsonrpc: "2.0",
-        id: 2,
-        method: "library.inProgress",
-        params: { bookIds: [book.id] },
-      },"admin",client);
-      expect(inProgressResult.result.items.length).toBe(1);
-      expect(inProgressResult.result.items[0].id).toBe(book.id);
-      expect(inProgressResult.result.items[0].fullPseudoProgress).toBe(77.5);
-
+    const inProgressResult = await callRpc(repo, {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "library.inProgress",
+      params: { bookIds: [book.id] },
+    },"admin",client);
+    expect(inProgressResult.result.items.length).toBe(1);
+    expect(inProgressResult.result.items[0].id).toBe(book.id);
+    expect(inProgressResult.result.items[0].fullPseudoProgress).toBe(expectedProgress);
   });
 
   test("import.manual queues folder repair without rejecting a committed import", async () => {

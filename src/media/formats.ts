@@ -27,10 +27,10 @@ export type BookFormat = typeof bookFormats[number];
 
 // These names are persisted. Both book formats can be acquired in one job.
 export const bookJobs = {
-  feed: "book_feed_match", acquire: "acquire", download: "download", import: "import",
+  feed: "book_feed_match", acquire: "acquire", import: "import",
   hasItems: repo => repo.catalog.hasBooks(),
   rootId: "books",
-} as const satisfies Family & { download: JobType; import: JobType };
+} as const satisfies Family & { import: JobType };
 
 // Declaration order is persisted in the feed worker's resume sequence.
 export const formatJobs = {

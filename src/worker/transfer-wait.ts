@@ -18,7 +18,7 @@ const progress = z.object({
 
 const identity = {clientId:z.string(),nativeId:z.string(),source:z.string(),saved:progress.optional()};
 const subscription = z.strictObject({
-  v:z.literal(2), name:z.string().optional(), attachment:z.json().optional(), needsOwner:z.literal(true).optional(),
+  v:z.literal(2), name:z.string().optional(), attachment:z.json().optional(),
   recovery:z.union([z.literal("confirmed"),z.int().positive()]).optional(),
   members:z.array(z.union([
     z.strictObject({...identity,id:z.string()}),

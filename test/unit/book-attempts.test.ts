@@ -7,17 +7,15 @@ import { BooksRepo } from "../../src/repo";
 const offer = { bookId: 7, provider: "fixture", providerGuid: "guid", title: "Atlas",
   mediaType: "ebook" as const, infoHash: "A".repeat(40), url: "fixture" };
 
-test("download and import jobs share an acquisition link", () => {
+test("reimports link to the original book acquisition", () => {
   using db = new Database(":memory:");
   initializeApplication(db);
   const repo = new BooksRepo(db);
   const bookId = repo.catalog.createBook({title:"Atlas",author:"Author"}).id;
   const release = repo.bookReleases.create({...offer, bookId});
-  const download = repo.createJob({type:"download", releaseId:release.id, bookId});
-  expect(repo.getJobStatus(download.id)).toBe("queued");
   const imported = repo.createJob({ type:"import", releaseId:release.id,bookId });
   expect(db.query("SELECT id,acquisition_id FROM jobs ORDER BY id").values()).toEqual([
-    [download.id,"book:" + release.id],[imported.id,"book:" + release.id],
+    [imported.id,"book:" + release.id],
   ]);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });

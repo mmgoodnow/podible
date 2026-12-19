@@ -292,26 +292,3 @@ export function completeParts(choice:Reservation | PartReceipt, role:"inline"|"d
   }
   return seen.size === expected.size;
 }
-
-export type RecoveryOwner = "parent" | "child" | "stop";
-
-// Inline transfers already have a single writer: the operation lease. If
-// parts are delegated to separate jobs, serialize their recovery with the
-// parent in the same transaction as the rejection and any new work.
-export function recoveryReservation(read: () => RecoveryOwner | undefined, save: (owner: RecoveryOwner) => void) {
-  return {
-    get delegated() {
-      const owner = read();
-      return owner === "child" || owner === "stop";
-    },
-    get decided() { return read() !== undefined; },
-    claim(actor: "parent" | "child", action: "next" | "stop") {
-      const prior = read();
-      // A replay of the parent can continue its recorded ranking. A child
-      // still records its own failure, but cannot start a second recovery.
-      if (prior) return prior === "parent" && actor === "parent" ? action : "stop";
-      save(action === "next" ? actor : "stop");
-      return action;
-    },
-  };
-}

@@ -1,3 +1,4 @@
+import { grantDestination } from "@podible/lifecycle/contributions";
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -11,7 +12,14 @@ import { PENDING_EDITION_SCORE } from "../../src/library/asset-selection";
 import { finalizeBookUpgrade, stageBookRepair } from "../../src/library/quality-state";
 import { adoptBookContent } from "../../src/library/book-storage";
 
-function stage(repo: BooksRepo, root: string, kind: "audio" | "repair", child = false, count = 2) {
+function historicalRepo(db: ReturnType<typeof openDatabase>) {
+  db.exec(`CREATE TABLE IF NOT EXISTS terminal_history (
+    job_id INTEGER,run_id TEXT,generation INTEGER,type TEXT,status TEXT,updated_at TEXT,
+    error TEXT,attempt_count INTEGER,failure_json TEXT)`);
+  return new BooksRepo(db);
+}
+
+function stage(repo: BooksRepo, root: string, kind: "audio" | "repair", count = 2, child = true) {
   const bookId = repo.catalog.createBook({ title: "Two volumes " + kind + randomUUID(), author: "Fixture" }).id;
   const media = kind === "audio" ? "audio" : "ebook";
   const candidateId = repo.assets.addManifestation({ bookId, kind: media,
@@ -30,17 +38,25 @@ function stage(repo: BooksRepo, root: string, kind: "audio" | "repair", child = 
     repo.bookTorrents.attach(infoHash, releaseId);
     const payload = { infoHash, manifestationId: candidateId, sequenceInManifestation: position,
       ...(kind === "audio" ? { audioEditionRequestId: request } : { repairReviewJobId: request }) };
-    const job = repo.createJob({ type: "download", bookId, releaseId, authorization: "independent", payload });
-    if (!child || position !== count - 1) return job;
-    const claim = repo.operations.claim("download", { id: repo.getJobExecution(job.id)!.run_id, concurrency: 1, leaseMs: 30_000 })!;
-    const key = `download:${job.id}:import`;
-    repo.operations.advance(claim, () => {
-      repo.bookReleases.setStatus(releaseId, "downloaded");
-      repo.createJob({ type: "import", bookId, releaseId, idempotencyKey: key,
-        payload: { ...payload, basePath: root, selectedPaths: ["part-two"] } });
-      return { to: "done" };
+    repo.bookReleases.setStatus(releaseId, "downloaded");
+    const db = repo["db"];
+    const parent = repo.transaction(() => {
+      const now = new Date().toISOString();
+      const id = Number(db.run(`INSERT INTO jobs(type,book_id,release_id,created_at,acquisition_id)
+        VALUES ('download',?,?,?,?)`,[bookId,releaseId,now,"book:"+releaseId]).lastInsertRowid);
+      const run = "job:download:"+id+":0";
+      db.run("INSERT INTO job_executions(job_id,run_id) VALUES (?,?)",[id,run]);
+      db.run("INSERT INTO terminal_history VALUES (?,?,0,'download','succeeded',?,NULL,1,NULL)",[id,run,now]);
+      expect(grantDestination(db, {
+        writer:id, part:0, acquisition:"book:"+releaseId, item:media+":"+bookId,
+        version:"book:"+candidateId, native:infoHash, position, request, review:false,
+        purpose:kind === "audio" ? "specific" : "repair",
+      })).toBe(true);
+      return repo.getJob(id)!;
     });
-    return repo.listJobsByType("import").find(row => row.release_id === releaseId)!;
+    if (!child || position !== count-1) return parent;
+    return repo.createJob({ type: "import", bookId, releaseId, idempotencyKey: "download:"+parent.id+":import",
+      payload: { ...payload, basePath: root, selectedPaths: ["part-" + position] } });
   });
   return { bookId, candidateId, request, writers, media };
 }
@@ -54,10 +70,17 @@ async function produce(repo: BooksRepo, root: string, group: ReturnType<typeof s
   const path = await adoptBookContent(root, source);
   const size = bytes.length;
   repo.bookReleases.setStatus(job.release_id!, "imported");
-  repo.assets.addAsset({ bookId, manifestationId: candidateId, sequenceInManifestation: position,
-    sourceReleaseId: job.release_id, producerJobId: job.id, kind: "single",
+  const asset = repo.assets.addAsset({ bookId, manifestationId: candidateId, sequenceInManifestation: position,
+    sourceReleaseId: job.release_id, producerJobId: job.type === "download" ? undefined : job.id, kind: "single",
     mime: media === "audio" ? "audio/mpeg" : "application/pdf", totalSize: size, durationMs: media === "audio" ? 120000 : null,
     files: [{ path, sourcePath: source, size, start: 0, end: size - 1, durationMs: media === "audio" ? 120000 : 0 }] });
+  if (job.type === "download") {
+    // Pre-cutover assets already had this link; archived jobs cannot issue new writes.
+    expect(repo["db"].run(`UPDATE assets SET contribution_id=(
+      SELECT id FROM lifecycle_contributions WHERE job_id=? AND part=0
+    ) WHERE id=? AND contribution_id IS NULL`,[job.id,asset.id]).changes).toBe(1);
+    expect(repo.assets.findAssetByProducer(job.id)?.id).toBe(asset.id);
+  }
 }
 
 async function publish(repo: BooksRepo, root: string, group: ReturnType<typeof stage>) {
@@ -74,8 +97,8 @@ test.each(["before verification","at commit"])("a requested edition rejects a pa
   const root = realpathSync(mkdtempSync(join(tmpdir(), "edition-path-")));
   try {
     using db = openDatabase(":memory:");
-    const repo = new BooksRepo(db);
-    const group = stage(repo,root,"audio",false,1);
+    const repo = historicalRepo(db);
+    const group = stage(repo,root,"audio",1);
     const {request,candidateId,bookId} = group;
     await produce(repo,root,group,0);
     let changed = false;
@@ -98,14 +121,14 @@ test("one-part directed imports keep their exact writer across restart", async (
     const invalid:ReturnType<typeof stage>[] = [];
     {
       using db = openDatabase(file);
-      const repo = new BooksRepo(db);
+      const repo = historicalRepo(db);
       for (const kind of ["audio","repair"] as const) {
         for (const child of [false,true]) {
-          const group = stage(repo,root,kind,child,1);
+          const group = stage(repo,root,kind,1,child);
           await produce(repo,root,group,0);
           groups.push(group);
         }
-        const wrong = stage(repo,root,kind,false,1);
+        const wrong = stage(repo,root,kind,1);
         await produce(repo,root,wrong,0);
         invalid.push(wrong);
       }
@@ -113,7 +136,7 @@ test("one-part directed imports keep their exact writer across restart", async (
         expect(db.run("DELETE FROM lifecycle_contributions WHERE job_id=?",[group.writers[0]!.id]).changes).toBe(1);
     }
     using db = openDatabase(file);
-    const repo = new BooksRepo(db);
+    const repo = historicalRepo(db);
     for (const group of groups) {
       await publish(repo,root,group);
       expect(repo.assets.listAssetsByManifestation(group.candidateId)).toHaveLength(1);
@@ -136,18 +159,17 @@ test("directed writers failed before or after output can retry after restart", a
   try {
     {
       using db = openDatabase(file);
-      const repo = new BooksRepo(db);
+      const repo = historicalRepo(db);
       const archived: number[] = [];
-      const claim = (job: ReturnType<typeof stage>["writers"][number]) => repo.operations.claim(job.type, {
+      const claim = (job: ReturnType<typeof stage>["writers"][number]) => repo.operations.claim("import", {
         id: repo.getJobExecution(job.id)!.run_id, concurrency: 1, leaseMs: 30_000,
       })!;
-      for (const child of [false,true]) {
-        for (const archive of [false,true]) {
+      for (const archive of [false,true]) {
+        for (const media of ["repair","audio"] as const) {
           for (const committed of [false,true]) {
-            const group = stage(repo, root, archive ? "repair" : "audio", child);
-            const [a,b] = group.writers;
+            const group = stage(repo, root, media);
+            const [,b] = group.writers;
             await produce(repo, root, group, 0);
-            repo.operations.advance(claim(a!), () => ({ to: "done" }));
             if (committed) await produce(repo, root, group, 1);
             repo.operations.advance(claim(b!), () => ({ to: "retry", reason: "interrupted", at: Date.now(), limit: 1 }));
             if (archive) archived.push(group.bookId);
@@ -155,13 +177,13 @@ test("directed writers failed before or after output can retry after restart", a
           }
         }
         // Even an exact output cannot turn cancellation into a failed writer.
-        const stopped = stage(repo, root, "audio", child);
+        const stopped = stage(repo, root, "audio");
         await produce(repo, root, stopped, 1);
         repo.markJobCancelled(stopped.writers[1]!.id);
-        if (child) archived.push(stopped.bookId);
+        if (archive) archived.push(stopped.bookId);
         cancelled.push(stopped);
       }
-      db.run(`CREATE TABLE terminal_history AS
+      db.run(`INSERT INTO terminal_history
         SELECT j.id AS job_id,e.run_id,j.execution_generation AS generation,j.type,
           CASE o.status WHEN 'done' THEN 'succeeded' ELSE o.status END AS status,
           j.created_at AS updated_at,NULL AS error,1 AS attempt_count,NULL AS failure_json
@@ -185,6 +207,7 @@ test("directed writers failed before or after output can retry after restart", a
     for (const group of groups) {
       const [a,b] = group.writers;
       expect(repo.getJobStatus(a!.id)).toBe("succeeded");
+      expect(repo.assets.findAssetByProducer(a!.id)?.source_release_id).toBe(a!.release_id);
       expect(repo.getJobStatus(b!.id)).toBe("failed");
       expect(repo.retryJob(b!.id).status).toBe("queued");
       expect(repo.acquisitionParts!.get("book:"+group.candidateId)?.slots.map(slot => slot.writer))

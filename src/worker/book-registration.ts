@@ -14,7 +14,7 @@ function journal(progress:BookProgress, media:MediaType, plan = progress.read(me
   const {adding,approved,...review} = plan;
   const parts = partRegistration(adding,approved.submitted);
   return {
-    ...parts, plan, remainingChoices:approved.remainingChoices,
+    ...parts, plan,
     bind(part:number, id:number|null, admission?:{baseline:string; eligible:boolean}) {
       const next = parts.settle(part,id,admission);
       if (!next) return;
@@ -28,7 +28,7 @@ export function bookRegistration({repo}: WorkerContext, previousJobId: number, p
   baseline: string): BookRegistration {
   const current = () => journal(progress,media);
   return {
-    previousJobId, remainingChoices:current().remainingChoices,
+    previousJobId,
     restore(part, offer) {
       const pin = current().restore(part,offer.key);
       if (!pin) return;

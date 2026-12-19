@@ -11,7 +11,7 @@ import { initializeApplication } from "../../src/db";
 import { AcquisitionParts } from "../../src/db/lifecycle/parts";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
-import { runSnatch } from "../../src/library/service";
+import * as service from "../../src/library/service";
 import { processAcquireJob } from "../fixtures/acquisition-plans";
 import { importReleaseFromPath } from "../../src/library/importer";
 import type { TorznabResult } from "../../src/library/torznab";
@@ -55,8 +55,6 @@ async function fixture() {
     return {job,run:()=>processAcquireJob({...context,modelProvider:reviewer.provider},job)};
   }
   return { db, repo, book, root, settings, client, primary, copy, result, context, automatic,
-    request: (selected = primary) => ({ bookId: book.id, provider: selected.provider, providerGuid: selected.guid,
-      title: selected.title, mediaType: selected.mediaType, url: selected.url, sizeBytes: selected.sizeBytes }),
     async close() { globalThis.fetch = originalFetch; db.close(); await fs.rm(root, { recursive: true, force: true }); },
   };
 }
@@ -133,15 +131,16 @@ test("a failed reuse enqueue cannot invalidate a canonical book import or its re
   } finally { await f.close(); }
 });
 
-test("mismatched per-part or media evidence is rejected before torrent addition", async () => {
+test.each(["part","media"])("mismatched %s evidence is rejected before torrent addition", async mismatch => {
   const f = await fixture();
   try {
-    await expect(runSnatch(f.repo, f.settings, f.request(), { bookTorrentClient: f.client,
-      selectedCopies: { selected: f.result("wrong-part"), alternatives: [f.copy] } }))
-      .rejects.toThrow("does not belong");
-    await expect(runSnatch(f.repo, f.settings, f.request(), { bookTorrentClient: f.client,
-      selectedCopies: { selected: f.primary, alternatives: [{ ...f.copy, mediaType: "audio" }] } }))
-      .rejects.toThrow("does not belong");
+    const dispatch = service.dispatchSnatchGroup;
+    using corrupt = spyOn(service,"dispatchSnatchGroup").mockImplementation((repo,settings,request,runtime) =>
+      dispatch(repo,settings,request,{...runtime,selectedCopiesByPart:[{
+        selected: mismatch === "part" ? f.result("wrong-part") : f.primary,
+        alternatives: mismatch === "media" ? [{ ...f.copy, mediaType: "audio" }] : [f.copy],
+      }]}));
+    await expect(f.automatic("rss").run()).rejects.toThrow("does not belong");
     expect(f.client.adds).toHaveLength(0);
     expect(f.repo.bookReleases.forBook(f.book.id)).toHaveLength(0);
     expect(f.repo.listJobsByType("download")).toHaveLength(0);

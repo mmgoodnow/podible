@@ -1,4 +1,8 @@
 import { setJob, seedJob } from "./jobs";
+import { manualSnatch } from "./snatch";
+import { MockBookTorrentClient } from "../mocks/book-torrents";
+import { bookTorrentMetainfo } from "../mocks/book-torrent";
+import { getOrFetchCachedTorrentBytes } from "../../src/media/torrent-cache";
 import { Database } from "bun:sqlite";
 import { buildSessionCookie, createSessionToken, hashSessionToken } from "../../src/auth";
 import { initializeApplication } from "../../src/db";
@@ -89,9 +93,10 @@ if (process.env.ADMIN_FIXTURE) {
   const activeBook = repo.catalog.createBook({ title: "Fixture Active Book", author: "Operational author" });
   repo.createJob({ type: "acquire", bookId: activeBook.id, payload: { media: ["audio"] }, status: "queued", nextRunAt: new Date(Date.now() + 600_000).toISOString() });
   const downloadBook = repo.catalog.createBook({ title: "Fixture Active Download", author: "Operational author" });
-  const release = repo.bookReleases.create({ bookId: downloadBook.id, provider: "Fixture provider", title: "Fixture audiobook", mediaType: "audio",
-    infoHash: "a".repeat(40), url: "https://provider.invalid/private-torrent", status: "downloading" });
-  repo.createJob({ type: "download", bookId: downloadBook.id, releaseId: release.id, status: "queued", nextRunAt: new Date(Date.now() + 600_000).toISOString() });
+  const part = { provider: "Fixture provider", title: "Fixture audiobook", url: "https://provider.invalid/private-torrent" };
+  await getOrFetchCachedTorrentBytes(repo, part, { fetchBytes: async () => bookTorrentMetainfo("fixture.mp3") });
+  const { release } = await manualSnatch(repo, settings, { ...part, bookId: downloadBook.id, mediaType: "audio" },
+    { bookTorrentClient: new MockBookTorrentClient(path.join(settings.libraryRoot, ".podible", "downloads")) });
   const dispatch = "dispatch-selected-copies";
   repo.operations.enqueue(dispatch + ":" + "a".repeat(64), dispatch, "enqueue",
     { scope: { media: "audio", targetId: downloadBook.id }, acquisitionId: release.id });

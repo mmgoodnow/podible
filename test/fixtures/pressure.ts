@@ -124,7 +124,7 @@ export async function addEdition(f:Awaited<ReturnType<typeof fixture>>, volume=f
 export function claimMaintenance(repo: BooksRepo, jobId: number, signal?: AbortSignal) {
   const job = repo.getJob(jobId)!;
   const id = repo.getJobExecution(jobId)!.run_id;
-  if (jobPolicy[job.type].mode !== "maintenance") throw new Error("Not a maintenance job");
+  if (job.type === "download" || jobPolicy[job.type].mode !== "maintenance") throw new Error("Not a maintenance job");
   const claim = repo.operations.claim(job.type, { id, leaseMs: 60000, concurrency: 1 });
   if (!claim || claim.stage !== jobPolicy[job.type].stage) throw new Error("Maintenance claim unavailable");
   return (owner = repo): WorkerContext => {

@@ -1,5 +1,5 @@
 import type { Database } from "bun:sqlite";
-import { reservationAction, type Resume, type WithdrawalPlan } from "@podible/engine/demand";
+import type { Resume, WithdrawalPlan } from "@podible/engine/demand";
 import { AttemptStore } from "@podible/lifecycle/store";
 import { assertPositiveInt } from "./positive-id";
 import { dbSql, typedGet } from "./typed";
@@ -9,16 +9,15 @@ import { handoff, pendingRegistration } from "./lifecycle/job-links";
 import { AcquisitionParts } from "./lifecycle/parts";
 import { assignDestination, splitDestination } from "./lifecycle/writer-destinations";
 import { applyWithdrawal, type WithdrawalService } from "./lifecycle/withdrawal";
-import { ChoiceRecovery } from "./lifecycle/recovery";
 import { bookDownloads, reviewProducer } from "./lifecycle/book-attempts";
-import { assertDiscovery, attachedSources, bookChoice, bookSelection, bookWriters, linkDiscovery, retryReservation,
+import { assertDiscovery, attachedSources, bookSelection, bookWriters, linkDiscovery, retryReservation,
   selectedSources } from "./lifecycle/discovery";
 import { bookJobs, type BookFormat } from "../media/formats";
 import { candidateHistory } from "./lifecycle/decisions";
 import type { RejectionReason } from "@podible/engine/acquisition";
 import { OperationStore } from "./operations";
 import type { JobWait } from "./job-status";
-import { jobPolicy } from "../job-types";
+import { isOperationJob, jobPolicy } from "../job-types";
 import { nowIso } from "../db";
 import type { JobRow, JobStatus, JobType } from "../app-types";
 import { immediateTransaction, type SyncTransactionCallback } from "../db-transaction";
@@ -34,7 +33,6 @@ type CreateJobInput = {
   maxAttempts?: number;
   nextRunAt?: string | null;
   idempotencyKey?: string;
-  authorization?: "independent" | "request";
 };
 
 // Only installation creates the marker. Missing evidence is not an empty queue.
@@ -49,10 +47,6 @@ export function initializeJobs(db: Database, extra?: Parameters<typeof operation
 export class JobStore {
   get acquisitionParts() {
     return new AcquisitionParts(this.db,this.beforeWrite);
-  }
-
-  get recoveries() {
-    return new ChoiceRecovery(this.db,this.beforeWrite);
   }
 
   constructor(protected readonly db: Database, protected readonly beforeWrite: () => void,
@@ -72,8 +66,8 @@ export class JobStore {
   }
 
   recordTransferRejection(job: JobRow, itemId: string, reason: RejectionReason, action: "next"|"stop") {
-    if (!this.db.inTransaction || !job.release_id)
-      throw new Error("Transfer rejection requires a bound job transaction");
+    if (!this.db.inTransaction || job.type !== bookJobs.import || !job.release_id)
+      throw new Error("Transfer rejection requires a bound import transaction");
     this.beforeWrite();
     const id = this.boundAcquisition(job);
     const attempts = new AttemptStore(this.db);
@@ -106,11 +100,11 @@ export class JobStore {
     return result;
   }
   listExecutionJobs(): JobRow[] {
-    return this.jobRows("ORDER BY j.id").filter((job) => job.status !== "succeeded");
+    return this.jobRows("ORDER BY j.id").filter((job) => isOperationJob(job.type) && job.status !== "succeeded");
   }
   listActivityJobs(): JobRow[] {
     const reader = this.lifecycle.reader;
-    const relevant = (job: JobRow) => job.status !== "succeeded" && job.status !== "cancelled";
+    const relevant = (job: JobRow) => isOperationJob(job.type) && job.status !== "succeeded" && job.status !== "cancelled";
     if (!reader?.activityJobIds)
       return this.listExecutionJobs().filter(relevant);
     const ids = reader.activityJobIds(this.db.filename);
@@ -142,24 +136,24 @@ export class JobStore {
   createJob(input: CreateJobInput): JobRow {
     return this.transaction(() => {
       const now = nowIso();
-      if (input.authorization && (input.type !== "download" || !input.releaseId))
-        throw new Error("Download authorization requires a release");
-      const destination = input.releaseId && (input.type === bookJobs.download || input.type === bookJobs.import) ? splitDestination(input.payload) : null;
+      if (!isOperationJob(input.type)) throw new Error("Unknown executable job type");
+      const destination = input.releaseId && input.type === bookJobs.import ? splitDestination(input.payload) : null;
       const payload = destination?.options ?? input.payload;
       if (input.status && input.status !== "queued")
         throw new Error("New jobs must be enqueued, not assigned an execution status");
       const row = ensureJob(this.db, input, payload, now);
-      if (input.releaseId != null) {
-        const id = "book:" + input.releaseId;
-        linkJob(this.db,row.id,id);
-        if (input.authorization) new AttemptStore(this.db).authorize(id,input.authorization);
-      }
+      if (input.releaseId != null) linkJob(this.db,row.id,"book:" + input.releaseId);
       if (!this.getJobExecution(row.id)) {
         if (destination && !assignDestination(this.db,row.id,destination.grant))
           throw new Error("Cannot assign writer destination");
         if (row.type === bookJobs.acquire && row.book_id !== null && row.release_id === null)
           linkDiscovery(this.db,{...row,book_id:row.book_id});
-        if (input.previousJobId !== undefined) this.linkContinuation(input.previousJobId,row.id);
+        if (input.previousJobId !== undefined) {
+          const previous = this.getJob(input.previousJobId);
+          if (row.type !== bookJobs.acquire || previous?.type !== bookJobs.import || previous.book_id !== row.book_id)
+            throw new Error("Recovery requires an import for the same book");
+          this.linkContinuation(previous.id,row.id);
+        }
         if (input.reviewAssetIds?.length) {
           const producer = reviewProducer(this.db,row.id,input.reviewAssetIds);
           if (producer) this.linkContinuation(producer,row.id);
@@ -198,13 +192,9 @@ export class JobStore {
     return bookWriters(this.db,bookId,formats).map(({job,items,specific}) => ({job,items,specific}));
   }
 
-  bookChoice(job:JobRow) {
-    return bookChoice(this.db,this.acquisitionParts,job);
-  }
-
   protected hasEditionWork(id:number) {
     if (this.jobRows(
-      "JOIN lifecycle_contributions d ON d.job_id=j.id WHERE d.version_id=?",["book:"+id]
+      "JOIN lifecycle_contributions d ON d.job_id=j.id WHERE j.type<>'download' AND d.version_id=?",["book:"+id]
     ).some(job => job.status === "queued" || job.status === "running" || job.status === "failed")) return true;
     const other = "j.type NOT IN ('download','import') AND ";
     return this.jobRows("WHERE " + other + "json_valid(j.payload_json) AND CAST(json_extract(j.payload_json, '$.manifestationId') AS INTEGER) = ?",[id])
@@ -278,12 +268,12 @@ export class JobStore {
   latestSelection(bookId:number, id:string) {
     return this.jobRows("WHERE j.book_id=? AND j.type='acquire' AND json_extract(j.payload_json,'$.fixedSelection')=? ORDER BY j.id DESC LIMIT 1",[bookId,id])[0];
   }
-  listJobsByType(type: JobType): JobRow[] {
+  listJobsByType(type: JobRow["type"]): JobRow[] {
     return this.jobRows("WHERE j.type = ? ORDER BY j.id DESC", [type]);
   }
   private activeBookJobs(scope: number | number[]) {
-    const jobs = this.db.query<{id:number;type:string},[number|string]>(`SELECT id,type FROM jobs
-      WHERE type IN ('acquire','download') AND ${typeof scope === "number" ? "book_id=?" : "id IN (SELECT value FROM json_each(?))"}`)
+    const jobs = this.db.query<{id:number},[number|string]>(`SELECT id FROM jobs
+      WHERE type='acquire' AND ${typeof scope === "number" ? "book_id=?" : "id IN (SELECT value FROM json_each(?))"}`)
       .all(typeof scope === "number" ? scope : JSON.stringify(scope));
     const statuses = this.getJobStatuses(jobs.map(row => row.id));
     return jobs.filter(row => ["queued","running"].includes(statuses.get(row.id) ?? ""));
@@ -296,7 +286,6 @@ export class JobStore {
     const filters = new Map<number,ReturnType<typeof selectedSources>>();
     return bookDownloads(this.db,ids).filter(row => {
       if (!row.current || (row.release_status !== "snatched" && row.release_status !== "downloading")) return false;
-      if (row.job_type !== bookJobs.acquire) return true;
       let selected = filters.get(row.job_id);
       if (!selected) {
         selected = selectedSources(this.selectionState(row.job_id),row.book_id);
@@ -306,10 +295,10 @@ export class JobStore {
     });
   }
   readBookActivity(bookId: number) {
-    const jobs = this.jobRows("WHERE j.book_id=? AND j.type IN ('acquire','download','import') ORDER BY j.id DESC LIMIT 12", [bookId]);
+    const jobs = this.jobRows("WHERE j.book_id=? AND j.type IN ('acquire','import') ORDER BY j.id DESC LIMIT 12", [bookId]);
     const active = this.activeBookJobs(bookId);
     const downloads = this.pendingDownloads(active.map(row => row.id)).filter(row => row.registration_id !== null);
-    return { jobs, activeAcquisition:active.some(row => row.type === "acquire"),
+    return { jobs, activeAcquisition:active.length > 0,
       activeDownload:downloads.length > 0 };
   }
   listReleaseDownloadJobs(releaseId: number): JobRow[] {
@@ -328,9 +317,6 @@ export class JobStore {
   }
   jobAuthority(job:JobRow) {
     return new AttemptStore(this.db).authority(this.boundAcquisition(job));
-  }
-  downloadAction(job:JobRow) {
-    return reservationAction(new AttemptStore(this.db).reservation(this.boundAcquisition(job)));
   }
   requiresRequest(job:JobRow) {
     const authority = this.jobAuthority(job);
@@ -389,21 +375,17 @@ export class JobStore {
   authorizeDownload(jobId: number, releaseId: number) {
     this.transaction(() => {
       const job = this.getJob(jobId);
-      if (!job || job.status === "cancelled" || job.status === "succeeded")
+      if (!job || job.type !== bookJobs.acquire || job.status === "cancelled" || job.status === "succeeded")
         throw new Error("Invalid download authorization");
-      if (job.type === bookJobs.acquire) {
-        this.assertBookReservation(job);
-        const current = this.manualSource(job,releaseId);
-        if (!current || !selectedSources(this.selectionState(jobId),job.book_id)(current.row))
-          throw new Error("Invalid download authorization");
-        return new AttemptStore(this.db).joinTransfer(this.boundAcquisition(job),"book:"+releaseId,
-          current.row.media_type+":"+job.book_id,current.reference,nowIso());
-      } else if (job.type !== bookJobs.download || job.release_id !== releaseId || !this.jobAuthority(job))
+      this.assertBookReservation(job);
+      const current = this.manualSource(job,releaseId);
+      if (!current || !selectedSources(this.selectionState(jobId),job.book_id)(current.row))
         throw new Error("Invalid download authorization");
-      new AttemptStore(this.db).authorize("book:"+releaseId,"independent");
+      new AttemptStore(this.db).joinTransfer(this.boundAcquisition(job),"book:"+releaseId,
+        current.row.media_type+":"+job.book_id,current.reference,nowIso());
     });
   }
-  latestJobByType(type: JobType): JobRow | null {
+  latestJobByType(type: JobRow["type"]): JobRow | null {
     return this.jobRows("WHERE j.type = ? ORDER BY j.id DESC LIMIT 1", [type])[0] ?? null;
   }
   latestJobByDedupePrefix(type: JobType, prefix: string): JobRow | null {
@@ -446,7 +428,7 @@ export class JobStore {
       const job = this.getJob(jobId);
       const link = this.getJobExecution(jobId);
       const generation = this.jobExecutionGeneration(jobId);
-      if (!job) throw new Error("Missing acquisition job");
+      if (!job || !isOperationJob(job.type)) throw new Error("Missing acquisition job");
       if (job.status === "succeeded" || job.status === "cancelled") return;
       if (!link || link.owner_token !== null || generation === null) throw new Error("Invalid acquisition job link");
       const ops = new OperationStore(this.db,this.beforeWrite);
@@ -478,8 +460,9 @@ export class JobStore {
       const job = this.getJob(jobId);
       if (!job) throw new Error(`Job ${jobId} not found`);
       if (!["failed", "cancelled"].includes(job.status)) return job;
+      if (!isOperationJob(job.type)) throw new Error("Historical job cannot be retried");
       this.lifecycle.control(jobId, "retry");
-      if (job.type === bookJobs.acquire || job.type === bookJobs.download || job.type === bookJobs.import)
+      if (job.type === bookJobs.acquire || job.type === bookJobs.import)
         retryReservation(this.db,job,this.acquisitionParts,nowIso());
       return this.getJob(jobId)!;
     });

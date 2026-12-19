@@ -120,7 +120,7 @@ test("historical pack rows coalesce and malformed evidence never becomes a label
   expect(new AttemptStore(db).decisions(acquisitionId).length).toBe(11);
 });
 
-test("a handoff carries only the decisions about that item made before the transaction", async () => {
+test("a historical handoff carries only the decisions about that item made before the transaction", async () => {
   using db = openDatabase(":memory:");
   const repo = new BooksRepo(db);
   const bookId = repo.catalog.createBook({title:"Shared title",author:"Fixture"}).id;
@@ -133,8 +133,12 @@ test("a handoff carries only the decisions about that item made before the trans
   choose("ebook","unsupported");
   const release = repo.bookReleases.create({bookId,mediaType:"ebook",title:"Fixture",provider:"fixture",
     infoHash:"a".repeat(40),url:"fixture",status:"snatched"});
-  const input = {type:"download" as const,bookId,releaseId:release.id};
-  const child = repo.createJob({...input,previousJobId:search.id});
+  const input = {type:"import" as const,bookId,releaseId:release.id};
+  const child = repo.transaction(() => {
+    const job = repo.createJob(input);
+    repo.linkContinuation(search.id,job.id);
+    return job;
+  });
   const sibling = repo.createJob(input);
   choose("ebook","capacity");
   const item = "ebook:"+bookId;
@@ -149,9 +153,9 @@ test("a handoff carries only the decisions about that item made before the trans
   expect(history.get(search.id)?.map(row => row.reason)).toEqual(["capacity","unsupported","oversize"]);
   expect(repo.activityReads.decisionCounts(Date.now())?.reduce((total,row) => total+row.count,0)).toBe(4);
   const unrelated = repo.createJob({type:"acquire",bookId,payload:{media:["audio"]}});
-  const before = repo.listJobsByType("download").length;
-  expect(() => repo.createJob({...input,previousJobId:unrelated.id})).toThrow("no common items");
-  expect(repo.listJobsByType("download")).toHaveLength(before);
+  const before = repo.listJobsByType("import").length;
+  expect(() => repo.transaction(() => repo.linkContinuation(unrelated.id,repo.createJob(input).id))).toThrow("no common items");
+  expect(repo.listJobsByType("import")).toHaveLength(before);
   repo.markJobCancelled(child.id);
   repo.ensureSettings();
   const overview = await createAdminWebRouter({transmission:null}).routes.ops.handler({
@@ -173,11 +177,12 @@ test("wrong-file review follows the asset producer across jobs on the same acqui
   const release = repo.bookReleases.create({bookId,mediaType:"ebook",title:"Fixture",provider:"fixture",
     infoHash:"b".repeat(40),url:"fixture",status:"imported"});
   const input = {bookId,releaseId:release.id};
-  const producer = repo.createJob({...input,type:"download",previousJobId:search.id});
+  const producer = repo.createJob({...input,type:"import"});
+  repo.transaction(() => repo.linkContinuation(search.id,producer.id));
   const asset = repo.assets.addAsset({bookId,kind:"single",mime:"application/pdf",totalSize:1,
     manifestationId:repo.assets.addManifestation({bookId,kind:"ebook"}).id,
     sourceReleaseId:release.id,producerJobId:producer.id,files:[{path:"example.pdf",size:1,start:0,end:0,durationMs:0}]});
-  repo.createJob({...input,type:"download"});
+  repo.createJob({...input,type:"import"});
   const review = repo.createJob({...input,type:"import",reviewAssetIds:[asset.id]});
   const ambiguous = repo.createJob({...input,type:"import",reviewAssetIds:[asset.id,9999]});
   repo.transaction(() => repo.recordTransferRejection(review,"ebook:"+bookId,"wrong-file","next"));

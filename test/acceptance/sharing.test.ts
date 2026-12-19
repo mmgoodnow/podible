@@ -70,7 +70,7 @@ test("reader restart before and after publishing keeps one playable file and ver
   expect(f.repo.assets.editions(f.book.id).ebook).toBeFalsy();
   f.reopen();
   f.db.run(`CREATE TEMP TRIGGER lost_finish BEFORE UPDATE OF status ON operations
-    WHEN NEW.status='done' AND NEW.kind='download' BEGIN SELECT RAISE(ABORT,'lost finish'); END`);
+    WHEN NEW.status='done' AND NEW.kind='acquire' BEGIN SELECT RAISE(ABORT,'lost finish'); END`);
   await expect(tick()).rejects.toThrow("lost finish");
   const selected=()=>f.repo.assets.editions(f.book.id).ebook;
   const copy=selected();

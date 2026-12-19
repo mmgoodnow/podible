@@ -220,13 +220,17 @@ then lose the reply to the replacement add and restart again. They check
 the published bytes and their transfer of origin, and require exactly one
 add for each offer. The external clients are substitutes, not Cyprus.
 
-New book requests no longer finish at torrent registration. One worker owns
+At `8f9e5b07` (83,265 app lines), new book requests no longer finish at torrent registration. One worker owns
 the ranking, downloads and imported files, including partially finished sets.
 A stalled volume can advance the same ranking, not schedule a second search
 in competition with its siblings. The interrupted import test cancels after
-the first file and retries without another search or torrent add. The old
-download job, its registration branch and its recovery queue still exist for
-direct fixtures and previously delegated work. This is not their deletion.
+the first file and retries without another search or torrent add.
+
+The worker no longer accepts standalone book downloads. Removed the child
+job, sibling recovery queue, and ranking handoff. Historical job IDs still
+identify imported files. A reader returning after all files were committed
+can publish them without another search. Partial imports are not complete
+editions. This does not yet unify book and video selection.
 
 ## Production evidence required after rollout
 

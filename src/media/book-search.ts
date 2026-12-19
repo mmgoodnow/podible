@@ -1,6 +1,5 @@
 import { z } from "zod";
 import { bookFormats, type BookFormat } from "./formats";
-import { rankingId } from "./ranking";
 
 // Each format can independently own an uncertain add. Only the original
 // worker may validate and settle it, even if its retry limit was reached.
@@ -15,7 +14,6 @@ export function hasPendingBookAdd(stateJson: string | null, formats: readonly Bo
 
 export const bookTransferIntent = z.object({
   fixedSelection: z.boolean().optional(),
-  remainingChoices: rankingId.optional(),
   requiresDemand: z.boolean().optional(),
   manifestationId: z.number().int().positive().nullish(),
   sequenceInManifestation: z.number().int().nonnegative().nullish(),

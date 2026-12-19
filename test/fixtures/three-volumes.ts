@@ -1,11 +1,12 @@
-import { runSnatchGroup } from "../fixtures/snatch";
-import {expect} from "bun:test";
+import { queueBookSelection } from "../../src/media/book-selection";
+import {model} from "./model";
+import * as service from "../../src/library/service";
+import {expect,spyOn} from "bun:test";
 import bencode from "bencode";
 import {mkdtempSync,realpathSync,rmSync,writeFileSync} from "node:fs";
 import {join} from "node:path";
 import {tmpdir} from "node:os";
 import {openDatabase} from "../../src/db";
-import {runSnatch,admitBookFormats} from "../../src/library/service";
 import {inspectMetainfo} from "../../src/media/metainfo";
 import {torrentCacheKeyFor} from "../../src/media/torrent-cache";
 import type {TorrentRef} from "../../src/media/torrent-client";
@@ -51,32 +52,52 @@ export function threeVolumes(audio?: readonly Buffer[]) {
   const hashes = parts.map(part => part.infoHash);
   const job = (i:number) => repo.listReleaseDownloadJobs(repo.bookReleases.byInfoHash(hashes[i]!)!.id)[0]!;
   const op = (i:number) => repo.operations.get(repo.getJobExecution(job(i).id)!.run_id)!;
-  const tick = () => operationDispatcher({repo,getSettings:()=>settings,bookTorrentClient:client,
+  let review:ReturnType<typeof model>|undefined;
+  const tick = () => operationDispatcher({repo,getSettings:()=>settings,bookTorrentClient:client,modelProvider:review?.provider,
     downloadNetworkAvailable:async () => true,onLog(){}})();
-  return {root,settings,client,hashes,op,job,tick,book,reader,parts,
+  const queue = (indices:number[]) => queueBookSelection(repo,{bookId:book.id,mediaType:"ebook",
+    parts:indices.map(i=>({...parts[i]!,guid:parts[i]!.providerGuid,mediaType:"ebook"}))});
+  let single:number|undefined;
+  return {queue,root,settings,client,hashes,op,job,tick,book,reader,parts,
     get db() {return db;},
     get repo() {return repo;},
-    async one(index:number, mode:"automatic"|"manual"|"join") {
-      const {torrentBytes,...part} = parts[index]!;
-      const item = {bookId:book.id,mediaType:"ebook" as const};
-      if (mode === "automatic") {
-        const result = await runSnatchGroup(repo,settings,{...item,parts:[part],
-          manifestation:{label:null,editionNote:null,selectionNote:"First choice"}},
-          {automatic:true,requiresDemand:true,bookTorrentClient:client});
-        return result.results[0]!;
-      }
-      return runSnatch(repo,settings,{...item,...part},{bookTorrentClient:client,
-        registration:mode === "join" ? {restore:()=>torrentBytes,pin(){},bound(){}} : undefined});
+    async one(index:number, _mode:"manual") {
+      const result = queue([index]);
+      expect(await tick()).toBe(true);
+      expect(op(index)).toMatchObject({stage:"observe-transfer",status:"waiting"});
+      single = index;
+      return result;
     },
     renew() {
       repo.catalog.recordRequest(book.id,reader.id);
-      return admitBookFormats(repo,book.id,["ebook"]).jobId;
+      return service.admitBookFormats(repo,book.id,["ebook"]).jobId;
     },
-    async start(state:"downloading"|"inactive" = "downloading") {
-      await runSnatchGroup(repo,settings,{bookId:book.id,mediaType:"ebook",manifestation:{label:null,editionNote:null},parts},
-        {automatic:true,requiresDemand:true,bookTorrentClient:client});
-      for (const hash of hashes) client.records.get(hash)!.snapshot.state = state;
-      expect(client.batches).toHaveLength(0);
+    async automatic(count=3) {
+      settings.agents.apiKey="fixture";
+      repo.updateSettings(settings);
+      const selected = parts.slice(0,count);
+      review = model([
+        {primaryQuery:"Three volumes An Author",alternateQuery:null},
+        {selections:[{parts:selected.map((_,i)=>i)}],confidence:1,reason:"In reading order"},
+        ...selected.map(()=>({selectedIndices:[0],confidence:1,reason:"Single PDF"})),
+      ]);
+      const search = spyOn(service,"runSearchBatch").mockResolvedValue({
+        results:selected.map(({torrentBytes,...part},i)=>({...part,guid:part.providerGuid,
+          title:"Three volumes An Author English "+part.title+" PDF",mediaType:"ebook" as const,
+          sizeBytes:100,seeders:10-i,leechers:0,raw:{}})),failures:[],
+      });
+      try {
+        const {jobId}=service.admitBookFormats(repo,book.id,["ebook"]);
+        expect(await tick()).toBe(true);
+        expect(op(0)).toMatchObject({stage:"observe-transfer",status:"waiting"});
+        return jobId;
+      } finally {search.mockRestore();}
+    },
+    async start() {
+      const {jobId} = queue([0,1,2]);
+      expect(await tick()).toBe(true);
+      expect(op(0)).toMatchObject({stage:"observe-transfer",status:"waiting"});
+      return jobId;
     },
     reopen() {db.close();db=openDatabase(file);repo=new BooksRepo(db);},
     complete(i:number) {
@@ -84,6 +105,7 @@ export function threeVolumes(audio?: readonly Buffer[]) {
       const bytes = payload(i);
       writeFileSync(record.files[0]!.path,bytes);
       Object.assign(record.snapshot,{state:"seeding",complete:true,bytesDone:bytes.length});
+      if (i===single) expect(repo.operations.signalTransfers("torrent:"+hashes[i])).toBe(1);
     },
     signal(i:number) {return repo.operations.signalTransfers("torrent:"+hashes[i]);},
     expireBackoff(i:number) {

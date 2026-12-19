@@ -1,19 +1,19 @@
 import {expect,test} from "bun:test";
 import {threeVolumes as fixture} from "../fixtures/three-volumes";
 
-test.each(["automatic","manual","withdrawn","joined","late join","exhausted","other choice","lost origin"])(
+test.each(["manual","automatic","withdrawn","lost origin","exhausted"])(
   "a first edition waits for publication after the file claim: %s", async scenario => {
     using f = fixture();
-    const first = await f.one(0,scenario === "manual" ? "manual" : "automatic");
-    expect(await f.tick()).toBe(true);
+    const manual = scenario==="manual" || scenario==="exhausted";
+    const writer = manual ? (await f.one(0,"manual")).jobId : await f.automatic(1);
     f.complete(0);
-    expect(f.signal(0)).toBe(1);
+    if (!manual) expect(f.signal(0)).toBe(1);
     // Fail only the publication transaction. The file must survive, but
     // neither the library nor a reader should see the candidate yet.
     f.db.exec(`CREATE TEMP TRIGGER interrupt_promotion BEFORE UPDATE OF preferred_score ON manifestation_keys
       WHEN NEW.preferred_score>=0 BEGIN SELECT raise(ABORT,'interrupted promotion'); END`);
     await expect(f.tick()).rejects.toThrow("interrupted promotion");
-    const asset = f.repo.assets.findAssetByProducer(first.jobId!)!;
+    const asset = f.repo.assets.findAssetByProducer(writer)!;
     const id = asset.manifestation_id!;
     const visible = () => f.repo.assets.editions(f.book.id).ebook?.manifestation.id;
     expect(visible()).toBeUndefined();
@@ -30,125 +30,66 @@ test.each(["automatic","manual","withdrawn","joined","late join","exhausted","ot
     expect(visible()).toBeUndefined();
     if (scenario === "lost origin")
       expect(f.db.run("DELETE FROM lifecycle_version_transfers WHERE version_id=?",["book:"+id]).changes).toBe(1);
-    if (scenario === "joined") expect(await f.one(0,"join")).toMatchObject({idempotent:true,jobId:first.jobId});
-    if (scenario === "other choice") await f.one(1,"manual");
-    if (["withdrawn","joined","late join","manual"].includes(scenario)) expect(f.withdraw()).toBe(true);
-    if (scenario === "exhausted") {
-      expect((await f.one(0,"join")).jobId).toBe(first.jobId);
-      expect(f.repo.listJobsByType("acquire")).toHaveLength(0);
-      expect(f.withdraw()).toBe(true);
+
+    if (scenario==="manual") expect(f.queue([0])).toMatchObject({idempotent:true,jobId:writer});
+    if (scenario==="manual" || scenario==="withdrawn") expect(f.withdraw()).toBe(true);
+    if (scenario==="exhausted") {
+      expect(f.repo.retryJob(writer)).toMatchObject({id:writer,status:"queued"});
     } else f.expireBackoff(0);
-    for (let n=0;n<3 && f.job(0).status!=="succeeded";n++) expect(await f.tick()).toBe(true);
-    expect(f.job(0).status).toBe("succeeded");
-    if (scenario === "withdrawn" || scenario === "late join") {
-      expect(visible()).toBeUndefined();
-      f.reopen();
-      const next = scenario === "withdrawn" ? f.renew() : (await f.one(0,"join")).jobId!;
-      if (scenario === "late join") {
-        expect(next).toBeGreaterThan(first.jobId!);
-        f.reopen();
-        expect((await f.one(0,"join")).jobId).toBe(next);
-        expect(f.repo.listJobsByType("acquire")).toHaveLength(1);
-      }
-      expect(await f.tick()).toBe(true);
-      expect(f.repo.getJobStatus(next)).toBe("succeeded");
-    }
-    if (scenario === "other choice" || scenario === "lost origin") {
-      expect(visible()).toBeUndefined();
-      expect(f.repo.assets.reviews.get("book:" + id, "upgrade")).toMatchObject({status:"retained"});
-      if (scenario === "lost origin") expect(f.repo.assets.getManifestationWithContainers(id)).toBeNull();
-    } else {
-      expect(visible()).toBe(id);
-      expect(f.repo.assets.reviews.get("book:" + id, "upgrade")).toMatchObject({status:"active"});
-      expect(f.db.query<{publisher_id:string|null},[string]>("SELECT publisher_id FROM lifecycle_publications WHERE version_id=? AND status='active'")
-        .get("book:"+id)?.publisher_id).toBe(scenario === "manual" ? "book:"+first.release.id : null);
-    }
-    expect(f.repo.assets.listAssetsByBook(f.book.id).map(row => row.id)).toEqual([asset.id]);
-    expect(f.client.adds).toEqual(f.hashes.slice(0,scenario === "other choice" ? 2 : 1));
-  });
-
-test.each(["lost","redirect","hash only","intact"])("upgrading a pending download: %s", async scenario => {
-  using f = fixture();
-  await f.one(0,"automatic");
-  const [edition] = f.repo.assets.listManifestationsByBook(f.book.id);
-  const other = f.repo.assets.addManifestation({bookId:f.book.id,kind:"ebook",label:"Other",preferredScore:0});
-  const id = f.job(0).id;
-  expect(f.db.run(`INSERT INTO app_state(key,value_json,updated_at)
-    SELECT 'book-quality-upgrade:' || (value_json ->> '$.candidateId'),value_json,updated_at
-    FROM lifecycle_publication_reviews WHERE purpose='upgrade'`).changes).toBe(1);
-  f.db.exec("DROP TABLE lifecycle_publication_reviews");
-  f.db.run("UPDATE lifecycle_installation SET revision=48");
-  if (scenario === "lost" || scenario === "hash only")
-    expect(f.db.run("DELETE FROM lifecycle_contributions WHERE job_id=?",[id]).changes).toBe(1);
-  if (scenario === "lost") f.db.run("UPDATE jobs SET payload_json=NULL WHERE id=?",[id]);
-  if (scenario === "redirect") f.db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.manifestationId',?) WHERE id=?",[other.id,id]);
-  if (scenario === "hash only") f.db.run("UPDATE jobs SET payload_json=json_object('infoHash',?) WHERE id=?",[f.hashes[0]!,id]);
-  if (scenario === "intact")
-    expect(f.db.run("UPDATE lifecycle_contributions SET review_first=1 WHERE job_id=?",[id]).changes).toBe(1);
-  f.reopen();
-  expect(f.repo.assets.reviews.get("book:" + edition!.id, "upgrade")).toMatchObject({
-    candidateId:edition!.id, status:"staged", parts:1,
-  });
-  expect(f.db.query("SELECT key FROM app_state WHERE key GLOB 'book-quality-upgrade:*'").all()).toEqual([]);
-  if (scenario === "intact") {
-    f.db.run("UPDATE jobs SET payload_json=NULL WHERE id=?",[id]);
+    expect(await f.tick()).toBe(true);
     f.reopen();
-    expect(f.repo.acquisitionParts!.requireDestination(f.job(0))).toMatchObject({manifestationId:edition!.id,preferAgentImport:true});
-  } else {
-    expect(f.repo.acquisitionParts!.destination(f.job(0))).toBeNull();
-    f.complete(0);
-    await expect(f.tick()).rejects.toThrow("destination");
-    expect(f.repo.assets.listAssetsByBook(f.book.id)).toHaveLength(0);
-    expect(f.repo.assets.listManifestationsByBook(f.book.id)).toHaveLength(2);
-  }
-});
+    if (scenario==="withdrawn" || scenario==="lost origin") {
+      expect(visible()).toBeUndefined();
+      expect(f.repo.assets.getManifestationWithContainers(id)).toBeNull();
+    } else {
+      expect(f.repo.getJobStatus(writer)).toBe("succeeded");
+      expect(visible()).toBe(id);
+      expect(f.repo.assets.reviews.get("book:"+id,"upgrade")).toMatchObject({status:"active"});
+      expect(f.db.query("SELECT publisher_id FROM lifecycle_publications WHERE status='active'").values())
+        .toEqual([["discovery:"+writer]]);
+      if (manual) expect(f.queue([0])).toMatchObject({idempotent:true,jobId:writer});
+    }
+    expect(f.repo.assets.listAssetsByBook(f.book.id).map(row=>row.id)).toEqual([asset.id]);
+    expect(f.client.adds).toEqual([f.hashes[0]!]);
+  });
 
-test.each([1,3])("a restart uses the recorded destinations for %i parts without job instructions", async count => {
+test.each(["redirect","duplicate"])("a job payload cannot %s a recorded destination", async mode => {
   using f = fixture();
-  if (count === 1) await f.one(0,"automatic");
-  else await f.start();
-  const [edition] = f.repo.assets.listManifestationsByBook(f.book.id);
-  expect(f.db.run("UPDATE jobs SET payload_json=NULL WHERE type='download'").changes).toBe(count);
+  const {jobId} = await f.one(0,"manual");
+  const grant = f.repo.acquisitionParts.destination(f.job(0))!;
+  const other = f.repo.assets.addManifestation({bookId:f.book.id,kind:"ebook",label:"Other"});
+  expect(f.db.run(`UPDATE jobs SET payload_json=json_set(payload_json,
+    '$.manifestationId',?,'$.sequenceInManifestation',?) WHERE id=?`,
+    [mode==="redirect" ? other.id : grant.manifestationId,grant.sequenceInManifestation,jobId]).changes).toBe(1);
   f.reopen();
-  for (let i=0;i<count;i++) f.complete(i);
-  for (let n=0;n<count+3 && await f.tick();n++) f.reopen();
-  const active = f.repo.assets.editions(f.book.id).ebook!;
-  expect(active?.manifestation.id).toBe(edition!.id);
-  expect(active.containers.map(asset => f.repo.assets.producerForAsset(asset.id)))
-    .toEqual(Array.from({length:count},(_,i) => f.job(i).id));
-  expect(f.repo.assets.listManifestationsByBook(f.book.id)).toHaveLength(1);
-  expect(f.client.adds).toEqual(f.hashes.slice(0,count));
+  f.complete(0);
+  expect(await f.tick()).toBe(true);
+  expect(f.repo.assets.editions(f.book.id).ebook?.manifestation.id).toBe(grant.manifestationId!);
+  expect(f.repo.assets.listAssetsByManifestation(other.id)).toEqual([]);
+  expect(f.repo.assets.listAssetsByBook(f.book.id)).toHaveLength(1);
 });
 
-test.each(["redirect","duplicated destination","missing assignment","reassigned during commit"])("a single download cannot publish after %s", async failure => {
+test.each(["redirect","missing assignment","reassigned during commit"])("a single download cannot publish after %s", async failure => {
   using f = fixture();
-  await f.one(0,"automatic");
-  expect(await f.tick()).toBe(true);
+  await f.one(0,"manual");
   f.complete(0);
-  expect(f.signal(0)).toBe(1);
   const writer = f.job(0).id;
   const other = f.repo.assets.addManifestation({bookId:f.book.id,kind:"ebook",label:"Other"});
   if (failure === "reassigned during commit") {
     f.db.exec(`CREATE TEMP TRIGGER move_destination AFTER INSERT ON assets BEGIN
       UPDATE lifecycle_contributions SET version_id='book:${other.id}' WHERE job_id=${writer};
     END`);
-  } else if (failure === "duplicated destination") {
-    const grant = f.repo.acquisitionParts.requireDestination(f.job(0));
-    expect(f.db.run(`UPDATE jobs SET payload_json=json_set(payload_json,
-      '$.manifestationId',?,'$.sequenceInManifestation',?) WHERE id=?`,
-      [grant.manifestationId,grant.sequenceInManifestation,writer]).changes).toBe(1);
   } else if (failure === "redirect") {
-    expect(f.db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.manifestationId',?) WHERE id=?",
-      [other.id,writer]).changes).toBe(1);
+    expect(f.db.run("UPDATE lifecycle_contributions SET version_id=? WHERE job_id=?",
+      ["book:"+other.id,writer]).changes).toBe(1);
   } else {
     expect(f.db.run("DELETE FROM lifecycle_contributions WHERE job_id=?",[writer]).changes).toBe(1);
-    f.db.run("UPDATE jobs SET payload_json=NULL WHERE id=?",[writer]);
   }
   if (failure !== "reassigned during commit") f.reopen();
-  await expect(f.tick()).rejects.toThrow("destination");
+  await expect(f.tick()).rejects.toThrow(failure==="reassigned during commit" ? "destination" : "Book source changed");
   expect(f.repo.assets.listAssetsByBook(f.book.id)).toHaveLength(0);
   if (failure === "reassigned during commit") {
-    expect(f.repo.acquisitionParts!.requireDestination(f.job(0)).manifestationId).not.toBe(other.id);
+    expect(f.repo.acquisitionParts.destination(f.job(0))!.manifestationId).not.toBe(other.id);
     f.db.exec("DROP TRIGGER move_destination");
   }
   expect(f.repo.assets.editions(f.book.id).ebook).toBeNull();
@@ -157,143 +98,138 @@ test.each(["redirect","duplicated destination","missing assignment","reassigned 
 
 test("one dispatcher turn observes three transfers and routes completed siblings to their original importers", async () => {
   using f = fixture();
-  await f.start();
-  expect(await f.tick()).toBe(true);
-  expect(f.client.batches).toHaveLength(1);
-  expect([...f.client.batches[0]!].sort()).toEqual([...f.hashes].sort());
-  for (const i of [0,1,2]) expect(f.op(i)).toMatchObject({stage:"observe-transfer",status:"waiting"});
+  const writer = await f.start();
+  expect(f.client.batches).toEqual([f.hashes]);
+  expect(f.op(0).due_ms).toBeGreaterThan(Date.now());
+  const members = JSON.parse(f.op(0).state_json!).members;
+  expect(members).toMatchObject(f.hashes.map(hash=>({nativeId:hash,source:"torrent:"+hash,
+    clientId:f.client.id,id:"torrent:"+f.repo.bookTorrents.get(hash)!.registrationId})));
   expect(await f.tick()).toBe(false);
   f.reopen();
   f.complete(1);
   expect(f.signal(0)).toBe(1);
-  await f.tick();
-  expect(f.op(1)).toMatchObject({stage:"inspect",status:"ready"});
-  expect(f.op(2).status).toBe("waiting");
-  f.reopen();
-  await f.tick();
-  expect(f.job(1).status).toBe("succeeded");
+  expect(await f.tick()).toBe(true);
+  const middle = f.repo.assets.findAssetByProducer(writer,1)!;
+  expect(middle.source_release_id).toBe(f.repo.bookReleases.byInfoHash(f.hashes[1]!)!.id);
+  expect(f.repo.assets.listAssetsByBook(f.book.id)).toHaveLength(1);
   expect(f.repo.assets.editions(f.book.id).ebook).toBeNull();
+  expect(f.op(1)).toMatchObject({stage:"observe-transfer",status:"waiting"});
+  f.reopen();
   f.complete(0);
   f.complete(2);
   expect(f.signal(2)).toBe(1);
-  await f.tick();
-  expect(f.op(0).stage).toBe("inspect");
-  expect(f.client.batches.map(batch => batch.length)).toEqual([3,3,2]);
+  expect(await f.tick()).toBe(true);
+  expect(f.client.batches).toEqual([f.hashes,f.hashes,f.hashes]);
   f.reopen();
-  await f.tick();
-  const files = f.repo.assets.editions(f.book.id).ebook?.containers;
-  expect(f.db.query("SELECT publisher_id IS NULL FROM lifecycle_publications WHERE status='active'").values()).toEqual([[1]]);
-  expect(files?.map(asset => asset.id)).toEqual([0,1,2].map(i => f.repo.assets.findAssetByProducer(f.job(i).id)!.id));
+  const files = f.repo.assets.editions(f.book.id).ebook!.containers;
+  expect(files.map(asset=>asset.id)).toEqual([0,1,2].map(i=>f.repo.assets.findAssetByProducer(writer,i)!.id));
+  expect(files[1]!.id).toBe(middle.id);
+  expect(f.repo.getJobStatus(writer)).toBe("succeeded");
   expect(f.client.adds).toEqual(f.hashes);
-  expect(f.client.resumes).toEqual([]);
+  expect(f.client.resumes).toEqual(f.hashes);
 });
 
 test.each(["first","later"])("a wake racing the %s group read survives restart without parking on stale progress", async when => {
   using f = fixture();
-  await f.start();
-  if (when === "later") {
-    await f.tick();
+  const {jobId} = f.queue([0,1,2]);
+  if (when==="later") {
+    expect(await f.tick()).toBe(true);
     expect(f.signal(0)).toBe(1);
   }
   f.client.duringRead = () => {
     f.complete(2);
     expect(f.signal(2)).toBe(1);
+    const {kind,id} = f.op(0);
+    expect(f.repo.operations.claim(kind,{id,concurrency:4,leaseMs:30_000})).toBeNull();
   };
-  await f.tick();
+  expect(await f.tick()).toBe(true);
   expect(f.op(2).due_ms).toBeLessThanOrEqual(Date.now());
+  expect(f.repo.assets.listAssetsByBook(f.book.id)).toEqual([]);
   f.client.duringRead = () => {};
   f.reopen();
-  await f.tick();
-  expect(f.job(2).status).toBe("succeeded");
+  expect(await f.tick()).toBe(true);
+  expect(f.repo.assets.findAssetByProducer(jobId,2)).not.toBeNull();
   expect(f.job(0).status).toBe("queued");
 });
 
 test("withdrawal during a group read cannot start sibling imports or resume a torrent", async () => {
   using f = fixture();
-  await f.start();
-  await f.tick();
+  await f.automatic();
   f.complete(1);
+  f.client.records.get(f.hashes[2]!)!.snapshot.state="inactive";
+  const resumed = [...f.client.resumes];
   expect(f.signal(0)).toBe(1);
   f.client.duringRead = () => {expect(f.withdraw()).toBe(true);};
   await f.tick();
   f.reopen();
-  expect(f.op(1).stage).not.toBe("inspect");
+  expect(f.op(1).status).toBe("cancelled");
   expect(f.repo.assets.listAssetsByBook(f.book.id)).toEqual([]);
-  expect(f.client.resumes).toEqual([]);
+  expect(f.client.resumes).toEqual(resumed);
 });
 
-test("paused parts restart under their own leases without repeating the group read", async () => {
+test("paused parts restart together under one lease without repeating the group read", async () => {
   using f = fixture();
-  await f.start("inactive");
-  await f.tick();
-  expect(f.client.resumes).toHaveLength(1);
+  await f.start();
+  expect(f.client.resumes).toEqual(f.hashes);
+  expect(f.client.batches).toEqual([f.hashes]);
   f.reopen();
-  await f.tick();
-  expect(f.client.resumes).toHaveLength(2);
-  await f.tick();
-  expect([...f.client.resumes].sort()).toEqual([...f.hashes].sort());
-  expect(f.client.batches).toHaveLength(1);
   expect(await f.tick()).toBe(false);
   expect(f.signal(1)).toBe(1);
   await f.tick();
-  expect(f.client.batches.map(batch => batch.length)).toEqual([3,3]);
-  expect(f.client.resumes).toHaveLength(3);
-});
-
-test("a sibling claimed during a read keeps its lease and the right to inspect its own transfer", async () => {
-  using f = fixture();
-  await f.start();
-  await f.tick();
-  f.complete(1);
-  f.complete(2);
-  expect(f.signal(0)).toBe(1);
-  f.client.duringRead = () => {
-    expect(f.signal(1)).toBe(1);
-    const {kind,id} = f.op(1);
-    expect(f.repo.operations.claim(kind,{id,concurrency:4,leaseMs:30_000})).not.toBeNull();
-  };
-  await f.tick();
-  f.reopen();
-  expect(f.op(1)).toMatchObject({stage:"observe-transfer",status:"running"});
-  expect(f.repo.bookReleases.byInfoHash(f.hashes[1]!)?.status).toBe("downloading");
-  expect(f.op(2)).toMatchObject({stage:"inspect",status:"ready"});
+  expect(f.client.batches).toEqual([f.hashes,f.hashes]);
+  expect(f.client.resumes).toEqual(f.hashes);
 });
 
 test("a misdirected last member rejects the whole response before any inspection handoff", async () => {
   using f = fixture();
-  await f.start();
-  await f.tick();
+  const writer = await f.start();
   f.complete(1);
   f.client.misroute = true;
   expect(f.signal(0)).toBe(1);
-  await expect(f.tick()).rejects.toThrow("Transfer group changed identity or layout");
+  await expect(f.tick()).rejects.toThrow("Book transfer changed location");
   f.reopen();
-  for (const i of [1,2]) expect(f.op(i)).toMatchObject({stage:"observe-transfer",status:"waiting",failures:0});
+  expect(f.op(0)).toMatchObject({stage:"observe-transfer",status:"ready",failures:1});
+  expect(f.repo.assets.listAssetsByBook(f.book.id)).toEqual([]);
   expect(f.repo.bookReleases.byInfoHash(f.hashes[1]!)?.status).toBe("downloading");
+  f.client.misroute=false;
+  f.expireBackoff(0);
+  expect(await f.tick()).toBe(true);
+  expect(f.repo.assets.findAssetByProducer(writer,1)).not.toBeNull();
 });
 
-test("a moved sibling cannot exhaust a completed writer's retry budget across restart", async () => {
+test("a moved sibling cannot redirect a completed file across restart", async () => {
   using f = fixture();
-  await f.start();
-  await f.tick();
+  const writer = await f.start();
   f.complete(0);
   const moved = f.client.records.get(f.hashes[2]!)!.snapshot;
-  moved.location = {...moved.location,relativePath:"moved"};
+  const expected = moved.location;
+  moved.location = {...expected,relativePath:"moved"};
   expect(f.signal(0)).toBe(1);
-  await expect(f.tick()).rejects.toThrow("Transfer group changed identity or layout");
-  expect(f.op(0)).toMatchObject({status:"ready",failures:1});
+  await expect(f.tick()).rejects.toThrow("Book transfer changed location");
+  f.reopen();
+  f.expireBackoff(0);
+  await expect(f.tick()).rejects.toThrow("Book transfer changed location");
+  expect(f.repo.assets.listAssetsByBook(f.book.id)).toEqual([]);
+  moved.location=expected;
   f.reopen();
   f.expireBackoff(0);
   await f.tick();
-  expect(f.job(0).status).toBe("succeeded");
-  expect(f.client.batches).toHaveLength(2);
-  expect(f.repo.assets.findAssetByProducer(f.job(0).id)).not.toBeNull();
+  expect(f.repo.assets.findAssetByProducer(writer,0)).not.toBeNull();
+  expect(f.repo.assets.findAssetByProducer(writer,2)).toBeNull();
   expect(f.repo.assets.editions(f.book.id).ebook).toBeNull();
-  expect(f.signal(2)).toBe(1);
-  await expect(f.tick()).rejects.toThrow("Transfer group changed identity or layout");
-  f.reopen();
-  f.expireBackoff(2);
-  await expect(f.tick()).rejects.toThrow("Book torrent identity or location changed");
-  expect(f.repo.assets.findAssetByProducer(f.job(2).id)).toBeNull();
   expect(f.client.adds).toEqual(f.hashes);
+});
+
+test("a restarted acquisition authenticates every subscribed registration before reading the client", async () => {
+  using f = fixture();
+  await f.start();
+  f.complete(0);
+  expect(f.signal(0)).toBe(1);
+  expect(f.db.run(`UPDATE operations SET state_json=json_set(state_json,
+    '$.members[2].id',json_extract(state_json,'$.members[1].id')) WHERE id=?`,[f.op(0).id]).changes).toBe(1);
+  f.reopen();
+  await expect(f.tick()).rejects.toThrow("Transfer subscription changed identity");
+  expect(f.client.batches).toEqual([f.hashes]);
+  expect(f.client.resumes).toEqual(f.hashes);
+  expect(f.repo.assets.listAssetsByBook(f.book.id)).toEqual([]);
 });

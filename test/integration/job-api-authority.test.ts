@@ -1,6 +1,11 @@
+import { queueBookSelection } from "../../src/media/book-selection";
+import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
+import { defaultSettings } from "../../src/settings";
+import { bookTorrentMetainfo } from "../mocks/book-torrent";
+import { MockBookTorrentClient } from "../mocks/book-torrents";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { hashSessionToken } from "../../src/auth";
@@ -18,11 +23,18 @@ test("job RPC reads operation failures and cancellation without a reconciliation
   const token = "journal-authority-test";
   repo.identity.createSession(user.id, hashSessionToken(token), new Date(Date.now() + 60_000).toISOString());
   const book = repo.catalog.createBook({title:"Fixture", author:"Fixture"});
-  const release = repo.bookReleases.create({ bookId: book.id, title: book.title, mediaType: "ebook", provider: "fixture", infoHash: "a".repeat(40), url: "https://fixture.invalid", status: "downloaded" });
-  const failed = repo.createJob({ type: "download",bookId:book.id,releaseId: release.id, maxAttempts: 1 });
+  const settings = defaultSettings({ libraryRoot: await realpath(root) });
+  const client = new MockBookTorrentClient(path.join(settings.libraryRoot, ".podible", "downloads"));
+  client.failResumeOnce = true;
+  const part = { title:book.title, provider:"fixture", guid:"book", providerGuid:"book", mediaType:"ebook", url:"https://fixture.invalid/book" };
+  repo.registrationCache.put({ ...part, key:torrentCacheKeyFor(part),
+    torrentBytes:bookTorrentMetainfo("book.pdf") });
+  const {jobId} = queueBookSelection(repo,{bookId:book.id,mediaType:"ebook",parts:[part]});
+  db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [jobId]);
+  const failed = repo.getJob(jobId)!;
   const cancelled = repo.createJob({ type: "cover_generation", bookId:book.id, maxAttempts: 1 });
   let handledDownload = false;
-  const runtime = await testWorker({ repo, getSettings: () => repo.getSettings(), onLog() {} }, {
+  const runtime = await testWorker({ repo, getSettings: () => settings, bookTorrentClient:client, downloadNetworkAvailable:async () => true, onLog() {} }, {
     processJob: async (ctx, job) => {
       if (job.id === failed.id) handledDownload = true;
       ctx.deferProvider!(60_000);
@@ -53,6 +65,9 @@ test("job RPC reads operation failures and cancellation without a reconciliation
     repo.markJobCancelled(cancelled.id);
     const failedResult = await rpc("jobs.get", { jobId: failed.id });
     expect(failedResult.job.status).toBe("failed");
+    expect(client.adds).toHaveLength(1);
+    expect(failedResult.job.error).toBe("book-acquisition-failed");
+    expect(client.failResumeOnce).toBe(false);
     expect(handledDownload).toBe(false);
     expect(failedResult.job.error).toBe(repo.getJob(failed.id)!.error);
     expect(failedResult.job.attempt_count).toBe(1);

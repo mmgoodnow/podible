@@ -1,24 +1,28 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openDatabase } from "../../src/db";
-import { runSnatch } from "../../src/library/service";
+import * as service from "../../src/library/service";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { bookTorrentMetainfo } from "../mocks/book-torrent";
+import { model } from "../fixtures/model";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
 
 test("returning demand resumes an externally paused book after withdrawal and eleven minutes of downtime", async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "book-resume-")));
   const path = join(root, "app.sqlite");
   const settings = defaultSettings({ libraryRoot: root });
+  settings.agents.apiKey = "fixture";
+  const reviewer = model([{primaryQuery:"Fixture Author",alternateQuery:null},
+    {selections:[{parts:[0]}],confidence:1,reason:"Complete audiobook"}]);
   const client = new MockBookTorrentClient(join(root, ".podible", "downloads"));
   let db = openDatabase(path);
   const tick = () => operationDispatcher({ repo: new BooksRepo(db), getSettings: () => settings,
-    bookTorrentClient: client, downloadNetworkAvailable: async () => true })();
+    modelProvider:reviewer.provider, bookTorrentClient: client, downloadNetworkAvailable: async () => true })();
   try {
     const repo = new BooksRepo(db);
     const book = repo.catalog.createBook({ title: "Fixture", author: "Author" });
@@ -26,13 +30,15 @@ test("returning demand resumes an externally paused book after withdrawal and el
     repo.catalog.recordRequest(book.id, reader.id);
     const offer = { provider: "fixture", providerGuid: "book", url: "https://fixture.invalid/book" };
     repo.registrationCache.put({ ...offer, key: torrentCacheKeyFor(offer), torrentBytes: bookTorrentMetainfo("book.mp3") });
-    const { release, jobId } = await runSnatch(repo, settings, {
-      ...offer, bookId: book.id, mediaType: "audio", title: book.title,
-    }, { automatic: true, requiresDemand: true, bookTorrentClient: client });
-    const hash = release.info_hash;
-    const snapshot = client.records.get(hash)!.snapshot;
-    const id = repo.getJobExecution(jobId!)!.run_id;
+    using search = spyOn(service,"runSearchBatch").mockResolvedValue({results:[{
+      ...offer, guid:offer.providerGuid, title:"Fixture Author English Audiobook MP3", mediaType:"audio",
+      seeders:10, leechers:0, sizeBytes:100, infoHash:null, raw:{},
+    }], failures:[]});
+    const {jobId} = service.admitBookFormats(repo,book.id,["audio"]);
+    const id = repo.getJobExecution(jobId)!.run_id;
     expect(await tick()).toBe(true);
+    const hash = repo.bookReleases.forBook(book.id)[0]!.info_hash;
+    const snapshot = client.records.get(hash)!.snapshot;
     expect(repo.operations.get(id)).toMatchObject({ stage: "observe-transfer", status: "waiting" });
     expect(repo.catalog.withdrawRequest(book.id, reader.id)).toBe(true);
     expect(client.controls).toEqual([]);
@@ -45,7 +51,7 @@ test("returning demand resumes an externally paused book after withdrawal and el
     restarted.catalog.recordRequest(book.id, reader.id);
     db.run("UPDATE operations SET due_ms=0 WHERE id=?", [id]);
     expect(await tick()).toBe(true);
-    expect(restarted.listJobsByType("acquire")).toHaveLength(0);
+    expect(restarted.listJobsByType("acquire").map(job=>job.id)).toEqual([jobId]);
     expect(client.resumes).toEqual([hash, hash]);
     expect(snapshot.state).toBe("downloading");
     expect(restarted.operations.get(id)).toMatchObject({ stage: "observe-transfer", status: "waiting" });
@@ -60,7 +66,8 @@ test("returning demand resumes an externally paused book after withdrawal and el
     expect(await tick()).toBe(true);
     expect(saved()).toMatchObject({ lastBytes: 0, progressedAt: start, awaitingStart: true });
     expect(client.adds).toEqual([hash]);
-    expect(restarted.listJobsByType("download")).toHaveLength(1);
+    expect(search).toHaveBeenCalledTimes(1);
+    expect(restarted.listJobsByType("download")).toHaveLength(0);
   } finally {
     db.close();
     rmSync(root, { recursive: true, force: true });

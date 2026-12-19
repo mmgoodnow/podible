@@ -5,13 +5,13 @@ type Options = {
   exclusive?: boolean;
   periodic?: readonly string[];
   expireRoutineSuccess?: boolean;
-  activity?: "acquisition" | "download";
+  activity?: "acquisition";
   completionEvents?: boolean;
   refreshLibrary?: boolean;
   attempts?: number;
 };
 
-// One foreground budget, including delegated download and import writers.
+// One foreground budget, including import writers.
 // Waiting operations release their slot; background reuse has its own limit.
 const writers = { pool: "writers", concurrency: 4 };
 
@@ -34,7 +34,6 @@ export const jobPolicy = {
   movie_acquire: job("machine", "acquire", writers, "movie", video),
   tv_acquire: job("machine", "acquire", writers, "tv", video),
   acquire: job("machine", "select", writers, "book", { registration:"parts", resume: ["wait-provider","attached","observe-transfer","inspect"], activity: "acquisition", completionEvents:true, refreshLibrary:true }),
-  download: job("machine", "download", writers, "release", { resume: ["observe-transfer", "inspect"], activity: "download", completionEvents: true, refreshLibrary: true }),
   import: job("machine", "import", writers, "release", { activity: "acquisition" }),
   torrent_reuse_backfill: job("machine", "inventory", 1, "none", { resume: ["providers"] }),
   torrent_reuse: job("machine", "plan", 2, "reuse", { registration:{stage:"register"},
