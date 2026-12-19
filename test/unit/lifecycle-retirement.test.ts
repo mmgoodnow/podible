@@ -4,6 +4,7 @@ import { openDatabase } from "../../src/db";
 import { expect, test } from "bun:test";
 import { assertNoRetirement, RetirementStore } from "@podible/lifecycle/retirement";
 import { RegistrationJournal } from "@podible/lifecycle/registration";
+import { damageOrigin } from "../fixtures/origin-damage";
 import { AttemptStore, DemandStore, LifecycleStore, VersionStore } from "@podible/lifecycle/store";
 
 const workId = "work";
@@ -261,8 +262,10 @@ for (const [reason,sql] of Object.entries({
   "unproven consumers": "UPDATE lifecycle_transfers SET consumer_manifest=NULL WHERE id='source'",
   "missing reservation": "UPDATE lifecycle_acquisition_items SET reserved=0 WHERE item_id='a'",
   "unresolved identity": "INSERT INTO lifecycle_origin_holds(version_id,client_id,native_id) VALUES('pack',NULL,NULL)",
-  "missing origin": "DELETE FROM lifecycle_version_transfers",
-  "missing release pin": "DELETE FROM lifecycle_version_releases",
+  "missing origin": "DELETE FROM lifecycle_version_origins",
+  "missing transfer": "UPDATE lifecycle_version_origins SET transfer_id='missing'",
+  "missing release pin": "UPDATE lifecycle_version_origins SET release_id='missing'",
+  "crossed transfer": "UPDATE lifecycle_version_origins SET transfer_id='alternative'",
   "partial mapping": "DELETE FROM lifecycle_file_sources WHERE item_id='b'",
   "missing pack file": "DELETE FROM lifecycle_version_files WHERE item_id='b'",
   "dangling inventory reference": "PRAGMA foreign_keys=OFF; DELETE FROM lifecycle_files WHERE id='b'; PRAGMA foreign_keys=ON",
@@ -278,7 +281,8 @@ for (const [reason,sql] of Object.entries({
     using db = fixture(true);
     const store = new RetirementStore(db);
     expect(store.candidates(workId)).toHaveLength(2);
-    db.exec(sql);
+    if (sql.startsWith("UPDATE lifecycle_version_origins")) damageOrigin(db,sql);
+    else db.exec(sql);
     expect(store.candidates(workId)).toEqual([]);
     for (const id of ["source","seed"]) expect(dispatch(store,workId,id,"op","1")).toBe(false);
     assertNoRetirement(db,["a","b"]);

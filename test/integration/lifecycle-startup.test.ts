@@ -65,6 +65,113 @@ test("first boot and offline conversion install identical application objects an
   expect(worker.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[revision]]);
 });
 
+// Revision 54 constrained each half separately, but did not require a
+// version's chosen transfer and release to be a registered pair.
+function revision54(db: Database) {
+  db.exec(`
+    DROP VIEW lifecycle_transfer_files;
+    DROP TABLE lifecycle_version_origins;
+    CREATE TABLE lifecycle_version_transfers(
+      version_id TEXT NOT NULL REFERENCES lifecycle_versions ON DELETE CASCADE,
+      acquisition_id TEXT NOT NULL, transfer_id TEXT NOT NULL,
+      part INTEGER NOT NULL DEFAULT 0 CHECK(part>=0),
+      PRIMARY KEY(version_id,acquisition_id,part),
+      FOREIGN KEY(acquisition_id,transfer_id) REFERENCES lifecycle_acquisition_transfers
+    ) STRICT;
+    CREATE INDEX lifecycle_transfer_versions ON lifecycle_version_transfers(transfer_id,acquisition_id);
+    CREATE TABLE lifecycle_version_releases(
+      version_id TEXT NOT NULL, acquisition_id TEXT NOT NULL, release_id TEXT NOT NULL,
+      part INTEGER NOT NULL DEFAULT 0 CHECK(part>=0),
+      PRIMARY KEY(version_id,acquisition_id,part),
+      FOREIGN KEY(version_id,acquisition_id,part) REFERENCES lifecycle_version_transfers ON DELETE CASCADE,
+      FOREIGN KEY(acquisition_id,release_id) REFERENCES lifecycle_acquisition_releases ON DELETE CASCADE
+    ) STRICT;
+    CREATE INDEX lifecycle_release_versions ON lifecycle_version_releases(acquisition_id,release_id);
+    CREATE VIEW lifecycle_transfer_files AS
+      SELECT t.transfer_id,s.file_id FROM lifecycle_version_transfers t
+      JOIN lifecycle_file_sources s USING(version_id,acquisition_id,part)
+      UNION SELECT transfer_id,file_id FROM lifecycle_seed_files
+        WHERE transfer_id IS NOT NULL AND file_id IS NOT NULL;
+    UPDATE lifecycle_installation SET revision=54;
+    INSERT INTO lifecycle_acquisitions(id,reason,status,created_at) VALUES('a','request','open','now');
+    INSERT INTO lifecycle_transfers(id,client_id,native_id) VALUES('t1','client','one'),('t2','client','two');
+    INSERT INTO lifecycle_releases VALUES('r1','fixture',NULL),('r2','fixture',NULL);
+    INSERT INTO lifecycle_acquisition_transfers VALUES('a','t1'),('a','t2');
+    INSERT INTO lifecycle_acquisition_releases VALUES('a','r1'),('a','r2');
+    INSERT INTO lifecycle_source_pairs VALUES('a','t1','r1'),('a','t2','r2');
+    INSERT INTO lifecycle_versions(id,acquisition_id,created_at) VALUES('v','a','now');
+    INSERT INTO lifecycle_version_transfers VALUES('v','a','t2',0),('v','a','t1',1);
+    INSERT INTO lifecycle_version_releases VALUES('v','a','r1',1),('v','a','r2',0);
+    INSERT INTO lifecycle_works VALUES('work','album');
+    INSERT INTO lifecycle_items VALUES('item','work','track','default');
+    INSERT INTO lifecycle_version_items VALUES('v','item');
+    INSERT INTO lifecycle_files VALUES('first','first.flac',10),('second','second.flac',20);
+    INSERT INTO lifecycle_version_files VALUES('v','item','first',0),('v','item','second',1);
+    INSERT INTO lifecycle_file_sources VALUES('v','item','first','a',0),('v','item','second','a',1);
+  `);
+  expect(db.query("PRAGMA foreign_key_check").values()).toEqual([]);
+}
+
+test("revision 54 joins origins by part and preserves transfer file ownership across restart", () => {
+  using f = fixture();
+  const files = [["t2","first"],["t1","second"]];
+  {
+    using db = openDatabase(f.file);
+    revision54(db);
+    expect(db.query("SELECT * FROM lifecycle_transfer_files ORDER BY file_id").values()).toEqual(files);
+  }
+  using fresh = openDatabase(":memory:");
+  for (let boot = 0; boot < 2; boot++) {
+    using db = openDatabase(f.file);
+    expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[revision]]);
+    expect(schema(db)).toEqual(schema(fresh));
+    expect(db.query("SELECT * FROM lifecycle_version_origins ORDER BY part").values())
+      .toEqual([["v","a","t2","r2",0],["v","a","t1","r1",1]]);
+    expect(db.query("SELECT * FROM lifecycle_transfer_files ORDER BY file_id").values()).toEqual(files);
+    expect(() => db.run("UPDATE lifecycle_version_origins SET release_id='r1' WHERE part=0")).toThrow(/FOREIGN KEY/);
+    expect(() => db.run("DELETE FROM lifecycle_source_pairs WHERE transfer_id='t1'")).toThrow(/FOREIGN KEY/);
+    expect(db.query("PRAGMA foreign_key_check").values()).toEqual([]);
+  }
+});
+
+function legacyOrigins(db: Database) {
+  return {
+    objects:schema(db),
+    transfers:db.query("SELECT * FROM lifecycle_version_transfers ORDER BY part").values(),
+    releases:db.query("SELECT * FROM lifecycle_version_releases ORDER BY part").values(),
+    pairs:db.query("SELECT * FROM lifecycle_source_pairs ORDER BY transfer_id").values(),
+    files:db.query("SELECT * FROM lifecycle_transfer_files ORDER BY file_id").values(),
+    violations:db.query("PRAGMA foreign_key_check").values(),
+  };
+}
+
+test.each([
+  ["missing release","DELETE FROM lifecycle_version_releases WHERE part=1",/NOT NULL/],
+  ["missing pair","DELETE FROM lifecycle_source_pairs WHERE transfer_id='t1'",/FOREIGN KEY/],
+  ["mismatched pair","UPDATE lifecycle_version_releases SET release_id='r2' WHERE part=1",/FOREIGN KEY/],
+  ["orphan release","INSERT INTO lifecycle_version_releases VALUES('v','a','r1',2)",/NOT NULL/],
+] as const)("revision 54 rolls back origin conversion on %s", (scenario,damage,failure) => {
+  using f = fixture();
+  let before:ReturnType<typeof legacyOrigins>;
+  {
+    using db = openDatabase(f.file);
+    revision54(db);
+    if (scenario === "orphan release") {
+      expect(() => db.run(damage)).toThrow(/FOREIGN KEY/);
+      db.exec("PRAGMA foreign_keys=OFF");
+      try { expect(db.run(damage).changes).toBe(1); }
+      finally { db.exec("PRAGMA foreign_keys=ON"); }
+      expect(db.query("PRAGMA foreign_keys").values()).toEqual([[1]]);
+    } else expect(db.run(damage).changes).toBe(1);
+    before = legacyOrigins(db);
+    expect(before.violations).toHaveLength(scenario === "orphan release" ? 1 : 0);
+  }
+  expect(() => openDatabase(f.file)).toThrow(failure);
+  using original = new Database(f.file,{readonly:true});
+  expect(original.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[54]]);
+  expect(legacyOrigins(original)).toEqual(before);
+});
+
 test.each(["fresh","51"])("opaque transfer registrations survive restart: %s", prior => {
   using f = fixture();
   const id = "part:opaque", client = "fixture", native = "a".repeat(40);
@@ -257,7 +364,7 @@ test.each([5, 20, 30, 31, 32, 33, 34, revision + 1])("rejects revision %i before
   expect(original.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[value]]);
 });
 
-test.each(["lifecycle_file_sources","lifecycle_version_transfers","lifecycle_version_releases"])("the revision marker cannot conceal a missing part column on %s", table => {
+test.each(["lifecycle_file_sources","lifecycle_version_origins"])("the revision marker cannot conceal a missing part column on %s", table => {
   using f = fixture();
   using db = openDatabase(f.file);
   // Some SQLite builds reject the rename while a view joins USING(part).
@@ -270,7 +377,7 @@ test.each(["lifecycle_file_sources","lifecycle_version_transfers","lifecycle_ver
   expect(()=>initializeApplication(db)).toThrow("Incomplete lifecycle installation");
 });
 
-test.each(["operation_cutover","lifecycle_choice_parts","lifecycle_contributions","lifecycle_source_pairs"])("restart never reconstructs a lost %s from commands", table => {
+test.each(["operation_cutover","lifecycle_choice_parts","lifecycle_contributions","lifecycle_source_pairs","lifecycle_version_origins"])("restart never reconstructs a lost %s from commands", table => {
   using f = fixture();
   {
     using db = openDatabase(f.file);

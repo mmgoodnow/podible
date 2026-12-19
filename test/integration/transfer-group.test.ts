@@ -29,7 +29,7 @@ test.each(["manual","automatic","withdrawn","lost origin","exhausted"])(
     f.reopen();
     expect(visible()).toBeUndefined();
     if (scenario === "lost origin")
-      expect(f.db.run("DELETE FROM lifecycle_version_transfers WHERE version_id=?",["book:"+id]).changes).toBe(1);
+      expect(f.db.run("DELETE FROM lifecycle_version_origins WHERE version_id=?",["book:"+id]).changes).toBe(1);
 
     if (scenario==="manual") expect(f.queue([0])).toMatchObject({idempotent:true,jobId:writer});
     if (scenario==="manual" || scenario==="withdrawn") expect(f.withdraw()).toBe(true);

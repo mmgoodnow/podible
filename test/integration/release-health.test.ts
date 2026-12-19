@@ -485,7 +485,7 @@ test("a held source outside the acquisition can block publication but cannot aut
     const held = s.repo.bookTorrents.reserve({ bookId: s.repo.catalog.createBook({ title: "Other", author: "Fixture" }).id,
       clientId: "other-client", infoHash: "f".repeat(40), rootPath: s.root, rootToken: randomUUID() });
     const source = s.repo.reuseTorrent({ clientId: held.client_id, nativeId: held.info_hash })!;
-    s.db.run("DELETE FROM lifecycle_version_transfers WHERE version_id=?", [version]);
+    expect(s.db.run("DELETE FROM lifecycle_version_origins WHERE version_id=?", [version]).changes).toBe(1);
     s.db.run("INSERT INTO lifecycle_origin_holds(version_id,client_id,native_id) VALUES(?,?,?)",
       [version, held.client_id, held.info_hash]);
     expect(s.repo.releaseHealth.isMovieVersionBlocked(old.versionId)).toBe(false);
@@ -503,7 +503,7 @@ test("ambiguous movie lineage cannot reuse possibly nuked bytes or grant an equa
     const old = await s.initial(1280);
     const failed = s.repo.movies.downloads(s.request.targetId).find((entry) => entry.offer_key === "stalled-before-original")!;
     // The acquisition tried both downloads but has no proved origin for this version.
-    expect(s.db.run("DELETE FROM lifecycle_version_transfers WHERE version_id=?", ["movie:" + old.versionId]).changes).toBe(1);
+    expect(s.db.run("DELETE FROM lifecycle_version_origins WHERE version_id=?", ["movie:" + old.versionId]).changes).toBe(1);
     expect(s.repo.releaseHealth.versionSources(old.versionId)).toEqual([]);
     expect(s.report(failed.id).replacements).toEqual([]);
     expect(s.repo.releaseHealth.currentMovieNuke(s.request.targetId)).toBeNull();

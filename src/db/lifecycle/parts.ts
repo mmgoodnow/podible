@@ -122,7 +122,7 @@ export class AcquisitionParts extends ChoiceStore {
         AND NOT EXISTS (SELECT 1 FROM lifecycle_choices WHERE version_id=v.id OR id=v.id)
         AND NOT EXISTS (SELECT 1 FROM lifecycle_choice_parts WHERE writer_job_id=j.id)
         AND NOT EXISTS (SELECT 1 FROM lifecycle_acquisition_transfers WHERE acquisition_id=j.acquisition_id)
-        AND NOT EXISTS (SELECT 1 FROM lifecycle_version_transfers WHERE version_id=v.id)
+        AND NOT EXISTS (SELECT 1 FROM lifecycle_version_origins WHERE version_id=v.id)
         AND NOT EXISTS (SELECT 1 FROM lifecycle_transfers WHERE native_id=?4)
         AND NOT EXISTS (SELECT 1 FROM lifecycle_version_files f LEFT JOIN lifecycle_file_sources x USING(version_id,item_id,file_id)
           WHERE f.version_id=v.id AND (x.acquisition_id IS NOT r.acquisition_id OR x.part IS NOT r.part))

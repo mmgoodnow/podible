@@ -26,16 +26,14 @@ export const originColumns = `o.id,o.client_id,o.native_id,o.location_json,o.off
 // authorize replacement, retirement, or control of a registration.
 export function defectCandidates(db: Database, scope: { fileId: string } | { versionId: string }) {
   return db.query<{ key: string; infoHash: string; heldHash: string | null }, [string]>(`
-    SELECT DISTINCT coalesce(substr(r.release_id,length('offer:')+1),t.offer_key,'') AS key,
+    SELECT DISTINCT coalesce(CASE WHEN o.release_id GLOB 'offer:?*' THEN substr(o.release_id,7) END,t.offer_key,'') AS key,
       coalesce(t.native_id,'') AS infoHash,h.native_id AS heldHash
     FROM lifecycle_versions v
     LEFT JOIN lifecycle_version_files f ON f.version_id=v.id
     LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id)
     LEFT JOIN lifecycle_origin_holds h ON h.version_id=v.id
-    LEFT JOIN lifecycle_version_transfers o ON o.version_id=v.id
+    LEFT JOIN lifecycle_version_origins o ON o.version_id=v.id
       AND o.acquisition_id=coalesce(s.acquisition_id,v.acquisition_id) AND (s.part IS NULL OR s.part=o.part) AND h.version_id IS NULL
-    LEFT JOIN lifecycle_version_releases r ON r.version_id=o.version_id
-      AND r.acquisition_id=o.acquisition_id AND r.part=o.part AND r.release_id GLOB 'offer:?*'
     LEFT JOIN lifecycle_acquisition_transfers a ON a.acquisition_id=coalesce(s.acquisition_id,v.acquisition_id)
       AND (o.transfer_id IS NULL OR a.transfer_id=o.transfer_id)
     LEFT JOIN lifecycle_transfers t ON t.id=a.transfer_id

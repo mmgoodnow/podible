@@ -48,6 +48,7 @@ test.each(["legacy","revision 8","revision 44","current"])("the read-only Plex t
       fixture("tv", 5, 4, 21, false); // No recorded acquisition sample.
       if (layout === "current") fixture("movie", 6, 4, 22); // Transfer without a registration.
       if (layout !== "legacy") {
+        const origins = layout === "current" ? "lifecycle_version_origins" : "lifecycle_version_transfers";
         db.exec(`CREATE TABLE lifecycle_installation(revision INTEGER);
           INSERT INTO lifecycle_installation VALUES(${layout === "current" ? revision : Number(layout.split(" ")[1])});
           CREATE TABLE lifecycle_requests(id TEXT);
@@ -59,15 +60,16 @@ test.each(["legacy","revision 8","revision 44","current"])("the read-only Plex t
             ? "CREATE TABLE lifecycle_transfers AS SELECT 'torrent:'||id AS id,nullif(id,6) AS registration_id,observation_json FROM media_torrents"
             : "CREATE TABLE torrent_keys AS SELECT id,'torrent:'||id AS transfer_id,observation_json FROM media_torrents"};
           DROP TABLE media_torrents;
-          CREATE TABLE lifecycle_version_transfers(version_id,acquisition_id,transfer_id);
+          CREATE TABLE ${origins}(version_id,acquisition_id,transfer_id${layout === "current" ? ",release_id,part" : ""});
           CREATE TABLE lifecycle_origin_holds(version_id);
           DROP TABLE app_state;
           UPDATE tv_versions SET facts_json=json_remove(facts_json,'$.source');`);
         for (const media of ["movie","tv"]) {
           db.exec(`INSERT INTO lifecycle_versions
               SELECT '${media}:'||id,'${media}:'||acquisition_id,created_at FROM ${media}_versions;
-            INSERT INTO lifecycle_version_transfers
-              SELECT '${media}:'||id,'${media}:'||acquisition_id,'torrent:'||acquisition_id FROM ${media}_versions;
+            INSERT INTO ${origins}
+              SELECT '${media}:'||id,'${media}:'||acquisition_id,'torrent:'||acquisition_id
+                ${layout === "current" ? ",'offer:'||acquisition_id,0" : ""} FROM ${media}_versions;
             CREATE TABLE ${media}_version_keys AS SELECT id,facts_json,'${media}:'||id AS version_id FROM ${media}_versions;
             DROP TABLE ${media}_versions;
             CREATE TABLE ${media}_attempt_keys AS SELECT id,target_id,NULL AS request_id FROM ${media}_acquisitions;

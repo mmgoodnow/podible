@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
-import { registrationColumn, registrationIndex, installRegistrations, transferCustodySchema } from "./schema";
+import { installVersionOrigins, installTransferFiles, registrationColumn, registrationIndex, installRegistrations, transferCustodySchema } from "./schema";
 import { reservationManifest } from "./attempts";
 import { RegistrationJournal } from "./registration";
 import { contributionOffer, sourceOrigin } from "./contributions";
@@ -31,7 +31,7 @@ export const choiceSlots = `
 // One writer reserves the union. Each additional contributor reserves
 // exactly the items served by its own files, not the entire edition.
 export const reservedOrigins = `
-  SELECT o.version_id,o.acquisition_id FROM lifecycle_version_transfers o
+  SELECT o.version_id,o.acquisition_id FROM lifecycle_version_origins o
   JOIN lifecycle_versions v ON v.id=o.version_id
   JOIN lifecycle_acquisitions a ON a.id=o.acquisition_id
   WHERE (a.id=v.acquisition_id OR (a.reason='item-part' AND a.status='finished'))
@@ -47,9 +47,8 @@ const completeChoice = `
   (SELECT count(*) FROM lifecycle_choice_parts WHERE choice_id=c.id)=c.parts
   AND c.parts=(
     SELECT count(DISTINCT p.position) FROM (${choiceSlots}) p
-    JOIN lifecycle_version_transfers o ON o.version_id=v.id AND o.transfer_id=p.transfer
-    JOIN lifecycle_version_releases r ON r.version_id=v.id AND r.acquisition_id=o.acquisition_id AND r.part=o.part
-    WHERE p.choice_id=c.id AND p.position BETWEEN 0 AND c.parts-1 AND p.valid AND p.offer<>'' AND p.release=r.release_id
+    JOIN lifecycle_version_origins o ON o.version_id=v.id AND o.transfer_id=p.transfer
+    WHERE p.choice_id=c.id AND p.position BETWEEN 0 AND c.parts-1 AND p.valid AND p.offer<>'' AND p.release=o.release_id
       AND CASE
         WHEN p.contribution IS NOT NULL THEN p.acquisition_id=v.coordinator_id
           AND p.origin=o.acquisition_id AND p.source_part=o.part
@@ -68,8 +67,7 @@ export const versionsWithOrigins = `
   LEFT JOIN lifecycle_choices c ON c.version_id=v.id
   WHERE v.file_manifest=${fileManifest}
     AND NOT EXISTS (SELECT 1 FROM lifecycle_origin_holds WHERE version_id=v.id)
-    AND (SELECT count(*) FROM lifecycle_version_transfers WHERE version_id=v.id)=coalesce(c.parts,1)
-    AND (SELECT count(*) FROM lifecycle_version_releases WHERE version_id=v.id)=coalesce(c.parts,1)
+    AND (SELECT count(*) FROM lifecycle_version_origins WHERE version_id=v.id)=coalesce(c.parts,1)
     AND (c.id IS NULL OR (${completeChoice}))
     -- Multiple items may share bytes, but a version assigns each file to one part.
     AND NOT EXISTS (
@@ -80,19 +78,18 @@ export const versionsWithOrigins = `
       SELECT 1 FROM lifecycle_version_items i
       LEFT JOIN lifecycle_version_files f USING(version_id,item_id)
       LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id)
-      LEFT JOIN lifecycle_version_transfers o USING(version_id,acquisition_id,part)
+      LEFT JOIN lifecycle_version_origins o USING(version_id,acquisition_id,part)
       WHERE i.version_id=v.id AND o.transfer_id IS NULL
     )
     AND NOT EXISTS (
-      SELECT 1 FROM lifecycle_version_transfers o
-      LEFT JOIN lifecycle_version_releases r USING(version_id,acquisition_id,part)
+      SELECT 1 FROM lifecycle_version_origins o
       LEFT JOIN lifecycle_transfers t ON t.id=o.transfer_id
       LEFT JOIN lifecycle_source_pairs pair USING(acquisition_id,transfer_id,release_id)
       LEFT JOIN lifecycle_release_sources origin ON origin.acquisition_id=o.acquisition_id
-        AND origin.part=o.part AND origin.release_id=r.release_id
+        AND origin.part=o.part AND origin.release_id=o.release_id
       WHERE o.version_id=v.id AND (pair.release_id IS NULL OR t.consumer_manifest IS NOT ${consumerManifest}
         OR (origin.release_id IS NULL AND EXISTS (SELECT 1 FROM lifecycle_release_sources input
-          WHERE input.acquisition_id=o.acquisition_id OR input.release_id=r.release_id))
+          WHERE input.acquisition_id=o.acquisition_id OR input.release_id=o.release_id))
         OR NOT EXISTS (SELECT 1 FROM lifecycle_file_sources s
           WHERE s.version_id=o.version_id AND s.acquisition_id=o.acquisition_id AND s.part=o.part))
     )`;
@@ -101,10 +98,9 @@ export const versionsWithOrigins = `
 // down to a contributor, transfer or file. Cleanup still needs raw claims.
 export const provenOrigins = `
   SELECT v.version_id,v.acquisition_id AS version_acquisition_id,v.choice_id,o.acquisition_id,o.part,
-    o.transfer_id,r.release_id,t.native_id,t.client_id
+    o.transfer_id,o.release_id,t.native_id,t.client_id
   FROM (${versionsWithOrigins}) v
-  JOIN lifecycle_version_transfers o USING(version_id)
-  JOIN lifecycle_version_releases r ON r.version_id=o.version_id AND r.acquisition_id=o.acquisition_id AND r.part=o.part
+  JOIN lifecycle_version_origins o USING(version_id)
   JOIN lifecycle_transfers t ON t.id=o.transfer_id`;
 
 // Keep the item sequence and the transfer position distinct. One pack
@@ -120,7 +116,7 @@ export const provenFiles = `
 // from being offered as a local import or a never-published download.
 export const unprovenSources = `
   WITH claims(version_id,transfer_id) AS (
-    SELECT version_id,transfer_id FROM lifecycle_version_transfers
+    SELECT version_id,transfer_id FROM lifecycle_version_origins
     UNION ALL SELECT version_id,expected_transfer FROM lifecycle_origin_holds
     UNION ALL SELECT c.version_id,p.transfer_id FROM lifecycle_choices c
       LEFT JOIN lifecycle_choice_parts p ON p.choice_id=c.id
@@ -147,6 +143,18 @@ const layout = z.union([z.literal("canonical"), z.array(z.object({
 })).nonempty()]);
 
 export class InventoryStore {
+  static migrateVersionOrigins(db: Database) {
+    if (!db.inTransaction) throw Error("Origin conversion requires a transaction");
+    if (db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='lifecycle_version_origins'").get()) return;
+    db.exec("DROP VIEW lifecycle_transfer_files; DROP INDEX lifecycle_transfer_versions; DROP INDEX lifecycle_release_versions");
+    installVersionOrigins(db);
+    db.exec(`INSERT INTO lifecycle_version_origins
+      SELECT t.version_id,t.acquisition_id,t.transfer_id,r.release_id,t.part
+      FROM lifecycle_version_transfers t FULL JOIN lifecycle_version_releases r USING(version_id,acquisition_id,part);`);
+    db.exec("DROP TABLE lifecycle_version_releases; DROP TABLE lifecycle_version_transfers");
+    installTransferFiles(db);
+  }
+
   static migrateLayouts(db: Database) {
     if (!db.inTransaction) throw Error("Layout conversion must be atomic");
     if (!db.query("SELECT 1 FROM pragma_table_info('lifecycle_transfers') WHERE name='layout_json'").get())
@@ -377,7 +385,7 @@ export class InventoryStore {
   }
 
   pruneSources(version: string) {
-    this.db.run(`DELETE FROM lifecycle_version_transfers AS o WHERE version_id=?
+    this.db.run(`DELETE FROM lifecycle_version_origins AS o WHERE version_id=?
       AND NOT EXISTS (SELECT 1 FROM lifecycle_file_sources s
         WHERE s.version_id=o.version_id AND s.acquisition_id=o.acquisition_id AND s.part=o.part)`,[version]);
   }
@@ -396,9 +404,8 @@ export class InventoryStore {
     }
     if (!this.db.query("SELECT 1 FROM lifecycle_file_sources WHERE version_id=? AND acquisition_id=? AND part=?")
       .get(version,acquisition,part)) throw new Error("No files from the specified acquisition");
-    const prior = this.db.query<{transfer_id:string;release_id:string|null},[string,string,number]>(`
-      SELECT transfer_id,release_id FROM lifecycle_version_transfers
-      LEFT JOIN lifecycle_version_releases USING(version_id,acquisition_id,part)
+    const prior = this.db.query<{transfer_id:string;release_id:string},[string,string,number]>(`
+      SELECT transfer_id,release_id FROM lifecycle_version_origins
       WHERE version_id=? AND acquisition_id=? AND part=?`).get(version,acquisition,part);
     const held = this.db.query<{match:number|null},[string,string,string,string]>(`
       SELECT h.expected_transfer=? AND h.expected_release=? AND v.acquisition_id=?
@@ -418,8 +425,7 @@ export class InventoryStore {
     this.db.transaction(() => {
       if (held) this.pair(acquisition,transfer,release);
       this.requirePair(acquisition,transfer,release);
-      this.db.run("INSERT INTO lifecycle_version_transfers VALUES(?,?,?,?)",[version,acquisition,transfer,part]);
-      this.db.run("INSERT INTO lifecycle_version_releases VALUES(?,?,?,?)",[version,acquisition,release,part]);
+      this.db.run("INSERT INTO lifecycle_version_origins VALUES(?,?,?,?,?)",[version,acquisition,transfer,release,part]);
       if (held) this.db.run("DELETE FROM lifecycle_origin_holds WHERE version_id=?",[version]);
     })();
   }

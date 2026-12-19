@@ -29,7 +29,7 @@ export class ReleaseStore {
 
   retractSelection(acquisition: string, release: string, reserved: boolean) {
     this.db.run(`DELETE FROM lifecycle_acquisition_releases WHERE acquisition_id=?1 AND release_id=?2
-      AND NOT EXISTS (SELECT 1 FROM lifecycle_version_releases WHERE acquisition_id=?1 AND release_id=?2)
+      AND NOT EXISTS (SELECT 1 FROM lifecycle_version_origins WHERE acquisition_id=?1 AND release_id=?2)
       AND NOT EXISTS (SELECT 1 FROM lifecycle_source_pairs WHERE acquisition_id=?1 AND release_id=?2)`,
       [acquisition,release]);
     if (!reserved) this.db.run(`DELETE FROM lifecycle_releases WHERE id=?1

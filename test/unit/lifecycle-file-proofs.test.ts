@@ -21,6 +21,7 @@ import { bindTransfer } from "../../src/db/lifecycle/bindings";
 import { BookVersions } from "../../src/db/lifecycle/book-versions";
 import { fileOrigins, versionDownloads } from "../../src/db/lifecycle/origins";
 import { BookAssets } from "../../src/library/book-assets";
+import { damageOrigin } from "../fixtures/origin-damage";
 
 function inventoryDb(key = "key") {
   const db = openDatabase(":memory:");
@@ -76,7 +77,7 @@ const consumers = (db: Database) => readConsumerCount(db,{
 test("a new movie records both source links or neither, without a mutable app-state pin", () => {
   using db = movie([1,2]);
   const repo = new ReleaseHealthRepo(db);
-  db.exec(`CREATE TRIGGER stop_pin BEFORE INSERT ON lifecycle_version_releases BEGIN SELECT RAISE(ABORT,'stop pin'); END`);
+  db.exec(`CREATE TRIGGER stop_pin BEFORE INSERT ON lifecycle_version_origins BEGIN SELECT RAISE(ABORT,'stop pin'); END`);
   expect(() => repo.bindMovieVersionSource(1,1)).toThrow("stop pin");
   expect(links(db)).toEqual([]);
   db.exec("DROP TRIGGER stop_pin");
@@ -84,7 +85,8 @@ test("a new movie records both source links or neither, without a mutable app-st
   repo.bindMovieVersionSource(1,1);
   expect(() => repo.bindMovieVersionSource(1,2)).toThrow("another pinned source");
   expect(links(db)).toEqual([["torrent:1","managed:film"]]);
-  expect(db.query("SELECT release_id FROM lifecycle_version_releases").values()).toEqual([["offer:key"]]);
+  expect(db.query("SELECT version_id,acquisition_id,transfer_id,release_id,part FROM lifecycle_version_origins").values())
+    .toEqual([["movie:1","movie:4","torrent:1","offer:key",0]]);
   expect(db.query("SELECT 1 FROM app_state WHERE key LIKE 'release-health:movie-version-source:%'").all()).toEqual([]);
 });
 
@@ -143,16 +145,18 @@ test("an unidentified origin blocks orphan retirement even if only an alternativ
     .values()).toEqual([["movie:1"]]);
 });
 
-test("a lost movie retries only its exact source, not other downloads from the same search", () => {
+test.each(["missing","torrent:2"])("a lost movie retries only its exact source, not %s", transfer => {
   using db = lostMovie(["film"]);
   const losses = new ContentLossRepo(db, () => {}, () => null);
   expect(losses.retryDownloads({namespace:"movie-target",id:"1"})).toEqual([{offer_key:"key",native_id:"aa"}]);
-  db.exec("DELETE FROM lifecycle_version_transfers");
+  damageOrigin(db,"UPDATE lifecycle_version_origins SET transfer_id=?",[transfer]);
   expect(losses.retryDownloads({namespace:"movie-target",id:"1"})).toEqual([]);
 });
 
 test.each([
-  "DELETE FROM lifecycle_version_releases",
+  "DELETE FROM lifecycle_version_origins",
+  "UPDATE lifecycle_version_origins SET release_id='missing'",
+  "UPDATE lifecycle_version_origins SET release_id='offer:other'",
   "DELETE FROM lifecycle_version_files WHERE file_id='managed:tail'",
   "UPDATE lifecycle_transfers SET consumer_manifest=NULL WHERE id='torrent:1'",
 ])("a surviving file alone cannot authorize publication, reuse or repair: %s", damage => {
@@ -164,7 +168,8 @@ test.each([
     expect(losses.retryDownloads({namespace:"movie-target",id:"1"})).toHaveLength(count);
   }
   check(1);
-  db.exec(damage);
+  if (damage.startsWith("UPDATE lifecycle_version_origins")) damageOrigin(db,damage);
+  else db.exec(damage);
   check(0);
 });
 

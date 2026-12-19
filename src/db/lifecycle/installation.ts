@@ -16,7 +16,7 @@ import { migrateRegistrationJournal } from "@podible/lifecycle/registration";
 import { PublicationReviews, publicationReviewSchema } from "@podible/lifecycle/publication-reviews";
 import { intentSchema, repairSchema } from "../../library/quality-intent";
 
-export const revision = 54;
+export const revision = 55;
 
 function migrateOutputs(db:Database) {
   if (db.query("SELECT 1 FROM sqlite_schema WHERE name='lifecycle_contributions'").get()) return;
@@ -72,6 +72,7 @@ function migrateRegistrations(db: Database) {
 
 function upgradeInventory(db: Database, prior: number) {
   if (!db.inTransaction) throw new Error("Inventory upgrade requires a transaction");
+  if (prior < 55) InventoryStore.migrateVersionOrigins(db);
   if (prior < 39) {
     migrateDecisions(db);
     InventoryStore.migrateCustody(db);
@@ -134,8 +135,12 @@ export function requireCurrentInstallation(db: Database) {
     "lifecycle_reuse_operations","lifecycle_reuse_pending","lifecycle_reuse_layouts","lifecycle_reuse_plans","lifecycle_reuse_owners","lifecycle_reuse_defects",
     "lifecycle_transfer_custody","lifecycle_evictions","lifecycle_imports","operation_cutover","lifecycle_requests","lifecycle_job_handoffs",
     "lifecycle_choices","lifecycle_choice_parts","lifecycle_contributions","lifecycle_source_pairs"];
-  const origins = ["lifecycle_version_transfers","lifecycle_version_releases","lifecycle_file_sources"];
-  if (tables.has("lifecycle_choice_recovery") || tables.has("book_import_outputs") || tables.has("lifecycle_writer_destinations") ||
+  const origins = ["lifecycle_version_origins","lifecycle_file_sources"];
+  if (tables.has("lifecycle_version_transfers") || tables.has("lifecycle_version_releases") ||
+      !db.query(`SELECT id FROM pragma_foreign_key_list('lifecycle_version_origins')
+        WHERE "table"='lifecycle_source_pairs' AND "from"="to"
+        GROUP BY id HAVING group_concat("from",',' ORDER BY seq)='acquisition_id,transfer_id,release_id'`).get() ||
+      tables.has("lifecycle_choice_recovery") || tables.has("book_import_outputs") || tables.has("lifecycle_writer_destinations") ||
       !db.query("SELECT 1 FROM pragma_table_info('assets') WHERE name='contribution_id'").get() ||
       tables.has("torrent_keys") || !tables.has("lifecycle_transfer_sequence") ||
       !db.query("SELECT 1 FROM pragma_index_list('lifecycle_transfers') WHERE name='lifecycle_registration' AND \"unique\"=1").get() ||

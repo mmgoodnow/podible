@@ -242,7 +242,7 @@ export class TransferMetricsRepo {
     const samples = new Map(fresh.map(row=>[row.id,row]));
     const copies = new Map<string,number>();
     const bindings = this.db.query(`SELECT p.item_id,t.registration_id AS id FROM lifecycle_publications p
-      JOIN lifecycle_version_transfers v USING(version_id)
+      JOIN lifecycle_version_origins v USING(version_id)
       LEFT JOIN lifecycle_transfers t ON t.id=v.transfer_id WHERE p.status='active'`)
       .all() as {item_id:string;id:number|null}[];
     for (const {item_id,id} of bindings) {

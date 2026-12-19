@@ -106,9 +106,9 @@ test("a second TV offer for the same registration retains its own source and los
   expect(reuse.sources.map(row => row.source.offerKey)).toEqual(["second"]);
   f.repo.contentLoss.invalidate(f.key, 2, [f.files[1]!.id], crypto.randomUUID());
   expect(f.repo.contentLoss.retryDownloads(f.key)).toEqual([{ offer_key: "second", native_id: f.ref.nativeId }]);
-  expect(db.query("SELECT release_id FROM lifecycle_version_releases WHERE version_id=?").values("tv:" + second.versionId))
-    .toEqual([["offer:second"]]);
-  db.run("DELETE FROM lifecycle_version_releases WHERE version_id=?", ["tv:" + second.versionId]);
+  expect(db.query("SELECT transfer_id,release_id FROM lifecycle_version_origins WHERE version_id=?").values("tv:" + second.versionId))
+    .toEqual([["torrent:" + second.torrentId, "offer:second"]]);
+  expect(db.run("DELETE FROM lifecycle_version_origins WHERE version_id=?", ["tv:" + second.versionId]).changes).toBe(1);
   expect(f.repo.contentLoss.retryDownloads(f.key)).toEqual([]);
   expect(f.repo.tv.versionDownloads(second.versionId)).toEqual([]);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
@@ -174,7 +174,14 @@ test("an adopted TV alias needs its own pair after restart even if the original 
   const second = f.adopt(1,"second");
   initializeApplication(db);
   expect(f.repo.tv.versionDownloads(second.versionId)).toMatchObject([{offer_key:"second"}]);
-  expect(db.run("DELETE FROM lifecycle_source_pairs WHERE release_id='offer:second'").changes).toBe(1);
+  const removePair = () => db.run("DELETE FROM lifecycle_source_pairs WHERE release_id='offer:second'");
+  expect(removePair).toThrow("FOREIGN KEY");
+  db.exec("PRAGMA foreign_keys=OFF");
+  try {
+    expect(removePair().changes).toBe(1);
+  } finally {
+    db.exec("PRAGMA foreign_keys=ON");
+  }
   initializeApplication(db);
   expect(f.repo.tv.versionDownloads(second.versionId)).toEqual([]);
   expect(f.repo.tv.versionDownloads(first.versionId)).toMatchObject([{offer_key:"first"}]);
@@ -189,7 +196,7 @@ test("startup never infers a lost source from held TV aliases or rewrites indepe
   const second = f.adopt(1, "second");
   const held = "tv:" + second.versionId;
   // Restore the pre-fix projection, retaining the original facts and seed receipt.
-  db.run("DELETE FROM lifecycle_version_transfers WHERE version_id=?", [held]);
+  expect(db.run("DELETE FROM lifecycle_version_origins WHERE version_id=?", [held]).changes).toBe(1);
   db.run("INSERT INTO lifecycle_origin_holds(version_id,client_id,native_id) VALUES(?,?,?)", [held, f.ref.clientId, f.ref.nativeId]);
   db.run("INSERT INTO lifecycle_origin_holds(version_id,client_id,native_id) VALUES(?,NULL,NULL)", ["tv:" + first.versionId]);
   const links = () => db.query("SELECT file_id,transfer_id FROM lifecycle_seed_consumers").values();

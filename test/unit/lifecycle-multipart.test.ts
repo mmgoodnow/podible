@@ -11,6 +11,7 @@ import { incumbents } from "../../src/worker/selection";
 import type { JobClaim } from "../../src/worker/job-operation";
 import { publicationWait } from "../../src/worker/publication-wait";
 import { fingerprint } from "../../src/media/ranking";
+import { damageOrigin } from "../fixtures/origin-damage";
 
 const acquisitionId = crypto.randomUUID(), versionId = "version:" + acquisitionId;
 const command = {v:1,id:acquisitionId,action:"initial",workId:"album"} as const;
@@ -124,7 +125,7 @@ test("staging requires a complete disjoint file partition and rolls back all con
   for (const invalid of [[],[second!,first!],[first!],[first!,{...second!,fileIds:["a","z1"]}],
     [first!,{...second!,fileIds:["extra"]}],[first!,{...second!,releaseId:first!.releaseId}]])
     expect(() => store.stage({...stage,sources:invalid})).toThrow();
-  db.exec(`CREATE TRIGGER interrupt BEFORE INSERT ON lifecycle_version_releases
+  db.exec(`CREATE TRIGGER interrupt BEFORE INSERT ON lifecycle_version_origins
     WHEN NEW.release_id='release:a' BEGIN SELECT raise(ABORT,'interrupted'); END`);
   expect(() => store.stage(stage)).toThrow("interrupted");
   expect(db.query("SELECT id FROM lifecycle_acquisitions").values()).toEqual([[acquisitionId]]);
@@ -152,8 +153,7 @@ test("lost pairing evidence after staging blocks multipart recovery and activati
   const repo = new BooksRepo(db);
   stageChoice(db);
   const {seal} = snapshot(repo);
-  expect(db.run("DELETE FROM lifecycle_source_pairs WHERE acquisition_id=? AND transfer_id='transfer:a'",
-    [acquisitionId]).changes).toBe(1);
+  damageOrigin(db,"DELETE FROM lifecycle_source_pairs WHERE acquisition_id=? AND transfer_id='transfer:a'",[acquisitionId]);
   await expect(resume(repo,seal,{async submitted() { return ["track"]; }})).rejects.toThrow("Unrelated staged source");
   expect(() => repo.itemJobs.store.activate(versionId,["track"])).toThrow("Unrelated staged source");
 });
@@ -282,7 +282,8 @@ test.each([
   expect(jobs.store.reuseFiles(["track"]).get("track")).toHaveLength(3);
   const params = sql.includes("?")
     ? [repo.createJob({type:"item_lifecycle",payload:{...command,id:crypto.randomUUID()}}).id] : [];
-  expect(db.run(sql,params).changes).toBe(1);
+  if (sql.startsWith("DELETE FROM lifecycle_source_pairs")) damageOrigin(db,sql);
+  else expect(db.run(sql,params).changes).toBe(1);
   expect(() => jobs.store.reuseFiles(["track"])).toThrow("Missing active files or origins");
   jobs.store.withdraw("request",1);
   expect(jobs.retirement.candidates("album")).toEqual([]);
@@ -318,12 +319,20 @@ test.each(["before submit","on resume","during verification"])("a defective seco
   expect(repo.itemJobs.store.item("track").active).toBeNull();
 });
 
-test.each(["lifecycle_version_releases","lifecycle_version_transfers","lifecycle_file_sources"])(
-  "missing second-part provenance in %s cannot downgrade to a singleton", table => {
+test.each([
+  "DELETE FROM lifecycle_version_origins",
+  "DELETE FROM lifecycle_file_sources",
+  "UPDATE lifecycle_version_origins SET release_id='missing'",
+  "UPDATE lifecycle_version_origins SET transfer_id='missing'",
+  "UPDATE lifecycle_version_origins SET release_id='release:z'",
+  "UPDATE lifecycle_version_origins SET transfer_id='transfer:z'",
+])("broken second-part provenance cannot downgrade to a singleton: %s", damage => {
     using db = fixture();
     const repo = new BooksRepo(db);
     stageChoice(db);
-    expect(db.run("DELETE FROM "+table+" WHERE part=1").changes).toBe(1);
+    const sql = damage+" WHERE part=1";
+    if (damage.startsWith("UPDATE")) damageOrigin(db,sql);
+    else expect(db.run(sql).changes).toBe(1);
     expect(() => snapshot(repo)).toThrow();
     expect(() => repo.itemJobs.store.activate(versionId,["track"])).toThrow();
   });
@@ -342,8 +351,7 @@ test("an attached alternative is not an origin and cannot supply an extra unboun
   attempts.start({id:"extra",reason:"item-part",createdAt:at,itemIds:["track"]});
   store.attach({acquisitionId:"extra",...alternative});
   attempts.finish("extra",at);
-  db.run("INSERT INTO lifecycle_version_transfers VALUES(?,'extra','other',0)",[versionId]);
-  db.run("INSERT INTO lifecycle_version_releases VALUES(?,'extra','other',0)",[versionId]);
+  db.run("INSERT INTO lifecycle_version_origins VALUES(?,'extra','other','other',0)",[versionId]);
   expect(() => snapshot(repo)).toThrow("staged source");
 });
 

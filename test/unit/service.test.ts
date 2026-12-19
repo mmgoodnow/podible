@@ -544,7 +544,7 @@ describe("snatch transport", () => {
       expect(releases.map(id=>repo.bookReleases.get(id)?.status)).toEqual(["imported","imported"]);
       expect(repo.assets.listAssetsByBook(book.id).map(row=>[row.source_release_id,row.mime])
         .sort()).toEqual([[a.release.id,"audio/mpeg"],[b.release.id,"application/pdf"]].sort());
-      expect(f.db.query("SELECT COUNT(DISTINCT version_id),COUNT(DISTINCT transfer_id) FROM lifecycle_version_transfers").values())
+      expect(f.db.query("SELECT COUNT(DISTINCT version_id),COUNT(DISTINCT transfer_id) FROM lifecycle_version_origins").values())
         .toEqual([[2,1]]);
       const active = () => f.db.query("SELECT item_id FROM lifecycle_publications WHERE status='active' ORDER BY item_id").values();
       expect(active()).toEqual([["audio:"+book.id],["ebook:"+book.id]]);

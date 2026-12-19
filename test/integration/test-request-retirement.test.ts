@@ -166,7 +166,7 @@ test.each([true,false])("ordinary book adoption during client read cancels test 
 });
 
 for (const kind of ["movie", "tv"] as const) {
-  const movieFaults = ["missing origin","missing release","missing file","shared seed"];
+  const movieFaults = ["missing origin","missing file","shared seed"];
   const faults = ["independent claim","unknown attachment","missing coverage","live writer",
     ...(kind === "movie" ? movieFaults : [])];
   test.each(["original","converted",...faults])(kind + " test withdraws only after all registrations qualify and retires records without data deletion (%s)", async scenario => {
@@ -203,8 +203,6 @@ for (const kind of ["movie", "tv"] as const) {
           const version = repo.movies.recordVersion(a.id,fixtureFacts(),files);
           publishFixtureMovie(repo.movies, targetId, version, repo.movies.target(targetId)!.revision);
           if (scenario !== "missing origin") repo.releaseHealth.bindMovieVersionSource(version,torrent);
-          if (scenario === "missing release")
-            f.db.run("DELETE FROM lifecycle_version_releases WHERE version_id=?",["movie:" + version]);
           const file = "managed:" + files[1]!.id;
           if (scenario === "shared seed")
             f.db.run("INSERT INTO lifecycle_seed_files(transfer_id,file_id) VALUES('torrent:1',?)",[file]);

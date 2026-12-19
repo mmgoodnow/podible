@@ -152,6 +152,18 @@ Check the ledger against the diff and the independent review.
 | Temporary book holds on lost replies and independent seed acknowledgement | Recovery of a bound torrent creates no extra hold. A single transaction binds the observed torrent, records the outcome and releases the original hold. | `fd4eae8a` |
 | Stopping recovery at the end of the saved alternatives | All four families can use a later replacement after an outage and restart. Inspection protects reservations without a final binding. | `cc9e9380` |
 | In-memory TV retry and resetting the receipt publisher on a change of demand | The job resumes from its last submitted version and original verification deadline, without spending a failure. | `503c1e64` |
+| Separate eligibility on restart, ranking checkpoint code and simulated final files | All families use one download plan. The fourth family adopts real torrent members with the same inspection as movies and TV. Its command adapter still exists. | `b264c38e` |
+
+At `b264c38e`, 82,967 app lines remained (454 below baseline). The fourth
+family now rejects truncated and redirected files in the inspection test.
+Neither moving selection and publication code nor testing actual file adoption
+constitutes retirement of its independent command path.
+
+The isolated Cyprus revision 38 to 55 rehearsal matched all 347 source
+records in both directions. It retained 606 acquisitions, 486 transfers,
+2,616 files, 379 versions, 1,966 publications and 140 requests. The candidate
+dispatcher initialized and the previous build reopened the restored revision
+38 backup. The rehearsal opened the live database read-only.
 
 At `cc9e9380`, all 24 local journeys passed. App size was 82,783 lines,
 638 below baseline. Local execution still does not establish live rollout.

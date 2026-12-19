@@ -83,7 +83,7 @@ const report = db.transaction(() => (["movie", "tv"] as const).map(media => {
     : `JOIN ${transfers} d ON d.acquisition_id=a.id AND d.torrent_id=t.id`;
   const { keys, source } = shared ? {
     keys: `${media}_version_keys`,
-    source: `JOIN lifecycle_version_transfers origin
+    source: `JOIN ${revision >= 55 ? "lifecycle_version_origins" : "lifecycle_version_transfers"} origin
         ON origin.version_id=?1||':'||v.id AND origin.acquisition_id=?1||':'||a.id
         AND NOT EXISTS (SELECT 1 FROM lifecycle_origin_holds hold WHERE hold.version_id=origin.version_id)
       ${revision >= 45

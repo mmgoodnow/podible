@@ -519,17 +519,11 @@ export interface DB {
     "item_id": string;
   };
 
-  "lifecycle_version_releases": {
-    "version_id": string;
-    "acquisition_id": string;
-    "release_id": string;
-    "part": Generated<number>;
-  };
-
-  "lifecycle_version_transfers": {
+  "lifecycle_version_origins": {
     "version_id": string;
     "acquisition_id": string;
     "transfer_id": string;
+    "release_id": string;
     "part": Generated<number>;
   };
 

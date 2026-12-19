@@ -47,7 +47,7 @@ const knownRegistration = `t.client_id<>'' AND t.native_id<>''
 const inventory = `registrations AS (
   SELECT t.id,t.client_id AS clientId,t.native_id AS nativeId,
     (SELECT count(*) FROM lifecycle_acquisition_transfers a WHERE a.transfer_id=t.id) AS attempts,
-    (SELECT count(*) FROM lifecycle_version_transfers v WHERE v.transfer_id=t.id) AS origins,
+    (SELECT count(*) FROM lifecycle_version_origins v WHERE v.transfer_id=t.id) AS origins,
     EXISTS(SELECT 1 FROM lifecycle_seed_files s WHERE s.transfer_id=t.id) AS seeded,
     (${knownRegistration}) AS proven
   FROM nominated n JOIN lifecycle_transfers t ON t.id=n.id
@@ -70,7 +70,7 @@ export function maintenanceCandidate(db: Database, ref: RegistrationRef) {
 // policies and seed registrations). Never filter away a foreign sibling.
 const consumers = `sources AS (
     SELECT c.id, o.acquisition_id, o.version_id, s.item_id, s.file_id FROM candidates c
-    JOIN lifecycle_version_transfers o ON o.transfer_id=c.id
+    JOIN lifecycle_version_origins o ON o.transfer_id=c.id
     LEFT JOIN lifecycle_file_sources s USING(version_id,acquisition_id,part)
   ), files AS (
     SELECT id,file_id FROM sources
@@ -84,7 +84,7 @@ const consumers = `sources AS (
     -- Check both sides of a shared file, not just the candidate's attempt.
     SELECT c.id,a.transfer_id,a.acquisition_id FROM candidates c JOIN lifecycle_acquisition_transfers a ON a.transfer_id=c.id
     UNION SELECT id,transfer_id,acquisition_id FROM seeds
-    UNION SELECT v.id,o.transfer_id,o.acquisition_id FROM versions v JOIN lifecycle_version_transfers o USING(version_id)
+    UNION SELECT v.id,o.transfer_id,o.acquisition_id FROM versions v JOIN lifecycle_version_origins o USING(version_id)
   ), members AS (
     SELECT b.id,i.item_id FROM bindings b JOIN lifecycle_acquisition_items i USING(acquisition_id)
     UNION SELECT v.id,i.item_id FROM versions v JOIN lifecycle_version_items i USING(version_id)
@@ -112,11 +112,11 @@ const consumers = `sources AS (
     UNION ALL
     -- An attempt with a version but no exact origin is not versionless.
     SELECT b.id FROM bindings b JOIN lifecycle_versions v ON v.acquisition_id=b.acquisition_id
-      WHERE NOT EXISTS (SELECT 1 FROM lifecycle_version_transfers o
+      WHERE NOT EXISTS (SELECT 1 FROM lifecycle_version_origins o
         WHERE o.version_id=v.id AND o.acquisition_id=b.acquisition_id)
     UNION ALL
     SELECT b.id FROM bindings b JOIN lifecycle_file_sources s USING(acquisition_id)
-      LEFT JOIN lifecycle_version_transfers o USING(version_id,acquisition_id,part)
+      LEFT JOIN lifecycle_version_origins o USING(version_id,acquisition_id,part)
       WHERE o.transfer_id IS NULL
   )`;
 
@@ -126,7 +126,7 @@ export function exclusiveRequestInventory(db: Database, request: string, transfe
   return !db.query(`WITH members AS (SELECT item_id FROM lifecycle_request_items WHERE id=?1),
     affected AS (SELECT version_id FROM lifecycle_version_items WHERE item_id IN members),
     admitted AS (SELECT value FROM json_each(?2))
-    SELECT 1 FROM lifecycle_version_items i LEFT JOIN lifecycle_version_transfers t USING(version_id)
+    SELECT 1 FROM lifecycle_version_items i LEFT JOIN lifecycle_version_origins t USING(version_id)
       WHERE i.version_id IN affected AND (i.item_id NOT IN members OR t.transfer_id IS NULL OR t.transfer_id NOT IN admitted)
     UNION ALL SELECT 1 FROM lifecycle_acquisition_items i JOIN lifecycle_acquisition_transfers x USING(acquisition_id)
       WHERE i.item_id IN members AND x.transfer_id NOT IN admitted
@@ -187,7 +187,7 @@ const eligible = `
     UNION ALL
     SELECT b.id FROM bindings b JOIN lifecycle_acquisition_items i USING(acquisition_id)
     WHERE i.item_id IS NULL OR NOT (
-      EXISTS (SELECT 1 FROM lifecycle_version_transfers o JOIN lifecycle_file_sources s USING(version_id,acquisition_id,part)
+      EXISTS (SELECT 1 FROM lifecycle_version_origins o JOIN lifecycle_file_sources s USING(version_id,acquisition_id,part)
         WHERE o.transfer_id=b.transfer_id AND o.acquisition_id=b.acquisition_id AND s.item_id=i.item_id)
       -- The parent reserves the union of the parts. Its transfer must
       -- actually contribute to the same version as the reserved item.

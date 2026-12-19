@@ -189,10 +189,10 @@ export function installSeedFiles(db: Database) {
   `);
 }
 
-function installTransferFiles(db: Database) {
+export function installTransferFiles(db: Database) {
   db.exec(`
     CREATE VIEW lifecycle_transfer_files AS
-      SELECT t.transfer_id,s.file_id FROM lifecycle_version_transfers t
+      SELECT t.transfer_id,s.file_id FROM lifecycle_version_origins t
       JOIN lifecycle_file_sources s USING(version_id,acquisition_id,part)
       UNION SELECT transfer_id,file_id FROM lifecycle_seed_files
         WHERE transfer_id IS NOT NULL AND file_id IS NOT NULL;
@@ -254,26 +254,20 @@ export function installLifecycle(db: Database) {
 
 // A registration can be advertised under different offers. Record which
 // release actually supplied each contribution, not just which ones we tried.
-function installVersionOrigins(db: Database) {
+export function installVersionOrigins(db: Database) {
   db.exec(`
-    CREATE TABLE lifecycle_version_transfers(
+    CREATE TABLE lifecycle_version_origins(
       version_id TEXT NOT NULL REFERENCES lifecycle_versions ON DELETE CASCADE,
-      acquisition_id TEXT NOT NULL, transfer_id TEXT NOT NULL,
+      acquisition_id TEXT NOT NULL, transfer_id TEXT NOT NULL, release_id TEXT NOT NULL,
       part INTEGER NOT NULL DEFAULT 0 CHECK(part>=0),
       PRIMARY KEY(version_id,acquisition_id,part),
-      FOREIGN KEY(acquisition_id,transfer_id) REFERENCES lifecycle_acquisition_transfers
+      FOREIGN KEY(acquisition_id,transfer_id,release_id) REFERENCES lifecycle_source_pairs(acquisition_id,transfer_id,release_id)
     ) STRICT;
-    CREATE INDEX lifecycle_transfer_versions ON lifecycle_version_transfers(transfer_id,acquisition_id);
-    CREATE TABLE lifecycle_version_releases(
-      version_id TEXT NOT NULL, acquisition_id TEXT NOT NULL, release_id TEXT NOT NULL,
-      part INTEGER NOT NULL DEFAULT 0 CHECK(part>=0),
-      PRIMARY KEY(version_id,acquisition_id,part),
-      FOREIGN KEY(version_id,acquisition_id,part) REFERENCES lifecycle_version_transfers ON DELETE CASCADE,
-      FOREIGN KEY(acquisition_id,release_id) REFERENCES lifecycle_acquisition_releases ON DELETE CASCADE
-    ) STRICT;
-    CREATE INDEX lifecycle_release_versions ON lifecycle_version_releases(acquisition_id,release_id);
+    CREATE INDEX lifecycle_transfer_versions ON lifecycle_version_origins(transfer_id,acquisition_id);
+    CREATE INDEX lifecycle_release_versions ON lifecycle_version_origins(acquisition_id,release_id);
   `);
 }
+
 
 export const publicationScopeColumn = "scope TEXT REFERENCES lifecycle_publication_intents(scope) CHECK(scope IS NULL OR status='staged')";
 export const publisherColumn = "publisher_id TEXT REFERENCES lifecycle_acquisitions";

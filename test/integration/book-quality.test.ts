@@ -342,7 +342,7 @@ test.each(["choice","producer","origin","crossed files","changed during review"]
       const loseChoice = () => expect(f.db.run("DELETE FROM lifecycle_choices WHERE version_id=?",[version]).changes).toBe(1);
       if (fault === "choice") loseChoice();
       if (fault === "producer") expect(f.db.run("UPDATE assets SET contribution_id=NULL WHERE id=? AND contribution_id IS NOT NULL",[a.id]).changes).toBe(1);
-      if (fault === "origin") expect(f.db.run("DELETE FROM lifecycle_version_transfers WHERE version_id=? AND acquisition_id=?",
+      if (fault === "origin") expect(f.db.run("DELETE FROM lifecycle_version_origins WHERE version_id=? AND acquisition_id=?",
         [version,"book:"+b.source_release_id]).changes).toBe(1);
       if (fault === "crossed files") expect(f.db.run(`UPDATE lifecycle_file_sources SET acquisition_id=
         CASE WHEN acquisition_id=?1 THEN ?2 ELSE ?1 END WHERE version_id=?3`,
@@ -370,7 +370,7 @@ test.each(["valid","producer","destination","origin","file","hold","during revie
       if (fault === "producer") loseProducer();
       if (fault === "destination") expect(f.db.run("UPDATE lifecycle_contributions SET version_id=? WHERE job_id=?",
         ["book:"+old.id,writer]).changes).toBe(1);
-      if (fault === "origin") expect(f.db.run("DELETE FROM lifecycle_version_transfers WHERE version_id=?",[version]).changes).toBe(1);
+      if (fault === "origin") expect(f.db.run("DELETE FROM lifecycle_version_origins WHERE version_id=?",[version]).changes).toBe(1);
       if (fault === "file") expect(f.db.run("DELETE FROM lifecycle_file_sources WHERE version_id=?",[version]).changes).toBe(1);
       if (fault === "hold") expect(f.db.run("INSERT INTO lifecycle_origin_holds(version_id) VALUES(?)",[version]).changes).toBe(1);
       f.reopen();
@@ -580,7 +580,7 @@ test.each(["managed","historical","lost registration","moved client","revoked",
     f.reopen();
     expect(f.repo.assets.getManifestationWithContainers(candidate.id)).toBeNull();
     if (mode === "lost registration")
-      expect(f.db.run("DELETE FROM lifecycle_version_transfers WHERE version_id=?",["book:"+candidate.id]).changes).toBe(1);
+      expect(f.db.run("DELETE FROM lifecycle_version_origins WHERE version_id=?",["book:"+candidate.id]).changes).toBe(1);
     const finish = finalizeBookUpgrade(f.repo,f.settings,candidate.id);
     const valid = historical || mode === "managed";
     if (mode === "revoked") {

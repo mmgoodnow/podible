@@ -1,3 +1,4 @@
+import { damageOrigin } from "../fixtures/origin-damage";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
@@ -97,7 +98,7 @@ test.each(["release","transfer","hold"])("a damaged TV %s blocks both published 
   try {
     expect(await f.inventory()).toHaveLength(3);
     if (fault === "hold") f.db.exec("INSERT INTO lifecycle_origin_holds(version_id) SELECT id FROM lifecycle_versions");
-    else f.db.exec("DELETE FROM lifecycle_version_"+fault+"s");
+    else damageOrigin(f.db,`UPDATE lifecycle_version_origins SET ${fault}_id='missing'`);
     expect(f.repo.crossSeed.hasFiles(f.scope)).toBe(false);
     expect(await f.inventory()).toEqual([]);
     expect(f.repo.tv.activeEpisodes(f.scope.targetId)).toHaveLength(1);

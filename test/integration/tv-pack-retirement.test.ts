@@ -70,10 +70,10 @@ test.each(["unknown source","partial source","cross-seeded file","shared file","
     if (fault === "shared file") {
       publishSharedVersion(s.db, displaced.files[0]!.id);
       // Another published item owns these bytes without a known torrent origin.
-      s.db.run("DELETE FROM lifecycle_version_transfers WHERE version_id='mix:1'");
+      expect(s.db.run("DELETE FROM lifecycle_version_origins WHERE version_id='mix:1'").changes).toBe(1);
       s.db.run("DELETE FROM lifecycle_file_sources WHERE version_id='mix:1'");
     }
-    if (fault === "unknown source") s.db.run("DELETE FROM lifecycle_version_transfers WHERE version_id=?",[version]);
+    if (fault === "unknown source") expect(s.db.run("DELETE FROM lifecycle_version_origins WHERE version_id=?",[version]).changes).toBe(1);
     if (fault === "partial source") expect(s.db.run("DELETE FROM lifecycle_file_sources WHERE version_id=? AND file_id=?",
       ["tv:" + s.pack.versionId,"managed:" + s.pack.files[0]!.id]).changes).toBeGreaterThan(0);
     if (fault === "cross-seeded file") s.db.run("INSERT INTO lifecycle_seed_files(transfer_id,file_id,acquisition_id) VALUES(?,?,NULL)",

@@ -66,7 +66,7 @@ test("book claims refresh proofs, preserve deleted IDs and clean up both direct 
   const replacement = assets.addAsset(input);
   expect(assets.getAssetFiles(replacement.id)[0]!.id).toBeGreaterThan(deletedId);
   expect(proofs()).toEqual([]);
-  db.exec(`CREATE TEMP TRIGGER block_proof BEFORE INSERT ON lifecycle_version_transfers
+  db.exec(`CREATE TEMP TRIGGER block_proof BEFORE INSERT ON lifecycle_version_origins
     BEGIN SELECT RAISE(ABORT,'proof blocked'); END`);
   expect(() => assets.addAsset({ ...input, sourceReleaseId: release.id })).toThrow("proof blocked");
   for (const table of ["assets", "asset_file_keys", "lifecycle_files"])

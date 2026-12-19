@@ -439,7 +439,7 @@ for (const lostOrigin of [false,true]) test(lostOrigin
     const version = repo.movies.importedVersion(acquisitionId)!;
     if (lostOrigin) {
       const storageId = "movie:" + version;
-      expect(db.run("DELETE FROM lifecycle_version_transfers WHERE version_id=?", [storageId]).changes).toBe(1);
+      expect(db.run("DELETE FROM lifecycle_version_origins WHERE version_id=?", [storageId]).changes).toBe(1);
       await expect(run(repo, jobId)).rejects.toThrow("publication source");
       expect(repo.releaseHealth.versionSources(version)).toEqual([]);
       expect(repo.movies.target(targetId)!.active_version_id).toBeNull();

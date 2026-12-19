@@ -213,7 +213,7 @@ for (const { family } of journeys) for (const late of [false,true]) test(family 
   expect(f.db.query("SELECT DISTINCT version_id FROM lifecycle_publications").values()).toHaveLength(1);
   expect(f.db.query("SELECT item_id FROM lifecycle_publications WHERE status='staged'").values()).toEqual([]);
   expect(f.db.query(`SELECT p.item_id,t.native_id FROM lifecycle_publications p
-    JOIN lifecycle_version_transfers v USING(version_id)
+    JOIN lifecycle_version_origins v USING(version_id)
     JOIN lifecycle_transfers t ON t.id=v.transfer_id WHERE p.status='active' ORDER BY p.item_id`).values())
     .toEqual([...items].sort().map(id => [id,alternate]));
   const after = inventory(f);

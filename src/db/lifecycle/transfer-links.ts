@@ -73,7 +73,7 @@ export function hasOtherOwner(db: Database, torrent: number, operation: string,
     AND NOT EXISTS (SELECT 1 FROM lifecycle_origin_holds h
       WHERE h.client_id IS NULL OR h.native_id IS NULL OR h.expected_transfer=t.id
         OR (h.client_id=t.client_id AND h.native_id=t.native_id))
-    AND NOT EXISTS (SELECT 1 FROM lifecycle_version_transfers v WHERE v.transfer_id=t.id)
+    AND NOT EXISTS (SELECT 1 FROM lifecycle_version_origins v WHERE v.transfer_id=t.id)
     AND NOT EXISTS (SELECT 1 FROM lifecycle_imports i WHERE i.transfer_id=t.id)
     AND NOT EXISTS (SELECT 1 FROM lifecycle_contributions c WHERE c.transfer_id=t.id)
     AND NOT EXISTS (SELECT 1 FROM lifecycle_acquisition_transfers x WHERE x.transfer_id=t.id AND x.acquisition_id IS NOT ?3)

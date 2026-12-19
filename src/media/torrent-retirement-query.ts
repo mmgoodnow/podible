@@ -73,7 +73,7 @@ export function readConsumerCount(db: Database, binding: RetirementBinding, with
       SELECT acquisition_id FROM lifecycle_acquisition_transfers WHERE transfer_id=?1
     )
     SELECT count(*) AS n FROM lifecycle_publication_intents p WHERE
-      p.version_id IN (SELECT version_id FROM lifecycle_version_transfers WHERE transfer_id=?1)
+      p.version_id IN (SELECT version_id FROM lifecycle_version_origins WHERE transfer_id=?1)
       OR p.version_id IN (SELECT id FROM lifecycle_versions WHERE acquisition_id IN bindings)
       OR p.version_id IN (SELECT version_id FROM lifecycle_version_files JOIN lifecycle_transfer_files USING(file_id)
         WHERE transfer_id=?1)

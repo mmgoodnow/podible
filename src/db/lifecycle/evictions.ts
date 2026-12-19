@@ -70,7 +70,7 @@ export class BookRemovalInventory {
       WHERE v.id=?1 AND i.id=?2 AND v.file_manifest=${fileManifest}
       AND NOT EXISTS (SELECT 1 FROM lifecycle_version_items WHERE version_id=v.id AND item_id<>i.id)
       AND NOT EXISTS (SELECT 1 FROM lifecycle_origin_holds WHERE version_id=v.id)
-      AND NOT EXISTS (SELECT 1 FROM lifecycle_version_transfers WHERE version_id=v.id)
+      AND NOT EXISTS (SELECT 1 FROM lifecycle_version_origins WHERE version_id=v.id)
       AND NOT EXISTS (SELECT 1 FROM lifecycle_publications WHERE item_id=i.id AND status='staged')
       AND NOT EXISTS (SELECT 1 FROM lifecycle_acquisition_items m
         JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id
