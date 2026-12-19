@@ -1,15 +1,13 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { initializeApplication } from "../../src/db";
-import { convertApplication } from "../fixtures/cutover/application";
-import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { BooksRepo } from "../../src/repo";
 import { hashSessionToken } from "../../src/auth";
 import { createPodibleFetchHandler } from "../../src/http";
 import { indexerFailure } from "../../src/media/indexer-errors";
 import type { IndexerMedia } from "../../src/media/indexer-gateway";
 import { indexerFeedsRouter } from "../../src/rpc/indexer-feeds-router";
-import { audioReleases, makeReleaseFeedFixture, seedReceipt, stamp } from "../fixtures/release-feed";
+import { makeReleaseFeedFixture, stamp } from "../fixtures/release-feed";
 
 test("RSS controls and coverage are admin-only and never expose feed credentials or payloads", async () => {
   using db = new Database(":memory:");
@@ -164,36 +162,6 @@ test("release feed reads are admin-only and expose only safe display fields and 
   ]) expect((await trpc("admin", input)).status).toBe(400);
 });
 
-function offlineDatabase(db: Database) {
-  db.exec("PRAGMA foreign_keys=ON");
-  installPreCutoverSchema(db);
-}
-
-function convertedRepo(db: Database) {
-  convertApplication(db);
-  initializeApplication(db);
-  return new BooksRepo(db);
-}
-
-function historicalFeed(db: Database) {
-  offlineDatabase(db);
-  const book = 1;
-  db.run("INSERT INTO books(id,title,author,added_at,updated_at) VALUES(1,'Picked Fixture Book','Fixture Author',?,?)", [stamp, stamp]);
-  db.run("INSERT INTO indexer_feeds(id,provider,media_type,updated_at) VALUES('audio','Fixture Indexer','audio',?)", [stamp]);
-  const insert = db.query<{ id: number }, [string, string, string, string, string]>(`INSERT INTO release_inbox(feed_id,release_key,content_key,payload_json,first_seen_at)
-    VALUES(?,?,?,?,?) RETURNING id`);
-  const releases = audioReleases.map(row => insert.get("audio", row.guid, row.guid, JSON.stringify(row), stamp)!.id);
-  function state(key: string, value: unknown) {
-    db.run("INSERT INTO app_state(key,value_json,updated_at) VALUES(?,?,?)", [key, JSON.stringify(value), stamp]);
-  }
-  function receipt(releaseId: number, torrentId?: number) {
-    const entry = seedReceipt(book, releaseId);
-    const outcome = torrentId === undefined ? undefined : { kind: "seeding", at: stamp, torrentId, reason: "Fixture seed" };
-    state("cross-seed:operation:" + entry.command.operationId, { ...entry, outcome });
-    return entry.command.operationId;
-  }
-  return { book, releases, receipt, state };
-}
 
 test("live feed counts registered seeds and rejects another operation's registration", () => {
   using db = new Database(":memory:");
@@ -216,18 +184,14 @@ test("live feed counts registered seeds and rejects another operation's registra
 
 test("picked-only feed seeks past skips, links the titles and counts completed cross-seeds per file", () => {
   using db = new Database(":memory:");
-  const { book, releases, receipt } = historicalFeed(db);
-  const [first, , , second, pending, picked, ignored] = releases;
-  db.run("INSERT INTO release_feed_picks VALUES(?, 'audio', ?, 'initial')", [picked!, book]);
-  function seed(release: number, torrent: number, files: string[]) {
-    const operation = receipt(release, torrent);
-    for (const file of files) db.run("INSERT INTO cross_seed_file_history VALUES(?,?,?,?)",
-      [file, torrent, operation, stamp]);
-  }
-  seed(first!, 31, ["file-one"]);
-  seed(second!, 32, ["file-one", "file-two"]);
-  receipt(pending!);
-  const repo = convertedRepo(db);
+  initializeApplication(db);
+  const repo = new BooksRepo(db);
+  const { book, first, second, pending, picked, ignored, recordSeed } = makeReleaseFeedFixture(repo);
+  recordSeed(first, ["file-one"], stamp);
+  recordSeed(second, ["file-one", "file-two"], stamp);
+  recordSeed(pending, []);
+  // Historical ordinals outlive the live file and registration links.
+  db.run("UPDATE lifecycle_seed_files SET transfer_id=NULL, pending_file=NULL");
   const rows = repo.releaseInbox.releaseFeedPage({ pickedOnly: true, limit: 2 });
   expect(rows.items.map(item => item.id)).toEqual([picked, second]);
   expect(rows.items[0]!.actions).toEqual([{ href: `/book/${book}`, purpose: "initial", seedOrdinal: null,

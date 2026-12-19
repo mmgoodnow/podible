@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { hashSessionToken } from "../../src/auth";
 import { defaultSettings } from "../../src/settings";
-import { upgradeInstallation } from "../../scripts/prepare-multipart";
+import { initializeApplication } from "../../src/db";
 import { application } from "../fixtures/application";
 import {
   movieRequestViewSchema,
@@ -206,7 +206,7 @@ async function setup(mode: Mode) {
   };
   function convert() {
     if (worker) throw new Error("Stop the previous worker before offline conversion");
-    upgradeInstallation(db);
+    initializeApplication(db);
   }
   async function restoreAfter(exercise: () => Promise<number>) {
     if (worker) throw new Error("Stop the worker before taking the backup");

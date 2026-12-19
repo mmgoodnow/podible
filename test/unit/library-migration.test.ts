@@ -1,6 +1,10 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { offlineDatabase, convertAndStart } from "../fixtures/offline-lifecycle";
+import { openDatabase } from "../../src/db";
+import { BooksRepo } from "../../src/repo";
+import { videoTarget, videoAttempt } from "../fixtures/current-inventory";
+import { publishFixtureMovie } from "../fixtures/movie-publication";
+import { fixtureFacts } from "../fixtures/movie-services";
 import { defaultSettings } from "../../src/settings";
 import { planLibraryMigration, previewLibraryMigration, readMigrationCoverage } from "../../src/media/library-migration";
 
@@ -105,29 +109,28 @@ test("joint scan preserves partial failure and uses exact IDs without claiming f
 });
 
 test("coverage selects the real TMDB and unscoped TVDB IDs and counts distinct active episodes", () => {
-  using db = offlineDatabase();
+  using db = openDatabase(":memory:");
   db.exec(`
     INSERT INTO movies(id,tmdb_id,metadata_json,updated_at) VALUES (1,10,'{}',''),(2,11,'{}','');
-    INSERT INTO movie_targets(id,movie_id,policy_key,policy_json,created_at) VALUES (1,1,'policy','{}','');
-    INSERT INTO movie_acquisitions(id,target_id,reason,created_at) VALUES (1,1,'initial','');
-    INSERT INTO movie_versions(id,movie_id,acquisition_id,facts_json,created_at) VALUES (1,1,1,'{}','');
-    UPDATE movie_targets SET active_version_id=1 WHERE id=1;
     INSERT INTO tv_entries(id,catalog_key,metadata_json,updated_at) VALUES (1,'a','{}',''),(2,'b','{}','');
     INSERT INTO tv_entry_refs(entry_id,provider,instance,external_id,source) VALUES
       (1,'tvdb','','10','source'),(1,'tvdb','','11','source'),(2,'tvdb','','11','source'),(2,'tvdb','local','99','source');
     INSERT INTO tv_episodes(id,episode_key,metadata_json,updated_at) VALUES (1,'ep','{}','');
     INSERT INTO tv_entry_episodes(entry_id,episode_id) VALUES (1,1);
-    INSERT INTO tv_targets(id,entry_id,policy_key,policy_json,created_at) VALUES (1,1,'one','{}',''),(2,1,'two','{}','');
-    INSERT INTO tv_acquisitions(id,target_id,reason,created_at) VALUES (1,1,'initial',''),(2,2,'initial','');
-    INSERT INTO tv_versions(id,entry_id,target_id,acquisition_id,facts_json,created_at)
-      VALUES (1,1,1,1,'{}',''),(2,1,2,2,'{}','');
-    INSERT INTO managed_content_files VALUES('film','film.mkv',99,'{}','now'),('ep','ep.mkv',99,'{}','now');
-    INSERT INTO movie_version_files VALUES(1,'film',0);
-    INSERT INTO tv_version_files VALUES(1,1,'ep',0),(2,1,'ep',0);
-    INSERT INTO tv_version_file_episodes VALUES(1,'ep',1,1),(2,'ep',1,1);
-    INSERT INTO tv_active_episodes(target_id,entry_id,episode_id,version_id) VALUES (1,1,1,1),(2,1,1,2);
   `);
-  convertAndStart(db);
+  const repo = new BooksRepo(db);
+  videoTarget(db,"movie",1,1,"policy");
+  videoAttempt(db,"movie",1,1);
+  const film = repo.movies.recordVersion(1,fixtureFacts(),[{id:"film",relativePath:"film.mkv",sizeBytes:99,probe:{}}]);
+  publishFixtureMovie(repo.movies,1,film,0);
+  for (const id of [1,2]) {
+    videoTarget(db,"tv",1,id,"policy-" + id);
+    videoAttempt(db,"tv",id,id);
+    const version = repo.tv.recordVersion(id,{identityVerified:true},
+      [{id:"ep",relativePath:"ep.mkv",sizeBytes:99,probe:{},episodeIds:[1]}]);
+    repo.tv.stagePublication(id,version);
+    repo.tv.promotePublication(id,version,0);
+  }
   expect(readMigrationCoverage(db, "radarr", [10, 11, 99])).toEqual([
     { catalogId: 10, candidates: 1, recordedFiles: 1 }, { catalogId: 11, candidates: 1, recordedFiles: 0 },
   ]);

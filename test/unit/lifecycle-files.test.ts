@@ -1,7 +1,9 @@
 import type { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import type { AssetFileRow } from "../../src/app-types";
-import { convertAndStart, offlineDatabase } from "../fixtures/offline-lifecycle";
+import { bookInventory } from "../fixtures/current-inventory";
+import { InventoryStore } from "@podible/lifecycle/store";
+import { bindTransfer } from "../../src/db/lifecycle/bindings";
+import { TorrentRecordsRepo } from "../../src/media/torrent-records";
 import { BookAssets } from "../../src/library/book-assets";
 import { BookReleases } from "../../src/library/book-releases";
 import { claimManagedFile, managedFile } from "../../src/media/file-inventory";
@@ -9,36 +11,26 @@ import { claimManagedFile, managedFile } from "../../src/media/file-inventory";
 const file = { path: "/old/one", sourcePath: "/seed/one", size: 10, start: 0, end: 10, durationMs: 42, title: "One" };
 const video = { id: "video", relativePath: "video.mkv", sizeBytes: 99, probe: { width: 720 } };
 
-function fixture() {
-  const db = offlineDatabase();
-  db.exec(`INSERT INTO books(id,title,author,added_at,updated_at) VALUES(7,'Atlas','Author','then','then');
-    INSERT INTO manifestations(id,book_id,kind,total_size,created_at,updated_at) VALUES(1,7,'audio',0,'then','then')`);
-  return db;
-}
-
 function start(db: Database) {
-  convertAndStart(db);
   const assets = new BookAssets(db, () => {}, () => false);
+  assets.addManifestation({bookId:7,kind:"audio"});
   const input = { bookId: 7, manifestationId: 1, kind: "single" as const, mime: "audio/mpeg",
     totalSize: file.size, files: [file] };
   return { assets, input };
 }
 
-test("conversion preserves file metadata and references without the asset file view", () => {
-  using db = fixture();
-  db.exec(`UPDATE manifestations SET total_size=10;
-    INSERT INTO assets(id,book_id,kind,mime,total_size,manifestation_id,created_at,updated_at)
-      VALUES(1,7,'single','audio/mpeg',10,1,'then','then');
-    INSERT INTO asset_files(asset_id,path,source_path,size,start,end,duration_ms,title,updated_at,identity_path)
-      VALUES(1,'/canonical/one','/seed/one',10,0,10,42,'One','then','/old/one');
-    INSERT INTO managed_content_files VALUES('video','video.mkv',99,'{"width":720}','then');
-    INSERT INTO media_content_losses VALUES('video','movie-target',1,'op','now')`);
-  const before = db.query<AssetFileRow, []>("SELECT * FROM asset_files WHERE asset_id=1").all();
-  const managed = db.query<NonNullable<ReturnType<typeof managedFile>>, []>(
-    "SELECT relative_path,size_bytes,probe_json FROM managed_content_files WHERE id='video'").get();
-  const { assets } = start(db);
-  expect(assets.getAssetFiles(1)).toEqual(before);
-  expect(managedFile(db,video.id)).toEqual(managed);
+test("shared file storage preserves metadata and references without the asset file view", () => {
+  using db = bookInventory();
+  const { assets,input } = start(db);
+  const asset = assets.addAsset(input);
+  const [original] = assets.getAssetFiles(asset.id);
+  assets.relocateAssetFile(original!.id,file.path,"/canonical/one");
+  const before = assets.getAssetFiles(asset.id);
+  expect(before[0]).toMatchObject({path:"/canonical/one",identity_path:file.path,source_path:file.sourcePath,
+    size:10,start:0,end:10,duration_ms:42,title:"One"});
+  db.transaction(() => claimManagedFile(db,video,"now"))();
+  db.exec("INSERT INTO media_content_losses VALUES('video','movie-target',1,'op','now')");
+  expect(managedFile(db,video.id)).toEqual({relative_path:video.relativePath,size_bytes:99,probe_json:JSON.stringify(video.probe)});
   expect(db.query("SELECT name FROM sqlite_schema WHERE name IN ('asset_files','managed_content_files')").all()).toEqual([]);
   for (const [table, parent] of [["lifecycle_version_files","lifecycle_files"], ["media_content_losses","managed_content_file_keys"]]) {
     expect(db.query(`SELECT "table" FROM pragma_foreign_key_list(?) WHERE "from"='file_id'`).values(table))
@@ -52,21 +44,24 @@ test("conversion preserves file metadata and references without the asset file v
 });
 
 test("book claims refresh proofs, preserve deleted IDs and clean up both direct and cascading deletes", () => {
-  using db = fixture();
-  const deletedId = 42;
-  db.exec(`INSERT INTO releases(id,book_id,provider,provider_guid,title,media_type,info_hash,url,snatched_at,status,updated_at)
-      VALUES(1,7,'fixture','guid','Atlas','audio','${"a".repeat(40)}','fixture','then','snatched','then');
-    INSERT INTO media_torrents(id,client_id,native_id,location_json,offer_key)
-      SELECT 5,'client',info_hash,'{}','key' FROM releases;
-    INSERT INTO book_torrent_bindings VALUES(5,7,1,'then');
-    INSERT INTO assets(id,book_id,kind,mime,total_size,manifestation_id,created_at,updated_at)
-      VALUES(1,7,'single','audio/mpeg',10,1,'then','then');
-    INSERT INTO asset_files(id,asset_id,path,size,start,end,duration_ms,updated_at)
-      VALUES(${deletedId},1,'old',10,0,10,42,'then');
-    INSERT INTO cross_seed_file_history VALUES('book-file:${deletedId}',5,'seed','then');
-    DELETE FROM assets WHERE id=1`);
+  using db = bookInventory();
   const { assets, input } = start(db);
-  const release = new BookReleases(db, () => {}).get(1)!;
+  const release = new BookReleases(db, () => {}).create({bookId:7,provider:"fixture",providerGuid:"guid",
+    title:"Atlas",mediaType:"audio",infoHash:"a".repeat(40),url:"fixture"});
+  const torrent = new TorrentRecordsRepo(db).reserve({clientId:"client",nativeId:release.info_hash},
+    {rootId:"books",relativePath:"atlas"},"key");
+  const transfer = "torrent:" + torrent.id;
+  const old = assets.addManifestation({bookId:7,kind:"audio"});
+  const deleted = assets.addAsset({...input,manifestationId:old.id});
+  const deletedId = assets.getAssetFiles(deleted.id)[0]!.id;
+  db.transaction(() => {
+    const inventory = new InventoryStore(db);
+    inventory.claimCustody(transfer,"book:7");
+    bindTransfer(db,"book",release.id,torrent.id);
+    inventory.recordSeed(transfer,torrent.id,"seed","then",
+      [{key:"book-file:" + deletedId,id:"asset:" + deletedId,mayArriveLater:true}]);
+  })();
+  expect(assets.deleteAsset(deleted.id)).toBe(true);
   const proofs = () => db.query("SELECT transfer_id,file_id FROM lifecycle_transfer_files ORDER BY file_id").values();
   const replacement = assets.addAsset(input);
   expect(assets.getAssetFiles(replacement.id)[0]!.id).toBeGreaterThan(deletedId);
@@ -79,7 +74,7 @@ test("book claims refresh proofs, preserve deleted IDs and clean up both direct 
   db.exec("DROP TRIGGER block_proof");
   const bound = assets.addAsset({ ...input, sourceReleaseId: release.id });
   const id = assets.getAssetFiles(bound.id)[0]!.id;
-  expect(proofs()).toEqual([["torrent:5", "asset:" + id]]);
+  expect(proofs()).toEqual([[transfer, "asset:" + id]]);
   db.run("DELETE FROM asset_file_keys WHERE asset_id=?", [replacement.id]);
   expect(db.query("SELECT id FROM lifecycle_files").values()).toEqual([["asset:" + id]]);
   expect(assets.deleteAsset(bound.id)).toBe(true);
@@ -88,8 +83,8 @@ test("book claims refresh proofs, preserve deleted IDs and clean up both direct 
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
-test("converted adoption is conditional, retryable and atomic with the first identity path", () => {
-  using db = fixture();
+test("file adoption is conditional, retryable and atomic with the first identity path", () => {
+  using db = bookInventory();
   const { assets, input } = start(db);
   const asset = assets.addAsset(input);
   const current = () => assets.getAssetFiles(asset.id)[0]!;
@@ -107,8 +102,7 @@ test("converted adoption is conditional, retryable and atomic with the first ide
 });
 
 test("managed claims retain strict insert, identical reuse and unique path semantics", () => {
-  using db = fixture();
-  convertAndStart(db);
+  using db = bookInventory();
   const claim = db.transaction((value: typeof video, reuse = false) =>
     claimManagedFile(db, value, "now", reuse ? JSON.stringify : undefined));
   claim(video);

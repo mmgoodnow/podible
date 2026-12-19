@@ -1,55 +1,39 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { initializeApplication } from "../../src/db";
-import { installPreCutoverSchema } from "../fixtures/pre-cutover";
-import { convertApplication } from "../fixtures/cutover/application";
 import { BookReleases } from "../../src/library/book-releases";
 import { BooksRepo } from "../../src/repo";
 
 const offer = { bookId: 7, provider: "fixture", providerGuid: "guid", title: "Atlas",
   mediaType: "ebook" as const, infoHash: "A".repeat(40), url: "fixture" };
 
-function historicalRelease(db: Database, status: "snatched" | "failed") {
-  db.exec("PRAGMA foreign_keys=ON");
-  installPreCutoverSchema(db);
-  db.exec("INSERT INTO books(id,title,author,added_at,updated_at) VALUES(7,'Atlas','Author','then','then')");
-  db.run(`INSERT INTO releases(id,book_id,provider,provider_guid,title,media_type,info_hash,url,snatched_at,status,error,updated_at)
-    VALUES(11,7,'fixture','guid','Atlas','ebook',?,'fixture','then',?,?,'later')`,
-    [offer.infoHash.toLowerCase(), status, status === "failed" ? "unavailable" : null]);
-}
-
-test("download and import jobs share an acquisition link before and after conversion", () => {
+test("download and import jobs share an acquisition link", () => {
   using db = new Database(":memory:");
-  historicalRelease(db, "snatched");
-  db.exec(`
-    INSERT INTO jobs(id,type,book_id,release_id,created_at) VALUES(5,'download',7,11,'then');
-    INSERT INTO job_executions(job_id,run_id) VALUES(5,'job:download:5:0');
-    INSERT INTO operations(id,kind,stage,input_json,status,due_ms,updated_ms)
-      VALUES('job:download:5:0','download','download','{"v":1,"jobId":5,"generation":0}','ready',0,0);
-  `);
-  convertApplication(db);
   initializeApplication(db);
   const repo = new BooksRepo(db);
-  expect(repo.getJobStatus(5)).toBe("queued");
-  const release = repo.bookReleases.get(11)!;
-  const imported = repo.createJob({ type:"import", releaseId:release.id,bookId:offer.bookId });
+  const bookId = repo.catalog.createBook({title:"Atlas",author:"Author"}).id;
+  const release = repo.bookReleases.create({...offer, bookId});
+  const download = repo.createJob({type:"download", releaseId:release.id, bookId});
+  expect(repo.getJobStatus(download.id)).toBe("queued");
+  const imported = repo.createJob({ type:"import", releaseId:release.id,bookId });
   expect(db.query("SELECT id,acquisition_id FROM jobs ORDER BY id").values()).toEqual([
-    [5,"book:" + release.id],[imported.id,"book:" + release.id],
+    [download.id,"book:" + release.id],[imported.id,"book:" + release.id],
   ]);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
-test("converted releases project shared progress and preserve the offer key", () => {
+test("failed releases project shared progress and preserve the offer key", () => {
   using db = new Database(":memory:");
-  historicalRelease(db, "failed");
-  convertApplication(db);
   initializeApplication(db);
+  const bookId = new BooksRepo(db).catalog.createBook({title:"Atlas",author:"Author"}).id;
   const releases = new BookReleases(db, () => {});
-  const first = releases.get(11)!;
-  expect(first).toMatchObject({ id: 11, status: "failed", error: "unavailable", snatched_at: "then", updated_at: "later" });
+  const created = releases.create({...offer, bookId});
+  releases.setStatus(created.id, "failed", "unavailable");
+  const first = releases.get(created.id)!;
+  expect(first).toMatchObject({ status: "failed", error: "unavailable", snatched_at: created.snatched_at });
   expect(releases.byProviderGuid("fixture", "guid")).toEqual(first);
   expect(db.query("SELECT * FROM book_offers").get()).toEqual({
-    id: first.id, book_id: 7, title: "Atlas",
+    id: first.id, book_id: bookId, title: "Atlas",
     media_type: "ebook", info_hash: offer.infoHash.toLowerCase(), size_bytes: null, url: "fixture",
   });
   expect(db.query(`SELECT "table" FROM pragma_foreign_key_list('assets') WHERE "from"='source_release_id'`).get())
@@ -59,7 +43,7 @@ test("converted releases project shared progress and preserve the offer key", ()
   expect(releases.downloadedWithoutAssets()).toEqual([{ id: first.id }]);
   expect(db.query("SELECT status,finished_at FROM lifecycle_acquisitions").get())
     .toEqual({ status: "open", finished_at: null });
-  expect(() => releases.create(offer)).toThrow();
+  expect(() => releases.create({...offer, bookId})).toThrow();
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 

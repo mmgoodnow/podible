@@ -7,7 +7,7 @@ import path from "node:path";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { processJob } from "../../src/worker/dispatcher";
 import { observeRetentionDisk } from "../../src/media/retention-filesystem";
-import { upgradeInstallation } from "../../scripts/prepare-multipart";
+import { requireCurrentInstallation } from "../../src/db/lifecycle/installation";
 import { publishSharedVersion, requestSharedItem } from "../fixtures/shared-version";
 import { BooksRepo } from "../../src/repo";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
@@ -59,8 +59,7 @@ test("a lost TV cleanup enqueue reply cannot spend a second volume's budget on r
   expect(f.repo.listJobsByType("retention_cleanup")).toHaveLength(1);
 });
 
-for (const revision of [36,38]) {
-test.each(["queued","finished"])("the shared removal journal preserves a %s season and its exact episode links" + (revision === 36 ? "" : " from revision 38"), async phase => {
+test.each(["queued","finished"])("the shared removal journal preserves a %s season and its exact episode links", async phase => {
   await using f = await fixture();
   const queued = await f.queue();
   const tick = operationDispatcher({repo:f.repo,getSettings:()=>f.repo.getSettings(),tvRetentionAdapters:f.adapters,onLog(){}});
@@ -80,26 +79,8 @@ test.each(["queued","finished"])("the shared removal journal preserves a %s seas
     DROP INDEX lifecycle_evictions_job;
     DROP INDEX lifecycle_evictions_resource;
     ALTER TABLE lifecycle_evictions RENAME TO retention_evictions;
-    DROP TABLE lifecycle_test_demands; UPDATE lifecycle_installation SET revision=${revision}`);
-  if (revision===36) {
-    f.db.exec(`DROP INDEX retention_tv_job;
-    CREATE TABLE tv_retention_evictions AS
-      SELECT id,plan_json ->> '$.scope.targetId' target_id,plan_json ->> '$.commandHash' command_hash,
-        plan_json,job_id,created_at,finished_at,result_json FROM retention_evictions;
-    CREATE UNIQUE INDEX prior_plan ON tv_retention_evictions(id);
-    CREATE TEMP TABLE old_links AS SELECT * FROM tv_episode_absences;
-    DROP TABLE tv_episode_absences;
-    CREATE TABLE tv_episode_absences(target_id INTEGER,episode_id INTEGER,
-      eviction_id TEXT REFERENCES tv_retention_evictions(id),PRIMARY KEY(target_id,episode_id));
-    INSERT INTO tv_episode_absences SELECT * FROM old_links;
-    DELETE FROM retention_evictions;
-    UPDATE tv_retention_evictions SET command_hash='wrong'`);
-    expect(()=>upgradeInstallation(f.db)).toThrow("Inconsistent TV cleanup identity");
-    expect(links()).toEqual(original);
-    expect(f.db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[36]]);
-    f.db.run("UPDATE tv_retention_evictions SET command_hash=?",[expected.plan.commandHash]);
-  }
-  upgradeInstallation(f.db);
+    DROP TABLE lifecycle_test_demands; UPDATE lifecycle_installation SET revision=38`);
+  requireCurrentInstallation(f.db);
   expect(f.db.query("SELECT name FROM sqlite_schema WHERE name='retention_evictions'").get()).toBeNull();
   expect(()=>f.db.run("DELETE FROM lifecycle_evictions WHERE id=?",[id])).toThrow("FOREIGN KEY");
   expect(()=>f.db.run("UPDATE lifecycle_evictions SET plan_json='{}' WHERE id=?",[id])).toThrow("immutable");
@@ -113,7 +94,6 @@ test.each(["queued","finished"])("the shared removal journal preserves a %s seas
   expect(f.repo.retention.unfinishedOn(expected.plan.device)).toBe(false);
   expect(await tick()).toBe(false);
 });
-}
 
 test("whole-season audit uses exact global episode history and real independent seed bytes without writing", async () => {
   await using f = await fixture(); const changes = f.db.query("SELECT total_changes() AS n").get();

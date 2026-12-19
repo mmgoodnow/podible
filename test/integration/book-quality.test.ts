@@ -8,14 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import bencode from "bencode";
 import { openDatabase } from "../../src/db";
-import { installBookOutputs } from "../../src/db/lifecycle/book-outputs";
-import { importBookOutputs } from "../fixtures/cutover/editions";
-import { installParts } from "@podible/lifecycle/schema";
-import { importParts } from "../fixtures/cutover/import-parts";
-import { migratePublicationReviews, requireCurrentInstallation } from "../../src/db/lifecycle/installation";
-import { installRecovery } from "../../src/db/lifecycle/recovery";
-import { importRecovery } from "../fixtures/cutover/import-recovery";
-import { legacyWriterCommands } from "../fixtures/jobs";
+import { requireCurrentInstallation } from "../../src/db/lifecycle/installation";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { adoptBookContent } from "../../src/library/book-storage";
@@ -63,7 +56,7 @@ async function fixture(media: MediaType = "audio", fileBacked = false) {
   let n = 0;
   const manifestation = () => repo.assets.addManifestation({ bookId: book.id, kind: media, label: "English original edition", language: "en" });
   async function add(id: number, mime: string, sequence = 0,
-    planned?: { multipart?: boolean; repairReviewJobId?: number; audioEditionRequestId?: number }, infoHash?: string) {
+    planned?: "reported" | { multipart?: boolean; repairReviewJobId?: number; audioEditionRequestId?: number }, infoHash?: string) {
     const ext = mime === "audio/mp4" ? ".m4b" : mime === "audio/mpeg" ? ".mp3" : mime === "application/pdf" ? ".pdf" : ".epub";
     const source = path.join(root, `source-${++n}${ext}`);
     await fs.writeFile(source, "%PDF-1.4\nVerified fixture bytes.");
@@ -73,6 +66,8 @@ async function fixture(media: MediaType = "audio", fileBacked = false) {
       provider: "fixture", url: `https://fixture.invalid/${n}`, infoHash: infoHash ?? n.toString(16).padStart(40, "0"), status: "imported" });
     const choices = repo.acquisitionParts;
     const producerJobId = planned ? repo.transaction(() => {
+      if (planned === "reported") return repo.createJob({ type: "import", bookId: book.id, releaseId: release.id,
+        payload: { userReportedIssue: true, rejectedSourcePaths: [] } }).id;
       const { multipart, ...destination } = planned;
       const version = "book:" + id, offers = ["part-1","part-2"];
       if (multipart && !sequence) choices.start({id:version,version,owner:null,offers});
@@ -1333,8 +1328,8 @@ test.each(["same", "reversed", "changed", "changed-later", "lost-add", "absent-a
   "live sibling", "recovery first", "old partial selection", "repeated identical selection", "missing producer",
   "failed transfer sibling", "withdrawn transfer sibling", "reranked survivor stalls", "reranked siblings stall",
   "inherited child blocked second add", "inherited child explicit retry", "retryable inherited child during pending second add",
-  "migration during pending second add",
-  "migration during pending second add with queued successor"])(
+  "restart during pending second add",
+  "restart during pending second add with queued successor"])(
   "returning demand after the last live part was withdrawn: %s", async scenario => {
   const f = await fixture("ebook", true);
   const search = spyOn(service, "runSearchBatch");
@@ -1353,11 +1348,11 @@ test.each(["same", "reversed", "changed", "changed-later", "lost-add", "absent-a
         mediaType: "ebook" as const, sizeBytes: bytes.length, seeders: 10, leechers: 0, raw: {} };
     };
     const offers = ["first", "second"].map(offer);
-    const legacySuccessor = scenario === "migration during pending second add with queued successor";
-    const migrate = legacySuccessor || scenario === "migration during pending second add";
+    const queuedSuccessor = scenario === "restart during pending second add with queued successor";
+    const stallDuringAdd = queuedSuccessor || scenario === "restart during pending second add";
     const explicitRetry = scenario === "inherited child explicit retry";
     const retryableChild = scenario === "retryable inherited child during pending second add";
-    const interruptedReturn = migrate || explicitRetry || retryableChild || scenario === "inherited child blocked second add";
+    const interruptedReturn = stallDuringAdd || explicitRetry || retryableChild || scenario === "inherited child blocked second add";
     const reranked = interruptedReturn || scenario === "reranked survivor stalls" || scenario === "reranked siblings stall";
     upstream.mockImplementation((async input => {
       const descriptor = descriptors.get(String(input));
@@ -1575,32 +1570,22 @@ test.each(["same", "reversed", "changed", "changed-later", "lost-add", "absent-a
             return;
           }
           const successors = () => f.repo.listJobsByType("acquire").filter(job => job.id !== parent.id && job.id !== recovery);
-          let legacyJob: number | undefined;
-          if (legacySuccessor) {
+          let queuedJob: number | undefined;
+          if (queuedSuccessor) {
             await stall(first!);
             expect(successors()).toHaveLength(1);
-            legacyJob = successors()[0]!.id;
-            const execution = f.repo.getJobExecution(legacyJob)!;
+            queuedJob = successors()[0]!.id;
+            const execution = f.repo.getJobExecution(queuedJob)!;
             expect(f.repo.operations.get(execution.run_id)).toMatchObject({ status: "ready", state_json: null });
-            // Keep the real stall, cancellation and handoff. Before shared recovery,
-            // A reserved its own ranking and passed that same key to its successor.
-            const key = "recover:choices:" + originalRanking;
-            f.repo.setJsonState(key, "child");
-            expect(f.db.run(`UPDATE jobs SET dedupe_key=?, payload_json=json_set(payload_json, '$.remainingChoices', ?)
-              WHERE id=?`, [key, originalRanking, legacyJob]).changes).toBe(1);
-          }
-          if (migrate) {
-            f.db.exec("DROP TABLE lifecycle_choice_recovery");
-            f.db.transaction(() => { installRecovery(f.db); importRecovery(f.db); })();
           }
           f.reopen();
           let successorRun: string | undefined;
-          if (migrate) {
+          if (stallDuringAdd) {
             // The only delegated job still carries the cancelled parent's ranking.
-            if (!legacySuccessor) await stall(first!);
+            if (!queuedSuccessor) await stall(first!);
             expect(successors()).toHaveLength(1);
             const successor = successors()[0]!;
-            if (legacySuccessor) expect(successor.id).toBe(legacyJob!);
+            if (queuedSuccessor) expect(successor.id).toBe(queuedJob!);
             expect(f.repo.recoveries.successor(successor.id)).toEqual({
               coordinator: recovery, ranking: pending.approved.remainingChoices,
             });
@@ -1631,7 +1616,7 @@ test.each(["same", "reversed", "changed", "changed-later", "lost-add", "absent-a
             expect(download(replacement.infoHash).status).toBe("queued");
             await stall(first!);
           }
-          expect(f.repo.listJobsByType("acquire")).toHaveLength(migrate ? 3 : 2);
+          expect(f.repo.listJobsByType("acquire")).toHaveLength(stallDuringAdd ? 3 : 2);
           expect(download(replacement.infoHash).status).toBe("queued");
           expect(client.adds).toEqual([...hashes, replacement.infoHash]);
           expect(client.resumes).toEqual([first!]);
@@ -1712,14 +1697,11 @@ test.each(["same", "reversed", "changed", "changed-later", "lost-add", "absent-a
       expect(client.controls).toEqual([]);
     }
     if (scenario === "old partial selection") {
-      const key = "book-quality-upgrade:" + original.manifestation_id!;
-      const saved = f.repo.acquisitionParts!.get("book:"+original.manifestation_id)!;
-      f.repo.setJsonState(key, { ...f.repo.assets.reviews.get(saved.id, "upgrade") as object,
-        selection:{jobId:saved.owner,offers:saved.slots.map(slot => slot.offer)} });
-      expect(f.db.run("DELETE FROM lifecycle_publication_reviews WHERE version_id=?", [saved.id]).changes).toBe(1);
-      legacyWriterCommands(f.db);
-      f.db.exec("DROP TABLE lifecycle_choice_parts; DROP TABLE lifecycle_choices");
-      f.db.transaction(() => { installParts(f.db); importParts(f.db); migratePublicationReviews(f.db); })();
+      f.db.exec(`INSERT INTO app_state(key,value_json,updated_at)
+        SELECT 'book-quality-' || purpose || ':' || (value_json ->> '$.candidateId'),value_json,updated_at
+        FROM lifecycle_publication_reviews;
+        DROP TABLE lifecycle_publication_reviews;
+        UPDATE lifecycle_installation SET revision=48`);
     }
     f.reopen();
     review = reviewer(scenario === "reversed" ? [1, 0] : [0, 1]);
@@ -2287,15 +2269,11 @@ test("user-reported wrong-file repair can replace a held manual edition without 
   } finally { search?.mockRestore(); await f.close(); }
 });
 
-test("replaying a pre-staging wrong-file publication reuses its asset without creating or rewiring a manifestation", async () => {
+test("replaying a committed wrong-file publication reuses its asset without creating or rewiring a manifestation", async () => {
   const f = await fixture("ebook", true);
   try {
-    const old = f.manifestation(), asset = await f.add(old.id, "application/pdf");
-    const job = f.repo.createJob({ type: "import", bookId: f.book.id, releaseId: asset.source_release_id,
-      payload: { userReportedIssue: true, rejectedSourcePaths: [] } });
-    f.db.query("UPDATE assets SET import_key=? WHERE id=?").run(`import:${job.id}`, asset.id);
-    f.db.exec("DROP TABLE book_import_outputs");
-    f.db.transaction(() => { installBookOutputs(f.db); importBookOutputs(f.db); })();
+    const old = f.manifestation(), asset = await f.add(old.id, "application/pdf", 0, "reported");
+    const job = f.repo.getJob(f.repo.assets.producerForAsset(asset.id)!)!;
     f.reopen();
     expect(f.repo.assets.findAssetByProducer(job.id)?.id).toBe(asset.id);
     await processImportJob({ repo: f.repo, getSettings: () => f.settings, onLog() {} }, job);

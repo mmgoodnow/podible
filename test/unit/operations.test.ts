@@ -10,7 +10,6 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { initializeApplication } from "../../src/db";
-import { upgradeInstallation } from "../../scripts/prepare-multipart";
 import { LostLease } from "../../src/runtime/lease";
 import { OperationStore, type Claim } from "../../src/db/operations";
 
@@ -84,27 +83,21 @@ function fixture() {
     [Symbol.dispose]() { second.close(); db.close(); rmSync(root, { recursive: true, force: true }); } };
 }
 
-test.each([31,32])("revision %i keeps the clock and attachment while upgrading a sleeping transfer exactly once", async prior => {
+test("a sleeping transfer keeps its clock and attachment across startup", async () => {
   using f = fixture();
   const attachment = {selection:"original",files:[1,2]};
   const saved = {offline:true,progress:{lastBytes:4,startedAt:10,progressedAt:30,awaitingStart:true}};
-  const original = {v:1,name:"first",client:"daemon",source:"torrent:abcd",root:"media",path:"pack",
-    needsOwner:true,attachment,saved};
-  f.a.advance(f.a.claim(kind,limits)!,()=>({to:"waiting",stage:"observe-transfer",deadline:500,state:original}));
-  if (prior===31) f.db.exec("DROP TABLE lifecycle_writer_destinations");
-  f.db.exec("DROP TABLE lifecycle_source_pairs");
-  f.db.exec("DROP TABLE lifecycle_test_demands");
-  f.db.run("UPDATE lifecycle_installation SET revision=?",[prior]);
-  const before = f.a.get("one")!;
-  f.db.exec("CREATE TEMP TRIGGER interrupt BEFORE UPDATE ON lifecycle_installation BEGIN SELECT raise(ABORT,'interrupt'); END");
-  expect(() => initializeApplication(f.db)).toThrow("Prepare a copy");
-  expect(() => upgradeInstallation(f.db)).toThrow("interrupt");
-  expect(f.b.get("one")).toEqual(before);
-  f.db.exec("DROP TRIGGER interrupt");
-  upgradeInstallation(f.db);
-  const current = f.a.get("one")!;
-  expect(current).toEqual({...before,state_json:expect.any(String)});
-  expect(JSON.parse(current.state_json!)).toMatchObject({v:2,needsOwner:true,members:[{saved}]});
+  const owner = f.a.claim(kind,limits)!;
+  const outcome = await acquisitionTurn(f.a,owner,async waits => {
+    waits.carry(attachment);
+    waits.transferWait.begin("first",{clientId:"daemon",nativeId:"ABCD"},{rootId:"media",relativePath:"pack"});
+    waits.transferWait.park(saved,400);
+  }, () => 100);
+  if (!outcome.parked) throw Error("Expected transfer wait");
+  f.a.advance(owner,() => outcome.next);
+  const current = f.b.get("one")!;
+  expect(current).toMatchObject({status:"waiting",due_ms:500,stage:"observe-transfer"});
+  expect(JSON.parse(current.state_json!)).toMatchObject({v:2,attachment,members:[{saved}]});
   initializeApplication(f.db);
   expect(f.a.get("one")).toEqual(current);
   expect(f.b.signalTransfers("torrent:abcd")).toBe(1);

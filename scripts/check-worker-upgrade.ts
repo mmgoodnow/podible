@@ -3,14 +3,13 @@ import { Database } from "bun:sqlite";
 import { copyFile, mkdtemp, mkdtempDisposable, rm } from "node:fs/promises";
 import { strict as assert } from "node:assert";
 import { openDatabase } from "../src/db";
-import { prepareMultipart } from "./prepare-multipart";
+import { baseline as revision } from "../test/fixtures/application";
 import { BooksRepo } from "../src/repo";
 import os from "node:os";
 import path from "node:path";
 
 // Cyprus revision 38. Its dependencies and
 // workspace packages must never resolve through the current checkout.
-const revision = "f005bc1ccb597a6c803dd890af297bed6008501f";
 const previous = await mkdtemp(path.join(os.tmpdir(), "podible-previous-"));
 try {
   await $`git archive ${revision} src packages test/fixtures package.json bun.lock tsconfig.json | tar -x -C ${previous}`;
@@ -28,7 +27,7 @@ try {
 
 // Cyprus cut over on this image. Exercise its actual binary and untouched backup.
 async function checkMixedLibrary() {
-  const commit = "2dd217dcdc6aceb7e1109e210224a29f3162872f";
+  const commit = revision;
   await using scratch = await mkdtempDisposable(path.join(os.tmpdir(), "podible-versions-"));
   const video = scratch.path;
   await $`git archive ${commit} src packages test/fixtures package.json bun.lock tsconfig.json | tar -x -C ${video}`;
@@ -90,7 +89,7 @@ async function checkMixedLibrary() {
         store.finishAcquisition(1);
       }
     }
-    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[31]]);
+    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[38]]);
     const file = repo.assets.getAssetFiles(1)[0];
     assert.deepEqual([file.path,file.identity_path,file.size],["book.mp3","original.mp3",12]);
     assert.deepEqual(repo.movies.downloads(1,1).map(t => [t.client_id,t.native_id,t.offer_key]),
@@ -99,8 +98,7 @@ async function checkMixedLibrary() {
     assert.equal(repo.tv.target(1).revision,1);
     assert.equal(repo.movies.target(1).active_version_id,1);
     assert.equal(repo.tv.activeEpisodes(1).length,2);
-    assert.equal(JSON.parse(repo.listReleaseDownloadJobs(2)[0].payload_json).manifestationId,2);
-    assert.deepEqual(db.query("SELECT 1 FROM sqlite_schema WHERE name='lifecycle_writer_destinations'").all(),[]);
+    assert.equal(repo.acquisitionParts.requireDestination(repo.listReleaseDownloadJobs(2)[0]).manifestationId,2);
     assert.equal(repo.bookReleases.get(1).status,"imported");
     for (const family of ["movie","tv"]) {
       const store = family === "movie" ? repo.movies : repo.tv;
@@ -112,11 +110,7 @@ async function checkMixedLibrary() {
     if (process.env.CREATE==="yes") db.run("VACUUM INTO ?",[process.env.BACKUP]);
   `;
   await $`CREATE=yes BACKUP=${backup} FIXTURE=${path.join(video,"live.sqlite")} bun -e ${oldWorker}`.cwd(video);
-  const unprepared = path.join(video,"unprepared.sqlite");
-  await copyFile(backup,unprepared);
-  assert.throws(()=>openDatabase(unprepared),/Prepare a copy/);
-  prepareMultipart(backup,candidate);
-  assert.throws(()=>prepareMultipart(backup,candidate),/Destination exists/);
+  await copyFile(backup,candidate);
   {
     using original = new Database(backup,{readonly:true});
     using db = openDatabase(candidate);
@@ -147,20 +141,12 @@ async function checkMixedLibrary() {
         WHERE namespace IN ('tv-target','tv-season')`],
       ["retention_evictions","SELECT * FROM lifecycle_evictions WHERE namespace NOT IN ('tv-target','tv-season')"],
     ]);
-    // Existing version sources acquire part zero. Every previously stored row,
-    // including commands, ownership and publication history, must survive.
+    // Compare every persisted row, including ownership and publication history.
     for (const [table] of original.query<[string],[]>(`SELECT name FROM sqlite_schema WHERE type='table'
         AND name NOT GLOB 'sqlite_*' AND name<>'lifecycle_installation'`).values()) {
       const sql = 'SELECT * FROM "' + table.replaceAll('"','""') + '"';
       const rows = (source:Database,query:string) => source.query(query).values().map(row => JSON.stringify(row));
-      const expanded = ["lifecycle_file_sources","lifecycle_version_transfers","lifecycle_version_releases"].includes(table);
-      const expected = rows(original,projections.get(table) ?? sql).map(row => {
-        if (table === "movie_request_keys") {
-          const key = JSON.parse(row);
-          return JSON.stringify([...key,key[0] === 1 ? "direct" : "imported:2"]);
-        }
-        return expanded ? JSON.stringify([...JSON.parse(row),0]) : row;
-      });
+      const expected = rows(original,projections.get(table) ?? sql);
       assert.deepEqual(rows(db,destinations.get(table) ?? sql).sort(),expected.sort(),table);
     }
     assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[49]]);
@@ -211,7 +197,7 @@ async function checkMixedLibrary() {
   const restored = path.join(video,"restored.sqlite");
   await copyFile(backup,restored);
   await $`CREATE=no FIXTURE=${restored} bun -e ${oldWorker}`.cwd(video);
-  console.log("Revision 31 mixed library upgrade and previous-worker restore passed");
+  console.log("Revision 38 mixed library upgrade and previous-worker restore passed");
 }
 await checkMixedLibrary();
 

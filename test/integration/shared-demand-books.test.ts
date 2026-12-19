@@ -4,9 +4,8 @@ import { expect, test } from "bun:test";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { initializeApplication } from "../../src/db";
-import { installPreCutoverSchema } from "../fixtures/pre-cutover";
-import { convertApplication } from "../fixtures/cutover/application";
+import { previousBook } from "../fixtures/application";
+import { openDatabase, initializeApplication } from "../../src/db";
 import { runSnatch } from "../../src/library/service";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
@@ -16,11 +15,6 @@ import { processDownloadJob } from "../fixtures/acquisition-plans";
 import { bookDemand } from "../../src/worker/book-demand";
 import { bookTorrentMetainfo, FakeBookTorrentClient } from "../mocks/book-torrent";
 
-function migrate(db: Database) {
-  db.exec("PRAGMA foreign_keys = ON");
-  installPreCutoverSchema(db);
-}
-
 function fixture(db: Database) {
   initializeApplication(db);
   expect(db.query("SELECT type FROM sqlite_schema WHERE name='book_requests'").get()).toBeNull();
@@ -29,31 +23,25 @@ function fixture(db: Database) {
   return { repo, reader };
 }
 
-test("last withdrawal stops discovery without losing the book, even across offline conversion", () => {
-  using db = new Database(":memory:");
-  migrate(db);
-  db.exec(`
-    INSERT INTO users(id,provider,provider_user_id,username,created_at,updated_at)
-      VALUES(1,'local','reader','reader','then','then');
-    INSERT INTO books(id,title,author,added_by_user_id,added_at,updated_at) VALUES(7,'Atlas','A',1,'then','then');
-    INSERT INTO book_requests(id,book_id,user_id,source,created_at,withdrawn_at) VALUES(42,7,1,'direct','then','later');
-  `);
-  convertApplication(db);
-  initializeApplication(db);
+test("last withdrawal stops discovery without losing the book, even across offline conversion", async () => {
+  await using temp = await fs.mkdtempDisposable(path.join(os.tmpdir(),"book-claim-"));
+  const file = path.join(temp.path,"library.sqlite");
+  const {id,reader,requestId} = previousBook(file,"withdraw");
+  using db = openDatabase(file);
   const repo = new BooksRepo(db);
   const check = () => {
-    const book = repo.catalog.getBook(7)!;
+    const book = repo.catalog.getBook(id)!;
     expect(book.title).toBe("Atlas");
     expect(repo.catalog.claims(book)).toEqual([]);
     for (const media of ["ebook","audio"] as const) expect(bookDemand(repo, book, media, true)).toBeFalsy();
-    expect(repo.catalog.withdrawRequest(7, 1)).toBe(false);
+    expect(repo.catalog.withdrawRequest(id, reader.id)).toBe(false);
   };
   check();
-  expect(db.query("SELECT withdrawn_at FROM lifecycle_requests WHERE source='direct'").values()).toEqual([["later"]]);
-  repo.catalog.recordRequest(7, 1);
-  expect(repo.catalog.claims(repo.catalog.getBook(7)!)).toMatchObject([{ requestId:42, userId:1, source:"direct" }]);
-  expectDemand(db,7,1);
-  expect(repo.catalog.withdrawRequest(7,1)).toBe(true);
+  expect(db.query("SELECT withdrawn_at FROM lifecycle_requests WHERE source='direct'").values()).toEqual([[expect.any(String)]]);
+  repo.catalog.recordRequest(id, reader.id);
+  expect(repo.catalog.claims(repo.catalog.getBook(id)!)).toMatchObject([{ requestId, userId:reader.id, source:"direct" }]);
+  expectDemand(db,id,reader.id);
+  expect(repo.catalog.withdrawRequest(id,reader.id)).toBe(true);
   check();
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
@@ -100,26 +88,21 @@ function expectDemand(db: Database, bookId: number, userId: number | null) {
   })));
 }
 
-test("a direct request takes over a migrated adopted claim without replacing its identity", () => {
+test("a direct request takes over a previously adopted claim without replacing its identity", () => {
   using db = new Database(":memory:");
-  migrate(db);
+  const { repo, reader } = fixture(db);
   const added = "2025-01-01T00:00:00.000Z";
-  db.exec(`
-    INSERT INTO users(id,provider,provider_user_id,username,is_admin,created_at,updated_at)
-      VALUES(1,'local','owner','owner',1,'${added}','${added}');
-    INSERT INTO books(id,title,author,added_at,updated_at)
-      VALUES(7,'Adopted','A. Writer','${added}','${added}');
-    INSERT INTO book_requests(id,book_id,user_id,source,created_at) VALUES(42,7,1,'adopted','${added}');
-  `);
-  convertApplication(db);
-  initializeApplication(db);
-  const repo = new BooksRepo(db);
-  const book = repo.catalog.getBook(7)!;
-  expect(repo.catalog.claims(book)).toEqual([{ requestId: 42, source: "adopted", userId: 1, createdAt: added }]);
+  const {id} = repo.catalog.createBook({title:"Adopted",author:"A. Writer",addedByUserId:reader.id});
+  const book = repo.catalog.getBook(id)!;
+  const claim = repo.catalog.claims(book)[0]!;
+  if (!("requestId" in claim)) throw new Error("Missing adopted claim");
+  const {requestId} = claim;
+  db.run("UPDATE lifecycle_requests SET source='adopted', created_at=? WHERE id=?", [added,"book:"+requestId]);
+  expect(repo.catalog.claims(book)).toEqual([{ requestId, source: "adopted", userId: reader.id, createdAt: added }]);
   const requested = "2026-01-01T00:00:00.000Z";
-  repo.catalog.recordRequest(book.id, 1, requested);
-  expect(repo.catalog.claims(book)).toEqual([{ requestId: 42, source: "direct", userId: 1, createdAt: requested }]);
-  expectDemand(db, book.id, 1);
+  repo.catalog.recordRequest(book.id, reader.id, requested);
+  expect(repo.catalog.claims(book)).toEqual([{ requestId, source: "direct", userId: reader.id, createdAt: requested }]);
+  expectDemand(db, book.id, reader.id);
 });
 
 test("books keep other readers' demand, stop after the last withdrawal and can be requested again", () => {

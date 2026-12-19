@@ -1,9 +1,13 @@
-import { upgradeInstallation } from "../../scripts/prepare-multipart";
+import { execFileSync } from "node:child_process";
+import { copyFileSync, readFileSync } from "node:fs";
+import { mkdtempDisposable } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { withPreviousWorker } from "../fixtures/application";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import type { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { initializeApplication, openDatabase } from "../../src/db";
-import { convertAndStart, offlineDatabase } from "../fixtures/offline-lifecycle";
 import { crossSeedCommandHash, crossSeedCommandSchema } from "../../src/media/cross-seed-state";
 import { readTvRetentionInventory } from "../../src/media/tv-retention-query";
 import { BooksRepo } from "../../src/repo";
@@ -111,54 +115,43 @@ test("a second TV offer for the same registration retains its own source and los
 });
 
 test("offline conversion preserves a pack's offer aliases and independent seed history", async () => {
-  using db = offlineDatabase();
-  const ref = { clientId: "transmission:" + crypto.randomUUID(), nativeId: "a".repeat(40) };
-  const location = { rootId: "tv", relativePath: "pack" };
-  const manifest = { infoHash: ref.nativeId, name: "Pack", size: 200,
-    files: [1,2].map(id => ({ path: "Pack/" + id + ".mkv", size: 100 })) };
-  db.exec(`
-    INSERT INTO users(id,provider,provider_user_id,username,created_at,updated_at)
-      VALUES(1,'local','viewer','viewer','then','then');
-    INSERT INTO tv_entries VALUES(1,'show','{}','then');
-    INSERT INTO tv_targets VALUES(1,1,'hd','{}',2,'then');
-    INSERT INTO tv_requests(id,target_id,user_id,request_key,created_at) VALUES(1,1,1,'direct','2026-01-01T00:00:00.000Z');
-    INSERT INTO retention_resources VALUES('tv-target','1','present','present',1,'then');
-    INSERT INTO media_torrents(id,client_id,native_id,location_json,offer_key) VALUES
-      (1,'${ref.clientId}','${ref.nativeId}','${JSON.stringify(location)}','first'),
-      (2,'${ref.clientId}','${"b".repeat(40)}','{}','mirror');
-  `);
-  const late = crypto.randomUUID();
-  db.run("INSERT INTO cross_seed_file_history VALUES(?,2,'mirror','then')", [late]);
-  for (const [id, offerKey] of [[1,"first"],[2,"second"]] as const) {
-    const file = id === 2 ? late : crypto.randomUUID();
-    const facts = { identityVerified: true, selectedOfferKey: offerKey,
-      source: { ref, location, offerKey, manifest, title: "Pack", provider: "fixture" },
-      plan: { files: [{ fileIndex: id - 1, episodeIds: [id] }] } };
-    db.exec(`
-      INSERT INTO tv_episodes(id,episode_key,metadata_json,updated_at) VALUES(${id},'ep:${id}','{}','then');
-      INSERT INTO tv_entry_episodes VALUES(1,${id});
-      INSERT INTO tv_episode_numbering VALUES(1,${id},'tvdb:aired',1,${id},NULL,'fixture');
-      INSERT INTO tv_request_episodes VALUES(1,1,${id});
-      INSERT INTO tv_acquisitions(id,target_id,request_id,reason,finished_at,created_at)
-        VALUES(${id},1,1,'initial','then','then');
-      INSERT INTO tv_acquisition_downloads VALUES(${id},1);
-      INSERT INTO managed_content_files VALUES('${file}','${file}.mkv',100,'{}','then');
-      INSERT INTO tv_versions VALUES(${id},1,1,${id},'${JSON.stringify(facts)}','then');
-      INSERT INTO tv_version_files VALUES(${id},1,'${file}',0);
-      INSERT INTO tv_version_file_episodes VALUES(${id},'${file}',1,${id});
-      INSERT INTO tv_active_episodes VALUES(1,1,${id},${id});
-    `);
-  }
-  convertAndStart(db);
+  await using temp = await mkdtempDisposable(path.join(os.tmpdir(),"pack-"));
+  const file = path.join(temp.path,"pack.sqlite");
+  const {f,first,late,mirror} = withPreviousWorker(cwd => {
+    // Use the frozen worker's own pack builder and client receipt format.
+    const source = readFileSync(path.join(cwd,"test/integration/lifecycle-provenance.test.ts"),"utf8");
+    const builder = source.slice(source.indexOf("function pack("),source.indexOf("\ntest("));
+    const script = `
+      import { openDatabase } from "./src/db";
+      import { BooksRepo } from "./src/repo";
+      import { seedJob } from "./test/fixtures/jobs";
+      import { defaultVideoQualityPolicy } from "@podible/video/quality";
+      import { crossSeedCommandHash, crossSeedCommandSchema } from "./src/media/cross-seed-state";
+      import { strict as assert } from "node:assert";
+      ${builder}
+      using db = openDatabase("pack.sqlite");
+      const f = pack(db), first = f.adopt(0,"first"), late = f.files[1].id;
+      const mirror = f.seed(late);
+      assert.equal(f.adopt(1,"second").torrentId,first.torrentId);
+      const {targetId,key,files,ref} = f;
+      console.log(JSON.stringify({f:{targetId,key,files,ref},first,late,mirror}));
+    `;
+    const result = execFileSync(process.execPath,["-e",script],{cwd,encoding:"utf8"});
+    const facts: {f:Pick<ReturnType<typeof pack>,"targetId"|"key"|"files"|"ref">; first:{acquisitionId:number};
+      late:string; mirror:number} = JSON.parse(result);
+    copyFileSync(path.join(cwd,"pack.sqlite"),file);
+    return facts;
+  });
+  using db = openDatabase(file);
   const repo = new BooksRepo(db);
-  expect(db.query("SELECT file_id,transfer_id FROM lifecycle_seed_consumers").values()).toEqual([[late,"torrent:2"]]);
-  const inventory = readTvRetentionInventory(db, { targetId: 1, scheme: "tvdb:aired", seasonNumber: 1 });
+  expect(db.query("SELECT file_id,transfer_id FROM lifecycle_seed_consumers").values()).toEqual([[late,"torrent:" + mirror]]);
+  const inventory = readTvRetentionInventory(db, { targetId: f.targetId, scheme: "tvdb:aired", seasonNumber: 1 });
   expect(inventory.files.find(file => file.id === late)?.references).toBe("shared");
-  expect(repo.tv.versionSources(1).map(row => row.downloads.map(d => d.offer_key))).toEqual([["second"],["first"]]);
-  expect((await reusableTvSources(repo, 1, 1, [1])).sources.map(row => row.source.offerKey)).toEqual(["second"]);
-  const key = { namespace: "tv-target" as const, id: "1" };
-  repo.contentLoss.invalidate(key, 2, [late], crypto.randomUUID());
-  expect(repo.contentLoss.retryDownloads(key)).toEqual([{ offer_key: "second", native_id: ref.nativeId }]);
+  expect(repo.tv.versionSources(f.targetId).map(row => row.downloads.map(d => d.offer_key))).toEqual([["second"],["first"]]);
+  const reuse = await reusableTvSources(repo, f.targetId, first.acquisitionId, f.files[0]!.episodeIds);
+  expect(reuse.sources.map(row => row.source.offerKey)).toEqual(["second"]);
+  repo.contentLoss.invalidate(f.key, 2, [late], crypto.randomUUID());
+  expect(repo.contentLoss.retryDownloads(f.key)).toEqual([{ offer_key: "second", native_id: f.ref.nativeId }]);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
@@ -174,13 +167,11 @@ test.each(["hash", "offer", "location", "original offer", "original location"])(
   expect(db.query("SELECT version_id FROM lifecycle_origin_holds").values()).toEqual([["tv:" + second.versionId]]);
 });
 
-test("an adopted TV alias needs its own pair after upgrade even if the original offer remains", () => {
+test("an adopted TV alias needs its own pair after restart even if the original offer remains", () => {
   using db = openDatabase(":memory:");
   const f = pack(db);
   const first = f.adopt(0,"first");
   const second = f.adopt(1,"second");
-  db.exec("DROP TABLE lifecycle_source_pairs; DROP TABLE lifecycle_test_demands; UPDATE lifecycle_installation SET revision=33");
-  upgradeInstallation(db);
   initializeApplication(db);
   expect(f.repo.tv.versionDownloads(second.versionId)).toMatchObject([{offer_key:"second"}]);
   expect(db.run("DELETE FROM lifecycle_source_pairs WHERE release_id='offer:second'").changes).toBe(1);

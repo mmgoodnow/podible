@@ -25,7 +25,7 @@ test("installers build the current tables without a historical conversion", asyn
   for (const root of [path.join(src, "db"), path.join(src, "../packages/lifecycle")]) {
     for await (const file of new Bun.Glob("**/*.{ts,sql}").scan(root)) {
       const source = await Bun.file(path.join(root, file)).text();
-      expect(source, file).not.toContain("fixtures/cutover");
+      expect(source, file).not.toContain("fixtures/");
     }
   }
 });

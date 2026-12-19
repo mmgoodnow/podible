@@ -1,18 +1,10 @@
 import type { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import type { ManifestationRow } from "../../src/app-types";
-import { convertAndStart, offlineDatabase } from "../fixtures/offline-lifecycle";
+import { bookInventory } from "../fixtures/current-inventory";
 import { BookAssets } from "../../src/library/book-assets";
 import { BookReleases } from "../../src/library/book-releases";
 
-function fixture() {
-  const db = offlineDatabase();
-  db.exec("INSERT INTO books(id,title,author,added_at,updated_at) VALUES(7,'Atlas','Author','then','then')");
-  return db;
-}
-
 function start(db: Database, hasActiveWork = (_id: number) => false) {
-  convertAndStart(db);
   return new BookAssets(db, () => {}, hasActiveWork);
 }
 
@@ -24,28 +16,23 @@ const active = (db: Database) => db.query(
   "SELECT item_id,version_id FROM lifecycle_publications WHERE status='active' ORDER BY item_id"
 ).values();
 
-test("conversion preserves edition facts and keys and publishes the preferred playable editions", () => {
-  using db = fixture();
-  db.exec(`
-    INSERT INTO manifestations(id,book_id,kind,label,language,duration_ms,total_size,preferred_score,created_at,updated_at,acquisition_key) VALUES
-      (1,7,'audio','Dramatized','en',100,20,0,'then','then','parts'),
-      (2,7,'audio',NULL,NULL,50,10,0,'then','then',NULL),
-      (3,7,'audio',NULL,NULL,50,10,-1,'then','then',NULL),
-      (4,7,'audio',NULL,NULL,NULL,0,99,'then','then',NULL),
-      (5,7,'ebook',NULL,NULL,NULL,10,0,'then','then',NULL),
-      (6,7,'ebook',NULL,NULL,NULL,10,0,'then','then',NULL);
-    INSERT INTO assets(id,book_id,kind,mime,total_size,manifestation_id,created_at,updated_at) VALUES
-      (1,7,'single','audio/mpeg',10,1,'then','then'), (2,7,'single','audio/mpeg',10,1,'then','then'),
-      (3,7,'single','audio/mp4',10,2,'then','then'), (4,7,'single','audio/mpeg',10,3,'then','then'),
-      (5,7,'single','application/epub+zip',10,5,'then','then'), (6,7,'single','application/pdf',10,6,'then','then');
-    INSERT INTO asset_files(asset_id,path,size,start,end,duration_ms,updated_at) VALUES
-      (1,'one',10,0,10,50,'then'), (2,'two',10,0,10,50,'then'), (3,'other',10,0,10,50,'then'),
-      (4,'hidden',10,0,10,50,'then'), (5,'story.epub',10,0,10,0,'then'), (6,'story.pdf',10,0,10,0,'then');
-  `);
-  const before = db.query<ManifestationRow, []>(
-    "SELECT * FROM manifestations ORDER BY preferred_score DESC,created_at DESC,id DESC").all();
+test("edition facts and keys survive preference changes across playable editions", () => {
+  using db = bookInventory();
   const assets = start(db);
-  expect(assets.listManifestationsByBook(7)).toEqual(before);
+  const audio = { bookId: 7, kind: "audio" } as const;
+  assets.ensureManifestation("parts", { ...audio, label:"Dramatized", language:"en" });
+  assets.addManifestation(audio);
+  assets.addManifestation({ ...audio, preferredScore:-1 });
+  assets.addManifestation({ ...audio, preferredScore:99 });
+  for (let i = 0; i < 2; i++) assets.addManifestation({ bookId:7, kind:"ebook" });
+  assets.addAsset(input(1,"one"));
+  assets.addAsset({ ...input(1,"two"), sequenceInManifestation:1 });
+  assets.addAsset(input(2,"other","audio/mp4"));
+  assets.addAsset(input(3,"hidden"));
+  assets.addAsset(input(5,"story.epub","application/epub+zip"));
+  assets.addAsset(input(6,"story.pdf","application/pdf"));
+  expect(assets.listManifestationsByBook(7)).toHaveLength(6);
+  expect(assets.getManifestation(1)).toMatchObject({label:"Dramatized",language:"en",duration_ms:100,total_size:20});
   expect(assets.ensureManifestation("parts", {bookId:7,kind:"audio"}).id).toBe(1);
   expect(db.query("SELECT name FROM sqlite_schema WHERE name='manifestations'").all()).toEqual([]);
   expect(() => db.exec("SELECT created_at FROM manifestation_keys")).toThrow(/created_at/);
@@ -60,21 +47,14 @@ test("conversion preserves edition facts and keys and publishes the preferred pl
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
-test("conversion excludes fileless containers and non-downloadable singleton ebooks", () => {
-  using db = fixture();
-  db.exec(`
-    ALTER TABLE manifestations DROP COLUMN language;
-    ALTER TABLE manifestations ADD COLUMN language TEXT;
-    INSERT INTO manifestations(id,book_id,kind,language,total_size,preferred_score,created_at,updated_at) VALUES
-      (1,7,'audio','en',10,0,'then','then'), (2,7,'audio',NULL,10,10,'then','then'),
-      (3,7,'ebook',NULL,10,0,'then','then');
-    INSERT INTO assets(id,book_id,kind,mime,total_size,manifestation_id,created_at,updated_at) VALUES
-      (1,7,'single','audio/mpeg',10,1,'then','then'), (2,7,'single','audio/mpeg',10,2,'then','then'),
-      (3,7,'single','application/octet-stream',10,3,'then','then');
-    INSERT INTO asset_files(asset_id,path,size,start,end,duration_ms,updated_at) VALUES
-      (1,'playable',10,0,10,50,'then'), (3,'unsupported',10,0,10,0,'then');
-  `);
+test("publication excludes empty editions and non-downloadable singleton ebooks", () => {
+  using db = bookInventory();
   const assets = start(db);
+  assets.addManifestation({ bookId:7, kind:"audio", language:"en" });
+  assets.addManifestation({ bookId:7, kind:"audio", preferredScore:10 });
+  assets.addManifestation({ bookId:7, kind:"ebook" });
+  assets.addAsset(input(1,"playable"));
+  assets.addAsset(input(3,"unsupported","application/octet-stream"));
   expect(active(db)).toEqual([["audio:7", "book:1"]]);
   assets.setManifestationPreference(1, -1);
   expect(active(db)).toEqual([]);
@@ -83,7 +63,7 @@ test("conversion excludes fileless containers and non-downloadable singleton ebo
 });
 
 test("container changes reorder files, preserve per-file sources and reselect or prune the version", () => {
-  using db = fixture();
+  using db = bookInventory();
   let busy = false;
   const assets = start(db, () => busy);
   const release = new BookReleases(db, () => {}).create({ bookId: 7, provider: "fixture", title: "Atlas",
@@ -147,7 +127,7 @@ test("container changes reorder files, preserve per-file sources and reselect or
 });
 
 test("publication failure rolls back claims, preference changes and cascading asset deletion", () => {
-  using db = fixture();
+  using db = bookInventory();
   const assets = start(db);
   const audio = { bookId: 7, kind: "audio" } as const;
   const first = assets.addManifestation(audio);

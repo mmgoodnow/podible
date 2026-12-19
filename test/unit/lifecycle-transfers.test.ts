@@ -1,8 +1,7 @@
-import type { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { openDatabase } from "../../src/db";
-import { convertAndStart, offlineDatabase } from "../fixtures/offline-lifecycle";
+import { claimManagedFile } from "../../src/media/file-inventory";
 import { torrentRecords } from "../../src/db/lifecycle/transfers";
 import { crossSeedCommandSchema } from "../../src/media/cross-seed-state";
 import { TorrentRecordsRepo } from "../../src/media/torrent-records";
@@ -12,24 +11,17 @@ const ref = { clientId: "transmission:" + randomUUID(), nativeId: "a".repeat(40)
 const location = { rootId: "movies", relativePath: "film" };
 const proof = { key: "binding", bindingDigest: "digest", contextJson: "{}" };
 
-function insertTorrent(db: Database, offer: string) {
-  return Number(db.run(`INSERT INTO media_torrents(client_id,native_id,location_json,offer_key)
-    VALUES(?,?,?,?)`, [ref.clientId, ref.nativeId, JSON.stringify(location), offer]).lastInsertRowid);
-}
-
-test("transfer migration retains metadata, indexes and numeric references", () => {
-  using db = offlineDatabase();
-  const id = insertTorrent(db, "offer");
-  db.run(`UPDATE media_torrents SET root_path='/media',root_token='token',ownership_tag='Podible Movies',
-    stewardship_binding_json=? WHERE id=?`, [JSON.stringify(proof), id]);
-  db.exec(`UPDATE media_torrents SET observation_json='{"old":true}';
-    INSERT INTO tv_acquisition_pack_evidence VALUES(${id},'{}');`);
-  const before = db.query("SELECT * FROM media_torrents").all();
-  const originalColumns = db.query("SELECT * FROM media_torrents").columnNames;
-  convertAndStart(db);
+test("transfer storage retains metadata, indexes and numeric references", () => {
+  using db = openDatabase(":memory:");
+  const { id } = new TorrentRecordsRepo(db).reserve(ref, location, "offer", {
+    root_path:"/media",root_token:"token",ownership_tag:"Podible Movies",
+  });
+  new BooksRepo(db).setStewardshipBindingProof(ref.clientId,ref.nativeId,proof);
+  db.run("INSERT INTO tv_acquisition_pack_evidence VALUES(?,'{}')",[id]);
   const migrated = db.query(`SELECT * FROM ${torrentRecords}`);
-  expect(migrated.columnNames).toEqual(originalColumns);
-  expect(migrated.all()).toEqual(before);
+  const before = migrated.all();
+  expect(before).toMatchObject([{id,root_path:"/media",root_token:"token",ownership_tag:"Podible Movies",
+    stewardship_binding_json:JSON.stringify(proof)}]);
   expect(db.query("SELECT client_id,native_id FROM lifecycle_transfers WHERE id=?").get("torrent:" + id))
     .toEqual({ client_id: ref.clientId, native_id: ref.nativeId });
   expect(db.query("SELECT tbl_name FROM sqlite_schema WHERE name='torrent_by_offer'").get()).toEqual({ tbl_name: "lifecycle_transfers" });
@@ -44,22 +36,17 @@ test("transfer migration retains metadata, indexes and numeric references", () =
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
-test("conversion allocates above deleted high IDs even with lower registrations remaining", () => {
-  using db = offlineDatabase();
-  insertTorrent(db, "first");
-  db.exec(`INSERT INTO media_torrents(id,client_id,native_id,location_json,offer_key) VALUES(99,'old','old','{}','old');
-    DELETE FROM media_torrents WHERE id=99;`);
-  convertAndStart(db);
-  const next = new TorrentRecordsRepo(db).reserve({ ...ref, nativeId: "b".repeat(40) }, location, "new");
-  expect(next.id).toBe(100);
-});
-
-test("conversion does not reuse deleted IDs even when no transfers remain", () => {
-  using db = offlineDatabase();
-  const deleted = insertTorrent(db, "old");
-  db.exec("DELETE FROM media_torrents");
-  convertAndStart(db);
-  expect(new TorrentRecordsRepo(db).reserve(ref, location, "new").id).toBeGreaterThan(deleted);
+test("registration IDs keep increasing after deletion with and without surviving rows", () => {
+  using db = openDatabase(":memory:");
+  const records = new TorrentRecordsRepo(db);
+  records.reserve(ref, location, "first");
+  const other = { ...ref, nativeId:"b".repeat(40) };
+  const high = records.reserve(other,location,"old");
+  db.run("DELETE FROM lifecycle_transfers WHERE registration_id=?",[high.id]);
+  const next = records.reserve(other,location,"new");
+  expect(next.id).toBe(high.id + 1);
+  db.exec("DELETE FROM lifecycle_transfers");
+  expect(records.reserve(ref,location,"again").id).toBeGreaterThan(next.id);
 });
 
 test("a new registration cannot claim an existing transfer without a local key", () => {
@@ -72,11 +59,10 @@ test("a new registration cannot claim an existing transfer without a local key",
   expect(db.query("SELECT id FROM lifecycle_transfers").values()).toEqual([["torrent:1"]]);
 });
 
-test("converted reservations register atomically and only update matching metadata", () => {
-  using db = offlineDatabase();
-  const oldId = insertTorrent(db, "first");
-  convertAndStart(db);
+test("replayed reservations register atomically and only update matching metadata", () => {
+  using db = openDatabase(":memory:");
   const records = new TorrentRecordsRepo(db);
+  const oldId = records.reserve(ref,location,"first").id;
   const repo = new BooksRepo(db);
   const retry = records.reserve(ref, location, "second", { ownership_tag: "Podible Movies" });
   expect(records.byId(oldId)).toEqual(retry);
@@ -101,9 +87,8 @@ test("converted reservations register atomically and only update matching metada
 });
 
 test("optimistic removal respects other acquisitions and anonymous seed links independently", () => {
-  using db = offlineDatabase();
-  db.exec("INSERT INTO managed_content_files VALUES('source','film.mkv',4,'{}','now')");
-  convertAndStart(db);
+  using db = openDatabase(":memory:");
+  db.transaction(() => claimManagedFile(db,{id:"source",relativePath:"film.mkv",sizeBytes:4,probe:{}},"now"))();
   const repo = new BooksRepo(db);
   const operationId = randomUUID(), planId = "b".repeat(64);
   const command = crossSeedCommandSchema.parse({ operationId, scope: { media: "movie", targetId: 1 }, releaseId: 1 });

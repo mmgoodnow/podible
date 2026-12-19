@@ -1,6 +1,4 @@
-import { upgradeInstallation } from "../../scripts/prepare-multipart";
 import {expect,test} from "bun:test";
-import {legacyWriterCommands} from "../fixtures/jobs";
 import {threeVolumes as fixture} from "../fixtures/three-volumes";
 
 test.each(["automatic","manual","withdrawn","joined","late join","exhausted","other choice","lost origin"])(
@@ -75,17 +73,18 @@ test.each(["lost","redirect","hash only","intact"])("upgrading a pending downloa
   const [edition] = f.repo.assets.listManifestationsByBook(f.book.id);
   const other = f.repo.assets.addManifestation({bookId:f.book.id,kind:"ebook",label:"Other",preferredScore:0});
   const id = f.job(0).id;
-  legacyWriterCommands(f.db);
   expect(f.db.run(`INSERT INTO app_state(key,value_json,updated_at)
     SELECT 'book-quality-upgrade:' || (value_json ->> '$.candidateId'),value_json,updated_at
     FROM lifecycle_publication_reviews WHERE purpose='upgrade'`).changes).toBe(1);
   f.db.exec("DROP TABLE lifecycle_publication_reviews");
-  f.db.exec("DROP TABLE lifecycle_source_pairs; DROP TABLE lifecycle_writer_destinations; DROP TABLE lifecycle_test_demands; UPDATE lifecycle_installation SET revision=31");
+  f.db.run("UPDATE lifecycle_installation SET revision=48");
+  if (scenario === "lost" || scenario === "hash only")
+    expect(f.db.run("DELETE FROM lifecycle_writer_destinations WHERE job_id=?",[id]).changes).toBe(1);
   if (scenario === "lost") f.db.run("UPDATE jobs SET payload_json=NULL WHERE id=?",[id]);
   if (scenario === "redirect") f.db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.manifestationId',?) WHERE id=?",[other.id,id]);
   if (scenario === "hash only") f.db.run("UPDATE jobs SET payload_json=json_object('infoHash',?) WHERE id=?",[f.hashes[0]!,id]);
-  if (scenario === "intact") f.db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.preferAgentImport',json('true')) WHERE id=?",[id]);
-  upgradeInstallation(f.db);
+  if (scenario === "intact")
+    expect(f.db.run("UPDATE lifecycle_writer_destinations SET review_first=1 WHERE job_id=?",[id]).changes).toBe(1);
   f.reopen();
   expect(f.repo.assets.reviews.get("book:" + edition!.id, "upgrade")).toMatchObject({
     candidateId:edition!.id, status:"staged", parts:1,
@@ -121,7 +120,7 @@ test.each([1,3])("a restart uses the recorded destinations for %i parts without 
   expect(f.client.adds).toEqual(f.hashes.slice(0,count));
 });
 
-test.each(["redirect","missing assignment","reassigned during commit"])("a single download cannot publish after %s", async failure => {
+test.each(["redirect","duplicated destination","missing assignment","reassigned during commit"])("a single download cannot publish after %s", async failure => {
   using f = fixture();
   await f.one(0,"automatic");
   expect(await f.tick()).toBe(true);
@@ -133,6 +132,11 @@ test.each(["redirect","missing assignment","reassigned during commit"])("a singl
     f.db.exec(`CREATE TEMP TRIGGER move_destination AFTER INSERT ON assets BEGIN
       UPDATE lifecycle_writer_destinations SET version_id='book:${other.id}' WHERE job_id=${writer};
     END`);
+  } else if (failure === "duplicated destination") {
+    const grant = f.repo.acquisitionParts.requireDestination(f.job(0));
+    expect(f.db.run(`UPDATE jobs SET payload_json=json_set(payload_json,
+      '$.manifestationId',?,'$.sequenceInManifestation',?) WHERE id=?`,
+      [grant.manifestationId,grant.sequenceInManifestation,writer]).changes).toBe(1);
   } else if (failure === "redirect") {
     expect(f.db.run("UPDATE jobs SET payload_json=json_set(payload_json,'$.manifestationId',?) WHERE id=?",
       [other.id,writer]).changes).toBe(1);

@@ -1,14 +1,13 @@
 import { RegistrationJournal } from "@podible/lifecycle/registration";
 import { configureDelivery, drainDeliveries, addressFor } from "../fixtures/notifications";
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
+import { application } from "../fixtures/application";
 import { expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { hashSessionToken } from "../../src/auth";
 import { openDatabase } from "../../src/db";
-import { installPreCutoverSchema } from "../fixtures/pre-cutover";
-import { convertApplication } from "../fixtures/cutover/application";
 import { createPodibleFetchHandler } from "../../src/http";
 import type { Coverage } from "../../src/media/item-family";
 import { TorrentNotFoundError } from "../../src/media/torrent-client";
@@ -81,12 +80,7 @@ function fixture(storage: "fresh" | "converted" = "converted") {
   const root = mkdtempSync(join(tmpdir(), "album-lifecycle-"));
   const path = join(root, "app.sqlite");
   const clients = albumClients(root);
-  if (storage === "converted") {
-    using legacy = new Database(path);
-    installPreCutoverSchema(legacy);
-    convertApplication(legacy);
-  }
-  let db = openDatabase(path);
+  let db = application(path, storage);
   const app = host(db, clients);
   for (const username of ["first", "second"]) {
     const user = app.repo.identity.upsertUser({ provider: "local", providerUserId: username, username, isAdmin: false });

@@ -5,8 +5,6 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { openDatabase } from "../../src/db";
-import { installPreCutoverSchema } from "../fixtures/pre-cutover";
-import { convertApplication } from "../fixtures/cutover/application";
 import { generateDatabaseTypes, renderDatabaseTypes, updateDatabaseTypes } from "../../scripts/generate-db-types";
 
 describe("migration-owned DB types", () => {
@@ -14,16 +12,11 @@ describe("migration-owned DB types", () => {
     const generated = generateDatabaseTypes();
     expect(generateDatabaseTypes()).toBe(generated);
     expect(readFileSync(new URL("../../src/db/schema.ts", import.meta.url), "utf8")).toBe(generated);
-    using db = new Database(":memory:");
-    installPreCutoverSchema(db);
+    using db = openDatabase(":memory:");
     expect((db.query("SELECT name FROM pragma_table_info('jobs')").all() as { name: string }[]).map((c) => c.name))
       .not.toContain("status");
-    convertApplication(db);
-    using fresh = openDatabase(":memory:");
-    const current = renderDatabaseTypes(fresh);
-    expect(renderDatabaseTypes(db)).toBe(current);
+    const current = renderDatabaseTypes(db);
     expect(generated).toBe(current);
-    expect(db.query("SELECT id FROM schema_migrations WHERE id = 34").get()).toEqual({ id: 34 });
     const tables = db.query<{ name: string }, []>(
       "SELECT name FROM sqlite_schema WHERE type = 'table' AND substr(name, 1, 7) <> 'sqlite_' ORDER BY name"
     ).all();

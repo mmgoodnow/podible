@@ -7,9 +7,6 @@ import path from "node:path";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
 
 import { initializeApplication, openDatabase } from "../../src/db";
-import { importParts } from "../fixtures/cutover/import-parts";
-import { legacyWriterCommands } from "../fixtures/jobs";
-import { upgradeInstallation } from "../../scripts/prepare-multipart";
 import { bookDownloadClient } from "../../src/media/book-torrents";
 import { releaseOfferFromResult } from "../../src/media/release-offer";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
@@ -328,7 +325,7 @@ describe("snatch transport", () => {
     } finally { await f.close(); }
   });
 
-  test("multipart backfill rejoins the withdrawn sibling despite older cancelled writers for both releases", async () => {
+  test("multipart restart rejoins the withdrawn sibling despite older cancelled writers for both releases", async () => {
     const f = await fixture();
     try {
       const { repo, book, client, settings } = f;
@@ -337,22 +334,24 @@ describe("snatch transport", () => {
         provider: "fixture", title: book.title, url: `https://fixture.invalid/${name}.pdf`, mediaType: "ebook" as const,
         guid: null, infoHash: null, sizeBytes: 10, seeders: 1, leechers: 0, raw: {},
       }));
-      // Reproduce the old writer history explicitly. Current group selection may
-      // legitimately reuse a cancelled edition instead of creating the second one.
-      async function legacyHandoff() {
+      // Create distinct editions for the same releases so both have writer history.
+      async function handoff() {
         repo.catalog.recordRequest(book.id, reader.id);
         const parent = repo.createJob({ type: "acquire", bookId: book.id, payload: { bookId: book.id, media: ["ebook"] } });
         const claim = repo.operations.claim("acquire", {
           id: repo.getJobExecution(parent.id)!.run_id, concurrency: 1, leaseMs: 30_000,
         })!;
         const edition = repo.assets.addManifestation({ bookId: book.id, kind: "ebook" });
+        const choiceId = "book:" + edition.id;
+        const offers = parts.map(p => releaseOfferFromResult(p).key);
+        repo.transaction(() => repo.acquisitionParts.start({ id: choiceId, version: choiceId, owner: parent.id, offers }));
         stageBookUpgrade(repo, { bookId: book.id, media: "ebook", candidateId: edition.id, parts: 2,
-          baseline: null, preflight: null, selection: { jobId: parent.id, offers: parts.map(p => releaseOfferFromResult(p).key) } });
+          baseline: null, preflight: null, selection: { jobId: parent.id, offers } });
         const jobs: number[] = [];
         for (const [index, part] of parts.entries()) {
           const result = await runSnatch(repo, settings, {
             ...part, bookId: book.id, manifestationId: edition.id, sequenceInManifestation: index,
-          }, { automatic: true, requiresDemand: true, bookTorrentClient: client,
+          }, { choiceId, automatic: true, requiresDemand: true, bookTorrentClient: client,
             registration: { previousJobId: parent.id, restore: () => undefined, pin() {}, bound() {} } });
           jobs.push(result.jobId!);
         }
@@ -361,13 +360,13 @@ describe("snatch transport", () => {
       }
       const tick = operationDispatcher({ repo, getSettings: () => settings, bookTorrentClient: client,
         downloadNetworkAvailable: async () => true, onLog() {} });
-      const old = await legacyHandoff();
+      const old = await handoff();
       expect(repo.catalog.withdrawRequest(book.id, reader.id)).toBe(true);
       for (const job of old.jobs) {
         expect(await tick()).toBe(true);
         expect(repo.getJobStatus(job)).toBe("cancelled");
       }
-      const current = await legacyHandoff();
+      const current = await handoff();
       expect(current.edition.id).not.toBe(old.edition.id);
       expect(repo.catalog.withdrawRequest(book.id, reader.id)).toBe(true);
       expect(await tick()).toBe(true);
@@ -375,8 +374,6 @@ describe("snatch transport", () => {
       const releases = current.jobs.map(id => repo.getJob(id)!.release_id!);
       expect(releases).toEqual(old.jobs.map(id => repo.getJob(id)!.release_id!));
 
-      legacyWriterCommands(f.db);
-      f.db.transaction(() => importParts(f.db))();
       initializeApplication(f.db);
       const restarted = new BooksRepo(f.db);
       restarted.catalog.recordRequest(book.id, reader.id);
@@ -388,14 +385,6 @@ describe("snatch transport", () => {
       expect(client.adds).toHaveLength(2);
     } finally { await f.close(); }
   });
-
-  function upgradeMultipart(f: Awaited<ReturnType<typeof fixture>>) {
-    legacyWriterCommands(f.db);
-    f.db.exec(`DROP TABLE lifecycle_source_pairs; DROP TABLE lifecycle_writer_destinations;
-      DROP TABLE lifecycle_test_demands; UPDATE lifecycle_installation SET revision=31`);
-    upgradeInstallation(f.db);
-    initializeApplication(f.db);
-  }
 
   async function withdrawnSibling(f: Awaited<ReturnType<typeof fixture>>, mediaType: "audio" | "ebook") {
     const { repo, book, client, settings } = f;
@@ -419,11 +408,11 @@ describe("snatch transport", () => {
   }
 
   for (const media of ["audio", "ebook"] as const) {
-    test(`returning ${media} demand rejoins both pre-migration multipart jobs`, async () => {
+    test(`returning ${media} demand rejoins both multipart jobs after restart`, async () => {
       const f = await fixture();
       try {
         const { stopped, live, reader } = await withdrawnSibling(f, media);
-        upgradeMultipart(f);
+        initializeApplication(f.db);
         const repo = new BooksRepo(f.db);
         repo.catalog.recordRequest(f.book.id, reader.id);
         expect(triggerAutoAcquire(repo, f.book.id, [media])).toBe(live.jobId!);
@@ -711,7 +700,7 @@ describe("snatch transport", () => {
     } finally { await f.close(); }
   });
 
-  for (const prior of [31,32,33,null]) test(`book writers cannot lose their source and become standalone imports (${prior ?? "current"})`, async () => {
+  test("book writers cannot lose their source and become standalone imports", async () => {
     const f = await fixture();
     try {
       const {db,repo} = f;
@@ -720,15 +709,7 @@ describe("snatch transport", () => {
       const writers = [repo.getJob(jobId!)!,report(release.id)];
       const parts = repo.acquisitionParts!;
       for (const job of writers) expect(parts.requireDestination(job).infoHash).toBe(release.info_hash);
-      if (prior != null) {
-        if (prior === 31) db.exec("DROP TABLE lifecycle_writer_destinations");
-        db.exec("DROP TABLE lifecycle_source_pairs; DELETE FROM lifecycle_transfer_custody WHERE work_id GLOB 'book:*'");
-        db.exec("DROP TABLE lifecycle_test_demands");
-        db.run("UPDATE lifecycle_installation SET revision=?",[prior]);
-        upgradeInstallation(db);
-      } else {
-        db.run("DELETE FROM lifecycle_source_pairs WHERE acquisition_id=?",["book:"+release.id]);
-      }
+      expect(db.run("DELETE FROM lifecycle_source_pairs WHERE acquisition_id=?",["book:"+release.id]).changes).toBe(1);
       for (const job of writers) expect(()=>parts.requireDestination(job)).toThrow("writer destination");
       expect(()=>report(release.id)).toThrow("writer destination");
       const local = repo.bookReleases.create({
@@ -745,19 +726,19 @@ describe("snatch transport", () => {
       const {db,repo} = f;
       const {release,jobId} = await f.snatch();
       const before = repo.bookTorrents.get(release.info_hash);
-      db.exec(`DROP TABLE lifecycle_source_pairs; DROP TABLE lifecycle_writer_destinations;
-        DROP TABLE lifecycle_test_demands; UPDATE lifecycle_installation SET revision=31;
+      db.exec(`DROP TABLE lifecycle_publication_reviews;
+        UPDATE lifecycle_installation SET revision=48;
         CREATE TRIGGER interrupt BEFORE UPDATE ON lifecycle_installation BEGIN SELECT RAISE(ABORT,'interrupted upgrade'); END;`);
-      expect(()=>upgradeInstallation(db)).toThrow("interrupted upgrade");
+      expect(()=>initializeApplication(db)).toThrow("interrupted upgrade");
       expect(db.query("SELECT acquisition_id FROM lifecycle_acquisition_transfers").values()).toEqual([["book:" + release.id]]);
-      const destinations = () => db.query("SELECT name FROM sqlite_schema WHERE name='lifecycle_writer_destinations'").values();
-      expect(destinations()).toEqual([]);
-      expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[31]]);
+      const reviews = () => db.query("SELECT name FROM sqlite_schema WHERE name='lifecycle_publication_reviews'").values();
+      expect(reviews()).toEqual([]);
+      expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[48]]);
       db.exec("DROP TRIGGER interrupt");
-      upgradeInstallation(db);
+      initializeApplication(db);
       expect(repo.bookTorrents.get(release.info_hash)).toEqual(before);
       expect(repo.getJobStatus(jobId!)).toBe("queued");
-      expect(destinations()).toEqual([["lifecycle_writer_destinations"]]);
+      expect(reviews()).toEqual([["lifecycle_publication_reviews"]]);
       expect(db.query("PRAGMA integrity_check").values()).toEqual([["ok"]]);
       expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
     } finally { await f.close(); }

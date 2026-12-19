@@ -5,12 +5,10 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { initializeApplication, openDatabase } from "../../src/db";
-import { installPreCutoverSchema } from "../fixtures/pre-cutover";
-import { convertApplication } from "../fixtures/cutover/application";
 import { revision } from "../../src/db/lifecycle/installation";
 import { BooksRepo } from "../../src/repo";
 import { triggerAutoAcquire } from "../../src/library/service";
-import { convertAndStart, offlineDatabase, offlineJob } from "../fixtures/offline-lifecycle";
+import { application, previousBook } from "../fixtures/application";
 
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "podible-first-boot-"));
@@ -23,7 +21,14 @@ function fixture() {
 function schema(db: Database) {
   return db.query<{ name: string; type: string; sql: string }, []>(`
     SELECT name,type,sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY type,name`)
-    .all().map(row => ({ ...row, sql: row.sql.replace(/[ \t]+$/gm, "") }));
+    .all().map(row => {
+      // ALTER TABLE appends these columns on upgraded databases. Compare their full definitions separately.
+      const appended = row.name === "lifecycle_transfers" ? /,\s*(layout_json TEXT CHECK\(layout_json IS NULL OR json_valid\(layout_json\)\))/ :
+        row.name === "lifecycle_acquisitions" ? /,\s*(decision_json TEXT)/ : null;
+      if (!appended) return row;
+      return { ...row, column: row.sql.match(appended)?.[1],
+        sql: row.sql.replace(appended,"").replace(/\s*,\s*/g,",").replace(/\s+\)/g,")") };
+    });
 }
 
 test("startup refuses to install tables when SQLite cannot enable foreign keys", () => {
@@ -38,16 +43,12 @@ test("startup refuses to install tables when SQLite cannot enable foreign keys",
 
 test("first boot and offline conversion install identical application objects and job constraints", () => {
   using f = fixture();
-  using converted = new Database(":memory:");
-  installPreCutoverSchema(converted);
-  convertApplication(converted);
+  using converted = application(f.file + ".baseline", "converted");
   using fresh = openDatabase(f.file);
   expect(fresh.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[revision]]);
   expect(fresh.query("SELECT name FROM sqlite_schema WHERE name IN ('movie_versions','tv_versions','media_torrents')").all()).toEqual([]);
   expect(schema(fresh)).toEqual(schema(converted));
-  // Only converted databases have a migration history. Fresh installs start here.
-  expect(fresh.query("SELECT count(*) FROM schema_migrations").values()).toEqual([[0]]);
-  expect(converted.query("SELECT count(*) FROM schema_migrations").values()).toEqual([[74]]);
+  expect(converted.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[revision]]);
   expect(fresh.query("PRAGMA foreign_keys").values()).toEqual([[1]]);
   expect(fresh.query("PRAGMA integrity_check").values()).toEqual([["ok"]]);
   expect(fresh.query("PRAGMA foreign_key_check").values()).toEqual([]);
@@ -272,24 +273,12 @@ test("ending a discovery and handing its item to a transfer are fenced by the sa
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
-function offlineReader() {
-  const db = offlineDatabase();
-  db.exec(`INSERT INTO users(id,provider,provider_user_id,username,created_at,updated_at)
-      VALUES(1,'local','first','first','then','then');
-    INSERT INTO books(id,title,author,added_by_user_id,added_at,updated_at) VALUES(7,'Atlas','Writer',1,'then','then');
-    INSERT INTO book_requests(book_id,user_id,source,created_at) VALUES(7,1,'direct','then')`);
-  return db;
-}
-
 test("offline conversion resumes a lost book add without duplicating either search", () => {
-  using db = offlineReader();
-  const id = 7;
-  const { id: search, run } = offlineJob(db,id,{bookId:id,media:["ebook"]},{
-    status:"failed",checkpoint:{v:1,book:id,ebook:{adding:{key:"pending"}}},
-  });
-  const { id: audio } = offlineJob(db,id,{bookId:id,media:["audio"]});
-  convertAndStart(db);
-  const next = new BooksRepo(db);
+  using f = fixture();
+  const {id,search,run,audio} = previousBook(f.file,"pending");
+  using worker = openDatabase(f.file);
+  expect(JSON.parse(new BooksRepo(worker).operations.get(run)!.state_json!)).toMatchObject({ebook:{adding:{key:"pending"}}});
+  const next = new BooksRepo(worker);
   expect(next.bookReservations(id,["ebook"])).toEqual([{job:search,items:["ebook"],specific:false}]);
   expect(triggerAutoAcquire(next,id,["ebook"])).toBe(search);
   expect(next.getJobExecution(search)!.run_id).toBe(run);
@@ -297,13 +286,18 @@ test("offline conversion resumes a lost book add without duplicating either sear
   expect(next.listJobsByType("acquire")).toHaveLength(2);
 });
 
-test("a checkpointed format is not reserved by its waiting sibling, even across conversion and retry", () => {
-  using db = offlineReader();
-  const id = 7;
+test("a checkpointed format is not reserved by its waiting sibling across restart and retry", () => {
+  using f = fixture();
+  using db = openDatabase(f.file);
+  const { repo,id } = readers(db);
   const state = {v:1,book:id,audio:"queued"};
-  const { id: search, run } = offlineJob(db,id,{bookId:id,media:["audio","ebook"]},{checkpoint:state});
-  convertAndStart(db);
-  const next = new BooksRepo(db);
+  const search = triggerAutoAcquire(repo,id);
+  const run = repo.getJobExecution(search)!.run_id;
+  const initial = repo.operations.claim("acquire",{id:run,concurrency:1,leaseMs:10000})!;
+  repo.operations.checkpoint(initial,state,"select");
+  repo.operations.advance(initial,() => ({to:"retry",reason:"fixture",limit:3,at:Date.now()}));
+  using worker = openDatabase(f.file);
+  const next = new BooksRepo(worker);
   const claim = next.operations.claim("acquire",{id:run,concurrency:1,leaseMs:10000})!;
   expect(next.bookReservations(id,["audio"])).toEqual([]);
   expect(triggerAutoAcquire(next,id,["ebook"])).toBe(search);
@@ -375,13 +369,11 @@ test("neither a limited feed batch nor operator exclusions replace a full search
 });
 
 test("offline conversion preserves search identity and keeps specific performances separate", () => {
-  using db = offlineReader();
-  const id = 7;
-  const specific = offlineJob(db,id,{bookId:id,media:["audio"],audioEdition:"narrated"});
-  const { id: cancelled } = offlineJob(db,id,{bookId:id,media:["audio","audio"]},{status:"cancelled"});
-  const { id: ebook } = offlineJob(db,id,{bookId:id,media:["ebook"]});
-  convertAndStart(db);
-  const next = new BooksRepo(db);
+  using f = fixture();
+  const {id,cancelled,specific,ebook} = previousBook(f.file,"specific");
+  using worker = openDatabase(f.file);
+  const db = worker;
+  const next = new BooksRepo(worker);
   expect(triggerAutoAcquire(next,id,["ebook"])).toBe(ebook);
   expect(next.bookReservations(id,["audio"])).toEqual([{job:specific.id,items:["audio"],specific:true}]);
   const audio = triggerAutoAcquire(next,id,["audio"]);
@@ -395,7 +387,7 @@ test("startup refuses a pre-cutover database without changing even its journal m
   using f = fixture();
   {
     using source = new Database(f.file);
-    installPreCutoverSchema(source);
+    source.exec("CREATE TABLE app_state(key TEXT,value_json TEXT,updated_at TEXT); CREATE TABLE movie_requests(id INTEGER)");
     source.run("INSERT INTO app_state VALUES ('sentinel','untouched','test')");
     source.exec("PRAGMA journal_mode=DELETE");
   }

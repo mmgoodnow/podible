@@ -16,7 +16,7 @@ import { intentSchema, repairSchema } from "../../library/quality-intent";
 
 export const revision = 49;
 
-export function migratePublicationReviews(db: Database) {
+function migratePublicationReviews(db: Database) {
   if (!db.inTransaction) throw Error("Publication review migration must be atomic");
   db.exec(publicationReviewSchema);
   const reviews = new PublicationReviews(db, () => {});
@@ -34,7 +34,7 @@ export function migratePublicationReviews(db: Database) {
   }
 }
 
-export function migrateRegistrations(db: Database) {
+function migrateRegistrations(db: Database) {
   if (!db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='torrent_keys'").get()) return;
   InventoryStore.migrateRegistrations(db);
   const catalog = readFileSync(new URL("../catalog.sql", import.meta.url), "utf8");
@@ -53,7 +53,7 @@ export function migrateRegistrations(db: Database) {
   db.exec("DROP TRIGGER IF EXISTS delete_torrent_transfer; DROP TABLE torrent_keys");
 }
 
-export function upgradeInventory(db: Database, prior: number) {
+function upgradeInventory(db: Database, prior: number) {
   if (!db.inTransaction) throw new Error("Inventory upgrade requires a transaction");
   if (prior < 39) {
     migrateDecisions(db);
@@ -73,8 +73,7 @@ export function upgradeInventory(db: Database, prior: number) {
   if (prior < 47) new LifecycleStore(db).migrateStagedPublications();
   if (prior < 48 && db.query("SELECT 1 FROM app_state WHERE key GLOB 'book-audio-edition*' LIMIT 1").get())
     throw Error("Legacy performance requests require conversion before upgrade");
-  // Older offline conversions still need legacy evidence to prove writer destinations.
-  if (prior >= 38 && prior < 49) migratePublicationReviews(db);
+  if (prior < 49) migratePublicationReviews(db);
   if (db.query("PRAGMA foreign_key_check").get()) throw new Error("Broken inventory reference");
 }
 

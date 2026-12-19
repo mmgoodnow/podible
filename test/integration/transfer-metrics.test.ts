@@ -1,8 +1,6 @@
 import { test, expect } from "bun:test";
 import { Database } from "bun:sqlite";
 import { initializeApplication, openDatabase } from "../../src/db";
-import { convertApplication } from "../fixtures/cutover/application";
-import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import os from "node:os";
@@ -243,16 +241,15 @@ test("sample and deadline commit together, with retry after a failed commit", as
   } finally { await f.close(); }
 });
 
-test("historical transfer samples and collection time survive offline conversion", () => {
+test("historical transfer samples and collection time survive application restart", () => {
   using db = new Database(":memory:");
-  installPreCutoverSchema(db);
+  initializeApplication(db);
   const at = "2026-11-05T12:00:00.000Z";
   const sample = { summary: { seedingTorrents: 1, uploadedBytes: 1000 }, reuse: { verifiedReusedBytes: 96 }, trackers: [] };
   db.run("INSERT INTO transfer_metric_samples(resolution,bucket,observed_at,snapshot_json) VALUES('raw',?,?,?)",
     [at.slice(0, 16), at, JSON.stringify(sample)]);
   db.run("INSERT INTO app_state(key,value_json,updated_at) VALUES('transfer-metrics:collection',?,?)",
     [JSON.stringify({ at, since: at, unavailableReason: null }), at]);
-  convertApplication(db);
   initializeApplication(db);
   const status = new BooksRepo(db).transferMetrics.status({ hours: 24 }, Date.parse(at));
   expect(status.trackingSince).toBe(at);

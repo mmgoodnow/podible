@@ -4,7 +4,6 @@ import bencode from "bencode";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { openDatabase } from "../../src/db";
-import { convertAndStart, offlineDatabase } from "../fixtures/offline-lifecycle";
 import { movieLibrary as setup } from "../fixtures/movie-library";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { BooksRepo } from "../../src/repo";
@@ -24,7 +23,6 @@ import { readCanonicalDownload } from "../../src/media/canonical-download";
 import { queueMovieEviction, type RetentionAdapters } from "../../src/media/retention-policy";
 import { TorrentRecordsRepo } from "../../src/media/torrent-records";
 import {
-  fixtureFacts,
   fixtureMovie,
 } from "../fixtures/movie-services";
 
@@ -287,33 +285,6 @@ test(`lost acknowledgement of a reused movie repairs the missing target view wit
     expect(await fs.realpath(link)).toBe(source!.contentPath);
     await expect(fs.lstat(otherLink)).rejects.toMatchObject({code:"ENOENT"});
   } finally { await s.close(); }
-});
-
-test.each([true, 1])("conversion requires an integer reuse decision to claim a manual selection (%o)", reusedVersionId => {
-  using db = offlineDatabase();
-  const now = new Date().toISOString();
-  db.run("INSERT INTO movies VALUES(1,?,?,?)", [fixtureMovie.tmdbId, JSON.stringify(fixtureMovie), now]);
-  for (const id of [1, 2]) {
-    db.run("INSERT INTO movie_targets(id,movie_id,policy_key,policy_json,created_at) VALUES(?,1,?,?,?)",
-      [id, "policy-" + id, JSON.stringify({ ...policy, minimumPreferenceGain: policy.minimumPreferenceGain + id }), now]);
-    db.run("INSERT INTO jobs(id,type,payload_json,created_at) VALUES(?,'movie_acquire',?,?)",
-      [id, JSON.stringify({ acquisitionId: id }), now]);
-    const run = "job:movie_acquire:" + id + ":0";
-    db.run("INSERT INTO job_executions(job_id,run_id) VALUES(?,?)", [id, run]);
-    db.run(`INSERT INTO operations(id,kind,stage,input_json,status,due_ms,updated_ms)
-      VALUES(?,'movie_acquire','verify-publication',?,?,0,?)`,
-      [run, JSON.stringify({ v: 1, jobId: id, generation: 0 }), id === 1 ? "done" : "ready", Date.now()]);
-    db.run("INSERT INTO movie_acquisitions VALUES(?,?,'initial',?,?,?,?)",
-      [id, id, id, id === 1 ? null : JSON.stringify({ reusedVersionId }), now, now]);
-  }
-  db.run("INSERT INTO movie_versions VALUES(1,1,1,?,?)", [JSON.stringify(fixtureFacts()), now]);
-  db.run("INSERT INTO managed_content_files VALUES('film','film.mkv',100,'{}',?)", [now]);
-  db.exec("INSERT INTO movie_version_files VALUES(1,'film',0); UPDATE movie_targets SET active_version_id=1,revision=1");
-  convertAndStart(db);
-  const repo = new BooksRepo(db);
-  expect(repo.movies.target(2)?.active_version_id).toBe(1);
-  expect(repo.movies.publishedItems(repo.movies.acquisition(2)!)).toEqual(reusedVersionId === 1
-    ? [{ itemId:"movie:2", versionId:1, episodeId:null }] : []);
 });
 
 for (const migration of ["shared","manual retry"] as const)
@@ -596,7 +567,7 @@ test("a movie restart rejects conflicting transfer keys before recording a rejec
 });
 
 test("movie restart consumes an absent add rejected for capacity before searching again", async () => {
-  const s = await setup(policy, "fresh");
+  const s = await setup(policy);
   try {
     const first = s.fixture.addOffer("first", 1920);
     const fallback = s.fixture.addOffer("fallback", 1280);

@@ -1,5 +1,4 @@
 import { drive, fulfill, resumePublication } from "@podible/engine/acquisition";
-import { upgradeInstallation } from "../../scripts/prepare-multipart";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { AttemptStore, VersionStore, fileManifest } from "@podible/lifecycle/store";
@@ -70,14 +69,13 @@ test("a checkpoint cannot combine an attached release with another transfer from
   expect(() => jobs.assertPartPrefix(acquisitionId,[crossed],0)).toThrow("Mismatched selection checkpoint");
 });
 
-test("revision 33 imports only witnessed pairs and never grants ownership again on restart", () => {
+test("restart never restores missing source pairs from event history", () => {
   using db = fixture();
   const jobs = new BooksRepo(db).itemJobs;
-  db.exec("DROP TABLE lifecycle_source_pairs; DROP TABLE lifecycle_test_demands; UPDATE lifecycle_installation SET revision=33");
+  expect(db.run("DELETE FROM lifecycle_source_pairs WHERE transfer_id=?", [parts[1]!.transfer.id]).changes).toBe(1);
   const first = parts[0]!;
   const witness = JSON.stringify([acquisitionId,first.transfer.id,first.release.id]);
   db.run("INSERT INTO lifecycle_events(item_id,event,reference,occurred_at) VALUES('track','source-pair',?,'then')",[witness]);
-  upgradeInstallation(db);
   initializeApplication(db);
   jobs.assertSelection(acquisitionId,first);
   expect(() => jobs.assertSelection(acquisitionId,parts[1]!)).toThrow("Mismatched selection checkpoint");

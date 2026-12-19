@@ -187,7 +187,7 @@ export function installSeedFiles(db: Database) {
   `);
 }
 
-export function installTransferFiles(db: Database) {
+function installTransferFiles(db: Database) {
   db.exec(`
     CREATE VIEW lifecycle_transfer_files AS
       SELECT t.transfer_id,s.file_id FROM lifecycle_version_transfers t
@@ -199,7 +199,7 @@ export function installTransferFiles(db: Database) {
 
 // Planned slots are reservations, not proof that files exist. The latter
 // still requires inspection and the inventory's version/file sources.
-export function installParts(db: Database) {
+function installParts(db: Database) {
   db.exec(`CREATE TABLE IF NOT EXISTS lifecycle_choices(
     id TEXT PRIMARY KEY, owner_job_id INTEGER REFERENCES jobs(id) ON DELETE SET NULL,
     version_id TEXT UNIQUE REFERENCES lifecycle_versions(id) ON DELETE CASCADE,
@@ -223,7 +223,7 @@ export function installParts(db: Database) {
 // A slot reserves a place in an ordered choice. A destination is the
 // immutable grant to one writer, including after that slot is reassigned.
 // Neither is proof of an output: that still requires the file inventory.
-export const destinationSchema = `CREATE TABLE lifecycle_writer_destinations(
+const destinationSchema = `CREATE TABLE lifecycle_writer_destinations(
   job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
   acquisition_id TEXT NOT NULL REFERENCES lifecycle_acquisitions ON DELETE CASCADE,
   version_id TEXT REFERENCES lifecycle_versions ON DELETE CASCADE,
@@ -241,7 +241,7 @@ CREATE INDEX lifecycle_destination_versions ON lifecycle_writer_destinations(ver
 
 // Imports are inventory, not authority to write to an existing seed or
 // promises of playback. File and transfer identities survive a later rescan.
-export function installImports(db:Database) {
+function installImports(db:Database) {
   db.exec(`CREATE TABLE IF NOT EXISTS lifecycle_imports(
     id TEXT PRIMARY KEY, transfer_id TEXT REFERENCES lifecycle_transfers,
     file_id TEXT REFERENCES lifecycle_files, label TEXT NOT NULL,
@@ -274,7 +274,7 @@ export function installLifecycle(db: Database) {
 
 // A registration can be advertised under different offers. Record which
 // release actually supplied each contribution, not just which ones we tried.
-export function installVersionOrigins(db: Database) {
+function installVersionOrigins(db: Database) {
   db.exec(`
     CREATE TABLE lifecycle_version_transfers(
       version_id TEXT NOT NULL REFERENCES lifecycle_versions ON DELETE CASCADE,
@@ -310,7 +310,7 @@ export const publicationBatches = `
 
 // Independent memberships do not say which release was registered on
 // which transfer. A shared registration can serve several distinct offers.
-export const sourcePairSchema = `
+const sourcePairSchema = `
   CREATE TABLE lifecycle_source_pairs(
     acquisition_id TEXT NOT NULL, transfer_id TEXT NOT NULL, release_id TEXT NOT NULL,
     PRIMARY KEY(acquisition_id,transfer_id,release_id),

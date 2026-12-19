@@ -2,8 +2,6 @@ import { expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { initializeApplication, openDatabase } from "../../src/db";
 import { reviewProducer } from "../../src/db/lifecycle/book-attempts";
-import { installBookOutputs } from "../../src/db/lifecycle/book-outputs";
-import { importBookOutputs } from "../fixtures/cutover/editions";
 import { BooksRepo } from "../../src/repo";
 
 function fixture(db: Database) {
@@ -24,23 +22,16 @@ function fixture(db: Database) {
   return {repo,job,release,input};
 }
 
-test("book outputs: exact historic producers on shared upgrade", () => {
+test("book outputs: only recorded producers survive restart regardless of import keys", () => {
   using db = openDatabase(":memory:");
   const {repo,job,release,input} = fixture(db);
   const parent = job("download"), child = job("import"), direct = job("download");
   const newer = job("download"), other = job("import",release("b"));
   const add = (path:string, importKey?:string) => repo.assets.addAsset({...input(path),importKey}).id;
-  const first = add("child","import:"+child), second = add("direct","import:"+direct);
+  const first = repo.assets.addAsset({...input("child"),producerJobId:child}).id;
+  const second = repo.assets.addAsset({...input("direct"),producerJobId:direct}).id;
   const unknown = [add("manual"),add("missing","import:9999"),add("wrong","import:"+other),
     add("noncanonical","import:0"+newer)];
-  db.exec("DROP TABLE book_import_outputs");
-  expect(() => db.transaction(() => {
-    installBookOutputs(db);
-    importBookOutputs(db);
-    throw new Error("interrupted upgrade");
-  })()).toThrow("interrupted upgrade");
-  expect(db.query("SELECT 1 FROM sqlite_schema WHERE name='book_import_outputs'").get()).toBeNull();
-  db.transaction(() => { installBookOutputs(db); importBookOutputs(db); })();
   // Removing the old keys cannot erase a claim, nor can adding one create it.
   db.run("UPDATE assets SET import_key=NULL");
   db.run("UPDATE assets SET import_key=? WHERE id=?",["import:"+parent,unknown[0]!]);

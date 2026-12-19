@@ -6,7 +6,6 @@ import { scheduleBookCopies } from "../../src/media/reuse-dispatch";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { initializeApplication } from "../../src/db";
-import { installPreCutoverSchema } from "../fixtures/pre-cutover";
 import { BooksRepo } from "../../src/repo";
 import { machineHandlers, operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { createOperationRuntime } from "../../src/worker/operation-runtime";
@@ -33,7 +32,8 @@ test("an absent operation marker cannot be recreated by starting the worker, eve
 test("a fresh database always uses SQLite operations; pre-handoff work is never adopted silently", () => {
   using db = new Database(":memory:");
   using old = new Database(":memory:");
-  installPreCutoverSchema(old);
+  initializeApplication(old);
+  old.exec("DROP TABLE operation_cutover");
   old.exec("INSERT INTO jobs(type,created_at) VALUES ('metadata_hydration','now')");
   expect(() => new BooksRepo(old)).toThrow("Unconverted");
   expect(old.query("SELECT type FROM jobs").get()).toEqual({type:"metadata_hydration"});

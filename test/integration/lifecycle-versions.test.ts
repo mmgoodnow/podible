@@ -1,10 +1,11 @@
-import { Database } from "bun:sqlite";
+import { videoAttempt, videoTarget } from "../fixtures/current-inventory";
+import { requests } from "../../src/db/lifecycle/demand";
+import { directSuspensions } from "@podible/lifecycle/schema";
+import { VersionStore } from "@podible/lifecycle/store";
+import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { expect, test } from "bun:test";
 import { LifecycleStore } from "@podible/lifecycle/store";
 import { openDatabase } from "../../src/db";
-import { installPreCutoverSchema } from "../fixtures/pre-cutover";
-import { convertLifecycle as convert } from "../fixtures/cutover/convert";
-import { convertApplication } from "../fixtures/cutover/application";
 import { BooksRepo } from "../../src/repo";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -12,65 +13,61 @@ import { join } from "node:path";
 
 const now = "2026-12-14T00:00:00.000Z";
 
-function fixture() {
-  const db = new Database(":memory:");
-  db.exec("PRAGMA foreign_keys=ON");
-  installPreCutoverSchema(db);
+function fixture(split = false) {
+  const db = openDatabase(":memory:");
+  const repo = new BooksRepo(db);
+  const user = repo.identity.upsertUser({provider:"local",providerUserId:"one",username:"one"});
+  const bookId = repo.catalog.createBook({title:"Atlas",author:"One",addedByUserId:user.id}).id;
   db.exec(`
-    INSERT INTO books(id,title,author,added_at,updated_at) VALUES (1,'Story','Author','${now}','${now}');
-    INSERT INTO releases(id,book_id,provider,title,media_type,info_hash,url,snatched_at,status,updated_at)
-      VALUES (8,1,'indexer','Story','audio','hash','url','${now}','imported','${now}');
-    INSERT INTO manifestations(id,book_id,kind,total_size,preferred_score,created_at,updated_at) VALUES
-      (1,1,'audio',60,10,'${now}','${now}'), (2,1,'audio',40,0,'${now}','${now}'),
-      (3,1,'ebook',50,0,'${now}','${now}');
-    INSERT INTO assets(id,book_id,kind,mime,total_size,manifestation_id,sequence_in_manifestation,
-      source_release_id,created_at,updated_at) VALUES
-      (1,1,'single','audio/mpeg',30,1,1,8,'${now}','${now}'),
-      (2,1,'multi','audio/mpeg',30,1,0,8,'${now}','${now}'),
-      (3,1,'single','audio/mpeg',40,2,0,NULL,'${now}','${now}'),
-      (4,1,'single','application/pdf',50,3,0,NULL,'${now}','${now}');
-    INSERT INTO asset_files(id,asset_id,path,size,start,end,duration_ms,updated_at) VALUES
-      (1,1,'third.mp3',30,0,29,1,'${now}'), (2,2,'second.mp3',20,10,29,1,'${now}'),
-      (3,2,'first.mp3',10,0,9,1,'${now}'), (4,3,'other.mp3',40,0,39,1,'${now}'),
-      (5,4,'story.pdf',50,0,49,0,'${now}');
-
-    INSERT INTO managed_content_files(id,relative_path,size_bytes,probe_json,created_at) VALUES
-      ('1','movie.mkv',100,'{}','${now}'), ('upgrade','upgrade.mkv',200,'{}','${now}'),
-      ('pair','pair.mkv',300,'{}','${now}'), ('part','part.mkv',400,'{}','${now}'),
-      ('old','old.mkv',500,'{}','${now}');
-    INSERT INTO movies(id,tmdb_id,metadata_json,updated_at) VALUES (1,100,'{}','${now}');
-    INSERT INTO movie_targets(id,movie_id,policy_key,policy_json,created_at) VALUES
-      (4,1,'default','{}','${now}'), (5,1,'other','{}','${now}');
-    INSERT INTO movie_acquisitions(id,target_id,reason,created_at) VALUES
-      (7,4,'initial','${now}'), (8,4,'upgrade','${now}');
-    INSERT INTO movie_versions(id,movie_id,acquisition_id,facts_json,created_at) VALUES
-      (1,1,7,'{}','${now}'), (2,1,8,'{}','${now}');
-    INSERT INTO movie_version_files(version_id,file_id,sequence) VALUES (1,'1',0), (2,'upgrade',0);
-    UPDATE movie_targets SET active_version_id=1 WHERE id IN (4,5);
-    INSERT INTO movie_publications(target_id,version_id,expected_revision,created_at) VALUES (4,2,0,'${now}');
-
-    INSERT INTO tv_entries(id,catalog_key,metadata_json,updated_at) VALUES (1,'show','{}','${now}');
-    INSERT INTO tv_targets(id,entry_id,policy_key,policy_json,created_at) VALUES (4,1,'default','{}','${now}');
-    INSERT INTO tv_episodes(id,episode_key,metadata_json,updated_at) VALUES
-      (10,'a','{}','${now}'), (11,'b','{}','${now}'), (12,'c','{}','${now}');
-    INSERT INTO tv_entry_episodes(entry_id,episode_id) VALUES (1,10), (1,11), (1,12);
-    INSERT INTO tv_acquisitions(id,target_id,reason,created_at) VALUES
-      (7,4,'initial','${now}'), (8,4,'upgrade','${now}');
-    INSERT INTO tv_versions(id,entry_id,target_id,acquisition_id,facts_json,created_at) VALUES
-      (1,1,4,7,'{}','${now}'), (2,1,4,8,'{}','${now}');
-    INSERT INTO tv_version_files(version_id,entry_id,file_id,sequence) VALUES
-      (1,1,'old',0), (2,1,'pair',0), (2,1,'part',1);
-    INSERT INTO tv_version_file_episodes(version_id,file_id,entry_id,episode_id) VALUES
-      (1,'old',1,10), (2,'pair',1,10), (2,'pair',1,11), (2,'part',1,11);
-    INSERT INTO tv_active_episodes(target_id,entry_id,episode_id,version_id) VALUES (4,1,10,1);
-    INSERT INTO tv_publications(target_id,version_id,expected_revision,created_at) VALUES (4,2,0,'${now}');
+    INSERT INTO sqlite_sequence(name,seq) VALUES('book_offers',7);
+    INSERT INTO movies(id,tmdb_id,metadata_json,updated_at) VALUES(1,42,'{}','then');
+    INSERT INTO tv_entries(id,catalog_key,metadata_json,updated_at) VALUES(1,'show','{}','then');
+    INSERT INTO tv_episodes(id,episode_key,metadata_json,updated_at) VALUES(10,'one','{}','then'),(11,'two','{}','then');
+    INSERT INTO tv_entry_episodes VALUES(1,10),(1,11);
   `);
+  const release = (hash:string) => repo.bookReleases.create({bookId,title:"Atlas",provider:"indexer",
+    mediaType:"audio",infoHash:hash.repeat(40),url:"fixture",status:"imported"}).id;
+  const first = release("a"), last = split ? release("b") : first;
+  for (const kind of ["audio","audio","ebook"] as const) repo.assets.addManifestation({bookId,kind});
+  for (const [manifestationId,sequenceInManifestation,path,size,sourceReleaseId] of [
+    [1,2,"third.mp3",30,last],[1,1,"second.mp3",20,first],[1,0,"first.mp3",10,first],
+    [2,0,"other.mp3",40,null],[3,0,"story.pdf",50,null],
+  ] as const) repo.assets.addAsset({bookId,manifestationId,sequenceInManifestation,sourceReleaseId,
+    kind:"single",mime:manifestationId===3?"application/pdf":"audio/mpeg",totalSize:size,
+    files:[{path,size,start:0,durationMs:50,end:size}]});
+  videoTarget(db,"movie",1,4,"default");
+  videoTarget(db,"movie",1,5,"other");
+  videoTarget(db,"tv",1,4,"default");
+  repo.transaction(() => {
+    const demand = requests(db);
+    const movie = demand.request({family:"movies",scopeId:4,userId:user.id,source:"direct",requestKey:"direct",at:now});
+    demand.withdraw("movies",movie,now);
+    demand.request({family:"tv",scopeId:4,userId:user.id,source:"direct",requestKey:"season",episodeIds:[10,11],at:now});
+  });
+  for (const kind of ["movie","tv"] as const) videoAttempt(db,kind,4,7);
+  const file = (id:string,sizeBytes:number) => ({id,relativePath:id+".mkv",sizeBytes,probe:{}});
+  const facts = {identityVerified:true,cut:null,source:"web" as const,width:1920,height:1080,videoCodec:"h264",
+    dynamicRange:null,audioLanguages:[],proper:null};
+  const movie = repo.movies.recordVersion(7,{...facts,width:1280,height:720},[{...file("1",100),relativePath:"movie.mkv"}]);
+  publishFixtureMovie(repo.movies,5,movie,0);
+  const show = repo.tv.recordVersion(7,{...facts,width:1280,height:720},[{...file("old",500),episodeIds:[10]}]);
+  repo.transaction(() => {
+    const versions = new VersionStore(db);
+    versions.publish("movie:4","movie:"+movie);
+    versions.publish("tv:4:10","tv:"+show);
+  });
+  repo.movies.finishAcquisition(7);
+  repo.tv.finishAcquisition(7);
+  for (const kind of ["movie","tv"] as const) videoAttempt(db,kind,4,8,"upgrade");
+  repo.movies.stagePublication(4,repo.movies.recordVersion(8,facts,[file("upgrade",200)]));
+  repo.tv.stagePublication(4,repo.tv.recordVersion(8,facts,[
+    {...file("pair",300),episodeIds:[10,11]}, {...file("part",400),episodeIds:[11]},
+  ]));
   return db;
 }
 
 test("use belongs to the served edition and counts days rather than range requests", () => {
   using db = fixture();
-  convert(db);
   let at = "2026-12-14T23:59:00.000Z";
   const store = new LifecycleStore(db,()=>at);
   store.accessed("audio:1","book:1");
@@ -86,23 +83,10 @@ test("use belongs to the served edition and counts days rather than range reques
 
 test("mixed catalog reopens with only one writable request and attempt history", () => {
   using source = fixture();
-  source.exec(`
-    INSERT INTO users(id,provider,provider_user_id,username,created_at,updated_at)
-      VALUES(1,'local','one','one','${now}','${now}');
-    INSERT INTO book_requests(id,book_id,user_id,source,created_at) VALUES(1,1,1,'direct','${now}');
-    INSERT INTO movie_requests(id,user_id,target_id,created_at,withdrawn_at) VALUES(1,1,4,'${now}','${now}');
-    INSERT INTO tv_requests(id,user_id,target_id,request_key,created_at) VALUES(1,1,4,'season','${now}');
-    INSERT INTO tv_request_episodes(request_id,entry_id,episode_id) VALUES(1,1,10),(1,1,11);
-    UPDATE tv_acquisitions SET request_id=1;
-  `);
   const directory = mkdtempSync(join(tmpdir(), "application-test-"));
   try {
     const path = join(directory, "app.sqlite");
     writeFileSync(path, source.serialize());
-    {
-      using db = new Database(path);
-      convertApplication(db);
-    }
     using db = openDatabase(path);
     const repo = new BooksRepo(db);
     expect(repo.bookReleases.get(8)?.status).toBe("imported");
@@ -145,36 +129,8 @@ test("mixed catalog reopens with only one writable request and attempt history",
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
-test("failed application conversion rolls back even the last table rename", () => {
+test("records ordered library versions, policy-specific movie selections and exact TV coverage", () => {
   using db = fixture();
-  db.exec("CREATE TABLE tv_attempt_keys(id INTEGER PRIMARY KEY)");
-  db.exec("PRAGMA legacy_alter_table=ON");
-  expect(() => convertApplication(db)).toThrow(/tv_attempt_keys/);
-  expect(db.query("PRAGMA legacy_alter_table").values()).toEqual([[1]]);
-  expect(db.query("PRAGMA foreign_keys").values()).toEqual([[1]]);
-  expect(db.query("SELECT name FROM sqlite_schema WHERE name LIKE 'lifecycle_%'").all()).toEqual([]);
-  expect(db.run("UPDATE releases SET status='failed'").changes).toBe(1);
-  expect(db.run("UPDATE movie_acquisitions SET finished_at=created_at").changes).toBe(2);
-  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
-});
-
-test("a converted library keeps the selected edition and seed links", () => {
-  using db = fixture();
-  db.exec(`
-    INSERT INTO media_torrents(id,client_id,native_id,location_json,offer_key)
-      VALUES(2,'client','hash','{}','');
-    INSERT INTO book_torrent_bindings(torrent_id,book_id,release_id,created_at) VALUES(2,1,8,'${now}');
-    INSERT INTO retention_resources VALUES('movie-target','4','evicted','present',1,'${now}');
-  `);
-  convertApplication(db);
-  expect(db.query("PRAGMA integrity_check").values()).toEqual([["ok"]]);
-  expect(db.query("SELECT count(*) FROM lifecycle_transfer_files WHERE transfer_id='torrent:2'").values()).toEqual([[3]]);
-  expect(new BooksRepo(db).assets.editions(1).audio?.manifestation.id).toBe(1);
-});
-
-test("imports ordered library versions, policy-specific movie selections and exact TV coverage", () => {
-  using db = fixture();
-  convert(db);
   const store = new LifecycleStore(db);
   expect(store.item("movie:4")).toMatchObject({ active: "movie:1", staged: "movie:2" });
   expect(store.item("tv:4:10")).toMatchObject({ active: "tv:1", staged: "tv:2" });
@@ -187,13 +143,13 @@ test("imports ordered library versions, policy-specific movie selections and exa
     ["managed:upgrade", "upgrade.mkv", 200],
   ]);
   expect(db.query("SELECT id,acquisition_id,created_at FROM lifecycle_versions ORDER BY id").all()).toEqual([
-    { id: "book:1", acquisition_id: "book:8", created_at: now },
-    { id: "book:2", acquisition_id: null, created_at: now },
-    { id: "book:3", acquisition_id: null, created_at: now },
-    { id: "movie:1", acquisition_id: "movie:7", created_at: now },
-    { id: "movie:2", acquisition_id: "movie:8", created_at: now },
-    { id: "tv:1", acquisition_id: "tv:7", created_at: now },
-    { id: "tv:2", acquisition_id: "tv:8", created_at: now },
+    { id: "book:1", acquisition_id: "book:8", created_at: expect.any(String) },
+    { id: "book:2", acquisition_id: null, created_at: expect.any(String) },
+    { id: "book:3", acquisition_id: null, created_at: expect.any(String) },
+    { id: "movie:1", acquisition_id: "movie:7", created_at: expect.any(String) },
+    { id: "movie:2", acquisition_id: "movie:8", created_at: expect.any(String) },
+    { id: "tv:1", acquisition_id: "tv:7", created_at: expect.any(String) },
+    { id: "tv:2", acquisition_id: "tv:8", created_at: expect.any(String) },
   ]);
   expect(db.query(`SELECT i.version_id,i.item_id,f.file_id,f.sequence FROM lifecycle_version_items i
     LEFT JOIN lifecycle_version_files f USING(version_id,item_id) ORDER BY i.version_id,i.item_id,f.sequence`).values()).toEqual([
@@ -206,25 +162,17 @@ test("imports ordered library versions, policy-specific movie selections and exa
     ["tv:2", "tv:4:11", "managed:pair", 0], ["tv:2", "tv:4:11", "managed:part", 1],
   ]);
   expect(db.query("SELECT item_id,version_id,status FROM lifecycle_publications ORDER BY item_id,status").values()).toEqual([
-    ["ebook:1", "book:3", "active"],
+    ["audio:1", "book:1", "active"], ["ebook:1", "book:3", "active"],
     ["movie:4", "movie:1", "active"], ["movie:4", "movie:2", "staged"], ["movie:5", "movie:1", "active"],
     ["tv:4:10", "tv:1", "active"], ["tv:4:10", "tv:2", "staged"], ["tv:4:11", "tv:2", "staged"],
   ]);
 });
 
-test("rejects unmapped TV files and lets the caller roll back all imports", () => {
+test("shared items continue through the same commands without family tables", () => {
   using db = fixture();
-  db.exec("DELETE FROM tv_version_file_episodes WHERE file_id='part'");
-  expect(() => convert(db)).toThrow(/episode coverage/);
-  expect(db.query("SELECT name FROM sqlite_schema WHERE name LIKE 'lifecycle_%'").all()).toEqual([]);
-});
-
-test("converted items continue through the same commands after the original tables are gone", () => {
-  using db = fixture();
-  db.exec(`DELETE FROM tv_publications; DELETE FROM movie_publications;
-    UPDATE tv_acquisitions SET finished_at=created_at;
-    UPDATE movie_acquisitions SET finished_at=created_at;`);
-  convert(db);
+  db.exec(`DELETE FROM lifecycle_publications WHERE status='staged';
+    DELETE FROM lifecycle_publication_intents;
+    UPDATE lifecycle_acquisitions SET status='finished',finished_at=created_at;`);
   // Keep only shared lifecycle tables and the two job identity columns
   // needed for writer grants. No family tables or payloads can help.
   db.exec("PRAGMA foreign_keys=OFF");
@@ -233,6 +181,7 @@ test("converted items continue through the same commands after the original tabl
     AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'lifecycle_%' AND name NOT IN ('retention_resources','app_state')`).all();
   db.exec("DELETE FROM app_state");
   for (const { name } of legacy) db.exec('DROP TABLE "' + name.replaceAll('"', '""') + '"');
+  db.exec(`DROP VIEW lifecycle_suspensions; DROP TABLE lifecycle_tv_items; CREATE VIEW lifecycle_suspensions AS ${directSuspensions}`);
   db.exec("CREATE TABLE jobs(id INTEGER PRIMARY KEY, acquisition_id TEXT)");
   db.exec("PRAGMA foreign_keys=ON");
   const store = new LifecycleStore(db);
@@ -268,30 +217,21 @@ test("converted items continue through the same commands after the original tabl
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
-test("rejects active TV episodes absent from the selected version", () => {
-  using db = fixture();
-  db.exec("UPDATE tv_active_episodes SET episode_id=12");
-  expect(() => convert(db)).toThrow(/Active TV episode/);
-});
-
 test("does not pick one release for a book assembled from several acquisitions", () => {
-  using db = fixture();
-  db.exec(`INSERT INTO releases(id,book_id,provider,title,media_type,info_hash,url,snatched_at,status,updated_at)
-    VALUES (9,1,'indexer','Part 2','audio','other','url','${now}','imported','${now}');
-    UPDATE assets SET source_release_id=9 WHERE id=1`);
-  convert(db);
+  using db = fixture(true);
   expect(db.query("SELECT acquisition_id FROM lifecycle_versions WHERE id='book:1'").get()).toEqual({ acquisition_id: null });
   expect(db.query("SELECT file_id,acquisition_id FROM lifecycle_file_sources WHERE version_id='book:1' ORDER BY file_id").values())
     .toEqual([["asset:1","book:9"],["asset:2","book:8"],["asset:3","book:8"]]);
 });
 
 test("keeps empty and pending singleton manifestations unpublished", () => {
-  using db = fixture();
-  db.exec(`DELETE FROM manifestations WHERE id=2;
-    UPDATE manifestations SET preferred_score=-2 WHERE id=1;
-    DELETE FROM assets WHERE manifestation_id=3`);
-  convert(db);
-  expect(db.query("SELECT id FROM lifecycle_versions WHERE id LIKE 'book:%' ORDER BY id").values())
-    .toEqual([["book:1"], ["book:3"]]);
+  using db = openDatabase(":memory:");
+  const repo = new BooksRepo(db);
+  const bookId = repo.catalog.createBook({title:"Atlas",author:"One"}).id;
+  const pending = repo.assets.addManifestation({bookId,kind:"audio",preferredScore:-2});
+  repo.assets.addManifestation({bookId,kind:"ebook"});
+  repo.assets.addAsset({bookId,manifestationId:pending.id,kind:"single",mime:"audio/mpeg",totalSize:10,
+    files:[{path:"first.mp3",size:10,start:0,durationMs:50,end:10}]});
+  expect(db.query("SELECT id FROM lifecycle_versions ORDER BY id").values()).toEqual([["book:1"], ["book:2"]]);
   expect(db.query("SELECT item_id FROM lifecycle_publications WHERE version_id LIKE 'book:%'").all()).toEqual([]);
 });

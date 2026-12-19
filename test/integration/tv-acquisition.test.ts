@@ -12,8 +12,6 @@ import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { createAdminWebRouter } from "../../src/rpc/admin-web-router";
 import { openDatabase } from "../../src/db";
 import { OperationStore } from "../../src/db/operations";
-import { installPreCutoverSchema } from "../fixtures/pre-cutover";
-import { convertApplication } from "../fixtures/cutover/application";
 import { LostLease } from "../../src/runtime/lease";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
@@ -42,36 +40,20 @@ import { TV_SEASON_PACK_PROMOTION_PILOT } from "../../src/tv/season-promotion-pi
 
 import {catalog,fixtureServices,fixturePieceBytes} from "../fixtures/tv-services";
 
-// Request-local jobs could reserve the same episode before shared allocation.
+// Reproduce two independently allocated writers from before shared allocation.
 function overlappingJobs(file: string) {
-  using db = new Database(file);
-  db.exec("PRAGMA foreign_keys=ON");
-  installPreCutoverSchema(db);
-  const now = new Date().toISOString(), entry = catalog();
-  const policy = JSON.stringify(defaultVideoQualityPolicy, (_, value) =>
-    value && typeof value === "object" && !Array.isArray(value)
-      ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
-  db.run("INSERT INTO tv_entries(id,catalog_key,metadata_json,updated_at) VALUES(1,?,?,?)", [entry.key, JSON.stringify(entry), now]);
-  db.run("INSERT INTO tv_targets(id,entry_id,policy_key,policy_json,created_at) VALUES(1,1,?,?,?)",
-    [createHash("sha256").update(policy).digest("hex"), policy, now]);
-  for (const [id, viewer, batch] of [[1, "tv-acquisition", [1, 2]], [2, "first", [1]]] as const) {
-    const episode = entry.episodes[id - 1]!;
-    db.run("INSERT INTO tv_episodes(id,episode_key,metadata_json,updated_at) VALUES(?,?,?,?)",
-      [id, episode.key, JSON.stringify(episode), now]);
-    db.run("INSERT INTO tv_entry_episodes(entry_id,episode_id) VALUES(1,?)", [id]);
-    db.run("INSERT INTO users(id,provider,provider_user_id,username,created_at,updated_at) VALUES(?,'local',?,?,?,?)",
-      [id, viewer, viewer, now, now]);
-    db.run("INSERT INTO tv_requests(id,user_id,target_id,request_key,created_at) VALUES(?,?,1,'direct',?)", [id, id, now]);
-    db.run("INSERT INTO jobs(id,type,payload_json,created_at) VALUES(?,'tv_acquire',?,?)", [id, JSON.stringify({ acquisitionId: id }), now]);
-    const run = `job:tv_acquire:${id}:0`;
-    db.run("INSERT INTO job_executions(job_id,run_id) VALUES(?,?)", [id, run]);
-    db.run(`INSERT INTO operations(id,kind,stage,input_json,status,due_ms,updated_ms)
-      VALUES(?,'tv_acquire','acquire',?,'ready',0,?)`, [run, JSON.stringify({ v: 1, jobId: id, generation: 0 }), Date.parse(now)]);
-    db.run(`INSERT INTO tv_acquisitions(id,target_id,request_id,reason,job_id,decision_json,created_at)
-      VALUES(?,1,?,'initial',?,?,?)`, [id, id, id, JSON.stringify({ batchEpisodeIds: batch }), now]);
+  using db = openDatabase(file);
+  const repo = new BooksRepo(db);
+  function reserve(username: string, keys: string[]) {
+    const user = repo.identity.upsertUser({provider:"local",providerUserId:username,username});
+    const request = repo.tv.request(user.id,catalog(),defaultVideoQualityPolicy,keys);
+    return queueTvSeasons(repo,request.requestId)[0]!.acquisition;
   }
-  db.exec("INSERT INTO tv_request_episodes(request_id,entry_id,episode_id) VALUES(1,1,1),(1,1,2),(2,1,1)");
-  convertApplication(db);
+  const pack = reserve("tv-acquisition", ["tvdb:201","tvdb:202"]);
+  db.run("UPDATE lifecycle_acquisitions SET status='cancelled', finished_at=created_at WHERE id=?", ["tv:"+pack.id]);
+  const single = reserve("first", ["tvdb:201"]);
+  expect(single.id).not.toBe(pack.id);
+  db.run("UPDATE lifecycle_acquisitions SET status='open', finished_at=NULL WHERE id=?", ["tv:"+pack.id]);
 }
 
 async function setup(keys = ["tvdb:201", "tvdb:202", "tvdb:203", "tvdb:204"], input = catalog(), nativeSeason?: number,

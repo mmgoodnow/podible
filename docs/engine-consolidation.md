@@ -126,6 +126,7 @@ Check the ledger against the diff and the independent review.
 | Separate decisions about skipping previously tried releases | The engine reads the saved position, stops for fixed selections and advances only after rejection | `daa4e761` |
 | Manual book requests adding a torrent directly from the API | Save the exact selection for the acquisition worker, including the order of parts | `01ae1b91` |
 | Family package running a media probe; synthetic-only descriptor storage | Host runs the probe. The fourth family uses the shared cache even after a lost add reply | `920d7033` |
+| Direct activation of a movie without staging; separate book, movie and episode restoration decisions | Shared promotion requires a staged version. When a request returns during removal, restore only complete, unoccupied items. | `0091604d` |
 
 At `920d7033`, 82,572 app lines remained, 849 below baseline. All 22
 architecture checks and 51 behavior checks passed locally. These checks

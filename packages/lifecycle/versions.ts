@@ -72,8 +72,8 @@ export class VersionStore {
     this.db.run("INSERT INTO lifecycle_publication_scopes(id) VALUES(?) ON CONFLICT DO NOTHING",[scope]);
   }
 
-  // Older backups may still need the multipart origin conversion. Preserve
-  // the exact existing membership; promotion checks the converted files.
+  // Revision 38 staged members without a publication scope. Preserve their
+  // exact membership; promotion checks the files again.
   adoptStaged(owner:string,version:string,at:string) {
     const scope = attemptScope(owner);
     this.ensureScope(scope);

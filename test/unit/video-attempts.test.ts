@@ -2,7 +2,6 @@ import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
 import { initializeApplication } from "../../src/db";
-import { convertAndStart, offlineDatabase } from "../fixtures/offline-lifecycle";
 import { BooksRepo } from "../../src/repo";
 import { queueTvAcquisition, queueTvPackFallback } from "../../src/tv/acquisition-input";
 import { withdrawMediaRequest } from "../../src/media/request-lifecycle";
@@ -188,39 +187,6 @@ test("a stalled pack fallback only reserves the remainder after another viewer t
   expect(repo.tv.openJobs(both.targetId)).toEqual([]);
 });
 
-function historicalRequests(db: Database) {
-  const entry = fixtureTvEntry();
-  db.run("INSERT INTO tv_entries VALUES(1,?,?,'then')", [entry.key, JSON.stringify(entry)]);
-  db.run("INSERT INTO tv_targets VALUES(1,1,'policy',?,0,'then')", [JSON.stringify(policy)]);
-  for (const id of [1, 2]) {
-    const episode = entry.episodes[id]!;
-    db.run("INSERT INTO tv_episodes VALUES(?,?,?,'then')", [id, episode.key, JSON.stringify(episode)]);
-    db.run("INSERT INTO tv_entry_episodes VALUES(1,?)", [id]);
-  }
-  for (const id of [1, 2, 3]) {
-    db.run(`INSERT INTO users(id,provider,provider_user_id,username,created_at,updated_at)
-      VALUES(?,'local',?,?,'then','then')`, [id, String(id), "viewer-" + id]);
-    db.run("INSERT INTO tv_requests VALUES(?,?,1,?,NULL,'then')", [id, id, id === 3 ? "second" : "both"]);
-    if (id !== 3) db.run("INSERT INTO tv_request_episodes VALUES(?,1,1)", [id]);
-    db.run("INSERT INTO tv_request_episodes VALUES(?,1,2)", [id]);
-    db.run("INSERT INTO jobs(id,type,payload_json,created_at) VALUES(?,'tv_acquire',?,'then')",
-      [id, JSON.stringify({ acquisitionId: id })]);
-    const run = "job:tv_acquire:" + id + ":0";
-    db.run("INSERT INTO job_executions(job_id,run_id) VALUES(?,?)", [id, run]);
-    db.run(`INSERT INTO operations(id,kind,stage,input_json,status,due_ms,updated_ms)
-      VALUES(?,'tv_acquire','acquire',json_object('v',1,'jobId',?,'generation',0),'ready',0,0)`, [run,id]);
-    db.run("INSERT INTO tv_acquisitions VALUES(?,1,?,?,?,?,NULL,'then')",
-      [id, id === 3 ? 3 : 1, id === 2 ? "upgrade" : "initial", id,
-        id === 3 ? null : JSON.stringify({ batchEpisodeIds: [id] })]);
-  }
-  convertAndStart(db);
-  const repo = new BooksRepo(db);
-  return {
-    owner: { requestId: 1 }, viewer: { requestId: 2 }, other: { requestId: 3 },
-    pack: repo.tv.acquisition(1)!, upgrade: repo.tv.acquisition(2)!, unscoped: repo.tv.acquisition(3)!,
-  };
-}
-
 function sharedRequests(db: Database) {
   initializeApplication(db);
   const repo = new BooksRepo(db);
@@ -237,30 +203,27 @@ function sharedRequests(db: Database) {
   return { owner, viewer, other, pack, upgrade, unscoped };
 }
 
-for (const storage of ["shared","offline conversion"]) {
-  test(`only the original request can authorize a promotion or unscoped search (${storage})`, () => {
-    const offline = storage === "offline conversion";
-    using db = offline ? offlineDatabase() : new Database(":memory:");
-    const { owner, viewer, other, pack, upgrade, unscoped } = offline ? historicalRequests(db) : sharedRequests(db);
-    expect(db.query(`SELECT name FROM sqlite_schema WHERE name IN
-      ('movie_requests','tv_requests','book_requests','tv_request_episodes')`).all()).toEqual([]);
-    const next = new BooksRepo(db);
-    const authorization = (id:number) => db.query<{required_request_id:string|null},[string]>(
-      "SELECT required_request_id FROM lifecycle_acquisitions WHERE id=?").get("tv:" + id)!.required_request_id;
-    expect(authorization(pack.id)).toBeNull();
-    expect(authorization(upgrade.id)).toBe("tv:" + owner.requestId);
-    expect(authorization(unscoped.id)).toBe("tv:" + other.requestId);
-    withdrawMediaRequest(next,"tv",owner.requestId);
-    expect(next.getJobStatus(pack.job_id!)).toBe("queued");
-    expect(next.getJobStatus(upgrade.job_id!)).toBe("cancelled");
-    expect(next.getJobStatus(unscoped.job_id!)).toBe("queued");
-    withdrawMediaRequest(next,"tv",viewer.requestId);
-    expect(next.getJobStatus(pack.job_id!)).toBe("cancelled");
-    withdrawMediaRequest(next,"tv",other.requestId);
-    expect(next.getJobStatus(unscoped.job_id!)).toBe("cancelled");
-    expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
-  });
-}
+test("only the original request can authorize a promotion or unscoped search", () => {
+  using db = new Database(":memory:");
+  const { owner, viewer, other, pack, upgrade, unscoped } = sharedRequests(db);
+  expect(db.query(`SELECT name FROM sqlite_schema WHERE name IN
+    ('movie_requests','tv_requests','book_requests','tv_request_episodes')`).all()).toEqual([]);
+  const next = new BooksRepo(db);
+  const authorization = (id:number) => db.query<{required_request_id:string|null},[string]>(
+    "SELECT required_request_id FROM lifecycle_acquisitions WHERE id=?").get("tv:" + id)!.required_request_id;
+  expect(authorization(pack.id)).toBeNull();
+  expect(authorization(upgrade.id)).toBe("tv:" + owner.requestId);
+  expect(authorization(unscoped.id)).toBe("tv:" + other.requestId);
+  withdrawMediaRequest(next,"tv",owner.requestId);
+  expect(next.getJobStatus(pack.job_id!)).toBe("queued");
+  expect(next.getJobStatus(upgrade.job_id!)).toBe("cancelled");
+  expect(next.getJobStatus(unscoped.job_id!)).toBe("queued");
+  withdrawMediaRequest(next,"tv",viewer.requestId);
+  expect(next.getJobStatus(pack.job_id!)).toBe("cancelled");
+  withdrawMediaRequest(next,"tv",other.requestId);
+  expect(next.getJobStatus(unscoped.job_id!)).toBe("cancelled");
+  expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+});
 
 test("TV decisions add only proven batch coverage and replay without duplicate events", () => {
   using db = new Database(":memory:");

@@ -6,12 +6,11 @@ import os from "node:os";
 import path from "node:path";
 import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { prepareMultipart } from "../../scripts/prepare-multipart";
+import { baseline } from "../fixtures/application";
 
-// The cutover image predates multipart staging. Exercise an actual pending
-// version from the last build that recorded synthetic contributors.
+// Recover a pending multipart publication from the Cyprus build.
 test("convert the previous worker backup, restart and restore the old worker independently",async()=>{
-  const commit = "3c88b8165874a458f60ec5a242cb3bc2c7412a77";
+  const commit = baseline;
   await using scratch = await mkdtempDisposable(path.join(os.tmpdir(),"podible-parts-"));
   const dir = scratch.path;
   await $`git archive ${commit} src packages package.json bun.lock tsconfig.json | tar -x -C ${dir}`;
@@ -48,7 +47,7 @@ test("convert the previous worker backup, restart and restore the old worker ind
   `;
   await $`CREATE=yes FIXTURE=original.sqlite bun -e ${previous}`.cwd(dir);
   const candidate = path.join(dir,"candidate.sqlite");
-  prepareMultipart(path.join(dir,"backup.sqlite"),candidate);
+  await copyFile(path.join(dir,"backup.sqlite"),candidate);
   {
     using first = openDatabase(candidate);
     expect(first.query("PRAGMA foreign_key_check").all()).toEqual([]);
@@ -65,7 +64,7 @@ test("convert the previous worker backup, restart and restore the old worker ind
   await $`CREATE=no FIXTURE=restore.sqlite bun -e ${previous}`.cwd(dir);
   using original = new Database(path.join(dir,"backup.sqlite"),{readonly:true});
   using restored = new Database(path.join(dir,"restore.sqlite"),{readonly:true});
-  expect(restored.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[34]]);
+  expect(restored.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[38]]);
   for (const table of ["lifecycle_requests","lifecycle_acquisitions","lifecycle_files","lifecycle_version_transfers","operations"]) {
     const query = "SELECT * FROM "+table+" ORDER BY 1,2,3";
     expect(restored.query(query).values()).toEqual(original.query(query).values());

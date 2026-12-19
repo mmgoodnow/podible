@@ -1,11 +1,12 @@
-import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { application } from "../fixtures/application";
 import { AttemptStore } from "@podible/lifecycle/store";
 import { recover, RejectedRelease } from "@podible/engine/acquisition";
 import { hashSessionToken } from "../../src/auth";
 import { openDatabase } from "../../src/db";
-import { installPreCutoverSchema } from "../fixtures/pre-cutover";
-import { convertApplication } from "../fixtures/cutover/application";
 import { createPodibleFetchHandler } from "../../src/http";
 import { BooksRepo } from "../../src/repo";
 import { createAdminWebRouter } from "../../src/rpc/admin-web-router";
@@ -20,11 +21,9 @@ function reservePack(repo: BooksRepo) {
 }
 
 test.each(["fresh","converted"] as const)("Activity, diagnostics and metrics count pack decisions, not episodes (%s)", async layout => {
-  using db = layout === "fresh" ? openDatabase(":memory:") : new Database(":memory:");
-  if (layout === "converted") {
-    installPreCutoverSchema(db);
-    convertApplication(db);
-  }
+  const dir = mkdtempSync(join(tmpdir(), "decision-history-"));
+  using cleanup = { [Symbol.dispose]() { rmSync(dir, { recursive: true }); } };
+  using db = application(join(dir, "app.sqlite"), layout);
   const repo = new BooksRepo(db);
   repo.ensureSettings();
   const {job,acquisitionId:attempt} = reservePack(repo);

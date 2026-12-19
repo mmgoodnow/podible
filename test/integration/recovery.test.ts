@@ -1,16 +1,13 @@
 import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { seedJob } from "../fixtures/jobs";
-import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import { unlinkSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { initializeApplication, openDatabase } from "../../src/db";
+import { openDatabase } from "../../src/db";
 import { stagePublication } from "../../src/db/lifecycle/publications";
-import { installPreCutoverSchema } from "../fixtures/pre-cutover";
-import { convertApplication } from "../fixtures/cutover/application";
 import { VersionStore } from "@podible/lifecycle/store";
 import { migrateRecoveryStore } from "@podible/lifecycle/recoveries";
 import { RecoveryService } from "../../src/media/recovery";
@@ -39,7 +36,7 @@ const tv = { key: "tvdb:77", tvdbId: 77, tmdbId: null, title: "Owned TV", aliase
     runtimeMinutes: 30, numbering: [{ scheme: "tvdb:aired", season: 1, episode: number, absolute: null }] })),
 };
 
-async function fixture() {
+async function fixture(distinctIds = false) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "recovery-")));
   const db = openDatabase(path.join(root, "app.sqlite"));
   const repo = new BooksRepo(db);
@@ -50,6 +47,7 @@ async function fixture() {
   repo.updateSettings(settings);
   for (const kind of ["movies", "tv"] as const) await prepareVideoStorage(repo, path.join(settings[kind].managedRoot, "objects"));
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "recovery", username: "recovery", isAdmin: true });
+  if (distinctIds) db.exec("INSERT INTO sqlite_sequence(name,seq) VALUES('movie_target_keys',3),('tv_target_keys',4)");
   const requestedMovie = repo.movies.request(user.id, movie, defaultVideoQualityPolicy);
   const requestedTv = repo.tv.request(user.id, tv, defaultVideoQualityPolicy, tv.episodes.map((episode) => episode.key));
   const keys: RecoveryKey[] = [
@@ -101,31 +99,11 @@ async function fixture() {
 }
 const codes = (resource: { reasons: { code: string }[] }) => resource.reasons.map((reason) => reason.code);
 
-test("recovery pages and migration coverage preserve selected movie and TV identities across conversion", () => {
-  using db = new Database(":memory:");
-  installPreCutoverSchema(db);
-  db.exec(`
-    INSERT INTO managed_content_files(id,relative_path,size_bytes,probe_json,created_at) VALUES
-      ('film','film.mkv',22,'{}','fixture'), ('pair','pair.mkv',22,'{}','fixture');
-    INSERT INTO movies(id,tmdb_id,metadata_json,updated_at) VALUES(1,7,'{}','fixture');
-    INSERT INTO movie_targets(id,movie_id,policy_key,policy_json,created_at) VALUES(4,1,'default','{}','fixture');
-    INSERT INTO movie_acquisitions(id,target_id,reason,created_at) VALUES(1,4,'initial','fixture');
-    INSERT INTO movie_versions(id,movie_id,acquisition_id,facts_json,created_at) VALUES(2,1,1,'{}','fixture');
-    INSERT INTO movie_version_files(version_id,file_id,sequence) VALUES(2,'film',0);
-    UPDATE movie_targets SET active_version_id=2 WHERE id=4;
-    INSERT INTO tv_entries(id,catalog_key,metadata_json,updated_at) VALUES(1,'tvdb:77','{}','fixture');
-    INSERT INTO tv_entry_refs(entry_id,provider,instance,external_id,source) VALUES(1,'tvdb','','77','fixture');
-    INSERT INTO tv_targets(id,entry_id,policy_key,policy_json,created_at) VALUES(5,1,'default','{}','fixture');
-    INSERT INTO tv_episodes(id,episode_key,metadata_json,updated_at) VALUES(10,'a','{}','fixture'),(11,'b','{}','fixture');
-    INSERT INTO tv_entry_episodes(entry_id,episode_id) VALUES(1,10),(1,11);
-    INSERT INTO tv_acquisitions(id,target_id,reason,created_at) VALUES(1,5,'initial','fixture');
-    INSERT INTO tv_versions(id,entry_id,target_id,acquisition_id,facts_json,created_at) VALUES(3,1,5,1,'{}','fixture');
-    INSERT INTO tv_version_files(version_id,entry_id,file_id,sequence) VALUES(3,1,'pair',0);
-    INSERT INTO tv_version_file_episodes(version_id,file_id,entry_id,episode_id) VALUES(3,'pair',1,10),(3,'pair',1,11);
-    INSERT INTO tv_active_episodes(target_id,entry_id,episode_id,version_id) VALUES(5,1,10,3),(5,1,11,3);
-  `);
-  convertApplication(db);
-  initializeApplication(db);
+test("recovery pages and migration coverage preserve selected movie and TV identities across restart", async () => {
+  await using f = await fixture(true);
+  await f.addVersion("movies");
+  await f.addVersion("tv");
+  using db = openDatabase(path.join(f.root,"app.sqlite"));
   const repo = new BooksRepo(db);
   expect(repo.readRecoveryInventory({ namespace: "movie-target" }).targetIds).toEqual([4]);
   expect(repo.readRecoveryInventory({ namespace: "tv-target" }).targetIds).toEqual([5]);

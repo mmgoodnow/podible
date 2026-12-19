@@ -63,15 +63,12 @@ export function writerDestination(db:Database, job:Writer) {
     userReportedIssue:row.purpose==="report",
     preferAgentFirst:!!row.review_first, preferAgentImport:!!row.review_first,
   };
-  // Older commands can still carry routing fields. They can contradict
-  // the assignment, never establish it or redirect a new writer.
+  // Routing belongs only to the grant, never the retryable command.
   if (job.payload_json) {
     let input:Destination;
     try { input = command.parse(JSON.parse(job.payload_json)); } catch { return null; }
     if ((input.infoHash && input.infoHash !== grant.infoHash) || !!input.userReportedIssue !== grant.userReportedIssue) return null;
-    if (Object.keys(placement.shape).some(key => Object.hasOwn(input,key)) &&
-        (input.manifestationId !== grant.manifestationId || input.sequenceInManifestation !== grant.sequenceInManifestation ||
-        input.audioEditionRequestId !== grant.audioEditionRequestId || input.repairReviewJobId !== grant.repairReviewJobId)) return null;
+    if (Object.keys(placement.shape).some(key => Object.hasOwn(input,key))) return null;
   }
   return grant;
 }
