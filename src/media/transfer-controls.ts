@@ -6,7 +6,7 @@ import { retirementDigest } from "./torrent-retirement-evidence";
 import { assertDownloadIdentity, matchesTorrent } from "./download-lifecycle";
 import { torrentLocation, type TorrentRecord } from "./torrent-records-schema";
 import type { CrossSeedRepo, OptimisticRegistration } from "./cross-seed-state";
-import { TorrentNotFoundError, type DownloadLocation, type SeedClient, type TorrentClient, type TorrentReader, type TorrentRef, type TorrentSnapshot } from "./torrent-client";
+import { TorrentNotFoundError, type DownloadLocation, type SeedClient, type TorrentClient, type TorrentRef, type TorrentSnapshot } from "./torrent-client";
 import { withRegistrationLock } from "./torrent-use";
 import type { RetirementStore } from "@podible/lifecycle/retirement";
 import type { FileRecord, ItemServices, Transfer } from "./item-family";
@@ -225,11 +225,9 @@ export function recheckDownload(client: Pick<TorrentClient, "id" | "inspect" | "
 /** Shared files must never take the writable download path, even during recovery. */
 export function seedControls(client: SeedClient, records: CrossSeedRepo, registration: OptimisticRegistration,
   assertActive: () => void, layout: () => Promise<unknown>, blocked: () => boolean,
-  item?: {transfer:Transfer; files:FileRecord[]; verify():Promise<void>; checkCurrent?():void}) {
+  item?: {transfer:Transfer; files:FileRecord[]; checkCurrent?():void}) {
   const { location, operationId, planId, plan } = registration;
   const ref = registration.ref;
-  const reader:TorrentReader = client;
-  const manifest = item && plan.files.map(file => ({path:file.candidatePath,size:file.size}));
   const locked = (send:()=>Promise<void>) => withRegistrationLock({clientId:ref.clientId,infoHash:ref.nativeId},send);
   let digest = registration.removalDigest;
   function owned() {
@@ -263,12 +261,7 @@ export function seedControls(client: SeedClient, records: CrossSeedRepo, registr
   }
   async function inspect(protectedOnly = true) {
     owned();
-    const seen = await reader.inspect(ref,manifest);
-    // A disappeared member is not proof that the registration is absent.
-    if (item) try { await item.verify(); } catch (error) {
-      if (error instanceof TorrentNotFoundError) throw Error("Missing seed members");
-      throw error;
-    }
+    const seen = await client.inspect(ref,plan.candidate.files);
     digest ??= seen.registrationDigest;
     validate(seen,protectedOnly);
     return seen;

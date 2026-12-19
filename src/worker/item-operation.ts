@@ -150,14 +150,13 @@ export const itemAcquisition: AcquisitionAdapter = {
         const {command:{operationId}} = selectedSeed(ctx.repo,job.id,command.id,selection);
         const seeds = ctx.repo.crossSeed;
         const saved = seeds.pendingAdd(operationId) ?? seeds.optimisticRegistration(operationId);
-        const row = await inspectIfPresent(services.client,transfer);
+        const row = await inspectIfPresent(services.client,transfer,saved?.plan.candidate.files);
         if (!row) return null;
         if (!saved || saved.ref.nativeId !== transfer.nativeId || saved.ref.clientId !== transfer.clientId ||
             !row.seedOnly || row.sizeBytes !== saved.plan.summary.totalBytes) throw Error("Seed registration changed");
         observedRegistration(row,transfer,saved.location);
         assertReadable(row);
-        const downloads = await verifySeedLayout(ctx,saved,"items",services.storage.downloadRoot);
-        assertSeedMembers(downloads,saved,await services.client.files(transfer));
+        await verifySeedLayout(ctx,saved,"items",services.storage.downloadRoot);
         return row.ref;
       },
     };
@@ -258,9 +257,7 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
       return {
         receipt,reservationId:acquisitionId,client:services.client,
         active:assertActive,
-        item:{transfer,files,checkCurrent,async verify(saved) {
-          assertSeedMembers(downloadRoot,saved,await services.client.files(saved.ref));
-        }},
+        item:{transfer,files,checkCurrent},
         sourceBlocked:id=>repo.releaseHealth.isLibraryFileBlocked(id),
         offer:{key:release.id,infoHash:transfer.nativeId},
         metadata:async () => (await descriptor(part)).bytes,

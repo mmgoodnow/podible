@@ -653,9 +653,11 @@ async function mirror(f: Host, media: "movie" | "tv" | "ebook", targetId: number
       paths().forEach((path,i) => expect(readFileSync(path).equals(bytes[i]!)).toBe(true));
       return { clientId:this.id, nativeId:infoHash };
     },
-    async inspect(ref) {
+    async inspect(ref,expected) {
       if (!location) throw new TorrentNotFoundError();
       expect(ref.nativeId).toBe(infoHash);
+      expect(expected?.map(({path,size}) => ({path,size}))).toEqual(
+        names.map((name,i) => ({path:"Mirror/"+name,size:bytes[i]!.length})));
       return { ref, location, state:running ? "seeding" : "inactive", seedOnly:true, complete:true,
         ...(damaged && {integrityError:"piece-mismatch" as const}),
         bytesDone:data.length, sizeBytes:data.length, downloadedEver:0, downloadBytesPerSecond:0,

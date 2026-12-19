@@ -267,6 +267,11 @@ export class CrossSeedRepo {
     const { operationId, location, planId, plan, status } = registration;
     if (!new RegistrationJournal(this.db).canRemoveSeed(seedRef(registration.ref),operationId)) return false;
     const { command, outcome } = receipt;
+    if (command.operationId !== operationId || plan.id !== planId || plan.candidate.identity.v1 !== row.native_id ||
+        (receipt.advertisedHash && receipt.advertisedHash !== row.native_id)) return false;
+    if (outcome && (outcome.torrentId !== row.id || outcome.infoHash !== row.native_id || outcome.planId !== planId)) return false;
+    if (status === "monitoring" ? outcome && outcome.kind !== "seeding" && outcome.kind !== "stalled"
+        : outcome?.kind !== "incompatible") return false;
     if ("scope" in command) {
       const { rootId } = formatJobs[command.scope.media];
       return location.rootId === rootId && row.backend === "transmission" && row.ownership_tag === managedRoots[rootId].label &&
@@ -274,12 +279,10 @@ export class CrossSeedRepo {
     }
     return !!command.acquisitionId && command.transferId === row.transfer_id && location.rootId === "items" &&
       row.backend === null && row.ownership_tag === null && row.offer_key === receipt.offerKey &&
-      receipt.advertisedHash === row.native_id && plan.id === planId && plan.candidate.identity.v1 === row.native_id &&
-      (!outcome ? status === "monitoring" : outcome.kind === (status === "monitoring" ? "seeding" : "incompatible") &&
-        outcome.torrentId === row.id && outcome.infoHash === row.native_id && outcome.planId === planId) &&
+      receipt.advertisedHash === row.native_id &&
       !hasOtherOwner(this.db,row.id,operationId,{
         acquisitionId:command.acquisitionId, jobId:receipt.jobId, files:sourceFiles(plan),
-        confirmed:!!outcome && !registration.removedBeforeConfirmation,
+        confirmed:outcome?.kind !== "stalled" && !!outcome && !registration.removedBeforeConfirmation,
       });
   }
   completeOptimisticRemoval(operationId: string): void {

@@ -35,7 +35,7 @@ export async function executeSeed<R>(input:{
   receipt:Parameters<BooksRepo["crossSeed"]["recordOutcome"]>[0];
   reservationId?:string;
   client:SeedClient;
-  item?:{transfer:Transfer; files:FileRecord[]; verify(registration:OptimisticRegistration):Promise<void>; checkCurrent():void};
+  item?:{transfer:Transfer; files:FileRecord[]; checkCurrent():void};
   active():void;
   watching:boolean;
   validate?(intent:Intent):void;
@@ -98,7 +98,7 @@ export async function executeSeed<R>(input:{
     const {ref,location,plan} = pending;
     if (ref.clientId !== client.id) throw Error("Pending seed changed identity");
     await withRegistrationLock(key(ref),async () => {
-      const seen = await observePinnedTransfer(client,ref,location,active);
+      const seen = await observePinnedTransfer(client,ref,location,active,plan.candidate.files);
       active();
       if (seen !== "absent" && seen.sizeBytes !== plan.summary.totalBytes) throw Error("Pending seed changed size");
       settleRegistration(repo,key(ref),seen === "absent" ? null : seen.ref,{
@@ -179,7 +179,7 @@ export async function executeSeed<R>(input:{
         saved.location.rootId !== location.rootId) throw Error("Seed registration changed");
   }
   const {ref:identity,plan} = saved;
-  const item = input.item && {...input.item,verify:() => input.item!.verify(saved)};
+  const {item} = input;
   if (saved.status !== "monitoring") {
     const outcome = repo.crossSeed.seedReceipt(operationId)?.outcome;
     if (outcome?.kind !== "incompatible" || outcome.planId !== saved.planId || outcome.infoHash !== identity.nativeId ||

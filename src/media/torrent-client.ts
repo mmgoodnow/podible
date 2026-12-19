@@ -46,7 +46,7 @@ export async function inspectIfPresent<Ref extends TorrentRef, Row extends Torre
 export type TorrentGuard = (current:TorrentSnapshot) => void;
 export type SeedClient<Ref extends TorrentRef = TorrentRef> =
   Pick<TorrentClient,"id"|"capabilities"|"ensureAdded"|"forgetSeedOnlyIntent"> & {
-    inspect(ref:Ref):Promise<TorrentSnapshot>;
+    inspect(ref:Ref, expectedFiles?:TorrentManifest):Promise<TorrentSnapshot>;
     quiesce(ref:Ref, guard:TorrentGuard):Promise<void>;
     resumeSeedOnly?(ref:Ref, guard:TorrentGuard):Promise<void>;
     removeRecord(ref:Ref, guard:TorrentGuard):Promise<void>;

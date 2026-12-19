@@ -48,6 +48,7 @@ export function albumClients(parent:string) {
   const ids = new Map<string,string>();
   const disc = (name: string) => ({ id: ids.get(name)!, path: destinations.get(name)!, sizeBytes: 4096 });
   const downloads = new Map<string,string>();
+  const manifestNames = new Map<string,string>();
   const sealed = new Set<string>();
   const records = new Map<string,TorrentSnapshot & {
     id:number; labels:string[]; announce:string|null; lastAnnounceTime:number;
@@ -200,8 +201,15 @@ export function albumClients(parent:string) {
         observations.push(display(key(transfer)));
         const record = snapshot(transfer);
         if (!record) throw new TorrentNotFoundError();
-        if (expected) assert.deepEqual(expected.map(({path,size})=>({path,size})),
-          [{path:display(key(transfer))+".flac",size:4096}]);
+        if (expected) {
+          const root = join(downloadRoot,record.location.relativePath);
+          const members = record.seedOnly && !sealed.has(transfer.nativeId)
+            ? await services.client.files(transfer).catch(() => { throw Error("Missing seed members"); })
+            : [{index:0,path:join(root,manifestNames.get(transfer.nativeId)!)}];
+          if (members.length !== expected.length || members.some(({index,path}) =>
+              expected[index]?.size !== 4096 || path !== join(root,expected[index]!.path)))
+            throw Error("Reuse requires the exact active files");
+        }
         return record;
       },
       async ensureAdded({ metainfo, location, seedOnly = false }) {
@@ -212,6 +220,7 @@ export function albumClients(parent:string) {
         assert.equal(location.rootId, "items");
         assert.equal(seedOnly, name.startsWith("mirror-"));
         registrations.push(name);
+        manifestNames.set(metadata.infoHash,path);
         downloads.set(metadata.infoHash,join(dataPath,path));
         let source = name;
         if (seedOnly) {

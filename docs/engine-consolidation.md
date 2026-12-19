@@ -50,6 +50,12 @@ Remove old entry points and state readers in the same slices as their callers.
 
 ## Evidence
 
+At `0042ad2c`, 51 requirements, 22 architecture checks and 28 local
+journeys passed. The four added journeys checked retirement on either
+side of the seed-time limit without deleting the files. App size was
+83,293 lines, just 128 below baseline. The checks do not establish that
+every family uses the same controller or that Cyprus runs this build.
+
 At `c1163069`, the shared observer took over sealing completed downloads.
 All 51 requirements, 22 architecture checks and 24 local journeys passed.
 The app was 83,201 lines. The next journey checks retirement separately:
@@ -323,6 +329,12 @@ inspection, including partial batches. It also owns the checks before
 resuming a download that reuses local bytes. Imports still validate that
 the files and torrent have not changed since observation. A restart or
 direct import without a receipt can recover it from storage.
+
+At `afcde9c0`, shared member inspection and adoption replaced separate
+file checks, and removal uses the same daemon identity check for all four
+families. At `0042ad2c`, the shared transfer group took over restart
+position. Callers no longer choose how many transfers to skip: each saved
+receipt must match its position, including after the final add.
 
 ## Production evidence required after rollout
 

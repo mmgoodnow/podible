@@ -191,7 +191,6 @@ export async function processOptimisticCrossSeeds(ctx: WorkerContext, adapters: 
             ? await (adapters.client?.(command.scope) ?? managedClient(formatJobs[command.scope.media].rootId,downloads))
             : services!.client;
           const item = "transferId" in command ? {
-            async verify() { assertSeedMembers(downloads,current,await client.files(current.ref)); },
             transfer:{...current.ref,id:command.transferId},files:ctx.repo.itemJobs.registrationFiles(command.transferId),
           } : undefined;
           await seedControls(client,ctx.repo.crossSeed,current,active,layout,() => {

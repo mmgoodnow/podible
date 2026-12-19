@@ -64,6 +64,21 @@ test.each(["monitoring","removing"])("a failed stop protects seed files and admi
 });
 
 
+test.each(["planId","infoHash","torrentId"] as const)("a conflicting %s on restart blocks seed controls", async field => {
+  const f = await fixture();
+  try {
+    const id = f.command.operationId;
+    const receipt = f.repo.crossSeed.receipt(id)!;
+    expect(f.repo.crossSeed.ownsOptimisticRegistration(id)).toBe(true);
+    f.db.run("UPDATE lifecycle_reuse_operations SET value_json=? WHERE operation_id=?",
+      [JSON.stringify({...receipt,outcome:{...receipt.outcome,[field]:field==="torrentId" ? 998 : "b".repeat(field==="planId"?64:40)}}),id]);
+    await f.restart();
+    expect(f.repo.crossSeed.ownsOptimisticRegistration(id)).toBe(false);
+    await f.collect();
+    expect(f.counts()).toEqual({stops:0,removals:0});
+  } finally { await f.close(); }
+});
+
 test("tracker errors never blacklist or remove optimistic candidates", async () => {
   const f = await fixture();
   try {
