@@ -887,6 +887,28 @@ test("a restart during replacement search never re-enters the rejected download"
   } finally { await s.close(); }
 });
 
+test("a missing torrent is replaced without claiming a stall or trying to pause it", async () => {
+  const s = await setup();
+  try {
+    const first = s.fixture.addOffer("missing",1920);
+    s.fixture.addOffer("working",1280);
+    const acquisition = s.enqueue();
+    const {client} = s.fixture.services;
+    const inspect = client.inspect.bind(client);
+    client.inspect = async ref => {
+      if (ref.nativeId === first.infoHash) throw new TorrentNotFoundError();
+      return inspect(ref);
+    };
+    const job = acquisition.job_id!;
+    await acquireMovie(s.context,s.repo.getJob(job)!,s.fixture.services);
+    expect(s.repo.candidateHistory(job,"movie:"+acquisition.id).entries).toMatchObject([
+      {reason:"missing-transfer",key:first.key,hash:first.infoHash},
+    ]);
+    expect(s.fixture.stats).toMatchObject({snatches:2,quiesces:0,removals:0});
+    expect(s.repo.movies.target(s.request.targetId)!.active_version_id).not.toBeNull();
+  } finally { await s.close(); }
+});
+
 test("stalled movie downloads are retained and replaced, with visible recovery events", async () => {
   const s = await setup();
   try {

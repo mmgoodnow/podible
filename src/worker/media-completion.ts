@@ -124,11 +124,13 @@ type CompletionContext = Pick<WorkerContext, "transferWait" | "downloadNetworkAv
 
 // An attachment may be shared even when the original add was exclusive.
 // pauseIfUnneeded checks for new consumers under the registration lock.
-export async function finishAttachedDownload(
+export function finishAttachedDownload<S>(
   ctx: CompletionContext,
   prefix: string,
   input: {
     client: TorrentClient;
+    key:string;
+    completed():S|Promise<S>;
     claim: DownloadClaim & { records: { observeDownload(id: number, seen: TorrentSnapshot): void } };
     contentRoot: string;
     sourceRoot: string;
@@ -149,11 +151,12 @@ export async function finishAttachedDownload(
     assertWorkerActive(ctx);
     claim.assertActive();
   };
-  const next = await watchDownloads({
+  return watchDownloads({
+    completed:async () => [await input.completed()],
     ...input.observation, assertActive, online:ctx.downloadNetworkAvailable, stallMs:input.stallMs,
     wait:ctx.transferWait.location(prefix,ref,location),
     parts:[{
-      client, ref, location, assertActive, passive:shared, guardedResume:input.guardedResume,
+      key:input.key,client, ref, location, assertActive, passive:shared, guardedResume:input.guardedResume,
       record(seen:TorrentSnapshot) {
         assertActive();
         claim.records.observeDownload(claim.downloadId,seen);
@@ -171,5 +174,4 @@ export async function finishAttachedDownload(
       return plan.sealed;
     } : undefined,
   });
-  return next.kind === "complete";
 }

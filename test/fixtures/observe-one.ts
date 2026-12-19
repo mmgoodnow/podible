@@ -18,10 +18,11 @@ export async function observeOne(ctx: Partial<Pick<WorkerContext,
   const next = await watchDownloads({
     initialProgress:watch.initialProgress,assertActive,stallMs,readyForInspection,online:ctx.downloadNetworkAvailable,
     wait:ctx.transferWait.location(name,ref,location),
-    parts:[{ref,location,assertActive,passive:!resume,client:{
+    completed:rows => rows,
+    parts:[{key:ref.nativeId,ref,location,assertActive,passive:!resume,client:{
       id:ref.clientId,inspect:observe,resumeWhenStable,
       resume:resume ?? (async () => {throw Error("Unexpected resume");}),
     }}],
   });
-  return {complete:next.kind === "complete"};
+  return {complete:"ready" in next};
 }

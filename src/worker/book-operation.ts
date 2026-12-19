@@ -206,28 +206,23 @@ async function downloadParts(ctx:WorkerContext,job:JobRow,pin:Attachment,wanted:
   const active = () => parts.forEach(part=>part.assertWanted());
   const members = parts.map(({release:source},i) => {
     const {binding,ref} = bookTransfer(repo,source);
-    return {part:pin.parts[i]!.part,output:parts[i]!,source,
+    return {part:pin.parts[i]!.part,output:parts[i]!,source,key:String(source.id),
       ...bookMember(repo,binding,active,row => repo.transfers.observe(binding.registrationId,row),ctx.bookTorrentClient),
       transfer:{...ref,id:binding.transferId}};
   });
-  type Batch = {ready:typeof parts;park:()=>never};
-  const next = await watchDownloads<typeof members[number],RejectedRelease|Batch>({
+  return watchDownloads({
     parts:members,wait:subscribe(members.map(m=>m.transfer)),assertActive:active,
     blocked() {
       const part = members.find(m=>repo.releaseHealth.isOfferBlocked({key:"",infoHash:m.source.info_hash}));
       if (part) return new RejectedRelease("blocked",String(part.source.id),part.source.info_hash);
     },
-    partial(complete,park) {
-      const ready = complete.filter(m=>!repo.assets.findAssetByProducer(job.id,m.part)).map(m=>m.output);
-      if (ready.length) return {ready,park};
+    partial:complete => complete.filter(m=>!repo.assets.findAssetByProducer(job.id,m.part)).map(m=>m.output),
+    completed() {
+      repo.transaction(() => { active(); inspect(); });
+      return outputs;
     },
     online:ctx.downloadNetworkAvailable,canReplace,
   });
-  if (next instanceof RejectedRelease || "ready" in next) return next;
-  if (next.kind !== "complete")
-    return new RejectedRelease(next.kind,String(next.part.source.id),next.part.source.info_hash);
-  repo.transaction(() => { active(); inspect(); });
-  return {ready:outputs};
 }
 
 export const bookImport: AcquisitionAdapter = {

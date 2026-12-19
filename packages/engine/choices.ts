@@ -288,7 +288,7 @@ export class CandidateHistory {
   get recovering() { return this.entries.some(row => this.downloadFailed(row.key)); }
   downloadFailed(key:string) {
     const reason = this.keys.get(key)?.offer.reason;
-    return reason === "stalled" || reason === "invalid-files";
+    return reason === "stalled" || reason === "missing-transfer" || reason === "invalid-files";
   }
 
   splitAfterStall<T>(scope: "fixed" | "splittable" | "already-split", items: readonly T[], missing: ReadonlySet<T>) {

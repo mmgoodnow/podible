@@ -3,6 +3,7 @@ import { withRegistrationLock } from "./torrent-use";
 import { resumeDownload } from "./transfer-controls";
 import { inspectCanonicalDownload, readCanonicalDownload, sealCanonicalDownload } from "./canonical-download";
 import { assertDownloadIdentity, downloadComplete } from "./download-lifecycle";
+import { RejectedRelease } from "@podible/engine/acquisition";
 import { observeTransfers } from "@podible/engine/observation";
 
 type Member = {
@@ -56,23 +57,36 @@ export function downloadObservation(members:readonly Member[]) {
   };
 }
 
-type Watch<P extends Member,F> = Omit<Parameters<typeof observeTransfers<P,TorrentSnapshot,F>>[0],
-  "read"|"record"|"resume"|"resumeWhenStable"|"validate"|"seal"|"pause"> & {
+type Batch<S> = {ready:readonly S[]; park?:()=>never};
+type Watch<P extends Member,S> = Omit<Parameters<typeof observeTransfers<P,TorrentSnapshot,RejectedRelease>>[0],
+  "read"|"record"|"resume"|"resumeWhenStable"|"validate"|"seal"|"pause"|"partial"> & {
   validate?(part:P,row:TorrentSnapshot):void;
+  partial?(complete:readonly P[]):readonly S[];
+  completed(rows:TorrentSnapshot[]):readonly S[]|Promise<readonly S[]>;
 };
 
-export function watchDownloads<P extends Member,F=never>(input:Watch<P,F>) {
+export async function watchDownloads<P extends Member & {key:string},S>(input:Watch<P,S>):Promise<Batch<S>|RejectedRelease> {
   const watch = downloadObservation(input.parts);
-  return observeTransfers<P,TorrentSnapshot,F>({
+  const next = await observeTransfers<P,TorrentSnapshot,RejectedRelease|Batch<S>>({
     ...input,...watch,
     resume:input.parts.every(m => m.passive) ? undefined : watch.resume,
     validate(part,row) {
       assertDownloadIdentity(row,part.ref,part.location);
       input.validate?.(part,row);
     },
+    partial(parts,park) {
+      const ready = input.partial?.(parts);
+      if (ready?.length) return {ready,park};
+    },
     seal:(part,row) => part.passive ? undefined : part.seal?.(row),
     pause:(part,row) => part.passive || row.seedOnly ? undefined : part.pause?.(row),
   });
+  if (next instanceof RejectedRelease || "ready" in next) return next;
+  if (next.kind !== "complete")
+    return new RejectedRelease(next.kind,next.part.key,next.part.ref.nativeId);
+  const ready = await input.completed(next.rows);
+  input.assertActive();
+  return {ready};
 }
 
 // The same info hash can be removed and re-added while a worker is waiting.

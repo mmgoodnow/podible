@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { CandidateHistory } from "@podible/engine/choices";
+import { CandidateHistory, searchSources } from "@podible/engine/choices";
+import { RejectedRelease } from "@podible/engine/acquisition";
 import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { probeReplacement, rankOffers, sourceMember, sourcePolicy } from "../../src/worker/selection";
@@ -7,6 +8,17 @@ import { probeReplacement, rankOffers, sourceMember, sourcePolicy } from "../../
 const stalled = {key:"original",infoHash:"abc",url:"https://fixture.test/current"};
 const backup = {key:"backup",infoHash:"def",url:"https://fixture.test/next"};
 const alias = {...backup,key:"alias",infoHash:"ABC"};
+
+test("a missing registration widens only the affected, substitutable feed search", () => {
+  const offer = new RejectedRelease("missing-transfer",stalled.key,stalled.infoHash);
+  const history = new CandidateHistory([{offer,action:"next"}]);
+  const eligible = (row:typeof stalled) => !history.excludes(row.key,row.infoHash);
+  expect(history.recovering).toBe(true);
+  expect(searchSources({kind:"feed",offers:[stalled]},history,eligible)).toEqual([{kind:"search"}]);
+  expect(searchSources({kind:"feed",offers:[backup]},history,eligible)).toEqual([{kind:"feed",offers:[backup]}]);
+  expect(searchSources({kind:"feed-only",offers:[stalled]},history,eligible)).toEqual([{kind:"feed-only",offers:[]}]);
+  expect(searchSources({kind:"fixed",offer:stalled},history,eligible)).toEqual([{kind:"fixed",offers:[stalled]}]);
+});
 
 test("only a complete unfiltered first search may use fresh acquisition decisions", async () => {
   using db = openDatabase(":memory:");

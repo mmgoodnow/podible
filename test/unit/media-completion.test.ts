@@ -51,8 +51,9 @@ test("losing the lease while sealing prevents the inspection handoff", async () 
       subscribe() { events.push("subscribed"); return [undefined]; },
       park() { throw new Error("Completed download should not park"); },
     },
+    completed:rows => rows,
     parts:[{
-      ref:base.ref,location:base.location,assertActive,
+      key:base.ref.nativeId,ref:base.ref,location:base.location,assertActive,
       client:{
         id:base.ref.clientId,
         async inspect():Promise<TorrentSnapshot> {

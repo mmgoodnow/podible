@@ -178,24 +178,23 @@ function videoTransfer<R, A, S>(run: MovieRun | TvRun, input: {
     return registered;
   }
 
-  async function download(attachment: A): Promise<{ready:S[]} | Refusal> {
+  async function download(attachment: A): Promise<{ready:readonly S[]} | Refusal> {
     const watch = await input.watch(attachment);
     if (watch === "done" || watch instanceof RejectedRelease) return watch;
     if ("ready" in watch) return {ready:[watch.ready]};
     const { source, plan: { attempt, prefix }, recover, finishPackWait, completed, ...options } = watch;
-    const { control: claim, ref, offer, shared, sourceRoot, metadata } = source;
+    const { control: claim, offer, shared, sourceRoot, metadata } = source;
     if (recover && !shared) await recoverMissingTorrentSource({ ctx, client, claim, sourceRoot, metadata, prefix });
     emit(`${attempt}:downloading`, "downloading", `Downloading ${offer.title}`);
-    const complete = await finishAttachedDownload(ctx, finishPackWait ? `${prefix}:shared-pack` : prefix, {
-      ...options, client, claim, contentRoot, sourceRoot, shared,
+    const outcome = await finishAttachedDownload<S>(ctx, finishPackWait ? `${prefix}:shared-pack` : prefix, {
+      ...options, key:offer.key, completed, client, claim, contentRoot, sourceRoot, shared,
     });
     finishPackWait?.();
-    if (!complete) {
-      if (finishPackWait) return new RejectedRelease("coverage", offer.key, ref.nativeId);
-      emit(`${attempt}:stalled`, "replacing", "Download stalled; retained its data and looking for a different release");
-      return new RejectedRelease("stalled", offer.key, ref.nativeId);
-    }
-    return {ready:[await completed()]};
+    if (outcome instanceof RejectedRelease && !finishPackWait)
+      emit(`${attempt}:${outcome.reason}`, "replacing", outcome.reason === "missing-transfer"
+        ? "Torrent no longer in the client; looking for a different release"
+        : "Download stalled; retained its data and looking for a different release");
+    return outcome;
   }
   return { layout, attach, download };
 }

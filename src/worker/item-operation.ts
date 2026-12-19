@@ -361,10 +361,10 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
         if (seedOnly) return seed(choice,true);
         const wait = waits.group(transfers,registration());
         const {client} = services;
-        const next = await watchDownloads({
+        return watchDownloads({
           wait,
           parts:parts.map(part => ({
-            ...part,
+            ...part,key:part.release.id,
             client, ref:part.transfer, location:downloadLocation(part.transfer),
             assertActive() {
               assertActive();
@@ -396,11 +396,8 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
               retain:choices => { attempts.splice(plan.position+1,attempts.length,...choices); },
             });
           },
+          completed:rows => [{choice,rows}],
         });
-        if (next instanceof RejectedRelease) return next;
-        if (next.kind !== "complete")
-          return new RejectedRelease(next.kind,next.part.release.id,next.part.transfer.nativeId);
-        return {ready:[{choice,rows:next.rows}]};
       },
       async inspect({choice,rows}: {choice: ReleaseChoice; rows: TorrentSnapshot[]}) {
         const members: FileRecord[][] = [];
