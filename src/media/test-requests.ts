@@ -4,7 +4,7 @@ import { bookRegistrationSql, sharedVideoTransfers } from "../db/lifecycle/trans
 import { videoHistory } from "../db/lifecycle/video-attempts";
 import { versionHistory } from "../db/lifecycle/video-versions";
 import type { Database } from "bun:sqlite";
-import { pendingPublications, advanceTv, clearEpisodes, selectMovie } from "../db/lifecycle/publications";
+import { pendingPublications, advanceTv, clearEpisodes, clearMovie } from "../db/lifecycle/publications";
 import { assertPublicationLinks, publicationSql } from "../db/lifecycle/publication-reads";
 import { exclusiveRequestInventory, retainedHistory } from "@podible/lifecycle/retirement";
 import { executionJoin, liveExecution } from "../db/execution-link";
@@ -169,7 +169,7 @@ export class TestRequests {
         repo.retention.evict(resource, { expectedRevision: intent.revision, reason: "Test request completed its seed minimum" });
         if (type === "movie") {
           repo.movies.withdrawRequest(requestId);
-          selectMovie(this.db, itemId, null, repo.movies.target(itemId)!.revision);
+          clearMovie(this.db, itemId, repo.movies.target(itemId)!.revision);
         } else {
           repo.tv.withdrawRequest(requestId);
           clearEpisodes(this.db, itemId);

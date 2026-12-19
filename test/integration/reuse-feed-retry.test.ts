@@ -1,3 +1,4 @@
+import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { RecentWorkMatches } from "../../src/media/feed-identity";
 import { matchRetainedItem } from "../../src/media/reuse-matching";
 import { Database } from "bun:sqlite";
@@ -31,7 +32,7 @@ async function fixture(beforeMatch: () => void = () => {}, media: "movie" | "tv"
     const request = repo.movies.request(user.id, fixtureMovie, repo.getSettings().movies.qualityPolicy);
     const acquisition = repo.movies.startAcquisition(request.targetId, "initial", () => repo.createJob({ type: "movie_acquire" }).id).acquisition;
     const version = repo.movies.recordVersion(acquisition.id, fixtureFacts(), [file]);
-    repo.movies.selectVersion(request.targetId, version, repo.movies.target(request.targetId)!.revision);
+    publishFixtureMovie(repo.movies, request.targetId, version, repo.movies.target(request.targetId)!.revision);
     repo.movies.finishAcquisition(acquisition.id);
   } else if (media === "tv") {
     const request = repo.tv.request(user.id, { key: "tvdb:123", tvdbId: 123, tmdbId: null, title: "Fixture TV", year: 2020,

@@ -1,3 +1,4 @@
+import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { expect, test } from "bun:test";
 import { seedJob } from "../fixtures/jobs";
 import { openDatabase } from "../../src/db";
@@ -27,7 +28,7 @@ async function fixture() {
   const facts = { identityVerified: true, source: "web" as const, cut: null, proper: false, width: 1280, height: 720,
     videoCodec: "h264", dynamicRange: "sdr" as const, audioLanguages: ["en"] };
   const versionId = repo.movies.recordVersion(acquisition.id, facts, [{ id: fileId, relativePath, sizeBytes: 5000, probe: {} }]);
-  repo.movies.selectVersion(request.targetId, versionId, 0); repo.movies.finishAcquisition(acquisition.id);
+  publishFixtureMovie(repo.movies, request.targetId, versionId, 0); repo.movies.finishAcquisition(acquisition.id);
   const old = new Date(Date.now() - 90 * 86_400_000).toISOString();
   db.query("UPDATE lifecycle_requests SET created_at=?").run(old); db.query("UPDATE retention_events SET created_at=?").run(old);
   const stat = await fs.stat(canonical, { bigint: true });
@@ -100,7 +101,7 @@ test("supersession retains only verified absence tombstones and never overwrites
   const acquisition = f.repo.movies.startAcquisition(f.request.targetId, "recovery", () => f.repo.createJob({ type: "metadata_hydration" }).id).acquisition;
   const id = randomUUID();
   const newer = f.repo.movies.recordVersion(acquisition.id, f.facts, [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 5000, probe: {} }]);
-  f.repo.movies.selectVersion(f.request.targetId, newer, 2); f.repo.movies.finishAcquisition(acquisition.id);
+  publishFixtureMovie(f.repo.movies, f.request.targetId, newer, 2); f.repo.movies.finishAcquisition(acquisition.id);
   await fs.unlink(f.canonical);
   f.supersede({ present: [], absent: [f.fileId] });
   expect(f.repo.movies.target(f.request.targetId)!.active_version_id).toBe(newer);

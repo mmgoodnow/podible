@@ -73,8 +73,8 @@ export function bookPolicy(ctx:WorkerContext,id:string,adapters:RetentionAdapter
     retireView:fence=>withPublicationLock(viewRoot,async()=>retireLinks(plan,contentRoot,viewRoot,fence)),
     resource,
     restore(present) {
-      const restored = present.length===plan.files.length && !journal.selection(plan.item);
-      if (restored) journal.select(plan.item,plan.version,plan.publisher);
+      const paths = plan.files.filter(f => present.includes(f.id)).map(f => path.join(contentRoot,f.relativePath));
+      const restored = paths.length===plan.files.length && journal.restore(plan.item,plan.version,plan.publisher,paths);
       repo.retention.observe(resource,{expectedRevision:intent()!.revision,
         actualPresence:restored?"present":"unknown",reason:"New book request during cleanup"});
       return {restored};
@@ -140,7 +140,7 @@ export function books(ctx:WorkerContext,job:number,adapters:RetentionAdapters):P
               if (active?.version!==version || active.publisher!==publisher || mount(ctx).contentId!==contentId)
                 throw new Error("Book selection changed");
               current(ctx,plan,contentRoot);
-              journal.select(item,null);
+              journal.withdraw(item,version);
             });
           },
         });

@@ -1,3 +1,4 @@
+import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -48,7 +49,7 @@ async function fixture() {
     const acquisition = repo.movies.startAcquisition(request.targetId, "initial", () => repo.createJob({ type: "movie_acquire" }).id).acquisition;
     const id = randomUUID();
     const version = repo.movies.recordVersion(acquisition.id, fixtureFacts(), [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 8, probe: {} }]);
-    repo.movies.selectVersion(request.targetId, version, repo.movies.target(request.targetId)!.revision); repo.movies.finishAcquisition(acquisition.id);
+    publishFixtureMovie(repo.movies, request.targetId, version, repo.movies.target(request.targetId)!.revision); repo.movies.finishAcquisition(acquisition.id);
   };
   const tv = (key: number) => {
     const request = repo.tv.request(user.id, { key: `tvdb:${key}`, tvdbId: key, tmdbId: null, title: "Same Series", year: 2020,

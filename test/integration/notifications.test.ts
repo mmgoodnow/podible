@@ -2,7 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import path from "node:path";
 import { hashSessionToken } from "../../src/auth";
 import { openDatabase } from "../../src/db";
-import { selectMovie } from "../../src/db/lifecycle/publications";
+import { clearMovie } from "../../src/db/lifecycle/publications";
 import { createPodibleFetchHandler } from "../../src/http";
 import { publishMovieVersion } from "../../src/movies/publication";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
@@ -113,7 +113,7 @@ test("movie publication atomically queues email and Pushover once, including a w
 
     // An explicit new watch after losing availability is not a replay of the first delivery.
     const { revision } = repo.movies.target(request.targetId)!;
-    expect(repo.transaction(() => selectMovie(db, request.targetId, null, revision)).changes).toBe(1);
+    expect(repo.transaction(() => clearMovie(db, request.targetId, revision)).changes).toBe(1);
     expect(repo.notifications.setWatch(watcher.id, title, true)).toBe("watching");
     await publishMovieVersion(input);
     const { emails } = await drainDeliveries(repo, 3);

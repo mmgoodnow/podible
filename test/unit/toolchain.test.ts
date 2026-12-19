@@ -40,7 +40,10 @@ test("runtime, CI and package manager use the same Bun release with native check
   expect(testIndex).toBeGreaterThan(buildIndex);
   const needs = workflow.jobs.docker?.needs;
   expect(Array.isArray(needs) ? needs : [needs]).toEqual(["verify"]);
-  expect(pkg.scripts.typecheck).toBe("bun check && bun check -p web");
+  const checks = pkg.scripts.typecheck.split(" && ");
+  expect(checks).toContain("bun check");
+  for (const project of ["web", "packages/books", "packages/video", "packages/movies", "packages/tv"])
+    expect(checks).toContain(`bun check -p ${project}`);
 });
 
 test("test runners select the Ubuntu sources before installing any fixture dependencies", async () => {

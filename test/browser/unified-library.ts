@@ -1,3 +1,4 @@
+import { publishFixtureMovie } from "../fixtures/movie-publication";
 import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
@@ -23,7 +24,7 @@ async function checkPosterShelves(browser: Awaited<ReturnType<typeof chromium.la
     const acquisition = repo.movies.startAcquisition(requested.targetId, "initial", () => repo.createJob({ type: "metadata_hydration" }).id).acquisition;
     const id = randomUUID();
     const version = repo.movies.recordVersion(acquisition.id, fixtureFacts(), [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 10, probe: {} }]);
-    repo.movies.selectVersion(requested.targetId, version, 0);
+    publishFixtureMovie(repo.movies, requested.targetId, version, 0);
     repo.movies.finishAcquisition(acquisition.id);
     const key = `published:${requested.targetId}:${version}`;
     repo.movies.event(requested.targetId, null, key, "available", "Verified in Plex and ready to watch");

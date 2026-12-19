@@ -11,7 +11,6 @@ import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import type { TvCatalogEntry, TvRequestResult } from "../../src/tv/types";
-import { selectEpisode } from "../../src/db/lifecycle/publications";
 import { testWorker } from "../fixtures/native-worker";
 import { fixtureMovie } from "../fixtures/movie-services";
 
@@ -34,7 +33,7 @@ async function runUntil(runtime: Awaited<ReturnType<typeof startRuntime>>, condi
 }
 
 function episodeFixture(s: Awaited<ReturnType<typeof setup>>, request: TvRequestResult) {
-  const { targetId, entryId, requestId, episodeIds } = request;
+  const { targetId, requestId, episodeIds } = request;
   const { acquisition } = s.repo.tv.startAcquisition(targetId, "initial",
     () => s.repo.createJob({ type: "tv_acquire" }).id, requestId, episodeIds);
   const claim = s.repo.operations.claim("tv_acquire", { leaseMs: 30_000, concurrency: 1 })!;
@@ -44,7 +43,12 @@ function episodeFixture(s: Awaited<ReturnType<typeof setup>>, request: TvRequest
   const version = s.repo.tv.recordVersion(acquisition.id, { identityVerified: true }, files);
   s.repo.tv.finishAcquisition(acquisition.id);
   s.repo.operations.advance(claim, () => ({ to: "done" }));
-  return (episode: number) => s.repo.transaction(() => selectEpisode(s.db, targetId, entryId, episode, version));
+  return (episode: number) => s.repo.transaction(() => {
+    const revision = s.repo.tv.target(targetId)!.revision;
+    s.repo.tv.stagePublication(targetId,version,revision,[episode]);
+    s.repo.tv.promotePublication(targetId,version,revision);
+    s.repo.tv.clearPublication(targetId,version);
+  });
 }
 
 async function setup() {
@@ -340,9 +344,9 @@ test("triage distinguishes exact published episodes and historical loss without 
     const sharedTarget = s.repo.tv.requestEpisodes(s.two, show.id, {}, [active!]);
     expect(sharedTarget.targetId).toBe(own.targetId);
     const publish = episodeFixture(s, own);
+    publish(active!);
     s.db.query(`INSERT INTO media_content_losses(file_id,namespace,target_id,operation_id,observed_at)
       VALUES(?,'tv-target',?,'private-operation',?)`).run("file-" + lost, own.targetId, "2026-01-01T00:00:00.000Z");
-    publish(active!);
 
     const create = async (episodeId: number, token = "one") => screenIssueSchema.parse((await s.rpc("create",
       report({ media: "tv", entryId: show.id, episodeId }), token)).result);

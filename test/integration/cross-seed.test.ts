@@ -1,3 +1,4 @@
+import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { MetainfoHold } from "../../src/media/metainfo-client";
 import { test, expect, spyOn } from "bun:test";
 import { promises as fs } from "node:fs";
@@ -719,7 +720,7 @@ test("parallel targets with the same torrent hash cannot overwrite the winning a
     const canonical = path.join(f.root, "objects", relativePath);
     await fs.mkdir(path.dirname(canonical), { recursive: true }); await fs.writeFile(canonical, "abcdefgh", { mode: 0o444 });
     const version = f.repo.movies.recordVersion(acquisition.id, fixtureFacts(), [{ id: fileId, relativePath, sizeBytes: 8, probe: {} }]);
-    f.repo.movies.selectVersion(request.targetId, version, f.repo.movies.target(request.targetId)!.revision);
+    publishFixtureMovie(f.repo.movies, request.targetId, version, f.repo.movies.target(request.targetId)!.revision);
     f.repo.movies.finishAcquisition(acquisition.id);
     const secondCommand = crossSeedCommandSchema.parse({ ...f.command, operationId: randomUUID(), scope: { media: "movie", targetId: request.targetId } });
     const first = queueCrossSeed(f.repo, f.command), second = queueCrossSeed(f.repo, secondCommand);

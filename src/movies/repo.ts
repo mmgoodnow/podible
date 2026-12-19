@@ -2,7 +2,7 @@ import { assertPublicationLinks, checkSharedLinks, publicationSql } from "../db/
 import { videoMembers, videoFiles, verifyRecordedVersion } from "../db/lifecycle/video-members";
 import { claimColumns, requestReads } from "../db/lifecycle/request-reads";
 import { requests } from "../db/lifecycle/demand";
-import { publicationScope, selectMovie, stagePublication, clearPublication } from "../db/lifecycle/publications";
+import { publicationScope, promoteVideo, stagePublication, clearPublication } from "../db/lifecycle/publications";
 import { attributedVideoVersions, recordMovieVersion, versionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
 import { allocateVideo, recordVideoDecision, startVideoAttempts, videoAttempts, type ResumeVideo } from "../db/lifecycle/video-attempts";
 import type { VideoAttempt } from "../media/video-attempt";
@@ -343,9 +343,7 @@ export class MovieRepo extends VideoRepo<"movie", MovieStage> {
         throw new Error("Version belongs to another movie");
       if (target.active_version_id === versionId) return;
       canReplaceConfirmedNuke(this.db, targetId, versionId);
-      const changed = selectMovie(this.db, targetId, versionId, expectedRevision, options?.plexVerified);
-      if (changed.changes !== 1)
-        throw new Error("Movie target changed during publication");
+      promoteVideo(this.db,"movie",targetId,versionId,expectedRevision);
       if (options?.plexVerified && target.active_version_id === null)
         new NotificationsRepo(this.db, this.beforeWrite).moviePublished(targetId, expectedRevision + 1);
     });

@@ -1,3 +1,4 @@
+import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { setJob, seedJob } from "../fixtures/jobs";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
@@ -200,7 +201,7 @@ for (const kind of ["movie", "tv"] as const) {
             id,relativePath:`files/${id.slice(0,2)}/${id}.mkv`,sizeBytes:11,probe:{},
           }));
           const version = repo.movies.recordVersion(a.id,fixtureFacts(),files);
-          repo.movies.selectVersion(targetId,version,repo.movies.target(targetId)!.revision);
+          publishFixtureMovie(repo.movies, targetId, version, repo.movies.target(targetId)!.revision);
           if (scenario !== "missing origin") repo.releaseHealth.bindMovieVersionSource(version,torrent);
           if (scenario === "missing release")
             f.db.run("DELETE FROM lifecycle_version_releases WHERE version_id=?",["movie:" + version]);

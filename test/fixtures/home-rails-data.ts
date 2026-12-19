@@ -1,3 +1,4 @@
+import { publishFixtureMovie } from "./movie-publication";
 import { randomUUID } from "node:crypto";
 import type { Database } from "bun:sqlite";
 import type { BooksRepo } from "../../src/repo";
@@ -9,7 +10,7 @@ export function publishRailMovie(repo: BooksRepo, db: Database, userId: number, 
   const acquisition = repo.movies.startAcquisition(request.targetId, "initial", () => repo.createJob({ type: "metadata_hydration" }).id).acquisition;
   const fileId = randomUUID();
   const version = repo.movies.recordVersion(acquisition.id, fixtureFacts(), [{ id: fileId, relativePath: `files/${fileId.slice(0, 2)}/${fileId}.mkv`, sizeBytes: 10, probe: {} }]);
-  repo.movies.selectVersion(request.targetId, version, 0); repo.movies.finishAcquisition(acquisition.id);
+  publishFixtureMovie(repo.movies, request.targetId, version, 0); repo.movies.finishAcquisition(acquisition.id);
   const key = `published:${request.targetId}:${version}`;
   repo.movies.event(request.targetId, null, key, "available", "Verified in Plex and ready to watch");
   db.query("UPDATE movie_events SET created_at=? WHERE event_key=?").run(date, key);

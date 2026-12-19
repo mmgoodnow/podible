@@ -1,3 +1,4 @@
+import { publishFixtureMovie } from "./movie-publication";
 import { maintenanceReceipts } from "../../src/worker/maintenance-operation";
 import { LostLease } from "../../src/runtime/lease";
 import { jobPolicy } from "../../src/job-types";
@@ -68,7 +69,7 @@ export async function fixture() {
     const { fileId, relativePath, canonical } = files[0]!;
     const versionId = repo.movies.recordVersion(acquisition.id, facts,
       files.map((file) => ({ id: file.fileId, relativePath: file.relativePath, sizeBytes: 5000, probe: {} })));
-    repo.movies.selectVersion(requested.targetId, versionId, 0); repo.movies.finishAcquisition(acquisition.id);
+    publishFixtureMovie(repo.movies, requested.targetId, versionId, 0); repo.movies.finishAcquisition(acquisition.id);
     setJob(repo, acquisition.job_id!, { status: "succeeded" });
     const key = { namespace: "movie-target", id: String(requested.targetId) };
     const old = new Date(Date.now() - 90 * 86_400_000).toISOString();

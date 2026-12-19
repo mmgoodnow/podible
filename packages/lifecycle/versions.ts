@@ -247,6 +247,29 @@ export class VersionStore {
     this.publishItem(item,version,publisher);
   }
 
+  // Reopening after interrupted cleanup is not a new publication. The old
+  // selection may return only into a vacant item with all its files intact.
+  restore(rows:readonly {item:string;version:string;publisher?:string|null}[], present:readonly string[],
+    fence?:{scope:string;revision:number}) {
+    const available = new Set(present);
+    const selected = new Set<string>();
+    if (new Set(rows.map(row => row.item)).size !== rows.length) throw new Error("Ambiguous restoration");
+    if (fence && this.db.query("SELECT 1 FROM lifecycle_publication_intents WHERE scope=?").get(fence.scope))
+      return selected;
+    const files = this.db.query<{file_id:string},[string,string]>(
+      "SELECT file_id FROM lifecycle_version_files WHERE item_id=? AND version_id=?");
+    const occupied = this.db.query("SELECT 1 FROM lifecycle_publications WHERE item_id=?");
+    for (const {item,version} of rows) {
+      if (occupied.get(item)) return new Set<string>();
+      const members = files.all(item,version);
+      if (members.length && members.every(row => available.has(row.file_id))) selected.add(item);
+    }
+    if (selected.size && fence && !this.advance(fence.scope,fence.revision).changes) return new Set<string>();
+    for (const {item,version,publisher} of rows)
+      if (selected.has(item)) this.publish(item,version,publisher);
+    return selected;
+  }
+
   private publishItem(item: string, version: string, publisher: string | null) {
     this.requireFiles(item,version);
     this.db.run(`INSERT INTO lifecycle_publications(item_id,version_id,status,publisher_id) VALUES(?,?,'active',?)

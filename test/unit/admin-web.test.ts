@@ -1,3 +1,4 @@
+import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { setJob, seedJob } from "../fixtures/jobs";
 import { movieRequestView } from "../../src/movies/service";
 import { describe, expect, test } from "bun:test";
@@ -368,7 +369,7 @@ describe("operational facts from the execution authority", () => {
     const version = f.repo.movies.recordVersion(available.acquisition.id, { identityVerified: true, cut: "theatrical", source: "web", width: 1920,
       height: 1080, videoCodec: "h264", dynamicRange: "sdr", audioLanguages: ["en"], proper: false },
     [{ id: randomUUID(), relativePath: "files/available.mkv", sizeBytes: 10, probe: {} }]);
-    f.repo.movies.selectVersion(available.targetId, version, 0);
+    publishFixtureMovie(f.repo.movies, available.targetId, version, 0);
     const withdrawn = movieAcquisition(f, 203, "failed");
     f.setLifecycle(withdrawn.acquisition.job_id!, { status: "failed", error: "old failure" });
     f.repo.movies.withdrawRequest(withdrawn.requestId);

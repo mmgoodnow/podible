@@ -1,6 +1,8 @@
+import { publishFixtureMovie } from "../fixtures/movie-publication";
 import type { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { VersionStore } from "@podible/lifecycle/store";
+import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { recoverPublications } from "../../src/media/publication";
 import { convertAndStart, offlineDatabase } from "../fixtures/offline-lifecycle";
 import { versionHistory } from "../../src/db/lifecycle/video-versions";
@@ -15,6 +17,7 @@ const facts = {
   identityVerified: true, cut: null, source: null, width: null, height: null, videoCodec: null,
   dynamicRange: null, audioLanguages: [], proper: null,
 };
+const movieFacts = { ...facts, source: "web" as const, width: 1280, height: 720, videoCodec: "h264" };
 const file = (id: string) => ({ id, relativePath: id + ".mkv", sizeBytes: 100, probe: {} });
 const pack = [
   { ...file("double"), episodeIds: [11, 12] },
@@ -38,7 +41,8 @@ function fixture() {
   db.exec(`
     INSERT INTO movies(id,tmdb_id,metadata_json,updated_at) VALUES(2,42,'{}','then');
     INSERT INTO movie_targets(id,movie_id,policy_key,policy_json,created_at)
-      VALUES(3,2,'hd','{}','then'),(4,2,'sd','{}','then');
+      VALUES(3,2,'hd','${JSON.stringify(defaultVideoQualityPolicy)}','then'),
+            (4,2,'sd','${JSON.stringify({ ...defaultVideoQualityPolicy, tiers: [{ source: "web", resolution: 720 }] })}','then');
     INSERT INTO movie_acquisitions(id,target_id,reason,created_at)
       VALUES(5,3,'initial','then'),(6,3,'upgrade','then');
     INSERT INTO tv_entries(id,catalog_key,metadata_json,updated_at) VALUES(7,'show','{}','then');
@@ -109,9 +113,9 @@ test("conversion preserves references, shared movie files and overlapping TV cov
 test("recording evidence is required for publication and reuse, not ownership by the destination policy", () => {
   using db = fixture();
   const { movies, tv } = start(db);
-  const movie = movies.recordVersion(5,facts,[file("film")]);
+  const movie = movies.recordVersion(5,movieFacts,[file("film")]);
   const show = tv.recordVersion(5,facts,pack);
-  movies.selectVersion(3,movie,0);
+  publishFixtureMovie(movies, 3, movie, 0);
   const inventory = new FileInventory(db);
   const reusable = () => [
     inventory.hasFiles({media:"movie",targetId:3}),
@@ -129,7 +133,7 @@ test("recording evidence is required for publication and reuse, not ownership by
     expect(movies.publishedVersionsForMovie(2)).toEqual([]);
     expect(reusable()).toEqual([false,false]);
     if (movieSource === "movie:6") {
-      expect(() => movies.recordVersion(6,facts,[file("film")])).toThrow("conflicting acquisition evidence");
+      expect(() => movies.recordVersion(6,movieFacts,[file("film")])).toThrow("conflicting acquisition evidence");
       expect(() => tv.recordVersion(6,facts,pack)).toThrow("conflicting acquisition evidence");
     }
     expect(() => movies.stagePublication(4,movie)).toThrow("Invalid movie publication identity");
@@ -138,7 +142,7 @@ test("recording evidence is required for publication and reuse, not ownership by
     expect(movies.target(4)?.revision).toBe(0);
     db.exec("ROLLBACK TO damage; RELEASE damage");
   }
-  movies.selectVersion(4,movie,0);
+  publishFixtureMovie(movies, 4, movie, 0);
   expect(inventory.hasFiles({media:"movie",targetId:4})).toBe(true);
 });
 
@@ -315,10 +319,11 @@ test.each(["catalog","inventory","episode"])("a missing %s row cannot turn a pac
 test("a mismatched item policy rolls back staging and direct selection before either becomes visible", () => {
   using db = fixture();
   const { movies, tv } = start(db);
-  const film = movies.recordVersion(5,facts,[file("original")]);
+  const film = movies.recordVersion(5,movieFacts,[file("original")]);
   const show = tv.recordVersion(5,facts,pack);
   db.run("UPDATE lifecycle_items SET policy_key='other' WHERE id IN ('movie:3','tv:8:12')");
-  expect(() => movies.selectVersion(3,film,0)).toThrow("Incomplete publication links");
+  expect(() => movies.stagePublication(3,film)).toThrow("Incomplete publication links");
+  expect(() => movies.selectVersion(3,film,0)).toThrow("Scope changed during publication");
   expect(() => tv.stagePublication(8,show)).toThrow("Incomplete publication links");
   expect(movies.target(3)?.revision).toBe(0);
   expect(db.query("SELECT * FROM lifecycle_publications").all()).toEqual([]);
@@ -328,15 +333,15 @@ test("a mismatched item policy rolls back staging and direct selection before ei
 test("a hidden active movie cannot be overwritten as an empty slot or block an independent policy", () => {
   using db = fixture();
   const { movies } = start(db);
-  const old = movies.recordVersion(5,facts,[file("original")]);
-  const next = movies.recordVersion(6,facts,[file("upgrade")]);
-  movies.selectVersion(3,old,0);
+  const old = movies.recordVersion(5,movieFacts,[file("original")]);
+  const next = movies.recordVersion(6,movieFacts,[file("upgrade")]);
+  publishFixtureMovie(movies, 3, old, 0);
   db.run("DELETE FROM movie_version_keys WHERE id=?",[old]);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
   expect(movies.target(3)?.active_version_id).toBeNull();
   expect(() => movies.selectVersion(3,next,1)).toThrow("Incomplete publication links");
   expect(movies.target(3)?.revision).toBe(1);
-  movies.selectVersion(4,next,0);
+  publishFixtureMovie(movies, 4, next, 0);
   expect(db.query("SELECT item_id,version_id FROM lifecycle_publications ORDER BY item_id").values())
     .toEqual([["movie:3","movie:" + old],["movie:4","movie:" + next]]);
 });

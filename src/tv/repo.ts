@@ -7,7 +7,7 @@ import { claimColumns, requestReads } from "../db/lifecycle/request-reads";
 import type { RequestClaim } from "@podible/engine/demand";
 import type { Database } from "bun:sqlite";
 import { requests } from "../db/lifecycle/demand";
-import { promoteEpisodes, publicationScope, stagePublication, clearPublication, stagedEpisodes } from "../db/lifecycle/publications";
+import { promoteVideo, publicationScope, stagePublication, clearPublication, stagedEpisodes } from "../db/lifecycle/publications";
 import { attributedVideoVersions, recordTvVersion, versionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
 import { recordTvRejectionRelease, recordTvVersionReleases } from "../db/lifecycle/releases";
 import { allocateVideo, latestTvJob, recordVideoDecision, sharedVideoHistory, startVideoAttempts, tvAttemptDemand, videoHistory, type ResumeVideo } from "../db/lifecycle/video-attempts";
@@ -945,7 +945,7 @@ export class TvRepo extends VideoRepo<"tv", TvStage> {
             throw new Error("TV promotion would partially invalidate an active multi-episode file");
         }
       }
-      promoteEpisodes(this.db,targetId,target.entry_id,version.episodeIds,versionId,expectedRevision);
+      promoteVideo(this.db,"tv",targetId,versionId,expectedRevision,version.episodeIds);
       if (options?.plexVerified) {
         const previouslyActive = new Set(active.map(ep => ep.episode_id));
         new NotificationsRepo(this.db, this.beforeWrite).tvPublished(targetId, expectedRevision + 1,

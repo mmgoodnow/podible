@@ -132,40 +132,36 @@ export function clearPublication(db: Database, family: Family, target: number, i
   new VersionStore(db).clear(scope,version);
 }
 
-export function selectMovie(db: Database, target: number, version: number | null, revision: number, verified = false) {
+export function clearMovie(db:Database, target:number, revision:number) {
   const scope = "movie:" + target;
   const store = new VersionStore(db);
-  if (verified || db.query("SELECT 1 FROM lifecycle_publication_intents WHERE scope=?").get(scope)) {
-    if (version === null) throw new Error("Another publication is pending");
-    store.promote("movie:" + version,[scope],[scope],{scope,revision});
-    checkSharedLinks(db,"movie",target);
-    return {changes:1};
-  }
+  if (db.query("SELECT 1 FROM lifecycle_publication_intents WHERE scope=?").get(scope))
+    throw new Error("Another publication is pending");
   const changed = store.advance(scope,revision);
-  if (changed.changes) {
-    const item = "movie:" + target;
-    const id = version === null ? null : "movie:" + version;
-    if (id !== null) coverMovie(db,id,item);
-    store.publish(item,id);
-    if (id !== null) checkSharedLinks(db,"movie",target);
-  }
+  if (changed.changes) store.unpublish(scope);
   return changed;
 }
 
-export function promoteEpisodes(db: Database, target: number, entry: number, episodes: readonly number[],
-  version: number, revision: number) {
-  const scope = "tv:" + target;
-  const items = episodes.map(episode => scope + ":" + episode);
-  new VersionStore(db).promote("tv:" + version,items,items,{scope,revision});
-  checkSharedLinks(db,"tv",target);
+export function promoteVideo(db:Database, family:Family, target:number, version:number, revision:number,
+  episodes?:readonly number[]) {
+  const scope = family + ":" + target;
+  const items = episodes?.map(id => scope + ":" + id) ?? [scope];
+  new VersionStore(db).promote(family + ":" + version,items,items,{scope,revision});
+  checkSharedLinks(db,family,target);
 }
 
-export function selectEpisode(db: Database, target: number, entry: number, episode: number, version: number, restore = false) {
-  const item = `tv:${target}:${episode}`;
-  if (restore && db.query("SELECT 1 FROM lifecycle_publications WHERE item_id=? AND status='active'").get(item))
-    throw new Error("TV season selection changed");
-  new VersionStore(db).publish(item,"tv:" + version);
-  checkSharedLinks(db,"tv",target);
+export function restoreVideo(db:Database, family:Family, target:number, revision:number,
+  rows:readonly {episodeId?:number;versionId:number}[], present:string[]) {
+  const scope = family + ":" + target;
+  const members = rows.map(({episodeId,versionId}) => ({
+    item:episodeId === undefined ? scope : scope + ":" + episodeId,version:family + ":" + versionId,
+  }));
+  const inventory = db.query<{inventory_id:string},[string]>(
+    "SELECT inventory_id FROM managed_content_file_keys WHERE id IN (SELECT value FROM json_each(?))"
+  ).all(JSON.stringify(present)).map(row => row.inventory_id);
+  const restored = new VersionStore(db).restore(members,inventory,{scope,revision});
+  if (restored.size) checkSharedLinks(db,family,target);
+  return rows.filter((_,i) => restored.has(members[i]!.item));
 }
 
 export function deselectEpisode(db: Database, target: number, episode: number, version: number) {

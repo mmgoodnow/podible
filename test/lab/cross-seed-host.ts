@@ -1,3 +1,4 @@
+import { publishFixtureMovie } from "../fixtures/movie-publication";
 /** Real local daemon with host-native CoW storage. All media and trackers are synthetic. */
 import { promises as fs } from "node:fs";
 import path from "node:path";
@@ -76,7 +77,7 @@ try {
   const fileId = randomUUID(), relativePath = `files/${fileId.slice(0, 2)}/${fileId}.mkv`, canonical = path.join(root, "objects", relativePath);
   await fs.mkdir(path.dirname(canonical), { recursive: true }); await fs.writeFile(canonical, original, { mode: 0o444 });
   const version = repo.movies.recordVersion(acquisition.id, fixtureFacts(), [{ id: fileId, relativePath, sizeBytes: original.length, probe: {} }]);
-  repo.movies.selectVersion(request.targetId, version, repo.movies.target(request.targetId)!.revision);
+  publishFixtureMovie(repo.movies, request.targetId, version, repo.movies.target(request.targetId)!.revision);
   repo.movies.finishAcquisition(acquisition.id);
   const viewRoot = path.join(root, "views");
   await reconcileLibraryView({ contentRoot: path.join(root, "objects"), viewRoot, entries: [{ relativePath: "Movie.mkv", contentPath: canonical, sizeBytes: original.length }] });

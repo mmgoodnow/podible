@@ -3,7 +3,7 @@ import { assertPublicationLinks, publicationSql } from "../db/lifecycle/publicat
 import { assertRetentionMembership } from "../db/retention-relations";
 import { assertRetentionIdle } from "@podible/engine/retention";
 import type { Database } from "bun:sqlite";
-import { advanceTv, deselectEpisode, selectEpisode } from "../db/lifecycle/publications";
+import { advanceTv, deselectEpisode, restoreVideo } from "../db/lifecycle/publications";
 import { tvSeedBindings } from "../db/lifecycle/origins";
 import { assertRemovalSet, RetentionRepo } from "./retention-repo";
 import { readTvRetentionInventory, tvRetentionDemandHash } from "./tv-retention-query";
@@ -157,22 +157,10 @@ export class TvRetentionRepo {
       if (plan.seasonOnly) this.db.query("DELETE FROM tv_episode_absences WHERE eviction_id=? AND target_id=?")
         .run(plan.id, plan.scope.targetId);
     }
-    const members = videoMembership(this.db);
-    assertPublicationLinks(this.db, "tv", plan.scope.targetId);
-    const target = this.db.query(`SELECT entry_id,revision FROM ${publicationSql().tv} WHERE id=?`).get(plan.scope.targetId) as { entry_id: number; revision: number } | null;
-    if (!target) throw new Error("Unknown TV target");
-    const restoredEpisodeIds: number[] = [];
-    if (target.revision === plan.retiredRevision && !this.selected(plan.scope.targetId, plan.episodes).length) {
-      const restorable = plan.selected.filter((selected) => {
-        const files = this.db.query(`SELECT file_id FROM ${members.tv} WHERE version_id=? AND episode_id=? LIMIT 21`)
-          .all(selected.versionId, selected.episodeId) as { file_id: string }[];
-        return files.length > 0 && files.length <= 20 && files.every((file) => presentFileIds.includes(file.file_id));
-      });
-      for (const selected of restorable)
-        selectEpisode(this.db, plan.scope.targetId, target.entry_id, selected.episodeId, selected.versionId, true);
-      if (restorable.length) advanceTv(this.db, plan.scope.targetId, plan.retiredRevision);
-      restoredEpisodeIds.push(...restorable.map((episode) => episode.episodeId));
-    }
-    return {restoredEpisodeIds};
+    const target = plan.scope.targetId;
+    assertPublicationLinks(this.db,"tv",target);
+    const restored = this.selected(target,plan.episodes).length ? [] :
+      restoreVideo(this.db,"tv",target,plan.retiredRevision,plan.selected,presentFileIds);
+    return {restoredEpisodeIds:restored.map(row => row.episodeId!)};
   }
 }

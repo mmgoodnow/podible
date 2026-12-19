@@ -1,3 +1,4 @@
+import { publishFixtureMovie } from "./movie-publication";
 import { test, expect } from "bun:test";
 import { promises as fs } from "node:fs";
 import path from "node:path";
@@ -29,7 +30,7 @@ export async function fixture(original = "abcdefgh", desired = "abcdefgh", sidec
   const canonical = path.join(root, "objects", relativePath);
   await fs.mkdir(path.dirname(canonical), { recursive: true }); await fs.writeFile(canonical, original, { mode: 0o444 });
   const version = repo.movies.recordVersion(acquisition.id, fixtureFacts(), [{ id: fileId, relativePath, sizeBytes: original.length, probe: {} }]);
-  repo.movies.selectVersion(request.targetId, version, repo.movies.target(request.targetId)!.revision);
+  publishFixtureMovie(repo.movies, request.targetId, version, repo.movies.target(request.targetId)!.revision);
   repo.movies.finishAcquisition(acquisition.id);
   if (cancelAcquisitionJob) repo.markJobCancelled(acquisition.job_id!);
   const files = [{ path: "Pack/renamed.mkv", bytes: Buffer.from(desired) }, ...(sidecar ? [{ path: "Pack/tracker.nfo", bytes: Buffer.from(sidecar) }] : [])];

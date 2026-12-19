@@ -123,6 +123,14 @@ Check the ledger against the diff and the independent review.
 | Direct cross-seed execution outside the worker | Both on-demand and discovered matches use the same durable seed-only job. | `62df3545` |
 | Separate movie, episode and book removal transactions and completion formats | Shared reservation, exact file outcome check and completion transaction. Restoring a selection is still specific to the inventory. | `f07a67f2` |
 | Different admission guards for downloads and seeds; separate waits for Plex and independently submitted items | One guard through lost replies; a shared publication wait owns checkpoints, wake-ups and expiry. The same commit removed 1,068 lines of unreachable chapter matching, not evidence of shared lifecycle behavior. | `64adaf6d` |
+| Separate decisions about skipping previously tried releases | The engine reads the saved position, stops for fixed selections and advances only after rejection | `daa4e761` |
+| Manual book requests adding a torrent directly from the API | Save the exact selection for the acquisition worker, including the order of parts | `01ae1b91` |
+| Family package running a media probe; synthetic-only descriptor storage | Host runs the probe. The fourth family uses the shared cache even after a lost add reply | `920d7033` |
+
+At `920d7033`, 82,572 app lines remained, 849 below baseline. All 22
+architecture checks and 51 behavior checks passed locally. These checks
+still allow separate planning and publication wiring behind the shared
+controller. The fourth family is not yet a registration-only change.
 
 At `64adaf6d`, 82,457 app lines remained, 964 fewer than baseline. The
 chapter matcher alone accounted for more than the entire reduction. The

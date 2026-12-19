@@ -91,8 +91,16 @@ export class BookRemovalInventory {
       JOIN lifecycle_files l ON l.id=f.file_id WHERE f.version_id=? ORDER BY f.sequence,f.file_id LIMIT 21`).all(version);
   }
 
-  select(item:string,version:string|null,publisher:string|null=null) {
-    if (!this.db.inTransaction) throw new Error("Cleanup selection requires a transaction");
-    new VersionStore(this.db).publish(item,version,publisher);
+  restore(item:string,version:string,publisher:string|null,paths:string[]) {
+    const present = this.db.query<{id:string},[string,string,string]>(`
+      SELECT l.id FROM lifecycle_version_files f JOIN lifecycle_files l ON l.id=f.file_id
+      WHERE f.item_id=? AND f.version_id=? AND l.path IN (SELECT value FROM json_each(?))
+    `).all(item,version,JSON.stringify(paths)).map(row=>row.id);
+    if (present.length!==paths.length) return false;
+    return new VersionStore(this.db).restore([{item,version,publisher}],present).has(item);
+  }
+
+  withdraw(item:string,version:string) {
+    if (!new VersionStore(this.db).unpublish(item,version).changes) throw new Error("Book selection changed");
   }
 }

@@ -1,3 +1,4 @@
+import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { seedJob } from "../fixtures/jobs";
 import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
@@ -18,7 +19,7 @@ import { recoveryDigest } from "../../src/media/recovery-filesystem";
 import { RECOVERY_OPERATION_LIMIT, recoveryPreviewSchema, type RecoveryKey } from "../../src/media/recovery-types";
 import { BooksRepo } from "../../src/repo";
 import { prepareVideoStorage } from "../../src/media/video-storage";
-import { defaultVideoQualityPolicy } from "@podible/video/quality";
+import { defaultVideoQualityPolicy, type VideoFacts } from "@podible/video/quality";
 import { movieViewEntries, reconcileMovieView } from "../../src/movies/publication";
 import { MovieRepo } from "../../src/movies/repo";
 import { reconcileTvView, tvRoots, tvViewEntries } from "../../src/tv/publication";
@@ -61,7 +62,7 @@ async function fixture() {
     ({ operationId, targets: [{ key, expectedRevision: preview(key).revision, action }] });
   const roots = (kind: "movies" | "tv") => ({ contentRoot: path.join(settings[kind].managedRoot, "objects"),
     viewRoot: path.join(settings[kind].managedRoot, "views", "plex", kind), serverViewRoot: settings[kind].plexViewPath });
-  const addVersion = async (kind: "movies" | "tv", selected = true, parts = 1) => {
+  const addVersion = async (kind: "movies" | "tv", selected = true, parts = 1, movieFacts: VideoFacts = facts) => {
     const request = kind === "movies" ? requestedMovie : requestedTv;
     const acquisition = kind === "movies"
       ? repo.movies.startAcquisition(request.targetId, "initial", () => seedJob(repo, { type: "metadata_hydration", status: "succeeded" }).id).acquisition
@@ -77,10 +78,10 @@ async function fixture() {
       await fs.writeFile(member, "verified fixture bytes");
       files.push({ ...file, id, relativePath });
     }
-    const versionId = kind === "movies" ? repo.movies.recordVersion(acquisition.id, facts, files)
+    const versionId = kind === "movies" ? repo.movies.recordVersion(acquisition.id, movieFacts, files)
       : repo.tv.recordVersion(acquisition.id, { identityVerified: true }, files.map(member => ({ ...member, episodeIds: requestedTv.episodeIds })));
     if (kind === "movies") {
-      if (selected) repo.movies.selectVersion(request.targetId, versionId, repo.movies.target(request.targetId)!.revision);
+      if (selected) publishFixtureMovie(repo.movies, request.targetId, versionId, repo.movies.target(request.targetId)!.revision);
       repo.movies.finishAcquisition(acquisition.id);
       if (selected) await reconcileMovieView(repo.movies, roots(kind));
     } else {
@@ -437,7 +438,7 @@ test("reused movie repair restores only the selecting target's link", async () =
   });
   const key = { namespace: "movie-target", id: String(other.targetId) } as const;
   expect(f.preview(key).canonical.files).toEqual([]);
-  f.repo.movies.selectVersion(other.targetId, version.versionId, f.repo.movies.target(other.targetId)!.revision);
+  publishFixtureMovie(f.repo.movies, other.targetId, version.versionId, f.repo.movies.target(other.targetId)!.revision);
   const owner = f.repo.movies.target(f.requestedMovie.targetId);
   const selected = f.repo.movies.target(other.targetId);
   const roots = f.roots("movies");
@@ -466,9 +467,9 @@ test("reused movie repair restores only the selecting target's link", async () =
 test("loss shared by another selected target blocks single-target invalidation", async () => {
   await using f = await fixture();
   const version = await f.addVersion("movies"), key = f.keys[0]!;
-  const replacement = await f.addVersion("movies", false);
-  const other = f.repo.movies.request(f.user.id, movie, { ...defaultVideoQualityPolicy, cut: "alternate" });
-  f.repo.movies.selectVersion(other.targetId, version.versionId, f.repo.movies.target(other.targetId)!.revision);
+  const replacement = await f.addVersion("movies", false, 1, { ...facts, source: "bluray" });
+  const other = f.repo.movies.request(f.user.id, movie, { ...defaultVideoQualityPolicy, audioLanguages: ["en"] });
+  publishFixtureMovie(f.repo.movies, other.targetId, version.versionId, f.repo.movies.target(other.targetId)!.revision);
   const reused = { namespace: "movie-target", id: String(other.targetId) } as const;
   const stale = f.command(reused, "repair-view");
   await fs.unlink(version.canonical);
@@ -480,7 +481,7 @@ test("loss shared by another selected target blocks single-target invalidation",
   const owner = f.repo.movies.target(f.requestedMovie.targetId)!;
   expect(owner.active_version_id).toBe(version.versionId);
   // Being the last selector does not transfer ownership of the lost bytes.
-  f.repo.movies.selectVersion(owner.id, replacement.versionId, owner.revision);
+  publishFixtureMovie(f.repo.movies, owner.id, replacement.versionId, owner.revision);
   expect(f.preview(reused)).toMatchObject({ action: "blocked", canonical: { state: "missing" } });
   for (const action of ["repair-view", "queue-acquisition"] as const)
     expect(f.service.recover(f.command(reused, action)).results[0]!.status).toBe("blocked");
@@ -493,8 +494,8 @@ test("loss shared by another selected target blocks single-target invalidation",
 test("reused movie repair rejects a selection for a different movie", async () => {
   await using f = await fixture();
   const version = await f.addVersion("movies");
-  const other = f.repo.movies.request(f.user.id, movie, { ...defaultVideoQualityPolicy, cut: "alternate" });
-  f.repo.movies.selectVersion(other.targetId, version.versionId, f.repo.movies.target(other.targetId)!.revision);
+  const other = f.repo.movies.request(f.user.id, movie, { ...defaultVideoQualityPolicy, audioLanguages: ["en"] });
+  publishFixtureMovie(f.repo.movies, other.targetId, version.versionId, f.repo.movies.target(other.targetId)!.revision);
   const different = f.repo.movies.request(f.user.id, { ...movie, tmdbId: 8 }, defaultVideoQualityPolicy);
   const key = { namespace: "movie-target", id: String(other.targetId) } as const;
   expect(f.preview(key).action).toBe("repair-view");

@@ -28,6 +28,35 @@ test("stale deselection and cleanup of another batch preserve the incumbent and 
   })();
 });
 
+test("cleanup restores only complete items into a vacant, unchanged publication scope", () => {
+  using db = new Database(":memory:");
+  db.exec("PRAGMA foreign_keys=ON");
+  installLifecycle(db);
+  db.transaction(() => {
+    const versions = new VersionStore(db);
+    const at = new Date().toISOString();
+    const ids = ["first","second"];
+    new DemandStore(db).request({id:"r",workId:"w",userId:null,source:"test",family:"test",
+      items:ids.map(id => ({id,format:"part",policyKey:"default"}))},at);
+    for (const id of ["a","b","c"]) new InventoryStore(db).claim({id,path:"/"+id,sizeBytes:1});
+    const items = ids.map((itemId,i) => ({itemId,files:(i ? ["c"] : ["a","b"]).map((id,sequence) => ({id,sequence}))}));
+    versions.record({id:"old",acquisitionId:null,createdAt:at,items});
+    versions.record({id:"new",acquisitionId:null,createdAt:at,items});
+    const rows = ids.map(item => ({item,version:"old"}));
+    const fence = {scope:"work",revision:0};
+    versions.ensureScope(fence.scope);
+    versions.begin(fence.scope,0,at,"new",["first"]);
+    expect(versions.restore([rows[1]!],["c"],fence).size).toBe(0);
+    versions.clear(fence.scope,"new");
+    expect(versions.restore(rows,["a","c"],fence)).toEqual(new Set(["second"]));
+    expect(versions.restore([rows[0]!],["a","b"],fence).size).toBe(0);
+    versions.publish("first","new");
+    expect(versions.restore(rows,["a","b","c"]).size).toBe(0);
+    expect(db.query("SELECT item_id,version_id FROM lifecycle_publications ORDER BY item_id").values())
+      .toEqual([["first","new"],["second","old"]]);
+  })();
+});
+
 test("import replay creates one uncontrolled seed and skips a managed client identity", () => {
   using db = new Database(":memory:");
   db.exec("PRAGMA foreign_keys=ON");

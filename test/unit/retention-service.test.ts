@@ -1,3 +1,4 @@
+import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { describe, expect, test } from "bun:test";
 import { openDatabase } from "../../src/db";
 import { createHash, randomUUID } from "node:crypto";
@@ -57,7 +58,7 @@ async function fixture({ untracked = false, multipart = false }: { untracked?: b
     files.push({ id, relativePath, sizeBytes: 8192, probe: {} });
   }
   const versionId = repo.movies.recordVersion(acquisition.id, facts, files);
-  repo.movies.selectVersion(requested.targetId, versionId, 0);
+  publishFixtureMovie(repo.movies, requested.targetId, versionId, 0);
   repo.movies.finishAcquisition(acquisition.id);
   db.query("UPDATE operations SET status='done' WHERE id=(SELECT run_id FROM job_executions WHERE job_id=?)").run(acquisition.job_id);
   const key = { namespace: "movie-target", id: String(requested.targetId) };
@@ -280,8 +281,8 @@ describe("retention service conservative storage evidence", () => {
 
   test("another target and a real published view remain references even with one inode link", async () => {
     await using f = await fixture();
-    const second = f.repo.movies.request(f.user.id, movie, { ...defaultVideoQualityPolicy, cut: "extended" });
-    f.repo.movies.selectVersion(second.targetId, f.versionId, 0);
+    const second = f.repo.movies.request(f.user.id, movie, { ...defaultVideoQualityPolicy, cut: "theatrical" });
+    publishFixtureMovie(f.repo.movies, second.targetId, f.versionId, 0);
     expect((await f.service().audit(f.key)).files[0]).toMatchObject({ references: "shared", verifiedReclaimableBytes: null });
     f.db.query("DELETE FROM lifecycle_publications WHERE item_id=? AND status='active'").run("movie:" + second.targetId);
     await reconcileMovieView(f.repo.movies, { contentRoot: f.contentRoot,

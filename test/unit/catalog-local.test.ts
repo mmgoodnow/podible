@@ -1,3 +1,4 @@
+import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { setJob, seedJob } from "../fixtures/jobs";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
@@ -22,7 +23,7 @@ test("shared local catalog is user-safe, published-only, bounded and independent
       const acquisition = repo.movies.startAcquisition(requested.targetId, "initial", () => seedJob(repo, { type: "metadata_hydration", status: "succeeded" }).id).acquisition;
       const fileId = randomUUID();
       const version = repo.movies.recordVersion(acquisition.id, fixtureFacts(), [{ id: fileId, relativePath: `files/${fileId.slice(0, 2)}/${fileId}.mkv`, sizeBytes: 10, probe: {} }]);
-      repo.movies.selectVersion(requested.targetId, version, 0);
+      publishFixtureMovie(repo.movies, requested.targetId, version, 0);
       repo.movies.finishAcquisition(acquisition.id);
     }
   };

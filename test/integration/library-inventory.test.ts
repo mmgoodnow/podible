@@ -1,3 +1,4 @@
+import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { promises as fs } from "node:fs";
@@ -40,7 +41,7 @@ async function fixture() {
     const request = repo.movies.request(user.id, { ...fixtureMovie, tmdbId: Math.floor(Math.random() * 1_000_000) + 1 }, defaultVideoQualityPolicy);
     const acquisition = repo.movies.startAcquisition(request.targetId, "initial", id => repo.createJob({ type: "movie_acquire", payload: { acquisitionId: id } }).id).acquisition;
     const version = repo.movies.recordVersion(acquisition.id, fixtureFacts(), files.map(f => ({ id: randomUUID(), relativePath: f.relativePath, sizeBytes: f.size, probe: {} })));
-    if (active) repo.movies.selectVersion(request.targetId, version, 0);
+    if (active) publishFixtureMovie(repo.movies, request.targetId, version, 0);
     return { request, version };
   };
   return { root, roots, db, repo, settings, user, file, book, movie,

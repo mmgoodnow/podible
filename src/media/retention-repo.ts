@@ -5,7 +5,7 @@ import { bookReferences } from "./file-inventory";
 import type { Database } from "bun:sqlite";
 import { EvictionStore, removalResult } from "@podible/lifecycle/evictions";
 import { BookRemovalInventory } from "../db/lifecycle/evictions";
-import { pendingPublications, selectMovie } from "../db/lifecycle/publications";
+import { clearMovie, restoreVideo } from "../db/lifecycle/publications";
 import { retentionClaims } from "../db/lifecycle/retention-claims";
 import { assertRetentionIdle, pastRequestGrace } from "@podible/engine/retention";
 import { fileOrigins } from "../db/lifecycle/origins";
@@ -259,7 +259,7 @@ export class RetentionRepo implements TransactionalRepository {
         throw new Error("Movie selection changed before eviction");
       this.guardMovieReferences(plan, members);
       if (plan.targetRevision !== target.revision + 1) throw new Error("Invalid eviction revision fence");
-      selectMovie(this.db, plan.targetId, null, plan.expectedTargetRevision);
+      clearMovie(this.db, plan.targetId, plan.expectedTargetRevision);
     });
   }
 
@@ -302,12 +302,8 @@ export class RetentionRepo implements TransactionalRepository {
     const target = retentionMovieTarget(this.db, plan.targetId);
     const required = (this.db.query(`SELECT DISTINCT file_id FROM ${members.movie} WHERE version_id=?`).all(plan.activeVersionId) as { file_id: string }[]).map((row) => row.file_id);
     const available = required.length > 0 && required.every((fileId) => present.includes(fileId));
-    let selectionRestored = false;
-    if (available && target.active_version_id === null && target.revision === plan.targetRevision &&
-        !this.db.query(`SELECT 1 FROM ${pendingPublications(this.db,"movie")} WHERE target_id=? LIMIT 1`).get(plan.targetId)) {
-      selectMovie(this.db, plan.targetId, plan.activeVersionId, plan.targetRevision);
-      selectionRestored = true;
-    }
+    const selectionRestored = available && target.active_version_id === null &&
+      restoreVideo(this.db,"movie",plan.targetId,plan.targetRevision,[{versionId:plan.activeVersionId}],present).length === 1;
     if (selectionRestored || target.active_version_id === plan.activeVersionId ||
         (target.active_version_id === null && !available)) {
       this.observe(key, { expectedRevision: current.revision, actualPresence: available ? "present" : "missing",

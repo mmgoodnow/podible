@@ -1,3 +1,4 @@
+import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { initializeApplication } from "../../src/db";
@@ -148,7 +149,11 @@ test("movie writes respect execution fencing, version identity and publication r
         },
       ]),
     ).toBe(id);
+    expect(() => repo.movies.selectVersion(target.targetId, id, 0)).toThrow("changed during publication");
+    expect(repo.movies.target(target.targetId)).toMatchObject({ active_version_id: null, revision: 0 });
+    publishFixtureMovie(repo.movies, target.targetId, id, 0);
     repo.movies.selectVersion(target.targetId, id, 0);
+    expect(repo.movies.target(target.targetId)?.revision).toBe(1);
     expect(repo.movies.target(target.targetId)?.active_version_id).toBe(id);
     expect(repo.movies.version(id)?.files[0]?.id).toBe("file-a");
     const other = repo.movies.request(

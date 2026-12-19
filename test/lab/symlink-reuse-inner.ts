@@ -1,3 +1,4 @@
+import { publishFixtureMovie } from "../fixtures/movie-publication";
 /** Real application reuse execution on a non-CoW Linux filesystem; no external services. */
 import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
@@ -85,7 +86,7 @@ try {
     canonical = path.join(root, "objects", relativePath);
     await fs.mkdir(path.dirname(canonical), { recursive: true }); await fs.writeFile(canonical, data, { mode: 0o444 });
     const version = repo.movies.recordVersion(acquisition.id, fixtureFacts(), [{ id: fileId, relativePath, sizeBytes: data.length, probe: {} }]);
-    repo.movies.selectVersion(request.targetId, version, repo.movies.target(request.targetId)!.revision);
+    publishFixtureMovie(repo.movies, request.targetId, version, repo.movies.target(request.targetId)!.revision);
     repo.movies.finishAcquisition(acquisition.id);
     scope = { media: "movie", targetId: request.targetId }; associationId = acquisition.id;
     assertSelection = () => assert.equal(repo.movies.target(request.targetId)!.active_version_id, version);

@@ -1,7 +1,7 @@
 import { requestReads } from "../db/lifecycle/request-reads";
 import { videoHistory } from "../db/lifecycle/video-attempts";
 import type { Database } from "bun:sqlite";
-import { pendingPublications, advanceTv, clearEpisodes, selectMovie } from "../db/lifecycle/publications";
+import { pendingPublications, advanceTv, clearEpisodes, clearMovie } from "../db/lifecycle/publications";
 import { lostFileDownloads } from "../db/lifecycle/origins";
 import { assertPublicationLinks, publicationSql } from "../db/lifecycle/publication-reads";
 import { publicationFileUse } from "@podible/lifecycle/store";
@@ -62,7 +62,7 @@ export class ContentLossRepo {
       for (const fileId of fileIds) this.db.query(`INSERT INTO media_content_losses(file_id,namespace,target_id,operation_id,observed_at)
         VALUES(?,?,?,?,?) ON CONFLICT(file_id) DO NOTHING`).run(fileId, key.namespace, id, operationId, now);
       if (key.namespace === "movie-target") {
-        selectMovie(this.db, id, null, expectedRevision);
+        clearMovie(this.db, id, expectedRevision);
       } else {
         // One lost multi-episode file invalidates its entire coverage, never a guessed subset.
         for (const fileId of fileIds) clearEpisodes(this.db, id, fileId);
