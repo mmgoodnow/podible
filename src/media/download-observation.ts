@@ -58,14 +58,16 @@ export function downloadObservation(members:readonly Member[]) {
 }
 
 type Batch<S> = {ready:readonly S[]; park?:()=>never};
-type Watch<P extends Member,S> = Omit<Parameters<typeof observeTransfers<P,TorrentSnapshot,RejectedRelease>>[0],
+export type WatchedMember = Member & {key:string};
+export type Watch<P extends WatchedMember,S> = Omit<Parameters<typeof observeTransfers<P,TorrentSnapshot,RejectedRelease>>[0],
   "read"|"record"|"resume"|"resumeWhenStable"|"validate"|"seal"|"pause"|"partial"> & {
   validate?(part:P,row:TorrentSnapshot):void;
+  settled?(failure?:RejectedRelease):void;
   partial?(complete:readonly P[]):readonly S[];
   completed(rows:TorrentSnapshot[]):readonly S[]|Promise<readonly S[]>;
 };
 
-export async function watchDownloads<P extends Member & {key:string},S>(input:Watch<P,S>):Promise<Batch<S>|RejectedRelease> {
+export async function watchDownloads<P extends WatchedMember,S>(input:Watch<P,S>):Promise<Batch<S>|RejectedRelease> {
   const watch = downloadObservation(input.parts);
   const next = await observeTransfers<P,TorrentSnapshot,RejectedRelease|Batch<S>>({
     ...input,...watch,
@@ -82,8 +84,12 @@ export async function watchDownloads<P extends Member & {key:string},S>(input:Wa
     pause:(part,row) => part.passive || row.seedOnly ? undefined : part.pause?.(row),
   });
   if (next instanceof RejectedRelease || "ready" in next) return next;
-  if (next.kind !== "complete")
-    return new RejectedRelease(next.kind,next.part.key,next.part.ref.nativeId);
+  if (next.kind !== "complete") {
+    const failure = new RejectedRelease(next.kind,next.part.key,next.part.ref.nativeId);
+    input.settled?.(failure);
+    return failure;
+  }
+  input.settled?.();
   const ready = await input.completed(next.rows);
   input.assertActive();
   return {ready};

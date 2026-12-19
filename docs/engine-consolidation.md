@@ -50,6 +50,14 @@ Remove old entry points and state readers in the same slices as their callers.
 
 ## Evidence
 
+At `ab61711c`, all 51 product requirements, 22 architecture checks and 24
+local journeys pass. The app is 83,029 lines, only 392 below the baseline.
+Moving quality rules out of the book service and removing duplicate waits
+did not offset most of the new ownership, restart and storage checks.
+The family workers still assemble their own acquisition and publication
+inputs. The package-only extension goal and code reduction are not met.
+Local journeys are not Cyprus verification.
+
 At `e6d4f1b2` the 20 local journeys include a late piece mismatch after
 each family's successful seed job. The scheduled monitor removes the bad
 registration and leaves published bytes intact. This is not evidence of
@@ -160,6 +168,9 @@ Check the ledger against the diff and the independent review.
 | Unrecorded download locations for item jobs and a second book edition constructor | Lost replies restore a durable transfer registration for every family. Single releases and ordered groups reserve an edition before dispatch. | `0d0eacb3` |
 | Test client choosing the destination of a download | The worker reserves canonical storage before the client receives the torrent. | `1bd2a3d3` |
 | Separate decisions about whether to retry a rejected release | Candidate history records the decision once. Replay respects it without repeating the family write. | `b811fe90` |
+| Fourth-family torrent client contract, obsolete book asset picker and unused metadata module | Standard client snapshots and canonical files, with book quality and file selection in the book package. | `a76a93d8` |
+| Video-only wait and completion layers, independent multipart submission loops | The worker observes the entire group before allowing partial output. One registration controller revalidates every slot and reconciles the last reply. | `e13111af` |
+| Separate interpretations of missing or stalled transfers | One observer preserves the cause for recovery. A missing transfer can widen an eligible search without changing a fixed choice. | `ab61711c` |
 
 At `0d0eacb3`, 82,989 application lines remain. The four lost-reply
 journeys check the database registration and location. The album fixture

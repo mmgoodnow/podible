@@ -183,9 +183,11 @@ export type DownloadStep<R> = {result:R} | {
   reject(reason:"blocked"|"capacity"|"reuse", proof?:"bound"|"absent", detail?:string):R;
 };
 
-export function submitDownloads<P,R>(store:AdmissionStore, group:PartGroup<P,R> & {
+export type DownloadGroup<P,R> = PartGroup<P,R> & {
   prepare(part:P,index:number,assertCurrent:()=>void):DownloadStep<R> | Promise<DownloadStep<R>>;
-}) {
+};
+
+export function submitDownloads<P,R>(store:AdmissionStore, group:DownloadGroup<P,R>) {
   return submitParts<P,R>({
     ...group,
     async submit(part,index,assertCurrent) {

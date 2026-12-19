@@ -10,7 +10,7 @@ import { requestedForJob } from "./book-demand";
 import type { AcquisitionAdapter } from "./acquisition-operation";
 import { resume, RejectedRelease } from "@podible/engine/acquisition";
 import type { JobRow } from "../app-types";
-import { watchDownloads } from "../media/download-observation";
+import type { Watch } from "../media/download-observation";
 import { bookRecovery } from "./book-recovery";
 import { bookImportStages, type BookSource } from "./imports";
 import { assertWorkerActive, type WorkerContext } from "./context";
@@ -24,7 +24,7 @@ export interface BookProgress {
   readonly attachment?:Attachment;
   restore(pin:Attachment):Attachment;
   bind(key:string,position:number,releases:ReleaseRow[]):Attachment;
-  downloadParts(pin:Attachment,wanted:()=>void,canReplace:()=>Promise<boolean | {retryInMs:number}>):ReturnType<typeof downloadParts>;
+  observation(pin:Attachment,wanted:()=>void,canReplace:()=>Promise<boolean | {retryInMs:number}>):ReturnType<typeof bookObservation>;
   clear():void;
   readonly media: MediaType;
   withdrawn(skipped: boolean): void;
@@ -102,9 +102,9 @@ export const bookAcquisition: AcquisitionAdapter = {
         inspecting = false;
         repo.operations.checkpoint(claim,z.json().parse(state),"select");
       },
-      downloadParts(pin,wanted,canReplace) {
+      observation(pin,wanted,canReplace) {
         if (!isDeepStrictEqual(state.attached,pin)) throw Error("Book choice changed");
-        return downloadParts(ctx,job,pin,wanted,canReplace,inspecting,
+        return bookObservation(ctx,job,pin,wanted,canReplace,inspecting,
           transfers => waitsFor.group(transfers,z.json().parse(state)),
           () => repo.operations.checkpoint(claim,z.json().parse(state),"inspect"));
       },
@@ -183,7 +183,7 @@ function boundSource(ctx:WorkerContext,job:JobRow,saved:Attachment["parts"][numb
   return {source,grant};
 }
 
-async function downloadParts(ctx:WorkerContext,job:JobRow,pin:Attachment,wanted:()=>void,canReplace:()=>Promise<boolean | {retryInMs:number}>,
+async function bookObservation(ctx:WorkerContext,job:JobRow,pin:Attachment,wanted:()=>void,canReplace:()=>Promise<boolean | {retryInMs:number}>,
   inspecting:boolean, subscribe:(members:{id:string;clientId:string;nativeId:string}[]) =>
     import("@podible/engine/observation").ObservationWait, inspect:()=>void) {
   const {repo} = ctx;
@@ -210,7 +210,7 @@ async function downloadParts(ctx:WorkerContext,job:JobRow,pin:Attachment,wanted:
       ...bookMember(repo,binding,active,row => repo.transfers.observe(binding.registrationId,row),ctx.bookTorrentClient),
       transfer:{...ref,id:binding.transferId}};
   });
-  return watchDownloads({
+  return {
     parts:members,wait:subscribe(members.map(m=>m.transfer)),assertActive:active,
     blocked() {
       const part = members.find(m=>repo.releaseHealth.isOfferBlocked({key:"",infoHash:m.source.info_hash}));
@@ -222,7 +222,7 @@ async function downloadParts(ctx:WorkerContext,job:JobRow,pin:Attachment,wanted:
       return outputs;
     },
     online:ctx.downloadNetworkAvailable,canReplace,
-  });
+  } satisfies Watch<typeof members[number],BookSource>;
 }
 
 export const bookImport: AcquisitionAdapter = {

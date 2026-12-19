@@ -1,10 +1,11 @@
 import { movieSelection, tvSelection } from "./video-selection";
-import { movieTransfer, tvTransfer, type MovieProgress } from "./video-transfer";
+import { movieTransfer, tvTransfer, type MovieProgress, type TvDownload } from "./video-transfer";
 import { movieImport, tvImport } from "./video-import";
 import { moviePublication, tvPublication } from "./publish-versions";
-import { prepared, type Checkpoints, type Evidence, type MediaAdapter } from "@podible/engine/acquisition";
+import { prepared, type Checkpoints } from "@podible/engine/acquisition";
 import { restoreDownload } from "./attach-download";
-import { downloadPlan } from "./download-plan";
+import { downloadPlan, type Plan } from "./download-plan";
+import type { WatchedMember } from "../media/download-observation";
 import { type WorkerContext } from "./context";
 import type { JobRow } from "../app-types";
 import { fingerprint } from "../media/ranking";
@@ -25,7 +26,7 @@ type Add = {attempt:number; clientId:string; offer:{key:string}; cache:{infoHash
 
 // Resume from the last confirmed effect. Reconstruct the client binding here,
 // before a caller can operate on a transfer or inspect its files.
-function videoPlan<A,R,D,S,I,V>(run: MovieRun | TvRun, ports:Omit<MediaAdapter<A,R,D,S,I,V>,"admission"|"checkpoints"|"recovery">, state:{
+function videoPlan<A,R,D,S,I,V,P,T>(run: MovieRun | TvRun, ports:Plan<A,R,D,S,I,V,P,T,WatchedMember>, state:{
   layout: Restore["layout"];
   adding?: Add;
   register(attempt:A):R;
@@ -80,7 +81,7 @@ export async function movieInputs(ctx:WorkerContext, job:JobRow, services:MovieS
   if (!run) return null;
   const {repo,acquisition,target,configuration,active,current,emit} = run;
   const {select,canReplace,discovery,exhausted} = movieSelection(run);
-  const {layout,attach,download} = movieTransfer(run,canReplace,inspections);
+  const {layout,registration,observation} = movieTransfer(run,canReplace,inspections);
   const pending = inspections.resume?.transfer ?? inspections.attachment;
   const {adding} = inspections;
   if (inspections.resume && (!pending || fingerprint(pending) !== inspections.resume.binding))
@@ -94,7 +95,7 @@ export async function movieInputs(ctx:WorkerContext, job:JobRow, services:MovieS
   }
   return videoPlan(run,{
     items:[{media:"movie",id:target.id}], assertActive:active, discovery,exhausted,
-    select,attach,download,...movieImport(run,inspections),...moviePublication(run),
+    select,registration,observation,...movieImport(run,inspections),...moviePublication(run),
   },{
     layout, adding, fixed:!!run.manual.manualOffer,
     register(attempt) {
@@ -129,12 +130,12 @@ export async function tvInputs(ctx: WorkerContext, job: JobRow, services: TvServ
 
   const choices = tvSelection(run);
   const {discovery,select,exhausted} = choices;
-  const {layout,attach,download} = tvTransfer(run,choices);
+  const {layout,registration,observation} = tvTransfer(run,choices);
   const {inspect,claim,checkBinding} = tvImport(run);
-  type Source = Evidence<typeof download>["ready"][number] & {inspection?:NonNullable<typeof resumeInspection>};
+  type Source = TvDownload & {inspection?:NonNullable<typeof resumeInspection>};
   return videoPlan(run,{
     items:episodes.map(ep => ({media:"tv" as const,id:ep.id})), assertActive:active,
-    discovery,select,exhausted,attach,download,inspect:(input:Source) => inspect(input,input.inspection),
+    discovery,select,exhausted,registration,observation,inspect:(input:Source) => inspect(input,input.inspection),
     claim,...tvPublication(run,choices.readRanking),
   },{
     layout, adding, progress:inspections,

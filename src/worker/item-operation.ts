@@ -1,13 +1,12 @@
 import { inspectMetainfo } from "../media/metainfo";
 import { inspectCanonicalDownload } from "../media/canonical-download";
-import { watchDownloads } from "../media/download-observation";
+import type { Watch, WatchedMember } from "../media/download-observation";
 import { assertSeedMembers, verifySeedLayout } from "../media/cross-seed-monitor";
-import { executeSeed } from "../media/seed-execution";
 import { captureReuseFile, captureReuseRoot } from "../media/reuse-layout";
 import { queueSelectedSeed } from "../media/seed-queue";
 import { prepared, resumePublication, ReconciledRejection, RejectedRelease } from "@podible/engine/acquisition";
 import { assertReadable, downloadComplete } from "@podible/engine/observation";
-import { downloadDirectory, submitDownloads, type DownloadStep } from "../media/transfer-manager";
+import { downloadDirectory, type DownloadStep } from "../media/transfer-manager";
 import { beginRetirementPass } from "@podible/engine/retirement";
 import { candidateRejection, fileClaims } from "@podible/engine/rules";
 import { verifyOriginalMembers, inspectRegisteredMembers } from "./member-import";
@@ -24,7 +23,7 @@ import { transferAttachment, transferStage } from "./transfer-wait";
 import { checkBaseline, discoveryStage, restorePlan, rankOffers, saveItemPlan, selectionPlan, probeReplacement, selectionCheckpoint } from "./selection";
 import { publicationSnapshot, reconcilePublication } from "./publish-versions";
 import { verificationStage } from "../media/publication-cursor";
-import { downloadPlan } from "./download-plan";
+import { downloadPlan, type Registration, type SelectedSeed } from "./download-plan";
 
 // The engine must reconcile the pinned call, even when a different part
 // disqualified the group. The decision belongs to the failing member.
@@ -239,13 +238,13 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
       if (!ref) throw Error("Cannot pin registration metadata");
       return cache.resolve(ref,provider);
     }
-    async function seed(choice:ReleaseChoice, resume:boolean) {
+    function seed(choice:ReleaseChoice):SelectedSeed {
       const [part] = choice.parts;
       const {release,transfer} = part;
       const {contentRoot,downloadRoot} = services.storage;
       const receipt = selectedSeed(repo,job.id,acquisitionId,part);
-      return executeSeed<RejectedRelease | "done">({
-        repo,receipt,reservationId:acquisitionId,client:services.client,watching:resume,
+      return {
+        receipt,reservationId:acquisitionId,client:services.client,
         active:assertActive,
         item:{transfer,files,checkCurrent,async verify(saved) {
           assertSeedMembers(downloadRoot,saved,await services.client.files(saved.ref));
@@ -293,17 +292,17 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
           };
           return "done";
         },
-      });
+      };
     }
     const adapter = {
       items,assertActive,
-      async attach(choice: ReleaseChoice) {
-        if (seedOnly) return seed(choice,false);
+      async registration(choice: ReleaseChoice) {
+        if (seedOnly) return {seed:seed(choice)};
         const {parts} = choice;
         requireDownloadClient(parts.length);
         const start = plan.part ?? 0;
         const ordered = plan.ordered;
-        const {results,assertAssigned} = await submitDownloads(repo,{
+        return {
           parts, start,
           reservation: ordered && {
             read:() => repo.acquisitionParts.get(ordered.id),
@@ -347,21 +346,23 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
             };
           },
           rejected: result => result !== null,
-        });
-        const rejection = results.at(-1);
-        if (rejection) return rejection;
-        assertAssigned();
-        return choice;
+          complete({results,assertAssigned}) {
+            const rejection = results.at(-1);
+            if (rejection) return rejection;
+            assertAssigned();
+            return choice;
+          },
+        } satisfies Registration<Selection,BlockedRegistration|null,ReleaseChoice>;
       },
-      async download(choice: ReleaseChoice) {
+      async observation(choice: ReleaseChoice) {
         const {parts} = choice;
         const prior = blocked(choice);
         if (prior) return prior;
         const transfers = parts.map(part => part.transfer);
-        if (seedOnly) return seed(choice,true);
+        if (seedOnly) return {seed:seed(choice)};
         const wait = waits.group(transfers,registration());
         const {client} = services;
-        return watchDownloads({
+        return {
           wait,
           parts:parts.map(part => ({
             ...part,key:part.release.id,
@@ -397,7 +398,7 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
             });
           },
           completed:rows => [{choice,rows}],
-        });
+        } satisfies Watch<WatchedMember & Selection,{choice:ReleaseChoice;rows:TorrentSnapshot[]}>;
       },
       async inspect({choice,rows}: {choice: ReleaseChoice; rows: TorrentSnapshot[]}) {
         const members: FileRecord[][] = [];

@@ -1,9 +1,4 @@
-import { watchDownloads, sealObservedDownload } from "../media/download-observation";
-import { pauseIfUnneeded, type DownloadClaim } from "../media/transfer-controls";
-import { readCanonicalDownload } from "../media/canonical-download";
-import type { TorrentClient } from "../media/torrent-client";
-import type { TorrentRef, TorrentSnapshot } from "../media/torrent-client";
-import type { Replacement } from "@podible/engine/observation";
+import type { TorrentRef } from "../media/torrent-client";
 import { assertWorkerActive, type WorkerContext } from "./context";
 import { assertVideoStorage } from "../media/video-storage";
 import { assertPublicationInventory, recoverCommitted, verificationWindow } from "@podible/engine/activation";
@@ -118,60 +113,4 @@ export async function videoPublicationInventory(ctx: Pick<WorkerContext,"publica
   };
   assertPublicationInventory(inventory);
   return inventory;
-}
-
-type CompletionContext = Pick<WorkerContext, "transferWait" | "downloadNetworkAvailable" | "onAcquisitionChange" | "assertOperationActive" | "getSettings">;
-
-// An attachment may be shared even when the original add was exclusive.
-// pauseIfUnneeded checks for new consumers under the registration lock.
-export function finishAttachedDownload<S>(
-  ctx: CompletionContext,
-  prefix: string,
-  input: {
-    client: TorrentClient;
-    key:string;
-    completed():S|Promise<S>;
-    claim: DownloadClaim & { records: { observeDownload(id: number, seen: TorrentSnapshot): void } };
-    contentRoot: string;
-    sourceRoot: string;
-    stallMs?: number;
-    shared?: boolean;
-    observation?: {
-      isComplete?(seen:TorrentSnapshot):boolean;
-      canWait?(seen:TorrentSnapshot):boolean;
-      canReplace?():Replacement | Promise<Replacement>;
-    };
-    guardedResume?: () => Promise<unknown>;
-  },
-) {
-  const { claim, client, shared } = input;
-  const {ref,location} = claim;
-  if (!ctx.transferWait) throw Error("Transfer observation requires a worker claim");
-  const assertActive = () => {
-    assertWorkerActive(ctx);
-    claim.assertActive();
-  };
-  return watchDownloads({
-    completed:async () => [await input.completed()],
-    ...input.observation, assertActive, online:ctx.downloadNetworkAvailable, stallMs:input.stallMs,
-    wait:ctx.transferWait.location(prefix,ref,location),
-    parts:[{
-      key:input.key,client, ref, location, assertActive, passive:shared, guardedResume:input.guardedResume,
-      record(seen:TorrentSnapshot) {
-        assertActive();
-        claim.records.observeDownload(claim.downloadId,seen);
-        ctx.onAcquisitionChange?.();
-      },
-      pause:(observed:TorrentSnapshot) => pauseIfUnneeded(client,{...claim,observed}),
-      seal:(row:TorrentSnapshot) => sealObservedDownload(input.contentRoot,input.sourceRoot,client,row,assertActive),
-    }],
-    readyForInspection:shared ? async () => {
-      const plan = await readCanonicalDownload(input.contentRoot,input.sourceRoot);
-      assertActive();
-      if (!plan) return true;
-      if (!plan.ready || plan.clientId !== ref.clientId || plan.infoHash !== ref.nativeId)
-        throw new Error("Shared download reservation changed");
-      return plan.sealed;
-    } : undefined,
-  });
 }

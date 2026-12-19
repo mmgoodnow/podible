@@ -9,6 +9,7 @@ import { TorrentNotFoundError, type DownloadLocation, type TorrentClient } from 
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as library from "../../src/library/service";
 import * as selection from "../../src/worker/selection";
+import * as plans from "../../src/worker/download-plan";
 import * as transfers from "../../src/media/transfer-manager";
 import * as reusePlanning from "../../src/media/reuse-plan";
 import * as seedExecution from "../../src/media/seed-execution";
@@ -295,6 +296,8 @@ for (const { family, run } of journeys) test(family + ": recover a lost add and 
       observe?.(stage);
     }));
   using registration = spyOn(parts, "ensureRegistration");
+  using groups = spyOn(plans,"registerGroup");
+  using submitted = spyOn(transfers,"submitDownloads");
   using watches = spyOn(downloads,"watchDownloads");
   using download = spyOn(observation, "observeTransfers");
   await using f = await pressure.fixture();
@@ -317,6 +320,12 @@ for (const { family, run } of journeys) test(family + ": recover a lost add and 
   // Entry into a shared program isn't enough: the shared effects must have
   // reconciled the actual transfer and verified the exact published coverage.
   const registrations = await Promise.allSettled(registration.mock.results.flatMap(r => r.type === "return" ? [r.value] : []));
+  expect(groups.mock.calls.length).toBeGreaterThanOrEqual(2);
+  expect(submitted.mock.calls.length).toBe(groups.mock.calls.length);
+  for (const [i,[repo,group]] of submitted.mock.calls.entries()) {
+    expect(repo).toBe(groups.mock.calls[i]![0]);
+    expect(group).toBe(groups.mock.calls[i]![1]);
+  }
   const lost = registrations.findIndex(r => r.status === "rejected" && r.reason.message === "Lost register response");
   expect(lost).toBeGreaterThanOrEqual(0);
   const { identity } = registration.mock.calls[lost]![0];

@@ -134,16 +134,40 @@ test("a failed reuse enqueue cannot invalidate a canonical book import or its re
 test.each(["part","media"])("mismatched %s evidence is rejected before torrent addition", async mismatch => {
   const f = await fixture();
   try {
-    const dispatch = service.dispatchSnatchGroup;
-    using corrupt = spyOn(service,"dispatchSnatchGroup").mockImplementation((repo,settings,request,runtime) =>
-      dispatch(repo,settings,request,{...runtime,selectedCopiesByPart:[{
+    const plan = service.planSnatchGroup;
+    using corrupt = spyOn(service,"planSnatchGroup").mockImplementation((repo,settings,request,runtime) =>
+      plan(repo,settings,request,{...runtime,selectedCopiesByPart:[{
         selected: mismatch === "part" ? f.result("wrong-part") : f.primary,
         alternatives: mismatch === "media" ? [{ ...f.copy, mediaType: "audio" }] : [f.copy],
       }]}));
     await expect(f.automatic("rss").run()).rejects.toThrow("does not belong");
+    expect(f.repo.assets.listManifestationsByBook(f.book.id)).toHaveLength(0);
     expect(f.client.adds).toHaveLength(0);
     expect(f.repo.bookReleases.forBook(f.book.id)).toHaveLength(0);
     expect(f.repo.listJobsByType("download")).toHaveLength(0);
+  } finally { await f.close(); }
+});
+
+test("a failed prefix read releases the empty edition before dispatch", async () => {
+  const f = await fixture();
+  try {
+    const get = AcquisitionParts.prototype.get;
+    let reserved:number | undefined;
+    using interrupted = spyOn(AcquisitionParts.prototype,"get").mockImplementation(function(this:AcquisitionParts,id) {
+      const choice = get.call(this,id);
+      if (choice && id.startsWith("book:") && !f.db.inTransaction && reserved === undefined) {
+        reserved = Number(id.slice(5));
+        expect(f.repo.assets.getManifestation(reserved)?.book_id).toBe(f.book.id);
+        throw Error("Interrupted prefix read");
+      }
+      return choice;
+    });
+    const group = f.automatic("rss",[f.result("part1"),f.result("part2")],[f.result("copy1"),f.result("copy2")]);
+    await expect(group.run()).rejects.toThrow("Interrupted prefix read");
+    expect(reserved).toBeDefined();
+    expect(f.repo.assets.getManifestation(reserved!)).toBeNull();
+    expect(f.client.adds).toEqual([]);
+    expect(f.repo.bookReleases.forBook(f.book.id)).toEqual([]);
   } finally { await f.close(); }
 });
 

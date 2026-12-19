@@ -12,7 +12,7 @@ import { type Member, rankedGroups, remainingPositions } from "@podible/engine/c
 import { bookRegistration, reconcileBookRegistration } from "./book-registration";
 import { bookDemand, requestedForJob } from "./book-demand";
 import { selectSearchCandidates } from "../library/agents";
-import { dispatchSnatchGroup, rejectedSnatch, snatchPart } from "../library/service";
+import { planSnatchGroup, snatchPart } from "../library/service";
 import { currentBookQualityBaseline, bookAutomaticUpgradeAllowed, pendingBookReview, finalizeBookUpgrade, validateBookRepair } from "../library/quality-state";
 import { importedBookWriters } from "../library/book-parts";
 import { reviewBookCandidate } from "../library/quality-agent";
@@ -304,10 +304,10 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
           };
           return { release: { selectionIndex, selection, parts, bookUpgrade, key, hash }, parts: offers, approval:record };
         };
-        const attach = async (release: Evidence<typeof selectGroup>["release"]) => {
+        const registrationPlan = async (release: Evidence<typeof selectGroup>["release"]) => {
           if (!allowed()) return "done" as const;
           const { selectionIndex, selection, parts, bookUpgrade } = release;
-          const {group,assertAssigned} = await dispatchSnatchGroup(
+          return planSnatchGroup(
             ctx.repo,
             settings,
             {
@@ -330,6 +330,16 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
             },
             {
               automatic: !fixed,
+              reject(failed) {
+                const {key,hash} = release;
+                return new RejectedRelease(failed.conflict ? "coverage" : "blocked",key,
+                  hash ?? (parts.length === 1 ? failed.release.info_hash : undefined));
+              },
+              bind(releases) {
+                if (releases.length) return progress.bind(release.key,first+selectionIndex,releases);
+                result.snatchSucceeded = true;
+                return "done";
+              },
               requiresDemand,
               assertWanted() {
                 if (!allowed()) throw new DemandEnded();
@@ -350,26 +360,6 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
               })),
             }
           );
-          for (const [partIndex, snatch] of group.results.entries()) {
-            workerLog(
-              ctx,
-              `[acquire] job=${job.id} book=${book.id} media=${media} selection=${selectionIndex} part=${partIndex} manifestation=${group.manifestationId ?? "auto"} snatch_release=${snatch.release.id} download_job=${snatch.jobId} idempotent=${snatch.idempotent}`
-            );
-          }
-          const failed = group.results.find(rejectedSnatch);
-          if (failed) {
-            const { key, hash } = release;
-            return new RejectedRelease(failed.conflict ? "coverage" : "blocked",key,hash ?? (parts.length === 1 ? failed.release.info_hash : undefined));
-          }
-          return ctx.repo.transaction(() => {
-            assertAssigned();
-            const own = group.results.filter(row=>row.jobId === job.id);
-            if (!own.length) {
-              result.snatchSucceeded = true;
-              return "done" as const;
-            }
-            return progress.bind(release.key,first+selectionIndex,own.map(row=>row.release));
-          });
         };
         let refreshed: Awaited<ReturnType<typeof search>> | undefined;
         const pin = progress.attachment;
@@ -388,12 +378,12 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
             get end() { return replacement?.ranking.first ?? first + decision.selections.length; },
             attempt: (position: number) => position - first,
           },
-          select: selectGroup, attach,
+          select: selectGroup, registration:registrationPlan,
           ...bookImportStages(ctx,job),
-          download(attachment:NonNullable<BookProgress["attachment"]>) {
+          observation(attachment:NonNullable<BookProgress["attachment"]>) {
             const index = attachment.position-first;
             const members = (choice:typeof decision.selections[number]) => choice.parts.map(part => sourceMember(releaseOfferFromResult(part)));
-            return progress.downloadParts(attachment,()=>{ if (!wanted(media)) throw new DemandEnded(); },
+            return progress.observation(attachment,()=>{ if (!wanted(media)) throw new DemandEnded(); },
               ()=>probeReplacement({allowed:substitution==="allowed",position:attachment.position,
                 current:[...members(decision.selections[index]!),...attachment.parts.map(p=>({hash:p.hash}))],
                 remaining:decision.selections.slice(index+1),members,

@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import type { MovieRun } from "../movies/acquisition-input";
 import type { TvRegistration } from "../tv/inspection";
 import { playableVideoMember } from "@podible/video/containers";
-import { recheckDownload, resumeDownload } from "../media/transfer-controls";
+import { pauseIfUnneeded, recheckDownload, resumeDownload } from "../media/transfer-controls";
 import { assertDownloadObservation, matchesTorrent } from "../media/download-lifecycle";
 import { ChangedVideoSource } from "../media/download-members";
 import { TorrentNotFoundError, type DownloadLocation, type TorrentRef, type TorrentSnapshot } from "../media/torrent-client";
@@ -20,13 +20,13 @@ import type { Attempt, movieSelection, tvSelection } from "./video-selection";
 import { downloadDescriptor } from "../media/release-retrieval";
 import { assertVideoStorage } from "../media/video-storage";
 import { recoverMissingTorrentSource } from "../media/recovery-source";
-import { finishAttachedDownload } from "./media-completion";
+import { sealObservedDownload, type Watch, type WatchedMember } from "../media/download-observation";
+import { assertWorkerActive } from "./context";
 import { registrationReference, type ReleaseOffer } from "../media/offers";
 import { type Evidence, RejectedRelease } from "@podible/engine/acquisition";
-import { attachDownload, joinDownload } from "./attach-download";
+import { attachDownload, joinDownload, type restoreDownload } from "./attach-download";
 
 type Registration = Parameters<typeof attachDownload>[1];
-type Completion = Parameters<typeof finishAttachedDownload>[2];
 type Metadata = Registration["metadata"];
 
 type MovieChoices = ReturnType<typeof movieSelection>;
@@ -35,7 +35,7 @@ export type MovieProgress = ReturnType<typeof acquisitionProgress<
   ReturnType<typeof addIntent.parse>, ReturnType<typeof transferIntent.parse>, MovieInspection>>;
 type MovieRelease = Evidence<MovieChoices["select"]>["release"] | (ReturnType<typeof addIntent.parse> & { prefix: string });
 type PackRelease = Evidence<Packs["select"]>["release"] | (TvRegistration & { kind: "new"; plan: Attempt });
-type Bound = Evidence<typeof attachDownload> & { metadata: Metadata };
+type Bound = Awaited<ReturnType<typeof restoreDownload>> & { metadata: Metadata };
 export type MovieDownload = Bound & Pick<MovieRelease, "attempt" | "prefix" | "selection"> & {
   offer: Pick<ReleaseOffer, "key" | "title">;
 };
@@ -59,13 +59,7 @@ type Intent<A> = { retained: A } | { join: Pick<Parameters<typeof joinDownload>[
   checkpoint(metadata: Metadata): Checkpoint | Promise<Checkpoint | Refusal>;
   bound(binding: Bound): A;
 };
-type Watch<S> = Pick<Completion, "stallMs" | "observation" | "guardedResume"> & {
-  source: Bound & { offer: Pick<ReleaseOffer, "key" | "title"> };
-  plan: Position;
-  recover?: boolean;
-  finishPackWait?(): void;
-  completed(): S | Promise<S>;
-};
+type Observation<S> = Watch<WatchedMember,S> | Refusal | { ready:readonly S[] };
 
 export function movieTransfer(run: MovieRun, canReplace: MovieChoices["canReplace"], progress:MovieProgress) {
   return videoTransfer<MovieRelease, MovieDownload, MovieDownload>(run, {
@@ -73,10 +67,10 @@ export function movieTransfer(run: MovieRun, canReplace: MovieChoices["canReplac
     rediscover: run.manual.manualOffer ? undefined : () => run.services.search(run.movie),
     intent: release => ({ release, plan: release, checkpoint: metadata => movieRegistration(run, release, metadata,progress),
       bound: binding => ({ ...release, ...binding }) }),
-    watch: source => ({
-      source, plan: source, recover: run.initial.lossRecoveryKeys?.includes(source.offer.key),
-      stallMs: run.services.timing?.stallMs, completed: () => source,
-      observation: { canReplace: () => canReplace(source.attempt, source.ref.nativeId) },
+    observation: source => videoWatch(run,source,source,{
+      recover: run.initial.lossRecoveryKeys?.includes(source.offer.key),
+      stallMs: run.services.timing?.stallMs, completed: () => [source],
+      canReplace: () => canReplace(source.attempt, source.ref.nativeId),
     }),
   });
 }
@@ -103,7 +97,7 @@ export function tvTransfer(run: TvRun, packs: Packs) {
         joined: link => ({ ...release, ...link, metadata, offer: { key: offerKey, title, provider } }),
       };
     },
-    watch: source => packWatch(run, packs, source),
+    observation: source => packWatch(run, packs, source),
   });
 }
 
@@ -111,7 +105,7 @@ function videoTransfer<R, A, S>(run: MovieRun | TvRun, input: {
   settings: { managedRoot: string; maximumReleaseBytes?: number | null };
   rootId: string; owner: string; media: Descriptor[1]; rediscover?: Descriptor[4];
   intent(release: R): Intent<A>;
-  watch(source: A): Watch<S> | Promise<Watch<S> | Refusal | { ready: S }>;
+  observation(source: A): Promise<Observation<S>>;
 }) {
   const { settings, rootId, owner, media, rediscover } = input;
   const { ctx, services, repo: records, acquisition, active, emit, roots: { contentRoot } } = run;
@@ -120,12 +114,12 @@ function videoTransfer<R, A, S>(run: MovieRun | TvRun, input: {
   const layout = { rootId, owner, contentRoot, downloadRoot: path.join(settings.managedRoot, "downloads") };
   const transfer = { records, client, layout, acquisitionId, assertActive: active };
 
-  async function attach(choice: R): Promise<A | Refusal> {
+  async function registration(choice: R) {
     const intent = input.intent(choice);
-    if ("retained" in intent) return intent.retained;
+    if ("retained" in intent) return intent;
     if ("join" in intent) {
       const link = await joinDownload(ctx.repo, { ...transfer, ...intent.join });
-      return link ? intent.joined(link) : new RejectedRelease("reuse", intent.join.offerKey, intent.join.ref.nativeId);
+      return link ? { retained:intent.joined(link) } : new RejectedRelease("reuse", intent.join.offerKey, intent.join.ref.nativeId);
     }
     const { release, plan: { prefix, attempt } } = intent;
     const { key, provider, inboxId } = release.offer;
@@ -146,7 +140,7 @@ function videoTransfer<R, A, S>(run: MovieRun | TvRun, input: {
     }
     const policy = await intent.checkpoint(metadata);
     if (policy === "done" || policy instanceof RejectedRelease) return policy;
-    const registered = await attachDownload(ctx, {
+    return attachDownload(ctx, {
       ...transfer, attempt, offerKey: key, metainfo, metadata,
       pinned: "cache" in release ? release.location : undefined, requireReuse: policy.requireReuse,
       checkStorage: () => assertVideoStorage(ctx.repo, contentRoot),
@@ -169,38 +163,62 @@ function videoTransfer<R, A, S>(run: MovieRun | TvRun, input: {
         ctx.repo.releaseInbox.recordPick(inboxId, media, run.target.id, acquisition.reason);
         policy.bind(ref, location, id, !records.canInterruptDownload(id, acquisitionId));
       },
+    }, binding => intent.bound({...binding,metadata}), failure => {
+      if (failure.reason === "reuse")
+        emit(`${prefix}:prefill-unavailable`, "retained", "Could not safely prefill this season pack; existing episodes retained");
+      if (failure.reason === "capacity" && failure.detail)
+        emit(`${attempt}:disk-space`, "replacing", failure.detail);
     });
-    if (!(registered instanceof RejectedRelease)) return intent.bound({ ...registered, metadata });
-    if (registered.reason === "reuse")
-      emit(`${prefix}:prefill-unavailable`, "retained", "Could not safely prefill this season pack; existing episodes retained");
-    if (registered.reason === "capacity" && registered.detail)
-      emit(`${attempt}:disk-space`, "replacing", registered.detail);
-    return registered;
   }
+  return { layout, registration, observation:input.observation };
+}
 
-  async function download(attachment: A): Promise<{ready:readonly S[]} | Refusal> {
-    const watch = await input.watch(attachment);
-    if (watch === "done" || watch instanceof RejectedRelease) return watch;
-    if ("ready" in watch) return {ready:[watch.ready]};
-    const { source, plan: { attempt, prefix }, recover, finishPackWait, completed, ...options } = watch;
-    const { control: claim, offer, shared, sourceRoot, metadata } = source;
-    if (recover && !shared) await recoverMissingTorrentSource({ ctx, client, claim, sourceRoot, metadata, prefix });
-    emit(`${attempt}:downloading`, "downloading", `Downloading ${offer.title}`);
-    const outcome = await finishAttachedDownload<S>(ctx, finishPackWait ? `${prefix}:shared-pack` : prefix, {
-      ...options, key:offer.key, completed, client, claim, contentRoot, sourceRoot, shared,
-    });
-    finishPackWait?.();
-    if (outcome instanceof RejectedRelease && !finishPackWait)
-      emit(`${attempt}:${outcome.reason}`, "replacing", outcome.reason === "missing-transfer"
+async function videoWatch<S>(run:MovieRun | TvRun, source:Bound & {offer:Pick<ReleaseOffer,"key"|"title">},
+  {prefix,attempt}:Position, options:Pick<Watch<WatchedMember,S>,"completed"|"stallMs"|"canReplace"|"canWait"|"isComplete"> & {
+    guardedResume?:WatchedMember["guardedResume"]; recover?:boolean; finishPackWait?():void;
+  }):Promise<Watch<WatchedMember,S>> {
+  const {ctx,services:{client},emit,roots:{contentRoot}} = run;
+  const {control:claim,offer,shared,sourceRoot,metadata,ref,location} = source;
+  const {recover,guardedResume,finishPackWait,...policy} = options;
+  if (recover && !shared) await recoverMissingTorrentSource({ctx,client,claim,sourceRoot,metadata,prefix});
+  emit(`${attempt}:downloading`, "downloading", `Downloading ${offer.title}`);
+  if (!ctx.transferWait) throw Error("Transfer observation requires a worker claim");
+  const assertActive = () => {
+    assertWorkerActive(ctx);
+    claim.assertActive();
+  };
+  return {
+    ...policy, assertActive, online:ctx.downloadNetworkAvailable,
+    wait:ctx.transferWait.location(finishPackWait ? prefix+":shared-pack" : prefix,ref,location),
+    parts:[{
+      key:offer.key,client,ref,location,assertActive,passive:shared,guardedResume,
+      record(seen) {
+        assertActive();
+        claim.records.observeDownload(claim.downloadId,seen);
+        ctx.onAcquisitionChange?.();
+      },
+      pause:observed => pauseIfUnneeded(client,{...claim,observed}),
+      seal:row => sealObservedDownload(contentRoot,sourceRoot,client,row,assertActive),
+    }],
+    readyForInspection:shared ? async () => {
+      const plan = await readCanonicalDownload(contentRoot,sourceRoot);
+      assertActive();
+      if (!plan) return true;
+      if (!plan.ready || plan.clientId !== ref.clientId || plan.infoHash !== ref.nativeId)
+        throw new Error("Shared download reservation changed");
+      return plan.sealed;
+    } : undefined,
+    settled(failure) {
+      if (finishPackWait) return finishPackWait();
+      if (failure) emit(`${attempt}:${failure.reason}`, "replacing", failure.reason === "missing-transfer"
         ? "Torrent no longer in the client; looking for a different release"
         : "Download stalled; retained its data and looking for a different release");
-    return outcome;
-  }
-  return { layout, attach, download };
+    },
+  };
 }
 
 async function packWatch(run: TvRun, packs: Packs, source: PackDownload | Retained):
-  Promise<Watch<TvDownload> | Refusal | { ready: TvDownload }> {
+  Promise<Observation<TvDownload>> {
   const { ctx, services: { client }, pending, inspections, episodes, intake, repo, snapshot, active, acquisition } = run;
   const { plan } = source;
   const { attempt, prefix, skipFileIndexes } = plan;
@@ -243,19 +261,17 @@ async function packWatch(run: TvRun, packs: Packs, source: PackDownload | Retain
     active();
     health.assertEligible(offer.key, ref.nativeId);
     repo.observeDownload(repo.bindDownload(acquisition.id, ref, location, offer.key), seen);
-    return { ready };
+    return { ready:[ready] };
   }
   const { control, metadata, reason } = source;
   const resume = run.promotion ? await promotionResume(run, source, inspect) : undefined;
   if (resume === "done" || resume instanceof RejectedRelease) return resume;
   const proof = () => tvSourceSchema.parse(packProof(offer, ref, location, metadata));
-  const watch: Watch<TvDownload> = {
-    source, plan, guardedResume: resume, recover: snapshot.lossRecoveryHashes?.includes(metadata.infoHash),
-    stallMs: packs.stallDeadlineMs,
-    observation: { canReplace: () => packs.canReplace(plan, ref.nativeId) },
-    completed: () => prepare(proof()),
-  };
-  if (!source.shared) return watch;
+  if (!source.shared) return videoWatch(run,source,plan,{
+    guardedResume:resume, recover:snapshot.lossRecoveryHashes?.includes(metadata.infoHash),
+    stallMs:packs.stallDeadlineMs, canReplace:() => packs.canReplace(plan,ref.nativeId),
+    completed:async () => [await prepare(proof())],
+  });
   const pack = proof();
   const canWait = (seen: TorrentSnapshot) => seen.sizeBytes === metadata.size && packs.canWaitForPack(seen);
   let verified = source.kind === "sibling" || !!(pending?.coverageVerified &&
@@ -274,16 +290,18 @@ async function packWatch(run: TvRun, packs: Packs, source: PackDownload | Retain
       verified = true;
     }
   }
-  watch.observation = { isComplete: seen => completeTvSource(pack, seen), canWait: seen => verified && canWait(seen) };
   const selection = { title: offer.title, reason };
   active();
   repo.decision(acquisition.id, { ...intake, selection, waitingForSources: true,
     waitingPack: { title: offer.title, episodeCount: episodes.length } });
-  watch.finishPackWait = () => {
-    active();
-    repo.decision(acquisition.id, { ...intake, selection: { ...selection, provider: offer.provider }, attempt });
-  };
-  return watch;
+  return videoWatch(run,source,plan,{
+    stallMs:packs.stallDeadlineMs, isComplete:seen => completeTvSource(pack,seen), canWait:seen => verified && canWait(seen),
+    completed:async () => [await prepare(pack)],
+    finishPackWait() {
+      active();
+      repo.decision(acquisition.id, { ...intake, selection: { ...selection, provider: offer.provider }, attempt });
+    },
+  });
 }
 
 function checkpoint(run: TvRun, attempt: number) {

@@ -3,7 +3,10 @@ import { directedSearch, type AutoAcquireOptions } from "../media/book-search";
 import { dispatchAdmission, planAdmission } from "@podible/engine/demand";
 import { ownsPart, resumeParts, type PartEvidence } from "@podible/engine/parts";
 import { BooksRepo } from "../repo";
-import { submitDownloads, type DownloadStep } from "../media/transfer-manager";
+import type { DownloadStep } from "../media/transfer-manager";
+import type { attached } from "../media/book-ranking";
+import type { Registration } from "../worker/download-plan";
+import type { RejectedRelease } from "@podible/engine/acquisition";
 import { prepareBookDownload, type BookTorrentBinding } from "../media/book-torrents";
 import type { TorrentClient } from "../media/torrent-client";
 import { getOrFetchCachedTorrentBytes } from "../media/torrent-cache";
@@ -62,7 +65,7 @@ export function snatchPart({provider,guid,title,url,infoHash,sizeBytes}: Omit<Sn
 
 type SnatchResult = { release: ReleaseRow; jobId: number | null; idempotent: boolean; conflict?: "other-edition" };
 
-export const rejectedSnatch = (part: SnatchResult) =>
+const rejectedSnatch = (part: SnatchResult) =>
   !!part.conflict || (part.jobId === null && part.release.status === "failed");
 
 export interface BookRegistration {
@@ -339,12 +342,17 @@ async function verifyReturningParts(repo: BooksRepo, request: SnatchGroupRequest
   return verified;
 }
 
-export async function dispatchSnatchGroup(
+type BookAttachment = z.infer<typeof attached>;
+
+export async function planSnatchGroup(
   repo: BooksRepo,
   settings: AppSettings,
   request: SnatchGroupRequest,
-  runtime: SnatchRuntimeOptions
-) {
+  runtime: SnatchRuntimeOptions & {
+    bind(releases:ReleaseRow[]):BookAttachment | "done";
+    reject(failed:SnatchResult):RejectedRelease;
+  }
+): Promise<Registration<SnatchPart,SnatchResult,BookAttachment>> {
   const writerId = runtime.registration.writerId;
   const acquisition = repo.getJob(writerId);
   if (!acquisition || acquisition.type !== bookJobs.acquire || acquisition.book_id !== request.bookId ||
@@ -595,14 +603,17 @@ export async function dispatchSnatchGroup(
     }, commit, request.mediaType);
   }
 
-  let dispatch: {results:SnatchResult[]; assertAssigned():void};
-  let retained = true;
+  const joined = returning?.join;
+  const cleanup = () => {
+    if (selected == null && runtime.audioEditionRequestId === undefined && !joined)
+      repo.assets.pruneEmptyManifestationIfUnreferenced(manifestationId);
+  };
   try {
     if (runtime.bookRepair) stageBookRepair(repo,{...candidate,...runtime.bookRepair});
     if (runtime.bookUpgrade) stageBookUpgrade(repo,{...candidate,...runtime.bookUpgrade});
-    const writer = returning?.join ?? writerId;
+    const writer = joined ?? writerId;
     const prefix = choiceId ? submittedPrefix(repo,request,runtime,choiceId,writer) : [];
-    dispatch = await submitDownloads(repo,{
+    return {
       parts: request.parts, prefix,
       before: () => runtime.assertWanted?.(),
       reservation: choiceId ? {
@@ -614,24 +625,32 @@ export async function dispatchSnatchGroup(
       } : undefined,
       rejected: rejectedSnatch,
       prepare:registerPart,
-    });
-    const joined = returning?.join;
-    if (joined) repo.transaction(() => {
-      runtime.assertWanted?.();
-      dispatch.assertAssigned();
-      for (const [index,{release}] of dispatch.results.entries()) {
-        repo.authorizeDownload(joined,release.id);
-        retainBookSelectedCopies(repo,release,runtime.selectedCopiesByPart[index]!);
-      }
-      const releaseIds = dispatch.results.map(result => result.release.id);
-      retainManualChoice(repo,request.bookId,request.mediaType,releaseIds.at(-1)!,request.parts.at(-1)!.title,
-        {writerJobId:joined,releaseIds});
-    });
-  } finally {
-    if (selected == null && runtime.audioEditionRequestId === undefined && !returning?.join)
-      retained = !repo.assets.pruneEmptyManifestationIfUnreferenced(manifestationId);
+      cleanup,
+      complete({results,assertAssigned}) {
+        for (const [index,row] of results.entries())
+          runtime.onLog?.(`part=${index} manifestation=${manifestationId} snatch_release=${row.release.id} download_job=${row.jobId} idempotent=${row.idempotent}`);
+        const failed = results.find(rejectedSnatch);
+        if (failed && !joined) return runtime.reject(failed);
+        return repo.transaction(() => {
+          if (joined) runtime.assertWanted?.();
+          assertAssigned();
+          if (joined) {
+            for (const [index,{release}] of results.entries()) {
+              repo.authorizeDownload(joined,release.id);
+              retainBookSelectedCopies(repo,release,runtime.selectedCopiesByPart[index]!);
+            }
+            const releaseIds = results.map(result => result.release.id);
+            retainManualChoice(repo,request.bookId,request.mediaType,releaseIds.at(-1)!,request.parts.at(-1)!.title,
+              {writerJobId:joined,releaseIds});
+          }
+          return runtime.bind(results.filter(row=>row.jobId === writerId).map(row=>row.release));
+        });
+      },
+    };
+  } catch (error) {
+    cleanup();
+    throw error;
   }
-  return {group:{manifestationId:retained ? manifestationId : null,results:dispatch.results},assertAssigned:dispatch.assertAssigned};
 }
 
 export function admitBookFormats(repo: BooksRepo, bookId:number, media:MediaType[] = [...bookFormats],

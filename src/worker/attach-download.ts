@@ -2,20 +2,20 @@ import type { BooksRepo } from "../repo";
 import { realpath } from "node:fs/promises";
 import { torrentLocation, type TorrentRecord } from "../media/torrent-records-schema";
 import { ReconciledRejection, RejectedRelease } from "@podible/engine/acquisition";
-import { downloadDirectory, submitDownloads } from "../media/transfer-manager";
+import { downloadDirectory, type Download } from "../media/transfer-manager";
+import type { Registration } from "./download-plan";
 import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "../media/torrent-client";
 import type { DownloadClaim } from "../media/transfer-controls";
 import { withRegistrationLock } from "../media/torrent-use";
 
-type Registration = import("../media/transfer-manager").Download;
-type Attachment = Omit<Registration, "intent" | "records" | "blocked"> & {
-  records: Registration["records"] & DownloadClaim["records"] & { observeDownload(id: number, seen: TorrentSnapshot): void };
+type Attachment = Omit<Download, "intent" | "records" | "blocked"> & {
+  records: Download["records"] & DownloadClaim["records"] & { observeDownload(id: number, seen: TorrentSnapshot): void };
   attempt: number;
 };
 
-export async function attachDownload(ctx: {
-  repo: Parameters<typeof submitDownloads>[0] & Pick<BooksRepo,"releaseHealth">;
-}, input: Attachment) {
+type Binding = Awaited<ReturnType<typeof restoreDownload>>;
+export function attachDownload<D>(ctx: {repo:Pick<BooksRepo,"releaseHealth">}, input: Attachment,
+  bound:(binding:Binding)=>D, refused?:(failure:RejectedRelease)=>void):Registration<Attachment,Binding|RejectedRelease,D> {
   const { attempt, records, client, metadata, layout, acquisitionId, assertActive } = input;
   assertActive();
   const previous = records.torrent(client.id, metadata.infoHash);
@@ -33,23 +33,31 @@ export async function attachDownload(ctx: {
     }
     return new RejectedRelease(reason, input.offerKey, metadata.infoHash, detail);
   };
-  const {results} = await submitDownloads(ctx.repo,{
+  return {
     parts:[input],
     prepare:part => ({
       download:{...part,intent,blocked}, reject,
-      registered:receipt => blocked() ? reject("blocked",receipt.reconciliation) : receipt,
+      registered({ref,location,existingId,reconciliation}) {
+        if (blocked()) return reject("blocked",reconciliation);
+        const shared = existingId !== null && !records.canInterruptDownload(existingId, acquisitionId);
+        const sourceRoot = downloadDirectory(layout, location);
+        const row = records.torrent(ref.clientId, ref.nativeId);
+        if (!row) throw new Error("Attached download no longer has a library binding");
+        const control = { ref, location, assertActive, records, owner: layout.owner, downloadId: row.id, acquisitionId };
+        return { ref, location, sourceRoot, control, shared };
+      },
     }),
     rejected:result => result instanceof RejectedRelease,
-  });
-  const receipt = results[0]!;
-  if (receipt instanceof RejectedRelease) return receipt;
-  const { ref, location, existingId } = receipt;
-  const shared = existingId !== null && !records.canInterruptDownload(existingId, acquisitionId);
-  const sourceRoot = downloadDirectory(layout, location);
-  const row = records.torrent(ref.clientId, ref.nativeId);
-  if (!row) throw new Error("Attached download no longer has a library binding");
-  const control = { ref, location, assertActive, records, owner: layout.owner, downloadId: row.id, acquisitionId };
-  return { ref, location, sourceRoot, control, shared };
+    complete({results,assertAssigned}) {
+      const result = results[0]!;
+      if (result instanceof RejectedRelease) {
+        refused?.(result);
+        return result;
+      }
+      assertAssigned();
+      return bound(result);
+    },
+  };
 }
 
 export function assertDownloadBinding(input: {

@@ -8,7 +8,8 @@ import { initializeApplication } from "../../src/db";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { downloadObservation } from "../../src/media/download-observation";
 import { captureReuseFile, captureReuseRoot } from "../../src/media/reuse-layout";
-import { registerLibraryDownload, commitRegistration, submitDownloads } from "../../src/media/transfer-manager";
+import { registerLibraryDownload, commitRegistration } from "../../src/media/transfer-manager";
+import { registerGroup } from "../../src/worker/download-plan";
 import { idleTorrentUseRevision } from "../../src/media/torrent-retirement-admission";
 import { withExecutionEffects } from "../../src/runtime/execution-effects";
 import { pauseIfUnneeded, recheckDownload, resumeDownload } from "../../src/media/transfer-controls";
@@ -55,7 +56,7 @@ test("book dispatch restores a submitted prefix and reconciles a lost second add
     calls.push(hash);
     if (hash === f.hashes[1]) f.client.failAddReplyOnce = true;
   };
-  const submit = () => submitDownloads(f.repo,{
+  const submit = () => registerGroup(f.repo,{
     parts:f.parts, prefix:bound.slice(),
     prepare:part => prepareBookDownload(f.repo,f.settings,f.book.id,part.torrentBytes,
       {bookTorrentClient:f.client},binding => {
@@ -64,13 +65,14 @@ test("book dispatch restores a submitted prefix and reconciles a lost second add
         return binding.info_hash;
       },"ebook"),
     rejected:() => false,
+    complete({results,assertAssigned}) { assertAssigned(); return results; },
   });
   await expect(submit()).rejects.toThrow("Lost add acknowledgment");
   expect(calls).toEqual(f.hashes.slice(0,2));
   expect(bound).toEqual(f.hashes.slice(0,1));
   f.reopen();
-  expect((await submit()).results).toEqual(f.hashes);
-  expect((await submit()).results).toEqual(f.hashes);
+  expect(await submit()).toEqual(f.hashes);
+  expect(await submit()).toEqual(f.hashes);
   expect(calls).toEqual(f.hashes);
   expect(bound).toEqual(f.hashes);
 });
@@ -81,7 +83,7 @@ test.each(["before","storage","binding"])("a changed group at %s stops a resumed
   let version = "original", picks = 0;
   const change = (phase:string) => { if (phase === when) version = "replacement"; };
   const prepared:string[] = [];
-  await expect(submitDownloads<string,typeof first>(f.repo,{
+  await expect(registerGroup<string,typeof first,never>(f.repo,{
     parts:["a","b","c"],prefix:[first],
     before(part) { if (part === "b") change("before"); },
     reservation:{
@@ -110,6 +112,7 @@ test.each(["before","storage","binding"])("a changed group at %s stops a resumed
       };
     },
     rejected:() => false,
+    complete({assertAssigned}) { assertAssigned(); throw Error("Unexpected registration"); },
   })).rejects.toThrow("Ordered choice changed");
   expect(prepared).toEqual(when === "before" ? [] : ["b"]);
   expect(f.stats.snatches).toBe(when === "binding" ? 1 : 0);
@@ -348,7 +351,7 @@ test.each(["reuse", "capacity"] as const)("a pinned %s refusal reconciles fresh 
     async ensureAdded(): Promise<never> { adds++; throw new Error("Interrupted add"); },
     async inspect(): Promise<never> { checks++; throw new TorrentNotFoundError(); },
   };
-  const attach = (retry: boolean) => attachDownload({ repo: f.repo }, {
+  const attach = (retry: boolean) => registerGroup(f.repo,attachDownload({ repo: f.repo }, {
     ...f.input, records: f.repo.movies, client, attempt: 0,
     pinned: retry ? { rootId: f.input.layout.rootId, relativePath: `acquisition-${acquisitionId}-0` } : undefined,
     metadata: retry && reason === "capacity" ? { ...metadata,
@@ -356,7 +359,7 @@ test.each(["reuse", "capacity"] as const)("a pinned %s refusal reconciles fresh 
     requireReuse: retry && reason === "reuse" ? {
       eligible: () => false, mayRejoin: () => false, assertActive() {}, plan: async () => null,
     } : undefined,
-  });
+  },binding => binding));
   await expect(withExecutionEffects(scope, () => attach(false))).rejects.toThrow("Interrupted add");
   const rejected: RejectedRelease[] = [];
   const unexpected = async (): Promise<never> => { throw new Error("Unexpected transfer"); };

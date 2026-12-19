@@ -1,15 +1,38 @@
 import type { CandidateHistory, Choice } from "@podible/engine/choices";
-import type { Checkpoints, MediaAdapter, RejectedRelease, RecoveryAction } from "@podible/engine/acquisition";
+import { executeSeed } from "../media/seed-execution";
+import { submitDownloads, type DownloadGroup } from "../media/transfer-manager";
+import { watchDownloads, type Watch, type WatchedMember } from "../media/download-observation";
+import { RejectedRelease, type Checkpoints, type MediaAdapter, type RecoveryAction } from "@podible/engine/acquisition";
 import type { BooksRepo } from "../repo";
 import { admission } from "./selection";
 
 type Bindings<A,R,D,S> = Pick<Checkpoints<A,R,D,S>,"registration"|"transfer"|"inspection">;
-type Plan<A,R,D,S,I,V> = Omit<MediaAdapter<A,R,D,S,I,V>,"admission"|"checkpoints"|"recovery">;
+export type SelectedSeed = Omit<Parameters<typeof executeSeed<RejectedRelease|"done">>[0],"watching"|"repo">;
+type SeedIntent = {seed:SelectedSeed};
+type Finish<T> = T | RejectedRelease | "done";
+export type Registration<P,T,D> = DownloadGroup<P,T> & {
+  complete(dispatch:{results:T[];assertAssigned():void}):Finish<D>;
+  cleanup?():void;
+};
+export type Plan<A,R,D,S,I,V,P,T,M extends WatchedMember> =
+  Omit<MediaAdapter<A,R,D,S,I,V>,"admission"|"checkpoints"|"recovery"|"attach"|"download"> & {
+    registration(choice:R):Promise<Finish<Registration<P,T,D>|{retained:D}|SeedIntent>>;
+    observation(attachment:D):Promise<Finish<Watch<M,S>|{ready:readonly S[]}|SeedIntent>>;
+  };
+
+export async function registerGroup<P,T,D>(repo:Parameters<typeof submitDownloads>[0], group:Registration<P,T,D>) {
+  try {
+    const dispatch = await submitDownloads(repo,group);
+    return group.complete(dispatch);
+  } finally {
+    group.cleanup?.();
+  }
+}
 
 // A saved choice identifies the whole group. The add waiting for a reply
 // can be a later member, whose identity must still fence reconciliation.
-export function downloadPlan<A,R,D,S,I,V>(repo:BooksRepo, history:CandidateHistory,
-  ports:Plan<A,R,D,S,I,V>, binding:Bindings<A,R,D,S>, policy:{
+export function downloadPlan<A,R,D,S,I,V,P,T,M extends WatchedMember>(repo:BooksRepo, history:CandidateHistory,
+  ports:Plan<A,R,D,S,I,V,P,T,M>, binding:Bindings<A,R,D,S>, policy:{
     fixed?:boolean;
     groupKey?:string;
     clearAbsentRegistration?():void;
@@ -17,8 +40,21 @@ export function downloadPlan<A,R,D,S,I,V>(repo:BooksRepo, history:CandidateHisto
     stopped?():void;
   }): MediaAdapter<A,R,D,S,I,V> {
   const guard = admission(repo);
+  const {registration,observation,...stages} = ports;
   return {
-    ...ports, admission:guard,
+    ...stages, admission:guard,
+    async attach(release) {
+      const plan = await registration(release);
+      if (plan === "done" || plan instanceof RejectedRelease) return plan;
+      if ("seed" in plan) return executeSeed({...plan.seed,repo,watching:false});
+      return "retained" in plan ? plan.retained : registerGroup(repo,plan);
+    },
+    async download(attachment) {
+      const plan = await observation(attachment);
+      if (plan === "done" || plan instanceof RejectedRelease || "ready" in plan) return plan;
+      if ("seed" in plan) return executeSeed({...plan.seed,repo,watching:true});
+      return watchDownloads(plan);
+    },
     checkpoints:{
       ...binding, isBlocked:guard.blocked,
       history:{
