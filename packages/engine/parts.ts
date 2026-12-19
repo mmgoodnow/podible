@@ -88,7 +88,6 @@ export function settleObservedAdd<T>(intent:RegistrationIdentity, observed:Regis
 // the client: submit must reconcile it before making another external call.
 export type PartGroup<P,R> = {
   parts: readonly P[];
-  start?: number;
   prefix?: readonly NoInfer<R>[];
   before?(part: P, index: number): void;
   reservation?: RegistrationReader & {
@@ -100,20 +99,27 @@ export type PartGroup<P,R> = {
 export async function submitParts<P, R>(group: PartGroup<P,R> & {
   submit(part: P, index: number, assertCurrent:()=>void): Promise<R>;
 }): Promise<{results:R[]; assertAssigned():void}> {
-  const {parts,prefix} = group;
-  // Reconfirm the final saved receipt, even for an entirely submitted choice.
-  const start = prefix ? Math.max(0,prefix.length-1) : group.start ?? 0;
-  if ((prefix && group.start !== undefined) || !Number.isSafeInteger(start) || start < 0 || start >= parts.length)
+  const {parts,prefix=[],reservation} = group;
+  if (!parts.length || prefix.length > parts.length || (prefix.length && !reservation))
     throw new Error("Invalid registration position");
-  const results: R[] = prefix?.slice(0,start) ?? [];
+  const results: R[] = prefix.slice();
   let assertAssigned = () => {};
-  for (let i = start; i < parts.length; i++) {
+  if (prefix.length && reservation) {
+    group.before?.(parts[prefix.length-1]!,prefix.length-1);
+    const expected = reservation.read();
+    if (!expected || expected.slots.length !== parts.length || assignedParts(expected) !== prefix.length ||
+        !prefix.every((result,i) => {
+          const receipt = reservation.receipt(parts[i]!,result,i);
+          return !group.rejected(result) && matchesPart(expected,i,{...receipt,writer:receipt.writer ?? expected.owner});
+        })) throw Error("Ordered choice changed");
+    assertAssigned = reservationGuard(reservation,expected);
+  }
+  for (let i = prefix.length; i < parts.length; i++) {
     group.before?.(parts[i]!,i);
     assertAssigned();
     const part = parts[i]!;
-    const guard = group.reservation && registrationGuard(group.reservation,parts.length,i);
-    const result = prefix && i < prefix.length ? prefix[i]!
-      : await group.submit(part,i,guard?.assertCurrent ?? (() => {}));
+    const guard = reservation && registrationGuard(reservation,parts.length,i);
+    const result = await group.submit(part,i,guard?.assertCurrent ?? (() => {}));
     results.push(result);
     if (group.rejected(result))
       return {results,assertAssigned() { throw new Error("Cannot acknowledge a rejected choice"); }};
@@ -188,6 +194,17 @@ export function assignPart(choice:Reservation, position:number,
   return {action:"assign",choice:next} as const;
 }
 
+function reservationGuard({read}:RegistrationReader, plan:Reservation) {
+  return () => {
+    const current = read();
+    if (!current || current.owner !== plan.owner || current.version !== plan.version || current.slots.length !== plan.slots.length ||
+        current.slots.some(({offer,writer,release,transfer},i) => {
+          const prior = plan.slots[i]!;
+          return prior.offer !== offer || prior.writer !== writer || prior.release !== release || prior.transfer !== transfer;
+        })) throw Error("Ordered choice changed");
+  };
+}
+
 // Waiting for a lock, metadata or a client response can let another writer
 // take over. Do not spend the original worker's authority on the new group.
 function registrationGuard({read}: RegistrationReader, size:number, index:number) {
@@ -195,26 +212,18 @@ function registrationGuard({read}: RegistrationReader, size:number, index:number
   const assigned = expected && assignedParts(expected);
   if (!expected || expected.slots.length !== size || assigned == null ||
       (assigned !== index && assigned !== index + 1)) throw new Error("Ordered choice changed");
-  const verify = (current:Reservation|null, plan:Reservation) => {
-    if (!current || current.owner !== plan.owner || current.version !== plan.version || current.slots.length !== size ||
-        current.slots.some(({offer,writer,release,transfer},i) => {
-          const prior = plan.slots[i]!;
-          return prior.offer !== offer || prior.writer !== writer || prior.release !== release ||
-            prior.transfer !== transfer;
-        })) throw new Error("Ordered choice changed");
-  };
   return {
-    assertCurrent: () => verify(read(),expected),
+    assertCurrent: reservationGuard({read},expected),
     confirm(receipt:PartReceipt) {
       // Only this part can gain a writer. A join with no new job must
       // still be backed by the exact producer we saw before dispatch.
-      const current = read();
       const prior = expected.slots[index]!;
       const writer = receipt.writer ?? prior.writer;
       const plan = writer && assignPart(expected,index,{...receipt,writer,offer:prior.offer});
       if (!plan) throw new Error("Ordered choice changed");
-      verify(current,plan.choice);
-      return () => verify(read(),plan.choice);
+      const verify = reservationGuard({read},plan.choice);
+      verify();
+      return verify;
     },
   };
 }

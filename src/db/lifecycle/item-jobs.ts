@@ -193,6 +193,7 @@ export class ItemJobs {
       throw new Error("Mismatched selection checkpoint");
     if (ordered) this.jobs.acquisitionParts.assertPrefix(ordered.id,ordered.writer,
       parts.map(({release,transfer}) => ({release:release.id,transfer:transfer.id})),through);
+    return through + 1;
   }
 
   scope({ id, workId, action }: ItemCommand, phase: "acquire" | "reconcile" | "settle-add" = "acquire",

@@ -58,6 +58,13 @@ test("book dispatch restores a submitted prefix and reconciles a lost second add
   };
   const submit = () => registerGroup(f.repo,{
     parts:f.parts, prefix:bound.slice(),
+    reservation:{
+      read:() => ({owner:1,slots:f.hashes.map((offer,i) => ({
+        offer,writer:bound[i] ? 1 : null,release:bound[i] ?? null,
+        transfer:bound[i] ? f.repo.bookTorrents.get(bound[i]!)!.transferId : null,
+      }))}),
+      receipt:(_,release:string) => ({writer:1,release,transfer:f.repo.bookTorrents.get(release)!.transferId}),
+    },
     prepare:part => prepareBookDownload(f.repo,f.settings,f.book.id,part.torrentBytes,
       {bookTorrentClient:f.client},binding => {
         expect(f.db.inTransaction).toBe(true);

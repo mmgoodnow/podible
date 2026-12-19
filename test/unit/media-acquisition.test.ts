@@ -55,14 +55,22 @@ test("a group spends one position and a duplicate cannot shrink it into a partia
 test("an interrupted choice must settle the pinned part before submitting more", async () => {
   const submitted: string[] = [];
   const group = {
-    parts:["finished","uncertain","later"],start:1,
+    parts:["finished","uncertain","later"],prefix:["finished"],
+    reservation:{
+      read:() => ({owner:1,slots:[
+        {writer:1,offer:"finished",release:"finished",transfer:"first"},
+        ...["uncertain","later"].map(offer => ({offer,writer:null,release:null,transfer:null})),
+      ]}),
+      receipt:(release:string) => ({writer:1,release,transfer:"first"}),
+    },
     submit:async (part:string) => { submitted.push(part); return "rejected"; },
     rejected:(result:string) => result === "rejected",
   };
   const dispatch = await submitParts(group);
-  expect(dispatch.results).toEqual(["rejected"]);
+  expect(dispatch.results).toEqual(["finished","rejected"]);
   expect(dispatch.assertAssigned).toThrow("Cannot acknowledge a rejected choice");
-  await expect(submitParts({...group,start:3})).rejects.toThrow("Invalid registration position");
+  await expect(submitParts({...group,reservation:undefined})).rejects.toThrow("Invalid registration position");
+  await expect(submitParts({...group,prefix:["a","b","c","d"]})).rejects.toThrow("Invalid registration position");
   expect(submitted).toEqual(["uncertain"]);
 });
 
@@ -82,15 +90,30 @@ test("only the owner can advance one slot of the same choice", () => {
   expect(assignPart(start.choice,0,{...first,writer:4})).toBeUndefined();
 });
 
+test("a correct last receipt cannot hide a changed earlier transfer", async () => {
+  const prefix = ["a","b"].map(offer => ({writer:1,offer,release:offer,transfer:"transfer:"+offer}));
+  const slots = [{...prefix[0]!,transfer:"different"},prefix[1]!];
+  let sent = false;
+  await expect(submitParts({
+    parts:["a","b"],prefix,
+    reservation:{read:() => ({owner:1,slots}),receipt:(_,result) => result},
+    async submit() { sent = true; return prefix[0]!; },
+    rejected:() => false,
+  })).rejects.toThrow("Ordered choice changed");
+  expect(sent).toBe(false);
+});
+
 test("dispatch cannot acknowledge a changed prefix", async () => {
   const slots = ["a","b"].map(offer => ({
     writer:1,offer,release:offer,transfer:"transfer:"+offer,
   }));
-  const read = () => ({owner:1,slots:slots.map(slot => ({...slot}))});
+  const read = () => ({owner:1,slots:[{...slots[0]!}, sent ? slots[1]! : {writer:null,offer:"b",release:null,transfer:null}]});
+  let sent = false;
   const receipt = {...slots[1]!};
   await expect(submitParts({
-    parts:["a","b"],start:1,reservation:{read,receipt:() => receipt},
+    parts:["a","b"],prefix:[true],reservation:{read,receipt:part => part==="a" ? slots[0]! : receipt},
     async submit() {
+      sent = true;
       // Another internally consistent reservation is not this writer's prefix.
       slots[0]!.transfer = "transfer:other";
       return true;

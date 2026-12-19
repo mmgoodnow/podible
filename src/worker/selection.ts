@@ -141,7 +141,7 @@ export const baseline = z.array(z.strictObject({
 type Baseline = z.infer<typeof baseline>;
 type Plan = {
   history:CandidateHistory; baseline:Baseline; attempts:ReleaseChoice[]; position:number;
-  rankingId?:string; part?:number; ordered?:ReturnType<typeof orderedChoice>;
+  rankingId?:string; part?:number; confirmed?:number; ordered?:ReturnType<typeof orderedChoice>;
 };
 
 const reference = z.strictObject({v:z.literal(3),rankingId,part:z.number().int().positive().optional()});
@@ -241,9 +241,10 @@ export function restorePlan(repo: BooksRepo, jobs: ItemJobs, command: ItemComman
       last.choiceId !== rejected?.choiceId || last.part !== rejected?.part)
     throw new Error("Mismatched selection checkpoint");
 
+  let confirmed;
   if (!discovering) {
     const registering = claim.stage === "register" || claim.stage === "settle-add";
-    jobs.assertPartPrefix(command.id,parts,registering ? part ?? 0 : parts.length - 1,group,registering);
+    confirmed = jobs.assertPartPrefix(command.id,parts,registering ? part ?? 0 : parts.length - 1,group,registering);
   }
-  return {history,baseline:context.baseline,attempts,position:cursor.position,rankingId:id,part,ordered:group};
+  return {history,baseline:context.baseline,attempts,position:cursor.position,rankingId:id,part,confirmed,ordered:group};
 }

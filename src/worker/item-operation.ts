@@ -315,7 +315,7 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
         const start = plan.part ?? 0;
         const ordered = plan.ordered;
         return {
-          parts, start,
+          parts, prefix:ordered ? parts.slice(0,plan.confirmed ?? 0).map(() => null) : [],
           reservation: ordered && {
             read:() => repo.acquisitionParts.get(ordered.id),
             receipt:part => ({writer:ordered.writer,release:part.release.id,transfer:part.transfer.id}),

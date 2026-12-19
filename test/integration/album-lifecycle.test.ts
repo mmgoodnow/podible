@@ -5,7 +5,9 @@ import { RegistrationJournal } from "@podible/lifecycle/registration";
 import { configureDelivery, drainDeliveries, addressFor } from "../fixtures/notifications";
 import type { Database } from "bun:sqlite";
 import { application } from "../fixtures/application";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import * as downloads from "../../src/media/download-observation";
+import * as transfers from "../../src/media/transfer-manager";
 import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { TransmissionAdapter, TransmissionRpc } from "../../src/media/transmission-client";
 import { tmpdir } from "node:os";
@@ -822,7 +824,7 @@ function blockRelease(repo: BooksRepo, name = "original") {
 
 const parts = ["part-1", "part-2"];
 
-async function startMultipart(f: ReturnType<typeof fixture>, second: "lost" | "waiting") {
+async function startMultipart(f: ReturnType<typeof fixture>, second: "lost" | "waiting" | "confirmed") {
   const family = f.services.families[0]!;
   f.services.discover = async () => [...parts, "replacement"].map(offer);
   family.rank = () => [[0,1],[2]];
@@ -846,7 +848,11 @@ async function startMultipart(f: ReturnType<typeof fixture>, second: "lost" | "w
   };
   const first = await f.app.command("first");
   const job = first.jobId!;
-  if (second === "lost") {
+  if (second === "confirmed") {
+    using interrupted = spyOn(downloads,"watchDownloads").mockRejectedValueOnce(Error("Stopped before observing"));
+    await expect(f.app.step(job)).rejects.toThrow("Stopped before observing");
+    expect(f.app.operation(job)).toMatchObject({stage:"register",failures:1});
+  } else if (second === "lost") {
     await expect(f.app.step(job)).rejects.toThrow("Lost register response");
     expect(f.app.operation(job)).toMatchObject({ stage: "register", failures: 1 });
   } else {
@@ -863,6 +869,17 @@ async function startMultipart(f: ReturnType<typeof fixture>, second: "lost" | "w
   f.observations.length = 0;
   return { job, requestId: first.requestId };
 }
+
+test("a crash after the final confirmed add resumes the group without registering either disc again", async () => {
+  using f = fixture("fresh");
+  const {job} = await startMultipart(f,"confirmed");
+  Object.assign(f.records.get("transfer:part-2")!,{complete:true,state:"seeding"});
+  using register = spyOn(transfers,"registerLibraryDownload");
+  await f.restart().run(job);
+  expect(register).not.toHaveBeenCalled();
+  expect(f.registrations).toEqual(parts);
+  expect(f.published.size).toBe(1);
+});
 
 test("an interrupted second seal cannot hand the first disc to inspection", async () => {
   using f = fixture("fresh");
