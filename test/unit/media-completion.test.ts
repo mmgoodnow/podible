@@ -1,4 +1,6 @@
-import { expect, setSystemTime, test } from "bun:test";
+import { FakeBookTorrentClient } from "../mocks/book-torrent";
+import * as downloads from "../../src/media/download-observation";
+import { expect, setSystemTime, spyOn, test } from "bun:test";
 import type { TorrentSnapshot } from "../../src/media/torrent-client";
 import { observeOne } from "../fixtures/observe-one";
 import { watchDownloads } from "../../src/media/download-observation";
@@ -45,6 +47,17 @@ test("losing the lease while sealing prevents the inspection handoff", async () 
   const events: string[] = [];
   let active = true;
   const assertActive = () => { if (!active) throw new Error("Lost lease"); };
+  const client = new FakeBookTorrentClient("fixture");
+  const ref = {...base.ref,clientId:client.id};
+  client.inspect = async () => {
+    events.push("read");
+    return {...base,ref,state:"seeding",complete:true,bytesDone:100,errorKind:undefined};
+  };
+  using seal = spyOn(downloads,"sealObservedDownload").mockImplementation(async () => {
+    events.push("sealed");
+    active = false;
+    return null;
+  });
   await expect(watchDownloads({
     assertActive,
     wait: {
@@ -53,17 +66,9 @@ test("losing the lease while sealing prevents the inspection handoff", async () 
     },
     completed:rows => rows,
     parts:[{
-      key:base.ref.nativeId,ref:base.ref,location:base.location,assertActive,
-      client:{
-        id:base.ref.clientId,
-        async inspect():Promise<TorrentSnapshot> {
-          events.push("read");
-          return {...base,state:"seeding",complete:true,bytesDone:100,errorKind:undefined};
-        },
-        async resume() { throw Error("Unexpected resume"); },
-      },
+      key:ref.nativeId,ref,location:base.location,assertActive,client,
       record() { events.push("observed"); },
-      async seal() { events.push("sealed"); active = false; },
+      storage:async () => ({contentRoot:"fixture",sourceRoot:"source",client}),
     }],
   })).rejects.toThrow("Lost lease");
   expect(events).toEqual(["subscribed","read","observed","sealed"]);

@@ -1,10 +1,19 @@
 import { inspectIfPresent, type DownloadLocation, type TorrentClient, type TorrentRef, type TorrentSnapshot } from "./torrent-client";
 import { withRegistrationLock } from "./torrent-use";
-import { resumeDownload } from "./transfer-controls";
+import { type DownloadClaim, pauseIfUnneeded, resumeDownload } from "./transfer-controls";
 import { inspectCanonicalDownload, readCanonicalDownload, sealCanonicalDownload } from "./canonical-download";
 import { assertDownloadIdentity, downloadComplete } from "./download-lifecycle";
 import { RejectedRelease } from "@podible/engine/acquisition";
-import { observeTransfers } from "@podible/engine/observation";
+import { observeTransfers, retainsPrefill } from "@podible/engine/observation";
+
+export type SealedSource = {
+  contentRoot:string; sourceRoot:string; row:TorrentSnapshot;
+  reservation:Awaited<ReturnType<typeof sealObservedDownload>>;
+};
+type Storage = Pick<SealedSource,"contentRoot"|"sourceRoot"> & {
+  client:TorrentClient;
+  metadata?:Parameters<typeof inspectCanonicalDownload>[0]["metadata"];
+};
 
 type Member = {
   client:Pick<TorrentClient,"id"|"inspect"|"inspectGroup"|"resume"|"resumeWhenStable">;
@@ -13,9 +22,9 @@ type Member = {
   assertActive():void;
   record?(row:TorrentSnapshot):void;
   passive?:boolean;
-  guardedResume?():Promise<unknown>;
-  pause?(row:TorrentSnapshot):Promise<unknown>;
-  seal?(row:TorrentSnapshot):Promise<unknown>;
+  storage?():Promise<Storage>;
+  control?:{client:TorrentClient;claim:DownloadClaim};
+  prefill?:{size:number;verified:number;eligible():boolean};
 };
 
 // Observation does not grant control. Under the same lock used for adds,
@@ -25,11 +34,7 @@ export function downloadObservation(members:readonly Member[]) {
   async function resume(index = 0) {
     const member = members[index]!;
     if (member.passive) return;
-    if (member.guardedResume) {
-      member.assertActive();
-      return member.guardedResume();
-    }
-    const {client,ref} = member;
+    const {client,ref,prefill} = member;
     return withRegistrationLock({clientId:ref.clientId,infoHash:ref.nativeId},async () => {
       member.assertActive();
       const prior = seen[index];
@@ -37,6 +42,8 @@ export function downloadObservation(members:readonly Member[]) {
       const current = await client.inspect(ref);
       if (prior.registrationDigest !== current.registrationDigest)
         throw Error("Registration changed before resume");
+      if (prefill && (!retainsPrefill(current,prefill.size,prefill.verified) || !prefill.eligible()))
+        throw Error("Download can no longer resume safely with local reuse");
       await resumeDownload(client,member,current);
     });
   }
@@ -53,7 +60,7 @@ export function downloadObservation(members:readonly Member[]) {
       members[index]!.record?.(row);
     },
     resume,
-    resumeWhenStable:members.some(m => !m.passive && !m.guardedResume && m.client.resumeWhenStable) ? resume : undefined,
+    resumeWhenStable:members.some(m => !m.passive && !m.prefill && m.client.resumeWhenStable) ? resume : undefined,
   };
 }
 
@@ -63,12 +70,14 @@ export type Watch<P extends WatchedMember,S> = Omit<Parameters<typeof observeTra
   "read"|"record"|"resume"|"resumeWhenStable"|"validate"|"seal"|"pause"|"partial"> & {
   validate?(part:P,row:TorrentSnapshot):void;
   settled?(failure?:RejectedRelease):void;
-  partial?(complete:readonly P[]):readonly S[];
-  completed(rows:TorrentSnapshot[]):readonly S[]|Promise<readonly S[]>;
+  partial?(complete:readonly P[], receipts:readonly (SealedSource|undefined)[]):readonly S[];
+  completed(rows:TorrentSnapshot[], receipts:readonly (SealedSource|undefined)[]):readonly S[]|Promise<readonly S[]>;
 };
 
 export async function watchDownloads<P extends WatchedMember,S>(input:Watch<P,S>):Promise<Batch<S>|RejectedRelease> {
   const watch = downloadObservation(input.parts);
+  const sealed = new Map<P,SealedSource>();
+  const receipt = (part:P) => sealed.get(part);
   const next = await observeTransfers<P,TorrentSnapshot,RejectedRelease|Batch<S>>({
     ...input,...watch,
     resume:input.parts.every(m => m.passive) ? undefined : watch.resume,
@@ -76,12 +85,23 @@ export async function watchDownloads<P extends WatchedMember,S>(input:Watch<P,S>
       assertDownloadIdentity(row,part.ref,part.location);
       input.validate?.(part,row);
     },
-    partial(parts,park) {
-      const ready = input.partial?.(parts);
-      if (ready?.length) return {ready,park};
+    partial:input.partial && ((parts,park) => {
+      const ready = input.partial!(parts,parts.map(receipt));
+      if (ready.length) return {ready,park};
+    }),
+    async seal(part,row) {
+      if (part.passive || !part.storage) return;
+      part.assertActive();
+      const {contentRoot,sourceRoot,client,metadata} = await part.storage();
+      part.assertActive();
+      if (client.id !== part.client.id) throw Error("Storage client changed");
+      const reservation = await sealObservedDownload(contentRoot,sourceRoot,client,row,part.assertActive,metadata);
+      sealed.set(part,{contentRoot,sourceRoot,row,reservation});
     },
-    seal:(part,row) => part.passive ? undefined : part.seal?.(row),
-    pause:(part,row) => part.passive || row.seedOnly ? undefined : part.pause?.(row),
+    pause(part,observed) {
+      if (!part.passive && !observed.seedOnly && part.control)
+        return pauseIfUnneeded(part.control.client,{...part.control.claim,observed});
+    },
   });
   if (next instanceof RejectedRelease || "ready" in next) return next;
   if (next.kind !== "complete") {
@@ -90,7 +110,7 @@ export async function watchDownloads<P extends WatchedMember,S>(input:Watch<P,S>
     return failure;
   }
   input.settled?.();
-  const ready = await input.completed(next.rows);
+  const ready = await input.completed(next.rows,input.parts.map(receipt));
   input.assertActive();
   return {ready};
 }

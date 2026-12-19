@@ -3,6 +3,7 @@ import { selectManualImportPaths } from "../library/agents";
 import { ImportSelectionError } from "@podible/books/files";
 import { importReleaseFromPath, inspectImportPath } from "../library/importer";
 import { bookDownloadClient } from "../media/book-torrents";
+import type { SealedSource } from "../media/download-observation";
 import { bookJobs } from "../media/formats";
 import { isExecutionInterruption } from "../runtime/execution-control";
 import { finalizeBookUpgrade, stageBookRepair } from "../library/quality-state";
@@ -34,6 +35,7 @@ type ImportJobPayload = {
 export type BookSource = {
   release: ReleaseRow;
   payload: ImportJobPayload;
+  sealed?:SealedSource;
   assertWanted?: () => void;
 };
 
@@ -77,9 +79,12 @@ async function inspectBookSource(ctx: WorkerContext, job: JobRow, book: BookSour
     return new RejectedRelease("wrong-file",String(release.id),release.info_hash,"No attached transfer to review");
   const inspected = payload.userReportedIssue
     ? {releaseId:release.id,nativeId:release.info_hash,clientId:managed?.client_id ?? null} : undefined;
-  const source = !managed && (payload.basePath || payload.selectedPaths?.length)
+  const source = !book.sealed && !managed && (payload.basePath || payload.selectedPaths?.length)
     ? {basePath:payload.basePath,selectedPaths:payload.selectedPaths ?? []}
-    : await bookDownloadClient(ctx.repo, ctx.bookTorrentClient, release.id).getImportSource(release.info_hash,() => assertWorkerActive(ctx));
+    : await bookDownloadClient(ctx.repo, ctx.bookTorrentClient, release.id).getImportSource(release.info_hash,() => {
+        assertWorkerActive(ctx);
+        book.assertWanted?.();
+      },book.sealed);
   const basePath = source.basePath;
   if (!basePath) throw new Error("Import source is not ready");
   const importSource = {basePath, selectedPaths:source.selectedPaths, inspected,freshDecisionReview:Boolean(managed && payload.preferAgentFirst &&

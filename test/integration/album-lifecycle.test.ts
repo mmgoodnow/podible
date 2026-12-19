@@ -864,6 +864,32 @@ async function startMultipart(f: ReturnType<typeof fixture>, second: "lost" | "w
   return { job, requestId: first.requestId };
 }
 
+test("an interrupted second seal cannot hand the first disc to inspection", async () => {
+  using f = fixture("fresh");
+  const {job} = await startMultipart(f,"waiting");
+  Object.assign(f.records.get("transfer:part-2")!,{complete:true,state:"seeding"});
+  const {client} = f.services;
+  const seal = client.sealDownload!, files = client.files;
+  const inspected:string[] = [];
+  client.files = async ref => {
+    inspected.push(ref.nativeId);
+    return files(ref);
+  };
+  client.sealDownload = async ref => {
+    if (ref.nativeId === offer("part-2").transfer.nativeId) throw Error("Second seal interrupted");
+    await seal(ref);
+  };
+  await expect(f.restart().step(job)).rejects.toThrow("Second seal interrupted");
+  expect(f.records.get("transfer:part-1")!.seedOnly).toBe(true);
+  expect(inspected).toEqual([]);
+  expect(f.published.size).toBe(0);
+  client.sealDownload = seal;
+  await f.restart().run(job);
+  expect(new Set(inspected)).toEqual(new Set(parts.map(name => offer(name).transfer.nativeId)));
+  expect(f.registrations).toEqual(parts);
+  expect(f.published.size).toBe(1);
+});
+
 test("every part can wake the same writer during its first read, with no second snapshot", async () => {
   using f = fixture("fresh");
   const read = f.services.client.inspectGroup!;

@@ -1,7 +1,9 @@
 import { InventoryStore, ReleaseStore } from "@podible/lifecycle/store";
 import { threeVolumes } from "../fixtures/three-volumes";
 import { bookPartWriters } from "../../src/library/book-parts";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import * as observation from "../../src/media/download-observation";
+import type { TorrentRef } from "../../src/media/torrent-client";
 import type { Database } from "bun:sqlite";
 import { initializeApplication, openDatabase } from "../../src/db";
 import { reviewProducer } from "../../src/db/lifecycle/book-attempts";
@@ -151,6 +153,71 @@ test("inline downloads follow slot custody, not the original registration offer"
   const other = f.repo.createJob({type:"import",bookId:f.book.id,releaseId:rows[0]!.release_id!});
   expect(f.db.run("UPDATE lifecycle_choice_parts SET writer_job_id=? WHERE position=0",[other.id]).changes).toBe(1);
   expect(f.repo.getDownload(undefined,rows[0]!.contribution_id)?.current).toBe(false);
+});
+
+test("partial and final batches seal only outstanding volumes before import", async () => {
+  using f = threeVolumes();
+  Object.assign(f.client.capabilities,{canonicalDownloads:true});
+  const sealed:string[] = [];
+  Object.assign(f.client,{async sealDownload(ref:TorrentRef) {
+    f.client.records.get(ref.nativeId)!.snapshot.seedOnly = true;
+    sealed.push(ref.nativeId);
+  }});
+  const writer = await f.start();
+  using seal = spyOn(observation,"sealObservedDownload");
+  const files = f.client.files.bind(f.client);
+  const beforeImport:string[][] = [];
+  f.client.files = async ref => {
+    beforeImport.push([...sealed]);
+    return files(ref);
+  };
+  f.complete(2);
+  expect(f.signal(2)).toBe(1);
+  await f.tick();
+  expect(f.repo.assets.findAssetByProducer(writer,2)).not.toBeNull();
+  expect(beforeImport).toEqual([[f.hashes[2]!]]);
+  f.reopen();
+  f.complete(0);
+  f.complete(1);
+  expect(f.signal(0)).toBe(1);
+  await f.tick();
+  const order = [f.hashes[2]!,f.hashes[0]!,f.hashes[1]!];
+  expect(sealed).toEqual(order);
+  expect(seal.mock.calls.map(call=>call[3].ref.nativeId)).toEqual(order);
+  expect(beforeImport.slice(1)).toEqual([order,order]);
+  expect(f.repo.getJobStatus(writer)).toBe("succeeded");
+});
+
+test("inspection replay without in-memory receipts revalidates each source through sealing", async () => {
+  using f = threeVolumes();
+  const writer = await f.start();
+  using seal = spyOn(observation,"sealObservedDownload");
+  using files = spyOn(f.client,"files").mockRejectedValueOnce(Error("Interrupted file proof"));
+  for (const index of [0,1,2]) f.complete(index);
+  expect(f.signal(0)).toBe(1);
+  await expect(f.tick()).rejects.toThrow("Interrupted file proof");
+  expect(f.op(0).stage).toBe("inspect");
+  expect(seal.mock.calls.map(call=>call[3].ref.nativeId)).toEqual(f.hashes);
+  f.reopen();
+  f.expireBackoff(0);
+  await f.tick();
+  expect(seal.mock.calls.map(call=>call[3].ref.nativeId)).toEqual([...f.hashes,...f.hashes]);
+  expect(files).toHaveBeenCalledTimes(4);
+  expect(f.repo.getJobStatus(writer)).toBe("succeeded");
+});
+
+test("a registration replaced after the partial snapshot cannot supply import files", async () => {
+  using f = threeVolumes();
+  const writer = await f.start();
+  const record = f.client.records.get(f.hashes[1]!)!;
+  record.snapshot.registrationDigest = "a".repeat(64);
+  f.client.duringRead = () => { record.snapshot.registrationDigest = "b".repeat(64); };
+  using files = spyOn(f.client,"files");
+  f.complete(1);
+  expect(f.signal(1)).toBe(1);
+  await expect(f.tick()).rejects.toThrow("Book registration changed after sealing");
+  expect(files).not.toHaveBeenCalled();
+  expect(f.repo.assets.findAssetByProducer(writer,1)).toBeNull();
 });
 
 test("one acquisition publishes distinct ordered releases across restarts without child jobs", async () => {

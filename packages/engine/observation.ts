@@ -206,11 +206,16 @@ export async function observeTransfers<P,T extends Observed,F = never>(input:Obs
   snapshot.forEach((row,index) => { if (row) input.record?.(row,index); });
   const next = await scheduleObservation(snapshot,saved,input);
   assertActive();
-  if (next.kind === "complete") {
-    if (input.seal) for (const [i,part] of parts.entries()) {
-      const seal = input.seal(part,next.rows[i]!);
+  async function sealCompleted(rows:readonly T[], selected?:ReadonlySet<P>) {
+    if (!input.seal) return;
+    for (const [i,part] of parts.entries()) {
+      if (selected && !selected.has(part)) continue;
+      const seal = input.seal(part,rows[i]!);
       if (seal) { await seal; assertActive(); }
     }
+  }
+  if (next.kind === "complete") {
+    await sealCompleted(next.rows);
     return next;
   }
   if (next.kind !== "wait") {
@@ -225,6 +230,7 @@ export async function observeTransfers<P,T extends Observed,F = never>(input:Obs
     const complete = parts.filter((_,i) => downloadComplete(next.rows[i]!) &&
       (!input.isComplete || input.isComplete(next.rows[i]!)));
     if (complete.length) {
+      await sealCompleted(next.rows,new Set(complete));
       const batch = input.partial(complete,park);
       if (batch !== undefined) return batch;
     }

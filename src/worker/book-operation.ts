@@ -9,7 +9,7 @@ import { requestedForJob } from "./book-demand";
 import type { AcquisitionAdapter } from "./acquisition-operation";
 import { resume, RejectedRelease } from "@podible/engine/acquisition";
 import type { JobRow } from "../app-types";
-import type { Watch } from "../media/download-observation";
+import type { SealedSource, Watch } from "../media/download-observation";
 import { bookRecovery } from "./book-recovery";
 import { bookImportStages, type BookSource } from "./imports";
 import { assertWorkerActive, type WorkerContext } from "./context";
@@ -196,26 +196,39 @@ async function bookObservation(ctx:WorkerContext,job:JobRow,pin:Attachment,wante
   });
   // Don't repeat an earlier import before saving its newly finished siblings.
   // If the final write committed before a crash, replay publication from disk.
-  const outstanding = parts.filter((_,i)=>!repo.assets.findAssetByProducer(job.id,pin.parts[i]!.part));
-  const outputs = outstanding.length ? outstanding : parts;
-  if (inspecting) return {ready:outputs};
+  const imported = (part:number) => !!repo.assets.findAssetByProducer(job.id,part);
+  if (inspecting) {
+    const outstanding = parts.filter((_,i)=>!imported(pin.parts[i]!.part));
+    return {ready:outstanding.length ? outstanding : parts};
+  }
   const active = () => parts.forEach(part=>part.assertWanted());
   const members = parts.map(({release:source},i) => {
     const {binding,ref} = bookTransfer(repo,source);
-    return {part:pin.parts[i]!.part,output:parts[i]!,source,key:String(source.id),
-      ...bookMember(repo,binding,active,row => repo.transfers.observe(binding.registrationId,row),ctx.bookTorrentClient),
+    const part = pin.parts[i]!.part;
+    const member = bookMember(repo,binding,active,row => repo.transfers.observe(binding.registrationId,row),ctx.bookTorrentClient);
+    return {part,output:parts[i]!,source,key:String(source.id),...member,
+      storage:imported(part) ? undefined : member.storage,
       transfer:{...ref,id:binding.transferId}};
   });
+  function ready(complete:readonly typeof members[number][],receipts:readonly (SealedSource|undefined)[]) {
+    return complete.flatMap(({part,output},index) => {
+      if (imported(part)) return [];
+      const sealed = receipts[index];
+      if (!sealed) throw Error("Missing completed book download receipt");
+      return [{...output,sealed}];
+    });
+  }
   return {
     parts:members,wait:subscribe(members.map(m=>m.transfer)),assertActive:active,
     blocked() {
       const part = members.find(m=>repo.releaseHealth.isOfferBlocked({key:"",infoHash:m.source.info_hash}));
       if (part) return new RejectedRelease("blocked",String(part.source.id),part.source.info_hash);
     },
-    partial:complete => complete.filter(m=>!repo.assets.findAssetByProducer(job.id,m.part)).map(m=>m.output),
-    completed() {
+    partial:ready,
+    completed(_rows,receipts) {
+      const outputs = ready(members,receipts);
       repo.transaction(() => { active(); inspect(); });
-      return outputs;
+      return outputs.length ? outputs : parts;
     },
     online:ctx.downloadNetworkAvailable,canReplace,
   } satisfies Watch<typeof members[number],BookSource>;

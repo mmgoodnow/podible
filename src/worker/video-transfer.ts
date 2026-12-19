@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import type { MovieRun } from "../movies/acquisition-input";
 import type { TvRegistration } from "../tv/inspection";
 import { playableVideoMember } from "@podible/video/containers";
-import { pauseIfUnneeded, recheckDownload, resumeDownload } from "../media/transfer-controls";
+import { recheckDownload } from "../media/transfer-controls";
 import { assertDownloadObservation, matchesTorrent } from "../media/download-lifecycle";
 import { ChangedVideoSource } from "../media/download-members";
 import { TorrentNotFoundError, type DownloadLocation, type TorrentRef, type TorrentSnapshot } from "../media/torrent-client";
@@ -12,7 +12,7 @@ import path from "node:path";
 import { PromotionRejected } from "../media/publication";
 import { completeTvSource, tvSourceFiles, tvSourceSchema, type TvSource } from "../tv/source-reuse";
 import { readCanonicalDownload } from "../media/canonical-download";
-import { advanceDownloadProgress, retainsPrefill, verifyPrefill } from "@podible/engine/observation";
+import { advanceDownloadProgress, verifyPrefill } from "@podible/engine/observation";
 import { planSeasonPackPrefill, seasonPackReuseRatio } from "../tv/season-pack-reuse";
 import { tvMetainfoBlockers } from "../tv/metainfo";
 import type { TvRun } from "../tv/acquisition-input";
@@ -20,7 +20,7 @@ import type { Attempt, movieSelection, tvSelection } from "./video-selection";
 import { downloadDescriptor } from "../media/release-retrieval";
 import { assertVideoStorage } from "../media/video-storage";
 import { recoverMissingTorrentSource } from "../media/recovery-source";
-import { sealObservedDownload, type Watch, type WatchedMember } from "../media/download-observation";
+import { type Watch, type WatchedMember } from "../media/download-observation";
 import { assertWorkerActive } from "./context";
 import { registrationReference, type ReleaseOffer } from "../media/offers";
 import { type Evidence, RejectedRelease } from "@podible/engine/acquisition";
@@ -175,11 +175,11 @@ function videoTransfer<R, A, S>(run: MovieRun | TvRun, input: {
 
 async function videoWatch<S>(run:MovieRun | TvRun, source:Bound & {offer:Pick<ReleaseOffer,"key"|"title">},
   {prefix,attempt}:Position, options:Pick<Watch<WatchedMember,S>,"completed"|"stallMs"|"canReplace"|"canWait"|"isComplete"> & {
-    guardedResume?:WatchedMember["guardedResume"]; recover?:boolean; finishPackWait?():void;
+    prefill?:WatchedMember["prefill"]; recover?:boolean; finishPackWait?():void;
   }):Promise<Watch<WatchedMember,S>> {
   const {ctx,services:{client},emit,roots:{contentRoot}} = run;
   const {control:claim,offer,shared,sourceRoot,metadata,ref,location} = source;
-  const {recover,guardedResume,finishPackWait,...policy} = options;
+  const {recover,prefill,finishPackWait,...policy} = options;
   if (recover && !shared) await recoverMissingTorrentSource({ctx,client,claim,sourceRoot,metadata,prefix});
   emit(`${attempt}:downloading`, "downloading", `Downloading ${offer.title}`);
   if (!ctx.transferWait) throw Error("Transfer observation requires a worker claim");
@@ -191,14 +191,14 @@ async function videoWatch<S>(run:MovieRun | TvRun, source:Bound & {offer:Pick<Re
     ...policy, assertActive, online:ctx.downloadNetworkAvailable,
     wait:ctx.transferWait.location(finishPackWait ? prefix+":shared-pack" : prefix,ref,location),
     parts:[{
-      key:offer.key,client,ref,location,assertActive,passive:shared,guardedResume,
+      key:offer.key,client,ref,location,assertActive,passive:shared,prefill,
       record(seen) {
         assertActive();
         claim.records.observeDownload(claim.downloadId,seen);
         ctx.onAcquisitionChange?.();
       },
-      pause:observed => pauseIfUnneeded(client,{...claim,observed}),
-      seal:row => sealObservedDownload(contentRoot,sourceRoot,client,row,assertActive),
+      control:{client,claim},
+      storage:async () => ({contentRoot,sourceRoot,client}),
     }],
     readyForInspection:shared ? async () => {
       const plan = await readCanonicalDownload(contentRoot,sourceRoot);
@@ -268,7 +268,7 @@ async function packWatch(run: TvRun, packs: Packs, source: PackDownload | Retain
   if (resume === "done" || resume instanceof RejectedRelease) return resume;
   const proof = () => tvSourceSchema.parse(packProof(offer, ref, location, metadata));
   if (!source.shared) return videoWatch(run,source,plan,{
-    guardedResume:resume, recover:snapshot.lossRecoveryHashes?.includes(metadata.infoHash),
+    prefill:resume, recover:snapshot.lossRecoveryHashes?.includes(metadata.infoHash),
     stallMs:packs.stallDeadlineMs, canReplace:() => packs.canReplace(plan,ref.nativeId),
     completed:async () => [await prepare(proof())],
   });
@@ -430,12 +430,5 @@ async function promotionResume(run: TvRun, source: PackDownload, inspect: () => 
     return new RejectedRelease("reuse", source.offer.key, ref.nativeId);
   }
   emit(`${prefix}:prefill-verified`, "downloading", `Verified ${verified} of ${size} bytes locally before downloading missing pieces`);
-  return async () => {
-    active();
-    const seen = await inspect();
-    if (!retainsPrefill(seen, size, verified) || !promotionScope())
-      throw new PromotionRejected("TV season pack can no longer resume safely with local reuse");
-    if (seen.state !== "downloading" && seen.state !== "seeding" && !seen.complete)
-      return resumeDownload(services.client, control, seen);
-  };
+  return {size,verified,eligible:() => Boolean(promotionScope())};
 }

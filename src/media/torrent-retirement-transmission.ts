@@ -32,21 +32,6 @@ export interface RetirementDaemon<B extends DaemonBinding = RetirementBinding> {
     obligation: RemovalObligation, beforeSend: (proof: RemovalProof) => void,
     validateCandidate?: (snapshot: RetirementDaemonSnapshot) => void | Promise<void>): Promise<void>;
 }
-// The daemon must re-read before dispatch. A refused send is distinct
-// from a lost acknowledgement, which keeps the durable claim in place.
-export function removalDispatch<B extends DaemonBinding,T>(
-  daemon:RetirementDaemon<B>, binding:B, snapshot:RetirementDaemonSnapshot, obligation:RemovalObligation,
-  validate?: (intent:T, fresh:RetirementDaemonSnapshot)=>Promise<void>,
-) {
-  return {
-    notSent:(error:unknown) => error instanceof RemovalNotSent,
-    remove:(intent:T, authorize:(proof:RemovalProof)=>boolean) => daemon.removeRecord(binding,snapshot,obligation,
-      proof => {
-        if (!authorize(proof)) throw Error("Final registration evidence changed");
-      },validate && (fresh => validate(intent,fresh))),
-  };
-}
-
 export function validateDaemonBinding(binding: DaemonBinding, snapshot: RetirementDaemonSnapshot) {
   const row = snapshot.record;
   const owner = "owner" in binding ? binding.owner : managedRoots[binding.media].label;

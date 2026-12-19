@@ -1,6 +1,6 @@
 import path from "node:path";
 import { completeTransmissionSeed } from "./transmission-client";
-import { daemonRemovalProof, removalDispatch, validateDaemonBinding } from "./torrent-retirement-transmission";
+import { daemonRemovalProof, RemovalNotSent, validateDaemonBinding, type DaemonBinding, type RetirementDaemon, type RetirementDaemonSnapshot } from "./torrent-retirement-transmission";
 import { retirementDigest } from "./torrent-retirement-evidence";
 import { assertDownloadIdentity, matchesTorrent } from "./download-lifecycle";
 import { torrentLocation, type TorrentRecord } from "./torrent-records-schema";
@@ -8,7 +8,7 @@ import type { CrossSeedRepo, OptimisticRegistration } from "./cross-seed-state";
 import { TorrentNotFoundError, type DownloadLocation, type SeedClient, type TorrentClient, type TorrentReader, type TorrentRef, type TorrentSnapshot } from "./torrent-client";
 import { withRegistrationLock } from "./torrent-use";
 import type { RetirementStore } from "@podible/lifecycle/retirement";
-import { executeRetirement } from "@podible/engine/retirement";
+import { executeRetirement, type RemovalProof, type RemovalObligation } from "@podible/engine/retirement";
 import type { FileRecord, ItemServices, Transfer } from "./item-family";
 
 export function downloadLocation(ref:TorrentRef) {
@@ -26,6 +26,21 @@ export function sameFiles(files: FileRecord[], expected: FileRecord[]) {
   const originals = new Map(expected.map(file => [file.id,file]));
   return files.length > 0 && expected.length === originals.size && files.length === originals.size && new Set(files.map(f => f.id)).size === files.length &&
     files.every(f => originals.get(f.id)?.path === f.path && originals.get(f.id)?.sizeBytes === f.sizeBytes);
+}
+
+// The daemon must re-read before dispatch. A refused send is distinct
+// from a lost acknowledgement, which keeps the durable claim in place.
+export function removalDispatch<B extends DaemonBinding,T>(
+  daemon:RetirementDaemon<B>, binding:B, snapshot:RetirementDaemonSnapshot, obligation:RemovalObligation,
+  validate?: (intent:T, fresh:RetirementDaemonSnapshot)=>Promise<void>,
+) {
+  return {
+    notSent:(error:unknown) => error instanceof RemovalNotSent,
+    remove:(intent:T, authorize:(proof:RemovalProof)=>boolean) => daemon.removeRecord(binding,snapshot,obligation,
+      proof => {
+        if (!authorize(proof)) throw Error("Final registration evidence changed");
+      },validate && (fresh => validate(intent,fresh))),
+  };
 }
 
 /** Null is confirmed absence, not a transport failure. Only an earlier

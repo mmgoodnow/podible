@@ -1,6 +1,7 @@
+import { removalDispatch } from "./transfer-controls";
 import { ownsMaintenance } from "../worker/maintenance-operation";
 import { testItemSchema, type TestItem } from "./torrent-retirement-types";
-import { completeDaemonRecord, daemonRemovalProof, removalDispatch } from "./torrent-retirement-transmission";
+import { completeDaemonRecord, daemonRemovalProof } from "./torrent-retirement-transmission";
 import { permitsRemoval, executeRetirement, type RetirementEvidence, unusedRegistration } from "@podible/engine/retirement";
 import { assertWorkerActive } from "../worker/context";
 import { z } from "zod";

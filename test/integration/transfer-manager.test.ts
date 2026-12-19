@@ -431,11 +431,9 @@ test("only the transfer manager may issue a torrent add in application code", as
 
 test("application workflows cannot bypass transfer controls", async () => {
   const src = path.resolve(import.meta.dir, "../../src");
-  // Offline migration and repair require exclusive maintenance access. Retirement
-  // has a separate daemon contract requiring its own durable deletion proof.
+  // Offline migration and repair require exclusive maintenance access.
   const specialized = new Map([
     ["media/torrent-resume-repair.ts", ["quiesce", "recheck", "resume"]],
-    ["media/torrent-retirement.ts", ["removeRecord"]],
     ["media/canonical-download.ts", ["sealDownload"]],
   ]);
   const bypasses: string[] = [];

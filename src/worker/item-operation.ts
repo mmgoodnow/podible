@@ -1,6 +1,5 @@
-import { inspectMetainfo } from "../media/metainfo";
 import { inspectCanonicalDownload } from "../media/canonical-download";
-import type { Watch, WatchedMember } from "../media/download-observation";
+import type { SealedSource, Watch, WatchedMember } from "../media/download-observation";
 import { assertSeedMembers, verifySeedLayout } from "../media/cross-seed-monitor";
 import { captureReuseFile, captureReuseRoot } from "../media/reuse-layout";
 import { queueSelectedSeed } from "../media/seed-queue";
@@ -33,6 +32,8 @@ class BlockedRegistration extends ReconciledRejection {
   }
 }
 
+type CompletedChoice = {choice:ReleaseChoice; sources:SealedSource[]};
+
 async function pendingDownload(repo:Turn["ctx"]["repo"], services:ItemServices, acquisitionId:string, part:Selection) {
   const {transfer,release} = part;
   const location = downloadLocation(transfer);
@@ -40,7 +41,7 @@ async function pendingDownload(repo:Turn["ctx"]["repo"], services:ItemServices, 
   const {clientId,nativeId} = transfer;
   const cache = repo.registrationCache;
   const pinned = cache.registration(release.provider,nativeId);
-  const metadata = pinned && inspectMetainfo(cache.resolve(pinned,release.provider),nativeId);
+  const metadata = pinned && cache.pinned(pinned,release.provider).metadata;
   const row = await inspectIfPresent(services.client,{clientId,nativeId},metadata?.files);
   if (!row) return null;
   observedRegistration(row,transfer);
@@ -230,7 +231,12 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
     };
     const files = [...new Map(scope.items.flatMap(item => item.files).map(file => [file.id,file])).values()];
     let commit: (() => Transition) | undefined;
+    // Only descriptor evidence survives from registration to observation in
+    // this turn. Never reuse a client snapshot or seal across observations.
+    const descriptors = new WeakMap<Selection,ReturnType<typeof repo.registrationCache.pinned>>();
     async function descriptor(part:Selection) {
+      const known = descriptors.get(part);
+      if (known) return known;
       const {provider,externalId} = part.release;
       const hash = part.transfer.nativeId;
       const cache = repo.registrationCache;
@@ -242,7 +248,9 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
         ref = cache.registration(provider,hash,{torrentBytes,providerGuid:externalId,url:""});
       }
       if (!ref) throw Error("Cannot pin registration metadata");
-      return cache.resolve(ref,provider);
+      const pinned = cache.pinned(ref,provider);
+      descriptors.set(part,pinned);
+      return pinned;
     }
     function seed(choice:ReleaseChoice):SelectedSeed {
       const [part] = choice.parts;
@@ -257,7 +265,7 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
         }},
         sourceBlocked:id=>repo.releaseHealth.isLibraryFileBlocked(id),
         offer:{key:release.id,infoHash:transfer.nativeId},
-        metadata:()=>descriptor(part),
+        metadata:async () => (await descriptor(part)).bytes,
         storage:async () => ({downloadRoot,rootId:"items"}),
         async sources() {
           const root = await captureReuseRoot({rootPath:contentRoot,markerName:".podible-content.json"});
@@ -344,7 +352,7 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
                   }
                 },
                 blocked() { failure = blocked(choice); return !!failure; },
-                descriptor:()=>descriptor(part),
+                descriptor:async () => (await descriptor(part)).bytes,
                 allocation:{operationId:acquisitionId,transferId:part.transfer.id,
                   observe:() => pendingDownload(repo,services,acquisitionId,part),
                 },
@@ -367,19 +375,31 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
         const transfers = parts.map(part => part.transfer);
         if (seedOnly) return {seed:seed(choice)};
         const wait = waits.group(transfers,registration());
-        const {client} = services;
-        return {
-          wait,
-          parts:parts.map(part => ({
-            ...part,key:part.release.id,
-            client, ref:part.transfer, location:downloadLocation(part.transfer),
+        const {client,storage} = services;
+        const watched = parts.map(part => {
+          const location = downloadLocation(part.transfer);
+          let observed:TorrentSnapshot | undefined;
+          return {
+            ...part,key:part.release.id,client,ref:part.transfer,location,
             assertActive() {
               assertActive();
               checkCurrent();
-              jobs.assertDownload(acquisitionId,part,downloadLocation(part.transfer));
+              jobs.assertDownload(acquisitionId,part,location);
               if (blocked(choice)) throw Error("Download no longer eligible");
             },
-          })),
+            record(row:TorrentSnapshot) { observed = row; },
+            async storage() {
+              const {metadata} = await descriptor(part);
+              if (!observed?.registrationDigest || !downloadComplete(observed) ||
+                  observed.sizeBytes !== metadata.files.reduce((sum,file) => sum + file.size,0))
+                throw Error("Unverified completed registration");
+              const sourceRoot = downloadDirectory({...storage,rootId:location.rootId},location);
+              return {contentRoot:storage.contentRoot,sourceRoot,client,metadata};
+            },
+          };
+        });
+        return {
+          wait,parts:watched,
           validate(part,row) {
             jobs.assertDownload(acquisitionId,part,downloadLocation(part.transfer));
             observedRegistration(row,part.transfer);
@@ -403,13 +423,22 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
               retain:choices => { attempts.splice(plan.position+1,attempts.length,...choices); },
             });
           },
-          completed:rows => [{choice,rows}],
-        } satisfies Watch<WatchedMember & Selection,{choice:ReleaseChoice;rows:TorrentSnapshot[]}>;
+          completed(rows,receipts) {
+            if (rows.length !== parts.length || receipts.length !== parts.length) throw Error("Incomplete sealed group");
+            const sources = watched.map((part,index) => {
+              part.assertActive();
+              const source = receipts[index];
+              if (!source?.reservation?.sealed || source.row !== rows[index]) throw Error("Missing sealed registration");
+              return source;
+            });
+            return [{choice,sources}];
+          },
+        } satisfies Watch<WatchedMember & Selection,CompletedChoice>;
       },
-      async inspect({choice,rows}: {choice: ReleaseChoice; rows: TorrentSnapshot[]}) {
+      async inspect({choice,sources:sealed}:CompletedChoice) {
         const members: FileRecord[][] = [];
         for (const [index, part] of choice.parts.entries()) {
-          members.push(await inspectRegisteredMembers(services, part, rows[index]!, await descriptor(part), () => {
+          members.push(await inspectRegisteredMembers(services, part, sealed[index]!, () => {
             assertActive();
             checkCurrent();
             jobs.assertDownload(acquisitionId,part,downloadLocation(part.transfer));

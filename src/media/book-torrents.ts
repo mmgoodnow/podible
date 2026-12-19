@@ -1,4 +1,5 @@
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { isBookBundle } from "@podible/books/files";
 import { InventoryStore, provenConsumers } from "@podible/lifecycle/store";
 import { promises as fs } from "node:fs";
@@ -15,7 +16,7 @@ import { inspectMetainfo } from "./metainfo";
 import { inspectDownloadMembers } from "./download-members";
 import { managedBookTransmission } from "./managed-transmission";
 import { bookContentRoot, prepareBookStorage } from "../library/book-storage";
-import { sealObservedDownload } from "./download-observation";
+import { sealObservedDownload, type SealedSource } from "./download-observation";
 import { resolveDownloadFile, finalizeCanonicalDownloadFile, readCanonicalDownload } from "./canonical-download";
 import { assertTorrentUseWritable } from "./torrent-use";
 import { TorrentRecordsRepo } from "./torrent-records";
@@ -196,7 +197,7 @@ export class BookTorrentsRepo {
 
 export interface BookDownloadClient {
   inspect(infoHash: string): Promise<TorrentSnapshot>;
-  getImportSource(infoHash: string, assertActive?: () => void): Promise<{basePath:string;selectedPaths:string[]}>;
+  getImportSource(infoHash: string, assertActive?: () => void, sealed?:SealedSource): Promise<{basePath:string;selectedPaths:string[]}>;
 }
 
 type BookRepo = Pick<BooksRepo, "bookReleases" | "releaseHealth"> & { catalog: Pick<BooksRepo["catalog"], "getBookRow"> } & {
@@ -563,10 +564,17 @@ export function bookTransfer(repo:BookRepo, release:{info_hash:string;id:number}
   return {binding,ref:refFor(binding),location:locationFor(binding)};
 }
 
+async function bookStorage(binding:BookTorrentBinding,client:TorrentClient) {
+  return {client,contentRoot:bookContentRoot(path.resolve(binding.root_path,"../..")),
+    sourceRoot:await validateDirectory(binding)};
+}
+
 export function bookMember(repo:BookRepo, binding:BookTorrentBinding, active:()=>void,
   record:(row:TorrentSnapshot)=>void, override?:TorrentClient) {
+  const client = clientFor(binding,override);
   return {
-    client:clientFor(binding,override), ref:refFor(binding), location:locationFor(binding),
+    client, ref:refFor(binding), location:locationFor(binding),
+    storage:() => bookStorage(binding,client),
     assertActive() {
       active();
       repo.releaseHealth.assertEligible("",binding.info_hash);
@@ -594,7 +602,7 @@ export function bookDownloadClient(
       validateSnapshot(binding, snapshot);
       return snapshot;
     },
-    async getImportSource(hash, assertActive) {
+    async getImportSource(hash, assertActive, sealed) {
       repo.releaseHealth.assertEligible("", hash);
       const binding = bindingFor(hash);
       const client = clientFor(binding, override);
@@ -602,10 +610,20 @@ export function bookDownloadClient(
       validateSnapshot(binding, snapshot);
       if (!downloadComplete(snapshot))
         throw new Error("Managed book download is not complete");
-      const directory = await validateDirectory(binding);
-      const contentRoot = bookContentRoot(path.resolve(binding.root_path, "../.."));
+      const {sourceRoot:directory,contentRoot} = await bookStorage(binding,client);
       assertActive?.();
-      const canonical = await sealObservedDownload(contentRoot,directory,client,snapshot,assertActive);
+      // A receipt can cross a sibling's import, but not a registration or layout change.
+      if (sealed) {
+        validateSnapshot(binding,sealed.row);
+        if (sealed.sourceRoot !== directory || sealed.contentRoot !== contentRoot || !downloadComplete(sealed.row) ||
+            sealed.row.registrationDigest !== snapshot.registrationDigest || sealed.row.sizeBytes !== snapshot.sizeBytes ||
+            ((sealed.row.seedOnly || sealed.reservation && snapshot.registrationDigest) && !snapshot.seedOnly))
+          throw Error("Book registration changed after sealing");
+      }
+      const canonical = sealed ? await readCanonicalDownload(contentRoot,directory)
+        : await sealObservedDownload(contentRoot,directory,client,snapshot,assertActive);
+      if (sealed && (!isDeepStrictEqual(canonical,sealed.reservation) || (canonical && !canonical.sealed)))
+        throw Error("Book reservation changed after sealing");
       const files = await client.files(refFor(binding));
       if (!files.length) throw new Error("Managed book torrent has no files");
       await inspectDownloadMembers({ downloads: binding.root_path, contentRoot, sourceRoot:directory, files,
@@ -616,6 +634,7 @@ export function bookDownloadClient(
         if (expected?.relativePath) await finalizeCanonicalDownloadFile(contentRoot, directory, file.path, expected.size);
         selectedPaths.push(file.path);
       }
+      assertActive?.();
       repo.releaseHealth.assertEligible("", hash);
       return { basePath: directory, selectedPaths };
     },

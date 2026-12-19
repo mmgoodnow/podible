@@ -310,6 +310,14 @@ The album fixture now answers Transmission RPC rather than supplying its
 own removal proof and removal implementation. Its separate item selection
 and retirement inventory still need consolidation.
 
+At `8fc15231`, the fourth family stopped implementing removal itself.
+At `10afd33e`, provider outages stopped taking separate book and video
+retry paths. The shared observer now secures completed downloads before
+inspection, including partial batches. It also owns the checks before
+resuming a download that reuses local bytes. Imports still validate that
+the files and torrent have not changed since observation. A restart or
+direct import without a receipt can recover it from storage.
+
 ## Production evidence required after rollout
 
 The isolated revision 38 to 54 rehearsal compared both directions of

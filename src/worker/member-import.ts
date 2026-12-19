@@ -2,15 +2,13 @@ import path from "node:path";
 import { lstat } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { finalizedCanonicalObject, finalizeCanonicalDownloadFile, readCanonicalDownload, resolveDownloadFile } from "../media/canonical-download";
-import { sealObservedDownload } from "../media/download-observation";
+import type { SealedSource } from "../media/download-observation";
 import { downloadComplete } from "../media/download-lifecycle";
 import { adoptContentFile } from "../media/content-store";
 import { inspectDownloadMembers } from "../media/download-members";
 import type { FileRecord, ItemServices, Selection } from "../media/item-family";
-import type { TorrentSnapshot } from "../media/torrent-client";
 import { downloadLocation, observedRegistration, sameFiles } from "../media/transfer-controls";
 import { downloadDirectory } from "../media/transfer-manager";
-import { inspectMetainfo } from "../media/metainfo";
 
 type Members = Parameters<typeof inspectDownloadMembers>[0];
 type Candidate = { index: number; name: string; sizeBytes: number };
@@ -113,34 +111,43 @@ export async function verifyOriginalMembers({contentRoot,downloadRoot:downloads}
 
 export async function inspectRegisteredMembers(
   { client, storage }: Pick<ItemServices, "client" | "storage">,
-  { transfer }: Selection, row: TorrentSnapshot, metainfo: Uint8Array, active: () => void,
+  { transfer }: Selection, source: SealedSource, active: () => void,
 ) {
   active();
+  const {row,reservation} = source;
   observedRegistration(row,transfer);
   const { contentRoot, downloadRoot: downloads } = storage;
   const location = downloadLocation(transfer);
   const sourceRoot = downloadDirectory({ downloadRoot: downloads, rootId: location.rootId }, location);
-  const metadata = inspectMetainfo(metainfo, transfer.nativeId);
+  if (!reservation?.ready || !reservation.sealed || client.id !== transfer.clientId ||
+      reservation.clientId !== transfer.clientId || reservation.infoHash !== transfer.nativeId ||
+      source.contentRoot !== contentRoot || source.sourceRoot !== sourceRoot ||
+      reservation.contentRoot !== contentRoot || reservation.sourceRoot !== sourceRoot)
+    throw Error("Unverified sealed registration");
   const ref = {clientId:transfer.clientId,nativeId:transfer.nativeId};
   const files = () => client.files(ref);
-  if (!row.registrationDigest || !downloadComplete(row) || row.sizeBytes !== metadata.files.reduce((sum,file) => sum + file.size,0))
+  if (!row.registrationDigest || !downloadComplete(row) || row.sizeBytes !== reservation.files.reduce((sum,file) => sum + file.size,0))
     throw Error("Unverified completed registration");
-  const reservation = await sealObservedDownload(contentRoot,sourceRoot,client,row,active,metadata);
-  if (!reservation) throw Error("Missing canonical reservation");
+  // A sibling may have been sealing since this member surrendered its writer.
+  const expected = JSON.stringify(reservation);
+  const assertStorage = async () => {
+    if (JSON.stringify(await readCanonicalDownload(contentRoot,sourceRoot)) !== expected)
+      throw Error("Download reservation changed");
+    active();
+  };
+  await assertStorage();
   const identities = await inspectDownloadMembers({ contentRoot, downloads, sourceRoot,
-    files: await files(), manifest: metadata.files });
-  const manifest = metadata.files.map((file, i) => ({ ...file, identity: identities[i] }));
+    files: await files(), manifest: reservation.files });
+  const manifest = reservation.files.map((file, i) => ({ ...file, identity: identities[i] }));
   const selected = reservation.files.flatMap((file, index) => file.relativePath
     ? [{ index, name: file.path, sizeBytes: file.size }] : []);
   const ids = Object.fromEntries(selected.map(({ index }) => [index, reservation.files[index]!.id]));
   const stored = await inspectAndAdoptMembers({
     manifest, contentRoot, downloads, sourceRoot, files, active,
     save() { throw new Error("Missing reserved file identity"); },
-    async assertStorage() {
-      if ((await readCanonicalDownload(contentRoot, sourceRoot))?.infoHash !== transfer.nativeId)
-        throw new Error("Download reservation changed");
-    },
+    assertStorage,
   }, selected, ids, true);
+  await assertStorage();
   return stored.map(({ id, relativePath, sizeBytes }, i) => {
     if (id !== ids[selected[i]!.index]) throw new Error("Registration file changed");
     return Object.freeze({ id, path:path.join(contentRoot,relativePath), sizeBytes });
