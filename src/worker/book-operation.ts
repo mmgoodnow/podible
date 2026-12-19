@@ -17,7 +17,8 @@ import type { TorrentSnapshot } from "../media/torrent-client";
 import { observeTransfers } from "@podible/engine/observation";
 import { TorrentNotFoundError } from "../media/torrent-client";
 import { matchesTorrent } from "../media/download-lifecycle";
-import { bookImportStages } from "./imports";
+import { bookRecovery } from "./book-recovery";
+import { bookImportStages, type BookSource } from "./imports";
 import { assertWorkerActive, type WorkerContext } from "./context";
 import { bookDownloadClient, bookTransfer, bookGroupReader, type BookTorrentBinding } from "../media/book-torrents";
 import { transferStage, transferAttachment } from "./transfer-wait";
@@ -231,14 +232,14 @@ async function downloadParts(ctx:WorkerContext,job:JobRow,pin:Attachment,wanted:
         throw Error("Book transfer changed");
     };
     current();
-    return {source,stages:bookImportStages(ctx,job,source,grant,undefined,current),current};
+    return {release:source,payload:grant,assertWanted:current} satisfies BookSource;
   });
   // Don't repeat an earlier import before saving its newly finished siblings.
   // If the final write committed before a crash, replay publication from disk.
   const outstanding = parts.filter((_,i)=>!repo.assets.findAssetByProducer(job.id,pin.parts[i]!.part));
   const outputs = outstanding.length ? outstanding : parts;
-  if (inspecting) return outputs;
-  const members = parts.map(({source},i) => {
+  if (inspecting) return {ready:outputs};
+  const members = parts.map(({release:source},i) => {
     const {binding,ref,location} = bookTransfer(repo,source);
     return {part:pin.parts[i]!.part,output:parts[i]!,binding,ref,location,source,client:bookDownloadClient(repo,ctx.bookTorrentClient,source.id),
       transfer:{...ref,id:"torrent:"+pin.parts[i]!.registration}};
@@ -246,7 +247,7 @@ async function downloadParts(ctx:WorkerContext,job:JobRow,pin:Attachment,wanted:
   const first = members[0]!;
   const batch = members.length>1 && members.every(m=>m.ref.clientId===first.ref.clientId)
     ? bookGroupReader(first.binding,ctx.bookTorrentClient) : undefined;
-  const active = () => parts.forEach(part=>part.current());
+  const active = () => parts.forEach(part=>part.assertWanted());
   const resume = (i:number) => members[i]!.client.resumeDownload(members[i]!.source.info_hash,active);
   type Batch = {ready:typeof parts;park:()=>never};
   const next = await observeTransfers<typeof first,TorrentSnapshot,RejectedRelease|Batch>({
@@ -273,7 +274,7 @@ async function downloadParts(ctx:WorkerContext,job:JobRow,pin:Attachment,wanted:
   if (next.kind !== "complete")
     return new RejectedRelease(next.kind,String(next.part.source.id),next.part.source.info_hash);
   repo.transaction(() => { active(); inspect(); });
-  return outputs;
+  return {ready:outputs};
 }
 
 export const bookImport: AcquisitionAdapter = {
@@ -286,7 +287,11 @@ export const bookImport: AcquisitionAdapter = {
     let cancelled = false;
     return {
       async load() {
-        return resume({stage:"inspect",source:release,ports:bookImportStages(ctx,job,release,payload,()=>{cancelled=true;})});
+        return resume({stage:"inspect",source:{release,payload},ports:{
+          items:[{media:release.media_type,id:release.book_id}], assertActive:()=>assertWorkerActive(ctx),
+          recovery:bookRecovery(ctx,job,release,payload,()=>{cancelled=true;}),
+          ...bookImportStages(ctx,job),
+        }});
       },
       complete:()=>cancelled ? "cancelled-by-recovery" : "done",
     };

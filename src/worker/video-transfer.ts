@@ -178,10 +178,10 @@ function videoTransfer<R, A, S>(run: MovieRun | TvRun, input: {
     return registered;
   }
 
-  async function download(attachment: A): Promise<S | Refusal> {
+  async function download(attachment: A): Promise<{ready:S[]} | Refusal> {
     const watch = await input.watch(attachment);
     if (watch === "done" || watch instanceof RejectedRelease) return watch;
-    if ("ready" in watch) return watch.ready;
+    if ("ready" in watch) return {ready:[watch.ready]};
     const { source, plan: { attempt, prefix }, recover, finishPackWait, completed, ...options } = watch;
     const { control: claim, ref, offer, shared, sourceRoot, metadata } = source;
     if (recover && !shared) await recoverMissingTorrentSource({ ctx, client, claim, sourceRoot, metadata, prefix });
@@ -195,7 +195,7 @@ function videoTransfer<R, A, S>(run: MovieRun | TvRun, input: {
       emit(`${attempt}:stalled`, "replacing", "Download stalled; retained its data and looking for a different release");
       return new RejectedRelease("stalled", offer.key, ref.nativeId);
     }
-    return completed();
+    return {ready:[await completed()]};
   }
   return { layout, attach, download };
 }

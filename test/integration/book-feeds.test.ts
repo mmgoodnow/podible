@@ -951,8 +951,8 @@ test("multipart RSS replay completes remaining parts after its first part has al
     const firstPayload = f.repo.acquisitionParts.source(acquire,firstRelease.id)!;
     if (firstPayload.manifestationId == null) throw new Error("Expected a multipart selection");
     const edition = firstPayload.manifestationId;
-    const stages = bookImportStages(f.ctx,acquire,firstRelease,firstPayload);
-    const inspected = await stages.inspect(firstRelease);
+    const stages = bookImportStages(f.ctx, acquire);
+    const inspected = await stages.inspect({ release: firstRelease, payload: firstPayload });
     if (inspected instanceof RejectedRelease) throw inspected;
     const version = await stages.claim(inspected);
     if (version === "done" || version instanceof RejectedRelease) throw Error("Missing first part");

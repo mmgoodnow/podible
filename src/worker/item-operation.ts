@@ -339,7 +339,7 @@ async function itemInputs(turn:Turn, waits: Parameters<AcquisitionAdapter["prepa
         if (next instanceof RejectedRelease) return next;
         if (next.kind !== "complete")
           return new RejectedRelease(next.kind,next.part.release.id,next.part.transfer.nativeId);
-        return {choice,rows:next.rows};
+        return {ready:[{choice,rows:next.rows}]};
       },
       async inspect({choice,rows}: {choice: ReleaseChoice; rows: Registration[]}) {
         const files = rows.flatMap(row => row.files);

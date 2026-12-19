@@ -1,3 +1,4 @@
+import { bookImportStages } from "./imports";
 import { readBookSelection } from "../media/book-selection";
 import { feedInventory } from "../media/feed-offers";
 import { bookFormats } from "../media/formats";
@@ -441,7 +442,8 @@ export async function bookInputs(ctx: WorkerContext, job: JobRow, progress: Book
             },
           },
           select: selectGroup, attach,
-          downloadParts(attachment:NonNullable<BookProgress["attachment"]>) {
+          ...bookImportStages(ctx,job),
+          download(attachment:NonNullable<BookProgress["attachment"]>) {
             const index = attachment.position-first;
             const members = (choice:typeof decision.selections[number]) => choice.parts.map(part =>
               ({key:releaseOfferFromResult(part).key,hash:part.infoHash,url:part.url}));

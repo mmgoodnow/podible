@@ -72,6 +72,7 @@ Check the ledger against the diff and the independent review.
 
 | Before | Replacement | Deletion commit |
 | --- | --- | --- |
+| Separate book transfer job, sibling recovery and ranking handoff | One acquisition keeps ordered contributions and commits each ready part | `8f9e5b07`, `dc316117` |
 | Test-only timer loops, direct movie and TV adapter execution and unscoped TV checkpoint | Durable observation, worker leases and request-scoped restart | `3c892afc` |
 | Download layouts in generic settings | Immutable transfer layout persisted at reservation | `854151cc` |
 | Unlocked registration helper that resumed before a worker committed | Tests enter the production lock and explicitly start transfers when needed | `8785b270` |

@@ -78,13 +78,10 @@ type Import<S, I, V> = {
   publish(version: V): Promise<"done">;
 };
 
-type Transfer<D, S, I, V> = {
-  download(attachment: D): Outcome<S>;
-} & Import<S, I, V>;
-
-type Output<S,I,V> = {source:S; stages:Import<S,I,V>};
-type Downloads<D,S,I,V> = Transfer<D,S,I,V> | {
-  downloadParts(attachment:D):Outcome<readonly Output<S,I,V>[] | {ready:readonly Output<S,I,V>[]; park():never}>;
+// Each ready source is one independently inspectable inventory. A pack can
+// supply many items; several transfers can also supply just one inventory.
+type Downloads<D,S,I,V> = Import<S,I,V> & {
+  download(attachment:D): Outcome<{ready:readonly S[]; park?:()=>never}>;
 };
 
 type Registration<R,D,S,I,V> = Scope & { attach(release:R):Outcome<D> } & Downloads<D,S,I,V>;
@@ -186,14 +183,13 @@ type Phase<R,D,S,I,V> =
   | {stage:"register"; ports:Registration<R,D,S,I,V>; release:R; pending?:Source}
   | {stage:"resume"; ports:Scope & Downloads<D,S,I,V>; saved:Resume<S,D>; eligibility:Eligibility}
   | {stage:"observe"; ports:Scope & Downloads<D,S,I,V>; attachment:D}
-  | {stage:"inspect"; ports:Scope & Import<S,I,V>; source:S}
-  | {stage:"claim"; ports:Scope & Import<S,I,V>; evidence:I; reviewInvalid?:boolean};
+  | {stage:"inspect"; ports:Scope & Import<S,I,V>; source:S};
 
 // Callers may start a transfer or resume durable work, never promote an
 // arbitrary version. Claim and publication are engine-internal transitions.
-type Entry<R,D,S,I,V> = Exclude<Phase<R,D,S,I,V>,{stage:"claim"|"observe"}>;
+type Entry<R,D,S,I,V> = Exclude<Phase<R,D,S,I,V>,{stage:"observe"}>;
 
-type Stage = Phase<never,never,never,never,never>["stage"] | "select" | "publish";
+type Stage = Phase<never,never,never,never,never>["stage"] | "select" | "claim" | "publish";
 export type Program<T = "done"> = AsyncGenerator<Stage,T,void>;
 
 // Yield the actual transitions, never executable callbacks supplied by a family.
@@ -248,81 +244,65 @@ async function* execute<R,D,S,I,V>(entry:Phase<R,D,S,I,V>): Program<"done" | "re
           return recover(ports,new RejectedRelease("blocked",key,infoHash));
         if ("attachment" in saved) phase = {stage:"observe",ports,attachment:saved.attachment};
         else {
-          if (!("inspect" in ports)) throw new Error("Missing part receipts");
           phase = {stage:"inspect",ports,source:await saved.read()};
         }
         break;
       }
       case "observe": {
         const {ports,attachment} = phase;
-        if ("downloadParts" in ports) {
-          const outputs = await ports.downloadParts(attachment);
-          if (outputs instanceof RejectedRelease) return recover(ports,outputs);
-          if (outputs === "done") return "done";
-          const ready = "ready" in outputs ? outputs.ready : outputs;
-          if (!ready.length) throw new Error("No acquisition outputs");
-          // A part can reject the entire choice, never advance its own ranking.
-          for (const {source,stages} of ready) {
-            let failed = false;
-            const recovery = ports.recovery;
-            const child = {...stages,items:ports.items,assertActive:ports.assertActive,
-              recovery: recovery && {...recovery,record(r:RejectedRelease,a:RecoveryAction) {
-                failed = true;
-                return recovery.record(r,a);
-              }}};
-            const next = yield* execute<never,never,S,I,V>({stage:"inspect",source,ports:child});
-            if (failed) return next;
-          }
-          if ("ready" in outputs) return outputs.park();
-          return "done";
+        const batch = await ports.download(attachment);
+        if (batch instanceof RejectedRelease) return recover(ports,batch);
+        if (batch === "done") return "done";
+        if (!batch.ready.length) throw new Error("No acquisition outputs");
+        for (const source of batch.ready) {
+          yield "inspect";
+          checkScope(ports);
+          const result = yield* importSource(ports,source);
+          if (result instanceof RejectedRelease) return recover(ports,result);
         }
-        const source = await ports.download(attachment);
-        if (source instanceof RejectedRelease) return recover(ports,source);
-        if (source === "done") return "done";
-        phase = {stage:"inspect",ports,source};
-        break;
+        if (batch.park) return batch.park();
+        return "done";
       }
       case "inspect": {
-        const {ports,source} = phase;
-        const evidence = await ports.inspect(source);
-        if (evidence instanceof RejectedRelease) return recover(ports,evidence);
-        if (evidence === "done") return "done";
-        const review = ports.fileReview;
-        const policy = review ? review.policy(evidence) : undefined;
-        if (review && policy && policy.initial !== "none") {
-          ports.assertActive();
-          const selected = await review.select(evidence);
-          if (selected instanceof RejectedRelease) return recover(ports,selected);
-          if (selected !== null) {
-            phase = {stage:"claim",ports,evidence:selected};
-            break;
-          }
-          if (policy.initial === "required") throw new Error("Missing required file selection");
-        }
-        phase = {stage:"claim",ports,evidence,reviewInvalid:policy?.onInvalid};
-        break;
-      }
-      case "claim": {
-        const {ports,evidence} = phase;
-        const version = await ports.claim(evidence);
-        // Only an unreviewed inventory can be reconsidered. A concrete
-        // selection never silently falls back to a different set of files.
-        if (version instanceof RejectedRelease && version.reason === "invalid-files" &&
-            phase.reviewInvalid && ports.fileReview) {
-          yield "inspect";
-          ports.assertActive();
-          const selected = await ports.fileReview.select(evidence,version);
-          if (selected instanceof RejectedRelease) return recover(ports,selected);
-          if (selected === null) return recover(ports,version);
-          phase = {stage:"claim",ports,evidence:selected};
-          break;
-        }
-        if (version instanceof RejectedRelease) return recover(ports,version);
-        if (version === "done") return "done";
-        return yield* publish(ports,version);
+        const result = yield* importSource(phase.ports,phase.source);
+        return result instanceof RejectedRelease ? recover(phase.ports,result) : result;
       }
     }
   }
+}
+
+// A rejected part disqualifies the whole selection. Only the outer controller
+// can advance the ranking, including after an interrupted inspection.
+async function* importSource<S,I,V>(ports:Scope & Import<S,I,V>,source:S):Program<"done"|RejectedRelease> {
+  const evidence = await ports.inspect(source);
+  if (evidence instanceof RejectedRelease) return evidence;
+  if (evidence === "done") return "done";
+  const review = ports.fileReview;
+  const policy = review?.policy(evidence);
+  let selected = null;
+  if (review && policy && policy.initial !== "none") {
+    ports.assertActive();
+    selected = await review.select(evidence);
+    if (selected instanceof RejectedRelease) return selected;
+    if (selected === null && policy.initial === "required") throw new Error("Missing required file selection");
+  }
+  yield "claim";
+  ports.assertActive();
+  let version = await ports.claim(selected ?? evidence);
+  if (version instanceof RejectedRelease && version.reason === "invalid-files" &&
+      selected === null && policy?.onInvalid && review) {
+    yield "inspect";
+    ports.assertActive();
+    const retry = await review.select(evidence,version);
+    if (retry instanceof RejectedRelease) return retry;
+    if (retry === null) return version;
+    yield "claim";
+    ports.assertActive();
+    version = await ports.claim(retry);
+  }
+  if (version instanceof RejectedRelease) return version;
+  if (version === "done") return "done";
+  return yield* publish(ports,version);
 }
 
 export function acquire<A,R,D,S,I,V>(adapter: MediaAdapter<A,R,D,S,I,V>) {
@@ -432,18 +412,16 @@ async function* candidates<A,R,D,S,I,V>(adapter:MediaAdapter<A,R,D,S,I,V>): Prog
   if ([registration,transfer,inspection].filter(Boolean).length > 1)
     throw new Error("Conflicting acquisition checkpoints");
   const saved = registration ?? transfer ?? inspection;
-  if ("publish" in adapter) {
-    const staged = await adapter.stagedVersion?.();
-    adapter.assertActive();
-    if (staged !== undefined) {
-      if (registration) throw new Error("Publication conflicts with a pending registration");
-      yield* publish(adapter,staged);
-      return "done";
-    }
-    if (!saved && adapter.reusableVersions) {
-      const outcome = yield* localVersions(adapter,adapter.reusableVersions());
-      if (outcome !== undefined) return outcome;
-    }
+  const staged = await adapter.stagedVersion?.();
+  adapter.assertActive();
+  if (staged !== undefined) {
+    if (registration) throw new Error("Publication conflicts with a pending registration");
+    yield* publish(adapter,staged);
+    return "done";
+  }
+  if (!saved && adapter.reusableVersions) {
+    const outcome = yield* localVersions(adapter,adapter.reusableVersions());
+    if (outcome !== undefined) return outcome;
   }
   const location = saved?.position;
   const pinned = typeof location === "number" ? location : undefined;

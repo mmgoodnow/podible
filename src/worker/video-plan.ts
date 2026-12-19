@@ -137,7 +137,7 @@ export async function tvInputs(ctx: WorkerContext, job: JobRow, services: TvServ
   const {discovery,select,exhausted} = choices;
   const {layout,attach,download} = tvTransfer(run,choices);
   const {inspect,claim,checkBinding} = tvImport(run);
-  type Source = Evidence<typeof download> & {inspection?:NonNullable<typeof resumeInspection>};
+  type Source = Evidence<typeof download>["ready"][number] & {inspection?:NonNullable<typeof resumeInspection>};
   return videoPlan(run,{
     admission:admission(ctx.repo),
     items:episodes.map(ep => ({media:"tv" as const,id:ep.id})), assertActive:active,

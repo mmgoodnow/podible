@@ -59,7 +59,10 @@ function example(media: LibraryFormat, events: string[]) {
     admission:{transaction,blocked:() => false},
     async select(id: number) { events.push("select" + id); return ranked(id); },
     attach: phase("attach"),
-    download: phase("download"),
+    async download(input: { id: number }) {
+      events.push("download" + input.id);
+      return { ready: [input] };
+    },
     inspect: phase("inspect"),
     claim: phase("claim"),
     async publish({ id }: { id: number }) { events.push("publish" + id); return "done" as const; },
@@ -160,7 +163,7 @@ for (const stage of ["select","attach"] as const) test("a fixed choice cannot su
   const events:string[] = [];
   const adapter = example("audio",events);
   await acquire({
-    items:adapter.items,assertActive:adapter.assertActive,discovery:adapter.discovery,admission:adapter.admission,
+    ...adapter,
     recovery:{...adapter.recovery,substitution:"fixed"},
     async select(id) {
       events.push("select"+id);
@@ -170,8 +173,7 @@ for (const stage of ["select","attach"] as const) test("a fixed choice cannot su
       events.push("submit"+id);
       return id === 1 ? new RejectedRelease("blocked","1") : {id};
     },
-    async downloadParts() { throw new Error("Unexpected observation"); },
-    exhausted:adapter.exhausted,
+    async download(): Promise<never> { throw new Error("Unexpected observation"); },
   });
   expect(events).toEqual(stage === "select" ? ["select1","exhausted"] : ["select1","submit1"]);
 });
@@ -404,7 +406,7 @@ test("publication failure propagates without selecting another release", async (
 });
 
 function multipart(events:string[], reject?:number) {
-  const {download, inspect, claim, publish, ...adapter} = example("audio",events);
+  const adapter = example("audio",events);
   const parts = (id:number) => [id*10+1,id*10+2,id*10+3];
   return {
     ...adapter,
@@ -412,21 +414,39 @@ function multipart(events:string[], reject?:number) {
       const proposal = await adapter.select(id);
       return {...proposal, parts:parts(id).map(part => ({key:String(part)}))};
     },
-    async downloadParts(input:{id:number}) {
-      const {id} = await download(input);
-      return parts(id).map(part => ({
-        source:{id:part},
-        stages:{
-          async inspect(source:{id:number}) {
-            const evidence = await inspect(source);
-            return source.id === reject ? new RejectedRelease("invalid-files",String(source.id)) : evidence;
-          },
-          claim, publish,
-        },
-      }));
+    async download({id}:{id:number}) {
+      events.push("download"+id);
+      return {ready:parts(id).map(id => ({id}))};
+    },
+    async inspect(source:{id:number}) {
+      const evidence = await adapter.inspect(source);
+      return source.id === reject ? new RejectedRelease("invalid-files",String(source.id)) : evidence;
     },
   };
 }
+
+for (const reject of [undefined, 12]) test("partial arrival parks only after all ready parts succeed: "+reject, async () => {
+  const events:string[] = [];
+  const adapter = multipart(events,reject);
+  const run = acquire({
+    ...adapter,
+    recovery:{transaction,substitution:"fixed",record(rejection,action) {
+      events.push(action+rejection.key);
+      return action;
+    }},
+    async download(input) {
+      const {ready} = await adapter.download(input);
+      return {ready:ready.slice(0,2),park():never {
+        events.push("park");
+        throw new Error("Waiting for third part");
+      }};
+    },
+  });
+  if (reject) await run;
+  else await expect(run).rejects.toThrow("Waiting for third part");
+  expect(events).toEqual(["select1","attach1","download1","inspect11","claim11","publish11","inspect12",
+    ...(reject ? ["stop12"] : ["claim12","publish12","park"])]);
+});
 
 test("multipart observation cannot bypass the original registration or run under a lost lease", async () => {
   const events:string[] = [];
@@ -489,9 +509,14 @@ test("multipart transfers resume without rerunning earlier phases or exhausting 
   expect(events).toEqual(["download2",
     "inspect21","claim21","publish21","inspect22","claim22","publish22","inspect23","claim23","publish23"]);
   events.length = 0;
-  await expect(acquire({...adapter,checkpoints:{...eligible,inspection:{...offer,position:1,read:() => ({id:2})}}}))
+  const inspection = {...offer,position:1,read:() => ({id:22})};
+  await expect(acquire({...adapter,checkpoints:{...eligible,inspection:{...inspection,
+    validate() { throw new Error("Missing part receipts"); },
+  }}}))
     .rejects.toThrow("Missing part receipts");
   expect(events).toEqual([]);
+  await acquire({...adapter,checkpoints:{...eligible,inspection}});
+  expect(events).toEqual(["inspect22","claim22","publish22"]);
   events.length = 0;
   await advance({stage:"resume",ports:{...scope, download, inspect, claim, publish},
     eligibility:{isBlocked:() => false},saved:{...offer,attachment:{id:3}}});

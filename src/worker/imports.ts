@@ -1,5 +1,4 @@
 import { RejectedRelease, type Evidence } from "@podible/engine/acquisition";
-import { bookRecovery } from "./book-recovery";
 import { selectManualImportPaths } from "../library/agents";
 import { ImportSelectionError, importReleaseFromPath, inspectImportPath } from "../library/importer";
 import { bookDownloadClient } from "../media/book-torrents";
@@ -31,6 +30,12 @@ type ImportJobPayload = {
   sequenceInManifestation?: number | null;
 };
 
+export type BookSource = {
+  release: ReleaseRow;
+  payload: ImportJobPayload;
+  assertWanted?: () => void;
+};
+
 type Review = "wrong_file_review" | "agent_first" | "agent_recovery";
 
 function importNote(context: Review | "deterministic", detail: {
@@ -45,7 +50,8 @@ function importNote(context: Review | "deterministic", detail: {
   return `${context}: ${parts.join(", ")}: ${detail.reason}${suffix}`;
 }
 
-async function inspectBookSource(ctx: WorkerContext, job: JobRow, payload: ImportJobPayload, release: ReleaseRow) {
+async function inspectBookSource(ctx: WorkerContext, job: JobRow, book: BookSource) {
+  const { payload, release } = book;
   const settings = ctx.getSettings();
   if (payload.audioEditionRequestId !== undefined) {
     const { part } = audioEditionPart(ctx.repo, payload.audioEditionRequestId,
@@ -55,7 +61,7 @@ async function inspectBookSource(ctx: WorkerContext, job: JobRow, payload: Impor
       throw new Error("Import does not belong to the requested audiobook edition");
   }
   if (ctx.repo.assets.findAssetByProducer(job.id,contribution(job,payload)))
-    return { settings, importSource: null };
+    return { book, settings, importSource: null };
   // Reject known bad bytes before touching storage. Publication still
   // rechecks every contribution in case a report arrives during import.
   if (!payload.userReportedIssue) {
@@ -82,7 +88,7 @@ async function inspectBookSource(ctx: WorkerContext, job: JobRow, payload: Impor
     ctx,
     `[import] job=${job.id} release=${release.id} start base_path=${JSON.stringify(basePath)} prefer_agent_first=${payload.preferAgentFirst === true} user_reported_issue=${payload.userReportedIssue === true}`
   );
-  return { settings, importSource };
+  return { book, settings, importSource };
 }
 
 type Inspection = Evidence<typeof inspectBookSource> & {
@@ -98,9 +104,9 @@ function selectionFailure(release: ReleaseRow, repair: boolean, detail: string, 
     release.info_hash, reason + "; decision=" + detail);
 }
 
-async function selectFiles(ctx: WorkerContext, job: JobRow, release: ReleaseRow, payload: ImportJobPayload,
+async function selectFiles(ctx: WorkerContext, job: JobRow,
   inspection: Inspection, failure?: RejectedRelease): Promise<Inspection | RejectedRelease | null> {
-  const { settings, importSource } = inspection;
+  const { book: { release, payload }, settings, importSource } = inspection;
   if (!importSource) throw new Error("Cannot review a committed import");
   const required = importSource.freshDecisionReview;
   const repair = payload.userReportedIssue === true;
@@ -136,26 +142,24 @@ async function selectFiles(ctx: WorkerContext, job: JobRow, release: ReleaseRow,
   if (inventory && decision.selectedPaths.some(path => !inventory.has(path)))
     throw new Error("Book import review selected a file outside the owned torrent");
   const review = repair ? "wrong_file_review" : first ? "agent_first" : "agent_recovery";
-  return { settings, importSource:{...importSource,selectedPaths:decision.selectedPaths},
+  return { ...inspection, importSource:{...importSource,selectedPaths:decision.selectedPaths},
     review, note:importNote(review,decision), failure };
 }
 
-export function bookImportStages(ctx: WorkerContext, job: JobRow, release: ReleaseRow, payload: ImportJobPayload,
-  onCancelled?: () => void, assertWanted?: () => void) {
+export function bookImportStages(ctx: WorkerContext, job: JobRow) {
   return {
-    items: [{ media: release.media_type, id: release.book_id }],
-    assertActive: () => assertWorkerActive(ctx), recovery: bookRecovery(ctx, job, release, payload, onCancelled),
-    inspect: (source: ReleaseRow) => inspectBookSource(ctx, job, payload, source),
+    inspect: (source: BookSource) => inspectBookSource(ctx, job, source),
     fileReview: {
-      policy({importSource}: Inspection) {
+      policy({ book: { payload }, importSource }: Inspection) {
         const initial = !importSource ? "none" : payload.userReportedIssue || importSource.freshDecisionReview
           ? "required" : payload.preferAgentFirst ? "optional" : "none";
         return { initial, onInvalid: !!importSource && payload.audioEditionRequestId === undefined } as const;
       },
       select: (inspection: Inspection, failure?: RejectedRelease) =>
-        selectFiles(ctx, job, release, payload, inspection, failure),
+        selectFiles(ctx, job, inspection, failure),
     },
-    async claim({ settings, importSource, review, note, failure }: Inspection) {
+    async claim({ book, settings, importSource, review, note, failure }: Inspection) {
+      const { release, payload, assertWanted } = book;
       const identity = {
         producerJobId: job.id, producerPart:contribution(job,payload), manifestationId: payload.manifestationId, assertWanted,
         sequenceInManifestation: payload.sequenceInManifestation, assertActive: () => assertWorkerActive(ctx),
@@ -189,11 +193,14 @@ export function bookImportStages(ctx: WorkerContext, job: JobRow, release: Relea
       }
       if (ctx.repo.bookReleases.get(release.id)?.status !== "imported") return "done" as const;
       const asset = ctx.repo.assets.findAssetByProducer(job.id,contribution(job,payload));
-      return asset?.manifestation_id ? { manifestationId: asset.manifestation_id } : "done" as const;
+      return asset?.manifestation_id ? {
+        manifestationId: asset.manifestation_id, requestId: payload.audioEditionRequestId, assertWanted,
+      } : "done" as const;
     },
-    async publish({ manifestationId }: { manifestationId: number }) {
-      if (payload.audioEditionRequestId !== undefined) {
-        const requestId = payload.audioEditionRequestId;
+    async publish({ manifestationId, requestId, assertWanted }: {
+      manifestationId: number; requestId?: number; assertWanted?: () => void;
+    }) {
+      if (requestId !== undefined) {
         await finalizeAudioEdition(ctx.repo,requestId,manifestationId,assertWanted);
       } else {
         // Recover committed files above, but defer a new review until a
