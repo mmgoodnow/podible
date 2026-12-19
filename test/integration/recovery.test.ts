@@ -1,5 +1,7 @@
+import { queueTvAcquisition } from "../../src/tv/acquisition-input";
+import { admittedJob } from "../fixtures/jobs";
+import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
-import { seedJob } from "../fixtures/jobs";
 import { expect, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -63,8 +65,8 @@ async function fixture(distinctIds = false) {
   const addVersion = async (kind: "movies" | "tv", selected = true, parts = 1, movieFacts: VideoFacts = facts) => {
     const request = kind === "movies" ? requestedMovie : requestedTv;
     const acquisition = kind === "movies"
-      ? repo.movies.startAcquisition(request.targetId, "initial", () => seedJob(repo, { type: "metadata_hydration", status: "succeeded" }).id).acquisition
-      : repo.tv.startAcquisition(request.targetId, "initial", () => seedJob(repo, { type: "metadata_hydration", status: "succeeded" }).id, request.requestId).acquisition;
+      ? admittedJob(repo, queueMovieAcquisition(repo, request.targetId, "initial"), { status: "succeeded" }).acquisition
+      : admittedJob(repo, queueTvAcquisition(repo, request.requestId, "initial"), { status: "succeeded" }).acquisition;
     const id = randomUUID(), relativePath = `files/${id.slice(0, 2)}/${id}.mkv`, canonical = path.join(roots(kind).contentRoot, relativePath);
     await fs.mkdir(path.dirname(canonical), { recursive: true }); await fs.writeFile(canonical, "verified fixture bytes");
     const file = { id, relativePath, sizeBytes: 22, probe: {} };
@@ -92,7 +94,7 @@ async function fixture(distinctIds = false) {
       if (selected) await reconcileTvView(repo.tv, tvRoots(settings.tv.managedRoot, settings.tv.plexViewPath));
     }
     const entry = selected ? (kind === "movies" ? movieViewEntries(repo.movies, roots(kind)) : tvViewEntries(repo.tv, roots(kind)))[0]! : null;
-    return { canonical, file, versionId, view: entry ? path.join(roots(kind).viewRoot, entry.relativePath) : null };
+    return { canonical, file, versionId, jobId: acquisition.job_id!, view: entry ? path.join(roots(kind).viewRoot, entry.relativePath) : null };
   };
   return { root, db, repo, service, settings, user, requestedMovie, requestedTv, keys, roots, preview, command, addVersion,
     async [Symbol.asyncDispose]() { db.close(); await fs.rm(root, { recursive: true, force: true }); } };
@@ -147,7 +149,7 @@ for (const [kind, index] of [["movies", 0], ["tv", 1]] as const) {
     try {
       expect(new RecoveryService(new BooksRepo(reopenedDb)).recover(command)).toEqual(result);
     } finally { reopenedDb.close(); }
-    expect(f.repo.listJobsByType(kind === "movies" ? "movie_acquire" : "tv_acquire")).toHaveLength(0);
+    expect(f.repo.listJobsByType(kind === "movies" ? "movie_acquire" : "tv_acquire").map(job => job.id)).toEqual([version.jobId]);
     expect(f.preview(key).action).toBe("none");
   });
 
@@ -208,7 +210,10 @@ for (const [kind, index] of [["movies", 0], ["tv", 1]] as const) {
       expect(() => f.repo.movies.selectVersion(f.requestedMovie.targetId, version.versionId, 2)).toThrow("confirmed missing");
       expect(() => f.repo.movies.stagePublication(f.requestedMovie.targetId, version.versionId)).toThrow("confirmed missing");
     }
-    expect(f.repo.listJobsByType(kind === "movies" ? "movie_acquire" : "tv_acquire")).toHaveLength(1);
+    const replacements = f.repo.listJobsByType(kind === "movies" ? "movie_acquire" : "tv_acquire")
+      .filter(job => job.id !== version.jobId);
+    expect(replacements).toHaveLength(1);
+    expect(result.results[0]!.jobIds).toContain(replacements[0]!.id);
     expect(f.repo.retention.get(key)).toMatchObject({ desiredPresence: "present", actualPresence: "missing" });
     expect(f.db.query("SELECT file_id FROM media_content_losses").all()).toEqual([{ file_id: version.file.id }]);
     expect(kind === "movies" ? f.repo.movies.version(version.versionId) : f.repo.tv.version(version.versionId)).not.toBeNull();
@@ -465,7 +470,7 @@ test("loss shared by another selected target blocks single-target invalidation",
     expect(f.service.recover(f.command(reused, action)).results[0]!.status).toBe("blocked");
   expect(f.repo.movies.target(other.targetId)!.active_version_id).toBe(version.versionId);
   expect(f.repo.movies.target(owner.id)!.active_version_id).toBe(replacement.versionId);
-  expect(f.repo.listJobsByType("movie_acquire")).toHaveLength(0);
+  expect(f.repo.listJobsByType("movie_acquire").map(job => job.id).sort()).toEqual([version.jobId, replacement.jobId].sort());
   expect(f.db.query("SELECT * FROM media_content_losses").all()).toEqual([]);
 });
 
@@ -624,7 +629,7 @@ test("mutation file limits block before holding a writer for a large selected mo
   expect(f.preview(key).canonical.files).toHaveLength(21);
   expect(codes(f.preview(key))).toContain("mutation-limit");
   expect(f.service.recover(f.command(key, "repair-view")).results[0]!.status).toBe("blocked");
-  expect(f.repo.listJobsByType("movie_acquire")).toHaveLength(0);
+  expect(f.repo.listJobsByType("movie_acquire").map(job => job.id)).toEqual([selected.jobId]);
 });
 
 test("evidence changing during preview cannot be blessed by the final fresh fence", async () => {

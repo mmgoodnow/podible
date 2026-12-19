@@ -1,3 +1,4 @@
+import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { execFileSync } from "node:child_process";
 import { copyFileSync, readFileSync } from "node:fs";
 import { mkdtempDisposable } from "node:fs/promises";
@@ -12,7 +13,7 @@ import { crossSeedCommandHash, crossSeedCommandSchema } from "../../src/media/cr
 import { readTvRetentionInventory } from "../../src/media/tv-retention-query";
 import { BooksRepo } from "../../src/repo";
 import { reusableTvSources } from "../../src/tv/source-reuse";
-import { seedJob } from "../fixtures/jobs";
+import { seedJob, admittedJob } from "../fixtures/jobs";
 
 function pack(db: Database) {
   const repo = new BooksRepo(db);
@@ -42,9 +43,7 @@ function pack(db: Database) {
 
   function adopt(index: number, offerKey: string, evidence: object = {}) {
     const file = files[index]!;
-    const { acquisition } = repo.tv.startAcquisition(targetId, "initial", acquisitionId =>
-      seedJob(repo, { type: "tv_acquire", payload: { acquisitionId }, status: "succeeded" }).id,
-      requestId, file.episodeIds);
+    const { acquisition } = admittedJob(repo, queueTvAcquisition(repo, requestId, "initial", file.episodeIds), { status: "succeeded" });
     const torrentId = repo.tv.bindDownload(acquisition.id, ref, location, offerKey);
     const source = { ref, location, offerKey, manifest, title: "Pack", provider: "fixture", ...evidence };
     const versionId = repo.tv.recordVersion(acquisition.id, {

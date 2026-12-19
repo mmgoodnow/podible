@@ -1,3 +1,5 @@
+import { queueTvAcquisition } from "../../src/tv/acquisition-input";
+import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "./movie-publication";
 import { randomUUID } from "node:crypto";
 import type { Database } from "bun:sqlite";
@@ -7,7 +9,7 @@ import { fixtureTvEntry } from "./tv-catalog";
 
 export function publishRailMovie(repo: BooksRepo, db: Database, userId: number, tmdbId: number, title: string, date: string) {
   const request = repo.movies.request(userId, { ...fixtureMovie, tmdbId, title, posterUrl: `https://image.tmdb.org/t/p/w342/${tmdbId}.jpg` }, repo.getSettings().movies.qualityPolicy);
-  const acquisition = repo.movies.startAcquisition(request.targetId, "initial", () => repo.createJob({ type: "metadata_hydration" }).id).acquisition;
+  const acquisition = queueMovieAcquisition(repo, request.targetId, "initial").acquisition;
   const fileId = randomUUID();
   const version = repo.movies.recordVersion(acquisition.id, fixtureFacts(), [{ id: fileId, relativePath: `files/${fileId.slice(0, 2)}/${fileId}.mkv`, sizeBytes: 10, probe: {} }]);
   publishFixtureMovie(repo.movies, request.targetId, version, 0); repo.movies.finishAcquisition(acquisition.id);
@@ -22,7 +24,7 @@ export function publishRailTv(repo: BooksRepo, db: Database, userId: number, ext
   entry.episodes = entry.episodes.map(ep => ({ ...ep, key: ep.key.replace("700", String(externalId)), airDate }));
   const request = repo.tv.requestSeasons(userId, { ...entry, key: `tvdb:${externalId}`, tmdbId: externalId, tvdbId: externalId, title,
     posterUrl: `https://image.tmdb.org/t/p/w342/${externalId}.jpg` }, repo.getSettings().movies.qualityPolicy, [1]);
-  const acquisition = repo.tv.startAcquisition(request.targetId, "initial", () => repo.createJob({ type: "metadata_hydration" }).id, request.requestId).acquisition;
+  const acquisition = queueTvAcquisition(repo, request.requestId, "initial").acquisition;
   const fileId = randomUUID();
   const version = repo.tv.recordVersion(acquisition.id, { identityVerified: true }, [{ id: fileId,
     relativePath: `files/${fileId.slice(0, 2)}/${fileId}.mkv`, sizeBytes: 10, probe: {}, episodeIds: [request.episodeIds[0]!] }]);

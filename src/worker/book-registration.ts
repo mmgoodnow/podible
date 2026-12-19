@@ -20,7 +20,7 @@ function journal(progress:BookProgress, plan = progress.read()) {
       const next = parts.settle(part,id,admission);
       if (!next) return;
       progress.save({...review,approved:{...approved,submitted:next.submitted}},adding);
-      if (next.stopped) return {position:approved.position, infoHash:adding!.cache.infoHash};
+      return next.stopped;
     },
   };
 }
@@ -100,9 +100,10 @@ export async function reconcileBookRegistration(ctx: WorkerContext, progress: Bo
   if (!plan || !plan.adding) return;
   const {bind} = journal(progress,plan);
   const {adding} = plan;
-  let receipt: {proof:"bound"|"absent"; stopped:ReturnType<typeof bind>} | undefined;
+  let receipt: {proof:"bound"|"absent"; stopped?:boolean} | undefined;
   const check = pendingBookRegistration(ctx,writer,bookId,media,plan,reason,(release,eligible) => {
     const stopped = bind(adding.part,release,{baseline,eligible:release !== null && allowed() && eligible});
+    if (stopped === undefined) throw Error("Missing pending part");
     receipt = {proof:release === null ? "absent" : "bound",stopped};
   });
   await reconcileRegistration(ctx.repo,check);

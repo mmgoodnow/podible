@@ -1,3 +1,5 @@
+import { queueTvAcquisition } from "../../src/tv/acquisition-input";
+import { queueMovieAcquisition } from "../../src/movies/service";
 import { expect, spyOn, test } from "bun:test";
 import path from "node:path";
 import { hashSessionToken } from "../../src/auth";
@@ -74,7 +76,7 @@ test("movie publication atomically queues email and Pushover once, including a w
     expect((await rpc("setWatch", { ...title, enabled: true, userId: stranger.id }, "watcher")).error?.code).toBe(-32602);
     expect(repo.movies.requests(watcher.id)).toEqual([]);
 
-    const acquisition = repo.movies.startAcquisition(request.targetId, "initial", () => repo.createJob({ type: "reconcile" }).id).acquisition;
+    const acquisition = queueMovieAcquisition(repo, request.targetId, "initial").acquisition;
     const versionId = repo.movies.recordVersion(acquisition.id, { identityVerified: true, cut: "theatrical", source: "web",
       width: 1920, height: 1080, videoCodec: "h264", dynamicRange: "sdr", audioLanguages: ["en"], proper: false }, [await f.file()]);
     const input = { repo: repo.movies, roots: f.roots, library: verified, targetId: request.targetId, versionId };
@@ -194,8 +196,7 @@ test("TV notices match exact episode membership, keep remaining watches, and nev
     const three = repo.tv.requestNativeSelection(laterOwner.id, show, policy, [2], [], [later]);
     const roots = tvRoots(f.root, "/plex/tv");
     const prepare = async (request: typeof one) => {
-      const acquisition = repo.tv.startAcquisition(request.targetId, "initial", () => repo.createJob({ type: "reconcile" }).id,
-        request.requestId, request.episodeIds).acquisition;
+      const acquisition = queueTvAcquisition(repo, request.requestId, "initial", request.episodeIds).acquisition;
       const versionId = repo.tv.recordVersion(acquisition.id, { identityVerified: true }, [{ ...await f.file(), episodeIds: request.episodeIds }]);
       repo.tv.finishAcquisition(acquisition.id);
       return { repo: repo.tv, roots, targetId: request.targetId, versionId, library: verified };
@@ -235,8 +236,7 @@ test("a TV publication batches notice and watch statements across recipients and
     repo.tv.requestNativeSelection(later.id, show, policy, [2], [], [future]);
     for (const watcher of watchers) expect(repo.notifications.setWatch(watcher.id, title, true)).toBe("watching");
 
-    const acquisition = repo.tv.startAcquisition(request.targetId, "initial", () => repo.createJob({ type: "reconcile" }).id,
-      request.requestId, request.episodeIds).acquisition;
+    const acquisition = queueTvAcquisition(repo, request.requestId, "initial", request.episodeIds).acquisition;
     const files = await Promise.all(request.episodeIds.map(async id => ({ ...await f.file(), episodeIds: [id] })));
     const versionId = repo.tv.recordVersion(acquisition.id, { identityVerified: true }, files);
     const query = spyOn(f.db, "query");

@@ -81,7 +81,7 @@ export function inspectTvPackRetirement(repo: BooksRepo, locator: PackRetirement
   const files = replacement.version.files.map(file => {
     const episodes = file.episodeIds.map(id => roster.find(episode => episode.id === id)!);
     const numbers = episodes.map(tvdbAiredNumber).sort((a, b) => a.episode - b.episode);
-    const view = renderTvFileEntry(entry, roots, targetId, packVersionId, file.relativePath, numbers);
+    const view = renderTvFileEntry(entry, roots, targetId, packVersionId, file.relativePath, numbers, file.episodeIds);
     return { ...view, serverPath: path.posix.join(roots.serverViewRoot, view.relativePath), episodes };
   });
   return { replacement, displaced, roots, plex, files, entry,

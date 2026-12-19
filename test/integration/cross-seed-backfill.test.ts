@@ -1,3 +1,5 @@
+import { queueTvAcquisition } from "../../src/tv/acquisition-input";
+import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
@@ -46,7 +48,7 @@ async function fixture() {
   };
   const movie = () => {
     const request = repo.movies.request(user.id, fixtureMovie, repo.getSettings().movies.qualityPolicy);
-    const acquisition = repo.movies.startAcquisition(request.targetId, "initial", () => repo.createJob({ type: "movie_acquire" }).id).acquisition;
+    const acquisition = queueMovieAcquisition(repo, request.targetId, "initial").acquisition;
     const id = randomUUID();
     const version = repo.movies.recordVersion(acquisition.id, fixtureFacts(), [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 8, probe: {} }]);
     publishFixtureMovie(repo.movies, request.targetId, version, repo.movies.target(request.targetId)!.revision); repo.movies.finishAcquisition(acquisition.id);
@@ -55,7 +57,7 @@ async function fixture() {
     const request = repo.tv.request(user.id, { key: `tvdb:${key}`, tvdbId: key, tmdbId: null, title: "Same Series", year: 2020,
       aliases: [], anime: false, relations: [], episodes: [{ key: `tvdb:${key}1`, title: "Pilot", airDate: "2020-01-01", runtimeMinutes: 24,
         numbering: [{ scheme: "tvdb:aired", season: 1, episode: 1, absolute: 1 }] }] }, repo.getSettings().movies.qualityPolicy, [`tvdb:${key}1`]);
-    const acquisition = repo.tv.startAcquisition(request.targetId, "initial", () => repo.createJob({ type: "tv_acquire" }).id, request.requestId).acquisition;
+    const acquisition = queueTvAcquisition(repo, request.requestId, "initial").acquisition;
     const id = randomUUID(), version = repo.tv.recordVersion(acquisition.id, { identityVerified: true }, [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 8, probe: {}, episodeIds: request.episodeIds }]);
     const revision = repo.tv.target(request.targetId)!.revision;
     repo.tv.stagePublication(request.targetId, version, revision); repo.tv.promotePublication(request.targetId, version, revision);

@@ -17,7 +17,9 @@ export function assessBookQuality(raw: BookQualityAssessment, verified = true) {
   const requirements = assessment.requirements;
   const compatible = requirements.work === "compatible" && requirements.language === "compatible" &&
     Object.values(requirements).every(value => value === "compatible" || value === "not-applicable");
-  return { ...assessCompatibleUpgrade({ compatible, verified, improvement: assessment.improvement }), assessment };
+  const eligibility = !compatible ? "ineligible" : verified ? "eligible" : "needs-verification";
+  return { ...assessCompatibleUpgrade({ compatible, verified, improvement: assessment.improvement }), assessment,
+    eligibility, improvement: assessment.improvement } as const;
 }
 
 export type BookQualityEvidence = {

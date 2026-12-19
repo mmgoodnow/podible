@@ -21,15 +21,37 @@ export type ItemScope = {
   items: (Work["items"][number] & { wanted: boolean; active: string | null; files: FileRecord[] })[];
 };
 
-/** Family code interprets catalog and release facts, never jobs or database state. */
-export type ItemFamily = {
+export type Assignments = readonly { itemId: string; fileIds: readonly string[] }[];
+export type Inspection = { phase: "release" } | { phase: "imported"; files: readonly FileRecord[] };
+export type PolicyEvidence = {
+  catalog: unknown;
+  rank: unknown;
+  assess: unknown;
+  coverage: unknown;
+  publication: unknown;
+};
+type ResolvedEvidence = { catalog: Work; rank: void; assess: void; coverage: void; publication: void };
+
+/** All policy calls are synchronous. Evidence can describe domain facts, never
+ * effects. The controller owns the item roster, discovery indexes and file IDs. */
+export type ItemPolicy<E extends PolicyEvidence = ResolvedEvidence> = {
   family: string;
-  /** Stable catalog position within a work, independent of request or file order. */
-  position?(itemId:string):number;
+  catalog(catalogId: string | number, evidence: E["catalog"]): Work;
+  rank(scope: ItemScope, offers: readonly Listing[], evidence: E["rank"]): readonly (readonly number[])[];
+  assess(item: ItemScope["items"][number], parts: readonly Listing[], inspection: Inspection,
+    evidence: E["assess"]): CandidateEvidence;
+  coverage(scope: ItemScope, files: readonly FileRecord[], evidence: E["coverage"]): Assignments;
+  publication(itemId: string, destinationId: string, evidence: E["publication"]): string;
+};
+
+export function itemScope(work: Work, action: ItemScope["action"]): ItemScope {
+  return { workId: work.workId, action, items: work.items.map(item => ({
+    ...item, wanted: true, active: null, files: [],
+  })) };
+}
+
+/** Host binding for external catalogs. Resolution is not a policy method. */
+export type ItemFamily = ItemPolicy & {
+  position?(itemId: string): number;
   resolve(catalogId: string): Promise<Work>;
-  // Each alternative is an ordered list of indexes into the discovery batch.
-  rank(scope: ItemScope, offers: readonly Listing[]): readonly (readonly number[])[];
-  assess(item: ItemScope["items"][number], parts: readonly Listing[], evidence:
-    { phase: "release" } | { phase: "imported"; files: readonly FileRecord[] }): CandidateEvidence;
-  coverage(scope: ItemScope, files: readonly FileRecord[]): readonly { itemId: string; fileIds: readonly string[] }[];
 };

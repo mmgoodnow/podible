@@ -9,7 +9,7 @@ export const repairSchema = z.object({
   status: z.enum(["staged", "active", "retained"]), reason: z.string().nullable(),
 });
 
-const baselineSchema = z.object({ id: z.number().int().positive(), fingerprint: z.string(), facts: z.unknown() });
+export const baselineSchema = z.object({ id: z.number().int().positive(), fingerprint: z.string(), facts: z.unknown() });
 export const selection = z.object({
   jobId: z.number().int().positive(),
   offers: z.array(z.string().regex(/^[a-f0-9]{64}$/)).min(2),

@@ -1,3 +1,4 @@
+import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
 /** Real application reuse execution on a non-CoW Linux filesystem; no external services. */
 import assert from "node:assert/strict";
@@ -81,7 +82,7 @@ try {
     await prepareVideoStorage(repo, path.join(root, "objects"));
     const user = repo.identity.upsertUser({ provider: "local", providerUserId: "symlink", username: "symlink", isAdmin: true });
     const request = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy);
-    const acquisition = repo.movies.startAcquisition(request.targetId, "initial", () => repo.createJob({ type: "movie_acquire" }).id).acquisition;
+    const acquisition = queueMovieAcquisition(repo, request.targetId, "initial").acquisition;
     const fileId = randomUUID(), relativePath = `files/${fileId.slice(0, 2)}/${fileId}.mkv`;
     canonical = path.join(root, "objects", relativePath);
     await fs.mkdir(path.dirname(canonical), { recursive: true }); await fs.writeFile(canonical, data, { mode: 0o444 });

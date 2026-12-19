@@ -1,3 +1,5 @@
+import { queueTvAcquisition } from "../../src/tv/acquisition-input";
+import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { RecentWorkMatches } from "../../src/media/feed-identity";
 import { matchRetainedItem } from "../../src/media/reuse-matching";
@@ -30,7 +32,7 @@ async function fixture(beforeMatch: () => void = () => {}, media: "movie" | "tv"
   const id = randomUUID(), file = { id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 8, probe: {} };
   if (media === "movie") {
     const request = repo.movies.request(user.id, fixtureMovie, repo.getSettings().movies.qualityPolicy);
-    const acquisition = repo.movies.startAcquisition(request.targetId, "initial", () => repo.createJob({ type: "movie_acquire" }).id).acquisition;
+    const acquisition = queueMovieAcquisition(repo, request.targetId, "initial").acquisition;
     const version = repo.movies.recordVersion(acquisition.id, fixtureFacts(), [file]);
     publishFixtureMovie(repo.movies, request.targetId, version, repo.movies.target(request.targetId)!.revision);
     repo.movies.finishAcquisition(acquisition.id);
@@ -38,7 +40,7 @@ async function fixture(beforeMatch: () => void = () => {}, media: "movie" | "tv"
     const request = repo.tv.request(user.id, { key: "tvdb:123", tvdbId: 123, tmdbId: null, title: "Fixture TV", year: 2020,
       aliases: [], anime: false, relations: [], episodes: [{ key: "tvdb:1234", title: "Pilot", airDate: "2020-01-01", runtimeMinutes: 24,
         numbering: [{ scheme: "tvdb:aired", season: 1, episode: 1, absolute: 1 }] }] }, repo.getSettings().movies.qualityPolicy, ["tvdb:1234"]);
-    const acquisition = repo.tv.startAcquisition(request.targetId, "initial", () => repo.createJob({ type: "tv_acquire" }).id, request.requestId).acquisition;
+    const acquisition = queueTvAcquisition(repo, request.requestId, "initial").acquisition;
     const version = repo.tv.recordVersion(acquisition.id, { identityVerified: true }, [{ ...file, episodeIds: request.episodeIds }]);
     const revision = repo.tv.target(request.targetId)!.revision;
     repo.tv.stagePublication(request.targetId, version, revision); repo.tv.promotePublication(request.targetId, version, revision);

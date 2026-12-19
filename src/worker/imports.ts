@@ -6,7 +6,10 @@ import { bookDownloadClient } from "../media/book-torrents";
 import type { SealedSource } from "../media/download-observation";
 import { bookJobs } from "../media/formats";
 import { isExecutionInterruption } from "../runtime/execution-control";
-import { finalizeBookUpgrade, stageBookRepair } from "../library/quality-state";
+import { z } from "zod";
+import { baselineSchema } from "../library/quality-intent";
+import { bookQualityAssessmentSchema } from "@podible/books/quality";
+import { finalizeBookUpgrade, stageBookRepair, stageBookUpgrade } from "../library/quality-state";
 import { audioEditionPart, finalizeAudioEdition } from "../library/audio-editions";
 import { PENDING_EDITION_SCORE } from "@podible/books/quality";
 import type { JobRow, ReleaseRow } from "../app-types";
@@ -20,6 +23,7 @@ function contribution(job:JobRow, payload:ImportJobPayload) {
 }
 
 type ImportJobPayload = {
+  approval?: {reference:string;candidate:unknown} | null;
   part?:number;
   basePath?: string | null;
   selectedPaths?: string[];
@@ -152,6 +156,15 @@ async function selectFiles(ctx: WorkerContext, job: JobRow,
     review, note:importNote(review,decision), failure };
 }
 
+const approvedEdition = z.object({
+  operationKey:z.string().min(1), baseline:baselineSchema, preflight:bookQualityAssessmentSchema,
+  input:z.object({
+    bookId:z.int().positive(),kind:z.enum(["ebook","audio"]),label:z.string().nullable(),
+    language:z.string().nullable(),editionNote:z.string().nullable(),selectionNote:z.string().nullable(),
+    preferredScore:z.literal(PENDING_EDITION_SCORE),
+  }),
+});
+
 export function bookImportStages(ctx: WorkerContext, job: JobRow) {
   async function claim({ book, settings, importSource, review, note, failure }: Inspection) {
     const { release, payload, assertWanted } = book;
@@ -165,7 +178,18 @@ export function bookImportStages(ctx: WorkerContext, job: JobRow) {
           ctx.repo.bookReleases.importReopened(release.id, job.id);
       },
     };
-    const repaired = review === "wrong_file_review" ? ctx.repo.transaction(() => {
+    const upgrade = job.type === bookJobs.acquire && identity.manifestationId == null ? () => {
+      const {repo} = ctx;
+      if (!payload.approval) throw Error("Missing book candidate approval");
+      const {operationKey,input,baseline,preflight} = approvedEdition.parse(payload.approval.candidate);
+      if (input.bookId !== release.book_id || input.kind !== release.media_type)
+        throw Error("Mismatched book candidate");
+      const {id} = repo.assets.ensureManifestation(operationKey,input);
+      repo.acquisitionParts.place(job,release.id,identity.producerPart,id,payload.approval.reference);
+      stageBookUpgrade(repo,{bookId:input.bookId,media:input.kind,candidateId:id,parts:1,baseline,preflight});
+      return id;
+    } : undefined;
+    const repair = review === "wrong_file_review" ? () => {
       if (!importSource?.inspected) throw new Error("Missing repair source identity");
       const { id } = ctx.repo.assets.ensureManifestation("book-repair:" + job.id, {
         bookId:release.book_id, kind:release.media_type, preferredScore:PENDING_EDITION_SCORE, selectionNote:note,
@@ -173,11 +197,11 @@ export function bookImportStages(ctx: WorkerContext, job: JobRow) {
       stageBookRepair(ctx.repo,{bookId:release.book_id,media:release.media_type,
         candidateId:id,parts:1,reviewJobId:job.id},importSource.inspected);
       return id;
-    }) : undefined;
+    } : undefined;
     const options = {
       ...identity, selectedPaths:importSource?.selectedPaths, selection:review ? "parts" as const : "inventory" as const,
       importNote:note ?? (importSource ? importNote("deterministic",importSource) : undefined),
-      ...(repaired === undefined ? {} : {manifestationId:repaired,sequenceInManifestation:0}),
+      ...(repair || upgrade ? {allocateEdition:repair ?? upgrade,sequenceInManifestation:0} : {}),
     };
     try {
       const prepared = importSource ? await prepareBookImport(ctx.repo,release,importSource.basePath,settings.libraryRoot,options) : null;

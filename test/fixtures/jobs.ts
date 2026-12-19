@@ -1,3 +1,4 @@
+import type { Database } from "bun:sqlite";
 import type { JobLifecycle } from "../../src/db/job-status";
 import type { JobStore } from "../../src/db/job-store";
 
@@ -14,4 +15,34 @@ export function setJob(repo: JobStore, id: number, state: Partial<JobLifecycle>)
 export function seedJob(repo: JobStore, { status, ...input }: Parameters<JobStore["createJob"]>[0]) {
   const job = repo.createJob(input);
   return status ? setJob(repo, job.id, { status }) : job;
+}
+
+/** Adjust only historical execution state or retry budget after normal admission. */
+export function admittedJob<T extends { acquisition: { job_id: number | null }; shared: boolean }>(
+  repo: JobStore, result: T, { maxAttempts, ...state }: Partial<JobLifecycle> & { maxAttempts?: number },
+): T {
+  const id = result.acquisition.job_id;
+  if (result.shared || !id) throw Error("Expected a newly admitted job");
+  if (maxAttempts !== undefined) repo["db"].run("UPDATE jobs SET max_attempts=? WHERE id=?", [maxAttempts,id]);
+  if (Object.keys(state).length) setJob(repo,id,state);
+  return result;
+}
+
+// Old databases can contain an independently queued duplicate movie job or a
+// publisher created after staging. Neither is a valid new admission.
+export function historicalWriter(db: Database, source:
+  | { type: "movie_acquire"; acquisitionId: number }
+  | { type: "item_lifecycle"; acquisitionId: string; workId: string }) {
+  const payload = source.type === "movie_acquire" ? { acquisitionId: source.acquisitionId }
+    : { v: 1, id: source.acquisitionId, action: "initial", workId: source.workId };
+  const now = Date.now();
+  const row = db.run("INSERT INTO jobs(type,payload_json,created_at,acquisition_id) VALUES(?,?,?,?)",
+    [source.type, JSON.stringify(payload), new Date(now).toISOString(), source.type === "item_lifecycle" ? source.acquisitionId : null]);
+  const jobId = Number(row.lastInsertRowid);
+  const run = `job:${source.type}:${jobId}:0`;
+  db.run(`INSERT INTO operations(id,kind,stage,input_json,status,due_ms,updated_ms) VALUES(?,?,?,?,'ready',?,?)`,
+    [run,source.type,source.type === "movie_acquire" ? "acquire" : "discover",
+      JSON.stringify({v:1,jobId,generation:0}), now, now]);
+  db.run("INSERT INTO job_executions(job_id,run_id) VALUES(?,?)", [jobId,run]);
+  return jobId;
 }

@@ -152,7 +152,10 @@ test("a historical handoff carries only the decisions about that item made befor
   expect(history.has(sibling.id)).toBe(false);
   expect(history.get(search.id)?.map(row => row.reason)).toEqual(["capacity","unsupported","oversize"]);
   expect(repo.activityReads.decisionCounts(Date.now())?.reduce((total,row) => total+row.count,0)).toBe(4);
-  const unrelated = repo.createJob({type:"acquire",bookId,payload:{media:["audio"]}});
+  const audio = {type:"acquire" as const,bookId,payload:{media:["audio"]}};
+  expect(repo.createJob(audio).id).toBe(search.id);
+  const unrelated = repo.createJob({...audio,payload:{...audio.payload,forceAgent:true}});
+  expect(unrelated.id).not.toBe(search.id);
   const before = repo.listJobsByType("import").length;
   expect(() => repo.transaction(() => repo.linkContinuation(unrelated.id,repo.createJob(input).id))).toThrow("no common items");
   expect(repo.listJobsByType("import")).toHaveLength(before);
@@ -186,7 +189,10 @@ test("wrong-file review follows the asset producer across jobs on the same acqui
   const review = repo.createJob({...input,type:"import",reviewAssetIds:[asset.id]});
   const ambiguous = repo.createJob({...input,type:"import",reviewAssetIds:[asset.id,9999]});
   repo.transaction(() => repo.recordTransferRejection(review,"ebook:"+bookId,"wrong-file","next"));
+  expect(() => repo.createJob({type:"acquire",bookId,previousJobId:search.id}))
+    .toThrow("Recovery requires an import for the same book");
   const repair = repo.createJob({type:"acquire",bookId,previousJobId:review.id});
+  expect(repair.id).not.toBe(search.id);
   const history = repo.activityReads.decisions([repair.id,ambiguous.id,producer.id]);
   expect(history.get(repair.id)?.map(row => row.reason)).toEqual(["wrong-file",null]);
   expect(history.get(producer.id)?.map(row => row.reason)).toEqual([null]);

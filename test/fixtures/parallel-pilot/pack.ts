@@ -1,3 +1,5 @@
+import { admittedJob } from "../jobs";
+import { queueTvAcquisition } from "../../../src/tv/acquisition-input";
 import bencode from "bencode";
 import { createHash } from "node:crypto";
 import path from "node:path";
@@ -51,12 +53,7 @@ export function createPackJob(repo: BooksRepo) {
     defaultVideoQualityPolicy,
     entry.episodes.slice(0, 8).map((e) => e.key),
   );
-  const { acquisition } = repo.tv.startAcquisition(
-    request.targetId,
-    "initial",
-    (id) => repo.createJob({ type: "tv_acquire", payload: { acquisitionId: id }, maxAttempts: 1 }).id,
-    request.requestId,
-  );
+  const { acquisition } = admittedJob(repo, queueTvAcquisition(repo, request.requestId, "initial"), { maxAttempts: 1 });
   return repo.getJob(acquisition.job_id!)!;
 }
 export function packServices(lab: Lab): TvServices {

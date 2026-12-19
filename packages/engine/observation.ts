@@ -188,6 +188,7 @@ export async function observeTransfers<P,T extends Observed,F = never>(input:Obs
   wait:ObservationWait;
   read():Promise<readonly (T|null)[]>;
   validate(part:P,row:T):void;
+  qualify?(rows:readonly (T|null)[]):Promise<F|undefined>;
   blocked?():F|undefined;
   partial?(complete:readonly P[],park:()=>never):F|undefined;
   record?(row:T,index:number):void;
@@ -198,7 +199,17 @@ export async function observeTransfers<P,T extends Observed,F = never>(input:Obs
   assertActive();
   const saved = wait.subscribe();
   if (!parts.length || parts.length !== saved.length) throw new Error("Incomplete observation group");
-  const snapshot = await readPartSnapshot(parts,input.read,input.validate);
+  const read = () => readPartSnapshot(parts,input.read,input.validate);
+  let snapshot = await read();
+  if (input.qualify) {
+    assertActive();
+    const refused = await input.qualify(snapshot);
+    assertActive();
+    if (refused !== undefined) return refused;
+    // Coverage review may span a provider call. It cannot authorize effects
+    // or completion using the observation from before that call.
+    snapshot = await read();
+  }
   assertActive();
   const failure = input.blocked?.();
   if (failure !== undefined) return failure;

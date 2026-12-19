@@ -10,8 +10,7 @@ import { requests } from "../db/lifecycle/demand";
 import { promoteVideo, publicationScope, stagePublication, clearPublication, stagedEpisodes } from "../db/lifecycle/publications";
 import { attributedVideoVersions, recordTvVersion, versionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
 import { recordTvRejectionRelease, recordTvVersionReleases } from "../db/lifecycle/releases";
-import { admit } from "../db/lifecycle/admission";
-import { previewVideo, latestTvJob, recordVideoDecision, sharedVideoHistory, tvAttemptDemand, videoHistory, type ResumeVideo } from "../db/lifecycle/video-attempts";
+import { previewVideo, latestTvJob, recordVideoDecision, sharedVideoHistory, tvAttemptDemand, videoHistory } from "../db/lifecycle/video-attempts";
 import { VideoRepo } from "../db/lifecycle/video-repo";
 import { bindTvSource } from "../db/lifecycle/file-proofs";
 import { originColumns, videoOrigins } from "../db/lifecycle/origins";
@@ -659,14 +658,6 @@ export class TvRepo extends VideoRepo<"tv", TvStage> {
 
   allocate(targetId: number, requestId: number | null, ids: number[] | undefined) {
     return previewVideo(this.db,"tv",targetId,requestId,ids);
-  }
-
-  startAcquisition(targetId: number, reason: TvAcquisition["reason"], enqueue: (id: number) => number,
-    requestId?: number, batchEpisodeIds?: number[], resume?: ResumeVideo) {
-    return this.transaction(() => {
-      const row = admit(this.db,{kind:"tv",targetId,reason,requestId,episodes:batchEpisodeIds},{project:enqueue,resume}).primary!;
-      return {shared:row.shared,acquisition:this.acquisition(row.acquisition.key!)!};
-    });
   }
 
   decision(id: number, value: unknown): void {

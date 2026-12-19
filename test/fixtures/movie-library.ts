@@ -1,3 +1,5 @@
+import { admittedJob } from "./jobs";
+import { queueMovieAcquisition } from "../../src/movies/service";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -36,16 +38,7 @@ export async function movieLibrary(requestedPolicy = policy, store: "converted" 
     movieServices: fixture.services,
   };
   const enqueue = (reason: "initial" | "upgrade" = "initial", maxAttempts = 1) =>
-    repo.movies.startAcquisition(
-      request.targetId,
-      reason,
-      (id) =>
-        repo.createJob({
-          type: "movie_acquire",
-          payload: { acquisitionId: id },
-          maxAttempts,
-        }).id,
-    ).acquisition;
+    admittedJob(repo, queueMovieAcquisition(repo, request.targetId, reason), { maxAttempts }).acquisition;
   return {
     root,
     db,

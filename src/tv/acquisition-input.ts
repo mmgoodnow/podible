@@ -1,3 +1,5 @@
+import { acquisitionSubject } from "@podible/engine/acquisition";
+import { tvFamily } from "@podible/tv/family";
 import type { TvInspectionStore } from "./inspection";
 import { openVideoAttempt, startReview } from "../worker/video-attempt";
 import { createHash } from "node:crypto";
@@ -257,6 +259,7 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
   for (const row of [...intake.unsupported ?? [],...intake.stalledPacks ?? []])
     history.exclude([row.key],[row.hash]);
   return {
+    subject:acquisitionSubject(tvFamily,entry.id,snapshot.episodeIds,promotion ? "upgrade" : "initial",active),
     ctx, job, services, inspections, acquisition, repo, target, entry, requestId, intake,
     promotion, settings, roots, expected, destination, resumeInspection, pending, adding, resumed, active,
     emit, promotionAllowed, promotionScope, promotionSelection, stopPromotion, verifyRoster,

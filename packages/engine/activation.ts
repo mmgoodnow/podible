@@ -80,6 +80,16 @@ export function exactCoverage<T>(expected: readonly T[], actual: readonly T[]) {
     new Set(expected).size === expected.length && expected.every(id => ids.has(id));
 }
 
+// Preserve the staged order. A destination may receive only the bindings
+// covered by this grant, even when it accepted a larger set before restart.
+export function publicationSubset<T extends {itemId:string}>(rows:readonly T[], ids:readonly string[]) {
+  const wanted = new Set(ids);
+  const subset = rows.filter(row=>wanted.has(row.itemId));
+  if (!exactCoverage(ids,subset.map(row=>row.itemId))) throw Error("Incomplete publication coverage");
+  Object.freeze(subset);
+  return subset;
+}
+
 // A lost projection is not a lost source. Only an explicit inventory of
 // missing, still-wanted work may authorize a replacement acquisition.
 export function publicationRepair(input: {
@@ -94,10 +104,20 @@ export function publicationRepair(input: {
   return "none";
 }
 
-type Publisher<T> = {
+// Publisher adapters share one immutable snapshot. A scan must not rewrite
+// the paths or episode identities subsequently presented for verification.
+function pinEvidence<T>(value:T):T {
+  if (value && typeof value === "object" && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const child of Object.values(value)) pinEvidence(child);
+  }
+  return value;
+}
+
+type Publisher<T,E> = {
   // An idempotent projection (for instance a directory of links) reconciles
   // all desired bindings. Independent writes need authoritative receipts.
-  submit(missing: readonly string[]): Promise<unknown>;
+  submit(missing: readonly string[], evidence:E): Promise<unknown>;
   receipts?: {
     scope: readonly string[];
     submitted(): Promise<readonly string[]>;
@@ -128,14 +148,55 @@ export function destinationResult(bindings:readonly PublicationBinding[], observ
   return verified ? {status:"ready",bindings} : {status:"failed"};
 }
 
-export type Publication<T> = {
+export class PromotionRejected extends Error {}
+
+export type ProjectionStage = () => number | { selected: readonly string[] } | false;
+export type PublicationGuard = {
+  expectedRevision:number;
+  validate():void;
+  verifyRoster():Promise<boolean>;
+  onPromote?():void;
+};
+export type ProjectionMembers = {
+  label:string;
+  incomplete:string;
+  wanted?():number[]|undefined;
+  guard?:PublicationGuard;
+  revision():number;
+  complete():number[];
+  selected():number[];
+  staged():number[];
+  abort():void;
+  rescan():Promise<void>;
+  key(id:number):string;
+};
+
+// A destination with a revisioned projection reads and writes its fence
+// synchronously. Already-staged receipt publishers use their durable batch.
+export type ProjectionGrant<T,Result> = {
+  members?:ProjectionMembers;
+  pending(): "other" | number | undefined;
+  stage(revision?:number, ids?:number[]):void;
+  reserve(action:ProjectionStage):ReturnType<ProjectionStage>;
+  revision(value:number):void;
+  selected():Result;
+  cancelled:T;
+  blocked:Result;
+  withdrawn():void;
+  rollback():Promise<void>;
+};
+
+type Projection<E> = {bindings:readonly PublicationBinding[];value:E;seal?:string};
+export type Publication<T,E=void> = {
+  seal?:string;
+  initial?: readonly PublicationBinding[];
   batch?: PublicationBatch;
-  bindings(): readonly PublicationBinding[];
+  bindings(): readonly PublicationBinding[] | Projection<E>;
   assertActive?(): void;
-  eligible?(): void;
-  publisher?: Publisher<T>;
-  scan?(): Promise<void>;
-  verify(): Promise<Observation>;
+  eligible?(evidence:E): void;
+  publisher?: Publisher<T,E>;
+  scan?(evidence:E): Promise<void>;
+  verify(evidence:E, ids:readonly string[]): Promise<Observation>;
   confirm?(): Promise<void>;
   // A durable wait must park while the operation still owns its subscription.
   subscribe?(): () => never;
@@ -165,24 +226,29 @@ function matches(expected: ReadonlyMap<string,string>, bindings: readonly Public
 
 // The returned action belongs in the same write transaction as activation
 // and, for dispatched work, acknowledgement of the operation.
-export function prepareActivation<T>(input: Publication<T>): Promise<() => T> {
-  return prepare(input);
-}
-
-// A local selection has already read the bindings together with the files
-// it will verify. Never take a second snapshot for that proof.
-async function prepare<T>(input: Publication<T>, initial?: readonly PublicationBinding[]): Promise<() => T> {
+export async function prepareActivation<T,E=void>(input: Publication<T,E>): Promise<() => T> {
+  const {initial} = input;
+  if (initial && (input.publisher || input.staged || input.batch?.inventory)) throw Error("Only local files may supply initial evidence");
   const batch = input.batch && {...input.batch, scope:[...input.batch.scope]};
   const { demand } = input;
   const staged = input.staged && [...input.staged.items];
   const scope = staged ?? batch?.scope;
   const inventory = batch?.inventory, seal = inventory?.seal;
-  function bindings(phase: string) {
+  const expectedSeal = input.seal;
+  function read(phase: string) {
     if (inventory) assertPublicationInventory(inventory,seal);
-    const rows = input.bindings();
+    const raw = input.bindings();
+    const projection = "bindings" in raw ? raw : {bindings:raw,value:undefined as E,seal:undefined};
+    if (expectedSeal!==undefined) assertPublicationSeal(expectedSeal,projection.seal ?? "");
+    let rows = projection.bindings;
+    if (input.publisher?.receipts && scope && "bindings" in raw) {
+      if (!exactCoverage(input.publisher.receipts.scope,rows.map(row=>row.itemId)))
+        throw Error("Incomplete staged publication inventory");
+      rows = publicationSubset(rows,scope);
+    }
     if (staged && !exactCoverage(staged,rows.map(row => row.itemId)))
       throw new Error("Staged " + input.staged!.label + " changed during " + phase);
-    return rows;
+    return {bindings:rows,value:projection.value};
   }
   const changed = () => {
     input.assertActive?.();
@@ -191,7 +257,7 @@ async function prepare<T>(input: Publication<T>, initial?: readonly PublicationB
   function retry(): never {
     input.assertActive?.();
     // Don't release a fence if another projection replaced ours.
-    if (staged) bindings("verification");
+    if (staged) read("verification");
     throw new PublicationDemandChanged();
   }
   if (demand && !scope) throw new Error("Missing publication scope");
@@ -201,7 +267,7 @@ async function prepare<T>(input: Publication<T>, initial?: readonly PublicationB
   try {
     const commit = await observe(input, batch, initial, () => {
       if (changed()) throw new Error("Publication demand changed coverage");
-    }, bindings);
+    }, read);
     return () => changed() ? retry() : commit();
   } catch (error) {
     if (demand && changed()) return retry;
@@ -209,9 +275,10 @@ async function prepare<T>(input: Publication<T>, initial?: readonly PublicationB
   }
 }
 
-async function observe<T>(input: Publication<T>, batch: PublicationBatch | undefined,
+async function observe<T,E>(input: Publication<T,E>, batch: PublicationBatch | undefined,
   initial: readonly PublicationBinding[] | undefined, assertActive: () => void,
-  bindings: (phase: string) => readonly PublicationBinding[]): Promise<() => T> {
+  read: (phase: string) => Projection<E>): Promise<() => T> {
+  const bindings = (phase:string)=>read(phase).bindings;
   const {publisher} = input;
   const receipts = publisher?.receipts;
   assertActive();
@@ -242,7 +309,9 @@ async function observe<T>(input: Publication<T>, batch: PublicationBatch | undef
     if (!wanted.size) return () => receipts.cancel();
   }
 
-  const expected = snapshot(initial ?? bindings("reconciliation"));
+  const selected = initial ? {bindings:initial,value:undefined as E} : read("reconciliation");
+  const expected = snapshot(selected.bindings);
+  const evidence = pinEvidence(selected.value);
   const wanted = [...expected.keys()];
   if (!wanted.length) throw new Error("Empty publication");
   if (batch) assertScope(batch, wanted);
@@ -252,20 +321,20 @@ async function observe<T>(input: Publication<T>, batch: PublicationBatch | undef
   }
   const missing = wanted.filter(id => !accepted.has(id));
   if (publisher && missing.length) {
-    input.eligible?.();
-    await publisher.submit(missing);
+    input.eligible?.(evidence);
+    await publisher.submit(missing,evidence);
     if (!unchanged("reconciliation")) throw new Error("Publication changed during reconciliation");
   }
   const projection = [...expected].map(([itemId,identity])=>({itemId,identity}));
-  if (receipts) input.eligible?.();
+  if (receipts) input.eligible?.(evidence);
   const suspend = input.subscribe?.();
   let proof:DestinationResult;
   try {
     if (input.scan) {
-      await input.scan();
+      await input.scan(evidence);
       assertActive();
     }
-    const observed = await input.verify();
+    const observed = await input.verify(evidence,Object.freeze([...wanted]));
     proof = destinationResult(projection, observed, !!receipts);
     if (proof.status === "ready" && input.confirm) {
       assertActive();
@@ -300,18 +369,108 @@ async function observe<T>(input: Publication<T>, batch: PublicationBatch | undef
       throw new DestinationPending();
     }
     if (!verified) return input.unverified();
-    input.eligible?.();
+    input.eligible?.(evidence);
     const result = input.promote([...wanted]);
     if (batch) settle(batch, wanted);
     return result;
   };
 }
 
-export async function activateVerified<T, Result = T>(input: Publication<T> & {
+export async function activateVerified<T, Result = T, E=void>(input: Publication<T,E> & {
+  grant?:ProjectionGrant<T,Result>;
   transaction(commit: () => T): Result;
+  handoff?(result:NoInfer<Result>):Promise<void>;
 }): Promise<Result> {
-  const commit = await prepareActivation(input);
-  return input.transaction(commit);
+  const { grant, batch, assertActive:active } = input;
+  const { members } = grant ?? {};
+  const { guard, wanted } = members ?? {};
+  let original:number[] | undefined;
+  let fenced = false;
+  async function handoff(result:Result) {
+    if (input.handoff) {
+      active?.();
+      await input.handoff(result);
+      active?.();
+    }
+    return result;
+  }
+  try {
+    if (grant) {
+      fenced = true;
+      let completed!:Result;
+      const revision = grant.reserve(() => {
+        active?.();
+        const prior = grant.pending();
+        if (members && (guard || wanted)) {
+          if (batch && prior === "other") return false;
+          const selected = members.selected();
+          if (selected.length && (guard ? members.revision()===guard.expectedRevision+1 &&
+              members.complete().every(id=>selected.includes(id)) : prior===undefined)) {
+            const result = {selected:selected.map(members.key)};
+            if (batch) reconcileBatch(batch,result);
+            completed = grant.selected();
+            return result;
+          }
+          if (typeof prior==="number") original = members.staged();
+          guard?.validate();
+          const ids = guard ? undefined : wanted?.();
+          if (ids && !ids.length) throw new PublicationDemandChanged();
+          if (ids && original && !exactCoverage(original,ids)) {
+            if (selected.length) throw new Error("Cannot restage a selected version");
+            members.abort();
+          }
+          grant.stage(guard?.expectedRevision,ids);
+        } else grant.stage();
+        if (members) {
+          original = members.staged();
+          if (guard && !exactCoverage(original,members.complete()))
+            throw new PromotionRejected(members.incomplete);
+        }
+        const revision = grant.pending();
+        if (typeof revision!=="number") throw new Error("Missing staged publication");
+        return revision;
+      });
+      fenced = false;
+      if (revision===false) return grant.blocked;
+      if (typeof revision!=="number") return handoff(completed);
+      grant.revision(guard?.expectedRevision ?? revision);
+    }
+    const staged = original && members && original.map(members.key);
+    const commit = await prepareActivation(staged && members ? {
+      ...input, staged:{items:staged,label:members.label},
+      demand:wanted && !guard ? {current:()=>wanted()?.map(members.key) ?? staged} : undefined,
+      confirm:input.confirm && (async()=>{
+        fenced = true;
+        await input.confirm!();
+        fenced = false;
+      }),
+    } : input);
+    fenced = true;
+    const result = input.transaction(commit);
+    return handoff(result);
+  } catch (error) {
+    if (grant && members && (guard || wanted) && fenced) {
+      grant.reserve(()=>{
+        active?.();
+        if (original && typeof grant.pending()==="number" && !members.selected().length &&
+            exactCoverage(original,members.staged())) members.abort();
+        return false;
+      });
+      await grant.rollback();
+      await members.rescan();
+    }
+    if (grant && batch && wanted && error instanceof PublicationDemandChanged) {
+      const settled = input.transaction(()=>{
+        active?.();
+        if (wanted()?.length!==0) throw error;
+        reconcileBatch(batch,{withdrawn:true});
+        return grant.cancelled;
+      });
+      grant.withdrawn();
+      return settled;
+    }
+    throw error;
+  }
 }
 
 // Local files are already in place. Verify exactly the selection that
@@ -322,21 +481,31 @@ export async function activateSelection<E,T>(input: {
   verify(evidence:E): Promise<boolean>;
   transaction(commit: () => T): T;
   promote(evidence:E): T;
+  handoff?(result:NoInfer<T>):Promise<void>;
   changed(): NoInfer<T>;
   unverified(): NoInfer<T>;
 }) {
   input.assertActive?.();
   const selected = input.read();
   if (!selected?.bindings.length) return null;
-  const commit = await prepare<T>({
+  // Preference review and repair of an existing selection do not issue a
+  // second publication grant. They still fence the exact observed bindings.
+  const commit = await prepareActivation<T>({
+    initial:selected.bindings,
     assertActive: input.assertActive,
     bindings: () => input.read()?.bindings ?? [],
     verify: () => input.verify(selected.evidence),
     changed: input.changed,
     unverified: input.unverified,
     promote: () => input.promote(selected.evidence),
-  }, selected.bindings);
-  return { result:input.transaction(commit), evidence:selected.evidence };
+  });
+  const result = input.transaction(commit);
+  if (input.handoff) {
+    input.assertActive?.();
+    await input.handoff(result);
+    input.assertActive?.();
+  }
+  return { result, evidence:selected.evidence };
 }
 
 type PublishedFile = { id: string | number; path: string; size: number };
@@ -382,11 +551,7 @@ export async function recoverCommitted<T>(input: {
     verify: input.verify,
     changed() { throw new Error(input.changed); },
     unverified() { throw new Error(input.unavailable); },
-    promote: input.acknowledge,
+    promote: input.acknowledge, handoff:input.reconcile,
   });
-  if (!committed) return null;
-  input.assertActive();
-  await input.reconcile(committed.result);
-  input.assertActive();
-  return committed.evidence;
+  return committed?.evidence ?? null;
 }

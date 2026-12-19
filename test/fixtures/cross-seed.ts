@@ -1,3 +1,5 @@
+import { setJob } from "./jobs";
+import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "./movie-publication";
 import { test, expect } from "bun:test";
 import { promises as fs } from "node:fs";
@@ -24,7 +26,7 @@ export async function fixture(original = "abcdefgh", desired = "abcdefgh", sidec
   settings.movies.managedRoot = root; repo.updateSettings(settings);
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "reuse", username: "reuse", isAdmin: true });
   const request = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy);
-  const acquisition = repo.movies.startAcquisition(request.targetId, "initial", () => repo.createJob({ type: "movie_acquire" }).id).acquisition;
+  const acquisition = queueMovieAcquisition(repo, request.targetId, "initial").acquisition;
   await prepareVideoStorage(repo, path.join(root, "objects"));
   const fileId = randomUUID(), relativePath = `files/${fileId.slice(0, 2)}/${fileId}.mkv`;
   const canonical = path.join(root, "objects", relativePath);
@@ -33,6 +35,7 @@ export async function fixture(original = "abcdefgh", desired = "abcdefgh", sidec
   publishFixtureMovie(repo.movies, request.targetId, version, repo.movies.target(request.targetId)!.revision);
   repo.movies.finishAcquisition(acquisition.id);
   if (cancelAcquisitionJob) repo.markJobCancelled(acquisition.job_id!);
+  else setJob(repo, acquisition.job_id!, { status: "succeeded" });
   const files = [{ path: "Pack/renamed.mkv", bytes: Buffer.from(desired) }, ...(sidecar ? [{ path: "Pack/tracker.nfo", bytes: Buffer.from(sidecar) }] : [])];
   const data = Buffer.concat(files.map(file => file.bytes)), pieces: Buffer[] = [];
   for (let i = 0; i < data.length; i += 4) pieces.push(createHash("sha1").update(data.subarray(i, i + 4)).digest());

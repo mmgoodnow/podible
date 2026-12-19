@@ -1,3 +1,4 @@
+import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { describe, expect, test } from "bun:test";
 import { openDatabase } from "../../src/db";
@@ -44,7 +45,7 @@ async function fixture({ untracked = false, multipart = false }: { untracked?: b
     db.query("DELETE FROM retention_events WHERE namespace='movie-target' AND resource_id=?").run(String(requested.targetId));
     db.query("DELETE FROM retention_resources WHERE namespace='movie-target' AND resource_id=?").run(String(requested.targetId));
   }
-  const acquisition = repo.movies.startAcquisition(requested.targetId, "initial", () => repo.createJob({ type: "reconcile" }).id).acquisition;
+  const acquisition = queueMovieAcquisition(repo, requested.targetId, "initial").acquisition;
   const fileId = randomUUID();
   const relativePath = `files/${fileId.slice(0, 2)}/${fileId}.mkv`;
   const objectPath = path.join(contentRoot, relativePath);
@@ -297,7 +298,7 @@ describe("retention service conservative storage evidence", () => {
 
   test("hardlinks entirely within the canonical candidate set do not prove surviving allocation", async () => {
     await using f = await fixture();
-    const acquisition = f.repo.movies.startAcquisition(f.requested.targetId, "initial", () => f.repo.createJob({ type: "reconcile" }).id).acquisition;
+    const acquisition = queueMovieAcquisition(f.repo, f.requested.targetId, "initial").acquisition;
     const fileId = randomUUID();
     const relativePath = `files/${fileId.slice(0, 2)}/${fileId}.mkv`;
     const objectPath = path.join(f.contentRoot, relativePath);

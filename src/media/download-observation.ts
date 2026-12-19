@@ -1,7 +1,9 @@
+import { realpath } from "node:fs/promises";
 import { recoverMissingTorrentSource, type RecoveryWait } from "./recovery-source";
 import { inspectIfPresent, type DownloadLocation, type TorrentClient, type TorrentRef, type TorrentSnapshot } from "./torrent-client";
 import { withRegistrationLock } from "./torrent-use";
-import { type DownloadClaim, pauseIfUnneeded, recheckDownload, resumeDownload } from "./transfer-controls";
+import { type DownloadClaim, downloadLocation, pauseIfUnneeded, recheckDownload, resumeDownload } from "./transfer-controls";
+import { downloadDirectory } from "./transfer-manager";
 import { inspectCanonicalDownload, readCanonicalDownload, sealCanonicalDownload } from "./canonical-download";
 import { assertDownloadIdentity, downloadComplete, matchesTorrent } from "./download-lifecycle";
 import { RejectedRelease } from "@podible/engine/acquisition";
@@ -23,6 +25,8 @@ type Member = {
   assertActive():void;
   record?(row:TorrentSnapshot):void;
   passive?:boolean;
+  metadata?():Promise<NonNullable<Storage["metadata"]>>;
+  verifyDirectory?():Promise<void>;
   storage?():Promise<Storage>;
   control?:{client:TorrentClient;claim:DownloadClaim;repair?:{
     sourceRoot:string; metadata:Parameters<typeof recoverMissingTorrentSource>[0]["metadata"]; subscribe():RecoveryWait;
@@ -80,6 +84,7 @@ export function downloadObservation(members:readonly Member[]) {
       member.assertActive();
       const prior = seen[index];
       if (!prior) throw Error("Missing download observation");
+      await member.verifyDirectory?.();
       const current = await client.inspect(ref);
       if (prior.registrationDigest !== current.registrationDigest)
         throw Error("Registration changed before resume");
@@ -107,6 +112,37 @@ export function downloadObservation(members:readonly Member[]) {
 
 type Batch<S> = {ready:readonly S[]; park?:()=>never};
 export type WatchedMember = Member & {key:string};
+
+export function registeredMember<T extends Pick<Member,"ref"|"assertActive"|"metadata"|"record"|"control"|"prefill"|"passive"> & {
+  client:TorrentClient; location?:DownloadLocation;
+  storage:{downloadRoot:string; contentRoot:string};
+  directory?():Promise<string>;
+}>(input:T) {
+  const {client,ref,storage,directory,...member} = input;
+  const location = input.location ?? downloadLocation(ref);
+  const sourceRoot = downloadDirectory({...storage,rootId:location.rootId},location);
+  const verifyDirectory = async () => {
+    if ((directory ? await directory() : await realpath(sourceRoot)) !== sourceRoot)
+      throw Error("Transfer directory changed");
+    member.assertActive();
+  };
+  return {
+    ...member,client,ref,location,verifyDirectory,
+    async storage() {
+      await verifyDirectory();
+      return {client,sourceRoot,contentRoot:storage.contentRoot,metadata:await member.metadata?.()};
+    },
+  };
+}
+
+export function sealedSources(rows:readonly TorrentSnapshot[], receipts:readonly (SealedSource|undefined)[], count:number) {
+  if (rows.length !== count || receipts.length !== count) throw Error("Incomplete sealed group");
+  return rows.map((row,index) => {
+    const source = receipts[index];
+    if (!source?.reservation?.sealed || source.row !== row) throw Error("Missing sealed registration");
+    return source;
+  });
+}
 export type Watch<P extends WatchedMember,S> = Omit<Parameters<typeof observeTransfers<P,TorrentSnapshot,RejectedRelease>>[0],
   "read"|"record"|"resume"|"resumeWhenStable"|"validate"|"seal"|"pause"|"partial"> & {
   validate?(part:P,row:TorrentSnapshot):void;
@@ -133,6 +169,10 @@ export async function watchDownloads<P extends WatchedMember,S>(input:Watch<P,S>
   const receipt = (part:P) => sealed.get(part);
   const next = await observeTransfers<P,TorrentSnapshot,RejectedRelease|Batch<S>>({
     ...input,...watch,
+    record(row,index) {
+      input.parts[index]!.assertActive();
+      watch.record(row,index);
+    },
     readyForInspection:shared.length ? async () => {
       for (const part of shared) {
         const {contentRoot,sourceRoot} = await part.storage!();
@@ -148,6 +188,9 @@ export async function watchDownloads<P extends WatchedMember,S>(input:Watch<P,S>
     resume:input.parts.every(m => m.passive) ? undefined : watch.resume,
     validate(part,row) {
       assertDownloadIdentity(row,part.ref,part.location);
+      if (part.metadata && row.integrityError) throw Error("Unverified registration files");
+      if (part.metadata && !row.registrationDigest && !row.complete) throw Error("Missing registration identity");
+      if (part.metadata && row.seedOnly && !downloadComplete(row)) throw Error("Transfer mode changed");
       input.validate?.(part,row);
     },
     partial:input.partial && ((parts,park) => {
@@ -160,7 +203,11 @@ export async function watchDownloads<P extends WatchedMember,S>(input:Watch<P,S>
       const {contentRoot,sourceRoot,client,metadata} = await part.storage();
       part.assertActive();
       if (client.id !== part.client.id) throw Error("Storage client changed");
+      if (part.metadata && (!row.registrationDigest || !metadata || !downloadComplete(row) ||
+          row.sizeBytes !== metadata.files.reduce((sum,file) => sum + file.size,0)))
+        throw Error("Unverified completed registration");
       const reservation = await sealObservedDownload(contentRoot,sourceRoot,client,row,part.assertActive,metadata);
+      part.assertActive();
       sealed.set(part,{contentRoot,sourceRoot,row,reservation});
     },
     pause(part,observed) {

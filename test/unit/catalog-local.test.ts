@@ -1,5 +1,7 @@
+import { queueTvAcquisition } from "../../src/tv/acquisition-input";
+import { admittedJob } from "../fixtures/jobs";
+import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
-import { setJob, seedJob } from "../fixtures/jobs";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
@@ -20,7 +22,7 @@ test("shared local catalog is user-safe, published-only, bounded and independent
   const addMovie = (tmdbId: number, title: string, publish: boolean) => {
     const requested = repo.movies.request(owner.id, { ...fixtureMovie, tmdbId, title }, settings.movies.qualityPolicy);
     if (publish) {
-      const acquisition = repo.movies.startAcquisition(requested.targetId, "initial", () => seedJob(repo, { type: "metadata_hydration", status: "succeeded" }).id).acquisition;
+      const acquisition = admittedJob(repo, queueMovieAcquisition(repo, requested.targetId, "initial"), { status: "succeeded" }).acquisition;
       const fileId = randomUUID();
       const version = repo.movies.recordVersion(acquisition.id, fixtureFacts(), [{ id: fileId, relativePath: `files/${fileId.slice(0, 2)}/${fileId}.mkv`, sizeBytes: 10, probe: {} }]);
       publishFixtureMovie(repo.movies, requested.targetId, version, 0);
@@ -34,7 +36,7 @@ test("shared local catalog is user-safe, published-only, bounded and independent
   const backdropUrl = "https://image.tmdb.org/t/p/w1280/wide.jpg";
   const tv = repo.tv.requestSeasons(owner.id, { ...fixtureTvEntry(), posterUrl, backdropUrl }, settings.movies.qualityPolicy, [1]);
   repo.tv.upsertEntry({ ...fixtureTvEntry(), posterUrl });
-  const acquisition = repo.tv.startAcquisition(tv.targetId, "initial", () => seedJob(repo, { type: "metadata_hydration", status: "succeeded" }).id, tv.requestId).acquisition;
+  const acquisition = admittedJob(repo, queueTvAcquisition(repo, tv.requestId, "initial"), { status: "succeeded" }).acquisition;
   const fileId = randomUUID();
   const version = repo.tv.recordVersion(acquisition.id, { identityVerified: true }, [{ id: fileId, relativePath: `files/${fileId.slice(0, 2)}/${fileId}.mkv`, sizeBytes: 10, probe: {}, episodeIds: [tv.episodeIds[0]!] }]);
   repo.tv.stagePublication(tv.targetId, version, 0);

@@ -4,9 +4,9 @@ import { expect, test } from "bun:test";
 import { AttemptStore, VersionStore, fileManifest } from "@podible/lifecycle/store";
 import { initializeApplication, openDatabase } from "../../src/db";
 import type { ItemServices, Selection } from "../../src/media/item-family";
-import { linkJob } from "../../src/db/lifecycle/job-links";
+import { historicalWriter } from "../fixtures/jobs";
 import { BooksRepo } from "../../src/repo";
-import { publicationSnapshot, reconcilePublication } from "../../src/worker/publish-versions";
+import { publicationSnapshot, orderedPublisher } from "../../src/worker/publish-versions";
 import { incumbents } from "../../src/worker/selection";
 import type { JobClaim } from "../../src/worker/job-operation";
 import { publicationWait } from "../../src/worker/publication-wait";
@@ -31,9 +31,7 @@ const snapshot = (repo:BooksRepo) => publicationSnapshot(repo,writer,acquisition
 function stageChoice(db:Database, coverage = items) {
   const repo = new BooksRepo(db);
   repo.transaction(() => {
-    const job = repo.createJob({type:"item_lifecycle",payload:command});
-    expect(job.id).toBe(writer);
-    linkJob(db,writer,acquisitionId);
+    linkPublisher(db);
     const id = "choice:1:0";
     const choice = repo.acquisitionParts!;
     choice.start({id,owner:writer,offers:parts.map(p => p.release.id)});
@@ -55,11 +53,8 @@ function fixture(through = 1, tracks = ["track"]) {
   return db;
 }
 
-function linkPublisher(repo:BooksRepo, db:Database) {
-  repo.transaction(() => {
-    expect(repo.createJob({type:"item_lifecycle",payload:command}).id).toBe(writer);
-    linkJob(db,writer,acquisitionId);
-  });
+function linkPublisher(db:Database) {
+  expect(historicalWriter(db,{type:"item_lifecycle",acquisitionId,workId:command.workId})).toBe(writer);
 }
 
 test("a checkpoint cannot combine an attached release with another transfer from the same search", () => {
@@ -142,7 +137,7 @@ test("singleton checkpoints keep the original source object and seal", () => {
   expect(db.query("SELECT 1 FROM lifecycle_events WHERE event='source-pair'").get()).toBeNull();
   repo.itemJobs.store.stage({...stage,sources:undefined});
   expect(() => snapshot(repo)).toThrow("Publication changed");
-  linkPublisher(repo,db);
+  linkPublisher(db);
   const source = {key:"release:z",infoHash:"z",transferId:"transfer:z",clientId:"test"};
   expect(snapshot(repo).seal).toBe(fingerprint([versionId,source,items]));
   expect(() => publicationSnapshot(repo,writer+1,acquisitionId,versionId,["track"])).toThrow("Publication changed");
@@ -163,12 +158,15 @@ async function resume(repo:BooksRepo, seal:string | null, services:Partial<ItemS
   const receipt = seal === null ? {v:2,versionId,baseline} : {v:4,versionId,baseline,seal};
   const claim = {stage:"verify",state_json:JSON.stringify(receipt)} as JobClaim;
   const wait = publicationWait({checkpoint() {},wake:() => true},claim,() => {throw new Error("Unexpected wait");});
-  const publisher = {
-    items:baseline.map(item => item.id), assertActive() {},
-    publish:(raw:unknown) => reconcilePublication(repo,writer,command,services as ItemServices,raw,() => {},wait),
-  };
-  const commit = await drive(fulfill(async () => resumePublication(publisher,receipt)));
-  if (commit === "done") throw new Error("Expected a publication commit");
+  let commit:(()=>void)|undefined;
+  const publisher = orderedPublisher({
+    command,services:services as ItemServices,family:{},assertActive(){},
+    turn:{ctx:{repo},job:{id:writer},waits:{publicationWait:wait},commit(write){ commit=write; }},
+  });
+  await drive(fulfill(async () => resumePublication({
+    items:baseline.map(item=>item.id),assertActive(){},...publisher,
+  },receipt)));
+  if (!commit) throw new Error("Expected a publication commit");
   return commit;
 }
 
@@ -200,7 +198,7 @@ test.each(["publish", "verify"])("in-place file mutation during %s cannot change
 test("a reordered submission requires its original sealed receipt for withdrawal and cannot be promoted", async () => {
   using db = fixture(0);
   const repo = new BooksRepo(db);
-  linkPublisher(repo,db);
+  linkPublisher(db);
   repo.itemJobs.store.stage({...stage,sources:undefined});
   const {coverage:published,seal} = snapshot(repo);
   const original = published[0]!.files.map(file => file.id);
@@ -281,7 +279,7 @@ test.each([
   jobs.store.activate(versionId,["track"]);
   expect(jobs.store.reuseFiles(["track"]).get("track")).toHaveLength(3);
   const params = sql.includes("?")
-    ? [repo.createJob({type:"item_lifecycle",payload:{...command,id:crypto.randomUUID()}}).id] : [];
+    ? [jobs.request(1,"album",{workId:"unrelated",items:[{id:"foreign",format:"audio",policyKey:"standard"}]}).jobId!] : [];
   if (sql.startsWith("DELETE FROM lifecycle_source_pairs")) damageOrigin(db,sql);
   else expect(db.run(sql,params).changes).toBe(1);
   expect(() => jobs.store.reuseFiles(["track"])).toThrow("Missing active files or origins");

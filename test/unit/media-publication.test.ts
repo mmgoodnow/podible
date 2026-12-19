@@ -394,6 +394,37 @@ test.each(["view","receipts"])("%s pins submitted evidence but fences the commit
   expect(effects).toEqual(["submit:1","scan:1","verify:1"]);
 });
 
+test("narrowing a staged grant cannot hide an incomplete inventory",async()=>{
+  const effects:string[] = [];
+  await expect(publishProjection({
+    batch:{scope:["kept"]},current:()=>["kept"],transaction:commit=>commit(),
+    receipts:{
+      scope:["kept","withdrawn"],submitted:async()=>["kept"],
+      async retract(){ effects.push("retract"); },cancel(){ effects.push("cancel"); },
+    },
+    evidence:()=>({bindings:[{itemId:"kept",identity:"first"}],value:"partial"}),
+    async submit(){ effects.push("submit"); },
+    async verify(){ effects.push("verify"); return ["kept"]; },
+    promote(){ effects.push("promote"); },failure:"not verified",
+  })).rejects.toThrow("Incomplete staged publication inventory");
+  expect(effects).toEqual([]);
+});
+
+test("handoff failure cannot undo committed promotion and remaining work",async()=>{
+  const effects:string[] = [];
+  await expect(activateVerified({
+    batch:{scope:["one","two"],finish(){ effects.push("finish"); },
+      partial:{missing:()=>["two"],enqueue(items){ effects.push(...items); }}},
+    bindings:()=>[{itemId:"one",identity:"file"}],
+    transaction(commit){ const result = commit(); effects.push("commit"); return result; },
+    async verify(){ return true; },
+    unverified(){ throw Error("not verified"); },
+    promote(){ effects.push("promote"); return "receipt"; },
+    async handoff(receipt){ effects.push(receipt); throw Error("view unavailable"); },
+  })).rejects.toThrow("view unavailable");
+  expect(effects).toEqual(["promote","finish","two","commit","receipt"]);
+});
+
 test("losing ownership while verifying prevents selection", async () => {
   let active = true, promoted = false;
   await expect(activateVerified({

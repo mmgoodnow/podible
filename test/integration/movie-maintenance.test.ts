@@ -1,3 +1,5 @@
+import { historicalWriter, setJob } from "../fixtures/jobs";
+import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { operationDispatcher, machineHandlers } from "../../src/worker/operation-dispatcher";
 import type { WorkerContext } from "../../src/worker/context";
 import { currentEffects } from "../../src/runtime/execution-effects";
@@ -526,21 +528,30 @@ test("two SQLite workers serialize the same item and share writer slots across a
     const running = claimJob(a, kind)!;
     expect(running.id).toBe(id(first.job_id!));
     // An independently queued job references the same acquisition.
-    const conflict = b.createJob({ type: kind, payload: { acquisitionId: first.id } });
+    const conflict = second.transaction(() => historicalWriter(second, { type: kind, acquisitionId: first.id }))();
     expect(claimJob(b, kind)).toBeNull();
     const book = a.catalog.createBook({ title: "Book", author: "Author" });
     a.createJob({ type: "acquire", bookId: book.id, payload: { bookId: book.id } });
     const tv = a.tv.requestSeasons(user.id, fixtureTvEntry(), settings.movies.qualityPolicy, [1]);
-    a.tv.startAcquisition(tv.targetId, "initial", acquisitionId => a.createJob({
-      type: "tv_acquire", payload: { acquisitionId },
-    }).id, tv.requestId, tv.episodeIds);
-    b.createJob({ type: "item_lifecycle", payload: {
-      v: 1, id: crypto.randomUUID(), workId: "album:1", action: "upgrade",
-    } });
+    queueTvAcquisition(a, tv.requestId, "initial", tv.episodeIds);
+    const itemId = "album:1:track";
+    const initial = b.itemJobs.request(user.id, "album", {
+      workId: "album:1", items: [{ id: itemId, format: "audio", policyKey: "standard" }],
+    });
+    const { id: acquisitionId } = JSON.parse(b.getJob(initial.jobId!)!.payload_json!);
+    const store = b.itemJobs.store;
+    store.attach({ acquisitionId, release: { id: "release:album", provider: "test", externalId: "album" },
+      transfer: { id: "transfer:album", clientId: "test", nativeId: "album" } });
+    store.stage({ acquisitionId, versionId: "version:album", releaseId: "release:album", transferId: "transfer:album",
+      items: [{ itemId, files: [{ id: "track", path: "/track", sizeBytes: 10 }] }] });
+    store.activate("version:album", [itemId]);
+    setJob(b, initial.jobId!, { status: "succeeded" });
+    const item = b.itemJobs.change(initial.requestId, user.id, "upgrade");
     expect(claimJob(a, "acquire")).not.toBeNull();
     expect(claimJob(b, "tv_acquire")).not.toBeNull();
     const album = claimJob(a, "item_lifecycle")!;
     expect(album).not.toBeNull();
+    expect(album.id).toBe(id(item.jobId!));
     const other = request(102);
     expect(claimJob(b, kind)).toBeNull();
     a.operations.advance(album, () => ({ to: "waiting", stage: "discover", deadline: Date.now() + 60_000 }));
@@ -548,7 +559,7 @@ test("two SQLite workers serialize the same item and share writer slots across a
     request(103);
     expect(claimJob(a, kind)).toBeNull();
     a.operations.advance(running, () => ({ to: "waiting", stage: "acquire", deadline: Date.now() + 60_000 }));
-    expect(claimJob(b, kind)?.id).toBe(id(conflict.id));
+    expect(claimJob(b, kind)?.id).toBe(id(conflict));
     expect(a.listExecutionJobs().every(job => a.getJobExecution(job.id) !== null)).toBe(true);
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 });

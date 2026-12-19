@@ -1,3 +1,4 @@
+import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { expect, test } from "bun:test";
 import { promises as fs } from "node:fs";
 import os from "node:os";
@@ -221,8 +222,7 @@ test("one show exposes exact Plex coverage and safe cross-seeds, not another vie
     await expect(show()).rejects.toMatchObject({ code: -32602 });
     const details = async () => (await s.call("details", { tmdbId: 70 }, "two")) as any;
     expect((await details()).seasons.find((season: any) => season.number === 2)).toEqual({ number: 2, available: 0, requested: true });
-    const a = s.repo.tv.startAcquisition(request.targetId, "initial",
-      () => s.repo.createJob({ type: "tv_acquire" }).id, request.requestId).acquisition;
+    const a = queueTvAcquisition(s.repo, request.requestId, "initial").acquisition;
     const published = episodes.filter(ep => ["tvdb:7004", "tvdb:7001"].includes(ep.key));
     const files = published.map(ep => ({
       id: randomUUID(), relativePath: `files/${ep.id}.mkv`, sizeBytes: 10, probe: {}, episodeIds: [ep.id],

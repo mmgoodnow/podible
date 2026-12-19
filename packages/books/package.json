@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./family": "./family.ts",
     "./feed": "./feed.ts",
     "./selection": "./selection.ts",
     "./quality": "./quality.ts",

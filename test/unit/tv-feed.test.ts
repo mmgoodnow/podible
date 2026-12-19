@@ -86,8 +86,7 @@ async function waitOnBusyTarget(f: Fixture) {
   };
 }
 function publish(f: Fixture, episodeIds: number[]) {
-  const a = f.repo.tv.startAcquisition(f.requested.targetId, "initial", id =>
-    f.repo.createJob({ type: "tv_acquire", payload: { acquisitionId: id } }).id, f.requested.requestId).acquisition;
+  const a = queueTvAcquisition(f.repo, f.requested.requestId, "initial").acquisition;
   const versionId = f.repo.tv.recordVersion(a.id, { identityVerified: true, source: "web" }, [{ id: `content-${a.id}`,
     relativePath: `files/${a.id}.mkv`, sizeBytes: 42, probe: { streams: [] }, episodeIds }]);
   const revision = f.repo.tv.target(f.requested.targetId)!.revision;

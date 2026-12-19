@@ -1,3 +1,5 @@
+import { fixtureTvEntry } from "../fixtures/tv-catalog";
+import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { FakeBookTorrentClient } from "../mocks/book-torrent";
 import * as downloads from "../../src/media/download-observation";
 import * as storage from "../../src/media/canonical-download";
@@ -101,12 +103,19 @@ test("losing the lease while sealing prevents the inspection handoff", async () 
   expect(events).toEqual(["subscribed","read","observed","sealed"]);
 });
 
+function admittedTv(repo: BooksRepo) {
+  const viewer = repo.identity.upsertUser({ provider: "local", providerUserId: "viewer", username: "viewer" });
+  const request = repo.tv.request(viewer.id, fixtureTvEntry(), {}, ["tvdb:7001"]);
+  const { acquisition } = queueTvAcquisition(repo, request.requestId, "initial", request.episodeIds);
+  return { acquisition, job: repo.getJob(acquisition.job_id!)!, episode: request.episodeIds[0]! };
+}
+
 async function observeTurns(ctx: Parameters<typeof observeOne>[0],
   watch: Parameters<typeof observeOne>[2], elapsed: (delay: number) => void, revokeOnProbe = false) {
   using db = new Database(":memory:");
   initializeApplication(db);
   const repo = new BooksRepo(db);
-  const job = repo.createJob({ type: "tv_acquire", payload: { acquisitionId: 1 } });
+  const { job } = admittedTv(repo);
   const id = repo.getJobExecution(job.id)!.run_id;
   let now = Date.now();
   const ops = new OperationStore(db, () => {}, () => now);
@@ -229,10 +238,10 @@ async function plexTurns(ctx: Pick<WorkerContext, "onPlexChange">, input: {
   using db = new Database(":memory:");
   initializeApplication(db);
   const repo = new BooksRepo(db);
-  const job = repo.createJob({ type: "tv_acquire", payload: { acquisitionId: 1 } });
+  const { job, acquisition, episode } = admittedTv(repo);
   const id = repo.getJobExecution(job.id)!.run_id;
   const ops = new OperationStore(db, () => {}, () => Date.now());
-  const identity = { acquisitionId: 1, versionId: 2, configuration: "a".repeat(64), items: [3] };
+  const identity = { acquisitionId: acquisition.id, versionId: 2, configuration: "a".repeat(64), items: [episode] };
   const seal = "b".repeat(64);
   const start = Date.now();
   async function runTurn() {
@@ -244,7 +253,7 @@ async function plexTurns(ctx: Pick<WorkerContext, "onPlexChange">, input: {
         const {scan} = subscribe();
         return activateVerified({
           transaction:commit => repo.transaction(commit),
-          bindings:() => [{itemId:"tv:1:3",identity:seal}],
+          bindings:() => [{itemId:`tv:${acquisition.target_id}:${episode}`,identity:seal}],
           verify:async () => await input.attempt(scan) || "pending",
           pending:() => false,
           promote:() => true,

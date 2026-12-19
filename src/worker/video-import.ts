@@ -1,10 +1,13 @@
 import { ChangedVideoSource } from "../media/download-members";
 import path from "node:path";
 import { playableVideoMember } from "@podible/video/containers";
-import type { VideoProbe } from "@podible/video/facts";
-import type { Accepted, Candidate, ImportDecision, ImportEvidence } from "@podible/video/import";
-import { assessMovieImport, movieImportPlan } from "@podible/movies/import";
-import { assessTvImport, validateTvImportPlan, type TvImportPlan } from "@podible/tv/import";
+import { VideoRejection } from "@podible/video/family";
+import type { Assignments, FileRecord } from "@podible/engine/item";
+import { exactCoverage } from "@podible/engine/activation";
+import { factsFromVideoProbe, type VideoProbe } from "@podible/video/facts";
+import type { Candidate, ImportEvidence } from "@podible/video/import";
+import { movieImportPlan } from "@podible/movies/import";
+import { validateTvImportPlan, type TvImportPlan } from "@podible/tv/import";
 import { RejectedRelease, type Evidence } from "@podible/engine/acquisition";
 import type { TorrentRef } from "../media/torrent-client";
 import { fingerprint } from "../media/ranking";
@@ -28,13 +31,14 @@ type Source = Pick<MovieDownload, "attempt" | "prefix"> & {
   afterBatch?(phase: "probes" | "adopt"): Promise<void>;
 };
 
-async function inspectVideo<P, M>(run: MovieRun | TvRun, source: Source, state: {
+async function inspectVideo<P, M extends {facts:TvImportPlan['files'][number]['facts']}>(run: MovieRun | TvRun, source: Source, state: {
   probes: Record<string, VideoProbe | null>; plan?: P;
 }, review: {
   decide(files: Candidate[], single: boolean): Promise<P>;
   validate(plan: P, files: Candidate[]): P;
   decision(plan: P): unknown;
-  assess(plan: P, evidence: () => ImportEvidence): ImportDecision<M> | Promise<ImportDecision<M> | "done">;
+  coverage(plan:P, files:FileRecord[], evidence:()=>ImportEvidence):Assignments | Promise<Assignments|"done">;
+  mappings(plan:P):{index:number|null;items:string[];mapping:M}[];
   eventPrefix: string;
   recordRejection?(): void;
 }) {
@@ -56,20 +60,43 @@ async function inspectVideo<P, M>(run: MovieRun | TvRun, source: Source, state: 
     });
   }
   // Snapshot health after any asynchronous source checks, before entering pure family code.
-  const result = await review.assess(plan, () => ({
-    files, count, policy, complete: !!files.length && !incompleteProbe && !source.skip?.length,
-    blocked: ctx.repo.releaseHealth.isOfferBlocked({ key: offerKey, infoHash: ref.nativeId }),
-  }));
-  if (result === "done") return result;
-  if ("eligible" in result) return { source, eligible: result.eligible, plan };
-  active();
-  if (result.recordRejection) review.recordRejection?.();
-  run.emit(`${review.eventPrefix}:${result.event}`, result.stage, result.message);
-  return new RejectedRelease(result.rejection, offerKey, ref.nativeId);
+  const inventory = files.map(file=>({id:String(file.index),path:file.name,sizeBytes:file.sizeBytes}));
+  try {
+    const assigned = await review.coverage(plan,inventory,()=>({
+      files,count,policy,complete:!!files.length && !incompleteProbe && !source.skip?.length,
+      blocked:ctx.repo.releaseHealth.isOfferBlocked({key:offerKey,infoHash:ref.nativeId}),
+    }));
+    if (assigned==="done") return assigned;
+    // Only policy-assigned files may reach adoption. A combined file cannot
+    // shed one of its episodes, even when the rest of a pack is eligible.
+    const byFile = new Map<string,string[]>();
+    for (const {itemId,fileIds} of assigned) {
+      if (fileIds.length!==1) throw Error("Expected one file per video item");
+      const id = fileIds[0]!;
+      byFile.set(id,[...byFile.get(id) ?? [],itemId]);
+    }
+    const eligible = review.mappings(plan).flatMap(({index,items,mapping})=>{
+      const ids = byFile.get(String(index));
+      if (!ids) return [];
+      const file = files.find(f=>f.index===index);
+      if (!file || !exactCoverage(items,ids)) throw Error("Video assignment changed mapping");
+      byFile.delete(String(index));
+      return [{file,mapping,facts:factsFromVideoProbe(file.probe,mapping.facts)}];
+    });
+    if (!eligible.length || byFile.size) throw Error("Incomplete video assignment");
+    return {source,eligible,plan};
+  } catch (error) {
+    if (!(error instanceof VideoRejection)) throw error;
+    const result = error.decision;
+    active();
+    if (result.recordRejection) review.recordRejection?.();
+    run.emit(`${review.eventPrefix}:${result.event}`,result.stage,result.message);
+    return new RejectedRelease(result.rejection,offerKey,ref.nativeId);
+  }
 }
 
 
-async function claimVideo<M, F, C, V>(run: MovieRun | TvRun, inspection: { source: Source; eligible: Accepted<M>[] }, version: {
+async function claimVideo<M, F, C, V>(run: MovieRun | TvRun, inspection: { source: Source; eligible: {file:Candidate;mapping:M}[] }, version: {
   publication: V;
   repo: { recordVersion(id: number, facts: F, files: C[]): number };
   facts: F; fileIds: Record<string,string>; batched?: boolean;
@@ -126,7 +153,10 @@ export function movieImport(run: MovieRun, inspections: MovieProgress) {
       decision: importDecision => ({ ...manual, selection, transfer:receipt, importDecision, attempt }),
       validate: plan => movieImportPlan.parse(plan),
       eventPrefix: String(attempt),
-      assess: (plan, evidence) => assessMovieImport(plan, evidence(), target.id, run.current, run.replacingNukedCurrent()),
+      coverage:(plan,files,evidence)=>run.subject.coverage(files,{
+        plan,inspection:evidence(),current:run.current,confirmedDefect:run.replacingNukedCurrent(),
+      }),
+      mappings:plan=>[{index:plan.fileIndex,items:run.subject.items,mapping:plan}],
     });
     return typeof result === "string" || result instanceof RejectedRelease ? result : { ...result, receipt };
   }
@@ -195,14 +225,15 @@ export function tvImport(run: TvRun) {
       validate: (plan, files) => validateTvImportPlan(plan, files, episodes, entry),
       decision: plan => ({ ...run.intake, releaseTitle:offer.title, provider:offer.provider, plan, attempt }),
       eventPrefix: prefix,
-      async assess(plan, evidence) {
-        if (!promotion) return assessTvImport(plan, evidence(), reusable);
+      mappings:plan=>plan.files.map(mapping=>({index:mapping.fileIndex,items:mapping.episodeIds.map(id=>"tv:"+id),mapping})),
+      async coverage(plan,files,evidence) {
+        if (!promotion) return run.subject.coverage(files,{plan,inspection:evidence(),reusable,promotion:undefined});
         const selection = run.promotionSelection();
         if (!selection) return run.stopPromotion("TV season scope changed during import; existing episodes retained");
         const observation = await services.client.inspect(ref);
-        return assessTvImport(plan, evidence(), reusable, {
-          selection, intact: !observation.integrityError && completeTvSource(source, observation),
-        });
+        return run.subject.coverage(files,{plan,inspection:evidence(),reusable,promotion:{
+          selection,intact:!observation.integrityError && completeTvSource(source,observation),
+        }});
       },
       recordRejection() {
         const torrent = repo.torrent(ref.clientId, ref.nativeId);

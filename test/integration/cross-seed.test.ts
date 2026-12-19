@@ -1,3 +1,6 @@
+import { setJob } from "../fixtures/jobs";
+import { queueTvAcquisition } from "../../src/tv/acquisition-input";
+import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { MetainfoHold } from "../../src/media/metainfo-client";
 import { test, expect, spyOn } from "bun:test";
@@ -337,7 +340,7 @@ test("later imports inherit source copies and reconsider a skipped reuse plan on
     f.command = first!.command;
     expect((await execute(f, first!)).outcome?.kind).toBe("skipped");
     // Another acquisition adopts more of the same retained source (e.g. the next TV import batch).
-    const acquisition = f.repo.movies.startAcquisition(f.command.scope.targetId, "upgrade", () => f.repo.createJob({ type: "movie_acquire" }).id).acquisition;
+    const acquisition = queueMovieAcquisition(f.repo, f.command.scope.targetId, "upgrade").acquisition;
     const id = randomUUID(), relativePath = `files/${id.slice(0, 2)}/${id}.mkv`;
     await fs.mkdir(path.dirname(path.join(f.root, "objects", relativePath)), { recursive: true });
     await fs.writeFile(path.join(f.root, "objects", relativePath), "abcdefghijklmnop");
@@ -346,11 +349,12 @@ test("later imports inherit source copies and reconsider a skipped reuse plan on
     expect(second!.jobId).not.toBe(first!.jobId);
     expect(queueSelectedCrossSeeds(f.repo, f.command.scope, acquisition.id, primary.key)[0]?.jobId).toBe(second!.jobId);
     f.command = second!.command;
+    f.repo.movies.finishAcquisition(acquisition.id);
+    setJob(f.repo, acquisition.job_id!, { status: "succeeded" });
     expect((await execute(f, second!)).outcome?.kind).toBe("seeding");
     expect(f.repo.crossSeed.receipts()).toHaveLength(2);
-    f.repo.movies.finishAcquisition(acquisition.id);
     const previousRevision = f.repo.crossSeed.contentRevision(f.command.scope);
-    const thirdAcquisition = f.repo.movies.startAcquisition(f.command.scope.targetId, "upgrade", () => f.repo.createJob({ type: "movie_acquire" }).id).acquisition;
+    const thirdAcquisition = queueMovieAcquisition(f.repo, f.command.scope.targetId, "upgrade").acquisition;
     // Model a post-registration failure; the registered layout must keep its original owner.
     const registered = f.repo.crossSeed.receipt(second!.command.operationId)!;
     f.repo.crossSeed.saveReceipt({ ...registered,
@@ -672,8 +676,7 @@ test("TV publication advances selection while same-target reuse proofs remain se
       aliases: [], year: 2020, anime: false, relations: [], episodes: [{ key: "tvdb:70101", title: "Episode one",
         airDate: "2020-01-01", runtimeMinutes: 24, refs: [{ provider: "tvdb", id: "70101", source: "fixture" }],
         numbering: [{ scheme: "tvdb:aired", season: 1, episode: 1, absolute: 1 }] }] }, settings.movies.qualityPolicy, ["tvdb:70101"]);
-    const oldAcquisition = f.repo.tv.startAcquisition(request.targetId, "initial", () =>
-      f.repo.createJob({ type: "metadata_hydration" }).id, request.requestId).acquisition;
+    const oldAcquisition = queueTvAcquisition(f.repo, request.requestId, "initial").acquisition;
     const oldId = randomUUID(), oldPath = `files/${oldId.slice(0, 2)}/${oldId}.mkv`;
     const oldSource = path.join(f.root, "objects", oldPath);
     await fs.mkdir(path.dirname(oldSource), { recursive: true }); await fs.writeFile(oldSource, "abcdefgh", { mode: 0o444 });
@@ -682,6 +685,7 @@ test("TV publication advances selection while same-target reuse proofs remain se
     f.repo.tv.stagePublication(request.targetId, oldVersion, 0);
     f.repo.tv.promotePublication(request.targetId, oldVersion, 0); f.repo.tv.clearPublication(request.targetId, oldVersion);
     f.repo.tv.finishAcquisition(oldAcquisition.id);
+    setJob(f.repo, oldAcquisition.job_id!, { status: "succeeded" });
     const feed = f.repo.releaseInbox.ensureFeed("tv-concurrent-reuse", "Other tracker", "tv", new Date().toISOString());
     const [releaseId] = f.repo.releaseInbox.ingest(feed.id, [{ ...f.repo.releaseInbox.entries([f.command.releaseId!])[0]!.result,
       mediaType: "tv", guid: "tv-concurrent-copy" }], new Date().toISOString());
@@ -702,8 +706,7 @@ test("TV publication advances selection while same-target reuse proofs remain se
     const id = randomUUID(), relativePath = `files/${id.slice(0, 2)}/${id}.mkv`, replacement = "replacement episode";
     await fs.mkdir(path.dirname(path.join(f.root, "objects", relativePath)), { recursive: true });
     await fs.writeFile(path.join(f.root, "objects", relativePath), replacement, { mode: 0o444 });
-    const publication = f.repo.tv.startAcquisition(request.targetId, "recovery", id =>
-      f.repo.createJob({ type: "tv_acquire", payload: { acquisitionId: id } }).id, request.requestId).acquisition;
+    const publication = queueTvAcquisition(f.repo, request.requestId, "recovery").acquisition;
     const nextVersion = f.repo.tv.recordVersion(publication.id, { identityVerified: true }, [{ id, relativePath,
       sizeBytes: replacement.length, probe: {}, episodeIds: request.episodeIds }]);
     const claim = claimJob(f.repo, "tv_acquire")!;
@@ -745,13 +748,14 @@ test("parallel targets with the same torrent hash cannot overwrite the winning a
     const settings = f.repo.getSettings();
     const user = f.repo.identity.upsertUser({ provider: "local", providerUserId: "reuse", username: "reuse", isAdmin: true });
     const request = f.repo.movies.request(user.id, { ...fixtureMovie, tmdbId: 102 }, settings.movies.qualityPolicy);
-    const acquisition = f.repo.movies.startAcquisition(request.targetId, "initial", () => f.repo.createJob({ type: "movie_acquire" }).id).acquisition;
+    const acquisition = queueMovieAcquisition(f.repo, request.targetId, "initial").acquisition;
     const fileId = randomUUID(), relativePath = `files/${fileId.slice(0, 2)}/${fileId}.mkv`;
     const canonical = path.join(f.root, "objects", relativePath);
     await fs.mkdir(path.dirname(canonical), { recursive: true }); await fs.writeFile(canonical, "abcdefgh", { mode: 0o444 });
     const version = f.repo.movies.recordVersion(acquisition.id, fixtureFacts(), [{ id: fileId, relativePath, sizeBytes: 8, probe: {} }]);
     publishFixtureMovie(f.repo.movies, request.targetId, version, f.repo.movies.target(request.targetId)!.revision);
     f.repo.movies.finishAcquisition(acquisition.id);
+    setJob(f.repo, acquisition.job_id!, { status: "succeeded" });
     const secondCommand = crossSeedCommandSchema.parse({ ...f.command, operationId: randomUUID(), scope: { media: "movie", targetId: request.targetId } });
     const first = queueCrossSeed(f.repo, f.command), second = queueCrossSeed(f.repo, secondCommand);
     const client = f.adapters.client!(f.command.scope), ensureAdded = client.ensureAdded.bind(client);
@@ -868,8 +872,7 @@ test("TV reuse reads its own canonical pool and leaves episode publication uncha
     const request = f.repo.tv.request(user.id, { key: "tvdb:123", tvdbId: 123, tmdbId: null, title: "Fixture TV", year: 2020,
       aliases: [], anime: false, relations: [], episodes: [{ key: "tvdb:1234", title: "Pilot", airDate: "2020-01-01", runtimeMinutes: 24,
         numbering: [{ scheme: "tvdb:aired", season: 1, episode: 1, absolute: 1 }] }] }, settings.movies.qualityPolicy, ["tvdb:1234"]);
-    const acquisition = f.repo.tv.startAcquisition(request.targetId, "initial", id => f.repo.createJob({
-      type: "tv_acquire", payload: { acquisitionId: id } }).id, request.requestId).acquisition;
+    const acquisition = queueTvAcquisition(f.repo, request.requestId, "initial").acquisition;
     const id = randomUUID(), relativePath = `files/${id.slice(0, 2)}/${id}.mkv`;
     const source = path.join(f.root, "objects", relativePath);
     await fs.mkdir(path.dirname(source), { recursive: true }); await fs.writeFile(source, "abcdefgh", { mode: 0o444 });
@@ -879,6 +882,7 @@ test("TV reuse reads its own canonical pool and leaves episode publication uncha
     f.repo.tv.stagePublication(request.targetId, version, revision);
     f.repo.tv.promotePublication(request.targetId, version, revision);
     f.repo.tv.clearPublication(request.targetId, version); f.repo.tv.finishAcquisition(acquisition.id);
+    setJob(f.repo, acquisition.job_id!, { status: "succeeded" });
     const published = f.repo.tv.activeEpisodes(request.targetId);
     const entry = f.repo.releaseInbox.entries([f.command.releaseId!])[0]!;
     const now = new Date().toISOString(), feed = f.repo.releaseInbox.ensureFeed("tv-reuse", "Other tracker", "tv", now);
@@ -951,12 +955,13 @@ test("feed retry rematches the reduced scope after live eviction", async () => {
   try {
     const user = f.repo.identity.upsertUser({ provider: "local", providerUserId: "second", username: "second", isAdmin: true });
     const second = f.repo.movies.request(user.id, { ...fixtureMovie, tmdbId: 999 }, f.repo.getSettings().movies.qualityPolicy);
-    const acquisition = f.repo.movies.startAcquisition(second.targetId, "initial", () => f.repo.createJob({ type: "movie_acquire" }).id).acquisition;
+    const acquisition = queueMovieAcquisition(f.repo, second.targetId, "initial").acquisition;
     const id = randomUUID(), relativePath = `files/${id.slice(0, 2)}/${id}.mkv`;
     await fs.mkdir(path.dirname(path.join(f.root, "objects", relativePath)), { recursive: true });
     await fs.writeFile(path.join(f.root, "objects", relativePath), "ijklmnop", { mode: 0o444 });
     f.repo.movies.recordVersion(acquisition.id, fixtureFacts(), [{ id, relativePath, sizeBytes: 8, probe: {} }]);
     f.repo.movies.finishAcquisition(acquisition.id);
+    setJob(f.repo, acquisition.job_id!, { status: "succeeded" });
     const job = f.repo.createJob({ type: "torrent_reuse_feed", payload: { releaseIds: [f.command.releaseId] }, maxAttempts: 1 });
     let interrupted = false, matches = 0;
     const context: WorkerContext = { ...f.ctx, movieFeedMatcher: async ({ targets }) => {

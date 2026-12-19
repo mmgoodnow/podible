@@ -1036,7 +1036,11 @@ test.each(["audio", "ebook", "mismatched audio", "lost both"] as const)("mixed b
     expect(JSON.parse(failed.state_json!).audio).toBeUndefined();
     expect(JSON.parse(failed.state_json!).selection.adding.cache.infoHash).toBe(ebook.infoHash);
     const other = offer(media === "audio" ? "separate.mp3" : "separate.pdf");
-    const owner = f.repo.createJob({type:"acquire",bookId,payload:{bookId,media:[media]}}).id;
+    // A normal ebook request rejoins the unresolved add. Select a distinct copy to create a competing writer.
+    const owner = media === "ebook"
+      ? queueBookSelection(f.repo,{bookId,mediaType:media,parts:[{...other,mediaType:media}]}).jobId
+      : service.admitBookFormats(f.repo,bookId,[media]).jobId;
+    expect(owner).not.toBe(parent);
     search.mockResolvedValue({results:[{...other,mediaType:media,seeders:5,leechers:0,raw:{}}],failures:[]});
     await processAcquireJob({...context(),modelProvider:model([query,picked]).provider},f.repo.getJob(owner)!);
     sourceFor(f,owner,other.infoHash);
@@ -1046,7 +1050,7 @@ test.each(["audio", "ebook", "mismatched audio", "lost both"] as const)("mixed b
       expect(f.db.run("UPDATE operations SET state_json=json_set(state_json,'$.attachment.attached.parts[0].hash',?) WHERE id=?",
         [ebook.infoHash,f.repo.getJobExecution(owner)!.run_id]).changes).toBe(1);
     if (scenario === "ebook") {
-      expect(() => f.repo.retryJob(parent)).toThrow();
+      expect(() => f.repo.retryJob(parent)).toThrow("Another job already owns this item");
       expect(f.repo.operations.get(run)).toMatchObject({ status: "failed", state_json: failed.state_json });
       expect(f.repo.getJobStatus(owner)).toBe("queued");
       return;

@@ -109,16 +109,13 @@ export async function runWorker(
           });
           nextMovieMaintenance = Date.now() + 3_600_000;
         }
-        const movieStorage = ctx.getSettings().movies;
-        if (Date.now() >= nextRetention && ((ctx.repo.movies.hasTargets() && movieStorage.managedRoot && movieStorage.plexViewPath) ||
-            (ctx.repo.tv.hasTargets() && tv.managedRoot && tv.plexViewPath && tv.plexSectionId) ||
-            ctx.repo.retention.journal.editions().length)) {
-          schedule({
-            type: "retention_cleanup",
-            idempotencyKey: `retention-pressure:${Math.floor(Date.now() / RETENTION_PRESSURE_INTERVAL_MS)}`,
-            maxAttempts: 3,
+        const now = Date.now();
+        if (now >= nextRetention) {
+          const slot = Math.floor(now / RETENTION_PRESSURE_INTERVAL_MS);
+          if (ctx.repo.retention.hasPublications()) schedule({
+            type: "retention_cleanup", idempotencyKey: `retention-pressure:${slot}`, maxAttempts: 3,
           });
-          nextRetention = Date.now() + RETENTION_PRESSURE_INTERVAL_MS;
+          nextRetention = (slot + 1) * RETENTION_PRESSURE_INTERVAL_MS;
         }
         await runtime.reconcile();
       } catch (error) {

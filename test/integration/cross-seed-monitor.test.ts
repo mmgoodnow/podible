@@ -1,3 +1,4 @@
+import { queueMovieAcquisition } from "../../src/movies/service";
 import { expect, spyOn, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -167,7 +168,7 @@ test.each(["foreign-owner", "changed-source", "primary-binding", "active-job"])(
     if (failure === "changed-source") await fs.chmod(f.source, 0o644);
     if (failure === "active-job") f.inFlight();
     if (failure === "primary-binding") {
-      const acquisition = f.repo.movies.startAcquisition(f.command.scope.targetId, "initial", () => f.repo.createJob({ type: "metadata_hydration" }).id).acquisition;
+      const acquisition = queueMovieAcquisition(f.repo, f.command.scope.targetId, "initial").acquisition;
       f.db.query("INSERT INTO lifecycle_acquisition_transfers(acquisition_id,transfer_id) VALUES('movie:' || ?,'torrent:' || ?)").run(acquisition.id, f.record.id);
     }
     await f.collect(); expect(f.counts()).toEqual({ stops: 0, removals: 0 });

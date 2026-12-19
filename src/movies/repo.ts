@@ -4,8 +4,7 @@ import { claimColumns, requestReads } from "../db/lifecycle/request-reads";
 import { requests } from "../db/lifecycle/demand";
 import { publicationScope, promoteVideo, stagePublication, clearPublication } from "../db/lifecycle/publications";
 import { attributedVideoVersions, recordMovieVersion, versionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
-import { admit } from "../db/lifecycle/admission";
-import { previewVideo, recordVideoDecision, videoAttempts, type ResumeVideo } from "../db/lifecycle/video-attempts";
+import { previewVideo, recordVideoDecision, videoAttempts } from "../db/lifecycle/video-attempts";
 import type { VideoAttempt } from "../media/video-attempt";
 import { VideoRepo } from "../db/lifecycle/video-repo";
 import type { ItemDemand, RequestClaim } from "@podible/engine/demand";
@@ -260,18 +259,6 @@ export class MovieRepo extends VideoRepo<"movie", MovieStage> {
     return this.db.query<{ stage: MovieStage }, [number, number]>(
       "SELECT stage FROM movie_events WHERE target_id=? AND acquisition_id=? ORDER BY id DESC LIMIT 1",
     ).get(targetId, acquisitionId)?.stage;
-  }
-  startAcquisition(
-    targetId: number,
-    reason: MovieAcquisition["reason"],
-    enqueue: (acquisitionId: number) => number,
-    excludeAcquisitionId?: number,
-    resume?: ResumeVideo,
-  ) {
-    return this.transaction(() => {
-      const row = admit(this.db,{kind:"movie",targetId,reason,exclude:excludeAcquisitionId},{project:enqueue,resume}).primary!;
-      return {shared:row.shared,acquisition:this.acquisition(row.acquisition.key!)!};
-    });
   }
   decision(id: number, value: unknown): void {
     this.transaction(() => recordVideoDecision(this.db, "movie", id, JSON.stringify(value)));

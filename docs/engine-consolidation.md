@@ -62,6 +62,7 @@ checks were green on that revision. Neither number alone proves completion.
 | BD01-08 | Missing packages, incomplete independent typechecking, forbidden dependencies or engine family dispatch. |
 | WR01-06 | Missing authority, competing writers, parallel state or unresolved writes. |
 | EX01-04 | Album publication fails or real request handlers instantiate a different acquisition program. |
+| CT (five checks) | Stalled recovery with saved or late alternatives uses a different controller or changes the order of effects. |
 
 The runtime comparison checks program identity at entry. It does not rule out
 delegation after entry. Review downstream effects, not just the entry point.
@@ -177,6 +178,10 @@ historical changes and limitations at each revision, not current guarantees.
 | Divergent seed recovery and control checks | Verify manifests and receipt identity across families | `9b18b969` |
 | Duplicate replay, interrupted download inspection and promotion decisions | Shared ranking replay, transfer inspection and verified publication decisions | `7675a1c7` |
 | Separate seed recovery waits | Shared provider and transfer waits | `fd606443` |
+| Per-family `Unit`/`prepare` paths | Shared admission, transfer joins and feed handling | `ba7143ab` |
+| Video replacement probe controller and duplicate selection | Shared discovery and recovery | `ba7143ab` |
+| Direct book promotion at claim | Shared publisher sequence verifies readiness before promotion | `ba7143ab` |
+| Test-only candidate garbage collector | Registered eviction path; maintenance-to-worker backedges removed | `ba7143ab` |
 
 ## Historical local results
 
@@ -206,6 +211,7 @@ Journey counts refer to local substitutes, not deployed integrations.
 | `ab61711c` | 83,029 | 51/22 | 24 journeys; quality extraction and wait removal offset by ownership, restart and storage checks. Family inputs still separate. |
 | `c1163069` | 83,201 | 51/22 | 24 journeys before retirement coverage. |
 | `0042ad2c` | 83,293 | 51/22 | 28 journeys including four retirement checks on both sides of minimum seed time, preserving files. Only 128 lines below baseline. |
+| `ba7143ab` | 84,018 | 51/27 | 214 checks covering 51 requirements, 49 applicable journeys, 3,352 tests and 89,772 test lines. |
 
 From `5e315ec3`, History tracked five scenarios per family separately from
 the entry checks. Earlier blanks are unknown. Standalone book child jobs,
@@ -256,12 +262,25 @@ records in both directions. It retained 606 acquisitions, 486 transfers,
 dispatcher initialized and the previous build reopened the restored revision
 38 backup. The rehearsal opened the live database read-only.
 
-## Pending: current tree
+At `ba7143ab`, an isolated Cyprus copy upgraded from 38 to 55 and reopened.
+Counts held at 609 acquisitions, 486 transfers, 2,616 files, 379 versions,
+1,966 publications, 140 requests, 2,616 version-file links and 550 source
+pairs. After restoring the pristine copy, the old build reopened it at 38.
 
-Changes after `fd606443` are unmeasured here. Verify controller ownership,
-deletions, size, all requirements and journeys against the integrated tree.
-Migration, independent review and deployment evidence must match the candidate.
-No production journey is credited here.
+## Committed checkpoint: `ba7143ab` (tree `10f0c61d2428`)
+
+Across `f005bc1c`, `fd606443` and `ba7143ab`, runtime dependency links
+numbered 1,047, 1,028 and 1,031 respectively. Links into the worker fell
+from 67 to 39 to 22. All three graphs were acyclic.
+
+The five new CT checks cover stalled recovery, not full convergence.
+Still needed: prove shared policies actually govern decisions, retire
+parallel protocols and reduce application code (597 lines above baseline).
+Subsequent uncommitted work needs separate measurement and review.
+
+CI run `50552357948` passed all six validation jobs. Watchtower connectivity
+failed at DNS resolution (`gaierror`), so Docker was skipped. Cyprus remained
+on `f005bc1c`; no production journeys counted.
 
 ## Production evidence required after rollout
 

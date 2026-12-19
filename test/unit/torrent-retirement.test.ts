@@ -1,3 +1,4 @@
+import { queueMovieAcquisition } from "../../src/movies/service";
 import { claimMaintenance } from "../fixtures/pressure";
 import { LostLease } from "../../src/runtime/lease";
 import { expect, test } from "bun:test";
@@ -600,7 +601,7 @@ test("targeted orphan consumer SQL ignores more than 2000 unrelated links/assets
     const user = s.repo.identity.upsertUser({ provider: "local", providerUserId: "viewer", username: "viewer", isAdmin: true });
     const target = s.repo.movies.request(user.id, { tmdbId: 99001, title: "Movie", originalTitle: "Movie", year: 2024,
       overview: "", originalLanguage: "en", posterUrl: null, imdbId: null }, defaultVideoQualityPolicy);
-    const acquisition = s.repo.movies.startAcquisition(target.targetId, "initial", () => s.repo.createJob({ type: "reconcile" }).id).acquisition;
+    const acquisition = queueMovieAcquisition(s.repo, target.targetId, "initial").acquisition;
     const records = new TorrentRecordsRepo(s.db);
     const link = s.db.query("INSERT INTO lifecycle_acquisition_transfers(acquisition_id,transfer_id) VALUES(?,?)");
     s.db.transaction(() => {

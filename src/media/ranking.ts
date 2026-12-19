@@ -1,8 +1,10 @@
 import { fingerprint, rankingId, type RankingStore } from "@podible/lifecycle/rankings";
-import { rankedGroups, rankedWindow, remainingPositions, type CandidateHistory } from "@podible/engine/choices";
+import { rankedGroups, remainingPositions, type CandidateHistory, type Choice } from "@podible/engine/choices";
 import { z } from "zod";
 
 export { fingerprint, rankingId };
+
+export type RankingMember = Omit<Choice,"cursor"|"baseline"> & {rankingId:string};
 
 // Worker evidence can contain private download URLs. Reference immutable
 // rankings by digest from the operation, its children and the public decision.
@@ -16,26 +18,48 @@ export function rankings<T, C>(attempt: z.ZodType<T>, context: z.ZodType<C>,
   });
   function decode(raw:unknown) {
     const plan = schema.parse(raw);
-    const {current,remaining} = rankedWindow(plan);
+    const index = plan.position - plan.first;
+    const current = plan.attempts[index];
     if (current === undefined || plan.attempts.length > remainingPositions(plan.first))
       throw new Error("Mismatched selection checkpoint");
     const groups = plan.attempts.map(members);
-    const member = groups[plan.position-plan.first]?.[partOf(plan.context)];
+    const member = groups[index]?.[partOf(plan.context)];
     if (!member || groups.some(group => !group.length)) throw new Error("Mismatched selection checkpoint");
-    return {plan,current,remaining,member};
+    return {plan,current,remaining:plan.attempts.slice(index+1),member};
+  }
+  type Plan = Omit<z.infer<typeof schema>,"v">;
+  function commit(store:RankingStore,input:Plan,previous?:string) {
+    const {plan,member} = decode({...input,v:1});
+    // An unchanged approval must still prove the original evidence exists.
+    if (previous && fingerprint(plan) === previous) {
+      if (fingerprint(store.read(previous)) !== previous) throw Error("Mismatched selection checkpoint");
+      return {rankingId:previous,member};
+    }
+    return {rankingId:store.save(plan),member};
   }
   return {
+    members,
+    reserve(store:RankingStore,acquisitionId:string,checkpoint:{baseline:string;receipt(row:RankingMember):Choice & {rankingId:string}}) {
+      return (position:number,attempts:T[],context:C,first=position,choiceId?:string) => {
+        const {rankingId,member} = commit(store,{acquisitionId,baseline:checkpoint.baseline,position,first,attempts,context});
+        return checkpoint.receipt({position,rankingId,key:member.key,transferId:member.id,
+          choiceId,part:choiceId ? partOf(context) : undefined});
+      };
+    },
+    restore(store:RankingStore, acquisitionId:string, history:CandidateHistory, resume:(context:C)=>ReturnType<CandidateHistory["cursor"]>) {
+      const last = history.checkpoint;
+      if (!last?.rankingId) throw Error("Mismatched selection checkpoint");
+      const page = this.read(store,last.rankingId,acquisitionId,{...last,member:last});
+      const cursor = resume(page.context);
+      if (cursor.kind === "fresh" || cursor.kind === "stop" || cursor.choice.cursor !== last.cursor)
+        throw Error("Mismatched selection checkpoint");
+      return {...page,cursor};
+    },
     rank(attempts:T[], first:number, history?:CandidateHistory) {
       return rankedGroups(attempts,members,first,history);
     },
-    save(store:RankingStore, input:Omit<z.infer<typeof schema>,"v">, previous?:string) {
-      const {plan} = decode({...input,v:1});
-      // Approval-only updates still have to prove the original evidence exists.
-      if (previous && fingerprint(plan) === previous) {
-        this.read(store,previous,plan.acquisitionId,{position:plan.position,baseline:plan.baseline});
-        return previous;
-      }
-      return store.save(plan);
+    save(store:RankingStore,input:Plan,previous?:string) {
+      return commit(store,input,previous).rankingId;
     },
     read(store:RankingStore, id:string, acquisitionId:string,
       expected?: {position?:number; offset?:number; baseline?:string; member?:{key:string; transferId?:string}}) {

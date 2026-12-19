@@ -35,7 +35,8 @@ export function assignDestination(db:Database, writer:number, input:Destination,
     JOIN lifecycle_release_sources s ON s.release_id='book:'||b.id
     LEFT JOIN manifestation_keys m ON m.id=?2 AND m.book_id=b.book_id AND m.kind=b.media_type
     WHERE j.id=?1 AND ((?6 IS NULL AND j.type='import' AND j.acquisition_id=s.acquisition_id)
-      OR (?6 IS NOT NULL AND j.type='acquire' AND j.acquisition_id='discovery:'||j.id AND ?2 IS NOT NULL
+      OR (?6 IS NOT NULL AND j.type='acquire' AND j.acquisition_id='discovery:'||j.id
+        AND (?2 IS NOT NULL OR (?3='allocate' AND ?7=0 AND b.info_hash=?5 AND s.reason='upgrade'))
         AND ?7=(json_extract(j.payload_json,'$.audioEdition') IS NOT NULL) AND (?7=0 OR b.media_type='audio')))
       AND (?3<>'report' OR j.type='import')
       AND (?2 IS NULL OR (m.version_id IS NOT NULL AND b.info_hash=?5))
@@ -49,7 +50,10 @@ export function assignDestination(db:Database, writer:number, input:Destination,
 // A single manually selected volume can target a nonzero position without
 // owning the edition. A multipart writer must instead prove its exact slot.
 export const inlineDestination = `(j.type='acquire' AND j.acquisition_id='discovery:'||j.id
-  AND d.transfer_id=t.id AND d.version_id IS NOT NULL AND (
+  AND d.transfer_id=t.id AND (
+    (d.purpose='allocate' AND d.version_id IS NULL AND NOT EXISTS (
+      SELECT 1 FROM lifecycle_choice_parts WHERE writer_job_id=j.id AND release_id=d.release_id))
+    OR (d.version_id IS NOT NULL AND (
     (NOT EXISTS (SELECT 1 FROM lifecycle_choices WHERE version_id=d.version_id OR id=d.version_id)
       AND NOT EXISTS (SELECT 1 FROM lifecycle_choice_parts slot
         WHERE slot.writer_job_id=j.id AND slot.release_id=d.release_id)
@@ -67,7 +71,7 @@ export const inlineDestination = `(j.type='acquire' AND j.acquisition_id='discov
         AND slot.writer_job_id=j.id AND slot.transfer_id=t.id
         AND NOT EXISTS (SELECT 1 FROM lifecycle_choice_parts sibling
           WHERE sibling.choice_id=c.id AND sibling.writer_job_id<>j.id)
-        AND slot.offer=${contributionOffer} AND slot.release_id=d.release_id)))`;
+        AND slot.offer=${contributionOffer} AND slot.release_id=d.release_id)))))`;
 
 export const selfRequest = `j.type='acquire' AND d.purpose='selection'
   AND json_extract(j.payload_json,'$.audioEdition') IS NOT NULL`;

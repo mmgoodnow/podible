@@ -9,9 +9,9 @@ function fixture(db: Database) {
     repo.identity.upsertUser({ provider: "local", providerUserId: name, username: name }).id;
   const first = reader("first"), second = reader("second");
   const bookId = repo.catalog.createBook({ title: "Pinned", author: "Author", addedByUserId: first }).id;
-  function start(book = bookId, oneShot = false, media: "audio" | "ebook" = "audio") {
+  function start(book = bookId, oneShot = false, media: "audio" | "ebook" = "audio", rejectedGuid?: string) {
     const job = repo.createJob({ type: "acquire", bookId: book,
-      payload: { bookId: book, media: [media], oneShot } });
+      payload: { bookId: book, media: [media], oneShot, ...(rejectedGuid && { rejectedGuids: [rejectedGuid] }) } });
     const id = repo.getJobExecution(job.id)!.run_id;
     const claim = repo.operations.claim("acquire", { id, concurrency: 1, leaseMs: 30_000 })!;
     const pin = (digit: string) => ({
@@ -75,10 +75,9 @@ test("withdrawal settles cooling adds and cancels provider waits without touchin
   const manual = start(bookId, true);
   repo.operations.checkpoint(manual.claim, manual.state, "register");
   manual.fail();
-  const unknown = start();
+  const unknown = start(bookId, false, "audio", "previous-unknown");
   repo.operations.checkpoint(unknown.claim, unknown.state, "register");
   unknown.fail();
-  db.run("UPDATE lifecycle_acquisitions SET authority='unknown' WHERE id=?", ["discovery:" + unknown.job.id]);
   const search = start();
   search.fail();
   const delayed = start();
@@ -87,9 +86,12 @@ test("withdrawal settles cooling adds and cancels provider waits without touchin
   const cooldown = start(bookId, false, "ebook");
   repo.operations.advance(cooldown.claim, () => ({ to: "waiting", stage: "wait-provider",
     deadline: Date.now() + 60_000, state: { v: 1, book: bookId } }));
-  const archived = start();
+  const archived = start(bookId, false, "audio", "previous-archived");
   repo.operations.checkpoint(archived.claim, archived.state, "register");
   archived.fail();
+  expect(new Set([manual, unknown, search, delayed, cooldown, archived].map(owner => owner.job.id)).size).toBe(6);
+  // Damage historical ownership only after admission has checked all live reservations.
+  db.run("UPDATE lifecycle_acquisitions SET authority='unknown' WHERE id=?", ["discovery:" + unknown.job.id]);
   db.run(`CREATE TABLE terminal_history AS
     SELECT j.id AS job_id,e.run_id,j.execution_generation AS generation,j.type,'failed' AS status,
       j.created_at AS updated_at,NULL AS error,1 AS attempt_count,NULL AS failure_json

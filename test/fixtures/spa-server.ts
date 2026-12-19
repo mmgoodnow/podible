@@ -1,4 +1,5 @@
-import { setJob, seedJob } from "./jobs";
+import { queueMovieAcquisition } from "../../src/movies/service";
+import { seedJob, admittedJob } from "./jobs";
 import { manualSnatch } from "./snatch";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
 import { bookTorrentMetainfo } from "../mocks/book-torrent";
@@ -109,8 +110,7 @@ if (process.env.ADMIN_FIXTURE) {
   const delayed = repo.createJob({ type: "acquire", bookId: delayedBook.id, nextRunAt: new Date(Date.now() + 300_000).toISOString(), payload: { media: ["audio"] } });
   db.query("UPDATE operations SET failure=?,failures=1 WHERE id=(SELECT run_id FROM job_executions WHERE job_id=?)").run("HTTP 429 cooldown from https://provider.invalid/?token=admin-fixture-provider-secret", delayed.id);
   const waiting = repo.movies.request(viewer.id, { ...fixtureMovie, tmdbId: 202, title: "Fixture Waiting For Offers" }, settings.movies.qualityPolicy);
-  const acquisition = repo.movies.startAcquisition(waiting.targetId, "initial", (id) =>
-    seedJob(repo, { type: "movie_acquire", payload: { acquisitionId: id }, status: "succeeded" }).id).acquisition;
+  const acquisition = admittedJob(repo, queueMovieAcquisition(repo, waiting.targetId, "initial"), { status: "succeeded" }).acquisition;
   repo.movies.event(waiting.targetId, acquisition.id, "admin-browser-waiting", "waiting", "No suitable release yet; monitoring feed offers automatically");
   repo.movies.finishAcquisition(acquisition.id);
   repo.releaseInbox.ensureFeed("admin-fixture-feed", "Fixture provider", "movie", new Date().toISOString());
@@ -199,9 +199,7 @@ if (process.env.TV_FIXTURE) {
       message: null, observedAt: new Date().toISOString() });
     advanceTvFixture = gib => { downloadedGiB = gib; };
   }
-  const acquisition = repo.tv.startAcquisition(native.targetId, "initial", (id) => seedJob(repo, {
-    type: "tv_acquire", payload: { acquisitionId: id }, status: "succeeded", idempotencyKey: "tv-browser-seed",
-  }).id, native.requestId).acquisition;
+  const acquisition = admittedJob(repo, queueTvAcquisition(repo, native.requestId, "initial"), { status: "succeeded" }).acquisition;
   const probe = { format: { duration: "1440" }, streams: [
     { codec_type: "video", codec_name: "h264", width: 1920, height: 1080, color_transfer: "bt709" },
     { codec_type: "audio", tags: { language: "jpn" } },

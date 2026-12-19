@@ -5,7 +5,7 @@ import { bookReferences } from "./file-inventory";
 import type { Database } from "bun:sqlite";
 import { EvictionStore, removalResult } from "@podible/lifecycle/evictions";
 import { BookRemovalInventory } from "../db/lifecycle/evictions";
-import { fileManifest } from "@podible/lifecycle/store";
+import { AttemptStore, fileManifest } from "@podible/lifecycle/store";
 import { clearMovie, restoreVideo } from "../db/lifecycle/publications";
 import { retentionClaims } from "../db/lifecycle/retention-claims";
 import { assertRetentionIdle, pastRequestGrace } from "@podible/engine/retention";
@@ -137,6 +137,44 @@ export class RetentionRepo implements TransactionalRepository {
       if (intent?.desiredPresence === "evicted")
         this.request(key, { expectedRevision:intent.revision, reason:"Explicit item request" });
     }
+  }
+
+  hasPublications() {
+    return !!this.db.query("SELECT 1 FROM lifecycle_publications WHERE status='active' LIMIT 1").get();
+  }
+
+  pendingItemRemoval(acquisitionId: string) {
+    // An eviction of one shared version can stage bytes for several items.
+    // Its resource_id names only the first; use the sealed roster instead.
+    return !!this.db.query(`SELECT 1 FROM lifecycle_acquisition_items a
+      JOIN lifecycle_version_items v ON v.item_id=a.item_id
+      WHERE a.acquisition_id=? AND a.reserved=1 AND EXISTS (
+        SELECT 1 FROM lifecycle_version_items sibling
+        JOIN lifecycle_evictions e ON e.resource_id=sibling.item_id AND e.namespace='item'
+        WHERE sibling.version_id=v.version_id AND e.finished_at IS NULL
+          AND e.plan_json ->> '$.version'=v.version_id
+      ) LIMIT 1`).get(acquisitionId);
+  }
+
+  // A fresh request can reserve a writer while its prior publication is
+  // detached. Only the corresponding superseded removal can satisfy it.
+  finishRestoredItems(id: string, items: readonly { id: string; active: string | null }[]) {
+    if (!this.db.inTransaction) throw Error("Restoration must commit with the operation");
+    const attempts = new AttemptStore(this.db);
+    const current = attempts.scope(id);
+    const restored = this.db.query(`SELECT 1 FROM lifecycle_acquisitions a
+      JOIN lifecycle_version_items m ON m.version_id=?2
+      JOIN lifecycle_evictions e ON e.resource_id=m.item_id AND e.namespace='item'
+      WHERE a.id=?1 AND a.reason='initial' AND e.finished_at>=a.created_at
+        AND e.plan_json ->> '$.version'=m.version_id AND e.result_json ->> '$.outcome'='superseded'
+        AND NOT EXISTS (SELECT 1 FROM lifecycle_acquisition_transfers WHERE acquisition_id=a.id)
+      LIMIT 1`);
+    const versions = new Map(items.map(item => [item.id,item.active]));
+    if (!current.length || current.length !== versions.size ||
+        current.some(row => !row.active || versions.get(row.id) !== row.active) ||
+        [...new Set(versions.values())].some(version => !restored.get(id,version)))
+      throw Error("Restored publication changed");
+    attempts.finish(id,new Date().toISOString());
   }
 
   suspended(id: string) {

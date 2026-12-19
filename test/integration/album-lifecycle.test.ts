@@ -1026,7 +1026,9 @@ test("multipart album reconciles the second add after restart and retires only i
 });
 
 function unrelatedWriter(repo: BooksRepo) {
-  return repo.createJob({type:"item_lifecycle",payload:{v:1,id:crypto.randomUUID(),action:"initial",workId:"album:other"}}).id;
+  return repo.itemJobs.request(1,"album",{
+    workId:"album:other",items:[{id:"album:other:track",format:"audio",policyKey:"standard"}],
+  }).jobId!;
 }
 
 test("multipart album rejects a delegated slot before staging an inline choice", async () => {

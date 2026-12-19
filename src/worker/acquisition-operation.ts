@@ -22,7 +22,8 @@ export type Scope = {
 };
 
 type Retirement = Parameters<typeof beginRetirementPass>;
-type Intent =
+export type Intent =
+  | {intent:"settle"; check:RegistrationCheck}
   | {intent:"reuse"; receipt:unknown}
   | {intent:"retire"; pending:Retirement[0]; inventories:Retirement[2]}
   | (AcquisitionPlan<"done"> & {
@@ -30,26 +31,22 @@ type Intent =
       demand?():{returned?:State;withdrawn?:boolean};
     });
 
-export type Binding = {
+export type Controller = {
   failure:string | ((error:unknown)=>string);
-  settlement?(scope:Scope):RegistrationCheck;
-  facts(scope:Scope):Intent|null|Promise<Intent|null>;
+  read(scope:Scope):Intent|null|Promise<Intent|null>;
+  plan:typeof acquisitionProgram;
 };
 
 type Result = Transition | "parked";
 type Turn = Omit<Scope,"commit">;
-export async function* acquisitionProgram(turn:Turn, binding:Binding):Program<Result> {
+export async function* acquisitionProgram(turn:Turn, read:Controller["read"]):Program<Result> {
   let write:(()=>void)|undefined;
   const scope:Scope = {...turn,commit(effect) {
     if (write) throw Error("Conflicting terminal writes");
     write = effect;
   }};
   const {ctx,job,claim,waits} = scope;
-  let input:Intent|{intent:"settle";check:RegistrationCheck}|null;
-  if (claim.stage === "settle-add") {
-    if (!binding.settlement) throw Error("Unsupported registration settlement");
-    input = {intent:"settle",check:binding.settlement(scope)};
-  } else input = await binding.facts(scope);
+  const input = await read(scope);
   if (!input) return {to:"done"};
   switch (input.intent) {
     case "settle": return reconcileRegistration(ctx.repo,input.check,claim);
@@ -80,7 +77,7 @@ export async function* acquisitionProgram(turn:Turn, binding:Binding):Program<Re
 }
 
 export async function advanceAcquisition(ctx:WorkerContext, claim:JobClaim, kind:MachineJob,
-  controller:Binding & {plan:typeof acquisitionProgram}) {
+  controller:Controller) {
   if (claim.kind !== kind) throw Error("Acquisition claim does not match its handler");
   return runJobOperation(ctx.repo,claim,controller.failure,async (repo,job,active) => {
     const turn = await acquisitionTurn(repo.operations,claim,waits => {
@@ -90,7 +87,7 @@ export async function advanceAcquisition(ctx:WorkerContext, claim:JobClaim, kind
       return drive(controller.plan({
         ctx:{...ctx,repo,assertOperationActive:active,transferWait,publicationWait,deferProvider},
         job,claim:resume,journal,active,waits,
-      },controller));
+      },controller.read));
     });
     return turn.parked ? turn.next : turn.result;
   }, (job,code) => notifyJobFailure(ctx,job,code));

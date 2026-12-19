@@ -1,3 +1,4 @@
+import { queueMovieAcquisition } from "../../src/movies/service";
 import { expect, spyOn, test } from "bun:test";
 import { bookViewEntries } from "../../src/library/book-storage";
 import { AttemptStore, InventoryStore, VersionStore } from "@podible/lifecycle/store";
@@ -333,7 +334,7 @@ test.each(["fresh", "untracked", "unwatched", "unknown-watch", "active-playback"
   if (kind === "unknown-allocation") f.adapters.reclaimableAllocation = async () => null;
   if (kind === "seed-unverified") f.torrents.clear();
   if (kind === "hardlink") await fs.link(movie.canonical, path.join(f.root, "foreign-link.mkv"));
-  if (kind === "active-acquisition") f.repo.movies.startAcquisition(movie.requested.targetId, "upgrade", () => f.repo.createJob({ type: "metadata_hydration" }).id);
+  if (kind === "active-acquisition") queueMovieAcquisition(f.repo, movie.requested.targetId, "upgrade");
   const inspected = await inspectRetentionCandidate(f.repo, movie.requested.targetId, f.adapters);
   expect(inspected.candidate.eligible).toBe(false);
   await expect(queueMovieEviction(f.repo, { targetId: movie.requested.targetId, expectedRevision: 1, reason: "Operator cleanup" }, f.adapters)).rejects.toThrow("blocked");

@@ -47,26 +47,17 @@ test("movie requests share compatible targets, retain user ownership and enqueue
       repo.movies.request(users[0]!.id, movie, { ...policy, cut: "extended" })
         .targetId,
     ).not.toBe(first.targetId);
+    db.run("CREATE TEMP TRIGGER reject_enqueue AFTER INSERT ON job_executions BEGIN SELECT RAISE(ABORT, 'failed enqueue'); END");
     expect(() =>
-      repo.movies.startAcquisition(first.targetId, "initial", () => {
-        throw new Error("failed enqueue");
-      }),
+      queueMovieAcquisition(repo, first.targetId, "initial"),
     ).toThrow("failed enqueue");
     expect(repo.movies.acquisitions(first.targetId)).toHaveLength(0);
-    let calls = 0;
-    const enqueue = (acquisitionId: number) => {
-      calls++;
-      return repo.createJob({
-        type: "movie_acquire",
-        payload: { acquisitionId },
-        idempotencyKey: "movie-fixture",
-      }).id;
-    };
-    const a = repo.movies.startAcquisition(first.targetId, "initial", enqueue);
-    const b = repo.movies.startAcquisition(first.targetId, "initial", enqueue);
+    db.run("DROP TRIGGER reject_enqueue");
+    const a = queueMovieAcquisition(repo, first.targetId, "initial");
+    const b = queueMovieAcquisition(repo, first.targetId, "initial");
     expect(a.shared).toBe(false);
     expect(b.shared).toBe(true);
-    expect(calls).toBe(1);
+    expect(db.query("SELECT job_id FROM job_executions").all()).toEqual([{ job_id: a.acquisition.job_id }]);
     expect(repo.pendingJobs()).toHaveLength(1);
     expect(db.query("SELECT COUNT(*) AS n FROM books").get()).toEqual({ n: 0 });
   } finally {
@@ -112,11 +103,7 @@ test("movie writes respect execution fencing, version identity and publication r
   const { db, repo, users } = setup();
   try {
     const target = repo.movies.request(users[0]!.id, movie, policy);
-    const a = repo.movies.startAcquisition(
-      target.targetId,
-      "initial",
-      acquisitionId => repo.createJob({ type: "movie_acquire", payload: { acquisitionId } }).id,
-    ).acquisition;
+    const a = queueMovieAcquisition(repo, target.targetId, "initial").acquisition;
     const facts = {
       identityVerified: true,
       cut: "theatrical",

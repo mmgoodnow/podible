@@ -1,3 +1,4 @@
+import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { expect, test } from "bun:test";
 import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
@@ -12,8 +13,7 @@ function setup() {
     VALUES('local',?,?,0,?,?) RETURNING id`).get(name, name, new Date().toISOString(), new Date().toISOString()) as { id: number }).id);
   let fenced = false;
   const repo = new TvRepo(db, () => { if (fenced) throw new Error("stale owner"); });
-  const enqueue = (acquisitionId: number) => jobs.createJob({ type: "tv_acquire", payload: { acquisitionId } }).id;
-  return { db, repo, users, enqueue, fence: () => { fenced = true; } };
+  return { db, repo, users, jobs, fence: () => { fenced = true; } };
 }
 
 function catalog(key = "tvdb:307375", episodeKeys = ["tvdb:1001", "tvdb:1002", "tvdb:1003"]): TvCatalogEntry {
@@ -36,7 +36,7 @@ function selected(ctx: ReturnType<typeof setup>, input = catalog(), keys = input
   return ctx.repo.request(ctx.users[0]!, input, policy, keys);
 }
 function version(ctx: ReturnType<typeof setup>, requested: ReturnType<typeof selected>, files: TvContentFile[]) {
-  const acquisition = ctx.repo.startAcquisition(requested.targetId, "initial", ctx.enqueue, requested.requestId).acquisition;
+  const acquisition = queueTvAcquisition(ctx.jobs, requested.requestId, "initial").acquisition;
   const id = ctx.repo.recordVersion(acquisition.id, facts, files);
   ctx.repo.finishAcquisition(acquisition.id);
   return id;
@@ -218,18 +218,20 @@ test("request-scoped acquisitions enqueue atomically and continuation creates ne
   const ctx = setup();
   try {
     const request = selected(ctx);
-    expect(() => ctx.repo.startAcquisition(request.targetId, "initial", id => { ctx.enqueue(id); throw new Error("enqueue failed"); }, request.requestId)).toThrow("enqueue failed");
+    ctx.db.run("CREATE TEMP TRIGGER reject_enqueue AFTER INSERT ON job_executions BEGIN SELECT RAISE(ABORT, 'enqueue failed'); END");
+    expect(() => queueTvAcquisition(ctx.jobs, request.requestId, "initial")).toThrow("enqueue failed");
+    ctx.db.run("DROP TRIGGER reject_enqueue");
     expect(ctx.db.query("SELECT COUNT(*) AS n FROM jobs").get()).toEqual({ n: 0 });
     expect(ctx.db.query("SELECT COUNT(*) AS n FROM operations").get()).toEqual({ n: 0 });
     expect(ctx.repo.acquisitions(request.targetId)).toHaveLength(0);
-    const a = ctx.repo.startAcquisition(request.targetId, "initial", ctx.enqueue, request.requestId);
-    const again = ctx.repo.startAcquisition(request.targetId, "initial", ctx.enqueue, request.requestId);
+    const a = queueTvAcquisition(ctx.jobs, request.requestId, "initial");
+    const again = queueTvAcquisition(ctx.jobs, request.requestId, "initial");
     expect(again.acquisition.id).toBe(a.acquisition.id);
     expect(again.shared).toBe(true);
     ctx.repo.decision(a.acquisition.id, { selectedEpisodeIds: request.episodeIds });
     expect(JSON.parse(ctx.repo.acquisition(a.acquisition.id)!.decision_json!)).toEqual({ selectedEpisodeIds: request.episodeIds });
     ctx.repo.finishAcquisition(a.acquisition.id);
-    expect(ctx.repo.startAcquisition(request.targetId, "recovery", ctx.enqueue, request.requestId).acquisition.id).not.toBe(a.acquisition.id);
+    expect(queueTvAcquisition(ctx.jobs, request.requestId, "recovery").acquisition.id).not.toBe(a.acquisition.id);
     expect(ctx.db.query("SELECT COUNT(*) AS n FROM books").get()).toEqual({ n: 0 });
   } finally { ctx.db.close(); }
 });
@@ -238,7 +240,7 @@ test("versions require verified owned files with explicit stable episode coverag
   const ctx = setup();
   try {
     const request = selected(ctx);
-    const acquisition = ctx.repo.startAcquisition(request.targetId, "initial", ctx.enqueue).acquisition;
+    const acquisition = queueTvAcquisition(ctx.jobs, request.requestId, "initial").acquisition;
     const content = file("verified", request.episodeIds.slice(0, 2));
     expect(() => ctx.repo.recordVersion(acquisition.id, { identityVerified: false }, [content])).toThrow();
     expect(() => ctx.repo.recordVersion(acquisition.id, facts, [])).toThrow("needs content files");
@@ -343,10 +345,10 @@ test("content ownership, episode ownership and existing file coverage cannot be 
     const request = selected(ctx);
     const first = version(ctx, request, [file("owned", [request.episodeIds[0]!])]);
     const other = selected(ctx, catalog("anidb:99", ["tvdb:999"]));
-    const a = ctx.repo.startAcquisition(other.targetId, "initial", ctx.enqueue).acquisition;
+    const a = queueTvAcquisition(ctx.jobs, other.requestId, "initial").acquisition;
     expect(() => ctx.repo.recordVersion(a.id, facts, [file("foreign", [request.episodeIds[0]!])])).toThrow("another entry");
     expect(() => ctx.repo.recordVersion(a.id, facts, [file("owned", other.episodeIds)])).toThrow("owned by another");
-    const b = ctx.repo.startAcquisition(request.targetId, "recovery", ctx.enqueue).acquisition;
+    const b = queueTvAcquisition(ctx.jobs, request.requestId, "recovery").acquisition;
     expect(() => ctx.repo.recordVersion(b.id, facts, [file("owned", [request.episodeIds[1]!])])).toThrow("different episode coverage");
     const unchanged = ctx.repo.recordVersion(b.id, facts, [file("owned", [request.episodeIds[0]!])]);
     expect(unchanged).not.toBe(first);
@@ -358,7 +360,7 @@ test("TV torrent bindings share the neutral client table and preserve immutable 
   const ctx = setup();
   try {
     const request = selected(ctx);
-    const a = ctx.repo.startAcquisition(request.targetId, "initial", ctx.enqueue).acquisition;
+    const a = queueTvAcquisition(ctx.jobs, request.requestId, "initial").acquisition;
     const ref = { clientId: "qbit", nativeId: "hash" };
     const location = { rootId: "downloads", relativePath: "tv/pack" };
     const id = ctx.repo.bindDownload(a.id, ref, location, "offer");
@@ -380,7 +382,7 @@ test("execution fence protects model writes, publications, events and torrent ob
   const ctx = setup();
   try {
     const request = selected(ctx);
-    const a = ctx.repo.startAcquisition(request.targetId, "initial", ctx.enqueue).acquisition;
+    const a = queueTvAcquisition(ctx.jobs, request.requestId, "initial").acquisition;
     const id = ctx.repo.recordVersion(a.id, facts, [file("fenced", request.episodeIds)]);
     ctx.repo.stagePublication(request.targetId, id, 0);
     ctx.fence();

@@ -1,7 +1,7 @@
 import { assignPart, completeParts, resumeParts, type PartOutput } from "@podible/engine/parts";
 import { ChoiceStore } from "@podible/lifecycle/coordination";
 import { fileManifest, InventoryStore, provenFiles, ReleaseStore } from "@podible/lifecycle/store";
-import { contributionOffer } from "@podible/lifecycle/contributions";
+import { approveDestination, contributionOffer, destinationApproval, placeDestination } from "@podible/lifecycle/contributions";
 import { cancelledExecution, executionJoin } from "../execution-link";
 import { assignDestination, writerDestination, requireDestination, selfRequest } from "./writer-destinations";
 
@@ -34,23 +34,24 @@ export class AcquisitionParts extends ChoiceStore {
       WHERE j.id=? AND ${cancelledExecution(this.db)}`).get(writer);
   }
 
-  assignSource(binding:{id:string;writer:number;position:number;offer:string;releaseId:number;transfer:string},
-    destination:Parameters<typeof assignDestination>[2]) {
+  assignSource(binding:{id:string|null;writer:number;position:number;offer:string;releaseId:number;transfer:string},
+    destination:Parameters<typeof assignDestination>[2], candidate?:unknown) {
     this.writing();
     const {writer,position,releaseId,id,offer,transfer} = binding;
     const release = "book:"+releaseId;
     this.db.transaction(() => {
-      const group = this.get(id);
+      const group = id && this.get(id);
       // A fallback restarts its slot numbering, not the writer's output numbering.
       const next = this.db.query<{part:number},[number,string]>(`
         SELECT coalesce(max(part)+1,0) AS part FROM lifecycle_contributions WHERE job_id=?
         HAVING count(*) FILTER (WHERE release_id=? AND purpose<>'history')=0`).get(writer,release);
-      if (!next || id !== "book:"+destination.manifestationId ||
+      if (!next || id !== (destination.manifestationId == null ? null : "book:"+destination.manifestationId) ||
+          (id === null) !== !!candidate ||
           (group ? group.version !== id || group.owner !== writer || destination.sequenceInManifestation !== position : position !== 0) ||
           !offer || !assignDestination(this.db,writer,destination,next.part,releaseId))
         throw Error("Unbound contribution");
-      const registered = this.db.query<{acquisition:string;key:string;shared:number},[number,number,string,string]>(`
-        SELECT d.acquisition_id AS acquisition,${contributionOffer} AS key,EXISTS (SELECT 1 FROM lifecycle_acquisition_transfers x
+      const registered = this.db.query<{contribution:number;acquisition:string;key:string;shared:number},[number,number,string,string]>(`
+        SELECT d.id AS contribution,d.acquisition_id AS acquisition,${contributionOffer} AS key,EXISTS (SELECT 1 FROM lifecycle_acquisition_transfers x
           WHERE x.transfer_id=d.transfer_id AND x.acquisition_id<>d.acquisition_id) AS shared
         FROM lifecycle_contributions d WHERE d.job_id=? AND d.part=? AND d.transfer_id=? AND d.release_id=?`)
         .get(writer,next.part,transfer,release);
@@ -64,9 +65,23 @@ export class AcquisitionParts extends ChoiceStore {
         releases.attach(registered.acquisition,"offer:"+offer);
         new InventoryStore(this.db).pair(registered.acquisition,transfer,"offer:"+offer);
       }
-      if (group) this.bind({...binding,release});
+      if (id === null) {
+        return approveDestination(this.db,writer,registered.contribution,candidate);
+      }
+      if (group) this.bind({...binding,id,release});
       if (destination.sequenceInManifestation === 0) this.pinCoordinator(id,writer,writer);
     })();
+  }
+
+  place(job:Parameters<typeof writerDestination>[1],releaseId:number,part:number,edition:number,reference:string) {
+    this.writing();
+    const source = this.destination(job,part);
+    if (!source || source.releaseId !== releaseId || job.type !== "acquire")
+      throw Error("Book writer changed before placement");
+    const version = "book:"+edition;
+    placeDestination(this.db,job.id,source.contributionId,version,reference);
+    this.pinCoordinator(version,job.id,job.id);
+    if (this.source(job,releaseId)?.manifestationId !== edition) throw Error("Book placement mismatch");
   }
 
   source(job:Parameters<typeof writerDestination>[1], releaseId:number) {
@@ -76,7 +91,12 @@ export class AcquisitionParts extends ChoiceStore {
     if (rows.length !== 1) return null;
     const {part} = rows[0]!;
     const grant = this.destination(job,part);
-    return grant?.releaseId === releaseId ? {...grant,part} : null;
+    if (!grant || grant.releaseId !== releaseId) return null;
+    const pending = job.type === "acquire" && grant.manifestationId === null;
+    const approval = pending && grant.transfer
+      ? destinationApproval(this.db,job.id,grant.contributionId) : undefined;
+    if (pending && !approval) return null;
+    return {...grant,part,approval};
   }
 
   destination(job:Parameters<typeof writerDestination>[1], part=0) {

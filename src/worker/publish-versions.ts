@@ -1,8 +1,12 @@
-import { publicationFiles, type PublicationBatch } from "@podible/engine/activation";
+import { publicationFiles, publicationSubset, type PublicationBatch } from "@podible/engine/activation";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import { fingerprint } from "../media/ranking";
-import type { ItemCommand, ItemServices } from "../media/item-family";
+import { RejectedRelease } from "@podible/engine/acquisition";
+import { fileClaims } from "@podible/engine/rules";
+import { downloadLocation } from "../media/transfer-controls";
+import { assessChoice, inspectRegisteredMembers } from "./member-import";
+import type { CompletedChoice, OrderedInput, OrderedOffers } from "./acquisition-input";
 import type { PublicationWait } from "./publication-wait";
 import { baseline, checkBaseline } from "./selection";
 import { evaluateVideoQuality } from "@podible/video/quality";
@@ -43,78 +47,109 @@ export function publicationSnapshot(repo:BooksRepo, writer:number, acquisition:s
   return { sources, coverage, seal, bindings };
 }
 
-// The staged version is the durable intent. Only the publisher can say
-// which writes took effect before a crash; its search index can lag both ways.
-export function reconcilePublication(repo: BooksRepo, writer:number, command: ItemCommand, services: ItemServices,
-  raw: unknown, active: () => void, wait: PublicationWait, position?:(itemId:string)=>number) {
-  const jobs = repo.itemJobs;
-  const scope = jobs.scope(command,"reconcile",position);
-  const receipt = receiptSchema.parse(raw);
-  const versionId = "version:" + command.id;
-  const items = Object.freeze(scope.items.map(item => item.id));
-  if (receipt.versionId !== versionId) throw new Error("Publication changed identity");
-  const requested = (current: typeof scope) => current.items.filter(item => item.wanted).map(item => item.id);
-  const wanted = requested(scope);
-  const done = {to:"done"} as const;
-  const failure = "Publication not verified";
-  // Inventory and evidence come from one ordered read per fence. Keep the
-  // full seal even when the publisher only needs a subset of the files.
-  let staged:ReturnType<typeof publicationSnapshot>;
-  const batch = {
-    scope:wanted,
-    inventory:{
-      seal:receipt.seal,
-      read() {
-        staged = publicationSnapshot(repo,writer,command.id,versionId,items);
-        return staged.seal;
-      },
+export function orderedDestination(input:OrderedInput,{plan,current,guard}:OrderedOffers) {
+  const {turn:{ctx:{repo},job,journal},services,subject,jobs,command:{id:acquisitionId}} = input;
+  const {items} = subject;
+  const versionId = "version:"+acquisitionId;
+  return {
+    async inspect({choice,sources}:CompletedChoice) {
+      const parts = [];
+      for (const [index,part] of choice.parts.entries()) {
+        const files = await inspectRegisteredMembers(services,part,sources[index]!,()=>{
+          guard();
+          jobs.assertDownload(acquisitionId,part,downloadLocation(part.transfer));
+        });
+        parts.push({transferId:part.transfer.id,releaseId:part.release.id,files});
+      }
+      const files = parts.flatMap(part=>part.files);
+      const claim = fileClaims(items,files,file=>file.id,{multipart:true});
+      // Registered publishers use the item key as their durable receipt key.
+      // A policy cannot redirect one item's staged grant onto a sibling.
+      const coverage = claim.complete(subject.coverage(files,undefined).map(row=>{
+        const itemId = subject.publication(row.itemId,row.itemId,undefined);
+        if (itemId!==row.itemId) throw Error("Publisher changed the registered item identity");
+        return {itemId,fileIds:row.fileIds};
+      }));
+      const assignment = claim.sources(parts);
+      if (assignment.unused) return new RejectedRelease("coverage",assignment.unused.releaseId);
+      return assessChoice(input,choice,coverage) ?? {
+        transferId:parts[0]!.transferId,releaseId:parts[0]!.releaseId,items:coverage,
+        sources:parts.length>1 ? assignment.sources : undefined,
+      };
+    },
+    async claim(evidence:Omit<Parameters<typeof jobs.store.stage>[0],"versionId"|"acquisitionId">) {
+      return repo.transaction(()=>{
+        guard();
+        const parts = current();
+        if (parts.length>1) jobs.assertPartPrefix(acquisitionId,parts,parts.length-1,plan.ordered);
+        for (const part of parts) {
+          jobs.assertDownload(acquisitionId,part,downloadLocation(part.transfer));
+          repo.releaseHealth.assertEligible(part.release.id,part.transfer.nativeId);
+        }
+        jobs.store.stage({acquisitionId,versionId,...evidence});
+        if (plan.ordered) repo.acquisitionParts.linkVersion(plan.ordered.id,job.id,versionId);
+        const {seal} = publicationSnapshot(repo,job.id,acquisitionId,versionId,items);
+        const receipt = {v:4,versionId,baseline:plan.baseline,seal};
+        journal.staged(receipt);
+        return receipt;
+      });
     },
   };
-  const desired = new Set(wanted);
-  return wait.verify({
-    source:"publication:" + versionId, identity:receipt, batch, assertActive:active, failure,
-  }, subscribe => publishProjection<typeof staged,typeof done,()=>typeof done>({
-    batch, assertActive:active, failure,
-    // The operation acknowledges this deferred commit in its write transaction.
-    transaction:commit => () => repo.transaction(commit),
-    current() {
-      const current = jobs.scope(command,"reconcile",position);
-      checkBaseline(current,receipt.baseline);
-      jobs.store.assertStaged(command.id,versionId);
-      return requested(current);
-    },
-    evidence() {
-      const bindings = staged.bindings.filter(row => desired.has(row.itemId));
-      const coverage = staged.coverage.filter(row => desired.has(row.itemId));
-      return {bindings,value:{...staged,coverage,bindings}};
-    },
-    eligible({sources}) {
-      for (const {source} of sources) repo.releaseHealth.assertEligible(source.key,source.infoHash);
-    },
-    submit({coverage},ids) {
-      const missing = coverage.filter(row => ids.includes(row.itemId));
-      Object.freeze(missing);
-      return services.publish(versionId,missing);
-    },
-    receipts:{
-      scope:items,
-      submitted:() => services.submitted(versionId,items),
-      retract:ids => services.retract(versionId,ids),
-      cancel() {
-        jobs.store.cancelStaged(command.id,versionId);
-        return done;
-      },
-    },
-    subscribe:() => subscribe().pending,
-    verify:({coverage}) => services.verify(versionId,coverage),
-    promote(verified) {
-      const first = jobs.store.activate(versionId,verified);
-      if (first.length) repo.notifications.delivery.fulfilled("items:" + versionId,
-        { title:"Available in Podible",message:command.workId },
-        first.map(item => ({item,title:item})),"Podible");
-      return done;
-    },
-  }));
+}
+
+type PublicationInput = Pick<OrderedInput,"services"|"command"|"assertActive"> & {
+  family:Pick<OrderedInput["family"],"position">;
+  turn:{ctx:{repo:BooksRepo};job:{id:number};waits:{publicationWait:PublicationWait};commit(write:()=>void):void};
+};
+
+export function orderedPublisher({turn,command,services,assertActive:active,family:{position}}:PublicationInput) {
+  const {ctx:{repo},job:{id:writer},waits:{publicationWait:wait}} = turn;
+  const jobs = repo.itemJobs;
+  return {async publish(raw:unknown) {
+    const receipt = receiptSchema.parse(raw);
+    const version = "version:"+command.id;
+    if (receipt.versionId!==version) throw Error("Publication changed identity");
+    const read = () => jobs.scope(command,"reconcile",position);
+    const scope = read();
+    const items = Object.freeze(scope.items.map(item=>item.id));
+    const requested = (s:typeof scope)=>s.items.filter(item=>item.wanted).map(item=>item.id);
+    const done = "done" as const, failure = "Publication not verified";
+    await publishProjection<ReturnType<typeof publicationSnapshot>,typeof done,void>({
+        verification:attempt=>wait.verify({
+          source:"publication:"+version,identity:receipt,seal:receipt.seal,assertActive:active,failure,
+        },attempt),
+        batch:{scope:requested(scope)},assertActive:active,failure,
+        transaction:commit=>turn.commit(()=>repo.transaction(commit)),
+        current() {
+          const current = read();
+          checkBaseline(current,receipt.baseline);
+          jobs.store.assertStaged(command.id,version);
+          return requested(current);
+        },
+        evidence() {
+          const value = publicationSnapshot(repo,writer,command.id,version,items);
+          return {bindings:value.bindings,value,seal:value.seal};
+        },
+        seal:receipt.seal,
+        eligible({sources}) {
+          for (const {source} of sources) repo.releaseHealth.assertEligible(source.key,source.infoHash);
+        },
+        receipts:{
+          scope:items,submitted:()=>services.submitted(version,items),
+          retract:ids=>services.retract(version,ids),
+          cancel(){ jobs.store.cancelStaged(command.id,version); return done; },
+        },
+        submit:({coverage},ids)=>services.publish(version,publicationSubset(coverage,ids)),
+        verify:({coverage},ids)=>services.verify(version,publicationSubset(coverage,ids)),
+        promote(verified) {
+          const first = jobs.store.activate(version,verified);
+          if (first.length) repo.notifications.delivery.fulfilled("items:"+version,
+            {title:"Available in Podible",message:command.workId},first.map(item=>({item,title:item})),"Podible");
+          return done;
+        },
+    });
+    return done;
+  }};
 }
 
 type ReadRanking = (key: string, id: string) => { offer: ReleaseOffer; review: { matchingOffers?: ReleaseOffer[] } };
@@ -178,28 +213,24 @@ function publication<V extends { versionId: number }>(run: MovieRun | TvRun, des
     run.emit(event, "publishing", message);
     const completeAt = source && savedCompletionTime(repo.torrent(source.ref.clientId, source.ref.nativeId)?.observation_json);
     let withdrawn = false;
-    if (!ctx.publicationWait) throw Error("Publication requires a worker claim");
-    const result = await ctx.publicationWait.verify({
+    const wait = ctx.publicationWait;
+    if (!wait) throw Error("Publication requires a worker claim");
+    const cursor = {
       ...plexSubscription(ctx,section,{
         acquisitionId, versionId, configuration, items, ...(guard && { promotion: guard.fingerprint }),
       },services.timing),
-      batch, assertActive:active,
-      isStaged: () => staged() === versionId, failure: destination.failure,
-    }, async subscribe => {
-      const {scan} = subscribe();
-      active();
-      try {
-        await assertVideoStorage(ctx.repo, roots.contentRoot);
-        return await destination.apply({ targetId, versionId, batch, assertActive: active, guard, wanted,
-          scan, pendingIsExpected:true, onWithdrawn:() => { withdrawn = true; },
-          onReconcile: ms => recordViewLatency(ctx.repo, media, ms) });
-      } catch (error) {
-        if (!guard || !(error instanceof PromotionRejected)) throw error;
-        guard.retain(error.message);
-        return "retained" as const;
-      }
-    });
-    if (result === "retained") return "done" as const;
+      batch,assertActive:active,isStaged:()=>staged()===versionId,failure:destination.failure,
+    };
+    try {
+      await assertVideoStorage(ctx.repo,roots.contentRoot);
+      await destination.apply({targetId,versionId,batch,assertActive:active,guard,wanted,
+        verification:attempt=>wait.verify(cursor,attempt),pendingIsExpected:true,onWithdrawn:()=>{withdrawn=true;},
+        onReconcile:ms=>recordViewLatency(ctx.repo,media,ms)});
+    } catch (error) {
+      if (!guard || !(error instanceof PromotionRejected)) throw error;
+      guard.retain(error.message);
+      return "done" as const;
+    }
     if (dispatchId) runCopyDispatch(ctx.repo, dispatchId);
     if (!withdrawn) recordPublicationLatency(ctx.repo, { media, acquisitionId, queuedAt: acquisition.created_at, completeAt,
       publishingEvent: `${eventPrefix}acquisition:${acquisitionId}:${event}`,

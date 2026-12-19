@@ -166,8 +166,10 @@ test("withdrawal wakes only the last reader's transfer writer, not other observe
   repo.catalog.recordRequest(bookId, other.id);
   const writer = await f.automatic();
   const owner = () => f.op(0);
-  const observer = repo.createJob({ type: "item_lifecycle" });
-  const id = repo.getJobExecution(observer.id)!.run_id;
+  const observer = repo.itemJobs.request(other.id, "album", {
+    workId: "album:observer", items: [{ id: "album:observer:track", format: "audio", policyKey: "standard" }],
+  });
+  const id = repo.getJobExecution(observer.jobId!)!.run_id;
   const claim = repo.operations.claim("item_lifecycle",{id,concurrency:1,leaseMs:30_000})!;
   repo.operations.advance(claim,()=>({to:"waiting",stage:"observe-transfer",
     deadline:Date.now()+60_000,state:JSON.parse(owner().state_json!)}));

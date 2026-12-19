@@ -1,3 +1,5 @@
+import { queueTvAcquisition } from "../../src/tv/acquisition-input";
+import { queueMovieAcquisition } from "../../src/movies/service";
 import { expect, spyOn, test } from "bun:test";
 import { TorrentRecordsRepo } from "../../src/media/torrent-records";
 import { openDatabase } from "../../src/db";
@@ -51,10 +53,10 @@ test("title projection uses one bounded catalog read", () => {
     const user = f.repo.identity.upsertUser({ provider: "local", providerUserId: "titles", username: "Reader", isAdmin: true });
     const book = f.repo.catalog.createBook({ title: "A named book", author: "Author" });
     const movie = f.repo.movies.request(user.id, { ...fixtureMovie, title: "A named movie" }, f.settings.movies.qualityPolicy);
-    const a = f.repo.movies.startAcquisition(movie.targetId, "initial", () => f.repo.createJob({ type: "metadata_hydration" }).id).acquisition;
+    const a = queueMovieAcquisition(f.repo, movie.targetId, "initial").acquisition;
     const movieTorrent = f.repo.movies.bindDownload(a.id, { clientId, nativeId: "a".repeat(40) }, { rootId: "movies", relativePath: "movie" }, "fixture");
     const tv = f.repo.tv.requestSeasons(user.id, { ...fixtureTvEntry(), title: "A named series" }, f.settings.movies.qualityPolicy, [1]);
-    const b = f.repo.tv.startAcquisition(tv.targetId, "initial", () => f.repo.createJob({ type: "metadata_hydration" }).id, tv.requestId).acquisition;
+    const b = queueTvAcquisition(f.repo, tv.requestId, "initial").acquisition;
     const tvTorrent = f.repo.tv.bindDownload(b.id, { clientId, nativeId: "b".repeat(40) }, { rootId: "tv", relativePath: "tv" }, "fixture");
     const queries = spyOn(f.db, "query");
     try {

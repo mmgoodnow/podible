@@ -1,12 +1,13 @@
+import { movieFamily } from "@podible/movies/family";
+import { acquisitionSubject } from "@podible/engine/acquisition";
 import { readMovieIntake } from "./acquisition-state";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { openVideoAttempt, startReview } from "../worker/video-attempt";
 import type { JobRow } from "../app-types";
 import { type WorkerContext } from "../worker/context";
-import { assessVideoUpgrade, evaluateVideoQuality, videoQualityPolicySchema } from "@podible/video/quality";
+import { videoQualityPolicySchema } from "@podible/video/quality";
 import type { MovieServices } from "./operations";
-import { assessConfirmedNukeReplacement } from "@podible/video/quality";
 import { movieViewEntries } from "./publication";
 import { pendingProjection } from "../worker/media-completion";
 
@@ -103,13 +104,11 @@ export async function prepareMovie(
       throw new Error("Movie selection changed during review");
   };
   const current = initial.current;
+  const subject = acquisitionSubject(movieFamily,movie.id,target.id,current ? "upgrade" : "initial",active);
+  if (initial.currentVersionId !== null) subject.scope.items[0]!.active = String(initial.currentVersionId);
   const replacingNukedCurrent = () => Boolean(current &&
     ctx.repo.releaseHealth.currentMovieNuke(target.id)?.versionId ===
       (initial.currentVersionId ?? target.active_version_id));
-  const improvesOrRepairs = (facts: Parameters<typeof evaluateVideoQuality>[1]) => !current ||
-    (replacingNukedCurrent()
-      ? assessConfirmedNukeReplacement(policy, current, facts).allowed
-      : assessVideoUpgrade(policy, current, facts).upgrade);
   const history = await startReview(ctx,job,"movie",acquisition.id,roots,active,initial,manualOffer?.key);
   const emit = (
     key: string,
@@ -127,8 +126,9 @@ export async function prepareMovie(
     ctx.onAcquisitionChange?.();
   };
   return {
+    subject,
     ctx, job, services, repo, acquisition, target, movie, settings, roots, configuration,
-    active, assertChoice, manual, pinned, initial, policy, current, replacingNukedCurrent, improvesOrRepairs, emit,
+    active, assertChoice, manual, pinned, initial, policy, current, replacingNukedCurrent, emit,
     history,
   };
 }

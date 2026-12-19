@@ -2,6 +2,28 @@ import { resumeAction, type Writer } from "./demand";
 
 type RegistrationIdentity = {clientId:string; nativeId:string};
 
+// A row can precede the first add. A selection can precede even the
+// descriptor. Neither is a client receipt or permission to replace a writer.
+export function registrationCustody(facts:{
+  recorded:boolean; held:boolean; pin:"selection"|"dispatch"|undefined;
+  reservation?:{prior:boolean; shared:boolean; consumers:number; sameOwner:boolean};
+}) {
+  const {recorded,held,pin,reservation} = facts;
+  if (reservation && !recorded) throw Error("Missing reserved transfer");
+  const shared = reservation?.shared ?? recorded;
+  const handoff = reservation && !reservation.sameOwner;
+  const unbound = reservation?.prior && !reservation.consumers && !handoff;
+  return {
+    shared, mustExist:shared || !!handoff,
+    inspect:!!(held || pin || reservation?.prior || shared || handoff),
+    protectBeforeRead:!!unbound && !held,
+    pinOnDispatch:!unbound,
+    pinOnAdoption:!!reservation && !shared && !unbound,
+    requireHold:held || pin === "dispatch" || !!unbound,
+    createDirectory:!recorded && pin !== "dispatch",
+  };
+}
+
 function sameRegistration(expected:RegistrationIdentity, observed:RegistrationIdentity) {
   return !!expected.clientId && !!expected.nativeId && observed.clientId === expected.clientId &&
     observed.nativeId === expected.nativeId;

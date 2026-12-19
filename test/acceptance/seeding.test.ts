@@ -1,3 +1,4 @@
+import { queueMovieAcquisition } from "../../src/movies/service";
 import { test, expect } from "bun:test";
 import { promises as fs } from "node:fs";
 import path from "node:path";
@@ -101,7 +102,7 @@ test("a changed torrent behind a discovery link never replaces the selected offe
 test("ambiguous renamed files are skipped with a reason instead of reading both", async () => {
   const f = await fixture(undefined, undefined, "", true);
   try {
-    const a = f.repo.movies.startAcquisition(f.command.scope.targetId, "upgrade", () => f.repo.createJob({ type: "movie_acquire" }).id).acquisition;
+    const a = queueMovieAcquisition(f.repo, f.command.scope.targetId, "upgrade").acquisition;
     const id = randomUUID(), relativePath = `files/${id.slice(0,2)}/${id}.mkv`;
     const filename = path.join(f.root, "objects", relativePath);
     await fs.mkdir(path.dirname(filename), {recursive:true});

@@ -1,3 +1,4 @@
+import { bookFamily, segment } from "@podible/books/family";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, promises as fs, type BigIntStats } from "node:fs";
 import path from "node:path";
@@ -248,19 +249,8 @@ export async function adoptBookContent(libraryRoot: string, sourcePath: string, 
   }
 }
 
-function segment(value: string, fallback: string, limit = 100): string {
-  const safe = value.normalize("NFC").replace(/[\\/:*?"<>|\x00-\x1f\x7f]/g, " ").replace(/\s+/g, " ").trim().replace(/[. ]+$/, "");
-  let shortened = "";
-  for (const character of safe) {
-    if (Buffer.byteLength(shortened + character) > limit) break;
-    shortened += character;
-  }
-  shortened = shortened.trim().replace(/[. ]+$/, "") || fallback;
-  return shortened.toLowerCase().startsWith(".podible") ? `_${shortened}` : shortened;
-}
-
 export function bookViewDirectory(book: { id: number; title: string; author: string }): string {
-  return path.posix.join(segment(book.author, "Unknown"), segment(book.title, `book-${book.id}`));
+  return bookFamily.publication("book:"+book.id, String(book.id), book);
 }
 
 function canonicalFile(file: ViewFile, contentRoot: string): boolean {

@@ -2,6 +2,11 @@ import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
+import { admitBookFormats } from "../../src/library/service";
+import { queueMovieAcquisition } from "../../src/movies/service";
+import { queueTvAcquisition } from "../../src/tv/acquisition-input";
+import { fixtureMovie } from "../fixtures/movie-services";
+import { fixtureTvEntry } from "../fixtures/tv-catalog";
 import { handlers } from "../../src/worker/dispatcher";
 import { isMachineJob, JOB_TYPES, jobPolicy } from "../../src/job-types";
 import { machineHandlers } from "../../src/worker/operation-dispatcher";
@@ -18,7 +23,22 @@ test("every execution job type is accepted and visible through the admin jobs AP
   const ctx = { repo, session, startTime: Date.now(), request: new Request("http://localhost/rpc") };
   for (const type of JOB_TYPES) {
     expect(jobTypeSchema.parse(type)).toBe(type);
-    repo.createJob({ type });
+    if (type === "item_lifecycle") {
+      repo.itemJobs.request(admin.id, "album", {
+        workId: "album:1", items: [{ id: "track:1", format: "audio", policyKey: "standard" }],
+      });
+    } else if (type === "movie_acquire") {
+      const movie = repo.movies.request(admin.id, fixtureMovie, repo.getSettings().movies.qualityPolicy);
+      queueMovieAcquisition(repo, movie.targetId, "initial");
+    } else if (type === "tv_acquire") {
+      const tv = repo.tv.request(admin.id, fixtureTvEntry(), {}, ["tvdb:7001"]);
+      queueTvAcquisition(repo, tv.requestId, "initial", tv.episodeIds);
+    } else if (type === "acquire") {
+      const book = repo.catalog.createBook({ title: "Fixture", author: "Writer", addedByUserId: admin.id });
+      admitBookFormats(repo, book.id, ["audio"]);
+    } else {
+      repo.createJob({ type });
+    }
   }
   const all = await executeMethod(jobsRouter.routes.list, ctx, { limit: 100 });
   expect(all.jobs.map((job) => job.type).sort()).toEqual([...JOB_TYPES].sort());

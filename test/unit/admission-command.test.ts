@@ -30,3 +30,25 @@ test("a failed receipt rolls back reservations, scheduler records and request me
   for (const table of ["lifecycle_requests","lifecycle_acquisitions","lifecycle_events","jobs","job_executions","operations"])
     expect(db.query("SELECT count(*) FROM "+table).values()).toEqual([[0]]);
 });
+
+test("raw item and selected reuse jobs cannot replace admission, even with a plausible job key", () => {
+  using db = openDatabase(":memory:");
+  const repo = new BooksRepo(db);
+  const id = crypto.randomUUID();
+  const workId = "album:1";
+  for (const action of ["initial","upgrade","reuse"]) {
+    const payload = { v: 1, id, action, workId };
+    const idempotencyKey = "item-job:" + id;
+    repo.transaction(() => {
+      expect(() => repo.createJob({type:"item_lifecycle",payload,idempotencyKey})).toThrow("require admission");
+      expect(() => repo.createJob({type:"torrent_reuse",payload,idempotencyKey})).toThrow("require admission");
+    });
+  }
+  expect(() => repo.createJob({type:"item_lifecycle"})).toThrow("require admission");
+  expect(db.query("SELECT * FROM jobs").all()).toEqual([]);
+  expect(db.query("SELECT * FROM job_executions").all()).toEqual([]);
+
+  const request = repo.itemJobs.request(1,"album",{workId,items:[{id:"track",format:"audio",policyKey:"standard"}]});
+  const review = repo.itemJobs.change(request.requestId,1,"withdraw");
+  expect(JSON.parse(repo.getJob(review.jobId!)!.payload_json!)).toMatchObject({action:"retire",workId});
+});

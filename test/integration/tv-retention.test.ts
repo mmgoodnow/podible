@@ -1,4 +1,5 @@
-import { setJob, seedJob } from "../fixtures/jobs";
+import { queueTvAcquisition } from "../../src/tv/acquisition-input";
+import { setJob, admittedJob } from "../fixtures/jobs";
 import { AttemptStore } from "@podible/lifecycle/store";
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
@@ -111,8 +112,8 @@ test("TV cleanup ignores completed history but guards a returning job", async ()
   const jobId = f.db.transaction(() => {
     let last = 0;
     for (let i = 0; i < 105; i++) {
-      const { acquisition } = f.repo.tv.startAcquisition(f.scope.targetId, "initial", () =>
-        last = seedJob(f.repo, { type: "metadata_hydration", status: "succeeded" }).id, f.request.requestId);
+      const { acquisition } = admittedJob(f.repo, queueTvAcquisition(f.repo, f.request.requestId, "initial"), { status: "succeeded" });
+      last = acquisition.job_id!;
       f.repo.tv.finishAcquisition(acquisition.id);
     }
     return last;
@@ -196,8 +197,7 @@ test("TV cleanup protects the view while a library rebuild is queued", async () 
 
 test("TV cleanup distinguishes terminal failure from a real retry", async () => {
   await using f = await fixture();
-  const { acquisition } = f.repo.tv.startAcquisition(f.scope.targetId, "recovery", () =>
-    seedJob(f.repo, { type: "metadata_hydration", status: "failed" }).id, f.request.requestId);
+  const { acquisition } = admittedJob(f.repo, queueTvAcquisition(f.repo, f.request.requestId, "recovery"), { status: "failed" });
   expect(acquisition.finished_at).toBeNull();
   const queued = await f.queue();
   f.repo.retryJob(acquisition.job_id!);
@@ -274,7 +274,7 @@ test("season cleanup preserves another season in the same request, version and s
   check(true);
   expect(repo.tv.missingEpisodes(request.requestId)).toEqual([]);
   expect(repo.tv.feedInventory(false).get(scope.targetId)!.demand[0]!.episodeIds).toEqual(survivor.episodeIds);
-  expect(() => repo.tv.startAcquisition(scope.targetId, "initial", () => 1, request.requestId, [request.episodeIds[0]!])).toThrow("outside");
+  expect(() => queueTvAcquisition(repo, request.requestId, "initial", [request.episodeIds[0]!])).toThrow("outside");
   const next = { ...catalog.episodes[3]!, key: "tvdb:7005", numbering: [{ scheme: "tvdb:aired", season: 2, episode: 2, absolute: null }],
     refs: [{ provider: "tvdb" as const, id: "7005", source: "fixture" }] };
   repo.tv.request(f.user.id, { ...catalog, episodes: [...catalog.episodes, next] }, defaultVideoQualityPolicy, [next.key]);

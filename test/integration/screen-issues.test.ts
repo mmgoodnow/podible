@@ -1,3 +1,4 @@
+import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
@@ -34,8 +35,7 @@ async function runUntil(runtime: Awaited<ReturnType<typeof startRuntime>>, condi
 
 function episodeFixture(s: Awaited<ReturnType<typeof setup>>, request: TvRequestResult) {
   const { targetId, requestId, episodeIds } = request;
-  const { acquisition } = s.repo.tv.startAcquisition(targetId, "initial",
-    () => s.repo.createJob({ type: "tv_acquire" }).id, requestId, episodeIds);
+  const { acquisition } = queueTvAcquisition(s.repo, requestId, "initial", episodeIds);
   const claim = s.repo.operations.claim("tv_acquire", { leaseMs: 30_000, concurrency: 1 })!;
   const files = episodeIds.map(episode => ({
     id: "file-" + episode, relativePath: "private/" + episode + ".mkv", sizeBytes: 5, probe: {}, episodeIds: [episode],

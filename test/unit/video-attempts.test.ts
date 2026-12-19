@@ -63,15 +63,30 @@ for (const kind of ["movie", "tv"] as const) {
   });
 }
 
+test("raw video jobs cannot bypass admission", () => {
+  using db = new Database(":memory:");
+  const { repo } = setup(db);
+  for (const type of ["movie_acquire", "tv_acquire"] as const)
+    expect(() => repo.createJob({ type, payload: { acquisitionId: 1 } })).toThrow("require admission");
+  expect(db.query("SELECT * FROM jobs").all()).toEqual([]);
+  expect(db.query("SELECT * FROM job_executions").all()).toEqual([]);
+});
+
 test("movie enqueue sees its attempt and rolls back the key, attempt and events together", () => {
   using db = new Database(":memory:");
   const { repo, user } = setup(db);
   const { targetId } = repo.movies.request(user.id, fixtureMovie, policy);
-  expect(() => repo.movies.startAcquisition(targetId, "recovery", id => {
-    expect(repo.movies.acquisition(id)).toMatchObject({ target_id: targetId, reason: "recovery", job_id: null });
-    expect(db.query("SELECT * FROM lifecycle_acquisition_items").values()).toEqual([[`movie:${id}`, `movie:${targetId}`, 1]]);
-    throw new Error("abort enqueue");
-  })).toThrow("abort enqueue");
+  db.run(`CREATE TEMP TRIGGER verify_reservation BEFORE INSERT ON jobs WHEN NEW.type='movie_acquire'
+    BEGIN
+      SELECT CASE WHEN (SELECT COUNT(*) FROM lifecycle_acquisition_items)=1 AND EXISTS (
+        SELECT 1 FROM movie_attempt_keys k JOIN lifecycle_acquisitions a ON a.id='movie:'||k.id
+        JOIN lifecycle_acquisition_items i ON i.acquisition_id=a.id
+        WHERE k.id=NEW.payload_json ->> '$.acquisitionId' AND k.target_id=${targetId}
+          AND a.reason='recovery' AND i.item_id='movie:'||k.target_id AND i.reserved=1
+          AND NOT EXISTS (SELECT 1 FROM jobs WHERE acquisition_id=a.id)
+      ) THEN RAISE(ABORT,'abort enqueue') ELSE RAISE(ABORT,'invalid reservation') END;
+    END`);
+  expect(() => queueMovieAcquisition(repo, targetId, "recovery")).toThrow("abort enqueue");
   expect(db.query("SELECT * FROM movie_attempt_keys").all()).toEqual([]);
   expect(db.query("SELECT * FROM lifecycle_acquisitions").all()).toEqual([]);
   expect(db.query("SELECT * FROM lifecycle_acquisition_items").all()).toEqual([]);

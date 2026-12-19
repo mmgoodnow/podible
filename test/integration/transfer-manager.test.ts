@@ -1,3 +1,4 @@
+import { queueMovieAcquisition } from "../../src/movies/service";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { advance, type RejectedRelease } from "@podible/engine/acquisition";
@@ -28,8 +29,7 @@ async function fixture() {
   repo.ensureSettings();
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "1", username: "fixture", isAdmin: true });
   const request = repo.movies.request(user.id, fixtureMovie, repo.getSettings().movies.qualityPolicy);
-  const { acquisition } = repo.movies.startAcquisition(request.targetId, "initial",
-    () => repo.createJob({ type: "movie_acquire" }).id);
+  const { acquisition } = queueMovieAcquisition(repo, request.targetId, "initial");
   const { services, stats, addOffer } = createFixtureMovieServices(root);
   const offer = addOffer("test", 1920);
   const metainfo = await services.fetchMetainfo(offer);

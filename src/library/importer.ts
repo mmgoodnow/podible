@@ -1,6 +1,7 @@
-import { bookImport, supportsAudio, supportsEbook } from "@podible/books/files";
+import { bookFamily } from "@podible/books/family";
+import { supportsAudio, supportsEbook } from "@podible/books/files";
 import { fileClaims } from "@podible/engine/rules";
-import { activateVerified, publicationFiles, recoverCommitted } from "@podible/engine/activation";
+import { activateVerified, publicationFiles } from "@podible/engine/activation";
 import { physicalFileProof } from "../media/file-inventory";
 import { constants, promises as fs } from "node:fs";
 import path from "node:path";
@@ -52,6 +53,7 @@ type ImportReleaseOptions = {
   selectedPaths?: string[];
   selection?: "inventory" | "parts";
   manifestationId?: number | null;
+  allocateEdition?: () => number;
   sequenceInManifestation?: number | null;
   importNote?: string | null;
   importKey?: string;
@@ -118,17 +120,21 @@ export async function prepareBookImport(repo:ImportRepo,release:ReleaseRow,baseP
   if ((await fs.lstat(basePath)).isSymbolicLink()) throw new Error("Import source must not be a symlink");
   const discovered = await collectFiles(basePath, await prepareBookStorage(libraryRoot));
   const selectionRoot = baseStat.isFile() ? path.dirname(basePath) : basePath;
-  const item = { media: release.media_type, id: book.id };
+  const scope = bookFamily.catalog(book.id,[release.media_type]);
+  const item = scope.items[0]!.id;
   const key = (file: FileInfo) => path.resolve(file.sourcePath);
-  const claim = fileClaims([item], discovered, key, { multipart: item.media === "audio" });
+  const claim = fileClaims([item], discovered, key, { multipart: release.media_type === "audio" });
   const paths = new Set(options.selectedPaths?.map(name => path.resolve(selectionRoot, name)));
   const candidates = paths.size ? [...paths].map(name => {
     const file = claim.candidate(name);
     if (!file) throw new Error(`Selected path not found in source set: ${name}`);
     return file;
   }) : discovered;
-  const selected = bookImport(item.media, candidates, !!options.selectedPaths?.length && options.selection !== "inventory");
-  const [claimed] = claim.complete([{ itemId: item, fileIds: selected.files.map(key) }]);
+  const assignments = bookFamily.coverage(scope,candidates.map(file=>({
+    id:key(file),path:file.sourcePath,sizeBytes:file.size,
+  })),{explicit:!!options.selectedPaths?.length && options.selection!=="inventory"});
+  const [claimed] = claim.complete(assignments);
+  const selected = assignments[0]!;
 
   let cursor = 0;
   let durationMsTotal = 0;
@@ -229,52 +235,40 @@ export async function importReleaseFromPath(
   };
   const itemId = `${release.media_type}:${book.id}`;
   const existing = committed();
-  if (existing) {
-    const files = await recoverCommitted({
-      assertActive,
-      transaction: commit => repo.transaction(commit),
-      read() {
-        const asset = committed();
-        if (!asset || asset.id !== existing.id) return [];
-        return [{ itemId, identity: JSON.stringify(asset), files: repo.assets.getAssetFiles(asset.id) }];
-      },
-      verify: async files => files.reduce((sum, file) => sum + file.size, 0) === existing.total_size &&
-        await physicalFileProof(files) !== null,
-      changed: "Import changed during recovery",
-      unavailable: "Committed import files are unavailable",
-      acknowledge: finish,
-      reconcile: dispatchId => afterCommit(existing.id, dispatchId),
-    });
-    if (!files) throw new Error("Import changed during recovery");
-    return { assetId: existing.id, linkedFiles: files.map(file => file.path) };
-  }
-  if (!basePath) throw new Error("Missing committed import");
-
-  const prepared = typeof basePath === "string" ? await prepareBookImport(repo,release,basePath,libraryRoot,options) : basePath;
-  if (prepared.release !== release || prepared.libraryRoot !== libraryRoot || prepared.options !== options)
+  if (!existing && !basePath) throw new Error("Missing committed import");
+  const prepared = existing ? null : typeof basePath === "string"
+    ? await prepareBookImport(repo,release,basePath,libraryRoot,options) : basePath;
+  if (prepared && (prepared.release !== release || prepared.libraryRoot !== libraryRoot || prepared.options !== options))
     throw new Error("Book import changed after inspection");
-  const {selected,assetFiles,files,linkedFiles,totalSize,durationMsTotal,existingCover,coverRoot,wordCount} = prepared;
-  // Publish the container, files, and derived book metadata together. The
-  // import identity reconciles a crash after commit but before step checkpoint.
-  const { asset, dispatchId } = await activateVerified({
-    batch: { scope:[itemId] },
-    assertActive,
-    // Only a new import needs live demand. Recovery above owns committed files.
-    eligible: options.assertWanted,
-    transaction: commit => repo.transaction(commit),
-    bindings() {
-      const source = repo.bookReleases.get(release.id);
-      return publicationFiles([{ itemId, files, identity: JSON.stringify([
-        source?.book_id, source?.media_type, source?.info_hash,
-        options.manifestationId, options.sequenceInManifestation,
-      ]) }]).bindings;
-    },
-    verify: async () => await physicalFileProof(files) !== null,
-    unverified() { throw new Error("Book files changed before import"); },
+  const read = () => {
+    if (existing) {
+      const asset = committed();
+      if (asset?.id !== existing.id) throw new Error("Import changed during recovery");
+      return publicationFiles([{itemId,identity:JSON.stringify(asset),files:repo.assets.getAssetFiles(asset.id)}]);
+    }
+    const source = repo.bookReleases.get(release.id);
+    return publicationFiles([{itemId,files:prepared!.files,identity:JSON.stringify([
+      source?.book_id,source?.media_type,source?.info_hash,options.manifestationId,options.sequenceInManifestation,
+    ])}]);
+  };
+  const selection = read();
+  const {asset} = await activateVerified({
+    batch:{scope:[itemId]},
+    assertActive, initial:selection.bindings, bindings:()=>read().bindings,
+    eligible:existing ? undefined : options.assertWanted,
+    changed:existing ? ()=>{ throw new Error("Import changed during recovery"); } : undefined,
+    transaction:commit=>repo.transaction(commit),
+    verify:async()=>selection.files.length>0 &&
+      (!existing || selection.files.reduce((sum,file)=>sum+file.size,0)===existing.total_size) &&
+      await physicalFileProof(selection.files)!==null,
+    unverified(){ throw new Error(existing ? "Committed import files are unavailable" : "Book files changed before import"); },
+    handoff:({asset,dispatchId})=>afterCommit(asset.id,dispatchId),
     promote() {
+      if (existing) return {asset:existing,dispatchId:finish()};
+      const {selected,assetFiles,totalSize,durationMsTotal,existingCover,coverRoot,wordCount} = prepared!;
       if (committed()) throw new Error("Another import committed during verification; retry to verify its files");
       const manifestationId =
-        options.manifestationId ??
+        options.manifestationId ?? options.allocateEdition?.() ??
         repo.assets.addManifestation({
           bookId: book.id,
           kind: release.media_type === "ebook" ? "ebook" : "audio",
@@ -303,12 +297,7 @@ export async function importReleaseFromPath(
     },
   });
 
-  await afterCommit(asset.id, dispatchId);
-
-  return {
-    assetId: asset.id,
-    linkedFiles
-  };
+  return {assetId:asset.id,linkedFiles:prepared?.linkedFiles ?? selection.files.map(file=>file.path)};
 }
 
 export async function ensurePathReadable(value: string): Promise<void> {

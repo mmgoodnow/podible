@@ -1,3 +1,4 @@
+import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -41,8 +42,7 @@ async function fixture() {
   async function makeVersion(coverage: number[][], options: { pack?: true; fault?: SourceFault } = {}) {
     const sourceRoot = path.join(root, randomUUID());
     await fs.mkdir(sourceRoot);
-    const acquisition = repo.tv.startAcquisition(targetId, options.pack ? "upgrade" : "initial", id =>
-      repo.createJob({ type: "tv_acquire", payload: { acquisitionId: id } }).id, requestId).acquisition;
+    const acquisition = queueTvAcquisition(repo, requestId, options.pack ? "upgrade" : "initial").acquisition;
     if (options.pack) repo.tv.decision(acquisition.id, { seasonPromotion: { season: 1, revision: revision(), fingerprint, episodeIds: coverage.flat() } });
     const ref = { clientId: options.fault === "foreign-client" ? `transmission:${randomUUID()}` : clientId,
       nativeId: createHash("sha1").update(sourceRoot).digest("hex") };

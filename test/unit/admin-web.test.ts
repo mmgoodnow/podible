@@ -1,3 +1,4 @@
+import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { manualSnatch } from "../fixtures/snatch";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
@@ -5,8 +6,8 @@ import { bookTorrentMetainfo, silentMp3 } from "../mocks/book-torrent";
 import { getOrFetchCachedTorrentBytes } from "../../src/media/torrent-cache";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import type { AdminWebOps } from "../../src/rpc/admin-web-router";
-import { setJob, seedJob } from "../fixtures/jobs";
-import { movieRequestView } from "../../src/movies/service";
+import { setJob } from "../fixtures/jobs";
+import { movieRequestView, queueMovieAcquisition } from "../../src/movies/service";
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
@@ -92,8 +93,15 @@ async function activeAudio(f: Fixture, bookId: number) {
 function movieAcquisition(f: Fixture, n: number, status: JobLifecycle["status"] = "running") {
   const requested = f.repo.movies.request(f.user.id, { tmdbId: n, title: `Movie ${n}`, originalTitle: `Movie ${n}`, year: 2024,
     overview: "", originalLanguage: "en", imdbId: null, posterUrl: null }, defaultVideoQualityPolicy);
-  const acquisition = f.repo.movies.startAcquisition(requested.targetId, "initial", () => f.job({ type: "movie_acquire" }, { status }).id).acquisition;
+  const { acquisition } = queueMovieAcquisition(f.repo, requested.targetId, "initial");
+  f.setLifecycle(acquisition.job_id!, { status });
   return { ...requested, acquisition };
+}
+
+function downloadingMovie(f: Fixture, n: number) {
+  const movie = movieAcquisition(f, n);
+  f.repo.movies.event(movie.targetId, movie.acquisition.id, "downloading:" + n, "downloading", "Downloading");
+  return movie;
 }
 
 const privateClientId = "transmission:11111111-1111-4111-8111-111111111111";
@@ -314,7 +322,7 @@ describe("operational facts from the execution authority", () => {
     const download = await activeAudio(f, book.id);
     const failed = f.job({ type: "import", bookId: book.id }, { status: "failed", error: `bad import ${secretUrl}`, attempt_count: 2 });
     const retry = f.job({ type: "metadata_hydration" }, { status: "queued", next_run_at: wake, error: `HTTP 503 ${secretUrl}`, attempt_count: 1 });
-    const movie = movieAcquisition(f, 101);
+    const movie = downloadingMovie(f, 101);
     const torrentId = f.repo.movies.bindDownload(movie.acquisition.id, { clientId: "private-client", nativeId: "a".repeat(40) }, { rootId: "movies", relativePath: "owned" }, "offer");
     f.repo.movies.observeDownload(torrentId, { ref: { clientId: "private-client", nativeId: "a".repeat(40) }, location: { rootId: "movies", relativePath: "owned" },
       state: "downloading", complete: false, bytesDone: 40, sizeBytes: 100, downloadBytesPerSecond: 5, message: secretUrl, observedAt: new Date(NOW).toISOString() });
@@ -414,7 +422,7 @@ describe("operational facts from the execution authority", () => {
 
   test("only live owned tracker errors are actionable and recovery follows execution rather than inventing manual retry", async () => {
     await using f = await fixture();
-    const movie = movieAcquisition(f, 401);
+    const movie = downloadingMovie(f, 401);
     const source = await managedSource(f, movie.acquisition.id, "movie", "d".repeat(40), "owned");
     const rows = [liveTorrent(source.hash, source.directory, { error: 1, errorString: `Tracker rejected: Your client version is not whitelisted. ${secretUrl}` })];
     const inventory = liveInventory(f, rows);
@@ -434,7 +442,7 @@ describe("operational facts from the execution authority", () => {
 
   test("Activity follows the same selected transfer as the movie page, never an earlier attempt", async () => {
     await using f = await fixture();
-    const movie = movieAcquisition(f, 405);
+    const movie = downloadingMovie(f, 405);
     const selected = await managedSource(f, movie.acquisition.id, "movie", "1".repeat(40), "selected");
     const old = await managedSource(f, movie.acquisition.id, "movie", "2".repeat(40), "old");
     f.repo.movies.observeDownload(selected.id, {
@@ -442,7 +450,6 @@ describe("operational facts from the execution authority", () => {
       state: "downloading", complete: false, bytesDone: 40, sizeBytes: 100,
       downloadBytesPerSecond: 5, message: null, observedAt: new Date(NOW).toISOString(),
     });
-    f.repo.movies.event(movie.targetId, movie.acquisition.id, "downloading", "downloading", "Downloading");
     f.repo.movies.decision(movie.acquisition.id, { transfer: { downloadId: selected.id } });
     const inventory = liveInventory(f, [
       liveTorrent(old.hash, old.directory, { error: 1, errorString: "tracker error" }),
@@ -461,7 +468,7 @@ describe("operational facts from the execution authority", () => {
 
   test("retained stopped sources cannot create an active download or manual-retry incident while a fallback is downloading", async () => {
     await using f = await fixture();
-    const movie = movieAcquisition(f, 402);
+    const movie = downloadingMovie(f, 402);
     // The healthy fallback deliberately has the lower row ID and appears last in RPC order.
     const fallback = await managedSource(f, movie.acquisition.id, "movie", "9".repeat(40), "fallback");
     const retained = await managedSource(f, movie.acquisition.id, "movie", "1".repeat(40), "retained");
@@ -489,7 +496,7 @@ describe("operational facts from the execution authority", () => {
 
   test("missing private identity and unavailable RPC leave historical activity and errors unverified, not actionable", async () => {
     await using f = await fixture();
-    const movie = movieAcquisition(f, 403);
+    const movie = downloadingMovie(f, 403);
     await managedSource(f, movie.acquisition.id, "movie", "c".repeat(40), "unavailable");
     let calls = 0;
     const unavailable: AdminTransmissionReader = { clientId: privateClientId, rpc: { call: async () => {
@@ -512,7 +519,7 @@ describe("operational facts from the execution authority", () => {
   test("foreign clients, hashes, labels, roots, layouts and ambiguous or symlinked bindings fail closed", async () => {
     for (const failure of ["client", "hash", "label", "root", "traversal", "directory", "duplicate", "symlink"] as const) {
       await using f = await fixture();
-      const movie = movieAcquisition(f, 404);
+      const movie = downloadingMovie(f, 404);
       const source = await managedSource(f, movie.acquisition.id, "movie", "d".repeat(40), "guarded",
         failure === "client" ? "transmission:22222222-2222-4222-8222-222222222222" : privateClientId);
       const rows = [liveTorrent(source.hash, source.directory, { error: 1, errorString: `Do not expose ${secretUrl}` })];
@@ -541,7 +548,7 @@ describe("operational facts from the execution authority", () => {
 
   test("live inventory stops at its global binding budget without choosing a newest source or issuing unbounded reads", async () => {
     await using f = await fixture();
-    const movie = movieAcquisition(f, 405);
+    const movie = downloadingMovie(f, 405);
     for (let n = 0; n < 101; n++) f.repo.movies.bindDownload(movie.acquisition.id,
       { clientId: privateClientId, nativeId: n.toString(16).padStart(40, "0") }, { rootId: "movies", relativePath: `source-${n}` }, `offer-${n}`);
     const inventory = liveInventory(f, []);
@@ -561,7 +568,8 @@ describe("operational facts from the execution authority", () => {
       const request = f.repo.tv.request(f.user.id, { key: `tvdb:${n}`, tvdbId: n, tmdbId: null, title: `Series ${n}`, aliases: [], year: 2020, anime: false,
         episodes: [{ key: `tvdb:${n}01`, title: "Episode", airDate: date, runtimeMinutes: 30,
           numbering: [{ scheme: "tvdb:aired", season: 1, episode: 1, absolute: null }] }], relations: [] }, {}, [`tvdb:${n}01`]);
-      const acquisition = f.repo.tv.startAcquisition(request.targetId, "initial", () => f.job({ type: "tv_acquire" }, { status: n === 301 ? "running" : "succeeded" }).id, request.requestId).acquisition;
+      const { acquisition } = queueTvAcquisition(f.repo, request.requestId, "initial");
+      f.setLifecycle(acquisition.job_id!, { status: n === 301 ? "running" : "succeeded" });
       if (n === 301) currentEntryId = request.entryId;
       if (n === 302) f.repo.tv.finishAcquisition(acquisition.id);
       else {
@@ -583,9 +591,11 @@ describe("operational facts from the execution authority", () => {
       numbering: [{ scheme: "tvdb:aired", season, episode: 1, absolute: null }] }));
     const request = f.repo.tv.request(f.user.id, input, {}, input.episodes.map(ep => ep.key));
     const members = f.repo.tv.requestedEpisodes(request.requestId);
-    const batches = members.map(ep => f.repo.tv.startAcquisition(request.targetId, "initial", () =>
-      f.job({ type: "tv_acquire" }, { status: "queued", next_run_at: new Date(NOW + 30000).toISOString() }).id,
-      request.requestId, [ep.id]).acquisition);
+    const batches = members.map(ep => {
+      const { acquisition } = queueTvAcquisition(f.repo, request.requestId, "initial", [ep.id]);
+      f.setLifecycle(acquisition.job_id!, { status: "queued", next_run_at: new Date(NOW + 30000).toISOString() });
+      return acquisition;
+    });
     f.repo.tv.event(request.targetId, batches[0]!.id, "parallel:downloading", "downloading", "Downloading selected release");
     f.repo.tv.event(request.targetId, batches[1]!.id, "parallel:publishing", "publishing", "Publishing completed files");
     f.repo.tv.event(request.targetId, batches[2]!.id, "parallel:blocked", "blocked", "No suitable match");
@@ -616,7 +626,8 @@ describe("operational facts from the execution authority", () => {
         numbering: [{ scheme: "tvdb:aired", season: 1, episode, absolute: null }] }));
       const request = f.repo.tv.request(owner ? f.user.id : foreign.id, { key: `tvdb:${number}`, tvdbId: number, tmdbId: null,
         title: `Activity TV ${number}`, aliases: [], year: 2020, anime: false, episodes, relations: [] }, {}, episodes.map(episode => episode.key));
-      const acquisition = f.repo.tv.startAcquisition(request.targetId, "initial", () => f.job({ type: "tv_acquire" }, { status: "running" }).id, request.requestId).acquisition;
+      const { acquisition } = queueTvAcquisition(f.repo, request.requestId, "initial");
+      f.setLifecycle(acquisition.job_id!, { status: "running" });
       if (published) {
         const fileId = randomUUID();
         const version = f.repo.tv.recordVersion(acquisition.id, { identityVerified: true }, [{ id: fileId, relativePath: `files/${fileId}.mkv`,
@@ -656,8 +667,8 @@ describe("operational facts from the execution authority", () => {
       }));
       const request = f.repo.tv.request(f.user.id, { key: `tvdb:${n}`, tvdbId: n, tmdbId: null,
         title: `Activity TV ${n}`, aliases: [], year: 2020, anime: false, episodes, relations: [] }, {}, episodes.map(ep => ep.key));
-      f.repo.tv.startAcquisition(request.targetId, "initial", () => f.job({ type: "tv_acquire" }, { status: "running" }).id,
-        request.requestId, request.episodeIds);
+      const { acquisition } = queueTvAcquisition(f.repo, request.requestId, "initial", request.episodeIds);
+      f.setLifecycle(acquisition.job_id!, { status: "running" });
     };
     const measure = async () => {
       const query = f.db.query;

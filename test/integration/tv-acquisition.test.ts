@@ -1,3 +1,4 @@
+import { admittedJob } from "../fixtures/jobs";
 import { expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
@@ -72,9 +73,15 @@ async function setup(keys = ["tvdb:201", "tvdb:202", "tvdb:203", "tvdb:204"], in
     repo.tv.requestSeasons(user.id, input, defaultVideoQualityPolicy, [nativeSeason]);
   const fixture = fixtureServices(root);
   const context: WorkerContext = { get repo() { return repo; }, getSettings: () => repo.getSettings(), onLog() {}, tvServices: fixture.services };
-  const enqueue = (reason: "initial" | "recovery" = "initial") => repo.tv.startAcquisition(request.targetId, reason, (id) =>
-    repo.createJob({ type: "tv_acquire", payload: { acquisitionId: id }, maxAttempts: 1 }).id, request.requestId).acquisition;
+  const enqueue = (reason: "initial" | "recovery" = "initial") => admittedJob(repo, queueTvAcquisition(repo, request.requestId, reason), { maxAttempts: 1 }).acquisition;
   return {
+    continuation() {
+      const { shared, acquisition } = queueTvAcquisition(repo, request.requestId, "recovery");
+      expect(shared).toBe(true);
+      expect(acquisition.reason).toBe("recovery");
+      expect(JSON.parse(acquisition.decision_json!).batchEpisodeIds).toEqual([request.episodeIds[1]!]);
+      return acquisition;
+    },
     root, request, fixture, context, enqueue, roots: tvRoots(root, settings.tv.plexViewPath),
     get repo() { return repo; }, get db() { return db; },
     reopen: () => { db.close(); db = openDatabase(appPath); repo = new BooksRepo(db); },
@@ -2423,8 +2430,10 @@ test("a second acquisition joining a stalled pack after registration prevents th
     client.inspect = async ref => {
       const snapshot = await inspect(ref);
       if (!joined && ref.nativeId === stalled.infoHash && snapshot.state === "downloading") {
-        const sibling = s.repo.tv.startAcquisition(s.request.targetId, "initial", id =>
-          s.repo.createJob({ type: "tv_acquire", payload: { acquisitionId: id } }).id).acquisition;
+        const viewer = s.repo.identity.upsertUser({ provider: "local", providerUserId: "sibling", username: "sibling" });
+        const request = s.repo.tv.request(viewer.id, catalog(), { ...defaultVideoQualityPolicy, audioLanguages: ["en"] },
+          ["tvdb:201", "tvdb:202"]);
+        const sibling = queueTvAcquisition(s.repo, request.requestId, "initial", request.episodeIds).acquisition;
         expect(sibling.id).not.toBe(acquisition.id);
         s.repo.tv.bindDownload(sibling.id, ref, snapshot.location, stalled.key);
         joined = true;
@@ -2883,7 +2892,7 @@ test("wrong Plex episode GUID blocks activation despite correct aired ordinals a
       throw new Error(`Unexpected Plex request ${url.pathname}`);
     }) as typeof fetch);
     s.fixture.services.library = { scan: () => plex.scan(), verify: (entry, files) => { stagedFiles = files; return plex.verify(entry, files); } };
-    const recovery = s.enqueue("recovery");
+    const recovery = s.continuation();
     await expect(acquireTv(s.context, s.repo.getJob(recovery.job_id!)!, s.fixture.services)).rejects.toThrow("Plex did not verify");
     expect(stagedFiles.flatMap((file) => file.episodes.map((ep) => ep.key))).toEqual(["tvdb:202"]);
     expect(s.repo.tv.activeEpisodes(s.request.targetId)).toEqual(before);
@@ -3030,7 +3039,7 @@ test("withdrawal and intentional eviction fence queued recovery without repairin
       await acquireTv(s.context, s.repo.getJob(s.enqueue().job_id!)!, s.fixture.services);
       const view = (await assertOwnedViews(s))[0]!;
       const before = s.repo.tv.activeEpisodes(s.request.targetId);
-      const recovery = s.enqueue("recovery");
+      const recovery = s.continuation();
       await fs.unlink(path.join(s.roots.viewRoot, view.relativePath));
       if (intent === "withdrawn") s.repo.tv.withdrawRequest(s.request.requestId);
       else s.repo.retention.evict({ namespace: "tv-target", id: String(s.request.targetId) }, { expectedRevision: 0, reason: "User intentionally evicted TV content" });

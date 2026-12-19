@@ -1,3 +1,5 @@
+import { queueTvAcquisition } from "../../src/tv/acquisition-input";
+import { queueMovieAcquisition } from "../../src/movies/service";
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { openDatabase } from "../../src/db";
@@ -52,9 +54,8 @@ function screenAcquisitions(repo: BooksRepo) {
   const tv = repo.tv.request(user.id, { key: "tvdb:1", tvdbId: 1, tmdbId: null, title: "TV", aliases: [], year: 2026,
     anime: false, source: "fixture", relations: [], episodes: [{ key: "tvdb:10", title: "Episode", airDate: null,
       runtimeMinutes: null, numbering: [{ scheme: "tvdb:aired", season: 1, episode: 1, absolute: null, source: "fixture" }] }] }, {}, ["tvdb:10"]);
-  const enqueue = () => repo.createJob({ type: "reconcile" }).id;
-  return { movie: repo.movies.startAcquisition(movie.targetId,"initial",enqueue).acquisition,
-    tv: repo.tv.startAcquisition(tv.targetId,"initial",enqueue,tv.requestId).acquisition };
+  return { movie: queueMovieAcquisition(repo, movie.targetId, "initial").acquisition,
+    tv: queueTvAcquisition(repo, tv.requestId, "initial").acquisition };
 }
 
 test("book facade writes only the common identity and association, preserving pinned roots on replay", () => {

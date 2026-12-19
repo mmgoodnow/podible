@@ -1,7 +1,7 @@
 import { candidatePolicy, inventory, replacementAvailable, type CandidateHistory, type Choice, type SearchInput, type Member as SourceMember } from "@podible/engine/choices";
 import { discoverReleases, providerRetryDelay, type Deadline, type Ranking } from "./provider-step";
-import { fingerprint, rankingId, rankings } from "../media/ranking";
-import { rejectionReasons, type Admission, RejectedRelease, type RecoveryAction } from "@podible/engine/acquisition";
+import { fingerprint, rankingId, rankings, type RankingMember } from "../media/ranking";
+import { rejectionReasons, type Admission, type Approval, type Alternatives, RejectedRelease, type RecoveryAction } from "@podible/engine/acquisition";
 import type { BooksRepo } from "../repo";
 import { z } from "zod";
 import { resolveReleaseIndexes } from "@podible/engine/rules";
@@ -50,16 +50,12 @@ export async function searchRanked<O, R extends Ranking>(ctx:WorkerContext, quer
       review:({offers},complete) => query.review(offers,complete,limited),
     });
     ctx.assertOperationActive?.();
-    if (result.selections.length) return result;
-    if (index === sources.length - 1) return result;
+    if (result.selections.length || index === sources.length - 1) return result;
   }
   throw Error("Missing search scope");
 }
 
 type Distinct = (member:SourceMember)=>boolean;
-function distinctSource(offer:Listing, distinct?:Distinct) {
-  return !distinct || distinct(sourceMember(offer));
-}
 
 // Apply the same exclusion to provider results and any extra listings
 // discovered during review. Filtering must never manufacture a fresh singleton.
@@ -71,7 +67,7 @@ export function sourcePolicy(repo:BooksRepo, history:CandidateHistory, active:()
       position:number; complete:boolean; distinct?:Distinct; accept?(row:NoInfer<T>):boolean;
     }, decide:(pool:ReturnType<typeof inventory<T>>, allowDecisions:boolean)=>Promise<R>) {
       active();
-      const pool = inventory(rows,row => distinctSource(row,input.distinct) && policy.eligible(row) &&
+      const pool = inventory(rows,row => (!input.distinct || input.distinct(sourceMember(row))) && policy.eligible(row) &&
         (!input.accept || input.accept(row)));
       const fresh = input.position === 0 && input.complete && !input.distinct && !history.recovering &&
         pool.offers.length === rows.length;
@@ -82,22 +78,18 @@ export function sourcePolicy(repo:BooksRepo, history:CandidateHistory, active:()
   };
 }
 
-type Member = Pick<Choice,"key"|"position"|"transferId"|"choiceId"|"part"> & {rankingId:string};
-
 // The ranking ID already commits to every offer and its order. Bind the
 // selected member and any later approval without serializing the offers again.
 export function selectionCheckpoint(history: CandidateHistory, rules: unknown) {
   const baseline = fingerprint(rules);
-  function receipt(member:Member, approval:unknown): Choice {
+  function receipt(member:RankingMember, approval?:unknown) {
     const {position,key,rankingId,transferId,choiceId,part} = member;
     const cursor = fingerprint([baseline,position,key,rankingId,transferId,choiceId,part,approval]);
     return {...member,baseline,cursor};
   }
   return {
-    baseline,
-    save(member:Member, approval?:unknown) {
-      history.select(receipt(member,approval));
-    },
+    baseline, history,
+    save(member:RankingMember, approval?:unknown) { history.select(receipt(member,approval)); },
     receipt,
     cursor(approval?:unknown) {
       return history.cursor(baseline,choice => receipt(choice,approval).cursor === choice.cursor);
@@ -139,47 +131,72 @@ const itemRankings = rankings(releaseChoice,z.strictObject({baseline,choiceId:z.
 // the saved page. A probe never changes the selected member.
 type Probe<T,I> = Parameters<typeof replacementAvailable<T,I>>[0];
 type Page<T> = { current:T; remaining:readonly T[]; reviewSaved?:Probe<T,never>["reviewSaved"]; retain?(choices:T[]):Choice|void };
+type Cursor = Alternatives<number>["cursor"];
+type Reservation = {existing?:string; transferId?:string; groupKey?:string; assessment?:unknown; pin():string};
 type Selected = Extract<ReturnType<CandidateHistory["cursor"]>,{kind:"resume"}>["choice"];
 
 export function reviewedChoices<T,I=never>(choices:readonly T[] | ((selected:Selected)=>Page<T>), policy:{
-  resume:ReturnType<typeof selectionCheckpoint>["cursor"];
+  resume?:ReturnType<typeof selectionCheckpoint>["cursor"];
   first?:number; offset:number; end?():number|undefined;
-  fixed:boolean; history?:CandidateHistory;
+  fixed:boolean; checkpoint:ReturnType<typeof selectionCheckpoint>;
   coverage?(position:number):Probe<T,I>["coverage"];
 } & Pick<Probe<T,I>,"members"|"eligible"|"search"|"retain">) {
-  const {first=0,offset,resume,members,eligible,search,retain} = policy;
-  const end = () => policy.end?.() ?? (typeof choices === "function" ? undefined : first+choices.length);
+  const {first=0,offset,resume=policy.checkpoint.cursor,members,eligible,search,retain} = policy;
+  const {history} = policy.checkpoint;
+  let rows = typeof choices === "function" ? [] : choices;
+  let start = first;
+  let restored = false;
+  function window(position:number):Page<T> {
+    const index = position-start, current = rows[index];
+    if (current === undefined) throw Error("Mismatched selection checkpoint");
+    return {current,remaining:rows.slice(index+1),retain};
+  }
+  function select(index:number,cursor:Cursor) {
+    const position = first+index, loaded = restored;
+    if (cursor.kind === "resume" && cursor.position !== position) throw Error("Mismatched selection checkpoint");
+    const {current:choice,remaining} = window(position);
+    return {choice,restored:loaded,remaining,approve({existing,groupKey,...reservation}:Reservation):Approval {
+      if (cursor.kind === "resume") {
+        const selected = cursor.choice;
+        if (loaded) existing ??= selected.rankingId;
+        if (selected.rankingId !== existing || selected.key !== (groupKey ?? members(choice)[0]?.key) ||
+            selected.transferId !== reservation.transferId || history.find(selected.key))
+          throw Error("Mismatched selection checkpoint");
+      }
+      if (existing) return {existing,groupKey};
+      return {checkpoint:policy.checkpoint,position,groupKey,...reservation};
+    }};
+  }
   return {
-    discovery:{first:first+offset,resume,attempt:(position:number)=>position-first,get end() {return end();}},
+    select,
+    discovery:{first:first+offset,resume,attempt:(position:number)=>position-first,
+      get end() {return policy.end?.() ?? (typeof choices === "function" ? undefined : first+rows.length);}},
+    async prepare(position:number,cursor:Cursor,accept:(row:T)=>boolean,search:()=>Promise<T[]>) {
+      if (typeof choices !== "function") return;
+      start = position;
+      const page = cursor.kind !== "fresh" && cursor.position === position && choices(cursor.choice);
+      rows = !page ? [] : cursor.kind === "resume" ? [page.current] : policy.fixed ? [] : page.remaining.filter(accept);
+      restored = !!rows.length;
+      if (!restored) rows = await search();
+    },
     async canReplace(position:number,observed:SourceMember[] = []) {
       if (policy.fixed) return false;
       const cursor = resume();
       if (cursor.kind !== "resume" || cursor.position !== position) return false;
       const {choice} = cursor;
-      const index = position-first;
-      const page:Page<T> | undefined = typeof choices === "function" ? choices(choice) :
-        index < 0 || index >= choices.length ? undefined : {current:choices[index]!,remaining:choices.slice(index+1),retain};
-      if (!page) return false;
-      let commit = page.retain;
-      let tail:T[]|undefined;
-      const result = await probeReplacement({position,allowed:true,members,eligible,reviewSaved:page.reviewSaved,
-        search:search && (async (distinct,first) => {
-          const {retain,...found} = await search(distinct,first);
-          commit = retain ?? commit;
-          return found;
-        }),
+      const page = typeof choices === "function" ? choices(choice) : window(position);
+      let commit:(()=>Choice|void)|undefined;
+      const result = await probeReplacement({position,allowed:true,members,eligible,search,reviewSaved:page.reviewSaved,
         end:policy.end?.(),coverage:policy.coverage?.(position),
         current:[...members(page.current),...observed],remaining:page.remaining,
-        retain(backups) { tail = backups; },
+        stage(rows,write) {
+          if (rows.length === page.remaining.length && rows.every((row,i)=>row === page.remaining[i])) return;
+          commit = write ? () => { write(rows); } : () => page.retain?.(rows);
+        },
       });
       const latest = resume();
       if (latest.kind !== "resume" || latest.choice.cursor !== choice.cursor) return false;
-      if (result === true && tail && commit &&
-          (tail.length !== page.remaining.length || tail.some((row,i) => row !== page.remaining[i]))) {
-        const save = commit, backups = tail;
-        if (policy.history) policy.history.prepareReplacement(choice,() => save(backups));
-        else save(backups);
-      }
+      if (commit) history.prepareReplacement(choice,commit);
       return result;
     },
   };
@@ -204,7 +221,7 @@ export function discoveryStage(command:ItemCommand) {
 export function rankOffers(scope:ItemScope, family:Pick<ItemFamily,"rank">, listingsFromProvider:Selection[], history:CandidateHistory,
   first:number, distinct?:Distinct) {
   const offers = selection.array().parse(listingsFromProvider)
-    .filter(({release,transfer}) => distinctSource({key:release.id,infoHash:transfer.nativeId},distinct));
+    .filter(({release,transfer}) => !distinct || distinct({key:release.id,hash:transfer.nativeId}));
   if (!offers.length) return [];
   const claimed = new Set<number>();
   const listings = offers.map(({release}) => Object.freeze(release));
@@ -218,18 +235,14 @@ export function rankOffers(scope:ItemScope, family:Pick<ItemFamily,"rank">, list
 
 export function restorePlan(repo: BooksRepo, jobs: ItemJobs, command: ItemCommand, scope: ItemScope, claim: Checkpoint,
   jobId:number, history = repo.candidateHistory(jobId,command.id)): Plan {
-  const last = history.checkpoint;
   const discovering = claim.stage === discoveryStage(command);
   const ref = reference.safeParse(JSON.parse(claim.state_json ?? "null")).data;
-  if (!last || !ref)
-    throw new Error("Mismatched selection checkpoint");
+  if (!ref) throw Error("Mismatched selection checkpoint");
   const {rankingId:id,part} = ref;
-  const {context,current,attempts,position,first} = itemRankings.read(repo.rankings,id,command.id,
-    {position:last.position,baseline:last.baseline,member:last});
-  const checkpoint = selectionCheckpoint(history,context.baseline);
-  const cursor = checkpoint.cursor();
-  if (cursor.kind === "fresh" || cursor.kind === "stop" || discovering !== (cursor.kind === "advance") ||
-      cursor.choice.rankingId !== id)
+  const {context,current,attempts,position,first,cursor} = itemRankings.restore(repo.rankings,command.id,history,
+    row=>selectionCheckpoint(history,row.baseline).cursor());
+  const last = cursor.choice;
+  if (discovering !== (cursor.kind === "advance") || last.rankingId !== id)
     throw new Error("Mismatched selection checkpoint");
   const {parts} = current;
   const ordered = orderedChoice(jobId,position);
@@ -274,17 +287,9 @@ export async function orderedOffers(turn:Scope,command:ItemCommand,scope:ItemSco
     checkBaseline(jobs.scope(command,"acquire",family.position),baseline);
   }
   guard();
-  function persist(failure?:{choiceId:string;part:number;reason:RejectedRelease["reason"];action:RecoveryAction}) {
-    const rankingId = itemRankings.save(repo.rankings,{acquisitionId,baseline:checkpoint.baseline,first:0,
-      position:plan.position,attempts,context:{baseline,choiceId:failure ? undefined : plan.ordered?.id,rejection:failure}});
-    const receipt = {v:3,rankingId};
-    if (failure) journal.selection(receipt);
-    else journal.registration(receipt);
-    return rankingId;
-  }
-  const {discovery,canReplace} = reviewedChoices(attempts,{
-    history,offset:plan.position,resume:checkpoint.cursor,fixed:false,eligible:choice=>!assess(choice),
-    members:choice=>choice.parts.map(({release,transfer})=>({key:release.id,hash:transfer.nativeId})),
+  const reserve = itemRankings.reserve(repo.rankings,acquisitionId,checkpoint);
+  const {discovery,canReplace,select} = reviewedChoices(attempts,{
+    checkpoint,offset:plan.position,fixed:false,eligible:choice=>!assess(choice),members:itemRankings.members,
     async search(distinct,first) {
       const {selections:choices,retryInMs} = await search(first,distinct);
       guard();
@@ -294,23 +299,24 @@ export async function orderedOffers(turn:Scope,command:ItemCommand,scope:ItemSco
   });
   return {
     plan,current,guard,discovery,canReplace:()=>canReplace(plan.position),
-    async select(position:number) {
+    async select(position:number,{cursor}:Alternatives<number>) {
       Object.assign(plan,{position,ordered:undefined,part:undefined,confirmed:undefined,rankingId:undefined});
       guard();
-      const release = attempts[position]!;
+      const {choice:release,approve} = select(position,cursor);
       const parts = release.parts;
       const first = parts[0];
       return assess(release) ?? {
         release,parts:parts.map(({release,transfer})=>({key:release.id,infoHash:transfer.nativeId})),
-        approval:{checkpoint,position,transferId:first.transfer.id,pin() {
+        approval:approve({transferId:first.transfer.id,pin() {
           guard();
           if (parts.length > 1) plan.ordered = orderedChoice(job.id,position);
           jobs.reservePart(acquisitionId,parts,0,plan.ordered);
-          plan.rankingId = persist();
+          plan.rankingId = reserve(position,attempts,{baseline,choiceId:plan.ordered?.id},0).rankingId;
+          journal.registration({v:3,rankingId:plan.rankingId});
           if (scope.action === "reuse") queueSelectedSeed(repo,job.id,acquisitionId,plan.rankingId,
             first.transfer.id,first.release.id,first.transfer.nativeId);
           return plan.rankingId;
-        }},
+        }}),
       };
     },
     rejection(offer:RejectedRelease,through=current().length-1) {
@@ -323,8 +329,9 @@ export async function orderedOffers(turn:Scope,command:ItemCommand,scope:ItemSco
           throw Error("Mismatched candidate rejection");
         if (ordered && through >= 0) jobs.assertPartPrefix(acquisitionId,parts,through,ordered);
         const choiceId = orderedChoice(job.id,position).id;
-        const rankingId = persist({choiceId,part,reason:offer.reason,action});
-        return checkpoint.receipt({position,key:offer.key,transferId:member.transfer.id,rankingId,choiceId,part},null);
+        const receipt = reserve(position,attempts,{baseline,rejection:{choiceId,part,reason:offer.reason,action}},0,choiceId);
+        journal.selection({v:3,rankingId:receipt.rankingId});
+        return receipt;
       }};
     },
   };

@@ -1,3 +1,5 @@
+import { admittedJob } from "../fixtures/jobs";
+import { queueMovieAcquisition } from "../../src/movies/service";
 import { assessConfirmedNukeReplacement } from "@podible/video/quality";
 import { expect, spyOn, test } from "bun:test";
 import { OperationStore } from "../../src/db/operations";
@@ -34,8 +36,7 @@ async function setup(policy: VideoQualityPolicy = defaultVideoQualityPolicy) {
   const run = async (jobId: number) => acquireMovie(context, repo.getJob(jobId)!, fixture.services);
   const initial = async (width = 1920) => {
     const offer = fixture.addOffer("original", width);
-    const acquisition = repo.movies.startAcquisition(request.targetId, "initial", (id) =>
-      repo.createJob({ type: "movie_acquire", payload: { acquisitionId: id }, maxAttempts: 1 }).id).acquisition;
+    const acquisition = admittedJob(repo, queueMovieAcquisition(repo, request.targetId, "initial"), { maxAttempts: 1 }).acquisition;
     await run(acquisition.job_id!);
     const versionId = repo.movies.target(request.targetId)!.active_version_id!;
     const file = repo.movies.version(versionId)!.files[0];
@@ -62,8 +63,7 @@ async function publishUnrelated(s: Awaited<ReturnType<typeof setup>>) {
     { ...fixtureMovie, tmdbId: fixtureMovie.tmdbId + 1, title: "Unrelated Healthy Film" }, defaultVideoQualityPolicy);
   s.fixture.clearOffers();
   const offer = s.fixture.addOffer("unrelated-healthy", 1920);
-  const acquisition = s.repo.movies.startAcquisition(request.targetId, "initial", (id) =>
-    s.repo.createJob({ type: "movie_acquire", payload: { acquisitionId: id } }).id).acquisition;
+  const acquisition = queueMovieAcquisition(s.repo, request.targetId, "initial").acquisition;
   await s.run(acquisition.job_id!);
   const versionId = s.repo.movies.target(request.targetId)!.active_version_id!;
   const file = path.join(s.root, "objects", s.repo.movies.version(versionId)!.files[0].relativePath);
@@ -335,8 +335,7 @@ test("cached selection of a newly nuked hash alias is skipped on replay instead 
     s.fixture.clearOffers();
     const healthy = s.fixture.addOffer("healthy-upgrade", 1920);
     s.fixture.services.search = async () => ({ offers: [{ ...other.offer, key: "new-provider-alias" }, healthy], warnings: [] });
-    const acquisition = s.repo.movies.startAcquisition(s.request.targetId, "upgrade", (id) =>
-      s.repo.createJob({ type: "movie_acquire", payload: { acquisitionId: id } }).id).acquisition;
+    const acquisition = queueMovieAcquisition(s.repo, s.request.targetId, "upgrade").acquisition;
     const job = s.repo.getJob(acquisition.job_id!)!;
     await interruptAfterSelection(s, acquisition.id, job.id);
     expect(JSON.parse(s.repo.movies.acquisition(acquisition.id)!.decision_json!).selection.offerKey).toBe("new-provider-alias");
@@ -355,8 +354,7 @@ test("a trusted report invalidates a cached no-upgrade decision in a shared in-f
   try {
     const old = await s.initial();
     s.fixture.addOffer("equal-repair", 1920);
-    const acquisition = s.repo.movies.startAcquisition(s.request.targetId, "upgrade", (id) =>
-      s.repo.createJob({ type: "movie_acquire", payload: { acquisitionId: id } }).id).acquisition;
+    const acquisition = queueMovieAcquisition(s.repo, s.request.targetId, "upgrade").acquisition;
     const job = s.repo.getJob(acquisition.job_id!)!;
     await interruptAfterSelection(s, acquisition.id, job.id);
     expect(JSON.parse(s.repo.movies.acquisition(acquisition.id)!.decision_json!).selection.offerKey).toBeNull();
@@ -425,8 +423,7 @@ test("unregistered tracker telemetry is not a confirmed nuke or an equal-tier pu
     expect(canReplaceConfirmedNuke(s.db, s.request.targetId, old.versionId)).toBe(false);
     const before = s.fixture.stats.snatches;
     s.fixture.addOffer("equal", 1920);
-    const acquisition = s.repo.movies.startAcquisition(s.request.targetId, "upgrade", (id) =>
-      s.repo.createJob({ type: "movie_acquire", payload: { acquisitionId: id } }).id).acquisition;
+    const acquisition = queueMovieAcquisition(s.repo, s.request.targetId, "upgrade").acquisition;
     await s.run(acquisition.job_id!);
     expect(s.fixture.stats.snatches).toBe(before);
     expect(s.repo.movies.target(s.request.targetId)?.active_version_id).toBe(old.versionId);

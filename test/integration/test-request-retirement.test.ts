@@ -1,5 +1,7 @@
+import { queueTvAcquisition } from "../../src/tv/acquisition-input";
+import { admittedJob } from "../fixtures/jobs";
+import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
-import { setJob, seedJob } from "../fixtures/jobs";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { BooksRepo } from "../../src/repo";
@@ -105,8 +107,7 @@ test("a second item's binding blocks retirement even after 30 seed days", async 
     const { repo } = f;
     const book = repo.testRequests.pending()[0]!;
     const movie = repo.movies.request(book.userId, fixtureMovie, repo.getSettings().movies.qualityPolicy);
-    const a = repo.movies.startAcquisition(movie.targetId, "initial", () =>
-      repo.createJob({ type: "metadata_hydration" }).id).acquisition;
+    const a = queueMovieAcquisition(repo, movie.targetId, "initial").acquisition;
     const transfer = f.db.query<{id:string},[]>("SELECT transfer_id AS id FROM lifecycle_transfer_custody WHERE work_id GLOB 'book:*'").get()!;
     repo.transaction(() => new InventoryStore(f.db).attach("movie:"+a.id, transfer.id, new Date().toISOString()));
     await review(f);
@@ -187,14 +188,9 @@ for (const kind of ["movie", "tv"] as const) {
       const records = new Map<string, NonNullable<ReturnType<typeof f.record>>>();
       for (const name of ["b", "c"]) {
         const hash = name.repeat(40);
-        const create = () => {
-          const job = repo.createJob({ type: "metadata_hydration" });
-          setJob(repo,job.id,{status:"succeeded"});
-          return job.id;
-        };
-        const a = kind === "movie" ? repo.movies.startAcquisition(targetId, "initial", create).acquisition
-          : repo.tv.startAcquisition(targetId, "initial", create, requestId).acquisition;
-        if (kind === "tv") repo.tv.decision(a.id,{batchEpisodeIds:repo.tv.wantedEpisodeIds(requestId)});
+        const a = kind === "movie" ? admittedJob(repo, queueMovieAcquisition(repo, targetId, "initial"), { status: "succeeded" }).acquisition
+          : admittedJob(repo, queueTvAcquisition(repo, requestId, "initial", repo.tv.wantedEpisodeIds(requestId)),
+            { status: "succeeded" }).acquisition;
         const torrent = repo[media].bindDownload(a.id, { clientId: f.daemon.clientId, nativeId: hash }, { rootId: media, relativePath: name }, "fixture");
         if (kind === "movie" && name === "b" && (scenario === "converted" || movieFaults.includes(scenario))) {
           const files = [crypto.randomUUID(),crypto.randomUUID()].map(id => ({

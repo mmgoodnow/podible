@@ -1,4 +1,6 @@
-import { setJob, seedJob } from "./jobs";
+import { queueTvAcquisition } from "../../src/tv/acquisition-input";
+import { admittedJob } from "./jobs";
+import { queueMovieAcquisition } from "../../src/movies/service";
 import { Database } from "bun:sqlite";
 import { promises as fs } from "node:fs";
 import path from "node:path";
@@ -40,12 +42,12 @@ for (const [index, title] of bookTitles.entries()) {
   rows.push(daemonRow(hash, directory, "Books", title === "The Fifth Season" ? { status: 0, leftUntilDone: 123 } : title === "The Unseen Archive" ? { trackerStats: [], secondsSeeding: null } : {}));
 }
 const movie = repo.movies.request(member.id, { ...fixtureMovie, title: "Coast at Dusk" }, settings.movies.qualityPolicy);
-const movieAcquisition = repo.movies.startAcquisition(movie.targetId, "initial", () => seedJob(repo, { type: "metadata_hydration", status: "succeeded" }).id).acquisition;
+const movieAcquisition = admittedJob(repo, queueMovieAcquisition(repo, movie.targetId, "initial"), { status: "succeeded" }).acquisition;
 repo.movies.bindDownload(movieAcquisition.id, { clientId, nativeId: "a".repeat(40) }, { rootId: "movies", relativePath: "movie" }, "fixture");
 const movieDirectory = path.join(settings.movies.managedRoot, "downloads", "movie"); await fs.mkdir(movieDirectory, { recursive: true });
 rows.push(daemonRow("a".repeat(40), movieDirectory, "Movies", { error: 3 }));
 const tv = repo.tv.requestSeasons(member.id, { ...fixtureTvEntry(), title: "Northern Lights" }, settings.movies.qualityPolicy, [1]);
-const tvAcquisition = repo.tv.startAcquisition(tv.targetId, "initial", () => seedJob(repo, { type: "metadata_hydration", status: "succeeded" }).id, tv.requestId).acquisition;
+const tvAcquisition = admittedJob(repo, queueTvAcquisition(repo, tv.requestId, "initial"), { status: "succeeded" }).acquisition;
 repo.tv.bindDownload(tvAcquisition.id, { clientId, nativeId: "b".repeat(40) }, { rootId: "tv", relativePath: "tv" }, "fixture");
 const tvDirectory = path.join(settings.tv.managedRoot, "downloads", "tv"); await fs.mkdir(tvDirectory, { recursive: true });
 rows.push(daemonRow("b".repeat(40), tvDirectory, "TV"));

@@ -2,7 +2,7 @@ import type { DaemonBinding, RetirementDaemon } from "./torrent-retirement-trans
 import { z } from "zod";
 import type { TorrentClient } from "./torrent-client";
 import type { Coverage, ItemFamily, ItemScope, Listing, Work } from "@podible/engine/item";
-export type { Coverage, FileRecord, ItemFamily, ItemScope, Work } from "@podible/engine/item";
+export type { Coverage, FileRecord, ItemFamily, ItemPolicy, ItemScope, Work } from "@podible/engine/item";
 
 // Only opaque identifiers cross checkpoints. Provider credentials, paths and
 // release bodies are never part of the job or supplied by the requesting user.

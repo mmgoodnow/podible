@@ -192,6 +192,13 @@ export function assessConfirmedNukeReplacement(policy: VideoQualityPolicy, curre
   return { allowed: result.upgrade, reason: result.reason };
 }
 
+export function upgradeEvidence(from: QualityEvaluation, to: QualityEvaluation, minimumGain: number) {
+  // A demonstrated policy violation warrants replacement; missing evidence does not.
+  return from.eligibility === "ineligible" ? "better" :
+    from.eligibility === "needs-verification" ? "unknown" :
+    compareVideoQuality(from, to, minimumGain);
+}
+
 export function assessVideoUpgrade(
   policy: VideoQualityPolicy,
   current: VideoFacts,
@@ -200,10 +207,7 @@ export function assessVideoUpgrade(
   const from = evaluateVideoQuality(policy, current);
   const to = evaluateVideoQuality(policy, candidate);
   const tierGain = to.tier !== null && from.tier !== null ? to.tier - from.tier : 0;
-  // A demonstrated policy violation warrants replacement; missing evidence does not.
-  const improvement = from.eligibility === "ineligible" ? "better" :
-    from.eligibility === "needs-verification" ? "unknown" :
-    compareVideoQuality(from, to, policy.minimumPreferenceGain);
+  const improvement = upgradeEvidence(from, to, policy.minimumPreferenceGain);
   const { upgrade } = assessCompatibleUpgrade({
     compatible: to.eligibility === "eligible", verified: to.eligibility === "eligible",
     improvement,

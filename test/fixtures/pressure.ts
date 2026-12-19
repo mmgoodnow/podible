@@ -1,3 +1,4 @@
+import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "./movie-publication";
 import { maintenanceReceipts } from "../../src/worker/maintenance-operation";
 import { LostLease } from "../../src/runtime/lease";
@@ -58,7 +59,7 @@ export async function fixture() {
     const movie = { tmdbId: number, title: `Owned movie ${number}`, originalTitle: `Owned movie ${number}`, year: 2020,
       overview: "Fixture", originalLanguage: "en", posterUrl: null, imdbId: null };
     const requested = repo.movies.request(user.id, movie, defaultVideoQualityPolicy);
-    const acquisition = repo.movies.startAcquisition(requested.targetId, "initial", () => repo.createJob({ type: "metadata_hydration" }).id).acquisition;
+    const acquisition = queueMovieAcquisition(repo, requested.targetId, "initial").acquisition;
     const files = [];
     for (let index = 0; index < parts; index++) {
       const fileId = randomUUID(), relativePath = `files/${fileId.slice(0, 2)}/${fileId}.mkv`, canonical = path.join(contentRoot, relativePath);

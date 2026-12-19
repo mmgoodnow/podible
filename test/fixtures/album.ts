@@ -7,9 +7,9 @@ import { existsSync, mkdirSync, realpathSync, readFileSync, utimesSync } from "n
 import assert from "node:assert/strict";
 import { join, relative } from "node:path";
 import { writeFileSync } from "node:fs";
-import type { Coverage, ItemServices, Selection } from "../../src/media/item-family";
+import type { Coverage, ItemPolicy, ItemServices, Selection } from "../../src/media/item-family";
 import { transmissionRetirementDaemon } from "../../src/media/torrent-retirement-transmission";
-import { album, assessment, coverage, rank, resolve } from "./album-family";
+import { album, assessment, coverage, rank, resolve, tracks } from "./album-family";
 
 export { album, itemIds, tracks, workId } from "./album-family";
 export const day = 86_400;
@@ -128,18 +128,29 @@ export function albumClients(parent:string) {
     };
     return success({torrents:[Object.fromEntries(Object.entries(fields).filter(([name]) => args.fields.includes(name)))]});
   }) as typeof fetch;
+  const policy: ItemPolicy = {
+    family: album.family,
+    catalog(_id, work) {
+      return { workId: work.workId, items: work.items.map(({ id }) => {
+        const track = tracks.find(track => track.id === id);
+        if (!track) throw new Error("Unknown album track");
+        return track;
+      }) };
+    },
+    rank: (scope, offers) => rank(state.mirror, scope, offers),
+    assess: assessment(name => ids.get(name)),
+    coverage: (scope, files) => coverage(true, scope, files),
+    publication(itemId, destinationId) {
+      if (!tracks.some(track => track.id === itemId)) throw new Error("Unknown album track");
+      return destinationId;
+    },
+  };
   const services: ItemServices = {
     ownershipTag:"Podible Items",
     retirement:transmissionRetirementDaemon("fixture",{
       readIdentity:() => ({username:"fixture",password:"fixture"}),fetcher,
     }),
-    families: [{
-      family: album.family,
-      resolve,
-      rank: (scope, offers) => rank(state.mirror, scope, offers),
-      assess:assessment(name => ids.get(name)),
-      coverage: (scope, files) => coverage(true, scope, files),
-    }],
+    families: [{ ...policy, resolve: async id => policy.catalog(id, await resolve(id)) }],
     storage:{contentRoot:root,downloadRoot},
     async metainfo({transfer}) {
       return torrent(display(transfer.id),records.has("transfer:remaster") ? "remaster" : "original");
@@ -272,7 +283,7 @@ export function albumClients(parent:string) {
     async verify(version, coverage) {
       const visible = published.get(version);
       if (!visible) return [];
-      return coverage.filter(entry => visible.some(old => old.itemId === entry.itemId))
+      return coverage.filter(entry => visible.some(old => old.itemId === policy.publication(entry.itemId, entry.itemId)))
         .map(entry => entry.itemId).filter(id => !state.missingEncore || !id.endsWith(":encore"));
     },
   };

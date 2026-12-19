@@ -16,7 +16,7 @@ import type { TvRun } from "../tv/acquisition-input";
 import type { Attempt, movieSelection, tvSelection } from "./video-selection";
 import { downloadDescriptor } from "../media/release-retrieval";
 import { assertVideoStorage } from "../media/video-storage";
-import { prepareLocalReuse, type Watch, type WatchedMember } from "../media/download-observation";
+import { prepareLocalReuse, registeredMember, type Watch, type WatchedMember } from "../media/download-observation";
 import { assertWorkerActive } from "./context";
 import { registrationReference, type ReleaseOffer } from "../media/offers";
 import { type Evidence, RejectedRelease } from "@podible/engine/acquisition";
@@ -36,7 +36,9 @@ export type MovieDownload = Bound & Pick<MovieRelease, "attempt" | "prefix" | "s
   offer: Pick<ReleaseOffer, "key" | "title">;
 };
 type PackOffer = Pick<ReleaseOffer, "key" | "title" | "provider">;
-type PackDownload = Bound & { kind: "new" | "sibling"; plan: Attempt; offer: PackOffer; reason: string };
+type PackDownload = Bound & { plan: Attempt; offer: PackOffer } & (
+  {kind:"new"|"sibling";reason:string} | {kind:"reuse";reusable:TvSource;verified:TorrentSnapshot}
+);
 export type TvDownload = Omit<Attempt, "source"> & {
   source: TvSource;
   releaseEvidence: PackOffer;
@@ -55,7 +57,7 @@ type Intent<A> = RejectedRelease | {
   checkpoint(metadata: Metadata): Checkpoint | Promise<Checkpoint | Refusal>;
   bound(binding: Bound): A;
 };
-type Observation<S> = Watch<WatchedMember,S> | Refusal | { ready:readonly S[] };
+type Observation<S> = Watch<WatchedMember,S> | Refusal;
 
 export function movieTransfer(run: MovieRun, canReplace: MovieChoices["canReplace"], progress:MovieProgress) {
   return videoTransfer<MovieRelease, MovieDownload, MovieDownload>(run, {
@@ -73,7 +75,7 @@ export function movieTransfer(run: MovieRun, canReplace: MovieChoices["canReplac
 
 export function tvTransfer(run: TvRun, packs: Packs) {
   const { repo, target, inspections } = run;
-  return videoTransfer<PackRelease, PackDownload | {ready:TvDownload[]}, TvDownload>(run, {
+  return videoTransfer<PackRelease, PackDownload, TvDownload>(run, {
     media: "tv", settings: run.settings.tv, rootId: "tv", owner: "Podible TV",
     rediscover: () => run.services.search(run.entry, undefined, run.episodes),
     intent(release) {
@@ -101,7 +103,7 @@ export function tvTransfer(run: TvRun, packs: Packs) {
         };
       }
       let verified:TvSource | undefined;
-      const ready:TvDownload[] = [];
+      let receipt:TorrentSnapshot | undefined;
       return {
         join:{...common,eligible:() => linked()?.id === downloadId,
           join:{downloadId,ref,completed:{
@@ -115,18 +117,18 @@ export function tvTransfer(run: TvRun, packs: Packs) {
                 throw error;
               }
             },
-            record:seen => repo.observeDownload(downloadId,seen),
+            record:seen => { receipt = seen; repo.observeDownload(downloadId,seen); },
           }},
-          recordPick() {
-            if (!verified) throw Error("Missing verified pack members");
-            ready.push({...plan,source:verified,releaseEvidence:offer,reusable:true});
-          },
+          recordPick() { if (!verified) throw Error("Missing verified pack members"); },
         },
-        joined:() => ({ready}),
+        joined(link) {
+          if (!receipt || !verified) throw Error("Missing verified pack members");
+          return {...link,kind:"reuse",plan,offer,metadata,reusable:verified,verified:receipt};
+        },
         unavailable:() => run.emit(plan.prefix+":unavailable","replacing","Previously verified pack is no longer safely reusable"),
       };
     },
-    observation: async source => "ready" in source ? source : packWatch(run,packs,source),
+    observation: source => packWatch(run,packs,source),
   });
 }
 
@@ -174,17 +176,10 @@ function videoTransfer<R, A, S>(run: MovieRun | TvRun, input: {
       currentMetainfo: () => ctx.repo.trackerAnnounces.currentMetainfo(provider, metainfo),
       beforeAdd(location) {
         active();
-        if ("cache" in release) {
-          if (location.rootId !== release.location.rootId || location.relativePath !== release.location.relativePath)
-            throw new Error("Registration moved before reconciliation");
-          return;
-        }
-        const { pin } = policy;
-        ctx.repo.transaction(() => {
-          const cache = registrationReference(ctx.repo, release.offer, metainfo, infoHash);
-          if (!cache) throw new Error("Cannot pin registration metadata");
-          pin(location, cache);
-        });
+        if ("cache" in release) return;
+        const cache = registrationReference(ctx.repo, release.offer, metainfo, infoHash);
+        if (!cache) throw new Error("Cannot pin registration metadata");
+        policy.pin(location, cache);
       },
       recordPick(ref, location, id) {
         ctx.repo.releaseInbox.recordPick(inboxId, media, run.target.id, acquisition.reason);
@@ -201,34 +196,30 @@ function videoTransfer<R, A, S>(run: MovieRun | TvRun, input: {
 }
 
 async function videoWatch<S>(run:MovieRun | TvRun, source:Bound & {offer:Pick<ReleaseOffer,"key"|"title">},
-  {prefix,attempt}:Position, options:Pick<Watch<WatchedMember,S>,"completed"|"stallMs"|"canReplace"|"canWait"|"isComplete"> & {
+  {prefix,attempt}:Position, options:Pick<Watch<WatchedMember,S>,"completed"|"stallMs"|"canReplace"|"canWait"|"isComplete"|"qualify"> & {
     prefill?:WatchedMember["prefill"]; recover?:boolean; finishPackWait?():void;
   }):Promise<Watch<WatchedMember,S>> {
-  const {ctx,services:{client},emit,roots:{contentRoot}} = run;
+  const {ctx,services:{client},emit} = run;
   const {control:claim,offer,shared,sourceRoot,metadata,ref,location} = source;
   const {recover,prefill,finishPackWait,...policy} = options;
   emit(`${attempt}:downloading`, "downloading", `Downloading ${offer.title}`);
   const {transferWait} = ctx;
   if (!transferWait) throw Error("Transfer observation requires a worker claim");
-  const assertActive = () => {
-    assertWorkerActive(ctx);
-    claim.assertActive();
-  };
+  const assertActive = () => { assertWorkerActive(ctx); claim.assertActive(); };
   return {
     ...policy, assertActive, online:ctx.downloadNetworkAvailable,
     wait:transferWait.location(finishPackWait ? prefix+":shared-pack" : prefix,ref,location),
-    parts:[{
+    parts:[registeredMember({
       key:offer.key,client,ref,location,assertActive,passive:shared,prefill,
       record(seen) {
-        assertActive();
         claim.records.observeDownload(claim.downloadId,seen);
         ctx.onAcquisitionChange?.();
       },
       control:{client,claim,repair:recover ? {
         sourceRoot,metadata,subscribe:() => transferWait.recovery(prefix,ref,location),
       } : undefined},
-      storage:async () => ({contentRoot,sourceRoot,client}),
-    }],
+      storage:source.storage,
+    })],
     settled(failure) {
       if (finishPackWait) return finishPackWait();
       if (failure) emit(`${attempt}:${failure.reason}`, "replacing", failure.reason === "missing-transfer"
@@ -248,6 +239,11 @@ async function packWatch(run: TvRun, packs: Packs, source: PackDownload):
   const health = ctx.repo.releaseHealth;
   active();
   if (health.isOfferBlocked({ key: offer.key, infoHash: ref.nativeId })) return reject("blocked");
+  if (source.kind === "reuse") return videoWatch<TvDownload>(run,source,plan,{
+    isComplete:row => completeTvSource(source.reusable,row) && row.registrationDigest === source.verified.registrationDigest,
+    canWait:() => false,
+    completed:() => [{...plan,source:source.reusable,releaseEvidence:offer,reusable:true}],
+  });
   const prepare = async (pack: TvSource) => ({
     attempt, prefix, skipFileIndexes, releaseEvidence: offer, reusable: false,
     source: (await tvSourceFiles(pack, client, run.settings.tv.managedRoot)).source,
@@ -265,27 +261,23 @@ async function packWatch(run: TvRun, packs: Packs, source: PackDownload):
   const canWait = (seen: TorrentSnapshot) => seen.sizeBytes === metadata.size && packs.canWaitForPack(seen);
   let verified = source.kind === "sibling" || !!(pending?.coverageVerified &&
     pending.attempt === attempt && pending.downloadId === control.downloadId);
-  if (!verified) {
-    const seen = await client.inspect(ref).catch(missingTorrent);
-    active();
+  const qualify = async ([seen]:readonly (TorrentSnapshot|null)[]) => {
     if (!seen) return reject("reuse");
     assertDownloadObservation(seen, ref, location);
-    if (!completeTvSource(pack, seen)) {
-      if (!canWait(seen)) return reject("coverage");
-      const covered = await packs.coverPack(pack);
-      if (covered.length !== episodes.length) return reject("coverage");
-      active();
-      inspections.bind({ ...checkpoint(run, attempt), downloadId: control.downloadId,
-        source: pack, shared: true, reason, coverageVerified: true });
-      verified = true;
-    }
-  }
+    if (completeTvSource(pack, seen)) return;
+    if (!canWait(seen) || (await packs.coverPack(pack)).length !== episodes.length) return reject("coverage");
+    control.assertActive();
+    inspections.bind({ ...checkpoint(run, attempt), downloadId: control.downloadId,
+      source: pack, shared: true, reason, coverageVerified: true });
+    verified = true;
+  };
   const selection = { title: offer.title, reason };
   active();
   repo.decision(acquisition.id, { ...intake, selection, waitingForSources: true,
     waitingPack: { title: offer.title, episodeCount: episodes.length } });
   return videoWatch(run,source,plan,{
     stallMs:packs.stallDeadlineMs, isComplete:seen => completeTvSource(pack,seen), canWait:seen => verified && canWait(seen),
+    qualify:verified ? undefined : qualify,
     completed:async () => [await prepare(pack)],
     finishPackWait() {
       active();
@@ -301,11 +293,6 @@ function checkpoint(run: TvRun, attempt: number) {
 
 function packProof({ key: offerKey, title, provider }: PackOffer, ref: TorrentRef, location: DownloadLocation, manifest: Metadata) {
   return { ref, location, offerKey, title, provider, manifest };
-}
-
-function missingTorrent(error: unknown) {
-  if (error instanceof TorrentNotFoundError) return null;
-  throw error;
 }
 
 type Checkpoint = {

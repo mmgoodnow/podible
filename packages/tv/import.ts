@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { fileClaims } from "@podible/engine/rules";
+import { fileClaims, itemKey } from "@podible/engine/rules";
 import { assessImportFile, importClaims, type Candidate, type ImportDecision, type ImportEvidence } from "@podible/video/import";
 import { factsFromVideoProbe, videoProbeSchema } from "@podible/video/facts";
 import { compareVideoQuality, evaluateVideoQuality, type VideoQualityPolicy } from "@podible/video/quality";
@@ -70,7 +70,8 @@ export function assessTvImport(plan: TvImportPlan, evidence: ImportEvidence, reu
     return file ? assessImportFile(evidence, file, mapping).accepted ?? [] : [];
   });
   if (promotion && eligible.length !== plan.files.length) return coverageFailure;
-  if (eligible.length) return { eligible };
+  if (eligible.length) return { eligible, assignments: eligible.flatMap(({ file, mapping }) =>
+    mapping.episodeIds.map(id => ({ itemId: itemKey({ media: "tv", id }), fileIds: [String(file.index)] }))) };
   return { rejection: reusable ? "reuse" : "invalid-files", event: "invalid", stage: "replacing",
     message: plan.reason, recordRejection: evidence.complete };
 }

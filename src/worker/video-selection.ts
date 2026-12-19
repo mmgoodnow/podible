@@ -1,14 +1,14 @@
-import { savedChoice, searchSources, type Discovery, type Member, type SearchInput } from "@podible/engine/choices";
+import { rankReviewed, searchSources, type Discovery, type Member, type SearchInput } from "@podible/engine/choices";
 import type { MovieRun } from "../movies/acquisition-input";
 import type { TvRun } from "../tv/acquisition-input";
 import { acceptCandidate } from "@podible/engine/rules";
-import { evaluateVideoQuality, videoFactsSchema } from "@podible/video/quality";
+import { videoFactsSchema } from "@podible/video/quality";
 import { completeTvSource, reusableTvSources, tvSourceSchema, type TvSource } from "../tv/source-reuse";
 import { assertDownloadObservation, DOWNLOAD_STALL_MS } from "../media/download-lifecycle";
 import { TorrentNotFoundError, type TorrentSnapshot } from "../media/torrent-client";
 import { capacityStop } from "../media/download-capacity";
 import { isExecutionInterruption } from "../runtime/execution-control";
-import { RejectedRelease, type Alternatives, type Approval } from "@podible/engine/acquisition";
+import { RejectedRelease, type Alternatives } from "@podible/engine/acquisition";
 import { z } from "zod";
 import { refreshFeedOffer, refreshFeedOffers } from "../media/feed-offers";
 import { releaseOfferSchema, type ReleaseOffer } from "../media/release-offer";
@@ -38,7 +38,7 @@ type Search<T> = {
   waiting?(providers:string[],wave:number):void;
 };
 
-function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun | TvRun, spec:{
+function videoEvidence<P,T extends {reason:string},R,Local=never>(run: MovieRun | TvRun, spec:{
   media:"movie" | "tv";
   rules:unknown[];
   schema:z.ZodType<T>;
@@ -64,19 +64,12 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
   const {repo} = ctx;
   const {rules,schema,input,maximumBytes,discovery,packs,promotion} = spec;
   const scope = {media:spec.media,targetId:run.target.id};
-  const checkpoint = selectionCheckpoint(history, [scope, acquisitionId, rules]);
+  const checkpoint = selectionCheckpoint(history,[scope,acquisitionId,rules]);
   const owner = scope.media + ":" + acquisitionId;
   const entry = z.strictObject({offer:releaseOfferSchema,review:schema});
   const plans = rankings(entry,releaseOfferSchema.array().max(50).nullable(), ({offer}) => [sourceMember(offer)]);
-  function readRanking(key: string, id: string, position?: number) {
-    const saved = plans.read(repo.rankings,id,owner,{member:{key},position,baseline:position === undefined ? undefined : checkpoint.baseline});
-    return { ...saved.current, alternatives: saved.remaining, unreviewed:saved.context, rankingId:id };
-  }
-  function save(position:number, offer:ReleaseOffer, review:T, copies:ReleaseOffer[] | "defer", alternatives:Alternative<T>[] = [], unreviewed:ReleaseOffer[] = []) {
-    const attempts = plans.rank([{offer,review},...alternatives],position);
-    if (copies !== "defer") rememberSelectedCopies(repo, scope, acquisitionId, offer, copies);
-    return plans.save(repo.rankings,{acquisitionId:owner,baseline:checkpoint.baseline,first:position,position,attempts,context:unreviewed.length ? unreviewed : null});
-  }
+  const readRanking = (key:string,id:string) => plans.read(repo.rankings,id,owner,{member:{key}}).current;
+  const reserve = plans.reserve(repo.rankings,owner,checkpoint);
   const fixed = input.kind === "fixed";
   const {reason,eligible,review:reviewSources} = sourcePolicy(repo,history,active,fixed ? undefined : maximumBytes);
   const sources = () => searchSources(input,history,eligible);
@@ -90,11 +83,21 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
         const picked = await query.review(pool.offers,{
           discovered:limited ? undefined : pool.discovered,limited,repair,allowDecisions,
         });
-        const pick = pool.resolve(picked,fixed ? input.offer : undefined);
-        const {offer,review,alternatives} = pick;
-        if (offer && history.excludes(offer.key,offer.infoHash)) throw Error("Selection repeated a retained failed release");
-        return {pick,selections:offer ? [{offer,review},...alternatives] : [],deferred:picked.deferred,
-          invalidated:!distinct && !offer && repair === null && spec.repair?.() != null};
+        const resolved = pool.resolve(picked,fixed ? input.offer : undefined);
+        const {offer,review,alternatives} = resolved;
+        const proposed = offer ? [{offer,review},...alternatives] : [];
+        const releases = proposed.map(({offer:{key:id,provider,seeders,sizeBytes,infoHash},review})=>({
+          id,provider,externalId:id,seeders,sizeBytes,infoHash,
+          facts:spec.media === "movie" ? movieReview.parse(review).facts : undefined,
+        }));
+        const selections = rankReviewed(proposed,releases.map(row=>[row]),
+          offers=>run.subject.rank(offers,{policy:run.policy,releases,maximumBytes:fixed ? undefined : maximumBytes}));
+        const [top,...remaining] = selections;
+        if (top && history.excludes(top.offer.key,top.offer.infoHash)) throw Error("Selection repeated a retained failed release");
+        const pick = {...resolved,offer:top?.offer ?? null,review:top?.review ?? review,alternatives:remaining,
+          matchingOffers:top?.offer === offer ? resolved.matchingOffers : []};
+        return {pick,selections,deferred:picked.deferred,
+          invalidated:!distinct && !top && repair === null && spec.repair?.() != null};
       });
     };
   }
@@ -104,49 +107,19 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
     return searchRanked(ctx,{sources:plan, probe:!!distinct, ...query, review:reviewBatch(query,position,distinct)});
   }
 
-  async function choose(position:number, cursor:Alternatives<P>["cursor"]) {
-    const plan = sources();
-    const saved = savedChoice<ReleaseOffer,Alternative<T>>(input,plan,cursor,position,readRanking,reason);
-    if (saved) {
-      const {selected:{offer,review},failure,existing,remaining} = saved;
-      if (failure === "excluded") return "retry" as const;
-      if (failure) return new RejectedRelease(failure,offer.key,offer.infoHash ?? undefined);
-      const approval:Approval = existing ? {existing} :
-        {checkpoint,position,pin:() => save(position,offer,review,[],remaining)};
-      return {offer:refreshFeedOffer(repo,scope.media,offer),review,restored:true,approval};
-    }
-    const query = spec.query(position,false);
-    const {pick} = await search(query,position,undefined,plan);
-    if (!pick) throw Error("Missing source review");
-    const {offer,review,matchingOffers:copies,alternatives} = pick;
-    const pin = () => {
-      active();
-      const id = !offer ? undefined : promotion
-        ? save(position,offer,promotion.defer(review,copies),"defer")
-        : save(position,offer,review,copies,alternatives,query.titleWide && input.kind === "search" ? pick.unreviewed : []);
-      run.repo.decision(acquisitionId,{...spec.decision(pick,id),attempt:position});
-      return id;
-    };
-    if (!offer) repo.transaction(pin);
-    return {offer,review,approval:{checkpoint,position,pin},restored:false};
-  }
-
-  const ranked = reviewedChoices<Alternative<T>,Episode>(({key,rankingId,position}) => {
-    const current = readRanking(key,rankingId,position);
-    const saved = current.unreviewed;
+  const ranked = reviewedChoices<Alternative<T>,Episode>(({position}) => {
+    const {current,remaining,context:saved} = plans.restore(repo.rankings,owner,history,()=>checkpoint.cursor());
     const reviewSaved = saved?.length ? async (distinct:(member:Member)=>boolean) => {
       const review = reviewBatch(spec.query(position,true),position,distinct);
       const result = await review(saved,false,true);
       return {choices:result.selections,retryInMs:nextProviderDelay(result.deferred ?? []) ?? undefined};
     } : undefined;
-    return {current,remaining:current.alternatives,reviewSaved,retain(backups) {
+    return {current,remaining,reviewSaved,retain(backups) {
       active();
-      const rankingId = save(position,current.offer,current.review,"defer",backups);
-      return checkpoint.receipt({position,key,rankingId},undefined);
+      return reserve(position,plans.rank([current,...backups],position),null);
     }};
   },{
-    history,resume:checkpoint.cursor,offset:0,fixed:fixed || input.kind === "feed-only",end:() => discovery.end,
-    members:row => [sourceMember(row.offer)],
+    checkpoint,offset:0,fixed:fixed || input.kind === "feed-only",end:() => discovery.end,members:plans.members,
     eligible:row => eligible(row.offer) && !spec.reject?.(row.review),
     async search(distinct,first) {
       const {selections:choices,retryInMs} = await search(spec.query(first-1,true),first-1,distinct);
@@ -179,12 +152,22 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
     return "done" as const;
   }
 
-  let pending: {position:number; result:Awaited<ReturnType<typeof choose>>} | undefined;
+  let fresh:Picked<T> & {matchingOffers:ReleaseOffer[];unreviewed:ReleaseOffer[]}|undefined;
   async function prepare(plan:P,cursor:Alternatives<P>["cursor"]) {
     if (packs?.source(plan) || (promotion && !promotion.valid())) return;
-    const position = spec.position(plan);
-    pending = {position,result:await choose(position,cursor)};
+    const position = spec.position(plan), batch = sources();
+    fresh = undefined;
+    await ranked.prepare(position,cursor,({offer}) => eligible(offer) && includes(batch[0]!,offer),async () => {
+      const query = spec.query(position,false);
+      const {pick,selections} = await search(query,position,undefined,batch);
+      if (!pick) throw Error("Missing source review");
+      fresh = {...pick,unreviewed:query.titleWide && input.kind === "search" ? pick.unreviewed : []};
+      if (!pick.offer) repo.transaction(()=>run.repo.decision(acquisitionId,{...spec.decision(pick),attempt:position}));
+      return selections;
+    });
   }
+  const includes = (source:ReturnType<typeof sources>[number],offer:ReleaseOffer) =>
+    source.kind === "search" || source.offers.some(row => row.key === offer.key);
 
   async function select(plan:P, alternatives:Alternatives<P>) {
     if (promotion && !promotion.valid()) return promotion.stop(promotion.stale);
@@ -192,22 +175,33 @@ function videoSelection<P,T extends {reason:string},R,Local=never>(run: MovieRun
     if (packs && source) return history.excludes(source.offerKey,source.ref.nativeId) ? "retry" as const :
       {release:packs.retained(plan,source),approval:{retained:true} as const,parts:[{key:source.offerKey,infoHash:source.ref.nativeId}]};
     const position = spec.position(plan);
-    if (pending?.position !== position) throw Error("Missing prepared ranking");
-    const choice = pending.result;
-    pending = undefined;
-    if (choice === "retry") return choice;
-    if (choice instanceof RejectedRelease) {
-      if (choice.reason === "blocked" && spec.repair)
+    const pick = fresh;
+    if (!pick || pick.offer) {
+      const {choice,remaining,restored,approve} = ranked.select(position,alternatives.cursor);
+      const {review} = choice;
+      const offer = restored ? refreshFeedOffer(repo,scope.media,choice.offer) : choice.offer;
+      const failure = restored && (reason(offer) ?? (!sources().some(s=>includes(s,offer)) ? "coverage" : undefined));
+      if (failure === "excluded") return "retry" as const;
+      if (failure === "blocked" && spec.repair)
         emit(position+":nuked-selection","replacing","Confirmed defective release excluded; looking for another source");
-      return choice;
-    }
-    const {offer,review} = choice;
-    if (offer) {
+      if (failure) return new RejectedRelease(failure,offer.key,offer.infoHash ?? undefined);
       const rejection = spec.reject?.(review);
-      if (!rejection) return {release:spec.release(plan,offer,review,choice.restored),parts:[offer],approval:choice.approval};
-      emit(position+":reject","retained",rejection);
-      return new RejectedRelease("not-improved",offer.key,offer.infoHash ?? undefined);
+      if (rejection) {
+        emit(position+":reject","retained",rejection);
+        return new RejectedRelease("not-improved",offer.key,offer.infoHash ?? undefined);
+      }
+      const approval = approve({pin() {
+        active();
+        const copies = pick?.matchingOffers ?? [];
+        if (!promotion) rememberSelectedCopies(repo,scope,acquisitionId,offer,copies);
+        const attempts = promotion ? [{offer,review:promotion.defer(review,copies)}] : [choice,...remaining];
+        const {rankingId:id} = reserve(position,plans.rank(attempts,position),pick?.unreviewed.length ? pick.unreviewed : null);
+        if (pick) run.repo.decision(acquisitionId,{...spec.decision(pick,id),attempt:position});
+        return id;
+      }});
+      return {release:spec.release(plan,offer,review,restored),parts:[offer],approval};
     }
+    const {review} = pick;
     if (packs && !promotion) {
       const available = await packs.available();
       if (available.length) {
@@ -233,7 +227,7 @@ const movieReview = z.object({facts:videoFactsSchema,reason:z.string()});
 export function movieSelection(run:MovieRun) {
   const {ctx,services,target,movie,settings,manual,initial,policy,current,emit} = run;
   const maximumBytes = settings.movies.maximumReleaseBytes;
-  return videoSelection(run,{
+  return videoEvidence(run,{
     media:"movie",schema:movieReview,maximumBytes,
     rules:[ctx.repo.jobExecutionGeneration(run.job.id),run.configuration,target.revision,initial.currentVersionId,
       policy,maximumBytes,manual.manualOffer?.key,manual.feedOffers?.map(o => o.key)],
@@ -268,8 +262,9 @@ export function movieSelection(run:MovieRun) {
       return {...manual,selection:{...review,offerKey:offer?.key ?? null,matchingOffers}};
     },
     reject({facts}) {
-      const quality = evaluateVideoQuality(policy,facts);
-      if (!acceptCandidate("release",{eligibility:quality.eligibility,improvesOrRepairs:() => run.improvesOrRepairs(facts)}))
+      const {family,scope} = run.subject;
+      const quality = family.assess(scope.items[0]!,[],{phase:"release"},{policy,facts,current,confirmedDefect:run.replacingNukedCurrent()});
+      if (!acceptCandidate("release",{eligibility:quality.eligibility,improvesOrRepairs:() => quality.improvesOrRepairs}))
         return quality.reasons.join("; ") || "Release does not improve the current version";
     },
     release:(attempt,offer,review,restored) => ({attempt,prefix:"movie:attempt:"+attempt,offer,selection:{...review,offerKey:offer.key},restored}),
@@ -397,7 +392,7 @@ export function tvSelection(run:TvRun) {
   let next = 0;
   const reuse = (source:TvSource,skipFileIndexes:number[]):Attempt =>
     ({source,skipFileIndexes,attempt:next,prefix:"tv:reuse:"+next++});
-  const choices = videoSelection(run,{
+  const choices = videoEvidence(run,{
     media:"tv",maximumBytes,
     schema:z.object({reason:z.string(),matchingOffers:releaseOfferSchema.array().optional()}),
     rules:[ctx.repo.jobExecutionGeneration(run.job.id),run.expected,snapshot.episodeIds,policy,promotion?.fingerprint,intake.feedOffers?.map(o => o.key)],

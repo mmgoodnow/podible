@@ -3,9 +3,42 @@ import { finalizedCanonicalObject, readCanonicalDownload } from "../media/canoni
 import type { SealedSource } from "../media/download-observation";
 import { downloadComplete } from "../media/download-lifecycle";
 import { adoptReservedMembers, inspectDownloadMembers } from "../media/download-members";
-import type { FileRecord, ItemServices, Selection } from "../media/item-family";
+import { RejectedRelease } from "@podible/engine/acquisition";
+import { candidateRejection } from "@podible/engine/rules";
+import { familyFor } from "../media/item-family";
+import type { Scope } from "./acquisition-operation";
+import type { OrderedInput } from "./acquisition-input";
+import type { Coverage, ReleaseChoice, FileRecord, ItemServices, Selection } from "../media/item-family";
 import { downloadLocation, observedRegistration, sameFiles } from "../media/transfer-controls";
 import { downloadDirectory } from "../media/transfer-manager";
+
+export function authorize({ctx:{repo,itemServices:services},job,active:lease}:Scope) {
+  if (!services) throw new Error("Unconfigured item job");
+  const jobs = repo.itemJobs;
+  const {command,active} = jobs.authorize(job.id,job.payload_json,lease);
+  const family = familyFor(services.families,jobs.family(command.workId));
+  return {command,jobs,family,services,active};
+}
+
+export function blockedChoice({turn:{ctx:{repo}}}:OrderedInput,choice:ReleaseChoice) {
+  const part = choice.parts.find(({release,transfer}) =>
+    repo.releaseHealth.isOfferBlocked({key:release.id,infoHash:transfer.nativeId}));
+  if (part) return new RejectedRelease("blocked",part.release.id,part.transfer.nativeId);
+}
+
+export function assessChoice(input:OrderedInput,choice:ReleaseChoice,coverage?:Coverage) {
+  const {scope,subject} = input;
+  const failure = blockedChoice(input,choice);
+  if (failure || scope.action === "reuse") return failure;
+  const listings = choice.parts.map(({release}) => Object.freeze(release));
+  for (const item of scope.items) {
+    const evidence = coverage
+      ? { phase:"imported" as const,files:coverage.find(row => row.itemId === item.id)!.files }
+      : { phase:"release" as const };
+    const reason = candidateRejection(evidence.phase,scope.action === "upgrade",subject.assess(item.id,listings,evidence,undefined));
+    if (reason) return new RejectedRelease(reason,choice.parts[0].release.id);
+  }
+}
 
 export async function verifyOriginalMembers({contentRoot,downloadRoot:downloads}:ItemServices["storage"],
   ref:Selection["transfer"], members:{index:number; path:string; size:number}[], expected:FileRecord[]) {

@@ -1,3 +1,5 @@
+import { queueMovieAcquisition } from "../../src/movies/service";
+import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { damageOrigin } from "../fixtures/origin-damage";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
@@ -30,7 +32,7 @@ async function fixture(options: { sealed?: boolean; published?: boolean; journal
       numbering: [{ scheme: "tvdb:aired", season: 1, episode: i, absolute: i, source: "fixture" }],
     })) };
   const requested = repo.tv.request(user.id, entry, settings.movies.qualityPolicy, entry.episodes.map(ep => ep.key));
-  const acquisition = repo.tv.startAcquisition(requested.targetId, "initial", () => repo.createJob({ type: "tv_acquire" }).id, requested.requestId).acquisition;
+  const acquisition = queueTvAcquisition(repo, requested.requestId, "initial").acquisition;
   const contentRoot = path.join(root, "objects"), downloadRoot = path.join(root, "downloads"), sourceRoot = path.join(downloadRoot, "pack");
   await prepareVideoStorage(repo, contentRoot); await fs.mkdir(sourceRoot, { recursive: true });
   const payloads = [Buffer.from("AAAA"), Buffer.from("BBBBB"), Buffer.from("CCCCCC")];
@@ -164,7 +166,7 @@ test("published movie WEB quality is not parsed as a torrent file proof", async 
     const user = f.repo.identity.upsertUser({ provider: "local", providerUserId: "movie-inventory", username: "movie", isAdmin: true });
     const { targetId } = f.repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy);
     const scope = { media: "movie" as const, targetId };
-    const acquisition = f.repo.movies.startAcquisition(targetId, "initial", () => f.repo.createJob({ type: "movie_acquire" }).id).acquisition;
+    const acquisition = queueMovieAcquisition(f.repo, targetId, "initial").acquisition;
     const sourceRoot = path.join(f.downloadRoot, "movie");
     await fs.mkdir(sourceRoot);
     const metainfo = bencode.decode(f.metainfo) as { info: { name: string } };

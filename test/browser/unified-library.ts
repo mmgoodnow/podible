@@ -1,3 +1,5 @@
+import { queueTvAcquisition } from "../../src/tv/acquisition-input";
+import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
 import assert from "node:assert/strict";
 import os from "node:os";
@@ -21,7 +23,7 @@ async function checkPosterShelves(browser: Awaited<ReturnType<typeof chromium.la
       ...fixtureMovie, tmdbId: 500 + index, title, year: 2020 + index,
       posterUrl: index === 3 ? null : `${art}${index === 4 ? "broken" : index}.svg`,
     }, policy);
-    const acquisition = repo.movies.startAcquisition(requested.targetId, "initial", () => repo.createJob({ type: "metadata_hydration" }).id).acquisition;
+    const acquisition = queueMovieAcquisition(repo, requested.targetId, "initial").acquisition;
     const id = randomUUID();
     const version = repo.movies.recordVersion(acquisition.id, fixtureFacts(), [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 10, probe: {} }]);
     publishFixtureMovie(repo.movies, requested.targetId, version, 0);
@@ -41,7 +43,7 @@ async function checkPosterShelves(browser: Awaited<ReturnType<typeof chromium.la
       ...entry, key: `tvdb:${800 + index}`, tvdbId: 800 + index, tmdbId: 800 + index, title,
       posterUrl: `${art}${index + 7}.svg`,
     }, policy, [1]);
-    const acquisition = repo.tv.startAcquisition(requested.targetId, "initial", () => repo.createJob({ type: "metadata_hydration" }).id, requested.requestId).acquisition;
+    const acquisition = queueTvAcquisition(repo, requested.requestId, "initial").acquisition;
     const id = randomUUID();
     const version = repo.tv.recordVersion(acquisition.id, { identityVerified: true }, [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 10, probe: {}, episodeIds: [requested.episodeIds[0]!] }]);
     repo.tv.stagePublication(requested.targetId, version, 0);

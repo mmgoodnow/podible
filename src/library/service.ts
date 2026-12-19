@@ -195,12 +195,11 @@ function idempotentResult(repo: BooksRepo, existing: ReleaseRow, runtime: Snatch
 export async function runSearch(settings: AppSettings, request: SearchRequest) {
   const batch = await runSearchBatch(settings, request);
   if (!batch.results.length && batch.failures.length) throw new IndexerSearchError(batch.failures);
-  return batch.results;
+  return rankSearchResults(request.query,request.media,batch.results).map(entry=>entry.result);
 }
 
 export async function runSearchBatch(settings: AppSettings, request: SearchRequest, options?: import("../media/indexer-gateway").SearchOptions): Promise<IndexerSearchBatch> {
-  const {results,failures} = await searchInventory(settings, request.media, request.query, options);
-  return { failures, results: rankSearchResults(request.query, request.media, results).map((entry) => entry.result) };
+  return searchInventory(settings,request.media,request.query,options);
 }
 
 function retainManualChoice(repo:BooksRepo, bookId:number, media:MediaType, releaseId:number, releaseTitle:string,
@@ -372,7 +371,18 @@ export async function planSnatchGroup(
   const returning = initial && request.parts.length > 1 && selected == null
     ? repo.transaction(() => returningEdition(repo, request, runtime)) : undefined;
   const verified = returning && await verifyReturningParts(repo, request, runtime, returning);
-  const manifestationId = repo.transaction(() => {
+  const input = {
+    bookId: request.bookId,
+    kind: request.mediaType,
+    label: request.manifestation.label,
+    editionNote: request.manifestation.editionNote,
+    selectionNote: request.manifestation.selectionNote ?? null,
+    language,
+    preferredScore: PENDING_EDITION_SCORE
+  };
+  const deferred = runtime.bookUpgrade && request.parts.length === 1 && selected == null
+    ? {operationKey:runtime.operationKey,input,...runtime.bookUpgrade} : undefined;
+  const allocate = () => repo.transaction(() => {
     if (selected != null) {
       const edition = repo.assets.getManifestation(selected);
       if (!edition || edition.book_id !== request.bookId)
@@ -381,15 +391,6 @@ export async function planSnatchGroup(
         throw new Error(`Manifestation ${selected} is ${edition.kind}, not ${request.mediaType}`);
       return selected;
     }
-    const input = {
-      bookId: request.bookId,
-      kind: request.mediaType,
-      label: request.manifestation.label,
-      editionNote: request.manifestation.editionNote,
-      selectionNote: request.manifestation.selectionNote ?? null,
-      language,
-      preferredScore: PENDING_EDITION_SCORE
-    };
     if (returning) {
       runtime.assertWanted?.();
       const current = returningEdition(repo, request, runtime);
@@ -408,8 +409,15 @@ export async function planSnatchGroup(
     });
     return id;
   });
-  const choiceId = request.parts.length > 1 ? "book:"+manifestationId : undefined;
-  const candidate = {bookId:request.bookId,media:request.mediaType,candidateId:manifestationId,parts:request.parts.length};
+  // Initial reviews and ordered slots are durable reservations. An upgrade
+  // with a single source needs only its approval until files prove coverage.
+  const reserved = deferred ? undefined : allocate();
+  const choiceId = request.parts.length > 1 ? "book:"+reserved : undefined;
+  function stageReview(candidateId:number) {
+    const candidate = {bookId:request.bookId,media:request.mediaType,candidateId,parts:request.parts.length};
+    if (runtime.bookRepair) stageBookRepair(repo,{...candidate,...runtime.bookRepair});
+    if (runtime.bookUpgrade) stageBookUpgrade(repo,{...candidate,...runtime.bookUpgrade});
+  }
   const choices = repo.acquisitionParts;
   const {registration} = runtime;
   async function registerPart(part:SnatchPart, selectionIndex:number, assertCurrent:()=>void):Promise<DownloadStep<SnatchResult>> {
@@ -436,7 +444,7 @@ export async function planSnatchGroup(
     const offer = releaseOfferFromResult(evidence.selected);
     repo.releaseHealth.assertEligible(offer.key, explicitHash ?? "");
     snatchLog(
-      `[snatch] start book=${request.bookId} media=${request.mediaType} provider=${JSON.stringify(part.provider)} title=${JSON.stringify(part.title)} guid=${JSON.stringify(providerGuid)} explicit_hash=${JSON.stringify(explicitHash)} manifestation=${manifestationId} sequence=${sequenceInManifestation}`
+      `[snatch] start book=${request.bookId} media=${request.mediaType} provider=${JSON.stringify(part.provider)} title=${JSON.stringify(part.title)} guid=${JSON.stringify(providerGuid)} explicit_hash=${JSON.stringify(explicitHash)} manifestation=${reserved ?? "pending"} sequence=${sequenceInManifestation}`
     );
 
     const existingByGuid = providerGuid ? repo.bookReleases.byProviderGuid(part.provider, providerGuid) : null;
@@ -469,14 +477,14 @@ export async function planSnatchGroup(
     snatchLog(`[snatch] derived_hash=${derivedHash}`);
 
     if (runtime.audioEditionRequestId !== undefined) {
-      const { part } = audioEditionPart(repo, runtime.audioEditionRequestId, manifestationId, sequenceInManifestation);
+      const { part } = audioEditionPart(repo, runtime.audioEditionRequestId, reserved!, sequenceInManifestation);
       if (part && repo.bookReleases.get(part.releaseId)?.info_hash !== derivedHash)
         throw new Error("Audiobook edition part changed torrent identity");
     }
 
     const checkEditionReplay = (existing: ReleaseRow) => {
       if (runtime.audioEditionRequestId === undefined) return;
-      const { part } = audioEditionPart(repo, runtime.audioEditionRequestId, manifestationId, sequenceInManifestation);
+      const { part } = audioEditionPart(repo, runtime.audioEditionRequestId, reserved!, sequenceInManifestation);
       if (part?.releaseId !== existing.id) throw new Error("Audiobook edition part is already linked to another acquisition");
     };
 
@@ -505,8 +513,9 @@ export async function planSnatchGroup(
       let assigned:JobRow|undefined;
       if (current && source) {
         if (source.infoHash !== derivedHash ||
-            source.manifestationId !== manifestationId ||
-            source.sequenceInManifestation !== sequenceInManifestation ||
+            source.manifestationId !== (reserved ?? null) ||
+            source.sequenceInManifestation !== (deferred ? null : sequenceInManifestation) ||
+            (deferred && !Bun.deepEquals(source.approval?.candidate,deferred,true)) ||
             source.audioEditionRequestId !== runtime.audioEditionRequestId ||
             source.repairReviewJobId !== runtime.bookRepair?.reviewJobId)
           throw new Error("Submitted book part changed ownership");
@@ -549,10 +558,12 @@ export async function planSnatchGroup(
       if (priorRelease && (existing?.id !== priorRelease.id || retained !== priorRelease.retained))
         throw new Error("Returning book part changed ownership");
       if (existing && !retained) return join(existing);
+      const manifestationId = reserved ?? null;
       // Only a new writer starts a review. A duplicate registration joins
       // its existing writer and must not leave a second publication intent.
-      if (initial && selected == null && selectionIndex === 0) stageBookUpgrade(repo, {
-        ...candidate, baseline: null, preflight: null, manual: runtime.automatic ? undefined : true,
+      if (initial && manifestationId && selected == null && selectionIndex === 0) stageBookUpgrade(repo, {
+        bookId:request.bookId,media:request.mediaType,candidateId:manifestationId,parts:request.parts.length,
+        baseline:null,preflight:null,manual:runtime.automatic ? undefined : true,
       });
 
       const reason = runtime.bookRepair ? "recovery" : runtime.bookUpgrade ? "upgrade" : "initial";
@@ -574,7 +585,7 @@ export async function planSnatchGroup(
       for (const evidence of retainedEvidence) retainBookSelectedCopies(repo, release, evidence);
 
       const destination = {
-        infoHash: derivedHash, manifestationId, sequenceInManifestation,
+        infoHash: derivedHash, manifestationId, sequenceInManifestation: deferred ? null : sequenceInManifestation,
         preferAgentImport: runtime.preferAgentImport === true,
         repairReviewJobId: runtime.bookRepair?.reviewJobId,
         audioEditionRequestId: runtime.audioEditionRequestId,
@@ -583,8 +594,8 @@ export async function planSnatchGroup(
       // with the assignment so a retry never refetches a mutable listing.
       if (!journaled) registration.pin(selectionIndex,offer,binding,torrentBytes);
       const {transfer} = choices.transferReceipt("book:"+release.id,derivedHash);
-      choices.assignSource({id:"book:"+manifestationId,writer:writerId,position:selectionIndex,
-        offer:offer.key,releaseId:release.id,transfer},destination);
+      choices.assignSource({id:manifestationId ? "book:"+manifestationId : null,writer:writerId,position:selectionIndex,
+        offer:offer.key,releaseId:release.id,transfer},destination,deferred);
       const job = repo.getJob(writerId);
       if (!job) throw new Error("Missing acquisition writer");
       repo.authorizeBookSource(job,release.id);
@@ -613,12 +624,11 @@ export async function planSnatchGroup(
 
   const joined = returning?.join;
   const cleanup = () => {
-    if (selected == null && runtime.audioEditionRequestId === undefined && !joined)
-      repo.assets.pruneEmptyManifestationIfUnreferenced(manifestationId);
+    if (reserved && selected == null && runtime.audioEditionRequestId === undefined && !joined)
+      repo.assets.pruneEmptyManifestationIfUnreferenced(reserved);
   };
   try {
-    if (runtime.bookRepair) stageBookRepair(repo,{...candidate,...runtime.bookRepair});
-    if (runtime.bookUpgrade) stageBookUpgrade(repo,{...candidate,...runtime.bookUpgrade});
+    if (reserved) stageReview(reserved);
     const writer = joined ?? writerId;
     const prefix = choiceId ? submittedPrefix(repo,request,runtime,choiceId,writer) : [];
     return {
@@ -636,7 +646,7 @@ export async function planSnatchGroup(
       cleanup,
       complete({results,assertAssigned}) {
         for (const [index,row] of results.entries())
-          runtime.onLog?.(`part=${index} manifestation=${manifestationId} snatch_release=${row.release.id} download_job=${row.jobId} idempotent=${row.idempotent}`);
+          runtime.onLog?.(`part=${index} manifestation=${reserved ?? "pending"} snatch_release=${row.release.id} download_job=${row.jobId} idempotent=${row.idempotent}`);
         const failed = results.find(rejectedSnatch);
         if (failed && !joined) return runtime.reject(failed);
         return repo.transaction(() => {

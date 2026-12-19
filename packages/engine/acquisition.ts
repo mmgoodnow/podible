@@ -1,4 +1,6 @@
-import { itemKey, type LibraryItemRef } from "./item";
+import { resolveReleaseIndexes } from "./rules";
+import type { FileRecord, Listing, Inspection as Assessment } from "./item";
+import { itemKey, itemScope, type ItemPolicy, type ItemScope, type PolicyEvidence, type LibraryItemRef } from "./item";
 import { remainingPositions, searchWindow, type CandidateHistory, type RankingCursor, type Discovery } from "./choices";
 
 // These are in-memory transitions, not new journal entries. An exception (including
@@ -37,6 +39,66 @@ export type RejectionPolicy = {
   record(rejection: RejectedRelease, action: RecoveryAction): RecoveryAction;
   finish?(failure:RejectedRelease,action:RecoveryAction):void;
 };
+
+// Resolve the domain roster once per turn. Only storage can supply active
+// versions and demand; catalog metadata cannot grant a writer extra items.
+export function acquisitionSubject<P extends ItemPolicy<PolicyEvidence>>(
+  family:P, catalogId:string|number, evidence:Parameters<P["catalog"]>[1],
+  demand:ItemScope | ItemScope["action"], assertActive:()=>void,
+) {
+  const work = family.catalog(catalogId,evidence);
+  const scope = itemScope(work,typeof demand === "string" ? demand : demand.action);
+  if (typeof demand !== "string") {
+    if (work.workId !== demand.workId || work.items.length !== demand.items.length)
+      throw Error("Catalog scope no longer matches demand");
+    scope.items = scope.items.map((item,i) => {
+      const saved = demand.items[i]!;
+      if (item.id !== saved.id || item.format !== saved.format || item.policyKey !== saved.policyKey)
+        throw Error("Catalog item no longer matches demand");
+      return {...item,wanted:saved.wanted,active:saved.active,files:saved.files};
+    });
+  }
+  const byId = new Map(scope.items.map(item=>[item.id,item]));
+  const items = scope.items.map(item=>item.id);
+  function member(id:string) {
+    const item = byId.get(id);
+    if (!item) throw Error("Unknown acquisition item");
+    return item;
+  }
+  const subject = {
+    family,scope,items,assertActive,
+    rank(offers:readonly Listing[], evidence:Parameters<P["rank"]>[2]) {
+      const groups = family.rank(scope,offers,evidence);
+      const claimed = new Set<number>();
+      for (const indexes of groups) {
+        if (!indexes.length) throw Error("Empty release selection");
+        resolveReleaseIndexes(offers,indexes,claimed);
+      }
+      return groups;
+    },
+    assess(id:string, parts:readonly Listing[], inspected:Assessment, evidence:Parameters<P["assess"]>[3]) {
+      return family.assess(member(id),parts,inspected,evidence) as ReturnType<P["assess"]>;
+    },
+    coverage(files:readonly FileRecord[], evidence:Parameters<P["coverage"]>[2]) {
+      const available = new Set(files.map(file=>file.id));
+      if (available.size !== files.length) throw Error("Import received a duplicate file");
+      const rows = family.coverage(scope,files,evidence) as ReturnType<P["coverage"]>;
+      for (const {itemId,fileIds} of rows) {
+        member(itemId);
+        if (!fileIds.length || fileIds.some(id=>!available.has(id)) || new Set(fileIds).size !== fileIds.length)
+          throw Error("Import selected an unknown or duplicate file");
+      }
+      return rows;
+    },
+    publication(id:string, destination:string, evidence:Parameters<P["publication"]>[2]) {
+      const name = family.publication(member(id).id,destination,evidence);
+      if (!name.trim()) throw Error("Missing publication destination");
+      return name;
+    },
+  };
+  checkScope(subject);
+  return subject;
+}
 
 type Scope = {
   items: readonly (LibraryItemRef | string)[];
@@ -84,13 +146,14 @@ type Downloads<D,S,I,V> = Import<S,I,V> & {
   download(attachment:D): Outcome<{ready:readonly S[]; park?:()=>never}>;
 };
 
-type Registration<R,D,S,I,V> = Scope & { attach(release:R):Outcome<D> } & Downloads<D,S,I,V>;
+type Registration<R,D,S,I,V> = Scope & { attach(release:R, settlement?:RegistrationProof):Outcome<D> } & Downloads<D,S,I,V>;
 
 type Source = { key: string; infoHash: string };
+export type RegistrationProof = Source & {proof:"bound"|"absent"; stopped?:boolean};
 type Pending = Source & {
   // Some stores must bind an interrupted member before the group can
   // continue. Others return the reconciliation with the attachment.
-  reconcile?():Promise<Source & {proof:"bound"|"absent"}>;
+  reconcile?():Promise<RegistrationProof>;
 };
 type Eligibility = {
   isBlocked(source: Source): boolean;
@@ -166,7 +229,7 @@ function approve<R>(scope: Scope & {admission:Admission}, proposal:Proposal<R>, 
   return rejection ?? proposal.release;
 }
 
-export type MediaAdapter<A, R, D, S, I, V> = Registration<R, D, S, I, V> & {
+export type AcquisitionPage<A, R, D, S, I, V> = Registration<R, D, S, I, V> & {
   admission: Admission;
   discovery: Discovery<A>;
   select(attempt: A, alternatives: Alternatives<A>): Selection<Proposal<R> | RejectedRelease>;
@@ -224,7 +287,7 @@ async function* execute<R,D,S,I,V>(entry:Entry<R,D,S,I,V>): Program<"done" | "re
           throw Error("Cannot reconcile pending registration");
         ports.assertActive();
       }
-      const result = await entry.ports.attach(entry.release);
+      const result = await entry.ports.attach(entry.release,settled);
       if (result === "done") return "done";
       if (result instanceof RejectedRelease) {
         if (pending && !settled && (!(result instanceof ReconciledRejection) || result.key !== pending.key ||
@@ -300,7 +363,7 @@ async function* importSource<S,I,V>(ports:Scope & Import<S,I,V>,source:S):Progra
   return yield* publish(ports,version);
 }
 
-export function acquire<A,R,D,S,I,V>(adapter: MediaAdapter<A,R,D,S,I,V>) {
+export function acquire<A,R,D,S,I,V>(adapter: AcquisitionPage<A,R,D,S,I,V>) {
   return drive(fulfill(prepared(adapter)));
 }
 
@@ -315,15 +378,18 @@ async function* publish<V,T>(ports:Publisher<V,T>, version:V): Program<T> {
 
 // The intermediate types are paired at construction. The dispatcher only
 // needs the terminal type; no plan can supply a generator or continuation.
-type Page = MediaAdapter<unknown,unknown,unknown,unknown,unknown,unknown>;
+type Page = AcquisitionPage<unknown,unknown,unknown,unknown,unknown,unknown>;
 type Ranking = { page:Page; refill?(first:number):Promise<Page|null> };
 type Inspection = Extract<Entry<never,never,unknown,unknown,unknown>,{stage:"inspect"}>;
 type Receipt<T> = { intent:"verify"; publisher:Publisher<unknown,T>; version:unknown };
-export type AcquisitionPlan<T> = Receipt<T> | (
-  (({intent:"offers"} & (Ranking | {
-    local?: Publisher<unknown,"done"|undefined> & {versions:Iterable<unknown>};
-    ranking():Promise<Ranking|null>;
-  })) | (Inspection & {intent:"inspect"})) & {finish?():T}
+type Inventory = Publisher<unknown,"done"|undefined> & {
+  checkpoints?:Page["checkpoints"];
+  stagedVersion?():Promise<unknown>;
+  reusableVersions?():Iterable<unknown>;
+};
+export type AcquisitionPlan<T> = Receipt<T> | ((
+  {intent:"offers"; inventory?: Inventory; ranking():Promise<Ranking|null>} |
+  (Inspection & {intent:"inspect"})) & {finish?():T}
 );
 
 export function resume<S,I,V>(entry:Extract<Entry<never,never,S,I,V>,{stage:"inspect"}>) {
@@ -334,9 +400,15 @@ export function resumePublication<V,T>(publisher:Publisher<V,T>, version:V):Rece
   return {intent:"verify",publisher,version};
 }
 
-export function prepared<A,R,D,S,I,V,T = "done">(page:MediaAdapter<A,R,D,S,I,V>,finish?:()=>T,
-  refill?:(first:number)=>Promise<MediaAdapter<A,R,D,S,I,V>|null>) {
-  return {intent:"offers" as const,page,finish,refill};
+export function prepared<A,R,D,S,I,V,T = "done">(page:AcquisitionPage<A,R,D,S,I,V>,finish?:()=>T,
+  refill?:(first:number)=>Promise<AcquisitionPage<A,R,D,S,I,V>|null>) {
+  return {intent:"offers" as const,inventory:page,ranking:async () => ({page,refill}),finish};
+}
+
+function checkpoint<A,R,D,S>(receipts?:Checkpoints<A,R,D,S>) {
+  const {registration,transfer,inspection} = receipts ?? {};
+  if ([registration,transfer,inspection].filter(Boolean).length > 1) throw Error("Conflicting acquisition checkpoints");
+  return {registration,transfer,inspection,saved:registration ?? transfer ?? inspection};
 }
 
 async function* ranked({page,refill}:Ranking):Program<void> {
@@ -375,13 +447,23 @@ export async function* fulfill<T>(input:AcquisitionPlan<T> | (()=>Promise<Acquis
   if (plan.intent === "verify") return yield* publish(plan.publisher,plan.version);
   if (plan.intent === "inspect") {
     if ((yield* execute(plan)) === "retry") throw new Error("A delegated writer cannot select a replacement");
-  } else if ("page" in plan) {
-    yield* ranked(plan);
   } else {
-    if (plan.local) {
-      if ((yield* localVersions(plan.local,plan.local.versions)) === "done")
+    const {inventory} = plan;
+    if (inventory) {
+      checkScope(inventory);
+      const {registration,saved} = checkpoint(inventory.checkpoints);
+      const staged = await inventory.stagedVersion?.();
+      inventory.assertActive();
+      if (staged !== undefined) {
+        if (registration) throw Error("Publication conflicts with a pending registration");
+        yield* publish(inventory,staged);
         return plan.finish ? plan.finish() : "done";
-      plan.local.assertActive();
+      }
+      const local = saved ? undefined : inventory.reusableVersions?.();
+      for (const version of local ?? []) {
+        if ((yield* publish(inventory,version)) === "done") return plan.finish ? plan.finish() : "done";
+      }
+      inventory.assertActive();
     }
     const ranking = await plan.ranking();
     if (ranking) yield* ranked(ranking);
@@ -389,31 +471,11 @@ export async function* fulfill<T>(input:AcquisitionPlan<T> | (()=>Promise<Acquis
   return plan.finish ? plan.finish() : "done";
 }
 
-async function* localVersions<V>(ports:Publisher<V,"done"|undefined>, versions:Iterable<V>): Program<"done"|undefined> {
-  for (const version of versions) {
-    if ((yield* publish(ports,version)) === "done") return "done";
-  }
-}
-
-async function* candidates<A,R,D,S,I,V>(adapter:MediaAdapter<A,R,D,S,I,V>): Program<"done"|"exhausted"> {
+async function* candidates<A,R,D,S,I,V>(adapter:AcquisitionPage<A,R,D,S,I,V>): Program<"done"|"exhausted"> {
   checkScope(adapter);
   const substitution = adapter.recovery?.substitution ?? "allowed";
   const {checkpoints} = adapter;
-  const {registration,transfer,inspection} = checkpoints ?? {};
-  if ([registration,transfer,inspection].filter(Boolean).length > 1)
-    throw new Error("Conflicting acquisition checkpoints");
-  const saved = registration ?? transfer ?? inspection;
-  const staged = await adapter.stagedVersion?.();
-  adapter.assertActive();
-  if (staged !== undefined) {
-    if (registration) throw new Error("Publication conflicts with a pending registration");
-    yield* publish(adapter,staged);
-    return "done";
-  }
-  if (!saved && adapter.reusableVersions) {
-    const outcome = yield* localVersions(adapter,adapter.reusableVersions());
-    if (outcome !== undefined) return outcome;
-  }
+  const {registration,transfer,inspection,saved} = checkpoint(checkpoints);
   const location = saved?.position;
   const pinned = typeof location === "number" ? location : undefined;
   let end = adapter.discovery.end;

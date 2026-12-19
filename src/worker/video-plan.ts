@@ -2,10 +2,10 @@ import { movieSelection, tvSelection } from "./video-selection";
 import { movieTransfer, tvTransfer, type MovieProgress, type TvDownload } from "./video-transfer";
 import { movieImport, tvImport } from "./video-import";
 import { moviePublication, tvPublication } from "./publish-versions";
-import { prepared, type Checkpoints } from "@podible/engine/acquisition";
+import { itemKey } from "@podible/engine/item";
+import { prepared, RejectedRelease, type Checkpoints } from "@podible/engine/acquisition";
 import { restoreDownload } from "./attach-download";
-import { downloadPlan, type Plan } from "./download-plan";
-import type { WatchedMember } from "../media/download-observation";
+import { acquisitionInput } from "./acquisition-input";
 import { type WorkerContext } from "./context";
 import type { JobRow } from "../app-types";
 import { fingerprint } from "../media/ranking";
@@ -13,7 +13,7 @@ import { prepareMovie, type MovieRun } from "../movies/acquisition-input";
 import type { MovieServices } from "../movies/operations";
 import { prepareTv, type TvRun } from "../tv/acquisition-input";
 import type { TvInspectionStore } from "../tv/inspection";
-import { configuredTvServices, type TvServices } from "../tv/runtime";
+import { type TvServices } from "../tv/runtime";
 import { completeTvSource } from "../tv/source-reuse";
 
 
@@ -26,7 +26,7 @@ type Add = {attempt:number; clientId:string; offer:{key:string}; cache:{infoHash
 
 // Resume from the last confirmed effect. Reconstruct the client binding here,
 // before a caller can operate on a transfer or inspect its files.
-function videoPlan<A,R,D,S,I,V,P,T>(run: MovieRun | TvRun, ports:Plan<A,R,D,S,I,V,P,T,WatchedMember>, state:{
+function restoreSource<A,R,D,S>(run:MovieRun|TvRun,state:{
   layout: Restore["layout"];
   adding?: Add;
   register(attempt:A):R;
@@ -34,12 +34,8 @@ function videoPlan<A,R,D,S,I,V,P,T>(run: MovieRun | TvRun, ports:Plan<A,R,D,S,I,
   restore(attempt:A, attachment:Attachment):D;
   inspection?:Checkpoints<A,R,D,S>["inspection"];
   resumeInspection?(attachment:Attachment):S;
-  clear():void;
-  progress: {clear(stage:string):void;clearRegistration(stage:string):void};
-  fixed?:boolean;
-  stop?():void;
 }) {
-  const {ctx,history,active,services:{client},repo,acquisition} = run;
+  const {active,services:{client},repo,acquisition} = run;
   const {adding,pending,resumeInspection} = state;
   const restore = (pin:Pending) => restoreDownload({...pin,records:repo,client,layout:state.layout,
     acquisitionId:acquisition.id,assertActive:active});
@@ -47,41 +43,41 @@ function videoPlan<A,R,D,S,I,V,P,T>(run: MovieRun | TvRun, ports:Plan<A,R,D,S,I,
     key:pending.key, infoHash:pending.infoHash, position:pending.attempt,
     read:async () => resumeInspection(await restore(pending)),
   } : state.inspection;
-  return prepared(downloadPlan(ctx.repo,history,ports,{
+  return {
     registration: adding && {
       position:adding.attempt, key:adding.offer.key, infoHash:adding.cache.infoHash,
-      read(attempt) {
+      read(attempt:A) {
         if (adding.clientId !== client.id) throw Error("Registration client changed");
         return state.register(attempt);
       },
     },
     transfer: !inspection && pending ? {
       position:pending.attempt, key:pending.key, infoHash:pending.infoHash,
-      async read(attempt) {
+      async read(attempt:A) {
         return state.restore(attempt,await restore(pending));
       },
     } : undefined,
     inspection,
-  },{
-    fixed:state.fixed,
+  };
+}
+
+function releaseSource(progress:{clear(stage:string):void;clearRegistration(stage:string):void},unchanged:()=>boolean) {
+  return {
     clearAbsentRegistration() {
-      state.clear();
-      state.progress.clearRegistration("acquire");
+      if (!unchanged()) throw Error("Registration changed during reconciliation");
+      progress.clearRegistration("acquire");
     },
-    rejection(offer) {
-      return {offer,save:() => state.progress.clear("acquire")};
-    },
-    stopped:state.stop,
-  }));
+    rejection:(offer:import("@podible/engine/acquisition").RejectedRelease) => ({offer,save:() => progress.clear("acquire")}),
+  };
 }
 
 
 export async function movieInputs(ctx:WorkerContext, job:JobRow, services:MovieServices, inspections:MovieProgress) {
   const run = await prepareMovie(ctx,job,services);
   if (!run) return null;
-  const {repo,acquisition,target,configuration,active,current,emit} = run;
-  const {select,canReplace,discovery,exhausted} = movieSelection(run);
-  const {layout,registration,observation} = movieTransfer(run,canReplace,inspections);
+  const {repo,acquisition,target,configuration,current,emit} = run;
+  const choices = movieSelection(run);
+  const {layout,registration,observation} = movieTransfer(run,choices.canReplace,inspections);
   const pending = inspections.resume?.transfer ?? inspections.attachment;
   const {adding} = inspections;
   if (inspections.resume && (!pending || fingerprint(pending) !== inspections.resume.binding))
@@ -93,12 +89,12 @@ export async function movieInputs(ctx:WorkerContext, job:JobRow, services:MovieS
     const {metadata,selection,offer,attempt} = pending;
     return {...attachment,attempt,metadata,selection,offer,prefix:"movie:attempt:"+attempt};
   }
-  return videoPlan(run,{
-    items:[{media:"movie",id:target.id}], assertActive:active, discovery,exhausted,
-    select,registration,observation,...movieImport(run,inspections),...moviePublication(run),
-  },{
-    layout, adding, fixed:!!run.manual.manualOffer,
-    register(attempt) {
+  return prepared(acquisitionInput(ctx.repo,run.history,{
+    subject:run.subject,choices,transfer:{registration,observation},
+    destination:{...movieImport(run,inspections),...moviePublication(run)},
+  },restoreSource(run,{
+    layout, adding,
+    register(attempt:number) {
       if (!adding || adding.jobId !== job.id || adding.acquisitionId !== acquisition.id || adding.targetId !== target.id ||
           adding.configuration !== configuration || adding.revision !== target.revision)
         throw Error("Movie registration no longer matches its request");
@@ -108,38 +104,53 @@ export async function movieInputs(ctx:WorkerContext, job:JobRow, services:MovieS
       linked:() => repo.downloads(target.id,acquisition.id)},
     restore:(_,attachment) => restore(attachment),
     resumeInspection: inspections.resume ? restore : undefined,
-    clear() {
-      if (!adding || repo.acquisition(acquisition.id)?.decision_json !== acquisition.decision_json)
-        throw Error("Movie registration changed during reconciliation");
-    },
-    progress:inspections,
-    stop() {
+  }),{
+    fixed:!!run.manual.manualOffer,
+    ...releaseSource(inspections,()=>!!adding && repo.acquisition(acquisition.id)?.decision_json === acquisition.decision_json),
+    stopped() {
       emit("manual-rejected",current ? "retained" : "blocked",
         "The selected release couldn't be used. Choose another release to try again.");
       repo.finishAcquisition(acquisition.id);
     },
-  });
+  }));
 }
 
-export async function tvInputs(ctx: WorkerContext, job: JobRow, services: TvServices = ctx.tvServices ?? configuredTvServices(ctx.getSettings(), ctx.modelProvider, ctx.repo),
+export async function tvInputs(ctx: WorkerContext, job: JobRow, services: TvServices,
   inspections: TvInspectionStore) {
   const run = await prepareTv(ctx, job, services, inspections);
   if (!run) return null;
   if (run.snapshot.consumedSources) run.emit("sources-consumed", "retained", `Skipped ${run.snapshot.consumedSources} verified source(s): no unused playable members for missing requested episodes`);
-  const { acquisition, repo, resumeInspection, pending, adding, active, episodes } = run;
+  const { acquisition, repo, resumeInspection, pending, adding, active,subject,policy,promotion } = run;
 
   const choices = tvSelection(run);
-  const {discovery,select,exhausted} = choices;
   const {layout,registration,observation} = tvTransfer(run,choices);
   const {inspect,claim,checkBinding} = tvImport(run);
   type Source = TvDownload & {inspection?:NonNullable<typeof resumeInspection>};
-  return videoPlan(run,{
-    items:episodes.map(ep => ({media:"tv" as const,id:ep.id})), assertActive:active,
-    discovery,select,exhausted,registration,observation,inspect:(input:Source) => inspect(input,input.inspection),
-    claim,...tvPublication(run,choices.readRanking),
-  },{
-    layout, adding, progress:inspections,
-    register(plan) {
+  async function inspectSource(input:Source) {
+    const result = await inspect(input,input.inspection);
+    if (result === "done" || result instanceof RejectedRelease) return result;
+    const {key,provider} = input.releaseEvidence;
+    const listing = {id:key,provider,externalId:input.source.offerKey};
+    // A shared file is indivisible. Independent files can survive a denied
+    // member, but a season replacement must still cover the entire roster.
+    const eligible = result.eligible.filter(({file,mapping,facts}) => {
+      const files = [{id:String(file.index),path:file.name,sizeBytes:file.sizeBytes}];
+      return mapping.episodeIds.every(id =>
+        subject.assess(itemKey({media:"tv",id}),[listing],{phase:"imported",files},
+          {policy,facts,current:null,confirmedDefect:false}).eligibility === "eligible");
+    });
+    if (!eligible.length || (promotion && eligible.length !== result.eligible.length))
+      return new RejectedRelease(promotion ? "coverage" : input.reusable ? "reuse" : "invalid-files",
+        key,input.source.ref.nativeId);
+    return {...result,eligible};
+  }
+  type Attempt = Parameters<typeof choices.select>[0];
+  return prepared(acquisitionInput(ctx.repo,run.history,{
+    subject:run.subject,choices,transfer:{registration,observation},
+    destination:{inspect:inspectSource,claim,...tvPublication(run,choices.readRanking)},
+  },restoreSource(run,{
+    layout, adding,
+    register(plan:Attempt) {
       if (!adding) throw Error("Missing TV registration");
       return {...adding,kind:"new" as const,plan};
     },
@@ -173,8 +184,5 @@ export async function tvInputs(ctx: WorkerContext, job: JobRow, services: TvServ
         return { attempt,prefix,skipFileIndexes,reusable,source,releaseEvidence,inspection:resumeInspection };
       },
     },
-    clear() {
-      if (!adding || inspections.adding !== adding) throw Error("TV registration changed during reconciliation");
-    },
-  });
+  }),releaseSource(inspections,()=>!!adding && inspections.adding === adding)));
 }

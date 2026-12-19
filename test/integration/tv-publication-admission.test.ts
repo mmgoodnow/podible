@@ -1,3 +1,5 @@
+import { admittedJob } from "../fixtures/jobs";
+import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
@@ -29,9 +31,7 @@ test.each([false, true])(`reconciliation clears an abandoned publication; select
       airDate: "2020-01-01", runtimeMinutes: 24,
       numbering: [{ scheme: "tvdb:aired", season: 1, episode: id, absolute: id }] })) };
   const request = repo.tv.request(user.id, catalog, settings.movies.qualityPolicy, catalog.episodes.map(ep => ep.key));
-  const enqueue = (episodeId: number) => repo.tv.startAcquisition(request.targetId, "initial", id => repo.createJob({
-    type: "tv_acquire", payload: { acquisitionId: id }, maxAttempts: 1
-  }).id, request.requestId, [episodeId]).acquisition;
+  const enqueue = (episodeId: number) => admittedJob(repo, queueTvAcquisition(repo, request.requestId, "initial", [episodeId]), { maxAttempts: 1 }).acquisition;
   const fixture = createFixtureMovieServices(root);
   let scans = 0, verifications = 0, entered = false;
   const start = () => testWorker({ repo, getSettings: () => repo.getSettings(), onLog() {}, tvServices: {

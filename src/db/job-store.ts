@@ -14,6 +14,7 @@ import { applyWithdrawal, type WithdrawalService } from "./lifecycle/withdrawal"
 import { bookDownloads, reviewProducer } from "./lifecycle/book-attempts";
 import { assertDiscovery, attachedSources, bookSelection, bookWriters, bookScope, retryReservation,
   selectedSources } from "./lifecycle/discovery";
+import { itemCommand } from "../media/item-family";
 import { bookJobs, type BookFormat } from "../media/formats";
 import { candidateHistory } from "./lifecycle/decisions";
 import type { RejectionReason } from "@podible/engine/acquisition";
@@ -140,19 +141,30 @@ export class JobStore {
   }
 
   createJob(input: CreateJobInput): JobRow {
+    if (!isOperationJob(input.type)) throw new Error("Unknown executable job type");
+    if (input.status && input.status !== "queued")
+      throw new Error("New jobs must be enqueued, not assigned an execution status");
+    if (input.type === "movie_acquire" || input.type === "tv_acquire")
+      throw new Error("Video acquisition jobs require admission");
+    if (input.type === "item_lifecycle") {
+      const command = itemCommand.safeParse(input.payload);
+      if (!command.success || command.data.action !== "retire" || !this.db.inTransaction ||
+          input.idempotencyKey !== "item-job:" + command.data.id || !input.nextRunAt ||
+          input.releaseId != null || input.bookId != null)
+        throw new Error("Item acquisition jobs require admission");
+    }
+    if (input.type === "torrent_reuse" && itemCommand.safeParse(input.payload).success)
+      throw new Error("Selected reuse jobs require admission");
     return this.transaction(() => {
-      const now = nowIso();
-      if (!isOperationJob(input.type)) throw new Error("Unknown executable job type");
-      const destination = input.releaseId && input.type === bookJobs.import ? splitDestination(input.payload) : null;
-      const payload = destination?.options ?? input.payload;
-      if (input.status && input.status !== "queued")
-        throw new Error("New jobs must be enqueued, not assigned an execution status");
       if (input.type === bookJobs.acquire && input.bookId != null && input.releaseId == null) {
-        const formats = bookScope(JSON.stringify(payload) ?? null).media;
-        const receipt = this.admit({kind:"book",bookId:input.bookId,formats,job:input,
-          commandId:input.idempotencyKey && "book-job:"+input.idempotencyKey});
+        const formats = bookScope(JSON.stringify(input.payload) ?? null).media;
+        const receipt = admit(this.db,{kind:"book",bookId:input.bookId,formats,job:input,
+          commandId:input.idempotencyKey && "book-job:"+input.idempotencyKey},this);
         return this.getJob(receipt.primary!.acquisition.jobId)!;
       }
+      const now = nowIso();
+      const destination = input.releaseId && input.type === bookJobs.import ? splitDestination(input.payload) : null;
+      const payload = destination?.options ?? input.payload;
       const row = ensureJob(this.db, input, payload, now);
       if (input.releaseId != null) linkJob(this.db,row.id,sourceOrigin(this.db,"book:"+input.releaseId).acquisition_id);
       if (!this.getJobExecution(row.id)) {

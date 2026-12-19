@@ -1,5 +1,5 @@
 import { AttemptStore, attemptDemand } from "@podible/lifecycle/store";
-import { planAdmission, type Resume } from "@podible/engine/demand";
+import { planAdmission } from "@podible/engine/demand";
 import { recordDecisionReleases } from "./releases";
 import { reservedJobs } from "./job-links";
 import { formatJobs } from "../../media/formats";
@@ -75,8 +75,6 @@ export function videoAttempts<K extends Video>(db: Database, kind: K, filter:
 export function openVideoJobs<K extends Video>(db: Database, kind: K, targetId: number) {
   return videoWriters(db,kind,targetId).map(({attempt,writers}) => ({attempt,active:writers[0].state === "live"}));
 }
-
-export type ResumeVideo = (actions: readonly Resume[]) => void;
 
 // Feed previews use the same reservations as explicit admission, without
 // touching the execution. History and withdrawal still use openVideoJobs.

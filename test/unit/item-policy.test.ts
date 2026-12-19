@@ -1,0 +1,103 @@
+import { expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { album, albumClients } from "../fixtures/album";
+import { bookFamily } from "@podible/books/family";
+import { movieFamily } from "@podible/movies/family";
+import { tvFamily } from "@podible/tv/family";
+import { itemScope, type FileRecord, type ItemPolicy, type PolicyEvidence } from "@podible/engine/item";
+import { factsFromVideoProbe } from "@podible/video/facts";
+import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
+
+const offers = ["original", "other"].map(id => ({ id, provider: "fixture", externalId: id }));
+
+// No family-specific argument lists, including for the ordered/shared file cases.
+function review<E extends PolicyEvidence>(family: ItemPolicy<E>, evidence: E, files: FileRecord[], id: string | number = 7) {
+  const scope = itemScope(family.catalog(id, evidence.catalog), "initial");
+  const item = scope.items[0]!;
+  const ranked = family.rank(scope, offers, evidence.rank);
+  const parts = ranked[0]!.map(index => offers[index]!);
+  const grade = family.assess(item, parts, { phase: "imported", files }, evidence.assess);
+  const assignments = family.coverage(scope, files, evidence.coverage);
+  const destination = family.publication(item.id, "3", evidence.publication);
+  return { ranked, grade, assignments, destination };
+}
+
+test("registered album uses the same policy calls for both tracks on a single recording", async () => {
+  const root = mkdtempSync(join(tmpdir(), "album-policy-"));
+  try {
+    const family = albumClients(root).services.families[0]!;
+    const catalog = await family.resolve(album.catalogId);
+    const result = review(family, {
+      catalog, rank: undefined, assess: undefined, coverage: undefined, publication: undefined,
+    }, [{ id: "disc", path: "original.flac", sizeBytes: 4096 }], album.catalogId);
+    expect(result.ranked).toEqual([[0]]);
+    expect(result.assignments).toEqual(catalog.items.map(item => ({ itemId: item.id, fileIds: ["disc"] })));
+  } finally {
+    rmSync(root, { recursive: true });
+  }
+});
+
+test("book formats keep distinct items and explicit part order", () => {
+  expect(bookFamily.catalog(7, ["ebook", "audio"]).items.map(item => item.id)).toEqual(["ebook:7", "audio:7"]);
+  const parts = ["B.mp3", "A.mp3"].map(path => ({ id: path, path, sizeBytes: 100 }));
+  const result = review(bookFamily, {
+    catalog: ["audio"] as const,
+    rank: { query: "Title", results: [{ title: "Title epub" }, { title: "Title audiobook" }] },
+    assess: { improvement: "better", reason: "complete edition", requirements: {
+      work: "compatible", language: "compatible", translation: "not-applicable", narration: "compatible",
+      abridgement: "compatible", edition: "compatible",
+    } } as const,
+    coverage: { explicit: true },
+    publication: { id: 7, title: "Title", author: "Author" },
+  }, parts);
+  expect(result).toMatchObject({
+    ranked: [[1], [0]], grade: { eligibility: "eligible" }, destination: "Author/Title",
+    assignments: [{ itemId: "audio:7", fileIds: ["B.mp3", "A.mp3"] }],
+  });
+});
+
+const probe = { streams: [
+  { codec_type: "video", codec_name: "h264", width: 1280, height: 720 },
+  { codec_type: "audio", tags: { language: "eng" } },
+] };
+const claims = { identityVerified: true, source: "web" as const, cut: null, proper: false };
+const facts = factsFromVideoProbe(probe, claims);
+const files = [{ index: 4, name: "video.mkv", sizeBytes: 100, probe }];
+const inspection = { policy, files, count: 1, blocked: false, complete: true };
+const inventory = [{ id: "object", path: "video.mkv", sizeBytes: 100 }];
+const rank = { policy, facts: [facts, { ...facts, proper: true }] };
+
+test("video ranking defers ties; equal movie quality requires a confirmed repair", () => {
+  const work = movieFamily.catalog(7, 12);
+  expect(work.items).not.toEqual(movieFamily.catalog(7, 13).items);
+  const scope = itemScope(work, "upgrade");
+  expect(movieFamily.rank(scope, offers, { policy, facts: [facts, facts] })).toEqual([]);
+  const plan = { fileIndex: 4, facts: claims, reason: "main film" };
+  const coverage = { plan, inspection, current: facts, confirmedDefect: true };
+  expect(() => movieFamily.coverage(scope, inventory, { ...coverage, confirmedDefect: false })).toThrow();
+  const result = review(movieFamily, {
+    catalog: 12, rank, assess: { policy, facts, current: facts, confirmedDefect: true }, coverage,
+    publication: { movie: { title: "Film", tmdbId: 2 }, index: 0, extension: ".mkv" },
+  }, inventory);
+  expect(result.ranked).toEqual([[1], [0]]);
+  expect(result.assignments).toEqual([{ itemId: "movie:12", fileIds: ["object"] }]);
+  expect(result.destination).toContain("t12v3");
+});
+
+test("one file supplies two episodes without claiming the missing third", () => {
+  const plan = { reason: "partial", files: [
+    { fileIndex: 4, episodeIds: [10, 11], facts: claims, reason: "double episode" },
+  ] };
+  const coverage = { plan, inspection, reusable: false, promotion: undefined };
+  const result = review(tvFamily, {
+    catalog: [10, 11, 12], rank, assess: { policy, facts, current: null, confirmedDefect: false }, coverage,
+    publication: { entry: { title: "Series", tvdbId: 1 }, targetId: 2,
+      coordinates: [{ season: 1, episode: 1 }, { season: 1, episode: 2 }], extension: ".mkv" },
+  }, inventory);
+  expect(result.assignments).toEqual(["tv:10", "tv:11"].map(itemId => ({ itemId, fileIds: ["object"] })));
+  expect(result.destination).toContain("S01E01-E02");
+  const narrower = itemScope(tvFamily.catalog(7, [10]), "initial");
+  expect(() => tvFamily.coverage(narrower, inventory, coverage)).toThrow("Unexpected video item");
+});

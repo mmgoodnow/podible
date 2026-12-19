@@ -173,13 +173,13 @@ export function holdings(ctx:Context & Lease,job:number,adapters:RetentionAdapte
       : journal.editions(repo.getJsonState<number>(cursor) ?? 0);
     return {
       async observe() {
-        if (!page().length && !repo.getJsonState(cursor)) return null;
         try { return await (adapters.observeDisk ?? observeRetentionDisk)(mount(ctx,family).contentRoot); }
         catch { return null; }
       },
       async audit(device) {
         const location = mount(ctx,family), {contentRoot,viewRoot,contentId} = location;
         const entries = page();
+        if (!entries.length && !repo.getJsonState(cursor)) return [];
         const last = entries.at(-1);
         let views:ReturnType<typeof bookViewEntries>|undefined;
         return auditPressurePage<{version:string}|ReturnType<typeof journal.editions>[number]>(entries,()=>assertActive(ctx),async entry=>{

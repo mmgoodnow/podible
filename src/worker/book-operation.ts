@@ -1,3 +1,4 @@
+import { bookFamily } from "@podible/books/family";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { MediaType, ReleaseRow } from "../app-types";
@@ -6,7 +7,7 @@ import { restoreBookRanking, saveBookRanking } from "./book-selection";
 import { offer, pinned, attached, selection } from "../media/book-ranking";
 import { requestedForJob } from "./book-demand";
 import type { Scope } from "./acquisition-operation";
-import { resume, RejectedRelease } from "@podible/engine/acquisition";
+import { acquisitionSubject, resume, RejectedRelease } from "@podible/engine/acquisition";
 import type { JobRow } from "../app-types";
 import type { SealedSource, Watch } from "../media/download-observation";
 import { bookRecovery } from "./book-recovery";
@@ -241,7 +242,7 @@ export function bookImport({ctx,job}:Scope) {
   if (!release || release.book_id !== job.book_id) throw Error("Missing book import source");
   const payload = {...JSON.parse(job.payload_json ?? "{}"),...repo.acquisitionParts.requireDestination(job)};
   return resume({stage:"inspect",source:{release,payload},ports:{
-        items:[{media:release.media_type,id:release.book_id}], assertActive:()=>assertWorkerActive(ctx),
+        ...acquisitionSubject(bookFamily,release.book_id,[release.media_type],"initial",()=>assertWorkerActive(ctx)),
         recovery:bookRecovery(ctx,job,release,payload),
         ...bookImportStages(ctx,job),
   }});

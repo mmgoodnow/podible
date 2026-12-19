@@ -1,3 +1,4 @@
+import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
@@ -37,8 +38,7 @@ async function setup() {
   const sourceRoot = path.join(root, "downloads");
   await fs.mkdir(sourceRoot);
   const makeVersion = async (coverage: number[][]) => {
-    const acquisition = repo.tv.startAcquisition(request.targetId, "initial", (id) =>
-      repo.createJob({ type: "tv_acquire", payload: { acquisitionId: id } }).id, request.requestId).acquisition;
+    const acquisition = queueTvAcquisition(repo, request.requestId, "initial").acquisition;
     const files = [];
     for (const episodeIds of coverage) {
       const fileId = randomUUID();

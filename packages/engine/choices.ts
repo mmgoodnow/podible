@@ -1,3 +1,4 @@
+import type { Listing as ReleaseListing } from "./item";
 import type { RecoveryAction, RejectedRelease, RejectionPolicy } from "./acquisition";
 
 export const searchPositions = [0,1,2] as const;
@@ -33,6 +34,28 @@ export function searchWindow<A>(plan: Discovery<A>, substitution: RejectionPolic
   return pinned !== undefined || substitution === "fixed" ? positions : [...retained.map(attempt => ({position:null,attempt})),...positions];
 }
 
+// A reviewer can approve an ordered edition, not arbitrary combinations of
+// its parts. Resolve policy output back to whole server-owned proposals.
+export function rankReviewed<T>(rows:readonly T[], groups:readonly (readonly ReleaseListing[])[],
+  rank:(offers:readonly ReleaseListing[])=>readonly (readonly number[])[]) {
+  if (rows.length !== groups.length) throw Error("Missing release evidence");
+  if (!rows.length) return [];
+  const offers:ReleaseListing[] = [];
+  const approved = new Map<number,number>();
+  for (const [i,parts] of groups.entries()) {
+    if (!parts.length) throw Error("Empty release selection");
+    approved.set(offers.length,i);
+    for (const {id,provider,externalId} of parts) offers.push(Object.freeze({id,provider,externalId}));
+  }
+  return rank(Object.freeze(offers)).map(indexes=>{
+    const first = indexes[0]!, i = approved.get(first);
+    if (i === undefined || indexes.length !== groups[i]!.length || indexes.some((index,j)=>index !== first+j))
+      throw Error("Ranking references an unreviewed release group");
+    approved.delete(first);
+    return rows[i]!;
+  });
+}
+
 // The same transfer cannot be both a member and its own replacement.
 // Never silently drop one part of a conflicting choice.
 export function rankedGroups<T>(options: readonly T[], members: (option:T) => readonly {
@@ -56,6 +79,7 @@ export function rankedGroups<T>(options: readonly T[], members: (option:T) => re
 // Any overlapping transfer in an alternative can strand the whole group.
 export type Member = {key:string;hash?:string|null;url?:string} | {key?:never;hash:string;url?:string};
 type Delay = {retryInMs:number};
+type Alternatives<T> = {choices:T[]; retryInMs?:number; retain?(choices:T[]):void};
 export async function replacementAvailable<T,I=never>(input:{
   allowed:boolean;
   position:number;
@@ -64,16 +88,15 @@ export async function replacementAvailable<T,I=never>(input:{
   remaining:readonly T[];
   members(choice:T):readonly Member[];
   eligible(choice:T):boolean;
-  reviewSaved?(distinct:(part:Member)=>boolean):Promise<{choices:T[];retryInMs?:number}>;
-  search?(distinct:(part:Member)=>boolean, first:number):Promise<{
-    choices:T[]; retryInMs?:number; retain?(choices:T[]):void;
-  }>;
+  reviewSaved?(distinct:(part:Member)=>boolean):Promise<Alternatives<T>>;
+  search?(distinct:(part:Member)=>boolean, first:number):Promise<Alternatives<T>>;
   coverage?:{
     missing:readonly I[];
     covers(choice:T,item:I):Promise<boolean>;
     separately?(item:I,distinct:(part:Member)=>boolean):Promise<boolean|Delay>;
   };
   retain?(choices:T[]):void;
+  stage?(choices:T[],write?:(choices:T[])=>void):void;
 }) {
   const {position,current,coverage} = input;
   if (!input.allowed || !current.length || !remainingPositions(position+1) ||
@@ -87,17 +110,18 @@ export async function replacementAvailable<T,I=never>(input:{
   let choices = input.remaining.filter(usable);
   let retain = input.retain;
   let retry:Delay|false = false;
-  if (!choices.length && input.reviewSaved) {
-    const result = await input.reviewSaved(distinct);
-    choices = result.choices.filter(usable);
-    if (!choices.length && result.retryInMs !== undefined) return {retryInMs:result.retryInMs};
-  }
-  if (!choices.length && input.search) {
-    const result = await input.search(distinct,position+1);
+  for (const lookup of [input.reviewSaved,input.search]) {
+    if (choices.length || !lookup) continue;
+    const result = await lookup(distinct,position+1);
     choices = result.choices.filter(usable);
     retain = result.retain ?? retain;
     if (result.retryInMs !== undefined) retry = {retryInMs:result.retryInMs};
     if (!choices.length && retry) return retry;
+  }
+  function accept(rows:T[]) {
+    if (input.stage) input.stage(rows,retain);
+    else retain?.(rows);
+    return true;
   }
   if (coverage) {
     let gaps:I[]|undefined;
@@ -106,8 +130,7 @@ export async function replacementAvailable<T,I=never>(input:{
       for (const item of coverage.missing) if (!await coverage.covers(choice,item)) missing.push(item);
       if (!missing.length) {
         if (!usable(choice)) return false;
-        retain?.([choice,...choices.filter(other => other !== choice && usable(other))]);
-        return true;
+        return accept([choice,...choices.filter(other => other !== choice && usable(other))]);
       }
       gaps ??= missing;
     }
@@ -122,9 +145,7 @@ export async function replacementAvailable<T,I=never>(input:{
     if (!usable(choices[0]!)) return false;
     choices = choices.filter(usable);
   }
-  if (!choices.length) return false;
-  retain?.(choices);
-  return true;
+  return !!choices.length && accept(choices);
 }
 
 // A provider cooldown is not a failed acquisition attempt. A usable choice
@@ -172,26 +193,6 @@ export function candidatePolicy(history:CandidateHistory, blocked:(offer:Listing
   return {reason,eligible:(offer:Listing) => !reason(offer)};
 }
 
-// Resume the exact approval, even when a feed has since widened. Only
-// uncommitted alternatives compete with the first available search source.
-export function savedChoice<O extends Listing,T extends {offer:O}>(input:SearchInput<O>,
-  sources:ReturnType<typeof searchSources<O>>, cursor:Exclude<RankingCursor,{kind:"stop"}>, position:number,
-  read:(key:string,id:string,position:number)=>T & {alternatives:T[]},
-  reason:(offer:O)=>Failure) {
-  if (cursor.kind === "fresh" || cursor.position !== position) return;
-  const {choice} = cursor;
-  const saved = read(choice.key,choice.rankingId,choice.position);
-  const includes = (source:typeof sources[number],offer:O) =>
-    source.kind === "search" || source.offers.some(row => row.key === offer.key);
-  if (cursor.kind === "resume") {
-    const failure = reason(saved.offer) ?? (!sources.some(s => includes(s,saved.offer)) ? "coverage" as const : undefined);
-    return {selected:saved,existing:choice.rankingId,failure};
-  }
-  if (input.kind === "fixed" || input.kind === "feed-only") return;
-  const [selected,...remaining] = saved.alternatives.filter(({offer}) => includes(sources[0]!,offer) && !reason(offer));
-  if (selected) return {selected,remaining};
-}
-
 // Reviewers recommend keys; only provider inventory supplies transfer identities.
 export function inventory<O extends Listing>(batch:O[], eligible:(offer:O)=>boolean) {
   const offers = batch.filter(eligible);
@@ -230,16 +231,6 @@ export function searchSources<T extends {key:string}>(input: SearchInput<T>, his
   return [...(offers.length ? [batch] : []),{kind:"search" as const}];
 }
 
-// A fresh search can start partway through the attempt budget. Positions are
-// absolute across searches; each entry is a whole alternative, never a part.
-export function rankedWindow<T>(plan: {
-  first: number; position: number; attempts: readonly T[];
-}) {
-  const index = plan.position - plan.first;
-  if (!Number.isSafeInteger(plan.first) || plan.first < 0 || !Number.isSafeInteger(index) ||
-      index < 0 || index > plan.attempts.length) throw new Error("Invalid ranking position");
-  return { current:plan.attempts[index], remaining:plan.attempts.slice(index + 1) };
-}
 export type CommittedRejection = { offer: RejectedRelease; action: RecoveryAction };
 type Records = {
   select(choice: Choice): void;

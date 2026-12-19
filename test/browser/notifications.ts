@@ -1,3 +1,4 @@
+import { queueMovieAcquisition } from "../../src/movies/service";
 import assert from "node:assert/strict";
 import { Database } from "bun:sqlite";
 import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
@@ -30,7 +31,7 @@ try {
   const roots = { contentRoot: path.join(root, "objects"), viewRoot: path.join(root, "view"), serverViewRoot: "/plex/movies" };
   await initializeManagedContent(roots.contentRoot);
   await writeFile(path.join(roots.contentRoot, "movie.mkv"), "movie", { mode: 0o444 });
-  const acquisition = repo.movies.startAcquisition(targetId, "initial", () => repo.createJob({ type: "reconcile" }).id).acquisition;
+  const acquisition = queueMovieAcquisition(repo, targetId, "initial").acquisition;
   const versionId = repo.movies.recordVersion(acquisition.id, { identityVerified: true, cut: "theatrical", source: "web",
     width: 1920, height: 1080, videoCodec: "h264", dynamicRange: "sdr", audioLanguages: ["en"], proper: false },
     [{ id: "notification-movie", relativePath: "movie.mkv", sizeBytes: 5, probe: {} }]);

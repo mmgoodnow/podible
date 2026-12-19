@@ -16,7 +16,7 @@ import { inspectMetainfo } from "./metainfo";
 import { adoptReservedMembers, inspectDownloadMembers } from "./download-members";
 import { managedBookTransmission } from "./managed-transmission";
 import { bookContentRoot, prepareBookStorage } from "../library/book-storage";
-import { sealObservedDownload, verifyCompletion, type SealedSource } from "./download-observation";
+import { registeredMember, sealObservedDownload, verifyCompletion, type SealedSource } from "./download-observation";
 import { resolveDownloadMembers, readCanonicalDownload } from "./canonical-download";
 import { assertTorrentUseWritable } from "./torrent-use";
 import { TorrentRecordsRepo } from "./torrent-records";
@@ -563,9 +563,9 @@ async function bookStorage(binding:BookTorrentBinding,client:TorrentClient) {
 export function bookMember(repo:BookRepo, binding:BookTorrentBinding, active:()=>void,
   record:(row:TorrentSnapshot)=>void, override?:TorrentClient) {
   const client = clientFor(binding,override);
-  return {
-    client, ref:refFor(binding), location:locationFor(binding),
-    storage:() => bookStorage(binding,client),
+  return registeredMember({
+    client,ref:refFor(binding),location:locationFor(binding),
+    storage:bookLayout(binding),directory:() => validateDirectory(binding),
     assertActive() {
       active();
       repo.releaseHealth.assertEligible("",binding.info_hash);
@@ -575,7 +575,7 @@ export function bookMember(repo:BookRepo, binding:BookTorrentBinding, active:()=
           current.relative_path !== binding.relative_path) throw Error("Book transfer moved before resume");
     },
     record,
-  };
+  });
 }
 
 export function bookDownloadClient(

@@ -1,3 +1,4 @@
+import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { promises as fs } from "node:fs";
 import { expect } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
@@ -49,8 +50,7 @@ export async function packFixture() {
     const metainfo = bencode.encode({ info: { name, files: payloads.map(file => ({ length: file.data.length, path: [file.name] })),
       "piece length": 16384, pieces: createHash("sha1").update(Buffer.concat(payloads.map(file => file.data))).digest() } });
     const manifest = inspectMetainfo(metainfo), ref = { clientId, nativeId: manifest.infoHash }, offerKey = `offer:${name}`;
-    const { acquisition } = repo.tv.startAcquisition(targetId, replacement ? "upgrade" : "initial",
-      id => repo.createJob({ type: "tv_acquire", payload: { acquisitionId: id } }).id, requestId);
+    const { acquisition } = queueTvAcquisition(repo, requestId, replacement ? "upgrade" : "initial");
     const expectedRevision = revision();
     if (replacement) repo.tv.decision(acquisition.id, { seasonPromotion: { season: 1, revision: expectedRevision, fingerprint: "a".repeat(64), episodeIds } });
     const torrentId = repo.tv.bindDownload(acquisition.id, ref, location, offerKey);

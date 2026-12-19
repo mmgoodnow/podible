@@ -1,4 +1,5 @@
-import { tvLink, tvdbAiredNumber } from "@podible/tv/plex";
+import { tvFamily } from "@podible/tv/family";
+import { tvdbAiredNumber } from "@podible/tv/plex";
 import path from "node:path";
 import { contentFile, plexEvidence, publishToPlex, reconcileView, type PublicationGuard, type PublicationRequest, type ViewRoots } from "../media/publication";
 import type { LibraryViewEntry, PublishedViewEntry } from "../media/library-view";
@@ -26,14 +27,17 @@ function versionEntries(entry: TvEntry, roots: TvRoots, targetId: number, versio
     const episodes = file.episodeIds.map((id) => byId.get(id)!);
     if (episodes.some((episode) => !episode)) throw new Error("TV file references an unknown episode");
     const coordinates = episodes.map(tvdbAiredNumber).sort((a, b) => a.season - b.season || a.episode - b.episode);
-    return { ...renderTvFileEntry(entry, roots, targetId, version.id, file.relativePath, coordinates), episodes };
+    return { ...renderTvFileEntry(entry, roots, targetId, version.id, file.relativePath, coordinates,episodes.map(ep=>ep.id)), episodes };
   });
 }
 
 export function renderTvFileEntry(entry: Pick<TvEntry, "title" | "year" | "tvdbId">, roots: TvRoots, targetId: number,
-  versionId: number, filePath: string, coordinates: ReturnType<typeof tvdbAiredNumber>[]): LibraryViewEntry {
+  versionId: number, filePath: string, coordinates: ReturnType<typeof tvdbAiredNumber>[], episodeIds:readonly number[]): LibraryViewEntry {
   const {extension,contentPath} = contentFile(roots.contentRoot,filePath);
-  return {relativePath:tvLink(entry,targetId,versionId,coordinates,extension),contentPath};
+  const paths = episodeIds.map(id =>
+    tvFamily.publication("tv:"+id,String(versionId),{entry,targetId,coordinates,extension}));
+  if (!paths[0] || new Set(paths).size!==1) throw Error("Combined episodes require one projection");
+  return {relativePath:paths[0],contentPath};
 }
 
 /** The provider's Plex projection is replaceable; it never establishes episode identity. */
@@ -42,7 +46,7 @@ export function tvViewEntries(repo: TvView, roots: TvRoots, scope?: { targetId: 
   const entries: PublishedViewEntry[] = [];
   for (let i = 0; i < rows.length;) {
     const first = rows[i]!;
-    const itemIds: string[] = [];
+    const episodeIds: number[] = [];
     const coordinates: Array<{ season: number; episode: number }> = [];
     do {
       const row = rows[i++]!;
@@ -51,11 +55,11 @@ export function tvViewEntries(repo: TvView, roots: TvRoots, scope?: { targetId: 
       if (row.season === null || row.episode === null)
         throw new Error("A verified TVDB aired mapping is required for this Plex view");
       coordinates.push({ season: row.season, episode: row.episode });
-      itemIds.push("tv:" + row.targetId + ":" + row.episodeId);
+      episodeIds.push(row.episodeId);
     } while (rows[i]?.versionId === first.versionId && rows[i]?.fileId === first.fileId);
     coordinates.sort((a, b) => a.season - b.season || a.episode - b.episode);
-    entries.push({ ...renderTvFileEntry(first, roots, first.targetId, first.versionId, first.relativePath, coordinates),
-      sizeBytes: first.sizeBytes, versionId:first.versionId, itemIds });
+    entries.push({ ...renderTvFileEntry(first, roots, first.targetId, first.versionId, first.relativePath, coordinates,episodeIds),
+      sizeBytes: first.sizeBytes, versionId:first.versionId, itemIds:episodeIds.map(id=>"tv:"+first.targetId+":"+id) });
   }
   return entries;
 }
@@ -70,6 +74,8 @@ export function publishTvVersion(input:PublicationRequest & {
   return publishToPlex({
     ...input,media:"tv",
     members:{
+      label:"episodes",
+      incomplete:"Season promotion requires the entire staged pack",
       guard,wanted,
       key:id=>"tv:"+targetId+":"+id,
       revision:()=>repo.target(targetId)!.revision,
