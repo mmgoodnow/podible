@@ -7,6 +7,7 @@ import type {
   DownloadLocation,
   TorrentClient,
   TorrentRef,
+  TorrentGuard,
   TorrentSnapshot,
 } from "./torrent-client";
 
@@ -143,10 +144,13 @@ export class RtorrentAdapter implements TorrentClient {
       return { index, path: file };
     });
   }
-  async quiesce(ref: TorrentRef) {
+  async quiesce(ref: TorrentRef, guard?:TorrentGuard) {
     const hash = await this.owned(ref);
+    if (guard) guard(await this.inspect(ref));
     await this.transport.control(hash, "stop");
-    await this.transport.control(hash, "close");
+    // A stalled transfer only needs a stop. Do not close a record after
+    // the stop has invalidated the observation that authorized it.
+    if (!guard) await this.transport.control(hash, "close");
     if ((await this.inspect(ref)).state !== "inactive")
       throw new Error("Torrent did not become quiescent");
   }
@@ -161,7 +165,8 @@ export class RtorrentAdapter implements TorrentClient {
     await this.transport.control(ref.nativeId, "open");
     await this.transport.control(ref.nativeId, "start");
   }
-  async removeRecord(ref: TorrentRef) {
+  async removeRecord(ref: TorrentRef, guard?:TorrentGuard) {
+    if (guard) throw Error("Guarded seed removal is not supported by this client");
     await this.quiesce(ref);
     await this.transport.control(ref.nativeId, "erase");
   }

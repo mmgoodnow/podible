@@ -23,6 +23,33 @@ const metainfo = bencode.encode({
     pieces: createHash("sha1").update(bytes).digest(),
   },
 });
+test.each(["replacement","session"])("seed removal cannot outlive its observation: %s",async scenario => {
+  const ref = {clientId:"engine",nativeId:inspectMetainfo(metainfo).infoHash};
+  let reads = 0, sends = 0;
+  const rpc = new TransmissionRpc({url:"http://127.0.0.1",username:"fixture",password:"fixture",
+    fetcher:(async (_,init) => {
+      const {method} = JSON.parse(init!.body as string);
+      if (method === "torrent-get") {
+        reads++;
+        return Response.json({result:"success",arguments:{torrents:[{
+          hashString:ref.nativeId,downloadDir:"/managed/case",labels:["Podible TV","Podible Seed Only"],
+          id:1,addedDate:scenario==="replacement" && reads===3 ? 200 : 100,
+          status:0,leftUntilDone:0,sizeWhenDone:7,rateDownload:0,error:0,errorString:"",
+          files:[{name:"film.mkv",length:7}],fileStats:[{wanted:false}],
+        }]}});
+      }
+      expect(method).toBe("torrent-remove");
+      sends++;
+      return new Response(null,{status:409,headers:{"X-Transmission-Session-Id":"new-session"}});
+    }) as typeof fetch});
+  const client = new TransmissionAdapter({clientId:"engine",roots:{tv:"/managed"},ownershipTag:"Podible TV",rpc});
+  const prior = await client.inspect(ref);
+  expect(prior.registrationDigest).toBeString();
+  await expect(client.removeRecord(ref,current => {
+    if (current.registrationDigest !== prior.registrationDigest) throw Error("Replaced registration");
+  })).rejects.toThrow(scenario === "replacement" ? "Replaced registration" : "Session changed");
+  expect(sends).toBe(scenario === "replacement" ? 0 : 1);
+});
 test("recovering an add checks the exact file list even when the hash and location match", async () => {
   const {infoHash,files} = inspectMetainfo(metainfo);
   const rpc = new TransmissionRpc({ url:"http://127.0.0.1", username:"fixture", password:"fixture",

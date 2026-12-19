@@ -154,6 +154,8 @@ Check the ledger against the diff and the independent review.
 | In-memory TV retry and resetting the receipt publisher on a change of demand | The job resumes from its last submitted version and original verification deadline, without spending a failure. | `503c1e64` |
 | Separate eligibility on restart, ranking checkpoint code and simulated final files | All families use one download plan. The fourth family adopts real torrent members with the same inspection as movies and TV. Its command adapter still exists. | `b264c38e` |
 | Separate transfer and release lists for each version | A single ordered origin links each part to its exact acquisition, transfer and release. The database rejects mismatched pairs. | `f2b04906` |
+| Separate direct item claim lookup and unprotected seeds awaiting first observation | One demand submission store. Every registered seed holds its file links before confirmation; a mismatch can remove the record without removing content. | `bb4eed7b` |
+| First availability inferred from separate movie, TV, performance and item reads | The active publication write reports the exact newly available items. Replays and upgrades do not send another availability event. | `f1c7123f` |
 
 At `b264c38e`, 82,967 app lines remained (454 below baseline). The fourth
 family now rejects truncated and redirected files in the inspection test.

@@ -382,8 +382,13 @@ test("a late join, resumed progress or loss of ownership revokes a stale pause",
   const observed: TorrentSnapshot = { ref, location, state: "downloading", complete: false, bytesDone: 10,
     sizeBytes: 100, downloadBytesPerSecond: 0, message: null, observedAt: new Date().toISOString() };
   let fresh = observed, joined = false, joinDuringRead = false, pauses = 0, rechecks = 0;
+  let joinAtDispatch = false, latest = observed;
   const client = { id: ref.clientId, async inspect() { joined ||= joinDuringRead; return fresh; },
-    async quiesce() { pauses++; }, async recheck() { rechecks++; } };
+    async quiesce(_ref:typeof ref, guard?:(snapshot:TorrentSnapshot)=>void) {
+      joined ||= joinAtDispatch;
+      guard!(latest);
+      pauses++;
+    }, async recheck() { rechecks++; } };
   const claim = { ref, location, downloadId, owner: f.input.layout.owner, acquisitionId: f.input.acquisitionId,
     assertActive() {}, records: { torrent: f.repo.movies.torrent.bind(f.repo.movies),
       canInterruptDownload: () => !joined } };
@@ -402,7 +407,15 @@ test("a late join, resumed progress or loss of ownership revokes a stale pause",
   await expect(pause()).rejects.toThrow("changed identity or layout");
   fresh = observed;
   await pauseIfUnneeded(client, { ...claim, owner: "Other", observed });
+  for (const change of [{bytesDone:11},{downloadBytesPerSecond:2},{registrationDigest:"replacement"}]) {
+    latest = {...observed,...change};
+    await pause();
+  }
+  latest = observed;
+  joinAtDispatch = true;
+  await pause();
   expect(pauses).toBe(0);
+  joined = joinAtDispatch = false;
   await pause();
   expect(pauses).toBe(1);
 });

@@ -3,14 +3,14 @@ import { admitSeed, seedMismatch } from "@podible/engine/observation";
 import { optimisticRegistrationFits, type OptimisticRegistration } from "./cross-seed-state";
 import type { BooksRepo } from "../repo";
 import { seedControls } from "./transfer-controls";
-import type { FileRecord, SeedClient, Transfer } from "./item-family";
+import type { FileRecord, Transfer } from "./item-family";
 import { reuseCandidate, stageSeedLayout, type materializeReuseLayout } from "./reuse-layout";
 import { planContentReuse, type ReusePlan, type ReuseCandidateManifest, type ReuseSourceFile } from "./reuse-plan";
 import type { CrossSeedOutcome, CrossSeedPolicy } from "./cross-seed-state";
 import { recordIndexerTraffic } from "./indexer-traffic";
 import { commitRegistration, observePinnedTransfer } from "./transfer-manager";
 import { settleRegistration, withRegistrationLock } from "./torrent-use";
-import type { TorrentRef, TorrentSnapshot } from "./torrent-client";
+import type { SeedClient, TorrentRef, TorrentSnapshot } from "./torrent-client";
 
 type Observation = Parameters<typeof admitSeed<TorrentSnapshot>>[0];
 type Outcome = Awaited<ReturnType<typeof admitSeed>>;

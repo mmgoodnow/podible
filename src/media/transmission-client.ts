@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { closeSync, fsyncSync, openSync, unlinkSync } from "node:fs";
 import { currentEffects } from "../runtime/execution-effects";
@@ -9,6 +10,7 @@ import { persistSeedOnlyIntent, readSeedOnlyIntent } from "./seed-only-state";
 import { TorrentNotFoundError } from "./torrent-client";
 import type {
   TorrentClient,
+  TorrentGuard,
   TorrentRef,
   DownloadLocation,
   TorrentSnapshot,
@@ -46,6 +48,7 @@ export class TransmissionRpc {
   async call(
     method: string,
     args: Record<string, unknown> = {},
+    guarded = false,
   ): Promise<Record<string, unknown>> {
     for (let attempt = 0; attempt < 3; attempt++) {
       let response: Response;
@@ -72,6 +75,7 @@ export class TransmissionRpc {
         if (!session)
           throw new Error("Torrent engine omitted its session handshake");
         this.sessionId = session;
+        if (guarded) throw Error("Session changed; re-observe before torrent control");
         continue;
       }
       if (!response.ok)
@@ -93,6 +97,8 @@ export class TransmissionRpc {
 }
 const torrentSchema = z.object({
   hashString: z.string(),
+  id: z.number().int().optional(),
+  addedDate: z.number().int().optional(),
   downloadDir: z.string(),
   labels: z.array(z.string()),
   status: z.number().int(),
@@ -187,7 +193,7 @@ export class TransmissionAdapter implements TorrentClient {
     const result = await this.options.rpc.call("torrent-get", {
       ids: [...ids],
       fields: [
-        "hashString",
+        "hashString", "id", "addedDate",
         "downloadDir",
         "labels",
         "status",
@@ -280,6 +286,10 @@ export class TransmissionAdapter implements TorrentClient {
     const errorKind = row.error === 0 ? null : row.error === 1 || row.error === 2 ? "tracker" : row.error === 3 ? "storage" : "unknown";
     return {
       ref,
+      // The hash identifies content, not the registration that owns it.
+      ...(row.id !== undefined && row.addedDate !== undefined && {
+        registrationDigest:createHash("sha256").update(JSON.stringify([ref.clientId,ref.nativeId,row.id,row.addedDate])).digest("hex"),
+      }),
       location: this.location(row.downloadDir),
       state: transmissionState(row.status),
       complete: physicalBytesKnown ? row.haveValid === row.totalSize && row.haveUnchecked === 0 : !seedOnly && row.leftUntilDone === 0,
@@ -312,9 +322,11 @@ export class TransmissionAdapter implements TorrentClient {
       return { index, path: path.join(row.downloadDir, file.name) };
     });
   }
-  async quiesce(ref: TorrentRef) {
-    if ((await this.owned(ref)).status === 0) return;
-    await this.options.rpc.call("torrent-stop", { ids: [ref.nativeId] });
+  async quiesce(ref: TorrentRef, guard?:TorrentGuard) {
+    const row = await this.owned(ref);
+    guard?.(this.snapshot(ref,row));
+    if (row.status === 0) return;
+    await this.options.rpc.call("torrent-stop", { ids: [ref.nativeId] },!!guard);
     const deadline = Date.now() + 5000;
     let inactiveSince: number | null = null;
     for (;;) {
@@ -356,26 +368,30 @@ export class TransmissionAdapter implements TorrentClient {
     this.validateRef(ref);
     return this.options.seedOnlyIntentDirectory ? readSeedOnlyIntent(this.options.seedOnlyIntentDirectory, ref.nativeId) : null;
   }
-  async resumeSeedOnly(ref: TorrentRef) {
+  async resumeSeedOnly(ref: TorrentRef, guard?:TorrentGuard) {
     const row = await this.owned(ref);
     const intent = this.seedIntent(ref);
     if (!intent || intent.destination !== path.normalize(row.downloadDir) ||
       intent.fileCount !== row.files.length || intent.ownershipTag !== this.options.ownershipTag)
       throw new Error("Seed-only startup protection is missing or differs from this torrent");
     if (!row.labels.includes(SEED_ONLY_LABEL)) throw new Error("Refusing to change an ordinary download to seed-only");
-    await this.options.rpc.call("torrent-set", { ids: [ref.nativeId], "files-unwanted": row.files.map((_, index) => index) });
+    guard?.(this.snapshot(ref,row));
+    await this.options.rpc.call("torrent-set", { ids: [ref.nativeId], "files-unwanted": row.files.map((_, index) => index) },!!guard);
     const protectedRow = await this.owned(ref);
     if (!this.isSeedOnly(protectedRow) || [1, 2].includes(protectedRow.status))
       throw new Error("Seed-only file selection is missing or verification is still running");
-    await this.options.rpc.call("torrent-start", { ids: [ref.nativeId] });
+    guard?.(this.snapshot(ref,protectedRow));
+    await this.options.rpc.call("torrent-start", { ids: [ref.nativeId] },!!guard);
   }
-  async removeRecord(ref: TorrentRef) {
+  async removeRecord(ref: TorrentRef, guard?:TorrentGuard) {
+    await this.quiesce(ref,guard);
     const row = await this.owned(ref);
-    await this.quiesce(ref);
+    guard?.(this.snapshot(ref,row));
+    if (row.status !== 0) throw Error("Refusing to remove a running torrent");
     await this.options.rpc.call("torrent-remove", {
       ids: [ref.nativeId],
       "delete-local-data": false,
-    });
+    },!!guard);
     if (this.seedIntent(ref)) await this.forgetSeedOnlyIntent(ref, this.location(row.downloadDir));
   }
   async forgetSeedOnlyIntent(ref: TorrentRef, location: DownloadLocation) {

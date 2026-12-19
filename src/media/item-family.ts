@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { TorrentClient, TorrentReader, TorrentRef, TorrentSnapshot } from "./torrent-client";
+import type { SeedClient, TorrentClient, TorrentReader, TorrentRef, TorrentSnapshot } from "./torrent-client";
 import type { Coverage, FileRecord, ItemFamily, ItemScope, Listing, Work } from "@podible/engine/item";
 export type { Coverage, FileRecord, ItemFamily, ItemScope, Work } from "@podible/engine/item";
 
@@ -40,15 +40,6 @@ export type Registration = TorrentSnapshot & {
   // Null if current tracker health cannot be established.
   trackerSetDigest: string | null;
   announcedAt: number[];
-};
-
-// Clients with instance IDs must check the live record synchronously at dispatch.
-type SeedGuard = (current: Registration) => void;
-export type SeedClient<Ref extends TorrentRef = TorrentRef> = Pick<TorrentClient,"id"|"capabilities"|"ensureAdded"|"forgetSeedOnlyIntent"> & {
-  inspect(ref:Ref):Promise<TorrentSnapshot>;
-  quiesce(ref:Ref, guard:SeedGuard):Promise<void>;
-  resumeSeedOnly?(ref:Ref, guard:SeedGuard):Promise<void>;
-  removeRecord(ref:Ref, guard:SeedGuard):Promise<void>;
 };
 
 /** Read-before-write reconciliation and a stable effect key are both required:

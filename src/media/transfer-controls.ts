@@ -2,11 +2,11 @@ import { assertReadable, settledSeed } from "@podible/engine/observation";
 import { assertDownloadIdentity, matchesTorrent } from "./download-lifecycle";
 import { torrentLocation, type TorrentRecord } from "./torrent-records-schema";
 import type { CrossSeedRepo, OptimisticRegistration } from "./cross-seed-state";
-import { inspectIfPresent, TorrentNotFoundError, type DownloadLocation, type TorrentClient, type TorrentRef, type TorrentSnapshot } from "./torrent-client";
+import { inspectIfPresent, TorrentNotFoundError, type DownloadLocation, type SeedClient, type TorrentClient, type TorrentRef, type TorrentSnapshot } from "./torrent-client";
 import { withRegistrationLock } from "./torrent-use";
 import type { RetirementStore } from "@podible/lifecycle/retirement";
 import { executeRetirement, type RemovalProof } from "@podible/engine/retirement";
-import type { FileRecord, ItemServices, Registration, SeedClient, Transfer } from "./item-family";
+import type { FileRecord, ItemServices, Registration, Transfer } from "./item-family";
 
 export function downloadLocation(ref:TorrentRef) {
   return {rootId:"items",relativePath:"transfer-"+ref.nativeId};
@@ -115,13 +115,21 @@ export function pauseIfUnneeded(client: Pick<TorrentClient, "id" | "inspect" | "
   const { ref } = input;
   return withRegistrationLock({ clientId: ref.clientId, infoHash: ref.nativeId }, async () => {
     if (client.id !== ref.clientId || !exclusive(input)) return;
-    const fresh = await client.inspect(ref);
-    assertIdentity(client, input, fresh);
-    if (fresh.seedOnly || fresh.complete || fresh.state !== "downloading" || fresh.errorKind === "storage") return;
-    assertIdentity(client, input, input.observed);
-    if (input.observed.seedOnly || fresh.bytesDone === null || fresh.bytesDone !== input.observed.bytesDone ||
-      (fresh.downloadBytesPerSecond ?? 0) > 0) return;
-    if (exclusive(input)) await client.quiesce(ref);
+    const {observed} = input;
+    assertIdentity(client,input,observed);
+    const stalled = (row:TorrentSnapshot) => {
+      assertIdentity(client,input,row);
+      return !observed.seedOnly && !row.seedOnly && !row.complete && row.state === "downloading" &&
+        row.errorKind !== "storage" && row.bytesDone !== null && row.bytesDone === observed.bytesDone &&
+        row.registrationDigest === observed.registrationDigest && (row.downloadBytesPerSecond ?? 0) <= 0 && exclusive(input);
+    };
+    if (!stalled(await client.inspect(ref))) return;
+    const revoked = new Error("Pause no longer needed");
+    try {
+      await client.quiesce(ref,current => { if (!stalled(current)) throw revoked; });
+    } catch (error) {
+      if (error !== revoked) throw error;
+    }
   });
 }
 
@@ -180,7 +188,7 @@ export function seedControls(client: SeedClient, records: CrossSeedRepo, registr
   }
   function guard(seen:TorrentSnapshot, starting = false) {
     validate(seen,false);
-    return (current:Registration) => {
+    return (current:TorrentSnapshot) => {
       validate(current,false);
       if (current.registrationDigest !== seen.registrationDigest || current.seedOnly !== seen.seedOnly ||
           current.state !== seen.state || current.integrityError !== seen.integrityError ||
