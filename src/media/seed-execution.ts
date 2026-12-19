@@ -1,5 +1,5 @@
 import path from "node:path";
-import { admitSeed } from "@podible/engine/observation";
+import { admitSeed, seedMismatch } from "@podible/engine/observation";
 import { optimisticRegistrationFits, type OptimisticRegistration } from "./cross-seed-state";
 import type { BooksRepo } from "../repo";
 import { seedControls } from "./transfer-controls";
@@ -179,9 +179,24 @@ export async function executeSeed<R>(input:{
         saved.location.rootId !== location.rootId) throw Error("Seed registration changed");
   }
   const {ref:identity,plan} = saved;
+  if (saved.status !== "monitoring") {
+    const outcome = repo.crossSeed.seedReceipt(operationId)?.outcome;
+    if (outcome?.kind !== "incompatible" || outcome.planId !== saved.planId || outcome.infoHash !== identity.nativeId ||
+        outcome.torrentId !== saved.torrentId || !repo.crossSeed.isIncompatible(identity.nativeId,saved.planId))
+      throw Error("Seed removal evidence changed");
+    if (saved.status === "removing") {
+      const layout = () => input.layout(saved);
+      await layout();
+      await withRegistrationLock(key(identity), () =>
+        seedControls(client,repo.crossSeed,saved,active,layout,() => blocked(plan),input.item).reconcileMismatch());
+      active();
+      if (repo.crossSeed.optimisticRegistration(operationId)?.status !== "removed") throw Error("Seed removal is pending");
+    }
+    return input.finish(seedMismatch,active);
+  }
   const torrent = repo.reuseTorrent(identity);
   if (identity.clientId !== client.id || plan.candidate.identity.v1 !== identity.nativeId ||
-      saved.status !== "monitoring" || !torrent || saved.torrentId !== torrent.id ||
+      !torrent || saved.torrentId !== torrent.id ||
       repo.crossSeed.registrationOwner(identity) !== operationId || saved.planId !== plan.id)
     throw Error("Seed registration changed");
   const layout = () => input.layout(saved);

@@ -1,7 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { reservationAction } from "@podible/engine/demand";
-import { DemandStore } from "./demand";
+import { DemandStore, type ClaimInput } from "./demand";
 import { AttemptStore, attemptScope } from "./attempts";
 import { InventoryStore, provenFiles, reservedOrigins } from "./inventory";
 import { VersionStore } from "./versions";
@@ -17,10 +17,7 @@ export { IncompletePublication } from "./versions";
 export { DemandStore, AttemptStore, InventoryStore, VersionStore };
 export { assertVersionMembership, fileManifest, publicationFileUse, retainedVersionFiles } from "./versions";
 
-type Request = {
-  id: string; userId: number; workId: string; family: string;
-  items: readonly { id: string; format: string; policyKey: string }[];
-};
+type Request = Omit<ClaimInput,"source"> & { userId:number };
 type Attempt = {
   id: string; reason: "initial" | "upgrade" | "recovery" | "reuse"; itemIds: readonly string[];
 };
@@ -116,7 +113,7 @@ export class LifecycleStore {
   }
 
   request(input: Request) {
-    new DemandStore(this.db).request({ ...input, source: "direct" }, this.now());
+    new DemandStore(this.db).submit({ ...input, source:"direct", mode:"new" },this.now());
   }
 
   withdraw(requestId: string, userId: number) {
@@ -315,8 +312,7 @@ export class LifecycleStore {
         throw new Error("Not a reuse operation");
       const files = new Set([...this.reuseFiles(members).values()].flat().map(file => file.id));
       equalCoverage([...files],fileIds);
-      new InventoryStore(this.db).recordSeed(transferId,registration,operation,at,
-        [...files].map(id => ({key:"file:"+id,id,mayArriveLater:false})),acquisitionId);
+      new InventoryStore(this.db).recordSelectedSeed(transferId,registration,operation,at,files,acquisitionId);
       new AttemptStore(this.db).finish(acquisitionId,at);
       this.record(members,"reused",transferId,at);
     });

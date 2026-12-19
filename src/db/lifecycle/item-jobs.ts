@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { dispatchAdmission, planAdmission } from "@podible/engine/demand";
-import { AttemptStore, LifecycleStore, retainedVersionFiles } from "@podible/lifecycle/store";
+import { AttemptStore, DemandStore, LifecycleStore, retainedVersionFiles } from "@podible/lifecycle/store";
 import { RetirementStore } from "@podible/lifecycle/retirement";
 import type { JobStore } from "../job-store";
 import type { RetentionRepo } from "../../media/retention-repo";
@@ -32,12 +32,7 @@ export class ItemJobs {
   }
 
   owned(requestId: string, userId: number) {
-    const rows = this.db.query<{ workId: string; id: string },[string,number]>(`
-      SELECT i.work_id AS workId,i.id FROM lifecycle_demands d JOIN lifecycle_items i ON d.item_id=i.id
-      WHERE d.id=? AND d.user_id=? AND d.withdrawn_at IS NULL ORDER BY i.id`).all(requestId,userId);
-    const workId = rows[0]?.workId;
-    if (!workId || rows.some(row => row.workId !== workId)) throw new Error("Active request not found");
-    return { workId, itemIds: rows.map(row => row.id) };
+    return new DemandStore(this.db).owned(requestId,userId);
   }
 
   private enqueue(workId: string, action: Action, itemIds: string[], reviewAt?: number) {
@@ -65,15 +60,9 @@ export class ItemJobs {
 
   request(userId: number, family: string, work: Work) {
     return this.jobs.transaction(() => {
-      const itemIds = work.items.map(item => item.id);
-      const prior = this.db.query<{ id: string },[number,string]>(`
-        SELECT d.id FROM lifecycle_demands d WHERE d.user_id=? AND d.withdrawn_at IS NULL AND d.source='direct'
-        GROUP BY d.id HAVING count(*)=json_array_length(?2)
-          AND count(*)=sum(d.item_id IN (SELECT value FROM json_each(?2))) LIMIT 1`).get(userId,JSON.stringify(itemIds));
-      const requestId = prior?.id ?? crypto.randomUUID();
-      if (!prior) this.store.request({ ...work, family, id: requestId, userId });
-      if (this.family(work.workId) !== family || this.owned(requestId,userId).workId !== work.workId)
-        throw new Error("Conflicting work identity");
+      const { requestId,itemIds } = new DemandStore(this.db).submit({
+        ...work, family, userId, source:"direct", mode:"exact",
+      },new Date().toISOString());
       this.retention.restoreRequestedItems(itemIds);
       const jobId = this.admit(work.workId,"initial",itemIds);
       return { requestId,jobId };

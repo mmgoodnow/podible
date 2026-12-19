@@ -187,6 +187,8 @@ async function checkMixedLibrary() {
       ["book_torrent_owners","SELECT 'torrent:'||torrent_id,'book:'||book_id,created_at FROM book_torrent_owners"],
     ]);
     const destinations = new Map([
+      ["lifecycle_version_transfers","SELECT version_id,acquisition_id,transfer_id,part FROM lifecycle_version_origins"],
+      ["lifecycle_version_releases","SELECT version_id,acquisition_id,release_id,part FROM lifecycle_version_origins"],
       ["lifecycle_choice_recovery","SELECT name FROM sqlite_schema WHERE name='lifecycle_choice_recovery'"],
       ["assets",`SELECT id,book_id,kind,mime,total_size,duration_ms,source_release_id,import_note,
         manifestation_id,sequence_in_manifestation,created_at,updated_at,import_key FROM assets`],
@@ -218,7 +220,7 @@ async function checkMixedLibrary() {
       const expected = rows(original,projections.get(table) ?? sql);
       assert.deepEqual(rows(db,destinations.get(table) ?? sql).sort(),expected.sort(),table);
     }
-    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[54]]);
+    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[55]]);
     assert.deepEqual(db.query("SELECT version_id,item_id,purpose,status FROM lifecycle_publication_reviews").values(),
       [["book:2","ebook:1","upgrade","active"]]);
     assert.deepEqual(db.query("SELECT key FROM app_state WHERE key GLOB 'book-quality-upgrade:*' OR key GLOB 'book-quality-repair:*'").all(),[]);

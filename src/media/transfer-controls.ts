@@ -162,7 +162,7 @@ export function seedControls(client: SeedClient, records: CrossSeedRepo, registr
   function owned() {
     assertActive();
     if (client.id !== ref.clientId || !client.capabilities.optimisticSeeding || !client.capabilities.readOnlySeeding ||
-        (item?.checkCurrent ? records.registrationOwner(ref) !== operationId : !records.ownsOptimisticRegistration(operationId)))
+        !records.ownsOptimisticRegistration(operationId))
       throw new Error("Optimistic registration ownership changed");
   }
   function validate(seen: TorrentSnapshot, requireProtection = true) {
@@ -229,9 +229,6 @@ export function seedControls(client: SeedClient, records: CrossSeedRepo, registr
     if (mismatch) validate(mismatch);
     if (!pending) {
       if ((mismatch ?? seen).integrityError !== "piece-mismatch") return;
-      // Before acquisition completes there is no seeded inventory proving exclusive removal rights.
-      if (item?.checkCurrent && !records.ownsOptimisticRegistration(operationId))
-        return client.quiesce(ref,guard(seen));
       claim();
     }
     await client.quiesce(ref,guard(seen));

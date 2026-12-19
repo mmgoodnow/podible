@@ -446,6 +446,11 @@ export class InventoryStore {
       [transfer,file]);
   }
 
+  recordSelectedSeed(transfer:string, registration:number, operation:string, at:string|null, files:Iterable<string>, acquisition:string) {
+    this.recordSeed(transfer,registration,operation,at,
+      Array.from(files,id => ({key:"file:"+id,id,mayArriveLater:false})),acquisition);
+  }
+
   // Registration order is feed history, not permission to attach another
   // file. An operation replay must describe exactly the same contribution.
   recordSeed(transfer: string, registration: number, operation: string, at: string | null,

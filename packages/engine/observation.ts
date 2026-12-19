@@ -123,6 +123,8 @@ export type Replacement = boolean | {retryInMs:number};
 type Observed = TransferObservation & {seedOnly?:boolean};
 // A complete, stopped download is readable. It is not an active cross-seed.
 // A seed-only attachment must never fall through to normal download recovery.
+export const seedMismatch = {kind:"incompatible", reason:"Client reported a piece mismatch"} as const;
+
 export async function admitSeed<T extends Observed>(port:{
   wait:ObservationWait;
   priorPoll?:number;
@@ -142,7 +144,7 @@ export async function admitSeed<T extends Observed>(port:{
     if (!seen.seedOnly) throw new Error("Lost seed-only protection");
     if (seen.integrityError === "piece-mismatch") {
       await port.mismatch(seen);
-      return {kind:"incompatible", reason:"Client reported a piece mismatch"} as const;
+      return seedMismatch;
     }
     const failure = seen.state === "checking" ? "Client attempted a bulk check instead of optimistic seeding"
       : seen.errorKind === "storage" || seen.errorKind === "unknown" ? "Local engine error while admitting optimistic seed"

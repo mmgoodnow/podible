@@ -60,13 +60,13 @@ class CatalogDemand {
       const scope = this.scope(family,scopeId,episodeIds);
       if (input.family === "books" && input.performance)
         scope.items.push({id:"audio:"+scopeId+":"+input.performance,format:"audio",policyKey:input.performance});
-      this.store.request({ id, family, userId, source, ...scope },at,mode);
+      const {itemIds} = this.store.submit({ id, family, userId, source, ...scope, mode },at);
       if (family === "books") this.store.withdraw("library:" + scopeId,null,at);
       if (family === "tv") {
-        for (const [index, item] of scope.items.entries()) this.db.run(`
+        for (const [index, itemId] of itemIds.entries()) this.db.run(`
           INSERT INTO lifecycle_tv_items(item_id,target_id,entry_id,episode_id)
           SELECT ?,id,entry_id,? FROM tv_target_keys WHERE id=? ON CONFLICT(item_id) DO NOTHING`,
-          [item.id,episodeIds[index]!,scopeId]);
+          [itemId,episodeIds[index]!,scopeId]);
       }
       return key;
     }).immediate();
@@ -90,8 +90,8 @@ class CatalogDemand {
   ensureBook(bookId: number) {
     const row = this.db.query<{ added_at: string },[number]>("SELECT added_at FROM books WHERE id=?").get(bookId);
     if (!row || this.db.query(`SELECT 1 FROM ${requestReads.book} WHERE book_id=?`).get(bookId)) return;
-    this.store.request({ family:"books", userId:null, source:"library", id:"library:" + bookId,
-      ...this.scope("books",bookId) },row.added_at,"renew");
+    this.store.submit({ family:"books", userId:null, source:"library", id:"library:" + bookId,
+      ...this.scope("books",bookId),mode:"renew" },row.added_at);
   }
 
   removeBook(bookId: number) {

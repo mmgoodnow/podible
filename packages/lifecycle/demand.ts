@@ -13,6 +13,8 @@ export type ClaimInput = {
   family: string;
   items: readonly Item[];
 };
+type Submission = (ClaimInput & { mode:"new" | "renew" | "extend" })
+  | (Omit<ClaimInput,"id"> & { mode:"exact"; source:"direct"; userId:number });
 
 /** Commands compose with their caller's transaction. Extending membership is
  * intentionally different from asking for something again after withdrawal. */
@@ -62,14 +64,56 @@ export class DemandStore {
       .get(item.id,workId,item.format,item.policyKey)) throw new Error("Item identity conflict");
   }
 
+  owned(requestId: string, userId: number) {
+    const rows = this.db.query<{ workId: string; id: string },[string,number]>(`
+      SELECT i.work_id AS workId,i.id FROM lifecycle_demands d JOIN lifecycle_items i ON d.item_id=i.id
+      WHERE d.id=? AND d.user_id=? AND d.withdrawn_at IS NULL ORDER BY i.id`).all(requestId,userId);
+    const workId = rows[0]?.workId;
+    if (!workId || rows.some(row => row.workId !== workId)) throw new Error("Active request not found");
+    return { workId, itemIds: rows.map(row => row.id) };
+  }
+
   request(input: ClaimInput, at: string, mode: "new" | "renew" | "extend" = "new") {
-    if (!input.items.length || new Set(input.items.map(item => item.id)).size !== input.items.length)
+    this.submit({...input,mode},at);
+  }
+
+  private exactRequest(userId:number, itemIds:string[]) {
+    return this.db.query<{ id: string },[number,string]>(`
+      SELECT d.id FROM lifecycle_demands d WHERE d.user_id=? AND d.withdrawn_at IS NULL AND d.source='direct'
+      GROUP BY d.id HAVING count(*)=json_array_length(?2)
+        AND count(*)=sum(d.item_id IN (SELECT value FROM json_each(?2))) LIMIT 1`).get(userId,JSON.stringify(itemIds))?.id;
+  }
+
+  // Resolve identity under the same writer lock as membership. Catalog
+  // projection and job admission keep their enclosing transaction open.
+  submit(submission: Submission, at: string) {
+    const itemIds = submission.items.map(item => item.id);
+    if (!itemIds.length || new Set(itemIds).size !== itemIds.length)
       throw new Error("Incomplete or ambiguous item coverage");
-    this.db.transaction(() => {
-      assertNoRetirement(this.db,input.items.map(item => item.id));
+    const receipt = (requestId:string) => {
+      if (submission.mode === "exact") {
+        const owned = this.owned(requestId,submission.userId);
+        if (owned.workId !== submission.workId ||
+            !this.db.query("SELECT 1 FROM lifecycle_works WHERE id=? AND family=?").get(submission.workId,submission.family))
+          throw new Error("Conflicting work identity");
+        const members = new Set(owned.itemIds);
+        if (members.size !== itemIds.length || itemIds.some(id => !members.has(id)))
+          throw new Error("Conflicting request membership");
+      }
+      return { requestId,itemIds };
+    };
+    return this.db.transaction(() => {
+      const { mode } = submission;
+      // Only an exact active retry is a no-op. Never renew a withdrawn UUID.
+      if (mode === "exact") {
+        const requestId = this.exactRequest(submission.userId,itemIds);
+        if (requestId) return receipt(requestId);
+      }
+      const input = mode === "exact" ? {...submission,id:crypto.randomUUID()} : submission;
+      assertNoRetirement(this.db,itemIds);
       const prior = this.db.query<{ user_id: number | null; withdrawn_at: string | null },[string]>(
         "SELECT user_id,withdrawn_at FROM lifecycle_requests WHERE id=?").get(input.id);
-      if (prior && (mode === "new" || prior.user_id !== input.userId)) throw new Error("Request ID already used");
+      if (prior && (mode === "new" || mode === "exact" || prior.user_id !== input.userId)) throw new Error("Request ID already used");
       if (!prior && mode === "extend") throw new Error("Unknown request");
       const renewing = prior && prior.withdrawn_at !== null && mode === "renew";
       if (!prior) {
@@ -97,6 +141,7 @@ export class DemandStore {
         if (!inserted.changes) continue;
         this.event(item.id,mode === "extend" ? "extended" : "requested",input.id,at);
       }
+      return receipt(input.id);
     }).immediate();
   }
 

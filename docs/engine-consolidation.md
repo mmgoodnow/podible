@@ -153,6 +153,7 @@ Check the ledger against the diff and the independent review.
 | Stopping recovery at the end of the saved alternatives | All four families can use a later replacement after an outage and restart. Inspection protects reservations without a final binding. | `cc9e9380` |
 | In-memory TV retry and resetting the receipt publisher on a change of demand | The job resumes from its last submitted version and original verification deadline, without spending a failure. | `503c1e64` |
 | Separate eligibility on restart, ranking checkpoint code and simulated final files | All families use one download plan. The fourth family adopts real torrent members with the same inspection as movies and TV. Its command adapter still exists. | `b264c38e` |
+| Separate transfer and release lists for each version | A single ordered origin links each part to its exact acquisition, transfer and release. The database rejects mismatched pairs. | `f2b04906` |
 
 At `b264c38e`, 82,967 app lines remained (454 below baseline). The fourth
 family now rejects truncated and redirected files in the inspection test.

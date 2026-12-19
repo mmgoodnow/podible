@@ -78,6 +78,7 @@ export function crossSeedOrigin(receipt: CrossSeedReceipt): CrossSeedOrigin | "u
 }
 export type OptimisticRegistration = {
   removalDigest?: string;
+  removedBeforeConfirmation?: boolean;
   operationId: string; planId: string; ref: TorrentRef; location: DownloadLocation; plan: ReusePlan;
   torrentId: number; status: "monitoring" | "removing" | "removed"; recordedAt: string;
 };
@@ -179,8 +180,9 @@ export class CrossSeedRepo {
       if (registration.status==="removing" && this.isIncompatible(candidateHash,planId)) return;
       const at = new Date().toISOString();
       this.writes.reject(candidateHash,planId,reason,at);
-      this.writes.plan(operationId, { ...registration, status: "removing", ...(removalDigest && {removalDigest}) });
       const receipt = this.seedReceipt(operationId)!;
+      this.writes.plan(operationId, { ...registration, status: "removing", ...(removalDigest && {removalDigest}),
+        ...(!receipt.outcome && {removedBeforeConfirmation:true}) });
       this.saveReceipt({ ...receipt, outcome: {
         ...receipt.outcome, kind: "incompatible", reason, at, planId, verification: "assumed",
         torrentId: registration.torrentId, infoHash: candidateHash
@@ -232,8 +234,10 @@ export class CrossSeedRepo {
         return;
       }
       // Protect adopted bytes during the wait for the first client observation.
-      if ("scope" in receipt.command) new InventoryStore(this.db).recordSeed(record.transfer_id,record.id,
-        operationId,null,seedFiles(sourceFiles(input.plan)));
+      const inventory = new InventoryStore(this.db);
+      const sources = sourceFiles(input.plan);
+      if ("scope" in receipt.command) inventory.recordSeed(record.transfer_id,record.id,operationId,null,seedFiles(sources));
+      else inventory.recordSelectedSeed(record.transfer_id,record.id,operationId,null,sources,receipt.command.acquisitionId);
       this.writes.plan(operationId, { ...input, operationId, torrentId: record.id,
         status: this.isIncompatible(input.ref.nativeId, input.planId) ? "removing" : "monitoring", recordedAt: new Date().toISOString() });
     });
@@ -271,10 +275,11 @@ export class CrossSeedRepo {
     return !!command.acquisitionId && command.transferId === row.transfer_id && location.rootId === "items" &&
       row.backend === null && row.ownership_tag === null && row.offer_key === receipt.offerKey &&
       receipt.advertisedHash === row.native_id && plan.id === planId && plan.candidate.identity.v1 === row.native_id &&
-      outcome?.kind === (status === "monitoring" ? "seeding" : "incompatible") &&
-      outcome.torrentId === row.id && outcome.infoHash === row.native_id && outcome.planId === planId &&
+      (!outcome ? status === "monitoring" : outcome.kind === (status === "monitoring" ? "seeding" : "incompatible") &&
+        outcome.torrentId === row.id && outcome.infoHash === row.native_id && outcome.planId === planId) &&
       !hasOtherOwner(this.db,row.id,operationId,{
         acquisitionId:command.acquisitionId, jobId:receipt.jobId, files:sourceFiles(plan),
+        confirmed:!!outcome && !registration.removedBeforeConfirmation,
       });
   }
   completeOptimisticRemoval(operationId: string): void {

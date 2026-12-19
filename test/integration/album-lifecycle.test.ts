@@ -223,7 +223,8 @@ test.each(["fresh", "converted"] as const)("listeners share a disc through resta
         [remaster!,origin.acquisition_id,origin.transfer_id,origin.release_id,origin.part]).changes).toBe(1);
       f.state.wrongDisc = true;
       await expect(run(reuse.jobId!)).rejects.toThrow("Reuse requires the exact active files");
-      expect(db.query("SELECT * FROM lifecycle_seed_files").all()).toEqual([]);
+      expect(db.query("SELECT transfer_id,file_id,seeded_at IS NOT NULL FROM lifecycle_seed_files").values())
+        .toEqual([[offer("mirror-a").transfer.id,f.disc("remaster").id,0]]);
       f.state.wrongDisc = false;
     }
     await run(reuse.jobId!);
@@ -436,7 +437,8 @@ test.each(["manifest","directory"] as const)("a changed seed %s cannot credit a 
   }
   await expect(run(job)).rejects.toThrow(change === "manifest" ? "advertised identity" : "exact active files");
   expect(f.registrations.includes("mirror-a")).toBe(change === "directory");
-  expect(db.query("SELECT * FROM lifecycle_seed_files").all()).toEqual([]);
+  expect(db.query("SELECT transfer_id,file_id,seeded_at IS NOT NULL FROM lifecycle_seed_files").values())
+    .toEqual(change === "directory" ? [[offer("mirror-a").transfer.id,f.disc("remaster").id,0]] : []);
 });
 
 test("an existing seed without a pending add cannot be claimed by a new request", async () => {
@@ -484,6 +486,37 @@ test("a lost seed add resumes with the original layout even when the indexer goe
   expect(resumed.db.query("SELECT * FROM lifecycle_reuse_pending").all()).toEqual([]);
   expect(resumed.db.query(`SELECT operation_id, value_json->>'$.planId' FROM lifecycle_reuse_plans`).values()).toEqual(pending);
   expect(resumed.db.query("SELECT outcome_kind FROM lifecycle_reuse_operations WHERE job_id=?").values(job)).toEqual([["seeding"]]);
+  expect(f.registrations).toEqual(["original","mirror-a"]);
+});
+
+test("a mismatch on first observation survives a lost removal reply without removing the source", async () => {
+  using f = fixture("fresh");
+  const {command,run,step,repo} = f.app;
+  const first = await command("first");
+  await run(first.jobId!);
+  const id = offer("mirror-a").transfer.id;
+  const {ensureAdded,removeRecord} = f.services.client;
+  f.services.client.ensureAdded = async (...args) => {
+    const ref = await ensureAdded(...args);
+    f.records.get(id)!.integrityError = "piece-mismatch";
+    return ref;
+  };
+  let removals = 0;
+  f.services.client.removeRecord = async (...args) => {
+    removals++;
+    await removeRecord(...args);
+    throw Error("Lost removal reply");
+  };
+  const job = (await command("first","reuse",{requestId:first.requestId})).jobId!;
+  await expect(step(job)).rejects.toThrow("Lost removal reply");
+  const plan = repo.crossSeed.optimisticRegistrations()[0]!;
+  expect(plan.status).toBe("removing");
+  const resumed = f.restart();
+  await resumed.step(job);
+  expect(resumed.repo.crossSeed.optimisticRegistration(plan.operationId)?.status).toBe("removed");
+  expect(resumed.db.query("SELECT * FROM lifecycle_seed_files").all()).toEqual([]);
+  expect(f.records.has(offer("original").transfer.id)).toBe(true);
+  expect(removals).toBe(1);
   expect(f.registrations).toEqual(["original","mirror-a"]);
 });
 
@@ -559,15 +592,15 @@ test.each(["inactive","replaced"] as const)("a complete but %s seed must not cou
     await resumeSeedOnly!(ref,guard);
   };
   const job = (await command("first","reuse",owner)).jobId!;
-  const seeds = () => db.query("SELECT transfer_id FROM lifecycle_seed_files").values();
+  const seeds = () => db.query("SELECT transfer_id,file_id,seeded_at IS NOT NULL FROM lifecycle_seed_files").values();
   if (scenario === "replaced") {
     await expect(step(job)).rejects.toThrow("Seed changed before control");
     expect(f.records.get(id)?.state).toBe("inactive");
-    expect(seeds()).toEqual([]);
+    expect(seeds()).toEqual([[id,f.disc('remaster').id,0]]);
     return;
   }
   await step(job);
-  expect(seeds()).toEqual([]);
+  expect(seeds()).toEqual([[id,f.disc('remaster').id,0]]);
   expect(f.app.operation(job).status).toBe("waiting");
   const resumed = f.restart();
   f.services.metainfo = async () => { throw Error("Provider offline"); };
@@ -603,7 +636,8 @@ test.each(["before","during","unrelated"])("reuse checks the actual file source,
   }
   await expect(run(job)).rejects.toThrow("confirmed defective release");
   expect(f.registrations.includes("mirror-a")).toBe(phase === "during");
-  expect(db.query("SELECT file_id FROM lifecycle_seed_files").values()).toEqual([]);
+  expect(db.query("SELECT transfer_id,file_id,seeded_at IS NOT NULL FROM lifecycle_seed_files").values())
+    .toEqual(phase === "during" ? [[offer("mirror-a").transfer.id,f.disc("remaster").id,0]] : []);
   await expect(f.restart().run(job)).rejects.toThrow("confirmed defective release");
   expect(f.registrations.filter(name=>name==="mirror-a")).toHaveLength(phase === "during" ? 1 : 0);
 });
@@ -641,7 +675,8 @@ test("withdrawal fences in-flight reuse and settlement waits for the registratio
   expect(db.query("SELECT count(*) FROM lifecycle_reuse_plans").values()).toEqual([[1]]);
   expect(f.registrations).toEqual(["original","mirror-a"]);
   expect(f.observations.slice(-2)).toEqual(["mirror-a","mirror-a"]);
-  expect(db.query("SELECT * FROM lifecycle_seed_files").all()).toEqual([]);
+  expect(db.query("SELECT transfer_id,file_id,seeded_at IS NOT NULL FROM lifecycle_seed_files").values())
+    .toEqual([[offer("mirror-a").transfer.id,f.disc("original").id,0]]);
   expect(f.published.size).toBe(1);
 });
 

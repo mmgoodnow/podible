@@ -583,9 +583,13 @@ for (const { family } of journeys) test(family + ": cross-seed exact published f
     expect(executing.getStore()).toBe(String(seed.jobId));
     return plan(input);
   });
+  const expectedFiles = [...new Set(before.files.map(row => row[2]))].sort();
+  const seedLinks = () => f.db.query(`SELECT s.file_id,s.seeded_at IS NOT NULL FROM lifecycle_seed_files s
+    JOIN lifecycle_transfers t ON t.id=s.transfer_id WHERE t.native_id=? ORDER BY s.file_id`).values(seed.infoHash);
   const admit = observation.admitSeed;
   using admission = spyOn(observation,"admitSeed").mockImplementation(input => {
     expect(executing.getStore()).toBe(String(seed.jobId));
+    expect(seedLinks()).toEqual(expectedFiles.map(id => [id,0]));
     return admit(input);
   });
   const add = client.ensureAdded.bind(client);
@@ -633,9 +637,7 @@ for (const { family } of journeys) test(family + ": cross-seed exact published f
   expect(final?.type === "return" && await final.value).toMatchObject({ kind:"seeding" });
   expect(inventory(f).files).toEqual(before.files);
   files.forEach((path,i) => expect(readFileSync(path).equals(replacement[i]!)).toBe(true));
-  expect(f.db.query(`SELECT s.file_id FROM lifecycle_seed_files s JOIN lifecycle_transfers t ON t.id=s.transfer_id
-    WHERE t.native_id=? AND s.seeded_at IS NOT NULL ORDER BY s.file_id`).values(seed.infoHash).flat())
-    .toEqual([...new Set(before.files.map(row => row[2]))].sort());
+  expect(seedLinks()).toEqual(expectedFiles.map(id => [id,1]));
   expect(planning).toHaveBeenCalled();
   const operationId = String(intent[0]![0]);
   if ("operationId" in seed) expect(operationId).toBe(seed.operationId);
