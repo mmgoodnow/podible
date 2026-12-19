@@ -39,9 +39,23 @@ async function fixture() {
       mtimeNs: String(stat.mtimeNs), ctimeNs: String(stat.ctimeNs), allocatedBytes: Number(stat.blocks * 512n), reclaimableBytes: Number(stat.blocks * 512n) }],
     createdAt: new Date().toISOString() });
   const eviction = repo.retention.queueEviction(plan, (evictionId) => repo.createJob({ type: "retention_cleanup", payload: { evictionId } }).id);
-  return { db, repo, root, filename, user, movie, request, fileId, versionId, canonical, facts, eviction,
+  function supersede(files:{present:string[]; absent:string[]}) {
+    repo.transaction(() => repo.retention.removals.finish(eviction.id,{outcome:"superseded",...files,
+      restore:present => repo.retention.restoreMovie(plan,present)}));
+    return repo.retention.eviction(eviction.id)!;
+  }
+  return { supersede, db, repo, root, filename, user, movie, request, fileId, versionId, canonical, facts, eviction,
     async [Symbol.asyncDispose]() { db.close(); await fs.rm(root, { recursive: true, force: true }); } };
 }
+
+test("replaying cleanup requires the same plan and never queues a second job", async () => {
+  await using f = await fixture();
+  const {plan} = f.eviction;
+  const enqueue = () => { throw new Error("Unexpected second job"); };
+  expect(f.repo.retention.queueEviction(plan,enqueue)).toEqual(f.eviction);
+  expect(() => f.repo.retention.queueEviction({...plan,targetId:plan.targetId+1},enqueue)).toThrow("operation conflict");
+  expect(f.repo.retention.eviction(plan.id)).toEqual(f.eviction);
+});
 
 test("immediate eviction fence excludes another SQLite writer through the short synchronous effect", async () => {
   await using f = await fixture(); const other = openDatabase(f.filename);
@@ -70,13 +84,13 @@ test("eviction fence rejects async and thenable effects and does not run after a
 test("superseded eviction restores a proven complete selection without retiring restored canonical identities", async () => {
   await using f = await fixture();
   f.repo.movies.request(f.user.id, f.movie, defaultVideoQualityPolicy);
-  const completed = f.repo.retention.supersedeEviction(f.eviction.id, { verifiedPresentObjectIds: [f.fileId], verifiedAbsentObjectIds: [] });
+  const completed = f.supersede({ present: [f.fileId], absent: [] });
   expect(completed.finishedAt).not.toBeNull(); expect(completed.result).toMatchObject({ outcome: "superseded", selectionRestored: true });
   expect(f.repo.retention.get({ namespace: "movie-target", id: String(f.request.targetId) })).toMatchObject({ desiredPresence: "present", actualPresence: "present" });
   expect(f.repo.movies.target(f.request.targetId)!.active_version_id).toBe(f.versionId);
   expect(f.repo.retention.retiredFileIds(f.request.targetId)).toEqual([]);
   const events = f.repo.retention.events({ namespace: "movie-target", id: String(f.request.targetId) });
-  expect(f.repo.retention.supersedeEviction(f.eviction.id, { verifiedPresentObjectIds: [f.fileId], verifiedAbsentObjectIds: [] })).toEqual(completed);
+  expect(f.supersede({ present: [f.fileId], absent: [] })).toEqual(completed);
   expect(f.repo.retention.events({ namespace: "movie-target", id: String(f.request.targetId) })).toEqual(events);
 });
 
@@ -88,7 +102,7 @@ test("supersession retains only verified absence tombstones and never overwrites
   const newer = f.repo.movies.recordVersion(acquisition.id, f.facts, [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 5000, probe: {} }]);
   f.repo.movies.selectVersion(f.request.targetId, newer, 2); f.repo.movies.finishAcquisition(acquisition.id);
   await fs.unlink(f.canonical);
-  f.repo.retention.supersedeEviction(f.eviction.id, { verifiedPresentObjectIds: [], verifiedAbsentObjectIds: [f.fileId] });
+  f.supersede({ present: [], absent: [f.fileId] });
   expect(f.repo.movies.target(f.request.targetId)!.active_version_id).toBe(newer);
   expect(f.repo.retention.retiredFileIds(f.request.targetId)).toEqual([f.fileId]);
   expect(f.repo.retention.get({ namespace: "movie-target", id: String(f.request.targetId) })).toMatchObject({ desiredPresence: "present", actualPresence: "unknown" });
@@ -96,7 +110,7 @@ test("supersession retains only verified absence tombstones and never overwrites
 
 test("supersession cannot bless absent identities outside the immutable plan", async () => {
   await using f = await fixture(); f.repo.movies.request(f.user.id, f.movie, defaultVideoQualityPolicy);
-  expect(() => f.repo.retention.supersedeEviction(f.eviction.id, { verifiedPresentObjectIds: [], verifiedAbsentObjectIds: [randomUUID()] })).toThrow("partition");
+  expect(() => f.supersede({ present: [], absent: [randomUUID()] })).toThrow("partition");
   expect(f.repo.retention.eviction(f.eviction.id)!.finishedAt).toBeNull();
 });
 

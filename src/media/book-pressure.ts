@@ -13,7 +13,8 @@ import { type EvictionPolicy, retireLinks } from "./eviction";
 import { withPublicationLock } from "./publication";
 
 const schema = z.object({
-  id:z.string().uuid(), createdAt:z.string().datetime(), revision:z.number().int().positive(),
+  id:z.string().uuid(), createdAt:z.string().datetime(), intentRevision:z.number().int().positive(),
+  reason:z.literal("Free disk space after book use"),
   item:z.string().regex(/^(audio|ebook):[1-9]\d*$/), version:z.string().regex(/^book:[1-9]\d*$/),
   book:z.number().int().positive(), publisher:z.string().nullable(), latest:z.string().datetime(),
   contentId:z.string().uuid(), device:z.string().regex(/^\d+$/),
@@ -60,28 +61,24 @@ export function bookPolicy(ctx:WorkerContext,id:string,adapters:RetentionAdapter
   const intent = () => repo.retention.get(resource);
   const assertCurrent = () => {
     const state = intent();
-    if (state?.revision!==plan.revision || state.desiredPresence!=="evicted" || journal.selection(plan.item) ||
+    if (state?.revision!==plan.intentRevision || state.desiredPresence!=="evicted" || journal.selection(plan.item) ||
         repo.retention.removals.read(id,schema,key)?.finishedAt!==null) throw new Error("Book selection changed");
     current(ctx,plan,contentRoot);
   };
   return {
-    reservation, safety:{kind:"exclusive"}, intent, intentRevision:plan.revision,
+    reservation, safety:{kind:"exclusive"}, intent, intentRevision:plan.intentRevision,
     mount:()=>mount(ctx), directory:".podible-retention", checkpoint:"item-retention",
     observeDisk:adapters.observeDisk, reclaimableAllocation:adapters.reclaimableAllocation, afterCheckpoint:adapters.afterCheckpoint,
     assertCurrent, removalFence:effect=>repo.retention.removalFence(assertCurrent, effect),
     retireView:fence=>withPublicationLock(viewRoot,async()=>retireLinks(plan,contentRoot,viewRoot,fence)),
-    finish(absent,receipt) {
-      repo.retention.observe(resource,{expectedRevision:plan.revision,actualPresence:"missing",reason:"Released book files"});
-      repo.retention.removals.finish(id,{...receipt,absent});
-    },
-    supersede({present,absent}) {
-      const restored = !absent.length && present.length===plan.files.length && !journal.selection(plan.item);
-      repo.retention.removals.finish(id,{outcome:"superseded",present,absent,restored});
+    resource,
+    restore(present) {
+      const restored = present.length===plan.files.length && !journal.selection(plan.item);
       if (restored) journal.select(plan.item,plan.version,plan.publisher);
       repo.retention.observe(resource,{expectedRevision:intent()!.revision,
         actualPresence:restored?"present":"unknown",reason:"New book request during cleanup"});
+      return {restored};
     },
-    presentField:"present",
     selectedEntries:()=>bookViewEntries(repo,viewRoot),
   };
 }
@@ -129,22 +126,21 @@ export function books(ctx:WorkerContext,job:number,adapters:RetentionAdapters):P
         const selected = entries.filter(entry=>members.some(m=>m.path===entry.contentPath));
         if (selected.length!==files.length || observeRecoveryView(location,selected).state!=="present") continue;
         const views = selected.map(e=>({relativePath:e.relativePath,contentRelativePath:path.relative(contentRoot,e.contentPath)}));
-        const plan = schema.parse({id:randomUUID(),createdAt:new Date().toISOString(),revision:revision+1,
+        const plan = schema.parse({id:randomUUID(),createdAt:new Date().toISOString(),intentRevision:revision+1,
+          reason:"Free disk space after book use",
           book,item,version,publisher,latest:usage.latest,device,contentId,files,views});
         options.push({key:item,eligible:true,requests:requesterCount(claims),
           reclaimableBytes:files.reduce((n,file)=>n+file.reclaimableBytes,0),
           history:[{playCount:usage.days,lastViewedAt:usage.latest}],
           async commit(guard) {
             if (!await guard(device)) return;
-            repo.transaction(()=>{
+            repo.retention.reserveRemoval(plan,resource,revision,()=>job,()=>{
               assertWorkerActive(ctx);
               const active = journal.selection(item);
               if (active?.version!==version || active.publisher!==publisher || mount(ctx).contentId!==contentId)
                 throw new Error("Book selection changed");
               current(ctx,plan,contentRoot);
-              repo.retention.evict(resource,{expectedRevision:revision,reason:"Free disk space after book use"});
               journal.select(item,null);
-              repo.retention.removals.reserve(resource,plan,job);
             });
           },
         });

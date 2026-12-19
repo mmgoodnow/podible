@@ -3,7 +3,7 @@ import { latestRetentionRequest, requestReads } from "../db/lifecycle/request-re
 import { moviePublicationConflict, movieVersionsForTarget, retentionFiles, retentionMovieTarget, retentionRelations, sharedVersionFiles } from "../db/retention-relations";
 import { bookReferences } from "./file-inventory";
 import type { Database } from "bun:sqlite";
-import { EvictionStore } from "@podible/lifecycle/evictions";
+import { EvictionStore, removalResult } from "@podible/lifecycle/evictions";
 import { BookRemovalInventory } from "../db/lifecycle/evictions";
 import { pendingPublications, selectMovie } from "../db/lifecycle/publications";
 import { retentionClaims } from "../db/lifecycle/retention-claims";
@@ -184,10 +184,7 @@ export class RetentionRepo implements TransactionalRepository {
     return [...new Set(this.removals.completed({namespace:"movie-target",id:String(targetId)})
       .flatMap((row) => {
         const plan = retentionEvictionPlanSchema.parse(JSON.parse(row.plan_json));
-        const result = row.result_json === null ? null : JSON.parse(row.result_json);
-        return result?.outcome === "superseded"
-          ? plan.files.filter((file) => Array.isArray(result.verifiedAbsentObjectIds) && result.verifiedAbsentObjectIds.includes(file.id)).map((file) => file.id)
-          : plan.files.map((file) => file.id);
+        return removalResult(plan,JSON.parse(row.result_json ?? "null")).absent;
       }))];
   }
 
@@ -229,26 +226,40 @@ export class RetentionRepo implements TransactionalRepository {
     return [...bindings.values()];
   }
 
+  reserveRemoval<P extends {id:string; createdAt:string; device:string; reason:string; intentRevision:number}>(
+    plan:P, key:ResourceKey, expectedRevision:number, enqueue:(id:string)=>number,
+    detach:()=>void, afterReserve?:()=>void,
+  ) {
+    return this.db.transaction(() => {
+      this.beforeWrite();
+      const prior = this.removals.read(plan.id, {parse: value => {
+        if (JSON.stringify(value) !== JSON.stringify(plan)) throw new Error("Eviction operation conflict");
+        return plan;
+      }}, () => key);
+      if (prior) return prior;
+      const resource = this.get(key);
+      if ((resource?.revision ?? 0) !== expectedRevision || (resource && resource.desiredPresence !== "present") ||
+          plan.intentRevision !== expectedRevision + 1) throw new Error("Retention intent changed before eviction");
+      detach();
+      this.evict(key, {expectedRevision,reason:plan.reason});
+      const jobId = enqueue(plan.id);
+      this.removals.reserve(key,plan,jobId);
+      afterReserve?.();
+      return {id:plan.id,plan,jobId,finishedAt:null,result:null};
+    }).immediate();
+  }
+
   queueEviction(raw: RetentionEvictionPlan, enqueue: (id: string) => number): RetentionEviction {
     const plan = retentionEvictionPlanSchema.parse(raw);
-    return this.transaction(() => {
-      const prior = this.eviction(plan.id);
-      if (prior) return prior;
-      const key = { namespace: "movie-target", id: String(plan.targetId) };
-      const resource = this.get(key);
-      if (!resource || resource.revision !== plan.expectedRevision) throw new Error("Retention intent changed before eviction");
+    const key = {namespace:"movie-target",id:String(plan.targetId)};
+    return this.reserveRemoval(plan,key,plan.expectedRevision,enqueue,() => {
       const members = videoMembership(this.db);
       const target = retentionMovieTarget(this.db, plan.targetId);
       if (target.revision !== plan.expectedTargetRevision || target.active_version_id !== plan.activeVersionId)
         throw new Error("Movie selection changed before eviction");
       this.guardMovieReferences(plan, members);
-      const intent = this.evict(key, { expectedRevision: plan.expectedRevision, reason: plan.reason });
-      if (intent.revision !== plan.intentRevision || plan.targetRevision !== target.revision + 1) throw new Error("Invalid eviction revision fence");
+      if (plan.targetRevision !== target.revision + 1) throw new Error("Invalid eviction revision fence");
       selectMovie(this.db, plan.targetId, null, plan.expectedTargetRevision);
-      const jobId = enqueue(plan.id);
-      if (!Number.isSafeInteger(jobId) || jobId < 1) throw new Error("Invalid eviction job identity");
-      this.removals.reserve(key,plan,jobId);
-      return this.eviction(plan.id)!;
     });
   }
 
@@ -282,49 +293,27 @@ export class RetentionRepo implements TransactionalRepository {
     }).immediate();
   }
 
-  finishEviction(id: string, result: unknown): RetentionEviction {
-    return this.transaction(() => {
-      const prior = this.eviction(id);
-      if (prior?.finishedAt) return prior;
-      const eviction = this.assertEviction(id);
-      this.observe({ namespace: "movie-target", id: String(eviction.plan.targetId) }, {
-        expectedRevision: eviction.plan.intentRevision, reason: "Canonical movie objects and owned presentation verified absent; seed store retained", actualPresence: "missing",
-      });
-      this.removals.finish(id,result);
-      return this.eviction(id)!;
-    });
-  }
-
-  supersedeEviction(id: string, evidence: { verifiedPresentObjectIds: string[]; verifiedAbsentObjectIds: string[] }): RetentionEviction {
-    return this.transaction(() => {
-      const eviction = this.eviction(id);
-      if (!eviction) throw new Error("Unknown eviction intent");
-      if (eviction.finishedAt) return eviction;
-      const { plan } = eviction, key = { namespace: "movie-target", id: String(plan.targetId) };
-      const current = this.get(key);
-      if (current?.desiredPresence !== "present" || current.revision <= plan.intentRevision) throw new Error("Eviction has no newer present intent");
-      const all = [...evidence.verifiedPresentObjectIds, ...evidence.verifiedAbsentObjectIds];
-      if (all.length !== plan.files.length || new Set(all).size !== all.length || plan.files.some((file) => !all.includes(file.id)))
-        throw new Error("Supersession evidence must partition the exact planned object identities");
-      const members = videoMembership(this.db);
-      const target = retentionMovieTarget(this.db, plan.targetId);
-      const required = (this.db.query(`SELECT DISTINCT file_id FROM ${members.movie} WHERE version_id=?`).all(plan.activeVersionId) as { file_id: string }[]).map((row) => row.file_id);
-      const available = required.length > 0 && required.every((fileId) => evidence.verifiedPresentObjectIds.includes(fileId));
-      let selectionRestored = false;
-      if (available && target.active_version_id === null && target.revision === plan.targetRevision &&
-          !this.db.query(`SELECT 1 FROM ${pendingPublications(this.db,"movie")} WHERE target_id=? LIMIT 1`).get(plan.targetId)) {
-        selectMovie(this.db, plan.targetId, plan.activeVersionId, plan.targetRevision);
-        selectionRestored = true;
-      }
-      if (selectionRestored || target.active_version_id === plan.activeVersionId ||
-          (target.active_version_id === null && !available)) {
-        this.observe(key, { expectedRevision: current.revision, actualPresence: available ? "present" : "missing",
-          reason: "Newer explicit request superseded eviction; canonical availability revalidated without changing desired presence" });
-      }
-      this.removals.finish(id,{ outcome: "superseded", ...evidence, selectionRestored,
-        reason: "Preserved newer present intent; restored proven staging bytes where available, absent identities retained for recovery" });
-      return this.eviction(id)!;
-    });
+  restoreMovie(plan: RetentionEvictionPlan, present: string[]) {
+    if (!this.db.inTransaction) throw new Error("Restoration requires a cleanup transaction");
+    const key = {namespace:"movie-target",id:String(plan.targetId)};
+    const current = this.get(key);
+    if (current?.desiredPresence !== "present" || current.revision <= plan.intentRevision) throw new Error("Eviction has no newer present intent");
+    const members = videoMembership(this.db);
+    const target = retentionMovieTarget(this.db, plan.targetId);
+    const required = (this.db.query(`SELECT DISTINCT file_id FROM ${members.movie} WHERE version_id=?`).all(plan.activeVersionId) as { file_id: string }[]).map((row) => row.file_id);
+    const available = required.length > 0 && required.every((fileId) => present.includes(fileId));
+    let selectionRestored = false;
+    if (available && target.active_version_id === null && target.revision === plan.targetRevision &&
+        !this.db.query(`SELECT 1 FROM ${pendingPublications(this.db,"movie")} WHERE target_id=? LIMIT 1`).get(plan.targetId)) {
+      selectMovie(this.db, plan.targetId, plan.activeVersionId, plan.targetRevision);
+      selectionRestored = true;
+    }
+    if (selectionRestored || target.active_version_id === plan.activeVersionId ||
+        (target.active_version_id === null && !available)) {
+      this.observe(key, { expectedRevision: current.revision, actualPresence: available ? "present" : "missing",
+        reason: "Newer explicit request superseded eviction; canonical availability revalidated without changing desired presence" });
+    }
+    return {selectionRestored};
   }
 
   private guardMovieReferences(plan: RetentionEvictionPlan, members: ReturnType<typeof videoMembership>) {

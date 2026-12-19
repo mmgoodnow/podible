@@ -52,13 +52,8 @@ function moviePolicy(ctx: WorkerContext, id: string, adapters: RetentionAdapters
           Number.isSafeInteger(watch.playCount) && (watch.playCount ?? 0) > 0 && Number.isFinite(Date.parse(watch.lastViewedAt ?? ""));
       },
     },
-    presentField: "verifiedPresentObjectIds",
-    supersede({ present, absent }) {
-      repo.retention.supersedeEviction(plan.id, { verifiedPresentObjectIds: present, verifiedAbsentObjectIds: absent });
-    },
-    finish(absent, receipt) {
-      repo.retention.finishEviction(plan.id, { ...receipt, verifiedAbsentObjectIds: absent });
-    },
+    resource:{namespace:"movie-target",id:String(plan.targetId)},
+    restore:present => repo.retention.restoreMovie(plan,present),
   };
 }
 

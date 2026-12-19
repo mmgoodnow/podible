@@ -69,9 +69,10 @@ test("a returning request cannot restore a version that changed movie identity",
   f.db.run("UPDATE movie_version_keys SET movie_id=? WHERE id=?",
     [f.repo.movies.target(other.requested.targetId)!.movie_id,first.versionId]);
   const revision = f.repo.movies.target(targetId)!.revision;
-  expect(() => f.repo.retention.supersedeEviction(queued.evictionId,{
-    verifiedPresentObjectIds:[first.fileId],verifiedAbsentObjectIds:[],
-  })).toThrow("Incomplete publication links");
+  const {plan} = f.repo.retention.eviction(queued.evictionId)!;
+  expect(() => f.repo.transaction(() => f.repo.retention.removals.finish(plan.id,{
+    outcome:"superseded",present:[first.fileId],absent:[],restore:files => f.repo.retention.restoreMovie(plan,files),
+  }))).toThrow("Incomplete publication links");
   expect(f.repo.movies.target(targetId)).toMatchObject({revision,active_version_id:null});
   expect(f.repo.retention.eviction(queued.evictionId)!.finishedAt).toBeNull();
   expect(f.db.query("SELECT 1 FROM lifecycle_publications WHERE item_id=?").get("movie:" + targetId)).toBeNull();
@@ -428,7 +429,7 @@ for (const source of ["movie request", "shared demand"]) test.each(["file-staged
   const restored = checkpoint === "file-staged", result = f.repo.retention.eviction(queued.evictionId)!;
   expect(result.finishedAt).not.toBeNull();
   expect(result.result).toMatchObject({ outcome: "superseded", selectionRestored: restored,
-    verifiedPresentObjectIds: restored ? [movie.fileId] : [], verifiedAbsentObjectIds: restored ? [] : [movie.fileId] });
+    present: restored ? [movie.fileId] : [], absent: restored ? [] : [movie.fileId] });
   expect(f.repo.retention.get(movie.key)).toMatchObject({ desiredPresence: "present", actualPresence: restored ? "present" : "missing" });
   expect(f.repo.movies.target(movie.requested.targetId)!.active_version_id).toBe(restored ? movie.versionId : null);
   expect(f.repo.retention.retiredFileIds(movie.requested.targetId)).toEqual(restored ? [] : [movie.fileId]);
@@ -456,7 +457,7 @@ test.each(["before-start", "between-proofs"])("new demand %s restores selection 
   expect(requested).toBe(boundary === "between-proofs");
   expect(f.repo.retention.get(movie.key)).toMatchObject({ desiredPresence: "present", actualPresence: "present" });
   expect(f.repo.movies.target(movie.requested.targetId)!.active_version_id).toBe(movie.versionId);
-  expect(f.repo.retention.eviction(queued.evictionId)!.result).toMatchObject({ outcome: "superseded", verifiedAbsentObjectIds: [] });
+  expect(f.repo.retention.eviction(queued.evictionId)!.result).toMatchObject({ outcome: "superseded", absent: [] });
   for (const file of movie.files) expect((await fs.stat(file.canonical)).size).toBe(5000);
 });
 
@@ -531,7 +532,7 @@ test.each(["original", "same-size replacement"])("movie view repair after demand
   delete f.adapters.afterCheckpoint;
   expect(f.repo.getJobStatus(jobId)).toBe("failed");
   expect(f.repo.retention.eviction(evictionId)!.result).toMatchObject({
-    outcome: "superseded", selectionRestored: true, verifiedPresentObjectIds: [movie.fileId],
+    outcome: "superseded", selectionRestored: true, present: [movie.fileId],
   });
   await expect(fs.lstat(link)).rejects.toMatchObject({ code: "ENOENT" });
   expect(await fs.readFile(movie.canonical)).toEqual(original);

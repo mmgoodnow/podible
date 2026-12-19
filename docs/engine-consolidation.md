@@ -118,6 +118,9 @@ Check the ledger against the diff and the independent review.
 | Independent request admission and season allocation | Shared admission checks every item before dispatch. Retrying a specific recording after a lost reply resumes its existing operation. | `aeae2df4` |
 | Audiobook request settings and duplicate part records | Removed. The discovery decision and actual writer assignments determine the requested recording and ordering. Cancelled parts cannot authorize publication. | `3f610db4` |
 | Book upgrade and repair settings; direct fourth-family download submission | Removed. The shared store owns publication reviews. Four recovery journeys now observe saved selections, actual client calls under the download manager, reconciliation and verified promotion. | `611b1e89` |
+| Separate checks for joining an existing writer and resuming a selection | Both require a complete reservation and a saved ranking that identifies the exact release and part. | `78f1d8f6`, `c585d8bf` |
+| Rebuilding book file membership during reads; optional download approval | Removed. Publication reads ordered version files and new transfers require a saved approval. | `11afdfbc` |
+| Direct cross-seed execution outside the worker | Both on-demand and discovered matches use the same durable seed-only job. | `62df3545` |
 
 At `72f7f34b` the isolated Cyprus rehearsal upgraded revision 38 to 47,
 initialized the dispatcher and restored revision 38. The copy retained 605

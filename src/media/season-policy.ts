@@ -49,9 +49,8 @@ export function seasonPolicy(ctx: WorkerContext, id:string, adapters: TvRetentio
         return watch.state === "watched" && watch.activePlayback === "none" && verifiedEpisodeHistory(watch, plan.episodes, Date.now());
       },
     },
-    presentField: "verifiedPresentFileIds",
-    supersede: ({ present }) => repository.supersede(plan.id, present),
-    finish: (absent, receipt) => repository.finish(plan.id, { ...receipt, verifiedAbsentFileIds: absent }),
+    resource:tvEvictionKey(plan),
+    restore:present => repository.restoreSelection(plan,present),
     selectedEntries() {
       const settings = ctx.repo.readSettings()!;
       return tvViewEntries(ctx.repo.tv, tvRoots(root, settings.tv.plexViewPath),

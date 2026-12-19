@@ -1,3 +1,4 @@
+import type { RemovalResult } from "@podible/lifecycle/evictions";
 import { isVideoExtension } from "@podible/video/containers";
 import { z } from "zod";
 
@@ -33,7 +34,7 @@ export const retentionEvictionPlanSchema = z.object({
 export type RetentionEvictionPlan = z.infer<typeof retentionEvictionPlanSchema>;
 export type RetentionFilePlan = z.infer<typeof retentionFilePlanSchema>;
 export type RetentionEviction = {
-  id: string; jobId: number; plan: RetentionEvictionPlan; finishedAt: string | null; result: unknown;
+  id: string; jobId: number; plan: RetentionEvictionPlan; finishedAt: string | null; result: RemovalResult | null;
 };
 export type RetentionDisk = z.infer<typeof retentionDiskSchema>;
 export const retentionDiskSchema = z.object({

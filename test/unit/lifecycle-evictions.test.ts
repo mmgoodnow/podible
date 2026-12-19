@@ -9,7 +9,8 @@ test("cleanup reservations require no application tables and finish only once", 
   installEvictions(db);
   const store = new EvictionStore(db);
   const key = {namespace:"collection",id:"one"};
-  const plan = {id:"removal",createdAt:new Date().toISOString(),device:"disk"};
+  const first = crypto.randomUUID(), second = crypto.randomUUID();
+  const plan = {id:"removal",createdAt:new Date().toISOString(),device:"disk",files:[{id:first},{id:second}]};
   expect(()=>store.reserve(key,plan,1)).toThrow("Invalid cleanup reservation");
   db.transaction(()=>store.reserve(key,plan,1))();
   expect(store.pending("disk")).toBe(true);
@@ -17,11 +18,20 @@ test("cleanup reservations require no application tables and finish only once", 
   expect(store.forJob(1)).toEqual([{id:plan.id,namespace:key.namespace}]);
   expect(()=>db.run("UPDATE lifecycle_evictions SET job_id=2")).toThrow("immutable");
   expect(()=>store.read(plan.id,{parse:()=>plan},()=>({...key,id:"two"}))).toThrow("does not match");
-  const finish = db.transaction(()=>store.finish(plan.id,{absent:true}));
+  let restored = false;
+  for (const absent of [[],[first],[crypto.randomUUID()],[second,second]]) {
+    expect(db.transaction(() => store.finish(plan.id,{outcome:"superseded",present:[first],absent,
+      restore() { restored = true; return {}; }}))).toThrow("partition");
+  }
+  expect(restored).toBe(false);
+  expect(store.pending("disk")).toBe(true);
+  expect(db.transaction(() => store.finish(plan.id,{outcome:"evicted",present:[first],absent:[second]}))).toThrow("partition");
+  const result = {outcome:"evicted" as const,present:[],absent:[first,second]};
+  const finish = db.transaction(()=>store.finish(plan.id,result));
   finish();
   expect(finish).toThrow("completed");
   expect(store.pending("disk")).toBe(false);
-  expect(store.completed(key)).toEqual([{plan_json:JSON.stringify(plan),result_json:'{"absent":true}'}]);
+  expect(store.completed(key)).toEqual([{plan_json:JSON.stringify(plan),result_json:JSON.stringify(result)}]);
 });
 
 test("an orphaned episode rolls back the entire cleanup migration even with FK enforcement disabled", () => {

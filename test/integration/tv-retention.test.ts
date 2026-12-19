@@ -398,7 +398,7 @@ test("SQLite removes the complete single-season target while retaining requests,
   await f.wait(queued.jobId!, "succeeded");
   const record = f.repo.tvRetention.eviction(queued.evictionId!)!;
   expect(record.finishedAt).not.toBeNull(); expect(record.result).toMatchObject({ outcome: "evicted", attributedFreedBytes: null });
-  expect((record.result as { verifiedAbsentFileIds: string[] }).verifiedAbsentFileIds.sort()).toEqual(f.files.map((file) => file.id).sort());
+  expect(record.result!.absent.sort()).toEqual(f.files.map((file) => file.id).sort());
   expect(f.repo.tv.requestById(f.request.requestId)).toMatchObject({ id: f.request.requestId, withdrawn_at: null });
   expect(f.repo.retention.get({ namespace: "tv-season", id: `${f.scope.targetId}:tvdb:aired:1` })).toMatchObject({ desiredPresence: "evicted", actualPresence: "missing" });
   for (const file of f.files) { await expect(fs.lstat(file.canonical)).rejects.toMatchObject({ code: "ENOENT" }); expect(await fs.readFile(file.seed)).toEqual(file.bytes); }

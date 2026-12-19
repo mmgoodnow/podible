@@ -1,7 +1,9 @@
 import { lstatSync, readFileSync, unlinkSync, readlinkSync as readFileLink, openSync, fsyncSync, closeSync } from "node:fs";
 import path from "node:path";
+import type { RemovalResult } from "@podible/lifecycle/evictions";
+import type { ResourceKey } from "./retention";
 import { z } from "zod";
-import { evict, type EvictionOutcome, type RemovalSafety, type Restoration } from "@podible/engine/eviction";
+import { evict, type EvictionOutcome, type RemovalSafety } from "@podible/engine/eviction";
 import type { JobRow } from "../app-types";
 import type { PhysicalFile } from "./retention-service";
 import { assertWorkerActive, type WorkerContext } from "../worker/context";
@@ -33,7 +35,7 @@ type Reservation = {
   jobId: number;
   plan: { id: string; contentId: string; device: string; files: File[] };
   finishedAt: string | null;
-  result: unknown;
+  result: RemovalResult | null;
 };
 type Fence = (effect: () => void) => void;
 export type EvictionPolicy = Pick<Parameters<typeof evictionFiles>[0], "directory" | "reclaimableAllocation" | "afterCheckpoint"> & {
@@ -50,9 +52,8 @@ export type EvictionPolicy = Pick<Parameters<typeof evictionFiles>[0], "director
   intent(): {desiredPresence:string; revision:number} | null | undefined;
   demandChanged?(): boolean;
   retireView(fence: Fence, active: () => void): void | Promise<void>;
-  finish(absent: string[], receipt: ReturnType<typeof removalReceipt>): void;
-  supersede(evidence: Restoration): void;
-  presentField: "present" | "verifiedPresentObjectIds" | "verifiedPresentFileIds";
+  resource: ResourceKey;
+  restore(present: string[]): Record<string,unknown>;
   selectedEntries(): LibraryViewEntry[];
 };
 
@@ -184,12 +185,8 @@ async function executeReservation(ctx: WorkerContext, policy: EvictionPolicy) {
   mount();
   if (reservation.finishedAt) {
     const { result } = reservation;
-    if (!result || typeof result !== "object" || !("outcome" in result) || result.outcome !== "superseded")
-      return reconcile("evicted");
-    const present = z.array(z.string().uuid()).parse(Reflect.get(result, policy.presentField));
-    const files = plan.files.filter(file => present.includes(file.id));
-    if (files.length !== present.length) throw new Error("Invalid restoration membership");
-    for (const file of files) {
+    if (result?.outcome !== "superseded") return reconcile("evicted");
+    for (const file of plan.files.filter(file => result.present.includes(file.id))) {
       await readProof(file);
       await storage.verifyRestored(file);
     }
@@ -223,13 +220,15 @@ async function executeReservation(ctx: WorkerContext, policy: EvictionPolicy) {
       const after = await observe();
       removeFence(() => {
         storage.assertAbsent(plan.files);
-        policy.finish(absent, removalReceipt(before,after));
+        ctx.repo.retention.observe(policy.resource,{expectedRevision:policy.intentRevision,actualPresence:"missing",
+          reason:"Verified planned files absent; independent seeds retained"});
+        ctx.repo.retention.removals.finish(plan.id,{...removalReceipt(before,after),present:[],absent});
       });
     },
     supersede(evidence, expected) {
       restoreFence(expected, () => {
         storage.assertRestored();
-        policy.supersede(evidence);
+        ctx.repo.retention.removals.finish(plan.id,{outcome:"superseded",...evidence,restore:policy.restore});
       });
     },
   });

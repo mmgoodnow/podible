@@ -1,3 +1,4 @@
+import type { RemovalResult } from "@podible/lifecycle/evictions";
 import { z } from "zod";
 import { retentionFilePlanSchema } from "./retention-policy-types";
 
@@ -94,5 +95,5 @@ export const tvRetentionPlanSchema = z.object({
   seedProofs: z.array(tvRetentionSeedProofSchema).min(1).max(400),
 }).strict();
 export type TvRetentionPlan = z.output<typeof tvRetentionPlanSchema>;
-export type TvRetentionEviction = { plan: TvRetentionPlan; jobId: number; finishedAt: string | null; result: unknown };
+export type TvRetentionEviction = { plan: TvRetentionPlan; jobId: number; finishedAt: string | null; result: RemovalResult | null };
 

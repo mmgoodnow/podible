@@ -1,4 +1,24 @@
 import type { Database } from "bun:sqlite";
+import { z } from "zod";
+
+const receipt = z.looseObject({
+  outcome:z.enum(["evicted","superseded"]),
+  present:z.array(z.string().uuid()),
+  absent:z.array(z.string().uuid()),
+});
+const membership = z.object({files:z.array(z.object({id:z.string().uuid()})).min(1)});
+
+export function removalResult(plan:unknown, value:unknown) {
+  const {files} = membership.parse(plan);
+  const result = receipt.parse(value);
+  const remaining = new Set(files.map(file => file.id));
+  if (files.length !== remaining.size || (result.outcome === "evicted" && result.present.length) ||
+      [...result.present,...result.absent].some(id => !remaining.delete(id)) || remaining.size)
+    throw new Error("Cleanup evidence must partition the exact planned file identities");
+  return result;
+}
+
+export type RemovalResult = ReturnType<typeof removalResult>;
 
 type Resource = { namespace:string; id:string };
 type Plan = { id:string; createdAt:string; device:string };
@@ -56,8 +76,9 @@ export class EvictionStore {
     const key = resource(plan);
     if (plan.id!==id || plan.createdAt!==row.created_at || row.namespace!==key.namespace || row.resource_id!==key.id)
       throw new Error("Cleanup plan does not match its reservation");
+    if ((row.finished_at === null) !== (row.result_json === null)) throw new Error("Incomplete cleanup result");
     return {id,plan,jobId:row.job_id,finishedAt:row.finished_at,
-      result:row.result_json===null ? null : JSON.parse(row.result_json) as unknown};
+      result:row.result_json===null ? null : removalResult(plan,JSON.parse(row.result_json))};
   }
 
   reserve(key:Resource, plan:Plan, jobId:number) {
@@ -70,13 +91,27 @@ export class EvictionStore {
   // Preserve serialized evidence verbatim when importing an existing journal.
   insert(row:EvictionRow) {
     if (!this.db.inTransaction) throw new Error("Cleanup import requires a transaction");
+    if (row.result_json !== null) removalResult(JSON.parse(row.plan_json),JSON.parse(row.result_json));
     this.db.run(`INSERT INTO lifecycle_evictions(id,namespace,resource_id,plan_json,job_id,created_at,finished_at,result_json)
       VALUES(?,?,?,?,?,?,?,?)`,[row.id,row.namespace,row.resource_id,row.plan_json,row.job_id,row.created_at,row.finished_at,row.result_json]);
   }
 
-  finish(id:string, result:unknown) {
-    if (!this.db.inTransaction || this.db.run(`UPDATE lifecycle_evictions SET finished_at=?,result_json=?
-      WHERE id=? AND finished_at IS NULL`,[new Date().toISOString(),JSON.stringify(result),id]).changes!==1)
+  finish(id:string, evidence:
+    | (RemovalResult & {outcome:"evicted"})
+    | {outcome:"superseded";present:string[];absent:string[];restore(present:string[]):Record<string,unknown>}
+  ) {
+    if (!this.db.inTransaction) throw new Error("Cleanup requires a transaction");
+    const row = this.db.query<Pick<EvictionRow,"finished_at"|"plan_json">,[string]>(
+      "SELECT finished_at,plan_json FROM lifecycle_evictions WHERE id=?").get(id);
+    if (!row) throw new Error("Missing cleanup reservation");
+    if (row.finished_at !== null) {
+      if (evidence.outcome === "superseded") return;
+      throw new Error("Already completed cleanup reservation");
+    }
+    const {outcome,present,absent} = removalResult(JSON.parse(row.plan_json),evidence);
+    const details = evidence.outcome === "superseded" ? evidence.restore([...present]) : evidence;
+    if (this.db.run(`UPDATE lifecycle_evictions SET finished_at=?,result_json=?
+      WHERE id=? AND finished_at IS NULL`,[new Date().toISOString(),JSON.stringify({...details,outcome,present,absent}),id]).changes!==1)
       throw new Error("Missing or completed cleanup reservation");
   }
 }
