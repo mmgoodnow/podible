@@ -413,6 +413,26 @@ the deferred converter would leave 84,384 lines. The audit found no large
 lifecycle deletion. The size goal remains unmet; that does not justify
 removing unrelated features.
 
+## Committed checkpoint: `05472378`
+
+Removed direct synchronous RPC publication, scanner writes, the registration
+success wrapper and video intent, the TV audit cache, duplicate tRPC handlers
+and requester-pinned RSS retries.
+
+Full main passed 3,436 tests, 219 checks covering 51/51 requirements,
+49 local journeys and 30/30 architecture gates. The dashboard confirmed
+these results. Runtime graph: 1,073 edges, 22 into the worker, no cycles.
+
+The isolated Cyprus rehearsal upgraded revision 38 to 56 and restored
+the pristine revision 38 copy. Counts held: 609 acquisitions, 486 transfers,
+2,616 files, 379 versions, 1,966 publications, 140 requests, 2,616
+`version_files` rows and 550 source pairs.
+
+All six validation jobs in CI run `50566889314` passed, but the reachability
+preflight timed out. No rollout occurred. Live remains at `f005bc1c`;
+0/12 replacement production journeys completed. Post-cutover checks remain
+on hold.
+
 ## Production evidence required after rollout
 
 Record revision, safe request identifier, verified outcome and cleanup state.

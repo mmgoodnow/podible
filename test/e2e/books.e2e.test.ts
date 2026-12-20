@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -107,7 +107,7 @@ async function rpc(
 
 describe("books e2e", () => {
   test("audio and ebook flows including completion signals and reconcile", async () => {
-    const tempRoot = await mkdtemp(path.join(os.tmpdir(), "books-e2e-"));
+    const tempRoot = await realpath(await mkdtemp(path.join(os.tmpdir(), "books-e2e-")));
     const downloadAudio = path.join(tempRoot, "downloads-audio");
     const downloadEbook = path.join(tempRoot, "downloads-ebook");
     const downloadRecon = path.join(tempRoot, "downloads-reconcile");
@@ -158,20 +158,20 @@ describe("books e2e", () => {
     const db = new Database(":memory:");
     initializeApplication(db);
     const repo = new BooksRepo(db);
-    repo.updateSettings(
-      defaultSettings({
-        auth: { mode: "plex" },
-        torznab: [
-          {
-            name: "mock",
-            baseUrl: torznab.baseUrl,
-            categories: { audio: "audio", ebook: "book" }
-          }
-        ],
-        libraryRoot,
-        polling: { rtorrentMs: 50 }
-      })
-    );
+    const settings = defaultSettings({
+      auth: { mode: "plex" },
+      torznab: [
+        {
+          name: "mock",
+          baseUrl: torznab.baseUrl,
+          categories: { audio: "audio", ebook: "book" }
+        }
+      ],
+      libraryRoot,
+      polling: { rtorrentMs: 50 }
+    });
+    settings.retention.minimumFreeBytes = 1024 ** 2;
+    repo.updateSettings(settings);
 
     const fetchHandler = createPodibleFetchHandler(repo, Date.now(), null, { bookTorrentClient });
     const adminCookie = createBrowserSessionCookie(repo);
