@@ -14,6 +14,19 @@ export const retentionPreviewParamsSchema = z.object({ targetId: id.optional(), 
 export const retentionEvictParamsSchema = z.object({ targetId: id, expectedRevision: id, reason: z.string().trim().min(1).max(1000) }).strict();
 export const retentionEvictResultSchema = z.object({ evictionId: z.string().uuid(), jobId: id }).strict();
 
+export const observedFile = z.object({
+  id: z.string(), relativePath: z.string(), presence: z.enum(["present", "missing", "unknown"]),
+  ownership: z.enum(["verified-owned", "unknown"]), references: z.enum(["verified-unshared", "shared", "unknown"]),
+  physicalId: z.string().nullable(), linkCount: count.nullable(),
+  mtimeNs: z.string().nullable(), ctimeNs: z.string().nullable(),
+  allocatedBytes: count.nullable(), verifiedReclaimableBytes: count.nullable(),
+});
+export type ObservedFile = z.infer<typeof observedFile>;
+export const seedObligation = z.object({
+  id: z.string(), remainingSeedableCopies: count.nullable(), verifiedSecondsSeeded: count.nullable(),
+  requiredSecondsSeeded: count.nullable(), otherRequirements: z.literal("unknown"),
+});
+
 export const physicalRemovalFile = z.object({
   id: z.string().uuid(), relativePath: z.string().min(1), sizeBytes: count,
   device: z.string().regex(/^\d+$/), inode: z.string().regex(/^\d+$/),

@@ -1,4 +1,4 @@
-import { auditProposal, type DeletionAuditInput } from "@podible/engine/retention";
+import { observedFile, seedObligation } from "./retention-policy-types";
 import { isVideoExtension } from "@podible/video/containers";
 import { promises as fs } from "node:fs";
 import path from "node:path";
@@ -7,10 +7,11 @@ import type { BooksRepo } from "../repo";
 import { assertVideoStorage } from "../media/video-storage";
 import { defaultMovieSettings } from "../movies/settings";
 import { observeIndependentSeeds, movieSeeds, type SeedReader } from "./retention-seeds";
-import { inspectRetentionFile } from "./retention-filesystem";
+export type { PhysicalFile } from "./retention-filesystem";
+import { inspectRetentionFile, observeObject, recheckObjects, unknownAllocation, verifiedAllocation, type PhysicalFile } from "./retention-filesystem";
 import {
-  auditDeletion, recoveryDecision, validateResourceKey,
-  type ActualPresence, type DeletionFileEvidence, type ResourceKey,
+  assessRemoval, seedDownload, validateResourceKey,
+  type ActualPresence, type ResourceKey,
   type RetentionResource,
 } from "./retention";
 
@@ -37,15 +38,7 @@ export const retentionAuditParamsSchema = keySchema;
 export const retentionStatusParamsSchema = z.object({
   afterTargetId: count.default(0), limit: z.number().int().min(1).max(100).default(20),
 }).strict();
-const fileSchema = z.object({
-  id: z.string(), relativePath: z.string(), presence,
-  ownership: z.enum(["verified-owned", "unknown"]),
-  physicalId: z.string().nullable(), linkCount: count.nullable(),
-  databaseReferences: count, references: z.enum(["verified-unshared", "shared", "unknown"]),
-  allocatedBytes: count.nullable(), verifiedReclaimableBytes: count.nullable(),
-  mtimeNs: z.string().nullable(), ctimeNs: z.string().nullable(),
-  reasons: z.array(z.string()),
-});
+const fileSchema = observedFile.extend({databaseReferences: count, reasons: z.array(z.string())});
 export const retentionResourceDetailSchema = z.object({
   key: keySchema, title: z.string(), targetId: count,
   mode: z.literal("audit-only"), scope: z.literal("canonical-movie-objects-only"),
@@ -62,10 +55,7 @@ export const retentionResourceDetailSchema = z.object({
     playCount: count.nullable(), lastViewedAt: z.string().nullable(), activePlayback: z.enum(["active", "none", "unknown"]) }),
   seeding: z.object({
     state: z.enum(["verified-independent-seed-store", "last-copy-or-unknown"]), reason: z.string(),
-    obligations: z.array(z.object({
-      id: z.string(), remainingSeedableCopies: count.nullable(), verifiedSecondsSeeded: count.nullable(),
-      requiredSecondsSeeded: count.nullable(), otherRequirements: z.literal("unknown"),
-    })),
+    obligations: z.array(seedObligation),
   }),
   verifiedReclaimableBytes: count.nullable(),
   audit: z.object({
@@ -80,11 +70,6 @@ export const retentionStatusSchema = z.object({
 });
 export type RetentionResourceDetail = z.infer<typeof retentionResourceDetailSchema>;
 type FileDetail = RetentionResourceDetail["files"][number];
-export type PhysicalFile = {
-  id?: string;
-  canonicalPath: string; device: string; inode: string; sizeBytes: number;
-  allocatedBytes: number; linkCount: number; ctimeNs: string; mtimeNs: string; sha256?: string;
-};
 export type RetentionServiceAdapters = {
   /** Trusted server-side adapter; GET Plex global history using the supplied shared movie credentials. */
   watchHistory?: (input: {
@@ -202,11 +187,11 @@ export class RetentionService {
       const parsed = objectRowSchema.safeParse(raw);
       const detail: FileDetail = {
         id: String(raw.id), relativePath: typeof raw.relative_path === "string" ? raw.relative_path : "",
-        presence: "unknown", ownership: "unknown", physicalId: null, linkCount: null,
+        presence: "unknown", ownership: "unknown", ...unknownAllocation,
         databaseReferences: tables ? [...tables.values()].reduce((total, rows) => total +
           rows.filter((row) => row.file_id === raw.id).length,
           associations.filter(row => row.file_id === raw.id).length) : 0,
-        references: "unknown", allocatedBytes: null, verifiedReclaimableBytes: null, mtimeNs: null, ctimeNs: null, reasons: [],
+        references: "unknown", reasons: [],
       };
       files.push(detail);
       if (!mountVerified || !parsed.success) { detail.reasons.push("Owned mount or canonical database object is unverified."); continue; }
@@ -218,20 +203,11 @@ export class RetentionService {
         detail.reasons.push("Database path does not match the owned canonical object layout; no filesystem lookup was attempted."); continue;
       }
       try {
-        const found = await inspectRetentionFile(contentRoot, { relativePath: file.relative_path });
+        const actual = await observeObject(contentRoot,detail,file.size_bytes);
         detail.ownership = "verified-owned";
-        if (!found) { detail.presence = "missing"; detail.reasons.push("Pinned mount is present but the expected canonical object is missing."); continue; }
-        if (found.stat.size !== BigInt(file.size_bytes)) throw new Error("Canonical size changed");
-        const actual: PhysicalFile = {
-          id: file.id, canonicalPath: found.path, device: String(found.stat.dev), inode: String(found.stat.ino),
-          sizeBytes: file.size_bytes, allocatedBytes: Number(found.stat.blocks * 512n), linkCount: Number(found.stat.nlink),
-          ctimeNs: String(found.stat.ctimeNs), mtimeNs: String(found.stat.mtimeNs),
-        };
-        if (!count.safeParse(actual.allocatedBytes).success || !count.safeParse(actual.linkCount).success) throw new Error("Unsafe allocation counters");
+        if (!actual) { detail.presence = "missing"; detail.reasons.push("Pinned mount is present but the expected canonical object is missing."); continue; }
         physical.set(file.id, actual);
-        detail.presence = "present"; detail.physicalId = `${actual.device}:${actual.inode}`;
-        detail.allocatedBytes = actual.allocatedBytes; detail.linkCount = actual.linkCount;
-        detail.mtimeNs = actual.mtimeNs; detail.ctimeNs = actual.ctimeNs;
+        detail.presence = "present";
         let shared = actual.linkCount !== 1 || (options.wholeResource
           ? associations.some((association) => association.file_id === file.id && !versionIds.has(association.version_id))
           : detail.databaseReferences !== 1 || Boolean(views?.has(file.relative_path)));
@@ -252,9 +228,7 @@ export class RetentionService {
           }
         }
         else if (detail.references === "verified-unshared" && this.adapters.reclaimableAllocation) {
-          const verified = await this.adapters.reclaimableAllocation({ ...actual });
-          if (verified !== null && count.safeParse(verified).success && verified <= actual.allocatedBytes)
-            detail.verifiedReclaimableBytes = verified;
+          detail.verifiedReclaimableBytes = await verifiedAllocation(actual,this.adapters.reclaimableAllocation);
         }
         if (detail.verifiedReclaimableBytes === null)
           detail.reasons.push("Allocated blocks are not verified reclaimable bytes; filesystem clone/snapshot sharing is unknown.");
@@ -310,16 +284,7 @@ export class RetentionService {
     try {
       if (!mountVerified) throw new Error("Unverified mount");
       await assertVideoStorage(this.repo, contentRoot);
-      for (const file of files) {
-        if (file.ownership !== "verified-owned") continue;
-        const current = await inspectRetentionFile(contentRoot, file);
-        const expected = physical.get(file.id);
-        if (file.presence === "missing" ? current !== null : !current || !expected ||
-            String(current.stat.dev) !== expected.device || String(current.stat.ino) !== expected.inode ||
-            current.stat.size !== BigInt(expected.sizeBytes) || String(current.stat.ctimeNs) !== expected.ctimeNs ||
-            current.stat.nlink !== BigInt(expected.linkCount) || current.stat.blocks * 512n !== BigInt(expected.allocatedBytes))
-          throw new Error("Canonical file changed across observation");
-      }
+      await recheckObjects(contentRoot,files,physical);
       if (views !== null && JSON.stringify([...await viewReferences(path.join(settings.managedRoot, "views", "plex", "movies"), contentId!)].sort()) !==
           JSON.stringify([...views].sort())) throw new Error("Published view references changed");
       await assertVideoStorage(this.repo, contentRoot);
@@ -335,15 +300,10 @@ export class RetentionService {
       reasons.push("Mount, configuration, intent, or database inventory was not stable across this observation; retry inspection.");
     }
     const observed = stored ? { ...stored, actualPresence } : null;
-    const evidence: DeletionFileEvidence[] = files.map((file) => ({
-      fileId: file.physicalId ?? `unverified:${file.id}`, ownership: file.ownership,
-      references: file.references, verifiedReclaimableBytes: file.verifiedReclaimableBytes,
-    }));
-    const input: DeletionAuditInput = { resource: observed, files: evidence, claims, watchState: watch.state,
-      seeding: seeding.obligations.length ? { kind: "obligations", obligations: seeding.obligations } : { kind: "unknown" } };
-    const audit = options.wholeResource ? auditProposal(input, { ...watch, history:[watch], now:options.now ?? Date.now() }) : auditDeletion(input);
-    const verifiedBytes = files.length && files.every((file) => file.verifiedReclaimableBytes !== null)
-      ? files.reduce((sum, file) => sum + file.verifiedReclaimableBytes!, 0) : null;
+    const {audit, verifiedReclaimableBytes} = assessRemoval(files, {
+      resource: observed, claims, watchState: watch.state,
+      seeding: seeding.obligations.length ? { kind: "obligations", obligations: seeding.obligations } : { kind: "unknown" },
+    }, options.wholeResource ? { ...watch, history:[watch], now:options.now ?? Date.now() } : undefined);
     return {
       key, targetId, title: movie.title, mode: "audit-only", scope: "canonical-movie-objects-only", deletionSupported: false,
       observedAt: new Date().toISOString(),
@@ -351,9 +311,9 @@ export class RetentionService {
       observation: { presence: actualPresence, reasons },
       displayState: actualPresence === "unknown" ? "unknown" : stored?.desiredPresence === "evicted"
         ? actualPresence === "missing" ? "intentional-absence" : "eviction-intent-only" : actualPresence,
-      desiredRecovery: recoveryDecision(observed), recoveryAllowedByIntent: stored?.desiredPresence === "present",
+      desiredRecovery: audit.desiredRecovery, recoveryAllowedByIntent: stored?.desiredPresence === "present",
       files, activeAcquisitions: claims?.activeAcquisitions ?? null, watch, seeding,
-      verifiedReclaimableBytes: verifiedBytes !== null && count.safeParse(verifiedBytes).success ? verifiedBytes : null, audit,
+      verifiedReclaimableBytes, audit,
     };
   }
 
@@ -367,7 +327,7 @@ export class RetentionService {
     } catch { /* Unknown inventory cannot establish an independent copy. */ }
     const {state, obligations} = await observeIndependentSeeds(movieSeeds, {
       root, objects: files, transmission: this.adapters.transmission,
-      downloads: downloads.map(d => ({id:d.id, clientId:d.client_id, nativeId:d.native_id, locationJson:d.location_json, fileIds:d.fileIds})),
+      downloads: downloads.map(seedDownload),
     });
     return {
       state, obligations,

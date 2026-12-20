@@ -7,7 +7,7 @@ import type { AppRouter } from "../../src/trpc";
 
 const server = Bun.spawn(
   [process.execPath, "run", "test/fixtures/book-spa-server.ts"],
-  { stdout: "pipe", stderr: "inherit", env: process.env },
+  { stdin: "pipe", stdout: "pipe", stderr: "inherit", env: process.env },
 );
 const reader = server.stdout.getReader();
 let output = "";
@@ -351,13 +351,38 @@ try {
   await page
     .getByRole("button", { name: "Inspect files", exact: true })
     .click();
+  const statusRead = page.waitForResponse(response => response.url().includes("jobs.get"));
   await page
     .getByRole("button", { name: "Import selected files", exact: true })
     .click();
-  await page
-    .getByRole("status")
-    .filter({ hasText: "Imported 1 file" })
-    .waitFor();
+  assert.ok((await statusRead).ok());
+  const queued = page.getByRole("status").filter({ hasText: /Import queued · Job #\d+/ });
+  const jobId = Number((await queued.innerText()).split("#")[1]);
+  const { job } = await client.jobs.get.query({ jobId });
+  assert.equal(job.type, "import");
+  assert.equal(job.book_id, fixture.bookId);
+  assert.equal(job.status, "queued");
+  const inspect = page.getByRole("button", { name: "Inspect files", exact: true });
+  assert.ok(await inspect.isDisabled());
+  assert.equal(await page.getByRole("button", { name: "Import selected files" }).count(), 0);
+  assert.equal(await page.getByText(/Import complete|Your edition is ready/).count(), 0);
+
+  const releaseId = job.release_id;
+  assert.ok(releaseId);
+  const readEditions = () => client.book.editions.query({ bookId: fixture.bookId });
+  assert.ok(!(await readEditions()).audio.some(edition => edition.releaseIds.includes(releaseId)));
+  const audioOptions = page.getByLabel("Audio edition").locator("option");
+  const beforeImport = await audioOptions.evaluateAll(options => options.map(option => option.getAttribute("value")));
+  server.stdin.write(String(jobId));
+  await server.stdin.end();
+  await page.getByRole("status").filter({ hasText: `Import complete · Job #${jobId}` }).waitFor();
+  assert.equal((await client.jobs.get.query({ jobId })).job.status, "succeeded");
+  const imported = (await readEditions()).audio.filter(edition => edition.releaseIds.includes(releaseId));
+  assert.equal(imported.length, 1);
+  assert.ok(!beforeImport.includes(String(imported[0]!.manifestationId)));
+  await page.getByLabel("Audio edition").locator(`option[value="${imported[0]!.manifestationId}"]`)
+    .waitFor({ state: "attached" });
+  assert.ok(await inspect.isEnabled());
 
   await page.getByRole("navigation", { name: "Main navigation" }).getByRole("link", { name: "Library", exact: true }).click();
   await page.getByRole("link", { name: "Find a book", exact: true }).click();

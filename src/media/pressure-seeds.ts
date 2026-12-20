@@ -8,6 +8,7 @@ import {completeDaemonRecord} from "./torrent-retirement-transmission";
 import {retirementDigest} from "./torrent-retirement-evidence";
 import type {RetentionRepo} from "./retention-repo";
 import type {RetentionFilePlan} from "./retention-policy-types";
+import type { SeedObligation } from "@podible/engine/retention";
 
 type Holding = NonNullable<ReturnType<RetentionRepo["holding"]>>;
 
@@ -23,6 +24,7 @@ export async function seedWitness(services:ItemServices, holding:Holding, files:
   proofs:ReadonlyMap<string,string>) {
   const {client,storage} = services;
   const witnesses = new Map<string,string>();
+  const obligations:SeedObligation[] = [];
   const covered = new Set<string>();
   const bindings = new Map(holding.rows.map(row=>[row.nativeId,row]));
   for (const {clientId,nativeId,location,registration} of bindings.values()) {
@@ -37,7 +39,7 @@ export async function seedWitness(services:ItemServices, holding:Holding, files:
     for (const row of holding.rows.filter(row=>row.nativeId===nativeId)) {
       const index = plan.files.findIndex(f=>f.id===row.id);
       const entry = plan.files[index], file = files.find(f=>f.id===row.id);
-      if (!entry || !file || row.clientId!==clientId || row.location!==location ||
+      if (!entry || !file || row.clientId!==clientId || row.location!==location || row.registration!==registration ||
           entry.relativePath!==file.relativePath || entry.size!==file.sizeBytes ||
           entry.device!==file.device || entry.inode!==file.inode) throw Error("Seed identity changed");
       const name = path.join(root,entry.path);
@@ -56,9 +58,13 @@ export async function seedWitness(services:ItemServices, holding:Holding, files:
     if (record.id!==registration || record.files?.length!==plan.files.length ||
         record.files.some((f,i)=>f.name!==plan.files[i]!.path || f.length!==plan.files[i]!.size ||
           f.bytesCompleted!==f.length || record.fileStats?.[i]?.wanted!==false)) throw Error("Client seed not verified");
+    obligations.push({id:binding.bindingDigest,remainingSeedableCopies:1,verifiedSecondsSeeded:record.secondsSeeding,
+      requiredSecondsSeeded:null,otherRequirements:"unknown"});
   }
   if (!files.length || files.some(f=>!covered.has(f.id))) throw Error("Incomplete seed coverage");
-  return () => {
+  function verify() {
     for (const [name,token] of witnesses) if (identity(name)!==token) throw Error("Seed changed at removal fence");
-  };
+  }
+  verify();
+  return {verify,obligations};
 }

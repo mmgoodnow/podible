@@ -15,17 +15,17 @@ export function admitFeed(rows: Iterable<FeedDemand>) {
 
 // Reserve overlapping claims before grouping the remainder. Exclusive alternatives
 // compete for a single dispatch and must each keep their complete roster.
-export function feedBatches<R, E extends { id: number }>(
-  requests: { owner: R; ids: number[] }[], members: E[], exclusive: boolean, group: (items: E[]) => E[][],
+export function feedBatches<R, E extends { id: number|string }>(
+  requests: { owner: R; ids: E["id"][] }[], members: E[], exclusive: boolean, group: (items: E[]) => E[][],
 ) {
-  const reserved: { job: R; items: number[] }[] = [];
+  const reserved: { job: R; items: E["id"][] }[] = [];
   return requests.flatMap(({ owner, ids }) => {
     const { needed } = allocateItems(ids, reserved);
     const wanted = new Set(needed);
     const selected = members.filter(member => wanted.has(member.id));
     if (!selected.length) return [];
     if (!exclusive) reserved.push({ job: owner, items: needed });
-    return (exclusive ? [selected] : group(selected)).map(items => ({ owner, items, ids: items.map(item => item.id) }));
+    return (exclusive ? [selected] : group(selected)).map(items => ({ owner, items, ids: items.map<E["id"]>(item => item.id) }));
   });
 }
 
@@ -65,6 +65,36 @@ type Acquisition<R, T, S, M, B> = FeedCoverage<S, B> & {
   record(item: T, revision: string, index: number, job: number, note: string): void;
   defer(): never;
 };
+
+// Dispatch already matched inbox entries under the caller's writer lock.
+// Independent rosters can commit the free members and retain only busy ones.
+export function dispatchFeed<S,B>(input:FeedCoverage<S,B> & {
+  independent?:boolean;
+  enqueue(batch:B,current:S,indexes:number[],reasons:string[]):number;
+},current:S,indexes:number[],reasons:string[]) {
+  const blocked:B[] = [];
+  const routes = input.coverage && indexes.map(index => ({ index, covers: input.coverage!(current, index) }));
+  const work: { batch: B; indexes: number[] }[] = [];
+  for (const batch of input.batches(current)) {
+    const covered = routes ? routes.filter(route => route.covers(batch)).map(route => route.index) : indexes;
+    if (!covered.length) continue;
+    if (input.busy(batch, current)) {
+      blocked.push(batch);
+      if (!input.independent) return {blocked,jobs:[],receipts:new Map<number,number>()};
+      continue;
+    }
+    work.push({ batch, indexes: covered });
+    if (input.exclusive?.(current)) break;
+  }
+  const receipts = new Map<number, number>();
+  const jobs = work.map(({ batch, indexes }) => {
+    const job = input.enqueue(batch, current, indexes, reasons);
+    if (!Number.isSafeInteger(job) || job <= 0) throw new Error("Missing feed acquisition job");
+    for (const index of indexes) if (!receipts.has(index)) receipts.set(index, job);
+    return job;
+  });
+  return {blocked,jobs,receipts};
+}
 
 export async function discoverFeed<T, M extends FeedMatch, R = never, S extends { revision: string } = never, B = never>(
   input: {
@@ -141,22 +171,8 @@ export async function discoverFeed<T, M extends FeedMatch, R = never, S extends 
       if (current.revision !== prior.revision) throw new Error("Demand changed during feed matching");
       const unseen = indexes.filter(i => !input.considered(item, current.revision, i));
       if (!unseen.length) return false;
-      const routes = input.coverage && unseen.map(index => ({ index, covers: input.coverage!(current, index) }));
-      const work: { batch: B; indexes: number[] }[] = [];
-      for (const batch of input.batches(current)) {
-        const covered = routes ? routes.filter(route => route.covers(batch)).map(route => route.index) : unseen;
-        if (!covered.length) continue;
-        if (input.busy(batch, current)) return true;
-        work.push({ batch, indexes: covered });
-        if (input.exclusive?.(current)) break;
-      }
-      const receipts = new Map<number, number>();
-      const jobs = work.map(({ batch, indexes }) => {
-        const job = input.enqueue(batch, current, indexes, reasons);
-        if (!Number.isSafeInteger(job) || job <= 0) throw new Error("Missing feed acquisition job");
-        for (const index of indexes) if (!receipts.has(index)) receipts.set(index, job);
-        return job;
-      });
+      const {jobs,receipts,blocked} = dispatchFeed(input,current,unseen,reasons);
+      if (blocked.length) return true;
       const note = (input.note?.(current, jobs, reasons) ?? reasons.join("\n")).slice(0, 4000);
       for (const [index, job] of receipts) input.record(item, current.revision, index, job, note);
       return false;

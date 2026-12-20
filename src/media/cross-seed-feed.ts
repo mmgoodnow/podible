@@ -1,12 +1,12 @@
 import { bookFeedTarget } from "@podible/books/feed";
 import { discoverFeed } from "@podible/engine/feed";
 import { feedBatch, feedEvidence, identityReceipt, type FeedMatch } from "./feed-identity";
-import { inboxEntries, matchWithRetry } from "../worker/feed-matching";
+import { deferBusyFeed, inboxEntries, matchWithRetry } from "../worker/feed-matching";
 import type { JobRow } from "../app-types";
 import { assertWorkerActive, type WorkerContext } from "../worker/context";
 import { matchRetainedBooks, matchRetainedVideo, type ReuseMatching } from "./reuse-matching";
 import { canReuse } from "./reuse-policy";
-import { admitItemCopies, itemFeed } from "./reuse-items";
+import { admitItemCopies, itemFeed, retryItemFeed } from "./reuse-items";
 import { familyFor } from "./item-family";
 import { queueMatchedReuse } from "./cross-seed";
 import { bookIdentity } from "../library/feed-matcher";
@@ -20,6 +20,12 @@ const feedOrigin = (feedId: string) => feedId.startsWith(AUTOBRR_ID_PREFIX) ? "a
 export async function discoverCrossSeeds(ctx: Context, job: JobRow): Promise<"done"> {
   const raw = JSON.parse(job.payload_json ?? "{}");
   if (raw?.workId !== undefined) {
+    if (raw.pending!==undefined) {
+      assertWorkerActive(ctx);
+      if (!ctx.itemServices) throw Error("Missing registered family");
+      if (retryItemFeed(ctx.repo,ctx.itemServices,job.id,raw)) deferBusyFeed(ctx);
+      return "done";
+    }
     const batch = itemFeed.parse(raw);
     familyFor(ctx.itemServices?.families,batch.family);
     assertWorkerActive(ctx);

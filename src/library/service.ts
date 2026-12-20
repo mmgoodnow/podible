@@ -2,7 +2,7 @@ import { bookFormats, bookJobs } from "../media/formats";
 import { type AutoAcquireOptions } from "../media/book-search";
 import { orderedRegistration, ownsPart, resumeParts, type PartEvidence } from "@podible/engine/parts";
 import { BooksRepo } from "../repo";
-import type { DownloadStep } from "../media/transfer-manager";
+import type { DownloadDescriptor, DownloadStep } from "../media/transfer-manager";
 import type { attached } from "../media/book-ranking";
 import type { Registration } from "../worker/download-plan";
 import type { RejectedRelease } from "@podible/engine/acquisition";
@@ -16,7 +16,6 @@ import { inferLanguageFromReleaseTitles, normalizeLanguageCode } from "@podible/
 import type { IndexerSearchBatch, TorznabResult } from "../media/indexer-gateway";
 import type { AppSettings, JobRow, MediaType, ReleaseRow } from "../app-types";
 import { releaseOfferFromResult, type ReleaseOffer } from "../media/release-offer";
-import { inspectMetainfo } from "../media/metainfo";
 import { rememberSelectedCopies } from "../media/selected-copies";
 import { scheduleBookCopies } from "../media/reuse-dispatch";
 import { z } from "zod";
@@ -69,7 +68,7 @@ const rejectedSnatch = (part: SnatchResult) =>
 
 export interface BookRegistration {
   writerId: number;
-  restore(part: number, offer: ReleaseOffer): Uint8Array | undefined;
+  restore(part: number, offer: ReleaseOffer): DownloadDescriptor | undefined;
   pin(part: number, offer: ReleaseOffer, binding: BookTorrentBinding, bytes: Uint8Array): void;
   bound(part: number, releaseId: number): void;
 }
@@ -248,7 +247,7 @@ function bookRegistration(repo:BooksRepo, request:SnatchGroupRequest, runtime:Sn
           release.status === "cancelled" || release.status === "failed" ||
           source?.transfer !== transfer ||
           (part.infoHash && resolveInfoHash(part.infoHash) !== release.info_hash) ||
-          (pinned && inspectMetainfo(pinned).infoHash !== release.info_hash))
+          (pinned && pinned.metadata.infoHash !== release.info_hash))
         throw new Error("Submitted book part changed ownership");
       repo.releaseHealth.assertEligible(selected.key,release.info_hash);
       return {release,jobId:writer,idempotent:true};
@@ -338,9 +337,9 @@ async function verifyReturningParts(repo: BooksRepo, request: SnatchGroupRequest
     // No later part can have a checkpoint beyond an unresolved registration.
     const pinned = pending ? undefined : runtime.registration.restore(index, offer);
     if (pinned && (release.id === undefined || release.status === "cancelled")) pending = true;
-    const bytes = pinned ?? (await getOrFetchCachedTorrentBytes(repo, part, { revalidate: true })).bytes;
-    if (inspectMetainfo(bytes).infoHash !== release.info_hash) throw new Error("Returning book part changed identity");
-    verified.push({ releaseId: release.id, bytes });
+    const source = pinned ?? await getOrFetchCachedTorrentBytes(repo, part, { revalidate: true });
+    if (source.metadata.infoHash !== release.info_hash) throw new Error("Returning book part changed identity");
+    verified.push({ releaseId: release.id, source });
   }
   return verified;
 }
@@ -458,10 +457,10 @@ export async function planSnatchGroup(
     snatchLog(`[snatch] fetch_torrent start`);
 
     const pinned = registration.restore(selectionIndex, offer);
-    const restored = pinned ?? returningPart?.bytes;
-    const { bytes: torrentBytes, cacheHit, metadata } = restored
-      ? {bytes:restored, cacheHit:true, metadata:inspectMetainfo(restored, explicitHash)}
-      : await getOrFetchCachedTorrentBytes(
+    const restored = pinned ?? returningPart?.source;
+    if (restored && explicitHash && restored.metadata.infoHash !== explicitHash)
+      throw new Error("Indexer metainfo hash does not match its advertised identity");
+    const source = restored ?? await getOrFetchCachedTorrentBytes(
       repo,
       {
         provider: part.provider,
@@ -475,7 +474,8 @@ export async function planSnatchGroup(
         revalidate: existingByGuid !== null || !!knownHash,
       }
     );
-    snatchLog(`[snatch] fetch_torrent ok bytes=${torrentBytes.byteLength} cache_hit=${cacheHit}`);
+    const {bytes:torrentBytes,metadata} = source;
+    snatchLog(`[snatch] fetch_torrent ok bytes=${torrentBytes.byteLength} cache_hit=${restored || !("cacheHit" in source) ? true : source.cacheHit}`);
     assertWanted();
     const derivedHash = metadata.infoHash;
     repo.releaseHealth.assertEligible(offer.key, derivedHash);
@@ -605,7 +605,7 @@ export async function planSnatchGroup(
         idempotent: false
       };
     });
-    return prepareBookDownload(repo, settings, request.bookId, torrentBytes, {
+    return prepareBookDownload(repo, settings, request.bookId, source, {
       assertWanted,
       offerKey: offer.key,
       priorRelease,

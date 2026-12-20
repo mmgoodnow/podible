@@ -20,7 +20,7 @@ import type { DB } from "../db/schema";
 import type { Selectable } from "kysely";
 import {
   actualPresence, desiredPresence, retentionAction,
-  validateResourceKey,
+  groupSeedOrigins, validateResourceKey,
   type ActualPresence,
   type DesiredPresence,
   type ResourceKey,
@@ -307,14 +307,7 @@ export class RetentionRepo implements TransactionalRepository {
   }
 
   seedDownloads(targetId: number, fileIds: string[]) {
-    const downloads = fileOrigins(this.db,fileIds,"movie:" + targetId);
-    const bindings = new Map<number, typeof downloads[number] & { fileIds: string[] }>();
-    for (const row of downloads) {
-      const binding = bindings.get(row.id);
-      if (!binding) bindings.set(row.id, { ...row, fileIds: [row.file_id] });
-      else if (!binding.fileIds.includes(row.file_id)) binding.fileIds.push(row.file_id);
-    }
-    return [...bindings.values()];
+    return groupSeedOrigins(fileOrigins(this.db,fileIds,"movie:" + targetId));
   }
 
   reserveRemoval<P extends {id:string; createdAt:string; device:string; reason:string; intentRevision:number}>(

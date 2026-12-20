@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useEffect, useEffectEvent, useState } from "react";
+import { skipToken, useMutation, useQuery } from "@tanstack/react-query";
 import { rpc, useTRPC } from "./rpc";
 import { bytes, Failure } from "./books";
 import { BookDiagnostics } from "./book-diagnostics";
@@ -178,7 +178,7 @@ export function BookAdmin({
           </p>
         )}
       </details>
-      <ManualImport bookId={bookId} refresh={refresh} />
+      <ManualImport key={bookId} bookId={bookId} refresh={refresh} />
       <BookDiagnostics bookId={bookId} selectedManifestationId={selectedManifestationId} />
       <details className="panel">
         <summary>Metadata & diagnostics</summary>
@@ -208,6 +208,14 @@ export function BookAdmin({
   );
 }
 
+const importStatus = {
+  queued: "Import queued",
+  running: "Import in progress",
+  succeeded: "Import complete",
+  failed: "Import failed",
+  cancelled: "Import cancelled",
+};
+
 function ManualImport({
   bookId,
   refresh,
@@ -235,10 +243,25 @@ function ManualImport({
       onSuccess() {
         inspect.reset();
         setPaths([]);
-        refresh();
       },
     }),
   );
+  const jobId = importFiles.data?.jobId;
+  const job = useQuery(
+    trpc.jobs.get.queryOptions(jobId ? { jobId } : skipToken, {
+      refetchInterval: ({ state }) => {
+        const status = state.data?.job.status;
+        return status === "queued" || status === "running" ? 3_000 : false;
+      },
+    }),
+  );
+  const status = job.data?.job.status;
+  const busy = importFiles.isPending ||
+    (jobId !== undefined && (!status || status === "queued" || status === "running"));
+  const refreshLibrary = useEffectEvent(refresh);
+  useEffect(() => {
+    if (status === "succeeded") refreshLibrary();
+  }, [jobId, status]);
   const validInspection = inspect.data?.path === sourcePath.trim();
   return (
     <details className="panel">
@@ -248,6 +271,7 @@ function ManualImport({
         className="admin-search-form"
         onSubmit={(e) => {
           e.preventDefault();
+          if (busy || inspect.isPending) return;
           importFiles.reset();
           inspect.mutate(sourcePath.trim());
         }}
@@ -256,6 +280,7 @@ function ManualImport({
           Media
           <select
             value={media}
+            disabled={busy}
             onChange={(e) => {
               setMedia(e.target.value as Media);
               inspect.reset();
@@ -270,6 +295,7 @@ function ManualImport({
           Server path
           <input
             value={sourcePath}
+            disabled={busy}
             onChange={(e) => {
               setSourcePath(e.target.value);
               setPaths([]);
@@ -278,7 +304,7 @@ function ManualImport({
             required
           />
         </label>
-        <button disabled={inspect.isPending || importFiles.isPending}>
+        <button disabled={inspect.isPending || busy}>
           Inspect files
         </button>
       </form>
@@ -288,7 +314,7 @@ function ManualImport({
           <label className="book-release-choice" key={file.sourcePath}>
             <input
               type="checkbox"
-              disabled={importFiles.isPending}
+              disabled={busy || inspect.isPending}
               checked={paths.includes(file.sourcePath)}
               onChange={(e) =>
                 setPaths(
@@ -307,7 +333,7 @@ function ManualImport({
       {validInspection && (
         <div className="actions">
           <button
-            disabled={!paths.length || importFiles.isPending}
+            disabled={!paths.length || busy || inspect.isPending}
             onClick={() =>
               importFiles.mutate({
                 bookId,
@@ -317,21 +343,17 @@ function ManualImport({
               })
             }
           >
-            {importFiles.isPending ? "Importing..." : "Import selected files"}
+            {importFiles.isPending ? "Queuing import..." : "Import selected files"}
           </button>
         </div>
       )}
       {importFiles.isError && <Failure error={importFiles.error} />}
-      {importFiles.isSuccess && (
+      {jobId !== undefined && (
         <p role="status">
-          Imported {importFiles.data.linkedFiles.length} file(s).{" "}
-          {importFiles.data.viewRepair === "queued"
-            ? "Podible will retry updating the library folder. No need to import again."
-            : importFiles.data.viewRepair === "required"
-              ? "The library folder needs repair. No need to import again."
-              : "Your edition is ready."}
+          {importStatus[status ?? "queued"]} · Job #{jobId}
         </p>
       )}
+      {job.isError && <Failure error={job.error} retry={() => void job.refetch()} />}
     </details>
   );
 }

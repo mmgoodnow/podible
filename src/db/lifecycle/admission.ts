@@ -15,6 +15,7 @@ import { recordDecisionReleases } from "./releases";
 import { videoScope, videoKey } from "./video-attempts";
 import { satisfactoryMovie } from "./video-versions";
 import { requestReads } from "./request-reads";
+import { itemJobKey, type ItemCommand } from "../../media/item-family";
 
 type Reason = "initial"|"recovery"|"upgrade";
 export type VideoInput = {reason:Reason;decision?:object} & (
@@ -22,7 +23,8 @@ export type VideoInput = {reason:Reason;decision?:object} & (
   | {kind:"tv";requestId:number;episodes?:number[];seasons?:boolean}
 );
 export type AdmissionCommand = {commandId?:string} & (VideoInput |
-  {kind:"items";requestId:string;userId:number;reason:"initial"|"upgrade"} |
+  {kind:"items";requestId:string;userId:number;reason:"initial"|"upgrade";
+    recent?:{workId:string;ids:string[];feed:NonNullable<ItemCommand["feed"]>}} |
   {kind:"book";bookId:number;formats:readonly BookFormat[];options?:AutoAcquireOptions;
     performance?:{policy:string;edition:string;existing:number|null;required:boolean;decision:object};
     publication?:{edition:number;release:number};
@@ -34,6 +36,13 @@ type Episode = {id:string;episode:number;season:number|null;ordinal:number|null;
 function coverage(db:Database, command:AdmissionCommand) {
   if (command.kind === "items") {
     const {workId,itemIds} = new DemandStore(db).owned(command.requestId,command.userId);
+    if (command.recent) {
+      const {ids,feed} = command.recent;
+      if (command.reason!=="initial" || workId!==command.recent.workId ||
+          !db.query("SELECT 1 FROM lifecycle_works WHERE id=? AND family=?").get(workId,feed.family) ||
+          ids.some(id=>!itemIds.includes(id))) throw Error("Invalid feed coverage");
+      return {workId,ids,target:0};
+    }
     return {workId,ids:itemIds,target:0};
   }
   if (command.kind === "book") {
@@ -80,7 +89,7 @@ type Facts = {
   requiredRequest?:string;
   unscoped?:boolean;
   limit?:number;
-  task:Book | {kind:"items";workId:string} |
+  task:Book | {kind:"items";workId:string;feed?:ItemCommand["feed"]} |
     {kind:"movie"|"tv";target:number;request?:number;decision?:object;searchGroup?:string};
 };
 
@@ -109,7 +118,7 @@ function facts(db:Database,jobs:JobStore,command:AdmissionCommand,
   if (command.kind==="items") {
     const {reason} = command;
     if (reason==="initial") for (const id of ids) if (store.item(id).active) satisfied.add(id);
-    return {groups,satisfied,deferred,reason,task:{kind:"items",workId:workId!},
+    return {groups,satisfied,deferred,reason,task:{kind:"items",workId:workId!,feed:command.recent?.feed},
       lookup:{reason:reason==="initial" ? undefined : reason}};
   }
   if (command.kind==="book") {
@@ -159,7 +168,7 @@ function bind(db:Database,{task,reason}:Facts,items:string[],now:string):Binding
   if (task.kind==="items") {
     const id = crypto.randomUUID();
     return {id,reason,input:{type:"item_lifecycle",
-      payload:{v:1,id,workId:task.workId,action:reason},idempotencyKey:"item-job:"+id}};
+      payload:{v:1,id,workId:task.workId,action:reason,feed:task.feed},idempotencyKey:itemJobKey(id,task.feed)}};
   }
   if (task.kind==="book") {
     const {bookId,publication,performance,selection} = task;
@@ -205,8 +214,11 @@ export function admit(db:Database, command:AdmissionCommand, jobs:JobStore) {
   const scope = coverage(db,command);
   const anchor = (scope.unscoped ? undefined : scope.ids[0]) ?? scope.episodes?.[0]?.id;
   if (!anchor) throw Error("Missing admission membership");
-  const digest = createHash("sha256").update(JSON.stringify(command)).digest("hex");
-  return admitOnce(db,command.commandId,digest,anchor,commandId=>{
+  // Coverage above verifies the current claim. The inbox receipt belongs to
+  // the work and members, not the person whose claim authorized this turn.
+  const recent = command.kind==="items" && command.recent;
+  const digest = createHash("sha256").update(JSON.stringify(recent || command)).digest("hex");
+  return admitOnce(db,recent ? "item-feed:"+digest : command.commandId,digest,anchor,commandId=>{
     const input = facts(db,jobs,command,scope);
     const {reason,satisfied,deferred,existing,requiredRequest,qualification} = input;
     const eligible = scope.ids.filter(id=>!deferred.includes(id));

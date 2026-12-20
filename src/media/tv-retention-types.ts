@@ -1,6 +1,6 @@
 import type { RemovalResult } from "@podible/lifecycle/evictions";
 import { z } from "zod";
-import { retentionFilePlanSchema } from "./retention-policy-types";
+import { observedFile, retentionFilePlanSchema, seedObligation } from "./retention-policy-types";
 
 export const TV_RETENTION_MAX_SEASONS = 3;
 export const TV_RETENTION_MAX_EPISODES = 50;
@@ -36,17 +36,9 @@ export const tvRetentionAuditSchema = z.object({
     episodes: z.array(z.object({ episodeId: id, episodeKey: z.string(), state: watchState,
       playCount: count.nullable(), lastViewedAt: z.string().nullable() }).strict()).max(TV_RETENTION_MAX_EPISODES),
   }).strict(),
-  files: z.array(z.object({ id: z.string(), relativePath: z.string(), episodeIds: z.array(id),
-    presence: z.enum(["present", "missing", "unknown"]), ownership: z.enum(["verified-owned", "unknown"]),
-    references: z.enum(["verified-unshared", "shared", "unknown"]),
-    lost: z.boolean(), physicalId: z.string().nullable(), linkCount: count.nullable(),
-    mtimeNs: z.string().nullable(), ctimeNs: z.string().nullable(),
-    allocatedBytes: count.nullable(), verifiedReclaimableBytes: count.nullable(),
-  }).strict()).max(TV_RETENTION_MAX_FILES),
+  files: z.array(observedFile.extend({ episodeIds: z.array(id), lost: z.boolean() }).strict()).max(TV_RETENTION_MAX_FILES),
   seeding: z.object({ state: z.enum(["verified-independent-seed-store", "last-copy-or-unknown"]),
-    obligations: z.array(z.object({ id: z.string(), remainingSeedableCopies: count.nullable(),
-      verifiedSecondsSeeded: count.nullable(), requiredSecondsSeeded: count.nullable(),
-      otherRequirements: z.literal("unknown") }).strict()).max(20),
+    obligations: z.array(seedObligation.strict()).max(20),
   }).strict(),
   verifiedReclaimableBytes: count.nullable(), planReclaimableBytes: count,
   blockers: z.array(blocker), executionBlockers: z.array(blocker),
@@ -57,14 +49,14 @@ export const tvRetentionPreviewSchema = z.object({ mode: z.literal("audit-only")
 
 export type TvRetentionInventory = {
   target: { id: number; entryId: number; revision: number } | null;
-  work: { key: string; title: string; tmdbId: number | null; tvdbId: number | null } | null;
-  episodes: { id: number; key: string; airDate: string | null }[];
+  work: TvRetentionPlan["work"] | null;
+  episodes: TvRetentionPlan["episodes"];
   requests: { id: number; targetId: number; createdAt: string; withdrawnAt: string | null; episodeIds: number[] }[];
   selectedEpisodeIds: number[];
   files: { id: string; relativePath: string; sizeBytes: number; episodeIds: number[];
     references: "verified-unshared" | "shared" | "unknown"; lost: boolean }[];
   claims: import("@podible/engine/retention").RetentionClaims;
-  downloads: { id: number; clientId: string; nativeId: string; locationJson: string; fileIds: string[] }[];
+  downloads: TvRetentionPlan["downloads"];
   lossInventoryKnown: boolean; overflow: boolean;
   lastRequestedAt: string | null;
   allSelectedEpisodeIds: number[]; allRequestedEpisodeIds: number[];

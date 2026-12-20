@@ -340,13 +340,15 @@ curl -X POST http://localhost/rpc \
   -d '{"jsonrpc":"2.0","id":7,"method":"import.inspect","params":{"path":"/data/downloads/box-set"}}'
 ```
 
-Manual import with explicit file selection (useful for box sets):
+Queue a manual import with explicit file selection (useful for box sets):
 
 ```bash
 curl -X POST http://localhost/rpc \
   -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","id":8,"method":"import.manual","params":{"bookId":123,"mediaType":"audio","path":"/data/downloads/box-set","selectedPaths":["/data/downloads/box-set/Disc 1/01.mp3","/data/downloads/box-set/Disc 1/02.mp3"]}}'
 ```
+
+The returned `jobId` confirms queueing, not completion. Follow the job in **Import local files** or call `jobs.get` with that `jobId`. Wait for `job.status` to be `succeeded` before treating the import as complete. Don't resubmit while the job is queued or running.
 
 Plan search candidate selection (no side effects):
 

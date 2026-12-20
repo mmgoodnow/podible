@@ -4,11 +4,10 @@ import { requesterCount } from "@podible/engine/demand";
 import path from "node:path";
 import { observeRecoveryMount } from "./recovery-filesystem";
 import { observeRetentionDisk } from "./retention-filesystem";
-import { createPlexWatchHistoryReader } from "./plex-watch-history";
 import { prepareMovieEviction, movieRemoval, movieRetentionTargets, inspectRetentionCandidate, retentionConfiguration, type RetentionAdapters } from "./retention-policy";
 import { TvRetentionService, type TvRetentionAdapters } from "./tv-retention";
 
-export const freshWatch = createPlexWatchHistoryReader({ cacheTtlMs: 0 });
+export { freshWatch } from "./retention-policy";
 
 function cursor(value: unknown) {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
@@ -68,8 +67,7 @@ export function films(ctx: Repository & Lease, job: number, adapters: RetentionA
         return { ...movieRemoval(repo, device, row),
           async commit(stillNeeded) {
             const plan = await prepareMovieEviction(repo, { targetId: row.targetId, expectedRevision: revision,
-              reason: "Free disk space by removing a watched movie", mode: "pressure" },
-            { ...adapters, watchHistory: adapters.watchHistory ?? freshWatch });
+              reason: "Free disk space by removing a watched movie", mode: "pressure" }, adapters);
             if (!await stillNeeded(plan.device)) return;
             assertActive(ctx);
             repo.retention.queueEviction(plan, () => job);

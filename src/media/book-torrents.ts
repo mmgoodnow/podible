@@ -9,7 +9,7 @@ import { bookRegistrationSql } from "../db/lifecycle/transfer-links";
 import { dbSql, typedGet } from "../db/typed";
 import { bookReleaseRows } from "../db/lifecycle/book-attempts";
 import { initializeManagedContent } from "./library-view";
-import { inspectPinnedDownload, type DownloadStep } from "./transfer-manager";
+import type { DownloadDescriptor, DownloadStep } from "./transfer-manager";
 import type { AppSettings, MediaType } from "../app-types";
 import type { BooksRepo } from "../repo";
 import { inspectMetainfo } from "./metainfo";
@@ -377,13 +377,14 @@ export function bookAddObservation(repo: BookRepo & Pick<BooksRepo,"reuseTorrent
   };
   return {
     validate:current,
-    async observe() {
+    async pinned() {
       const binding = current();
       await validateDirectory(binding);
-      return inspectPinnedDownload({
-        layout:bookLayout(binding),client:clientFor(binding,client),assertActive:current,
-        records:{torrent:(clientId,nativeId) => repo.reuseTorrent({clientId,nativeId})},
-      },locationFor(binding),{infoHash:intent.infoHash,files:files()},{canonical:repo.bookTorrents.layout(binding)==="canonical"});
+      return {
+        layout:bookLayout(binding),client:clientFor(binding,client),location:locationFor(binding),
+        metadata:{infoHash:intent.infoHash,files:files()},canonical:repo.bookTorrents.layout(binding)==="canonical",
+        records:{torrent:(clientId:string,nativeId:string) => repo.reuseTorrent({clientId,nativeId})},
+      };
     },
   };
 }
@@ -407,12 +408,11 @@ export async function prepareBookDownload<T>(
   repo: BookRepo & Pick<BooksRepo, "transaction" | "registrations" | "reuseTorrent">,
   settings: AppSettings,
   bookId: number,
-  metainfo: Uint8Array,
+  {bytes:metainfo,metadata}: DownloadDescriptor,
   options: AddOptions,
   commit: (binding: BookTorrentBinding) => T,
   media: MediaType,
 ): Promise<DownloadStep<T>> {
-  const metadata = inspectMetainfo(metainfo);
   if (
     metadata.files.some(
       (file) =>
@@ -485,8 +485,7 @@ export async function prepareBookDownload<T>(
     validateConsumers();
     return fresh;
   };
-  let bound: {result:T} | undefined;
-  const download: import("./transfer-manager").Download = {
+  return {
     client, metadata, metainfo, assertActive, acquisitionId: bookId, offerKey: options.offerKey ?? "",
     currentMetainfo: options.currentMetainfo ?? (() => metainfo),
     blocked: () => repo.releaseHealth.isOfferBlocked({key:options.offerKey ?? "",infoHash:metadata.infoHash}),
@@ -516,21 +515,12 @@ export async function prepareBookDownload<T>(
     },
     records: {
       torrent: (clientId,nativeId) => repo.reuseTorrent({clientId,nativeId}),
-      bindDownload(id,ref) {
-        const row = repo.reuseTorrent(ref);
-        if (!row || row.ownership_tag !== "Podible Books" || unchanged().book_id !== id)
-          throw new Error("Missing book transfer");
-        return row.id;
+      bindDownload() {
+        if (unchanged().book_id !== bookId) throw new Error("Missing book transfer");
+        return owner.registrationId;
       },
     },
-    recordPick() { bound = {result:commit(owner)}; },
-  };
-  return {
-    download,
-    registered() {
-      if (!bound) throw new Error("Missing book registration binding");
-      return bound.result;
-    },
+    recordPick: () => commit(owner),
     reject(reason,_proof,detail) {
       if (reason === "capacity") throw new Error(detail);
       assertActive();

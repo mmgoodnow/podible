@@ -1,5 +1,6 @@
 import { bookFamily } from "../media/formats";
-import { supportsAudio, supportsEbook } from "@podible/books/files";
+import { PENDING_EDITION_SCORE } from "@podible/books/quality";
+import { preferredBookFiles, supportsAudio, supportsEbook } from "@podible/books/files";
 import { fileClaims } from "@podible/engine/rules";
 import { activateVerified, prepareActivation, publicationFiles } from "@podible/engine/activation";
 import { physicalFileProof } from "../media/file-inventory";
@@ -15,7 +16,7 @@ import { readCanonicalDownload, resolveDownloadFile } from "../media/canonical-d
 import { approvedCopies } from "../media/reuse-dispatch";
 
 import type { BooksRepo } from "../repo";
-import type { ReleaseRow } from "../app-types";
+import type { MediaType, ReleaseRow } from "../app-types";
 
 /**
  * Release importer that materializes downloader output as library assets.
@@ -28,6 +29,7 @@ type ImportResult = {
   linkedFiles: string[];
 };
 
+type Source = ReleaseRow | {id:null; book_id:number; media_type:MediaType; files:FileInfo[]};
 type FileInfo = {
   sourcePath: string;
   ext: string;
@@ -51,6 +53,7 @@ type ImportReleaseOptions = {
   canResumeFailed?: () => boolean;
   onViewFailure?: () => void;
   selectedPaths?: string[];
+  localProof?: string;
   selection?: "inventory" | "parts";
   manifestationId?: number | null;
   allocateEdition?: () => number;
@@ -103,22 +106,64 @@ async function collectFiles(basePath: string, contentRoot?: string): Promise<Fil
   return out;
 }
 
+// Creating a hard link changes ctime. Pin the original inode, generation,
+// size and modification time, which survive adoption and interrupted retries.
+async function localFiles(paths:readonly string[]) {
+  const files = [];
+  const proof = [];
+  for (const sourcePath of paths) {
+    const stat = await fs.lstat(sourcePath,{bigint:true});
+    if (!stat.isFile() || stat.size <= 0n) throw Error("Expected a nonempty local book file");
+    proof.push([stat.dev,stat.ino,stat.birthtimeNs,stat.size,stat.mtimeNs].map(String));
+    files.push({sourcePath,ext:path.extname(sourcePath).toLowerCase(),size:Number(stat.size),mtimeMs:Number(stat.mtimeMs)});
+  }
+  return {files,proof:JSON.stringify(proof)};
+}
+
+export async function manualBookSource(root:string, media:MediaType, selected?:string[]) {
+  const basePath = path.resolve(root);
+  const base = await fs.lstat(basePath);
+  if (!base.isDirectory() && !base.isFile()) throw Error("Invalid manual import root");
+  const parent = base.isDirectory() ? basePath : path.dirname(basePath);
+  const selectedPaths = selected?.length ? selected.map(name=>path.resolve(parent,name))
+    : preferredBookFiles(await collectFiles(basePath),media).files.map(file=>file.sourcePath);
+  if (!selectedPaths.length || new Set(selectedPaths).size !== selectedPaths.length)
+    throw Error("Missing or duplicate local book files");
+  const real = await fs.realpath(parent);
+  for (const file of selectedPaths) {
+    const relative = path.relative(parent,file);
+    if (!relative || relative === ".." || relative.startsWith(".."+path.sep) || (base.isFile() && file !== basePath) ||
+        await fs.realpath(path.dirname(file)) !== path.dirname(path.join(real,relative)))
+      throw Error("Selected file is not inside the import source");
+  }
+  const {proof:localProof} = await localFiles(selectedPaths);
+  return {basePath,selectedPaths,localProof};
+}
+
+export function manualSourceHash(bookId:number, media:MediaType, key:string,
+  {basePath,selectedPaths,localProof}:Awaited<ReturnType<typeof manualBookSource>>) {
+  return createHash("sha1").update(JSON.stringify([bookId,media,key,basePath,selectedPaths,localProof])).digest("hex");
+}
+
 type ImportRepo = {
     bookReleases: Pick<BooksRepo["bookReleases"], "get" | "setStatus">;
-    assets: Pick<BooksRepo["assets"], "getAssetFiles" | "findAssetByImportKey" | "findAssetByProducer" | "addManifestation" | "addAsset">;
+    assets: Pick<BooksRepo["assets"], "getAssetFiles" | "findAssetByImportKey" | "findAssetByProducer" | "addManifestation" | "addAsset" | "promoteLocal" | "hasAssetFilePath">;
     catalog: Pick<BooksRepo["catalog"], "updateBookMetadata">;
   } & BookStorageRepo & Parameters<typeof approvedCopies>[0];
 type PreparedImport = Awaited<ReturnType<typeof prepareBookImport>>;
 
 // Adoption is private. A crash here can leave reusable objects, never a
 // visible asset or a completed release. Publication rechecks physical proof.
-export async function prepareBookImport(repo:ImportRepo,release:ReleaseRow,basePath:string,
+export async function prepareBookImport(repo:ImportRepo,release:Source,basePath:string,
   libraryRoot:string,options:ImportReleaseOptions) {
   const book = repo.catalog.getBookRow(release.book_id);
   if (!book) throw Error("Missing book during import");
   const baseStat = await fs.stat(basePath);
   if ((await fs.lstat(basePath)).isSymbolicLink()) throw new Error("Import source must not be a symlink");
-  const discovered = await collectFiles(basePath, await prepareBookStorage(libraryRoot));
+  const local = options.localProof ? await localFiles(options.selectedPaths ?? []) : null;
+  if (local && local.proof !== options.localProof) throw Error("Selected local book files changed");
+  const discovered = release.id === null ? release.files : local?.files ??
+    await collectFiles(basePath, await prepareBookStorage(libraryRoot));
   const selectionRoot = baseStat.isFile() ? path.dirname(basePath) : basePath;
   const scope = bookFamily.catalog(book.id,[release.media_type]);
   const item = scope.items[0]!.id;
@@ -146,14 +191,19 @@ export async function prepareBookImport(repo:ImportRepo,release:ReleaseRow,baseP
     start: number;
     end: number;
     durationMs: number;
+    identityPath?: string;
     title?: string | null;
   }> = [];
 
+  const localProof = release.id === null ? (await localFiles(claimed.files.map(file=>file.sourcePath))).proof : options.localProof;
   for (const [index, file] of claimed.files.entries()) {
+    options.assertActive?.();
     const identity = createHash("sha256").update(JSON.stringify([
       release.id, index, file.sourcePath, file.size, file.mtimeMs
     ])).digest("hex");
-    const linkedPath = await adoptBookContent(libraryRoot, await fs.realpath(file.sourcePath), identity);
+    const source = localProof ? path.join(await fs.realpath(path.dirname(file.sourcePath)),path.basename(file.sourcePath))
+      : await fs.realpath(file.sourcePath);
+    const linkedPath = await adoptBookContent(libraryRoot, source, release.id === null ? "legacy:"+file.sourcePath : identity);
 
     const durationSeconds = release.media_type === "audio" ? (getDurationSeconds(linkedPath, file.mtimeMs) ?? 0) : 0;
     const durationMs = Math.max(0, Math.round(durationSeconds * 1000));
@@ -165,6 +215,7 @@ export async function prepareBookImport(repo:ImportRepo,release:ReleaseRow,baseP
     assetFiles.push({
       path: linkedPath,
       sourcePath: file.sourcePath,
+      identityPath: release.id === null ? file.sourcePath : undefined,
       size: file.size,
       start,
       end,
@@ -177,15 +228,15 @@ export async function prepareBookImport(repo:ImportRepo,release:ReleaseRow,baseP
   const linkedFiles = files.map(file => file.path);
   const totalSize = files.reduce((sum, item) => sum + item.size, 0);
   const coverRoot = path.join(libraryRoot, bookViewDirectory(book));
-  const existingCover = await fs.readdir(coverRoot, { withFileTypes: true })
+  const existingCover = localProof ? null : await fs.readdir(coverRoot, { withFileTypes: true })
     .then((entries) => entries.find((entry) => entry.isFile() && [".jpg", ".jpeg", ".png"].includes(path.extname(entry.name).toLowerCase())))
     .catch(() => null);
   const wordCount =
-    selected.mime === "application/epub+zip" && linkedFiles[0]
+    selected.mime === "application/epub+zip" && linkedFiles[0] && (release.id !== null || book.word_count == null)
       ? await computeEpubWordCount(linkedFiles[0]).catch(() => null)
       : null;
   return {release,libraryRoot,options,selected,assetFiles,files,linkedFiles,totalSize,durationMsTotal,
-    existingCover,coverRoot,wordCount};
+    existingCover,coverRoot,wordCount,localProof};
 }
 
 /**
@@ -194,7 +245,7 @@ export async function prepareBookImport(repo:ImportRepo,release:ReleaseRow,baseP
  */
 export async function importReleaseFromPath(
   repo: ImportRepo,
-  release: ReleaseRow,
+  release: Source,
   basePath: string | PreparedImport | null,
   libraryRoot: string,
   options: ImportReleaseOptions = {}
@@ -203,6 +254,7 @@ export async function importReleaseFromPath(
   if (!book) {
     throw new Error(`Book ${release.book_id} not found`);
   }
+  if (options.localProof && !options.producerJobId) throw Error("Missing manual import writer");
   const assertActive = options.assertActive ?? (() => {});
   const committed = () => {
     const asset = options.producerJobId !== undefined ? repo.assets.findAssetByProducer(options.producerJobId,options.producerPart)
@@ -215,14 +267,15 @@ export async function importReleaseFromPath(
   };
   const finish = () => {
     assertActive();
+    if (release.id === null) return;
     const current = repo.bookReleases.get(release.id);
     if (!current || current.book_id !== book.id || current.media_type !== release.media_type || current.info_hash !== release.info_hash ||
         (current.status === "failed" && (release.status !== "failed" || !options.canResumeFailed?.())))
       throw new Error("Book release changed during import");
     if (current.status !== "imported") repo.bookReleases.setStatus(current.id, "imported");
-    return approvedCopies(repo,{scope:{media:release.media_type,targetId:book.id},acquisitionId:release.id});
+    if (!options.localProof) return approvedCopies(repo,{scope:{media:release.media_type,targetId:book.id},acquisitionId:release.id});
   };
-  const afterCommit = async (assetId: number, copies: ReturnType<typeof approvedCopies>) => {
+  const afterCommit = async (assetId: number, copies: ReturnType<typeof finish>) => {
     try {
       await reconcileBookView(repo, libraryRoot, assertActive, assetId);
     } catch (error) {
@@ -231,7 +284,7 @@ export async function importReleaseFromPath(
       options.onViewFailure();
     }
     assertActive();
-    copies.dispatch();
+    copies?.dispatch();
   };
   const itemId = `${release.media_type}:${book.id}`;
   const existing = committed();
@@ -246,7 +299,7 @@ export async function importReleaseFromPath(
       if (asset?.id !== existing.id) throw new Error("Import changed during recovery");
       return publicationFiles([{itemId,identity:JSON.stringify(asset),files:repo.assets.getAssetFiles(asset.id)}]);
     }
-    const source = repo.bookReleases.get(release.id);
+    const source = release.id === null ? null : repo.bookReleases.get(release.id);
     return publicationFiles([{itemId,files:prepared!.files,identity:JSON.stringify([
       source?.book_id,source?.media_type,source?.info_hash,options.manifestationId,options.sequenceInManifestation,
     ])}]);
@@ -254,19 +307,20 @@ export async function importReleaseFromPath(
   const selection = read();
   const verify = async()=>selection.files.length>0 &&
     (!existing || selection.files.reduce((sum,file)=>sum+file.size,0)===existing.total_size) &&
-    await physicalFileProof(selection.files)!==null;
+    await physicalFileProof(selection.files)!==null &&
+    (!prepared?.localProof || (await localFiles(prepared.linkedFiles)).proof === prepared.localProof);
   const unavailable = () => { throw new Error(existing ? "Committed import files are unavailable" : "Book files changed before import"); };
-  const attach = () => {
+  const attach = (verified:string[]) => {
     if (existing) return {asset:existing,copies:finish()};
     const {selected,assetFiles,totalSize,durationMsTotal,existingCover,coverRoot,wordCount} = prepared!;
     if (committed()) throw new Error("Another import committed during verification; retry to verify its files");
-    const manifestationId =
-      options.manifestationId ?? options.allocateEdition?.() ??
-      repo.assets.addManifestation({
-        bookId: book.id,
-        kind: release.media_type === "ebook" ? "ebook" : "audio",
-        language: inferLanguageFromReleaseTitles([release.title])
-      }).id;
+    if (release.id === null && assetFiles.some(file => repo.assets.hasAssetFilePath(file.sourcePath)))
+      throw Error("Scanned files changed ownership during publication");
+    const destination = options.manifestationId ?? options.allocateEdition?.();
+    const initial = destination == null ? repo.assets.addManifestation({
+      bookId:book.id, kind:release.media_type, preferredScore:PENDING_EDITION_SCORE,
+      language:release.id === null ? null : inferLanguageFromReleaseTitles([release.title]),
+    }) : null;
     const asset = repo.assets.addAsset({
       bookId: book.id,
       kind: selected.kind,
@@ -274,7 +328,7 @@ export async function importReleaseFromPath(
       totalSize,
       durationMs: release.media_type === "audio" ? durationMsTotal : null,
       sourceReleaseId: release.id,
-      manifestationId,
+      manifestationId: destination ?? initial!.id,
       sequenceInManifestation: options.sequenceInManifestation ?? undefined,
       importNote: options.importNote ?? null,
       importKey: options.importKey,
@@ -283,10 +337,10 @@ export async function importReleaseFromPath(
       files: assetFiles
     });
     if (existingCover) repo.catalog.updateBookMetadata(book.id, { coverPath: path.join(coverRoot, existingCover.name) });
-    if (wordCount !== null) {
-      repo.catalog.updateBookMetadata(book.id, { wordCount });
-    }
-    return { asset, copies: finish() };
+    const copies = finish();
+    const published = !initial || repo.assets.promoteLocal(initial,verified,options.localProof ? options.producerJobId : undefined);
+    if (published && wordCount !== null) repo.catalog.updateBookMetadata(book.id, { wordCount });
+    return { asset, copies };
   };
   const attachment = {
     batch:{scope:[itemId]}, assertActive, initial:selection.bindings, bindings:()=>read().bindings,
@@ -301,7 +355,7 @@ export async function importReleaseFromPath(
     : await activateVerified({...attachment,transaction:commit=>repo.transaction(commit)});
   const {asset,copies} = result;
   assertActive();
-  await afterCommit(asset.id,copies);
+  if (release.id !== null) await afterCommit(asset.id,copies);
   assertActive();
 
   return {assetId:asset.id,linkedFiles:prepared?.linkedFiles ?? selection.files.map(file=>file.path)};

@@ -4,13 +4,11 @@ import { type EvictionPolicy, retireLinks, videoMount } from "./eviction";
 import { retentionDigest } from "./retention-filesystem";
 import { exactSeason, verifiedEpisodeHistory, seasonBudget, seasonSeeds, TvRetentionService, type TvRetentionAdapters } from "./tv-retention";
 import { observeIndependentSeeds } from "./retention-seeds";
-import { createTvRetentionPlexReader } from "./tv-retention-plex";
 import { tvEvictionKey } from "./tv-retention-repo";
 import { tvRoots, tvViewEntries } from "../tv/publication";
 
-const plex = createTvRetentionPlexReader();
-
 export function seasonPolicy(repo: BooksRepo, id:string, adapters: TvRetentionAdapters = {}): EvictionPolicy {
+  const service = new TvRetentionService(repo, adapters);
   const repository = adapters.repository ?? repo.tvRetention;
   const eviction = repository.eviction(id);
   if (!eviction) throw new Error("TV eviction does not belong to this durable job");
@@ -34,7 +32,7 @@ export function seasonPolicy(repo: BooksRepo, id:string, adapters: TvRetentionAd
     safety: {
       kind: "independent", scope: "member",
       async inventory() {
-        const membership = await new TvRetentionService(repo, adapters).membership(plan.work, plan.scope);
+        const membership = await service.membership(plan.work, plan.scope);
         if (!membership.fullyAired || !exactSeason(membership, plan.work.key, plan.episodes))
           throw new Error("Whole TV season membership changed");
       },
@@ -42,10 +40,9 @@ export function seasonPolicy(repo: BooksRepo, id:string, adapters: TvRetentionAd
         downloads: plan.downloads.filter(d => d.fileIds.includes(file.id)).map(d => ({ ...d, fileIds: [file.id] })),
         memberProofs: plan.seedProofs.filter(proof => proof.fileId === file.id), budget: budget(), transmission: adapters.transmission }),
       async playback() {
-        const settings = repo.readSettings()!;
-        const watch = await (adapters.watchHistory ?? plex)({ tvdbId: plan.work.tvdbId ?? 0,
-          episodes: plan.episodes.map(episode => ({ ...episode, providerId: /^tvdb:([1-9]\d*)$/.exec(episode.key)?.[1] ?? "" })),
-          plexUrl: settings.movies.plexUrl, plexToken: settings.movies.plexToken, plexSectionId: settings.tv.plexSectionId });
+        const settings = repo.readSettings();
+        if (!settings) return false;
+        const watch = await service.watch(plan.work, plan.episodes, settings);
         return watch.state === "watched" && watch.activePlayback === "none" && verifiedEpisodeHistory(watch, plan.episodes, Date.now());
       },
     },

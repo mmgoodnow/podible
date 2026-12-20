@@ -1,3 +1,4 @@
+import { PENDING_EDITION_SCORE } from "@podible/books/quality";
 import { assertPositiveInt } from "../db/positive-id";
 import { PublicationReviews } from "@podible/lifecycle/publication-reviews";
 import { sql } from "kysely";
@@ -133,10 +134,10 @@ export class BookAssets {
 
       this.db
         .query("UPDATE books SET updated_at = ?, duration_ms = COALESCE(?, duration_ms) WHERE id = ?")
-        .run(now, input.durationMs ?? null, input.bookId);
+        .run(now, manifestation.preferred_score === PENDING_EDITION_SCORE ? null : input.durationMs ?? null, input.bookId);
 
       this.updateEdition(manifestation, versions);
-      // Ordinary imports publish on file claim, before any quality finalizer runs.
+      // Edits to a previously visible edition must not introduce blocked files.
       if (publication) {
         if (add.some(id => blockedFile(this.db,id)))
           throw new Error("Book contains a confirmed defective release");
@@ -205,7 +206,20 @@ export class BookAssets {
     this.db.run("UPDATE manifestation_keys SET preferred_score=?,updated_at=? WHERE id=?",[score,nowIso(),id]);
   }
 
-  stageSelection(edition:ManifestationRow,{version,item,acquisition}:EditionPublisher, wanted:readonly string[]) {
+  promoteLocal(edition:ManifestationRow, verified:readonly string[], writer?:number) {
+    if (!this.db.inTransaction || edition.preferred_score !== PENDING_EDITION_SCORE)
+      throw Error("Local publication requires a staged edition");
+    const item = edition.kind+":"+edition.book_id;
+    const publisher = writer === undefined ? {item,version:"book:"+edition.id,acquisition:null}
+      : this.editionPublisher({edition:edition.id,writers:[writer],direct:"manual"});
+    if (!publisher) throw Error("Missing local import authority");
+    if (this.isManifestationBlocked(edition.id)) throw Error("Book contains a confirmed defective release");
+    this.stageSelection(edition,publisher,[item]);
+    return this.settleSelection(edition,verified,null,"initial");
+  }
+
+  stageSelection(edition:ManifestationRow,{version,item,acquisition}:Omit<EditionPublisher,"acquisition"> & {acquisition:string|null},
+    wanted:readonly string[]) {
     if (version!=="book:"+edition.id || item!==edition.kind+":"+edition.book_id ||
         wanted.some(id=>id!==item && (edition.kind!=="audio" || !id.startsWith(item+":"))))
       throw Error("Mismatched edition publisher");
@@ -248,6 +262,8 @@ export class BookAssets {
     this.preference(id,primary ? score : -1);
     if ((primary && this.editions(book_id)[kind]?.manifestation.id !== id) || this.isManifestationBlocked(id))
       throw Error("Verified edition unavailable");
+    if (primary && kind === "audio")
+      this.db.run("UPDATE books SET duration_ms=(SELECT duration_ms FROM manifestation_keys WHERE id=?) WHERE id=?",[id,book_id]);
     for (const key of first) this.notifyEdition(book_id,version,key,
       key===item ? (kind==="audio" ? "audiobook" : "ebook") : performance!.label);
     return true;
@@ -402,6 +418,8 @@ export class BookAssets {
 
   hasAssetFilePath(filePath: string): boolean {
     return !!typedGet(this.db, dbSql.selectFrom("lifecycle_files as f")
-      .innerJoin("asset_file_keys as k", "k.inventory_id", "f.id").select("k.id").where("f.path", "=", filePath).limit(1));
+      .innerJoin("asset_file_keys as k", "k.inventory_id", "f.id").select("k.id").where(eb=>eb.or([
+        eb("f.path","=",filePath),eb("k.identity_path","=",filePath),
+      ])).limit(1));
   }
 }

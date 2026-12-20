@@ -16,18 +16,18 @@ export type Transfer<R,D,S,P,T,M extends WatchedMember> = {
 // Both singleton and ordered registrations stop at the first refused
 // member. No attachment exists until the entire reservation is assigned.
 export function assignedGroup<P,T,D>(group:Omit<DownloadGroup<P,T|RejectedRelease>,"rejected">,
-  bound:(results:T[])=>D, refused?:(failure:RejectedRelease)=>void):Registration<P,T|RejectedRelease,D> {
+  bound:(last:T)=>D | RejectedRelease, refused?:(failure:RejectedRelease)=>void):Registration<P,T|RejectedRelease,D> {
   return {
     ...group,rejected:result=>result instanceof RejectedRelease,
     complete({results,assertAssigned}) {
-      const assigned:T[] = [];
-      for (const result of results) {
-        if (!(result instanceof RejectedRelease)) { assigned.push(result); continue; }
-        refused?.(result);
-        return result;
+      // submitParts stops on the first rejection, including after a restored prefix.
+      const last = results[results.length-1]!;
+      if (last instanceof RejectedRelease) {
+        refused?.(last);
+        return last;
       }
       assertAssigned();
-      return bound(assigned);
+      return bound(last);
     },
   };
 }

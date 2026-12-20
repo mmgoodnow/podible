@@ -1,16 +1,17 @@
 import { orderedRegistration } from "@podible/engine/parts";
+import { dispatchFeed, feedBatches } from "@podible/engine/feed";
 import type { Database } from "bun:sqlite";
 import { AttemptStore, InventoryStore, DemandStore, LifecycleStore, retainedVersionFiles } from "@podible/lifecycle/store";
 import { RetirementStore } from "@podible/lifecycle/retirement";
 import type { JobStore } from "../job-store";
 import type { RetentionRepo } from "../../media/retention-repo";
 import type { FileRecord, ItemCommand, ItemScope, Selection, Work } from "../../media/item-family";
-import { itemCommand } from "../../media/item-family";
+import { itemCommand, itemJobKey } from "../../media/item-family";
+import { reservedJobs } from "./job-links";
 
 type Jobs = Pick<JobStore,"transaction" | "createJob" | "withdrawWork" | "cancelAcquisition" | "admit" | "acquisitionParts">;
 type OrderedChoice = {id:string; writer:number};
 type Action = ItemCommand["action"];
-const jobKey = (id: string) => "item-job:" + id;
 const jobType = () => "item_lifecycle" as const;
 
 /** Job identity and request membership are committed with the lifecycle
@@ -52,6 +53,43 @@ export class ItemJobs {
     return new DemandStore(this.db).owned(requestId,userId);
   }
 
+  feedRequests(workId:string,limit?:string[]) {
+    // A shared item needs one admission receipt even when the batch misses.
+    const rows = this.db.query<{requestId:string;userId:number;id:string},[string,string|null]>(`
+      SELECT d.id requestId,d.user_id userId,i.id FROM lifecycle_demands d
+      JOIN lifecycle_items i ON i.id=d.item_id
+      WHERE i.work_id=? AND d.withdrawn_at IS NULL AND d.user_id IS NOT NULL
+        AND (?2 IS NULL OR i.id IN (SELECT value FROM json_each(?2)))
+        AND NOT EXISTS (SELECT 1 FROM lifecycle_suspensions s WHERE s.item_id=d.item_id)
+        AND NOT EXISTS (SELECT 1 FROM lifecycle_publications p WHERE p.item_id=d.item_id AND p.status='active')
+      ORDER BY count(*) OVER (PARTITION BY d.id) DESC,d.id,i.id`).all(workId,limit ? JSON.stringify(limit) : null);
+    const requests = new Map<string,{owner:{requestId:string;userId:number};ids:string[]}>();
+    const seen = new Set<string>();
+    for (const {requestId,userId,id} of rows) {
+      seen.add(id);
+      const request = requests.get(requestId) ?? {owner:{requestId,userId},ids:[]};
+      request.ids.push(id);
+      requests.set(requestId,request);
+    }
+    if (!seen.size) return [];
+    const ids = [...seen].sort();
+    const busy = new Set(reservedJobs(this.db,ids).filter(row=>row.occupied).flatMap(row=>row.items));
+    return feedBatches([...requests.values()],ids.map(id=>({id,busy:busy.has(id)})),false,
+      items=>[items.filter(item=>!item.busy),items.filter(item=>item.busy)].filter(group=>group.length));
+  }
+
+  admitFeed(workId:string,requests:ReturnType<ItemJobs["feedRequests"]>,feed:NonNullable<ItemCommand["feed"]>) {
+    const {blocked} = dispatchFeed<typeof requests,typeof requests[number]>({
+      independent:true, batches:rows=>rows, busy:batch=>batch.items[0]!.busy,
+      enqueue:({owner,ids},_,releaseIds)=>{
+        const recent = {workId,ids,feed:{family:feed.family,releaseIds}};
+        const receipt = this.jobs.admit({kind:"items",...owner,reason:"initial",recent});
+        return receipt.primary!.acquisition.jobId;
+      },
+    },requests,feed.releaseIds,[]);
+    return blocked.flatMap(batch=>batch.ids).sort();
+  }
+
   request(userId: number, family: string, work: Work) {
     return this.jobs.transaction(() => {
       const { requestId,itemIds } = new DemandStore(this.db).submit({
@@ -79,7 +117,7 @@ export class ItemJobs {
           job: jobType,
           matches(id,payload,reason,key) {
             const command = itemCommand.parse(payload);
-            return command.id === id && command.workId === workId && command.action === reason && key === jobKey(id);
+            return command.id === id && command.workId === workId && command.action === reason && key === itemJobKey(id,command.feed);
           },
         },
       });
@@ -113,7 +151,7 @@ export class ItemJobs {
       active();
       if (!this.db.query(`SELECT 1 FROM jobs WHERE id=? AND type=?
         AND acquisition_id IS ? AND payload_json=? AND dedupe_key=?`)
-        .get(jobId,jobType(),attempt,payload,jobKey(command.id))) throw new Error("Mismatched job acquisition");
+        .get(jobId,jobType(),attempt,payload,itemJobKey(command.id,command.feed))) throw new Error("Mismatched job acquisition");
     };
     guard();
     return {command,active:guard};

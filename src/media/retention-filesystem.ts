@@ -2,8 +2,10 @@ import { constants, promises as fs, type BigIntStats } from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { currentEffects } from "../runtime/execution-effects";
-import type { RetentionDisk, RetentionFilePlan } from "./retention-policy-types";
-import type { PhysicalFile } from "./retention-service";
+import type { ObservedFile, RetentionDisk, RetentionFilePlan } from "./retention-policy-types";
+export type PhysicalFile = Pick<RetentionFilePlan, "device"|"inode"|"sizeBytes"|"allocatedBytes"|"mtimeNs"|"ctimeNs"> & {
+  id?: string; canonicalPath: string; linkCount: number; sha256?: string;
+};
 
 const EXT4 = 0xef53n;
 const safe = (value: bigint) => value >= 0n && value <= BigInt(Number.MAX_SAFE_INTEGER);
@@ -32,9 +34,7 @@ export async function ext4ReclaimableAllocation(file: PhysicalFile): Promise<num
     const handle = await fs.open(file.canonicalPath, constants.O_RDONLY | constants.O_NOFOLLOW);
     try {
       const stat = await handle.stat({ bigint: true });
-      if (!stat.isFile() || String(stat.dev) !== file.device || String(stat.ino) !== file.inode || stat.nlink !== 1n ||
-          stat.size !== BigInt(file.sizeBytes) || String(stat.ctimeNs) !== file.ctimeNs || stat.blocks * 512n !== BigInt(file.allocatedBytes)) return null;
-      return file.allocatedBytes;
+      return matchesRetentionFile(stat,file) ? file.allocatedBytes : null;
     } finally { await handle.close(); }
   } catch { return null; }
 }
@@ -63,15 +63,37 @@ export async function inspectRetentionFile(root: string, file: Pick<RetentionFil
   } finally { await handle.close(); }
 }
 
-type AuditedObject = {
-  id: string; relativePath: string; physicalId: string | null;
-  presence: string; ownership: string; references: string; linkCount: number | null;
-  mtimeNs: string | null; ctimeNs: string | null;
-  allocatedBytes: number | null; verifiedReclaimableBytes: number | null;
+export const unknownAllocation = {
+  physicalId: null, linkCount: null, mtimeNs: null, ctimeNs: null, allocatedBytes: null, verifiedReclaimableBytes: null,
 };
 
-// A preview is not an eviction permit. Freeze the same physical proof for a
-// movie or each file in a TV season; execution verifies it again before moving.
+export async function observeObject(root: string, file: ObservedFile, sizeBytes: number) {
+  const found = await inspectRetentionFile(root,file);
+  if (!found) return null;
+  const {stat} = found;
+  if (!safe(stat.size) || stat.size !== BigInt(sizeBytes) || !safe(stat.nlink) || !safe(stat.blocks * 512n))
+    throw Error("Canonical size or allocation changed");
+  const physical = {id:file.id, canonicalPath:found.path, device:String(stat.dev), inode:String(stat.ino),
+    sizeBytes, allocatedBytes:Number(stat.blocks * 512n), linkCount:Number(stat.nlink),
+    mtimeNs:String(stat.mtimeNs), ctimeNs:String(stat.ctimeNs)};
+  file.physicalId = physical.device + ":" + physical.inode;
+  file.allocatedBytes = physical.allocatedBytes;
+  file.linkCount = physical.linkCount;
+  file.mtimeNs = physical.mtimeNs;
+  file.ctimeNs = physical.ctimeNs;
+  return physical;
+}
+
+export async function verifiedAllocation(file: PhysicalFile, measure = ext4ReclaimableAllocation) {
+  const bytes = await measure({...file});
+  return bytes !== null && Number.isSafeInteger(bytes) && bytes >= 0 && bytes <= file.allocatedBytes ? bytes : null;
+}
+
+type AuditedObject = Omit<ObservedFile,"ownership"|"references"|"presence"> & {
+  ownership: string; references: string; presence: string;
+};
+
+// Reopen the observed object before freezing it. Execution verifies it again before moving.
 export async function freezeRetentionFile(root: string, file: AuditedObject, device: string): Promise<RetentionFilePlan> {
   const found = await inspectRetentionFile(root, file);
   const { allocatedBytes, verifiedReclaimableBytes: reclaimableBytes, mtimeNs, ctimeNs } = file;
@@ -88,9 +110,30 @@ export async function freezeRetentionFile(root: string, file: AuditedObject, dev
   return plan;
 }
 
-export function matchesRetentionFile(stat: BigIntStats, file: RetentionFilePlan, moved = false) {
-  return String(stat.dev) === file.device && String(stat.ino) === file.inode && stat.size === BigInt(file.sizeBytes) &&
-    stat.nlink === 1n && String(stat.mtimeNs) === file.mtimeNs && (moved || String(stat.ctimeNs) === file.ctimeNs) &&
+export async function freezeRemoval(root:string, files:readonly ObservedFile[], device:string,
+  afterFile?: () => void | Promise<void>) {
+  const frozen: RetentionFilePlan[] = [];
+  for (const file of files) {
+    frozen.push(await freezeRetentionFile(root,file,device));
+    if (afterFile) await afterFile();
+  }
+  return frozen;
+}
+
+export async function recheckObjects(root:string, files:readonly ObservedFile[], physical:ReadonlyMap<string,PhysicalFile>) {
+  for (const file of files) {
+    if (file.ownership !== "verified-owned") continue;
+    const current = await inspectRetentionFile(root,file);
+    const expected = physical.get(file.id);
+    if (file.presence === "missing" ? current !== null : !current || !expected ||
+        !matchesRetentionFile(current.stat,expected,false,BigInt(expected.linkCount)))
+      throw Error("Canonical file changed across observation");
+  }
+}
+
+export function matchesRetentionFile(stat: BigIntStats, file: RetentionFilePlan | PhysicalFile, moved = false, links = 1n) {
+  return stat.isFile() && String(stat.dev) === file.device && String(stat.ino) === file.inode && stat.size === BigInt(file.sizeBytes) &&
+    stat.nlink === links && String(stat.mtimeNs) === file.mtimeNs && (moved || String(stat.ctimeNs) === file.ctimeNs) &&
     stat.blocks * 512n === BigInt(file.allocatedBytes);
 }
 

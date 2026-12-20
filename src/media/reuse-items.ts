@@ -3,7 +3,7 @@ import { enqueueSeed, matchOffer } from "./seed-queue";
 import type { SeedCommand } from "./cross-seed-state";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
-import { familyFor, itemOffer, type ItemServices, type ItemScope, type Selection } from "./item-family";
+import { familyFor, feedSource, itemOffer, type ItemServices, type ItemScope, type Selection } from "./item-family";
 import { reuseDigest } from "./reuse-plan";
 import { itemCopies } from "./reuse-command";
 
@@ -13,7 +13,8 @@ const locator = itemOffer.superRefine(({release,transfer},ctx)=>{
       !/^[a-f0-9]{40}$/.test(transfer.nativeId)) ctx.addIssue({code:"custom",message:"Expected opaque seed locator"});
 });
 const feedEntry = z.strictObject({workId:opaque,offer:locator});
-export const itemFeed = z.strictObject({family:opaque,workId:opaque,releaseIds:z.array(z.number().int().positive()).min(1).max(2000)});
+export const itemFeed = feedSource.extend({family:opaque,workId:opaque});
+const pendingFeed = itemFeed.extend({pending:z.string().min(1).array().min(1)});
 const source = z.union([itemFeed,itemCopies]);
 type Source = z.infer<typeof source>;
 type Admission = Pick<BooksRepo,"transaction"|"getJobStatus"|"createJob"|"itemJobs"|"crossSeed"|"selections"|"releaseInbox">;
@@ -34,16 +35,58 @@ export function approvedItemSource(repo:BooksRepo,workId:string,acquisitionId:st
 }
 
 // Host ingress, never an RPC accepting user-provided download metadata.
-export function ingestItemFeed(repo:BooksRepo, services:ItemServices, workId:string, offers:Selection[]) {
+function retainFeed(repo:BooksRepo, services:ItemServices, workId:string, offers:Selection[]) {
   const family = familyFor(services.families,repo.itemJobs.family(workId)).family;
+  const releaseIds = offers.map(value=>{
+    const entry = feedEntry.parse({workId,offer:value});
+    if (entry.offer.transfer.clientId!==services.client?.id) throw Error("Foreign seed client");
+    return repo.releaseInbox.retainItemOffer(family,entry.offer.release.provider,entry.offer.release.id,JSON.stringify(entry));
+  });
+  return itemFeed.parse({family,workId,releaseIds:[...new Set(releaseIds)].sort((a,b)=>a-b)});
+}
+
+type Intake = {workId:string;offers:Selection[];expectedFamily?:string};
+type Wake = {jobId:number;batch:z.infer<typeof pendingFeed>};
+
+function dispatchRecent(repo:BooksRepo,services:ItemServices,input:Intake|Wake) {
   return repo.transaction(()=>{
-    const releaseIds = offers.map(value=>{
-      const entry = feedEntry.parse({workId,offer:value});
-      if (entry.offer.transfer.clientId!==services.client?.id) throw Error("Foreign seed client");
-      return repo.releaseInbox.retainItemOffer(family,entry.offer.release.provider,entry.offer.release.id,JSON.stringify(entry));
-    });
-    const payload = itemFeed.parse({family,workId,releaseIds});
-    return repo.createJob({type:"torrent_reuse_feed",payload,idempotencyKey:"reuse-feed:"+reuseDigest(payload)});
+    const wake = "batch" in input ? input.batch : undefined;
+    if ("batch" in input && repo.jobDedupeKey(input.jobId)!=="pending-feed:"+reuseDigest(input.batch))
+      throw Error("Changed pending feed");
+    const workId = "batch" in input ? input.batch.workId : input.workId;
+    const missing = repo.itemJobs.feedRequests(workId,wake?.pending);
+    const owner = !wake && repo.crossSeed.reuseOwner(workId);
+    if (!owner && !missing.length) return;
+    const payload = "batch" in input
+      ? {workId,family:input.batch.family,releaseIds:input.batch.releaseIds}
+      : retainFeed(repo,services,workId,input.offers);
+    const {family,releaseIds} = payload;
+    if ("offers" in input && input.expectedFamily!==undefined && family!==input.expectedFamily)
+      throw Error("Feed returned another catalog's work");
+    if (wake) {
+      familyFor(services.families,family);
+      feedOffers(repo,services,payload);
+    }
+    const pending = repo.itemJobs.admitFeed(workId,missing,{family,releaseIds});
+    if (wake) return {busy:pending.length>0};
+    if (pending.length) repo.createJob({type:"torrent_reuse_feed",payload:{...payload,pending},
+      idempotencyKey:"pending-feed:"+reuseDigest({...payload,pending})});
+    if (owner) return {seed:repo.createJob({type:"torrent_reuse_feed",payload,idempotencyKey:"reuse-feed:"+reuseDigest(payload)})};
+  });
+}
+
+export function ingestItemFeed(repo:BooksRepo,services:ItemServices,workId:string,offers:Selection[],expectedFamily?:string) {
+  if (offers.length) return dispatchRecent(repo,services,{workId,offers,expectedFamily})?.seed;
+}
+
+export function retryItemFeed(repo:BooksRepo,services:ItemServices,jobId:number,raw:unknown) {
+  return dispatchRecent(repo,services,{jobId,batch:pendingFeed.parse(raw)})?.busy;
+}
+
+export function feedOffers(repo:BooksRepo,services:ItemServices,input:z.infer<typeof itemFeed>) {
+  return evidence(repo,itemFeed.parse(input)).map(({offer})=>{
+    if (offer.transfer.clientId!==services.client.id) throw Error("Foreign feed client");
+    return offer;
   });
 }
 

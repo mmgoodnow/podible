@@ -11,7 +11,7 @@ import { orderedChoice, releaseChoice, selection, type ItemCommand, type ItemSco
 
 import type { WorkerContext } from "./context";
 import type { Scope } from "./acquisition-operation";
-import { saveItemCopies } from "../media/reuse-items";
+import { feedOffers, saveItemCopies } from "../media/reuse-items";
 
 export function admission(repo:BooksRepo): Admission {
   return {transaction:write => repo.transaction(write),
@@ -194,6 +194,7 @@ export function orderedCandidates(turn:Scope,command:ItemCommand,scope:ItemScope
   const copies = new Map<string,Selection[]>();
   const search = (first:number,distinct?:Distinct) => searchRanked(ctx,{
     probe:!!distinct,
+    sources:command.feed ? [{kind:"feed-only",offers:feedOffers(repo,services,{workId:command.workId,...command.feed})}] : undefined,
     search:async () => {
       const offers = await services.discover(scope);
       for (const {release,transfer,matchingCopies} of selection.array().parse(offers))

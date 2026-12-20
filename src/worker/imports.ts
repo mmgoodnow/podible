@@ -1,7 +1,7 @@
 import { RejectedRelease, type Evidence } from "@podible/engine/acquisition";
 import { selectManualImportPaths } from "../library/agents";
 import { ImportSelectionError } from "@podible/books/files";
-import { prepareBookImport, importReleaseFromPath, inspectImportPath } from "../library/importer";
+import { prepareBookImport, importReleaseFromPath, inspectImportPath, manualSourceHash } from "../library/importer";
 import { bookDownloadClient } from "../media/book-torrents";
 import type { SealedSource } from "../media/download-observation";
 import { bookJobs } from "../media/formats";
@@ -26,6 +26,8 @@ type ImportJobPayload = {
   approval?: {reference:string;candidate:unknown} | null;
   part?:number;
   basePath?: string | null;
+  localKey?:string;
+  localProof?:string;
   selectedPaths?: string[];
   userReportedIssue?: boolean;
   repairReviewJobId?: number;
@@ -60,6 +62,14 @@ function importNote(context: Review | "deterministic", detail: {
 async function inspectBookSource(ctx: WorkerContext, job: JobRow, book: BookSource) {
   const { payload, release } = book;
   const settings = ctx.getSettings();
+  const {localKey,basePath:root,selectedPaths,localProof} = payload;
+  if (localKey || (release.provider === "manual" && !payload.userReportedIssue)) {
+    if (!localKey || !root || !selectedPaths?.length || !localProof || release.provider !== "manual" ||
+        release.url !== root || job.type !== bookJobs.import || payload.userReportedIssue || payload.preferAgentFirst ||
+        payload.manifestationId != null || manualSourceHash(release.book_id,release.media_type,localKey,
+          {basePath:root,selectedPaths,localProof}) !== release.info_hash)
+      throw Error("Manual import no longer matches its selected source");
+  }
   if (payload.audioEditionRequestId !== undefined) {
     const { part } = audioEditionPart(ctx.repo, payload.audioEditionRequestId,
       payload.manifestationId ?? null, payload.sequenceInManifestation ?? null);
@@ -78,7 +88,7 @@ async function inspectBookSource(ctx: WorkerContext, job: JobRow, book: BookSour
     else if (ctx.repo.releaseHealth.isOfferBlocked({key:"",infoHash:release.info_hash}))
       return new RejectedRelease("blocked",String(release.id),release.info_hash);
   }
-  const managed = ctx.repo.bookTorrents.get(release.info_hash);
+  const managed = localKey ? null : ctx.repo.bookTorrents.get(release.info_hash);
   if (payload.userReportedIssue && !payload.basePath && !managed)
     return new RejectedRelease("wrong-file",String(release.id),release.info_hash,"No attached transfer to review");
   const inspected = payload.userReportedIssue
@@ -170,7 +180,12 @@ export function bookImportStages(ctx: WorkerContext, job: JobRow) {
     const { release, payload, assertWanted } = book;
     const identity = {
       producerJobId: job.id, producerPart:contribution(job,payload), manifestationId: payload.manifestationId, assertWanted,
-      sequenceInManifestation: payload.sequenceInManifestation, assertActive: () => assertWorkerActive(ctx),
+      sequenceInManifestation: payload.sequenceInManifestation,
+      assertActive() {
+        assertWorkerActive(ctx);
+        if (payload.localKey && ctx.repo.getJob(job.id)?.payload_json !== job.payload_json)
+          throw Error("Manual import selection changed");
+      },
       canResumeFailed: () => {
         const current = ctx.repo.getJob(job.id);
         return current?.type === job.type && current.release_id === release.id &&
@@ -199,7 +214,11 @@ export function bookImportStages(ctx: WorkerContext, job: JobRow) {
       return id;
     } : undefined;
     const options = {
-      ...identity, selectedPaths:importSource?.selectedPaths, selection:review ? "parts" as const : "inventory" as const,
+      ...identity, selectedPaths:importSource?.selectedPaths, selection:review || payload.localKey ? "parts" as const : "inventory" as const,
+      localProof:payload.localKey ? payload.localProof : undefined,
+      onViewFailure:payload.localKey ? () => {
+        ctx.repo.createJob({type:"reconcile",payload:{bookViewOnly:true},idempotencyKey:`manual:${release.id}:repair-view`});
+      } : undefined,
       importNote:note ?? (importSource ? importNote("deterministic",importSource) : undefined),
       ...(repair || upgrade ? {allocateEdition:repair ?? upgrade,sequenceInManifestation:0} : {}),
     };
@@ -218,6 +237,7 @@ export function bookImportStages(ctx: WorkerContext, job: JobRow) {
     inspect: (source: BookSource) => inspectBookSource(ctx, job, source),
     fileReview: {
       policy({ book: { payload }, importSource }: Inspection) {
+        if (payload.localKey) return {initial:"none",onInvalid:false} as const;
         const initial = !importSource ? "none" : payload.userReportedIssue || importSource.freshDecisionReview
           ? "required" : payload.preferAgentFirst ? "optional" : "none";
         return { initial, onInvalid: !!importSource && payload.audioEditionRequestId === undefined } as const;

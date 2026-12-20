@@ -1,7 +1,7 @@
 import path from "node:path";
 import { z } from "zod";
 
-import { importReleaseFromPath, inspectImportPath } from "../library/importer";
+import { inspectImportPath, manualBookSource, manualSourceHash } from "../library/importer";
 
 import { defineMethod, defineRouter } from "./framework";
 import {
@@ -50,7 +50,7 @@ export const importRouter = defineRouter({
 
   manual: defineMethod({
     auth: "admin",
-    summary: "Create a manual release and import from a local path.",
+    summary: "Queue a local book import with a fixed file selection.",
     paramsSchema: emptyParamsSchema.extend({
       bookId: positiveIntSchema,
       mediaType: mediaSchema,
@@ -60,9 +60,7 @@ export const importRouter = defineRouter({
     }),
     resultSchema: z.object({
       release: releaseRowSchema,
-      assetId: positiveIntSchema,
-      linkedFiles: z.array(z.string()),
-      viewRepair: z.enum(["queued", "required"]).optional(),
+      jobId: positiveIntSchema,
     }),
     async handler(ctx, params) {
       const sourcePath = params.path.trim();
@@ -72,47 +70,21 @@ export const importRouter = defineRouter({
         throw new RpcError(-32000, "Book not found", { error: "not_found", bookId: params.bookId });
       }
 
-      const release = ctx.repo.bookReleases.create({
-        bookId: params.bookId,
-        provider: "manual",
-        providerGuid: null,
-        title,
-        mediaType: params.mediaType,
-        infoHash: uniqueManualInfoHash(params.bookId, params.mediaType, sourcePath),
-        sizeBytes: null,
-        url: sourcePath,
-        status: "downloaded",
-      });
-
-      try {
-        let viewRepair: "queued" | "required" | undefined;
-        const imported = await importReleaseFromPath(ctx.repo, release, sourcePath, ctx.repo.getSettings().libraryRoot, {
-          selectedPaths: params.selectedPaths,
-          onViewFailure() {
-            try {
-              ctx.repo.createJob({ type: "reconcile", payload: { bookViewOnly: true },
-                idempotencyKey: `manual:${release.id}:repair-view` });
-              viewRepair = "queued";
-            } catch {
-              // The import is already durable. Asking for another would duplicate it.
-              viewRepair = "required";
-            }
-          },
+      const local = await manualBookSource(sourcePath, params.mediaType, params.selectedPaths);
+      const key = uniqueManualInfoHash(book.id, params.mediaType, sourcePath);
+      const infoHash = manualSourceHash(book.id, params.mediaType, key, local);
+      return ctx.repo.transaction(() => {
+        const release = ctx.repo.bookReleases.create({
+          bookId:book.id, provider:"manual", providerGuid:null, title,
+          mediaType:params.mediaType, infoHash, sizeBytes:null, url:local.basePath, status:"downloaded",
+          reason:"manual",
         });
-        const finalRelease = ctx.repo.bookReleases.get(release.id);
-        if (finalRelease?.status !== "imported") throw new Error("Import was not committed");
-        return {
-          release: finalRelease,
-          assetId: imported.assetId,
-          linkedFiles: imported.linkedFiles,
-          viewRepair,
-        };
-      } catch (error) {
-        const message = (error as Error).message || "Manual import failed";
-        if (ctx.repo.bookReleases.get(release.id)?.status !== "imported")
-          ctx.repo.bookReleases.setStatus(release.id, "failed", message);
-        throw new RpcError(-32000, "Manual import failed", { message, sourcePath, mediaType: params.mediaType });
-      }
+        const job = ctx.repo.createJob({
+          type:"import", bookId:book.id, releaseId:release.id,
+          payload:{...local, localKey:key, infoHash},
+        });
+        return {release,jobId:job.id};
+      });
     },
   }),
 });

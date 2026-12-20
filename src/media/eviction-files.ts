@@ -1,7 +1,7 @@
 import { linkSync, lstatSync, realpathSync, renameSync, unlinkSync, type BigIntStats } from "node:fs";
 import path from "node:path";
 import type { EvictionStorage } from "@podible/engine/eviction";
-import { inspectRetentionFile, matchesRetentionFile, ext4ReclaimableAllocation } from "./retention-filesystem";
+import { inspectRetentionFile, matchesRetentionFile, verifiedAllocation, type ext4ReclaimableAllocation } from "./retention-filesystem";
 import type { RetentionFilePlan as File } from "./retention-policy-types";
 import { assertStagingOwner, stagingDirectory, syncDirectory } from "./retention-staging";
 import { recoveryDirectory, recoveryJson } from "./recovery-filesystem";
@@ -55,14 +55,9 @@ export async function originalProof(root: string, file: File, digest: Digest) {
   return sha256;
 }
 
-function matches(stat: BigIntStats, file: File, links: 1n | 2n) {
-  return stat.isFile() && stat.nlink === links &&
-    matchesRetentionFile(links === 1n ? stat : { ...stat, nlink: 1n }, file, true);
-}
-
 function assertCurrent(name: string, file: File, ctime: bigint, links: 1n | 2n) {
   const current = lstatSync(name, { bigint: true });
-  if (realpathSync(name) !== name || !matches(current, file, links) || current.ctimeNs !== ctime)
+  if (realpathSync(name) !== name || !matchesRetentionFile(current, file, true, links) || current.ctimeNs !== ctime)
     throw new Error("Retention object changed at mutation fence");
 }
 
@@ -79,7 +74,7 @@ export function evictionFiles(options: Options) {
   const staged = (file: File) => ({ relativePath: directory + "/" + options.id + "-" + file.id + path.extname(file.relativePath) });
   const owned = () => assertStagingOwner(staging, contentId);
   const prove = async (entry: Found, file: File, links: 1n | 2n) => {
-    if (!matches(entry.stat, file, links) || await digest(entry.path) !== proofs.get(file.id))
+    if (!matchesRetentionFile(entry.stat, file, true, links) || await digest(entry.path) !== proofs.get(file.id))
       throw new Error("Retention object differs from durable proof");
     assertCurrent(entry.path, file, entry.stat.ctimeNs, links);
   };
@@ -115,11 +110,10 @@ export function evictionFiles(options: Options) {
       if (!moved) throw new Error("Missing staged retention object");
       await prove(moved, file, 1n);
       const stat = moved.stat;
-      const allocation = await (options.reclaimableAllocation ?? ext4ReclaimableAllocation)({
+      const allocation = await verifiedAllocation({
         ...file, canonicalPath: moved.path, linkCount: 1, ctimeNs: String(stat.ctimeNs),
-      });
-      if (allocation === null || !Number.isSafeInteger(allocation) ||
-          allocation < file.reclaimableBytes || allocation > file.allocatedBytes)
+      }, options.reclaimableAllocation);
+      if (allocation === null || allocation < file.reclaimableBytes)
         throw new Error("Filesystem reclaimability changed before deletion");
       return stat.ctimeNs;
     },

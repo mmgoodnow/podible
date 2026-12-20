@@ -1,5 +1,6 @@
 import type { DaemonBinding, RetirementDaemon, transmissionRetirementDaemon } from "./torrent-retirement-transmission";
 import { z } from "zod";
+import { reuseDigest } from "./reuse-plan";
 import type { TorrentClient } from "./torrent-client";
 import type { Coverage, FileRecord, Inspection, ItemPolicy, PolicyEvidence, ItemScope, Listing, Work } from "@podible/engine/item";
 export type { Coverage, FileRecord, ItemPolicy, ItemScope, Work } from "@podible/engine/item";
@@ -21,10 +22,17 @@ export type ReleaseChoice = z.infer<typeof releaseChoice>;
 export function orderedChoice(writer:number, position:number) {
   return {id:"choice:"+writer+":"+position,writer};
 }
+export const feedSource = z.strictObject({
+  family:key, releaseIds:z.array(z.number().int().positive()).min(1).max(2000),
+});
 export const itemCommand = z.strictObject({
   v: z.literal(1), workId: key, id: z.string().uuid(), action: z.enum(["initial","upgrade","retire"]),
-});
+  feed:feedSource.optional(),
+}).refine(command=>!command.feed || command.action==="initial");
 export type ItemCommand = z.infer<typeof itemCommand>;
+export function itemJobKey(id:string,feed?:ItemCommand["feed"]) {
+  return "item-job:"+id+(feed ? ":"+reuseDigest(feed) : "");
+}
 export type Selection = z.infer<typeof selection>;
 export type Transfer = Selection["transfer"];
 

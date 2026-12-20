@@ -1,7 +1,7 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import type { PhysicalFile } from "./retention-service";
-import { inspectRetentionFile, retentionDigest, sameRetentionDigestFile, type RetentionHashBudget } from "./retention-filesystem";
+import type { seedDownload } from "./retention";
+import { inspectRetentionFile, retentionDigest, sameRetentionDigestFile, type PhysicalFile, type RetentionHashBudget } from "./retention-filesystem";
 import { recoveryContained, recoveryDirectory } from "./recovery-filesystem";
 import { z } from "zod";
 import { privateTransmissionConnection } from "./managed-transmission";
@@ -55,7 +55,7 @@ export async function observeSeedRecords(reader: SeedReader, ids: string[], dead
 }
 
 type MemberProof = { fileId: string; bindingId: number; memberName: string; sha256: string };
-type Binding = { id: number; clientId: string; nativeId: string; locationJson: string; fileIds: string[] };
+type Binding = ReturnType<typeof seedDownload>;
 type SeedPolicy = {
   rootId: string; label: "Podible Movies" | "Podible TV"; maxBindings: number; maxObjects: number;
   obligationId(binding: Binding): string;

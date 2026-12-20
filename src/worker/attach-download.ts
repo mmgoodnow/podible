@@ -5,19 +5,20 @@ import { ReconciledRejection, RejectedRelease } from "@podible/engine/acquisitio
 import { assertBoundTransfer, downloadDirectory, type Download, type Join } from "../media/transfer-manager";
 import { assignedGroup, type Registration } from "./download-plan";
 import type { DownloadLocation } from "../media/torrent-client";
-import type { DownloadClaim } from "../media/transfer-controls";
 
-type Attachment = (Omit<Download, "intent" | "records" | "blocked"> |
-  Omit<Join,"records"|"blocked"> & {eligible():boolean}) & {
-  records: Download["records"] & DownloadClaim["records"] & Pick<BooksRepo["movies"],"downloads"|"observeDownload"> & {
-    acquisition(id:number):{target_id:number}|null|undefined;
-  };
+type Saved = Pick<Download,"client"|"layout"|"acquisitionId"|"assertActive"> & {
+  records: Pick<BooksRepo["movies"],"torrent"|"canInterruptDownload"|"observeDownload">;
+  linked(): TorrentRecord[];
+  downloadId:number; location:DownloadLocation; infoHash:string; shared:boolean;
+};
+type Binding = ReturnType<typeof binding>;
+type Attachment = (Omit<Download, "intent" | "blocked" | "recordPick"> |
+  Omit<Join,"blocked"|"recordPick"> & {eligible():boolean}) & Pick<Saved,"records"|"linked"> & {
   attempt: number;
 };
 
-type Binding = Awaited<ReturnType<typeof restoreDownload>>;
-export function attachDownload<D>(ctx: {repo:Pick<BooksRepo,"releaseHealth">}, input: Attachment,
-  bound:(binding:Binding)=>D, refused?:(failure:RejectedRelease)=>void):Registration<Attachment,Binding|RejectedRelease,D> {
+export function attachDownload<D extends Binding>(ctx: {repo:Pick<BooksRepo,"releaseHealth">}, input: Attachment,
+  bound:(binding:Binding, restored:boolean)=>D, refused?:(failure:RejectedRelease)=>void):Registration<Attachment,D|RejectedRelease,D> {
   const { attempt, records, client, metadata, layout, acquisitionId, assertActive } = input;
   assertActive();
   const intent = "join" in input ? input.intent : {
@@ -31,45 +32,35 @@ export function attachDownload<D>(ctx: {repo:Pick<BooksRepo,"releaseHealth">}, i
     return input.pinned && proof ? new ReconciledRejection(reason,input.offerKey,metadata.infoHash,proof,detail)
       : new RejectedRelease(reason,input.offerKey,metadata.infoHash,detail);
   };
-  return assignedGroup<Attachment,Binding,D>({
+  return assignedGroup<Attachment,D,D>({
     parts:[input],
     prepare:part => ({
-      download:{...part,intent,blocked:() => blocked() || ("join" in part && !part.eligible())}, reject,
-      registered({ref,location,existingId,reconciliation}) {
-        if (blocked()) return reject("blocked",reconciliation);
-        const shared = "join" in part || existingId !== null && !records.canInterruptDownload(existingId, acquisitionId);
-        const row = records.torrent(ref.clientId, ref.nativeId);
-        if (!row) throw new Error("Attached download no longer has a library binding");
-        const target = records.acquisition(acquisitionId);
-        if (!target) throw Error("Missing transfer acquisition");
-        return binding({...part,infoHash:ref.nativeId,location,downloadId:row.id,shared,
-          linked:() => records.downloads(target.target_id,acquisitionId)});
+      ...part, intent, reject,
+      blocked:() => blocked() || ("join" in part && !part.eligible()),
+      recordPick(ref,location,downloadId,restored) {
+        const shared = "join" in part || !records.canInterruptDownload(downloadId,acquisitionId);
+        return bound(binding({...part,infoHash:ref.nativeId,location,downloadId,shared}),restored);
       },
     }),
-  }, results=>bound(results[0]!), refused);
+  }, link => {
+    if (blocked()) return reject("blocked","bound");
+    link.control.assertActive();
+    return link;
+  }, refused);
 }
 
-export function assertDownloadBinding(input: {
-  records: Pick<Attachment["records"], "torrent">; client: Attachment["client"]; owner: string;
-  linked: () => TorrentRecord[]; downloadId: number; location: DownloadLocation; infoHash: string;
-}) {
-  const row = input.records.torrent(input.client.id, input.infoHash);
-  if (!input.linked().some(d => d.id === input.downloadId))
-    throw new Error("Transfer no longer matches its saved binding");
-  return assertBoundTransfer(row,input.downloadId,{clientId:input.client.id,nativeId:input.infoHash},input.location,input);
+export function assertDownloadBinding(input: Pick<Saved,"records"|"client"|"linked"|"downloadId"|"location"|"infoHash"> & {owner:string}) {
+  const row = input.linked().find(d => d.id === input.downloadId);
+  return assertBoundTransfer(row ?? null,input.downloadId,{clientId:input.client.id,nativeId:input.infoHash},input.location,input);
 }
 
-type Saved = Pick<Attachment,"records"|"client"|"layout"|"acquisitionId"|"assertActive"> & {
-  linked:() => TorrentRecord[];
-  downloadId:number; location:DownloadLocation; infoHash:string; shared:boolean;
-};
 function binding(input:Saved) {
   const { records, client, layout, acquisitionId, downloadId } = input;
   const assertActive = () => {
     input.assertActive();
     return assertDownloadBinding({ ...input, owner: layout.owner });
   };
-  const location = assertActive();
+  const {location} = input;
   const sourceRoot = downloadDirectory(layout, location);
   const ref = { clientId: client.id, nativeId: input.infoHash };
   const control = { ref, location, records, owner: layout.owner, assertActive, acquisitionId, downloadId };
@@ -80,6 +71,7 @@ function binding(input:Saved) {
 
 export async function restoreDownload(input:Saved) {
   const current = binding(input);
+  current.control.assertActive();
   if (await realpath(current.sourceRoot) !== current.sourceRoot) throw new Error("Transfer directory changed");
   current.control.assertActive();
   return current;

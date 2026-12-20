@@ -1,10 +1,9 @@
 import { assertActive, type Lease, type Repository } from "../runtime/capabilities";
-import { supportsAudio, supportsEbook } from "@podible/books/files";
+import { preferredBookFiles, supportsAudio, supportsEbook } from "@podible/books/files";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 
-import { getDurationSeconds } from "../media/probe-cache";
-import { computeEpubWordCount } from "./chapter-analysis";
+import { importReleaseFromPath } from "./importer";
 import { reconcileBookStorage } from "./book-publication";
 
 import { hydrateBookFromOpenLibrary } from "./hydration";
@@ -23,8 +22,7 @@ type ScanResult = {
 };
 
 type FileInfo = {
-  path: string;
-  name: string;
+  sourcePath: string;
   ext: string;
   size: number;
   mtimeMs: number;
@@ -55,8 +53,7 @@ async function listFiles(dir: string): Promise<FileInfo[]> {
     const stat = await fs.stat(fullPath).catch(() => null);
     if (!stat || !stat.isFile()) continue;
     out.push({
-      path: fullPath,
-      name: entry.name,
+      sourcePath: fullPath,
       ext: path.extname(entry.name).toLowerCase(),
       size: Number(stat.size),
       mtimeMs: Number(stat.mtimeMs),
@@ -111,132 +108,19 @@ export async function scanLibraryRoot<C extends Repository & Lease>(repo: BooksR
       const hasCover = files.find((file) => [".jpg", ".jpeg", ".png"].includes(file.ext));
       if (hasCover) {
         assertActive(ctx);
-        repo.catalog.updateBookMetadata(discovered.id, { coverPath: hasCover.path });
+        repo.catalog.updateBookMetadata(discovered.id, { coverPath: hasCover.sourcePath });
       }
 
-      // Probe outside the publication transaction.
-      assertActive(ctx);
-      const m4 = files.filter((file) => [".m4b", ".m4a", ".mp4"].includes(file.ext));
-      const selected = m4.length
-        ? [...m4].sort((a, b) => b.size - a.size).slice(0, 1)
-        : files.filter((file) => file.ext === ".mp3");
-      const audioDurations = Object.fromEntries(selected.filter((file) => !repo.assets.hasAssetFilePath(file.path)).map((file) => [
-        file.path, Math.round((getDurationSeconds(file.path, file.mtimeMs) ?? 0) * 1000),
-      ]));
-      assetsCreated += repo.transaction(() => {
+      for (const media of ["audio","ebook"] as const) {
         assertActive(ctx);
-        if (m4.length > 0) {
-          const chosen = [...m4].sort((a, b) => b.size - a.size)[0];
-          if (chosen && !repo.assets.hasAssetFilePath(chosen.path)) {
-            const durationMs = audioDurations[chosen.path] ?? 0;
-            const manifestation = repo.assets.addManifestation({
-              bookId: discovered.id,
-              kind: "audio",
-            });
-            repo.assets.addAsset({
-              bookId: discovered.id,
-              kind: "single",
-              mime: chosen.ext === ".m4b" || chosen.ext === ".m4a" || chosen.ext === ".mp4" ? "audio/mp4" : "audio/mpeg",
-              totalSize: chosen.size,
-              durationMs,
-              sourceReleaseId: null,
-              manifestationId: manifestation.id,
-              importNote: "Filesystem scanner selected largest m4 audio file.",
-              files: [
-                {
-                  path: chosen.path,
-                  size: chosen.size,
-                  start: 0,
-                  end: Math.max(0, chosen.size - 1),
-                  durationMs,
-                  title: null,
-                },
-              ],
-            });
-            return 1;
-          }
-        } else {
-          const mp3 = files.filter((file) => file.ext === ".mp3").sort((a, b) => a.name.localeCompare(b.name));
-          if (mp3.length > 0 && mp3.every((file) => !repo.assets.hasAssetFilePath(file.path))) {
-            let cursor = 0;
-            let durationMsTotal = 0;
-            const assetFiles = mp3.map((file, index) => {
-              const durationMs = audioDurations[file.path] ?? 0;
-              const row = {
-                path: file.path,
-                size: file.size,
-                start: cursor,
-                end: cursor + file.size - 1,
-                durationMs,
-                title: `Part ${index + 1}`,
-              };
-              cursor += file.size;
-              durationMsTotal += durationMs;
-              return row;
-            });
-
-            const manifestation = repo.assets.addManifestation({
-              bookId: discovered.id,
-              kind: "audio",
-            });
-            repo.assets.addAsset({
-              bookId: discovered.id,
-              kind: mp3.length > 1 ? "multi" : "single",
-              mime: "audio/mpeg",
-              totalSize: mp3.reduce((sum, file) => sum + file.size, 0),
-              durationMs: durationMsTotal,
-              sourceReleaseId: null,
-              manifestationId: manifestation.id,
-              importNote: `Filesystem scanner selected ${mp3.length} MP3 file${mp3.length === 1 ? "" : "s"}.`,
-              files: assetFiles,
-            });
-            return 1;
-          }
-        }
-        return 0;
-      });
-
-      const epub = files.find((file) => file.ext === ".epub");
-      const pdf = files.find((file) => file.ext === ".pdf");
-      const ebook = epub ?? pdf;
-      if (epub && book.word_count == null) {
-        const wordCount = await computeEpubWordCount(epub.path).catch(() => null);
-        if (wordCount !== null) {
-          assertActive(ctx);
-          repo.catalog.updateBookMetadata(discovered.id, { wordCount });
-        }
+        const selected = preferredBookFiles(files,media);
+        if (!selected.files.length || selected.files.some(file=>repo.assets.hasAssetFilePath(file.sourcePath))) continue;
+        await importReleaseFromPath(repo,{id:null,book_id:book.id,media_type:media,files:selected.files},bookPath,libraryRoot,{
+          importNote:"Filesystem scanner: "+selected.reason,
+          assertActive:()=>assertActive(ctx),
+        });
+        assetsCreated++;
       }
-      assetsCreated += repo.transaction(() => {
-        assertActive(ctx);
-        if (ebook && !repo.assets.hasAssetFilePath(ebook.path)) {
-          const manifestation = repo.assets.addManifestation({
-            bookId: discovered.id,
-            kind: "ebook",
-          });
-          repo.assets.addAsset({
-            bookId: discovered.id,
-            kind: "single",
-            mime: ebook.ext === ".pdf" ? "application/pdf" : "application/epub+zip",
-            totalSize: ebook.size,
-            durationMs: null,
-            sourceReleaseId: null,
-            manifestationId: manifestation.id,
-            importNote: "Filesystem scanner selected ebook file.",
-            files: [
-              {
-                path: ebook.path,
-                size: ebook.size,
-                start: 0,
-                end: Math.max(0, ebook.size - 1),
-                durationMs: 0,
-                title: null,
-              },
-            ],
-          });
-          return 1;
-        }
-        return 0;
-      });
       const storage = await reconcileBookStorage(repo, libraryRoot, () => assertActive(ctx), book.id);
       if (storage.failures.length) throw new Error(`Book storage adoption failed: ${JSON.stringify(storage.failures)}`);
     }

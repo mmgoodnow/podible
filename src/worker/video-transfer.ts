@@ -48,39 +48,34 @@ export type TvDownload = Omit<Attempt, "source"> & {
 type Descriptor = Parameters<typeof downloadDescriptor>;
 type Position = Pick<Attempt, "prefix" | "attempt">;
 type Refusal = RejectedRelease | "done";
-type Intent<A> = RejectedRelease | {
-  join:Pick<Extract<Registration,{join:unknown}>,"join"|"intent"|"metadata"|"eligible"|"recordPick"|"offerKey"|"attempt">;
-  joined(link:Awaited<ReturnType<typeof restoreDownload>>):A;
-  unavailable?():void;
-} | {
-  release: Descriptor[2]; plan: Position;
-  checkpoint(metadata: Metadata): Checkpoint | Promise<Checkpoint | Refusal>;
-  bound(binding: Bound): A;
-};
 type Observation<S> = Watch<WatchedMember,S> | Refusal;
 
 export function movieTransfer(run: MovieRun, canReplace: MovieChoices["canReplace"], progress:MovieProgress) {
-  return videoTransfer<MovieRelease, MovieDownload, MovieDownload>(run, {
+  const {layout,register} = videoTransfer(run, {
     media: "movie", settings: run.settings.movies, rootId: "movies", owner: "Podible Movies",
     rediscover: run.manual.manualOffer ? undefined : () => run.services.search(run.movie),
-    intent: release => ({ release, plan: release, checkpoint: metadata => movieRegistration(run, release, metadata,progress),
-      bound: binding => ({ ...release, ...binding }) }),
-    observation: source => videoWatch(run,source,source,{
+  });
+  return {
+    layout,
+    registration: (release:MovieRelease) => register(release,release,metadata => movieRegistration(run,release,metadata,progress)),
+    observation: (source:MovieDownload) => videoWatch(run,source,source,{
       recover: run.initial.lossRecoveryKeys?.includes(source.offer.key),
       stallMs: run.services.timing?.stallMs, completed: () => [source],
       canReplace: () => canReplace(source.attempt, source.ref.nativeId),
     }),
-  });
+  };
 }
 
 export function tvTransfer(run: TvRun, packs: Packs) {
   const { repo, target, inspections } = run;
-  return videoTransfer<PackRelease, PackDownload, TvDownload>(run, {
+  const {layout,transfer,register} = videoTransfer(run, {
     media: "tv", settings: run.settings.tv, rootId: "tv", owner: "Podible TV",
     rediscover: () => run.services.search(run.entry, undefined, run.episodes),
-    intent(release) {
-      if (release.kind === "new") return { release, plan: release.plan,
-        checkpoint: metadata => packRegistration(run, release, metadata), bound: binding => ({ ...release, ...binding }) };
+  });
+  return {
+    layout,
+    async registration(release:PackRelease) {
+      if (release.kind === "new") return register(release,release.plan,metadata => packRegistration(run, release, metadata));
       const {plan} = release;
       const source = release.kind === "reuse" ? release.reusable : release.source;
       const {ref,location,offerKey,title,provider,manifest:metadata} = source;
@@ -89,68 +84,58 @@ export function tvTransfer(run: TvRun, packs: Packs) {
         row.client_id === ref.clientId && row.native_id === ref.nativeId);
       const downloadId = release.kind === "reuse" ? linked()?.id : release.downloadId;
       if (!downloadId) return new RejectedRelease("reuse",offerKey,ref.nativeId);
-      const common = {intent:{location},metadata,offerKey,attempt:plan.attempt};
+      const common = {...transfer,intent:{location},metadata,offerKey,attempt:plan.attempt};
       if (release.kind === "sibling") {
         const {reason,evidence,jobs} = release;
-        return {
-          join:{...common,join:{downloadId,ref},
-            eligible:() => linked()?.id === downloadId && packs.livePacks().some(row =>
-              row.id === downloadId && row.evidence === evidence && row.jobs.some(id => jobs.includes(id))),
-            recordPick:() => inspections.bind({...checkpoint(run,plan.attempt),source,
-              downloadId,reason,shared:true,coverageVerified:true}),
-          },
-          joined:link => ({...release,...link,metadata,offer}),
-        };
+        return attachDownload<PackDownload>(run.ctx,{
+          ...common,join:{downloadId,ref},
+          eligible:() => linked()?.id === downloadId && packs.livePacks().some(row =>
+            row.id === downloadId && row.evidence === evidence && row.jobs.some(id => jobs.includes(id))),
+        }, link => {
+          inspections.bind({...checkpoint(run,plan.attempt),source,downloadId,reason,shared:true,coverageVerified:true});
+          return {...release,...link,metadata,offer};
+        });
       }
       let verified:TvSource | undefined;
       let receipt:TorrentSnapshot | undefined;
-      return {
-        join:{...common,eligible:() => linked()?.id === downloadId,
-          join:{downloadId,ref,completed:{
-            accepts:seen => completeTvSource(source,seen),
-            async verifyFiles() {
-              try {
-                verified = (await tvSourceFiles(source,run.services.client,run.settings.tv.managedRoot)).source;
-                return true;
-              } catch (error) {
-                if (error instanceof ChangedVideoSource || error instanceof TorrentNotFoundError) return false;
-                throw error;
-              }
-            },
-            record:seen => { receipt = seen; repo.observeDownload(downloadId,seen); },
-          }},
-          recordPick() { if (!verified) throw Error("Missing verified pack members"); },
-        },
-        joined(link) {
-          if (!receipt || !verified) throw Error("Missing verified pack members");
-          return {...link,kind:"reuse",plan,offer,metadata,reusable:verified,verified:receipt};
-        },
-        unavailable:() => run.emit(plan.prefix+":unavailable","replacing","Previously verified pack is no longer safely reusable"),
-      };
+      return attachDownload<PackDownload>(run.ctx,{
+        ...common,eligible:() => linked()?.id === downloadId,
+        join:{downloadId,ref,completed:{
+          accepts:seen => completeTvSource(source,seen),
+          async verifyFiles() {
+            try {
+              verified = (await tvSourceFiles(source,run.services.client,run.settings.tv.managedRoot)).source;
+              return true;
+            } catch (error) {
+              if (error instanceof ChangedVideoSource || error instanceof TorrentNotFoundError) return false;
+              throw error;
+            }
+          },
+          record:seen => { receipt = seen; repo.observeDownload(downloadId,seen); },
+        }},
+      }, link => {
+        if (!receipt || !verified) throw Error("Missing verified pack members");
+        return {...link,kind:"reuse",plan,offer,metadata,reusable:verified,verified:receipt};
+      }, () => run.emit(plan.prefix+":unavailable","replacing","Previously verified pack is no longer safely reusable"));
     },
-    observation: source => packWatch(run,packs,source),
-  });
+    observation: (source:PackDownload) => packWatch(run,packs,source),
+  };
 }
 
-function videoTransfer<R, A, S>(run: MovieRun | TvRun, input: {
+function videoTransfer(run: MovieRun | TvRun, input: {
   settings: { managedRoot: string; maximumReleaseBytes?: number | null };
   rootId: string; owner: string; media: Descriptor[1]; rediscover?: Descriptor[4];
-  intent(release: R): Intent<A>;
-  observation(source: A): Promise<Observation<S>>;
 }) {
   const { settings, rootId, owner, media, rediscover } = input;
   const { ctx, services, repo: records, acquisition, active, emit, roots: { contentRoot } } = run;
   const { client } = services;
   const acquisitionId = acquisition.id;
   const layout = { rootId, owner, contentRoot, downloadRoot: path.join(settings.managedRoot, "downloads") };
-  const transfer = { records, client, layout, acquisitionId, assertActive: active };
+  const transfer = { records, client, layout, acquisitionId, assertActive: active,
+    linked: () => records.downloads(run.target.id, acquisitionId) };
 
-  async function registration(choice: R) {
-    const intent = input.intent(choice);
-    if (intent instanceof RejectedRelease) return intent;
-    if ("join" in intent)
-      return attachDownload(ctx,{...transfer,...intent.join},intent.joined,intent.unavailable);
-    const { release, plan: { prefix, attempt } } = intent;
+  async function register<R extends Descriptor[2]>(release:R, {prefix,attempt}:Position,
+    checkpoint:(metadata:Metadata)=>Checkpoint | Promise<Checkpoint | Refusal>) {
     const { key, provider, inboxId } = release.offer;
     // A pinned add must reach reconciliation even if the release was since blocked.
     if (!("cache" in release) && ctx.repo.releaseHealth.isOfferBlocked(release.offer))
@@ -167,7 +152,7 @@ function videoTransfer<R, A, S>(run: MovieRun | TvRun, input: {
       emit(`${attempt}:oversize`, "replacing", "Release exceeds the configured size limit; trying another release");
       return new RejectedRelease("oversize", key, infoHash);
     }
-    const policy = await intent.checkpoint(metadata);
+    const policy = await checkpoint(metadata);
     if (policy === "done" || policy instanceof RejectedRelease) return policy;
     return attachDownload(ctx, {
       ...transfer, attempt, offerKey: key, metainfo, metadata,
@@ -181,18 +166,20 @@ function videoTransfer<R, A, S>(run: MovieRun | TvRun, input: {
         if (!cache) throw new Error("Cannot pin registration metadata");
         policy.pin(location, cache);
       },
-      recordPick(ref, location, id) {
+    }, (binding,restored) => {
+      if (!restored) {
         ctx.repo.releaseInbox.recordPick(inboxId, media, run.target.id, acquisition.reason);
-        policy.bind(ref, location, id, !records.canInterruptDownload(id, acquisitionId));
-      },
-    }, binding => intent.bound({...binding,metadata}), failure => {
+        policy.bind(binding.ref, binding.location, binding.control.downloadId, binding.shared);
+      }
+      return {...release,...binding,metadata};
+    }, failure => {
       if (failure.reason === "reuse")
         emit(`${prefix}:prefill-unavailable`, "retained", "Could not safely prefill this season pack; existing episodes retained");
       if (failure.reason === "capacity" && failure.detail)
         emit(`${attempt}:disk-space`, "replacing", failure.detail);
     });
   }
-  return { layout, registration, observation:input.observation };
+  return { layout, transfer, register };
 }
 
 async function videoWatch<S>(run:MovieRun | TvRun, source:Bound & {offer:Pick<ReleaseOffer,"key"|"title">},

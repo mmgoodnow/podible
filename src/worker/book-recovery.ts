@@ -6,13 +6,13 @@ import { assertWorkerActive, type WorkerContext } from "./context";
 import { requestedForJob } from "./book-demand";
 
 export function bookRecovery(ctx: WorkerContext, job: JobRow, release: ReleaseRow,
-  payload: { audioEditionRequestId?: number; repairReviewJobId?: number; userReportedIssue?: boolean }) {
+  payload: { localKey?:string; audioEditionRequestId?: number; repairReviewJobId?: number; userReportedIssue?: boolean }) {
   const { repo } = ctx;
   const recovery:RejectionPolicy = {
     transaction: decide => repo.transaction(decide),
     get substitution() {
       return substitution({
-        fixed:payload.audioEditionRequestId !== undefined,
+        fixed:!!payload.localKey || payload.audioEditionRequestId !== undefined,
         directed:!!payload.userReportedIssue || payload.repairReviewJobId !== undefined,
         automatic:()=>bookAutomaticUpgradeAllowed(repo,release.book_id,release.media_type),
         requested:()=>requestedForJob(repo,job.id,release.book_id,release.media_type),

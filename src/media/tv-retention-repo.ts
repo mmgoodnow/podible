@@ -4,6 +4,7 @@ import { assertRetentionMembership } from "../db/retention-relations";
 import { assertRetentionIdle } from "@podible/engine/retention";
 import type { Database } from "bun:sqlite";
 import { restoreVideo } from "../db/lifecycle/publications";
+import { groupSeedOrigins, seedDownload } from "./retention";
 import { tvSeedBindings } from "../db/lifecycle/origins";
 import { assertRemovalSet, RetentionRepo } from "./retention-repo";
 import { readTvRetentionInventory, tvRetentionDemandHash } from "./tv-retention-query";
@@ -83,21 +84,15 @@ export class TvRetentionRepo {
     assertRetentionIdle(inventory.claims);
     assertRemovalSet(this.db, plan, { tv: plan.scope.targetId, episodes: plan.episodes.map(e => e.id) },
       ["tv_version_files", "tv_version_file_episodes", "media_content_losses", "movie_version_files"]);
-    const currentBindings = tvSeedBindings(this.db, plan.files.map(file => file.id));
-    const expectedBindings = plan.downloads.flatMap((download) => download.fileIds.map((fileId) => ({ id: download.id,
-      client_id: download.clientId, native_id: download.nativeId, location_json: download.locationJson, file_id: fileId })))
-      .sort((a, b) => a.id - b.id || a.file_id.localeCompare(b.file_id));
-    if (JSON.stringify(currentBindings) !== JSON.stringify(expectedBindings)) throw new Error("TV seed bindings changed");
-    const versions = "tv_version_keys";
+    const bindings = tvSeedBindings(this.db, plan.files.map(file => file.id));
+    if (JSON.stringify(groupSeedOrigins(bindings).map(seedDownload)) !== JSON.stringify(plan.downloads))
+      throw new Error("TV seed bindings changed");
+    // assertRemovalSet rules out every foreign target, domain and episode.
+    // Also require positive membership: a file with no references isn't ours.
     for (const file of plan.files) {
       if (this.db.query("SELECT 1 FROM media_content_losses WHERE file_id=?").get(file.id)) throw new Error("TV retained canonical identity changed or was lost");
-      if (this.db.query(`SELECT 1 FROM ${members.tv} f JOIN ${versions} v ON v.id=f.version_id
-          WHERE f.file_id=? AND v.target_id<>? LIMIT 1`)
-        .get(file.id, plan.scope.targetId) || this.db.query(`SELECT 1 FROM ${members.movie} WHERE file_id=? LIMIT 1`).get(file.id))
-        throw new Error("TV object is shared across targets/domains");
-      const coverage = this.db.query(`SELECT DISTINCT episode_id FROM ${members.tv} WHERE file_id=? LIMIT 51`).all(file.id) as { episode_id: number }[];
-      if (!coverage.length || coverage.length > 50 || coverage.some((row) => !plan.episodes.some((episode) => episode.id === row.episode_id)))
-        throw new Error("TV file crosses the whole-season boundary");
+      if (!this.db.query(`SELECT 1 FROM ${members.tv} WHERE file_id=? LIMIT 1`).get(file.id))
+        throw new Error("TV file has no whole-season membership");
     }
   }
 

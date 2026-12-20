@@ -15,15 +15,17 @@ export function validMutationOrigin(request: Request) {
   return (origin === null || origin === external.origin) && request.headers.get("sec-fetch-site") !== "cross-site";
 }
 
-export type RpcMethodDefinition<TParams = unknown, TResult = unknown> = {
-  kind: "method";
+type MethodConfig<TParams extends ZodType, TResult> = {
   auth: RpcAuthLevel;
-  readOnly: boolean;
+  readOnly?: boolean;
   summary: string;
-  paramsSchema: ZodType<TParams>;
+  paramsSchema: TParams;
   resultSchema: ZodType<TResult>;
-  handler: (ctx: RpcContext, params: TParams) => MaybePromise<TResult>;
+  handler: (ctx: RpcContext, params: output<TParams>) => MaybePromise<TResult>;
 };
+
+export type RpcMethodDefinition<TParams = unknown, TResult = unknown> =
+  MethodConfig<ZodType<TParams>, TResult> & { kind: "method"; readOnly: boolean };
 
 export interface RpcRouterDefinition<
   TRoutes extends Record<string, RpcNode> = Record<string, RpcNode>,
@@ -34,23 +36,12 @@ export interface RpcRouterDefinition<
 
 export type RpcNode = RpcMethodDefinition<any, any> | RpcRouterDefinition;
 
-export function defineMethod<TParams extends ZodType, TResult>(config: {
-  auth: RpcAuthLevel;
-  readOnly?: boolean;
-  summary: string;
-  paramsSchema: TParams;
-  resultSchema: ZodType<TResult>;
-  handler: (ctx: RpcContext, params: output<TParams>) => MaybePromise<TResult>;
-}) {
-  return {
-    kind: "method" as const,
-    auth: config.auth,
-    readOnly: Boolean(config.readOnly),
-    summary: config.summary,
-    paramsSchema: config.paramsSchema,
-    resultSchema: config.resultSchema,
-    handler: config.handler,
-  };
+// Keep the declared access mode available to typed transports. Omission means a write.
+export function defineMethod<P extends ZodType, R, const Access extends { auth: RpcAuthLevel; readOnly?: boolean }>(
+  config: MethodConfig<P, R> & Access,
+): MethodConfig<P, R> & { kind: "method"; readOnly: Access extends { readOnly: infer Mode } ? Mode : false };
+export function defineMethod<P extends ZodType, R>(config: MethodConfig<P, R>) {
+  return { ...config, kind: "method" as const, readOnly: Boolean(config.readOnly) };
 }
 
 export function defineRouter<const TRoutes extends Record<string, RpcNode>>(

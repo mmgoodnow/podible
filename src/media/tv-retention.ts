@@ -6,11 +6,12 @@ import path from "node:path";
 import { tvViewEntries, tvRoots } from "../tv/publication";
 import { configuredTvCatalog, type TvCatalog } from "../tv/catalog";
 import { observeRecoveryFile, observeRecoveryMount, observeRecoveryView } from "./recovery-filesystem";
-import { ext4ReclaimableAllocation, freezeRetentionFile, inspectRetentionFile } from "./retention-filesystem";
-import type { PhysicalFile } from "./retention-service";
-import { auditProposal, verifiedUsage, pastRequestGrace } from "@podible/engine/retention";
+import { freezeRemoval, observeObject, recheckObjects, unknownAllocation, verifiedAllocation, type PhysicalFile } from "./retention-filesystem";
+import { assessRemoval } from "./retention";
+import { verifiedUsage, pastRequestGrace } from "@podible/engine/retention";
 import { createTvRetentionPlexReader, unknownTvRetentionWatch, type TvRetentionWatchInput, type TvRetentionWatch } from "./tv-retention-plex";
-import { observeIndependentSeeds, type SeedReader } from "./retention-seeds";
+import { observeIndependentSeeds } from "./retention-seeds";
+import type { RetentionAdapters } from "./retention-policy";
 import {
   tvSeasonKey, tvRetentionSeasonSchema, tvRetentionPreviewParamsSchema, TV_RETENTION_MAX_EPISODES, TV_RETENTION_MAX_FILES,
   tvRetentionEvictParamsSchema, tvRetentionPlanSchema, type TvRetentionSeason, type TvRetentionInventory, type TvRetentionAudit,
@@ -21,17 +22,13 @@ import { retentionBlockers } from "@podible/engine/retention";
 import { tvRetentionDemandHash } from "./tv-retention-query";
 
 export type TvRetentionMembership = { complete: boolean; fullyAired: boolean; workKey: string; source: string; episodeKeys: string[] };
-export type TvRetentionAdapters = {
-  observeDisk?: typeof import("./retention-filesystem").observeRetentionDisk;
+export type TvRetentionAdapters = Omit<RetentionAdapters,"watchHistory"> & {
   readInventory?: (scope: TvRetentionSeason) => TvRetentionInventory;
   membership?: (work: NonNullable<TvRetentionInventory["work"]>, scope: TvRetentionSeason) => Promise<TvRetentionMembership>;
   catalog?: Pick<TvCatalog, "resolve"> | null;
   watchHistory?: (input: TvRetentionWatchInput) => Promise<TvRetentionWatch>;
-  reclaimableAllocation?: (file: PhysicalFile) => Promise<number | null>;
-  transmission?: SeedReader | null;
-  maxHashBytes?: number; timeoutMs?: number; now?: () => number;
+  maxHashBytes?: number; timeoutMs?: number;
   repository?: TvRetentionRepo;
-  afterCheckpoint?: (name: string) => void | Promise<void>;
   onHashBytes?: (file: string, bytes: number) => void;
 };
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -67,10 +64,6 @@ const executionBlockers = [
 
 /** Explicit, bounded read-only audit. Passing evidence is never represented as removal permission. */
 export class TvRetentionService {
-  private readonly auditContexts = new WeakMap<TvRetentionAudit, {
-    baseline: string; inventory: TvRetentionInventory; settingsHash: string; mountHash: string;
-    targetRevision: number; intentRevision: number; selected: { episodeId: number; versionId: number }[]; seedProofs: TvRetentionSeedProof[];
-  }>();
   constructor(private readonly repo: BooksRepo, private readonly adapters: TvRetentionAdapters = {}) {}
 
   async preview(input: z.input<typeof tvRetentionPreviewParamsSchema>) {
@@ -105,8 +98,22 @@ export class TvRetentionService {
       fullyAired: episodes.every((episode) => episode.airDate && Number.isFinite(Date.parse(episode.airDate)) && Date.parse(episode.airDate) <= (this.adapters.now?.() ?? Date.now())) };
   }
 
+  async watch(work: NonNullable<TvRetentionInventory["work"]>, episodes: TvRetentionInventory["episodes"],
+    settings: ReturnType<BooksRepo["readSettings"]>, complete = true) {
+    const input = { tvdbId: work.tvdbId ?? 0, plexUrl: settings?.movies.plexUrl ?? "",
+      plexToken: settings?.movies.plexToken ?? "", plexSectionId: settings?.tv.plexSectionId ?? "",
+      episodes: episodes.map(({id,key}) => ({ id, key, providerId: /^tvdb:([1-9]\d*)$/.exec(key)?.[1] ?? "" })) };
+    if (!complete) return unknownTvRetentionWatch(input);
+    try { return await (this.adapters.watchHistory ?? readPlex)(input); }
+    catch { return unknownTvRetentionWatch(input); }
+  }
+
   async audit(input: z.input<typeof tvRetentionSeasonSchema>): Promise<TvRetentionAudit> {
-    const season = tvRetentionSeasonSchema.parse(input), now = this.adapters.now?.() ?? Date.now();
+    return (await this.inspect(tvRetentionSeasonSchema.parse(input))).audit;
+  }
+
+  private async inspect(season: TvRetentionSeason) {
+    const now = this.adapters.now?.() ?? Date.now();
     const settings = this.repo.readSettings();
     const key = tvSeasonKey(season);
     const mount = observeRecoveryMount(this.repo, settings?.tv.managedRoot ?? "", "tv");
@@ -121,17 +128,23 @@ export class TvRetentionService {
     const block = (code: string, message: string) => { if (!result.blockers.some((blocker) => blocker.code === code)) result.blockers.push({ code, message }); };
     let inventory: TvRetentionInventory | null = null;
     let membership: TvRetentionMembership | null = null;
-    const physical: PhysicalFile[] = [];
+    const physical = new Map<string,PhysicalFile>();
+    const targetKey = { namespace: "tv-target", id: String(season.targetId) };
+    let selected: ReturnType<TvRetentionRepo["selected"]> = [];
+    let seedProofs: TvRetentionSeedProof[] = [];
+    let intentRevision = 0;
     let baseline: string | null = null;
+    const unchanged = () => hash([this.inventory(season), this.repo.readSettings(), this.repo.retention.get(targetKey),
+      this.repo.retention.get(key), observeRecoveryMount(this.repo, mount.root, "tv").evidence]) === baseline;
     try {
       inventory = this.inventory(season);
       if (inventory.overflow || inventory.episodes.length > 50 || inventory.files.length > 20 || inventory.requests.length > 100 ||
           inventory.downloads.length > 20) throw new Error("Whole-season inventory exceeds bounds");
       if (!inventory.target || !inventory.work) { block("not-found", "Owned TV target not found."); throw new Error("Unknown target"); }
       result.title = inventory.work.title; result.workKey = inventory.work.key; result.targetRevision = inventory.target.revision;
-      const targetKey = { namespace: "tv-target", id: String(season.targetId) };
       const targetIntent = this.repo.retention.get(targetKey), seasonIntent = this.repo.retention.get(key);
-      const selectedAtAudit = this.repository().selected(season.targetId, inventory.episodes);
+      intentRevision = seasonIntent?.revision ?? 0;
+      selected = this.repository().selected(season.targetId, inventory.episodes);
       result.desiredPresence = seasonIntent?.desiredPresence ?? targetIntent?.desiredPresence ?? "unknown";
       baseline = hash([inventory, settings, targetIntent, seasonIntent, mount.evidence]);
       if (!targetIntent) block("intent-unknown", "No retained target intent; missing files do not establish season demand.");
@@ -169,68 +182,40 @@ export class TvRetentionService {
         const observed = observeRecoveryFile(mount, file);
         const detail: TvRetentionAudit["files"][number] = { id: file.id, relativePath: file.relativePath, episodeIds: file.episodeIds,
           presence: observed.presence, ownership: observed.presence === "present" ? "verified-owned" : "unknown", references: file.references,
-          lost: file.lost, physicalId: null, linkCount: null, mtimeNs: null, ctimeNs: null, allocatedBytes: null, verifiedReclaimableBytes: null };
+          lost: file.lost, ...unknownAllocation };
         result.files.push(detail);
         if (file.lost) block("content-loss", "A selected object has a recorded loss tombstone; it cannot be an eviction candidate even if its path reappears.");
         if (!file.episodeIds.length || file.episodeIds.some((id) => !members.has(id))) block("cross-season-file", "A selected file contains episodes outside this exact whole-season removal set.");
         for (const id of file.episodeIds) covered.add(id);
         if (observed.presence !== "present") { block("presence-unverified", "At least one required canonical object is missing, replaced, unsafe, or unverified."); continue; }
-        const found = await inspectRetentionFile(mount.contentRoot, { relativePath: file.relativePath });
-        if (!found || found.stat.size !== BigInt(file.sizeBytes)) throw new Error("Canonical file changed");
-        detail.physicalId = `${found.stat.dev}:${found.stat.ino}`; detail.linkCount = Number(found.stat.nlink); detail.allocatedBytes = Number(found.stat.blocks * 512n);
-        detail.mtimeNs = String(found.stat.mtimeNs); detail.ctimeNs = String(found.stat.ctimeNs);
+        const object = await observeObject(mount.contentRoot,detail,file.sizeBytes);
+        if (!object || physical.has(file.id)) throw new Error("Canonical file changed or duplicated");
+        physical.set(file.id,object);
         if (detail.linkCount !== 1 || detail.references !== "verified-unshared") block("shared-or-unverified-reference", "Cross-target/domain references or surviving inode links block whole-season removal.");
-        const object: PhysicalFile = { id: file.id, canonicalPath: found.path, device: String(found.stat.dev), inode: String(found.stat.ino),
-          sizeBytes: file.sizeBytes, allocatedBytes: detail.allocatedBytes, linkCount: detail.linkCount, mtimeNs: String(found.stat.mtimeNs), ctimeNs: String(found.stat.ctimeNs) };
-        physical.push(object);
-        const allocation = await (this.adapters.reclaimableAllocation ?? ext4ReclaimableAllocation)(object);
-        if (allocation !== null && Number.isSafeInteger(allocation) && allocation >= 0 && allocation <= object.allocatedBytes) detail.verifiedReclaimableBytes = allocation;
-        else block("allocation-unknown", "Actual reclaimable allocation is unknown; file length/blocks alone are not storage savings.");
+        detail.verifiedReclaimableBytes = await verifiedAllocation(object,this.adapters.reclaimableAllocation);
+        if (detail.verifiedReclaimableBytes === null) block("allocation-unknown", "Actual reclaimable allocation is unknown; file length/blocks alone are not storage savings.");
       }
       if ([...members].some((id) => !covered.has(id))) block("partial-season-files", "The selected files do not cover every canonical season episode.");
       const noPriorBlockers = result.blockers.length === 0 && !retentionBlockers(inventory.claims).length;
-      let seedProofs: TvRetentionSeedProof[] = [];
-      if (noPriorBlockers) result.seeding = await observeIndependentSeeds(seasonSeeds, { root: mount.root, objects: physical, downloads: inventory.downloads,
+      if (noPriorBlockers) result.seeding = await observeIndependentSeeds(seasonSeeds, { root: mount.root, objects: [...physical.values()], downloads: inventory.downloads,
         transmission: this.adapters.transmission, onVerifiedMembers: (proofs) => { seedProofs = proofs; },
         budget: seasonBudget(this.adapters) });
-      const watchEpisodes = episodes.map((episode) => ({ id: episode.id, key: episode.key, providerId: /^tvdb:([1-9]\d*)$/.exec(episode.key)?.[1] ?? "" }));
-      const watchInput = { tvdbId: inventory.work.tvdbId ?? 0, episodes: watchEpisodes, plexUrl: settings?.movies.plexUrl ?? "",
-        plexToken: settings?.movies.plexToken ?? "", plexSectionId: settings?.tv.plexSectionId ?? "" };
-      result.watch = unknownTvRetentionWatch(watchInput);
-      // Playback/history is observed AFTER expensive seed hashing, never inherited from a pre-hash read.
-      if (result.membership.state === "complete") {
-        try { result.watch = await (this.adapters.watchHistory ?? readPlex)(watchInput); }
-        catch { /* An upstream response body/cause is never returned as an audit fact. */ }
-      }
+      // Playback is always observed after expensive seed hashing.
+      result.watch = await this.watch(inventory.work, episodes, settings, result.membership.state === "complete");
       if (!verifiedEpisodeHistory(result.watch, episodes, now))
         block("whole-season-watch-unverified", "Every exact canonical episode needs retained global Plex history; owner counters or a watched subset cannot authorize the whole season.");
       if (result.seeding.state !== "verified-independent-seed-store") block("seed-safety-unverified", "Exact owned seed bindings and independent matching bytes for every object are unverified or exceed the proof budget; last-copy deletion remains blocked.");
-      const current = this.inventory(season);
-      const latestMount = observeRecoveryMount(this.repo, mount.root, "tv");
-      if (hash([current, this.repo.readSettings(), this.repo.retention.get(targetKey), this.repo.retention.get(key), latestMount.evidence]) !== baseline)
-        throw new Error("Season inventory/intent/configuration/mount changed");
-      for (const object of physical) {
-        const file = inventory.files.find((file) => file.id === object.id)!;
-        const found = await inspectRetentionFile(mount.contentRoot, { relativePath: file.relativePath });
-        if (!found || String(found.stat.dev) !== object.device || String(found.stat.ino) !== object.inode || found.stat.size !== BigInt(object.sizeBytes) ||
-            String(found.stat.ctimeNs) !== object.ctimeNs || String(found.stat.mtimeNs) !== object.mtimeNs || Number(found.stat.nlink) !== object.linkCount)
-          throw new Error("Canonical season bytes changed during observation");
-      }
-      const audit = auditProposal({ resource: targetIntent ? { ...targetIntent, actualPresence: "present" } : null,
-        files: result.files.map((file) => ({ fileId: file.physicalId ?? file.id, ownership: file.ownership, references: file.references, verifiedReclaimableBytes: file.verifiedReclaimableBytes })),
-        claims: inventory.claims, watchState: result.watch.state, seeding: { kind: "obligations", obligations: result.seeding.obligations } },
-        { coverage:result.watch.coverage, activePlayback:result.watch.activePlayback, history:result.watch.episodes, now });
+      if (!unchanged()) throw new Error("Season inventory/intent/configuration/mount changed");
+      await recheckObjects(mount.contentRoot,result.files,physical);
+      const {audit, verifiedReclaimableBytes} = assessRemoval(result.files, {
+        resource: targetIntent ? { ...targetIntent, actualPresence: "present" } : null,
+        claims: inventory.claims, watchState: result.watch.state, seeding: { kind: "obligations", obligations: result.seeding.obligations },
+      }, { ...result.watch, history:result.watch.episodes, now });
       for (const blocker of audit.blockers) block(blocker.code, blocker.message);
       result.safetyEligible = result.blockers.length === 0 && audit.eligible;
       result.eligible = result.safetyEligible && result.removalSupported;
-      result.verifiedReclaimableBytes = result.files.length && result.files.every((file) => file.verifiedReclaimableBytes !== null)
-        ? result.files.reduce((total, file) => total + file.verifiedReclaimableBytes!, 0) : null;
-      if (result.verifiedReclaimableBytes !== null && !Number.isSafeInteger(result.verifiedReclaimableBytes)) result.verifiedReclaimableBytes = null;
+      result.verifiedReclaimableBytes = verifiedReclaimableBytes;
       result.planReclaimableBytes = result.safetyEligible ? audit.reclaimableBytes : 0;
-      if (result.eligible && targetIntent && inventory.target) this.auditContexts.set(result, {
-        baseline, inventory, settingsHash: hash(settings), mountHash: hash(mount.evidence), targetRevision: inventory.target.revision,
-        intentRevision: seasonIntent?.revision ?? 0, selected: selectedAtAudit, seedProofs,
-      });
     } catch {
       block("inventory-or-evidence-unverified", "Bounded season inventory, ownership, stable evidence, or required repository capability could not be verified; no removal is supported.");
       result.safetyEligible = false; result.eligible = false; result.planReclaimableBytes = 0; result.verifiedReclaimableBytes = null;
@@ -239,7 +224,7 @@ export class TvRetentionService {
     }
     result.revision = hash([inventory, membership, settings, { ...result, observedAt: null,
       seeding: { ...result.seeding, obligations: result.seeding.obligations.map((o) => ({ ...o, verifiedSecondsSeeded: null })) } }]);
-    return result;
+    return { audit:result, inventory, selected, seedProofs, intentRevision, unchanged, settings, mount };
   }
 
   async evict(input: z.input<typeof tvRetentionEvictParamsSchema>, stillNeeded?: (device: string) => Promise<boolean>, pressureJob?:number) {
@@ -251,21 +236,17 @@ export class TvRetentionService {
       return { status: "queued" as const, evictionId: prior.plan.id, jobId: prior.jobId, blockers: [] };
     }
     const scope = tvRetentionSeasonSchema.parse({ targetId: params.targetId, scheme: params.scheme, seasonNumber: params.seasonNumber });
-    const audit = await this.audit(scope);
+    const {audit, inventory, selected, seedProofs, intentRevision, unchanged, settings, mount} = await this.inspect(scope);
     if (!audit.eligible) return { status: "blocked" as const, evictionId: null, jobId: null, blockers: [...audit.blockers, ...audit.executionBlockers] };
     if (audit.revision !== params.expectedRevision) return { status: "blocked" as const, evictionId: null, jobId: null,
       blockers: [{ code: "stale-revision", message: "TV retention evidence changed; preview the complete season again." }] };
-    const frozen = this.auditContexts.get(audit);
-    if (!frozen) throw new Error("TV eviction audit context is unavailable");
+    if (!settings || !inventory?.target || !inventory.work) throw new Error("TV eviction audit context is unavailable");
     await this.adapters.afterCheckpoint?.("audit-complete");
-    const settings = this.repo.readSettings()!, inventory = this.inventory(scope), mount = observeRecoveryMount(this.repo, settings.tv.managedRoot, "tv");
-    const target = this.repo.tv.target(scope.targetId)!, intent = this.repo.retention.get(audit.key);
     const stale = () => ({ status: "blocked" as const, evictionId: null, jobId: null,
       blockers: [{ code: "stale-revision", message: "Demand, selection, storage or evidence changed after the audited snapshot; no eviction was queued." }] });
-    const unchanged = () => hash([this.inventory(scope), this.repo.readSettings(), this.repo.retention.get({ namespace: "tv-target", id: String(scope.targetId) }),
-      this.repo.retention.get(audit.key), observeRecoveryMount(this.repo, settings.tv.managedRoot, "tv").evidence]) === frozen.baseline;
-    if (!unchanged() || target.revision !== frozen.targetRevision || (intent?.revision ?? 0) !== frozen.intentRevision || hash(settings) !== frozen.settingsHash || hash(mount.evidence) !== frozen.mountHash)
-      return stale();
+    const target = this.repo.tv.target(scope.targetId);
+    if (!unchanged() || !target || target.revision !== audit.targetRevision ||
+        (this.repo.retention.get(audit.key)?.revision ?? 0) !== intentRevision) return stale();
     const paths = new Set(audit.files.map(file => file.relativePath));
     const rendered = tvViewEntries(this.repo.tv, tvRoots(settings.tv.managedRoot, settings.tv.plexViewPath),
       { targetId: target.id, includeStaged: false }).filter(entry => paths.has(path.relative(mount.contentRoot, entry.contentPath)));
@@ -273,18 +254,15 @@ export class TvRetentionService {
     const view = observeRecoveryView(mount, rendered);
     if (!["present", "missing"].includes(view.state) || rendered.length > 20) throw new Error("TV view ownership is unverified");
     const device = String((await lstat(mount.contentRoot, { bigint: true })).dev);
-    const files = [];
-    for (const file of audit.files) {
-      files.push(await freezeRetentionFile(mount.contentRoot, file, device));
-      await this.adapters.afterCheckpoint?.("queue-file-inspected");
-    }
+    const files = await freezeRemoval(mount.contentRoot,audit.files,device,
+      () => this.adapters.afterCheckpoint?.("queue-file-inspected"));
     if (stillNeeded && !await stillNeeded(device)) return stale();
     if (!unchanged()) return stale();
     const plan = tvRetentionPlanSchema.parse({ id: params.operationId, commandHash, scope, seasonOnly: true, reason: params.reason, settingsHash: hash(settings),
-      demandHash: tvRetentionDemandHash(frozen.inventory), expectedTargetRevision: frozen.targetRevision, retiredRevision: frozen.targetRevision + 1,
-      expectedIntentRevision: frozen.intentRevision, intentRevision: frozen.intentRevision + 1, contentId: mount.contentId,
+      demandHash: tvRetentionDemandHash(inventory), expectedTargetRevision: audit.targetRevision, retiredRevision: audit.targetRevision + 1,
+      expectedIntentRevision: intentRevision, intentRevision: intentRevision + 1, contentId: mount.contentId,
       device, createdAt: new Date(this.adapters.now?.() ?? Date.now()).toISOString(), work: inventory.work,
-      episodes: frozen.inventory.episodes, selected: frozen.selected, files, downloads: frozen.inventory.downloads, seedProofs: frozen.seedProofs,
+      episodes: inventory.episodes, selected, files, downloads: inventory.downloads, seedProofs,
       views: rendered.map((entry) => ({ relativePath: entry.relativePath, contentRelativePath: path.relative(mount.contentRoot, entry.contentPath) })),
     });
     const queued = repository.queue(plan, (id) => pressureJob ?? this.repo.createJob({ type: "retention_cleanup",

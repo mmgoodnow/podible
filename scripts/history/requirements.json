@@ -69,6 +69,9 @@
     "requirement": "Bring every discovered file and torrent into Podible’s inventory, including existing cross-seeds. Link known matches automatically. Show uncertain matches under Needs review with a way to confirm them. Keep them seeding and protect them from removal while unresolved. Preserve IDs, history, reader progress and links.",
     "remaining": "",
     "checks": [
+      "unit/rpc.test.ts#import.manual admits the release and writer atomically and never substitutes changed files",
+      "unit/rpc.test.ts#import.manual preserves explicit volume order and replays a committed worker after losing acknowledgement",
+      "integration/scanner-durable.test.ts#scanner adopts ordered audio in place and a later scan cannot replace a published edition",
       "unit/library-migration.test.ts#migration inventories preserve unknowns, source numbering and paging without commands or file claims",
       "unit/library-migration.test.ts#joint scan preserves partial failure and uses exact IDs without claiming file availability or exposing upstream fields",
       "integration/book-storage-publication.test.ts#legacy books become rebuildable views without changing IDs, bytes, or paid transcript identity",
@@ -189,6 +192,8 @@
     "requirement": "The same discovery system handles search, RSS, rescans and existing files for every media type. Remember where each offer came from. A changed download link shouldn’t start another download, and a link that now points at different content must not silently replace what we selected.",
     "remaining": "",
     "checks": [
+      "integration/album-lifecycle.test.ts#registered recent offers publish missing demand after an empty search without rediscovery",
+      "integration/album-lifecycle.test.ts#registered recent retry follows the surviving shared item after requester withdrawal and restart",
       "integration/cross-seed-backfill.test.ts#explicit backfill reconsiders terminal attempts but skips pending and currently registered seeds",
       "integration/movie-acquisition.test.ts#a movie cannot select a changed torrent under an existing cross-seed source key",
       "integration/tv-acquisition.test.ts#TV fetch resolves the current inbox URL even when it rotates after selection",

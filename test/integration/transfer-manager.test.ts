@@ -65,7 +65,8 @@ test("book dispatch restores a submitted prefix and reconciles a lost second add
       }))}),
       receipt:(_,release:string) => ({writer:1,release,transfer:f.repo.bookTorrents.get(release)!.transferId}),
     },
-    prepare:part => prepareBookDownload(f.repo,f.settings,f.book.id,part.torrentBytes,
+    prepare:part => prepareBookDownload(f.repo,f.settings,f.book.id,
+      {bytes:part.torrentBytes,metadata:inspectMetainfo(part.torrentBytes)},
       {bookTorrentClient:f.client},binding => {
         expect(f.db.inTransaction).toBe(true);
         bound.push(binding.info_hash);
@@ -101,20 +102,20 @@ test.each(["before","storage","binding"])("a changed group at %s stops a resumed
     prepare(part) {
       prepared.push(part);
       return {
-        download:{
-          ...f.input,
-          async checkStorage() { change("storage"); },
-          records:{
-            torrent:(id,hash) => f.input.records.torrent(id,hash),
-            bindDownload(...args) {
-              const id = f.input.records.bindDownload(...args);
-              change("binding");
-              return id;
-            },
+        ...f.input,
+        async checkStorage() { change("storage"); },
+        records:{
+          torrent:(id,hash) => f.input.records.torrent(id,hash),
+          bindDownload(...args) {
+            const id = f.input.records.bindDownload(...args);
+            change("binding");
+            return id;
           },
-          recordPick() { picks++; },
         },
-        registered:() => ({writer:1,offer:part,release:"second",transfer:"second"}),
+        recordPick() {
+          picks++;
+          return {writer:1,offer:part,release:"second",transfer:"second"};
+        },
         reject() { throw Error("Unexpected rejection"); },
       };
     },
@@ -137,6 +138,32 @@ test("concurrent registrations resolve a stale location inside the lock and shar
   expect(f.stats.snatches).toBe(1);
   await expect(registerLibraryDownload(f.repo, { ...f.input, layout: { ...f.input.layout, owner: "Other" } }))
     .rejects.toThrow("ownership conflicts");
+});
+
+test("an eligible prefill rejoin restores its existing assignment without another client or binding write", async () => {
+  await using f = await fixture();
+  const {acquisitionId} = f.input;
+  await registerLibraryDownload(f.repo,f.input);
+  const linked = () => f.repo.movies.downloads(f.request.targetId,acquisitionId);
+  const [row] = linked();
+  const result = await registerGroup(f.repo,attachDownload(f,{
+    ...f.input,linked,attempt:0,
+    records:{
+      torrent:f.repo.movies.torrent.bind(f.repo.movies),
+      observeDownload:f.repo.movies.observeDownload.bind(f.repo.movies),
+      canInterruptDownload:f.repo.movies.canInterruptDownload.bind(f.repo.movies),
+      bindDownload() { throw Error("Unexpected binding write"); },
+    },
+    requireReuse:{
+      eligible:()=>true,mayRejoin:id=>id===row!.id,assertActive(){},
+      async plan() { throw Error("Unexpected prefill"); },
+    },
+  },(binding,restored) => {
+    expect(restored).toBe(true);
+    return binding;
+  }));
+  expect(result).toMatchObject({control:{downloadId:row!.id}});
+  expect(f.stats.snatches).toBe(1);
 });
 
 test("joining a paused transfer only reads the client and refuses a changed binding", async () => {
@@ -360,6 +387,7 @@ test.each(["reuse", "capacity"] as const)("a pinned %s refusal reconciles fresh 
   };
   const attach = (retry: boolean) => registerGroup(f.repo,attachDownload({ repo: f.repo }, {
     ...f.input, records: f.repo.movies, client, attempt: 0,
+    linked: () => f.repo.movies.downloads(f.request.targetId,acquisitionId),
     pinned: retry ? { rootId: f.input.layout.rootId, relativePath: `acquisition-${acquisitionId}-0` } : undefined,
     metadata: retry && reason === "capacity" ? { ...metadata,
       files: metadata.files.map(file => ({ ...file, size: Number.MAX_SAFE_INTEGER })) } : metadata,

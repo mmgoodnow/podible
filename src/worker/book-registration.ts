@@ -37,7 +37,7 @@ export function bookRegistration({repo}: WorkerContext, writerId: number, progre
       if ("releaseId" in pin && (!repo.bookTorrents.get(infoHash)?.releaseIds.includes(pin.releaseId) ||
           repo.bookReleases.get(pin.releaseId)?.info_hash !== infoHash))
         throw new Error("Submitted book part changed ownership");
-      return repo.registrationCache.resolve(pin.cache,offer.provider);
+      return repo.registrationCache.pinned(pin.cache,offer.provider);
     },
     pin(part, offer, binding, bytes) {
       const {plan,intent} = current();

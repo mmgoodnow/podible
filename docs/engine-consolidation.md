@@ -349,9 +349,9 @@ the pristine database, which the old binary reopened at revision 38.
 Live deployment of `618077a0` remains unverified. The last confirmed live
 Cyprus revision was `f005bc1c`.
 
-## Current candidate: independent source review
+## Committed checkpoint: `a2174811` (tree `e830121f1539`)
 
-This candidate retires the separate `reviewedChoices`, `snapshotRanking`
+This commit retired the separate `reviewedChoices`, `snapshotRanking`
 and `worker/book-selection` paths. An independent source-only review traced
 shared admission, reviewed pages, recovery, multipart handling, activation,
 seeding, retirement and durable retries. It found no material competing
@@ -362,6 +362,56 @@ The private album package now owns ordering, completeness and coverage.
 The reviewer rechecked reversed disc inputs and the fallback-first
 integration case and withdrew the blocker. This review establishes neither
 production journey results nor a material reduction in application lines.
+
+At this commit: 85,319 application lines, 91,446 test lines, 1,071 runtime
+links (22 into the worker), zero cycles. Passed: 51/51 requirements (214
+checks), 49/49 applicable journeys and 30 architecture gates. All six
+validation jobs in Actions run `50563247202` passed. Deployment failed
+the reachability check before image publication. No rollout occurred.
+
+An isolated Cyprus copy upgraded from revision 38 to 56 and the dispatcher
+reopened it. Counts matched `ba7143ab`. Rollback restored a byte-identical
+revision 38 copy. Live remains at `f005bc1c`, revision 38, with no completed
+production journeys on the replacement.
+
+Read-only aggregate (2026-12-20 UTC): six marked test requests, five
+released and one still testing. Three were one day old and three were
+five days old. None reached 30 days. Each had a linked registration with
+fresh evidence of fewer than 30 actual seed days. None qualified for test
+retirement; the seed requirement cannot be bypassed.
+
+## After `a2174811`: isolated snapshot
+
+**S02 regression:** After an empty search, a matching registered-catalog
+RSS offer started no acquisition (expected 2 lifecycle jobs, got 1).
+After the fix, 68 focused tests passed. They verified publication of the
+missing album across restart without another title search, exactly one
+registration, and safeguards against duplicate work on replay and
+acquisition after withdrawal.
+
+The snapshot uses one shared download binding, checks filesystem and seed
+eligibility, and makes web forwarding explicit and typed. Bridge removal
+remains pending until after schema 56 is deployed.
+
+**S02 shared retry (red to green, rechecked):** Withdrawing the original
+requester could strand RSS acquisition despite remaining demand. Retries
+now follow the surviving shared item across restart.
+
+**D06 adoption (focused verification):** Manual import now
+admits the release and writer atomically, rejects changed files, preserves
+explicit volume order and handles replay after a lost acknowledgement.
+The scanner adopts ordered audio in place without replacing a published
+edition on rescan.
+
+An independent re-trace cleared both blind audit findings. All 372 focused
+tests passed, including the archived-worker case. The books and
+library-performance Chrome suites passed, covering a real worker and
+the refreshed edition.
+
+Application size is 85,214 lines against an 83,421-line baseline. Removing
+the deferred converter would leave 84,384 lines. The audit found no large
+lifecycle deletion. The size goal remains unmet; that does not justify
+removing unrelated features.
 
 ## Production evidence required after rollout
 

@@ -6,7 +6,7 @@ import path from "node:path";
 import type { BooksRepo } from "../repo";
 import { createPlexWatchHistoryReader, readPlexWatchHistory } from "./plex-watch-history";
 import { RetentionService, type RetentionServiceAdapters, type RetentionResourceDetail } from "./retention-service";
-import { ext4ReclaimableAllocation, freezeRetentionFile, observeRetentionDisk } from "./retention-filesystem";
+import { ext4ReclaimableAllocation, freezeRemoval, observeRetentionDisk } from "./retention-filesystem";
 import { retentionEvictionPlanSchema, type retentionPreviewSchema, type RetentionEvictionPlan } from "./retention-policy-types";
 
 export type RetentionAdapters = RetentionServiceAdapters & {
@@ -16,7 +16,7 @@ export type RetentionAdapters = RetentionServiceAdapters & {
 };
 export type RetentionPreview = z.infer<typeof retentionPreviewSchema>;
 export type RetentionCandidate = RetentionPreview["candidates"][number];
-const freshWatch = createPlexWatchHistoryReader({ cacheTtlMs: 0 });
+export const freshWatch = createPlexWatchHistoryReader({ cacheTtlMs: 0 });
 
 export function retentionConfiguration(repo: BooksRepo) {
   const settings = repo.readSettings();
@@ -78,17 +78,15 @@ export async function movieRetentionPage(repo: BooksRepo, adapters: RetentionAda
 export async function prepareMovieEviction(repo: BooksRepo, input: { targetId: number; expectedRevision: number; reason: string; mode: "operator" | "pressure" },
   adapters: RetentionAdapters = {}): Promise<RetentionEvictionPlan> {
   const configuration = retentionConfiguration(repo);
-  const { candidate, detail } = await inspectRetentionCandidate(repo, input.targetId, adapters);
+  const { candidate, detail } = await inspectRetentionCandidate(repo, input.targetId,
+    { ...adapters, watchHistory: adapters.watchHistory ?? freshWatch });
   if (!candidate.eligible || !detail) throw new Error(`Movie eviction blocked: ${candidate.blockers.join(", ")}`);
   if (candidate.expectedRevision !== input.expectedRevision) throw new Error("Retention revision changed; refresh the preview");
   const root = path.join(configuration.movies.managedRoot, "objects");
   const marker = JSON.parse(await fs.readFile(path.join(root, ".podible-content.json"), "utf8"));
   const disk = await (adapters.observeDisk ?? observeRetentionDisk)(root);
   if (disk.state !== "known" || !disk.device) throw new Error("Movie filesystem is unknown");
-  const files: RetentionEvictionPlan["files"] = [];
-  for (const file of detail.files) {
-    files.push(await freezeRetentionFile(root, file, disk.device));
-  }
+  const files = await freezeRemoval(root,detail.files,disk.device);
   if (retentionConfiguration(repo).hash !== configuration.hash) throw new Error("Retention configuration changed during preview");
   const target = repo.movies.target(input.targetId)!;
   if (target.revision !== candidate.expectedTargetRevision) throw new Error("Movie selection changed during preview");
@@ -100,7 +98,7 @@ export async function prepareMovieEviction(repo: BooksRepo, input: { targetId: n
 
 export async function queueMovieEviction(repo: BooksRepo, input: { targetId: number; expectedRevision: number; reason: string },
   adapters: RetentionAdapters = {}) {
-  const plan = await prepareMovieEviction(repo, { ...input, mode: "operator" }, { ...adapters, watchHistory: adapters.watchHistory ?? freshWatch });
+  const plan = await prepareMovieEviction(repo, { ...input, mode: "operator" }, adapters);
   const eviction = repo.retention.queueEviction(plan, (evictionId) => repo.createJob({
     type: "retention_cleanup", payload: { evictionId }, idempotencyKey: `retention-eviction:${evictionId}`, maxAttempts: 5,
   }).id);

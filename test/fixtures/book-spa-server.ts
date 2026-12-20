@@ -1,4 +1,6 @@
+import assert from "node:assert/strict";
 import { createPodibleFetchHandler } from "../../src/http";
+import { machineHandlers } from "../../src/worker/operation-dispatcher";
 import { createBookSpaData } from "./book-spa-data";
 import { startMockTorznab } from "../mocks/torznab";
 import { FakeBookTorrentClient, bookTorrentMetainfo } from "../mocks/book-torrent";
@@ -99,3 +101,21 @@ process.on("SIGTERM", async () => {
   await data.close();
   process.exit(0);
 });
+
+// The browser releases just the manual import after observing it queued.
+const requestedImport = (await Bun.stdin.text()).trim();
+if (requestedImport) {
+  const jobId = Number(requestedImport);
+  assert.ok(Number.isSafeInteger(jobId) && jobId > 0);
+  const { repo } = data;
+  const job = repo.getJob(jobId);
+  assert.ok(job?.type === "import" && job.book_id === data.book.id && job.status === "queued");
+  assert.ok(job.release_id && repo.bookReleases.get(job.release_id)?.provider === "manual");
+  const execution = repo.getJobExecution(jobId);
+  assert.ok(execution);
+  const claim = repo.operations.claim("import", { id: execution.run_id, leaseMs: 30_000, concurrency: 1 });
+  assert.ok(claim);
+  await machineHandlers({ repo, getSettings: () => repo.getSettings(), bookTorrentClient }).import(claim);
+  assert.equal(repo.getJobStatus(jobId), "succeeded");
+  assert.equal(repo.bookReleases.get(job.release_id)?.status, "imported");
+}

@@ -1,6 +1,7 @@
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, writeFile, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import JSZip from "jszip";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { initializeApplication } from "../../src/db";
@@ -101,6 +102,41 @@ test.each(["book.pdf", "book.mp3", "book.m4b"])("scanner rolls back %s manifesta
     db.exec("DROP TRIGGER interrupt");
     await scanLibraryRoot(repo, root);
     expect(repo.assets.listAssetsByBook(book.id)).toHaveLength(1);
+  });
+});
+
+test("scanner adopts ordered audio in place and a later scan cannot replace a published edition", async () => {
+  await fixture(async (repo,root,db) => {
+    const dir = await addPdf(root,"Book");
+    const paths = ["01.mp3","02.mp3"].map(name=>path.join(dir,name));
+    for (const file of paths) await writeFile(file,"track");
+    const original = await Promise.all(paths.map(file=>stat(file)));
+    db.exec(`CREATE TRIGGER require_staging BEFORE INSERT ON assets
+      WHEN (SELECT preferred_score FROM manifestation_keys WHERE id=NEW.manifestation_id)>=0
+      BEGIN SELECT RAISE(ABORT,'premature publication'); END`);
+    await scanLibraryRoot(repo,root);
+    const book = repo.catalog.findBookByTitleAuthor("Book","Author")!;
+    const first = repo.assets.editions(book.id);
+    const audio = first.audio!.containers[0]!;
+    expect(audio.kind).toBe("multi");
+    const files = repo.assets.getAssetFiles(audio.id);
+    expect(files.map(file=>file.identity_path)).toEqual(paths);
+    for (const [i,file] of files.entries()) {
+      const {dev,ino} = original[i]!;
+      expect(await stat(file.path)).toMatchObject({dev,ino});
+    }
+    await writeFile(path.join(dir,"new.m4b"),"another recording");
+    const epub = new JSZip();
+    epub.file("mimetype","application/epub+zip");
+    epub.file("content.xhtml","<html><body>Another book</body></html>");
+    await writeFile(path.join(dir,"new.epub"),await epub.generateAsync({type:"nodebuffer"}));
+    await scanLibraryRoot(repo,root);
+    const current = repo.assets.editions(book.id);
+    expect(current.audio?.manifestation.id).toBe(first.audio?.manifestation.id);
+    expect(current.ebookAsset?.id).toBe(first.ebookAsset?.id);
+    expect(current.options).toHaveLength(4);
+    expect((await scanLibraryRoot(repo,root)).assetsCreated).toBe(0);
+    expect(db.query("SELECT * FROM lifecycle_publication_intents").all()).toEqual([]);
   });
 });
 

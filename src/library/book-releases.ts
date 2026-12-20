@@ -1,3 +1,4 @@
+import { SourceStore } from "@podible/lifecycle/contributions";
 import { BookVersions } from "../db/lifecycle/book-versions";
 import { bookPublicationGuard } from "../db/lifecycle/book-editions";
 import type { Database } from "bun:sqlite";
@@ -10,7 +11,7 @@ import { dbSql, typedAll, typedGet } from "../db/typed";
 
 type CreateReleaseInput = {
   writer?:number;
-  reason?: "initial" | "upgrade" | "recovery";
+  reason?: "initial" | "upgrade" | "recovery" | "manual";
   bookId: number;
   provider: string;
   providerGuid?: string | null;
@@ -51,7 +52,9 @@ export class BookReleases {
         size_bytes: input.sizeBytes ?? null, url: input.url,
       };
       const status = state.parse(input.status ?? "snatched");
-      return this.requireRelease(attempts.create(offer, status, now, input.reason, input.writer));
+      const release = this.requireRelease(attempts.create(offer, status, now, input.reason, input.writer));
+      if (input.reason === "manual") new SourceStore(this.db).authorize("book:"+release.id,"independent");
+      return release;
     });
   }
 

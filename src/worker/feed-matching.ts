@@ -37,6 +37,12 @@ function transientMatcherFailure(error: unknown): boolean {
     error instanceof DOMException && (error.name === "AbortError" || error.name === "TimeoutError");
 }
 
+export function deferBusyFeed(ctx:Pick<WorkerContext,"assertOperationActive"|"deferProvider">):never {
+  assertWorkerActive(ctx);
+  ctx.deferProvider?.(60_000);
+  throw new Error("Active acquisition requires a scheduled retry");
+}
+
 export async function matchWithRetry<T>(ctx: Pick<WorkerContext, "assertOperationActive" | "deferProvider">, match: () => Promise<T[]>): Promise<T[]> {
   assertWorkerActive(ctx);
   try {
@@ -197,10 +203,6 @@ export async function matchFeedItems<R, T, M extends FeedMatch, S extends { revi
     record(item, revision, index, job, note) {
       releaseInbox.consider(entries[index]!.id, input.kind(item), reference(item).id, revision, job, note, input.jobId);
     },
-    defer() {
-      assertWorkerActive(ctx);
-      ctx.deferProvider?.(60_000);
-      throw new Error("Active acquisition requires a scheduled retry");
-    },
+    defer:()=>deferBusyFeed(ctx),
   });
 }

@@ -116,11 +116,13 @@ export async function syncIndexerFeeds(
     const batches = await services.recent(family);
     ctx.repo.transaction(()=>{
       active();
+      const grouped = new Map<string,typeof batches[number]["offers"]>();
       for (const {workId,offers} of batches) {
-        if (!ctx.repo.crossSeed.reuseOwner(workId)) continue;
-        if (ctx.repo.itemJobs.family(workId)!==family) throw Error("Feed returned another catalog's work");
-        ingestItemFeed(ctx.repo,services,workId,offers);
+        const rows = grouped.get(workId) ?? [];
+        for (const offer of offers) rows.push(offer);
+        grouped.set(workId,rows);
       }
+      for (const [workId,offers] of grouped) ingestItemFeed(ctx.repo,services,workId,offers,family);
     });
   }
   if (discoveryError) throw new IndexerError(discoveryError);

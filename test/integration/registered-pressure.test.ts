@@ -27,6 +27,26 @@ async function published(f: Host) {
   return { disc, services, work, version, request, canonical, seed };
 }
 
+test("a new link during allocation proof blocks registered removal before reservation", async () => {
+  await using f = await fixture();
+  const { services, canonical, seed, version, work } = await published(f);
+  const link = canonical + ".shared";
+  f.adapters.reclaimableAllocation = async file => {
+    fs.linkSync(file.canonicalPath, link);
+    return file.allocatedBytes;
+  };
+  const job = f.repo.createJob({ type: "retention_cleanup", maxAttempts: 1 });
+  const run = () => dispatchUntil(f, services, () => f.repo.getJobStatus(job.id) === "succeeded");
+  await expect(run()).rejects.toThrow("Retention object changed after preview");
+  expect(f.db.query("SELECT id FROM lifecycle_evictions").all()).toEqual([]);
+  f.repo.retryJob(job.id);
+  await run();
+  expect(fs.statSync(link).ino).toBe(fs.statSync(canonical).ino);
+  expect(fs.readFileSync(canonical)).toEqual(fs.readFileSync(seed));
+  expect(f.db.query("SELECT id FROM lifecycle_evictions").all()).toEqual([]);
+  for (const item of work.items) expect(f.repo.itemJobs.store.item(item.id).active).toBe(version);
+});
+
 for (const low of [false, true])
 test("worker schedules registered-only cleanup, low space: " + low, async () => {
   await using f = await fixture();

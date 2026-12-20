@@ -1,8 +1,8 @@
 import { ReconciledRejection, RejectedRelease } from "@podible/engine/acquisition";
-import { allocatedDownload, inspectPinnedDownload, requireDownloadClient, type DownloadStep } from "../media/transfer-manager";
+import { requireDownloadClient, type DownloadDescriptor, type DownloadStep } from "../media/transfer-manager";
 import { registeredMember, sealedSources, type Watch } from "../media/download-observation";
 import { downloadLocation } from "../media/transfer-controls";
-import type { ReleaseChoice, Selection } from "../media/item-family";
+import type { ItemServices, ReleaseChoice, Selection } from "../media/item-family";
 import type { Scope } from "./acquisition-operation";
 import { authorize, blockedChoice } from "./member-import";
 import type { CompletedChoice, OrderedInput, OrderedOffers } from "./acquisition-input";
@@ -14,6 +14,42 @@ export class BlockedRegistration extends ReconciledRejection {
   constructor(pinned:Selection, proof:"bound"|"absent", readonly failed:RejectedRelease, readonly through:number) {
     super(failed.reason === "capacity" ? "capacity" : "blocked",pinned.release.id,pinned.transfer.nativeId,proof);
   }
+}
+
+// A reserved part has an identity and a location even before the first
+// fetch. Settlement reads the cache only; only a live choice may populate it.
+function allocatedDownload(repo:Scope["ctx"]["repo"], services:ItemServices, operationId:string, part:Selection) {
+  const {transfer,release} = part;
+  const {clientId,nativeId} = transfer;
+  if (services.client.id !== clientId) throw Error("Registration client changed");
+  const location = downloadLocation(transfer);
+  const {registrationCache:cache,itemJobs} = repo;
+  const {provider,externalId} = release;
+  function cached(torrentBytes?:Uint8Array) {
+    const pin = cache.registration(provider,nativeId,torrentBytes && {torrentBytes,providerGuid:externalId,url:""});
+    return pin && cache.pinned(pin,provider);
+  }
+  return {
+    client:services.client, metadata:{infoHash:nativeId}, pinned:location, offerKey:release.id,
+    intent:{location,canonicalDownload:true},
+    layout:{...services.storage,rootId:location.rootId,owner:operationId,
+      assigned:{transferId:transfer.id,offerKey:release.id}},
+    records:{torrent:(clientId:string,nativeId:string) => repo.reuseTorrent({clientId,nativeId}),
+      bindDownload:() => itemJobs.registerDownload(part,location)},
+    selection:{operationId,metadata:() => cached()?.metadata,
+      admitted:() => repo.registrations.state({clientId,infoHash:nativeId}).users.some(user =>
+        !user.removing && (user.operationId === operationId || itemJobs.withdrawnDownload(user.operationId,part))),
+    },
+    async descriptor(guard:()=>void):Promise<DownloadDescriptor> {
+      const known = cached();
+      if (known) return known;
+      const bytes = await services.metainfo(part);
+      guard();
+      const saved = cached(bytes);
+      if (!saved) throw Error("Cannot pin registration metadata");
+      return saved;
+    },
+  };
 }
 
 export function orderedSettlement(turn:Scope):import("./settle-add").RegistrationCheck {
@@ -38,14 +74,12 @@ export function orderedSettlement(turn:Scope):import("./settle-add").Registratio
       jobs.confirmPart(command.id,current.part,current.index,current.ordered,"settle-add");
       return transfer.id;
     },
-    async observe() {
-      return inspectPinnedDownload({...pin,assertActive:active},pin.pinned,pin.metadata);
-    },
+    pinned:() => ({...pin,location:pin.pinned}),
   };
 }
 
 export function orderedTransfer(input:OrderedInput, {plan,current,guard:checkCurrent,canReplace}:OrderedOffers) {
-  const {turn,services,jobs,scope,command:{id:acquisitionId},assertActive} = input;
+  const {turn,services,jobs,command:{id:acquisitionId},assertActive} = input;
   const {ctx,journal,waits,job} = turn;
   const {repo} = ctx;
   const blocked = (choice:ReleaseChoice) => blockedChoice(input,choice);
@@ -54,24 +88,8 @@ export function orderedTransfer(input:OrderedInput, {plan,current,guard:checkCur
     if (!plan.rankingId) throw Error("Missing selection checkpoint");
     return {v:3,rankingId:plan.rankingId};
   }
-  const descriptors = new WeakMap<Selection,ReturnType<typeof repo.registrationCache.pinned>>();
-  async function descriptor(part:Selection) {
-    const known = descriptors.get(part);
-    if (known) return known;
-    const {provider,externalId} = part.release;
-    const hash = part.transfer.nativeId, cache = repo.registrationCache;
-    let ref = cache.registration(provider,hash);
-    if (!ref) {
-      const torrentBytes = await services.metainfo(part);
-      assertActive();
-      checkCurrent();
-      ref = cache.registration(provider,hash,{torrentBytes,providerGuid:externalId,url:""});
-    }
-    if (!ref) throw Error("Cannot pin registration metadata");
-    const saved = cache.pinned(ref,provider);
-    descriptors.set(part,saved);
-    return saved;
-  }
+  function guard() { assertActive(); checkCurrent(); }
+  const allocate = (part:Selection) => allocatedDownload(repo,services,acquisitionId,part);
   return {
     async registration(choice:ReleaseChoice) {
       const {parts} = choice;
@@ -80,27 +98,24 @@ export function orderedTransfer(input:OrderedInput, {plan,current,guard:checkCur
       return assignedGroup<Selection,null,ReleaseChoice>({
         parts,...ordered && jobs.registration(parts,ordered,confirmed),
         prepare(part,index):DownloadStep<RejectedRelease|null> {
-          const pin = allocatedDownload(repo,services,acquisitionId,part);
+          const pin = allocate(part);
           let failure:RejectedRelease|undefined;
           return {
-            registered:() => null,
+            ...pin,acquisitionId:job.id,assertActive:guard,
+            descriptor:() => pin.descriptor(guard),
+            blocked() { failure = blocked(choice); return !!failure; },
             reject(reason,proof,detail) {
               if (reason === "capacity") failure = new RejectedRelease(reason,part.release.id,part.transfer.nativeId,detail);
               if (!failure || !proof) throw Error("Unresolved registration");
               return new BlockedRegistration(parts[start]!,proof,failure,proof === "bound" ? index : index-1);
             },
-            download:{
-              ...pin,acquisitionId:job.id,offerKey:part.release.id,
-              intent:{location:pin.pinned,canonicalDownload:true},
-              assertActive() { assertActive(); checkCurrent(); },
-              descriptor:async () => (await descriptor(part)).bytes,
-              blocked() { failure = blocked(choice); return !!failure; },
-              recordPick() {
-                jobs.confirmPart(acquisitionId,part,index,ordered);
-                if (index+1 === parts.length) return;
+            recordPick() {
+              jobs.confirmPart(acquisitionId,part,index,ordered);
+              if (index+1 < parts.length) {
                 jobs.reservePart(acquisitionId,parts,index+1,ordered);
                 journal.registration({...registration(),part:index+1});
-              },
+              }
+              return null;
             },
           };
         },
@@ -111,10 +126,9 @@ export function orderedTransfer(input:OrderedInput, {plan,current,guard:checkCur
       if (failure) return failure;
       const members = choice.parts.map(part => registeredMember({
         client:services.client,storage:services.storage,ref:part.transfer,key:part.release.id,
-        metadata:async () => (await descriptor(part)).metadata,
+        metadata:async () => (await allocate(part).descriptor(guard)).metadata,
         assertActive() {
-          assertActive();
-          checkCurrent();
+          guard();
           jobs.assertDownload(acquisitionId,part,downloadLocation(part.transfer));
           if (blocked(choice)) throw Error("Download no longer eligible");
         },

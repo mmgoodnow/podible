@@ -630,6 +630,128 @@ test("a mismatch on first observation survives a lost removal reply without remo
   expect(f.registrations).toEqual(["original","mirror-a"]);
 });
 
+test("registered recent offers publish missing demand after an empty search without rediscovery",async ()=>{
+  using f = fixture("fresh");
+  const {repo,command,run,expectTracks} = f.app;
+  f.services.discover = async ()=>[];
+  const request = await command("first");
+  await run(request.jobId!);
+  expectTracks(1,null);
+  f.services.discover = async ()=>{throw Error("Unexpected title search");};
+  const sync = ()=>run(repo.createJob({type:"indexer_feed_sync"}).id);
+  f.services.recent = async ()=>[{workId:"unknown",offers:[offer("original")]},{workId,offers:[]}];
+  await sync();
+  expect(repo.listJobsByType("item_lifecycle")).toHaveLength(1);
+  f.services.recent = async ()=>[{workId,offers:[offer("original"),offer("original")]}];
+  await sync();
+  const jobs = repo.listJobsByType("item_lifecycle");
+  expect(jobs).toHaveLength(2);
+  expect(repo.listJobsByType("torrent_reuse_feed")).toHaveLength(0);
+  const next = jobs.find(job=>job.id!==request.jobId)!;
+  const resumed = f.restart();
+  await resumed.run(next.id);
+  await resumed.run(resumed.repo.createJob({type:"indexer_feed_sync"}).id);
+  expect(resumed.repo.listJobsByType("item_lifecycle")).toHaveLength(2);
+  resumed.expectTracks(1,"version:"+JSON.parse(next.payload_json!).id);
+  expect(f.registrations).toEqual(["original"]);
+});
+
+test("registered recent retry follows the surviving shared item after requester withdrawal and restart",async ()=>{
+  using f = fixture("fresh");
+  const {repo,command,run,db,operation,step} = f.app;
+  const first = await command("first");
+  f.services.families[0]!.resolve = async ()=>({workId,items:[tracks[0]!]});
+  expect((await command("second")).jobId).toBe(first.jobId);
+  db.run("UPDATE operations SET due_ms=? WHERE id=?",[Date.now()+60_000,operation(first.jobId!).id]);
+  f.services.recent = async ()=>[{workId,offers:[offer("original")]}];
+  await run(repo.createJob({type:"indexer_feed_sync"}).id);
+  const [pending] = repo.listJobsByType("torrent_reuse_feed");
+  await step(pending!.id);
+  expect(operation(pending!.id).status).toBe("waiting");
+  f.services.discover = async ()=>[];
+  await run(first.jobId!);
+  await command("first","withdraw",{requestId:first.requestId});
+  f.services.discover = async ()=>{throw Error("Unexpected title search");};
+  f.services.recent = async ()=>{throw Error("Unexpected repoll");};
+  const resumed = f.restart();
+  await resumed.run(pending!.id);
+  expect(JSON.parse(pending!.payload_json!)).toEqual({
+    family:album.family,workId,pending:itemIds,releaseIds:[expect.any(Number)],
+  });
+  const jobs = resumed.repo.listJobsByType("item_lifecycle");
+  expect(jobs).toHaveLength(2);
+  const next = jobs.find(job=>job.id!==first.jobId)!;
+  expect(resumed.db.query("SELECT item_id FROM lifecycle_acquisition_items WHERE acquisition_id=?")
+    .values(JSON.parse(next.payload_json!).id)).toEqual([[tracks[0]!.id]]);
+  await resumed.run(next.id);
+  expect(resumed.db.query("SELECT item_id FROM lifecycle_publications WHERE status='active'").values())
+    .toEqual([[tracks[0]!.id]]);
+  expect(f.registrations).toEqual(["original"]);
+});
+
+test("registered recent miss never widens discovery or displaces a busy writer",async ()=>{
+  using f = fixture("fresh");
+  const {repo,command,run} = f.app;
+  const first = await command("first");
+  const rows = [offer("remaster")];
+  const second = await command("second");
+  expect(second.jobId).toBe(first.jobId);
+  ingestItemFeed(repo,f.services,workId,rows);
+  expect(repo.listJobsByType("item_lifecycle")).toHaveLength(1);
+  const [pending] = repo.listJobsByType("torrent_reuse_feed");
+  expect(pending).toBeDefined();
+  f.app.db.run("UPDATE operations SET due_ms=? WHERE id=?",[Date.now()+60_000,f.app.operation(first.jobId!).id]);
+  await f.app.step(pending!.id);
+  expect(f.app.operation(pending!.id).status).toBe("waiting");
+  expect(repo.listJobsByType("item_lifecycle")).toHaveLength(1);
+  f.services.discover = async ()=>[];
+  await run(first.jobId!);
+  f.services.discover = async ()=>{throw Error("Unexpected title search");};
+  await run(pending!.id);
+  const miss = repo.listJobsByType("item_lifecycle").find(job=>job.id!==first.jobId)!;
+  await run(miss.id);
+  f.app.expectTracks(2,null);
+  const [user,requestId] = first.requestId<second.requestId
+    ? ["first",first.requestId] as const : ["second",second.requestId] as const;
+  await command(user,"withdraw",{requestId});
+  ingestItemFeed(repo,f.services,workId,rows);
+  expect(repo.listJobsByType("item_lifecycle")).toHaveLength(2);
+  expect(f.registrations).toEqual([]);
+  f.app.expectTracks(1,null);
+});
+
+test("registered recent admission excludes suspended items and respects late withdrawal",async ()=>{
+  using f = fixture("fresh");
+  const {repo,command,run,db} = f.app;
+  f.services.discover = async ()=>[];
+  const first = await command("first");
+  await run(first.jobId!);
+  repo.retention.evict({namespace:"item",id:itemIds[0]!},{expectedRevision:0,reason:"Storage pressure"});
+  ingestItemFeed(repo,f.services,workId,[offer("original")]);
+  const job = repo.listJobsByType("item_lifecycle").find(job=>job.id!==first.jobId)!;
+  expect(db.query("SELECT item_id FROM lifecycle_acquisition_items WHERE acquisition_id=?")
+    .values(JSON.parse(job.payload_json!).id)).toEqual([[itemIds[1]!]]);
+  await command("first","withdraw",{requestId:first.requestId});
+  expect(repo.getJobStatus(job.id)).toBe("cancelled");
+  ingestItemFeed(repo,f.services,workId,[offer("replacement")]);
+  expect(repo.listJobsByType("item_lifecycle")).toHaveLength(2);
+  expect(f.registrations).toEqual([]);
+});
+
+test.each(["payload","inbox"])("registered recent rejects changed %s before selection",async fault=>{
+  using f = fixture("fresh");
+  const {repo,command,run,db} = f.app;
+  f.services.discover = async ()=>[];
+  const first = await command("first");
+  await run(first.jobId!);
+  ingestItemFeed(repo,f.services,workId,[offer("original")]);
+  const job = repo.listJobsByType("item_lifecycle").find(job=>job.id!==first.jobId)!;
+  if (fault==="payload") db.run("UPDATE jobs SET payload_json=json_remove(payload_json,'$.feed') WHERE id=?",[job.id]);
+  else db.run("UPDATE release_inbox SET payload_json='{}'");
+  await expect(f.restart().step(job.id)).rejects.toThrow(fault==="payload"?"Mismatched job acquisition":"Missing retained item offer");
+  expect(f.registrations).toEqual([]);
+});
+
 test.each(["saved","feed"] as const)("registered %s offer seeds the approved files without rediscovery",async origin=>{
   using f = fixture("fresh");
   const discover = f.services.discover;
@@ -698,7 +820,8 @@ test.each(["decision","feed","policy","foreign"] as const)("registered reuse rej
     return;
   }
   const feed = ingestItemFeed(repo,f.services,workId,mirrors);
-  await run(feed.id);
+  expect(feed).toBeDefined();
+  await run(feed!.id);
   const [job] = repo.listJobsByType("torrent_reuse");
   f.services.discover = async ()=>{throw Error("Unexpected rediscovery");};
   if (fault==="decision") db.run("UPDATE lifecycle_reuse_operations SET value_json=json_set(value_json,'$.command.grant.version','other')");
@@ -731,7 +854,9 @@ test("RPC and feed share one pinned seed job, even across a lost reply and polic
   await expect(step(job)).rejects.toThrow("Lost register response");
   const {clientId,nativeId} = mirror!.transfer;
   expect(repo.registrations.state({clientId,infoHash:nativeId}).users).toMatchObject([{operationId}]);
-  await run(ingestItemFeed(repo,f.services,workId,[mirror!]).id);
+  const feed = ingestItemFeed(repo,f.services,workId,[mirror!]);
+  expect(feed).toBeDefined();
+  await run(feed!.id);
   expect(repo.listJobsByType("torrent_reuse").map(row=>row.id)).toEqual([job]);
   expect(repo.crossSeed.seedReceipt(operationId)?.origins).toEqual(["acquisition-search","rss"]);
   f.state.mirror = "mirror-b";

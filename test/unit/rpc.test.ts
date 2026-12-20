@@ -1,4 +1,6 @@
 import { setJob, seedJob } from "../fixtures/jobs";
+import { model } from "../fixtures/model";
+import { processImportJob } from "../fixtures/acquisition-plans";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { registerBookDownload } from "../fixtures/register-book";
 import { manualSnatch } from "../fixtures/snatch";
@@ -1738,6 +1740,63 @@ describe("json-rpc handler", () => {
     expect(inProgressResult.result.items[0].fullPseudoProgress).toBe(expectedProgress);
   });
 
+  test("import.manual admits the release and writer atomically and never substitutes changed files", async () => {
+    using db = new Database(":memory:");
+    initializeApplication(db);
+    const repo = new BooksRepo(db);
+    await using root = await mkdtempDisposable(path.join(os.tmpdir(),"manual-pin-"));
+    repo.updateSettings(defaultSettings({libraryRoot:path.join(root.path,"library"),agents:{apiKey:"fixture"}}));
+    const book = repo.catalog.createBook({title:"Pinned",author:"Reader"});
+    const file = path.join(root.path,"book.pdf");
+    await writeFile(file,"original");
+    const queue = () => callRpc(repo,{jsonrpc:"2.0",id:1,method:"import.manual",
+      params:{bookId:book.id,mediaType:"ebook",path:root.path,selectedPaths:["book.pdf"]}});
+    db.exec(`CREATE TRIGGER stop_local BEFORE INSERT ON jobs WHEN NEW.type='import'
+      BEGIN SELECT RAISE(ABORT,'admission interrupted'); END`);
+    expect((await queue()).error).toBeDefined();
+    expect(repo.bookReleases.forBook(book.id)).toEqual([]);
+    expect(repo.listJobsByType("import")).toEqual([]);
+    db.exec("DROP TRIGGER stop_local");
+    const {jobId} = (await queue()).result;
+    const review = model([]);
+    await rm(file);
+    await writeFile(file,"modified");
+    await writeFile(path.join(root.path,"better.epub"),"other");
+    await expect(processImportJob({repo,getSettings:()=>repo.getSettings(),onLog(){},modelProvider:review.provider},
+      repo.getJob(jobId)!)).rejects.toThrow("Selected local book files changed");
+    expect(review.calls).toEqual([]);
+    expect(repo.listJobsByType("acquire")).toEqual([]);
+    expect(repo.assets.listAssetsByBook(book.id)).toEqual([]);
+  });
+
+  test("import.manual preserves explicit volume order and replays a committed worker after losing acknowledgement", async () => {
+    await using root = await mkdtempDisposable(path.join(os.tmpdir(),"manual-replay-"));
+    const database = path.join(root.path,"app.sqlite");
+    const db = new Database(database);
+    initializeApplication(db);
+    const repo = new BooksRepo(db);
+    repo.updateSettings(defaultSettings({libraryRoot:path.join(root.path,"library")}));
+    const book = repo.catalog.createBook({title:"Volumes",author:"Reader"});
+    const files = ["z.m4b","a.m4b"].map(name=>path.join(root.path,name));
+    for (const file of files) await writeFile(file,"fixture");
+    const {jobId,release} = (await callRpc(repo,{jsonrpc:"2.0",id:1,method:"import.manual",
+      params:{bookId:book.id,mediaType:"audio",path:root.path,selectedPaths:files}})).result;
+    const context = (repo:BooksRepo) => ({repo,getSettings:()=>repo.getSettings(),onLog(){}});
+    await processImportJob(context(repo),repo.getJob(jobId)!,"before-completion");
+    const asset = repo.assets.findAssetByProducer(jobId)!;
+    expect(asset.kind).toBe("multi");
+    expect(repo.assets.getAssetFiles(asset.id).map(file=>file.source_path)).toEqual(files);
+    db.close();
+    for (const file of files) await rm(file);
+    using reopened = new Database(database);
+    const resumed = new BooksRepo(reopened);
+    await processImportJob(context(resumed),resumed.getJob(jobId)!);
+    expect(resumed.getJobStatus(jobId)).toBe("succeeded");
+    expect(resumed.bookReleases.get(release.id)?.status).toBe("imported");
+    expect(resumed.assets.listAssetsByBook(book.id).map(row=>row.id)).toEqual([asset.id]);
+    expect(resumed.assets.editions(book.id).audio?.manifestation.id).toBe(asset.manifestation_id!);
+  });
+
   test("import.manual queues folder repair without rejecting a committed import", async () => {
     using db = new Database(":memory:");
     initializeApplication(db);
@@ -1755,10 +1814,13 @@ describe("json-rpc handler", () => {
         jsonrpc: "2.0", id: 1, method: "import.manual",
         params: { bookId: book.id, mediaType: "ebook", path: source },
       });
-      expect(result.result.release.status).toBe("imported");
-      expect(result.result.viewRepair).toBe("queued");
+      const {release,jobId} = result.result;
+      expect(release.status).toBe("downloaded");
+      expect(repo.listJobsByType("import").map(job=>job.id)).toEqual([jobId]);
+      await processImportJob({repo,getSettings:()=>repo.getSettings(),onLog(){}},repo.getJob(jobId)!);
+      expect(repo.bookReleases.get(release.id)?.status).toBe("imported");
       expect(repo.assets.listAssetsByBook(book.id)).toHaveLength(1);
-      expect(repo.listJobsByType("import")).toHaveLength(0);
+      expect(repo.getJobStatus(jobId)).toBe("succeeded");
       expect(repo.listJobsByType("reconcile").map(row => JSON.parse(row.payload_json!)))
         .toEqual([{ bookViewOnly: true }]);
     } finally {
@@ -1799,8 +1861,13 @@ describe("json-rpc handler", () => {
     });
 
     expect(result.result.release.book_id).toBe(book.id);
-    expect(result.result.release.status).toBe("imported");
-    expect(result.result.assetId).toBeGreaterThan(0);
+    expect(result.result.release.status).toBe("downloaded");
+    expect(repo.assets.listAssetsByBook(book.id)).toHaveLength(0);
+    const job = repo.getJob(result.result.jobId)!;
+    expect(job).toMatchObject({type:"import",book_id:book.id,release_id:result.result.release.id,status:"queued"});
+    await processImportJob({repo,getSettings:()=>repo.getSettings(),onLog(){}},job);
+    expect(repo.bookReleases.get(job.release_id!)?.status).toBe("imported");
+    expect(repo.assets.findAssetByProducer(job.id)?.id).toBeGreaterThan(0);
 
     const assets = repo.assets.listAssetsByBook(book.id);
     expect(assets.length).toBe(1);
@@ -1890,7 +1957,10 @@ describe("json-rpc handler", () => {
       },
     });
 
-    expect(imported.result.release.status).toBe("imported");
+    const job = repo.getJob(imported.result.jobId)!;
+    expect(JSON.parse(job.payload_json!).selectedPaths).toEqual([part2]);
+    await processImportJob({repo,getSettings:()=>repo.getSettings(),onLog(){}},job);
+    expect(repo.bookReleases.get(imported.result.release.id)?.status).toBe("imported");
     const assets = repo.assets.listAssetsByBook(book.id);
     expect(assets.length).toBe(1);
     expect(assets[0].kind).toBe("single");

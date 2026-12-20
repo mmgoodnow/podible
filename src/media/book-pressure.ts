@@ -1,18 +1,17 @@
 import { assertActive, type Lease, type Repository, type Settings } from "../runtime/capabilities";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { z } from "zod";
-import {createHash} from "node:crypto";
 import {familyFor,type ItemServices} from "./item-family";
 import {finalizedCanonicalObject} from "./canonical-download";
 import {seedWitness} from "./pressure-seeds";
 import {originalProof,refreshFinalization} from "./eviction-files";
-import {retentionDigest} from "./retention-filesystem";
-import { auditProposal, auditPressurePage, holdingUsage, type PressureSource } from "@podible/engine/retention";
+import { assessRemoval } from "./retention";
+import { auditPressurePage, holdingUsage, type PressureSource } from "@podible/engine/retention";
 import { bookContentRoot, bookViewEntries, ownedBookPath, verifyBookRecord } from "../library/book-storage";
 import { observeRecoveryView, recoveryDirectory, recoveryJson, type RecoveryMount } from "./recovery-filesystem";
-import { ext4ReclaimableAllocation, inspectRetentionFile, observeRetentionDisk } from "./retention-filesystem";
-import { physicalRemovalFile } from "./retention-policy-types";
+import { freezeRemoval, observeObject, observeRetentionDisk, retentionDigest, unknownAllocation, verifiedAllocation } from "./retention-filesystem";
+import { physicalRemovalFile, type ObservedFile } from "./retention-policy-types";
 import type { RetentionAdapters } from "./retention-policy";
 import { type EvictionPolicy, retireLinks } from "./eviction";
 import { withPublicationLock } from "./publication";
@@ -108,14 +107,14 @@ export function holdingPolicy(ctx:Context,id:string,adapters:RetentionAdapters):
     return current(ctx,plan,contentRoot);
   };
   const ids = rows.map(r=>r.item);
-  let witness:(()=>void)|undefined;
+  let witness:Awaited<ReturnType<typeof seedWitness>>|undefined;
   return {
     reservation, intent, intentRevision:plan.intentRevision, resource,
     siblings:rows.slice(1).map(row=>({resource:key(row),intentRevision:row.intentRevision})),
     demandChanged:()=>rows.some(row=>repo.retention.get(key(row))?.desiredPresence==="present"),
     mount:()=>mount(ctx,family), directory:".podible-retention", checkpoint:"item-retention",
     observeDisk:adapters.observeDisk, reclaimableAllocation:adapters.reclaimableAllocation, afterCheckpoint:adapters.afterCheckpoint,
-    assertCurrent, removalFence:effect=>repo.retention.removalFence(assertCurrent,()=>{ witness?.(); effect(); }),
+    assertCurrent, removalFence:effect=>repo.retention.removalFence(assertCurrent,()=>{ witness?.verify(); effect(); }),
     async retireView(fence,active) {
       if ("views" in plan) return withPublicationLock(viewRoot,async()=>retireLinks(plan,contentRoot,viewRoot,fence));
       if (!services) throw Error("Publisher unavailable");
@@ -131,7 +130,7 @@ export function holdingPolicy(ctx:Context,id:string,adapters:RetentionAdapters):
         const holding = assertCurrent();
         if (!holding) throw Error("Missing inventory");
         witness = await seedWitness(services,holding,plan.files,new Map(objects.map(f=>[f.id,f.sha256!])));
-        witness();
+
         return {state:"verified-independent-seed-store"};
       },
       async playback(){ return !(await services.submitted(plan.version,ids)).length; },
@@ -196,30 +195,19 @@ export function holdings(ctx:Context & Lease,job:number,adapters:RetentionAdapte
           const now = adapters.now?.() ?? Date.now();
           const usage = holdingUsage(created,claims,items.map(item=>({item,...repo.itemJobs.store.usage(item,version)})),now);
           if (!usage) return;
-          const files:Plan["files"] = [];
-          const proofs = new Map<string,string>();
+          const observed:ObservedFile[] = [];
           for (const member of inventory) {
             const relativePath = path.relative(contentRoot,member.path);
-            if (book && !ownedBookPath.test(relativePath)) return;
-            const found = await inspectRetentionFile(contentRoot,{relativePath});
-            if (!found || found.stat.nlink!==1n || String(found.stat.dev)!==device || Number(found.stat.size)!==member.size) return;
-            const {stat} = found;
-            const file = {id:book?randomUUID():member.id,relativePath,device,inode:String(stat.ino),sizeBytes:member.size,
-              allocatedBytes:Number(stat.blocks*512n),mtimeNs:String(stat.mtimeNs),ctimeNs:String(stat.ctimeNs)};
-            const bytes = await (adapters.reclaimableAllocation ?? ext4ReclaimableAllocation)({
-              ...file,canonicalPath:found.path,linkCount:1,
-            });
-            if (!bytes || bytes>file.allocatedBytes) return;
-            const physical = {...file,reclaimableBytes:bytes};
-            if (book) {
-              if (!owned(contentRoot,physical)) return;
-            } else {
-              const finalized = await finalizedCanonicalObject(contentRoot,member.path);
-              if (finalized?.id!==member.id) return;
-              proofs.set(file.id,await originalProof(contentRoot,physical,retentionDigest));
-            }
-            files.push(physical);
+            if (path.join(contentRoot,relativePath)!==member.path || (book && !ownedBookPath.test(relativePath))) return;
+            const file:ObservedFile = {id:book ? randomUUID() : member.id,relativePath,...unknownAllocation,
+              presence:"present",ownership:"verified-owned",references:"verified-unshared"};
+            const object = await observeObject(contentRoot,file,member.size);
+            if (!object || object.linkCount!==1 || object.device!==device) return;
+            file.verifiedReclaimableBytes = await verifiedAllocation(object,adapters.reclaimableAllocation);
+            if (!file.verifiedReclaimableBytes) return;
+            observed.push(file);
           }
+          const files = await freezeRemoval(contentRoot,observed,device);
           const rows = items.map((item,index)=>({
             item,publisher:journal.selection(item)?.publisher ?? null,latest:usage.history[index]!.lastViewedAt!,
             intentRevision:(repo.retention.get({namespace:"item",id:item})?.revision ?? 0)+1,
@@ -227,8 +215,9 @@ export function holdings(ctx:Context & Lease,job:number,adapters:RetentionAdapte
           }));
           const {item,intentRevision} = rows[0]!;
           const base = {id:randomUUID(),createdAt:new Date().toISOString(),item,intentRevision,device,contentId,files,version};
-          let plan:Plan, witness:(()=>void)|undefined;
+          let plan:Plan, witness:Awaited<ReturnType<typeof seedWitness>>|undefined;
           if (book) {
+            if (!files.every(file=>owned(contentRoot,file))) return;
             views ??= bookViewEntries(repo,viewRoot);
             const selected = views.filter(entry=>inventory.some(m=>m.path===entry.contentPath));
             if (selected.length!==files.length || observeRecoveryView(location,selected).state!=="present") return;
@@ -236,24 +225,26 @@ export function holdings(ctx:Context & Lease,job:number,adapters:RetentionAdapte
               publisher:book.publisher,latest:usage.lastDownload,
               views:selected.map(e=>({relativePath:e.relativePath,contentRelativePath:path.relative(contentRoot,e.contentPath)}))});
           } else if (family) {
+            const proofs = new Map<string,string>();
+            for (const file of files) {
+              const finalized = await finalizedCanonicalObject(contentRoot,path.join(contentRoot,file.relativePath));
+              if (finalized?.id!==file.id) return;
+              proofs.set(file.id,await originalProof(contentRoot,file,retentionDigest));
+            }
             const services = registered(ctx,family);
             try {
               const visible = await services.verify(version,repo.itemJobs.versionFiles(version,items));
               if (visible==="pending" || visible.length!==items.length || items.some(id=>!visible.includes(id))) return;
               witness = await seedWitness(services,holding,files,proofs);
-              witness();
+
             } catch { return; }
             plan = schema.parse({...base,reason:"Free disk space after use",family,members:rows,fingerprint:snapshot});
           } else return;
           const resource = key(plan);
-          const audit = auditProposal({
+          const {audit} = assessRemoval(observed,{
             resource:{desiredPresence:repo.retention.get(resource)?.desiredPresence ?? "present",actualPresence:"present"},
-            watchState:"watched", seeding:family ? {kind:"obligations",obligations:files.map(f=>({
-              id:f.id,remainingSeedableCopies:1,verifiedSecondsSeeded:null,requiredSecondsSeeded:null,otherRequirements:"unknown",
-            }))} : {kind:"verified-not-applicable"},
+            watchState:"watched", seeding:witness ? {kind:"obligations",obligations:witness.obligations} : {kind:"verified-not-applicable"},
             claims:{activeAcquisitions:0,publishing:false,libraryWriter:false},
-            files:files.map(file=>({fileId:file.device+":"+file.inode,ownership:"verified-owned",
-              references:"verified-unshared",verifiedReclaimableBytes:file.reclaimableBytes})),
           }, {...usage,now});
           if (!audit.eligible) return;
           return {key:item,eligible:true,requests:usage.requests,items,history:usage.history,
@@ -266,7 +257,7 @@ export function holdings(ctx:Context & Lease,job:number,adapters:RetentionAdapte
                   assertActive(ctx);
                   if (mount(ctx,family).contentId!==contentId) throw Error("Mount changed");
                   current(ctx,plan,contentRoot,snapshot);
-                  witness?.();
+                  witness?.verify();
                 },
               });
             },

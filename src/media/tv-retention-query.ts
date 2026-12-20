@@ -4,6 +4,7 @@ import { retentionClaims } from "../db/lifecycle/retention-claims";
 import { latestRetentionRequest, requestReads } from "../db/lifecycle/request-reads";
 import { bookReferences } from "./file-inventory";
 import { assertRetentionMembership, retentionFiles, retentionRelations, sharedVersionFiles } from "../db/retention-relations";
+import { groupSeedOrigins, seedDownload } from "./retention";
 import { tvSeedBindings } from "../db/lifecycle/origins";
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import path from "node:path";
@@ -61,8 +62,7 @@ export function readTvRetentionInventory(db: Database, input: TvRetentionSeason)
     const downloads = tvSeedBindings(db, fileIds);
     const hasLossTable = !!all("SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_content_losses'").length;
     const losses = hasLossTable ? all(`SELECT file_id FROM media_content_losses WHERE file_id IN (${fileMarks}) LIMIT 21`, ...fileIds) : [];
-    const shared = new Set(associations.filter((row) => row.target_id !== scope.targetId).map((row) => String(row.file_id)));
-    for (const row of sharedVersionFiles(db, fileIds, { tv: scope.targetId, episodes: ids })) shared.add(row.file_id);
+    const shared = new Set(sharedVersionFiles(db, fileIds, { tv: scope.targetId, episodes: ids }).map(row => row.file_id));
     let referencesKnown = true;
     for (const { name, quoted } of retentionRelations(db)) {
       if (["tv_version_files", "tv_version_file_episodes", "media_content_losses"].includes(name)) continue;
@@ -76,13 +76,7 @@ export function readTvRetentionInventory(db: Database, input: TvRetentionSeason)
       const references = bookReferences(db, paths);
       for (const [i,file] of files.entries()) if (references.has(paths[i]!)) shared.add(String(file.id));
     }
-    const grouped = new Map<number, TvRetentionInventory["downloads"][number]>();
-    for (const download of downloads) {
-      const id = Number(download.id), item = grouped.get(id) ?? { id, clientId: String(download.client_id), nativeId: String(download.native_id),
-        locationJson: String(download.location_json), fileIds: [] };
-      if (!item.fileIds.includes(String(download.file_id))) item.fileIds.push(String(download.file_id));
-      grouped.set(id, item);
-    }
+    const grouped = groupSeedOrigins(downloads).map(seedDownload);
     return { target: { id: Number(target.id), entryId, revision: Number(target.revision) },
       work: { key: String(rawEntry.catalog_key), title: String(entry.title), tmdbId: entry.tmdbId ?? null, tvdbId: entry.tvdbId ?? null },
       episodes: episodes.map((episode) => ({ id: Number(episode.id), key: String(episode.episode_key), airDate: JSON.parse(String(episode.metadata_json)).airDate ?? null })),
@@ -94,12 +88,12 @@ export function readTvRetentionInventory(db: Database, input: TvRetentionSeason)
         episodeIds: coverage.filter((row) => row.file_id === file.id).map((row) => Number(row.episode_id)),
         references: shared.has(String(file.id)) ? "shared" as const : referencesKnown ? "verified-unshared" as const : "unknown" as const,
         lost: losses.some((row) => row.file_id === file.id) })),
-      claims: retentionClaims(db, { series: entryId }), downloads: [...grouped.values()], lossInventoryKnown: hasLossTable,
+      claims: retentionClaims(db, { series: entryId }), downloads: grouped, lossInventoryKnown: hasLossTable,
       lastRequestedAt: latestRetentionRequest(db, latest?.latest == null ? null : String(latest.latest),
         { series: entryId, episodes: ids }),
       overflow: episodes.length > 50 || requests.length > 100 || requested.length > 5000 || files.length > 20 || fileIds.length > 20 ||
         coverage.length > 1000 || associations.length > 1000 || selected.length > 500 || allSelected.length > 500 || allRequested.length > 500 ||
-        grouped.size > 20 || downloads.length > 400,
+        grouped.length > 20 || downloads.length > 400,
     };
   })();
 }

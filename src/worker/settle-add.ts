@@ -1,7 +1,7 @@
 import path from "node:path";
 import type { JobRow } from "../app-types";
 import type { Claim } from "../db/operations";
-import { inspectPinnedDownload } from "../media/transfer-manager";
+import { inspectPinnedDownload, type PinnedDownload } from "../media/transfer-manager";
 import type { DownloadLocation, TorrentClient, TorrentRef } from "../media/torrent-client";
 import { downloadAddId, settleRegistration, withRegistrationLock } from "../media/torrent-use";
 import { assertVideoStorage } from "../media/video-storage";
@@ -12,7 +12,7 @@ export type RegistrationCheck = {
   validate(): void;
   operationId:string;
   requirePriorHold?:boolean;
-  observe(): Promise<TorrentRef|null>;
+  pinned(): PinnedDownload | Promise<PinnedDownload>;
   bind(ref:TorrentRef): number | string;
   acknowledge?(binding:number|string|null):void;
 };
@@ -20,7 +20,7 @@ export type RegistrationCheck = {
 // A definite absence is a result; a timeout is not. Bind and acknowledge
 // under the same lease and lock even when the request was withdrawn.
 export function reconcileRegistration(repo: BooksRepo, check:RegistrationCheck, claim?:Claim) {
-  const {identity,validate,observe} = check;
+  const {identity,validate} = check;
   function guard() {
     validate();
     if (!claim) return;
@@ -31,10 +31,13 @@ export function reconcileRegistration(repo: BooksRepo, check:RegistrationCheck, 
   }
   return withRegistrationLock(identity,async () => {
     guard();
-    const ref = await observe();
+    const pin = await check.pinned();
+    if (pin.client.id !== identity.clientId || pin.metadata.infoHash !== identity.infoHash)
+      throw Error("Registration changed during settlement");
+    const seen = await inspectPinnedDownload(pin,guard);
     const settle = () => {
       guard();
-      settleRegistration(repo,identity,ref,{requirePriorHold:true,...check});
+      settleRegistration(repo,identity,seen?.ref ?? null,{requirePriorHold:true,...check});
     };
     if (!claim) repo.transaction(settle);
     else repo.operations.advance(claim,() => {
@@ -70,12 +73,12 @@ export function withdrawnRegistration(repo: BooksRepo, job: JobRow, active: () =
       throw new Error("Interrupted registration does not match the withdrawn acquisition");
     input.validate(attempt.target_id);
   }
-  const observe: RegistrationCheck["observe"] = async () => {
-    const { metadata } = repo.registrationCache.pinned(cache,offer.provider);
-    await assertVideoStorage(repo,layout.contentRoot);
-    return inspectPinnedDownload({ layout, client, records, assertActive: guard },location,metadata);
-  };
-  return {identity,validate:guard,observe,
+  return {identity,validate:guard,
+    async pinned() {
+      const {metadata} = repo.registrationCache.pinned(cache,offer.provider);
+      await assertVideoStorage(repo,layout.contentRoot);
+      return {layout,client,records,location,metadata};
+    },
     bind:seen => records.bindDownload(acquisitionId,seen,location,offer.key),
     operationId:downloadAddId(identity,owner,acquisitionId,location.relativePath),
   };
