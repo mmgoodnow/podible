@@ -1,7 +1,7 @@
 import { candidatePolicy, inventory, replacementAvailable, type CandidateHistory, type SearchInput, type Member as SourceMember } from "@podible/engine/choices";
 import { discoverReleases, providerRetryDelay, type Deadline, type Ranking } from "./provider-step";
 import { fingerprint, rankingId, rankings, type RankingMember } from "../media/ranking";
-import { rejectionReasons, type Admission, reviewedChoices, type Cursor, RejectedRelease, type RecoveryAction } from "@podible/engine/acquisition";
+import { rejectionReasons, type Admission, reviewedPage, RejectedRelease, type RecoveryAction } from "@podible/engine/acquisition";
 import type { BooksRepo } from "../repo";
 import { z } from "zod";
 import { resolveReleaseIndexes } from "@podible/engine/rules";
@@ -80,7 +80,7 @@ export function sourcePolicy(repo:BooksRepo, history:CandidateHistory, active:()
 
 // The ranking ID already commits to every offer and its order. Bind the
 // selected member and any later approval without serializing the offers again.
-export function selectionCheckpoint(history: CandidateHistory, rules: unknown) {
+export function selectionCheckpoint(history: CandidateHistory, rules: unknown, assessment?:()=>unknown) {
   const baseline = fingerprint(rules);
   function receipt(member:RankingMember, approval?:unknown) {
     const {position,key,rankingId,transferId,choiceId,part} = member;
@@ -91,7 +91,7 @@ export function selectionCheckpoint(history: CandidateHistory, rules: unknown) {
     baseline, history,
     save(member:RankingMember, approval?:unknown) { history.select(receipt(member,approval)); },
     receipt,
-    cursor(approval?:unknown) {
+    cursor(approval:unknown = assessment?.()) {
       return history.cursor(baseline,choice => receipt(choice,approval).cursor === choice.cursor);
     },
   };
@@ -113,7 +113,7 @@ export const baseline = z.array(z.strictObject({
 }));
 type Baseline = z.infer<typeof baseline>;
 type Plan = {
-  history:CandidateHistory; baseline:Baseline; attempts:ReleaseChoice[]; position:number;
+  history:CandidateHistory; baseline:Baseline; attempts:ReleaseChoice[]; first:number; position:number;
   rankingId?:string; part?:number; confirmed?:number; ordered?:ReturnType<typeof orderedChoice>;
 };
 
@@ -181,10 +181,10 @@ export function restorePlan(repo: BooksRepo, jobs: ItemJobs, command: ItemComman
     const registering = claim.stage === "register" || claim.stage === "settle-add";
     confirmed = jobs.assertPartPrefix(command.id,parts,registering ? part ?? 0 : parts.length - 1,group,registering);
   }
-  return {history,baseline:context.baseline,attempts,position:cursor.position,rankingId:id,part,confirmed,ordered:group};
+  return {history,baseline:context.baseline,attempts,first,position:cursor.position,rankingId:id,part,confirmed,ordered:group};
 }
 
-export async function orderedOffers(turn:Scope,command:ItemCommand,scope:ItemScope,family:ItemFamily,services:ItemServices,
+export function orderedCandidates(turn:Scope,command:ItemCommand,scope:ItemScope,family:ItemFamily,services:ItemServices,
   active:()=>void, assess:(choice:ReleaseChoice)=>RejectedRelease|undefined) {
   const {ctx,journal,job} = turn;
   const {repo} = ctx;
@@ -205,49 +205,47 @@ export async function orderedOffers(turn:Scope,command:ItemCommand,scope:ItemSco
   const claim = journal.cursor;
   const plan:Plan = claim.stage !== "discover" || claim.state_json !== null || history.checkpoint || history.entries.length
     ? restorePlan(repo,jobs,command,scope,claim,job.id,history)
-    : {history,baseline:incumbents(scope),attempts:(await search(0)).selections,position:0};
-  const {attempts,baseline} = plan;
+    : {history,baseline:incumbents(scope),attempts:[],first:0,position:0};
+  const {baseline} = plan;
   const checkpoint = selectionCheckpoint(history,baseline);
-  const current = () => attempts[plan.position]!.parts;
+  const current = () => plan.attempts[plan.position]!.parts;
   function guard() {
     active();
     checkBaseline(jobs.scope(command,"acquire",family.position),baseline);
   }
   guard();
   const reserve = itemRankings.reserve(repo.rankings,acquisitionId,checkpoint);
-  const {discovery,canReplace,select} = reviewedChoices(attempts,{
-    probe:probeReplacement,checkpoint,offset:plan.position,fixed:false,eligible:choice=>!assess(choice),members:itemRankings.members,
-    async search(distinct,first) {
+  const page = reviewedPage<ReleaseChoice,number,ReleaseChoice>({
+    initial:plan,discovery:{attempt:n=>n},position:n=>n,
+    probe:probeReplacement,checkpoint,fixed:false,eligible:choice=>!assess(choice),members:itemRankings.members,
+    async search(first,distinct) {
       const {selections:choices,retryInMs} = await search(first,distinct);
       guard();
       return {choices,retryInMs};
     },
-    retain:choices=>{ attempts.splice(plan.position+1,attempts.length,...choices); },
-  });
-  return {
-    plan,current,guard,discovery,canReplace:()=>canReplace(plan.position),
-    async select(position:number,cursor:Cursor) {
-      Object.assign(plan,{position,ordered:undefined,part:undefined,confirmed:undefined,rankingId:undefined});
+    async assess(release,position) {
       guard();
-      const {choice:release,approve} = select(position,cursor);
       const parts = release.parts;
       const first = parts[0];
       return assess(release) ?? {
         release,parts:parts.map(({release,transfer})=>({key:release.id,infoHash:transfer.nativeId})),
-        approval:approve({transferId:first.transfer.id,pin() {
+        transferId:first.transfer.id,pin() {
           guard();
-          if (parts.length > 1) plan.ordered = orderedChoice(job.id,position);
+          plan.ordered = parts.length > 1 ? orderedChoice(job.id,position) : undefined;
           jobs.reservePart(acquisitionId,parts,0,plan.ordered);
-          plan.rankingId = reserve(position,attempts,{baseline,choiceId:plan.ordered?.id},0).rankingId;
+          plan.rankingId = reserve(position,plan.attempts,{baseline,choiceId:plan.ordered?.id},0).rankingId;
           journal.registration({v:3,rankingId:plan.rankingId});
-          if (copies.size) for (const attempt of attempts) for (const part of attempt.parts) {
+          if (copies.size) for (const attempt of plan.attempts) for (const part of attempt.parts) {
             const group = copies.get(fingerprint([part.release,part.transfer]));
             if (group) saveItemCopies(repo,scope,acquisitionId,part,group);
           }
           return plan.rankingId;
-        }}),
+        },
       };
     },
+  });
+  return {
+    ...page,plan,current,guard,canReplace:()=>page.canReplace(plan.position),
     rejection(offer:RejectedRelease,through=current().length-1) {
       return {offer,save(action:RecoveryAction) {
         const {position,ordered} = plan;
@@ -258,8 +256,11 @@ export async function orderedOffers(turn:Scope,command:ItemCommand,scope:ItemSco
           throw Error("Mismatched candidate rejection");
         if (ordered && through >= 0) jobs.assertPartPrefix(acquisitionId,parts,through,ordered);
         const choiceId = orderedChoice(job.id,position).id;
-        const receipt = reserve(position,attempts,{baseline,rejection:{choiceId,part,reason:offer.reason,action}},0,choiceId);
+        const receipt = reserve(position,plan.attempts,{baseline,rejection:{choiceId,part,reason:offer.reason,action}},0,choiceId);
         journal.selection({v:3,rankingId:receipt.rankingId});
+        delete plan.ordered;
+        delete plan.confirmed;
+        delete plan.part;
         return receipt;
       }};
     },

@@ -11,21 +11,16 @@ const part = z.object({
   sizeBytes: z.number().nullable(), seeders: z.number().nullable(), leechers: z.number().nullable(),
   raw: z.record(z.string(), z.json()),
 });
-export const reviewedBooks = z.object({
-  partIds: z.array(z.array(z.number().int().positive())).nullable(),
-  decision: z.object({
-    mode: z.enum(["deterministic","agent"]), trigger: z.enum(["none","forced","prior_failure","low_confidence"]),
-    confidence: z.number(), reason: z.string(), error: z.string().nullable(),
-    selections: z.array(z.object({
-      manifestation: z.object({ label: z.string().nullable(), editionNote: z.string().nullable(), language: z.string().nullable() }),
-      parts: z.array(part).min(1), matchingCopies: z.array(z.array(part)).optional(),
-    })),
-  }),
+export const bookCandidate = z.object({
+  manifestation:z.object({label:z.string().nullable(),editionNote:z.string().nullable(),language:z.string().nullable()}),
+  parts:z.array(part).min(1), matchingCopies:z.array(z.array(part)).optional(),
 });
-
-const decision = reviewedBooks.shape.decision;
+const review = z.object({
+  mode:z.enum(["deterministic","agent"]), trigger:z.enum(["none","forced","prior_failure","low_confidence"]),
+  confidence:z.number(), reason:z.string(), error:z.string().nullable(),
+});
 const entry = z.strictObject({
-  selection:decision.shape.selections.element, ids:z.number().int().positive().array().nullable(),
+  selection:bookCandidate, ids:z.number().int().positive().array().nullable(),
 });
 // A rejected edition is not a veto of a part shared with a different edition.
 export function editionIdentity(parts: TorznabResult[]) {
@@ -35,17 +30,14 @@ export function editionIdentity(parts: TorznabResult[]) {
 }
 
 export const bookRankings = rankings(entry,z.strictObject({
-  review:decision.omit({selections:true}), backup:z.boolean(),
+  review, backup:z.boolean(),
 }),({selection,ids}) => {
   if (ids && ids.length !== selection.parts.length) throw new Error("Mismatched book ranking");
   return [editionIdentity(selection.parts)];
 });
 
-export const offer = reviewedBooks.extend({
-  ranking: z.strictObject({
-    rules: z.string().length(64), backup: z.boolean(),
-    first:z.number().int().nonnegative().optional(),
-  }),
+export const pinned = z.strictObject({
+  rankingId,
   adding: z.strictObject({
     part:z.number().int().nonnegative(), key:z.string().min(1), cache:registrationCacheRef,
     clientId:z.string().min(1), rootToken:z.string().min(1), rootPath:z.string().min(1),
@@ -61,7 +53,6 @@ export const offer = reviewedBooks.extend({
     })).optional(),
   }).optional(),
 });
-export const pinned = offer.omit({ranking:true,decision:true,partIds:true}).extend({rankingId}).strict();
 const inspectionBinding = z.strictObject({
   clientId: z.string(), rootId: z.string(), rootPath: z.string(), rootToken: z.string(), relativePath: z.string(),
 }).nullable();

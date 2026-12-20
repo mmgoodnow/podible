@@ -210,74 +210,127 @@ export type Approval =
 // An ordered ranking uses absolute positions in history and local offsets in
 // the saved page. A probe never changes the selected member.
 type Probe<T,I> = Parameters<typeof replacementAvailable<T,I>>[0];
-type Review<T> = { current:T; remaining:readonly T[]; reviewSaved?:Probe<T,never>["reviewSaved"]; retain?(choices:T[]):Choice|void };
 type Checkpoint = Extract<Approval,{pin:unknown}>["checkpoint"] & {history:CandidateHistory;cursor():RankingCursor};
-type Reservation = {existing?:string; transferId?:string; groupKey?:string; assessment?:unknown; pin():string};
-type Selected = Extract<ReturnType<CandidateHistory["cursor"]>,{kind:"resume"}>["choice"];
+type Reviewed<T> = {
+  first:number; position:number; attempts:T[]; rankingId?:string;
+  reviewSaved?:Probe<T,never>["reviewSaved"];
+  retain?(choices:T[]):Choice|void;
+};
+export type ReviewOrigin = "approved"|"saved"|"fresh";
+type Candidate<R> = Omit<Proposal<R>,"approval"> & {
+  groupKey?:string;transferId?:string;assessment?:unknown;pin():string;
+};
 
-export function reviewedChoices<T,I=never>(choices:readonly T[] | ((selected:Selected)=>Review<T>), policy:{
+// The cursor is absolute. A persisted page can start after an earlier
+// rejection; a retained local source never occupies a provider position.
+export function reviewedPage<T,A,R,I=never>(policy:{
+  checkpoint:Checkpoint; fixed:boolean;
+  initial?:Reviewed<T>; refill?:{backup?:boolean;attached:boolean;rulesMatch:boolean;locked:boolean};
+  discovery:Discovery<A>; position(attempt:A):number;
+  local?(attempt:A):Proposal<R>|RejectedRelease|NoMatch|"retry"|undefined;
+  restore?():Reviewed<T>;
+  accept?(choice:T):boolean;
+  assess(row:T,attempt:A,origin:ReviewOrigin,remaining:readonly T[]):Selection<Candidate<R>|RejectedRelease|NoMatch>;
+  search(first:number,distinct?:(member:Member)=>boolean):Promise<Awaited<ReturnType<NonNullable<Probe<T,I>["search"]>>> & {miss?:NoMatch}>;
   probe(input:Probe<T,I>):ReturnType<typeof replacementAvailable<T,I>>;
-  resume?:Checkpoint["cursor"];
-  first?:number; offset:number; end?():number|undefined;
-  fixed:boolean; checkpoint:Checkpoint;
   coverage?(position:number):Probe<T,I>["coverage"];
-} & Pick<Probe<T,I>,"members"|"eligible"|"search"|"retain">) {
-  const {first=0,offset,resume=policy.checkpoint.cursor,members,eligible,search,retain} = policy;
+} & Required<Pick<Probe<T,I>,"members"|"eligible">>) {
+  const {discovery,search,members,eligible,fixed,refill} = policy;
   const {history} = policy.checkpoint;
-  let rows = typeof choices === "function" ? [] : choices;
-  let start = first;
+  // New rules may invalidate an untouched ranking, never an unresolved add.
+  const invalid = policy.initial && refill && !refill.locked && !refill.rulesMatch;
+  if (invalid && refill.attached) throw Error("Mismatched acquisition attachment");
+  const initial = invalid ? undefined : policy.initial;
+  const first = initial?.position ?? (refill && history.recovering ? history.checkpoint?.position : discovery.first);
+  const locked = refill?.locked && initial?.position;
+  if (initial && initial.attempts.length > remainingPositions(initial.first)) throw Error("Invalid reviewed ranking length");
+  const widen = refill && (refill.backup || (!initial?.first && (refill.attached || history.recovering)));
+  let end = invalid && fixed ? 0 : initial?.attempts.length && !widen ? initial.first+initial.attempts.length : discovery.end;
+  let page = initial;
+  const resume = ():RankingCursor => invalid && !page ? {kind:"fresh"} : policy.checkpoint.cursor();
   let restored = false;
-  function window(position:number):Review<T> {
-    const index = position-start, current = rows[index];
+  let local:ReturnType<NonNullable<typeof policy.local>>;
+  function window(position:number, saved = page) {
+    if (!saved) throw Error("Missing reviewed page");
+    const index = position - saved.first;
+    const current = saved.attempts[index];
     if (current === undefined) throw Error("Mismatched selection checkpoint");
-    return {current,remaining:rows.slice(index+1),retain};
-  }
-  function select(index:number,cursor:Cursor) {
-    const position = first+index, loaded = restored;
-    if (cursor.kind === "resume" && cursor.position !== position) throw Error("Mismatched selection checkpoint");
-    const {current:choice,remaining} = window(position);
-    return {choice,restored:loaded,remaining,approve({existing,groupKey,...reservation}:Reservation):Approval {
-      if (cursor.kind === "resume") {
-        const selected = cursor.choice;
-        if (loaded) existing ??= selected.rankingId;
-        if (selected.rankingId !== existing || selected.key !== (groupKey ?? members(choice)[0]?.key) ||
-            selected.transferId !== reservation.transferId || history.find(selected.key))
-          throw Error("Mismatched selection checkpoint");
-      }
-      if (existing) return {existing,groupKey};
-      return {checkpoint:policy.checkpoint,position,groupKey,...reservation};
-    }};
+    return {current,remaining:saved.attempts.slice(index+1)};
   }
   return {
-    select,
-    discovery:{first:first+offset,resume,attempt:(position:number)=>position-first,
-      get end() {return policy.end?.() ?? (typeof choices === "function" ? undefined : first+rows.length);}},
-    async prepare(position:number,cursor:Cursor,accept:(row:T)=>boolean,search:()=>Promise<T[]>) {
-      if (typeof choices !== "function") return;
-      start = position;
-      const page = cursor.kind !== "fresh" && cursor.position === position && choices(cursor.choice);
-      rows = !page ? [] : cursor.kind === "resume" ? [page.current] : policy.fixed ? [] : page.remaining.filter(accept);
-      restored = !!rows.length;
-      if (!restored) rows = await search();
+    discovery:{...discovery,first,resume,get end(){return end;},
+      async prepare(attempt:A,cursor:Cursor) {
+        local = policy.local?.(attempt);
+        if (local) return;
+        const position = policy.position(attempt);
+        if (policy.restore) {
+          page = undefined;
+          if (cursor.kind !== "fresh" && cursor.position === position) {
+            const saved = policy.restore();
+            const {current,remaining} = window(cursor.choice.position,saved);
+            const attempts = cursor.kind === "resume" ? [current] : fixed ? [] : remaining.filter(policy.accept ?? eligible);
+            page = {first:position,position,attempts,rankingId:saved.rankingId};
+          }
+        }
+        restored = page?.attempts[position-page.first] !== undefined;
+        if (!restored) {
+          if (cursor.kind === "resume") throw Error("Mismatched selection checkpoint");
+          const {choices,miss,retain} = await search(position);
+          if (choices.length) retain?.(choices);
+          local = miss;
+          page = Object.assign(initial ?? {},{position,first:position,attempts:choices,rankingId:undefined});
+          if (!policy.restore) end = position+choices.length;
+        }
+        page!.position = position;
+      },
+    },
+    async select(attempt:A,cursor:Cursor):Selection<Proposal<R>|RejectedRelease|NoMatch> {
+      if (local) return local;
+      const position = policy.position(attempt);
+      if (!page?.attempts.length) return new NoMatch("No eligible release");
+      if (cursor.kind === "resume" && (position !== cursor.position || cursor.choice.rankingId !== page.rankingId))
+        throw Error("Mismatched selection checkpoint");
+      const {current,remaining} = window(position);
+      const approved = cursor.kind === "resume" || locked === position;
+      if (approved && !page.rankingId) throw Error("Missing approved ranking");
+      const candidate = await policy.assess(current,attempt,approved ? "approved" : restored ? "saved" : "fresh",remaining);
+      if (typeof candidate === "string" || candidate instanceof RejectedRelease || candidate instanceof NoMatch) return candidate;
+      const {release,parts,groupKey,transferId,assessment,pin} = candidate;
+      const checkpoint = policy.checkpoint;
+      if (cursor.kind === "resume") {
+        const selected = cursor.choice;
+        if (selected.key !== (groupKey ?? parts[0]?.key) || selected.transferId !== transferId ||
+            checkpoint.history.find(selected.key)) throw Error("Mismatched selection checkpoint");
+      }
+      if (approved) return {release,parts,approval:{existing:page.rankingId!,groupKey}};
+      return {release,parts,approval:{checkpoint,position,groupKey,transferId,assessment,pin}};
     },
     async canReplace(position:number,observed:Member[] = []) {
-      if (policy.fixed || !remainingPositions(position+1)) return false;
+      if (fixed || !remainingPositions(position+1)) return false;
       const cursor = resume();
       if (cursor.kind !== "resume" || cursor.position !== position) return false;
       const {choice} = cursor;
-      const page = typeof choices === "function" ? choices(choice) : window(position);
+      const saved = policy.restore?.() ?? page;
+      const {current,remaining} = window(position,saved);
       let commit:(()=>Choice|void)|undefined;
-      const result = await policy.probe({position,allowed:true,members,eligible,search,reviewSaved:page.reviewSaved,
-        end:policy.end?.(),coverage:policy.coverage?.(position),
-        current:[...members(page.current),...observed],remaining:page.remaining,
+      const result = await policy.probe({position,allowed:true,members,eligible,search:(distinct,first)=>search(first,distinct),reviewSaved:saved?.reviewSaved,
+        end:discovery.end,coverage:policy.coverage?.(position),
+        current:[...members(current),...observed],remaining,
         stage(rows,write) {
-          if (rows.length === page.remaining.length && rows.every((row,i)=>row === page.remaining[i])) return;
-          commit = write ? () => { write(rows); } : () => page.retain?.(rows);
+          if (rows.length === remaining.length && rows.every((row,i)=>row === remaining[i])) return;
+          commit = () => {
+            if (saved?.retain) return saved.retain(rows);
+            if (write) {
+              write(rows);
+              page = {position:position+1,first:position+1,attempts:rows};
+            } else if (page) page.attempts = [...page.attempts.slice(0,position+1-page.first),...rows];
+            end = position+1+rows.length;
+          };
         },
       });
       const latest = resume();
       if (latest.kind !== "resume" || latest.choice.cursor !== choice.cursor) return false;
-      if (result === true && commit) history.prepareReplacement(choice,commit);
+      if (result === true && commit) policy.checkpoint.history.prepareReplacement(choice,commit);
       return result;
     },
   };
@@ -514,57 +567,21 @@ async function* publish<V,T>(ports:Publisher<V,T>, version:V): Program<T> {
 // The intermediate types are paired at construction. The dispatcher only
 // needs the terminal type; no plan can supply a generator or continuation.
 type Page = AcquisitionPage<unknown,unknown,unknown,unknown,unknown,unknown>;
-type Ranking = { page:Page; refill?(first:number):Promise<Page|null> };
 type Inspection = {intent:"inspect";source:unknown;ports:Scope & Import<unknown,unknown,unknown>};
 type Inventory = Publisher<unknown,"done"|undefined> & {
   checkpoints?:Page["checkpoints"];
   stagedVersion?():Promise<unknown>;
   reusableVersions?():Iterable<unknown>;
 };
-type Snapshot = {
-  ranking:{rules:string;first?:number;backup:boolean};
-  approved?:{submitted?:readonly unknown[]};
-  adding?:unknown;
-};
-
-// A submitted member pins the entire edition. Only an untouched page may
-// be invalidated by new preferences, and only a saved page can be widened.
-export async function snapshotRanking<T extends Snapshot>(input:{
-  saved?:T; rules:string; fixed:boolean; attached:boolean; history:CandidateHistory;
-  eligible():boolean;
-  load(first:number,saved:T|undefined,tail:{replacement?:T}):Promise<Page|null>;
-}):Promise<Ranking|null> {
-  let {saved} = input;
-  const {fixed,history,eligible,load} = input;
-  if (!saved?.adding && !eligible()) return null;
-  if (saved && saved.ranking.rules !== input.rules && !saved.approved?.submitted?.length && !saved.adding) {
-    if (fixed) return null;
-    saved = undefined;
-  }
-  const first = saved ? saved.ranking.first ?? 0 : history.recovering ? history.checkpoint?.position ?? 0 : 0;
-  if (!saved?.adding && !remainingPositions(first)) return null;
-  const widen = saved && (saved.ranking.backup || (!first && (input.attached || history.recovering)));
-  const tail:{replacement?:T} = {};
-  const page = await load(first,saved,tail);
-  if (!page) return null;
-  return {page,refill:fixed ? undefined : async position => {
-    if ((!tail.replacement && !widen) || !eligible()) return null;
-    const next = tail.replacement;
-    delete tail.replacement;
-    return load(position,next,tail);
-  }};
-}
-
 export type AcquisitionPlan = Inspection |
-  {intent:"offers"; inventory?:Inventory; terminal?:Terminal; ranking?():Promise<Ranking|null>};
+  {intent:"offers"; inventory?:Inventory; terminal?:Terminal; ranking?():Promise<Page|null>};
 
 export function resume<S,I,V>(source:S,ports:Scope & Import<S,I,V>,terminal?:Terminal):Inspection {
   return {intent:"inspect",source,ports:{...ports,delegated:!!terminal,settle:settlement(terminal)}};
 }
 
-export function prepared<A,R,D,S,I,V>(page:AcquisitionPage<A,R,D,S,I,V>,
-  refill?:(first:number)=>Promise<AcquisitionPage<A,R,D,S,I,V>|null>) {
-  return {intent:"offers" as const,inventory:page,terminal:page.terminal,ranking:async () => ({page,refill})};
+export function prepared<A,R,D,S,I,V>(page:AcquisitionPage<A,R,D,S,I,V>) {
+  return {intent:"offers" as const,inventory:page,terminal:page.terminal,ranking:async () => page};
 }
 
 function checkpoint(receipts?:Page["checkpoints"]) {
@@ -596,33 +613,20 @@ export async function* fulfill(plan:AcquisitionPlan):Program {
     }
     inventory.assertActive();
   }
-  const ranking = await plan.ranking?.();
-  if (!ranking) return settle("exhausted");
-  let {page,refill} = ranking;
-  for (;;) {
-    let outcome;
-    try {
-      const receipts = page.checkpoints === inventory?.checkpoints ? prior : checkpoint(page.checkpoints);
-      outcome = yield* candidates({...page,settle},receipts);
-    } catch (error) {
-      if (error instanceof AcquisitionSuspended || !page.failed) throw error;
-      await page.failed(error);
-      return settle("exhausted");
-    }
-    if (outcome === "done") return settle("fulfilled");
-    page.assertActive();
-    if (outcome instanceof NoMatch) return settle("exhausted",outcome.reason);
-    // A fresh search, fixed choice or interrupted turn cannot recurse.
-    if (!refill || page.recovery?.substitution !== "allowed") return settle("exhausted");
-    const {first = 0,end} = page.discovery;
-    if (end === undefined || end <= first || end-first > remainingPositions(first))
-      throw Error("Invalid reviewed ranking length");
-    const next = remainingPositions(end) ? await refill(end) : null;
-    if (!next) return settle("exhausted");
-    if (next.discovery.first !== end) throw Error("Replacement ranking changed search position");
-    page = next;
-    refill = undefined;
+  const page = await plan.ranking?.();
+  if (!page) return settle("exhausted");
+  let outcome;
+  try {
+    const receipts = page.checkpoints === inventory?.checkpoints ? prior : checkpoint(page.checkpoints);
+    outcome = yield* candidates({...page,settle},receipts);
+  } catch (error) {
+    if (error instanceof AcquisitionSuspended || !page.failed) throw error;
+    await page.failed(error);
+    return settle("exhausted");
   }
+  if (outcome === "done") return settle("fulfilled");
+  page.assertActive();
+  return settle("exhausted",outcome instanceof NoMatch ? outcome.reason : undefined);
 }
 
 async function* candidates(adapter:Page,receipts:ReturnType<typeof checkpoint>): Program<"done"|"exhausted"|NoMatch> {

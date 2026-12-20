@@ -305,10 +305,63 @@ to 56 and reopened. Counts matched the `ba7143ab` rehearsal above. Selected
 choices, alternatives and coverage matched the source. Rollback restored
 a byte-identical revision 38 database.
 
-CI still needs a fix for the separate historical crash fixture at Plex.
+At this checkpoint CI still needed a fix for the historical Plex crash fixture.
 `e7c2616b` fixed the Tailscale join in ordinary CD preflight. Neither the
 preflight fix nor the isolated rehearsal proves deployment. Live Cyprus
 remained at `f005bc1c`, with 0/12 production journeys verified.
+
+## Verified checkpoint: `618077a0` (tree `875e0f144fea`)
+
+One shared durable seed job per offer replaced the selected-only receipt,
+acquisition reservation and continuation. Families supply explicit evidence.
+Mandatory publication intents and shared restart handling replaced separate
+movie and TV recovery selection and promotion during review.
+
+Local passes: 3,418 tests, typecheck, DB types, runtime scripts, 214 checks
+covering all 51 requirements, 49 common journeys, 30 architecture gates,
+18 History tests and 8 boundary/writer regression tests. The corrected
+SIGKILL worker upgrade gate covered rollback at both daemon acceptance
+and Plex verification.
+
+Compared with `f005bc1c`, runtime links rose from 1,047 to 1,072; links into
+the worker fell from 67 to 22. Neither graph had cycles. Tests reached
+91,252 lines. Application code grew to 85,380 lines (+1,959: 19,451 added,
+17,492 removed). **This is not a material reduction.**
+
+| Application path | Net lines |
+| --- | ---: |
+| `src/movies` | -915 |
+| `src/tv` | -1,776 |
+| `src/library` | -1,805 |
+| `packages/lifecycle` | +2,015 |
+| `packages/engine` | +1,637 |
+| Other paths, including policy, host and bridge code | +2,803 |
+
+Moving the rTorrent test lab would only reclassify code. The unrelated
+chapter algorithms appear unused, but deleting them would be cleanup,
+not lifecycle consolidation.
+
+The isolated Cyprus rehearsal passed for `618077a0`. The snapshot upgraded
+from revision 38 to 56, and the dispatcher reopened it. All counts matched
+the `ba7143ab` rehearsal above. Rollback restored a byte-identical copy of
+the pristine database, which the old binary reopened at revision 38.
+
+Live deployment of `618077a0` remains unverified. The last confirmed live
+Cyprus revision was `f005bc1c`.
+
+## Current candidate: independent source review
+
+This candidate retires the separate `reviewedChoices`, `snapshotRanking`
+and `worker/book-selection` paths. An independent source-only review traced
+shared admission, reviewed pages, recovery, multipart handling, activation,
+seeding, retirement and durable retries. It found no material competing
+writer or surviving controller.
+
+The sole blocker was that album tests supplied ranking and coverage.
+The private album package now owns ordering, completeness and coverage.
+The reviewer rechecked reversed disc inputs and the fallback-first
+integration case and withdrew the blocker. This review establishes neither
+production journey results nor a material reduction in application lines.
 
 ## Production evidence required after rollout
 

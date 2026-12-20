@@ -8,7 +8,7 @@ import { assertDownloadObservation, DOWNLOAD_STALL_MS } from "../media/download-
 import { TorrentNotFoundError, type TorrentSnapshot } from "../media/torrent-client";
 import { capacityStop } from "../media/download-capacity";
 import { isExecutionInterruption } from "../runtime/execution-control";
-import { NoMatch, reviewedChoices, RejectedRelease, type Cursor, type Terminal } from "@podible/engine/acquisition";
+import { NoMatch, reviewedPage, RejectedRelease, type Terminal } from "@podible/engine/acquisition";
 import { z } from "zod";
 import { refreshFeedOffer, refreshFeedOffers } from "../media/feed-offers";
 import { releaseOfferSchema, type ReleaseOffer } from "../media/release-offer";
@@ -108,23 +108,70 @@ function videoEvidence<P,T extends {reason:string},R,Local=never>(run: MovieRun 
     return searchRanked(ctx,{sources:plan, probe:!!distinct, ...query, review:reviewBatch(query,position,distinct)});
   }
 
-  const ranked = reviewedChoices<Alternative<T>,Episode>(({position}) => {
-    const {current,remaining,context:saved} = plans.restore(repo.rankings,owner,history,()=>checkpoint.cursor());
-    const reviewSaved = saved?.length ? async (distinct:(member:Member)=>boolean) => {
-      const review = reviewBatch(spec.query(position,true),position,distinct);
-      const result = await review(saved,false,true);
-      return {choices:result.selections,retryInMs:nextProviderDelay(result.deferred ?? []) ?? undefined};
-    } : undefined;
-    return {current,remaining,reviewSaved,retain(backups) {
-      active();
-      return reserve(position,plans.rank([current,...backups],position),null);
-    }};
-  },{
-    probe:probeReplacement,checkpoint,offset:0,fixed:fixed || input.kind === "feed-only",end:() => discovery.end,members:plans.members,
-    eligible:row => eligible(row.offer) && !spec.reject?.(row.review),
-    async search(distinct,first) {
-      const {selections:choices,retryInMs} = await search(spec.query(first-1,true),first-1,distinct);
-      return {choices,retryInMs};
+  const includes = (source:ReturnType<typeof sources>[number],offer:ReleaseOffer) =>
+    source.kind === "search" || source.offers.some(row => row.key === offer.key);
+  type Row = Alternative<T> & {pick?:Picked<T> & {unreviewed:ReleaseOffer[]}};
+  const ranked = reviewedPage<Row,P,R|Local,Episode>({
+    discovery,position:spec.position,checkpoint,probe:probeReplacement,fixed:fixed || input.kind === "feed-only",
+    members:plans.members,eligible:row => eligible(row.offer) && !spec.reject?.(row.review),
+    accept:({offer}) => eligible(offer) && includes(sources()[0]!,offer),
+    restore() {
+      const page = plans.restore(repo.rankings,owner,history,()=>checkpoint.cursor());
+      const {current,position,context:saved} = page;
+      const reviewSaved = saved?.length ? async (distinct:(member:Member)=>boolean) => {
+        const review = reviewBatch(spec.query(position,true),position,distinct);
+        const result = await review(saved,false,true);
+        return {choices:result.selections,retryInMs:nextProviderDelay(result.deferred ?? []) ?? undefined};
+      } : undefined;
+      return {...page,rankingId:page.cursor.choice.rankingId,reviewSaved,retain(backups) {
+        active();
+        return reserve(position,plans.rank([current,...backups],position),null);
+      }};
+    },
+    local(plan) {
+      if (promotion && !promotion.valid()) return new NoMatch(promotion.stale);
+      const source = packs?.source(plan);
+      if (packs && source) return history.excludes(source.offerKey,source.ref.nativeId) ? "retry" :
+        {release:packs.retained(plan,source),approval:{retained:true},parts:[{key:source.offerKey,infoHash:source.ref.nativeId}]};
+    },
+    async search(first,distinct) {
+      const position = distinct ? first-1 : first;
+      const query = spec.query(position,!!distinct);
+      const {pick,selections:choices,retryInMs} = await search(query,position,distinct,distinct ? undefined : sources());
+      if (distinct) return {choices,retryInMs};
+      if (!pick) throw Error("Missing source review");
+      if (!pick.offer) {
+        if (!packs) repo.transaction(() => run.repo.decision(acquisitionId,{...spec.decision(pick),attempt:position}));
+        return {choices,miss:new NoMatch(pick.review.reason)};
+      }
+      const unreviewed = query.titleWide && input.kind === "search" ? pick.unreviewed : [];
+      return {choices:[{...choices[0]!,pick:{...pick,unreviewed}},...choices.slice(1)]};
+    },
+    async assess(choice,plan,origin,remaining) {
+      const restored = origin !== "fresh";
+      if (promotion && !promotion.valid()) return new NoMatch(promotion.stale);
+      const position = spec.position(plan), pick = choice.pick;
+      const {review} = choice;
+      const offer = restored ? refreshFeedOffer(repo,scope.media,choice.offer) : choice.offer;
+      const failure = restored && (reason(offer) ?? (!sources().some(s=>includes(s,offer)) ? "coverage" : undefined));
+      if (failure === "excluded") return "retry" as const;
+      if (failure === "blocked" && spec.repair)
+        emit(position+":nuked-selection","replacing","Confirmed defective release excluded; looking for another source");
+      if (failure) return new RejectedRelease(failure,offer.key,offer.infoHash ?? undefined);
+      const rejection = spec.reject?.(review);
+      if (rejection) {
+        emit(position+":reject","retained",rejection);
+        return new RejectedRelease("not-improved",offer.key,offer.infoHash ?? undefined);
+      }
+      return {release:spec.release(plan,offer,review,restored),parts:[offer],pin() {
+        active();
+        const copies = pick?.matchingOffers ?? [];
+        if (!promotion) rememberSelectedCopies(repo,scope,acquisitionId,offer,copies);
+        const attempts = promotion ? [{offer,review:promotion.defer(review,copies)}] : [{offer,review},...remaining];
+        const {rankingId:id} = reserve(position,plans.rank(attempts,position),pick?.unreviewed.length ? pick.unreviewed : null);
+        if (pick) run.repo.decision(acquisitionId,{...spec.decision(pick,id),attempt:position});
+        return id;
+      }};
     },
     coverage:position => packs && packs.count > 1 ? {
       missing:packs.missing(),
@@ -159,59 +206,6 @@ function videoEvidence<P,T extends {reason:string},R,Local=never>(run: MovieRun 
     close(result) { if (result !== "fulfilled") run.repo.finishAcquisition(acquisitionId); },
   };
 
-  let fresh:Picked<T> & {position:number;matchingOffers:ReleaseOffer[];unreviewed:ReleaseOffer[]}|undefined;
-  async function prepare(plan:P,cursor:Cursor) {
-    if (packs?.source(plan) || (promotion && !promotion.valid())) return;
-    const position = spec.position(plan), batch = sources();
-    fresh = undefined;
-    await ranked.prepare(position,cursor,({offer}) => eligible(offer) && includes(batch[0]!,offer),async () => {
-      const query = spec.query(position,false);
-      const {pick,selections} = await search(query,position,undefined,batch);
-      if (!pick) throw Error("Missing source review");
-      fresh = {...pick,position,unreviewed:query.titleWide && input.kind === "search" ? pick.unreviewed : []};
-      return selections;
-    });
-  }
-  const includes = (source:ReturnType<typeof sources>[number],offer:ReleaseOffer) =>
-    source.kind === "search" || source.offers.some(row => row.key === offer.key);
-
-  async function select(plan:P, cursor:Cursor) {
-    if (promotion && !promotion.valid()) return new NoMatch(promotion.stale);
-    const source = packs?.source(plan);
-    if (packs && source) return history.excludes(source.offerKey,source.ref.nativeId) ? "retry" as const :
-      {release:packs.retained(plan,source),approval:{retained:true} as const,parts:[{key:source.offerKey,infoHash:source.ref.nativeId}]};
-    const position = spec.position(plan);
-    const pick = fresh;
-    if (!pick || pick.offer) {
-      const {choice,remaining,restored,approve} = ranked.select(position,cursor);
-      const {review} = choice;
-      const offer = restored ? refreshFeedOffer(repo,scope.media,choice.offer) : choice.offer;
-      const failure = restored && (reason(offer) ?? (!sources().some(s=>includes(s,offer)) ? "coverage" : undefined));
-      if (failure === "excluded") return "retry" as const;
-      if (failure === "blocked" && spec.repair)
-        emit(position+":nuked-selection","replacing","Confirmed defective release excluded; looking for another source");
-      if (failure) return new RejectedRelease(failure,offer.key,offer.infoHash ?? undefined);
-      const rejection = spec.reject?.(review);
-      if (rejection) {
-        emit(position+":reject","retained",rejection);
-        return new RejectedRelease("not-improved",offer.key,offer.infoHash ?? undefined);
-      }
-      const approval = approve({pin() {
-        active();
-        const copies = pick?.matchingOffers ?? [];
-        if (!promotion) rememberSelectedCopies(repo,scope,acquisitionId,offer,copies);
-        const attempts = promotion ? [{offer,review:promotion.defer(review,copies)}] : [choice,...remaining];
-        const {rankingId:id} = reserve(position,plans.rank(attempts,position),pick?.unreviewed.length ? pick.unreviewed : null);
-        if (pick) run.repo.decision(acquisitionId,{...spec.decision(pick,id),attempt:position});
-        return id;
-      }});
-      return {release:spec.release(plan,offer,review,restored),parts:[offer],approval};
-    }
-    // A standalone negative review is durable selection evidence, not a
-    // writer close. A grouped search can still satisfy the miss locally.
-    if (!packs) repo.transaction(() => run.repo.decision(acquisitionId,{...spec.decision(pick),attempt:position}));
-    return new NoMatch(pick.review.reason);
-  }
   const fallback = packs && !promotion ? {
     scoped:packs.scopedRetry,
     retained:async () => (await packs.available()).map(row => packs.reuse(row.source,row.skipFileIndexes)),
@@ -226,8 +220,7 @@ function videoEvidence<P,T extends {reason:string},R,Local=never>(run: MovieRun 
       }
     },
   } : undefined;
-  return {select,fallback,terminal,canReplace:(plan:P,hash:string) => ranked.canReplace(spec.position(plan),[{hash}]),
-    discovery:{...discovery,prepare,resume:ranked.discovery.resume},readRanking};
+  return {...ranked,fallback,terminal,canReplace:(plan:P,hash:string) => ranked.canReplace(spec.position(plan),[{hash}]),readRanking};
 }
 
 const movieReview = z.object({facts:videoFactsSchema,reason:z.string()});

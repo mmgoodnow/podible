@@ -3,8 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { MediaType, ReleaseRow } from "../app-types";
 import { bookInputs } from "./acquire";
-import { restoreBookRanking, saveBookRanking } from "./book-selection";
-import { offer, pinned, attached, selection } from "../media/book-ranking";
+import { bookRankings, pinned, attached, selection } from "../media/book-ranking";
 import { requestedForJob } from "./book-demand";
 import type { Scope } from "./acquisition-operation";
 import { acquisitionSubject, resume, RejectedRelease, type OutcomeKind } from "@podible/engine/acquisition";
@@ -28,16 +27,18 @@ function checkpoint(job:JobRow, raw:string|null) {
   return state;
 }
 
-function checked(media:MediaType, value:unknown) {
-  const selected = offer.parse(value);
-  if (selected.decision.selections.some(group =>
-    group.parts.some(p => p.mediaType !== media))) throw new Error("Wrong format selected");
-  return selected;
+type BookPage = Pick<ReturnType<typeof bookRankings.read>,"attempts"|"baseline"|"first"|"context">;
+type Pin = z.infer<typeof pinned>;
+
+function validate(media:MediaType,page:BookPage) {
+  if (page.attempts.some(({selection})=>selection.parts.some(p=>p.mediaType !== media)))
+    throw Error("Wrong format selected");
 }
 
-function restore(repo:WorkerContext["repo"], job:JobRow, media:MediaType, saved:z.infer<typeof pinned>) {
-  const review = restoreBookRanking(repo,job.id,saved.rankingId,saved.approved?.position ?? 0);
-  return {...checked(media,{...saved,...review}),rankingId:saved.rankingId};
+function restore(repo:WorkerContext["repo"], job:JobRow, media:MediaType, saved:Pin) {
+  const page = bookRankings.read(repo.rankings,saved.rankingId,"discovery:"+job.id,{offset:saved.approved?.position ?? 0});
+  validate(media,page);
+  return {...page,...saved};
 }
 
 export function bookSettlement({ctx,claim,job}:Scope) {
@@ -113,15 +114,16 @@ function readProgress({ctx,journal,job,active,waits:waitsFor}:Scope) {
       const saved = state.selection;
       return saved ? restore(repo,job,media,saved) : undefined;
     },
-    save(value:unknown, settled?:z.infer<typeof offer>["adding"]) {
+    save(value:BookPage & Partial<Pin>, settled?:Pin["adding"]) {
       active();
       const prior = state.selection;
       if (!isDeepStrictEqual(prior?.adding,settled))
         throw new Error("Unsettled book registration");
       return repo.transaction(() => {
-        const selected = checked(media,value);
-        const {approved, adding} = selected;
-        const id = saveBookRanking(repo,job.id,selected,prior?.rankingId);
+        validate(media,value);
+        const {approved,adding,attempts,baseline,first,context} = value;
+        const id = bookRankings.save(repo.rankings,{acquisitionId:"discovery:"+job.id,attempts,baseline,
+          first,position:first+(approved?.position ?? 0),context},prior?.rankingId);
         const receipt = pinned.parse({rankingId:id,...(approved && {approved}),...(adding && {adding})});
         (adding ? journal.registration : journal.selection)({...state,selection:receipt});
         state.selection = receipt;

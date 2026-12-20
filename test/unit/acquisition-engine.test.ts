@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { CandidateHistory, discover } from "@podible/engine/choices";
-import { resume, drive, fulfill, prepared, ReconciledRejection, RejectedRelease, NoMatch } from "@podible/engine/acquisition";
+import { reviewedPage, resume, drive, fulfill, prepared, ReconciledRejection, RejectedRelease, NoMatch } from "@podible/engine/acquisition";
 import { acquisitionRoot, formatJobs, libraryFormats, managedRoots, type LibraryFormat } from "../../src/media/formats";
 import { isMachineJob } from "../../src/job-types";
 import { managedPaths } from "../../src/media/managed-storage";
@@ -186,20 +186,23 @@ async function exerciseRanking(media:LibraryFormat) {
   async function attempts(first:number,end:number,substitution:"fixed"|"allowed",continuation=true,interrupt=false) {
     const events:string[] = [];
     const adapter = example(media,events);
-    const page = (first:number,end:number) => ({
-      ...adapter,
-      recovery:{...adapter.recovery,substitution},
-      discovery:{...adapter.discovery,first,end},
-      async select(id:number) {
+    const history = new CandidateHistory([]);
+    const page = reviewedPage<number,number,never>({
+      initial:{first,position:first,attempts:Array.from({length:end-first},(_,i)=>i+first+1)},
+      discovery:{attempt:n=>n},position:n=>n,refill:{backup:continuation,attached:false,rulesMatch:true,locked:false},fixed:substitution==="fixed",
+      checkpoint:{history,cursor:()=>({kind:"fresh"}),save() { throw Error("Unexpected approval"); }},
+      probe:async()=>false,members:id=>[{key:String(id)}],eligible:()=>true,
+      async search(position) {
+        events.push("search"+position);
+        return {choices:[position+1]};
+      },
+      async assess(id) {
         if (interrupt) throw Error("Provider offline");
         events.push("select"+id);
         return new RejectedRelease("blocked",String(id));
       },
     });
-    await drive(fulfill(prepared(page(first,end),continuation ? async position => {
-      events.push("search"+position);
-      return page(position,position+1);
-    } : undefined)));
+    await drive(fulfill(prepared({...adapter,...page,recovery:{...adapter.recovery,substitution}})));
     return events;
   }
   expect(await attempts(1,2,"allowed")).toEqual(["select2","search2","select3","exhausted"]);

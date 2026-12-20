@@ -963,14 +963,10 @@ function blockRelease(repo: BooksRepo, name = "original") {
 const parts = ["part-1", "part-2"];
 
 async function startMultipart(f: ReturnType<typeof fixture>, second: "lost" | "waiting" | "confirmed") {
-  const family = f.services.families[0]!;
-  f.services.discover = async () => [...parts, "replacement"].map(offer);
-  family.rank = () => [[0,1],[2]];
-  const single = family.coverage;
-  family.coverage = (scope, files, facts) => {
-    if (files[0]?.id === f.disc("replacement").id) return single(scope, files, facts);
+  f.services.discover = async () => ["replacement", ...[...parts].reverse()].map(offer);
+  f.probes.inventory = files => {
+    if (files[0]?.id === f.disc("replacement").id) return;
     expect(files.map(file => file.id).sort()).toEqual(parts.map(name => f.disc(name).id).sort());
-    return tracks.map((track, i) => ({ itemId: track.id, fileIds: [f.disc(parts[i]!).id] }));
   };
   const { ensureAdded } = f.services.client;
   const keys = new Set<string>();
@@ -1424,9 +1420,7 @@ test.each(["intact", "member", "choice", "stop"] as const)("multipart rejection 
   using f = fixture();
   const { job } = await startMultipart(f, "waiting");
   expect(f.records.delete("transfer:part-2")).toBe(true);
-  const family = f.services.families[0]!;
-  const assess = family.assess;
-  family.assess = (_, choice) => {
+  f.probes.recording = choice => {
     expect(choice[0]!.id).toBe("release:replacement");
     throw new Error("Interrupted before replacement");
   };
@@ -1442,7 +1436,7 @@ test.each(["intact", "member", "choice", "stop"] as const)("multipart rejection 
     reason:"missing-transfer", action:"next", releaseId:"release:part-2", transferId:"transfer:part-2",
     position:0, choiceId:"choice:"+job+":0", part:1, rankingId,
   });
-  family.assess = assess;
+  delete f.probes.recording;
   f.observations.length = 0;
   if (scenario !== "intact") {
     const change = scenario === "stop" ? { action:"stop" } : scenario === "choice" ? { choiceId:"choice:"+job+":1" } :
@@ -2556,9 +2550,7 @@ test("restart halfway through upgrade assessment keeps both tracks live and reus
 
 test("partial disc coverage is rejected before staging or publication and can be retried", async () => {
   using f = fixture();
-  const family = f.services.families[0]!;
-  const complete = family.coverage;
-  family.coverage = (scope, files, facts) => complete(scope, files, facts).slice(0, 1);
+  f.state.cues = 1;
   const { jobId } = await f.app.command("first");
   await expect(f.app.run(jobId!)).rejects.toThrow("Incomplete or ambiguous item coverage");
   f.app.expectTracks(1, null);
@@ -2566,7 +2558,7 @@ test("partial disc coverage is rejected before staging or publication and can be
   expect(f.app.db.query("SELECT id FROM lifecycle_files").all()).toEqual([]);
   expect(f.published.size).toBe(0);
 
-  family.coverage = complete;
+  f.state.cues = tracks.length;
   await f.app.run(jobId!);
   expect(f.registrations).toEqual(["original"]);
   expect(f.published.size).toBe(1);

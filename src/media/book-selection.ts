@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
-import { reviewedBooks } from "./book-ranking";
+import { bookCandidate } from "./book-ranking";
 import { fingerprint } from "./ranking";
 import { bookFormats } from "./formats";
 
@@ -11,7 +11,7 @@ const selected = z.strictObject({
   bookId:z.int().positive(), mediaType:z.enum(bookFormats),
   manifestationId:z.int().positive().nullish(), sequenceInManifestation:z.int().nonnegative().nullish(),
   selectionNote:z.string().optional(),
-  selection:reviewedBooks.shape.decision.shape.selections.element,
+  selection:bookCandidate,
 });
 
 export function queueBookSelection(repo: BooksRepo, input: {

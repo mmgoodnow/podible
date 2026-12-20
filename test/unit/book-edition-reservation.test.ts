@@ -1,10 +1,9 @@
 import { expect, test } from "bun:test";
-import { selection } from "../../src/media/book-ranking";
+import { bookRankings, selection } from "../../src/media/book-ranking";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { releaseOfferFromResult } from "../../src/media/release-offer";
 import { reservedAddId } from "../../src/media/torrent-use";
 import type { BooksRepo } from "../../src/repo";
-import { restoreBookRanking } from "../../src/worker/book-selection";
 import { dispatchUntil, prepareUpgrade } from "../architecture/upgrade";
 import { journeyClient } from "../fixtures/journeys";
 import { fixture } from "../fixtures/pressure";
@@ -19,8 +18,8 @@ function reservedSelection(repo: BooksRepo, jobId: number, clientId: string, inf
   const state = selection.parse(JSON.parse(run.state_json!));
   expect(state.book).toBe(job.book_id!);
   const { approved, adding, rankingId } = state.selection!;
-  const ranking = restoreBookRanking(repo, jobId, rankingId, approved!.position);
-  const { parts } = ranking.decision.selections[approved!.position]!;
+  const ranking = bookRankings.read(repo.rankings,rankingId,"discovery:"+jobId,{offset:approved!.position});
+  const {parts} = ranking.current.selection;
   expect(parts).toHaveLength(1);
   const part = parts[0]!;
   expect(part).toMatchObject({mediaType:"ebook",infoHash});

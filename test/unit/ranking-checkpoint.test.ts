@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { RankingStore, rankingsSchema } from "@podible/lifecycle/rankings";
+import { bookRankings } from "../../src/media/book-ranking";
+import { migrateRankingStore, RankingStore, rankingsSchema } from "@podible/lifecycle/rankings";
 import { fingerprint, rankings } from "../../src/media/ranking";
 import { z } from "zod";
 
@@ -24,4 +25,27 @@ test("a ranking is committed with its decision and cannot resume another attempt
     expect(() => choices.read(store,id,"one",expected)).toThrow("Mismatched selection checkpoint");
   expect(() => choices.read(store,id,"two")).toThrow("different acquisition");
   expect(db.transaction(() => choices.save(store,{...plan,first:2,position:2}))).toThrow("Mismatched selection checkpoint");
+});
+
+test("revision 38 book rankings retain the approved member and digest through migration", () => {
+  using db = new Database(":memory:");
+  db.run(rankingsSchema);
+  db.run("CREATE TABLE app_state(key TEXT PRIMARY KEY,value_json TEXT)");
+  const part = {mediaType:"ebook" as const,title:"Atlas",provider:"fixture",url:"https://example.invalid/book",
+    guid:null,infoHash:"a".repeat(40),sizeBytes:null,seeders:null,leechers:null,raw:{}};
+  const plan = {v:1,acquisitionId:"discovery:7",baseline:"b".repeat(64),first:0,position:0,
+    attempts:[{ids:null,selection:{manifestation:{label:null,editionNote:null,language:null},parts:[part]}}],
+    context:{backup:false,review:{mode:"deterministic",trigger:"none",confidence:1,reason:"fixture",error:null}}};
+  const id = fingerprint(plan);
+  db.run("INSERT INTO app_state VALUES(?,?)",["acquisition:ranking:"+id,JSON.stringify(plan)]);
+  db.transaction(()=>migrateRankingStore(db))();
+  const store = new RankingStore(db);
+  const page = bookRankings.read(store,id,plan.acquisitionId,{offset:0});
+  expect(page.current.selection.parts).toEqual([part]);
+  const {acquisitionId,baseline,first,position,attempts,context} = page;
+  expect(db.transaction(()=>bookRankings.save(store,{acquisitionId,baseline,first,position,attempts,context},id))()).toBe(id);
+  expect(db.query("SELECT count(*) FROM lifecycle_rankings").values()).toEqual([[1]]);
+  db.run("UPDATE lifecycle_rankings SET plan_json=?",[JSON.stringify({...plan,baseline:"c".repeat(64)})]);
+  expect(()=>db.transaction(()=>bookRankings.save(store,{acquisitionId,baseline,first,position,attempts,context},id))())
+    .toThrow("Mismatched selection checkpoint");
 });

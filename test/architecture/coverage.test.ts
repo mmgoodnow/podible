@@ -256,12 +256,9 @@ function multipartBook(f:Host) {
 async function multipartAlbum(f:Host) {
   const disc = albumClients(f.root);
   const names = ["part-1","part-2"];
-  const family = disc.services.families[0]!;
-  disc.services.discover = async ()=>names.map(offer);
-  family.rank = ()=>[[0,1]];
-  family.coverage = (_,files)=>{
+  disc.services.discover = async ()=>[...names].reverse().map(offer);
+  disc.probes.inventory = files=>{
     expect(files.map(file=>file.id).sort()).toEqual(names.map(name=>disc.disc(name).id).sort());
-    return tracks.map((track,i)=>({itemId:track.id,fileIds:[disc.disc(names[i]!).id]}));
   };
   const services = {itemServices:disc.services};
   const {jobId} = await executeMethod(itemsRouter.routes.request,{...caller(f,f.user.id),...services},album);

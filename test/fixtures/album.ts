@@ -10,7 +10,8 @@ import { writeFileSync } from "node:fs";
 import { catalogDescriptor, type CatalogClients, type Coverage, type Selection } from "../../src/media/item-family";
 import { bindItemServices, itemStorage } from "../../src/runtime/family-host";
 import { linkFamilies } from "../../src/media/formats";
-import { album, albumPolicy, tracks, workId } from "./album-family";
+import type { FileRecord, Listing } from "@podible/engine/item";
+import { album, albumPolicy, tracks, workId, type Disc } from "./album-family";
 
 export { album, itemIds, tracks, workId } from "./album-family";
 export const day = 86_400;
@@ -36,6 +37,20 @@ function listing(name:string, source:string): Selection {
     release: { id: `release:${name}`, provider: "fixture", externalId: name },
     transfer: { id: `transfer:${name}`, clientId: "fixture", nativeId },
   };
+}
+
+// Catalog metadata and tagged recording payloads are independent of the
+// order in which the indexer lists releases or the client returns files.
+const recordings:Record<string,Disc> = {
+  "part-1":{workId,pressing:"concert",edition:"original",number:1,total:2},
+  "part-2":{workId,pressing:"concert",edition:"original",number:2,total:2},
+  replacement:{workId,pressing:"broadcast",edition:"original",number:1,total:1},
+};
+const discs = Object.entries(recordings).map(([name,tag])=>({releaseId:"release:"+name,...tag}));
+
+function readTag(file:FileRecord) {
+  const bytes = readFileSync(file.path);
+  return Object.entries(recordings).find(([name])=>bytes.equals(Buffer.alloc(4096,name)))?.[1];
 }
 
 export function albumClients(parent:string) {
@@ -135,18 +150,27 @@ export function albumIntegrations(parent:string,complete=()=>true, family=albumP
     if (data.equals(Buffer.alloc(4096,"original"))) return "original";
     return data.equals(Buffer.alloc(4096,"remaster")) ? state.remasterTag : null;
   };
+  const probes:{inventory?(files:readonly FileRecord[]):void; recording?(choice:readonly Listing[]):void} = {};
   const policy = catalogDescriptor(family,{
     async lookup(id) {
       if (id !== album.catalogId) throw Error("Unknown album");
       return {workId,items:tracks};
     },
     snapshot: ({workId,items}) => ({workId,items}),
-    listings: () => ({mirror:state.mirror}),
-    probe: (current,_parts,inspection) => ({
-      current:recording(current[0]?.path),
-      recording:inspection.phase==="imported" ? recording(inspection.files[0]?.path) : null,
-    }),
-    inventory: () => ({cues:complete() ? state.cues : 1}),
+    listings: () => ({mirror:state.mirror,discs}),
+    probe(current,parts,inspection) {
+      probes.recording?.(parts);
+      const file = inspection.phase === "imported" ? inspection.files[0] : undefined;
+      return {current:recording(current[0]?.path),recording:recording(file?.path),discs,tag:file && readTag(file)};
+    },
+    inventory(files) {
+      probes.inventory?.(files);
+      const tags = files.flatMap(file=>{
+        const tag = readTag(file);
+        return tag ? [{fileId:file.id,...tag}] : [];
+      });
+      return {cues:complete() ? state.cues : 1,tags};
+    },
     destination: () => ({formats:[...state.formats]}),
   });
   const clients:CatalogClients = {
@@ -291,5 +315,5 @@ export function albumIntegrations(parent:string,complete=()=>true, family=albumP
       },
     },
   };
-  return { clients,policy,manifestNames,sealed, state, disc, resumes, downloads, records, registrations, published, observations, removals, rpc };
+  return { clients,policy,probes,manifestNames,sealed, state, disc, resumes, downloads, records, registrations, published, observations, removals, rpc };
 }

@@ -30,10 +30,14 @@ export function rankings<T, C>(attempt: z.ZodType<T>, context: z.ZodType<C>,
   type Plan = Omit<z.infer<typeof schema>,"v">;
   function commit(store:RankingStore,input:Plan,previous?:string) {
     const {plan,member} = decode({...input,v:1});
-    // An unchanged approval must still prove the original evidence exists.
-    if (previous && fingerprint(plan) === previous) {
-      if (fingerprint(store.read(previous)) !== previous) throw Error("Mismatched selection checkpoint");
-      return {rankingId:previous,member};
+    // Legacy JSON can have a different property order. Verify the original
+    // bytes before comparing schema-normalized evidence, never re-key a pin.
+    if (previous) {
+      const raw = store.read(previous);
+      if (!raw || fingerprint(raw) !== previous) throw Error("Mismatched selection checkpoint");
+      const prior = decode(raw).plan;
+      if (prior.acquisitionId !== plan.acquisitionId) throw Error("Ranking belongs to a different acquisition");
+      if (fingerprint(prior) === fingerprint(plan)) return {rankingId:previous,member};
     }
     return {rankingId:store.save(plan),member};
   }

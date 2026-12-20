@@ -6,7 +6,7 @@ import { authorize, assessChoice } from "./member-import";
 import type { SealedSource } from "../media/download-observation";
 import type { ReleaseChoice, ItemScope } from "../media/item-family";
 import type { Scope } from "./acquisition-operation";
-import { admission, orderedOffers } from "./selection";
+import { admission, orderedCandidates } from "./selection";
 import { transferSteps } from "./download-plan";
 import { orderedTransfer, BlockedRegistration } from "./ordered-transfer";
 import { orderedDestination, orderedPublisher } from "./publish-versions";
@@ -39,7 +39,7 @@ export type OrderedInput = Omit<ReturnType<typeof authorize>,"active"> & {
   scope:ItemScope;
   assertActive():void;
 };
-export type OrderedOffers = Awaited<ReturnType<typeof orderedOffers>>;
+export type OrderedOffers = ReturnType<typeof orderedCandidates>;
 export type CompletedChoice = {choice:ReleaseChoice; sources:SealedSource[]};
 
 export function orderedInputs(turn:Scope) {
@@ -84,7 +84,7 @@ export function orderedInputs(turn:Scope) {
     transaction:(write:()=>void)=>ctx.repo.transaction(write),
     close(result:OutcomeKind) { if (result === "exhausted") turn.commit(() => store.exhausted(command.id)); },
   },async ranking() {
-    const offers = await orderedOffers(turn,command,scope,family,services,input.assertActive,choice=>assessChoice(input,choice));
+    const offers = orderedCandidates(turn,command,scope,family,services,input.assertActive,choice=>assessChoice(input,choice));
     const {plan,current,discovery,select} = offers;
     const pinned = phase ? current()[plan.part ?? 0]! : undefined;
     const saved = pinned && {
@@ -94,7 +94,7 @@ export function orderedInputs(turn:Scope) {
         return plan.attempts[position]!;
       },
     };
-    const page = acquisitionInput(ctx.repo,plan.history,{
+    return acquisitionInput(ctx.repo,plan.history,{
       items,assertActive,discovery,select,
       ...transferSteps(ctx.repo,orderedTransfer(input,offers)),
       ...orderedDestination(input,offers),...publisher,
@@ -104,6 +104,5 @@ export function orderedInputs(turn:Scope) {
       rejection:failure=>failure instanceof BlockedRegistration ?
         offers.rejection(failure.failed,failure.through) : offers.rejection(failure),
     });
-    return {page};
   }};
 }

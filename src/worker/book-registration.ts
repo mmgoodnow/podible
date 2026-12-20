@@ -63,7 +63,7 @@ export function pendingBookRegistration(ctx:WorkerContext, writer:number, bookId
   if (!adding) throw new Error("Missing pending registration");
   const infoHash = adding.cache.infoHash;
   if (!plan.approved) throw new Error("Missing pending registration approval");
-  const group = plan.decision.selections[plan.approved.position];
+  const group = plan.attempts[plan.approved.position]?.selection;
   const part = group?.parts[adding.part];
   if (!part || part.mediaType !== media || releaseOfferFromResult(part).key !== adding.key ||
       (part.infoHash && part.infoHash.toLowerCase() !== infoHash))
