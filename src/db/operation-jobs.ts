@@ -1,8 +1,8 @@
+import { dbSql, typedGet, typedAll, sql } from "@podible/database";
 import { dispatch as copyWork } from "@podible/application/reuse-command";
 import { reuseFailure } from "@podible/application/reuse-failure";
 import { isJobStage, isOperationJob, JOB_TYPES, jobPolicy } from "../job-types";
 import { terminalHistoryReader } from "./terminal-history";
-import { sql } from "kysely";
 import { validExecutionLink } from "./execution-link";
 import { z } from "zod";
 import { operationStatuses, type IndependentWork, type Operations } from "@podible/operations/store";
@@ -10,7 +10,6 @@ import { metricsId } from "./operations";
 import type { Database } from "bun:sqlite";
 import type { JobStatus } from "../app-types";
 import type { JobReader, JobLifecycle } from "./job-status";
-import { dbSql, typedAll, typedGet } from "./typed";
 import { bindExecution } from "./job-records";
 
 // A linked operation is the job's lifecycle. It is never also an outbox job.
@@ -40,7 +39,7 @@ type JobOperations = Pick<Operations, "get" | "enqueue" | "cancel" | "retryFaile
 
 export function operationJobs(db: Database, ops: JobOperations, extra: readonly IndependentWork[] = []) {
   const pending = typedGet(db, dbSql.selectFrom("job_commands").select("id").limit(1));
-  const archive = db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='terminal_history'").get()
+  const archive = typedGet(db, sql`SELECT 1 FROM sqlite_schema WHERE type='table' AND name='terminal_history'`)
     ? terminalHistoryReader(db) : undefined;
   const foreign = typedGet(db, dbSql.selectFrom("jobs as j")
     .leftJoin("job_executions as e","e.job_id","j.id").leftJoin("operations as o","o.id","e.run_id")
@@ -127,18 +126,18 @@ function operationJobReader(db: Database, archive?: JobReader): JobReader {
       // Never hydrate successful jobs or their payloads just to build Activity.
       const history = archive ? `UNION ALL SELECT h.job_id FROM terminal_history h
         JOIN job_executions e ON e.job_id=h.job_id AND e.run_id=h.run_id WHERE h.status='failed'` : "";
-      return db.query<{job_id: number}, []>(`SELECT e.job_id FROM operations o
+      return typedAll(db, sql<{job_id: number}>`SELECT e.job_id FROM operations o
         JOIN job_executions e ON e.run_id=o.id WHERE o.status IN ('failed','ready','waiting','running')
-        ${history} ORDER BY job_id`).all().map(row => row.job_id);
+        ${sql.raw(history)} ORDER BY job_id`).map(row => row.job_id);
     },
     waits(ids) {
-      const rows = db.query<{id:string;format:string},[string]>(`
-        SELECT o.id,i.format FROM json_each(?) ids
+      const rows = typedAll(db, sql<{id:string;format:string}>`
+        SELECT o.id,i.format FROM json_each(${JSON.stringify(ids)}) ids
         CROSS JOIN operations o ON o.id=ids.value
         JOIN job_executions e ON e.run_id=o.id JOIN jobs j ON j.id=e.job_id
         JOIN lifecycle_acquisition_items m ON m.acquisition_id=j.acquisition_id AND m.reserved=1
         JOIN lifecycle_items i ON i.id=m.item_id
-        WHERE o.kind='acquire' AND o.status='waiting' AND o.stage='wait-provider'`).all(JSON.stringify(ids));
+        WHERE o.kind='acquire' AND o.status='waiting' AND o.stage='wait-provider'`);
       return new Map(rows.map(row => [row.id,[{ reason:"provider-search" as const, media:z.enum(["audio","ebook"]).parse(row.format) }]]));
     },
     read(ids) {

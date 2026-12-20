@@ -1,5 +1,5 @@
 import { assertActive, type Lease } from "@podible/application/capabilities";
-import { type Repository, type Settings } from "../runtime/capabilities";
+import { type Stores, type Settings } from "../runtime/capabilities";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { z } from "zod";
@@ -34,7 +34,7 @@ const schema = z.union([edition,edition.pick({id:true,createdAt:true,intentRevis
   fingerprint:z.string(),members:z.array(member).min(1),files:z.array(physicalRemovalFile).min(1).max(20),
 }).strict()]);
 type Plan = z.infer<typeof schema>;
-type Context = Repository & Settings<"libraryRoot"> & {itemServices?:ItemServices};
+type Context = Stores<"retention" | "itemJobs" | "testRequests" | "catalog" | "assets" | "getJsonState" | "setJsonState"> & Settings<"libraryRoot"> & {itemServices?:ItemServices};
 const key = ({item}:Pick<Plan,"item">) => ({namespace:"item",id:item});
 function members(plan:Plan) {
   return "members" in plan ? plan.members : [{...plan,ids:plan.files.map(f=>f.id)}];

@@ -3,13 +3,12 @@ import { executionDiagnostics } from "../runtime/execution-effects";
 import { reportStalledOperations } from "../runtime/operation-metrics";
 import { watchTorrentCompletions } from "../runtime/completion-signals";
 import { log as workerLog } from "@podible/application/capabilities";
-import { type WorkerContext } from "./context";
 import { operationDispatcher } from "./operation-dispatcher";
 import { observeRetentionDisk } from "../media/retention-filesystem";
 
 // runWorker owns periodic enqueue, notification delivery and transfer samples.
 // This runtime owns only application jobs. It never opens a replay journal.
-export function createOperationRuntime(ctx: WorkerContext, directory?: string, plexEventFetcher?: typeof fetch,
+export function createOperationRuntime(ctx: Parameters<typeof operationDispatcher>[0], directory?: string, plexEventFetcher?: typeof fetch,
   options: Pick<NonNullable<Parameters<typeof operationDispatcher>[1]>, "leaseMs" | "stallMs" | "processJob" | "chapterDeps" | "backfill" | "observeDisk"> = {}) {
   let stopping = false;
   const plex = watchPlexCompletions(async (source, prefix) => {

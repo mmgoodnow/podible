@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { dbSql, typedAll, typedGet, typedRun } from "@podible/database";
 import { z } from "zod";
 
 export const recoveriesSchema = `
@@ -34,7 +35,8 @@ const outcome = z.strictObject({
 const receipt = outcome.extend({ key, revision: digest });
 type Target = z.infer<typeof target>;
 type Receipt = z.infer<typeof receipt>;
-type Row = { namespace:string; resource_id:string; revision:string; action:Target["action"] | null; receipt_json:string | null };
+type Row = Pick<import("@podible/database/schema").DB["lifecycle_recovery_targets"],
+  "namespace" | "resource_id" | "revision" | "receipt_json">;
 const descriptor = (batch: Target[]) => new Bun.CryptoHasher("sha256").update(JSON.stringify(batch)).digest("hex");
 
 function readReceipt(row: Row) {
@@ -48,13 +50,13 @@ export class RecoveryStore {
   constructor(private readonly db: Database) {}
 
   operation(requested?: string) {
-    const operationId = requested ?? this.db.query<{operation_id:string},[]>(
-      "SELECT operation_id FROM lifecycle_recovery_operations ORDER BY sequence DESC LIMIT 1").get()?.operation_id ?? null;
-    const binding = operationId && this.db.query<{descriptor:string},[string]>(
-      "SELECT descriptor FROM lifecycle_recovery_operations WHERE operation_id=?").get(operationId);
+    const operationId = requested ?? typedGet(this.db, dbSql.selectFrom("lifecycle_recovery_operations")
+      .select("operation_id").orderBy("sequence", "desc").limit(1))?.operation_id ?? null;
+    const binding = operationId && typedGet(this.db, dbSql.selectFrom("lifecycle_recovery_operations")
+      .select("descriptor").where("operation_id", "=", operationId));
     if (!operationId || !binding) return {status:"not-found", operationId} as const;
-    const rows = this.db.query<Row,[string]>(
-      "SELECT * FROM lifecycle_recovery_targets WHERE operation_id=? ORDER BY position").all(operationId);
+    const rows = typedAll(this.db, dbSql.selectFrom("lifecycle_recovery_targets").selectAll()
+      .where("operation_id", "=", operationId).orderBy("position"));
     if (!rows.some(row => row.action !== null)) return {status:"legacy", operationId} as const;
     const batch = targets.parse(rows.map(row => ({
       key:{namespace:row.namespace,id:row.resource_id}, expectedRevision:row.revision, action:row.action,
@@ -70,18 +72,22 @@ export class RecoveryStore {
     const prior = this.operation(id);
     if (prior.status === "recorded") return descriptor(prior.command.targets) === hash;
     if (prior.status === "legacy") {
-      if (!this.db.query("SELECT 1 FROM lifecycle_recovery_operations WHERE operation_id=? AND descriptor=?").get(id,hash))
+      if (!typedGet(this.db, dbSql.selectFrom("lifecycle_recovery_operations").select("operation_id")
+        .where("operation_id", "=", id).where("descriptor", "=", hash)))
         return false;
     } else {
-      if (this.db.query("SELECT 1 FROM lifecycle_recovery_operations LIMIT 1 OFFSET ?").get(operationLimit-1)) return "limit" as const;
-      this.db.run("INSERT INTO lifecycle_recovery_operations(operation_id,descriptor) VALUES(?,?)",[id,hash]);
+      if (typedGet(this.db, dbSql.selectFrom("lifecycle_recovery_operations").select("operation_id")
+        .limit(1).offset(operationLimit - 1))) return "limit" as const;
+      typedRun(this.db, dbSql.insertInto("lifecycle_recovery_operations").values({ operation_id: id, descriptor: hash }));
     }
     // Digest-only commands may already have receipts. Attach them only at the original revision.
     batch.forEach(({key,expectedRevision,action},position) => {
-      if (!this.db.run(`INSERT INTO lifecycle_recovery_targets(operation_id,namespace,resource_id,revision,position,action)
-        VALUES(?,?,?,?,?,?) ON CONFLICT(operation_id,namespace,resource_id) DO UPDATE
-        SET position=excluded.position,action=excluded.action WHERE position IS NULL AND revision=excluded.revision`,
-        [id,key.namespace,key.id,expectedRevision,position,action]).changes)
+      if (!typedRun(this.db, dbSql.insertInto("lifecycle_recovery_targets").values({
+        operation_id: id, namespace: key.namespace, resource_id: key.id, revision: expectedRevision, position, action,
+      }).onConflict(oc => oc.columns(["operation_id", "namespace", "resource_id"])
+        .doUpdateSet(eb => ({ position: eb.ref("excluded.position"), action: eb.ref("excluded.action") }))
+        .where("lifecycle_recovery_targets.position", "is", null)
+        .whereRef("lifecycle_recovery_targets.revision", "=", "excluded.revision"))).changes)
         throw new Error("Recovery receipt does not match its stored command");
     });
     if (prior.status === "legacy") this.operation(id);
@@ -89,8 +95,8 @@ export class RecoveryStore {
   }
 
   receipt(id:string, command:Target) {
-    const row = this.db.query<Row,[string,string,string]>(`SELECT * FROM lifecycle_recovery_targets
-      WHERE operation_id=? AND namespace=? AND resource_id=?`).get(id,command.key.namespace,command.key.id);
+    const row = typedGet(this.db, dbSql.selectFrom("lifecycle_recovery_targets").selectAll()
+      .where("operation_id", "=", id).where("namespace", "=", command.key.namespace).where("resource_id", "=", command.key.id));
     if (!row || row.revision !== command.expectedRevision || row.action !== command.action)
       throw new Error("Recovery target does not match its stored command");
     return readReceipt(row);
@@ -98,10 +104,12 @@ export class RecoveryStore {
 
   record(id:string, result:Receipt) {
     const {key,revision,...data} = receipt.parse(result);
-    if (!this.db.inTransaction || !this.db.run(`UPDATE lifecycle_recovery_targets SET receipt_json=?
-      WHERE operation_id=? AND namespace=? AND resource_id=? AND revision=? AND receipt_json IS NULL
-        AND (?='unchanged' OR action=?)`, [JSON.stringify(data),id,key.namespace,key.id,revision,data.status,
-      data.status === "queued" ? "queue-acquisition" : "repair-view"]).changes)
+    if (!this.db.inTransaction || !typedRun(this.db, dbSql.updateTable("lifecycle_recovery_targets")
+      .set({ receipt_json: JSON.stringify(data) }).where("operation_id", "=", id)
+      .where("namespace", "=", key.namespace).where("resource_id", "=", key.id)
+      .where("revision", "=", revision).where("receipt_json", "is", null)
+      .$if(data.status !== "unchanged", query =>
+        query.where("action", "=", data.status === "queued" ? "queue-acquisition" : "repair-view"))).changes)
       throw new Error("Missing, mismatched or completed recovery target");
   }
 }

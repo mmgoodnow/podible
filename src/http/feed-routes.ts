@@ -1,10 +1,10 @@
 import { Hono } from "hono";
 
 import { buildJsonFeed, buildRssFeed } from "../library/feed";
-import { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 import { requireAuthenticatedRequest, type HttpEnv } from "./middleware";
 
-export function createFeedRoutes(repo: BooksRepo): Hono<HttpEnv> {
+export function createFeedRoutes(repo: Access<"getSettings"> & Parameters<typeof buildRssFeed>[1]): Hono<HttpEnv> {
   const app = new Hono<HttpEnv>();
 
   app.use("/feed.xml", requireAuthenticatedRequest);

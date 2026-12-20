@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { dbSql, typedAll, typedGet, typedRun, sql } from "@podible/database";
 import { z } from "zod";
 import { journalDigest, RegistrationJournal, removalIntent, removalProofSchema, type IntentContract, type RegistrationRef } from "./registration";
 import { consumerManifest, versionsWithOrigins } from "./inventory";
@@ -40,12 +41,12 @@ export function assertNoRetirement(db: Database, itemIds: readonly string[]): vo
 // A catalog page, a work or a prior attempt nominates IDs. None of them
 // establishes registration ownership. A conflicting hold protects both
 // the recorded client identity and the transfer the importer expected.
-const knownRegistration = `t.client_id<>'' AND t.native_id<>''
-  AND t.consumer_manifest=${consumerManifest}
+const knownRegistration = sql`t.client_id<>'' AND t.native_id<>''
+  AND t.consumer_manifest=${sql.raw(consumerManifest)}
   AND NOT EXISTS (SELECT 1 FROM lifecycle_origin_holds h
     WHERE h.client_id IS NULL OR h.native_id IS NULL OR h.expected_transfer=t.id
       OR (h.client_id=t.client_id AND h.native_id=t.native_id))`;
-const inventory = `registrations AS (
+const inventory = sql`registrations AS (
   SELECT t.id,t.client_id AS clientId,t.native_id AS nativeId,
     (SELECT count(*) FROM lifecycle_acquisition_transfers a WHERE a.transfer_id=t.id) AS attempts,
     (SELECT count(*) FROM lifecycle_version_origins v WHERE v.transfer_id=t.id) AS origins,
@@ -56,20 +57,20 @@ const inventory = `registrations AS (
   SELECT id,clientId,nativeId,attempts,origins,seeded FROM registrations WHERE proven
 )`;
 type Candidate = Registration & { attempts:number; origins:number; seeded:number };
-const oneRegistration = `WITH nominated(id) AS (SELECT ?1), ${inventory}`;
+const oneRegistration = (id: string) => sql`WITH nominated(id) AS (SELECT ${id}), ${inventory}`;
 
 // Maintenance can nominate an orphan or a particular historical download.
 // Neither exception grants permission to release a seed registration.
 export function maintenanceCandidate(db: Database, ref: RegistrationRef) {
-  return db.query<Candidate,[string,string]>(`
-    WITH nominated AS (SELECT id FROM lifecycle_transfers WHERE client_id=? AND native_id=?), ${inventory}
-    SELECT * FROM candidates WHERE NOT seeded`).get(ref.clientId,ref.infoHash);
+  return typedGet(db, sql<Candidate>`
+    WITH nominated AS (SELECT id FROM lifecycle_transfers WHERE client_id=${ref.clientId} AND native_id=${ref.infoHash}), ${inventory}
+    SELECT * FROM candidates WHERE NOT seeded`);
 }
 
 // Attachment is not ownership. Prove each attempted item from that exact
 // registration, then expand to consumers of its files (including other
 // policies and seed registrations). Never filter away a foreign sibling.
-const qualification = `sources AS (
+const qualification = sql`sources AS (
     SELECT c.id, o.acquisition_id, o.version_id, s.item_id, s.file_id FROM candidates c
     JOIN lifecycle_version_origins o ON o.transfer_id=c.id
     LEFT JOIN lifecycle_file_sources s USING(version_id,acquisition_id,part)
@@ -102,14 +103,14 @@ const qualification = `sources AS (
       SELECT 1 FROM lifecycle_transfers t WHERE t.id=b.transfer_id AND ${knownRegistration})
     UNION ALL
     SELECT b.id FROM bindings b JOIN lifecycle_acquisitions a ON a.id=b.acquisition_id
-      WHERE a.reservation_manifest IS NOT ${reservationManifest}
+      WHERE a.reservation_manifest IS NOT ${sql.raw(reservationManifest)}
     UNION ALL
-    SELECT m.id FROM members m WHERE ${incompleteClaims}
+    SELECT m.id FROM members m WHERE ${sql.raw(incompleteClaims)}
     UNION ALL
     SELECT b.id FROM bindings b JOIN lifecycle_seed_files s USING(transfer_id) WHERE s.file_id IS NULL
     UNION ALL
     SELECT x.id FROM versions x WHERE NOT EXISTS (
-      SELECT 1 FROM (${versionsWithOrigins}) intact WHERE intact.version_id=x.version_id)
+      SELECT 1 FROM (${sql.raw(versionsWithOrigins)}) intact WHERE intact.version_id=x.version_id)
     UNION ALL
     -- An attempt with a version but no exact origin is not versionless.
     SELECT b.id FROM bindings b JOIN lifecycle_versions v ON v.acquisition_id=b.acquisition_id
@@ -176,16 +177,16 @@ const qualification = `sources AS (
 // Check the whole withdrawal footprint, including versions unreachable
 // from any known registration. Catalog deletion can cascade to those too.
 export function exclusiveRequestInventory(db: Database, request: string, transfers: string[]) {
-  return !db.query(`WITH members AS (SELECT item_id FROM lifecycle_request_items WHERE id=?1),
+  return !typedGet(db, sql<{1:number}>`WITH members AS (SELECT item_id FROM lifecycle_request_items WHERE id=${request}),
     affected AS (SELECT version_id FROM lifecycle_version_items WHERE item_id IN members),
-    admitted AS (SELECT value FROM json_each(?2))
+    admitted AS (SELECT value FROM json_each(${JSON.stringify(transfers)}))
     SELECT 1 FROM lifecycle_version_items i LEFT JOIN lifecycle_version_origins t USING(version_id)
       WHERE i.version_id IN affected AND (i.item_id NOT IN members OR t.transfer_id IS NULL OR t.transfer_id NOT IN admitted)
     UNION ALL SELECT 1 FROM lifecycle_acquisition_items i JOIN lifecycle_acquisition_transfers x USING(acquisition_id)
       WHERE i.item_id IN members AND x.transfer_id NOT IN admitted
     UNION ALL SELECT 1 FROM lifecycle_acquisition_items i JOIN lifecycle_acquisitions a ON a.id=i.acquisition_id
       WHERE i.item_id IN members AND a.status='open'
-    LIMIT 1`).get(request,JSON.stringify(transfers));
+    LIMIT 1`);
 }
 
 export type WithdrawalHistory = { acquisitionIds: string[]; requestId: string; withdrawn: boolean };
@@ -201,49 +202,48 @@ export function retainedHistory(db: Database, transfer: string, history: History
   const attempts = displaced ? [history.acquisitionId] : history.acquisitionIds;
   const version = displaced ? history.versionId : null;
   const request = displaced ? null : history.requestId;
-  return db.query<{attempts: string; versions: string},[string,string,string|null,string|null,number]>(`
-    ${oneRegistration}, exemptions AS (
-      SELECT value acquisition_id,?3 replacement,?4 request FROM json_each(?2)
+  return typedGet(db, sql<{attempts: string; versions: string}>`
+    ${oneRegistration(transfer)}, exemptions AS (
+      SELECT value acquisition_id,${version} replacement,${request} request FROM json_each(${JSON.stringify(attempts)})
     ), ${qualification},
     conflicts AS (
-      SELECT 1 FROM bindings b WHERE b.transfer_id<>?1 OR b.acquisition_id NOT IN (SELECT acquisition_id FROM exemptions)
+      SELECT 1 FROM bindings b WHERE b.transfer_id<>${transfer} OR b.acquisition_id NOT IN (SELECT acquisition_id FROM exemptions)
       UNION ALL SELECT 1 FROM seeds
       UNION ALL SELECT 1 FROM versions v
-        WHERE (?3 IS NOT NULL AND v.version_id<>?3)
+        WHERE (${version} IS NOT NULL AND v.version_id<>${version})
           OR NOT EXISTS (SELECT 1 FROM sources s WHERE s.version_id=v.version_id)
           OR EXISTS (SELECT 1 FROM lifecycle_publications p WHERE p.version_id=v.version_id
-            AND (?5 OR p.status='staged'))
+            AND (${Number(displaced || history.withdrawn)} OR p.status='staged'))
       UNION ALL SELECT 1 FROM versions v JOIN lifecycle_version_items i USING(version_id)
         LEFT JOIN lifecycle_version_files f USING(version_id,item_id)
         LEFT JOIN sources s USING(version_id,item_id,file_id)
         WHERE s.acquisition_id IS NULL OR NOT EXISTS (SELECT 1 FROM lifecycle_acquisition_items a
           WHERE a.acquisition_id=s.acquisition_id AND a.item_id=i.item_id)
-      UNION ALL SELECT 1 FROM members m WHERE ?4 IS NOT NULL AND NOT EXISTS (
-        SELECT 1 FROM lifecycle_request_items r WHERE r.item_id=m.item_id AND r.id=?4)
+      UNION ALL SELECT 1 FROM members m WHERE ${request} IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM lifecycle_request_items r WHERE r.item_id=m.item_id AND r.id=${request})
     )
     SELECT (SELECT json_group_array(acquisition_id ORDER BY acquisition_id) FROM bindings) attempts,
       (SELECT json_group_array(version_id ORDER BY version_id) FROM versions) versions
     FROM qualified WHERE NOT seeded AND NOT EXISTS (SELECT 1 FROM conflicts)
       AND NOT EXISTS (SELECT 1 FROM exemptions WHERE acquisition_id NOT IN (SELECT acquisition_id FROM bindings))
-      AND (?3 IS NULL OR EXISTS (SELECT 1 FROM versions WHERE version_id=?3))`)
-    .get(transfer,JSON.stringify(attempts),version,request,Number(displaced || history.withdrawn));
+      AND (${version} IS NULL OR EXISTS (SELECT 1 FROM versions WHERE version_id=${version}))`);
 }
 
-const eligible = `
+const eligible = (workId: string, transferId: string | null) => sql<Registration & { item_id: string }>`
   WITH nominated AS (
     SELECT DISTINCT a.transfer_id AS id
     FROM lifecycle_items i JOIN lifecycle_acquisition_items ai ON ai.item_id=i.id
     JOIN lifecycle_acquisition_transfers a USING(acquisition_id)
-    WHERE i.work_id=?1 AND (?2 IS NULL OR a.transfer_id=?2)
+    WHERE i.work_id=${workId} AND (${transferId} IS NULL OR a.transfer_id=${transferId})
     UNION SELECT s.transfer_id FROM lifecycle_items i JOIN lifecycle_version_files v ON v.item_id=i.id
     JOIN lifecycle_seed_files s USING(file_id)
-    WHERE i.work_id=?1 AND (?2 IS NULL OR s.transfer_id=?2)
+    WHERE i.work_id=${workId} AND (${transferId} IS NULL OR s.transfer_id=${transferId})
   ), ${inventory}, exemptions(acquisition_id,replacement,request) AS (
     SELECT NULL,NULL,NULL WHERE 0
   ), ${qualification}
   SELECT c.id,c.clientId,c.nativeId,m.item_id FROM qualified c JOIN members m USING(id)
   WHERE (c.origins>0)<>c.seeded AND NOT EXISTS (SELECT 1 FROM members x JOIN lifecycle_items i ON i.id=x.item_id
-    WHERE x.id=c.id AND i.work_id<>?1) ORDER BY c.id,m.item_id`;
+    WHERE x.id=c.id AND i.work_id<>${workId}) ORDER BY c.id,m.item_id`;
 
 /** Retire the client registration only. Preserve files, publications and
  * provenance even after the caller has verified external removal. */
@@ -251,7 +251,7 @@ export class RetirementStore {
   constructor(private readonly db: Database, private readonly beforeWrite: () => void = () => {}) {}
 
   private coverage(workId: string, transferId: string | null) {
-    const rows = this.db.query<Registration & { item_id: string }, [string,string | null]>(eligible).all(workId,transferId);
+    const rows = typedAll(this.db, eligible(workId, transferId));
     const histories = new Map(claimHistory(this.db,rows.map(row => row.item_id)).map(item => [item.itemId,item]));
     const registrations = new Map<string, { transfer: Registration; items: string[] }>();
     for (const { id,clientId,nativeId,item_id } of rows) {
@@ -268,14 +268,16 @@ export class RetirementStore {
   // Periodic maintenance repairs missed wakes, not just jobs with a live
   // command. A work only nominates transfers; coverage proves all owners.
   page(after:string) {
-    return this.db.query<{workId:string},[string]>(`
-      SELECT w.id workId FROM lifecycle_works w WHERE w.id>? AND EXISTS (SELECT 1 FROM lifecycle_items i JOIN lifecycle_demands d ON d.item_id=i.id
-          WHERE i.work_id=w.id AND d.withdrawn_at IS NOT NULL)
-      ORDER BY w.id LIMIT 20`).all(after);
+    return typedAll(this.db, dbSql.selectFrom("lifecycle_works as w").select("w.id as workId")
+      .where("w.id", ">", after).where(eb => eb.exists(eb.selectFrom("lifecycle_items as i")
+        .innerJoin("lifecycle_request_items as m", "m.item_id", "i.id")
+        .innerJoin("lifecycle_requests as r", "r.id", "m.id").select("i.id")
+        .whereRef("i.work_id", "=", "w.id").where("r.withdrawn_at", "is not", null)))
+      .orderBy("w.id").limit(20));
   }
 
   workFamily(workId:string) {
-    return this.db.query<{family:string},[string]>("SELECT family FROM lifecycle_works WHERE id=?").get(workId)?.family;
+    return typedGet(this.db, dbSql.selectFrom("lifecycle_works").select("family").where("id", "=", workId))?.family;
   }
 
   unfinished() {
@@ -299,8 +301,8 @@ export class RetirementStore {
   // A hold can block a retry without changing how the original registration
   // was created. Only claim() may authorize a send, using current candidates.
   seedOnly(transferId: string): boolean {
-    const row = this.db.query<{seeded:number},[string]>(`
-      ${oneRegistration} SELECT seeded FROM registrations WHERE (origins>0)<>seeded`).get(transferId);
+    const row = typedGet(this.db, sql<{seeded:number}>`
+      ${oneRegistration(transferId)} SELECT seeded FROM registrations WHERE (origins>0)<>seeded`);
     if (!row) throw new Error("Ambiguous registration mode");
     return Boolean(row.seeded);
   }
@@ -313,8 +315,8 @@ export class RetirementStore {
   }
 
   private record(items: string[], event: "removal-planned" | "retiring" | "retired", command: Command, at: string) {
-    for (const item of items) this.db.run(
-      "INSERT INTO lifecycle_events(item_id,event,reference,occurred_at) VALUES(?,?,?,?)",[item,event,JSON.stringify(command),at]);
+    for (const item of items) typedRun(this.db, dbSql.insertInto("lifecycle_events")
+      .values({ item_id: item, event, reference: JSON.stringify(command), occurred_at: at }));
   }
 
   removal(workId:string, transfer:Registration, operationId:string, now = () => new Date().toISOString()) {

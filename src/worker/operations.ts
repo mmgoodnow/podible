@@ -1,10 +1,11 @@
+import type { WorkerServices } from "./context";
 import { runCopyDispatch } from "../media/reuse-dispatch";
 import { observeTransfers } from "./metrics-operation";
 import { exclusivePending } from "./operation-admission";
-import type { WorkerContext } from "./context";
 
 // Drain independent work without occupying a media acquisition slot.
-export function startOperationWorker(ctx: Pick<WorkerContext, "repo" | "shouldStop" | "activeLocks" | "itemServices" | "transferMetricsAdapters">,
+export function startOperationWorker(ctx: Parameters<typeof observeTransfers>[0]
+    & Pick<WorkerServices, "itemServices"> & { repo: Parameters<typeof runCopyDispatch>[0] },
     log: (message: string) => void, draining?: () => boolean) {
   const locks = ctx.activeLocks ??= new Set();
   let observation: Promise<void> | undefined;

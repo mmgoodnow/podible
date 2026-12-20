@@ -4,9 +4,9 @@ import { reconcileBookStorage } from "../library/book-publication";
 import { reconcileBookView } from "../library/book-storage";
 import type { JobRow } from "../app-types";
 import { assertActive, type Lease } from "@podible/application/capabilities";
-import { type Repository, type Settings } from "../runtime/capabilities";
+import { type Stores, type Settings } from "../runtime/capabilities";
 
-export async function processReconcileJob(ctx: Repository & Lease & Settings<"libraryRoot">, job: JobRow): Promise<"done"> {
+export async function processReconcileJob(ctx: Stores<"bookReleases" | "transaction" | "createJob" | "catalog" | "assets"> & Lease & Settings<"libraryRoot">, job: JobRow): Promise<"done"> {
   assertActive(ctx);
   if (JSON.parse(job.payload_json ?? "null")?.bookViewOnly === true) {
     await reconcileBookView(ctx.repo, ctx.getSettings().libraryRoot, () => assertActive(ctx));
@@ -31,7 +31,7 @@ export async function processReconcileJob(ctx: Repository & Lease & Settings<"li
   return "done";
 }
 
-export async function processFullLibraryRefreshJob(ctx: Repository & Lease & Settings<"libraryRoot">, job: JobRow): Promise<"done"> {
+export async function processFullLibraryRefreshJob(ctx: { repo: Parameters<typeof scanLibraryRoot>[0] } & Lease & Settings<"libraryRoot">, job: JobRow): Promise<"done"> {
   assertActive(ctx);
   const settings = ctx.getSettings();
   await scanLibraryRoot(ctx.repo, settings.libraryRoot, ctx);

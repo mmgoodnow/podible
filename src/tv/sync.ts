@@ -3,20 +3,21 @@ import { createHash } from "node:crypto";
 import type { JobRow } from "../app-types";
 import { seerrDemand, seerrInstance } from "../media/seerr";
 import { ensurePresentIntent } from "../media/retention-service";
-import type { Repository, Settings } from "../runtime/capabilities";
+import type { Stores, Settings } from "../runtime/capabilities";
 import { assertActive, log, type LogSink } from "@podible/application/capabilities";
 import { providerStep, type ProviderContext } from "@podible/application/providers";
 import { enrichAnimeEntry, type AnimeCatalogProjection } from "./anime";
 import { SonarrCatalog, MissingSonarrSeries } from "./sonarr";
 import { approvedSeerrTv, selectedSeerrTvSeasons, SeerrTvClient, TvUpstreamError, type SeerrTvRequest, type SeerrTvSource, type SeerrTvSeason } from "./upstream";
 import type { TvCatalogEntry } from "./types";
-import type { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 import { configuredTvCatalog, canonicalTvSeasons, TvCatalogError, type TvCatalog } from "./catalog";
 import { nativeTvRequestScope, refreshNativeTvRequests } from "./service";
 import { EpisodeMappingError, episodeMappingDecisionSchema, mapRequestedEpisodes, type EpisodeMappingResearch } from "./episode-crosswalk";
 import { createEpisodeMappingResearch } from "./episode-mapping-agent";
 
-type Context = Repository & Settings & LogSink & ProviderContext & {
+type ArtworkContext = Stores<"tv" | "getJsonState" | "setJsonState" | "transaction"> & Settings & LogSink & ProviderContext;
+type Context = ArtworkContext & Stores<"identity" | "tvRetention" | "retention" | "admit" | "getSettings"> & {
   tvSyncServices?: TvSyncServices;
   syncReceipts?: {
     research(key: string): unknown;
@@ -39,7 +40,7 @@ export const tvSeerrMappingIssueSchema = z.object({
   firstSeenAt: z.iso.datetime(), lastAttemptAt: z.iso.datetime(),
 });
 /** Server diagnostics plus retry intent, separate from a feed cursor or acquisition scope. */
-export function tvSeerrMappingIssues(repo: BooksRepo, instance: string) {
+export function tvSeerrMappingIssues(repo: Access<"getJsonState">, instance: string) {
   return z.array(tvSeerrMappingIssueSchema).parse(repo.getJsonState(tvSeerrMappingKey(instance)) ?? []);
 }
 export type TvSyncServices = {
@@ -51,7 +52,7 @@ export type TvSyncServices = {
 };
 
 /** Backfill old, unchanged works without loading episodes or doing HTTP on Library reads. */
-export async function hydrateMissingTvArtwork(ctx: Repository & Settings & LogSink & ProviderContext, supplied?: TvSyncServices["catalog"]) {
+export async function hydrateMissingTvArtwork(ctx: ArtworkContext, supplied?: TvSyncServices["catalog"]) {
   const settings = ctx.getSettings();
   if (!settings.tv.sonarrUrl || !settings.tv.sonarrApiKey || (supplied && !supplied.poster)) return;
   let catalog: TvSyncServices["catalog"];

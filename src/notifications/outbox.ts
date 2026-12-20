@@ -1,3 +1,4 @@
+import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { immediateTransaction } from "../db-transaction";
@@ -21,7 +22,6 @@ type PendingDelivery = {
   inFlight: boolean;
   possiblyAccepted: boolean;
 } & ({ channel: "email"; userId: number } | { channel: "pushover" });
-type Row = { key: string; value_json: string; updated_at: string };
 export type DeliveryClaim = { id: string; delivery: PendingDelivery };
 type TerminalOutcome = {
   state: "accepted" | "skipped" | "failed" | "unknown";
@@ -51,12 +51,12 @@ export class NotificationOutbox {
   constructor(private db: Database, private beforeWrite: () => void) {}
 
   settings(): Settings {
-    const row = this.db.query<{ value_json: string }, []>("SELECT value_json FROM settings WHERE id=1").get();
+    const row = typedGet(this.db, dbSql.selectFrom("settings").select("value_json").where("id", "=", 1));
     return parseNotificationSettings(row ? JSON.parse(row.value_json)?.notifications : undefined);
   }
 
   hasUser(id: number): boolean {
-    return !!this.db.query("SELECT 1 FROM users WHERE id=?").get(id);
+    return !!typedGet(this.db, dbSql.selectFrom("users").select("id").where("id", "=", id));
   }
 
   /** Only newly available items belong here. A viewer may have several requests and a watch. */
@@ -64,9 +64,9 @@ export class NotificationOutbox {
     if (!this.db.inTransaction) throw new Error("Fulfillment requires the publication transaction");
     if (!items.length) return;
     const recipients = new Map(items.map(row => [row.item, new Set(row.watchers)]));
-    const requests = this.db.query<{item_id:string; user_id:number},[string]>(`
-      SELECT d.item_id,d.user_id FROM lifecycle_demands d JOIN json_each(?) ids ON ids.value=d.item_id
-      WHERE d.withdrawn_at IS NULL AND d.source='direct' AND d.user_id IS NOT NULL`).all(JSON.stringify([...recipients.keys()]));
+    const requests = typedAll(this.db, sql<{item_id:string; user_id:number}>`
+      SELECT d.item_id,d.user_id FROM lifecycle_demands d JOIN json_each(${JSON.stringify([...recipients.keys()])}) ids ON ids.value=d.item_id
+      WHERE d.withdrawn_at IS NULL AND d.source='direct' AND d.user_id IS NOT NULL`);
     for (const row of requests) recipients.get(row.item_id)!.add(row.user_id);
     const notices = items.flatMap(({item,title,episode}) => [...recipients.get(item)!].map(userId => ({
       userId,title,episode:episode ?? null,id:hash([identity,item,userId]),
@@ -78,8 +78,8 @@ export class NotificationOutbox {
     const eventId = hash(identity), eventKey = prefix + "event:" + eventId;
     const settings = this.settings();
     const mode = settings.delivery === "live" ? "live" : "dry-run";
-    const inserted = this.db.query("INSERT INTO app_state(key,value_json,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO NOTHING")
-      .run(eventKey, JSON.stringify({ mode }), now);
+    const inserted = typedRun(this.db, dbSql.insertInto("app_state").values({ key: eventKey, value_json: JSON.stringify({ mode }), updated_at: now })
+      .onConflict(c => c.column("key").doNothing()));
     if (!inserted.changes || mode !== "live") return;
 
     const addresses = recipientAddresses(settings.email.recipients);
@@ -98,15 +98,15 @@ export class NotificationOutbox {
     if (owner) jobs.push({ id: hash(["pushover", eventId]), job: {
       ...initial, channel: "pushover", binding: owner.binding, message: ownerMessage,
     } });
-    if (jobs.length) this.db.query(`INSERT INTO app_state(key,value_json,updated_at)
-      SELECT ? || json_extract(value,'$.id'),json_extract(value,'$.job'),? FROM json_each(?)`)
-      .run(pending, now, JSON.stringify(jobs));
+    if (jobs.length) typedRun(this.db, sql`INSERT INTO app_state(key,value_json,updated_at)
+      SELECT ${pending} || json_extract(value,'$.id'),json_extract(value,'$.job'),${now} FROM json_each(${JSON.stringify(jobs)})`);
   }
 
   claim(now: number): DeliveryClaim | null {
     const at = iso(now);
-    const next = () => this.db.query<Row, [string, string, string]>(`SELECT key,value_json,updated_at FROM app_state
-      WHERE key>=? AND key<? AND updated_at<=? ORDER BY updated_at,key LIMIT 1`).get(pending, pending + "~", at);
+    const next = () => typedGet(this.db, dbSql.selectFrom("app_state").select(["key", "value_json", "updated_at"])
+      .where("key", ">=", pending).where("key", "<", pending + "~").where("updated_at", "<=", at)
+      .orderBy("updated_at").orderBy("key").limit(1).$narrowType<{ key: string }>());
     if (!next()) return null; // Avoid taking the SQLite write lock on idle ticks.
     return immediateTransaction(this.db, this.beforeWrite, () => {
       const row = next();
@@ -119,21 +119,22 @@ export class NotificationOutbox {
       }
       delivery.attempts++;
       delivery.inFlight = true;
-      this.db.query("UPDATE app_state SET value_json=?,updated_at=? WHERE key=?")
-        .run(JSON.stringify(delivery), iso(now + leaseMs), row.key);
+      typedRun(this.db, dbSql.updateTable("app_state")
+        .set({ value_json: JSON.stringify(delivery), updated_at: iso(now + leaseMs) }).where("key", "=", row.key));
       return { id, delivery };
     });
   }
 
   settle({ id, delivery }: DeliveryClaim, outcome: DeliveryOutcome, now: number): DeliveryOutcome | null {
     return immediateTransaction(this.db, this.beforeWrite, () => {
-      const row = this.db.query<{ value_json: string }, [string]>("SELECT value_json FROM app_state WHERE key=?").get(pending + id);
+      const row = typedGet(this.db, dbSql.selectFrom("app_state").select("value_json").where("key", "=", pending + id));
       const current = row && JSON.parse(row.value_json) as PendingDelivery;
       if (!current || !current.inFlight || current.attempts !== delivery.attempts) return null;
       const possiblyAccepted = current.possiblyAccepted;
       if (outcome.state === "retry" && delivery.attempts < maxDeliveryAttempts && outcome.at < delivery.expiresAt) {
-        this.db.query("UPDATE app_state SET value_json=?,updated_at=? WHERE key=?")
-          .run(JSON.stringify({ ...current, inFlight: false, possiblyAccepted }), iso(outcome.at), pending + id);
+        typedRun(this.db, dbSql.updateTable("app_state").set({
+            value_json: JSON.stringify({ ...current, inFlight: false, possiblyAccepted }), updated_at: iso(outcome.at),
+          }).where("key", "=", pending + id));
         return outcome;
       }
       const state = outcome.state === "accepted" ? "accepted" : possiblyAccepted ? "unknown" : outcome.state === "retry" ? "failed" : outcome.state;
@@ -144,8 +145,10 @@ export class NotificationOutbox {
   }
 
   private finish(id: string, delivery: PendingDelivery, outcome: TerminalOutcome, now: number) {
-    this.db.query("INSERT INTO app_state(key,value_json,updated_at) VALUES(?,?,?)")
-      .run(done + id, JSON.stringify({ channel: delivery.channel, attempts: delivery.attempts, ...outcome }), iso(now));
-    this.db.query("DELETE FROM app_state WHERE key=?").run(pending + id);
+    typedRun(this.db, dbSql.insertInto("app_state").values({
+        key: done + id, value_json: JSON.stringify({ channel: delivery.channel, attempts: delivery.attempts, ...outcome }),
+        updated_at: iso(now),
+      }));
+    typedRun(this.db, dbSql.deleteFrom("app_state").where("key", "=", pending + id));
   }
 }

@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { dbSql, typedRun } from "@podible/database";
 import { InventoryStore } from "./inventory";
 import { journalDigest } from "./registration";
 
@@ -12,10 +13,13 @@ export const importEvidence = (identity:string|null,size:number)=>journalDigest(
 export function recordImports(db:Database, rows:Incoming[], matches:Map<string,Set<string>>) {
   if (!db.inTransaction) throw new Error("Import requires a transaction");
   const inventory = new InventoryStore(db);
-  const save = db.query(`INSERT INTO lifecycle_imports(id,transfer_id,file_id,label,evidence,matched_file)
-    VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET label=excluded.label,
-    confirmed_item=CASE WHEN evidence=excluded.evidence THEN confirmed_item END,
-    evidence=excluded.evidence,matched_file=excluded.matched_file,file_id=excluded.file_id`);
+  const save = dbSql.insertInto("lifecycle_imports").onConflict(oc => oc.column("id")
+    .doUpdateSet(eb => ({
+      label: eb.ref("excluded.label"), evidence: eb.ref("excluded.evidence"),
+      matched_file: eb.ref("excluded.matched_file"), file_id: eb.ref("excluded.file_id"),
+      confirmed_item: eb.case().when("lifecycle_imports.evidence", "=", eb.ref("excluded.evidence"))
+        .then(eb.ref("lifecycle_imports.confirmed_item")).end(),
+    })));
   const checked = new Set<string>();
   for (const row of rows) {
     let transfer = null;
@@ -24,7 +28,8 @@ export function recordImports(db:Database, rows:Incoming[], matches:Map<string,S
       transfer = "external:"+journalDigest([clientId,infoHash]);
       if (!checked.has(transfer)) {
         if (!inventory.register({id:transfer,clientId,nativeId:infoHash},"external")) continue;
-        if (row.path) db.run("DELETE FROM lifecycle_imports WHERE transfer_id=? AND file_id IS NULL",[transfer]);
+        if (row.path) typedRun(db, dbSql.deleteFrom("lifecycle_imports")
+          .where("transfer_id", "=", transfer).where("file_id", "is", null));
         checked.add(transfer);
       }
     }
@@ -35,13 +40,14 @@ export function recordImports(db:Database, rows:Incoming[], matches:Map<string,S
     const candidates = row.identity && matches.get(row.identity);
     const match = candidates && candidates.size===1 ? [...candidates][0]! : null;
     if (transfer && file) inventory.importSeed(transfer,match ?? file);
-    save.run(id,transfer,file,row.label,evidence,match);
+    typedRun(db, save.values({ id, transfer_id: transfer, file_id: file, label: row.label, evidence, matched_file: match }));
   }
 }
 
 export function confirmImport(db:Database, id:string, evidence:string, item:string) {
-  if (!db.run(`UPDATE lifecycle_imports SET confirmed_item=?
-    WHERE id=? AND evidence=? AND confirmed_item IS NULL AND matched_file IS NULL AND file_id IS NOT NULL
-    AND EXISTS (SELECT 1 FROM lifecycle_items WHERE id=?)`,[item,id,evidence,item]).changes)
+  if (!typedRun(db, dbSql.updateTable("lifecycle_imports").set({ confirmed_item: item })
+    .where("id", "=", id).where("evidence", "=", evidence).where("confirmed_item", "is", null)
+    .where("matched_file", "is", null).where("file_id", "is not", null)
+    .where(eb => eb.exists(eb.selectFrom("lifecycle_items").select("id").where("id", "=", item)))).changes)
     throw new Error("The file or selection changed. Refresh the inventory.");
 }

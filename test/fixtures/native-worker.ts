@@ -18,7 +18,7 @@ export async function testWorker(context: WorkerContext, options: Options = {}) 
   });
   const interval = setInterval(() => {
     if (!options.torrentCompletionDirectory && options.signalTransfers !== false) context.repo.operations.signalTransfers();
-    context.repo["db"].exec("UPDATE operations SET due_ms=0 WHERE status='ready' AND failures>0");
+    context.repo.operations["db"].exec("UPDATE operations SET due_ms=0 WHERE status='ready' AND failures>0");
     void runtime.reconcile();
   }, 10);
   return {

@@ -1,3 +1,4 @@
+import { typedAll, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { isDeepStrictEqual } from "node:util";
 import { assertVersionMembership } from "@podible/lifecycle/store";
@@ -40,11 +41,11 @@ type Covered = Content & { episodeIds: number[] };
 export function videoFiles(db: Database, kind: "movie", id: number): Content[];
 export function videoFiles(db: Database, kind: "tv", id: number): Covered[];
 export function videoFiles(db: Database, kind: Kind, id: number) {
-  const rows = db.query<{
+  const rows = typedAll(db, sql<{
     id: string; relative_path: string; size_bytes: number; probe_json: string; episode_id: number | null;
-  },[number]>(`SELECT file_id AS id,relative_path,size_bytes,probe_json,episode_id
-    FROM ${videoFileMembers(db,kind)}
-    WHERE version_id=? ORDER BY sequence,file_id,episode_id`).all(id);
+  }>`SELECT file_id AS id,relative_path,size_bytes,probe_json,episode_id
+    FROM ${sql.raw(videoFileMembers(db,kind))}
+    WHERE version_id=${id} ORDER BY sequence,file_id,episode_id`);
   const files = new Map<string,Content & { episodeIds?: number[] }>();
   for (const row of rows) {
     let file = files.get(row.id);

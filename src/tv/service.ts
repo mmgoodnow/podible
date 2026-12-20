@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 import { ensurePresentIntent } from "../media/retention-service";
 import { withdrawMediaRequest } from "../media/request-lifecycle";
 import { canonicalTvSeasons, configuredTvCatalog, tvSpecialEpisodeKeySchema, verifiedTvSpecials, TvCatalogError, type TvCatalog } from "./catalog";
@@ -42,7 +42,7 @@ function selectedEpisodeKeys(scope: NativeTvScope, seasons: ReturnType<typeof ca
   return new Set([...specialKeys, ...scope.seasonNumbers.flatMap(season => seasons.get(season)!.map(ep => ep.key))]);
 }
 
-export async function requestTvSelection(repo: BooksRepo, catalog: TvCatalog, userId: number,
+export async function requestTvSelection(repo: Access<"transaction" | "tv" | "getSettings" | "tvRetention" | "retention" | "testRequests" | "admit">, catalog: TvCatalog, userId: number,
   input: z.input<typeof tvRequestSelectionSchema>, options: { testOnly?: boolean } = {}) {
   const selection = tvRequestSelectionSchema.parse(input);
   const scope = { ...selection, seasonNumbers: selection.seasonNumbers ?? [], specialEpisodeKeys: selection.specialEpisodeKeys ?? [] };
@@ -82,7 +82,7 @@ export async function requestTvSelection(repo: BooksRepo, catalog: TvCatalog, us
 }
 
 /** Metadata-only intake hook. No acquisition, external mutation, or implicit resurrection. */
-export async function refreshNativeTvRequests(repo: BooksRepo, catalog: TvCatalog = configuredTvCatalog(repo.getSettings()),
+export async function refreshNativeTvRequests(repo: Access<"getSettings" | "tv" | "getJsonState" | "transaction" | "setJsonState">, catalog: TvCatalog = configuredTvCatalog(repo.getSettings()),
   options: { limit?: number; assertActive?: () => void } = {}) {
   const limit = z.number().int().min(1).max(100).parse(options.limit ?? 25);
   const requests = repo.tv.requests().filter((request) => !request.withdrawn_at && nativeTvRequestScope(request));
@@ -127,6 +127,6 @@ export async function refreshNativeTvRequests(repo: BooksRepo, catalog: TvCatalo
   return { refreshed, errors };
 }
 
-export function withdrawTvRequest(repo: BooksRepo, requestId: number) {
+export function withdrawTvRequest(repo: Access<"movies" | "tv" | "transaction" | "createJob" | "withdrawWork" | "retention">, requestId: number) {
   return withdrawMediaRequest(repo, "tv", requestId);
 }

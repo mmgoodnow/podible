@@ -2,6 +2,57 @@
 
 Make the shared media engine responsible for shared behavior. Keep one self-hosted service. Replace replay with small, explicit operations in the application database, without sacrificing crash recovery or seeding obligations.
 
+## Data access: give each caller only what it needs
+
+At `e4b4b1d6`, 109 production files named `BooksRepo`. The problem wasn't its
+name. The same object let code read an ebook, change server settings, retry
+someone else's job and reserve a torrent. That made unrelated features hard
+to change or test independently.
+
+**One place connects the pieces.** The process entry points build the stores
+for a connection. Only the wiring code needs to know every store. A caller
+declares the operations it needs, including the needs of anything it calls.
+For example, reading the settings for a status page does not grant permission
+to change them. A job that needs to reserve a transfer must not get the ability
+to create its own worker lease. Keep these contracts small enough to test
+with ordinary objects. Do not derive them from the concrete assembly class,
+pass the entire application context through a helper, or hide it behind an alias.
+These are compile-time boundaries, not a substitute for user authorization.
+
+The [assembly](../src/repo.ts) still has the historical name `BooksRepo`.
+The server and worker construct it; application code should never import it.
+Ask for a service's own methods directly, or use a named subset of the
+[store operations](../src/runtime/store-ports.ts) when a task spans stores.
+For example, `Access<"readSettings">` cannot save settings. A router or
+dispatcher combines what its handlers require, not the reverse. Keep
+execution scoping at the dispatcher so a task cannot grant itself a new lease.
+
+**One connection per unit of work.** The code making a decision owns the
+transaction. For example, checking a reservation, recording the transfer and
+linking it to the acquisition must succeed or roll back together. Every
+participating store uses the same SQLite connection. Worker writes check
+the current lease inside the write transaction. No provider request, file
+copy or other asynchronous operation belongs inside that transaction.
+
+**One way to query application data.** Build queries with the generated
+schema in `@podible/database`. Kysely compiles the statement; the synchronous
+Bun adapter executes it on the caller's connection. Use the query builder
+for ordinary reads and writes. For complex SQLite expressions and recursive
+queries use Kysely's parameterized SQL templates. Bind data, including JSON,
+as values. Never mix it into SQL text. A declared result type is not runtime
+validation of persisted JSON. There is no second schema or connection pool.
+
+Keep native SQLite operations for the driver, transaction control, connection
+pragmas, schema installation and introspection. Independent test oracles and
+tools inspecting an archived schema must not depend on today's application
+model. These exceptions are not a route for ordinary application queries.
+
+**Acceptance:** enforce both the caller boundary and the database boundary
+in CI. Check generated types against a fresh installation, run rollback and
+stale-worker cases, and exercise the lifecycle scenarios on the real stores.
+Changing a dependency contract must not change which item gets downloaded,
+published or retired.
+
 ## Active decision: replace the family-specific lifecycle
 
 The previous plan shared a loop but left three different stores and several

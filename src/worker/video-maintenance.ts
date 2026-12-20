@@ -1,3 +1,5 @@
+import type { Access } from "../runtime/store-ports";
+import type { WorkerTask } from "./context";
 import type { AppSettings } from "@podible/application/settings-schema";
 import { movieRoots } from "../movies/acquisition-input";
 import { publishMovieVersion, reconcileMovieView } from "../movies/publication";
@@ -7,19 +9,19 @@ import { configuredTvServices } from "../tv/runtime";
 import { recoverPublications, withPublicationLock, type PublicationRequest, type ViewRoots } from "../media/publication";
 import { assertVideoStorage, prepareVideoStorage } from "../media/video-storage";
 import { assertActive as assertWorkerActive } from "@podible/application/capabilities";
-import { type WorkerContext } from "./context";
 
-type Catalog = WorkerContext["repo"];
+type Catalog = Access<"movies" | "tv">;
+type Maintenance<K extends keyof Catalog> = WorkerTask<K | "getJsonState" | "setJsonState" | "transaction" | "registrationCache">;
 
 // A retry reads today's intents, not an old list from before another publisher resumed.
 function maintenance<K extends "movies" | "tv", Library extends { scan(): Promise<void> }>(screen: {
   key: K;
   roots(root: string, view: string): ViewRoots;
-  library(ctx: WorkerContext, settings: AppSettings): Library;
+  library(ctx: Maintenance<K>, settings: AppSettings): Library;
   publish(input: PublicationRequest & { repo: Catalog[K]; library: Library }): Promise<boolean>;
   reconcile(repo: Catalog[K], roots: ViewRoots, active: () => void): Promise<unknown>;
 }) {
-  return async (ctx: WorkerContext): Promise<"done"> => {
+  return async (ctx: Maintenance<K>): Promise<"done"> => {
     const repo = ctx.repo[screen.key];
     if (!repo.hasTargets()) return "done";
     const settings = ctx.getSettings();

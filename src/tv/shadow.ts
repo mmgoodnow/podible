@@ -1,10 +1,10 @@
 import type { AppSettings } from "@podible/application/settings-schema";
 import type { JobRow } from "../app-types";
-import type { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 import { TEXT_AGENT_MODEL } from "../ai-models";
 import { observedFiles } from "../media/observed-files";
 import type { ModelProvider } from "@openai/agents-core";
-import type { Repository, Settings } from "../runtime/capabilities";
+import type { Stores, Settings } from "../runtime/capabilities";
 import { assertActive, type Lease } from "@podible/application/capabilities";
 import { probeVideo } from "../media/probe-video";
 import { factsFromVideoProbe, videoProbeSchema } from "@podible/video/facts";
@@ -27,7 +27,7 @@ export type TVShadowServices = {
 };
 export type TvShadowServices = TVShadowServices;
 type Configuration = Settings & { modelProvider?: ModelProvider };
-type Context = Configuration & Repository & Lease & { tvShadowServices?: TVShadowServices };
+type Context = Configuration & Stores<"tvShadow"> & Lease & { tvShadowServices?: TVShadowServices };
 
 export function configuredTvShadowServices(ctx: Configuration): TVShadowServices {
   const settings = ctx.getSettings();
@@ -85,7 +85,7 @@ export function redactTvShadow<T>(value: T, settings: AppSettings): T {
   return visit(value) as T;
 }
 
-export function queueTvShadowCase(repo: BooksRepo, caseId: number) {
+export function queueTvShadowCase(repo: Access<"tvShadow" | "createJob">, caseId: number) {
   return repo.tvShadow.transaction(() => {
     const job = repo.createJob({ type: "tv_shadow_evaluate", payload: { caseId }, idempotencyKey: `tv-shadow:${caseId}`, maxAttempts: 3 });
     repo.tvShadow.attachJob(caseId, job.id);
@@ -93,7 +93,7 @@ export function queueTvShadowCase(repo: BooksRepo, caseId: number) {
   });
 }
 
-export async function syncTvShadow(ctx: Context, services = ctx.tvShadowServices ?? configuredTvShadowServices(ctx)) {
+export async function syncTvShadow(ctx: Context & Stores<"tv" | "createJob">, services = ctx.tvShadowServices ?? configuredTvShadowServices(ctx)) {
   const settings = ctx.getSettings();
   if (!settings.tv.sonarrUrl.trim() || !settings.tv.sonarrApiKey.trim()) throw new Error("Configure the server Sonarr connection for TV observation");
   const observations = await services.observe();

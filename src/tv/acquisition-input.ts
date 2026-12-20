@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { AppSettings } from "@podible/application/settings-schema";
-import type { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 import type { TvInspectionStore } from "./inspection";
 import type { TvServices } from "./runtime";
 import type { TvAcquisition, TvEpisode } from "./types";
@@ -11,21 +11,23 @@ import { tvSeasonPackPromotionTargets } from "./season-promotion-pilot";
 import { matchesTvSeasonRoster, readTvSeasonPromotion, readTvSeasonSelection, tvSeasonPromotionSchema, type TvSeasonSelection } from "./season-promotion";
 import { episodeBatches, tvSeasonPackHint } from "@podible/tv/episodes";
 
-function tvJobs(repo:BooksRepo, requestId:number, reason:"initial"|"recovery"|"upgrade",
+type TvAdmission = Access<"tv" | "admit">;
+
+function tvJobs(repo:TvAdmission, requestId:number, reason:"initial"|"recovery"|"upgrade",
   episodes?:number[],seasons=false,decision?:object) {
   const receipt = repo.admit({kind:"tv",requestId,reason,episodes,seasons,decision});
   const rows = seasons ? receipt.all : receipt.primary ? [receipt.primary] : [];
   return rows.map(({shared,acquisition})=>({shared,acquisition:repo.tv.acquisition(acquisition.key!)!}));
 }
 
-export function queueTvAcquisition(repo: BooksRepo, requestId: number, reason: "initial" | "recovery" | "upgrade" = "initial", batchEpisodeIds?: number[]) {
+export function queueTvAcquisition(repo: TvAdmission, requestId: number, reason: "initial" | "recovery" | "upgrade" = "initial", batchEpisodeIds?: number[]) {
   return tvJobs(repo,requestId,reason,batchEpisodeIds)[0]!;
 }
 export type StalledPack = { key: string; hash: string };
-export function queueTvPackFallback(repo: BooksRepo, requestId: number, ids: number[], stalledPacks: StalledPack[]) {
+export function queueTvPackFallback(repo: TvAdmission, requestId: number, ids: number[], stalledPacks: StalledPack[]) {
   return tvJobs(repo,requestId,"recovery",ids,false,{stalledPacks})[0]!;
 }
-export function queueTvSeasons(repo: BooksRepo, requestId: number, reason: "initial" | "recovery" = "initial", episodeIds?: number[]) {
+export function queueTvSeasons(repo: TvAdmission, requestId: number, reason: "initial" | "recovery" = "initial", episodeIds?: number[]) {
   return tvJobs(repo,requestId,reason,episodeIds,true);
 }
 /** Bound execution, not request intent. Remaining episodes continue after publication. */
@@ -36,7 +38,7 @@ export function recoveryProbes<T>(episodes: T[]) {
   return [...new Set([episodes[0], episodes.at(-1), episodes[Math.floor(episodes.length / 2)]].filter(ep => ep !== undefined))];
 }
 
-function registrationIdentity(repo: BooksRepo["tv"], current: AppSettings, clientId: string, requestId: number,
+function registrationIdentity(repo: Access<"tv">["tv"], current: AppSettings, clientId: string, requestId: number,
   target: { id: number; entry_id: number }, promotion: { fingerprint: string } | null) {
   const configuration = createHash("sha256").update(JSON.stringify([
     current.tv, current.movies.plexUrl, clientId,
@@ -48,7 +50,7 @@ function registrationIdentity(repo: BooksRepo["tv"], current: AppSettings, clien
   ])).digest("hex");
 }
 
-export function assertTvRegistration(repo: BooksRepo["tv"], settings: AppSettings, clientId: string,
+export function assertTvRegistration(repo: Access<"tv">["tv"], settings: AppSettings, clientId: string,
   pin: NonNullable<TvInspectionStore["adding"]>) {
   const acquisition = repo.acquisition(pin.acquisitionId);
   const target = acquisition && repo.target(acquisition.target_id);
@@ -59,7 +61,7 @@ export function assertTvRegistration(repo: BooksRepo["tv"], settings: AppSetting
     throw new Error("TV configuration changed during registration");
 }
 
-export function tvRequest(books: BooksRepo, acquisition: TvAcquisition, services: TvServices, settings: () => AppSettings) {
+export function tvRequest(books: Access<"tv" | "retention">, acquisition: TvAcquisition, services: TvServices, settings: () => AppSettings) {
   const repo = books.tv;
   if (!acquisition.request_id) throw Error("Unknown TV acquisition execution");
   const target = repo.target(acquisition.target_id)!;
@@ -86,7 +88,7 @@ export function tvRequest(books: BooksRepo, acquisition: TvAcquisition, services
   return { target, entry, requestId, missing, intake, promotion, scope, assertDemand };
 }
 
-export function tvPromotionChecks(books: BooksRepo, request: ReturnType<typeof tvRequest>,
+export function tvPromotionChecks(books: Access<"tv" | "retention" | "getJsonState">, request: ReturnType<typeof tvRequest>,
   expected: string, services: TvServices, settings: AppSettings) {
   const {target, requestId, promotion, scope} = request;
   const promotionAllowed = () => tvSeasonPackPromotionTargets(books).has(target.id);
@@ -111,7 +113,7 @@ export function tvPromotionChecks(books: BooksRepo, request: ReturnType<typeof t
   return { promotionAllowed, promotionScope, promotionSelection, verifyRoster };
 }
 
-export async function tvSnapshot(books: BooksRepo, acquisition: TvAcquisition, request: ReturnType<typeof tvRequest>,
+export async function tvSnapshot(books: Parameters<typeof reusableTvSources>[0] & Access<"tv" | "transaction" | "contentLoss">, acquisition: TvAcquisition, request: ReturnType<typeof tvRequest>,
   active: () => void, resumed: { episodeIds: number[] } | undefined, verifying: { items: number[] } | undefined,
   recordedVersion: number | undefined) {
   const repo = books.tv;

@@ -2,8 +2,12 @@ import { z } from "zod";
 
 import { defineMethod, defineRouter } from "./framework";
 import { emptyParamsSchema, jobRowSchema, jobTypeSchema, limitSchema, positiveIntSchema } from "./schemas";
-import { enrichJob, RpcError } from "./shared";
+import { enrichJob, RpcError, type RpcContext } from "./shared";
 import { JOB_TYPES } from "../job-types";
+import type { Access } from "../runtime/store-ports";
+
+type JobReads = Access<"listJobsByType" | "getJob"> & Parameters<typeof enrichJob>[0]["repo"];
+export type JobsStores = JobReads & Access<"retryJob">;
 
 const allJobTypes = JOB_TYPES;
 
@@ -22,7 +26,7 @@ export const jobsRouter = defineRouter({
     resultSchema: z.object({
       jobs: z.array(jobRowSchema),
     }),
-    async handler(ctx, params) {
+    async handler(ctx: RpcContext<JobReads>, params) {
       const jobs = params.type
         ? ctx.repo.listJobsByType(params.type)
         : allJobTypes.flatMap((jobType) => ctx.repo.listJobsByType(jobType));
@@ -45,7 +49,7 @@ export const jobsRouter = defineRouter({
     resultSchema: z.object({
       job: jobRowSchema,
     }),
-    async handler(ctx, params) {
+    async handler(ctx: RpcContext<JobReads>, params) {
       const job = ctx.repo.getJob(params.jobId);
       if (!job) {
         throw new RpcError(-32000, "Job not found", { error: "not_found", jobId: params.jobId });
@@ -63,7 +67,7 @@ export const jobsRouter = defineRouter({
     resultSchema: z.object({
       job: jobRowSchema,
     }),
-    async handler(ctx, params) {
+    async handler(ctx: RpcContext<Access<"getJob" | "retryJob">>, params) {
       const job = ctx.repo.getJob(params.jobId);
       if (!job) {
         throw new RpcError(-32000, "Job not found", { error: "not_found", jobId: params.jobId });

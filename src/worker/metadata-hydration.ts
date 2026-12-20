@@ -1,15 +1,14 @@
+import type { Access } from "../runtime/store-ports";
 import type { JobRow } from "../app-types";
 import { isExecutionInterruption } from "../runtime/execution-control";
 import {
   CURRENT_OPENLIBRARY_METADATA_VERSION,
   hydrateBookFromOpenLibrary,
 } from "../library/hydration";
-import type { BooksRepo } from "../repo";
 
 import { assertActive, type Lease, log, type LogSink } from "@podible/application/capabilities";
-import { type Repository } from "../runtime/capabilities";
 
-export function queueStaleMetadataHydration(repo: BooksRepo): JobRow | null {
+export function queueStaleMetadataHydration(repo: Access<"catalog" | "listJobsByType" | "createJob">): JobRow | null {
   const stale = repo.catalog.listBooksWithStaleOpenLibraryMetadata(CURRENT_OPENLIBRARY_METADATA_VERSION);
   if (stale.length === 0) return null;
 
@@ -25,7 +24,7 @@ export function queueStaleMetadataHydration(repo: BooksRepo): JobRow | null {
   });
 }
 
-export async function processMetadataHydrationJob<C extends Repository & Lease & LogSink>(ctx: C, job: JobRow): Promise<"done"> {
+export async function processMetadataHydrationJob<C extends { repo: Parameters<typeof hydrateBookFromOpenLibrary>[0] } & Lease & LogSink>(ctx: C, job: JobRow): Promise<"done"> {
   assertActive(ctx);
   const stale = ctx.repo.catalog.listBooksWithStaleOpenLibraryMetadata(CURRENT_OPENLIBRARY_METADATA_VERSION);
   const failed: number[] = [];

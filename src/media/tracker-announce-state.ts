@@ -1,3 +1,4 @@
+import { dbSql, sql, typedGet, typedRun } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { infoHashFromTorrentBytes, rewriteTorrentAnnounces } from "./torrent";
 import { rotateTrackerAnnounces, TrackerRotationError, usableAnnounces } from "./tracker-rotation";
@@ -7,21 +8,22 @@ type Observation = { digest: string; hash: string; rowId: number };
 type Rotation = {
   active: string; previous: string[]; donors: number[]; candidate?: Observation; pending: boolean;
 };
-type Donor = { key: string; provider: string; torrent_bytes: Uint8Array; updated_at: string };
 
 export class TrackerAnnounceState {
   constructor(private db: Database, private beforeWrite: () => void = () => {}) {}
 
   private get(provider: string): Rotation | null {
-    const row = this.db.query<{ value_json: string }, [string]>("SELECT value_json FROM app_state WHERE key=?").get(prefix + provider);
+    const row = typedGet(this.db, dbSql.selectFrom("app_state").select("value_json").where("key", "=", prefix + provider));
     return row ? JSON.parse(row.value_json) : null;
   }
 
   private save(provider: string, state: Rotation) {
     this.beforeWrite();
-    this.db.query(`INSERT INTO app_state(key,value_json,updated_at) VALUES(?,?,?)
-      ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at`)
-      .run(prefix + provider, JSON.stringify(state), new Date().toISOString());
+    typedRun(this.db, dbSql.insertInto("app_state").values({
+      key: prefix + provider, value_json: JSON.stringify(state), updated_at: new Date().toISOString(),
+    }).onConflict(oc => oc.column("key").doUpdateSet(eb => ({
+      value_json: eb.ref("excluded.value_json"), updated_at: eb.ref("excluded.updated_at"),
+    }))));
   }
 
   private observation(bytes: Uint8Array, rowId: number): Observation | null {
@@ -34,16 +36,15 @@ export class TrackerAnnounceState {
     if (this.get(provider)) return;
     const fresh = this.observation(bytes, 0);
     if (!fresh) return;
-    const old = this.db.query<{ rowid: number; torrent_bytes: Uint8Array }, [string]>(
-      "SELECT rowid,torrent_bytes FROM torrent_cache WHERE provider=? ORDER BY updated_at DESC,rowid DESC LIMIT 1",
-    ).get(provider);
+    const old = typedGet(this.db, dbSql.selectFrom("torrent_cache").select([sql<number>`rowid`.as("rowid"), "torrent_bytes"])
+      .where("provider", "=", provider).orderBy("updated_at desc").orderBy(sql`rowid`, "desc").limit(1));
     const baseline = old && this.observation(old.torrent_bytes, old.rowid);
     this.save(provider, { active: baseline?.digest ?? fresh.digest, donors: baseline ? [baseline.rowId] : [],
       previous: [], pending: false });
   }
 
   recordFetch(provider: string, key: string, bytes: Uint8Array) {
-    const rowId = this.db.query<{ rowid: number }, [string]>("SELECT rowid FROM torrent_cache WHERE key=?").get(key)?.rowid;
+    const rowId = typedGet(this.db, dbSql.selectFrom("torrent_cache").select(sql<number>`rowid`.as("rowid")).where("key", "=", key))?.rowid;
     if (rowId === undefined) return;
     const fresh = this.observation(bytes, rowId);
     const state = this.get(provider);
@@ -62,11 +63,9 @@ export class TrackerAnnounceState {
   }
 
   private donor(provider: string, state: Rotation) {
-    const byId = this.db.query<Donor, [number, string]>(
-      "SELECT key,provider,torrent_bytes,updated_at FROM torrent_cache WHERE rowid=? AND provider=?",
-    );
+    const byId = dbSql.selectFrom("torrent_cache").select(["key", "provider", "torrent_bytes", "updated_at"]).where("provider", "=", provider);
     for (const id of state.donors) {
-      const row = byId.get(id, provider);
+      const row = typedGet(this.db, byId.where(sql<number>`rowid`, "=", id));
       if (!row) continue;
       try {
         const parsed = usableAnnounces(row.torrent_bytes);
@@ -87,16 +86,15 @@ export class TrackerAnnounceState {
   }
 
   pendingProvider() {
-    const row = this.db.query<{ key: string }, [string, string]>(
-      "SELECT key FROM app_state WHERE key>=? AND key<? AND json_extract(value_json,'$.pending')=1 ORDER BY updated_at,key LIMIT 1",
-    ).get(prefix, "tracker-announces:v1;");
-    return row?.key.slice(prefix.length) ?? null;
+    const row = typedGet(this.db, dbSql.selectFrom("app_state").select("key").where("key", ">=", prefix).where("key", "<", "tracker-announces:v1;")
+      .where(sql<number>`json_extract(value_json,'$.pending')`, "=", 1).orderBy("updated_at").orderBy("key").limit(1));
+    return row?.key?.slice(prefix.length) ?? null;
   }
 
   defer(provider: string) {
     this.beforeWrite();
-    this.db.query("UPDATE app_state SET updated_at=? WHERE key=? AND json_extract(value_json,'$.pending')=1")
-      .run(new Date().toISOString(), prefix + provider);
+    typedRun(this.db, dbSql.updateTable("app_state").set({ updated_at: new Date().toISOString() })
+      .where("key", "=", prefix + provider).where(sql<number>`json_extract(value_json,'$.pending')`, "=", 1));
   }
 
   async reconcile(provider: string, options: Pick<Parameters<typeof rotateTrackerAnnounces>[0], "rpc" | "clientId" | "roots">) {
@@ -111,9 +109,9 @@ export class TrackerAnnounceState {
     const result = await rotateTrackerAnnounces({ ...options, db: this.db, provider, apply: true, maxWrites: 20,
       confirmed: { donor: donor.row, digest: state.active, previous: state.previous, assertCurrent } });
     assertCurrent();
-    this.db.query(`UPDATE app_state SET value_json=json_set(value_json,'$.pending',json(?)),updated_at=?
-      WHERE key=? AND json_extract(value_json,'$.active')=?`)
-      .run(JSON.stringify(result.remaining), new Date().toISOString(), prefix + provider, state.active);
+    typedRun(this.db, dbSql.updateTable("app_state").set({
+      value_json: sql<string>`json_set(value_json,'$.pending',json(${JSON.stringify(result.remaining)}))`, updated_at: new Date().toISOString(),
+    }).where("key", "=", prefix + provider).where(sql<string>`json_extract(value_json,'$.active')`, "=", state.active));
     return result;
   }
 }

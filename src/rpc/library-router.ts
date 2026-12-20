@@ -34,6 +34,35 @@ import {
 } from "./schemas";
 import { enrichLibraryBookPlayback, enrichLibraryBookProgress, RpcError, type RpcContext } from "./shared";
 import type { BookRow } from "../app-types";
+import type { Access } from "../runtime/store-ports";
+
+type Catalog = Access<"catalog">["catalog"];
+type Playback = Parameters<typeof enrichLibraryBookPlayback>[0];
+type LibraryPage = Playback & { readonly catalog: Pick<Catalog, "listBooks"> };
+type CollectionReads = Playback & { readonly catalog: Pick<Catalog, "listBooksByAuthor" | "listBooksBySeries"> };
+type ProgressReads = Playback & Parameters<typeof enrichLibraryBookProgress>[0] & Parameters<typeof bookDownloadClient>[0];
+type InProgressReads = ProgressReads & { readonly catalog: Pick<Catalog, "listInProgressBooks"> };
+type ReleaseReads = { readonly bookReleases: Pick<Access<"bookReleases">["bookReleases"], "forBook"> };
+type BookDetail = ProgressReads & ReleaseReads & {
+  readonly catalog: Pick<Catalog, "getBook" | "claims">;
+  readonly assets: Pick<Access<"assets">["assets"], "listAssetsByBook">;
+};
+type TranscriptStatus = Access<"getSettings"> & Parameters<typeof getBookTranscriptStatus>[0] & {
+  readonly catalog: Pick<Catalog, "getBookRow">;
+};
+type Withdrawal = { readonly catalog: Pick<Catalog, "withdrawRequest"> };
+type BookDeletion = Access<"transaction" | "createJob"> & { readonly catalog: Pick<Catalog, "deleteBook"> };
+
+export type LibraryStores = Access<"catalog" | "bookReleases" | "assets" | "getSettings" | "createJob" | "transaction">
+  & Parameters<typeof enrichLibraryBookPlayback>[0]
+  & Parameters<typeof bookDownloadClient>[0]
+  & Parameters<typeof enrichLibraryBookProgress>[0]
+  & Parameters<typeof createOrReuseBookFromOpenLibrary>[0]
+  & Parameters<typeof admitBookFormats>[0]
+  & Parameters<typeof queueBookSelection>[0]
+  & Parameters<typeof hydrateBookFromOpenLibrary>[0]
+  & Parameters<typeof getBookTranscriptStatus>[0]
+  & Parameters<typeof requestBookTranscription>[0];
 
 const RELEASE_SEARCH_TTL_MS = 30 * 60 * 1000;
 const libraryListParamsSchema = emptyParamsSchema.extend({
@@ -42,7 +71,7 @@ const libraryListParamsSchema = emptyParamsSchema.extend({
 const libraryPageSchema = z.object({
   items: z.array(libraryBookWithPlaybackSchema), nextCursor: positiveIntSchema.optional(),
 });
-function readLibraryPage(ctx: RpcContext, params: z.output<typeof libraryListParamsSchema>): z.output<typeof libraryPageSchema> {
+function readLibraryPage(ctx: RpcContext<LibraryPage>, params: z.output<typeof libraryListParamsSchema>): z.output<typeof libraryPageSchema> {
   const result = ctx.repo.catalog.listBooks(params.limit ?? 50, params.cursor, params.q);
   return { ...result, items: result.items.map((book) => enrichLibraryBookPlayback(ctx.repo, ctx.request, book)) };
 }
@@ -100,7 +129,7 @@ export const libraryRouter = defineRouter({
     summary: "Read the authenticated actor and first Library page in one request.",
     paramsSchema: libraryListParamsSchema.omit({ cursor: true }).strict(),
     resultSchema: authRouter.routes.me.resultSchema.and(z.object({ q: z.string(), library: libraryPageSchema })),
-    async handler(ctx, params) {
+    async handler(ctx: RpcContext<LibraryPage>, params) {
       return { ...await authRouter.routes.me.handler(ctx, {}), q: params.q ?? "", library: readLibraryPage(ctx, params) };
     },
   }),
@@ -126,7 +155,7 @@ export const libraryRouter = defineRouter({
       releases: z.array(releaseRowSchema),
       assets: z.array(assetRowSchema),
     }),
-    async handler(ctx, params) {
+    async handler(ctx: RpcContext<BookDetail>, params) {
       const book = ctx.repo.catalog.getBook(params.bookId);
       if (!book) {
         throw new RpcError(-32000, "Book not found", { error: "not_found", bookId: params.bookId });
@@ -163,7 +192,7 @@ export const libraryRouter = defineRouter({
       libraryBooks: z.array(libraryBookWithPlaybackSchema),
       openLibraryBooks: z.array(openLibraryCandidateSchema),
     }),
-    async handler(ctx, params) {
+    async handler(ctx: RpcContext<CollectionReads>, params) {
       const seriesKey = normalizeSeriesKey(params.seriesKey ?? null);
       const seriesName = params.seriesName?.trim() || null;
       const localBooks = ctx.repo.catalog.listBooksBySeries({ seriesKey, seriesName });
@@ -209,7 +238,7 @@ export const libraryRouter = defineRouter({
       libraryBooks: z.array(libraryBookWithPlaybackSchema),
       openLibraryBooks: z.array(openLibraryCandidateSchema),
     }),
-    async handler(ctx, params) {
+    async handler(ctx: RpcContext<CollectionReads>, params) {
       const authorName = params.authorName.trim();
       const localBooks = ctx.repo.catalog.listBooksByAuthor(authorName);
       const openLibraryBooks = await searchOpenLibraryAuthor(authorName, params.limit ?? 50);
@@ -231,7 +260,7 @@ export const libraryRouter = defineRouter({
     resultSchema: z.object({
       items: z.array(libraryBookWithPlaybackSchema),
     }),
-    async handler(ctx, params) {
+    async handler(ctx: RpcContext<InProgressReads>, params) {
       const items = ctx.repo.catalog.listInProgressBooks(params.bookIds);
       const hasDownloading = items.some((book) => book.audioStatus === "downloading" || book.ebookStatus === "downloading");
       const client = hasDownloading ? bookDownloadClient(ctx.repo, ctx.bookTorrentClient) : null;
@@ -254,7 +283,7 @@ export const libraryRouter = defineRouter({
       acquisition_job_id: positiveIntSchema,
       acquisition_job_ids: z.array(positiveIntSchema),
     }),
-    async handler(ctx, params) {
+    async handler(ctx: RpcContext<LibraryStores>, params) {
       let result: Awaited<ReturnType<typeof createOrReuseBookFromOpenLibrary>>;
       try {
         result = await createOrReuseBookFromOpenLibrary(ctx.repo, params.openLibraryKey.trim(), {
@@ -299,7 +328,7 @@ export const libraryRouter = defineRouter({
       rejectedGuids: z.array(z.string()),
       rejectedInfoHashes: z.array(z.string()),
     }),
-    async handler(ctx, params) {
+    async handler(ctx: RpcContext<LibraryStores>, params) {
       const book = ctx.repo.catalog.getBookRow(params.bookId);
       if (!book) {
         throw new RpcError(-32000, "Book not found", { error: "not_found", bookId: params.bookId });
@@ -340,7 +369,7 @@ export const libraryRouter = defineRouter({
       expiresAt: z.string(),
       results: z.array(releaseSearchResultSchema),
     }),
-    async handler(ctx, params) {
+    async handler(ctx: RpcContext<LibraryStores>, params) {
       const book = ctx.repo.catalog.getBookRow(params.bookId);
       if (!book) {
         throw new RpcError(-32000, "Book not found", { error: "not_found", bookId: params.bookId });
@@ -388,7 +417,7 @@ export const libraryRouter = defineRouter({
       }),
     }),
     resultSchema: queuedSelection,
-    async handler(ctx, params) {
+    async handler(ctx: RpcContext<LibraryStores>, params) {
       const book = ctx.repo.catalog.getBookRow(params.bookId);
       if (!book) {
         throw new RpcError(-32000, "Book not found", { error: "not_found", bookId: params.bookId });
@@ -454,7 +483,7 @@ export const libraryRouter = defineRouter({
     summary: "Queue full library filesystem refresh scan.",
     paramsSchema: emptyParamsSchema,
     resultSchema: jobIdResultSchema,
-    async handler(ctx) {
+    async handler(ctx: RpcContext<Access<"createJob">>) {
       const job = ctx.repo.createJob({
         type: "full_library_refresh",
       });
@@ -481,7 +510,7 @@ export const libraryRouter = defineRouter({
       deletedAssetFileCount: z.number().int().nonnegative(),
       deletedAssetPaths: z.array(z.string()),
     }),
-    async handler(ctx, params) {
+    async handler(ctx: RpcContext<LibraryStores>, params) {
       const book = ctx.repo.catalog.getBookRow(params.bookId);
       if (!book) {
         throw new RpcError(-32000, "Book not found", { error: "not_found", bookId: params.bookId });
@@ -571,7 +600,7 @@ export const libraryRouter = defineRouter({
       attempted: z.number().int().nonnegative(),
       updatedBookIds: z.array(positiveIntSchema),
     }),
-    async handler(ctx, params) {
+    async handler(ctx: RpcContext<LibraryStores>, params) {
       const books = params.bookId === undefined ? ctx.repo.catalog.listAllBooks() : [ctx.repo.catalog.getBook(params.bookId)];
       const resolved = books.filter((book): book is NonNullable<typeof book> => Boolean(book));
       if (params.bookId !== undefined && resolved.length === 0) {
@@ -607,7 +636,7 @@ export const libraryRouter = defineRouter({
       jobId: positiveIntSchema.nullable(),
       error: z.string().nullable(),
     }),
-    async handler(ctx, params) {
+    async handler(ctx: RpcContext<TranscriptStatus>, params) {
       const book = ctx.repo.catalog.getBookRow(params.bookId);
       if (!book) {
         throw new RpcError(-32000, "Book not found", { error: "not_found", bookId: params.bookId });
@@ -642,7 +671,7 @@ export const libraryRouter = defineRouter({
       jobId: positiveIntSchema.nullable(),
       error: z.string().nullable(),
     }),
-    async handler(ctx, params) {
+    async handler(ctx: RpcContext<LibraryStores>, params) {
       const book = ctx.repo.catalog.getBookRow(params.bookId);
       if (!book) {
         throw new RpcError(-32000, "Book not found", { error: "not_found", bookId: params.bookId });
@@ -671,7 +700,7 @@ export const libraryRouter = defineRouter({
     summary: "Withdraw only your own request. Keep library files and other requests.",
     paramsSchema: emptyParamsSchema.extend({ bookId: positiveIntSchema }),
     resultSchema: z.object({ withdrawn: z.boolean() }),
-    handler(ctx, { bookId }) {
+    handler(ctx: RpcContext<Withdrawal>, { bookId }) {
       return { withdrawn: ctx.repo.catalog.withdrawRequest(bookId, ctx.session!.user_id) };
     },
   }),
@@ -690,7 +719,7 @@ export const libraryRouter = defineRouter({
       deletedTranscriptPaths: z.array(z.string()),
       deletedCoverPath: z.string().nullable(),
     }),
-    handler(ctx, params) {
+    handler(ctx: RpcContext<BookDeletion>, params) {
       ctx.repo.transaction(() => {
         if (!ctx.repo.catalog.deleteBook(params.bookId)) {
           throw new RpcError(-32000, "Book not found", { error: "not_found", bookId: params.bookId });
@@ -720,7 +749,7 @@ export const releasesRouter = defineRouter({
     resultSchema: z.object({
       releases: z.array(releaseRowSchema),
     }),
-    async handler(ctx, params) {
+    async handler(ctx: RpcContext<ReleaseReads>, params) {
       return { releases: ctx.repo.bookReleases.forBook(params.bookId) };
     },
   }),

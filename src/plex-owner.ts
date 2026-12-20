@@ -1,11 +1,15 @@
 import type { AppSettings } from "@podible/application/settings-schema";
 import { decodePlexTokenExpiry, refreshPlexDeviceToken, type PlexClientIdentity } from "./plex";
-import { BooksRepo, PLEX_OWNER_DEVICE_STATE } from "./repo";
+import type { Access } from "./runtime/store-ports";
+import { PLEX_OWNER_DEVICE_STATE } from "./db/settings-store";
 
 type OwnerDevice = { clientIdentifier: string; kid: string; privateKeyPkcs8: string };
 const refreshLeadMs = 24 * 60 * 60_000;
 
-function writeOwnerCredential(repo: BooksRepo, settings: AppSettings, token: string, device: OwnerDevice): AppSettings {
+type OwnerWrite = Access<"updateSettings" | "setJsonState">;
+type OwnerCapture = OwnerWrite & Access<"transaction" | "getSettings">;
+
+function writeOwnerCredential(repo: OwnerWrite, settings: AppSettings, token: string, device: OwnerDevice): AppSettings {
   const updated = repo.updateSettings({ ...settings, auth: { ...settings.auth, plex: {
     ...settings.auth.plex, ownerToken: token, ownerClientIdentifier: device.clientIdentifier,
   } } });
@@ -13,12 +17,12 @@ function writeOwnerCredential(repo: BooksRepo, settings: AppSettings, token: str
   return updated;
 }
 
-export function capturePlexOwnerCredential(repo: BooksRepo, token: string, identity: PlexClientIdentity): AppSettings {
+export function capturePlexOwnerCredential(repo: OwnerCapture, token: string, identity: PlexClientIdentity): AppSettings {
   const { clientIdentifier, privateKeyPkcs8, publicJwk: { kid } } = identity;
   return repo.transaction(() => writeOwnerCredential(repo, repo.getSettings(), token, { clientIdentifier, kid, privateKeyPkcs8 }));
 }
 
-export async function renewPlexOwnerToken(repo: BooksRepo, signal: AbortSignal): Promise<"not-due" | "relink-needed" | "superseded" | "renewed"> {
+export async function renewPlexOwnerToken(repo: OwnerCapture & Access<"getJsonState">, signal: AbortSignal): Promise<"not-due" | "relink-needed" | "superseded" | "renewed"> {
   const { productName, ownerToken, ownerClientIdentifier } = repo.getSettings().auth.plex;
   const expiry = decodePlexTokenExpiry(ownerToken);
   if (expiry.expiresInMs === null || expiry.expiresInMs > refreshLeadMs) return "not-due";

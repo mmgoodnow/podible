@@ -6,7 +6,7 @@ import { physicalFileProof } from "../media/file-inventory";
 import type { z } from "zod";
 import { intentSchema, repairSchema, type selection, type BookUpgradeBaseline } from "./quality-intent";
 export type { BookUpgradeBaseline } from "./quality-intent";
-import type { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 import type { AppSettings } from "@podible/application/settings-schema";
 import type { MediaType, ManifestationRow } from "../app-types";
 import type { ModelProvider } from "@openai/agents-core";
@@ -14,11 +14,11 @@ import { PENDING_EDITION_SCORE, assessBookQuality, type BookQualityAssessment } 
 import { reviewBookCandidate } from "./quality-agent";
 import { bookPartWriters } from "./book-parts";
 
-type BookQualityStore = Pick<BooksRepo, "getJob" | "acquisitionParts" | "bookReleases" | "transaction" | "getJsonState"> & {
-  assets: Pick<BooksRepo["assets"], "reviews" | "getManifestation" | "setManifestationPreference" | "stageSelection" | "settleSelection" | "listAssetsByManifestation" |
+type BookQualityStore = Access<"getJob" | "acquisitionParts" | "bookReleases" | "transaction" | "getJsonState"> & {
+  assets: Pick<Access<"assets">["assets"], "reviews" | "getManifestation" | "setManifestationPreference" | "stageSelection" | "settleSelection" | "listAssetsByManifestation" |
     "producerForAsset" | "editionPublisher" | "getAssetFiles" | "editions" | "isManifestationBlocked">;
-  catalog: Pick<BooksRepo["catalog"], "getBookRow">;
-  bookTorrents: Pick<BooksRepo["bookTorrents"],"get">;
+  catalog: Pick<Access<"catalog">["catalog"], "getBookRow">;
+  bookTorrents: Pick<Access<"bookTorrents">["bookTorrents"],"get">;
 };
 
 export const bookManualSelectionKey = (bookId: number, media: MediaType) => `book-quality-manual:${bookId}:${media}`;

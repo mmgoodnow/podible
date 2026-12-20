@@ -11,7 +11,18 @@ import {
   sessionSummarySchema,
   userProfileSchema,
 } from "./schemas";
-import { RpcError } from "./shared";
+import { RpcError, type RpcContext } from "./shared";
+import type { Access } from "../runtime/store-ports";
+
+type Identity = Access<"identity">["identity"];
+type LoginAttempts = Access<"getSettings"> & {
+  readonly identity: Pick<Identity, "deleteExpiredAppLoginAttempts" | "deleteExpiredAuthCodes" | "createAppLoginAttempt">;
+};
+type SessionExchange = {
+  readonly identity: Pick<Identity, "consumeAuthCode" | "deleteAppLoginAttempt" | "deleteExpiredAuthCodes" | "createSession">;
+};
+type Logout = { readonly identity: Pick<Identity, "deleteSession"> };
+export type AuthStores = LoginAttempts & SessionExchange & Logout;
 
 export function createHelpMethod(
   getMethodsByName: () => Record<string, RpcMethodDefinition>
@@ -67,7 +78,7 @@ export const authRouter = defineRouter({
       authorizeUrl: z.string().url(),
       expiresAt: z.string(),
     }),
-    async handler(ctx, params) {
+    async handler(ctx: RpcContext<LoginAttempts>, params) {
       const redirectUri = params.redirectUri.trim();
       const settings = ctx.repo.getSettings();
       if (!settings.auth.appRedirectURIs.includes(redirectUri)) {
@@ -106,7 +117,7 @@ export const authRouter = defineRouter({
       expiresAt: z.string().nullable(),
       user: userProfileSchema,
     }),
-    async handler(ctx, params) {
+    async handler(ctx: RpcContext<SessionExchange>, params) {
       const consumed = ctx.repo.identity.consumeAuthCode(hashSessionToken(params.code.trim()));
       if (!consumed) {
         throw new RpcError(-32000, "Auth code is invalid or expired", { error: "not_found" });
@@ -139,7 +150,7 @@ export const authRouter = defineRouter({
       user: userProfileSchema,
       session: sessionSummarySchema,
     }),
-    async handler(ctx) {
+    async handler(ctx: Pick<RpcContext, "session">) {
       const session = ctx.session;
       if (!session) {
         throw new RpcError(-32001, "Unauthorized");
@@ -166,7 +177,7 @@ export const authRouter = defineRouter({
     summary: "Invalidate the current authenticated session.",
     paramsSchema: emptyParamsSchema,
     resultSchema: okResultSchema,
-    async handler(ctx) {
+    async handler(ctx: RpcContext<Logout>) {
       const session = ctx.session;
       if (!session) {
         throw new RpcError(-32001, "Unauthorized");

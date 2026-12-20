@@ -1,3 +1,4 @@
+import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
 import { assertPositiveInt } from "../db/positive-id";
 import { requests } from "../db/lifecycle/demand";
 import type { JobStore } from "../db/job-store";
@@ -8,8 +9,6 @@ import { bookPathClaims } from "../db/lifecycle/files";
 import { bookClaims, requestReads } from "../db/lifecycle/request-reads";
 import { immediateTransaction } from "../db-transaction";
 import type { Claim } from "@podible/engine/demand";
-import { dbSql, typedGet, typedAll, typedRun } from "../db/typed";
-import { sql } from "kysely";
 import { z } from "zod";
 import type { IdentityStore } from "../db/identity-store";
 import type { BookAssets } from "./book-assets";
@@ -136,7 +135,7 @@ export class BookCatalog {
   }
 
   deleteExpiredReleaseSearches(beforeIso: string): number {
-    return this.db.query("DELETE FROM release_searches WHERE expires_at <= ?").run(beforeIso).changes;
+    return typedRun(this.db, dbSql.deleteFrom("release_searches").where("expires_at", "<=", beforeIso)).changes;
   }
 
   createBook(input: CreateBookInput): BookRow {
@@ -167,8 +166,7 @@ export class BookCatalog {
   withdrawRequest(bookId: number, userId: number) {
     return immediateTransaction(this.db, this.beforeWrite, () => {
       const shared = requests(this.db);
-      const request = this.db.query<{id:number},[number,number]>(
-        `SELECT id FROM ${requestReads.book} WHERE book_id=? AND user_id=?`).get(bookId,userId);
+      const request = typedGet(this.db, sql<{id:number}>`SELECT id FROM ${sql.raw(requestReads.book)} WHERE book_id=${bookId} AND user_id=${userId}`);
       if (!request) return false;
       const plan = shared.withdraw("books", request.id, nowIso());
       if (!plan) return false;
@@ -203,11 +201,11 @@ export class BookCatalog {
 
   bookIdsByOpenLibraryKey(keys: readonly string[]): Map<string, number> {
     if (!keys.length) return new Map();
-    const rows = this.db.query<{ key: string; id: number }, [string]>(`
+    const rows = typedAll(this.db, sql<{ key: string; id: number }>`
       SELECT json_extract(CASE WHEN json_valid(identifiers_json) THEN identifiers_json END, '$.openlibrary') AS key,
         MAX(id) AS id
-      FROM books WHERE key IN (SELECT value FROM json_each(?)) GROUP BY key
-    `).all(JSON.stringify(keys));
+      FROM books WHERE key IN (SELECT value FROM json_each(${JSON.stringify(keys)})) GROUP BY key
+    `);
     return new Map(rows.map(({ key, id }) => [key, id]));
   }
 
@@ -279,7 +277,7 @@ export class BookCatalog {
   }
 
   hasBooks(): boolean {
-    return Boolean(this.db.query("SELECT 1 FROM books LIMIT 1").get());
+    return Boolean(typedGet(this.db, dbSql.selectFrom("books").select("id").limit(1)));
   }
 
   listAllBooks(): LibraryBook[] {
@@ -338,38 +336,27 @@ export class BookCatalog {
   } {
     assertPositiveInt(bookId);
     const claims = bookPathClaims(this.db);
-    const assetPaths = this.db
-      .query(
-        `SELECT DISTINCT af.path AS path
-         FROM ${claims} af
+    const assetPaths = typedAll(this.db, sql<{ path: string }>`SELECT DISTINCT af.path AS path
+         FROM ${sql.raw(claims)} af
          INNER JOIN assets a ON a.id = af.asset_id
-         WHERE a.book_id = ?
+         WHERE a.book_id = ${bookId}
            AND NOT EXISTS (
              SELECT 1
-             FROM ${claims} af2
+             FROM ${sql.raw(claims)} af2
              INNER JOIN assets a2 ON a2.id = af2.asset_id
              WHERE (af2.path = af.path OR af2.identity_path = af.path OR af2.source_path = af.path)
-               AND a2.book_id <> ?
-           )`
-      )
-      .all(bookId, bookId) as Array<{ path: string }>;
-    const transcriptPaths = this.db
-      .query(
-        `SELECT DISTINCT mt.transcript_path AS path
-         FROM manifestation_transcripts mt
-         INNER JOIN manifestation_keys m ON m.id = mt.manifestation_id
-         WHERE m.book_id = ?
-           AND mt.transcript_path IS NOT NULL
-           AND mt.transcript_path <> ''`
-      )
-      .all(bookId) as Array<{ path: string }>;
+               AND a2.book_id <> ${bookId}
+           )`);
+    const transcriptPaths = typedAll(this.db, dbSql.selectFrom("manifestation_transcripts as mt")
+      .innerJoin("manifestation_keys as m", "m.id", "mt.manifestation_id")
+      .distinct().select("mt.transcript_path as path").where("m.book_id", "=", bookId)
+      .where("mt.transcript_path", "is not", null).where("mt.transcript_path", "!=", "")
+      .$narrowType<{ path: string }>());
 
     const book = this.getBookRow(bookId);
     let coverPath: string | null = null;
     if (book?.cover_path) {
-      const shared = this.db
-        .query("SELECT id FROM books WHERE id <> ? AND cover_path = ? LIMIT 1")
-        .get(bookId, book.cover_path) as { id: number } | null;
+      const shared = typedGet(this.db, dbSql.selectFrom("books").select("id").where("id", "!=", bookId).where("cover_path", "=", book.cover_path).limit(1));
       if (!shared) coverPath = book.cover_path;
     }
 
@@ -381,8 +368,8 @@ export class BookCatalog {
   }
 
   deleteBook(bookId: number): boolean {
-    if (this.db.query(`SELECT 1 FROM lifecycle_evictions WHERE namespace='item'
-      AND finished_at IS NULL AND plan_json ->> '$.book'=?`).get(bookId))
+    if (typedGet(this.db, dbSql.selectFrom("lifecycle_evictions").select("namespace").where("namespace", "=", "item")
+      .where("finished_at", "is", null).where(sql<boolean>`plan_json ->> '$.book'=${bookId}`)))
       throw new Error("Book cleanup is in progress");
     assertPositiveInt(bookId);
     return immediateTransaction(this.db, this.beforeWrite, () => {

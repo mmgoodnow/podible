@@ -4,6 +4,7 @@ import {
   type CompiledQuery,
   type DatabaseConnection,
   type Dialect,
+  type RawBuilder,
   DummyDriver,
   Kysely,
   SqliteAdapter,
@@ -11,6 +12,13 @@ import {
   SqliteQueryCompiler,
 } from "kysely";
 import type { DB } from "./schema";
+
+export { CompiledQuery, sql } from "kysely";
+export type {
+  AliasedRawBuilder, ColumnType, Compilable, Expression, ExpressionBuilder,
+  Generated, GeneratedAlways, InferResult, Insertable, RawBuilder, Selectable, SelectQueryBuilder,
+  SqlBool, Updateable,
+} from "kysely";
 
 class CompileOnlyDriver extends DummyDriver {
   override async acquireConnection(): Promise<DatabaseConnection> {
@@ -27,9 +35,12 @@ const dialect = {
 } satisfies Dialect;
 // Repositories can compile statements, not extend the schema or open
 // another connection outside the caller's transaction.
-type Statements<T> = Pick<Kysely<T>, "selectFrom" | "insertInto" | "updateTable" | "deleteFrom" | "getExecutor">;
+type Statements<T> = Pick<Kysely<T>,
+  "selectFrom" | "selectNoFrom" | "insertInto" | "replaceInto" | "updateTable" | "deleteFrom" |
+  "with" | "withRecursive" | "getExecutor"
+>;
 export const dbSql: Statements<DB> = new Kysely<DB>({ dialect });
-export type TypedQuery<Row> = Compilable<Row> | CompiledQuery<Row>;
+export type TypedQuery<Row> = Compilable<Row> | CompiledQuery<Row> | RawBuilder<Row>;
 type Parameter = null | string | number | bigint | Uint8Array;
 
 function assertParameter(value: unknown, index: number): asserts value is Parameter {
@@ -41,7 +52,8 @@ function assertParameter(value: unknown, index: number): asserts value is Parame
 }
 
 function prepare<Row>(db: Database, query: TypedQuery<Row>) {
-  const compiled = "compile" in query ? query.compile() : query;
+  const compiled = "isRawBuilder" in query ? query.compile(dbSql)
+    : "compile" in query ? query.compile() : query;
   const parameters: Parameter[] = [];
   for (let index = 0; index < compiled.parameters.length; index += 1) {
     const value = compiled.parameters[index];
@@ -65,6 +77,11 @@ export function typedGet<Row>(db: Database, query: TypedQuery<Row>): Row | null 
 export function typedAll<Row>(db: Database, query: TypedQuery<Row>): Row[] {
   const { statement, parameters } = prepare(db, query);
   return statement.all(...parameters);
+}
+
+export function typedIterate<Row>(db: Database, query: TypedQuery<Row>): IterableIterator<Row> {
+  const { statement, parameters } = prepare(db, query);
+  return statement.iterate(...parameters);
 }
 
 export function typedRun(db: Database, query: TypedQuery<unknown>): Changes {

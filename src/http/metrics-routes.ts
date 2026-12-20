@@ -3,7 +3,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { configDir } from "../config";
-import type { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 import { transferMetricsPrometheus } from "../media/transfer-metrics-prometheus";
 import { indexerTrafficPrometheus } from "../media/indexer-traffic";
 import { acquisitionLatencyPrometheus, canonicalFinalizationPrometheus, publicationPhasePrometheus } from "../media/acquisition-latency";
@@ -21,7 +21,13 @@ async function matchesScrapeToken(authorization: string | undefined, digestPath:
     timingSafeEqual(createHash("sha256").update(token).digest(), Buffer.from(expected, "hex"));
 }
 
-export function createMetricsRoutes(repo: BooksRepo, digestPath = join(configDir, "metrics-token.sha256")) {
+type MetricReads = Access<"getJsonState"> & {
+  readonly transferMetrics: Pick<Access<"transferMetrics">["transferMetrics"], "scrapeSnapshot" | "publishedCounts">;
+  readonly activityReads: Pick<Access<"activityReads">["activityReads"], "decisionCounts">;
+  readonly operations: Pick<Access<"operations">["operations"], "queueAgeSeconds">;
+};
+
+export function createMetricsRoutes(repo: MetricReads, digestPath = join(configDir, "metrics-token.sha256")) {
   const app = new Hono<HttpEnv>();
   app.get("/", async c => {
     const session = getCurrentSession(c);

@@ -1,9 +1,9 @@
-import type { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 import { videoAcquisitionCommand } from "@podible/application/video-attempt";
 
 /** Request, execution commands and attempt closure commit together. Never retire
  * downloads, versions or selections on the strength of a withdrawal. */
-export function withdrawMediaRequest(repo: BooksRepo, kind: "movies" | "tv", requestId: number) {
+export function withdrawMediaRequest(repo: Access<"transaction" | "createJob" | "withdrawWork" | "retention" | "movies" | "tv">, kind: "movies" | "tv", requestId: number) {
   return repo.transaction(() => {
     const media = repo[kind];
     const request = media.requestById(requestId);

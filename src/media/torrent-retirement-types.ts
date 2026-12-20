@@ -2,6 +2,14 @@ import { z } from "zod";
 import { removalIntent, removalProofSchema } from "@podible/lifecycle/registration";
 import { rootIds } from "./managed-roots";
 
+import type { TvLibrary } from "../tv/publication";
+import type { RetirementDaemon } from "./torrent-retirement-transmission";
+
+export type TorrentRetirementAdapters = { fence?: TorrentRetirementFence; daemon?: RetirementDaemon | null;
+  now?: () => number; readIdentityDigest?: () => string;
+  packLibrary?: Pick<TvLibrary, "verify">;
+  afterCheckpoint?: (stage: "intent-committed" | "dispatch-committed" | "remove-returned") => Promise<void> };
+
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const count = z.number().int().nonnegative().safe();
 export const retirementPreviewParamsSchema = z.object({

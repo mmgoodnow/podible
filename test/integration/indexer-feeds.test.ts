@@ -101,7 +101,7 @@ async function setup() {
     username: "feeds",
     isAdmin: false,
   });
-  const context: WorkerContext = {
+  const context: WorkerContext & { repo: typeof repo } = {
     repo,
     getSettings: () => repo.getSettings(),
     movieServices: fixture.services,

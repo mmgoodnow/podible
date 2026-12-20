@@ -2,7 +2,7 @@ import { readMovieIntake } from "./acquisition-state";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import type { AppSettings } from "@podible/application/settings-schema";
-import type { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 import type { MovieAcquisition, MovieTarget } from "./repo";
 
 export function movieRoots(root: string, serverViewRoot: string) {
@@ -29,7 +29,7 @@ export function movieConfigurationIdentity(settings: AppSettings, clientId: stri
     .digest("hex");
 }
 
-export function movieRequest(repo: BooksRepo["movies"], acquisition: MovieAcquisition) {
+export function movieRequest(repo: Access<"movies">["movies"], acquisition: MovieAcquisition) {
   const target = repo.target(acquisition.target_id);
   const movie = target && repo.movie(target.movie_id);
   if (!target || !movie) throw Error("Invalid movie acquisition identity");
@@ -43,7 +43,7 @@ export function movieRequest(repo: BooksRepo["movies"], acquisition: MovieAcquis
   return { target, movie, assertDemand };
 }
 
-export function movieCandidates(books: BooksRepo, acquisition: MovieAcquisition, target: MovieTarget, jobId: number) {
+export function movieCandidates(books: Access<"movies" | "contentLoss" | "releaseHealth" | "retention">, acquisition: MovieAcquisition, target: MovieTarget, jobId: number) {
   const repo = books.movies;
   // Search inputs may be cached. A later committed effect always supersedes
   // the corresponding state in that initial snapshot.

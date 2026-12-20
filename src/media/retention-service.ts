@@ -1,9 +1,9 @@
+import type { Access } from "../runtime/store-ports";
 import { observedFile, seedObligation } from "./retention-policy-types";
 import { isVideoExtension } from "@podible/video/containers";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import type { BooksRepo } from "../repo";
 import { assertVideoStorage } from "../media/video-storage";
 import { defaultMovieSettings } from "@podible/application/settings-schema";
 import { observeIndependentSeeds, movieSeeds, type SeedReader } from "./retention-seeds";
@@ -15,7 +15,7 @@ import {
   type RetentionResource,
 } from "./retention";
 
-type IntentRepo = Pick<BooksRepo, "retention" | "transaction">;
+type IntentRepo = Access<"retention" | "transaction">;
 
 /** Call only for explicit user request/re-request, inside the request/outbox transaction. */
 export function ensurePresentIntent(repo: IntentRepo, key: ResourceKey, reason: string): RetentionResource {
@@ -25,7 +25,7 @@ export function ensurePresentIntent(repo: IntentRepo, key: ResourceKey, reason: 
 }
 
 /** Intent gate only: absence, demand, acquisition deduplication and fencing remain caller duties. */
-export function allowRecovery(repo: Pick<BooksRepo, "retention">, key: ResourceKey): boolean {
+export function allowRecovery(repo: Access<"retention">, key: ResourceKey): boolean {
   return repo.retention.get(key)?.desiredPresence === "present";
 }
 
@@ -83,13 +83,13 @@ export type RetentionServiceAdapters = {
 };
 
 const objectRowSchema = z.object({ id: z.string(), relative_path: z.string(), size_bytes: count });
-type Inventory = ReturnType<BooksRepo["retentionInventory"]>;
+type Inventory = ReturnType<Access<"retentionInventory">["retentionInventory"]>;
 const fingerprint = (snapshot: Inventory) => JSON.stringify([
   snapshot.target, snapshot.publicationConflict,
   snapshot.claims, snapshot.ownedVersionIds, snapshot.associations, snapshot.files, snapshot.bookReferences, ...snapshot.tables,
 ]);
 
-function movieSettings(repo: BooksRepo) {
+function movieSettings(repo: Access<"readSettings">) {
   // getSettings() creates a defaults row; audit reads must never initialize configuration.
   return repo.readSettings()?.movies ?? defaultMovieSettings();
 }
@@ -117,8 +117,10 @@ async function viewReferences(root: string, contentId: string): Promise<Set<stri
 
 export class RetentionResourceNotFoundError extends Error {}
 
+type RetentionAccess = Access<"movies" | "retention" | "retentionInventory" | "contentLoss" | "readSettings" | "getJsonState">;
+
 export class RetentionService {
-  constructor(private readonly repo: BooksRepo, private readonly adapters: RetentionServiceAdapters = {}) {}
+  constructor(private readonly repo: RetentionAccess, private readonly adapters: RetentionServiceAdapters = {}) {}
 
   async status(input: { afterTargetId?: number; limit?: number } = {}): Promise<z.infer<typeof retentionStatusSchema>> {
     const params = retentionStatusParamsSchema.parse(input);
@@ -320,7 +322,7 @@ export class RetentionService {
   async seedEvidence(targetId: number, root: string, objects: readonly PhysicalFile[]): Promise<RetentionResourceDetail["seeding"]> {
     const files = objects.map(object => ({ ...object,
       id: object.id ?? path.basename(object.canonicalPath, path.extname(object.canonicalPath)) }));
-    let downloads: ReturnType<BooksRepo["retention"]["seedDownloads"]> = [];
+    let downloads: ReturnType<Access<"retention">["retention"]["seedDownloads"]> = [];
     try {
       const ids = z.array(z.string().uuid()).parse(files.map(file => file.id));
       downloads = this.repo.retention.seedDownloads(targetId, ids);

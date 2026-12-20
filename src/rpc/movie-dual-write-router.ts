@@ -7,7 +7,12 @@ import { movieRequestView } from "../movies/service";
 import { seerrInstance } from "../media/seerr";
 import { dualWritePayloadSchema } from "../movies/dual-write";
 import { RpcError, type RpcContext } from "./shared";
-function queue(ctx: RpcContext, payload = {}) {
+import type { Access } from "../runtime/store-ports";
+
+export type MovieDualWriteStores = Access<"getSettings" | "createJob" | "movieSeerr" | "latestJobByType">
+  & Parameters<typeof movieRequestView>[0];
+
+function queue(ctx: RpcContext<Access<"getSettings" | "createJob">>, payload = {}) {
   const seerr = ctx.repo.getSettings().movies.seerr;
   if (!seerr.url || !seerr.apiKey)
     throw new RpcError(
@@ -45,7 +50,7 @@ export const movieDualWriteRouter = defineRouter({
         })
         .nullable(),
     }),
-    handler(ctx) {
+    handler(ctx: RpcContext<MovieDualWriteStores>) {
       const s = ctx.repo.getSettings().movies,
         f = s.seerr.url
           ? ctx.repo.movieSeerr.feed(seerrInstance(s.seerr.url))
@@ -88,7 +93,7 @@ export const movieDualWriteRouter = defineRouter({
         }),
       ),
     }),
-    handler(ctx, p) {
+    handler(ctx: RpcContext<MovieDualWriteStores>, p) {
       const url = ctx.repo.getSettings().movies.seerr.url;
       return {
         items: (url
@@ -112,7 +117,7 @@ export const movieDualWriteRouter = defineRouter({
       "Consume new approved Seerr requests; first activation records a no-backfill baseline.",
     paramsSchema: emptyParamsSchema,
     resultSchema: z.object({ jobId: z.number() }),
-    handler(ctx) {
+    handler(ctx: RpcContext<MovieDualWriteStores>) {
       return queue(ctx);
     },
   }),
@@ -122,7 +127,7 @@ export const movieDualWriteRouter = defineRouter({
       "Explicitly backfill at most five approved movie request IDs into independent acquisition.",
     paramsSchema: dualWritePayloadSchema.required(),
     resultSchema: z.object({ jobId: z.number() }),
-    handler(ctx, p) {
+    handler(ctx: RpcContext<MovieDualWriteStores>, p) {
       return queue(ctx, p);
     },
   }),

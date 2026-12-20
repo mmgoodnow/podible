@@ -1,3 +1,4 @@
+import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
 import { assertPublicationLinks, checkSharedLinks, publicationSql } from "../db/lifecycle/publication-reads";
 import { videoMembers, videoFiles, verifyRecordedVersion } from "../db/lifecycle/video-members";
 import { claimColumns, requestReads } from "../db/lifecycle/request-reads";
@@ -48,23 +49,19 @@ export class MovieRepo extends VideoRepo<"movie", MovieStage> {
   upsertMovie(input: CatalogMovie): Movie {
     const metadata = catalogMovieSchema.parse(input);
     return this.transaction(() => {
-      const row = this.db
-        .query(
-          `INSERT INTO movies(tmdb_id,metadata_json,updated_at) VALUES(?,?,?)
-        ON CONFLICT(tmdb_id) DO UPDATE SET metadata_json=excluded.metadata_json,updated_at=excluded.updated_at RETURNING id`,
-        )
-        .get(
-          metadata.tmdbId,
-          JSON.stringify(metadata),
-          new Date().toISOString(),
-        ) as { id: number };
+      const row = typedGet(this.db, dbSql.insertInto("movies").values({
+        tmdb_id: metadata.tmdbId, metadata_json: JSON.stringify(metadata),
+        updated_at: new Date().toISOString(),
+      })
+        .onConflict(oc => oc.column("tmdb_id").doUpdateSet(eb => ({
+          metadata_json: eb.ref("excluded.metadata_json"),
+          updated_at: eb.ref("excluded.updated_at"),
+        }))).returning("id"))!;
       return { id: row.id, ...metadata };
     });
   }
   movie(id: number): Movie | null {
-    const row = this.db
-      .query("SELECT id,metadata_json FROM movies WHERE id=?")
-      .get(id) as { id: number; metadata_json: string } | null;
+    const row = typedGet(this.db, dbSql.selectFrom("movies").select(["id", "metadata_json"]).where("id", "=", id));
     return row
       ? {
           id: row.id,
@@ -73,45 +70,39 @@ export class MovieRepo extends VideoRepo<"movie", MovieStage> {
       : null;
   }
   availableByTmdb(tmdbId: number): boolean {
-    return !!this.db.query(`SELECT 1 FROM movies m JOIN ${publicationSql().movies} t ON t.movie_id=m.id
-      WHERE m.tmdb_id=? AND t.active_version_id IS NOT NULL LIMIT 1`).get(tmdbId);
+    return !!typedGet(this.db, sql`SELECT 1 FROM movies m JOIN ${sql.raw(publicationSql().movies)} t ON t.movie_id=m.id
+      WHERE m.tmdb_id=${tmdbId} AND t.active_version_id IS NOT NULL LIMIT 1`);
   }
   availableCatalog(query: string, limit: number): CatalogMovie[] {
-    return (this.db.query(`SELECT m.metadata_json FROM movies m
-      WHERE EXISTS(SELECT 1 FROM ${publicationSql().movies} t WHERE t.movie_id=m.id AND t.active_version_id IS NOT NULL)
-      AND (instr(lower(json_extract(m.metadata_json,'$.title')),lower(?)) > 0
-        OR instr(lower(json_extract(m.metadata_json,'$.originalTitle')),lower(?)) > 0)
-      ORDER BY m.id DESC LIMIT ?`).all(query, query, limit) as { metadata_json: string }[])
+    return (typedAll(this.db, sql<{ metadata_json: string }>`SELECT m.metadata_json FROM movies m
+      WHERE EXISTS(SELECT 1 FROM ${sql.raw(publicationSql().movies)} t WHERE t.movie_id=m.id AND t.active_version_id IS NOT NULL)
+      AND (instr(lower(json_extract(m.metadata_json,'$.title')),lower(${query})) > 0
+        OR instr(lower(json_extract(m.metadata_json,'$.originalTitle')),lower(${query})) > 0)
+      ORDER BY m.id DESC LIMIT ${limit}`))
       .map(row => catalogMovieSchema.parse(JSON.parse(row.metadata_json)));
   }
   movieByTmdb(tmdbId: number): Movie | null {
-    const row = this.db
-      .query("SELECT id FROM movies WHERE tmdb_id=?")
-      .get(tmdbId) as { id: number } | null;
+    const row = typedGet(this.db, dbSql.selectFrom("movies").select("id").where("tmdb_id", "=", tmdbId));
     return row ? this.movie(row.id) : null;
   }
   target(id: number): MovieTarget | null {
-    return this.db
-      .query(`SELECT * FROM ${publicationSql().movies} WHERE id=?`)
-      .get(id) as MovieTarget | null;
+    return typedGet(this.db, sql<MovieTarget>`SELECT * FROM ${sql.raw(publicationSql().movies)} WHERE id=${id}`);
   }
   targets(options?: { forPublication: true }): MovieTarget[] {
     const reads = publicationSql();
     if (options?.forPublication) checkSharedLinks(this.db,"movie");
-    return this.db
-      .query(`SELECT * FROM ${reads.movies} ORDER BY id`)
-      .all() as MovieTarget[];
+    return typedAll(this.db, sql<MovieTarget>`SELECT * FROM ${sql.raw(reads.movies)} ORDER BY id`);
   }
   hasTargets(): boolean {
-    return Boolean(this.db.query(`SELECT 1 FROM ${publicationSql().moviePolicies} LIMIT 1`).get());
+    return Boolean(typedGet(this.db, sql`SELECT 1 FROM ${sql.raw(publicationSql().moviePolicies)} LIMIT 1`));
   }
   publishedVersionsForMovie(movieId: number): { id: number; facts: VideoFacts }[] {
-    return (this.db.query(`SELECT v.id,v.facts_json FROM ${videoVersionKeys(this.db,"movie")} v
-      JOIN ${attributedVideoVersions(this.db,"movie")} h ON h.version_id=v.id WHERE v.movie_id=?
-      AND EXISTS(SELECT 1 FROM ${publicationSql().movies} t WHERE t.active_version_id=v.id)
-      AND EXISTS(SELECT 1 FROM ${videoMembers(this.db,"movie")} f WHERE f.version_id=v.id)
-      AND NOT EXISTS(SELECT 1 FROM ${videoMembers(this.db,"movie")} f JOIN media_content_losses l ON l.file_id=f.file_id WHERE f.version_id=v.id)
-      ORDER BY v.id`).all(movieId) as { id: number; facts_json: string }[])
+    return (typedAll(this.db, sql<{ id: number; facts_json: string }>`SELECT v.id,v.facts_json FROM ${sql.raw(videoVersionKeys(this.db,"movie"))} v
+      JOIN ${sql.raw(attributedVideoVersions(this.db,"movie"))} h ON h.version_id=v.id WHERE v.movie_id=${movieId}
+      AND EXISTS(SELECT 1 FROM ${sql.raw(publicationSql().movies)} t WHERE t.active_version_id=v.id)
+      AND EXISTS(SELECT 1 FROM ${sql.raw(videoMembers(this.db,"movie"))} f WHERE f.version_id=v.id)
+      AND NOT EXISTS(SELECT 1 FROM ${sql.raw(videoMembers(this.db,"movie"))} f JOIN media_content_losses l ON l.file_id=f.file_id WHERE f.version_id=v.id)
+      ORDER BY v.id`))
       .map(row => ({ id: row.id, facts: videoFactsSchema.parse(JSON.parse(row.facts_json)) }));
   }
   request(userId: number, movie: CatalogMovie, rawPolicy: VideoQualityPolicy,
@@ -142,52 +133,38 @@ export class MovieRepo extends VideoRepo<"movie", MovieStage> {
     });
   }
   requests(userId: number) {
-    return this.db
-      .query(
-        `SELECT id,target_id AS targetId,created_at AS createdAt FROM ${requestReads.movie} WHERE user_id=? ORDER BY id DESC`,
-      )
-      .all(userId) as { id: number; targetId: number; createdAt: string }[];
+    return typedAll(this.db, sql<{ id: number; targetId: number; createdAt: string }>`SELECT id,target_id AS targetId,created_at AS createdAt FROM ${sql.raw(requestReads.movie)} WHERE user_id=${userId} ORDER BY id DESC`);
   }
   requestsForMovie(userId: number, tmdbId: number): { id: number }[] {
-    return this.db.query<{ id: number }, [number, number]>(`SELECT r.id FROM movies m
-      JOIN ${publicationSql().moviePolicies} t ON t.movie_id=m.id JOIN ${requestReads.movie} r ON r.target_id=t.id
-      WHERE m.tmdb_id=? AND r.user_id=? ORDER BY r.id DESC`).all(tmdbId, userId);
+    return typedAll(this.db, sql<{ id: number }>`SELECT r.id FROM movies m
+      JOIN ${sql.raw(publicationSql().moviePolicies)} t ON t.movie_id=m.id JOIN ${sql.raw(requestReads.movie)} r ON r.target_id=t.id
+      WHERE m.tmdb_id=${tmdbId} AND r.user_id=${userId} ORDER BY r.id DESC`);
   }
   canAccessTarget(userId: number, targetId: number): boolean {
     return Boolean(
-      this.db
-        .query(`SELECT 1 FROM ${requestReads.movie} WHERE user_id=? AND target_id=?`)
-        .get(userId, targetId),
+      typedGet(this.db, sql`SELECT 1 FROM ${sql.raw(requestReads.movie)} WHERE user_id=${userId} AND target_id=${targetId}`),
     );
   }
   requestById(id: number) {
-    return this.db
-      .query(
-        `SELECT id,user_id,target_id,withdrawn_at,created_at FROM ${requestReads.movie} WHERE id=?`,
-      )
-      .get(id) as {
+    return typedGet(this.db, sql<{
       id: number;
       user_id: number;
       target_id: number;
       withdrawn_at: string | null;
       created_at: string;
-    } | null;
+    }>`SELECT id,user_id,target_id,withdrawn_at,created_at FROM ${sql.raw(requestReads.movie)} WHERE id=${id}`);
   }
   demand(target: { id: number; movie_id: number }): ItemDemand {
-    const claims = this.db.query<RequestClaim, [number]>(`
-      SELECT ${claimColumns} FROM ${requestReads.movieClaims} r
-      WHERE r.target_id=? ORDER BY r.id`).all(target.id);
-    const evicted = !!this.db.query("SELECT 1 FROM retention_resources WHERE namespace='movie-target' AND resource_id=? AND desired_presence='evicted'").get(String(target.id));
+    const claims = typedAll(this.db, sql<RequestClaim>`SELECT ${sql.raw(claimColumns)} FROM ${sql.raw(requestReads.movieClaims)} r
+      WHERE r.target_id=${target.id} ORDER BY r.id`);
+    const evicted = !!typedGet(this.db, dbSql.selectFrom("retention_resources").select("resource_id")
+      .where("namespace", "=", "movie-target").where("resource_id", "=", String(target.id)).where("desired_presence", "=", "evicted"));
     return { item: { media: "movie", id: target.id }, claims, evicted };
   }
 
   activeRequestCount(targetId: number): number {
     return (
-      this.db
-        .query(
-          `SELECT COUNT(DISTINCT user_id) AS n FROM ${requestReads.movie} WHERE target_id=? AND withdrawn_at IS NULL`,
-        )
-        .get(targetId) as { n: number }
+      typedGet(this.db, sql<{ n: number }>`SELECT COUNT(DISTINCT user_id) AS n FROM ${sql.raw(requestReads.movie)} WHERE target_id=${targetId} AND withdrawn_at IS NULL`)!
     ).n;
   }
   withdrawRequest(id: number) {
@@ -202,19 +179,12 @@ export class MovieRepo extends VideoRepo<"movie", MovieStage> {
   ): string {
     return this.transaction(() => {
       const now = new Date();
-      this.db
-        .query("DELETE FROM movie_release_searches WHERE expires_at<?")
-        .run(now.toISOString());
+      typedRun(this.db, dbSql.deleteFrom("movie_release_searches").where("expires_at", "<", now.toISOString()));
       const id = randomUUID();
-      this.db
-        .query("INSERT INTO movie_release_searches VALUES(?,?,?,?,?)")
-        .run(
-          id,
-          userId,
-          targetId,
-          JSON.stringify(offers),
-          new Date(now.getTime() + 30 * 60_000).toISOString(),
-        );
+      typedRun(this.db, dbSql.insertInto("movie_release_searches").values({
+        id, user_id: userId, target_id: targetId, offers_json: JSON.stringify(offers),
+        expires_at: new Date(now.getTime() + 30 * 60_000).toISOString(),
+      }));
       return id;
     });
   }
@@ -224,13 +194,9 @@ export class MovieRepo extends VideoRepo<"movie", MovieStage> {
     searchId: string,
     index: number,
   ): ReleaseOffer | null {
-    const search = this.db
-      .query(
-        "SELECT offers_json FROM movie_release_searches WHERE id=? AND user_id=? AND target_id=? AND expires_at>?",
-      )
-      .get(searchId, userId, targetId, new Date().toISOString()) as {
-      offers_json: string;
-    } | null;
+    const search = typedGet(this.db, dbSql.selectFrom("movie_release_searches").select("offers_json")
+      .where("id", "=", searchId).where("user_id", "=", userId).where("target_id", "=", targetId)
+      .where("expires_at", ">", new Date().toISOString()));
     if (!search) return null;
     const offers: unknown = JSON.parse(search.offers_json);
     if (!Array.isArray(offers)) return null;
@@ -244,9 +210,7 @@ export class MovieRepo extends VideoRepo<"movie", MovieStage> {
     });
   }
   importedVersion(acquisitionId: number) {
-    return this.db.query<{ version_id: number }, [number]>(
-      `SELECT version_id FROM ${versionHistory("movie")} WHERE acquisition_id=?`,
-    ).get(acquisitionId)?.version_id ?? null;
+    return typedGet(this.db, sql<{ version_id: number }>`SELECT version_id FROM ${sql.raw(versionHistory("movie"))} WHERE acquisition_id=${acquisitionId}`)?.version_id ?? null;
   }
   latestAcquisition(targetId: number): MovieAcquisition | null {
     return videoAttempts(this.db,"movie",{targetId,latest:true})[0] ?? null;
@@ -256,9 +220,9 @@ export class MovieRepo extends VideoRepo<"movie", MovieStage> {
     return previewVideo(this.db,"movie",targetId,null).joined[0];
   }
   latestTransferStage(targetId: number, acquisitionId: number): MovieStage | undefined {
-    return this.db.query<{ stage: MovieStage }, [number, number]>(
-      "SELECT stage FROM movie_events WHERE target_id=? AND acquisition_id=? ORDER BY id DESC LIMIT 1",
-    ).get(targetId, acquisitionId)?.stage;
+    return typedGet(this.db, dbSql.selectFrom("movie_events").select("stage").$narrowType<{ stage: MovieStage }>()
+      .where("target_id", "=", targetId).where("acquisition_id", "=", acquisitionId)
+      .orderBy("id", "desc").limit(1))?.stage;
   }
   decision(id: number, value: unknown): void {
     this.transaction(() => recordVideoDecision(this.db, "movie", id, JSON.stringify(value)));
@@ -273,10 +237,8 @@ export class MovieRepo extends VideoRepo<"movie", MovieStage> {
       probe: unknown;
     }[];
   } | null {
-    const row = this.db
-      .query(`SELECT v.id,v.facts_json FROM ${videoVersionKeys(this.db,"movie")} v
-        JOIN ${attributedVideoVersions(this.db,"movie")} h ON h.version_id=v.id WHERE v.id=?`)
-      .get(id) as { id: number; facts_json: string } | null;
+    const row = typedGet(this.db, sql<{ id: number; facts_json: string }>`SELECT v.id,v.facts_json FROM ${sql.raw(videoVersionKeys(this.db,"movie"))} v
+        JOIN ${sql.raw(attributedVideoVersions(this.db,"movie"))} h ON h.version_id=v.id WHERE v.id=${id}`);
     if (!row) return null;
     return {
       id: row.id,
@@ -308,10 +270,8 @@ export class MovieRepo extends VideoRepo<"movie", MovieStage> {
     });
   }
   private versionMovieId(versionId: number) {
-    return this.db.query<{ movie_id: number }, [number]>(
-      `SELECT v.movie_id FROM ${videoVersionKeys(this.db,"movie")} v
-        JOIN ${attributedVideoVersions(this.db,"movie")} h ON h.version_id=v.id WHERE v.id=?`,
-    ).get(versionId)?.movie_id;
+    return typedGet(this.db, sql<{ movie_id: number }>`SELECT v.movie_id FROM ${sql.raw(videoVersionKeys(this.db,"movie"))} v
+        JOIN ${sql.raw(attributedVideoVersions(this.db,"movie"))} h ON h.version_id=v.id WHERE v.id=${versionId}`)?.movie_id;
   }
   private publicationQuality(target:NonNullable<ReturnType<MovieRepo["target"]>>, versionId:number) {
     const policy = videoQualityPolicySchema.parse(JSON.parse(target.policy_json));

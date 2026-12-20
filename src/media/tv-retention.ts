@@ -1,7 +1,7 @@
+import type { Access } from "../runtime/store-ports";
 import { lstat } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import type { z } from "zod";
-import type { BooksRepo } from "../repo";
 import path from "node:path";
 import { tvViewEntries, tvRoots } from "../tv/publication";
 import { configuredTvCatalog, type TvCatalog } from "../tv/catalog";
@@ -64,8 +64,10 @@ const executionBlockers = [
 ];
 
 /** Explicit, bounded read-only audit. Passing evidence is never represented as removal permission. */
+type SeasonAccess = Access<"tvRetention" | "readSettings" | "retention" | "tv" | "createJob" | "getJsonState">;
+
 export class TvRetentionService {
-  constructor(private readonly repo: BooksRepo, private readonly adapters: TvRetentionAdapters = {}) {}
+  constructor(private readonly repo: SeasonAccess, private readonly adapters: TvRetentionAdapters = {}) {}
 
   async preview(input: z.input<typeof tvRetentionPreviewParamsSchema>) {
     const params = tvRetentionPreviewParamsSchema.parse(input);
@@ -100,7 +102,7 @@ export class TvRetentionService {
   }
 
   async watch(work: NonNullable<TvRetentionInventory["work"]>, episodes: TvRetentionInventory["episodes"],
-    settings: ReturnType<BooksRepo["readSettings"]>, complete = true) {
+    settings: ReturnType<Access<"readSettings">["readSettings"]>, complete = true) {
     const input = { tvdbId: work.tvdbId ?? 0, plexUrl: settings?.movies.plexUrl ?? "",
       plexToken: settings?.movies.plexToken ?? "", plexSectionId: settings?.tv.plexSectionId ?? "",
       episodes: episodes.map(({id,key}) => ({ id, key, providerId: /^tvdb:([1-9]\d*)$/.exec(key)?.[1] ?? "" })) };

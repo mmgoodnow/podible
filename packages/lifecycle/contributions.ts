@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { dbSql, typedAll, typedGet, typedRun, sql } from "@podible/database";
 import { fingerprint, RankingStore } from "./rankings";
 
 // A slot reserves a place in an ordered choice. A destination is the
@@ -47,8 +48,8 @@ WHEN NOT EXISTS (SELECT 1 FROM lifecycle_release_sources WHERE release_id=NEW.re
 BEGIN SELECT RAISE(ABORT,'Unknown contribution source'); END;`;
 
 export function sourceOrigin(db:Database, release:string) {
-  const row = db.query<{acquisition_id:string;part:number;authority:string},[string]>(
-    "SELECT acquisition_id,part,authority FROM lifecycle_release_sources WHERE release_id=?").get(release);
+  const row = typedGet(db, dbSql.selectFrom("lifecycle_release_sources")
+    .select(["acquisition_id", "part", "authority"]).where("release_id", "=", release));
   if (!row) throw Error("Missing release origin");
   return row;
 }
@@ -58,25 +59,28 @@ export class SourceStore {
 
   add(owner:string, release:string, reason:string, phase:string, at:string) {
     if (!this.db.inTransaction) throw Error("Expected source transaction");
-    this.db.run(`INSERT INTO lifecycle_release_sources(release_id,acquisition_id,part,reason,phase,created_at,updated_at)
-      SELECT ?1,?2,coalesce(max(part)+1,0),?3,?4,?5,?5 FROM lifecycle_release_sources WHERE acquisition_id=?2`,
-      [release,owner,reason,phase,at]);
+    typedRun(this.db, dbSql.insertInto("lifecycle_release_sources")
+      .columns(["release_id", "acquisition_id", "part", "reason", "phase", "created_at", "updated_at"])
+      .expression(eb => eb.selectFrom("lifecycle_release_sources").select([
+        eb.val(release).as("release_id"), eb.val(owner).as("acquisition_id"),
+        sql<number>`coalesce(max(part)+1,0)`.as("part"), eb.val(reason).as("reason"), eb.val(phase).as("phase"),
+        eb.val(at).as("created_at"), eb.val(at).as("updated_at"),
+      ]).where("acquisition_id", "=", owner)));
   }
 
   progress(release:string,phase:string,error:string|null,at:string) {
     if (!this.db.inTransaction) throw Error("Expected source transaction");
-    const row = this.db.query<{id:string},[string,string|null,string,string,string]>(`
-      UPDATE lifecycle_release_sources SET phase=?,error=?,updated_at=?
-      WHERE release_id=? AND (phase<>'cancelled' OR ?='snatched') RETURNING acquisition_id AS id`)
-      .get(phase,error,at,release,phase);
+    const row = typedGet(this.db, dbSql.updateTable("lifecycle_release_sources").set({ phase, error, updated_at: at })
+      .where("release_id", "=", release).$if(phase !== "snatched", q => q.where("phase", "!=", "cancelled"))
+      .returning("acquisition_id as id"));
     if (!row) throw Error("Missing or cancelled release");
     return row.id;
   }
 
   authorize(release:string, authority:"request"|"independent") {
-    if (!this.db.inTransaction || !this.db.run(`UPDATE lifecycle_release_sources SET
-      authority=CASE WHEN authority IN ('unknown',?1) THEN ?1 ELSE 'both' END WHERE release_id=?2`,
-      [authority,release]).changes) throw Error("Missing release authorization");
+    if (!this.db.inTransaction || !typedRun(this.db, dbSql.updateTable("lifecycle_release_sources")
+      .set(eb => ({ authority: eb.case().when("authority", "in", ["unknown", authority]).then(authority).else("both").end() }))
+      .where("release_id", "=", release)).changes) throw Error("Missing release authorization");
   }
 }
 
@@ -104,25 +108,25 @@ export function grantDestination(db:Database, grant:{
   purpose:"allocate"|"report"|"selection"|"specific"|"repair"; request:number|null; review:boolean;
 }) {
   if (!db.inTransaction) throw new Error("Writer destination requires a transaction");
-  return db.run(`INSERT INTO lifecycle_contributions
+  const { writer, acquisition, item, version, native, position, purpose, request, review, part, release } = grant;
+  return typedRun(db, sql`INSERT INTO lifecycle_contributions
     (job_id,acquisition_id,version_id,position,transfer_id,purpose,requested_by,review_first,part,release_id)
-    SELECT j.id,?2,?4,?6,t.id,?7,?8,?9,?10,?11 FROM jobs j
-    JOIN lifecycle_acquisition_items i ON i.acquisition_id=?2 AND i.item_id=?3
-    ${writerSource("?2","?11")} AND t.native_id=?5
-    WHERE j.id=?1 AND x.transfer_id IS t.id
-      AND ((j.acquisition_id=?2 AND j.release_id IS NOT NULL) OR EXISTS (
+    SELECT j.id,${acquisition},${version},${position},t.id,${purpose},${request},${Number(review)},${part},g.release_id FROM jobs j
+    JOIN lifecycle_acquisition_items i ON i.acquisition_id=${acquisition} AND i.item_id=${item}
+    CROSS JOIN (SELECT ${release} AS release_id) g
+    ${sql.raw(writerSource("i.acquisition_id","g.release_id"))} AND t.native_id=${native}
+    WHERE j.id=${writer} AND x.transfer_id IS t.id
+      AND ((j.acquisition_id=${acquisition} AND j.release_id IS NOT NULL) OR EXISTS (
         SELECT 1 FROM lifecycle_acquisition_items owner
         JOIN lifecycle_acquisitions a ON a.id=owner.acquisition_id
         WHERE owner.acquisition_id=j.acquisition_id AND owner.item_id=i.item_id
           AND owner.reserved=1 AND a.status='open'
-          AND (?4 IS NOT NULL OR (?7='allocate' AND ?6 IS NULL AND t.id IS NOT NULL AND j.type='acquire'))
-          AND (NOT EXISTS (SELECT 1 FROM lifecycle_choices WHERE version_id=?4 OR id=?4)
+          AND (${version} IS NOT NULL OR (${purpose}='allocate' AND ${position} IS NULL AND t.id IS NOT NULL AND j.type='acquire'))
+          AND (NOT EXISTS (SELECT 1 FROM lifecycle_choices WHERE version_id=${version} OR id=${version})
             OR EXISTS (SELECT 1 FROM lifecycle_choices c JOIN lifecycle_choice_parts slot ON slot.choice_id=c.id
-              WHERE c.version_id=?4 AND c.owner_job_id=j.id AND slot.position=?6 AND slot.writer_job_id IS NULL AND slot.release_id IS NULL))))
-      AND (?4 IS NULL OR (t.id IS NOT NULL AND EXISTS (
-        SELECT 1 FROM lifecycle_version_items v WHERE v.version_id=?4 AND v.item_id=i.item_id)))`,
-    [grant.writer,grant.acquisition,grant.item,grant.version,grant.native,grant.position,grant.purpose,
-      grant.request,Number(grant.review),grant.part,grant.release]).changes === 1;
+              WHERE c.version_id=${version} AND c.owner_job_id=j.id AND slot.position=${position} AND slot.writer_job_id IS NULL AND slot.release_id IS NULL))))
+      AND (${version} IS NULL OR (t.id IS NOT NULL AND EXISTS (
+        SELECT 1 FROM lifecycle_version_items v WHERE v.version_id=${version} AND v.item_id=i.item_id)))`).changes === 1;
 }
 
 // A single unplaced output can carry approval through restart. Derive its
@@ -131,7 +135,7 @@ type Pending = {
   item:string; acquisitionId:string; part:number; release:string; transfer:string; contribution:number;
 };
 function pendingDestination(db:Database, writer:number, contribution:number) {
-  const rows = db.query<Pending,[number,number]>(`
+  const rows = typedAll(db, sql<Pending>`
     SELECT i.item_id AS item,j.acquisition_id AS acquisitionId,d.part,d.release_id AS release,
       d.transfer_id AS transfer,d.id AS contribution
     FROM lifecycle_contributions d JOIN jobs j ON j.id=d.job_id
@@ -140,28 +144,29 @@ function pendingDestination(db:Database, writer:number, contribution:number) {
       AND p.transfer_id=d.transfer_id
     JOIN lifecycle_acquisition_items i ON i.acquisition_id=s.acquisition_id
     JOIN lifecycle_acquisition_items owner ON owner.acquisition_id=j.acquisition_id AND owner.item_id=i.item_id
-    WHERE d.id=? AND j.id=? AND d.purpose='allocate' AND d.version_id IS NULL
+    WHERE d.id=${contribution} AND j.id=${writer} AND d.purpose='allocate' AND d.version_id IS NULL
       AND j.type='acquire' AND s.reason='upgrade' AND NOT EXISTS (
         SELECT 1 FROM lifecycle_choice_parts WHERE writer_job_id=j.id AND release_id=d.release_id)
-    LIMIT 2`).all(contribution,writer);
+    LIMIT 2`);
   return rows.length === 1 ? rows[0] : undefined;
 }
 
 function writableDestination(db:Database, writer:number, contribution:number) {
   if (!db.inTransaction) throw Error("Writer placement requires a transaction");
   const grant = pendingDestination(db,writer,contribution);
-  if (!grant || !db.query(`SELECT 1 FROM lifecycle_acquisitions a JOIN lifecycle_acquisition_items i
-      ON i.acquisition_id=a.id WHERE a.id=? AND a.status='open' AND i.item_id=? AND i.reserved=1`)
-    .get(grant.acquisitionId,grant.item)) throw Error("Missing reserved destination");
+  if (!grant || !typedGet(db, dbSql.selectFrom("lifecycle_acquisitions as a")
+    .innerJoin("lifecycle_acquisition_items as i", "i.acquisition_id", "a.id").select("a.id")
+    .where("a.id", "=", grant.acquisitionId).where("a.status", "=", "open")
+    .where("i.item_id", "=", grant.item).where("i.reserved", "=", 1))) throw Error("Missing reserved destination");
   return grant;
 }
 
 function approval(db:Database, grant:Pending) {
-  const rows = db.query<{reference:string;plan_json:string},[string,string,number]>(`
-    SELECT e.reference,r.plan_json FROM lifecycle_events e JOIN lifecycle_rankings r ON r.ranking_id=e.reference
-    WHERE e.item_id=? AND e.event='upgrade-approved' AND json_extract(r.plan_json,'$.acquisitionId')=?
-      AND json_extract(r.plan_json,'$.contribution')=? LIMIT 2`)
-    .all(grant.item,grant.acquisitionId,grant.contribution);
+  const rows = typedAll(db, dbSql.selectFrom("lifecycle_events as e")
+    .innerJoin("lifecycle_rankings as r", "r.ranking_id", "e.reference").select(["e.reference", "r.plan_json"])
+    .where("e.item_id", "=", grant.item).where("e.event", "=", "upgrade-approved")
+    .where(sql<string>`json_extract(r.plan_json,'$.acquisitionId')`, "=", grant.acquisitionId)
+    .where(sql<number>`json_extract(r.plan_json,'$.contribution')`, "=", grant.contribution).limit(2));
   if (!rows.length) return null;
   const {reference,plan_json} = rows[0]!;
   const plan = JSON.parse(plan_json);
@@ -182,19 +187,18 @@ export function approveDestination(db:Database, writer:number, contribution:numb
   const {item,...binding} = grant;
   const plan = {...binding,candidate};
   const reference = new RankingStore(db).save(plan);
-  db.run(`INSERT INTO lifecycle_events(item_id,event,reference,occurred_at) VALUES(?,'upgrade-approved',?,?)`,
-    [item,reference,new Date().toISOString()]);
+  typedRun(db, dbSql.insertInto("lifecycle_events")
+    .values({ item_id: item, event: "upgrade-approved", reference, occurred_at: new Date().toISOString() }));
 }
 
 export function placeDestination(db:Database, writer:number, contribution:number, version:string, reference:string) {
   const grant = writableDestination(db,writer,contribution);
   if (!reference || approval(db,grant)?.reference !== reference ||
-      db.run(`UPDATE lifecycle_contributions SET version_id=?1,position=0,purpose='selection'
-        WHERE id=?2 AND job_id=?3 AND purpose='allocate' AND version_id IS NULL
-          AND EXISTS (SELECT 1 FROM lifecycle_version_items WHERE version_id=?1 AND item_id=?4)
-          AND NOT EXISTS (SELECT 1 FROM lifecycle_version_items WHERE version_id=?1 AND item_id<>?4)
-          AND NOT EXISTS (SELECT 1 FROM lifecycle_choices WHERE id=?1 OR version_id=?1)
-          AND NOT EXISTS (SELECT 1 FROM lifecycle_contributions WHERE version_id=?1)`,
-        [version,contribution,writer,grant.item]).changes !== 1)
+      typedRun(db, sql`UPDATE lifecycle_contributions SET version_id=${version},position=0,purpose='selection'
+        WHERE id=${contribution} AND job_id=${writer} AND purpose='allocate' AND version_id IS NULL
+          AND EXISTS (SELECT 1 FROM lifecycle_version_items WHERE version_id=${version} AND item_id=${grant.item})
+          AND NOT EXISTS (SELECT 1 FROM lifecycle_version_items WHERE version_id=${version} AND item_id<>${grant.item})
+          AND NOT EXISTS (SELECT 1 FROM lifecycle_choices WHERE id=${version} OR version_id=${version})
+          AND NOT EXISTS (SELECT 1 FROM lifecycle_contributions WHERE version_id=${version})`).changes !== 1)
     throw Error("Invalid approved destination");
 }

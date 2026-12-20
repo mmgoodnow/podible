@@ -1,5 +1,5 @@
 import { log } from "@podible/application/capabilities";
-import { ownsMaintenance, type Maintenance, type Repository } from "../runtime/capabilities";
+import { ownsMaintenance, type Maintenance, type Stores } from "../runtime/capabilities";
 import { z } from "zod";
 import type { JobRow } from "../app-types";
 import { boundedStewardshipFetch, TorrentStewardship, type StewardshipAdapters } from "./torrent-stewardship";
@@ -12,7 +12,10 @@ import { trackerRotationRoots } from "./tracker-rotation";
 const payloadSchema = z.object({ operationId: z.string().uuid().optional() }).strict();
 
 /** Parent registers torrent_stewardship_collect and owns the execution lifecycle. */
-export async function processStewardshipCollection(ctx: Repository & SeedMonitor & Maintenance<"id" | "key" | "reserve">, job: JobRow,
+type StewardshipStores = Stores<"trackerAnnounces"> & Pick<Parameters<typeof processTorrentRetirements>[0], "repo"> &
+  { readonly repo: ConstructorParameters<typeof TorrentStewardship>[0] };
+
+export async function processStewardshipCollection(ctx: StewardshipStores & SeedMonitor & Maintenance<"id" | "key" | "reserve">, job: JobRow,
   adapters: StewardshipAdapters & { optimistic?: CrossSeedMonitorAdapters } = {}): Promise<"done"> {
   if (!ownsMaintenance(ctx)) throw new Error("Torrent stewardship collection requires durable execution");
   const payload = payloadSchema.parse(JSON.parse(job.payload_json ?? "{}"));

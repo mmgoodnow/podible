@@ -18,6 +18,7 @@
     "./store": "./store.ts"
   },
   "dependencies": {
+    "@podible/database": "workspace:*",
     "@podible/engine": "workspace:*",
     "zod": "^4.3.6"
   }

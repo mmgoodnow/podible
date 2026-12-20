@@ -1,15 +1,19 @@
+import type { Stores } from "../runtime/capabilities";
+import type { Execution } from "../runtime/store-ports";
+import type { WorkerServices } from "./context";
 import { metricsId } from "../db/operations";
 import { LostLease } from "../runtime/lease";
 import { collectTransferMetrics } from "../media/transfer-metrics-collect";
 import { TRANSFER_METRICS_INTERVAL_MS } from "../media/transfer-metrics-types";
 import { metricsWork } from "../db/operation-jobs";
 import { lockSetsConflict, metricsLane } from "./locks";
-import type { WorkerContext } from "./context";
 
 const kind = "torrent_metrics_collect";
 const { leaseMs } = metricsWork;
 export { metricsId };
-type Context = Pick<WorkerContext, "repo" | "transferMetricsAdapters" | "activeLocks" | "shouldStop">;
+type Context = Stores<"operations" | "latestJobByType" | "transferMetrics"> & {
+  repo: Execution<Parameters<typeof collectTransferMetrics>[0]>;
+} & Pick<WorkerServices, "transferMetricsAdapters" | "activeLocks" | "shouldStop">;
 
 /** One durable clock, not a job per missed minute. Legacy calls still take the
  * same lane while they drain. No external mutation needs to be replayed. */

@@ -1,3 +1,4 @@
+import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { admissionGroups, dispatchAdmission, planAdmission } from "@podible/engine/demand";
@@ -8,7 +9,6 @@ import type { JobStore, CreateJobInput } from "../job-store";
 import { bookFormats, type BookFormat, formatJobs } from "@podible/application/formats";
 import { directedSearch, type AutoAcquireOptions } from "@podible/application/book-search";
 import { bookReleaseRows } from "./book-attempts";
-import { dbSql, typedAll } from "../typed";
 import { bookScope, reservation } from "./discovery";
 import { linkJob, relinquishFailed, reservedJobs, type Lookup } from "./job-links";
 import { recordDecisionReleases } from "./releases";
@@ -39,7 +39,7 @@ function coverage(db:Database, command:AdmissionCommand) {
     if (command.recent) {
       const {ids,feed} = command.recent;
       if (command.reason!=="initial" || workId!==command.recent.workId ||
-          !db.query("SELECT 1 FROM lifecycle_works WHERE id=? AND family=?").get(workId,feed.family) ||
+          !typedGet(db, dbSql.selectFrom("lifecycle_works").select("id").where("id", "=", workId).where("family", "=", feed.family)) ||
           ids.some(id=>!itemIds.includes(id))) throw Error("Invalid feed coverage");
       return {workId,ids,target:0};
     }
@@ -50,24 +50,22 @@ function coverage(db:Database, command:AdmissionCommand) {
     return {ids:[...new Set(formats)].map(f=>f+":"+command.bookId),target:command.bookId};
   }
   if (command.kind === "movie") {
-    if (!db.query("SELECT 1 FROM movie_target_keys WHERE id=?").get(command.targetId)) throw Error("Unknown movie target");
-    if (command.requestId !== undefined && !db.query(`SELECT 1 FROM ${requestReads.movie}
-      WHERE id=? AND target_id=? AND withdrawn_at IS NULL`).get(command.requestId,command.targetId))
+    if (!typedGet(db, dbSql.selectFrom("movie_target_keys").select("id").where("id", "=", command.targetId))) throw Error("Unknown movie target");
+    if (command.requestId !== undefined && !typedGet(db, sql`SELECT 1 FROM ${sql.raw(requestReads.movie)}
+      WHERE id=${command.requestId} AND target_id=${command.targetId} AND withdrawn_at IS NULL`))
       throw Error("Unknown active movie request");
     return {ids:["movie:"+command.targetId],target:command.targetId};
   }
-  const request = db.query<{target_id:number},[number]>(
-    `SELECT target_id FROM ${requestReads.tv} WHERE id=? AND withdrawn_at IS NULL`).get(command.requestId);
+  const request = typedGet(db, sql<{target_id:number}>`SELECT target_id FROM ${sql.raw(requestReads.tv)} WHERE id=${command.requestId} AND withdrawn_at IS NULL`);
   if (!request) throw Error("Unknown active TV request");
   const target = request.target_id;
-  const episodes = db.query<Episode,[number,number]>(`
+  const episodes = typedAll(db, sql<Episode>`
     SELECT i.item_id AS id,i.episode_id AS episode,n.season,n.episode AS ordinal,
       e.metadata_json ->> '$.airDate' AS air
-    FROM ${requestReads.wanted} w JOIN lifecycle_tv_items i ON i.target_id=? AND i.episode_id=w.episode_id
+    FROM ${sql.raw(requestReads.wanted)} w JOIN lifecycle_tv_items i ON i.target_id=${target} AND i.episode_id=w.episode_id
     JOIN tv_episodes e ON e.id=i.episode_id
     LEFT JOIN tv_episode_numbering n ON n.entry_id=i.entry_id AND n.episode_id=e.id AND n.scheme='tvdb:aired'
-    WHERE w.request_id=? ORDER BY n.season IS NULL,n.season,n.episode IS NULL,n.episode,e.id`)
-    .all(target,command.requestId);
+    WHERE w.request_id=${command.requestId} ORDER BY n.season IS NULL,n.season,n.episode IS NULL,n.episode,e.id`);
   const requested = command.episodes && [...new Set(command.episodes)];
   if (!command.seasons && requested && (!requested.length || requested.length>maxEpisodes ||
     requested.some(id=>!episodes.some(e=>e.episode===id)))) throw Error("Episode batch is outside this request");
@@ -204,10 +202,11 @@ function recordIntent(db:Database,attempts:AttemptStore,{id,decision,movie,reaso
     attempts.saveDecision(id,json);
     if (movie) recordDecisionReleases(db,"movie",movie.key,json);
   }
-  if (movie) db.run(`INSERT INTO movie_events
-    (target_id,acquisition_id,event_key,stage,message,created_at) VALUES(?,?,?,'requested',?,?)`,
-    [movie.target,movie.key,"acquisition:"+movie.key+":queued",reason==="upgrade"
-      ? "Upgrade check queued; current version remains available" : "Acquisition queued",now]);
+  if (movie) typedRun(db, dbSql.insertInto("movie_events").values({
+      target_id: movie.target, acquisition_id: movie.key, event_key: "acquisition:" + movie.key + ":queued",
+      stage: "requested", created_at: now, message: reason === "upgrade"
+        ? "Upgrade check queued; current version remains available" : "Acquisition queued",
+    }));
 }
 
 export function admit(db:Database, command:AdmissionCommand, jobs:JobStore) {

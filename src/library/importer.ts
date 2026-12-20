@@ -15,7 +15,7 @@ import { type BookStorageRepo, adoptBookContent, bookViewDirectory, reconcileBoo
 import { readCanonicalDownload, resolveDownloadFile } from "../media/canonical-download";
 import { approvedCopies } from "../media/reuse-dispatch";
 
-import type { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 import type { MediaType, ReleaseRow } from "../app-types";
 
 /**
@@ -146,9 +146,9 @@ export function manualSourceHash(bookId:number, media:MediaType, key:string,
 }
 
 type ImportRepo = {
-    bookReleases: Pick<BooksRepo["bookReleases"], "get" | "setStatus">;
-    assets: Pick<BooksRepo["assets"], "getAssetFiles" | "findAssetByImportKey" | "findAssetByProducer" | "addManifestation" | "addAsset" | "promoteLocal" | "hasAssetFilePath">;
-    catalog: Pick<BooksRepo["catalog"], "updateBookMetadata">;
+    bookReleases: Pick<Access<"bookReleases">["bookReleases"], "get" | "setStatus">;
+    assets: Pick<Access<"assets">["assets"], "getAssetFiles" | "findAssetByImportKey" | "findAssetByProducer" | "addManifestation" | "addAsset" | "promoteLocal" | "hasAssetFilePath">;
+    catalog: Pick<Access<"catalog">["catalog"], "updateBookMetadata">;
   } & BookStorageRepo & Parameters<typeof approvedCopies>[0];
 type PreparedImport = Awaited<ReturnType<typeof prepareBookImport>>;
 

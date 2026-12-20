@@ -1,19 +1,18 @@
-import { globalMaintenanceHeld, ownsMaintenance, type Maintenance, type Repository } from "../runtime/capabilities";
+import { globalMaintenanceHeld, ownsMaintenance, type Maintenance } from "../runtime/capabilities";
 import { retireDaemonRecord, type Qualification } from "./transfer-controls";
 import { testItemSchema, type TestItem } from "./torrent-retirement-types";
 import { completeDaemonRecord } from "./torrent-retirement-transmission";
 import { unusedRegistration } from "@podible/engine/retirement";
 import { z } from "zod";
-import type { BooksRepo } from "../repo";
 import type { JobRow } from "../app-types";
 import { observedSeedFloor, findBinding, stewardshipBindingPage, stewardshipPageTitles, stewardshipConnection, verifyStewardshipDirectory } from "./torrent-stewardship";
 import { qualifiedRetirementEvidence, readRetirementEvidence, retirementDigest } from "./torrent-retirement-evidence";
 import { eligibleDaemonRecord, privateRetirementDaemon, type RetirementDaemon, type RetirementDaemonSnapshot } from "./torrent-retirement-transmission";
 import { createOrphanRetirementFence } from "./torrent-retirement-admission";
-import { inspectTvPackRetirement, verifyPackAnchor, verifyPackCandidate, verifyTvPackRetirement, type PackRetirementLibrary } from "../tv/pack-retirement";
+import { inspectTvPackRetirement, verifyPackAnchor, verifyPackCandidate, verifyTvPackRetirement } from "../tv/pack-retirement";
 import {
   packRetirementLocatorSchema, retirementIntentSchema, retirementIntentViewSchema, retirementPreviewParamsSchema, retirementPreviewSchema,
-  type PackRetirementLocator, type RetirementBinding, type RetirementConsumerSnapshot, type RetirementIntent, type TorrentRetirementFence,
+  type PackRetirementLocator, type RetirementBinding, type RetirementConsumerSnapshot, type RetirementIntent, type TorrentRetirementAdapters,
 } from "./torrent-retirement-types";
 
 const maintenanceContract = {
@@ -21,10 +20,7 @@ const maintenanceContract = {
   operation:retirementIntentSchema.shape.operationId,
   revisions:(value:RetirementIntent) => value,
 };
-export type TorrentRetirementAdapters = { fence?: TorrentRetirementFence; daemon?: RetirementDaemon | null;
-  now?: () => number; readIdentityDigest?: () => string;
-  packLibrary?: PackRetirementLibrary;
-  afterCheckpoint?: (stage: "intent-committed" | "dispatch-committed" | "remove-returned") => Promise<void> };
+export type { TorrentRetirementAdapters } from "./torrent-retirement-types";
 export type RetirementLocator = { source: "books" | "screen"; clientId: string; infoHash: string };
 const locatorSchema = z.object({ source: z.enum(["books", "screen"]), clientId: z.string().regex(/^transmission:[a-f0-9-]{36}$/),
   infoHash: z.string().regex(/^[a-f0-9]{40}$/), operationId: z.string().uuid(), packNomination: packRetirementLocatorSchema.optional(),
@@ -41,8 +37,12 @@ function assertSameSession(intent: RetirementIntent, snapshot: RetirementDaemonS
   if (intent.daemonSessionDigest !== snapshot.sessionDigest || (snapshot.record && snapshot.record.id !== intent.daemonRecordId))
     throw new Error("Private daemon identity/session/record changed; removal is not replayed");
 }
+type RetirementAccess = Parameters<typeof createOrphanRetirementFence>[0] &
+  Parameters<typeof inspectTvPackRetirement>[0] & Parameters<typeof verifyTvPackRetirement>[0] &
+  Parameters<typeof stewardshipBindingPage>[0] & Parameters<typeof stewardshipPageTitles>[0];
+
 export class TorrentRetirement {
-  constructor(private repo: BooksRepo, private adapters: TorrentRetirementAdapters = {}) {}
+  constructor(private repo: RetirementAccess, private adapters: TorrentRetirementAdapters = {}) {}
   intent(operationId: string) {
     return this.repo.registrations.intent(operationId,maintenanceContract);
   }
@@ -92,7 +92,7 @@ export class TorrentRetirement {
       }) });
   }
   /** The concrete default may remove only under owned durable execution and the participating global writer fence. */
-  async execute(ctx: Repository & Maintenance<"key">, job: JobRow, raw: RetirementLocator & { operationId: string; packNomination?: PackRetirementLocator; testItem?: TestItem }) {
+  async execute(ctx: { readonly repo: RetirementAccess } & Maintenance<"key">, job: JobRow, raw: RetirementLocator & { operationId: string; packNomination?: PackRetirementLocator; testItem?: TestItem }) {
     const input = locatorSchema.parse(raw);
     if (!ownsMaintenance(ctx) || ctx.repo !== this.repo) throw new Error("Record retirement requires owned durable execution in the global maintenance lane");
     const active = ctx.assertOperationActive;

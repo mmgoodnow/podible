@@ -1,3 +1,4 @@
+import { typedGet, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { InventoryStore } from "@podible/lifecycle/store";
 import { z } from "zod";
@@ -23,12 +24,11 @@ export class TorrentRecordsRepo {
   constructor(private db: Database, private beforeWrite: () => void = () => {}) {}
 
   get(clientId: string, nativeId: string): TorrentRecord | null {
-    return this.db.query<TorrentRecord, [string, string]>(`SELECT * FROM ${torrentRecords} WHERE client_id=? AND native_id=?`)
-      .get(clientId, nativeId);
+    return typedGet(this.db, sql<TorrentRecord>`SELECT * FROM ${sql.raw(torrentRecords)} WHERE client_id=${clientId} AND native_id=${nativeId}`);
   }
 
   byId(id: number): TorrentRecord | null {
-    return this.db.query<TorrentRecord, [number]>(`SELECT * FROM ${torrentRecords} WHERE id=?`).get(id);
+    return typedGet(this.db, sql<TorrentRecord>`SELECT * FROM ${sql.raw(torrentRecords)} WHERE id=${id}`);
   }
 
   reserve(ref: TorrentRef, location: DownloadLocation, offerKey: string, ownership: Partial<TorrentOwnership> = {}): TorrentRecord {

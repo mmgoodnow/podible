@@ -2,7 +2,7 @@ import OpenAI, { type ClientOptions } from "openai";
 import { zodTextFormat } from "openai/helpers/zod";
 import { TEXT_AGENT_MODEL } from "../ai-models";
 import type { AppSettings } from "@podible/application/settings-schema";
-import type { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 import { currentEffects, effectCheckpoint } from "../runtime/execution-effects";
 import { screenIssueAssessmentSchema, screenIssueCheckForFocus, screenIssueDecisionSchema, screenIssueEvidenceSchema,
   type ScreenIssueAssessment, type ScreenIssueEvidence } from "./contracts";
@@ -30,7 +30,7 @@ export function createScreenIssueAssessor(
   };
 }
 
-export async function diagnoseScreenIssue(repo: BooksRepo, reportId: number, assess?: Assess): Promise<DiagnosisResult | null> {
+export async function diagnoseScreenIssue(repo: Access<"screenIssues" | "readSettings">, reportId: number, assess?: Assess): Promise<DiagnosisResult | null> {
   const issues = repo.screenIssues;
   const input = issues.diagnosisInput(reportId);
   if (!input) return null;

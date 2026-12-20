@@ -2,7 +2,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 import type { BookRow, LibraryBook } from "../app-types";
-import type { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 
 function sanitizePathSegment(value: string): string {
   const trimmed = value.trim();
@@ -14,7 +14,7 @@ function sanitizePathSegment(value: string): string {
 }
 
 export async function downloadCover(
-  repo: BooksRepo,
+  repo: Access<"getSettings">,
   book: LibraryBook,
   coverUrl: string,
   filenamePrefix = "cover"
@@ -45,7 +45,7 @@ export async function downloadCover(
   }
 }
 
-export function coverDirectoryForBook(repo: BooksRepo, book: Pick<BookRow | LibraryBook, "id" | "title" | "author">): string {
+export function coverDirectoryForBook(repo: Access<"getSettings">, book: Pick<BookRow | LibraryBook, "id" | "title" | "author">): string {
   const settings = repo.getSettings();
   return path.join(
     settings.libraryRoot,

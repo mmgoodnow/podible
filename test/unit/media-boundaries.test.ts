@@ -33,7 +33,7 @@ test("installers build the current tables without a historical conversion", asyn
 test("only startup and upgrades can probe the lifecycle installation", async () => {
   const probes = [];
   for await (const file of new Bun.Glob("**/*.ts").scan(src)) {
-    if (["db.ts", "db/schema.ts", "db/lifecycle/installation.ts"].includes(file)) continue;
+    if (["db.ts", "db/lifecycle/installation.ts"].includes(file)) continue;
     const source = await Bun.file(path.join(src, file)).text();
     if (/\b(?:requireCurrentInstallation|preCutoverSql|lifecycle_installation)\b/.test(source)) probes.push(file);
   }

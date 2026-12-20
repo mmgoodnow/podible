@@ -1,3 +1,4 @@
+import { dbSql, typedGet, typedRun, sql } from "@podible/database";
 import { evaluateVideoQuality, videoFactsSchema, videoQualityPolicySchema } from "@podible/video/quality";
 import { DemandStore, VersionStore } from "@podible/lifecycle/store";
 import type { Database } from "bun:sqlite";
@@ -39,21 +40,19 @@ export function attributedVideoVersions(db: Database, kind: Video) {
 }
 
 export function satisfactoryMovie(db:Database, target:number) {
-  const row = db.query<{policy_json:string;facts_json:string},[number]>(`
+  const row = typedGet(db, sql<{policy_json:string;facts_json:string}>`
     SELECT t.policy_json,v.facts_json FROM movie_target_keys t
     JOIN lifecycle_publications p ON p.item_id=t.scope AND p.status='active'
     JOIN movie_version_keys v ON v.version_id=p.version_id AND v.movie_id=t.movie_id
-    JOIN ${attributedVideoVersions(db,"movie")} h ON h.version_id=v.id
-    WHERE t.id=?`).get(target);
+    JOIN ${sql.raw(attributedVideoVersions(db,"movie"))} h ON h.version_id=v.id
+    WHERE t.id=${target}`);
   return !!row && evaluateVideoQuality(videoQualityPolicySchema.parse(JSON.parse(row.policy_json)),
     videoFactsSchema.parse(JSON.parse(row.facts_json))).eligibility==="eligible";
 }
 
 export function recordMovieVersion(db: Database, target: { id: number; movie_id: number },
   acquisitionId: number, facts: string, createdAt: string, files: { id: string }[]) {
-  const { id } = db.query<{ id: number }, [number, string]>(
-    "INSERT INTO movie_version_keys(movie_id,facts_json) VALUES(?,?) RETURNING id"
-  ).get(target.movie_id, facts)!;
+  const { id } = typedGet(db, dbSql.insertInto("movie_version_keys").values({ movie_id: target.movie_id, facts_json: facts }).returning("id"))!;
   new VersionStore(db).record({
     id: "movie:" + id, acquisitionId: "movie:" + acquisitionId, createdAt,
     items: [{ itemId: "movie:" + target.id, files: files.map((file, sequence) => ({ id: "managed:" + file.id, sequence })) }],
@@ -63,9 +62,8 @@ export function recordMovieVersion(db: Database, target: { id: number; movie_id:
 
 export function recordTvVersion(db: Database, target: { id: number; entry_id: number },
   acquisitionId: number, facts: string, createdAt: string, files: { id: string; episodeIds: number[] }[]) {
-  const { id } = db.query<{ id: number }, [number, number, string]>(
-    "INSERT INTO tv_version_keys(target_id,entry_id,facts_json) VALUES(?,?,?) RETURNING id"
-  ).get(target.id, target.entry_id, facts)!;
+  const { id } = typedGet(db, dbSql.insertInto("tv_version_keys")
+    .values({ target_id: target.id, entry_id: target.entry_id, facts_json: facts }).returning("id"))!;
   const coverage = new Map<number, { id: string; sequence: number }[]>();
   for (const [sequence, file] of files.entries()) {
     for (const episode of file.episodeIds) {
@@ -78,14 +76,14 @@ export function recordTvVersion(db: Database, target: { id: number; entry_id: nu
   // A pack can include catalog episodes outside the request. Register their
   // identity without adding claims or changing existing eviction state.
   const demand = new DemandStore(db);
-  const owner = db.query<{policy_key:string},[number,number]>(
-    "SELECT policy_key FROM tv_target_keys WHERE id=? AND entry_id=?").get(target.id,target.entry_id);
+  const owner = typedGet(db, dbSql.selectFrom("tv_target_keys").select("policy_key").where("id", "=", target.id).where("entry_id", "=", target.entry_id));
   if (!owner) throw new Error("TV version identity changed");
   const items = Array.from(coverage, ([episode, members]) => {
     const itemId = `tv:${target.id}:${episode}`;
     demand.identify("tv:" + target.entry_id,{id:itemId, format:"tv", policyKey:owner.policy_key});
-    db.query(`INSERT INTO lifecycle_tv_items(item_id,target_id,entry_id,episode_id)
-      VALUES(?,?,?,?) ON CONFLICT(item_id) DO NOTHING`).run(itemId, target.id, target.entry_id, episode);
+    typedRun(db, dbSql.insertInto("lifecycle_tv_items")
+      .values({ item_id: itemId, target_id: target.id, entry_id: target.entry_id, episode_id: episode })
+      .onConflict(c => c.column("item_id").doNothing()));
     return { itemId, files: members };
   });
   new VersionStore(db).record({ id: "tv:" + id, acquisitionId: "tv:" + acquisitionId, createdAt, items });

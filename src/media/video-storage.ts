@@ -1,3 +1,4 @@
+import type { Access } from "../runtime/store-ports";
 import { isVideoExtension } from "@podible/video/containers";
 import { recoveryContained, recoveryDirectory, recoveryIdentity, recoveryStat, type RecoveryMount } from "./recovery-filesystem";
 import { objectPath } from "./storage-paths";
@@ -5,14 +6,13 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import type { BooksRepo } from "../repo";
 import { initializeManagedContent } from "./library-view";
 
 // Preserve the existing on-disk mount binding for both formats.
 function key(root: string) {
   return `movie-content-mount:${createHash("sha256").update(path.resolve(root)).digest("hex")}`;
 }
-export async function assertVideoStorage(repo: Pick<BooksRepo, "getJsonState">, contentRoot: string) {
+export async function assertVideoStorage(repo: Access<"getJsonState">, contentRoot: string) {
   const expected = repo.getJsonState<string>(key(contentRoot));
   if (!expected)
     throw new Error("Video content storage has not been initialized");
@@ -33,7 +33,7 @@ export async function assertVideoStorage(repo: Pick<BooksRepo, "getJsonState">, 
     );
 }
 export async function prepareVideoStorage(
-  repo: Pick<BooksRepo, "getJsonState" | "setJsonState">,
+  repo: Access<"getJsonState" | "setJsonState">,
   contentRoot: string,
 ) {
   if (!repo.getJsonState<string>(key(contentRoot))) {

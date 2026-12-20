@@ -9,10 +9,12 @@ import { queueMatchedReuse } from "./cross-seed";
 import { bookIdentity } from "../library/feed-matcher";
 import { AUTOBRR_ID_PREFIX } from "./autobrr";
 
+type FeedRouting = ReuseMatching & { readonly repo: Parameters<typeof queueMatchedReuse>[0] };
+
 const feedOrigin = (feedId: string) => feedId.startsWith(AUTOBRR_ID_PREFIX) ? "autobrr" as const : "rss" as const;
 
 /** New feed events route to retained content too, independently of missing/upgrade requests. */
-export async function routeRetainedFeed(ctx: ReuseMatching & Lease, entries: ReturnType<ReleaseInboxRepo["entries"]>,
+export async function routeRetainedFeed(ctx: FeedRouting & Lease, entries: ReturnType<ReleaseInboxRepo["entries"]>,
   identity: IdentityReceipt | undefined, match: <T>(run:()=>Promise<T[]>)=>Promise<T[]>) {
   const media = entries[0]!.result.mediaType;
   const receipt = identity?.evidence === feedEvidence(entries) ? identity : undefined;

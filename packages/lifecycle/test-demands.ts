@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { dbSql, typedAll, typedRun } from "@podible/database";
 import { z } from "zod";
 
 const id = z.number().int().positive().safe();
@@ -24,22 +25,25 @@ export function installTestDemands(db:Database) {
 
 // A real request, even from the original admin, adopts the item permanently.
 export function keepRequestedItem(db:Database, family:TestRequest["kind"], itemId:number) {
-  db.run("DELETE FROM lifecycle_test_demands WHERE family=? AND subject_id=?",[family,itemId]);
+  typedRun(db, dbSql.deleteFrom("lifecycle_test_demands").where("family", "=", family).where("subject_id", "=", itemId));
 }
 
 export function saveTestDemand(db:Database, value:TestRequest) {
   const test = marker.parse(value);
-  db.run(`INSERT OR REPLACE INTO lifecycle_test_demands
-    (family,subject_id,user_id,request_id,after_torrent,created_at,phase,registrations_json)
-    VALUES(?,?,?,?,?,?,?,?)`,[test.kind,test.itemId,test.userId,test.requestId,test.afterTorrent,
-      test.createdAt,test.phase,JSON.stringify(test.registrations)]);
+  typedRun(db, dbSql.insertInto("lifecycle_test_demands").orReplace().values({
+    family: test.kind, subject_id: test.itemId, user_id: test.userId, request_id: test.requestId,
+    after_torrent: test.afterTorrent, created_at: test.createdAt, phase: test.phase,
+    registrations_json: JSON.stringify(test.registrations),
+  }));
 }
 
 export function testDemands(db:Database, ...key: [] | [family:string,subject:number]) {
-  const filter = key.length ? "family=? AND subject_id=?" : "phase!='retired' ORDER BY created_at,family,subject_id";
-  return db.query<Omit<TestRequest,"registrations"> & {registrations:string},(string|number)[]>(`
-    SELECT family AS kind,subject_id AS itemId,user_id AS userId,request_id AS requestId,
-      after_torrent AS afterTorrent,created_at AS createdAt,phase,registrations_json AS registrations
-    FROM lifecycle_test_demands WHERE ${filter}`).all(...key)
+  const query = dbSql.selectFrom("lifecycle_test_demands").select([
+    "family as kind", "subject_id as itemId", "user_id as userId", "request_id as requestId",
+    "after_torrent as afterTorrent", "created_at as createdAt", "phase", "registrations_json as registrations",
+  ]);
+  return typedAll(db, key.length
+    ? query.where("family", "=", key[0]).where("subject_id", "=", key[1])
+    : query.where("phase", "!=", "retired").orderBy("created_at").orderBy("family").orderBy("subject_id"))
     .map(row => marker.parse({...row,registrations:JSON.parse(row.registrations)}));
 }

@@ -1,3 +1,6 @@
+import type { Stores } from "../runtime/capabilities";
+import type { Access } from "../runtime/store-ports";
+import type { WorkerTask } from "./context";
 import { bookFamily } from "../media/formats";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
@@ -12,7 +15,6 @@ import type { SealedSource, Watch } from "../media/download-observation";
 import { bookRecovery } from "./book-recovery";
 import { bookImportStages, type BookSource } from "./imports";
 import { assertActive as assertWorkerActive } from "@podible/application/capabilities";
-import { type WorkerContext } from "./context";
 import { bookTransfer, bookMember, type BookTorrentBinding } from "../media/book-torrents";
 import { pendingBookRegistration } from "./book-registration";
 
@@ -36,13 +38,13 @@ function validate(media:MediaType,page:BookPage) {
     throw Error("Wrong format selected");
 }
 
-function restore(repo:WorkerContext["repo"], job:JobRow, media:MediaType, saved:Pin) {
+function restore(repo: Access<"rankings">, job:JobRow, media:MediaType, saved:Pin) {
   const page = bookRankings.read(repo.rankings,saved.rankingId,"discovery:"+job.id,{offset:saved.approved?.position ?? 0});
   validate(media,page);
   return {...page,...saved};
 }
 
-export function bookSettlement({ctx,claim,job}:Scope) {
+export function bookSettlement({ctx,claim,job}: Scope<Parameters<typeof pendingBookRegistration>[0] & Stores<"assertBookReservation" | "rankings">>) {
   const state = checkpoint(job,claim.state_json);
   const media = ctx.repo.assertBookReservation(job,true);
   const saved = state.selection;
@@ -53,12 +55,15 @@ export function bookSettlement({ctx,claim,job}:Scope) {
     repair ? "recovery" : saved.approved?.assessment ? "upgrade" : "initial");
 }
 
-export function bookFacts(scope:Scope) {
+export function bookFacts(scope: Scope<Parameters<typeof bookInputs>[0] & ProgressTask>) {
   const progress = readProgress(scope);
   return progress && bookInputs(scope.ctx,scope.job,progress);
 }
 
-function readProgress({ctx,journal,job,active,waits:waitsFor}:Scope) {
+type ProgressTask = Parameters<typeof bookObservation>[0] & Stores<"rankings" | "assertBookReservation">
+  & { repo: Parameters<typeof requestedForJob>[0] };
+
+function readProgress({ctx,journal,job,active,waits:waitsFor}: Scope<ProgressTask>) {
   const {repo} = ctx;
   const {cursor,phase} = journal;
   const state = checkpoint(job,cursor.state_json);
@@ -153,7 +158,7 @@ function inspectionReceipt(release:ReleaseRow, row:BookTorrentBinding|null) {
   }};
 }
 
-function pinSource(ctx:WorkerContext,job:JobRow,release:ReleaseRow) {
+function pinSource(ctx: Stores<"acquisitionParts"> & {repo: Parameters<typeof bookTransfer>[0]},job:JobRow,release:ReleaseRow) {
   const grant = ctx.repo.acquisitionParts.source(job,release.id);
   if (!grant || grant.infoHash !== release.info_hash || release.book_id !== job.book_id)
     throw Error("Missing acquisition output");
@@ -161,7 +166,7 @@ function pinSource(ctx:WorkerContext,job:JobRow,release:ReleaseRow) {
   return {...inspectionReceipt(release,binding),part:grant.part,registration:binding.registrationId};
 }
 
-function boundSource(ctx:WorkerContext,job:JobRow,saved:Attachment["parts"][number]) {
+function boundSource(ctx: Stores<"bookReleases" | "acquisitionParts">,job:JobRow,saved:Attachment["parts"][number]) {
   const {repo} = ctx;
   const source = repo.bookReleases.get(saved.release);
   const grant = repo.acquisitionParts.source(job,saved.release);
@@ -170,7 +175,8 @@ function boundSource(ctx:WorkerContext,job:JobRow,saved:Attachment["parts"][numb
   return {source,grant};
 }
 
-function bookSources(ctx:WorkerContext,job:JobRow,pin:Attachment,wanted:()=>void) {
+type BookSources = Parameters<typeof pinSource>[0] & Parameters<typeof boundSource>[0] & WorkerTask<"assets">;
+function bookSources(ctx: BookSources,job:JobRow,pin:Attachment,wanted:()=>void) {
   const {repo} = ctx;
   const parts = pin.parts.map(saved => {
     const {source,grant} = boundSource(ctx,job,saved);
@@ -186,7 +192,7 @@ function bookSources(ctx:WorkerContext,job:JobRow,pin:Attachment,wanted:()=>void
   return parts;
 }
 
-async function bookObservation(ctx:WorkerContext,job:JobRow,pin:Attachment,wanted:()=>void,canReplace:()=>Promise<boolean | {retryInMs:number}>,
+async function bookObservation(ctx: BookSources & Stores<"transfers" | "transaction" | "releaseHealth">,job:JobRow,pin:Attachment,wanted:()=>void,canReplace:()=>Promise<boolean | {retryInMs:number}>,
   subscribe:(members:{id:string;clientId:string;nativeId:string}[]) =>
     import("@podible/engine/observation").ObservationWait, inspect:()=>void) {
   const {repo} = ctx;
@@ -225,7 +231,7 @@ async function bookObservation(ctx:WorkerContext,job:JobRow,pin:Attachment,wante
   } satisfies Watch<typeof members[number],BookSource>;
 }
 
-export function bookImport({ctx,job}:Scope) {
+export function bookImport({ctx,job}: Scope<Parameters<typeof bookRecovery>[0] & Parameters<typeof bookImportStages>[0]>) {
   const {repo} = ctx;
   const release = job.release_id && repo.bookReleases.get(job.release_id);
   if (!release || release.book_id !== job.book_id) throw Error("Missing book import source");

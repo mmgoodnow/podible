@@ -2,7 +2,6 @@ import { escapeXml, firstLine, htmlToPlainText, truncate } from "../utils/string
 import { formatDuration } from "../utils/time";
 
 import { preferredAudioManifestationsForBooks, streamExtensionForManifestation } from "./media";
-import type { BooksRepo } from "../repo";
 
 function requestOrigin(request: Request): string {
   const url = new URL(request.url);
@@ -25,7 +24,7 @@ function itemDescription(description: string | null, descriptionHtml: string | n
   };
 }
 
-export function buildRssFeed(request: Request, repo: BooksRepo, feedTitle: string, feedAuthor: string): Response {
+export function buildRssFeed(request: Request, repo: Parameters<typeof preferredAudioManifestationsForBooks>[0], feedTitle: string, feedAuthor: string): Response {
   const origin = requestOrigin(request);
   const items = preferredAudioManifestationsForBooks(repo);
   const lastModified = items[0]?.book.addedAt ?? new Date().toISOString();
@@ -77,7 +76,7 @@ ${coverTag}
   });
 }
 
-export function buildJsonFeed(request: Request, repo: BooksRepo, feedTitle: string, feedAuthor: string): Response {
+export function buildJsonFeed(request: Request, repo: Parameters<typeof preferredAudioManifestationsForBooks>[0], feedTitle: string, feedAuthor: string): Response {
   const origin = requestOrigin(request);
   const items = preferredAudioManifestationsForBooks(repo).map(({ book, manifestation, containers }) => {
     const primary = containers[0]!;

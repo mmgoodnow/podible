@@ -1,10 +1,9 @@
 import type { Lease } from "@podible/application/capabilities";
 import type { AppSettings } from "@podible/application/settings-schema";
-import type { BooksRepo } from "../repo";
 import type { RetentionDisk } from "../media/retention-policy-types";
+import type { Access, StoreKey } from "./store-ports";
 
-export type Repository = { repo: BooksRepo };
-export type Stores<K extends keyof BooksRepo> = { readonly repo: Pick<BooksRepo, K> };
+export type Stores<K extends StoreKey> = { readonly repo: Access<K> };
 export type Settings<K extends keyof AppSettings = keyof AppSettings> = { getSettings(): Pick<AppSettings, K> };
 type Observe<T> = (name: string, read: () => Promise<T>) => Promise<T>;
 export type MaintenanceReceipts = {

@@ -1,13 +1,12 @@
+import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
 import { PENDING_EDITION_SCORE } from "@podible/books/quality";
 import { assertPositiveInt } from "../db/positive-id";
 import { PublicationReviews } from "@podible/lifecycle/publication-reviews";
-import { sql } from "kysely";
 import { InventoryStore, VersionStore } from "@podible/lifecycle/store";
 import { BookVersions, editionRows } from "../db/lifecycle/book-versions";
 import { bookOutput, bookProducer, editionPublisher, recordBookOutput, type EditionPublisher } from "../db/lifecycle/book-outputs";
 import { availableVersion, bookPublicationGuard, isBookEditionBlocked, readBookEditions } from "../db/lifecycle/book-editions";
 import { NotificationOutbox } from "../notifications/outbox";
-import { dbSql, typedGet, typedAll } from "../db/typed";
 import { z } from "zod";
 import { claimAssetFiles, type AssetFileClaim } from "../media/file-inventory";
 import { blockedFile } from "../db/lifecycle/release-evidence";
@@ -132,9 +131,10 @@ export class BookAssets {
       const add = claimAssetFiles(this.db, asset.id, input.files, now);
       versions.editContainer(manifestation, asset, { add });
 
-      this.db
-        .query("UPDATE books SET updated_at = ?, duration_ms = COALESCE(?, duration_ms) WHERE id = ?")
-        .run(now, manifestation.preferred_score === PENDING_EDITION_SCORE ? null : input.durationMs ?? null, input.bookId);
+      typedRun(this.db, dbSql.updateTable("books").set({
+          updated_at: now,
+          duration_ms: sql<number | null>`COALESCE(${manifestation.preferred_score === PENDING_EDITION_SCORE ? null : input.durationMs ?? null}, duration_ms)`,
+        }).where("id", "=", input.bookId));
 
       this.updateEdition(manifestation, versions);
       // Edits to a previously visible edition must not introduce blocked files.
@@ -203,7 +203,7 @@ export class BookAssets {
 
   private preference(id:number, score:number) {
     if (!Number.isSafeInteger(score)) throw Error("Invalid manifestation preference");
-    this.db.run("UPDATE manifestation_keys SET preferred_score=?,updated_at=? WHERE id=?",[score,nowIso(),id]);
+    typedRun(this.db, dbSql.updateTable("manifestation_keys").set({ preferred_score: score, updated_at: nowIso() }).where("id", "=", id));
   }
 
   promoteLocal(edition:ManifestationRow, verified:readonly string[], writer?:number) {
@@ -263,7 +263,9 @@ export class BookAssets {
     if ((primary && this.editions(book_id)[kind]?.manifestation.id !== id) || this.isManifestationBlocked(id))
       throw Error("Verified edition unavailable");
     if (primary && kind === "audio")
-      this.db.run("UPDATE books SET duration_ms=(SELECT duration_ms FROM manifestation_keys WHERE id=?) WHERE id=?",[id,book_id]);
+      typedRun(this.db, dbSql.updateTable("books").set({
+          duration_ms: dbSql.selectFrom("manifestation_keys").select("duration_ms").where("id", "=", id),
+        }).where("id", "=", book_id));
     for (const key of first) this.notifyEdition(book_id,version,key,
       key===item ? (kind==="audio" ? "audiobook" : "ebook") : performance!.label);
     return true;
@@ -294,7 +296,7 @@ export class BookAssets {
       }
       const manifestation = this.addManifestation(input);
       const table = "manifestation_keys";
-      this.db.query(`UPDATE ${table} SET acquisition_key = ? WHERE id = ?`).run(key, manifestation.id);
+      typedRun(this.db, dbSql.updateTable(table).set({ acquisition_key: key }).where("id", "=", manifestation.id));
       return manifestation;
     });
   }
@@ -328,9 +330,9 @@ export class BookAssets {
   }
 
   private updateEdition(edition: ManifestationRow, versions: BookVersions) {
-    this.db.run(`UPDATE manifestation_keys SET (duration_ms,total_size,updated_at)=(
-      SELECT CASE WHEN SUM(duration_ms)>0 THEN SUM(duration_ms) END,COALESCE(SUM(total_size),0),?
-      FROM assets WHERE manifestation_id=?2) WHERE id=?2`, [nowIso(),edition.id]);
+    typedRun(this.db, sql`UPDATE manifestation_keys SET (duration_ms,total_size,updated_at)=(
+      SELECT CASE WHEN SUM(duration_ms)>0 THEN SUM(duration_ms) END,COALESCE(SUM(total_size),0),${nowIso()}
+      FROM assets WHERE manifestation_id=${edition.id}) WHERE id=${edition.id}`);
     if (edition.preferred_score >= 0) versions.publish(edition);
   }
 
@@ -339,7 +341,7 @@ export class BookAssets {
       assertPositiveInt(manifestationId);
       const manifestation = this.getManifestation(manifestationId);
       if (!manifestation) return false;
-      if (this.db.query("SELECT 1 FROM assets WHERE manifestation_id = ? LIMIT 1").get(manifestationId) ||
+      if (typedGet(this.db, dbSql.selectFrom("assets").select("id").where("manifestation_id", "=", manifestationId).limit(1)) ||
           this.hasActiveWork(manifestationId)) {
         return false;
       }
@@ -365,7 +367,7 @@ export class BookAssets {
       if (edition) versions.editContainer(edition, asset, {
         remove: this.getAssetFiles(assetId).map(file => "asset:" + file.id),
       });
-      const result = this.db.query("DELETE FROM assets WHERE id = ?").run(assetId);
+      const result = typedRun(this.db, dbSql.deleteFrom("assets").where("id", "=", assetId));
       if (edition && !this.pruneEmptyManifestationIfUnreferenced(edition.id)) this.updateEdition(edition, versions);
       if (publication) publication.verify();
       return Number(result.changes) > 0;
@@ -411,8 +413,8 @@ export class BookAssets {
     return immediateTransaction(this.db, this.beforeWrite, () => {
       if (!new InventoryStore(this.db).relocate("asset:" + fileId, expectedPath, canonicalPath))
         return checkAlreadyMoved();
-      this.db.query("UPDATE asset_file_keys SET identity_path=COALESCE(identity_path,?) WHERE id=?")
-        .run(expectedPath, fileId);
+      typedRun(this.db, dbSql.updateTable("asset_file_keys")
+        .set({ identity_path: sql<string>`COALESCE(identity_path, ${expectedPath})` }).where("id", "=", fileId));
     });
   }
 

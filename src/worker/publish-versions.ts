@@ -1,6 +1,7 @@
+import type { Stores } from "../runtime/capabilities";
+import type { Access } from "../runtime/store-ports";
 import { publicationFiles, publicationSubset, type PublicationBatch } from "@podible/engine/activation";
 import { z } from "zod";
-import type { BooksRepo } from "../repo";
 import { fingerprint } from "../media/ranking";
 import { RejectedRelease } from "@podible/engine/acquisition";
 import { fileClaims } from "@podible/engine/rules";
@@ -31,7 +32,7 @@ const receiptSchema = z.strictObject({
 
 // Keep one seal for the full staged version, including members temporarily
 // withdrawn. A change in demand can shrink the projection, not rewrite files.
-export function publicationSnapshot(repo:BooksRepo, writer:number, acquisition:string, version:string, items:readonly string[]) {
+export function publicationSnapshot(repo: Access<"itemJobs" | "acquisitionParts">, writer:number, acquisition:string, version:string, items:readonly string[]) {
   const jobs = repo.itemJobs;
   const sources = jobs.store.versionSources(version,acquisition);
   const coverage = jobs.versionFiles(version,items);
@@ -99,7 +100,14 @@ export function orderedDestination(input:OrderedInput,{plan,current,guard}:Order
 
 type PublicationInput = Pick<OrderedInput,"services"|"command"|"assertActive"> & {
   family:Pick<OrderedInput["family"],"position">;
-  turn:{ctx:{repo:BooksRepo};job:{id:number};waits:{publicationWait:PublicationWait};commit(write:()=>void):void};
+  turn: {
+    ctx: Stores<"transaction" | "releaseHealth" | "notifications" | "selections"> & {
+      repo: Parameters<typeof publicationSnapshot>[0] & Parameters<typeof approvedCopies>[0];
+    };
+    job: { id: number };
+    waits: { publicationWait: PublicationWait };
+    commit(write: () => void): void;
+  };
 };
 
 export function orderedPublisher({turn,command,services,assertActive:active,family:{position}}:PublicationInput) {

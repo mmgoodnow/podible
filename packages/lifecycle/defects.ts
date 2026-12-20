@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { dbSql, typedGet, typedAll, sql } from "@podible/database";
 import { z } from "zod";
 
 const id = z.number().int().positive().safe();
@@ -19,16 +20,17 @@ export const stateKey = (torrentId: number) => prefix + id.parse(torrentId);
 
 export function blockedOffer(db: Database, offer: { key:string; infoHash:string | null }) {
   const hash = offer.infoHash?.toLowerCase() ?? "";
-  const rows = db.query<{value_json:string},[string,string,string,string,string]>(`
-    SELECT value_json FROM app_state WHERE key>=? AND key<? AND
-    (nullif(json_extract(value_json,'$.source.offerKey'),'')=? OR (?<>'' AND lower(json_extract(value_json,'$.source.nativeId'))=?))`)
-    .all(prefix,prefix+"~",offer.key,hash,hash);
+  const rows = typedAll(db, dbSql.selectFrom("app_state").select("value_json")
+    .where("key", ">=", prefix).where("key", "<", prefix + "~")
+    .where(sql<boolean>`(nullif(json_extract(value_json,'$.source.offerKey'),'')=${offer.key}
+      OR (${hash}<>'' AND lower(json_extract(value_json,'$.source.nativeId'))=${hash}))`));
   return rows.some(row => evidenceSchema.parse(JSON.parse(row.value_json)).status === "confirmed-nuked");
 }
 
 
 export function hasDefects(db: Database) {
-  return !!db.query("SELECT 1 FROM app_state WHERE key>=? AND key<? LIMIT 1").get(prefix,prefix+"~");
+  return !!typedGet(db, dbSql.selectFrom("app_state").select("key")
+    .where("key", ">=", prefix).where("key", "<", prefix + "~").limit(1));
 }
 
 export function assertEligible(db: Database, key:string, infoHash:string) {

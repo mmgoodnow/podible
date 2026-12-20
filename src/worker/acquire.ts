@@ -1,3 +1,5 @@
+import type { Stores } from "../runtime/capabilities";
+import type { WorkerTask } from "./context";
 import { candidateRejection } from "@podible/engine/rules";
 import { transferSteps } from "./download-plan";
 import { acquisitionInput } from "./acquisition-input";
@@ -22,7 +24,6 @@ import { assessBookUpgrade } from "../library/quality-agent";
 import type { BookQualityAssessment } from "@podible/books/quality";
 import type { JobRow, MediaType } from "../app-types";
 import { assertActive as assertWorkerActive, log as workerLog } from "@podible/application/capabilities";
-import { type WorkerContext } from "./context";
 import { directedSearch, type AutoAcquireOptions } from "@podible/application/book-search";
 import { isExecutionInterruption } from "../runtime/execution-control";
 import { selectWithIndexerRecovery } from "./indexer-search";
@@ -51,7 +52,7 @@ class DemandEnded extends Error {}
 
 // Import closes each transfer reservation before the edition review. If the
 // last reader left then, the next ordinary request owns the unfinished review.
-function* pendingEditions(ctx:WorkerContext, bookId:number, media:MediaType, selected?:AcquirePayload["publicationOnly"]) {
+function* pendingEditions(ctx: Stores<"assets" | "requiresRequest" | "acquisitionParts" | "getJsonState" | "getJob" | "bookReleases">, bookId:number, media:MediaType, selected?:AcquirePayload["publicationOnly"]) {
   const {repo} = ctx;
   if (!selected && !bookAutomaticUpgradeAllowed(repo,bookId,media)) return;
   const current = repo.assets.editions(bookId)[media];
@@ -70,7 +71,7 @@ function* pendingEditions(ctx:WorkerContext, bookId:number, media:MediaType, sel
   }
 }
 
-function feedNeedsBook(ctx: WorkerContext, bookId: number, media: MediaType, considerUpgrade = false) {
+function feedNeedsBook(ctx: WorkerTask<"catalog" | "retention" | "getJsonState">, bookId: number, media: MediaType, considerUpgrade = false) {
   const book = ctx.repo.catalog.getBook(bookId);
   return !!book && !!bookDemand(ctx.repo, book, media, considerUpgrade &&
     (!!ctx.modelProvider || !!ctx.getSettings().agents.apiKey.trim()));
@@ -81,7 +82,13 @@ function selectionNote(media: MediaType, decision: { mode: string; trigger: stri
   return `${prefix} this ${media} manifestation (confidence ${decision.confidence.toFixed(2)}, trigger ${decision.trigger}): ${decision.reason}`;
 }
 
-export function bookInputs(ctx: WorkerContext, job: JobRow, progress: BookProgress) {
+type AcquireTask = Parameters<typeof pendingEditions>[0] & Parameters<typeof feedNeedsBook>[0]
+  & Parameters<typeof bookImportStages>[0] & Parameters<typeof bookRegistration>[0]
+  & Parameters<typeof reconcileBookRegistration>[0] & Parameters<typeof selectWithIndexerRecovery>[0]
+  & Stores<"candidateHistory" | "jobExecutionGeneration" | "rankings" | "latestDiscovery" | "discoveryDecision" | "saveDiscoveryDecision">
+  & { repo: Parameters<typeof planSnatchGroup>[0] };
+
+export function bookInputs(ctx: AcquireTask, job: JobRow, progress: BookProgress) {
   const settings = ctx.getSettings();
   const payload = job.payload_json ? (JSON.parse(job.payload_json) as AcquirePayload) : {};
   if (payload.fixedSelection !== undefined && (!payload.oneShot || !payload.requireResult ||

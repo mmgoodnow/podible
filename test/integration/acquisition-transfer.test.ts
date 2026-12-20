@@ -9,7 +9,7 @@ import { createPodibleFetchHandler } from "../../src/http";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { BooksRepo } from "../../src/repo";
-import { readTransfer, transferSamples } from "../../src/runtime/acquisition-transfer";
+import { type canWatchTransfer, readTransfer, transferSamples } from "../../src/runtime/acquisition-transfer";
 import { transferIntervalMs } from "../../src/runtime/acquisition-transfer-contracts";
 import type { AdminTransmissionReader } from "../../src/rpc/admin-torrents";
 import { fixtureMovie } from "../fixtures/movie-services";
@@ -19,6 +19,24 @@ import { bookDownloadClient } from "../../src/media/book-torrents";
 import { enrichLibraryBookProgress, type RpcContext } from "../../src/rpc/shared";
 import { createAdminWebRouter } from "../../src/rpc/admin-web-router";
 import { executeMethod } from "../../src/rpc/framework";
+
+// Neither the authorization check nor the subscription may acquire request writers.
+type Watch = Parameters<typeof canWatchTransfer>[0];
+type Sample = Parameters<typeof readTransfer>[0];
+type NoExtraMethods<T extends never> = T;
+type TransferReadBoundary = NoExtraMethods<
+  | Exclude<keyof Watch, "catalog" | "movies" | "tv">
+  | Exclude<keyof Sample, "activeBookDownloads" | "bookTorrents" | "bookReleases" | "releaseHealth"
+    | "getJobStatus" | "getJobStatuses" | "readSettings" | "movies" | "tv">
+  | Exclude<keyof Watch["catalog"], "getBookRow" | "claims">
+  | Exclude<keyof Watch["movies"], "requestById">
+  | Exclude<keyof Watch["tv"], "publishedEpisodeIds" | "showRequests">
+  | Exclude<keyof Sample["movies"], "requestById" | "latestAcquisition" | "latestTransferStage" | "downloads">
+  | Exclude<keyof Sample["tv"], "showDownloadingAcquisitions" | "downloadBindings">
+  | Exclude<keyof Sample["bookTorrents"], "get" | "members">
+  | Exclude<keyof Sample["bookReleases"], "get">
+  | Exclude<keyof Sample["releaseHealth"], "assertEligible">
+>;
 
 test("one book writer reports distinct registrations and drops a sample if any part changes", async () => {
   using f = threeVolumes();

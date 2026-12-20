@@ -1,3 +1,4 @@
+import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { reservationManifest } from "./attempts";
@@ -132,8 +133,9 @@ export const unprovenSources = `
   WHERE NOT EXISTS (SELECT 1 FROM proven WHERE version_id=x.version_id)`;
 
 export function provenConsumers(db:Database, clientId:string, nativeId:string) {
-  return !!db.query(`SELECT 1 FROM lifecycle_transfers t WHERE client_id=? AND native_id=?
-    AND t.consumer_manifest=${consumerManifest}`).get(clientId,nativeId);
+  return !!typedGet(db, dbSql.selectFrom("lifecycle_transfers as t").select("id")
+    .where("client_id", "=", clientId).where("native_id", "=", nativeId)
+    .where("t.consumer_manifest", "=", sql.raw<string>(consumerManifest)));
 }
 
 /** Identity, participation in an attempt and proof of file membership are
@@ -145,26 +147,26 @@ const layout = z.union([z.literal("canonical"), z.array(z.object({
 export class InventoryStore {
   pinLayout(id: string, value: z.input<typeof layout>) {
     const encoded = JSON.stringify(layout.parse(value));
-    if (!this.db.run(`UPDATE lifecycle_transfers SET layout_json=?
-      WHERE id=? AND (layout_json IS NULL OR layout_json=?)`, [encoded,id,encoded]).changes)
+    if (!typedRun(this.db, dbSql.updateTable("lifecycle_transfers").set({ layout_json: encoded })
+      .where("id", "=", id).where(eb => eb.or([eb("layout_json", "is", null), eb("layout_json", "=", encoded)]))).changes)
       throw Error("Transfer layout changed");
   }
 
   static layout(db: Database, clientId: string, nativeId: string) {
-    const row = db.query<{layout_json:string|null},[string,string]>(
-      "SELECT layout_json FROM lifecycle_transfers WHERE client_id=? AND native_id=?").get(clientId,nativeId);
+    const row = typedGet(db, dbSql.selectFrom("lifecycle_transfers").select("layout_json")
+      .where("client_id", "=", clientId).where("native_id", "=", nativeId));
     if (!row) throw Error("Missing transfer");
     return row.layout_json === null ? null : layout.parse(JSON.parse(row.layout_json));
   }
 
   static saveProof(db: Database, clientId: string, nativeId: string, proof: string) {
-    db.query("UPDATE lifecycle_transfers SET stewardship_binding_json=? WHERE client_id=? AND native_id=?")
-      .run(proof,clientId,nativeId);
+    typedRun(db, dbSql.updateTable("lifecycle_transfers").set({ stewardship_binding_json: proof })
+      .where("client_id", "=", clientId).where("native_id", "=", nativeId));
   }
 
   private nextRegistration() {
-    const row = this.db.query<{issued:number},[]>(
-      "UPDATE lifecycle_transfer_sequence SET issued=issued+1 RETURNING issued").get();
+    const row = typedGet(this.db, dbSql.updateTable("lifecycle_transfer_sequence")
+      .set(eb => ({ issued: eb("issued", "+", 1) })).returning("issued"));
     if (!row) throw new Error("Missing transfer sequence");
     return row.issued;
   }
@@ -184,21 +186,21 @@ export class InventoryStore {
     if (!clientId || !nativeId) throw Error("Transfer identity conflict");
     return this.db.transaction(() => {
       new RegistrationJournal(this.db).assertWritable({clientId,infoHash:nativeId});
-      const row = this.db.query<TorrentOwnership & {
-        id:string; registration_id:number|null; location_json:string; offer_key:string; consumer_manifest:string|null;
-      },[string,string]>(`SELECT id,registration_id,location_json,offer_key,consumer_manifest,
-          backend,root_path,root_token,ownership_tag FROM lifecycle_transfers WHERE client_id=? AND native_id=?`)
-        .get(clientId,nativeId);
+      const row = typedGet(this.db, dbSql.selectFrom("lifecycle_transfers")
+        .select(["id", "registration_id", "location_json", "offer_key", "consumer_manifest",
+          "backend", "root_path", "root_token", "ownership_tag"])
+        .where("client_id", "=", clientId).where("native_id", "=", nativeId));
       if (pin!==undefined && (!pin || row?.id!==pin || row.consumer_manifest===null ||
           row.backend!==null || row.ownership_tag!==null || row.root_path!==null || row.root_token!==null ||
           (row.registration_id!==null && row.offer_key!==offer))) throw Error("Transfer registration conflict");
       if (pin===undefined && row && row.registration_id===null) throw Error("Transfer identity conflict");
       // A selected release owns its exact transfer even without a catalog tag.
       if (storage && row && !row.backend && !row.ownership_tag && (storage.backend || storage.ownership_tag) &&
-          this.db.query("SELECT 1 FROM lifecycle_source_pairs WHERE transfer_id=? AND release_id=?").get(row.id,row.offer_key))
+          typedGet(this.db, dbSql.selectFrom("lifecycle_source_pairs").select("transfer_id")
+            .where("transfer_id", "=", row.id).where("release_id", "=", row.offer_key)))
         throw Error("Torrent ownership conflicts with assigned release");
       if (row?.registration_id!=null && row.location_json!==location &&
-          (!storage || JSON.stringify(torrentLocation(JSON.parse(row.location_json)))!==location))
+          (!storage || row.location_json===null || JSON.stringify(torrentLocation(JSON.parse(row.location_json)))!==location))
         throw Error("Torrent binding uses another layout");
       const registration = row?.registration_id ?? this.nextRegistration();
       const id = row?.id ?? "torrent:"+registration;
@@ -206,16 +208,20 @@ export class InventoryStore {
         this.register({id,clientId,nativeId});
         if (offer) new ReleaseStore(this.db).reserve("offer:"+offer);
       }
-      if (row?.registration_id==null && !this.db.run(`UPDATE lifecycle_transfers
-        SET registration_id=?,location_json=?,offer_key=? WHERE id=? AND registration_id IS NULL`,
-        [registration,location,offer,id]).changes) throw Error("Transfer registration conflict");
+      if (row?.registration_id==null && !typedRun(this.db, dbSql.updateTable("lifecycle_transfers").set({
+          registration_id: registration, location_json: location, offer_key: offer,
+        }).where("id", "=", id).where("registration_id", "is", null)).changes) throw Error("Transfer registration conflict");
       if (storage) {
         if (row) for (const key of ["backend","root_path","root_token","ownership_tag"] as const)
           if (storage[key]!==null && row[key]!==null && storage[key]!==row[key])
             throw Error("Torrent ownership conflicts at "+key);
-        if (!this.db.run(`UPDATE lifecycle_transfers SET backend=coalesce(backend,?),root_path=coalesce(root_path,?),
-          root_token=coalesce(root_token,?),ownership_tag=coalesce(ownership_tag,?) WHERE id=?`,
-          [storage.backend,storage.root_path,storage.root_token,storage.ownership_tag,id]).changes)
+        if (!typedRun(this.db, dbSql.updateTable("lifecycle_transfers")
+          .set(eb => ({
+            backend: eb.fn.coalesce("backend", eb.val(storage.backend)),
+            root_path: eb.fn.coalesce("root_path", eb.val(storage.root_path)),
+            root_token: eb.fn.coalesce("root_token", eb.val(storage.root_token)),
+            ownership_tag: eb.fn.coalesce("ownership_tag", eb.val(storage.ownership_tag)),
+          })).where("id", "=", id)).changes)
           throw Error("Transfer storage identity changed");
       }
       return {id,registration};
@@ -223,24 +229,28 @@ export class InventoryStore {
   }
 
   observeRegistration(id: number, snapshot: string) {
-    this.db.run("UPDATE lifecycle_transfers SET observation_json=? WHERE registration_id=?", [snapshot,id]);
+    typedRun(this.db, dbSql.updateTable("lifecycle_transfers").set({ observation_json: snapshot })
+      .where("registration_id", "=", id));
   }
 
   claimCustody(transfer: string, work: string, previous?: string) {
     if (previous !== undefined) {
-      if (!this.db.run("UPDATE lifecycle_transfer_custody SET work_id=? WHERE transfer_id=? AND work_id=?",
-        [work,transfer,previous]).changes) throw new Error("Transfer custody changed");
+      if (!typedRun(this.db, dbSql.updateTable("lifecycle_transfer_custody").set({ work_id: work })
+        .where("transfer_id", "=", transfer).where("work_id", "=", previous)).changes) throw new Error("Transfer custody changed");
       return;
     }
-    this.db.run(`INSERT INTO lifecycle_transfer_custody(transfer_id,work_id,created_at)
-      VALUES(?,?,?) ON CONFLICT(transfer_id) DO NOTHING`, [transfer,work,new Date().toISOString()]);
-    if (!this.db.query("SELECT 1 FROM lifecycle_transfer_custody WHERE transfer_id=? AND work_id=?").get(transfer,work))
+    typedRun(this.db, dbSql.insertInto("lifecycle_transfer_custody").values({
+        transfer_id: transfer, work_id: work, created_at: new Date().toISOString(),
+      })
+      .onConflict(oc => oc.column("transfer_id").doNothing()));
+    if (!typedGet(this.db, dbSql.selectFrom("lifecycle_transfer_custody").select("transfer_id")
+      .where("transfer_id", "=", transfer).where("work_id", "=", work)))
       throw new Error("Transfer belongs to another work");
   }
 
   // Install after the catalog tables, in the same transaction as the inventory.
   static installCleanup(db: Database) {
-    db.exec("INSERT INTO lifecycle_transfer_sequence VALUES(0)");
+    typedRun(db, dbSql.insertInto("lifecycle_transfer_sequence").values({ issued: 0 }));
     db.exec(`
     CREATE TRIGGER delete_asset_file AFTER DELETE ON asset_file_keys BEGIN
       DELETE FROM lifecycle_files WHERE id=OLD.inventory_id;
@@ -258,8 +268,8 @@ export class InventoryStore {
   }
 
   private writable(transferId: string) {
-    const ref = this.db.query<{clientId:string;infoHash:string},[string]>(
-      "SELECT client_id AS clientId,native_id AS infoHash FROM lifecycle_transfers WHERE id=?").get(transferId);
+    const ref = typedGet(this.db, dbSql.selectFrom("lifecycle_transfers").select(["client_id as clientId", "native_id as infoHash"])
+      .where("id", "=", transferId));
     if (!ref) throw new Error("Unknown transfer");
     new RegistrationJournal(this.db).assertWritable(ref);
   }
@@ -267,14 +277,17 @@ export class InventoryStore {
   register({ id, clientId, nativeId }: { id: string; clientId: string; nativeId: string }, mode: "managed" | "external" = "managed") {
     if (mode === "external") {
       // Never reclassify a managed job or grant control over an observed transfer.
-      if (this.db.query("SELECT 1 FROM lifecycle_transfers WHERE client_id=? AND native_id=? AND id<>?")
-        .get(clientId,nativeId,id)) return false;
+      if (typedGet(this.db, dbSql.selectFrom("lifecycle_transfers").select("client_id")
+        .where("client_id", "=", clientId).where("native_id", "=", nativeId).where("id", "<>", id))) return false;
       new RegistrationJournal(this.db).assertWritable({clientId,infoHash:nativeId});
     }
-    this.db.run("INSERT INTO lifecycle_transfers(id,client_id,native_id,consumer_manifest) VALUES(?,?,?,?) ON CONFLICT DO NOTHING",
-      [id,clientId,nativeId,mode === "managed" ? "[]" : null]);
-    if (!this.db.query("SELECT 1 FROM lifecycle_transfers WHERE id=? AND client_id=? AND native_id=?")
-      .get(id,clientId,nativeId)) throw new Error("Transfer identity conflict");
+    typedRun(this.db, dbSql.insertInto("lifecycle_transfers").values({
+        id, client_id: clientId, native_id: nativeId,
+        consumer_manifest: mode === "managed" ? "[]" : null,
+      })
+      .onConflict(oc => oc.doNothing()));
+    if (!typedGet(this.db, dbSql.selectFrom("lifecycle_transfers").select("id").where("id", "=", id)
+      .where("client_id", "=", clientId).where("native_id", "=", nativeId))) throw new Error("Transfer identity conflict");
     return true;
   }
 
@@ -282,9 +295,10 @@ export class InventoryStore {
   // offer while a contribution identifies a different, exact source release.
   assign(acquisition:string, transfer:{id:string;clientId:string;nativeId:string;offerKey:string},
     release:string|null, at:string, offer?:string) {
-    if (!this.db.query(`SELECT 1 FROM lifecycle_transfers
-      WHERE id=? AND client_id=? AND native_id=? AND (registration_id IS NULL OR offer_key=?)`)
-      .get(transfer.id,transfer.clientId,transfer.nativeId,transfer.offerKey))
+    if (!typedGet(this.db, dbSql.selectFrom("lifecycle_transfers").select("id")
+      .where("id", "=", transfer.id).where("client_id", "=", transfer.clientId)
+      .where("native_id", "=", transfer.nativeId)
+      .where(eb => eb.or([eb("registration_id", "is", null), eb("offer_key", "=", transfer.offerKey)]))))
       throw Error("Transfer identity conflict");
     const releases = new ReleaseStore(this.db);
     if (offer) {
@@ -303,68 +317,82 @@ export class InventoryStore {
     this.writable(transferId);
     // Only extend a proven set. Pre-existing transfers without a witness
     // remain usable but cannot authorize an automatic interruption.
-    const intact = this.db.query(`SELECT 1 FROM lifecycle_transfers t
-      WHERE t.id=? AND t.consumer_manifest=${consumerManifest}`).get(transferId);
-    const added = this.db.run(`INSERT INTO lifecycle_acquisition_transfers VALUES(?,?)
-      ON CONFLICT(acquisition_id,transfer_id) DO NOTHING`, [acquisitionId,transferId]);
+    const intact = typedGet(this.db, dbSql.selectFrom("lifecycle_transfers as t").select("id")
+      .where("t.id", "=", transferId).where("t.consumer_manifest", "=", sql.raw<string>(consumerManifest)));
+    const added = typedRun(this.db, dbSql.insertInto("lifecycle_acquisition_transfers").values({
+        acquisition_id: acquisitionId, transfer_id: transferId,
+      })
+      .onConflict(oc => oc.columns(["acquisition_id", "transfer_id"]).doNothing()));
     if (!added.changes) return false;
-    this.db.run(`UPDATE lifecycle_transfers AS t SET consumer_manifest=${intact ? consumerManifest : "NULL"} WHERE id=?`,[transferId]);
-    this.db.run(`INSERT INTO lifecycle_events(item_id,event,reference,occurred_at)
-      SELECT item_id,'attached',?,? FROM lifecycle_acquisition_items WHERE acquisition_id=?`,
-      [transferId,at,acquisitionId]);
+    typedRun(this.db, dbSql.updateTable("lifecycle_transfers as t")
+      .set({ consumer_manifest: intact ? sql.raw<string>(consumerManifest) : null }).where("id", "=", transferId));
+    typedRun(this.db, dbSql.insertInto("lifecycle_events")
+      .columns(["item_id", "event", "reference", "occurred_at"])
+      .expression(dbSql.selectFrom("lifecycle_acquisition_items")
+        .select(eb => ["item_id", eb.val("attached").as("event"), eb.val(transferId).as("reference"), eb.val(at).as("occurred_at")])
+        .where("acquisition_id", "=", acquisitionId)));
     return true;
   }
 
   pair(acquisition:string, transfer:string, release:string) {
-    this.db.run("INSERT INTO lifecycle_source_pairs VALUES(?,?,?) ON CONFLICT DO NOTHING",
-      [acquisition,transfer,release]);
+    typedRun(this.db, dbSql.insertInto("lifecycle_source_pairs").values({
+        acquisition_id: acquisition, transfer_id: transfer, release_id: release,
+      })
+      .onConflict(oc => oc.doNothing()));
   }
 
   requirePair(acquisition:string, transfer:string, release:string) {
-    if (!this.db.query("SELECT 1 FROM lifecycle_source_pairs WHERE acquisition_id=? AND transfer_id=? AND release_id=?")
-      .get(acquisition,transfer,release)) throw new Error("Unrelated staged source");
+    if (!typedGet(this.db, dbSql.selectFrom("lifecycle_source_pairs").select("acquisition_id")
+      .where("acquisition_id", "=", acquisition).where("transfer_id", "=", transfer)
+      .where("release_id", "=", release))) throw new Error("Unrelated staged source");
   }
 
   detach(acquisitionId:string) {
-    const affected = this.db.query<{id:string;intact:number|null},[string]>(`
-      SELECT t.id,t.consumer_manifest=${consumerManifest} AS intact
-      FROM lifecycle_acquisition_transfers x JOIN lifecycle_transfers t ON t.id=x.transfer_id
-      WHERE x.acquisition_id=?`).all(acquisitionId);
+    const affected = typedAll(this.db, dbSql.selectFrom("lifecycle_acquisition_transfers as x")
+      .innerJoin("lifecycle_transfers as t", "t.id", "x.transfer_id")
+      .select(["t.id", sql<number | null>`t.consumer_manifest = ${sql.raw(consumerManifest)}`.as("intact")])
+      .where("x.acquisition_id", "=", acquisitionId));
     for (const row of affected) this.writable(row.id);
-    this.db.run("DELETE FROM lifecycle_acquisition_transfers WHERE acquisition_id=?",[acquisitionId]);
+    typedRun(this.db, dbSql.deleteFrom("lifecycle_acquisition_transfers")
+      .where("acquisition_id", "=", acquisitionId));
     for (const row of affected)
-      this.db.run(`UPDATE lifecycle_transfers AS t SET consumer_manifest=${row.intact ? consumerManifest : "NULL"} WHERE id=?`,[row.id]);
+      typedRun(this.db, dbSql.updateTable("lifecycle_transfers as t")
+        .set({ consumer_manifest: row.intact ? sql.raw<string>(consumerManifest) : null }).where("id", "=", row.id));
   }
 
   pruneSources(version: string) {
-    this.db.run(`DELETE FROM lifecycle_version_origins AS o WHERE version_id=?
-      AND NOT EXISTS (SELECT 1 FROM lifecycle_file_sources s
-        WHERE s.version_id=o.version_id AND s.acquisition_id=o.acquisition_id AND s.part=o.part)`,[version]);
+    typedRun(this.db, dbSql.deleteFrom("lifecycle_version_origins as o")
+      .where("version_id", "=", version)
+      .where(eb => eb.not(eb.exists(eb.selectFrom("lifecycle_file_sources as s").select("s.file_id")
+        .whereRef("s.version_id", "=", "o.version_id")
+        .whereRef("s.acquisition_id", "=", "o.acquisition_id").whereRef("s.part", "=", "o.part")))));
   }
 
   holdSource(version: string, ref: {client:string|null;native:string|null;transfer:string|null;release:string|null}) {
     if (ref.client === null && ref.native === null) return;
-    this.db.run(`INSERT INTO lifecycle_origin_holds(version_id,client_id,native_id,expected_transfer,expected_release)
-      VALUES(?,?,?,?,?)`,[version,ref.client,ref.native,ref.transfer,ref.transfer ? ref.release : null]);
+    typedRun(this.db, dbSql.insertInto("lifecycle_origin_holds").values({
+        version_id: version, client_id: ref.client, native_id: ref.native,
+        expected_transfer: ref.transfer, expected_release: ref.transfer ? ref.release : null,
+      }));
   }
 
   source(version: string, acquisition: string, transfer: string, release: string, part=0) {
     assertVersionMembership(this.db,version);
-    if (this.db.query("SELECT 1 FROM lifecycle_release_sources WHERE acquisition_id=? OR release_id=?").get(acquisition,release)) {
+    if (typedGet(this.db, dbSql.selectFrom("lifecycle_release_sources").select("release_id")
+      .where(eb => eb.or([eb("acquisition_id", "=", acquisition), eb("release_id", "=", release)])))) {
       const origin = sourceOrigin(this.db,release);
       if (origin.acquisition_id !== acquisition || origin.part !== part) throw Error("Wrong release origin");
     }
-    if (!this.db.query("SELECT 1 FROM lifecycle_file_sources WHERE version_id=? AND acquisition_id=? AND part=?")
-      .get(version,acquisition,part)) throw new Error("No files from the specified acquisition");
-    const prior = this.db.query<{transfer_id:string;release_id:string},[string,string,number]>(`
-      SELECT transfer_id,release_id FROM lifecycle_version_origins
-      WHERE version_id=? AND acquisition_id=? AND part=?`).get(version,acquisition,part);
-    const held = this.db.query<{match:number|null},[string,string,string,string]>(`
-      SELECT h.expected_transfer=? AND h.expected_release=? AND v.acquisition_id=?
+    if (!typedGet(this.db, dbSql.selectFrom("lifecycle_file_sources").select("version_id")
+      .where("version_id", "=", version).where("acquisition_id", "=", acquisition).where("part", "=", part))) throw new Error("No files from the specified acquisition");
+    const prior = typedGet(this.db, dbSql.selectFrom("lifecycle_version_origins").select(["transfer_id", "release_id"])
+      .where("version_id", "=", version).where("acquisition_id", "=", acquisition).where("part", "=", part));
+    const held = typedGet(this.db, sql<{match:number|null}>`
+      SELECT h.expected_transfer=${transfer} AND h.expected_release=${release} AND v.acquisition_id=${acquisition}
         AND t.client_id=h.client_id AND t.native_id=h.native_id AS match
       FROM lifecycle_origin_holds h JOIN lifecycle_versions v ON v.id=h.version_id
       LEFT JOIN lifecycle_transfers t ON t.id=h.expected_transfer
-      WHERE h.version_id=?`).get(transfer,release,acquisition,version);
+      WHERE h.version_id=${version}`);
     if (held && (!held.match || prior)) throw new Error("Unresolved version source");
     // A repeated source can cover new files in an edited edition.
     this.writable(transfer);
@@ -377,25 +405,32 @@ export class InventoryStore {
     this.db.transaction(() => {
       if (held) this.pair(acquisition,transfer,release);
       this.requirePair(acquisition,transfer,release);
-      this.db.run("INSERT INTO lifecycle_version_origins VALUES(?,?,?,?,?)",[version,acquisition,transfer,release,part]);
-      if (held) this.db.run("DELETE FROM lifecycle_origin_holds WHERE version_id=?",[version]);
+      typedRun(this.db, dbSql.insertInto("lifecycle_version_origins").values({
+          version_id: version, acquisition_id: acquisition, transfer_id: transfer,
+          release_id: release, part,
+        }));
+      if (held) typedRun(this.db, dbSql.deleteFrom("lifecycle_origin_holds").where("version_id", "=", version));
     })();
   }
 
   // A late transfer can settle only the exact claim saved before attachment.
   // Neither a sibling transfer nor a changed decision can substitute for it.
   private settleSources(acquisition: string, transfer: string) {
-    const pending = this.db.query<{version_id:string;expected_release:string},[string,string]>(`
-      SELECT h.version_id,h.expected_release FROM lifecycle_origin_holds h
-      JOIN lifecycle_versions v ON v.id=h.version_id
-      WHERE v.acquisition_id=? AND h.expected_transfer=? AND h.expected_release IS NOT NULL`).all(acquisition,transfer);
-    for (const row of pending) this.source(row.version_id,acquisition,transfer,row.expected_release);
+    const pending = typedAll(this.db, dbSql.selectFrom("lifecycle_origin_holds as h")
+      .innerJoin("lifecycle_versions as v", "v.id", "h.version_id")
+      .select(["h.version_id", "h.expected_release"])
+      .where("v.acquisition_id", "=", acquisition).where("h.expected_transfer", "=", transfer)
+      .where("h.expected_release", "is not", null));
+    for (const row of pending) {
+      if (row.expected_release === null) throw Error("Missing release origin");
+      this.source(row.version_id,acquisition,transfer,row.expected_release);
+    }
   }
 
   importSeed(transfer: string, file: string) {
     this.writable(transfer);
-    this.db.run("INSERT INTO lifecycle_seed_files(transfer_id,file_id) VALUES(?,?) ON CONFLICT DO NOTHING",
-      [transfer,file]);
+    typedRun(this.db, dbSql.insertInto("lifecycle_seed_files").values({ transfer_id: transfer, file_id: file })
+      .onConflict(oc => oc.doNothing()));
   }
 
   // Registration order is feed history, not permission to attach another
@@ -407,49 +442,57 @@ export class InventoryStore {
     const sources = new Map(files.map(file => [file.key,file]));
     if (files.some(file => sources.get(file.key)?.id !== file.id))
       throw new Error("Ambiguous seed source");
-    const previous = this.db.query<{acquisition_id:string|null;transfer_id:string|null;source_key:string;registration_no:number;expected:string|null},[string]>(
-      `SELECT acquisition_id,transfer_id,source_key,registration_no,coalesce(file_id,pending_file) AS expected
-        FROM lifecycle_seed_files WHERE operation_id=?`).all(operation);
+    const previous = typedAll(this.db, dbSql.selectFrom("lifecycle_seed_files")
+      .select(["acquisition_id", "transfer_id", "source_key", "registration_no"])
+      .select(eb => eb.fn.coalesce("file_id", "pending_file").as("expected"))
+      .where("operation_id", "=", operation));
     if (previous.length) {
       if (previous.length !== sources.size || previous.some(row => row.acquisition_id !== acquisition || row.transfer_id !== transfer ||
-        row.registration_no !== registration || sources.get(row.source_key)?.id !== row.expected))
+        row.registration_no !== registration || row.source_key === null || sources.get(row.source_key)?.id !== row.expected))
         throw new Error("Seed operation changed its registration or files");
-      if (at && this.db.run("UPDATE lifecycle_seed_files SET seeded_at=? WHERE operation_id=? AND seeded_at IS NULL",[at,operation]).changes)
-        this.db.run(`INSERT INTO lifecycle_events(item_id,event,reference,occurred_at)
-          SELECT DISTINCT v.item_id,'reused',?,? FROM lifecycle_seed_files s JOIN lifecycle_version_files v USING(file_id)
-          JOIN lifecycle_publications p USING(item_id,version_id) WHERE s.operation_id=? AND p.status='active'`,[transfer,at,operation]);
+      if (at && typedRun(this.db, dbSql.updateTable("lifecycle_seed_files").set({ seeded_at: at })
+        .where("operation_id", "=", operation).where("seeded_at", "is", null)).changes)
+        typedRun(this.db, sql`INSERT INTO lifecycle_events(item_id,event,reference,occurred_at)
+          SELECT DISTINCT v.item_id,'reused',${transfer},${at} FROM lifecycle_seed_files s JOIN lifecycle_version_files v USING(file_id)
+          JOIN lifecycle_publications p USING(item_id,version_id) WHERE s.operation_id=${operation} AND p.status='active'`);
       return;
     }
-    this.db.run(`INSERT INTO lifecycle_seed_files(transfer_id,file_id,operation_id,seeded_at,source_key,registration_no,pending_file,acquisition_id)
-      SELECT ?1,f.id,?2,?3,s.value ->> '$.key',?4,
-        CASE WHEN f.id IS NULL AND s.value ->> '$.mayArriveLater' THEN s.value ->> '$.id' END,?6
-      FROM json_each(?5) s LEFT JOIN lifecycle_files f ON f.id=s.value ->> '$.id'`,
-      [transfer,operation,at,registration,JSON.stringify([...sources.values()]),acquisition]);
+    typedRun(this.db, sql`INSERT INTO lifecycle_seed_files(transfer_id,file_id,operation_id,seeded_at,source_key,registration_no,pending_file,acquisition_id)
+      SELECT ${transfer},f.id,${operation},${at},s.value ->> '$.key',${registration},
+        CASE WHEN f.id IS NULL AND s.value ->> '$.mayArriveLater' THEN s.value ->> '$.id' END,${acquisition}
+      FROM json_each(${JSON.stringify([...sources.values()])}) s LEFT JOIN lifecycle_files f ON f.id=s.value ->> '$.id'`);
   }
 
   retractSeed(transfer: string, operation: string) {
     this.writable(transfer);
-    this.db.run(`DELETE FROM lifecycle_seed_files WHERE operation_id=? AND transfer_id=? AND acquisition_id IS NULL`,
-      [operation,transfer]);
+    typedRun(this.db, dbSql.deleteFrom("lifecycle_seed_files").where("operation_id", "=", operation)
+      .where("transfer_id", "=", transfer).where("acquisition_id", "is", null));
   }
 
   retractRegistration(transfer: string, registration: number, operation: string) {
     if (!this.db.inTransaction) throw Error("Seed removal must be atomic");
     this.retractSeed(transfer,operation);
-    this.db.run("DELETE FROM lifecycle_transfers WHERE id=? AND registration_id=?", [transfer,registration]);
+    typedRun(this.db, dbSql.deleteFrom("lifecycle_transfers").where("id", "=", transfer)
+      .where("registration_id", "=", registration));
   }
 
   claim({ id, path, sizeBytes }: { id: string; path: string; sizeBytes: number }) {
-    this.db.run("INSERT INTO lifecycle_files VALUES(?,?,?) ON CONFLICT(id) DO NOTHING", [id,path,sizeBytes]);
-    if (!this.db.query("SELECT 1 FROM lifecycle_files WHERE id=? AND path=? AND size_bytes=?")
-      .get(id,path,sizeBytes)) throw new Error("File identity conflict");
-    const pending = this.db.query<{transfer_id:string},[string]>(
-      "SELECT transfer_id FROM lifecycle_seed_files WHERE pending_file=?").all(id);
-    for (const seed of pending) this.writable(seed.transfer_id);
-    if (pending.length) this.db.run("UPDATE lifecycle_seed_files SET file_id=?1,pending_file=NULL WHERE pending_file=?1",[id]);
+    typedRun(this.db, dbSql.insertInto("lifecycle_files").values({ id, path, size_bytes: sizeBytes })
+      .onConflict(oc => oc.column("id").doNothing()));
+    if (!typedGet(this.db, dbSql.selectFrom("lifecycle_files").select("id").where("id", "=", id)
+      .where("path", "=", path).where("size_bytes", "=", sizeBytes))) throw new Error("File identity conflict");
+    const pending = typedAll(this.db, dbSql.selectFrom("lifecycle_seed_files").select("transfer_id")
+      .where("pending_file", "=", id));
+    for (const seed of pending) {
+      if (seed.transfer_id === null) throw new Error("Unknown transfer");
+      this.writable(seed.transfer_id);
+    }
+    if (pending.length) typedRun(this.db, dbSql.updateTable("lifecycle_seed_files")
+      .set({ file_id: id, pending_file: null }).where("pending_file", "=", id));
   }
 
   relocate(id: string, oldPath: string, path: string) {
-    return this.db.run("UPDATE lifecycle_files SET path=? WHERE id=? AND path=?", [path,id,oldPath]).changes === 1;
+    return typedRun(this.db, dbSql.updateTable("lifecycle_files").set({ path }).where("id", "=", id)
+      .where("path", "=", oldPath)).changes === 1;
   }
 }

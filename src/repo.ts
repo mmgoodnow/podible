@@ -1,4 +1,3 @@
-import { InventoryStore } from "@podible/lifecycle/store";
 import { RankingStore } from "@podible/lifecycle/rankings";
 import { RecoveryStore } from "@podible/lifecycle/recoveries";
 import { SelectionStore } from "@podible/lifecycle/selections";
@@ -7,10 +6,13 @@ import { retentionInventory } from "./db/retention-inventory";
 import { BookCatalog } from "./library/book-catalog";
 import { BookAssets } from "./library/book-assets";
 import { IdentityStore } from "./db/identity-store";
-import { assertPositiveInt } from "./db/positive-id";
 import { BookReleases } from "./library/book-releases";
 import { RegistrationCache } from "./db/registration-cache";
-import { inspectMetainfo } from "./media/metainfo";
+import { registrationPolicy } from "./media/registration-policy";
+import { reserveReuseTorrent } from "./media/reuse-registration";
+import { claimAcquisitionLatency, readAcquisitionEventTime } from "./db/acquisition-latency";
+import { healthSummary } from "./db/health-summary";
+import { getDownload, hasBookWork, listDownloads, retryDownload } from "./library/download-queries";
 import { ChapterStore } from "./library/chapter-store";
 import { OperationStore } from "./db/operations";
 import { Database } from "bun:sqlite";
@@ -22,8 +24,6 @@ import { MovieShadowRepo } from "./movies/shadow-repo";
 import { MovieSeerrRepo } from "./movies/seerr-repo";
 import { ReleaseInboxRepo } from "./media/release-inbox";
 import { CrossSeedRepo } from "./media/cross-seed-state";
-import { formatJobs } from "@podible/application/formats";
-import { managedRoots } from "./media/formats";
 import { TransferMetricsRepo } from "./media/transfer-metrics";
 import { TrackerAnnounceState } from "./media/tracker-announce-state";
 import { ReleaseHealthRepo } from "./media/release-health";
@@ -50,7 +50,6 @@ import { ItemJobs } from "./db/lifecycle/item-jobs";
 import { RegistrationJournal } from "@podible/lifecycle/registration";
 import type { AppSettings } from "@podible/application/settings-schema";
 import type { DownloadView } from "./app-types";
-import { bookDownloads } from "./db/lifecycle/book-attempts";
 
 import { SettingsStore } from "./db/settings-store";
 export { PLEX_OWNER_DEVICE_STATE } from "./db/settings-store";
@@ -67,17 +66,7 @@ export class BooksRepo extends JobStore {
   readonly assets: BookAssets;
   get notifications() { return new NotificationsRepo(this.db, this.beforeWrite); }
   get registrationCache() {
-    const announces = this.trackerAnnounces, metrics = this.transferMetrics;
-    return new RegistrationCache(this.db, this.beforeWrite, {
-      inspect: inspectMetainfo,
-      beforeFetch: (provider, bytes) => announces.initialize(provider, bytes),
-      stored(key, provider, bytes, at, url, fetched) {
-        metrics.learnMetainfo(bytes, provider, at, url);
-        if (!fetched || !provider) return bytes;
-        announces.recordFetch(provider, key, bytes);
-        return announces.currentMetainfo(provider, bytes);
-      },
-    });
+    return new RegistrationCache(this.db, this.beforeWrite, registrationPolicy(this));
   }
   get trackerAnnounces() { return new TrackerAnnounceState(this.db, this.beforeWrite); }
   get activityReads() { return new ActivityReads(this.db); }
@@ -89,20 +78,7 @@ export class BooksRepo extends JobStore {
   get transfers() { return new TorrentRecordsRepo(this.db, this.beforeWrite); }
   reuseTorrent(ref: TorrentRef) { return this.transfers.get(ref.clientId, ref.nativeId); }
   reserveReuseTorrent(ref: TorrentRef, location: DownloadLocation, offerKey: string, scope: CrossSeedScope | {transfer:import("@podible/application/item-command").Transfer}, operationId: string) {
-    return this.transaction(() => {
-      const rootId = "media" in scope ? formatJobs[scope.media].rootId : "items";
-      if (rootId !== location.rootId) throw new Error("Reuse location belongs to another media root");
-      const owner = this.crossSeed.registrationOwner(ref);
-      if (owner && owner !== operationId && this.reuseTorrent(ref)) throw new Error("Reuse registration belongs to another operation");
-      const records = new TorrentRecordsRepo(this.db,this.beforeWrite);
-      if ("transfer" in scope) {
-        const inventory = new InventoryStore(this.db);
-        inventory.register(scope.transfer);
-        inventory.registerReservedTransfer(scope.transfer.id,ref.clientId,ref.nativeId,JSON.stringify(location),offerKey);
-      } else records.reserve(ref,location,offerKey,{ownership_tag:managedRoots[formatJobs[scope.media].rootId].label});
-      this.crossSeed.bind(ref,operationId);
-      return records.get(ref.clientId,ref.nativeId)!;
-    });
+    return reserveReuseTorrent(this.db, this, ref, location, offerKey, scope, operationId);
   }
   get movieSeerr() { return new MovieSeerrRepo(this.db, this.beforeWrite); }
   get screenIssues() { return new ScreenIssuesRepo(this.db, this.beforeWrite); }
@@ -122,8 +98,7 @@ export class BooksRepo extends JobStore {
   retentionInventory(id: number, root: string) { return retentionInventory(this.db, id, root); }
   get retention() { return new RetentionRepo(this.db, this.beforeWrite); }
   get testRequests() {
-    return new TestRequests(this.db, id => this.jobRows("WHERE j.book_id=?", [id])
-      .some(job => job.status === "queued" || job.status === "running"));
+    return new TestRequests(this.db, id => hasBookWork(this.db, this, id));
   }
   get contentLoss() { return new ContentLossRepo(this.db, this.beforeWrite, (id) => this.getJob(id)); }
   get tvRetention() { return new TvRetentionRepo(this.db, this.beforeWrite); }
@@ -150,8 +125,7 @@ export class BooksRepo extends JobStore {
     this.identity = this.scope(new IdentityStore(db));
     this.assets = this.scope(new BookAssets(db, beforeWrite, id => this.hasEditionWork(id)));
     this.catalog = this.scope(new BookCatalog(db, beforeWrite, this.bookReleases, this.assets, this.identity,
-      id => this.jobRows("WHERE j.book_id = ?", [id]).some(job =>
-        ["queued", "running"].includes(job.status) && ["acquire", "download", "import", "reconcile"].includes(job.type)),
+      id => hasBookWork(this.db, this, id, true),
       id => this.retireBookJobs(id),
       this,this.retention));
   }
@@ -189,45 +163,21 @@ export class BooksRepo extends JobStore {
   setJsonState(key: string, value: unknown) { this.settings.setJsonState(key, value); }
 
   claimAcquisitionLatency(media: "movie" | "tv", acquisitionId: number): boolean {
-    return this.db.query("INSERT OR IGNORE INTO acquisition_latency_receipts VALUES (?,?)").run(media, acquisitionId).changes === 1;
+    return claimAcquisitionLatency(this.db, media, acquisitionId);
   }
 
-  readAcquisitionEventTime(media: "movie" | "tv", key: string, stage: "available" | "publishing"): string | null {
-    const table = media === "movie" ? "movie_events" : "tv_events";
-    return this.db.query<{ created_at: string }, [string, string]>(
-      `SELECT created_at FROM ${table} WHERE event_key=? AND stage=?`,
-    ).get(key, stage)?.created_at ?? null;
+  readAcquisitionEventTime(media: "movie" | "tv", key: string, stage: "available" | "publishing") {
+    return readAcquisitionEventTime(this.db, media, key, stage);
   }
 
-  listDownloads(jobId?:number, contributionId?:number): DownloadView[] {
-    const rows = bookDownloads(this.db,jobId,contributionId);
-    const jobs = this.getJobs(rows.map(row => row.job_id));
-    return rows.map(row => {
-      const job = jobs.get(row.job_id)!;
-      return {...row,current:!!row.current,job_status:job.status,job_error:job.error};
-    });
+  listDownloads(jobId?: number, contributionId?: number): DownloadView[] {
+    return listDownloads(this.db, this, jobId, contributionId);
   }
-  getDownload(jobId?:number, contributionId?:number) {
-    if (jobId === undefined && contributionId === undefined) return null;
-    const rows = this.listDownloads(jobId,contributionId);
-    return rows.length === 1 ? rows[0]! : null;
+  getDownload(jobId?: number, contributionId?: number) {
+    return getDownload(this, jobId, contributionId);
   }
-  retryDownload(jobId?:number, contributionId?:number) {
-    return this.transaction(() => {
-      const row = this.getDownload(jobId,contributionId);
-      if (!row?.current || row.release_status === "imported") return null;
-      const job = this.getJob(row.job_id)!;
-      if (this.acquisitionParts.destination(job,row.part)?.contributionId !== row.contribution_id) return null;
-      return this.retryJob(job.id);
-    });
+  retryDownload(jobId?: number, contributionId?: number) {
+    return retryDownload(this, jobId, contributionId);
   }
-  getHealthSummary(): { jobs: Record<string, number>; releases: Record<string, number>; queueSize: number } {
-    const jobs: Record<string, number> = {};
-    for (const job of this.jobRows()) jobs[job.status] = (jobs[job.status] ?? 0) + 1;
-    const counts = this.db.query<{ status: string; c: number }, []>(`SELECT a.phase AS status,COUNT(*) AS c FROM book_offers o
-         JOIN lifecycle_release_sources a ON a.release_id='book:' || o.id GROUP BY a.phase`).all();
-    const releases = Object.fromEntries(counts.map(row => [row.status, row.c]));
-    return { jobs, releases, queueSize: jobs.queued ?? 0 };
-  }
-
+  getHealthSummary() { return healthSummary(this.db, this.jobRows()); }
 }

@@ -1,3 +1,4 @@
+import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
 import { requestReads } from "../db/lifecycle/request-reads";
 import { publicationSql } from "../db/lifecycle/publication-reads";
 import type { Database } from "bun:sqlite";
@@ -8,7 +9,6 @@ export type WatchTitle = { kind: "movie" | "tv"; tmdbId: number };
 type Watch = { userId: number; tv?: { entryId: number; episodeIds: number[] } };
 export type WatchStatus = "unavailable" | "eligible" | "watching";
 type WatchUpdate = { key: string; watch: Watch };
-type StateRow = { key: string; value_json: string; updated_at: string };
 const watchPrefix = ({ kind, tmdbId }: WatchTitle) => `notifications:watch:v1:${kind}:${tmdbId}:`;
 
 
@@ -19,10 +19,10 @@ export class NotificationsRepo {
   get delivery() { return new NotificationOutbox(this.db, this.beforeWrite); }
 
   private row(key: string) {
-    return this.db.query<StateRow, [string]>("SELECT key,value_json,updated_at FROM app_state WHERE key=?").get(key);
+    return typedGet(this.db, dbSql.selectFrom("app_state").select(["key", "value_json", "updated_at"]).where("key", "=", key));
   }
 
-  private remove(key: string) { this.db.query("DELETE FROM app_state WHERE key=?").run(key); }
+  private remove(key: string) { typedRun(this.db, dbSql.deleteFrom("app_state").where("key", "=", key)); }
 
   watchStatus(userId: number, title: WatchTitle): WatchStatus {
     if (this.row(watchPrefix(title) + userId)) return "watching";
@@ -39,8 +39,9 @@ export class NotificationsRepo {
       if (this.row(key)) return "watching";
       const watch = this.eligibleWatch(userId, title);
       if (!watch) return "unavailable";
-      this.db.query("INSERT INTO app_state(key,value_json,updated_at) VALUES(?,?,?)")
-        .run(key, JSON.stringify(watch), new Date().toISOString());
+      typedRun(this.db, dbSql.insertInto("app_state").values({
+          key, value_json: JSON.stringify(watch), updated_at: new Date().toISOString(),
+        }));
       return "watching";
     });
   }
@@ -49,50 +50,50 @@ export class NotificationsRepo {
     const history = requestReads;
     const publication = publicationSql();
     if (kind === "movie") {
-      const pending = this.db.query(`SELECT 1 FROM movies m
-        WHERE m.tmdb_id=? AND NOT EXISTS (SELECT 1 FROM ${publication.movies} t WHERE t.movie_id=m.id AND t.active_version_id IS NOT NULL)
-        AND EXISTS (SELECT 1 FROM ${publication.moviePolicies} t JOIN ${history.movie} r ON r.target_id=t.id
+      const pending = typedGet(this.db, sql`SELECT 1 FROM movies m
+        WHERE m.tmdb_id=${tmdbId} AND NOT EXISTS (SELECT 1 FROM ${sql.raw(publication.movies)} t WHERE t.movie_id=m.id AND t.active_version_id IS NOT NULL)
+        AND EXISTS (SELECT 1 FROM ${sql.raw(publication.moviePolicies)} t JOIN ${sql.raw(history.movie)} r ON r.target_id=t.id
           LEFT JOIN retention_resources p ON p.namespace='movie-target' AND p.resource_id=CAST(t.id AS TEXT)
-          WHERE t.movie_id=m.id AND r.withdrawn_at IS NULL AND p.desired_presence IS NOT 'evicted')`).get(tmdbId);
+          WHERE t.movie_id=m.id AND r.withdrawn_at IS NULL AND p.desired_presence IS NOT 'evicted')`);
       return pending ? { userId } : null;
     }
-    const entries = this.db.query<{ id: number }, [number]>(`SELECT id FROM tv_entries
-      WHERE json_extract(metadata_json,'$.tmdbId')=? LIMIT 2`).all(tmdbId);
+    const entries = typedAll(this.db, dbSql.selectFrom("tv_entries").select("id").where(sql<boolean>`json_extract(metadata_json,'$.tmdbId')=${tmdbId}`).limit(2));
     if (entries.length !== 1) return null;
     const entryId = entries[0]!.id;
-    const episodes = this.db.query<{ id: number }, [number]>(`SELECT DISTINCT m.episode_id AS id
-      FROM ${publication.tvPolicies} t JOIN ${history.tv} r ON r.target_id=t.id JOIN ${history.wanted} m ON m.request_id=r.id AND m.entry_id=t.entry_id
+    const episodes = typedAll(this.db, sql<{ id: number }>`SELECT DISTINCT m.episode_id AS id
+      FROM ${sql.raw(publication.tvPolicies)} t JOIN ${sql.raw(history.tv)} r ON r.target_id=t.id JOIN ${sql.raw(history.wanted)} m ON m.request_id=r.id AND m.entry_id=t.entry_id
       JOIN tv_episode_numbering n ON n.entry_id=m.entry_id AND n.episode_id=m.episode_id AND n.scheme='tvdb:aired'
       LEFT JOIN retention_resources p ON p.namespace='tv-target' AND p.resource_id=CAST(t.id AS TEXT)
-      WHERE t.entry_id=? AND r.withdrawn_at IS NULL AND p.desired_presence IS NOT 'evicted'
+      WHERE t.entry_id=${entryId} AND r.withdrawn_at IS NULL AND p.desired_presence IS NOT 'evicted'
         AND n.season IS NOT NULL AND n.episode IS NOT NULL
-        AND NOT EXISTS (SELECT 1 FROM ${publication.episodes} a WHERE a.entry_id=m.entry_id AND a.episode_id=m.episode_id)
-      ORDER BY m.episode_id`).all(entryId);
+        AND NOT EXISTS (SELECT 1 FROM ${sql.raw(publication.episodes)} a WHERE a.entry_id=m.entry_id AND a.episode_id=m.episode_id)
+      ORDER BY m.episode_id`);
     return episodes.length ? { userId, tv: { entryId, episodeIds: episodes.map(row => row.id) } } : null;
   }
 
   private watches(title: WatchTitle) {
     const prefix = watchPrefix(title);
-    return this.db.query<StateRow, [string, string]>(`SELECT s.key,s.value_json,s.updated_at FROM app_state s
-      JOIN users u ON u.id=json_extract(s.value_json,'$.userId') WHERE s.key>=? AND s.key<?`).all(prefix, prefix + "~")
+    return typedAll(this.db, dbSql.selectFrom("app_state as s")
+      .innerJoin("users as u", join => join.on(sql<boolean>`u.id=json_extract(s.value_json,'$.userId')`))
+      .select(["s.key", "s.value_json", "s.updated_at"]).where("s.key", ">=", prefix).where("s.key", "<", prefix + "~")
+      .$narrowType<{ key: string }>())
       .map(row => ({ key: row.key, watch: JSON.parse(row.value_json) as Watch }));
   }
 
   private consumeWatches(remove: string[], updates: WatchUpdate[], now: string) {
-    if (remove.length) this.db.query("DELETE FROM app_state WHERE key IN (SELECT value FROM json_each(?))")
-      .run(JSON.stringify(remove));
-    if (updates.length) this.db.query(`UPDATE app_state AS s SET value_json=json_extract(changes.value,'$.watch'),updated_at=?
-      FROM json_each(?) AS changes WHERE s.key=json_extract(changes.value,'$.key')`).run(now, JSON.stringify(updates));
+    if (remove.length) typedRun(this.db, dbSql.deleteFrom("app_state").where(sql<boolean>`key IN (SELECT value FROM json_each(${JSON.stringify(remove)}))`));
+    if (updates.length) typedRun(this.db, sql`UPDATE app_state AS s SET value_json=json_extract(changes.value,'$.watch'),updated_at=${now}
+      FROM json_each(${JSON.stringify(updates)}) AS changes WHERE s.key=json_extract(changes.value,'$.key')`);
   }
 
   /** Called inside the Plex-verified promotion transaction when this target was unavailable. */
   moviePublished(targetId: number, revision: number) {
-    const movie = this.db.query<{ tmdbId: number; title: string }, [number]>(`SELECT m.tmdb_id AS tmdbId,
+    const movie = typedGet(this.db, sql<{ tmdbId: number; title: string }>`SELECT m.tmdb_id AS tmdbId,
       json_extract(m.metadata_json,'$.title') ||
         coalesce(' (' || json_extract(t.policy_json,'$.cut') || ')','') ||
         CASE WHEN (SELECT min(json_extract(value,'$.resolution')) FROM json_each(t.policy_json,'$.tiers'))=2160
-          THEN ' (4K)' ELSE '' END AS title FROM ${publicationSql().moviePolicies} t
-      JOIN movies m ON m.id=t.movie_id WHERE t.id=?`).get(targetId)!;
+          THEN ' (4K)' ELSE '' END AS title FROM ${sql.raw(publicationSql().moviePolicies)} t
+      JOIN movies m ON m.id=t.movie_id WHERE t.id=${targetId}`)!;
     const watches = this.watches({ kind: "movie", tmdbId: movie.tmdbId });
     const now = new Date().toISOString();
     this.delivery.fulfilled(`movie:${targetId}:${revision}`, { title: "Movie available in Plex", message: movie.title },
@@ -104,14 +105,14 @@ export class NotificationsRepo {
   tvPublished(targetId: number, revision: number, episodeIds: number[]) {
     if (!episodeIds.length) return;
     const ids = JSON.stringify(episodeIds);
-    const entry = this.db.query<{ id: number; tmdbId: number | null; title: string }, [number]>(`SELECT e.id,
+    const entry = typedGet(this.db, sql<{ id: number; tmdbId: number | null; title: string }>`SELECT e.id,
       json_extract(e.metadata_json,'$.tmdbId') AS tmdbId,json_extract(e.metadata_json,'$.title') AS title
-      FROM ${publicationSql().tvPolicies} t JOIN tv_entries e ON e.id=t.entry_id WHERE t.id=?`).get(targetId)!;
-    const episodes = this.db.query<{ id: number; title: string; season: number; number: number }, [string, number]>(`
+      FROM ${sql.raw(publicationSql().tvPolicies)} t JOIN tv_entries e ON e.id=t.entry_id WHERE t.id=${targetId}`)!;
+    const episodes = typedAll(this.db, sql<{ id: number; title: string; season: number; number: number }>`
       SELECT e.id,json_extract(e.metadata_json,'$.title') AS title,n.season,n.episode AS number
-      FROM tv_episode_numbering n JOIN tv_episodes e ON e.id=n.episode_id JOIN json_each(?) ids ON ids.value=e.id
-      WHERE n.entry_id=? AND n.scheme='tvdb:aired' AND n.season IS NOT NULL AND n.episode IS NOT NULL
-    `).all(ids, entry.id);
+      FROM tv_episode_numbering n JOIN tv_episodes e ON e.id=n.episode_id JOIN json_each(${ids}) ids ON ids.value=e.id
+      WHERE n.entry_id=${entry.id} AND n.scheme='tvdb:aired' AND n.season IS NOT NULL AND n.episode IS NOT NULL
+    `);
 
     const byId = new Map(episodes.map(ep => {
       const code = `S${String(ep.season).padStart(2, "0")}E${String(ep.number).padStart(2, "0")}`;

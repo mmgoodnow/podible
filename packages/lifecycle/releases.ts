@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { dbSql, typedGet, typedRun, sql } from "@podible/database";
 
 /** A release may exist before an acquisition selects it. */
 export class ReleaseStore {
@@ -7,37 +8,44 @@ export class ReleaseStore {
   }
 
   register({ id, provider, externalId }: { id: string; provider: string; externalId: string | null }) {
-    this.db.run("INSERT INTO lifecycle_releases(id,provider,external_id) VALUES(?,?,?) ON CONFLICT(id) DO NOTHING",
-      [id,provider,externalId]);
-    if (!this.db.query("SELECT 1 FROM lifecycle_releases WHERE id=? AND provider=? AND external_id IS ?")
-      .get(id,provider,externalId)) throw new Error("Release identity conflict");
+    typedRun(this.db, dbSql.insertInto("lifecycle_releases").values({ id, provider, external_id: externalId })
+      .onConflict(oc => oc.column("id").doNothing()));
+    if (!typedGet(this.db, dbSql.selectFrom("lifecycle_releases").select("id")
+      .where("id", "=", id).where("provider", "=", provider).where("external_id", "is", externalId)))
+      throw new Error("Release identity conflict");
   }
 
   // A reservation alone says nothing about an existing release's provider.
   reserve(id: string) {
-    this.db.run("INSERT INTO lifecycle_releases(id,provider) VALUES(?,'unknown') ON CONFLICT(id) DO NOTHING", [id]);
+    typedRun(this.db, dbSql.insertInto("lifecycle_releases").values({ id, provider: "unknown" })
+      .onConflict(oc => oc.column("id").doNothing()));
   }
 
   removePrivate(ids: readonly string[]) {
     // Remaining users block removal via the release foreign key.
-    this.db.run("DELETE FROM lifecycle_releases WHERE id IN (SELECT value FROM json_each(?))",[JSON.stringify(ids)]);
+    typedRun(this.db, dbSql.deleteFrom("lifecycle_releases")
+      .where("id", "in", sql<string>`(SELECT value FROM json_each(${JSON.stringify(ids)}))`));
   }
 
   updateProvider(id: string, provider: string) {
-    this.db.run("UPDATE lifecycle_releases SET provider=? WHERE id=?",[provider,id]);
+    typedRun(this.db, dbSql.updateTable("lifecycle_releases").set({ provider }).where("id", "=", id));
   }
 
   retractSelection(acquisition: string, release: string, reserved: boolean) {
-    this.db.run(`DELETE FROM lifecycle_acquisition_releases WHERE acquisition_id=?1 AND release_id=?2
-      AND NOT EXISTS (SELECT 1 FROM lifecycle_version_origins WHERE acquisition_id=?1 AND release_id=?2)
-      AND NOT EXISTS (SELECT 1 FROM lifecycle_source_pairs WHERE acquisition_id=?1 AND release_id=?2)`,
-      [acquisition,release]);
-    if (!reserved) this.db.run(`DELETE FROM lifecycle_releases WHERE id=?1
-      AND NOT EXISTS (SELECT 1 FROM lifecycle_acquisition_releases WHERE release_id=?1)`,[release]);
+    typedRun(this.db, dbSql.deleteFrom("lifecycle_acquisition_releases")
+      .where("acquisition_id", "=", acquisition).where("release_id", "=", release)
+      .where(eb => eb.not(eb.exists(eb.selectFrom("lifecycle_version_origins").select("release_id")
+        .where("acquisition_id", "=", acquisition).where("release_id", "=", release))))
+      .where(eb => eb.not(eb.exists(eb.selectFrom("lifecycle_source_pairs").select("release_id")
+        .where("acquisition_id", "=", acquisition).where("release_id", "=", release)))));
+    if (!reserved) typedRun(this.db, dbSql.deleteFrom("lifecycle_releases").where("id", "=", release)
+      .where(eb => eb.not(eb.exists(eb.selectFrom("lifecycle_acquisition_releases").select("release_id")
+        .where("release_id", "=", release)))));
   }
 
   attach(acquisitionId: string, releaseId: string) {
-    this.db.run(`INSERT INTO lifecycle_acquisition_releases(acquisition_id,release_id)
-      VALUES(?,?) ON CONFLICT(acquisition_id,release_id) DO NOTHING`, [acquisitionId,releaseId]);
+    typedRun(this.db, dbSql.insertInto("lifecycle_acquisition_releases")
+      .values({ acquisition_id: acquisitionId, release_id: releaseId })
+      .onConflict(oc => oc.columns(["acquisition_id", "release_id"]).doNothing()));
   }
 }

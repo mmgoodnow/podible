@@ -10,6 +10,13 @@ import { ensurePresentIntent } from "../media/retention-service";
 import { configuredTvCatalog, TvCatalogError, tvSearchResultSchema, tvSeriesDetailsSchema, tvSpecialEpisodeKeySchema, tvSpecialSchema, type TvCatalog } from "../tv/catalog";
 import { nativeTvRequestScope, nativeTvRequestSeasonNumbers, requestTvSelection, tvRequestSelectionSchema, withdrawTvRequest } from "../tv/service";
 import { tvRequestProgress, tvRequestProgressSchema } from "../tv/request-progress";
+import type { Access } from "../runtime/store-ports";
+
+export type TvStores = Access<"tv" | "getJobs" | "retention" | "getSettings" | "createJob"
+  | "getJobStatuses" | "transaction" | "tvRetention" | "admit" | "getJsonState" | "latestJobByType">
+  & Parameters<typeof requestTvSelection>[0]
+  & Parameters<typeof withdrawTvRequest>[0]
+  & Parameters<typeof ensurePresentIntent>[0];
 
 const id = z.number().int().positive();
 const empty = z.object({}).strict();
@@ -24,7 +31,19 @@ const view = z.object({
   acquisitions: z.array(z.object({ id, jobId: id.nullable(), status: z.string(), error: z.string().nullable(), reason: z.string(), decision: z.unknown() })),
   events: z.array(z.object({ stage: z.string(), message: z.string(), createdAt: z.string() })),
 });
-function requestView(ctx: RpcContext, requestId: number, userSafe = false, detail = false): z.input<typeof view> {
+type EpisodeLookup = Access<"getSettings"> & {
+  readonly tv: Pick<Access<"tv">["tv"], "visibleShowId" | "publishedEpisodeKeys" | "requestedEpisodeKeys">;
+};
+type SyncQueue = Access<"getSettings" | "createJob">;
+type RequestCards = Access<"getJobStatuses"> & { readonly tv: Pick<Access<"tv">["tv"], "requestCards"> };
+type RequestList = RequestReads & { readonly tv: Pick<Access<"tv">["tv"], "requests"> };
+type RequestReads = Access<"getJobs"> & {
+  readonly retention: Pick<Access<"retention">["retention"], "get">;
+  readonly tv: Pick<Access<"tv">["tv"], "requestById" | "target" | "entry" | "wantedEpisodeIds" | "activeEpisodes"
+    | "acquisitions" | "requestHistory" | "events" | "origins" | "requestDownloadObservations" | "publishingEpisodeIds">;
+};
+
+function requestView(ctx: RpcContext<RequestReads>, requestId: number, userSafe = false, detail = false): z.input<typeof view> {
   const repo = ctx.repo.tv, request = repo.requestById(requestId);
   if (!request) throw new RpcError(-32602, "TV request not found");
   const target = repo.target(request.target_id)!;
@@ -62,14 +81,14 @@ function requestView(ctx: RpcContext, requestId: number, userSafe = false, detai
       .map((event) => ({ stage: event.stage, message: userSafe ? `TV acquisition: ${event.stage}` : event.message, createdAt: event.createdAt })),
   };
 }
-function sync(ctx: RpcContext, payload = {}) {
+function sync(ctx: RpcContext<SyncQueue>, payload = {}) {
   const settings = ctx.repo.getSettings();
   if (!settings.movies.seerr.url || !settings.movies.seerr.apiKey || !settings.tv.sonarrUrl || !settings.tv.sonarrApiKey ||
       !settings.tv.managedRoot || !settings.tv.plexSectionId || !settings.tv.plexViewPath)
     throw new RpcError(-32602, "Configure Seerr, Sonarr and the isolated TV library first");
   return { jobId: ctx.repo.createJob({ type: "tv_sync", payload, idempotencyKey: `tv-sync:${randomUUID()}`, maxAttempts: 3 }).id };
 }
-function owned(ctx: RpcContext, requestId: number) {
+function owned(ctx: RpcContext<{ readonly tv: Pick<Access<"tv">["tv"], "requestById"> }>, requestId: number) {
   const request = ctx.repo.tv.requestById(requestId);
   if (!request || request.user_id !== ctx.session!.user_id) throw new RpcError(-32003, "TV request not found");
   return request;
@@ -79,13 +98,13 @@ function catalogFailure(error: unknown): never {
   throw error;
 }
 export function createTvRouter(services: { catalog?: TvCatalog } = {}) {
-  const catalog = (ctx: RpcContext) => services.catalog ?? configuredTvCatalog(ctx.repo.getSettings());
-  const configured = (ctx: RpcContext) => !!(services.catalog || ctx.repo.getSettings().movies.tmdbAccessToken.trim());
+  const catalog = (ctx: RpcContext<Access<"getSettings">>) => services.catalog ?? configuredTvCatalog(ctx.repo.getSettings());
+  const configured = (ctx: RpcContext<Access<"getSettings">>) => !!(services.catalog || ctx.repo.getSettings().movies.tmdbAccessToken.trim());
   return defineRouter({
   search: defineMethod({ auth: "user", readOnly: true, summary: "Discover TV works using the shared TMDB credential.",
     paramsSchema: z.object({ query: z.string().trim().min(1).max(200) }).strict(),
     resultSchema: z.object({ configured: z.boolean(), unavailableReason: z.string().nullable(), results: z.array(tvSearchResultSchema) }),
-    async handler(ctx, p) {
+    async handler(ctx: RpcContext<Access<"getSettings">>, p) {
       try { return { configured: configured(ctx), unavailableReason: null, results: await catalog(ctx).search(p.query) }; }
       catch (error) {
         if (!(error instanceof TvCatalogError)) throw error;
@@ -97,7 +116,7 @@ export function createTvRouter(services: { catalog?: TvCatalog } = {}) {
     resultSchema: z.object({ configured: z.boolean(), unavailableReason: z.string().nullable(), series: tvSeriesDetailsSchema.nullable(),
       showId: id.nullable(), seasons: z.array(z.object({ number: z.number(), available: z.number(), requested: z.boolean() })),
       specials: z.array(tvSpecialSchema.extend({ available: z.boolean(), requested: z.boolean() })) }),
-    async handler(ctx, p) {
+    async handler(ctx: RpcContext<EpisodeLookup>, p) {
       const showId = ctx.repo.tv.visibleShowId(p.tmdbId, ctx.session!.user_id);
       try {
         const series = await catalog(ctx).details(p.tmdbId);
@@ -121,7 +140,7 @@ export function createTvRouter(services: { catalog?: TvCatalog } = {}) {
   request: defineMethod({ auth: "user", summary: "Request whole canonical regular seasons and/or exact verified TVDB specials.",
     paramsSchema: tvRequestSelectionSchema,
     resultSchema: z.object({ request: view }),
-    async handler(ctx, p) {
+    async handler(ctx: RpcContext<TvStores>, p) {
       try {
         const requested = await requestTvSelection(ctx.repo, catalog(ctx), ctx.session!.user_id, p);
         return { request: requestView(ctx, requested.requestId, true) };
@@ -129,7 +148,7 @@ export function createTvRouter(services: { catalog?: TvCatalog } = {}) {
     } }),
   myRequests: defineMethod({ auth: "user", readOnly: true, summary: "Read only the current user's TV requests and safe progress.",
     paramsSchema: empty, resultSchema: z.object({ requests: z.array(view) }),
-    handler: (ctx) => ({ requests: ctx.repo.tv.requests(ctx.session!.user_id).map((request) => requestView(ctx, request.id, true)) }) }),
+    handler: (ctx: RpcContext<RequestList>) => ({ requests: ctx.repo.tv.requests(ctx.session!.user_id).map((request) => requestView(ctx, request.id, true)) }) }),
   requestCards: defineMethod({ auth: "user", readOnly: true, summary: "Read compact TV cards without hydrating episodes or job histories.",
     paramsSchema: empty, resultSchema: z.object({ requests: z.array(z.object({
       requestId: id, entryId: id, entry: tvCatalogEntrySchema.pick({ key: true, title: true, year: true, posterUrl: true, tmdbId: true }),
@@ -137,7 +156,7 @@ export function createTvRouter(services: { catalog?: TvCatalog } = {}) {
       intentionallyAbsent: z.boolean(), seasonNumbers: z.array(z.number()),
       acquisitions: z.array(z.object({ status: z.string() })),
     })) }),
-    handler(ctx) {
+    handler(ctx: RpcContext<RequestCards>) {
       const cards = ctx.repo.tv.requestCards(ctx.session!.user_id);
       const jobs = ctx.repo.getJobStatuses(cards.flatMap(c => c.latestJobId === null ? [] : [c.latestJobId]));
       return { requests: cards.map(c => ({
@@ -151,13 +170,13 @@ export function createTvRouter(services: { catalog?: TvCatalog } = {}) {
     } }),
   myRequest: defineMethod({ auth: "user", readOnly: true, summary: "Read one of the current user's TV requests.",
     paramsSchema: z.object({ requestId: id }).strict(), resultSchema: z.object({ request: view }),
-    handler(ctx, p) { owned(ctx, p.requestId); return { request: requestView(ctx, p.requestId, true, true) }; } }),
+    handler(ctx: RpcContext<RequestReads>, p) { owned(ctx, p.requestId); return { request: requestView(ctx, p.requestId, true, true) }; } }),
   withdraw: defineMethod({ auth: "user", summary: "Withdraw only the current user's request, preserving media and other demand.",
     paramsSchema: z.object({ requestId: id }).strict(), resultSchema: z.object({ request: view }),
-    handler(ctx, p) { owned(ctx, p.requestId); withdrawTvRequest(ctx.repo, p.requestId); return { request: requestView(ctx, p.requestId, true) }; } }),
+    handler(ctx: RpcContext<TvStores>, p) { owned(ctx, p.requestId); withdrawTvRequest(ctx.repo, p.requestId); return { request: requestView(ctx, p.requestId, true) }; } }),
   retryMyRequest: defineMethod({ auth: "user", summary: "Search missing aired episodes in the current user's active request; optionally scope to one episode.",
     paramsSchema: z.object({ requestId: id, episodeId: id.optional() }).strict(), resultSchema: z.object({ request: view }),
-    handler(ctx, p) {
+    handler(ctx: RpcContext<TvStores>, p) {
       const request = owned(ctx, p.requestId);
       if (request.withdrawn_at) throw new RpcError(-32602, "This request has been withdrawn");
       return ctx.repo.transaction(() => {
@@ -174,7 +193,7 @@ export function createTvRouter(services: { catalog?: TvCatalog } = {}) {
     paramsSchema: empty,
     resultSchema: z.object({ configured: z.boolean(), plexSectionId: z.string(), baselineId: z.number().nullable(), cursor: z.string().nullable(),
       lastSync: z.object({ jobId: id, status: z.string() }).nullable() }),
-    handler(ctx) {
+    handler(ctx: RpcContext<Access<"getSettings" | "getJsonState" | "latestJobByType">>) {
       const settings = ctx.repo.getSettings(), tv = settings.tv;
       const feed = settings.movies.seerr.url ? ctx.repo.getJsonState<{ baselineId: number; cursor: string }>(tvSeerrFeedKey(seerrInstance(settings.movies.seerr.url))) : null;
       const job = ctx.repo.latestJobByType("tv_sync");
@@ -184,18 +203,18 @@ export function createTvRouter(services: { catalog?: TvCatalog } = {}) {
     } }),
   list: defineMethod({ auth: "admin", readOnly: true, summary: "Read actual independent TV requests, episode coverage and acquisition evidence.",
     paramsSchema: z.object({ limit: z.number().int().min(1).max(100).default(25) }).strict(), resultSchema: z.object({ items: z.array(view) }),
-    handler: (ctx, p) => ({ items: ctx.repo.tv.requests().slice(0, p.limit).map((request) => requestView(ctx, request.id)) }) }),
+    handler: (ctx: RpcContext<RequestList>, p) => ({ items: ctx.repo.tv.requests().slice(0, p.limit).map((request) => requestView(ctx, request.id)) }) }),
   get: defineMethod({ auth: "admin", readOnly: true, summary: "Inspect one independent TV request.",
     paramsSchema: z.object({ requestId: id }).strict(), resultSchema: view,
-    handler: (ctx, p) => requestView(ctx, p.requestId) }),
+    handler: (ctx: RpcContext<RequestReads>, p) => requestView(ctx, p.requestId) }),
   sync: defineMethod({ auth: "admin", summary: "Consume new approved Seerr TV requests; activation never downloads existing requests.",
-    paramsSchema: empty, resultSchema: z.object({ jobId: id }), handler: (ctx) => sync(ctx) }),
+    paramsSchema: empty, resultSchema: z.object({ jobId: id }), handler: (ctx: RpcContext<SyncQueue>) => sync(ctx) }),
   backfill: defineMethod({ auth: "admin", summary: "Explicitly acquire all episodes in approved seasons from historical Seerr TV requests, retaining future intent.",
     paramsSchema: z.object({ backfillRequestIds: z.array(id).min(1).max(5) }).strict(),
-    resultSchema: z.object({ jobId: id }), handler: (ctx, p) => sync(ctx, p) }),
+    resultSchema: z.object({ jobId: id }), handler: (ctx: RpcContext<SyncQueue>, p) => sync(ctx, p) }),
   retry: defineMethod({ auth: "admin", summary: "Explicitly re-request/recover TV seasons without deleting current episodes or seed data.",
     paramsSchema: z.object({ requestId: id }).strict(), resultSchema: z.object({ jobId: id }),
-    handler(ctx, p) {
+    handler(ctx: RpcContext<TvStores>, p) {
       const request = ctx.repo.tv.requestById(p.requestId);
       if (!request || request.withdrawn_at) throw new RpcError(-32602, "Active TV request not found");
       return ctx.repo.transaction(() => {

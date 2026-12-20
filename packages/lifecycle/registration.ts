@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { dbSql, typedAll, typedGet, typedRun, sql } from "@podible/database";
 import { z } from "zod";
 
 export type TorrentOwnership = { backend:string|null; root_path:string|null; root_token:string|null; ownership_tag:string|null };
@@ -93,20 +94,20 @@ export class RegistrationJournal {
   constructor(private db: Database, private beforeWrite: () => void = () => {}) {}
 
   private read<T>(table:Table, name: string, schema: z.ZodType<T>): T | null {
-    const row = this.db.query<{value_json:string},[string]>(`SELECT value_json FROM ${table} WHERE key=?`).get(name);
+    const row = typedGet(this.db, dbSql.selectFrom(table).select("value_json").where("key", "=", name));
     return row ? schema.parse(JSON.parse(row.value_json)) : null;
   }
 
   private write(table:Table, name: string, value: unknown) {
     if (!this.db.inTransaction) throw new Error("Registration changes require a transaction");
     this.beforeWrite();
-    const values = [name,JSON.stringify(value)];
+    const values = { key: name, value_json: JSON.stringify(value) };
     if (table === "lifecycle_removals")
-      this.db.run(`INSERT INTO lifecycle_removals(key,value_json) VALUES(?,?)
-        ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json`, values);
+      typedRun(this.db, dbSql.insertInto("lifecycle_removals").values(values)
+        .onConflict(oc => oc.column("key").doUpdateSet(eb => ({ value_json: eb.ref("excluded.value_json") }))));
     else
-      this.db.run(`INSERT INTO lifecycle_admissions(key,value_json) VALUES(?,?)
-        ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json`, values);
+      typedRun(this.db, dbSql.insertInto("lifecycle_admissions").values(values)
+        .onConflict(oc => oc.column("key").doUpdateSet(eb => ({ value_json: eb.ref("excluded.value_json") }))));
   }
 
   intent<T extends Intent>(id: string, contract: IntentContract<T>) {
@@ -128,8 +129,9 @@ export class RegistrationJournal {
   }
 
   bindingOperation(binding:string) {
-    return this.db.query<{key:string},[string]>(`SELECT key FROM lifecycle_removals
-      WHERE json_extract(value_json,'$.bindingKey')=? AND ${liveBinding}`).get(digest.parse(binding))?.key ?? null;
+    return typedGet(this.db, dbSql.selectFrom("lifecycle_removals").select("key")
+      .where(sql<string>`json_extract(value_json,'$.bindingKey')`, "=", digest.parse(binding))
+      .where(sql.raw<boolean>(liveBinding)))?.key ?? null;
   }
 
   // Both creation and transition run under the same admission claim.
@@ -194,8 +196,8 @@ export class RegistrationJournal {
   }
 
   pending() {
-    const rows = this.db.query<{key:string;value_json:string},[]>(`
-      SELECT key,value_json FROM lifecycle_admissions WHERE ${pendingRows} ORDER BY key`).all();
+    const rows = typedAll(this.db, dbSql.selectFrom("lifecycle_admissions").select(["key", "value_json"])
+      .where(sql.raw<boolean>(pendingRows)).orderBy("key"));
     return rows.map(row => {
       const state = stateSchema.parse(JSON.parse(row.value_json));
       const claim = state.claim;
@@ -280,7 +282,8 @@ export class RegistrationJournal {
     const pending = this.pending();
     if (!input.operationId.startsWith("item:") && pending.filter(p => !p.claim.operationId.startsWith("item:")).length>=5)
       throw new Error("Retirement claim budget exhausted");
-    if (pending.some(p => p.claim.operationId===input.operationId) || this.db.query("SELECT 1 FROM lifecycle_removals WHERE key=?").get(input.operationId))
+    if (pending.some(p => p.claim.operationId===input.operationId) ||
+        typedGet(this.db, dbSql.selectFrom("lifecycle_removals").select("key").where("key", "=", input.operationId)))
       throw new Error("Retirement already claimed");
     current.claim = claimSchema.parse({...input,ref,id:crypto.randomUUID(),generation:++current.generation});
     this.write("lifecycle_admissions",key(ref),current);

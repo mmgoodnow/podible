@@ -1,10 +1,9 @@
-import { mediaJobs } from "./media-adapters";
+import { mediaJobs, type FeedContext } from "./media-adapters";
 import { processCoverGenerationJob } from "../library/cover-generation";
 import { processScreenIssueDiagnosisJob } from "../issues/diagnosis-job";
 import type { JobRow, JobType } from "../app-types";
 import { isOperationJob, isMachineJob, type MachineJob } from "../job-types";
 
-import type { WorkerContext } from "./context";
 import { processFullLibraryRefreshJob, processReconcileJob } from "./maintenance";
 import { processMetadataHydrationJob } from "./metadata-hydration";
 import { reconcileMovies, reconcileTv } from "./video-maintenance";
@@ -20,7 +19,18 @@ import { collectTransferMetrics } from "../media/transfer-metrics-collect";
 
 export type JobProcessResult = "done";
 
-type Handler = (ctx: WorkerContext, job: JobRow) => Promise<JobProcessResult>;
+type DispatchTask = FeedContext & Parameters<typeof processScreenIssueDiagnosisJob>[0]
+  & Parameters<typeof processStewardshipCollection>[0] & Parameters<typeof runRetentionCleanup>[0]
+  & Parameters<typeof syncTvRequests>[0] & Parameters<typeof reconcileTv>[0]
+  & Parameters<typeof syncTvShadow>[0] & Parameters<typeof evaluateTvShadow>[0]
+  & Parameters<typeof syncIndexerFeeds>[0] & Parameters<typeof syncSeerrRequests>[0]
+  & Parameters<typeof syncMovieShadow>[0] & Parameters<typeof evaluateMovieShadow>[0]
+  & Parameters<typeof reconcileMovies>[0] & Parameters<typeof processReconcileJob>[0]
+  & Parameters<typeof processFullLibraryRefreshJob>[0] & Parameters<typeof processCoverGenerationJob>[0]
+  & Parameters<typeof processMetadataHydrationJob>[0] & Parameters<typeof discoverCrossSeeds>[0]
+  & { repo: Parameters<typeof collectTransferMetrics>[0] };
+
+type Handler = (ctx: DispatchTask, job: JobRow) => Promise<JobProcessResult>;
 // Durable machines need a claim. Do not require a second, lease-free
 // implementation merely to satisfy the one-step dispatcher.
 export const handlers: Record<Exclude<JobType,MachineJob>, Handler> = {
@@ -48,7 +58,7 @@ export const handlers: Record<Exclude<JobType,MachineJob>, Handler> = {
   metadata_hydration: processMetadataHydrationJob,
 };
 
-export async function processJob(ctx: WorkerContext, job: JobRow): Promise<JobProcessResult> {
+export async function processJob(ctx: DispatchTask, job: JobRow): Promise<JobProcessResult> {
   if (!isOperationJob(job.type)) throw Error("Retired operation");
   if (isMachineJob(job.type)) throw new Error("Durable jobs require an operation claim");
   const handler = Object.hasOwn(handlers, job.type) && handlers[job.type];

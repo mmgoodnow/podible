@@ -7,7 +7,7 @@ import {
   hashSessionToken,
 } from "../auth";
 import { buildPlexAuthUrl, createEphemeralPlexIdentity, createPlexPin } from "../plex";
-import { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 import { sanitizeRedirectPath } from "./common";
 import { getCurrentSession, type HttpEnv } from "./middleware";
 import { waitForPlexLoginResult } from "./support";
@@ -18,7 +18,15 @@ function plexResultRedirect(c: Context<HttpEnv>, result: { ok: boolean; redirect
   return c.redirect(`/login/plex/result?${query}`, 303);
 }
 
-export function createLoginRoutes(repo: BooksRepo): Hono<HttpEnv> {
+type Identity = Access<"identity">["identity"];
+type BrowserLogin = Access<"getSettings"> & Parameters<typeof waitForPlexLoginResult>[0] & {
+  readonly identity: Pick<Identity, "deleteExpiredPlexLoginAttempts" | "createPlexLoginAttempt">;
+};
+type AppLogin = {
+  readonly identity: Pick<Identity, "deleteExpiredAppLoginAttempts" | "getAppLoginAttempt" | "createAuthCode">;
+};
+
+export function createLoginRoutes(repo: BrowserLogin): Hono<HttpEnv> {
   const app = new Hono<HttpEnv>();
   app.use("*", async (c, next) => {
     c.header("Cache-Control", "no-store");
@@ -84,7 +92,7 @@ export function createLoginRoutes(repo: BooksRepo): Hono<HttpEnv> {
   return app;
 }
 
-export function createLogoutRoutes(repo: BooksRepo): Hono<HttpEnv> {
+export function createLogoutRoutes(repo: { readonly identity: Pick<Identity, "deleteSession"> }): Hono<HttpEnv> {
   const app = new Hono<HttpEnv>();
   app.post("/", (c) => {
     const currentSession = getCurrentSession(c);
@@ -99,7 +107,7 @@ export function createLogoutRoutes(repo: BooksRepo): Hono<HttpEnv> {
   return app;
 }
 
-export function createAppAuthRoutes(repo: BooksRepo): Hono<HttpEnv> {
+export function createAppAuthRoutes(repo: AppLogin): Hono<HttpEnv> {
   const app = new Hono<HttpEnv>();
   app.use("*", async (c, next) => {
     c.header("Cache-Control", "no-store");
@@ -110,7 +118,7 @@ export function createAppAuthRoutes(repo: BooksRepo): Hono<HttpEnv> {
   return app;
 }
 
-function handleAppLogin(repo: BooksRepo, c: Context<HttpEnv>, isComplete: boolean): Response {
+function handleAppLogin(repo: AppLogin, c: Context<HttpEnv>, isComplete: boolean): Response {
   repo.identity.deleteExpiredAppLoginAttempts(new Date().toISOString());
   const attemptId = c.req.param("attemptId");
   if (!attemptId) {

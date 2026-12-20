@@ -1,4 +1,4 @@
-import type { Repository } from "../runtime/capabilities";
+import type { Stores } from "../runtime/capabilities";
 import { providerStep, type ProviderContext } from "@podible/application/providers";
 import { refreshFeedOffer } from "./feed-offers";
 import type { MetainfoFetcher, ReleaseOffer, ReleaseSearch } from "./offers";
@@ -21,7 +21,7 @@ export function readRelease(encoded: string | Uint8Array, expected?: string | nu
 }
 
 export async function downloadDescriptor(
-  ctx: Repository & ProviderContext,
+  ctx: Stores<"registrationCache" | "releaseInbox"> & ProviderContext,
   media: "movie" | "tv",
   release: { offer: ReleaseOffer; restored?: boolean } | { cache: RegistrationCacheRef;
     location: DownloadLocation; offer: Pick<ReleaseOffer, "provider" | "key" | "inboxId"> },

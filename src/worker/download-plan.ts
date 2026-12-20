@@ -1,7 +1,6 @@
 import { submitDownloads, type DownloadGroup, type Registration } from "../media/transfer-manager";
 import { watchDownloads, type Watch, type WatchedMember } from "../media/download-observation";
 import { RejectedRelease, type RegistrationProof } from "@podible/engine/acquisition";
-import type { BooksRepo } from "../repo";
 
 type Finish<T> = T | RejectedRelease | "done";
 export type Transfer<R,D,S,P,T,M extends WatchedMember> = {
@@ -37,7 +36,7 @@ export async function registerGroup<P,T,D>(repo:Parameters<typeof submitDownload
   }
 }
 
-export function transferSteps<R,D,S,P,T,M extends WatchedMember>(repo:BooksRepo, transfer:Transfer<R,D,S,P,T,M>) {
+export function transferSteps<R,D,S,P,T,M extends WatchedMember>(repo: Parameters<typeof submitDownloads>[0], transfer:Transfer<R,D,S,P,T,M>) {
   return {
     async attach(release:R,settlement?:RegistrationProof) {
       const plan = await transfer.registration(release,settlement);

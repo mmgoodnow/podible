@@ -1,12 +1,16 @@
+import type { WorkerTask } from "./context";
 import { substitution, type RejectionPolicy, type Terminal } from "@podible/engine/acquisition";
 import type { JobRow, ReleaseRow } from "../app-types";
 import { bookJobs } from "@podible/application/formats";
 import { bookAutomaticUpgradeAllowed } from "../library/quality-state";
 import { assertActive as assertWorkerActive } from "@podible/application/capabilities";
-import { type WorkerContext } from "./context";
 import { requestedForJob } from "./book-demand";
 
-export function bookRecovery(ctx: WorkerContext, job: JobRow, release: ReleaseRow,
+type RecoveryTask = WorkerTask<"transaction" | "bookReleases" | "getJob" | "assets" | "getJsonState"
+  | "recordTransferRejection" | "createJob" | "jobExecutionGeneration" | "markJobCancelled">
+  & { repo: Parameters<typeof requestedForJob>[0] };
+
+export function bookRecovery(ctx: RecoveryTask, job: JobRow, release: ReleaseRow,
   payload: { localKey?:string; audioEditionRequestId?: number; repairReviewJobId?: number; userReportedIssue?: boolean }) {
   const { repo } = ctx;
   const recovery:RejectionPolicy = {

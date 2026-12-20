@@ -1,3 +1,4 @@
+import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { immediateTransaction, type SyncTransactionCallback } from "../../db-transaction";
@@ -78,11 +79,10 @@ export abstract class VideoRepo<K extends "movie" | "tv", Stage extends string> 
   }
 
   downloads(targetId: number, acquisitionId?: number) {
-    const args = acquisitionId === undefined ? [targetId] : [targetId, acquisitionId];
-    return this.db.query<TorrentRecord, number[]>(`
-      SELECT t.* FROM ${torrentRecords} t JOIN ${sharedVideoTransfers(this.kind)} d ON d.torrent_id=t.id
-      WHERE d.target_id=? ${acquisitionId === undefined ? "" : "AND d.acquisition_id=?"}
-      ORDER BY d.acquisition_id DESC,t.id DESC`).all(...args);
+    return typedAll(this.db, sql<TorrentRecord>`
+      SELECT t.* FROM ${sql.raw(torrentRecords)} t JOIN ${sql.raw(sharedVideoTransfers(this.kind))} d ON d.torrent_id=t.id
+      WHERE d.target_id=${targetId} ${acquisitionId === undefined ? sql`` : sql`AND d.acquisition_id=${acquisitionId}`}
+      ORDER BY d.acquisition_id DESC,t.id DESC`);
   }
 
   versionDownloads(versionId: number) {
@@ -90,8 +90,7 @@ export abstract class VideoRepo<K extends "movie" | "tv", Stage extends string> 
   }
 
   publications() {
-    return this.db.query<PendingPublication & {created_at:string},[]>(
-      `SELECT * FROM ${pendingPublications(this.db,this.kind)} ORDER BY target_id`).all();
+    return typedAll(this.db, sql<PendingPublication & {created_at:string}>`SELECT * FROM ${sql.raw(pendingPublications(this.db,this.kind))} ORDER BY target_id`);
   }
 
   publicationAcquisitionId(targetId: number) {
@@ -109,25 +108,18 @@ export abstract class VideoRepo<K extends "movie" | "tv", Stage extends string> 
   event(targetId: number, acquisitionId: number | null, key: string, stage: Stage, message: string): void {
     z.enum(this.stages).parse(stage);
     this.transaction(() => {
-      const prior = this.db.query<{ target_id: number; acquisition_id: number | null }, [string]>(
-        `SELECT target_id,acquisition_id FROM ${this.eventTable} WHERE event_key=?`,
-      ).get(key);
+      const prior = typedGet(this.db, dbSql.selectFrom(this.eventTable).select(["target_id", "acquisition_id"]).where("event_key", "=", key));
       if (prior && (prior.target_id !== targetId || prior.acquisition_id !== acquisitionId))
         throw new Error(`${this.label} event key is owned by another target or acquisition`);
-      this.db.query(`INSERT INTO ${this.eventTable}(target_id,acquisition_id,event_key,stage,message,created_at)
-        VALUES(?,?,?,?,?,?) ON CONFLICT(event_key) DO NOTHING`)
-        .run(targetId, acquisitionId, key, stage, message, new Date().toISOString());
+      typedRun(this.db, dbSql.insertInto(this.eventTable).values({
+          target_id: targetId, acquisition_id: acquisitionId, event_key: key, stage, message, created_at: new Date().toISOString(),
+        }).onConflict(c => c.column("event_key").doNothing()));
     });
   }
 
   events(targetId: number) {
-    return this.db.query<{
-      id: number;
-      acquisitionId: number | null;
-      stage: Stage;
-      message: string;
-      createdAt: string;
-    }, [number]>(`SELECT id,acquisition_id AS acquisitionId,stage,message,created_at AS createdAt
-      FROM ${this.eventTable} WHERE target_id=? ORDER BY id`).all(targetId);
+    return typedAll(this.db, dbSql.selectFrom(this.eventTable)
+      .select(["id", "acquisition_id as acquisitionId", "stage", "message", "created_at as createdAt"])
+      .where("target_id", "=", targetId).orderBy("id").$narrowType<{ stage: Stage }>());
   }
 }

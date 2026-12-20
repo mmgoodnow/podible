@@ -1,9 +1,10 @@
+import type { Access } from "../runtime/store-ports";
+import type { WorkerTask } from "./context";
 import { candidatePolicy, inventory, replacementAvailable, type CandidateHistory, type SearchInput, type Member as SourceMember } from "@podible/engine/choices";
 import { providerRetryDelay } from "@podible/application/providers";
 import { discoverReleases, type Deadline, type Ranking } from "./provider-step";
 import { fingerprint, rankingId, rankings, type RankingMember } from "../media/ranking";
 import { rejectionReasons, type Admission, reviewedPage, RejectedRelease, type RecoveryAction } from "@podible/engine/acquisition";
-import type { BooksRepo } from "../repo";
 import { z } from "zod";
 import { resolveReleaseIndexes } from "@podible/engine/rules";
 import type { ItemJobs } from "../db/lifecycle/item-jobs";
@@ -11,11 +12,10 @@ import { orderedChoice, releaseChoice, selection, type ItemCommand, type Selecti
 import { type ItemScope } from "@podible/engine/item";
 import { type ItemServices, type ItemFamily } from "../media/item-family";
 
-import type { WorkerContext } from "./context";
 import type { Scope } from "./acquisition-operation";
 import { feedOffers, saveItemCopies } from "../media/reuse-items";
 
-export function admission(repo:BooksRepo): Admission {
+export function admission(repo: Access<"transaction" | "releaseHealth">): Admission {
   return {transaction:write => repo.transaction(write),
     blocked:part => repo.releaseHealth.isOfferBlocked({key:part.key,infoHash:part.infoHash ?? null})};
 }
@@ -29,7 +29,7 @@ type Source<O> = {kind:"search"} | {kind:"feed"|"feed-only"|"fixed"; offers:O[]}
 
 // One ordered provider plan. Only a conclusive miss can widen the search;
 // cooldowns and interrupted reviews retain the current source and approval.
-export async function searchRanked<O, R extends Ranking>(ctx:WorkerContext, query:{
+export async function searchRanked<O, R extends Ranking>(ctx: Parameters<typeof discoverReleases>[0], query:{
   sources?:readonly Source<O>[] | {inbox():O[]; history?:CandidateHistory};
   probe?:boolean;
   search(wave:number):Promise<{offers:O[]; deferred?:Deadline[]; warnings?:string[]}>;
@@ -61,7 +61,7 @@ type Distinct = (member:SourceMember)=>boolean;
 
 // Apply the same exclusion to provider results and any extra listings
 // discovered during review. Filtering must never manufacture a fresh singleton.
-export function sourcePolicy(repo:BooksRepo, history:CandidateHistory, active:()=>void, maximumBytes?:number|null) {
+export function sourcePolicy(repo: Parameters<typeof admission>[0], history:CandidateHistory, active:()=>void, maximumBytes?:number|null) {
   const policy = candidatePolicy(history,admission(repo).blocked,maximumBytes ?? undefined);
   return {
     ...policy,
@@ -156,7 +156,7 @@ export function rankOffers(scope:ItemScope, family:Pick<ItemFamily,"rank"> & {so
   return itemRankings.rank(ranked,first,history);
 }
 
-export function restorePlan(repo: BooksRepo, jobs: ItemJobs, command: ItemCommand, scope: ItemScope, claim: Checkpoint,
+export function restorePlan(repo: Access<"candidateHistory" | "rankings">, jobs: ItemJobs, command: ItemCommand, scope: ItemScope, claim: Checkpoint,
   jobId:number, history = repo.candidateHistory(jobId,command.id)): Plan {
   const discovering = claim.stage === "discover";
   const ref = reference.safeParse(JSON.parse(claim.state_json ?? "null")).data;
@@ -186,7 +186,10 @@ export function restorePlan(repo: BooksRepo, jobs: ItemJobs, command: ItemComman
   return {history,baseline:context.baseline,attempts,first,position:cursor.position,rankingId:id,part,confirmed,ordered:group};
 }
 
-export function orderedCandidates(turn:Scope,command:ItemCommand,scope:ItemScope,family:ItemFamily,services:ItemServices,
+type CandidateTask = WorkerTask<"itemJobs" | "candidateHistory" | "rankings"> & {
+  repo: Parameters<typeof feedOffers>[0] & Parameters<typeof saveItemCopies>[0];
+};
+export function orderedCandidates(turn: Scope<CandidateTask>,command:ItemCommand,scope:ItemScope,family:ItemFamily,services:ItemServices,
   active:()=>void, assess:(choice:ReleaseChoice)=>RejectedRelease|undefined) {
   const {ctx,journal,job} = turn;
   const {repo} = ctx;

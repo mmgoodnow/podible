@@ -1,9 +1,8 @@
 import type { Database } from "bun:sqlite";
-import { sql } from "kysely";
 import { z } from "zod";
 import { nowIso } from "../db";
 import type { AppLoginAttemptRow, AuthCodeRow, AuthProvider, PlexLoginAttemptRow, SessionKind, SessionWithUserRow, UserRow } from "../app-types";
-import { dbSql, typedAll, typedGet, typedRun } from "./typed";
+import { dbSql, typedAll, typedGet, typedRun, sql } from "@podible/database";
 import { assertPositiveInt } from "./positive-id";
 
 type UpsertUserInput = {

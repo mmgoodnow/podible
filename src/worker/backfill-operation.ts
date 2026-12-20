@@ -1,11 +1,14 @@
+import type { Access } from "../runtime/store-ports";
+import type { WorkerServices } from "./context";
 import type { Claim } from "../db/operations";
-import { runJobOperation } from "./job-operation";
+import { runJobOperation, type JobOwner } from "./job-operation";
 import { z } from "zod";
 import { backfillSummarySchema, inventorySchema, key, latestKey, providerCursor } from "../media/backfill-progress";
 import { prepareBackfill, providerRound, type CrossSeedBackfillAdapters } from "../media/cross-seed-backfill";
-import type { WorkerContext } from "./context";
 
-type Context = Pick<WorkerContext, "repo" | "recentWorkMatches" | "getSettings" | "modelProvider" | "bookFeedMatcher" | "movieFeedMatcher" | "tvFeedMatcher">;
+type BackfillStores = Access<"operations" | "getJsonState" | "setJsonState" | "transaction" | "jobExecutionGeneration">
+  & Parameters<typeof prepareBackfill>[0]["repo"] & Parameters<typeof providerRound>[0]["repo"];
+type Context = { repo: JobOwner<BackfillStores> } & Pick<WorkerServices, "recentWorkMatches" | "getSettings" | "modelProvider" | "bookFeedMatcher" | "movieFeedMatcher" | "tvFeedMatcher">;
 
 export async function advanceBackfill(ctx: Context, claim: Claim, adapters: CrossSeedBackfillAdapters = {}, now = Date.now) {
   if (claim.kind !== "torrent_reuse_backfill") throw new Error("Invalid backfill job");

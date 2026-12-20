@@ -1,3 +1,4 @@
+import type { Access } from "../runtime/store-ports";
 import { ReconciledRejection, RejectedRelease } from "@podible/engine/acquisition";
 import { requireDownloadClient, type DownloadDescriptor, type DownloadStep } from "../media/transfer-manager";
 import { registeredMember, sealedSources, type Watch } from "../media/download-observation";
@@ -19,7 +20,7 @@ export class BlockedRegistration extends ReconciledRejection {
 
 // A reserved part has an identity and a location even before the first
 // fetch. Settlement reads the cache only; only a live choice may populate it.
-function allocatedDownload(repo:Scope["ctx"]["repo"], services:ItemServices, operationId:string, part:Selection) {
+function allocatedDownload(repo: Access<"reuseTorrent" | "registrations" | "registrationCache" | "itemJobs">, services:ItemServices, operationId:string, part:Selection) {
   const {transfer,release} = part;
   const {clientId,nativeId} = transfer;
   if (services.client.id !== clientId) throw Error("Registration client changed");
@@ -53,7 +54,11 @@ function allocatedDownload(repo:Scope["ctx"]["repo"], services:ItemServices, ope
   };
 }
 
-export function orderedSettlement(turn:Scope):import("./settle-add").RegistrationCheck {
+type SettlementTask = Parameters<typeof authorize>[0]["ctx"] & {
+  repo: Parameters<typeof allocatedDownload>[0] & Parameters<typeof restorePlan>[0];
+};
+
+export function orderedSettlement(turn: Scope<SettlementTask>): import("./settle-add").RegistrationCheck {
   const {ctx,claim,job} = turn;
   const {jobs,command,services,family,active} = authorize(turn);
   const {repo} = ctx;

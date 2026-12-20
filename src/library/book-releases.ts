@@ -1,13 +1,13 @@
+import { dbSql, typedGet, typedAll, sql } from "@podible/database";
 import { SourceStore } from "@podible/lifecycle/contributions";
 import { BookVersions } from "../db/lifecycle/book-versions";
 import { bookPublicationGuard } from "../db/lifecycle/book-editions";
 import type { Database } from "bun:sqlite";
-import { sql, type InferResult } from "kysely";
+import type { InferResult } from "@podible/database";
 import { z } from "zod";
 import type { MediaType, ReleaseRow, ReleaseStatus } from "../app-types";
 import { nowIso } from "../db";
 import { bookDownloads, bookReleaseRows, importReopened, writeBookRelease } from "../db/lifecycle/book-attempts";
-import { dbSql, typedAll, typedGet } from "../db/typed";
 
 type CreateReleaseInput = {
   writer?:number;
@@ -84,7 +84,8 @@ export class BookReleases {
     if (importReopened(this.db, id(releaseId), id(jobId))) return true;
     return bookDownloads(this.db,jobId).some(row => row.current &&
       row.release_id === releaseId && row.release_status === "failed") &&
-      !!this.db.query("SELECT 1 FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id WHERE j.id=? AND a.status='open'").get(jobId);
+      !!typedGet(this.db, dbSql.selectFrom("jobs as j").innerJoin("lifecycle_acquisitions as a", "a.id", "j.acquisition_id")
+        .select("j.id").where("j.id", "=", jobId).where("a.status", "=", "open"));
   }
 
   private requireRelease(releaseId: number) {

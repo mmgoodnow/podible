@@ -1,10 +1,10 @@
+import type { RegistrationCache } from "../db/registration-cache";
 import { INDEXER_RETRY_MS, nextProviderDelay } from "@podible/application/providers";
 import type { SearchResult } from "./indexer-gateway";
 import type { IndexerFailure } from "@podible/application/providers";
 import { ReleaseIndexerError, fetchAutobrrTorrentBytes, fetchTorrentBytes } from "./metainfo-client";
 export { MetainfoHttpError, ReleaseIndexerError } from "./metainfo-client";
 import { inspectMetainfo } from "./metainfo";
-import type { BooksRepo } from "../repo";
 import { getOrFetchCachedTorrentBytes } from "./torrent-cache";
 import { AUTOBRR_ID_PREFIX } from "./autobrr";
 import type { TrafficPurpose } from "./indexer-traffic";
@@ -56,12 +56,16 @@ function offerGuid(offer: ReleaseOffer) {
     ? guid["#text"] : null;
 }
 
-export function registrationReference(repo: Pick<BooksRepo, "registrationCache">, offer: ReleaseOffer, torrentBytes: Uint8Array, infoHash: string) {
+type RegistrationLookup = {
+  readonly registrationCache: Pick<RegistrationCache<ReturnType<typeof inspectMetainfo>>, "registration">;
+};
+
+export function registrationReference(repo: RegistrationLookup, offer: ReleaseOffer, torrentBytes: Uint8Array, infoHash: string) {
   const { provider, url } = offer;
   return repo.registrationCache.registration(provider,infoHash,{providerGuid:offerGuid(offer),url,torrentBytes});
 }
 
-export async function cachedReleaseMetainfo(repo: BooksRepo, offer: ReleaseOffer, purpose: TrafficPurpose): Promise<Uint8Array> {
+export async function cachedReleaseMetainfo(repo: Parameters<typeof getOrFetchCachedTorrentBytes>[0], offer: ReleaseOffer, purpose: TrafficPurpose): Promise<Uint8Array> {
   const providerGuid = offerGuid(offer);
   return (await getOrFetchCachedTorrentBytes(repo, { provider: offer.provider, providerGuid, url: offer.url, infoHash: offer.infoHash }, {
     purpose,

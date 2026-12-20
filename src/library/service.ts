@@ -1,7 +1,7 @@
 import { bookFormats, bookJobs } from "@podible/application/formats";
 import { type AutoAcquireOptions } from "@podible/application/book-search";
 import { orderedRegistration, ownsPart, resumeParts, type PartEvidence } from "@podible/engine/parts";
-import type { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 import type { DownloadDescriptor, DownloadStep, Registration } from "../media/transfer-manager";
 import type { attached } from "../media/book-ranking";
 import type { RejectedRelease } from "@podible/engine/acquisition";
@@ -25,6 +25,15 @@ import type { BookQualityAssessment } from "@podible/books/quality";
 import { audioEditionPart, stageAudioEdition } from "./audio-editions";
 import { PENDING_EDITION_SCORE } from "@podible/books/quality";
 import { importedBookWriters } from "./book-parts";
+
+type RegistrationReads = Access<"acquisitionParts" | "getJob" | "bookReleases" | "releaseHealth">;
+type ReturningEditionReads = RegistrationReads & Parameters<typeof bookAutomaticUpgradeAllowed>[0] &
+  Access<"jobAuthority" | "listReleaseDownloadJobs" | "assets" | "bookTorrents">;
+type EditionResume = Parameters<typeof importedBookWriters>[0] & Access<"authorizeDownload" | "retryJob" | "admit">;
+type SnatchStores = ReturningEditionReads & EditionResume & Parameters<typeof prepareBookDownload>[0] &
+  Parameters<typeof scheduleBookCopies>[0] & Parameters<typeof verifyReturningParts>[0] &
+  Access<"catalog" | "bookTorrents" | "releaseInbox" | "authorizeBookSource" | "trackerAnnounces" |
+    "discoveryDecision" | "saveDiscoveryDecision" | "selections">;
 
 type SearchRequest = {
   query: string;
@@ -105,7 +114,7 @@ const selectionIntentSchema = z.object({
 }).strict();
 
 /** Internal/manual callers can crash after resume but before release publication. */
-function retainBookSelectionIntent(repo: BooksRepo, request: SnatchGroupRequest, infoHash: string,
+function retainBookSelectionIntent(repo: Access<"transaction" | "getJsonState" | "setJsonState">, request: SnatchGroupRequest, infoHash: string,
   evidence: CopyEvidence) {
   const prefix = `book-selected-intent:${request.bookId}:${request.mediaType}:${infoHash}:`;
   const index = `book-selected-intents:${request.bookId}:${request.mediaType}:${infoHash}`;
@@ -132,7 +141,7 @@ function retainBookSelectionIntent(repo: BooksRepo, request: SnatchGroupRequest,
   });
 }
 
-function retainBookSelectedCopies(repo: BooksRepo, release: ReleaseRow, evidence: CopyEvidence) {
+function retainBookSelectedCopies(repo: Access<"bookReleases" | "selections">, release: ReleaseRow, evidence: CopyEvidence) {
   if (!evidence.alternatives.length) return;
   if (evidence.selected.mediaType !== release.media_type)
     throw new Error("Book copy evidence has another release media type");
@@ -153,7 +162,7 @@ function resolveInfoHash(explicitHash?: string | null): string | null {
 
 // A withdrawn request can leave a committed file with no active writer.
 // An explicit choice grants permission to review that file, not to search.
-function resumeSelectedEdition(repo: BooksRepo, release: ReleaseRow) {
+function resumeSelectedEdition(repo: EditionResume, release: ReleaseRow) {
   const bookId = release.book_id, media = release.media_type;
   const assets = repo.assets.listAssetsByBook(bookId).filter(asset => asset.source_release_id === release.id);
   const edition = assets.length === 1 && assets[0]!.manifestation_id;
@@ -174,7 +183,7 @@ function resumeSelectedEdition(repo: BooksRepo, release: ReleaseRow) {
   return repo.retryJob(job.acquisition.jobId).id;
 }
 
-function idempotentResult(repo: BooksRepo, existing: ReleaseRow, runtime: SnatchRuntimeOptions, single:boolean, assigned?:JobRow): SnatchResult {
+function idempotentResult(repo: EditionResume & Access<"listReleaseDownloadJobs">, existing: ReleaseRow, runtime: SnatchRuntimeOptions, single:boolean, assigned?:JobRow): SnatchResult {
   const candidates = assigned ? [assigned] : repo.listReleaseDownloadJobs(existing.id);
   const active = candidates.filter(job => job.type === bookJobs.acquire &&
     (job.status === "queued" || job.status === "running") &&
@@ -201,7 +210,7 @@ export async function runSearchBatch(settings: AppSettings, request: SearchReque
   return searchInventory(settings,request.media,request.query,options);
 }
 
-function retainManualChoice(repo:BooksRepo, bookId:number, media:MediaType, releaseId:number, releaseTitle:string,
+function retainManualChoice(repo:Access<"setJsonState">, bookId:number, media:MediaType, releaseId:number, releaseTitle:string,
   joined?:{writerJobId:number;releaseIds:number[]}) {
   repo.setJsonState(bookManualSelectionKey(bookId,media), {
     releaseId,releaseTitle,selectedAt:new Date().toISOString(),...joined,
@@ -212,7 +221,7 @@ function selectedOffers(runtime: SnatchRuntimeOptions) {
   return runtime.selectedCopiesByPart.map(({selected}) => releaseOfferFromResult(selected).key);
 }
 
-function bookGrant(repo:BooksRepo, runtime:SnatchRuntimeOptions, job:JobRow, release:ReleaseRow,
+function bookGrant(repo:Access<"acquisitionParts">, runtime:SnatchRuntimeOptions, job:JobRow, release:ReleaseRow,
   edition:number|null, position:number|null) {
   const source = repo.acquisitionParts.source(job,release.id);
   if (source && (source.infoHash !== release.info_hash || source.manifestationId !== edition ||
@@ -224,7 +233,7 @@ function bookGrant(repo:BooksRepo, runtime:SnatchRuntimeOptions, job:JobRow, rel
 
 // A join need not have an add checkpoint. Read the committed contribution
 // and independently resolve its transfer before skipping any client work.
-function bookRegistration(repo:BooksRepo, request:SnatchGroupRequest, runtime:SnatchRuntimeOptions,
+function bookRegistration(repo:RegistrationReads, request:SnatchGroupRequest, runtime:SnatchRuntimeOptions,
   choiceId:string, writer:number) {
   const choices = repo.acquisitionParts;
   const job = repo.getJob(writer);
@@ -256,7 +265,7 @@ function bookRegistration(repo:BooksRepo, request:SnatchGroupRequest, runtime:Sn
 }
 
 // Reuse only an exact inline selection, either live or withdrawn.
-function returningEdition(repo: BooksRepo, request: SnatchGroupRequest, runtime: SnatchRuntimeOptions) {
+function returningEdition(repo: ReturningEditionReads, request: SnatchGroupRequest, runtime: SnatchRuntimeOptions) {
   const { bookId, mediaType, parts } = request;
   const choices = repo.acquisitionParts;
   const offers = selectedOffers(runtime);
@@ -322,7 +331,7 @@ function returningEdition(repo: BooksRepo, request: SnatchGroupRequest, runtime:
 
 // Listings can change even when the advertised hashes don't. Verify the
 // complete selection before reactivating any withdrawn part.
-async function verifyReturningParts(repo: BooksRepo, request: SnatchGroupRequest, runtime: SnatchRuntimeOptions,
+async function verifyReturningParts(repo: Access<"releaseHealth"> & Parameters<typeof getOrFetchCachedTorrentBytes>[0], request: SnatchGroupRequest, runtime: SnatchRuntimeOptions,
   edition: NonNullable<ReturnType<typeof returningEdition>>) {
   const verified = [];
   let pending = false;
@@ -347,7 +356,7 @@ async function verifyReturningParts(repo: BooksRepo, request: SnatchGroupRequest
 type BookAttachment = z.infer<typeof attached>;
 
 export async function planSnatchGroup(
-  repo: BooksRepo,
+  repo: SnatchStores,
   settings: AppSettings,
   request: SnatchGroupRequest,
   runtime: SnatchRuntimeOptions & {
@@ -661,7 +670,7 @@ export async function planSnatchGroup(
   }
 }
 
-export function admitBookFormats(repo: BooksRepo, bookId:number, media:MediaType[] = [...bookFormats],
+export function admitBookFormats(repo: Access<"admit">, bookId:number, media:MediaType[] = [...bookFormats],
   options:AutoAcquireOptions = {}) {
   const {primary,all} = repo.admit({kind:"book",bookId,formats:media,options});
   return {jobId:primary!.acquisition.jobId,jobIds:all.map(row=>row.acquisition.jobId)};

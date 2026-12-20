@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { dbSql, typedGet, typedRun } from "@podible/database";
 
 export const publicationReviewSchema = `
   CREATE TABLE IF NOT EXISTS lifecycle_publication_reviews (
@@ -19,24 +20,25 @@ export class PublicationReviews {
   constructor(private readonly db: Database, private readonly beforeWrite: () => void) {}
 
   get(version: string, purpose: Purpose): unknown {
-    const row = this.db.query<{value_json:string},[string,string]>(
-      "SELECT value_json FROM lifecycle_publication_reviews WHERE version_id=? AND purpose=?").get(version,purpose);
+    const row = typedGet(this.db, dbSql.selectFrom("lifecycle_publication_reviews").select("value_json")
+      .where("version_id", "=", version).where("purpose", "=", purpose));
     return row ? JSON.parse(row.value_json) : null;
   }
 
   stage(version: string, item: string, purpose: Purpose, intent: Review) {
     this.beforeWrite();
     if (!this.db.inTransaction || intent.status !== "staged") throw Error("Invalid publication review staging");
-    this.db.run(`INSERT INTO lifecycle_publication_reviews(version_id,item_id,purpose,value_json,updated_at)
-      VALUES(?,?,?,?,?)`,[version,item,purpose,JSON.stringify(intent),new Date().toISOString()]);
+    typedRun(this.db, dbSql.insertInto("lifecycle_publication_reviews").values({
+      version_id: version, item_id: item, purpose, value_json: JSON.stringify(intent), updated_at: new Date().toISOString(),
+    }));
   }
 
   finish<T extends Review>(version: string, purpose: Purpose, result: T) {
     this.beforeWrite();
-    if (!this.db.inTransaction || result.status === "staged" || this.db.run(
-      `UPDATE lifecycle_publication_reviews SET value_json=?,updated_at=?
-       WHERE version_id=? AND purpose=? AND status='staged'`,
-      [JSON.stringify(result),new Date().toISOString(),version,purpose]).changes !== 1)
+    if (!this.db.inTransaction || result.status === "staged" || typedRun(this.db,
+      dbSql.updateTable("lifecycle_publication_reviews")
+        .set({ value_json: JSON.stringify(result), updated_at: new Date().toISOString() })
+        .where("version_id", "=", version).where("purpose", "=", purpose).where("status", "=", "staged")).changes !== 1)
       throw Error("Publication review changed");
   }
 }

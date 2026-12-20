@@ -1,3 +1,4 @@
+import { dbSql, sql, typedAll } from "@podible/database";
 import { sharedVideoTransfers } from "../db/lifecycle/transfer-links";
 import { publicationSql } from "../db/lifecycle/publication-reads";
 import type { Database } from "bun:sqlite";
@@ -18,33 +19,33 @@ export function readStewardshipTitles(db: Database, input: StewardshipTitleInput
       result.push({ source: "books", id, titles: [{ title, href: `/book/${id}` }], truncated: false });
   }
   if (books.length && !screen.length) {
-    const rows = db.query(`SELECT id,title FROM books WHERE id IN (${books.map(() => "?").join(",")}) LIMIT 50`).all(...books) as { id: number; title: string }[];
+    const rows = typedAll(db, dbSql.selectFrom("books").select(["id","title"]).where("id", "in", books).limit(50));
     for (const row of rows) addBook(row.id,row.title);
   }
   if (screen.length) {
     const { moviePolicies, tvPolicies, episodes } = publicationSql();
     const transfers = sharedVideoTransfers;
-    const slots = screen.map(() => "?").join(",");
-    const rows = db.query(`WITH candidates AS (
+    const slots = sql.join(screen);
+    const rows = typedAll(db, sql<{
+      id: number; media: string; tmdb_id: number | null; entry_id: number | null; title: unknown; published: number; n: number;
+    }>`WITH candidates AS (
       SELECT DISTINCT d.torrent_id AS id,'movies' AS media,t.id AS target_id,m.tmdb_id AS tmdb_id,NULL AS entry_id,
         CASE WHEN json_valid(m.metadata_json) THEN json_extract(m.metadata_json,'$.title') END AS title,1 AS published
-      FROM ${transfers("movie")} d
-      JOIN ${moviePolicies} t ON t.id=d.target_id JOIN movies m ON m.id=t.movie_id JOIN lifecycle_transfers mt ON mt.registration_id=d.torrent_id
+      FROM ${sql.raw(transfers("movie"))} d
+      JOIN ${sql.raw(moviePolicies)} t ON t.id=d.target_id JOIN movies m ON m.id=t.movie_id JOIN lifecycle_transfers mt ON mt.registration_id=d.torrent_id
       WHERE d.torrent_id IN (${slots}) AND CASE WHEN json_valid(mt.location_json) THEN json_extract(mt.location_json,'$.rootId') END='movies'
       UNION
       SELECT DISTINCT d.torrent_id AS id,'tv' AS media,t.id AS target_id,
         CASE WHEN json_valid(e.metadata_json) THEN json_extract(e.metadata_json,'$.tmdbId') END AS tmdb_id,e.id AS entry_id,
         CASE WHEN json_valid(e.metadata_json) THEN json_extract(e.metadata_json,'$.title') END AS title,
-        EXISTS(SELECT 1 FROM ${episodes} active WHERE active.target_id=t.id) AS published
-      FROM ${transfers("tv")} d
-      JOIN ${tvPolicies} t ON t.id=d.target_id JOIN tv_entries e ON e.id=t.entry_id JOIN lifecycle_transfers mt ON mt.registration_id=d.torrent_id
+        EXISTS(SELECT 1 FROM ${sql.raw(episodes)} active WHERE active.target_id=t.id) AS published
+      FROM ${sql.raw(transfers("tv"))} d
+      JOIN ${sql.raw(tvPolicies)} t ON t.id=d.target_id JOIN tv_entries e ON e.id=t.entry_id JOIN lifecycle_transfers mt ON mt.registration_id=d.torrent_id
       WHERE d.torrent_id IN (${slots}) AND CASE WHEN json_valid(mt.location_json) THEN json_extract(mt.location_json,'$.rootId') END='tv'
     ), bounded AS (SELECT *,row_number() OVER(PARTITION BY id ORDER BY media,target_id) AS n FROM candidates)
     SELECT id,'book' AS media,NULL AS target_id,NULL AS tmdb_id,NULL AS entry_id,title,1 AS published,0 AS n
-      FROM books WHERE id IN (SELECT value FROM json_each(?))
-    UNION ALL SELECT * FROM bounded WHERE n<=4 ORDER BY id,n LIMIT 200`).all(...screen, ...screen, JSON.stringify(books)) as {
-      id: number; media: string; tmdb_id: number | null; entry_id: number | null; title: unknown; published: number; n: number;
-    }[];
+      FROM books WHERE id IN (SELECT value FROM json_each(${JSON.stringify(books)}))
+    UNION ALL SELECT * FROM bounded WHERE n<=4 ORDER BY id,n LIMIT 200`);
     const grouped = new Map<number, StewardshipTitleRow>();
     for (const row of rows) {
       if (row.media === "book") {

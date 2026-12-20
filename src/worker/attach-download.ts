@@ -1,4 +1,5 @@
-import type { BooksRepo } from "../repo";
+import type { Stores } from "../runtime/capabilities";
+import type { Access } from "../runtime/store-ports";
 import { realpath } from "node:fs/promises";
 import type { TorrentRecord } from "@podible/lifecycle/registration";
 import { ReconciledRejection, RejectedRelease } from "@podible/engine/acquisition";
@@ -7,7 +8,7 @@ import { assignedGroup } from "./download-plan";
 import type { DownloadLocation } from "../media/torrent-client";
 
 type Saved = Pick<Download,"client"|"layout"|"acquisitionId"|"assertActive"> & {
-  records: Pick<BooksRepo["movies"],"torrent"|"canInterruptDownload"|"observeDownload">;
+  records: Pick<Access<"movies">["movies"],"torrent"|"canInterruptDownload"|"observeDownload">;
   linked(): TorrentRecord[];
   downloadId:number; location:DownloadLocation; infoHash:string; shared:boolean;
 };
@@ -17,7 +18,7 @@ type Attachment = (Omit<Download, "intent" | "blocked" | "recordPick"> |
   attempt: number;
 };
 
-export function attachDownload<D extends Binding>(ctx: {repo:Pick<BooksRepo,"releaseHealth">}, input: Attachment,
+export function attachDownload<D extends Binding>(ctx: Stores<"releaseHealth">, input: Attachment,
   bound:(binding:Binding, restored:boolean)=>D, refused?:(failure:RejectedRelease)=>void):Registration<Attachment,D|RejectedRelease,D> {
   const { attempt, records, client, metadata, layout, acquisitionId, assertActive } = input;
   assertActive();

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 import { packRetirementLocatorSchema } from "../media/torrent-retirement-types";
 import { tvPackRetirementNominationKey, tvPackRetirementNominationPrefix } from "./pack-retirement-nominations";
 
@@ -7,7 +7,7 @@ const cursorKey = "tv-pack-retirement:maintenance-cursor:v1";
 const cursorSchema = z.strictObject({ key: z.string().max(128), index: z.number().int().min(0).max(63) });
 
 /** One pair per slot, including ineligible pairs. Rotate independently of the observation page. */
-export function nextPackRetirementCandidate(repo: BooksRepo, clientId: string) {
+export function nextPackRetirementCandidate(repo: Access<"transaction" | "getJsonState" | "readStewardshipInventory" | "setJsonState" | "tv">, clientId: string) {
   return repo.transaction(() => {
     const stored = cursorSchema.safeParse(repo.getJsonState(cursorKey));
     const cursor = stored.success ? stored.data : { key: "", index: 0 };

@@ -1,9 +1,9 @@
+import type { Access } from "../runtime/store-ports";
 import type { z } from "zod";
 import { createHash, randomUUID } from "node:crypto";
 import { underPressure, rankForRemoval, pastRequestGrace } from "@podible/engine/retention";
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import type { BooksRepo } from "../repo";
 import { createPlexWatchHistoryReader, readPlexWatchHistory } from "./plex-watch-history";
 import { RetentionService, type RetentionServiceAdapters, type RetentionResourceDetail } from "./retention-service";
 import { ext4ReclaimableAllocation, freezeRemoval, observeRetentionDisk } from "./retention-filesystem";
@@ -18,7 +18,9 @@ export type RetentionPreview = z.infer<typeof retentionPreviewSchema>;
 export type RetentionCandidate = RetentionPreview["candidates"][number];
 export const freshWatch = createPlexWatchHistoryReader({ cacheTtlMs: 0 });
 
-export function retentionConfiguration(repo: BooksRepo) {
+type MovieInspection = ConstructorParameters<typeof RetentionService>[0];
+
+export function retentionConfiguration(repo: Access<"readSettings">) {
   const settings = repo.readSettings();
   if (!settings) throw new Error("Retention requires existing server configuration");
   const movies = settings.movies;
@@ -31,7 +33,7 @@ export function retentionAdapters(adapters: RetentionAdapters): RetentionService
   return { watchHistory: readPlexWatchHistory, reclaimableAllocation: ext4ReclaimableAllocation, ...adapters };
 }
 
-export async function inspectRetentionCandidate(repo: BooksRepo, targetId: number, adapters: RetentionAdapters = {}) {
+export async function inspectRetentionCandidate(repo: MovieInspection, targetId: number, adapters: RetentionAdapters = {}) {
   const target = repo.movies.target(targetId);
   if (!target) throw new Error("Unknown movie target");
   const key = { namespace: "movie-target", id: String(targetId) }, intent = repo.retention.get(key);
@@ -50,13 +52,13 @@ export async function inspectRetentionCandidate(repo: BooksRepo, targetId: numbe
     reclaimableBytes: detail.verifiedReclaimableBytes, playCount: detail.watch.playCount, lastViewedAt: detail.watch.lastViewedAt }, detail };
 }
 
-export function movieRemoval(repo: Pick<BooksRepo, "movies">, device: string, row: RetentionCandidate) {
+export function movieRemoval(repo: Access<"movies">, device: string, row: RetentionCandidate) {
   return { media: "movie" as const, key: "movie:" + row.targetId, device, targetId: row.targetId,
     eligible: row.eligible, requests: repo.movies.activeRequestCount(row.targetId),
     reclaimableBytes: row.reclaimableBytes, history: [row] as const };
 }
 
-export async function previewRetention(repo: BooksRepo, adapters: RetentionAdapters = {},
+export async function previewRetention(repo: MovieInspection, adapters: RetentionAdapters = {},
   input: { targetId?: number; afterTargetId?: number; limit?: number } = {}): Promise<RetentionPreview> {
   const configuration = retentionConfiguration(repo);
   const disk = await (adapters.observeDisk ?? observeRetentionDisk)(path.join(configuration.movies.managedRoot,"objects"));
@@ -65,7 +67,7 @@ export async function previewRetention(repo: BooksRepo, adapters: RetentionAdapt
   return { mode: "pressure-preview", disk, pressure, ...await movieRetentionPage(repo, adapters, disk.device ?? "", input) };
 }
 
-export async function movieRetentionPage(repo: BooksRepo, adapters: RetentionAdapters, device: string,
+export async function movieRetentionPage(repo: MovieInspection, adapters: RetentionAdapters, device: string,
   input: { targetId?: number; afterTargetId?: number; limit?: number }) {
   const targets = movieRetentionTargets(repo,input);
   const candidates: RetentionCandidate[] = [];
@@ -75,7 +77,7 @@ export async function movieRetentionPage(repo: BooksRepo, adapters: RetentionAda
     nextAfterTargetId: targets.at(-1)?.id ?? null };
 }
 
-export async function prepareMovieEviction(repo: BooksRepo, input: { targetId: number; expectedRevision: number; reason: string; mode: "operator" | "pressure" },
+export async function prepareMovieEviction(repo: MovieInspection, input: { targetId: number; expectedRevision: number; reason: string; mode: "operator" | "pressure" },
   adapters: RetentionAdapters = {}): Promise<RetentionEvictionPlan> {
   const configuration = retentionConfiguration(repo);
   const { candidate, detail } = await inspectRetentionCandidate(repo, input.targetId,
@@ -96,7 +98,7 @@ export async function prepareMovieEviction(repo: BooksRepo, input: { targetId: n
     contentId: marker.id, device: disk.device, files, createdAt: new Date(adapters.now?.() ?? Date.now()).toISOString() });
 }
 
-export async function queueMovieEviction(repo: BooksRepo, input: { targetId: number; expectedRevision: number; reason: string },
+export async function queueMovieEviction(repo: MovieInspection & Access<"createJob">, input: { targetId: number; expectedRevision: number; reason: string },
   adapters: RetentionAdapters = {}) {
   const plan = await prepareMovieEviction(repo, { ...input, mode: "operator" }, adapters);
   const eviction = repo.retention.queueEviction(plan, (evictionId) => repo.createJob({
@@ -105,7 +107,7 @@ export async function queueMovieEviction(repo: BooksRepo, input: { targetId: num
   return { evictionId: eviction.id, jobId: eviction.jobId };
 }
 
-export function movieRetentionTargets(repo: BooksRepo, input: { targetId?: number; afterTargetId?: number; limit?: number }) {
+export function movieRetentionTargets(repo: Access<"movies">, input: { targetId?: number; afterTargetId?: number; limit?: number }) {
   const limit = Math.max(1, Math.min(100, input.limit ?? 20));
   const all = repo.movies.targets().filter((target) => target.active_version_id !== null).sort((a, b) => a.id - b.id);
   const after = all.filter((target) => target.id > (input.afterTargetId ?? 0));

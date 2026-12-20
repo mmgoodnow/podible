@@ -1,37 +1,37 @@
+import { dbSql, typedGet, typedAll, sql, type RawBuilder } from "@podible/database";
 import { AttemptStore, attemptDemand } from "@podible/lifecycle/store";
 import { planAdmission } from "@podible/engine/demand";
 import { recordDecisionReleases } from "./releases";
 import { reservedJobs } from "./job-links";
 import { formatJobs } from "@podible/application/formats";
 import type { Database } from "bun:sqlite";
-import { dbSql, typedGet } from "../typed";
 import type { VideoAttempt } from "@podible/application/video-attempt";
 
 type Video = "movie" | "tv";
 
 // A shared TV job must resolve every reserved item and live claimant back
 // to the same series. Use the same projection for admission and execution.
-function tvCoverage(target: string) {
-  return `FROM (${attemptDemand}) m
+function tvCoverage(target: RawBuilder<number>) {
+  return sql`FROM (${sql.raw(attemptDemand)}) m
     LEFT JOIN lifecycle_tv_items i ON i.item_id=m.item_id AND i.target_id=${target}
     LEFT JOIN tv_request_keys viewer ON 'tv:' || viewer.id=m.request_id AND viewer.target_id=${target}`;
 }
 
 export function videoScope(db:Database,kind:Video, targetId:number, requestId?:number|null, unscoped=false, exclude?:number) {
-  const validMembership = kind === "movie" ? `EXISTS(
+  const validMembership = kind === "movie" ? sql`EXISTS(
       SELECT 1 FROM lifecycle_acquisition_items m
       WHERE m.acquisition_id=a.id AND m.item_id='movie:' || k.target_id AND m.reserved=1
-    )` : `(k.request_id IS NULL OR a.required_request_id='tv:' || k.request_id OR
+    )` : sql`(k.request_id IS NULL OR a.required_request_id='tv:' || k.request_id OR
       (a.required_request_id IS NULL AND (
         SELECT min(i.episode_id IS NOT NULL AND (m.request_id IS NULL OR viewer.id IS NOT NULL))
-        ${tvCoverage("k.target_id")} WHERE m.acquisition_id=a.id
+        ${tvCoverage(sql.ref<number>("k.target_id"))} WHERE m.acquisition_id=a.id
       )))`;
   // Include empty searches and damaged bindings even when membership alone
   // cannot find them. Keys are evidence, never permission to reserve an item.
-  const projections = db.query<{attempt:string;valid:number} & VideoAttempt<Video>,[number]>(`
-    SELECT a.id AS attempt,a.reason,${validMembership} AS valid${videoFields(kind)}
-    FROM ${kind}_attempt_keys k JOIN lifecycle_acquisitions a ON a.id='${kind}:'||k.id
-    WHERE k.target_id=? AND a.status='open' ORDER BY k.id DESC`).all(targetId);
+  const projections = typedAll(db, sql<{attempt:string;valid:number} & VideoAttempt<Video>>`
+    SELECT a.id AS attempt,a.reason,${validMembership} AS valid${sql.raw(videoFields(kind))}
+    FROM ${sql.table(kind + "_attempt_keys")} k JOIN lifecycle_acquisitions a ON a.id=${kind + ":"}||k.id
+    WHERE k.target_id=${targetId} AND a.status='open' ORDER BY k.id DESC`);
   const aliases = new Map<string,number>();
   for (const row of projections) {
     if (!row.valid) throw Error("Missing acquisition reservation or authorization");
@@ -59,8 +59,9 @@ export function videoHistory(db: Database, kind: Video) {
 
 export function videoAttempts<K extends Video>(db: Database, kind: K, filter:
   { id: number } | { targetId: number; latest?: boolean }) {
-  const where = "id" in filter ? "id=?" : "target_id=? ORDER BY id DESC" + (filter.latest ? " LIMIT 1" : "");
-  return db.query<VideoAttempt<K>,[number]>(`SELECT * FROM ${sharedVideoHistory(kind)} WHERE ${where}`).all("id" in filter ? filter.id : filter.targetId);
+  const where = "id" in filter ? sql`id=${filter.id}`
+    : sql`target_id=${filter.targetId} ORDER BY id DESC ${filter.latest ? sql`LIMIT 1` : sql``}`;
+  return typedAll(db, sql<VideoAttempt<K>>`SELECT * FROM ${sql.raw(sharedVideoHistory(kind))} WHERE ${where}`);
 }
 
 export function openVideoJobs<K extends Video>(db: Database, kind: K, targetId: number) {
@@ -92,10 +93,10 @@ export function latestTvJob(db: Database) {
 // Translate catalog keys at the boundary. The person who first requested
 // the work is attribution, not permission to stop another person's job.
 export function tvAttemptDemand(db: Database, id: number, target: number) {
-  const rows = db.query<{ episode: number | null; request: number | null; claim: string | null },[string,number]>(`
+  const rows = typedAll(db, sql<{ episode: number | null; request: number | null; claim: string | null }>`
     SELECT i.episode_id AS episode,viewer.id AS request,m.request_id AS claim
-    ${tvCoverage("?2")}
-    WHERE m.acquisition_id=?1 AND m.required_request_id IS NULL ORDER BY i.episode_id,viewer.id`).all("tv:" + id,target);
+    ${tvCoverage(sql.val(target))}
+    WHERE m.acquisition_id=${"tv:" + id} AND m.required_request_id IS NULL ORDER BY i.episode_id,viewer.id`);
   if (!rows.length) return null;
   const members = new Map<number,number[]>();
   for (const { episode, request, claim } of rows) {

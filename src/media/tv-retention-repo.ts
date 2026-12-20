@@ -1,3 +1,4 @@
+import { dbSql, sql, typedAll, typedGet, typedRun } from "@podible/database";
 import { videoMembership } from "../db/lifecycle/video-members";
 import { assertPublicationLinks, publicationSql } from "../db/lifecycle/publication-reads";
 import { assertRetentionMembership } from "../db/retention-relations";
@@ -20,17 +21,16 @@ export class TvRetentionRepo {
 
   inventory(scope: TvRetentionPlan["scope"]) { return readTvRetentionInventory(this.db, scope); }
   pressureCandidates(afterTargetId: number, afterSeason: number) {
-    const rows = this.db.query(`SELECT DISTINCT a.target_id AS targetId,n.season AS seasonNumber
-      FROM ${publicationSql().episodes} a JOIN tv_episode_numbering n
+    const rows = typedAll(this.db, sql<{ targetId: number; seasonNumber: number }>`SELECT DISTINCT a.target_id AS targetId,n.season AS seasonNumber
+      FROM ${sql.raw(publicationSql().episodes)} a JOIN tv_episode_numbering n
         ON n.entry_id=a.entry_id AND n.episode_id=a.episode_id AND n.scheme='tvdb:aired'
-      WHERE (a.target_id,n.season)>(?,?) AND n.season IS NOT NULL
-      ORDER BY a.target_id,n.season LIMIT 4`).all(afterTargetId, afterSeason) as { targetId: number; seasonNumber: number }[];
+      WHERE (a.target_id,n.season)>(${afterTargetId},${afterSeason}) AND n.season IS NOT NULL
+      ORDER BY a.target_id,n.season LIMIT 4`);
     return { scopes: rows.slice(0, 3).map(row => ({ ...row, scheme: "tvdb:aired" })), hasMore: rows.length > 3 };
   }
   selected(targetId: number, episodes: TvRetentionPlan["episodes"]) {
-    return this.db.query(`SELECT episode_id AS episodeId,version_id AS versionId FROM ${publicationSql().episodes} WHERE target_id=?
-      AND episode_id IN (SELECT value FROM json_each(?)) ORDER BY episode_id LIMIT 51`)
-      .all(targetId, JSON.stringify(episodes.map(e => e.id))) as TvRetentionPlan["selected"];
+    return typedAll(this.db, sql<TvRetentionPlan["selected"][number]>`SELECT episode_id AS episodeId,version_id AS versionId FROM ${sql.raw(publicationSql().episodes)} WHERE target_id=${targetId}
+      AND episode_id IN (SELECT value FROM json_each(${JSON.stringify(episodes.map(e => e.id))})) ORDER BY episode_id LIMIT 51`);
   }
 
   // Only explicit requests may resume a retired season. Catalog refresh and
@@ -38,8 +38,8 @@ export class TvRetentionRepo {
   restoreDemand(targetId: number, episodeIds: readonly number[]) {
     return this.db.transaction(() => {
       this.beforeWrite();
-      const rows = this.db.query<{ id: string }, [number, string]>(`SELECT DISTINCT eviction_id AS id FROM tv_episode_absences
-        WHERE target_id=? AND episode_id IN (SELECT value FROM json_each(?))`).all(targetId, JSON.stringify(episodeIds));
+      const rows = typedAll(this.db, dbSql.selectFrom("tv_episode_absences").select("eviction_id as id").distinct()
+        .where("target_id", "=", targetId).where("episode_id", "in", sql<number>`(SELECT value FROM json_each(${JSON.stringify(episodeIds)}))`));
       const retention = new RetentionRepo(this.db, this.beforeWrite);
       for (const { id } of rows) {
         const plan = this.eviction(id)?.plan;
@@ -47,7 +47,7 @@ export class TvRetentionRepo {
         const key = tvSeasonKey(plan.scope), intent = retention.get(key);
         if (intent?.desiredPresence !== "evicted") throw new Error("Inconsistent TV season intent");
         retention.request(key, { expectedRevision: intent.revision, reason: "Explicitly requested this season again" });
-        this.db.query("DELETE FROM tv_episode_absences WHERE eviction_id=?").run(id);
+        typedRun(this.db, dbSql.deleteFrom("tv_episode_absences").where("eviction_id", "=", id));
       }
     }).immediate();
   }
@@ -56,8 +56,7 @@ export class TvRetentionRepo {
   }
 
   private ownsAbsences(plan: TvRetentionPlan) {
-    const absent = this.db.query<{ episode_id: number }, [string, number]>(
-      "SELECT episode_id FROM tv_episode_absences WHERE eviction_id=? AND target_id=?").all(plan.id, plan.scope.targetId);
+    const absent = typedAll(this.db, dbSql.selectFrom("tv_episode_absences").select("episode_id").where("eviction_id", "=", plan.id).where("target_id", "=", plan.scope.targetId));
     return absent.length === plan.episodes.length && absent.every(row => plan.episodes.some(ep => ep.id === row.episode_id));
   }
 
@@ -90,8 +89,8 @@ export class TvRetentionRepo {
     // assertRemovalSet rules out every foreign target, domain and episode.
     // Also require positive membership: a file with no references isn't ours.
     for (const file of plan.files) {
-      if (this.db.query("SELECT 1 FROM media_content_losses WHERE file_id=?").get(file.id)) throw new Error("TV retained canonical identity changed or was lost");
-      if (!this.db.query(`SELECT 1 FROM ${members.tv} WHERE file_id=? LIMIT 1`).get(file.id))
+      if (typedGet(this.db, dbSql.selectFrom("media_content_losses").select("file_id").where("file_id", "=", file.id))) throw new Error("TV retained canonical identity changed or was lost");
+      if (!typedGet(this.db, sql`SELECT 1 FROM ${sql.raw(members.tv)} WHERE file_id=${file.id} LIMIT 1`))
         throw new Error("TV file has no whole-season membership");
     }
   }
@@ -106,8 +105,8 @@ export class TvRetentionRepo {
       absences:plan.seasonOnly ? {target,episodes:plan.episodes} : undefined,
       verify:() => {
         this.check(plan,false);
-        if (this.db.query(`SELECT 1 FROM lifecycle_evictions WHERE namespace IN ('tv-season','tv-target')
-            AND plan_json ->> '$.scope.targetId'=? AND finished_at IS NULL`).get(target))
+        if (typedGet(this.db, dbSql.selectFrom("lifecycle_evictions").select("namespace").where("namespace", "in", ["tv-season", "tv-target"])
+            .where(sql<number>`plan_json ->> '$.scope.targetId'`, "=", target).where("finished_at", "is", null)))
           throw new Error("TV cleanup already pending for this show");
       },
     });
@@ -145,8 +144,7 @@ export class TvRetentionRepo {
       if (!this.demandChanged(plan)) throw new Error("No superseding TV demand");
       retention.abortPendingEviction(key, { expectedRevision: plan.intentRevision,
         reason: "Original demand changed before season removal completed; reverting pending eviction" });
-      if (plan.seasonOnly) this.db.query("DELETE FROM tv_episode_absences WHERE eviction_id=? AND target_id=?")
-        .run(plan.id, plan.scope.targetId);
+      if (plan.seasonOnly) typedRun(this.db, dbSql.deleteFrom("tv_episode_absences").where("eviction_id", "=", plan.id).where("target_id", "=", plan.scope.targetId));
     }
     const target = plan.scope.targetId;
     assertPublicationLinks(this.db,"tv",target);

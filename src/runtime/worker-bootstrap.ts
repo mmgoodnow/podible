@@ -16,7 +16,10 @@ import { transmissionCompletionDirectory } from "../media/managed-transmission";
 import { linkedFamilies } from "../media/formats";
 import { bindItemServices } from "./family-host";
 
-async function startupMaintenance(repo: BooksRepo, stopping: () => boolean) {
+type StartupStores = Parameters<typeof watermarkLegacyGeneratedCovers>[0]
+  & Parameters<typeof queueStaleMetadataHydration>[0] & Parameters<typeof queuePendingCurationJobs>[0];
+
+async function startupMaintenance(repo: StartupStores, stopping: () => boolean) {
   const watermarks = await watermarkLegacyGeneratedCovers(repo);
   if (watermarks.updated || watermarks.failed)
     console.log(`[cover-generation] legacy watermarks updated=${watermarks.updated} failed=${watermarks.failed}`);

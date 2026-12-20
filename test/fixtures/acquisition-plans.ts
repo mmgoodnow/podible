@@ -21,7 +21,7 @@ async function runScreen(ctx: WorkerContext, job: JobRow, kind: "movie_acquire" 
     const row = ops.get(id)!;
     if (row.status === "waiting") ops.wake(id);
     if (row.status === "ready" && row.due_ms > Date.now())
-      ctx.repo["db"].run("UPDATE operations SET due_ms=0 WHERE id=? AND status='ready'", [id]);
+      ops["db"].run("UPDATE operations SET due_ms=0 WHERE id=? AND status='ready'", [id]);
     const claim = ops.claim(kind,{id,concurrency:4,leaseMs:90_000});
     if (!claim) throw Error("Cannot claim " + kind + ": " + row.status + " at " + row.stage);
     await run(claim);

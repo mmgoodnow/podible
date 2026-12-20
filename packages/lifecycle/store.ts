@@ -1,3 +1,4 @@
+import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { reservationAction } from "@podible/engine/demand";
@@ -29,8 +30,8 @@ export function admitOnce(db:Database, commandId:string|undefined, digest:string
   const event = "admission:"+id;
   if (commandId !== undefined) {
     if (!id.length) throw Error("Missing admission identity");
-    const rows = db.query<{reference:string},[string]>(
-      "SELECT reference FROM lifecycle_events WHERE event=? LIMIT 2").all(event);
+    const rows = typedAll(db, dbSql.selectFrom("lifecycle_events").select("reference")
+      .where("event", "=", event).limit(2));
     if (rows.length) {
       const saved = JSON.parse(rows[0]!.reference);
       if (rows.length !== 1 || saved.digest !== digest || saved.receipt.commandId !== id)
@@ -39,8 +40,10 @@ export function admitOnce(db:Database, commandId:string|undefined, digest:string
     }
   }
   const receipt = commit(id);
-  db.run("INSERT INTO lifecycle_events(item_id,event,reference,occurred_at) VALUES(?,?,?,?)",
-    [anchor,event,JSON.stringify({digest,receipt}),new Date().toISOString()]);
+  typedRun(db, dbSql.insertInto("lifecycle_events").values({
+      item_id: anchor, event, reference: JSON.stringify({digest,receipt}),
+      occurred_at: new Date().toISOString(),
+    }));
   return receipt;
 }
 export { recordImports, confirmImport, importEvidence, type Incoming } from "./imports";
@@ -71,15 +74,11 @@ const sourceFiles = z.array(z.string()).min(1);
  * what must be verified. Only activation can replace a current publication. */
 export class LifecycleStore {
   constructor(private db: Database, private now = () => new Date().toISOString()) {
-    if (!this.row("PRAGMA foreign_keys")?.foreign_keys) throw new Error("Foreign keys are required");
+    if (!db.query<{foreign_keys:number}, []>("PRAGMA foreign_keys").get()?.foreign_keys) throw new Error("Foreign keys are required");
   }
 
-  private row(sql: string, ...args: (string | number)[]) {
-    return this.db.query<Record<string, unknown>, (string | number)[]>(sql).get(...args);
-  }
   private record(items: readonly string[], event: string, reference: string, at: string) {
-    for (const id of items) this.db.run(
-      "INSERT INTO lifecycle_events(item_id,event,reference,occurred_at) VALUES(?,?,?,?)", [id,event,reference,at]);
+    for (const id of items) typedRun(this.db, dbSql.insertInto("lifecycle_events").values({ item_id: id, event, reference, occurred_at: at }));
   }
   private transaction<T>(fn: (at: string) => T) {
     return this.db.transaction(() => fn(this.now())).immediate();
@@ -99,39 +98,39 @@ export class LifecycleStore {
   }
 
   item(id: string) {
-    const state = this.db.query<{ claims: number; evicted: number; active: string | null; staged: string | null }, [string]>(`
+    const state = typedGet(this.db, sql<{ claims: number; evicted: number; active: string | null; staged: string | null }>`
       SELECT EXISTS(SELECT 1 FROM lifecycle_suspensions WHERE item_id=i.id) AS evicted,
         (SELECT count(*) FROM lifecycle_demands WHERE item_id=i.id AND withdrawn_at IS NULL) claims,
         (SELECT version_id FROM lifecycle_publications WHERE item_id=i.id AND status='active') active,
         (SELECT version_id FROM lifecycle_publications WHERE item_id=i.id AND status='staged') staged
-      FROM lifecycle_items i WHERE i.id=?`).get(id);
+      FROM lifecycle_items i WHERE i.id=${id}`);
     if (!state) throw new Error("Unknown item");
     return { ...state, evicted: Boolean(state.evicted) };
   }
   history(id: string) {
-    return this.db.query<{ event: string; reference: string; occurred_at: string }, [string]>(
-      "SELECT event,reference,occurred_at FROM lifecycle_events WHERE item_id=? ORDER BY sequence").all(id);
+    return typedAll(this.db, dbSql.selectFrom("lifecycle_events").select(["event", "reference", "occurred_at"])
+      .where("item_id", "=", id).orderBy("sequence"));
   }
 
   // Range requests are not plays. Sample at most once per ten minutes per
   // version, counting distinct UTC days without retaining reader identities.
   accessed(item: string, version: string) {
     const at = this.now();
-    this.db.run(`INSERT INTO lifecycle_events(item_id,event,reference,occurred_at)
-      SELECT item_id,'accessed',version_id,?3 FROM lifecycle_version_items
-      WHERE item_id=?1 AND version_id=?2 AND NOT EXISTS (
-        SELECT 1 FROM lifecycle_events WHERE item_id=?1 AND event='accessed'
-          AND reference=?2 AND occurred_at>?4 AND occurred_at>=substr(?3,1,10)
-      )`,[item,version,at,new Date(Date.parse(at)-600_000).toISOString()]);
+    typedRun(this.db, sql`INSERT INTO lifecycle_events(item_id,event,reference,occurred_at)
+      SELECT item_id,'accessed',version_id,${at} FROM lifecycle_version_items
+      WHERE item_id=${item} AND version_id=${version} AND NOT EXISTS (
+        SELECT 1 FROM lifecycle_events WHERE item_id=${item} AND event='accessed'
+          AND reference=${version} AND occurred_at>${new Date(Date.parse(at)-600_000).toISOString()} AND occurred_at>=substr(${at},1,10)
+      )`);
   }
 
   usage(item: string, version: string) {
-    return this.db.query<{days:number;latest:string|null},[string,string]>(`
+    return typedGet(this.db, sql<{days:number;latest:string|null}>`
       SELECT COUNT(DISTINCT substr(occurred_at,1,10)) days,MAX(occurred_at) latest
-      FROM lifecycle_events WHERE item_id=? AND event='accessed' AND reference=?`).get(item,version)!;
+      FROM lifecycle_events WHERE item_id=${item} AND event='accessed' AND reference=${version}`)!;
   }
   status(id: string) {
-    const status = this.row("SELECT status FROM lifecycle_acquisitions WHERE id=?", id)?.status;
+    const status = typedGet(this.db, dbSql.selectFrom("lifecycle_acquisitions").select("status").where("id", "=", id))?.status;
     if (typeof status !== "string") throw new Error("Unknown acquisition");
     return status;
   }
@@ -153,8 +152,8 @@ export class LifecycleStore {
   publication(owner:string,scope:string) {
     const batch = VersionStore.batch(this.db,scope);
     if (batch?.publisher===owner) return batch.version;
-    const rows = this.db.query<{id:string},[string]>(
-      "SELECT id FROM lifecycle_versions WHERE acquisition_id=? LIMIT 2").all(owner);
+    const rows = typedAll(this.db, dbSql.selectFrom("lifecycle_versions").select("id")
+      .where("acquisition_id", "=", owner).limit(2));
     if (rows.length>1 || (batch && rows[0]?.id===batch.version)) throw Error("Ambiguous publication owner");
     return rows[0]?.id;
   }
@@ -164,10 +163,13 @@ export class LifecycleStore {
     if (!batch || batch.publisher !== id || batch.revision !== 0) throw new Error("Publication no longer staged");
     const versionId = batch.version;
     if (this.status(id) !== "open" ||
-        !this.row("SELECT 1 FROM lifecycle_versions WHERE id=? AND acquisition_id=?",versionId,id) ||
-        this.row("SELECT 1 FROM lifecycle_publications WHERE version_id=? AND status='active'",versionId))
+        !typedGet(this.db, dbSql.selectFrom("lifecycle_versions").select("id").where("id", "=", versionId)
+          .where("acquisition_id", "=", id)) ||
+        typedGet(this.db, dbSql.selectFrom("lifecycle_publications").select("version_id")
+          .where("version_id", "=", versionId).where("status", "=", "active")))
       throw new Error("Publication no longer staged");
-    if (!this.row("SELECT 1 FROM lifecycle_publication_scopes WHERE id=? AND revision=?",attemptScope(id),batch.revision))
+    if (!typedGet(this.db, dbSql.selectFrom("lifecycle_publication_scopes").select("id")
+      .where("id", "=", attemptScope(id)).where("revision", "=", batch.revision)))
       throw new Error("Scope changed during publication");
     const scope = new AttemptStore(this.db).scope(id);
     equalCoverage(scope.map(item => item.id),batch.items);
@@ -187,8 +189,8 @@ export class LifecycleStore {
     const members = new AttemptStore(this.db).scope(id);
     if (!members.some(item => item.wanted))
       throw new Error("Acquisition is no longer active");
-    if (transferId !== undefined && !this.row(`SELECT 1 FROM lifecycle_acquisition_transfers
-      WHERE acquisition_id=? AND transfer_id=?`,id,transferId)) throw new Error("Unrelated transfer");
+    if (transferId !== undefined && !typedGet(this.db, dbSql.selectFrom("lifecycle_acquisition_transfers").select("acquisition_id")
+      .where("acquisition_id", "=", id).where("transfer_id", "=", transferId))) throw new Error("Unrelated transfer");
     return members.map(item => item.id);
   }
 
@@ -201,9 +203,9 @@ export class LifecycleStore {
       if ((!facts?.independent && (!item.claims || item.evicted)) ||
           (availability==="missing" && item.active) || (availability==="present" && !item.active))
         throw new Error("Acquisition conflicts with current demand or availability");
-      if (facts?.exclusive !== false && this.row(`SELECT 1 FROM lifecycle_acquisition_items ai
-        JOIN lifecycle_acquisitions a ON ai.acquisition_id=a.id
-        WHERE ai.reserved=1 AND ai.item_id=? AND a.status='open'`,id))
+      if (facts?.exclusive !== false && typedGet(this.db, dbSql.selectFrom("lifecycle_acquisition_items as ai")
+        .innerJoin("lifecycle_acquisitions as a", "ai.acquisition_id", "a.id")
+        .select("a.id").where("ai.reserved", "=", 1).where("ai.item_id", "=", id).where("a.status", "=", "open")))
         throw new Error("An acquisition already owns this item");
     }
   }
@@ -228,9 +230,9 @@ export class LifecycleStore {
     const { acquisitionId, release, transfer } = input;
     this.transaction(at => {
       if (phase === "active") this.reserveSource(input);
-      else if (!this.row(`SELECT 1 FROM lifecycle_acquisitions a, lifecycle_releases r
-        WHERE a.id=? AND a.status='cancelled' AND r.id=? AND r.provider=? AND r.external_id IS ?`,
-        acquisitionId,release.id,release.provider,release.externalId))
+      else if (!typedGet(this.db, dbSql.selectFrom(["lifecycle_acquisitions as a", "lifecycle_releases as r"])
+        .select("a.id").where("a.id", "=", acquisitionId).where("a.status", "=", "cancelled")
+        .where("r.id", "=", release.id).where("r.provider", "=", release.provider).where("r.external_id", "is", release.externalId)))
         throw new Error("Expected cancelled registration");
       new InventoryStore(this.db).assign(acquisitionId,{...transfer,offerKey:release.id},release.id,at);
     });
@@ -275,15 +277,15 @@ export class LifecycleStore {
   // must never make a multipart version look like a healthy singleton.
   versionSources(version: string, parent: string) {
     type Origin = { key:string; infoHash:string; transferId:string; clientId:string };
-    const rows = this.db.query<Origin & { files:string },[string,string]>(`
+    const rows = typedAll(this.db, sql<Origin & { files:string }>`
       SELECT o.release_id AS key,o.native_id AS infoHash,o.transfer_id AS transferId,o.client_id AS clientId,
         json_group_array(DISTINCT o.file_id ORDER BY o.file_id) AS files
-      FROM (${provenFiles}) o
-      WHERE o.version_id=?1 AND o.version_acquisition_id=?2 AND (
-        o.choice_id IS NOT NULL OR (o.acquisition_id=?2 AND EXISTS (
-          SELECT 1 FROM (${reservedOrigins}) WHERE version_id=?1 AND acquisition_id=?2))
+      FROM (${sql.raw(provenFiles)}) o
+      WHERE o.version_id=${version} AND o.version_acquisition_id=${parent} AND (
+        o.choice_id IS NOT NULL OR (o.acquisition_id=${parent} AND EXISTS (
+          SELECT 1 FROM (${sql.raw(reservedOrigins)}) WHERE version_id=${version} AND acquisition_id=${parent}))
       )
-      GROUP BY o.acquisition_id,o.part ORDER BY o.position`).all(version,parent);
+      GROUP BY o.acquisition_id,o.part ORDER BY o.position`);
     if (!rows.length) throw new Error("Unrelated staged source");
     return rows.map(({files,...source}) => ({source,fileIds:sourceFiles.parse(JSON.parse(files))}));
   }
@@ -291,13 +293,14 @@ export class LifecycleStore {
   activate(versionId:string, verifiedItems:readonly string[],
     baseline?:readonly {id:string;active:string|null}[]) {
     return this.transaction(at => {
-      const id = this.row("SELECT acquisition_id FROM lifecycle_versions WHERE id=?",versionId)?.acquisition_id;
+      const id = typedGet(this.db, dbSql.selectFrom("lifecycle_versions").select("acquisition_id")
+        .where("id", "=", versionId))?.acquisition_id;
       if (typeof id !== "string") throw new Error("Unknown acquisition version");
       const {wanted} = this.assertStaged(id,versionId);
       for (const {source} of this.versionSources(versionId,id)) assertEligible(this.db,source.key,source.infoHash);
       const first = new VersionStore(this.db).promote({
         version:versionId,expected:baseline,wanted,verified:verifiedItems,partial:true,
-        quality:this.row("SELECT reason FROM lifecycle_acquisitions WHERE id=?",id)?.reason==="upgrade" ? "replacement" : "initial",
+        quality:typedGet(this.db, dbSql.selectFrom("lifecycle_acquisitions").select("reason").where("id", "=", id))?.reason==="upgrade" ? "replacement" : "initial",
         fence:{scope:attemptScope(id),revision:0},finishAt:at,
       });
       if (!first) throw Error("Candidate comparison baseline changed");
@@ -309,12 +312,12 @@ export class LifecycleStore {
   reuseFiles(members: readonly string[]) {
     type File = {id:string; path:string; sizeBytes:number};
     const files = new Map(members.map(item => [item,[] as File[]]));
-    const rows = this.db.query<File & {item_id:string;release_id:string;native_id:string},[string]>(`
+    const rows = typedAll(this.db, sql<File & {item_id:string;release_id:string;native_id:string}>`
       SELECT p.item_id,f.id,f.path,f.size_bytes AS sizeBytes,o.release_id,o.native_id FROM lifecycle_publications p
-      JOIN (${provenFiles}) o USING(version_id,item_id)
+      JOIN (${sql.raw(provenFiles)}) o USING(version_id,item_id)
       JOIN lifecycle_files f ON f.id=o.file_id
-      WHERE p.status='active' AND p.item_id IN (SELECT value FROM json_each(?))
-      ORDER BY p.item_id,o.sequence,o.file_id`).all(JSON.stringify(members));
+      WHERE p.status='active' AND p.item_id IN (SELECT value FROM json_each(${JSON.stringify(members)}))
+      ORDER BY p.item_id,o.sequence,o.file_id`);
     // A mirror can be healthy while its source bytes are not. Check the
     // actual contribution again under the same transaction as the seed.
     const checked = hasDefects(this.db) ? new Set<string>() : null;

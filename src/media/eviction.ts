@@ -1,3 +1,4 @@
+import type { Access } from "../runtime/store-ports";
 import { assertActive, type Lease } from "@podible/application/capabilities";
 import { ownsMaintenance, type Maintenance, type Stores } from "../runtime/capabilities";
 import { relievePressure, type PressureSource } from "@podible/engine/retention";
@@ -7,7 +8,6 @@ import type { RemovalResult } from "@podible/lifecycle/evictions";
 import type { ResourceKey } from "./retention";
 import { z } from "zod";
 import { evict, type RemovalSafety } from "@podible/engine/eviction";
-import type { BooksRepo } from "../repo";
 import type { JobRow } from "../app-types";
 import type { PhysicalFile } from "./retention-service";
 import { evictionFiles, originalProof } from "./eviction-files";
@@ -90,7 +90,7 @@ export function retireLinks(plan:{contentId:string;views:{relativePath:string;co
   // after newer demand; unrelated manifest entries are never rewritten or retired here.
 }
 
-export function videoMount(repo: BooksRepo, root:string, view:"movies"|"tv") {
+export function videoMount(repo: Access<"readSettings" | "getJsonState">, root:string, view:"movies"|"tv") {
   return () => {
     if (repo.readSettings()?.[view].managedRoot!==root) throw new Error("Retention mount changed");
     return observeRecoveryMount(repo,root,view);

@@ -1,11 +1,11 @@
-import type { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 
 import { hydrateBookFromOpenLibrary } from "./hydration";
 import { resolveOpenLibraryCandidate } from "./openlibrary";
 import { admitBookFormats } from "./service";
 
 export async function createOrReuseBookFromOpenLibrary(
-  repo: BooksRepo,
+  repo: Parameters<typeof hydrateBookFromOpenLibrary>[0] & Access<"testRequests" | "admit">,
   openLibraryKey: string,
   options: { addedByUserId?: number | null; testOnly?: boolean } = {}
 ): Promise<{ bookId: number; acquisitionJobId: number; acquisitionJobIds:number[] }> {

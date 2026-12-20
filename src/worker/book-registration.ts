@@ -1,3 +1,5 @@
+import type { Stores } from "../runtime/capabilities";
+import type { WorkerTask } from "./context";
 import { partRegistration } from "@podible/engine/parts";
 import type { MediaType } from "../app-types";
 import type { BookRegistration } from "../library/service";
@@ -7,7 +9,6 @@ import { reconcileRegistration, type RegistrationCheck } from "./settle-add";
 import { registrationReference, releaseOfferFromResult } from "../media/offers";
 import type { BookProgress } from "./book-operation";
 import { assertActive as assertWorkerActive } from "@podible/application/capabilities";
-import { type WorkerContext } from "./context";
 
 type Selection = NonNullable<ReturnType<BookProgress["read"]>>;
 
@@ -26,7 +27,7 @@ function journal(progress:BookProgress, plan = progress.read()) {
   };
 }
 
-export function bookRegistration({repo}: WorkerContext, writerId: number, progress: BookProgress,
+export function bookRegistration({repo}: Stores<"bookTorrents" | "bookReleases" | "registrationCache" | "transaction">, writerId: number, progress: BookProgress,
   baseline: string): BookRegistration {
   const current = () => journal(progress);
   return {
@@ -58,7 +59,8 @@ export function bookRegistration({repo}: WorkerContext, writerId: number, progre
 
 type Reason = "initial" | "upgrade" | "recovery";
 
-export function pendingBookRegistration(ctx:WorkerContext, writer:number, bookId:number, media:MediaType, plan:Selection,
+type PendingRegistration = WorkerTask<"registrationCache" | "bookReleases" | "bookTorrents" | "releaseHealth" | "catalog" | "reuseTorrent">;
+export function pendingBookRegistration(ctx: PendingRegistration, writer:number, bookId:number, media:MediaType, plan:Selection,
   reason:Reason, acknowledge?:(releaseId:number|null, eligible:boolean)=>void):RegistrationCheck {
   const {adding} = plan;
   if (!adding) throw new Error("Missing pending registration");
@@ -95,7 +97,7 @@ export function pendingBookRegistration(ctx:WorkerContext, writer:number, bookId
   };
 }
 
-export async function reconcileBookRegistration(ctx: WorkerContext, progress: BookProgress, writer:number, bookId: number,
+export async function reconcileBookRegistration(ctx: PendingRegistration & { repo: Parameters<typeof reconcileRegistration>[0] }, progress: BookProgress, writer:number, bookId: number,
   media: MediaType, baseline: string, allowed: () => boolean, reason:Reason) {
   const plan = progress.read();
   if (!plan || !plan.adding) return;

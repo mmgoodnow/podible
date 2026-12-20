@@ -1,10 +1,9 @@
 import { Hono } from "hono";
 
-import { BooksRepo } from "../repo";
 import { handleRpcMethod, handleRpcRequest } from "../rpc";
 import { setLogSuffix, type HttpEnv } from "./middleware";
 
-export function createRpcRoutes(repo: BooksRepo, startTime: number, dependencies: {
+export function createRpcRoutes(repo: Parameters<typeof handleRpcRequest>[1]["repo"], startTime: number, dependencies: {
   movieServices?: import("../movies/operations").MovieServices;
   bookTorrentClient?: import("../media/torrent-client").TorrentClient;
 } = {}): Hono<HttpEnv> {

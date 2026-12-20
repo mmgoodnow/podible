@@ -1,0 +1,12 @@
+{
+  "name": "@podible/database",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./index.ts",
+    "./schema": "./schema.ts"
+  },
+  "dependencies": {
+    "kysely": "0.29.8"
+  }
+}

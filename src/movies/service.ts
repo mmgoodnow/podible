@@ -1,13 +1,13 @@
 import { failureMessage, jobActive } from "../job-outcome";
 import { movieDownload, movieProgress } from "./acquisition-state";
-import type { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 import type { MovieAcquisition } from "./repo";
 import type { ReleaseOffer } from "../media/offers";
 import { evaluateVideoQuality, videoQualityPolicySchema } from "@podible/video/quality";
 import { movieVersionLabel } from "@podible/movies/versions";
 
 export function queueMovieAcquisition(
-  repo: BooksRepo,
+  repo: Access<"admit" | "movies">,
   targetId: number,
   reason: MovieAcquisition["reason"],
   manualOffer?: ReleaseOffer,
@@ -18,7 +18,7 @@ export function queueMovieAcquisition(
     decision:manualOffer ? {manualOffer} : feedOffers ? {feedOffers} : undefined}).primary!;
   return {shared,acquisition:repo.movies.acquisition(acquisition.key!)!};
 }
-export function movieRequestView(repo: BooksRepo, requestId: number) {
+export function movieRequestView(repo: Access<"movies" | "getJob">, requestId: number) {
   const request = repo.movies.requestById(requestId);
   if (!request) throw new Error("Unknown movie request");
   const target = repo.movies.target(request.target_id)!;

@@ -1,7 +1,7 @@
 import type { MiddlewareHandler } from "hono";
 
 import { browserSessionTokenFromRequest, buildSessionCookie, resolveSessionFromRequest } from "../auth";
-import { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 import type { SessionWithUserRow } from "../app-types";
 
 export type HttpEnv = {
@@ -31,7 +31,11 @@ function isWriteContention(error: unknown): boolean {
     typeof error.code === "string" && /^(?:SQLITE_BUSY|SQLITE_LOCKED)(?:_|$)/.test(error.code);
 }
 
-export function createRequestContextMiddleware(repo: BooksRepo): MiddlewareHandler<HttpEnv> {
+type SessionAccess = {
+  readonly identity: Pick<Access<"identity">["identity"], "getSessionByTokenHash" | "touchSessionWithoutWaiting">;
+};
+
+export function createRequestContextMiddleware(repo: SessionAccess): MiddlewareHandler<HttpEnv> {
   const activityAttempts = new Map<number, number>();
   return async (c, next) => {
     const startedAt = Date.now();

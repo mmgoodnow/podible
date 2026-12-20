@@ -128,15 +128,18 @@ class ArchitectureTest(unittest.TestCase):
     def test_boundary_contract_only_applies_to_new_measurements(self):
         current = [key for key in consolidation.EXPECTED if key.startswith("BD")]
         self.assertEqual(current, [f"BD{i:02}" for i in range(1, 17)])
+        writers = [key for key in consolidation.EXPECTED if key.startswith("WR")]
+        self.assertEqual(writers, [f"WR{i:02}" for i in range(1, 11)])
         with TemporaryDirectory() as tmp, patch.object(acceptance, "STORE", Path(tmp)):
             audits = {}
-            for tree, ids in (("baseline", current[:8]), ("previous", current[:14]), ("new", current)):
+            for tree, ids in (("baseline", current[:8]), ("previous", current[:14]),
+                              ("preports", current + writers[:6]), ("new", current + writers)):
                 rows = [{"id": key, "label": key, "detail": tree, "pass": key != "BD09"} for key in ids]
                 audit = dict(tree=tree, rows=rows, contract=tree)
                 audits[tree] = audit
                 (Path(tmp) / (tree + ".architecture.json")).write_text(json.dumps(audit))
             report = server.matrix({"data": [{"commit": ["sha", "date", "title", tree]}
-                                             for tree in ("baseline", "previous", "new", "unmeasured")]})
+                                             for tree in ("baseline", "previous", "preports", "new", "unmeasured")]})
             self.assertEqual(report["audits"], audits)
 
     @contextmanager
@@ -155,6 +158,10 @@ class ArchitectureTest(unittest.TestCase):
             for dep in (root / "node_modules").iterdir():
                 if dep.name != "@podible":
                     (modules / dep.name).symlink_to(dep)
+            # Old controllers import Kysely directly, before it moved to the database workspace.
+            if not (modules / "kysely").exists():
+                kysely = root / "packages/database/node_modules/kysely"
+                (modules / "kysely").symlink_to(kysely.resolve(strict=True))
             (modules / "@podible").symlink_to(archived / "packages")
             for name in ("journeys.test.ts", "trace-preload.ts", "execution.ts", "upgrade.ts"):
                 probe = (consolidation.ARCH / name).read_text()

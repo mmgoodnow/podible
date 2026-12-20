@@ -1,4 +1,4 @@
-import type { BooksRepo } from "../repo";
+import type { Stores } from "../runtime/capabilities";
 import { DestinationPending } from "@podible/engine/activation";
 import type { CandidateHistory } from "@podible/engine/choices";
 import { acquisitionSubject, type AcquisitionPage, type OutcomeKind, type RejectionEffects, recordRejection } from "@podible/engine/acquisition";
@@ -14,7 +14,7 @@ import { orderedDestination, orderedPublisher } from "./publish-versions";
 
 // A saved choice identifies the whole group. The add waiting for a reply
 // can be a later member, whose identity must still fence reconciliation.
-export function acquisitionInput<A,R,D,S,I,V>(repo:BooksRepo, history:CandidateHistory,
+export function acquisitionInput<A,R,D,S,I,V>(repo: Parameters<typeof admission>[0], history:CandidateHistory,
   facts:Omit<AcquisitionPage<A,R,D,S,I,V>,"admission"|"recovery">, policy:RejectionEffects): AcquisitionPage<A,R,D,S,I,V> {
   return {
     ...facts,admission:admission(repo),
@@ -34,8 +34,11 @@ export function acquisitionInput<A,R,D,S,I,V>(repo:BooksRepo, history:CandidateH
   };
 }
 
+type OrderedTask = Parameters<typeof orderedCandidates>[0]["ctx"]
+  & Parameters<typeof orderedPublisher>[0]["turn"]["ctx"]
+  & Stores<"retention" | "registrations" | "reuseTorrent" | "registrationCache">;
 export type OrderedInput = Omit<ReturnType<typeof authorize>,"active"> & {
-  turn:Scope;
+  turn: Scope<OrderedTask>;
   subject:ReturnType<typeof acquisitionSubject<ReturnType<typeof authorize>["family"]>>;
   scope:ItemScope;
   assertActive():void;
@@ -43,7 +46,7 @@ export type OrderedInput = Omit<ReturnType<typeof authorize>,"active"> & {
 export type OrderedOffers = ReturnType<typeof orderedCandidates>;
 export type CompletedChoice = {choice:ReleaseChoice; sources:SealedSource[]};
 
-export function orderedInputs(turn:Scope) {
+export function orderedInputs(turn: Scope<OrderedTask>) {
   const {ctx,journal:{phase,cursor,initial},waits} = turn;
   const {jobs,command,family,services,active} = authorize(turn);
   if (command.action === "retire") return {intent:"retire" as const,command,active};

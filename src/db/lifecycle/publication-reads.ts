@@ -1,3 +1,4 @@
+import { typedGet, typedAll, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
 
 // Catalog searches only need policies. Only readers of the actual selection
@@ -24,14 +25,14 @@ export function publishedItems(db: Database, family: "movie" | "tv", attempt: {i
   const {movies,episodes} = publicationSql();
   assertPublicationLinks(db,family,attempt.target_id);
   const selected = family === "movie"
-    ? `SELECT 'movie:' || id AS item_id, active_version_id AS version_id, NULL AS episode_id FROM ${movies} WHERE id=?1`
-    : `SELECT 'tv:' || target_id || ':' || episode_id AS item_id, version_id, episode_id FROM ${episodes} WHERE target_id=?1`;
-  const ownership = `JOIN lifecycle_publications p ON p.item_id=s.item_id AND p.status='active'
-        AND p.version_id='${family}:' || s.version_id AND p.publisher_id='${family}:' || a.id`;
-  const rows = db.query<PublishedItem,[number,number]>(`
+    ? sql`SELECT 'movie:' || id AS item_id, active_version_id AS version_id, NULL AS episode_id FROM ${sql.raw(movies)} WHERE id=${attempt.target_id}`
+    : sql`SELECT 'tv:' || target_id || ':' || episode_id AS item_id, version_id, episode_id FROM ${sql.raw(episodes)} WHERE target_id=${attempt.target_id}`;
+  const ownership = sql`JOIN lifecycle_publications p ON p.item_id=s.item_id AND p.status='active'
+        AND p.version_id=${family + ":"} || s.version_id AND p.publisher_id=${family + ":"} || a.id`;
+  const rows = typedAll(db, sql<PublishedItem>`
     SELECT s.item_id AS itemId,s.version_id AS versionId,s.episode_id AS episodeId
-    FROM (${selected}) s JOIN ${family}_attempt_keys a ON a.id=?2 AND a.target_id=?1
-    ${ownership} ORDER BY s.episode_id`).all(attempt.target_id,attempt.id);
+    FROM (${selected}) s JOIN ${sql.table(family + "_attempt_keys")} a ON a.id=${attempt.id} AND a.target_id=${attempt.target_id}
+    ${ownership} ORDER BY s.episode_id`);
   if (rows.some(row => row.versionId !== rows[0]!.versionId)) throw new Error("Ambiguous publication version");
   return rows;
 }
@@ -52,16 +53,16 @@ export function checkSharedLinks(db: Database, family: "movie" | "tv", targetId?
     ? `JOIN lifecycle_tv_items e ON e.item_id=p.item_id AND e.target_id=v.target_id AND e.entry_id=v.entry_id
        JOIN tv_target_keys k ON k.id=e.target_id AND k.entry_id=e.entry_id AND e.item_id=k.scope || ':' || e.episode_id`
     : `JOIN movie_target_keys k ON k.movie_id=v.movie_id AND k.scope=p.item_id`;
-  if (db.query(`
+  if (typedGet(db, sql`
     SELECT 1 FROM lifecycle_publications p
-    WHERE p.item_id GLOB ?1 ${includeStaged ? "" : "AND p.status='active'"}
+    WHERE p.item_id GLOB ${tv ? scope + ":*" : scope} ${includeStaged ? sql`` : sql`AND p.status='active'`}
       AND NOT EXISTS (
-        SELECT 1 FROM ${family}_version_keys v
-        ${policy}
+        SELECT 1 FROM ${sql.table(family + "_version_keys")} v
+        ${sql.raw(policy)}
         JOIN lifecycle_publication_scopes s ON s.id=k.scope
-        JOIN lifecycle_items i ON i.id=p.item_id AND i.work_id='${family}:' || k.${key}
-          AND i.policy_key=k.policy_key AND i.format='${family}'
+        JOIN lifecycle_items i ON i.id=p.item_id AND i.work_id=${family + ":"} || k.${sql.ref(key)}
+          AND i.policy_key=k.policy_key AND i.format=${family}
         WHERE v.version_id=p.version_id AND (p.status='active' OR p.scope=k.scope)
-      ) LIMIT 1`).get(tv ? scope + ":*" : scope))
+      ) LIMIT 1`))
     throw new Error("Incomplete publication links");
 }

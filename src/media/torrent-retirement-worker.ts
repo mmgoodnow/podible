@@ -1,6 +1,7 @@
+import type { Access } from "../runtime/store-ports";
 import { z } from "zod";
 import { log, type LogSink } from "@podible/application/capabilities";
-import { ownsMaintenance, type Maintenance, type Repository } from "../runtime/capabilities";
+import { ownsMaintenance, type Maintenance, type Stores } from "../runtime/capabilities";
 import { beginRetirementPass, type RetirementGroup } from "@podible/engine/retirement";
 import type { JobRow } from "../app-types";
 import { observedSeedFloor, findBinding, stewardshipBindingPage, verifyStewardshipDirectory } from "./torrent-stewardship";
@@ -16,7 +17,12 @@ import { nextPackRetirementCandidate } from "../tv/pack-retirement-discovery";
 
 type Operation = Parameters<TorrentRetirement["execute"]>[2];
 type Nomination = Omit<Operation,"operationId"> | {workId:string;transfer:Transfer;due?:number};
-type Context = Repository & LogSink & Maintenance<"key"|"reserve"> & {itemServices?:Partial<ItemServices>};
+type RetirementStores = Stores<"itemJobs" | "setJsonState" | "jobDedupeKey"> & {
+  readonly repo: ConstructorParameters<typeof TorrentRetirement>[0] &
+    Parameters<typeof nextPackRetirementCandidate>[0] & Parameters<Access<"testRequests">["testRequests"]["withdraw"]>[0];
+};
+
+type Context = RetirementStores & LogSink & Maintenance<"key"|"reserve"> & {itemServices?:Partial<ItemServices>};
 type Wake = {workId:string;id:string};
 
 function inventory(ctx:Context, active:()=>void, wake?:Wake, sweep?:{

@@ -242,8 +242,11 @@ test("a TV publication batches notice and watch statements across recipients and
     const query = spyOn(f.db, "query");
     try {
       await publishTvVersion({ repo: repo.tv, roots: tvRoots(f.root, "/plex/tv"), targetId: request.targetId, versionId, library: verified });
-      const writes = query.mock.calls.map(([sql]) => sql).filter(sql => /^(INSERT INTO|UPDATE|DELETE FROM) app_state\b/.test(sql));
-      expect(writes.map(sql => sql.split(" app_state")[0])).toEqual(["INSERT INTO", "INSERT INTO", "DELETE FROM", "UPDATE"]);
+      const writes = query.mock.calls.flatMap(([sql]) => {
+        const match = /^\s*(INSERT INTO|UPDATE|DELETE FROM) (?:"app_state"|app_state)(?=\s|\()/i.exec(sql);
+        return match ? [match[1]!.toUpperCase()] : [];
+      });
+      expect(writes).toEqual(["INSERT INTO", "INSERT INTO", "DELETE FROM", "UPDATE"]);
     } finally { query.mockRestore(); }
 
     const revision = repo.tv.target(request.targetId)!.revision;

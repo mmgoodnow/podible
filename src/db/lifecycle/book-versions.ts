@@ -1,11 +1,11 @@
+import { dbSql, typedGet, sql } from "@podible/database";
 import { VersionStore } from "@podible/lifecycle/store";
 import { sourceOrigin } from "@podible/lifecycle/contributions";
 import type { Database } from "bun:sqlite";
-import type { Insertable } from "kysely";
+import type { Insertable } from "@podible/database";
 import type { AssetRow, ManifestationRow } from "../../app-types";
 import { chooseBookPublications } from "./book-editions";
-import type { DB } from "../schema";
-import { dbSql, typedGet } from "../typed";
+import type { DB } from "@podible/database/schema";
 import { bindBookSources } from "./file-proofs";
 
 type Facts = DB["manifestation_keys"];
@@ -38,22 +38,21 @@ export class BookVersions {
   }
 
   requireSource(item: Item, releaseId: number) {
-    if (!this.db.query(`
-      SELECT 1 FROM book_offers b
-      JOIN lifecycle_release_sources r ON r.release_id='book:' || b.id
-      JOIN lifecycle_acquisition_items i ON i.acquisition_id=r.acquisition_id
-      WHERE b.id=? AND b.book_id=? AND b.media_type=? AND i.item_id=?
-    `).get(releaseId,item.book_id,item.kind,itemId(item)))
+    if (!typedGet(this.db, dbSql.selectFrom("book_offers as b")
+      .innerJoin("lifecycle_release_sources as r", join => join.on(sql<boolean>`r.release_id='book:' || b.id`))
+      .innerJoin("lifecycle_acquisition_items as i", "i.acquisition_id", "r.acquisition_id")
+      .select("b.id").where("b.id", "=", releaseId).where("b.book_id", "=", item.book_id)
+      .where("b.media_type", "=", item.kind).where("i.item_id", "=", itemId(item))))
       throw new Error("Asset release does not match book or format");
   }
 
   editContainer(edition: ManifestationRow, asset: AssetRow, change: { add: string[] } | { remove: string[] }) {
     const version = "book:" + edition.id, item = itemId(edition);
-    const { position } = this.db.query<{position:number},[string,string,number,number]>(`
+    const { position } = typedGet(this.db, sql<{position:number}>`
       SELECT count(*) AS position FROM lifecycle_version_files vf
       JOIN asset_file_keys f ON f.inventory_id=vf.file_id JOIN assets a ON a.id=f.asset_id
-      WHERE vf.version_id=? AND vf.item_id=? AND (a.sequence_in_manifestation,a.id)<(?,?)
-    `).get(version,item,asset.sequence_in_manifestation,asset.id)!;
+      WHERE vf.version_id=${version} AND vf.item_id=${item} AND (a.sequence_in_manifestation,a.id)<(${asset.sequence_in_manifestation},${asset.id})
+    `)!;
     const source = "add" in change && asset.source_release_id !== null
       ? sourceOrigin(this.db,"book:" + asset.source_release_id) : null;
     this.store.spliceFiles(version,item,position,"remove" in change ? change.remove : [],

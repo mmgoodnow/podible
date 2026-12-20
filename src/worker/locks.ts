@@ -1,9 +1,9 @@
+import type { Access } from "../runtime/store-ports";
 import { isOperationJob, jobPolicy } from "../job-types";
 import { IncompletePublication } from "@podible/lifecycle/store";
 import { itemCommand } from "@podible/application/item-command";
 import { bookLockKey, seedAdmission, videoLockKey } from "../media/reuse-policy";
 import type { JobRow, MediaType } from "../app-types";
-import type { BooksRepo } from "../repo";
 
 import type { AcquirePayload } from "./acquire";
 
@@ -28,7 +28,7 @@ function mediaLaneKey(bookId: number | null | undefined, mediaType: MediaType | 
   return bookLockKey(mediaType, bookId);
 }
 
-function releaseLockKeys(repo: BooksRepo, releaseId: number | null | undefined): string[] {
+function releaseLockKeys(repo: Access<"bookReleases">, releaseId: number | null | undefined): string[] {
   if (!releaseId) return [];
   const release = repo.bookReleases.get(releaseId);
   if (!release) return [`release:${releaseId}`];
@@ -37,10 +37,11 @@ function releaseLockKeys(repo: BooksRepo, releaseId: number | null | undefined):
 
 export { lockSetsConflict } from "@podible/operations/admission";
 
+type ResourceStores = Access<"bookReleases" | "movies" | "tv"> & Parameters<typeof seedAdmission>[0];
 type Resources = { keys: string[]; blocked?: () => boolean };
 
 
-export function jobResources(repo: BooksRepo, job: JobRow): Resources {
+export function jobResources(repo: ResourceStores, job: JobRow): Resources {
   if (!isOperationJob(job.type)) throw Error("Retired operation");
   const { resource, exclusive } = jobPolicy[job.type];
   if (exclusive || resource === "exclusive" || resource === "stewardship") return { keys: [GLOBAL_LOCK_KEY] };
@@ -87,10 +88,10 @@ export function jobResources(repo: BooksRepo, job: JobRow): Resources {
   throw new Error(`Unhandled job resource: ${resource satisfies never}`);
 }
 
-export function jobAdmissionBlocked(repo: BooksRepo, job: JobRow) {
+export function jobAdmissionBlocked(repo: ResourceStores, job: JobRow) {
   return jobResources(repo, job).blocked?.() ?? false;
 }
 
-export function jobLockKeys(repo: BooksRepo, job: JobRow) {
+export function jobLockKeys(repo: ResourceStores, job: JobRow) {
   return jobResources(repo, job).keys;
 }

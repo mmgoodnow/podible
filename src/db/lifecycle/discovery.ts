@@ -1,3 +1,4 @@
+import { dbSql, typedGet, typedAll, sql } from "@podible/database";
 import { sourceOrigin } from "@podible/lifecycle/contributions";
 import { AttemptStore, reservationManifest } from "@podible/lifecycle/store";
 import type { Database } from "bun:sqlite";
@@ -46,11 +47,11 @@ export function reservation(job: Pick<Search, "id" | "book_id" | "payload_json">
 
 export function assertDiscovery(db: Database, job: Search, settling = false) {
   const { id, reason, itemIds } = reservation(job);
-  const rows = db.query<{item_id:string;reserved:number;format:string},[number,string,string,number]>(`
+  const rows = typedAll(db, sql<{item_id:string;reserved:number;format:string}>`
     SELECT m.item_id,m.reserved,i.format FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
     JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id JOIN lifecycle_items i ON i.id=m.item_id
-    WHERE j.id=? AND a.id=? AND a.reason=? AND (a.status='open' OR ?=1)
-      AND a.reservation_manifest=${reservationManifest}`).all(job.id,id,reason,Number(settling));
+    WHERE j.id=${job.id} AND a.id=${id} AND a.reason=${reason} AND (a.status='open' OR ${Number(settling)}=1)
+      AND a.reservation_manifest=${sql.raw(reservationManifest)}`);
   if (rows.length !== itemIds.length || rows.some(row => !itemIds.includes(row.item_id) || row.item_id !== row.format+":"+job.book_id))
     throw new Error("Book search no longer matches its reservation");
   const reserved = rows.filter(row=>row.reserved);
@@ -105,7 +106,7 @@ export function cancelSources(db:Database, writer:number, at:string) {
   for (const row of bookDownloads(db,writer)) {
     if (!row.current || !["snatched","downloading","downloaded"].includes(row.release_status)) continue;
     const id = "book:"+row.release_id;
-    if (db.query("SELECT 1 FROM assets WHERE source_release_id=?").get(row.release_id)) continue;
+    if (typedGet(db, dbSql.selectFrom("assets").select("id").where("source_release_id", "=", row.release_id))) continue;
     const source = sourceOrigin(db,id);
     if (!row.registration_id || source.authority === "unknown")
       throw new Error("Missing book transfer authorization");

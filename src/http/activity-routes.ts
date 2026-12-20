@@ -1,8 +1,8 @@
 import { Hono } from "hono";
-import { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 import { requireAdminSession, requireAuthenticatedPageSession, type HttpEnv } from "./middleware";
 
-export function createActivityRoutes(repo: BooksRepo): Hono<HttpEnv> {
+export function createActivityRoutes(repo: Access<"createJob">): Hono<HttpEnv> {
   const app = new Hono<HttpEnv>();
   app.use("*", requireAuthenticatedPageSession);
   app.get("/", (c) => c.redirect("/", 303));

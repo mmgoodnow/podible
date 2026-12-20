@@ -119,5 +119,5 @@ if (import.meta.main) {
   if (args.some((arg) => arg !== "--check") || args.length > 1) {
     throw new Error("Usage: bun run scripts/generate-db-types.ts [--check]");
   }
-  updateDatabaseTypes(new URL("../src/db/schema.ts", import.meta.url), args.includes("--check"));
+  updateDatabaseTypes(new URL("../packages/database/schema.ts", import.meta.url), args.includes("--check"));
 }

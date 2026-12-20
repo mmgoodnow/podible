@@ -3,14 +3,16 @@ import { publicationCursor, verificationStage } from "@podible/application/publi
 import { DestinationPending, PublicationDemandChanged } from "@podible/engine/activation";
 import { isJobStage } from "../job-types";
 import { currentEffects, defaultStallMs, StepDeadlineError, withExecutionEffects } from "../runtime/execution-effects";
-import type { BooksRepo } from "../repo";
+import type { Access, Execution } from "../runtime/store-ports";
 import type { JobRow } from "../app-types";
 import { jobOperationInput, operationId } from "../db/operation-jobs";
 import type { Claim, Transition } from "../db/operations";
 import { LostLease } from "../runtime/lease";
 import { storagePressure } from "../media/download-capacity";
 
-type Handler = (scoped: BooksRepo, job: JobRow, active: () => void) =>
+export type JobOwner<T> = Access<"operations" | "getJob" | "getJobExecution" | "jobExecutionGeneration"> & Execution<T>;
+
+type Handler<T> = (scoped: T, job: JobRow, active: () => void) =>
   Promise<Transition | "parked" | (() => Transition)>;
 
 // Dispatch-only policy travels with this claim through the machine adapters.
@@ -19,7 +21,7 @@ export type JobClaim = Claim & {
   preflight?: () => Promise<Transition | undefined>;
 };
 
-export async function runJobOperation(repo: BooksRepo, claim: JobClaim, reason: string | ((error: unknown) => string), run: Handler,
+export async function runJobOperation<T>(repo: JobOwner<T>, claim: JobClaim, reason: string | ((error: unknown) => string), run: Handler<T>,
   onFailed?: (job: JobRow, code: string) => Promise<void>) {
   const { jobId, generation } = jobOperationInput.parse(JSON.parse(claim.input_json));
   const ops = repo.operations;

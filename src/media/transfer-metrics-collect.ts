@@ -1,7 +1,7 @@
+import type { Access } from "../runtime/store-ports";
 import path from "node:path";
 import { promises as fs } from "node:fs";
 import { z } from "zod";
-import type { BooksRepo } from "../repo";
 import { stewardshipConnection, type StewardshipConnection } from "./torrent-stewardship";
 import { verifyStewardshipDirectory, stewardshipBinding } from "./torrent-stewardship";
 import { captureReuseRoot } from "./reuse-layout";
@@ -58,7 +58,7 @@ async function directory(value: string) {
   if (!stat.isDirectory() || stat.isSymbolicLink() || await fs.realpath(value) !== value) throw new Error("Unverified torrent directory");
   return String(stat.dev);
 }
-async function ownedDirectory(repo: BooksRepo, record: MetricInventory, clientId: string, actual: z.infer<typeof rowSchema>) {
+async function ownedDirectory(repo: Access<"readSettings" | "crossSeed">, record: MetricInventory, clientId: string, actual: z.infer<typeof rowSchema>) {
   if (record.client_id !== clientId || actual.hashString.toLowerCase() !== record.native_id || !/^[a-f0-9]{40}$/.test(record.native_id))
     throw new Error("Torrent identity mismatch");
   const location = z.object({ rootId: z.enum(rootIds), relativePath: z.string().min(1) }).strict().parse(JSON.parse(record.location_json));
@@ -88,7 +88,7 @@ async function ownedDirectory(repo: BooksRepo, record: MetricInventory, clientId
 }
 
 /** Bounded batches of every registered identity, independent of domain acquisition tables. No controls. */
-export async function collectTransferMetrics(repo: BooksRepo, adapters: TransferMetricsAdapters = {},
+export async function collectTransferMetrics(repo: Access<"transferMetrics" | "transaction" | "crossSeed" | "readSettings">, adapters: TransferMetricsAdapters = {},
     finish?: (at: string, reason: string | null) => void) {
   const now = (adapters.now ?? Date.now)(), at = new Date(now).toISOString(), metrics = repo.transferMetrics;
   adapters.assertActive?.();

@@ -1,3 +1,4 @@
+import { dbSql, typedGet, typedAll, sql } from "@podible/database";
 import { assignPart, completeParts, type PartOutput } from "@podible/engine/parts";
 import { ChoiceStore } from "@podible/lifecycle/coordination";
 import { fileManifest, InventoryStore, LifecycleStore, provenFiles, ReleaseStore } from "@podible/lifecycle/store";
@@ -14,14 +15,14 @@ export class AcquisitionParts extends ChoiceStore {
 
   requestedParts(request:number, version:number) {
     const parts:Record<number,{releaseId:number;writer:number}> = {};
-    const rows = this.db.query<{position:number;releaseId:number;writer:number;type:string;key:string|null},[number,string]>(`
+    const rows = typedAll(this.db, sql<{position:number;releaseId:number;writer:number;type:string;key:string|null}>`
       SELECT d.position,b.id AS releaseId,j.id AS writer,j.type,j.dedupe_key AS key
       FROM lifecycle_contributions d JOIN jobs j ON j.id=d.job_id
       JOIN book_offers b ON 'book:'||b.id=d.release_id AND b.book_id=j.book_id AND b.media_type='audio'
       JOIN lifecycle_release_sources s ON s.release_id=d.release_id AND s.acquisition_id=d.acquisition_id
-      WHERE d.version_id=?2 AND ((d.requested_by=?1 AND d.purpose='specific'
+      WHERE d.version_id=${"book:"+version} AND ((d.requested_by=${request} AND d.purpose='specific'
         AND j.acquisition_id=d.acquisition_id AND j.release_id=b.id)
-        OR (j.id=?1 AND ${selfRequest})) ORDER BY j.id`).all(request,"book:"+version);
+        OR (j.id=${request} AND ${sql.raw(selfRequest)})) ORDER BY j.id`);
     for (const {position,type,key,...writer} of rows) {
       const prior = parts[position];
       if (prior ? type !== "import" || key !== "download:"+prior.writer+":import" || prior.releaseId !== writer.releaseId
@@ -34,8 +35,8 @@ export class AcquisitionParts extends ChoiceStore {
   }
 
   private cancelled(writer:number) {
-    return !!this.db.query(`SELECT 1 FROM jobs j ${executionJoin}
-      WHERE j.id=? AND ${cancelledExecution(this.db)}`).get(writer);
+    return !!typedGet(this.db, sql`SELECT 1 FROM jobs j ${sql.raw(executionJoin)}
+      WHERE j.id=${writer} AND ${sql.raw(cancelledExecution(this.db))}`);
   }
 
   // The source proof and its ordered slot are one commit. A failed slot
@@ -63,23 +64,23 @@ export class AcquisitionParts extends ChoiceStore {
     this.contribute(position,group ? owner : undefined,() => {
       const release = "book:"+releaseId;
       // A fallback restarts its slot numbering, not the writer's output numbering.
-      const next = this.db.query<{part:number},[number,string]>(`
-        SELECT coalesce(max(part)+1,0) AS part FROM lifecycle_contributions WHERE job_id=?
-        HAVING count(*) FILTER (WHERE release_id=? AND purpose<>'history')=0`).get(writer,release);
+      const next = typedGet(this.db, sql<{part:number}>`
+        SELECT coalesce(max(part)+1,0) AS part FROM lifecycle_contributions WHERE job_id=${writer}
+        HAVING count(*) FILTER (WHERE release_id=${release} AND purpose<>'history')=0`);
       if (!next || id !== (destination.manifestationId == null ? null : "book:"+destination.manifestationId) ||
           (id === null) !== !!candidate ||
           (group ? group.version !== id || group.owner !== writer || destination.sequenceInManifestation !== position : position !== 0) ||
           !offer || !assignDestination(this.db,writer,destination,next.part,releaseId))
         throw Error("Unbound contribution");
-      const registered = this.db.query<{contribution:number;acquisition:string;key:string;shared:number},[number,number,string,string]>(`
-        SELECT d.id AS contribution,d.acquisition_id AS acquisition,${contributionOffer} AS key,EXISTS (SELECT 1 FROM lifecycle_acquisition_transfers x
+      const registered = typedGet(this.db, sql<{contribution:number;acquisition:string;key:string;shared:number}>`
+        SELECT d.id AS contribution,d.acquisition_id AS acquisition,${sql.raw(contributionOffer)} AS key,EXISTS (SELECT 1 FROM lifecycle_acquisition_transfers x
           WHERE x.transfer_id=d.transfer_id AND x.acquisition_id<>d.acquisition_id) AS shared
-        FROM lifecycle_contributions d WHERE d.job_id=? AND d.part=? AND d.transfer_id=? AND d.release_id=?`)
-        .get(writer,next.part,transfer,release);
+        FROM lifecycle_contributions d WHERE d.job_id=${writer} AND d.part=${next.part} AND d.transfer_id=${transfer} AND d.release_id=${release}`);
       if (!registered) throw Error("Unbound contribution");
       if (registered.key !== offer) {
-        if (!registered.shared || this.db.query(`SELECT 1 FROM lifecycle_source_pairs
-          WHERE acquisition_id=? AND transfer_id=? AND release_id GLOB 'offer:*'`).get(registered.acquisition,transfer))
+        if (!registered.shared || typedGet(this.db, dbSql.selectFrom("lifecycle_source_pairs").select("release_id")
+          .where("acquisition_id", "=", registered.acquisition).where("transfer_id", "=", transfer)
+          .where(sql<boolean>`release_id GLOB 'offer:*'`)))
           throw Error("Unbound contribution");
         const releases = new ReleaseStore(this.db);
         releases.reserve("offer:"+offer);
@@ -103,9 +104,8 @@ export class AcquisitionParts extends ChoiceStore {
   }
 
   source(job:Parameters<typeof writerDestination>[1], releaseId:number) {
-    const rows = this.db.query<{part:number},[number,string]>(`
-      SELECT part FROM lifecycle_contributions WHERE job_id=? AND release_id=? AND purpose<>'history'
-      LIMIT 2`).all(job.id,"book:"+releaseId);
+    const rows = typedAll(this.db, dbSql.selectFrom("lifecycle_contributions").select("part").where("job_id", "=", job.id)
+      .where("release_id", "=", "book:" + releaseId).where("purpose", "!=", "history").limit(2));
     if (rows.length !== 1) return null;
     const {part} = rows[0]!;
     const grant = this.destination(job,part);
@@ -130,19 +130,19 @@ export class AcquisitionParts extends ChoiceStore {
     // Only the version's own acquisition can supply a lone output. Never
     // treat a surviving member of an ordered choice as a singleton.
     // The owner can have discarded an earlier multipart offer.
-    const authorized = this.db.query(`
+    const authorized = typedGet(this.db, sql`
       SELECT 1
-      FROM lifecycle_versions v JOIN jobs j ON j.id=?2
-      WHERE v.id=?1
+      FROM lifecycle_versions v JOIN jobs j ON j.id=${writer}
+      WHERE v.id=${version}
         AND ((j.acquisition_id=v.acquisition_id AND (j.type='item_lifecycle'
-          OR (j.type IN ('download','import') AND 'book:'||j.release_id=?3)))
+          OR (j.type IN ('download','import') AND 'book:'||j.release_id=${origin.release})))
           OR (j.type='acquire' AND j.acquisition_id=v.coordinator_id
           AND EXISTS (SELECT 1 FROM lifecycle_contributions d WHERE d.version_id=v.id AND d.job_id=j.id
-            AND d.position=0 AND d.acquisition_id=v.acquisition_id AND d.release_id=?3 AND d.transfer_id=?4)))
+            AND d.position=0 AND d.acquisition_id=v.acquisition_id AND d.release_id=${origin.release} AND d.transfer_id=${origin.transfer})))
         AND NOT EXISTS (SELECT 1 FROM lifecycle_choice_parts p JOIN lifecycle_choices c ON c.id=p.choice_id
           WHERE p.writer_job_id=j.id AND c.owner_job_id IS NOT j.id)
         AND NOT EXISTS (SELECT 1 FROM lifecycle_choices WHERE version_id=v.id OR id=v.id)
-    `).get(version,writer,origin.release,origin.transfer);
+    `);
     return authorized ? {id:version,writer,release:origin.release,transfer:origin.transfer} : null;
   }
 
@@ -150,21 +150,21 @@ export class AcquisitionParts extends ChoiceStore {
   // release and the entire file set. Even one managed edge rules it out.
   localOutput(version:string, output:PartOutput) {
     if (!output.files.length || !output.nativeId || new Set(output.files).size !== output.files.length) return null;
-    const files = this.db.query<{file:string},[string,number,string,string]>(`
+    const files = typedAll(this.db, sql<{file:string}>`
       SELECT s.file_id AS file FROM lifecycle_versions v
       JOIN jobs j USING(acquisition_id)
       JOIN lifecycle_release_sources r ON r.acquisition_id=v.acquisition_id AND r.release_id='book:'||j.release_id
       JOIN lifecycle_file_sources s ON s.version_id=v.id AND s.acquisition_id=r.acquisition_id AND s.part=r.part
-      WHERE v.id=?1 AND j.id=?2 AND r.release_id=?3 AND v.file_manifest=${fileManifest}
+      WHERE v.id=${version} AND j.id=${output.writer} AND r.release_id=${output.release} AND v.file_manifest=${sql.raw(fileManifest)}
         AND NOT EXISTS (SELECT 1 FROM lifecycle_origin_holds WHERE version_id=v.id)
         AND NOT EXISTS (SELECT 1 FROM lifecycle_choices WHERE version_id=v.id OR id=v.id)
         AND NOT EXISTS (SELECT 1 FROM lifecycle_choice_parts WHERE writer_job_id=j.id)
         AND NOT EXISTS (SELECT 1 FROM lifecycle_acquisition_transfers WHERE acquisition_id=j.acquisition_id)
         AND NOT EXISTS (SELECT 1 FROM lifecycle_version_origins WHERE version_id=v.id)
-        AND NOT EXISTS (SELECT 1 FROM lifecycle_transfers WHERE native_id=?4)
+        AND NOT EXISTS (SELECT 1 FROM lifecycle_transfers WHERE native_id=${output.nativeId})
         AND NOT EXISTS (SELECT 1 FROM lifecycle_version_files f LEFT JOIN lifecycle_file_sources x USING(version_id,item_id,file_id)
           WHERE f.version_id=v.id AND (x.acquisition_id IS NOT r.acquisition_id OR x.part IS NOT r.part))
-      ORDER BY s.file_id`).all(version,output.writer,output.release,output.nativeId);
+      ORDER BY s.file_id`);
     const expected = new Set(output.files);
     if (files.length !== expected.size || !files.every(row => expected.delete(row.file))) return null;
     return {id:version,local:output};
@@ -172,12 +172,12 @@ export class AcquisitionParts extends ChoiceStore {
 
   proof(version:string, outputs:readonly PartOutput[]) {
     if (!outputs.length || outputs.some(output => this.cancelled(output.writer))) return null;
-    const rows = this.db.query<{choiceId:string|null;file:string;release:string;transfer:string;nativeId:string;clientId:string},[string]>(`
+    const rows = typedAll(this.db, sql<{choiceId:string|null;file:string;release:string;transfer:string;nativeId:string;clientId:string}>`
       SELECT DISTINCT o.choice_id AS choiceId,o.file_id AS file,o.release_id AS release,o.transfer_id AS transfer,
         o.native_id AS nativeId,o.client_id AS clientId
-      FROM (${provenFiles}) o
-      WHERE o.version_id=? AND (o.choice_id IS NOT NULL OR o.acquisition_id=o.version_acquisition_id)
-      ORDER BY o.item_id,o.sequence,o.file_id`).all(version);
+      FROM (${sql.raw(provenFiles)}) o
+      WHERE o.version_id=${version} AND (o.choice_id IS NOT NULL OR o.acquisition_id=o.version_acquisition_id)
+      ORDER BY o.item_id,o.sequence,o.file_id`);
     const row = rows[0];
     if (!row) return null;
     const choice = row.choiceId === null ? this.singleWriter(version,outputs[0]!.writer,row) : this.get(row.choiceId);

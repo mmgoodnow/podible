@@ -1,16 +1,16 @@
+import type { Access } from "../runtime/store-ports";
 import { isExecutionInterruption } from "../runtime/execution-control";
 import { copyId, copyInput as input, dispatch, type publicationCopies } from "@podible/application/reuse-command";
 import { admitItemCopies } from "./reuse-items";
 import { z } from "zod";
-import type { BooksRepo } from "../repo";
 import type { ReleaseRow } from "../app-types";
 import { isBookCrossSeedScope, type CrossSeedScope } from "./cross-seed-state";
 import { rememberSelectedCopies } from "./selected-copies";
 import type { ReleaseOffer } from "./release-offer";
 import { queueSelectedCrossSeeds, type ReuseQueue } from "./cross-seed";
 
-type DispatchRepo = ReuseQueue & Parameters<typeof admitItemCopies>[0] & Pick<BooksRepo,"operations"|"bookReleases"> &
-  {assets:Pick<BooksRepo["assets"],"listAssetsByBook">};
+type DispatchRepo = ReuseQueue & Parameters<typeof admitItemCopies>[0] & Access<"operations" | "bookReleases"> &
+  {assets:Pick<Access<"assets">["assets"],"listAssetsByBook">};
 
 export const copyDispatchId = z.string().regex(/^dispatch-selected-copies:[a-f0-9]{64}$/);
 

@@ -1,3 +1,5 @@
+import type { Stores } from "../runtime/capabilities";
+import type { Access } from "../runtime/store-ports";
 import { withAgentUsageAccounting } from "../agent-usage";
 import { isExecutionInterruption } from "../runtime/execution-control";
 import { effectCheckpoint, validateStallMs } from "../runtime/execution-effects";
@@ -7,9 +9,8 @@ import { retirementWake } from "../media/torrent-retirement-worker";
 import type { observeRetentionDisk } from "../media/retention-filesystem";
 import { maintenanceReceipts } from "./maintenance-operation";
 import { JOB_TYPES, isMachineJob, jobPolicy, type JobName, type MachineJob } from "../job-types";
-import type { WorkerContext } from "./context";
 import { createAdmission } from "./operation-admission";
-import { runJobOperation, type JobClaim } from "./job-operation";
+import { runJobOperation, type JobClaim, type JobOwner } from "./job-operation";
 import { mediaOperations } from "./media-adapters";
 import { processJob } from "./dispatcher";
 import { feedDecisions } from "../media/feed-decisions";
@@ -35,14 +36,18 @@ type Options = {
   observeDisk?: typeof observeRetentionDisk;
   leaseMs?: number;
   stallMs?: number;
-  processJob?: typeof import("./dispatcher").processJob;
+  processJob?: (ctx: Parameters<typeof processJob>[0] & Stores<"jobExecutionGeneration">,
+    job: Parameters<typeof processJob>[1]) => ReturnType<typeof processJob>;
   backfill?: Parameters<typeof advanceBackfill>[2];
   chapterDeps?: Parameters<typeof advanceChapters>[2];
   afterBatch?: Parameters<typeof mediaOperations>[1];
 };
 type Handler = (claim: JobClaim) => Promise<void>;
 
-export function machineHandlers(ctx: WorkerContext, options: Options = {}): Record<MachineJob, Handler> {
+type MachineContext = Parameters<typeof mediaOperations>[0] & Parameters<typeof advanceBackfill>[0]
+  & Parameters<typeof advanceChapters>[0];
+
+export function machineHandlers(ctx: MachineContext, options: Options = {}): Record<MachineJob, Handler> {
   return {
     ...mediaOperations(ctx, options.afterBatch),
     torrent_reuse_backfill: claim => advanceBackfill(ctx, claim, options.backfill),
@@ -51,12 +56,18 @@ export function machineHandlers(ctx: WorkerContext, options: Options = {}): Reco
 }
 
 // Each call runs at most one lease; SQLite controls concurrency.
-export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
+type ClaimedStores = Parameters<typeof processJob>[0]["repo"] & Parameters<typeof retirementWake>[0]["repo"]
+  & Access<"operations" | "jobExecutionGeneration">;
+type DispatcherContext = MachineContext & Stores<"jobDedupeKey" | "latestJobByDedupePrefix"> & {
+  repo: JobOwner<ClaimedStores> & Parameters<typeof createAdmission>[0] & Parameters<typeof withAgentUsageAccounting>[0];
+};
+
+export function operationDispatcher(ctx: DispatcherContext, options: Options = {}) {
   if (options.stallMs !== undefined) validateStallMs(options.stallMs);
   const locks = ctx.activeLocks ??= new Set();
   const nextJob = createAdmission(ctx.repo, locks, options.leaseMs);
   function run(kind: JobName): Handler {
-    return claim => runJobOperation(ctx.repo, claim, kind + "-failed", async (repo, job, active) => {
+    return claim => runJobOperation<ClaimedStores>(ctx.repo, claim, kind + "-failed", async (repo, job, active) => {
       if (claim.stage !== jobPolicy[kind].stage || claim.kind !== kind)
         throw new Error("Invalid operation stage");
       const state = cooldown.parse(claim.state_json ? JSON.parse(claim.state_json) : { v: 1, retries: 0, decisions: {} });
@@ -99,7 +110,7 @@ export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
     });
   }
   function maintain(kind: JobName): Handler {
-    return claim => runJobOperation(ctx.repo, claim, kind + "-failed", async (repo, job, active) => {
+    return claim => runJobOperation<ClaimedStores>(ctx.repo, claim, kind + "-failed", async (repo, job, active) => {
       const activeLocks = new Set(locks);
       if (claim.kind !== kind || claim.stage !== jobPolicy[kind].stage || !activeLocks.has("*"))
         throw new Error("Maintenance requires exclusive admission");

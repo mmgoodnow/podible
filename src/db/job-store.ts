@@ -1,10 +1,10 @@
+import { dbSql, typedGet, typedAll, sql } from "@podible/database";
 import { admit, type AdmissionCommand } from "./lifecycle/admission";
 import { sourceOrigin, SourceStore } from "@podible/lifecycle/contributions";
 import type { Database } from "bun:sqlite";
 import type { Resume, WithdrawalPlan } from "@podible/engine/demand";
 import { AttemptStore } from "@podible/lifecycle/store";
 import { assertPositiveInt } from "./positive-id";
-import { dbSql, typedGet } from "./typed";
 import { ensureJob, linkJob } from "./job-records";
 import { operationId, operationJobs } from "./operation-jobs";
 import { handoff, pendingRegistration, reservedJobs, transitionWriter } from "./lifecycle/job-links";
@@ -40,9 +40,9 @@ export type CreateJobInput = {
 
 // Only installation creates the marker. Missing evidence is not an empty queue.
 export function initializeJobs(db: Database, extra?: Parameters<typeof operationJobs>[2]) {
-  if (!db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='operation_cutover'").get())
+  if (!typedGet(db, sql`SELECT 1 FROM sqlite_schema WHERE type='table' AND name='operation_cutover'`))
     throw new Error("Unconverted jobs: missing operation cutover marker");
-  const rows = db.query<{version:number}, []>("SELECT version FROM operation_cutover").all();
+  const rows = typedAll(db, dbSql.selectFrom("operation_cutover").select("version"));
   if (rows.length !== 1 || rows[0]?.version !== 1) throw new Error("Invalid operation cutover");
   return operationJobs(db, new OperationStore(db, () => {}), extra);
 }
@@ -96,14 +96,13 @@ export class JobStore {
     const result = new Map<number, JobWait[]>();
     if (!jobIds.length || !this.lifecycle.reader?.waits) return result;
     if (jobIds.length > 100 || jobIds.some(id => !Number.isSafeInteger(id) || id < 1)) throw new Error("Invalid job wait observation request");
-    const rows = this.db.query(`SELECT job_id,run_id FROM job_executions WHERE job_id IN (${jobIds.map(() => "?").join(",")})`)
-      .all(...jobIds) as { job_id: number; run_id: string }[];
+    const rows = typedAll(this.db, dbSql.selectFrom("job_executions").select(["job_id", "run_id"]).where("job_id", "in", jobIds));
     const observed = this.lifecycle.reader.waits(rows.map(row => row.run_id));
     for (const row of rows) if (observed.has(row.run_id)) result.set(row.job_id, observed.get(row.run_id)!);
     return result;
   }
   listExecutionJobs(): JobRow[] {
-    return this.jobRows("ORDER BY j.id").filter((job) => isOperationJob(job.type) && job.status !== "succeeded");
+    return this.jobRows(this.jobQuery().orderBy("j.id")).filter((job) => isOperationJob(job.type) && job.status !== "succeeded");
   }
   listActivityJobs(): JobRow[] {
     const reader = this.lifecycle.reader;
@@ -114,7 +113,7 @@ export class JobStore {
     const jobs: JobRow[] = [];
     for (let offset = 0; offset < ids.length; offset += 500) {
       const batch = ids.slice(offset, offset + 500);
-      jobs.push(...this.jobRows(`WHERE j.id IN (${batch.map(() => "?").join(",")}) ORDER BY j.id`, batch).filter(relevant));
+      jobs.push(...this.jobRows(this.jobQuery().where("j.id", "in", batch).orderBy("j.id")).filter(relevant));
     }
     return jobs;
   }
@@ -126,8 +125,8 @@ export class JobStore {
     if (!ids.length) return new Map();
     const encoded = JSON.stringify(ids);
     const reader = this.lifecycle.reader;
-    const rows = this.db.query<{ id: number; run_id: string | null }, [string]>(`SELECT j.id,e.run_id
-      FROM json_each(?) ids JOIN jobs j ON j.id=ids.value LEFT JOIN job_executions e ON e.job_id=j.id`).all(encoded);
+    const rows = typedAll(this.db, sql<{ id: number; run_id: string | null }>`SELECT j.id,e.run_id
+      FROM json_each(${encoded}) ids JOIN jobs j ON j.id=ids.value LEFT JOIN job_executions e ON e.job_id=j.id`);
     const runs = rows.flatMap(row => row.run_id ? [row.run_id] : []);
     const statuses = reader.readStatuses?.(runs) ?? new Map([...reader.read(runs)].map(([run, job]) => [run, job.status]));
     return new Map(rows.map(row => {
@@ -190,17 +189,18 @@ export class JobStore {
   }
 
   latestDiscovery(bookId:number, policy:string) {
-    return this.db.query<{id:number},[number,string]>(`
-      SELECT j.id FROM jobs j JOIN lifecycle_acquisitions a ON j.acquisition_id=a.id
-      WHERE j.book_id=? AND j.type='acquire' AND a.id='discovery:'||j.id
-        AND a.decision_json ->> '$.policy'=? ORDER BY j.id DESC LIMIT 1`).get(bookId,policy)?.id ?? null;
+    return typedGet(this.db, dbSql.selectFrom("jobs as j").innerJoin("lifecycle_acquisitions as a", "j.acquisition_id", "a.id")
+      .select("j.id").where("j.book_id", "=", bookId).where("j.type", "=", "acquire")
+      .where(sql<boolean>`a.id='discovery:'||j.id AND a.decision_json ->> '$.policy'=${policy}`)
+      .orderBy("j.id", "desc").limit(1))?.id ?? null;
   }
 
   discoveryDecision(job:number) {
-    const row = this.db.query<{value:string},[number]>(`
-      SELECT a.decision_json AS value FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
-      WHERE j.id=? AND j.type='acquire' AND a.id='discovery:'||j.id AND a.decision_json IS NOT NULL
-        AND j.book_id=a.decision_json ->> '$.bookId'`).get(job);
+    const row = typedGet(this.db, dbSql.selectFrom("jobs as j").innerJoin("lifecycle_acquisitions as a", "j.acquisition_id", "a.id")
+      .select("a.decision_json as value").where("j.id", "=", job).where("j.type", "=", "acquire")
+      .where("a.decision_json", "is not", null)
+      .where(sql<boolean>`a.id='discovery:'||j.id AND j.book_id=a.decision_json ->> '$.bookId'`)
+      .$narrowType<{ value: string }>());
     if (!row) throw Error("Missing discovery decision");
     return JSON.parse(row.value) as unknown;
   }
@@ -216,19 +216,18 @@ export class JobStore {
   }
 
   protected hasEditionWork(id:number) {
-    if (this.jobRows(
-      "JOIN lifecycle_contributions d ON d.job_id=j.id WHERE j.type<>'download' AND d.version_id=?",["book:"+id]
-    ).some(job => job.status === "queued" || job.status === "running" || job.status === "failed")) return true;
-    const other = "j.type NOT IN ('download','import') AND ";
-    return this.jobRows("WHERE " + other + "json_valid(j.payload_json) AND CAST(json_extract(j.payload_json, '$.manifestationId') AS INTEGER) = ?",[id])
+    const linked = this.jobQuery().innerJoin("lifecycle_contributions as d", "d.job_id", "j.id")
+      .where("j.type", "!=", "download").where("d.version_id", "=", "book:" + id);
+    if (this.jobRows(linked).some(job => job.status === "queued" || job.status === "running" || job.status === "failed")) return true;
+    return this.jobRows(this.jobQuery().where("j.type", "not in", ["download", "import"])
+      .where(sql<boolean>`json_valid(j.payload_json) AND CAST(json_extract(j.payload_json, '$.manifestationId') AS INTEGER) = ${id}`))
       .some(job => job.status === "queued" || job.status === "running");
   }
 
   // Query live item membership, never the requester who happened to queue the job.
   reservationWanted(jobId: number, item: string) {
-    const attempt = this.db.query<{ id: string }, [number]>(`
-      SELECT a.id FROM lifecycle_acquisitions a JOIN jobs j ON j.acquisition_id=a.id
-      WHERE j.id=? AND a.status='open'`).get(jobId);
+    const attempt = typedGet(this.db, dbSql.selectFrom("lifecycle_acquisitions as a").innerJoin("jobs as j", "j.acquisition_id", "a.id")
+      .select("a.id").where("j.id", "=", jobId).where("a.status", "=", "open"));
     if (!attempt) throw new Error("Missing open acquisition for job");
     return new AttemptStore(this.db).wanted(attempt.id).includes(item);
   }
@@ -251,10 +250,12 @@ export class JobStore {
     return null;
   }
 
-  protected jobRows(suffix = "", params: Array<string | number | null> = []): JobRow[] {
-    const rows = this.db
-      .query(`SELECT j.*, e.run_id FROM jobs j LEFT JOIN job_executions e ON e.job_id=j.id ${suffix}`)
-      .all(...params) as Array<JobRow & { run_id: string | null }>;
+  private jobQuery() {
+    return dbSql.selectFrom("jobs as j").leftJoin("job_executions as e", "e.job_id", "j.id")
+      .selectAll("j").select("e.run_id").$narrowType<{ type: JobRow["type"] }>();
+  }
+  protected jobRows(query = this.jobQuery()): JobRow[] {
+    const rows = typedAll(this.db, query);
     const reader = this.lifecycle.reader;
     const lifecycle = reader.read(rows.flatMap((row) => (row.run_id ? [row.run_id] : [])));
     return rows.map(({ run_id, ...row }) => {
@@ -269,18 +270,18 @@ export class JobStore {
   }
   getJob(jobId: number): JobRow | null {
     assertPositiveInt(jobId);
-    return this.jobRows("WHERE j.id = ?", [jobId])[0] ?? null;
+    return this.jobRows(this.jobQuery().where("j.id", "=", jobId))[0] ?? null;
   }
   getJobs(ids: number[]): Map<number, JobRow> {
     if (!ids.length) return new Map();
-    return new Map(this.jobRows("WHERE j.id IN (SELECT value FROM json_each(?))", [JSON.stringify(ids)])
+    return new Map(this.jobRows(this.jobQuery().where(sql<boolean>`j.id IN (SELECT value FROM json_each(${JSON.stringify(ids)}))`))
       .map(job => [job.id, job]));
   }
   /** Fresh execution fence, without reading payloads, step attempts or history. */
   getJobStatus(jobId: number): JobStatus | null {
     assertPositiveInt(jobId);
-    const row = this.db.query(`SELECT e.run_id FROM jobs j LEFT JOIN job_executions e ON e.job_id=j.id WHERE j.id=?`)
-      .get(jobId) as { run_id: string | null } | null;
+    const row = typedGet(this.db, dbSql.selectFrom("jobs as j").leftJoin("job_executions as e", "e.job_id", "j.id")
+      .select("e.run_id").where("j.id", "=", jobId));
     if (!row) return null;
     const reader = this.lifecycle.reader;
     if (!row.run_id) return "queued";
@@ -289,15 +290,16 @@ export class JobStore {
     return status;
   }
   latestSelection(bookId:number, id:string) {
-    return this.jobRows("WHERE j.book_id=? AND j.type='acquire' AND json_extract(j.payload_json,'$.fixedSelection')=? ORDER BY j.id DESC LIMIT 1",[bookId,id])[0];
+    return this.jobRows(this.jobQuery().where("j.book_id", "=", bookId).where("j.type", "=", "acquire")
+      .where(sql<boolean>`json_extract(j.payload_json,'$.fixedSelection')=${id}`).orderBy("j.id", "desc").limit(1))[0];
   }
   listJobsByType(type: JobRow["type"]): JobRow[] {
-    return this.jobRows("WHERE j.type = ? ORDER BY j.id DESC", [type]);
+    return this.jobRows(this.jobQuery().where("j.type", "=", type).orderBy("j.id", "desc"));
   }
   private activeBookJobs(scope: number | number[]) {
-    const jobs = this.db.query<{id:number},[number|string]>(`SELECT id FROM jobs
-      WHERE type='acquire' AND ${typeof scope === "number" ? "book_id=?" : "id IN (SELECT value FROM json_each(?))"}`)
-      .all(typeof scope === "number" ? scope : JSON.stringify(scope));
+    const jobs = typedAll(this.db, dbSql.selectFrom("jobs").select("id").where("type", "=", "acquire")
+      .where(eb => typeof scope === "number" ? eb("book_id", "=", scope)
+        : sql<boolean>`id IN (SELECT value FROM json_each(${JSON.stringify(scope)}))`));
     const statuses = this.getJobStatuses(jobs.map(row => row.id));
     return jobs.filter(row => ["queued","running"].includes(statuses.get(row.id) ?? ""));
   }
@@ -318,22 +320,22 @@ export class JobStore {
     });
   }
   readBookActivity(bookId: number) {
-    const jobs = this.jobRows("WHERE j.book_id=? AND j.type IN ('acquire','import') ORDER BY j.id DESC LIMIT 12", [bookId]);
+    const jobs = this.jobRows(this.jobQuery().where("j.book_id", "=", bookId)
+      .where("j.type", "in", ["acquire", "import"]).orderBy("j.id", "desc").limit(12));
     const active = this.activeBookJobs(bookId);
     const downloads = this.pendingDownloads(active.map(row => row.id)).filter(row => row.registration_id !== null);
     return { jobs, activeAcquisition:active.length > 0,
       activeDownload:downloads.length > 0 };
   }
   listReleaseDownloadJobs(releaseId: number): JobRow[] {
-    return this.jobRows(`WHERE (j.release_id=? AND j.type='download') OR
+    return this.jobRows(this.jobQuery().where(sql<boolean>`(j.release_id=${releaseId} AND j.type='download') OR
       (j.type='acquire' AND j.acquisition_id='discovery:'||j.id AND EXISTS (
-        SELECT 1 FROM lifecycle_contributions d WHERE d.job_id=j.id AND d.release_id=?))
-      ORDER BY j.id DESC`, [releaseId,"book:"+releaseId]);
+        SELECT 1 FROM lifecycle_contributions d WHERE d.job_id=j.id AND d.release_id=${"book:" + releaseId}))`).orderBy("j.id", "desc"));
   }
   private boundAcquisition(job:JobRow) {
-    const row = this.db.query<{id:string},[number,string,number|null,number|null]>(`
-      SELECT acquisition_id AS id FROM jobs WHERE id=? AND type=? AND book_id IS ? AND release_id IS ?
-        AND acquisition_id IS NOT NULL`).get(job.id,job.type,job.book_id,job.release_id);
+    const row = typedGet(this.db, dbSql.selectFrom("jobs").select("acquisition_id as id")
+      .where("id", "=", job.id).where("type", "=", job.type).where("book_id", "is", job.book_id)
+      .where("release_id", "is", job.release_id).where("acquisition_id", "is not", null).$narrowType<{ id: string }>());
     if (!row || (job.release_id !== null && row.id !== sourceOrigin(this.db,"book:"+job.release_id).acquisition_id))
       throw new Error("Missing acquisition authorization for job");
     return row.id;
@@ -377,11 +379,12 @@ export class JobStore {
     const parts = attachedSources(this.selectionState(jobId),bookId);
     if (!parts.length) return false;
     const item = media+":"+bookId;
-    const receipt = this.db.query("SELECT 1 FROM lifecycle_events WHERE item_id=? AND event='manual-join' AND reference=?");
+    const receipt = dbSql.selectFrom("lifecycle_events").select("sequence")
+      .where("item_id", "=", item).where("event", "=", "manual-join");
     return parts.every(({release,part,hash,registration},position) => {
       const current = this.manualSource(job,release);
       if (!current || current.row.media_type !== media || current.row.registration_id !== registration ||
-          current.source.part !== part || current.source.infoHash !== hash || !receipt.get(item,current.reference)) return false;
+          current.source.part !== part || current.source.infoHash !== hash || !typedGet(this.db, receipt.where("reference", "=", current.reference))) return false;
       const authority = sourceOrigin(this.db,"book:"+release).authority;
       if (authority !== "both" && authority !== "independent") return false;
       if (current.source.sequenceInManifestation !== position) return false;
@@ -408,21 +411,23 @@ export class JobStore {
     });
   }
   latestJobByType(type: JobRow["type"]): JobRow | null {
-    return this.jobRows("WHERE j.type = ? ORDER BY j.id DESC LIMIT 1", [type])[0] ?? null;
+    return this.jobRows(this.jobQuery().where("j.type", "=", type).orderBy("j.id", "desc").limit(1))[0] ?? null;
   }
   latestJobByDedupePrefix(type: JobType, prefix: string): JobRow | null {
-    return this.jobRows("WHERE j.type = ? AND substr(j.dedupe_key,1,?) = ? AND j.book_id IS NULL AND j.release_id IS NULL AND (j.payload_json IS NULL OR j.payload_json='{}') ORDER BY j.id DESC LIMIT 1",
-      [type, prefix.length, prefix])[0] ?? null;
+    return this.jobRows(this.jobQuery().where("j.type", "=", type).where("j.book_id", "is", null)
+      .where("j.release_id", "is", null).where(sql<boolean>`substr(j.dedupe_key,1,${prefix.length}) = ${prefix}`)
+      .where(eb => eb.or([eb("j.payload_json", "is", null), eb("j.payload_json", "=", "{}")]))
+      .orderBy("j.id", "desc").limit(1))[0] ?? null;
   }
   ownsSeed(job: JobRow) {
-    return !!this.db.query(`SELECT 1 FROM jobs WHERE id=? AND type='torrent_reuse'
-      AND acquisition_id IS NULL AND payload_json=?`).get(job.id,job.payload_json);
+    return !!typedGet(this.db, dbSql.selectFrom("jobs").select("id").where("id", "=", job.id).where("type", "=", "torrent_reuse")
+      .where("acquisition_id", "is", null).where("payload_json", "=", job.payload_json));
   }
   jobDedupeKey(jobId: number): string | null {
-    return (this.db.query("SELECT dedupe_key FROM jobs WHERE id=?").get(jobId) as { dedupe_key: string | null } | null)?.dedupe_key ?? null;
+    return typedGet(this.db, dbSql.selectFrom("jobs").select("dedupe_key").where("id", "=", jobId))?.dedupe_key ?? null;
   }
   listRecentJobs(limit = 25): JobRow[] {
-    return this.jobRows("ORDER BY j.id DESC LIMIT ?", [Math.max(1, Math.trunc(limit))]);
+    return this.jobRows(this.jobQuery().orderBy("j.id", "desc").limit(Math.max(1, Math.trunc(limit))));
   }
 
   resumeWriters(actions: readonly Resume[], restart?: (job: JobRow) => void) {

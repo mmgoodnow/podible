@@ -3,12 +3,17 @@ import { z } from "zod";
 import { catalogWork } from "@podible/application/item-command";
 import { familyFor } from "../media/item-family";
 import { defineMethod, defineRouter } from "./framework";
+import type { RpcContext } from "./shared";
+import type { Access } from "../runtime/store-ports";
+
+export type ItemsStores = Access<"itemJobs">
+  & Parameters<typeof discoverSeed>[0];
 
 const resultSchema = z.strictObject({ requestId: z.string().uuid(), jobId: z.number().int().positive().nullable() });
 function change(action: "upgrade" | "reuse" | "withdraw", summary: string) {
   return defineMethod({
     auth: "user", summary, paramsSchema: z.strictObject({ requestId: z.string().uuid() }), resultSchema,
-    handler(ctx,{ requestId }) {
+    handler(ctx: RpcContext<ItemsStores>,{ requestId }) {
       const jobs = ctx.repo.itemJobs;
       const user = ctx.session!.user_id;
       const { workId } = jobs.owned(requestId,user);
@@ -24,7 +29,7 @@ export const itemsRouter = defineRouter({
     auth:"user", summary:"Request catalog items and share any pending acquisitions.",
     paramsSchema: z.strictObject({ family:z.string().min(1).max(64), catalogId:z.string().min(1).max(512) }),
     resultSchema,
-    async handler(ctx,{ family,catalogId }) {
+    async handler(ctx: RpcContext<ItemsStores>,{ family,catalogId }) {
       const adapter = familyFor(ctx.itemServices?.families,family);
       const work = catalogWork.parse(await adapter.resolve(catalogId));
       return ctx.repo.itemJobs.request(ctx.session!.user_id,family,work);

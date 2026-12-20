@@ -1,3 +1,5 @@
+import type { Stores } from "../runtime/capabilities";
+import type { WorkerTask } from "./context";
 import { createHash } from "node:crypto";
 import { acquisitionSubject, continueItems, settlement } from "@podible/engine/acquisition";
 import { videoQualityPolicySchema } from "@podible/video/quality";
@@ -15,7 +17,6 @@ import {
 import type { TvInspectionStore } from "../tv/inspection";
 import { tvRoots, tvViewEntries } from "../tv/publication";
 import type { TvServices } from "../tv/runtime";
-import type { WorkerContext } from "./context";
 import { pendingProjection, recoverPublishedView } from "./media-completion";
 
 type View = Parameters<typeof recoverPublishedView<ViewRoots>>[1];
@@ -24,7 +25,7 @@ type Media = "movie" | "tv";
 // A restart after promotion reconciles the published files. It must never
 // take a new snapshot or return to discovery, even if new demand arrived.
 async function openVideoAttempt<A extends VideoAttempt<Media>>(
-  ctx: WorkerContext, job: JobRow, media: Media, repo: {
+  ctx: Parameters<typeof recoverPublishedView>[0] & Parameters<typeof pendingProjection>[0], job: JobRow, media: Media, repo: {
     acquisition(id: number): A | null;
     publishedItems(attempt: A): ReturnType<View["selected"]>;
     version(id: number): { files: ReturnType<View["files"]> } | null;
@@ -46,7 +47,7 @@ async function openVideoAttempt<A extends VideoAttempt<Media>>(
   return { settings, acquisition, roots: roots(), ...pendingProjection(ctx, media, acquisition.target_id, acquisition.id) };
 }
 
-function videoExecution<Stage extends string>(ctx: WorkerContext, job: JobRow, media: Media,
+function videoExecution<Stage extends string>(ctx: WorkerTask<"candidateHistory" | "getJsonState" | "setJsonState">, job: JobRow, media: Media,
   attempt: { acquisition: VideoAttempt<Media>; roots: ViewRoots },
   repo: { event(target: number, owner: number, key: string, stage: Stage, message: string): void },
   validate: () => void,
@@ -75,7 +76,13 @@ function videoExecution<Stage extends string>(ctx: WorkerContext, job: JobRow, m
   return { active, emit, startReview };
 }
 
-export async function prepareMovie(ctx: WorkerContext, job: JobRow, services: MovieServices) {
+type VideoTask = Parameters<typeof openVideoAttempt>[0] & Parameters<typeof videoExecution>[0]
+  & Stores<"releaseHealth" | "registrationCache" | "registrations" | "rankings" | "jobExecutionGeneration"
+    | "releaseInbox" | "trackerAnnounces" | "retention" | "contentLoss" | "bookReleases" | "selections"
+    | "claimAcquisitionLatency" | "readAcquisitionEventTime">
+  & { repo: Parameters<typeof import("../media/reuse-dispatch").approvedCopies>[0] };
+
+export async function prepareMovie(ctx: VideoTask & Stores<"movies">, job: JobRow, services: MovieServices) {
   const repo = ctx.repo.movies;
   const attempt = await openVideoAttempt(ctx, job, "movie", repo, roots => movieViewEntries(repo, roots));
   if (!attempt) return null;
@@ -111,7 +118,7 @@ export async function prepareMovie(ctx: WorkerContext, job: JobRow, services: Mo
 
 export type MovieRun = NonNullable<Awaited<ReturnType<typeof prepareMovie>>>;
 
-export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvServices, inspections: TvInspectionStore) {
+export async function prepareTv(ctx: VideoTask & Stores<"tv" | "getJobStatuses" | "crossSeed" | "admit" | "linkContinuation">, job: JobRow, services: TvServices, inspections: TvInspectionStore) {
   const repo = ctx.repo.tv;
   const attempt = await openVideoAttempt(ctx, job, "tv", repo, roots => tvViewEntries(repo, roots));
   if (!attempt) return null;

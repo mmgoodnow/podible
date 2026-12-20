@@ -2,11 +2,11 @@ import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
 import { TRPCError } from "@trpc/server";
 import { Hono } from "hono";
 import { validMutationOrigin } from "../rpc/framework";
-import type { BooksRepo } from "../repo";
+
 import { appRouter } from "../trpc";
 import type { HttpEnv } from "./middleware";
 
-export function createTrpcRoutes(repo: BooksRepo, startTime: number, dependencies: {
+export function createTrpcRoutes(repo: import("../rpc/shared").RpcContext["repo"], startTime: number, dependencies: {
   movieServices?: import("../movies/operations").MovieServices;
   bookTorrentClient?: import("../media/torrent-client").TorrentClient;
   acquisitionEvents?: import("../runtime/acquisition-events").AcquisitionEvents;

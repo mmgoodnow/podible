@@ -1,7 +1,9 @@
 import { playableVideoMember } from "@podible/video/containers";
 import path from "node:path";
 import { z } from "zod";
-import type { BooksRepo } from "../repo";
+import type { TorrentRecord } from "@podible/lifecycle/registration";
+import type { SettingsStore } from "../db/settings-store";
+import type { TvAcquisition, TvVersion } from "./types";
 import type { TorrentClient, TorrentSnapshot } from "../media/torrent-client";
 import { downloadComplete, matchesTorrent } from "../media/download-lifecycle";
 import { inspectDownloadMembers, videoFileIdentity } from "../media/download-members";
@@ -21,7 +23,20 @@ export const tvSourceSchema = z.object({
 export type TvSource = z.infer<typeof tvSourceSchema>;
 const labels = z.object({ identityVerified: z.literal(true), releaseTitle: z.string(), provider: z.string() });
 
-function bound(source: TvSource, downloads: ReturnType<BooksRepo["tv"]["downloads"]>) {
+type Download = Pick<TorrentRecord, "client_id" | "native_id" | "offer_key" | "location_json">;
+type SourceReads = Pick<SettingsStore, "getJsonState"> & {
+  jobExecutionGeneration(jobId: number): number | null;
+  releaseHealth: { isOfferBlocked(offer: { key: string; infoHash: string }): boolean };
+  tv: {
+    versionSources(targetId: number): readonly {
+      version: Pick<TvVersion, "id" | "facts" | "files">;
+      acquisition: Pick<TvAcquisition, "id" | "finished_at" | "job_id">;
+      downloads: readonly Download[];
+    }[];
+  };
+};
+
+function bound(source: TvSource, downloads: readonly Download[]) {
   return downloads.some((download) => {
     if (download.client_id !== source.ref.clientId || download.native_id !== source.ref.nativeId || download.offer_key !== source.offerKey) return false;
     try { const location = JSON.parse(download.location_json); return location.rootId === "tv" && location.relativePath === source.location.relativePath; }
@@ -29,7 +44,7 @@ function bound(source: TvSource, downloads: ReturnType<BooksRepo["tv"]["download
   });
 }
 
-export async function reusableTvSources(repo: BooksRepo, targetId: number, acquisitionId: number, missingEpisodeIds: number[]) {
+export async function reusableTvSources(repo: SourceReads, targetId: number, acquisitionId: number, missingEpisodeIds: number[]) {
   const sources = new Map<string, { source: TvSource; accounted: Map<number, Set<number>> }>();
   for (const row of repo.tv.versionSources(targetId)) {
     const { version, acquisition, downloads } = row;

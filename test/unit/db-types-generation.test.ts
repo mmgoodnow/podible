@@ -11,7 +11,7 @@ describe("migration-owned DB types", () => {
   test("committed output deterministically matches the actual finalized app schema", () => {
     const generated = generateDatabaseTypes();
     expect(generateDatabaseTypes()).toBe(generated);
-    expect(readFileSync(new URL("../../src/db/schema.ts", import.meta.url), "utf8")).toBe(generated);
+    expect(readFileSync(new URL("../../packages/database/schema.ts", import.meta.url), "utf8")).toBe(generated);
     using db = openDatabase(":memory:");
     expect((db.query("SELECT name FROM pragma_table_info('jobs')").all() as { name: string }[]).map((c) => c.name))
       .not.toContain("status");

@@ -1,5 +1,5 @@
+import type { Access } from "../runtime/store-ports";
 import path from "node:path";
-import type { BooksRepo } from "../repo";
 import { movieViewEntries } from "../movies/publication";
 import type { AdmissionCommand } from "../db/lifecycle/admission";
 import type { LossInventory } from "./content-loss";
@@ -38,8 +38,13 @@ function scoped<T extends object>(repo: T, overrides: Partial<T>): T {
   } });
 }
 
+type RecoveryAccess = Access<
+  "latestDiscovery" | "discoveryDecision" | "readRecoveryInventory" | "recoveryCommands" | "transaction" | "contentLoss" | "createJob" | "admit" |
+  "readSettings" | "getJsonState" | "retention" | "getJob" | "movies" | "tv"
+>;
+
 export class RecoveryService {
-  constructor(private readonly repo: BooksRepo, private services?:Pick<ItemServices,"families"> & Partial<Pick<ItemServices,"storage">>) {}
+  constructor(private readonly repo: RecoveryAccess, private services?:Pick<ItemServices,"families"> & Partial<Pick<ItemServices,"storage">>) {}
 
   inventory(input: z.input<typeof recoveryInventoryParamsSchema>) {
     const params = recoveryInventoryParamsSchema.parse(input);
@@ -91,7 +96,7 @@ export class RecoveryService {
         }
         if (fresh.resource.action !== command.action)
           return blocked("action-mismatch", "Command does not match the current preview action; no fallback/download was attempted.");
-        // BooksRepo.transaction already holds the immediate writer before filesystem effects.
+        // The transaction already holds the immediate writer before filesystem effects.
         // Full inventory/rendering is outside the writer. This fence is target-scoped,
         // <=20 exact canonical/view paths, and does not hash media or call the network.
         if (this.quickFence(fresh) !== fresh.fence)

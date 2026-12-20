@@ -1,3 +1,4 @@
+import { dbSql, typedAll, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { withdrawalCommands, type WithdrawalPlan } from "@podible/engine/demand";
 import { AttemptStore } from "@podible/lifecycle/store";
@@ -23,12 +24,12 @@ export function applyWithdrawal(db: Database, jobs: Pick<JobStore,"resumeWriters
   if (!db.inTransaction) throw new Error("Expected withdrawal transaction");
   const commands = withdrawalCommands(plan, attempt => {
     const binding = service.ownership;
-    const rows = db.query<WriterEvidence & { id:number; outputs:number; payload_json:string|null; reason:string; dedupe_key:string|null },[string]>(`
+    const rows = typedAll(db, sql<WriterEvidence & { id:number; outputs:number; payload_json:string|null; reason:string; dedupe_key:string|null }>`
       SELECT j.id,j.payload_json,j.dedupe_key,a.reason,
         EXISTS(SELECT 1 FROM lifecycle_contributions c WHERE c.job_id=j.id AND c.purpose<>'history') AS outputs,
-        ${writerFields(db)} FROM jobs j
-      JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id AND a.status='open' ${executionJoin}
-      WHERE j.acquisition_id=? AND j.release_id IS NULL LIMIT 2`).all(attempt);
+        ${sql.raw(writerFields(db))} FROM jobs j
+      JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id AND a.status='open' ${sql.raw(executionJoin)}
+      WHERE j.acquisition_id=${attempt} AND j.release_id IS NULL LIMIT 2`);
     const row = rows[0];
     if (rows.length !== 1 || !row || !row.payload_json ||
         row.kind !== (typeof binding.job === "function" ? binding.job(row.reason) : binding.job) ||
@@ -45,8 +46,8 @@ export function applyWithdrawal(db: Database, jobs: Pick<JobStore,"resumeWriters
   for (const id of commands.close) attempts.finish(id,at,"cancelled");
   if (commands.repair) service.repair?.();
   if (commands.reviewAt === null) return null;
-  const works = db.query<{work:string},[string]>(`SELECT DISTINCT work_id work FROM lifecycle_items
-    WHERE id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(plan.released));
+  const works = typedAll(db, dbSql.selectFrom("lifecycle_items").distinct().select("work_id as work")
+    .where(sql<boolean>`id IN (SELECT value FROM json_each(${JSON.stringify(plan.released)}))`));
   if (works.length !== 1) throw Error("Ambiguous withdrawal scope");
   const operationId = crypto.randomUUID();
   return jobs.createJob({type:"torrent_stewardship_collect",payload:{operationId},

@@ -6,10 +6,12 @@ import {
 import { physicalFileProof } from "../media/file-inventory";
 import { bookPartWriters } from "./book-parts";
 import { z } from "zod";
-import type { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 
 export { audioEditionLabels, audioEditionSchema, type AudioEdition };
 export { matchesPerformance, performanceFields } from "@podible/books/performance";
+
+type EditionStatusReads = Access<"latestDiscovery" | "assets" | "getJobStatus" | "acquisitionParts" | "getJobs" | "discoveryDecision">;
 
 const id = z.int().positive();
 const decision = z.strictObject({
@@ -27,13 +29,13 @@ export const audioEditionStatusSchema = z.object({
 });
 type Status = z.infer<typeof audioEditionStatusSchema>;
 
-function getRequest(repo: BooksRepo, jobId: number): EditionRequest {
+function getRequest(repo: Access<"discoveryDecision">, jobId: number): EditionRequest {
   const request = decision.parse(repo.discoveryDecision(jobId));
   if (request.policy !== policy(request.edition,request.spec ?? {})) throw Error("Audiobook policy changed");
   return request;
 }
 
-export function recoveryPerformance(repo:BooksRepo,bookId:number,key:string) {
+export function recoveryPerformance(repo:Access<"latestDiscovery" | "discoveryDecision">,bookId:number,key:string) {
   const existing = repo.latestDiscovery(bookId,key);
   if (existing===null) throw Error("Missing performance evidence");
   const {edition,spec,policy,bookId:owner} = getRequest(repo,existing);
@@ -41,7 +43,7 @@ export function recoveryPerformance(repo:BooksRepo,bookId:number,key:string) {
   return {existing,edition,policy,required:false,decision:{bookId,edition,spec,policy}};
 }
 
-export function readAudioEditionStatus(repo: BooksRepo, bookId: number, edition: AudioEdition, spec:Constraints={}): Status {
+export function readAudioEditionStatus(repo: EditionStatusReads, bookId: number, edition: AudioEdition, spec:Constraints={}): Status {
   const jobId = repo.latestDiscovery(bookId,policy(edition,spec));
   const status = (value: Status["status"], manifestationId: number | null = null): Status =>
     ({ edition, status: value, jobId, manifestationId });
@@ -62,7 +64,7 @@ export function readAudioEditionStatus(repo: BooksRepo, bookId: number, edition:
   return status(!downstream.length && request.noMatch && parent === "succeeded" ? "no_match" : "failed");
 }
 
-export function queueAudioEditionRequest(repo: BooksRepo, bookId: number, edition: AudioEdition, userId?:number, spec:Constraints={}): Status {
+export function queueAudioEditionRequest(repo: EditionStatusReads & Access<"transaction" | "catalog" | "admit">, bookId: number, edition: AudioEdition, userId?:number, spec:Constraints={}): Status {
   return repo.transaction(() => {
     if (userId != null) repo.catalog.recordRequest(bookId,userId,undefined,policy(edition,spec));
     const existing = readAudioEditionStatus(repo, bookId, edition,spec);
@@ -76,7 +78,7 @@ export function queueAudioEditionRequest(repo: BooksRepo, bookId: number, editio
   });
 }
 
-export function requireAudioEditionRequest(repo: BooksRepo, jobId: number, bookId: number, edition: AudioEdition) {
+export function requireAudioEditionRequest(repo: Access<"latestDiscovery" | "discoveryDecision">, jobId: number, bookId: number, edition: AudioEdition) {
   const request = getRequest(repo, jobId);
   const spec = constraints.parse(request.spec ?? {});
   if (request.bookId !== bookId || request.edition !== edition || repo.latestDiscovery(bookId,policy(edition,spec)) !== jobId)
@@ -84,13 +86,13 @@ export function requireAudioEditionRequest(repo: BooksRepo, jobId: number, bookI
   return spec;
 }
 
-export function markAudioEditionNoMatch(repo: BooksRepo, jobId: number): void {
+export function markAudioEditionNoMatch(repo: Access<"discoveryDecision" | "saveDiscoveryDecision">, jobId: number): void {
   const request = getRequest(repo, jobId);
   // A failed import with assigned parts takes precedence over this search outcome.
   repo.saveDiscoveryDecision(jobId, { ...request, noMatch: true });
 }
 
-export function stageAudioEdition(repo: BooksRepo, jobId: number, id: number, count: number): void {
+export function stageAudioEdition(repo: Access<"discoveryDecision" | "saveDiscoveryDecision" | "assets">, jobId: number, id: number, count: number): void {
   const request = getRequest(repo, jobId);
   const manifestation = repo.assets.getManifestation(id);
   if (manifestation?.book_id !== request.bookId || manifestation.kind !== "audio")
@@ -100,7 +102,7 @@ export function stageAudioEdition(repo: BooksRepo, jobId: number, id: number, co
   if (!request.candidate) repo.saveDiscoveryDecision(jobId, { ...request, candidate: { id, count } });
 }
 
-export function audioEditionPart(repo: BooksRepo, jobId: number, id: number | null, index: number | null) {
+export function audioEditionPart(repo: Access<"discoveryDecision" | "acquisitionParts">, jobId: number, id: number | null, index: number | null) {
   const request = getRequest(repo, jobId);
   const candidate = request.candidate;
   if (!candidate || candidate.id !== id || index === null || index < 0 || index >= candidate.count)
@@ -108,7 +110,11 @@ export function audioEditionPart(repo: BooksRepo, jobId: number, id: number | nu
   return { part:repo.acquisitionParts.requestedParts(jobId,id)[index] };
 }
 
-export async function finalizeAudioEdition(repo: BooksRepo, jobId: number, manifestationId: number, assertWanted?: () => void) {
+export async function finalizeAudioEdition(
+  repo: Parameters<typeof bookPartWriters>[0] &
+    Access<"assets" | "transaction" | "latestDiscovery" | "saveDiscoveryDecision" | "discoveryDecision">,
+  jobId: number, manifestationId: number, assertWanted?: () => void,
+) {
   const version = repo.assets.getManifestation(manifestationId);
   if (!version) throw Error("Missing verified audiobook performance");
   await activateSelection({

@@ -13,7 +13,7 @@ import { processChapterAnalysisJob } from "../../src/library/chapter-analysis";
 import type { JobType, JobRow } from "../../src/app-types";
 import type { WorkerContext } from "../../src/worker/context";
 
-const handlers: Array<[JobType, (ctx: WorkerContext, job: JobRow) => Promise<"done">]> = [
+const handlers: Array<[JobType, (ctx: WorkerContext & Parameters<typeof processChapterAnalysisJob>[0], job: JobRow) => Promise<"done">]> = [
   ["reconcile", processReconcileJob],
   ["full_library_refresh", processFullLibraryRefreshJob],
   ["metadata_hydration", processMetadataHydrationJob],

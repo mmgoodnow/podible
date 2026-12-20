@@ -1,11 +1,22 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import type { BooksRepo } from "../repo";
+import type { RetentionRepo } from "../media/retention-repo";
 import { videoQualityPolicySchema, type VideoQualityPolicy } from "@podible/video/quality";
 import { quality, nonRegressing, tvImportPlanSchema, type Quality } from "@podible/tv/import";
 import { canonicalTvSeasons, type TvCatalog } from "./catalog";
 import { airedNumber, maxEpisodes } from "@podible/tv/episodes";
-import type { TvActiveEpisode, TvEntry, TvEpisode, TvTarget, TvVersion } from "./types";
+import type { TvActiveEpisode, TvEntry, TvEpisode, TvRequest, TvTarget, TvVersion } from "./types";
+
+type RetentionRead = { retention: Pick<RetentionRepo, "get"> };
+type PromotionReads = RetentionRead & {
+  tv: {
+    target(id: number): TvTarget | null;
+    requestById(id: number): Pick<TvRequest, "target_id" | "withdrawn_at"> | null;
+    entry(id: number): TvEntry | null;
+    wantedEpisodeIds(requestId: number): number[];
+    activeEpisodes(targetId: number): TvActiveEpisode[];
+  };
+};
 
 const id = z.number().int().positive().safe();
 export const tvSeasonPromotionSchema = z.object({
@@ -34,7 +45,7 @@ function versionQuality(version: TvVersion, episodeId: number, policy: VideoQual
     ? quality(policy, files[0]!.probe, mappings[0]!.facts) : null;
 }
 
-export function captureTvSeasonScope(repo: Pick<BooksRepo,"retention">, target: TvTarget, entry: TvEntry, demand: TvFeedDemand,
+export function captureTvSeasonScope(repo: RetentionRead, target: TvTarget, entry: TvEntry, demand: TvFeedDemand,
   activeByEpisode: ReadonlyMap<number, TvActiveEpisode>, season: number,
   targetIntent: {desiredPresence:"present" | "evicted"; revision:number} | null): TvSeasonScope | null {
   if (season <= 0 || !entry.tmdbId || !entry.tvdbId || entry.episodes.length > 5000 || targetIntent?.desiredPresence === "evicted") return null;
@@ -56,7 +67,7 @@ export function captureTvSeasonScope(repo: Pick<BooksRepo,"retention">, target: 
     intent: { season, revision: target.revision, fingerprint, episodeIds } };
 }
 
-export function readTvSeasonPromotion(repo: Pick<BooksRepo,"tv" | "retention">, targetId: number, requestId: number, season: number) {
+export function readTvSeasonPromotion(repo: PromotionReads, targetId: number, requestId: number, season: number) {
   const target = repo.tv.target(targetId), request = repo.tv.requestById(requestId);
   if (!target || !request || request.target_id !== targetId || request.withdrawn_at) return null;
   const entry = repo.tv.entry(target.entry_id);
@@ -67,7 +78,8 @@ export function readTvSeasonPromotion(repo: Pick<BooksRepo,"tv" | "retention">, 
 }
 
 /** Probe/plan reads belong to the acquisition, not to scanning every target in an RSS batch. */
-export function readTvSeasonSelection(repo: BooksRepo, targetId: number, scope: TvSeasonScope): TvSeasonSelection | null {
+export function readTvSeasonSelection(repo: { tv: { version(id: number): TvVersion | null } },
+  targetId: number, scope: TvSeasonScope): TvSeasonSelection | null {
   const parsedPolicy = videoQualityPolicySchema.safeParse(JSON.parse(scope.policyJson));
   if (!parsedPolicy.success) return null;
   const policy = parsedPolicy.data;

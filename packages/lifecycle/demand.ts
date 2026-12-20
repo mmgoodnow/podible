@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { dbSql, typedAll, typedGet, typedRun, sql } from "@podible/database";
 import { withdrawalPlan } from "@podible/engine/demand";
 import { AttemptStore } from "./attempts";
 import { claimHistory } from "./claims";
@@ -23,22 +24,24 @@ export class DemandStore {
 
   removeWork(work: string, requestIds: readonly string[]) {
     if (!this.db.inTransaction) throw new Error("Demand removal requires a transaction");
-    const selected = JSON.stringify(requestIds);
-    if (this.db.query(`SELECT 1 FROM lifecycle_request_items m JOIN lifecycle_items i ON i.id=m.item_id
-      WHERE m.id IN (SELECT value FROM json_each(?)) AND i.work_id<>? LIMIT 1`).get(selected,work))
+    const selected = sql<string>`(SELECT value FROM json_each(${JSON.stringify(requestIds)}))`;
+    if (typedGet(this.db, dbSql.selectFrom("lifecycle_request_items as m")
+      .innerJoin("lifecycle_items as i", "i.id", "m.item_id").select("m.id")
+      .where("m.id", "in", selected).where("i.work_id", "!=", work).limit(1)))
       throw new Error("Cannot remove a request shared with another work");
-    this.db.run("DELETE FROM lifecycle_requests WHERE id IN (SELECT value FROM json_each(?))",[selected]);
-    this.db.run("DELETE FROM lifecycle_events WHERE item_id IN (SELECT id FROM lifecycle_items WHERE work_id=?)",[work]);
-    this.db.run("DELETE FROM lifecycle_items WHERE work_id=?",[work]);
-    this.db.run("DELETE FROM lifecycle_works WHERE id=?",[work]);
+    typedRun(this.db, dbSql.deleteFrom("lifecycle_requests").where("id", "in", selected));
+    typedRun(this.db, dbSql.deleteFrom("lifecycle_events").where("item_id", "in",
+      dbSql.selectFrom("lifecycle_items").select("id").where("work_id", "=", work)));
+    typedRun(this.db, dbSql.deleteFrom("lifecycle_items").where("work_id", "=", work));
+    typedRun(this.db, dbSql.deleteFrom("lifecycle_works").where("id", "=", work));
   }
 
   // An extension adds membership without renewing every other item in
   // the request. New claims and renewals update the request itself.
   latestRequestAt(itemIds: readonly string[]): string | null {
     if (!itemIds.length) return null;
-    const result = this.db.query<{ at: string }, [string]>(`
-      WITH items AS (SELECT value FROM json_each(?)), dates(at) AS (
+    const result = typedGet(this.db, sql<{ at: string }>`
+      WITH items AS (SELECT value FROM json_each(${JSON.stringify(itemIds)})), dates(at) AS (
         SELECT created_at FROM lifecycle_demands WHERE item_id IN items AND withdrawn_at IS NULL
         UNION ALL
         SELECT e.occurred_at FROM lifecycle_events e
@@ -46,32 +49,35 @@ export class DemandStore {
         WHERE e.item_id IN items AND e.event='extended' AND d.withdrawn_at IS NULL
       )
       SELECT at FROM dates ORDER BY julianday(at) IS NULL DESC, julianday(at) DESC LIMIT 1
-    `).get(JSON.stringify(itemIds));
+    `);
     if (result && !Number.isFinite(Date.parse(result.at))) throw new Error("Unknown request date");
     return result?.at ?? null;
   }
 
   private event(item: string, event: string, id: string, at: string) {
-    this.db.run("INSERT INTO lifecycle_events(item_id,event,reference,occurred_at) VALUES(?,?,?,?)", [item,event,id,at]);
+    typedRun(this.db, dbSql.insertInto("lifecycle_events").values({ item_id: item, event, reference: id, occurred_at: at }));
   }
 
   // A pack may contain additional items. Identity alone creates no demand.
   identify(workId: string, item: Item) {
     if (!this.db.inTransaction) throw new Error("Item writes require a transaction");
-    this.db.run("INSERT INTO lifecycle_items(id,work_id,format,policy_key) VALUES(?,?,?,?) ON CONFLICT(id) DO NOTHING",
-      [item.id,workId,item.format,item.policyKey]);
+    typedRun(this.db, dbSql.insertInto("lifecycle_items")
+      .values({ id: item.id, work_id: workId, format: item.format, policy_key: item.policyKey })
+      .onConflict(oc => oc.column("id").doNothing()));
     this.requireIdentity(workId,item);
   }
 
   private requireIdentity(workId:string, item:Item) {
-    if (!this.db.query("SELECT 1 FROM lifecycle_items WHERE id=? AND work_id=? AND format=? AND policy_key=?")
-      .get(item.id,workId,item.format,item.policyKey)) throw new Error("Item identity conflict");
+    if (!typedGet(this.db, dbSql.selectFrom("lifecycle_items").select("id").where("id", "=", item.id)
+      .where("work_id", "=", workId).where("format", "=", item.format).where("policy_key", "=", item.policyKey)))
+      throw new Error("Item identity conflict");
   }
 
   owned(requestId: string, userId: number) {
-    const rows = this.db.query<{ workId: string; id: string },[string,number]>(`
-      SELECT i.work_id AS workId,i.id FROM lifecycle_demands d JOIN lifecycle_items i ON d.item_id=i.id
-      WHERE d.id=? AND d.user_id=? AND d.withdrawn_at IS NULL ORDER BY i.id`).all(requestId,userId);
+    const rows = typedAll(this.db, dbSql.selectFrom("lifecycle_requests as r")
+      .innerJoin("lifecycle_request_items as m", "m.id", "r.id").innerJoin("lifecycle_items as i", "i.id", "m.item_id")
+      .select(["i.work_id as workId", "i.id"]).where("r.id", "=", requestId).where("r.user_id", "=", userId)
+      .where("r.withdrawn_at", "is", null).orderBy("i.id"));
     const workId = rows[0]?.workId;
     if (!workId || rows.some(row => row.workId !== workId)) throw new Error("Active request not found");
     return { workId, itemIds: rows.map(row => row.id) };
@@ -82,10 +88,11 @@ export class DemandStore {
   }
 
   private exactRequest(userId:number, itemIds:string[]) {
-    return this.db.query<{ id: string },[number,string]>(`
-      SELECT d.id FROM lifecycle_demands d WHERE d.user_id=? AND d.withdrawn_at IS NULL AND d.source='direct'
-      GROUP BY d.id HAVING count(*)=json_array_length(?2)
-        AND count(*)=sum(d.item_id IN (SELECT value FROM json_each(?2))) LIMIT 1`).get(userId,JSON.stringify(itemIds))?.id;
+    const items = JSON.stringify(itemIds);
+    return typedGet(this.db, sql<{ id: string }>`
+      SELECT d.id FROM lifecycle_demands d WHERE d.user_id=${userId} AND d.withdrawn_at IS NULL AND d.source='direct'
+      GROUP BY d.id HAVING count(*)=json_array_length(${items})
+        AND count(*)=sum(d.item_id IN (SELECT value FROM json_each(${items}))) LIMIT 1`)?.id;
   }
 
   // Resolve identity under the same writer lock as membership. Catalog
@@ -100,7 +107,8 @@ export class DemandStore {
       if (mode === "exact") {
         const requestId = this.exactRequest(submission.userId,itemIds);
         if (requestId) {
-          if (!this.db.query("SELECT 1 FROM lifecycle_works WHERE id=? AND family=?").get(submission.workId,submission.family))
+          if (!typedGet(this.db, dbSql.selectFrom("lifecycle_works").select("id")
+            .where("id", "=", submission.workId).where("family", "=", submission.family)))
             throw new Error("Conflicting work identity");
           for (const item of submission.items) this.requireIdentity(submission.workId,item);
           return {requestId,itemIds};
@@ -108,33 +116,42 @@ export class DemandStore {
       }
       const input = mode === "exact" ? {...submission,id:crypto.randomUUID()} : submission;
       assertNoRetirement(this.db,itemIds);
-      const prior = this.db.query<{ user_id: number | null; withdrawn_at: string | null },[string]>(
-        "SELECT user_id,withdrawn_at FROM lifecycle_requests WHERE id=?").get(input.id);
+      const prior = typedGet(this.db, dbSql.selectFrom("lifecycle_requests")
+        .select(["user_id", "withdrawn_at"]).where("id", "=", input.id));
       if (prior && (mode === "new" || mode === "exact" || prior.user_id !== input.userId)) throw new Error("Request ID already used");
       if (!prior && mode === "extend") throw new Error("Unknown request");
       const renewing = prior && prior.withdrawn_at !== null && mode === "renew";
       if (!prior) {
-        this.db.run("INSERT INTO lifecycle_requests(id,user_id,source,created_at) VALUES(?,?,?,?)",
-          [input.id,input.userId,input.source,at]);
+        typedRun(this.db, dbSql.insertInto("lifecycle_requests")
+          .values({ id: input.id, user_id: input.userId, source: input.source, created_at: at }));
       } else if (renewing) {
         // Renewal reopens all prior membership, not only the new selection.
-        const priorItems = this.db.query<{item_id:string},[string]>(
-          "SELECT item_id FROM lifecycle_request_items WHERE id=?").all(input.id);
+        const priorItems = typedAll(this.db, dbSql.selectFrom("lifecycle_request_items")
+          .select("item_id").where("id", "=", input.id));
         assertNoRetirement(this.db,priorItems.map(row => row.item_id));
-        this.db.run("UPDATE lifecycle_requests SET withdrawn_at=NULL,created_at=? WHERE id=?", [at,input.id]);
-        this.db.run(`INSERT INTO lifecycle_events(item_id,event,reference,occurred_at)
-          SELECT item_id,'requested',id,? FROM lifecycle_request_items WHERE id=?`, [at,input.id]);
+        typedRun(this.db, dbSql.updateTable("lifecycle_requests")
+          .set({ withdrawn_at: null, created_at: at }).where("id", "=", input.id));
+        typedRun(this.db, dbSql.insertInto("lifecycle_events").columns(["item_id", "event", "reference", "occurred_at"])
+          .expression(eb => eb.selectFrom("lifecycle_request_items")
+            .select(["item_id", eb.val("requested").as("event"), "id as reference", eb.val(at).as("occurred_at")])
+            .where("id", "=", input.id)));
       }
-      this.db.run("INSERT INTO lifecycle_works(id,family) VALUES(?,?) ON CONFLICT(id) DO NOTHING", [input.workId,input.family]);
-      if (!this.db.query("SELECT 1 FROM lifecycle_works WHERE id=? AND family=?").get(input.workId,input.family))
+      typedRun(this.db, dbSql.insertInto("lifecycle_works").values({ id: input.workId, family: input.family })
+        .onConflict(oc => oc.column("id").doNothing()));
+      if (!typedGet(this.db, dbSql.selectFrom("lifecycle_works").select("id")
+        .where("id", "=", input.workId).where("family", "=", input.family)))
         throw new Error("Work identity conflict");
       if (prior && mode === "renew" && input.source === "direct")
-        this.db.run("UPDATE lifecycle_requests SET source='direct',created_at=? WHERE id=? AND source='adopted'",[at,input.id]);
-      if (prior && this.db.query(`SELECT 1 FROM lifecycle_request_items m JOIN lifecycle_items i ON i.id=m.item_id
-        WHERE m.id=? AND i.work_id<>? LIMIT 1`).get(input.id,input.workId)) throw new Error("Request work changed");
+        typedRun(this.db, dbSql.updateTable("lifecycle_requests").set({ source: "direct", created_at: at })
+          .where("id", "=", input.id).where("source", "=", "adopted"));
+      if (prior && typedGet(this.db, dbSql.selectFrom("lifecycle_request_items as m")
+        .innerJoin("lifecycle_items as i", "i.id", "m.item_id").select("m.id")
+        .where("m.id", "=", input.id).where("i.work_id", "!=", input.workId).limit(1)))
+        throw new Error("Request work changed");
       for (const item of input.items) {
         this.identify(input.workId,item);
-        const inserted = this.db.run("INSERT INTO lifecycle_request_items VALUES(?,?) ON CONFLICT DO NOTHING", [input.id,item.id]);
+        const inserted = typedRun(this.db, dbSql.insertInto("lifecycle_request_items")
+          .values({ id: input.id, item_id: item.id }).onConflict(oc => oc.doNothing()));
         if (!inserted.changes) continue;
         this.event(item.id,mode === "extend" ? "extended" : "requested",input.id,at);
       }
@@ -151,10 +168,10 @@ export class DemandStore {
 
   withdraw(id: string, userId: number | null, at: string) {
     return this.db.transaction(() => {
-      const changed = this.db.run("UPDATE lifecycle_requests SET withdrawn_at=? WHERE id=? AND user_id IS ? AND withdrawn_at IS NULL",
-        [at,id,userId]);
+      const changed = typedRun(this.db, dbSql.updateTable("lifecycle_requests").set({ withdrawn_at: at })
+        .where("id", "=", id).where("user_id", "is", userId).where("withdrawn_at", "is", null));
       if (!changed.changes) return null;
-      const items = this.db.query<{ item_id: string },[string]>("SELECT item_id FROM lifecycle_request_items WHERE id=?").all(id);
+      const items = typedAll(this.db, dbSql.selectFrom("lifecycle_request_items").select("item_id").where("id", "=", id));
       for (const { item_id } of items) this.event(item_id,"withdrawn",id,at);
       if (!items.length) throw new Error("Missing withdrawal membership");
       return withdrawalPlan(claimHistory(this.db,items.map(row => row.item_id)),

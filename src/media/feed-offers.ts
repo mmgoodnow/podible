@@ -1,7 +1,7 @@
-import type { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 import { releaseOfferFromResult, type ReleaseOffer } from "./release-offer";
 
-type Inbox = Pick<BooksRepo, "releaseInbox">;
+type Inbox = Access<"releaseInbox">;
 
 // Inbox queries return database order. Bind by ID, never by row position.
 export function feedInventory<M extends string>(repo: Inbox, media:M, ids:number[]) {

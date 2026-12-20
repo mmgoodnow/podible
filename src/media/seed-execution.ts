@@ -1,9 +1,10 @@
+import type { Access } from "../runtime/store-ports";
 import path from "node:path";
 import { z } from "zod";
 import { approvedOffers, inventory, checkRetained } from "./reuse-items";
 import { admitSeed, assertReadable } from "@podible/engine/observation";
 import type { Lease } from "@podible/application/capabilities";
-import type { Repository, Settings } from "../runtime/capabilities";
+import type { Settings } from "../runtime/capabilities";
 import type { ObservationWait } from "@podible/engine/observation";
 import type { TorrentClient } from "./torrent-client";
 import type { MetainfoFetcher } from "./offers";
@@ -40,7 +41,12 @@ const continuation = z.object({
 }).strict();
 type Cursor = z.infer<typeof continuation>;
 type VideoProvider = {client:TorrentClient; fetchMetainfo:MetainfoFetcher};
-type SeedContext = Repository & Settings & Lease & {
+type SeedExecution = Parameters<typeof qualifySeed>[0] & Parameters<typeof checkRetained>[0] &
+  Parameters<typeof cachedReleaseMetainfo>[0] & Access<
+    "trackerAnnounces" | "registrations" | "reuseTorrent" | "reserveReuseTorrent"
+  >;
+
+type SeedContext = { readonly repo: SeedExecution } & Settings & Lease & {
   crossSeedAdapters?:CrossSeedAdapters;
   itemServices?:ItemServices;
   movieServices?:VideoProvider;

@@ -1,3 +1,4 @@
+import { dbSql, sql, typedAll, typedGet, typedRun } from "@podible/database";
 import { publishedBooks } from "../db/lifecycle/book-editions";
 import { publicationSql } from "../db/lifecycle/publication-reads";
 import { bookRegistrationSql, sharedVideoTransfers } from "../db/lifecycle/transfer-links";
@@ -60,15 +61,15 @@ export class TransferMetricsRepo {
     private prowlarrUrl: () => string | null = () => null) {}
   inventory(after = 0, limit = 100): MetricInventory[] {
     const { registrations } = this.sources;
-    return this.db.query(`SELECT t.registration_id AS id,t.client_id,t.native_id,t.location_json,t.ownership_tag,t.root_path,t.root_token,t.offer_key,
-      b.book_id,b.release_ids FROM lifecycle_transfers t LEFT JOIN ${registrations} b ON b.torrent_id=t.registration_id
-      WHERE t.registration_id>? AND ${liveTorrent} ORDER BY t.registration_id LIMIT ?`).all(after, limit) as MetricInventory[];
+    return typedAll(this.db, sql<MetricInventory>`SELECT t.registration_id AS id,t.client_id,t.native_id,t.location_json,t.ownership_tag,t.root_path,t.root_token,t.offer_key,
+      b.book_id,b.release_ids FROM lifecycle_transfers t LEFT JOIN ${sql.raw(registrations)} b ON b.torrent_id=t.registration_id
+      WHERE t.registration_id>${after} AND ${sql.raw(liveTorrent)} ORDER BY t.registration_id LIMIT ${limit}`);
   }
   inventoryCount() {
-    return this.db.query<{ n: number }, []>(`SELECT COUNT(*) AS n FROM lifecycle_transfers t WHERE t.registration_id IS NOT NULL AND ${liveTorrent}`).get()!.n;
+    return typedGet(this.db, sql<{ n: number }>`SELECT COUNT(*) AS n FROM lifecycle_transfers t WHERE t.registration_id IS NOT NULL AND ${sql.raw(liveTorrent)}`)!.n;
   }
   record(id: number): MetricRecord | null {
-    const row = this.db.query("SELECT snapshot_json FROM transfer_metric_records WHERE torrent_id=?").get(id) as { snapshot_json: string } | null;
+    const row = typedGet(this.db, dbSql.selectFrom("transfer_metric_records").select("snapshot_json").where("torrent_id", "=", id));
     return row ? JSON.parse(row.snapshot_json) : null;
   }
   writeRecord(expected: MetricInventory, record: MetricRecord) {
@@ -77,13 +78,14 @@ export class TransferMetricsRepo {
     if (!current || metricDigest(current) !== metricDigest(expected)) return;
     const previous = this.record(record.id);
     if (previous && previous.observedAt >= record.observedAt) return;
-    this.db.query(`INSERT INTO transfer_metric_records VALUES(?,?,?,?) ON CONFLICT(torrent_id) DO UPDATE SET
-      binding_digest=excluded.binding_digest,observed_at=excluded.observed_at,snapshot_json=excluded.snapshot_json`)
-      .run(record.id, metricDigest(expected), record.observedAt, JSON.stringify(record));
+    typedRun(this.db, dbSql.insertInto("transfer_metric_records").values({
+      torrent_id: record.id, binding_digest: metricDigest(expected), observed_at: record.observedAt, snapshot_json: JSON.stringify(record),
+    }).onConflict(oc => oc.column("torrent_id").doUpdateSet(eb => ({
+      binding_digest: eb.ref("excluded.binding_digest"), observed_at: eb.ref("excluded.observed_at"), snapshot_json: eb.ref("excluded.snapshot_json"),
+    }))));
   }
   receipts(): CrossSeedReceipt[] {
-    return (this.db.query("SELECT value_json FROM lifecycle_reuse_operations")
-      .all() as { value_json: string }[]).map(row => JSON.parse(row.value_json));
+    return typedAll(this.db, dbSql.selectFrom("lifecycle_reuse_operations").select("value_json")).map(row => JSON.parse(row.value_json));
   }
   // A collector reuses this repo for its entire inventory page.
   private contentSources?: ReturnType<TransferMetricsRepo["catalogSources"]>;
@@ -91,33 +93,32 @@ export class TransferMetricsRepo {
   private catalogSources() {
     const { moviePolicies, tvPolicies } = publicationSql();
     const transfers = sharedVideoTransfers;
-    return { registrations: bookRegistrationSql(), moviePolicies, tvPolicies, offers: "book_offers",
-      refs: `SELECT target_id,'movie' FROM ${transfers("movie")} WHERE torrent_id=?1
-        UNION SELECT target_id,'tv' FROM ${transfers("tv")} WHERE torrent_id=?1` };
+    return { registrations: bookRegistrationSql(), moviePolicies, tvPolicies,
+      refs: (id: number) => sql`SELECT target_id,'movie' FROM ${sql.raw(transfers("movie"))} WHERE torrent_id=${id}
+        UNION SELECT target_id,'tv' FROM ${sql.raw(transfers("tv"))} WHERE torrent_id=${id}` };
   }
   contents(row: MetricInventory, receipt?: CrossSeedReceipt): MetricContent[] {
     const scope = receipt?.command.scope;
     if (scope && (scope.media === "audio" || scope.media === "ebook")) {
       const { media, targetId } = scope;
-      const book = this.db.query("SELECT title FROM books WHERE id=?").get(targetId) as { title: string } | null;
+      const book = typedGet(this.db, dbSql.selectFrom("books").select("title").where("id", "=", targetId));
       return book ? [{ media, targetId, title: book.title, href: `/book/${targetId}` }] : [];
     }
-    const { offers, moviePolicies, tvPolicies, refs } = this.sources;
+    const { moviePolicies, tvPolicies, refs } = this.sources;
     if (!scope && row.book_id !== null) {
-      return this.db.query<{ title:string; media:"audio"|"ebook"; targetId:number }, [string|null, number]>(
-        `SELECT DISTINCT b.title,r.media_type AS media,b.id AS targetId FROM books b JOIN ${offers} r ON r.book_id=b.id
-         WHERE r.id IN (SELECT value FROM json_each(?)) AND b.id=? ORDER BY media`).all(row.release_ids,row.book_id)
+      return typedAll(this.db, sql<{ title:string; media:"audio"|"ebook"; targetId:number }>`SELECT DISTINCT b.title,r.media_type AS media,b.id AS targetId FROM books b JOIN book_offers r ON r.book_id=b.id
+         WHERE r.id IN (SELECT value FROM json_each(${row.release_ids})) AND b.id=${row.book_id} ORDER BY media`)
         .map(item => ({ ...item, href: `/book/${item.targetId}` }));
     }
-    const query = this.db.query<MetricContent, [number] | [number, string]>(`
-      WITH refs(targetId,media) AS (${scope ? "VALUES (?1,?2)" : refs})
+    const references = scope ? sql`VALUES (${scope.targetId},${scope.media})` : refs(row.id);
+    return typedAll(this.db, sql<MetricContent>`
+      WITH refs(targetId,media) AS (${references})
       SELECT r.*,json_extract(m.metadata_json,'$.title') AS title,'/movies/' || m.tmdb_id AS href
-      FROM refs r JOIN ${moviePolicies} t ON t.id=r.targetId JOIN movies m ON m.id=t.movie_id WHERE r.media='movie'
+      FROM refs r JOIN ${sql.raw(moviePolicies)} t ON t.id=r.targetId JOIN movies m ON m.id=t.movie_id WHERE r.media='movie'
       UNION ALL
       SELECT r.*,json_extract(e.metadata_json,'$.title'),'/tv/library/' || e.id
-      FROM refs r JOIN ${tvPolicies} t ON t.id=r.targetId JOIN tv_entries e ON e.id=t.entry_id WHERE r.media='tv'
+      FROM refs r JOIN ${sql.raw(tvPolicies)} t ON t.id=r.targetId JOIN tv_entries e ON e.id=t.entry_id WHERE r.media='tv'
       ORDER BY targetId,media`);
-    return scope ? query.all(scope.targetId, scope.media) : query.all(row.id);
   }
   learnMetainfo(bytes: Uint8Array, provider: string | null, now = new Date().toISOString(), downloadUrl?: string) {
     this.learnTrackerEvidence(bytes, provider, now, downloadUrl, downloadUrl ? this.prowlarrUrl() : null);
@@ -131,80 +132,88 @@ export class TransferMetricsRepo {
   }
   /** Gradual local backfill; never downloads metainfo or scans the filesystem on a dashboard read. */
   learnCachedTrackers(now: string) {
-    const state = this.db.query("SELECT value_json FROM app_state WHERE key=?").get(trackerCacheCursor) as { value_json: string } | null;
+    const state = typedGet(this.db, dbSql.selectFrom("app_state").select("value_json").where("key", "=", trackerCacheCursor));
     const after = state ? JSON.parse(state.value_json) as string | null : "";
     if (after === null) return;
     const prowlarrUrl = this.prowlarrUrl();
-    const rows = this.db.query("SELECT key,provider,length(torrent_bytes) AS size FROM torrent_cache WHERE key>? ORDER BY key LIMIT 100").all(after) as { key: string; provider: string | null; size: number }[];
+    const rows = typedAll(this.db, dbSql.selectFrom("torrent_cache").select(["key", "provider", sql<number>`length(torrent_bytes)`.as("size")])
+      .where("key", ">", after).orderBy("key").limit(100));
     let processed = 0, budget = 0, last = after;
     for (const row of rows) {
       if (processed && budget + row.size > 16 * 1024 * 1024) break;
-      processed++; last = row.key;
+      processed++; last = row.key!;
       if (!row.provider || row.size > 8 * 1024 * 1024) continue;
-      const cached = this.db.query("SELECT torrent_bytes,url,updated_at FROM torrent_cache WHERE key=?").get(row.key) as
-        { torrent_bytes: Uint8Array; url: string; updated_at: string };
+      const cached = typedGet(this.db, dbSql.selectFrom("torrent_cache").select(["torrent_bytes","url","updated_at"]).where("key", "=", row.key))!;
       this.learnTrackerEvidence(cached.torrent_bytes, row.provider, cached.updated_at, cached.url, prowlarrUrl);
       budget += row.size;
     }
     const next = processed < rows.length || rows.length === 100 ? last : null;
     this.beforeWrite();
-    this.db.query(`INSERT INTO app_state(key,value_json,updated_at) VALUES(?,?,?)
-      ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at`)
-      .run(trackerCacheCursor, JSON.stringify(next), now);
+    this.saveState(trackerCacheCursor, next, now);
+  }
+  private saveState(key: string, value: unknown, now: string) {
+    typedRun(this.db, dbSql.insertInto("app_state").values({
+      key, value_json: JSON.stringify(value), updated_at: now,
+    }).onConflict(oc => oc.column("key").doUpdateSet(eb => ({
+      value_json: eb.ref("excluded.value_json"), updated_at: eb.ref("excluded.updated_at"),
+    }))));
   }
   inferTracker(host: string, name: string | null, now: string, source?: string) {
     if (name !== null && !safeTrackerName(name)) return;
     this.beforeWrite();
     host = normalizeTrackerHost(host);
     if (name === null) {
-      this.db.run("INSERT OR IGNORE INTO transfer_tracker_mappings(hostname,inferred_name,updated_at) VALUES(?,NULL,?)", [host, now]);
+      typedRun(this.db, dbSql.insertInto("transfer_tracker_mappings").orIgnore().values({ hostname: host, inferred_name: null, updated_at: now }));
       return;
     }
     const label = name.trim(), id = source ?? trackerSource(label);
     const key = `transfer-metrics:tracker-sources:${host}`;
     this.db.transaction(() => {
-      const saved = this.db.query("SELECT value_json FROM app_state WHERE key=?").get(key) as { value_json: string } | null;
+      const saved = typedGet(this.db, dbSql.selectFrom("app_state").select("value_json").where("key", "=", key));
       const evidence = saved ? JSON.parse(saved.value_json) as Record<string, { label: string; at: string }> : {};
       const previous = evidence[id];
       // Replaying older cache entries cannot undo a provider rename.
       if (!previous || now > previous.at || (now === previous.at && label < previous.label)) {
         evidence[id] = { label, at: now };
-        this.db.run(`INSERT INTO app_state(key,value_json,updated_at) VALUES(?,?,?)
-          ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at`, [key, JSON.stringify(evidence), now]);
+        this.saveState(key, evidence, now);
       }
       const names = Object.values(evidence).sort((a, b) => b.at.localeCompare(a.at) || a.label.localeCompare(b.label));
       const preferred = names[0]!.label;
       const inferred = names.every(entry => entry.label.toLowerCase() === preferred.toLowerCase()) ? preferred : "";
-      this.db.run(`INSERT INTO transfer_tracker_mappings(hostname,inferred_name,updated_at) VALUES(?,?,?)
-        ON CONFLICT(hostname) DO UPDATE SET inferred_name=excluded.inferred_name,updated_at=excluded.updated_at
-        WHERE inferred_name IS NOT excluded.inferred_name`, [host, inferred, names[0]!.at]);
+      typedRun(this.db, dbSql.insertInto("transfer_tracker_mappings").values({
+        hostname: host, inferred_name: inferred, updated_at: names[0]!.at,
+      }).onConflict(oc => oc.column("hostname").doUpdateSet(eb => ({
+        inferred_name: eb.ref("excluded.inferred_name"), updated_at: eb.ref("excluded.updated_at"),
+      })).whereRef("transfer_tracker_mappings.inferred_name", "is not", "excluded.inferred_name")));
     })();
   }
   mappings() {
-    return (this.db.query("SELECT hostname,inferred_name FROM transfer_tracker_mappings ORDER BY hostname").all() as { hostname: string; inferred_name: string | null }[])
+    return (typedAll(this.db, dbSql.selectFrom("transfer_tracker_mappings").select(["hostname","inferred_name"]).orderBy("hostname")))
       .map(row => ({ host: row.hostname, name: row.inferred_name || "Unknown tracker",
         source: row.inferred_name ? "inferred" as const : "unknown" as const }));
   }
   finishCollection(now: string, unavailableReason: string | null) {
     this.beforeWrite();
-    const previous = this.db.query("SELECT value_json FROM app_state WHERE key='transfer-metrics:collection'").get() as { value_json: string } | null;
+    const previous = typedGet(this.db, dbSql.selectFrom("app_state").select("value_json").where("key", "=", "transfer-metrics:collection"));
     if (previous && JSON.parse(previous.value_json).at > now) return;
     const since = previous ? JSON.parse(previous.value_json).since ?? JSON.parse(previous.value_json).at : now;
-    this.db.query(`INSERT INTO app_state(key,value_json,updated_at) VALUES('transfer-metrics:collection',?,?)
-      ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at`)
-      .run(JSON.stringify({ at: now, since, unavailableReason }), now);
+    this.saveState("transfer-metrics:collection", { at: now, since, unavailableReason }, now);
     const snapshot = this.status({ hours: 24 }, Date.parse(now));
     for (const resolution of ["raw", "hourly"]) {
       const bucket = now.slice(0, resolution === "raw" ? 16 : 13);
-      this.db.query(`INSERT INTO transfer_metric_samples VALUES(?,?,?,?) ON CONFLICT(resolution,bucket) DO UPDATE SET
-        observed_at=excluded.observed_at,snapshot_json=excluded.snapshot_json`).run(resolution, bucket, now, JSON.stringify({ ...snapshot, history: [] }));
+      typedRun(this.db, dbSql.insertInto("transfer_metric_samples").values({
+        resolution, bucket, observed_at: now, snapshot_json: JSON.stringify({ ...snapshot, history: [] }),
+      }).onConflict(oc => oc.columns(["resolution", "bucket"]).doUpdateSet(eb => ({
+        observed_at: eb.ref("excluded.observed_at"), snapshot_json: eb.ref("excluded.snapshot_json"),
+      }))));
     }
-    this.db.query("DELETE FROM transfer_metric_samples WHERE resolution='raw' AND observed_at<?").run(new Date(Date.parse(now) - 24 * 3600_000).toISOString());
-    this.db.query("DELETE FROM transfer_metric_samples WHERE resolution='hourly' AND observed_at<?").run(new Date(Date.parse(now) - 90 * 24 * 3600_000).toISOString());
+    typedRun(this.db, dbSql.deleteFrom("transfer_metric_samples").where("resolution", "=", "raw")
+        .where("observed_at", "<", new Date(Date.parse(now) - 24 * 3600_000).toISOString()));
+    typedRun(this.db, dbSql.deleteFrom("transfer_metric_samples").where("resolution", "=", "hourly")
+        .where("observed_at", "<", new Date(Date.parse(now) - 90 * 24 * 3600_000).toISOString()));
   }
   scrapeSnapshot(now = Date.now()): TransferMetricsStatus | null {
-    const row = this.db.query(`SELECT snapshot_json FROM transfer_metric_samples
-      WHERE resolution='raw' ORDER BY bucket DESC LIMIT 1`).get() as { snapshot_json: string } | null;
+    const row = typedGet(this.db, dbSql.selectFrom("transfer_metric_samples").select("snapshot_json").where("resolution", "=", "raw").orderBy("bucket desc").limit(1));
     if (!row) return null;
     const sample = JSON.parse(row.snapshot_json) as TransferMetricsStatus;
     const age = sample.observedAt ? now - Date.parse(sample.observedAt) : NaN;
@@ -212,23 +221,23 @@ export class TransferMetricsRepo {
   }
   publishedCounts() {
     const { movies, episodes } = publicationSql();
-    return this.db.query(`WITH published_books AS (${publishedBooks(this.db)}),
-    published_episodes AS (SELECT entry_id,episode_id FROM ${episodes})
+    return typedGet(this.db, sql<Record<string, number>>`WITH published_books AS (${sql.raw(publishedBooks(this.db))}),
+    published_episodes AS (SELECT entry_id,episode_id FROM ${sql.raw(episodes)})
     SELECT (SELECT count(DISTINCT book_id) FROM published_books) AS books,
       (SELECT count(*) FROM published_books WHERE kind='ebook') AS ebooks,
       (SELECT count(*) FROM published_books WHERE kind='audio') AS audiobooks,
-      (SELECT count(DISTINCT movie_id) FROM ${movies} WHERE active_version_id IS NOT NULL) AS movies,
+      (SELECT count(DISTINCT movie_id) FROM ${sql.raw(movies)} WHERE active_version_id IS NOT NULL) AS movies,
       (SELECT count(DISTINCT entry_id) FROM published_episodes) AS shows,
       (SELECT count(*) FROM (SELECT DISTINCT a.entry_id,n.season FROM published_episodes a
         JOIN tv_episode_numbering n ON n.entry_id=a.entry_id AND n.episode_id=a.episode_id
         WHERE n.scheme='tvdb:aired' AND n.season IS NOT NULL)) AS seasons,
-      (SELECT count(DISTINCT episode_id) FROM published_episodes) AS episodes`).get() as Record<string, number>;
+      (SELECT count(DISTINCT episode_id) FROM published_episodes) AS episodes`)!;
   }
   private samples(now:number) {
     const { registrations } = this.sources;
-    const all = (this.db.query(`SELECT r.snapshot_json,t.registration_id AS live_id,r.binding_digest,t.client_id,t.native_id,t.location_json,t.ownership_tag,
-      t.root_path,t.root_token,t.offer_key,b.book_id,b.release_ids FROM transfer_metric_records r LEFT JOIN lifecycle_transfers t ON t.registration_id=r.torrent_id AND ${liveTorrent}
-      LEFT JOIN ${registrations} b ON b.torrent_id=t.registration_id`).all() as (MetricInventory & { snapshot_json: string; live_id: number | null; binding_digest: string })[]);
+    const all = (typedAll(this.db, sql<(MetricInventory & { snapshot_json: string; live_id: number | null; binding_digest: string })>`SELECT r.snapshot_json,t.registration_id AS live_id,r.binding_digest,t.client_id,t.native_id,t.location_json,t.ownership_tag,
+      t.root_path,t.root_token,t.offer_key,b.book_id,b.release_ids FROM transfer_metric_records r LEFT JOIN lifecycle_transfers t ON t.registration_id=r.torrent_id AND ${sql.raw(liveTorrent)}
+      LEFT JOIN ${sql.raw(registrations)} b ON b.torrent_id=t.registration_id`));
     const current = all.filter(row => row.live_id !== null).map(row => ({ record: JSON.parse(row.snapshot_json) as MetricRecord,
       matches: row.binding_digest === metricDigest({ id: row.live_id, client_id: row.client_id, native_id: row.native_id,
         location_json: row.location_json, ownership_tag: row.ownership_tag, root_path: row.root_path, root_token: row.root_token,
@@ -241,10 +250,10 @@ export class TransferMetricsRepo {
     const {fresh} = this.samples(now);
     const samples = new Map(fresh.map(row=>[row.id,row]));
     const copies = new Map<string,number>();
-    const bindings = this.db.query(`SELECT p.item_id,t.registration_id AS id FROM lifecycle_publications p
-      JOIN lifecycle_version_origins v USING(version_id)
-      LEFT JOIN lifecycle_transfers t ON t.id=v.transfer_id WHERE p.status='active'`)
-      .all() as {item_id:string;id:number|null}[];
+    const bindings = typedAll(this.db, dbSql.selectFrom("lifecycle_publications as p")
+      .innerJoin("lifecycle_version_origins as v", "v.version_id", "p.version_id")
+      .leftJoin("lifecycle_transfers as t", "t.id", "v.transfer_id")
+      .select(["p.item_id", "t.registration_id as id"]).where("p.status", "=", "active"));
     for (const {item_id,id} of bindings) {
       const sample = id === null ? undefined : samples.get(id);
       const count = sample?.complete ? sample.swarm?.copies : undefined;
@@ -259,7 +268,7 @@ export class TransferMetricsRepo {
 
   status(input: { hours?: 24 | 168 | 720 | 2160 } = {}, now = Date.now()): TransferMetricsStatus {
     const { hours } = transferMetricsStatusParamsSchema.parse(input);
-    const saved = this.db.query("SELECT value_json FROM app_state WHERE key='transfer-metrics:collection'").get() as { value_json: string } | null;
+    const saved = typedGet(this.db, dbSql.selectFrom("app_state").select("value_json").where("key", "=", "transfer-metrics:collection"));
     const collection = saved ? JSON.parse(saved.value_json) as { at: string; since: string; unavailableReason: string | null } : null;
     const {all,current,fresh} = this.samples(now);
     const total = this.inventoryCount(), stale = !collection || !!collection.unavailableReason || fresh.length !== total || now - Date.parse(collection.at) > 180_000;
@@ -307,8 +316,10 @@ export class TransferMetricsRepo {
     const successes = receipts.filter(row => row.outcome?.kind === "seeding");
     const accounted = successes.filter(row => row.outcome?.accountingVersion === 1 &&
       row.outcome.sidecarDownloadBytes !== undefined && row.outcome.contentRepairBytes !== undefined && row.outcome.contentFileCount !== undefined);
-    const points = collection ? this.db.query(`SELECT observed_at,snapshot_json FROM transfer_metric_samples WHERE resolution=? AND observed_at>=? ORDER BY observed_at LIMIT 2160`)
-      .all(hours === 24 ? "raw" : "hourly", new Date(now - hours * 3600_000).toISOString()) as { observed_at: string; snapshot_json: string }[] : [];
+    const points = collection ? typedAll(this.db, dbSql.selectFrom("transfer_metric_samples").select(["observed_at","snapshot_json"])
+      .where("resolution", "=", hours === 24 ? "raw" : "hourly")
+      .where("observed_at", ">=", new Date(now - hours * 3600_000).toISOString())
+      .orderBy("observed_at").limit(2160)) : [];
     return transferMetricsStatusSchema.parse({ trackingSince: collection?.since ?? null, observedAt: collection?.at ?? null, stale,
       unavailableReason: collection?.unavailableReason ?? (!collection ? "Transfer metrics have not been collected yet." : stale ? "Some registered torrents lack a current verified observation." : null),
       summary: collection ? { seedBytes: completeSample ? seeding.reduce((n, row) => n + row.sizeBytes!, 0) : null,

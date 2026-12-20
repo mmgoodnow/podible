@@ -1,11 +1,23 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import type { BooksRepo } from "../repo";
+import type { Access } from "./store-ports";
 import { bookDownloadClient, bookTransfer, type BookDownloadClient } from "../media/book-torrents";
 import type { TorrentClient } from "../media/torrent-client";
 import { adminTorrentKey, readAdminTorrents, type AdminTorrentSource, type AdminTransmissionReader } from "../rpc/admin-torrents";
 import { transferEvent, transferIntervalMs, type AcquisitionTransferScope as Scope, type AcquisitionTransferSample as Sample } from "./acquisition-transfer-contracts";
 
-export function canWatchTransfer(repo: BooksRepo, userId: number, scope: Scope) {
+type BookTransferReads = Access<"activeBookDownloads"> & Parameters<typeof bookTransfer>[0];
+type TransferAuthorization = {
+  readonly catalog: Pick<Access<"catalog">["catalog"], "getBookRow" | "claims">;
+  readonly movies: Pick<Access<"movies">["movies"], "requestById">;
+  readonly tv: Pick<Access<"tv">["tv"], "publishedEpisodeIds" | "showRequests">;
+};
+type TransferReads = BookTransferReads & Parameters<typeof bookDownloadClient>[0]
+  & Access<"getJobStatus" | "getJobStatuses" | "readSettings"> & {
+    readonly movies: Pick<Access<"movies">["movies"], "requestById" | "latestAcquisition" | "latestTransferStage" | "downloads">;
+    readonly tv: Pick<Access<"tv">["tv"], "showDownloadingAcquisitions" | "downloadBindings">;
+  };
+
+export function canWatchTransfer(repo: TransferAuthorization, userId: number, scope: Scope) {
   if (scope.media === "book") {
     const book = repo.catalog.getBookRow(scope.id);
     return !!book && repo.catalog.claims({id:book.id,addedAt:book.added_at}).some(c=>c.userId===userId);
@@ -37,7 +49,7 @@ function aggregate(readings: Reading[]): Sample | null {
 
 // Pin every consumer before sharing a client read. A changed grant, location or
 // membership invalidates the sample, including parts that finished IO earlier.
-export async function readBookTransfers(repo: BooksRepo, scope: number | number[],
+export async function readBookTransfers(repo: BookTransferReads, scope: number | number[],
   clientFor: (releaseId:number) => BookDownloadClient, limit = Infinity) {
   const current = () => repo.activeBookDownloads(scope).map(row => {
     try {
@@ -75,7 +87,7 @@ export function distinctReadings(parts: NonNullable<Awaited<ReturnType<typeof re
   return [...readings.values()];
 }
 
-export async function readTransfer(repo: BooksRepo, scope: Scope, transmission?: AdminTransmissionReader | null,
+export async function readTransfer(repo: TransferReads, scope: Scope, transmission?: AdminTransmissionReader | null,
   client?:TorrentClient): Promise<Sample | null> {
   if (scope.media==="book") {
     const parts = await readBookTransfers(repo,scope.id,id => bookDownloadClient(repo,client,id));
@@ -110,8 +122,8 @@ export async function readTransfer(repo: BooksRepo, scope: Scope, transmission?:
   return aggregate(active);
 }
 
-const caches = new WeakMap<BooksRepo, Map<string, { at: number; result: Promise<Sample | null> }>>();
-export async function* transferSamples(repo: BooksRepo, scope: Scope, authorized: () => boolean, signal: AbortSignal,
+const caches = new WeakMap<TransferReads, Map<string, { at: number; result: Promise<Sample | null> }>>();
+export async function* transferSamples(repo: TransferReads, scope: Scope, authorized: () => boolean, signal: AbortSignal,
   transmission?: AdminTransmissionReader | null, client?:TorrentClient,
   wait = (signal:AbortSignal) => sleep(transferIntervalMs,undefined,{signal,ref:false})) {
   let cache = caches.get(repo);

@@ -1,3 +1,5 @@
+import type { Stores } from "../runtime/capabilities";
+import type { WorkerTask } from "./context";
 import { RejectedRelease, type Evidence } from "@podible/engine/acquisition";
 import { selectManualImportPaths } from "../library/agents";
 import { ImportSelectionError } from "@podible/books/files";
@@ -14,7 +16,6 @@ import { audioEditionPart, finalizeAudioEdition } from "../library/audio-edition
 import { PENDING_EDITION_SCORE } from "@podible/books/quality";
 import type { JobRow, ReleaseRow } from "../app-types";
 import { assertActive as assertWorkerActive, log as workerLog } from "@podible/application/capabilities";
-import { type WorkerContext } from "./context";
 
 function contribution(job:JobRow, payload:ImportJobPayload) {
   if (job.type !== "acquire") return 0;
@@ -60,7 +61,10 @@ function importNote(context: Review | "deterministic", detail: {
   return `${context}: ${parts.join(", ")}: ${detail.reason}${suffix}`;
 }
 
-async function inspectBookSource(ctx: WorkerContext, job: JobRow, book: BookSource) {
+type SourceTask = WorkerTask<"assets" | "releaseHealth" | "bookTorrents"> & {
+  repo: Parameters<typeof audioEditionPart>[0] & Parameters<typeof bookDownloadClient>[0];
+};
+async function inspectBookSource(ctx: SourceTask, job: JobRow, book: BookSource) {
   const { payload, release } = book;
   const settings = ctx.getSettings();
   const {localKey,basePath:root,selectedPaths,localProof} = payload;
@@ -125,7 +129,7 @@ function selectionFailure(release: ReleaseRow, repair: boolean, detail: string, 
     release.info_hash, reason + "; decision=" + detail);
 }
 
-async function selectFiles(ctx: WorkerContext, job: JobRow,
+async function selectFiles(ctx: WorkerTask<"catalog">, job: JobRow,
   inspection: Inspection, failure?: RejectedRelease): Promise<Inspection | RejectedRelease | null> {
   const { book: { release, payload }, settings, importSource } = inspection;
   if (!importSource) throw new Error("Cannot review a committed import");
@@ -176,7 +180,11 @@ const approvedEdition = z.object({
   }),
 });
 
-export function bookImportStages(ctx: WorkerContext, job: JobRow) {
+type ImportTask = Parameters<typeof inspectBookSource>[0] & Parameters<typeof selectFiles>[0]
+  & Stores<"getJob" | "createJob" | "transaction" | "getJsonState" | "latestDiscovery" | "saveDiscoveryDecision">
+  & { repo: Parameters<typeof importReleaseFromPath>[0] };
+
+export function bookImportStages(ctx: ImportTask, job: JobRow) {
   async function claim({ book, settings, importSource, review, note, failure }: Inspection) {
     const { release, payload, assertWanted } = book;
     const identity = {

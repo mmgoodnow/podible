@@ -1,3 +1,7 @@
+import type { BookCatalog } from "../library/book-catalog";
+import type { BookReleases } from "../library/book-releases";
+import type { ReleaseHealthRepo } from "./release-health";
+import { dbSql, sql, typedAll, typedGet } from "@podible/database";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { isBookBundle } from "@podible/books/files";
@@ -6,13 +10,11 @@ import { promises as fs } from "node:fs";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { bookRegistrationSql } from "../db/lifecycle/transfer-links";
-import { dbSql, typedGet } from "../db/typed";
 import { bookReleaseRows } from "../db/lifecycle/book-attempts";
 import { initializeManagedContent } from "./library-view";
 import type { DownloadDescriptor, DownloadStep } from "./transfer-manager";
 import type { AppSettings } from "@podible/application/settings-schema";
 import type { MediaType } from "../app-types";
-import type { BooksRepo } from "../repo";
 import { inspectMetainfo } from "./metainfo";
 import { adoptReservedMembers, inspectDownloadMembers } from "./download-members";
 import { managedBookTransmission } from "./managed-transmission";
@@ -59,8 +61,7 @@ export class BookTorrentsRepo {
   ) {}
 
   get(infoHash: string): BookTorrentBinding | null {
-    const rows = this.db.query<Omit<BookTorrentBinding, "releaseIds"> & {release_ids: string; consumers_complete: number}, [string]>(
-      `${bindingSelect()} WHERE t.native_id=? LIMIT 2`).all(infoHash.toLowerCase());
+    const rows = typedAll(this.db, sql<Omit<BookTorrentBinding, "releaseIds"> & {release_ids: string; consumers_complete: number}>`${sql.raw(bindingSelect())} WHERE t.native_id=${infoHash.toLowerCase()} LIMIT 2`);
     if (rows.length > 1) throw new Error("Book torrent hash has ambiguous client bindings");
     const row = rows[0];
     if (!row) return null;
@@ -119,8 +120,7 @@ export class BookTorrentsRepo {
     if (files === "canonical") throw Error("Missing canonical download manifest");
     if (files) return files;
     const hash = binding.info_hash;
-    const cached = this.db.query<{torrent_bytes:Uint8Array},[string]>(
-      "SELECT torrent_bytes FROM torrent_cache WHERE info_hash=? AND torrent_bytes IS NOT NULL LIMIT 1").get(hash);
+    const cached = typedGet(this.db, dbSql.selectFrom("torrent_cache").select("torrent_bytes").where("info_hash", "=", hash).where("torrent_bytes", "is not", null).limit(1));
     if (!cached) throw new Error("Missing approved file list for managed book torrent");
     return inspectMetainfo(cached.torrent_bytes,hash).files;
   }
@@ -201,9 +201,24 @@ export interface BookDownloadClient {
   getImportSource(infoHash: string, assertActive?: () => void, sealed?:SealedSource): Promise<{basePath:string;selectedPaths:string[]}>;
 }
 
-type BookRepo = Pick<BooksRepo, "bookReleases" | "releaseHealth"> & { catalog: Pick<BooksRepo["catalog"], "getBookRow"> } & {
-  readonly bookTorrents: BookTorrentsRepo;
+type BindingLookup = {
+  readonly bookTorrents: Pick<BookTorrentsRepo, "get">;
+  readonly bookReleases: Pick<BookReleases, "get">;
 };
+type MemberCheck = Pick<BindingLookup, "bookTorrents"> & {
+  readonly releaseHealth: Pick<ReleaseHealthRepo, "assertEligible">;
+};
+type DownloadObservation = {
+  readonly bookTorrents: Pick<BookTorrentsRepo, "get" | "layout">;
+  reuseTorrent(ref: TorrentRef): ReturnType<TorrentRecordsRepo["get"]>;
+};
+type DownloadPreparation = DownloadObservation & {
+  readonly bookTorrents: Pick<BookTorrentsRepo, "reserve" | "reclaimOrphan">;
+  readonly bookReleases: Pick<BookReleases, "forHash">;
+  readonly catalog: Pick<BookCatalog, "getBookRow">;
+  readonly releaseHealth: Pick<ReleaseHealthRepo, "assertEligible" | "isOfferBlocked">;
+};
+type MemberInventory = BindingLookup & MemberCheck & { readonly bookTorrents: Pick<BookTorrentsRepo, "members"> };
 const locationFor = (binding: BookTorrentBinding): DownloadLocation => ({
   rootId: binding.root_id,
   relativePath: binding.relative_path,
@@ -365,7 +380,7 @@ function clientFor(binding: BookTorrentBinding, override?: TorrentClient) {
 }
 
 // The caller holds the registration lock until the observation commits.
-export function bookAddObservation(repo: BookRepo & Pick<BooksRepo,"reuseTorrent">, client: TorrentClient | undefined, bookId: number,
+export function bookAddObservation(repo: DownloadObservation, client: TorrentClient | undefined, bookId: number,
   intent: { infoHash:string; clientId:string; rootToken:string; rootPath:string; admissionFormat?:MediaType },
   active: () => void, files: () => import("./torrent-client").TorrentManifest) {
   const current = () => {
@@ -406,7 +421,7 @@ type AddOptions = {
 };
 
 export async function prepareBookDownload<T>(
-  repo: BookRepo & Pick<BooksRepo, "transaction" | "registrations" | "reuseTorrent">,
+  repo: DownloadPreparation,
   settings: AppSettings,
   bookId: number,
   {bytes:metainfo,metadata}: DownloadDescriptor,
@@ -530,7 +545,7 @@ export async function prepareBookDownload<T>(
   };
 }
 
-function downloadBinding(repo:BookRepo, hash:string, releaseId?:number) {
+function downloadBinding(repo: BindingLookup, hash:string, releaseId?:number) {
   const binding = repo.bookTorrents.get(hash);
   if (!binding || !binding.releaseIds.length || (releaseId !== undefined && !binding.releaseIds.includes(releaseId)) ||
       binding.releaseIds.some(id => {
@@ -541,7 +556,7 @@ function downloadBinding(repo:BookRepo, hash:string, releaseId?:number) {
   return binding;
 }
 
-export function bookTransfer(repo:BookRepo, release:{info_hash:string;id:number}) {
+export function bookTransfer(repo: BindingLookup, release:{info_hash:string;id:number}) {
   const binding = downloadBinding(repo,release.info_hash,release.id);
   return {binding,ref:refFor(binding),location:locationFor(binding)};
 }
@@ -551,7 +566,7 @@ async function bookStorage(binding:BookTorrentBinding,client:TorrentClient) {
     sourceRoot:await validateDirectory(binding)};
 }
 
-export function bookMember(repo:BookRepo, binding:BookTorrentBinding, active:()=>void,
+export function bookMember(repo: MemberCheck, binding:BookTorrentBinding, active:()=>void,
   record:(row:TorrentSnapshot)=>void, override?:TorrentClient) {
   const client = clientFor(binding,override);
   return registeredMember({
@@ -570,7 +585,7 @@ export function bookMember(repo:BookRepo, binding:BookTorrentBinding, active:()=
 }
 
 export function bookDownloadClient(
-  repo: BookRepo,
+  repo: MemberInventory,
   override?: TorrentClient,
   releaseId?: number,
 ): BookDownloadClient {

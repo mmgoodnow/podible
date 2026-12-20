@@ -15,7 +15,14 @@ import {
   optionalStringArraySchema,
   searchSelectionDecisionSchema,
 } from "./schemas";
-import { RpcError } from "./shared";
+import { RpcError, type RpcContext } from "./shared";
+import type { Access } from "../runtime/store-ports";
+
+type PlanningReads = Access<"getSettings"> & {
+  readonly catalog: Pick<Access<"catalog">["catalog"], "getBookRow">;
+};
+type SearchRuntime = NonNullable<Parameters<typeof selectSearchCandidates>[2]>;
+export type AgentStores = PlanningReads & NonNullable<SearchRuntime["repo"]>;
 
 export const agentRouter = defineRouter({
   search: defineRouter({
@@ -35,7 +42,7 @@ export const agentRouter = defineRouter({
         resultCount: z.number().int().nonnegative(),
         decision: searchSelectionDecisionSchema,
       }),
-      async handler(ctx, params) {
+      async handler(ctx: RpcContext<AgentStores>, params) {
         const book =
           params.bookId === undefined
             ? null
@@ -90,7 +97,7 @@ export const agentRouter = defineRouter({
         files: z.array(importInspectionFileSchema),
         decision: manualImportSelectionDecisionSchema,
       }),
-      async handler(ctx, params) {
+      async handler(ctx: RpcContext<PlanningReads>, params) {
         const book =
           params.bookId === undefined
             ? null

@@ -1,7 +1,6 @@
 import type { Database } from "bun:sqlite";
-import type { Insertable, Selectable } from "kysely";
-import type { DB } from "../../src/db/schema";
-import { dbSql, typedAll, typedGet } from "../../src/db/typed";
+import type { DB } from "@podible/database/schema";
+import { dbSql, sql, typedAll, typedGet, type Insertable, type Selectable } from "@podible/database";
 
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends (<T>() => T extends B ? 1 : 2) ? true : false;
 type Assert<T extends true> = T;
@@ -36,6 +35,11 @@ export function typedSQLiteCompileTimeContract(db: Database) {
   const row = typedGet(db, query);
   const rows = typedAll(db, query);
   const compiledRow = typedGet(db, query.compile());
+  const tagged = sql<{ id: number }>`select ${1} as id`;
+  const taggedRow = typedGet(db, tagged);
+  const taggedRows = typedAll(db, tagged);
+  type TaggedInference = Assert<Equal<typeof taggedRow, { id: number } | null>>;
+  type TaggedAllInference = Assert<Equal<typeof taggedRows, { id: number }[]>>;
   const inserted = typedGet(db, dbSql.insertInto("books").values({
     title: "Book", author: "Author", added_at: "now", updated_at: "now",
   }).returning(["id", "cover_path"]));

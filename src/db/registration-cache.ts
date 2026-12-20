@@ -1,8 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { sql } from "kysely";
 import { z } from "zod";
-import { dbSql, typedGet, typedRun } from "./typed";
+import { dbSql, typedGet, typedRun, sql } from "@podible/database";
 import { immediateTransaction } from "../db-transaction";
 
 const namespaces = new WeakMap<Database, object>();

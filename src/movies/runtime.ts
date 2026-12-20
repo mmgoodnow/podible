@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import type { AppSettings } from "@podible/application/settings-schema";
 import type { ModelProvider } from "@openai/agents-core";
-import type { BooksRepo } from "../repo";
 import { managedTransmission } from "../media/managed-transmission";
 import { PlexMovieLibrary } from "../media/plex-library";
 import { TmdbCatalog } from "./catalog";
@@ -37,7 +36,7 @@ export function movieCatalog(settings: AppSettings) {
 export function configuredMovieServices(
   settings: AppSettings,
   modelProvider: ModelProvider | undefined,
-  repo: BooksRepo,
+  repo: Parameters<typeof cachedReleaseMetainfo>[0],
 ): MovieServices {
   movieRoots(settings.movies.managedRoot, settings.movies.plexViewPath);
   return {
@@ -55,7 +54,7 @@ export function configuredMovieServices(
   };
 }
 
-export async function searchMovieReleases(repo: BooksRepo, settings: AppSettings, movie: Movie, query?: string, modelProvider?: ModelProvider) {
+export async function searchMovieReleases(repo: Parameters<typeof recordIndexerTraffic>[0], settings: AppSettings, movie: Movie, query?: string, modelProvider?: ModelProvider) {
   const onRequest = (mode: "id" | "text") => recordIndexerTraffic(repo, "acquisition", mode === "id" ? "search_id" : "search_text");
   const plan = query?.trim() ? {primaryQuery:query.trim(), alternateQuery:null}
     : await planIndexerQuery(settings, movieQueryEvidence(movie), modelProvider);

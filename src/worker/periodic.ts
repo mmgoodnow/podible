@@ -1,6 +1,6 @@
+import type { Access } from "../runtime/store-ports";
 import { isOperationJob, jobPolicy } from "../job-types";
 import type { JobRow } from "../app-types";
-import type { BooksRepo } from "../repo";
 
 export function periodicPrefix(job: Pick<JobRow, "type" | "payload_json" | "book_id" | "release_id"> & { dedupe_key?: string | null }): string | null {
   if (!isOperationJob(job.type)) return null;
@@ -10,7 +10,7 @@ export function periodicPrefix(job: Pick<JobRow, "type" | "payload_json" | "book
 }
 
 /** Polling is a latest-state observation, not one obligation per missed wall-clock interval. */
-export function queuePeriodicJob(repo: BooksRepo, input: Parameters<BooksRepo["createJob"]>[0]) {
+export function queuePeriodicJob(repo: Access<"latestJobByDedupePrefix" | "createJob">, input: Parameters<Access<"createJob">["createJob"]>[0]) {
   const prefix = periodicPrefix({ type: input.type, dedupe_key: input.idempotencyKey ?? null,
     payload_json: input.payload === undefined ? null : JSON.stringify(input.payload), book_id: input.bookId ?? null, release_id: input.releaseId ?? null });
   const previous = prefix ? repo.latestJobByDedupePrefix(input.type, prefix) : null;

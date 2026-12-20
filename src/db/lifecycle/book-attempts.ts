@@ -1,26 +1,25 @@
+import { dbSql, typedGet, typedAll, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { AttemptStore } from "@podible/lifecycle/store";
 import type { DownloadView, ReleaseStatus } from "../../app-types";
-import type { DB } from "../schema";
-import { sql, type Selectable } from "kysely";
-import { dbSql, typedAll, typedGet } from "../typed";
+import type { DB } from "@podible/database/schema";
+import type { Selectable } from "@podible/database";
 import { inlineDestination } from "./writer-destinations";
 
 // A wrong-file review continues the job that published the reported assets,
 // never whichever job most recently touched the release.
 export function reviewProducer(db: Database, reviewId: number, assets: number[]) {
-  return db.query<{id:number},[string,number]>(`
-    SELECT min(j.id) AS id FROM json_each(?1) ids
+  return typedGet(db, sql<{id:number}>`
+    SELECT min(j.id) AS id FROM json_each(${JSON.stringify(assets)}) ids
     JOIN assets a ON a.id=ids.value
-    JOIN jobs review ON review.id=?2 AND review.type='import'
+    JOIN jobs review ON review.id=${reviewId} AND review.type='import'
       AND review.book_id=a.book_id AND review.release_id=a.source_release_id
     JOIN lifecycle_contributions output ON output.id=a.contribution_id AND output.acquisition_id=review.acquisition_id
       AND output.release_id='book:' || a.source_release_id
     JOIN jobs j ON j.id=output.job_id AND j.id<review.id AND j.book_id=a.book_id
       AND ((j.type IN ('import','download') AND j.acquisition_id=review.acquisition_id AND j.release_id=a.source_release_id)
         OR (j.type='acquire' AND j.acquisition_id='discovery:' || j.id))
-    HAVING count(*)=json_array_length(?1) AND count(DISTINCT j.id)=1`)
-    .get(JSON.stringify(assets),reviewId)?.id;
+    HAVING count(*)=json_array_length(${JSON.stringify(assets)}) AND count(DISTINCT j.id)=1`)?.id;
 }
 
 type BookOffer = Selectable<DB["book_offers"]> & { provider: string; provider_guid: string | null };
@@ -71,9 +70,11 @@ export function bookReleaseRows(db: Database) {
 // Retry reopens the attempt, but the failed source must stay hidden until
 // its files have passed verification and publication commits.
 export function importReopened(db: Database, releaseId: number, jobId: number) {
-  return !!db.query(`SELECT 1 FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
-    JOIN lifecycle_release_sources s ON s.acquisition_id=a.id AND s.release_id='book:' || j.release_id
-    WHERE j.id=? AND j.type='import' AND j.release_id=? AND a.status='open' AND s.phase='failed'`).get(jobId, releaseId);
+  return !!typedGet(db, dbSql.selectFrom("jobs as j").innerJoin("lifecycle_acquisitions as a", "a.id", "j.acquisition_id")
+    .innerJoin("lifecycle_release_sources as s", "s.acquisition_id", "a.id").select("j.id")
+    .where(sql<boolean>`s.release_id='book:' || j.release_id`).where("j.id", "=", jobId)
+    .where("j.type", "=", "import").where("j.release_id", "=", releaseId)
+    .where("a.status", "=", "open").where("s.phase", "=", "failed"));
 }
 
 class BookAttempts {
@@ -85,8 +86,7 @@ class BookAttempts {
     if (!row) throw new Error("Failed to record book offer");
     const id = "book:" + row.id;
     const item = offer.media_type + ":" + offer.book_id;
-    if (writer !== undefined && !this.db.query("SELECT 1 FROM jobs WHERE id=? AND type='acquire' AND book_id=?")
-      .get(writer,offer.book_id)) throw Error("Missing release writer");
+    if (writer !== undefined && !typedGet(this.db, dbSql.selectFrom("jobs").select("id").where("id", "=", writer).where("type", "=", "acquire").where("book_id", "=", offer.book_id))) throw Error("Missing release writer");
     this.store.recordSource({id,provider,externalId:provider_guid},item,reason,phase,createdAt,writer);
     return row.id;
   }

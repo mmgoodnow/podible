@@ -1,3 +1,4 @@
+import { dbSql, typedAll, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { fileManifest, lostVersionFiles } from "@podible/lifecycle/store";
 import type { AssetRow, ManifestationRow } from "../../app-types";
@@ -14,10 +15,9 @@ export function availableVersion(version:"v.id" | "'book:' || manifestation_id" 
 type ManifestationWithContainers = {manifestation:ManifestationRow; containers:AssetRow[]};
 
 export function isBookEditionBlocked(db: Database, manifestationId: number) {
-  const files = db.query<{ id: number }, [number]>(`
-    SELECT f.id FROM assets a JOIN asset_file_keys f
-      ON f.asset_id=a.id WHERE a.manifestation_id=?`);
-  return files.all(manifestationId).some(file => blockedFile(db,"asset:" + file.id));
+  const files = typedAll(db, dbSql.selectFrom("assets as a").innerJoin("asset_file_keys as f", "f.asset_id", "a.id")
+    .select("f.id").where("a.manifestation_id", "=", manifestationId));
+  return files.some(file => blockedFile(db,"asset:" + file.id));
 }
 
 // Check changes inside the writing transaction without revoking an already published edition.
@@ -78,18 +78,18 @@ export function publishedBooks(db: Database) {
 }
 
 function editions(db: Database, bookId: number) {
-  const rows = db.query<ManifestationRow & { published: number }, [number]>(`
-    SELECT * FROM (${availableEditions()}) WHERE book_id=?
-    ORDER BY preferred_score DESC,created_at DESC,id DESC`).all(bookId);
+  const rows = typedAll(db, sql<ManifestationRow & { published: number }>`
+    SELECT * FROM (${sql.raw(availableEditions())}) WHERE book_id=${bookId}
+    ORDER BY preferred_score DESC,created_at DESC,id DESC`);
   const choices = new Map<number, ManifestationWithContainers & { published: boolean }>();
   for (const { published, ...manifestation } of rows)
     choices.set(manifestation.id, { manifestation, published: !!published, containers: [] });
   if (choices.size) {
-    const assets = db.query<AssetRow, [number]>(`SELECT a.* FROM manifestation_keys m
+    const assets = typedAll(db, sql<AssetRow>`SELECT a.* FROM manifestation_keys m
       JOIN lifecycle_version_files vf ON vf.version_id=m.version_id AND vf.item_id=m.kind || ':' || m.book_id
       JOIN asset_file_keys f ON f.inventory_id=vf.file_id
       JOIN assets a ON a.id=f.asset_id AND a.manifestation_id=m.id AND a.book_id=m.book_id
-      WHERE m.book_id=? GROUP BY a.id ORDER BY MIN(vf.sequence),a.id`).all(bookId);
+      WHERE m.book_id=${bookId} GROUP BY a.id ORDER BY MIN(vf.sequence),a.id`);
     for (const asset of assets) {
       if (asset.manifestation_id === null) continue;
       const choice = choices.get(asset.manifestation_id);

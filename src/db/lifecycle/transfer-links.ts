@@ -1,3 +1,4 @@
+import { typedGet, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { consumerManifest } from "@podible/lifecycle/store";
 type Video = "movie" | "tv";
@@ -37,25 +38,24 @@ export function bookRegistrationSql() {
 // which transfers an attempt tried, not which one supplied a version.
 // Start with every consumer, not the subset visible in a catalog. An
 // unrecognized edge must veto control even if the client tag still matches.
-const intactRegistration = `SELECT 1 FROM lifecycle_transfers t
-  WHERE t.registration_id=?1 AND t.consumer_manifest=${consumerManifest}
+const intactRegistration = (torrent: number) => sql`SELECT 1 FROM lifecycle_transfers t
+  WHERE t.registration_id=${torrent} AND t.consumer_manifest=${sql.raw(consumerManifest)}
     AND NOT EXISTS (SELECT 1 FROM lifecycle_transfer_custody WHERE transfer_id=t.id)`;
 
-function controlEvidence(db: Database, kind: Video) {
-  return `WITH consumers AS (
+function controlEvidence(kind: Video, torrent: number) {
+  return sql`WITH consumers AS (
     SELECT k.id,k.target_id,a.finished_at FROM lifecycle_transfers t
     JOIN lifecycle_acquisition_transfers x ON x.transfer_id=t.id
     LEFT JOIN lifecycle_acquisitions a ON a.id=x.acquisition_id
-    LEFT JOIN ${kind}_attempt_keys k ON '${kind}:' || k.id=a.id WHERE t.registration_id=?1
-  ) ${intactRegistration}
+    LEFT JOIN ${sql.table(kind + "_attempt_keys")} k ON ${kind + ":"} || k.id=a.id WHERE t.registration_id=${torrent}
+  ) ${intactRegistration(torrent)}
     AND NOT EXISTS (SELECT 1 FROM lifecycle_seed_files s WHERE s.transfer_id=t.id)`;
 }
 
 export function canInterruptDownload(db: Database, kind: Video, torrent: number, attempt: number) {
-  return !!db.query(`${controlEvidence(db,kind)}
-    AND EXISTS (SELECT 1 FROM consumers WHERE id=?2 AND finished_at IS NULL)
-    AND NOT EXISTS (SELECT 1 FROM consumers WHERE id IS NULL OR (id<>?2 AND finished_at IS NULL))`
-  ).get(torrent,attempt);
+  return !!typedGet(db, sql`${controlEvidence(kind, torrent)}
+    AND EXISTS (SELECT 1 FROM consumers WHERE id=${attempt} AND finished_at IS NULL)
+    AND NOT EXISTS (SELECT 1 FROM consumers WHERE id IS NULL OR (id<>${attempt} AND finished_at IS NULL))`);
 }
 
 export function sharedVideoTransfers(kind: Video) {
@@ -68,7 +68,8 @@ export function sharedVideoTransfers(kind: Video) {
 // Only the matching reuse attempt itself can be exempted from the consumer veto.
 export function hasOtherOwner(db: Database, torrent: number, operation: string,
   reuse?: { jobId:number; files:Set<string>; confirmed:boolean }) {
-  return !db.query(`${intactRegistration}
+  const files = JSON.stringify(reuse ? [...reuse.files] : []);
+  return !typedGet(db, sql`${intactRegistration(torrent)}
     AND NOT EXISTS (SELECT 1 FROM lifecycle_origin_holds h
       WHERE h.client_id IS NULL OR h.native_id IS NULL OR h.expected_transfer=t.id
         OR (h.client_id=t.client_id AND h.native_id=t.native_id))
@@ -77,13 +78,13 @@ export function hasOtherOwner(db: Database, torrent: number, operation: string,
     AND NOT EXISTS (SELECT 1 FROM lifecycle_contributions c WHERE c.transfer_id=t.id)
     AND NOT EXISTS (SELECT 1 FROM lifecycle_acquisition_transfers x WHERE x.transfer_id=t.id)
     AND NOT EXISTS (SELECT 1 FROM lifecycle_seed_files s WHERE s.transfer_id=t.id
-      AND (s.operation_id IS NOT ?2 OR s.acquisition_id IS NOT NULL OR s.registration_no IS NOT ?1))
-    AND (?3 IS NULL OR (
+      AND (s.operation_id IS NOT ${operation} OR s.acquisition_id IS NOT NULL OR s.registration_no IS NOT ${torrent}))
+    AND (${reuse?.jobId ?? null} IS NULL OR (
       EXISTS (SELECT 1 FROM jobs j JOIN lifecycle_reuse_operations o ON o.job_id=j.id
-        WHERE o.operation_id=?2 AND j.id=?3 AND j.type='torrent_reuse' AND j.acquisition_id IS NULL)
-      AND json_array_length(?4)>0
-      AND (SELECT count(*) FROM lifecycle_seed_files WHERE transfer_id=t.id)=json_array_length(?4)
-      AND NOT EXISTS (SELECT value FROM json_each(?4) EXCEPT
-        SELECT file_id FROM lifecycle_seed_files WHERE transfer_id=t.id AND (seeded_at IS NOT NULL)=?5)
-    ))`).get(torrent,operation,reuse?.jobId ?? null,JSON.stringify(reuse ? [...reuse.files] : []),Number(!!reuse?.confirmed));
+        WHERE o.operation_id=${operation} AND j.id=${reuse?.jobId ?? null} AND j.type='torrent_reuse' AND j.acquisition_id IS NULL)
+      AND json_array_length(${files})>0
+      AND (SELECT count(*) FROM lifecycle_seed_files WHERE transfer_id=t.id)=json_array_length(${files})
+      AND NOT EXISTS (SELECT value FROM json_each(${files}) EXCEPT
+        SELECT file_id FROM lifecycle_seed_files WHERE transfer_id=t.id AND (seeded_at IS NOT NULL)=${Number(!!reuse?.confirmed)})
+    ))`);
 }

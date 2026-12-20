@@ -1,7 +1,7 @@
+import type { Access } from "../runtime/store-ports";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import type { BooksRepo } from "../repo";
 
 const count = z.number().int().nonnegative().safe();
 const bytes = z.object({
@@ -23,7 +23,7 @@ type Unit = { category: Category; key: string; alternatives: string[][]; referen
 type Observation = { state: "complete" | "missing" | "partial" | "unknown"; identity?: string; size?: number; allocated?: number };
 
 /** Published references only. No tree walks, torrent calls, ownership adoption, or writes. */
-export async function readLibraryInventory(repo: BooksRepo): Promise<LibraryInventory> {
+export async function readLibraryInventory(repo: Access<"getSettings" | "catalog" | "assets" | "movies" | "tv">): Promise<LibraryInventory> {
   const settings = repo.getSettings();
   const files = new Map<string, File>(), units = new Map<string, Unit>();
   const addFile = (root: string, file: string, size: number) => {
@@ -56,7 +56,7 @@ export async function readLibraryInventory(repo: BooksRepo): Promise<LibraryInve
       path.resolve(movieRoot, file.relativePath), file.sizeBytes)) ?? []]);
   }
   const tvRoot = settings.tv.managedRoot ? path.join(path.resolve(settings.tv.managedRoot), "objects") : "";
-  const versions = new Map<number, ReturnType<BooksRepo["tv"]["version"]>>();
+  const versions = new Map<number, ReturnType<Access<"tv">["tv"]["version"]>>();
   for (const target of repo.tv.targets()) {
     const active = repo.tv.activeEpisodes(target.id);
     for (const episode of active) {

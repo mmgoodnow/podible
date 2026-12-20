@@ -1,7 +1,7 @@
+import type { IdentityStore } from "../db/identity-store";
 import { seerrBaseUrl, type AppSettings } from "@podible/application/settings-schema";
 import { z } from "zod";
 import { createHash } from "node:crypto";
-import type { BooksRepo } from "../repo";
 
 export const seerrTimestamp = z.string().datetime({ offset: true });
 export const seerrRequestSchema = z.object({
@@ -21,7 +21,7 @@ export const seerrRequestSchema = z.object({
 });
 export type SeerrRequest = z.infer<typeof seerrRequestSchema>;
 
-export function seerrDemand(identity: BooksRepo["identity"], instance: string,
+export function seerrDemand(identity: Pick<IdentityStore, "listUsers" | "upsertUser">, instance: string,
   request: Pick<SeerrRequest,"requestedBy"|"is4k">, base: AppSettings["movies"]["qualityPolicy"]) {
   const actor = request.requestedBy;
   const principal = `seerr:${instance}:${actor.id}`;

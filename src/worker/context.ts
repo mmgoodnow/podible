@@ -1,9 +1,12 @@
 import type { FeedMatchers } from "../media/reuse-matching";
 
 import type { Lease, LogSink } from "@podible/application/capabilities";
-import type { MaintenanceReceipts, Repository, Settings } from "../runtime/capabilities";
+import type { MaintenanceReceipts, Stores, Settings } from "../runtime/capabilities";
+import type { StoreKey } from "../runtime/store-ports";
 
-export type WorkerContext = Repository & Settings & Lease & LogSink & FeedMatchers & {
+export type WorkerTask<K extends StoreKey> = WorkerServices & Stores<K>;
+
+export type WorkerServices = Settings & Lease & LogSink & FeedMatchers & {
   itemServices?: import("../media/item-family").ItemServices;
   onAcquisitionChange?: () => void;
   shouldStop?: () => boolean;
@@ -31,4 +34,13 @@ export type WorkerContext = Repository & Settings & Lease & LogSink & FeedMatche
   connectPublisher?: () => void;
   publicationWait?: import("./publication-wait").PublicationWait;
   transferWait?: import("./transfer-wait").TransferWait;
+};
+
+/** Scheduler entry only. Each dispatched task declares its own stores. */
+export type WorkerContext = WorkerTask<"notifications" | "catalog" | "tv" | "movies" | "retention" | "trackerAnnounces"> & {
+  readonly repo: Parameters<typeof import("./operation-runtime").createOperationRuntime>[0]["repo"]
+    & Parameters<typeof import("./dispatcher").processJob>[0]["repo"]
+    & Parameters<typeof import("./operations").startOperationWorker>[0]["repo"]
+    & Parameters<typeof import("./periodic").queuePeriodicJob>[0]
+    & Parameters<typeof import("../media/torrent-stewardship").hasTorrentStewardshipBindings>[0];
 };

@@ -165,8 +165,10 @@ describe("TV immutable audit capture", () => {
     let lookups: string[];
     try {
       await syncTvShadow(f.ctx);
-      lookups = queries.mock.calls.map(([sql]) => sql).filter(sql =>
-        sql.includes("AS entryId") && sql.includes("FROM tv_episode_numbering WHERE entry_id=?"));
+      lookups = queries.mock.calls.map(([sql]) => sql).filter(sql => {
+        const normalized = sql.replaceAll('"', "").replace(/\s+/g, " ");
+        return /\bas entryId\b/i.test(normalized) && /\bfrom tv_episode_numbering where entry_id\s*=\s*\?/i.test(normalized);
+      });
     } finally { queries.mockRestore(); }
     expect(lookups!).toHaveLength(1);
     for (const sql of lookups!) {

@@ -1,3 +1,4 @@
+import type { WorkerTask } from "./context";
 import type { SealedSource } from "../media/download-observation";
 import { downloadComplete } from "../media/download-lifecycle";
 import { adoptReservedMembers } from "../media/download-members";
@@ -12,7 +13,7 @@ import type { ItemServices } from "../media/item-family";
 import { downloadLocation, observedRegistration } from "../media/transfer-controls";
 import { downloadDirectory } from "../media/transfer-manager";
 
-export function authorize({ctx:{repo,itemServices:services},job,active:lease}:Scope) {
+export function authorize({ctx:{repo,itemServices:services},job,active:lease}: Scope<WorkerTask<"itemJobs">>) {
   if (!services) throw new Error("Unconfigured item job");
   const jobs = repo.itemJobs;
   const {command,active} = jobs.authorize(job.id,job.payload_json,lease);

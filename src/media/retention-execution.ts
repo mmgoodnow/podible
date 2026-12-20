@@ -1,7 +1,6 @@
-import type { Maintenance, Repository, Settings } from "../runtime/capabilities";
+import type { Maintenance, Settings } from "../runtime/capabilities";
 import { verifiedUsage } from "@podible/engine/retention";
 import path from "node:path";
-import type { BooksRepo } from "../repo";
 import type { JobRow } from "../app-types";
 import { movieProjection, reconcileMovieView } from "../movies/publication";
 import { RetentionService } from "./retention-service";
@@ -11,7 +10,7 @@ import { films, freshWatch, seasons } from "./library-pressure";
 import { seasonPolicy } from "./season-policy";
 import { holdings, holdingPolicy } from "./book-pressure";
 
-function moviePolicy(repo: BooksRepo, id: string, adapters: RetentionAdapters): EvictionPolicy {
+function moviePolicy(repo: ConstructorParameters<typeof RetentionService>[0], id: string, adapters: RetentionAdapters): EvictionPolicy {
   const eviction = repo.retention.eviction(id);
   if (!eviction) throw new Error("Unknown eviction plan");
   const { plan } = eviction, configuration = retentionConfiguration(repo);
@@ -50,7 +49,11 @@ function moviePolicy(repo: BooksRepo, id: string, adapters: RetentionAdapters): 
   };
 }
 
-type Cleanup = Repository & Settings<"libraryRoot"> & Maintenance<"disk" | "proof" | "id"> & {
+type CleanupStores = Pick<Parameters<typeof executeFileEviction>[0], "repo"> &
+  Pick<Parameters<typeof holdings>[0], "repo"> &
+  Pick<Parameters<typeof seasons>[0], "repo"> & Pick<Parameters<typeof films>[0], "repo">;
+
+type Cleanup = CleanupStores & Settings<"libraryRoot"> & Maintenance<"disk" | "proof" | "id"> & {
   itemServices?: import("./item-family").ItemServices;
   tvRetentionAdapters?: import("./tv-retention").TvRetentionAdapters;
 };

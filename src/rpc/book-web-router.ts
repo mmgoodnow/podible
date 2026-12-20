@@ -5,8 +5,24 @@ import { buildManifestationChapters } from "../library/media";
 import { performanceFields, audioEditionSchema, audioEditionStatusSchema, queueAudioEditionRequest, readAudioEditionStatus } from "../library/audio-editions";
 import { defineMethod, defineRouter } from "./framework";
 import { positiveIntSchema } from "./schemas";
-import { RpcError } from "./shared";
+import { RpcError, type RpcContext } from "./shared";
 import { canWatchTransfer } from "../runtime/acquisition-transfer";
+import type { Access } from "../runtime/store-ports";
+
+type BookLookup = { readonly catalog: Pick<Access<"catalog">["catalog"], "getBookRow"> };
+type EditionReads = BookLookup & Access<"readSettings"> & {
+  readonly assets: Pick<Access<"assets">["assets"], "editions">;
+};
+type Diagnostics = BookLookup & {
+  readonly assets: Pick<Access<"assets">["assets"], "listManifestationsByBook" | "listAssetsByManifestation" | "getAssetFiles">;
+  readonly chapters: Pick<Access<"chapters">["chapters"], "analysis">;
+  readonly bookReleases: Pick<Access<"bookReleases">["bookReleases"], "get">;
+};
+type Activity = BookLookup & Access<"readBookActivity" | "jobWaits"> & Parameters<typeof canWatchTransfer>[0];
+type EditionRequest = BookLookup & Access<"readSettings"> & Parameters<typeof queueAudioEditionRequest>[0];
+export type BookWebStores = EditionReads & EditionRequest & Diagnostics & Activity
+  & Parameters<typeof readAudioEditionStatus>[0]
+  & Parameters<typeof buildManifestationChapters>[0];
 
 const bookParams = z.object({ bookId: z.number().int().positive() });
 const analysisSchema = z.object({
@@ -84,7 +100,7 @@ export const bookWebRouter = defineRouter({
     summary: "Read safe acquisition status for the supported audiobook performances.",
     paramsSchema: bookParams.extend(performanceFields).strict(),
     resultSchema: z.object({ enabled: z.boolean(), requests: z.array(audioEditionStatusSchema) }),
-    handler(ctx, { bookId,...spec }) {
+    handler(ctx: RpcContext<EditionReads & Parameters<typeof readAudioEditionStatus>[0]>, { bookId,...spec }) {
       if (!ctx.repo.catalog.getBookRow(bookId)) throw new RpcError(-32000, "Book not found", { error: "not_found" });
       return {
         enabled: Boolean(ctx.repo.readSettings()?.agents.apiKey.trim()),
@@ -97,7 +113,7 @@ export const bookWebRouter = defineRouter({
     summary: "Request a specific audiobook performance without replacing current playback.",
     paramsSchema: bookParams.extend({ edition: audioEditionSchema,...performanceFields }).strict(),
     resultSchema: audioEditionStatusSchema,
-    handler(ctx, { bookId, edition,...spec }) {
+    handler(ctx: RpcContext<EditionRequest>, { bookId, edition,...spec }) {
       if (!ctx.repo.catalog.getBookRow(bookId)) throw new RpcError(-32000, "Book not found", { error: "not_found" });
       if (!ctx.repo.readSettings()?.agents.apiKey.trim())
         throw new RpcError(-32602, "Targeted audiobook search is not configured");
@@ -143,7 +159,7 @@ export const bookWebRouter = defineRouter({
         })),
       })),
     }),
-    handler(ctx, { bookId }) {
+    handler(ctx: RpcContext<Diagnostics>, { bookId }) {
       if (!ctx.repo.catalog.getBookRow(bookId))
         throw new RpcError(-32000, "Book not found", { error: "not_found" });
       return {
@@ -216,7 +232,7 @@ export const bookWebRouter = defineRouter({
         }),
       ),
     }),
-    handler(ctx, { bookId }) {
+    handler(ctx: RpcContext<Activity>, { bookId }) {
       if (!ctx.repo.catalog.getBookRow(bookId))
         throw new RpcError(-32000, "Book not found", { error: "not_found" });
       const { jobs, activeAcquisition,activeDownload } = ctx.repo.readBookActivity(bookId);
@@ -261,7 +277,7 @@ export const bookWebRouter = defineRouter({
         }),
       ),
     }),
-    handler(ctx, { bookId }) {
+    handler(ctx: RpcContext<EditionReads>, { bookId }) {
       if (!ctx.repo.catalog.getBookRow(bookId))
         throw new RpcError(-32000, "Book not found", { error: "not_found" });
       const { options } = ctx.repo.assets.editions(bookId);
@@ -316,7 +332,7 @@ export const bookWebRouter = defineRouter({
     resultSchema: z.object({
       chapters: z.array(z.object({ startTime: z.number(), title: z.string() })),
     }),
-    async handler(ctx, { bookId, manifestationId }) {
+    async handler(ctx: RpcContext<Parameters<typeof buildManifestationChapters>[0]>, { bookId, manifestationId }) {
       const target = ctx.repo.assets.getManifestationWithContainers(manifestationId);
       if (
         !target ||

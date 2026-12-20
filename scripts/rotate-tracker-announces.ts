@@ -1,3 +1,4 @@
+import { dbSql, typedGet } from "@podible/database";
 import { Database } from "bun:sqlite";
 import { parseArgs } from "node:util";
 import { booksDbPath } from "../src/config";
@@ -17,7 +18,7 @@ try {
   const db = new Database(booksDbPath, { readonly: !values.apply, create: false });
   try {
     db.exec("PRAGMA busy_timeout=5000");
-    const settings = db.query<{ value_json: string }, []>("SELECT value_json FROM settings WHERE id=1").get();
+    const settings = typedGet(db, dbSql.selectFrom("settings").select("value_json").where("id", "=", 1));
     if (!settings) throw new Error("No saved settings");
     const identity = readTransmissionIdentity();
     const rpc = new TransmissionRpc({ url: "http://127.0.0.1:9091/transmission/rpc",

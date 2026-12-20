@@ -2,12 +2,15 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { defineMethod, defineRouter } from "./framework";
 import { emptyParamsSchema } from "./schemas";
-import { RpcError } from "./shared";
+import { RpcError, type RpcContext } from "./shared";
 import { INDEXER_FEED_INTERVAL_MS } from "@podible/application/providers";
 import { feedGapDiagnosticsSchema, readFeedGapDiagnostics } from "../media/feed-gap";
 import { releaseFeedMedia } from "../media/release-inbox";
 import { releasePurposes } from "../media/release-feed-history";
 import {decisionSummary} from "@podible/application/decision-summary";
+import type { Access } from "../runtime/store-ports";
+
+export type IndexerFeedsStores = Access<"releaseInbox" | "latestJobByType" | "getSettings" | "createJob">;
 
 const media = z.enum(releaseFeedMedia);
 const positiveInteger = z.number().int().positive();
@@ -43,7 +46,7 @@ export const indexerFeedsRouter = defineRouter({
       })),
       nextCursor: positiveInteger.nullable(),
     }),
-    handler(ctx, input) {
+    handler(ctx: RpcContext<IndexerFeedsStores>, input) {
       return ctx.repo.releaseInbox.releaseFeedPage(input);
     },
   }),
@@ -91,7 +94,7 @@ export const indexerFeedsRouter = defineRouter({
         }),
       ),
     }),
-    handler(ctx) {
+    handler(ctx: RpcContext<IndexerFeedsStores>) {
       const j = ctx.repo.latestJobByType("indexer_feed_sync");
       const m = ctx.repo.latestJobByType("movie_feed_match");
       const b = ctx.repo.latestJobByType("book_feed_match");
@@ -147,7 +150,7 @@ export const indexerFeedsRouter = defineRouter({
       "Poll configured book and movie RSS feeds without any per-title searches.",
     paramsSchema: emptyParamsSchema.strict(),
     resultSchema: z.object({ jobId: z.number() }),
-    handler(ctx) {
+    handler(ctx: RpcContext<IndexerFeedsStores>) {
       const settings = ctx.repo.getSettings();
       if (!settings.prowlarr.url && !settings.torznab.length)
         throw new RpcError(

@@ -3,10 +3,13 @@ import path from "node:path";
 import { z } from "zod";
 import { resolveLibraryStorage } from "@podible/application/settings";
 import { indexerDiscoveryStatus } from "../media/indexer-discovery";
-import { RpcError } from "./shared";
+import { RpcError, type RpcContext } from "./shared";
 
 import { defineMethod, defineRouter } from "./framework";
 import { appSettingsSchema, emptyParamsSchema } from "./schemas";
+import type { Access } from "../runtime/store-ports";
+
+export type SettingsStores = Access<"getSettings" | "transaction" | "hasLibraryStorageHistory" | "updateSettings">;
 
 const notifications = appSettingsSchema.shape.notifications;
 const updateSettingsSchema = appSettingsSchema.extend({
@@ -32,7 +35,7 @@ export const settingsRouter = defineRouter({
       })),
       duplicates: z.array(z.object({ index: z.number(), name: z.string() })),
     }),
-    handler: ctx => indexerDiscoveryStatus(ctx.repo.getSettings()),
+    handler: (ctx: RpcContext<Access<"getSettings">>) => indexerDiscoveryStatus(ctx.repo.getSettings()),
   }),
   get: defineMethod({
     auth: "admin",
@@ -40,7 +43,7 @@ export const settingsRouter = defineRouter({
     summary: "Read current application settings.",
     paramsSchema: emptyParamsSchema,
     resultSchema: appSettingsSchema,
-    async handler(ctx) {
+    async handler(ctx: RpcContext<Access<"getSettings">>) {
       return ctx.repo.getSettings();
     },
   }),
@@ -52,7 +55,7 @@ export const settingsRouter = defineRouter({
       settings: updateSettingsSchema,
     }),
     resultSchema: appSettingsSchema,
-    handler(ctx, params) {
+    handler(ctx: RpcContext<SettingsStores>, params) {
       return ctx.repo.transaction(() => {
         const current = ctx.repo.getSettings();
         const incoming = params.settings;

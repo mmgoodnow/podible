@@ -1,3 +1,4 @@
+import { dbSql, sql, typedAll, typedGet, typedRun, typedIterate } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { torrentRecords } from "../db/lifecycle/transfers";
 import { createHash } from "node:crypto";
@@ -11,7 +12,7 @@ import type { AppSettings } from "@podible/application/settings-schema";
 import { managedRoots, rootIds, type RootId } from "./managed-roots";
 import { managedPaths } from "./managed-storage";
 
-type CacheRow = { key: string; provider: string | null; torrent_bytes: Uint8Array; updated_at: string };
+type CacheRow = { key: string | null; provider: string | null; torrent_bytes: Uint8Array; updated_at: string };
 const torrentSchema = z.object({
   id: z.number(), hashString: z.string(), downloadDir: z.string(), labels: z.array(z.string()), trackerList: z.string(),
 });
@@ -61,10 +62,10 @@ export async function rotateTrackerAnnounces(input: {
   maxWrites?: number;
 }) {
   const { db, rpc, clientId, provider, apply, roots, confirmed } = input;
-  const newest = db.query<CacheRow, [string]>(
-    "SELECT key,provider,torrent_bytes,updated_at FROM torrent_cache WHERE provider=? ORDER BY updated_at DESC,rowid DESC LIMIT 1",
-  );
-  const donor = confirmed?.donor ?? newest.get(provider);
+  const cache = dbSql.selectFrom("torrent_cache").select(["key", "provider", "torrent_bytes", "updated_at"]);
+  const byProvider = cache.where("provider", "=", provider);
+  const newest = byProvider.orderBy("updated_at desc").orderBy(sql`rowid`, "desc").limit(1);
+  const donor = confirmed?.donor ?? typedGet(db, newest);
   if (!donor) throw new TrackerRotationError("No cached metainfo for that provider");
   const { announces, list: target, digest } = usableAnnounces(donor.torrent_bytes);
   if (confirmed && confirmed.digest !== digest) throw new TrackerRotationError("Confirmed announce evidence changed");
@@ -72,10 +73,9 @@ export async function rotateTrackerAnnounces(input: {
 
   const result = { donorFetchedAt: donor.updated_at, trackerUrls: newUrls.length,
     cached: 0, registered: 0, skippedCache: 0, skippedRegistrations: 0, remaining: false };
-  const cacheRows = db.query<CacheRow, []>("SELECT key,provider,torrent_bytes,updated_at FROM torrent_cache");
   // URLs are credential-bearing evidence, not hostname aliases. Never log them.
   const owned = new Set<string>(), other = new Set<string>();
-  for (const row of cacheRows.iterate()) {
+  for (const row of typedIterate(db, cache)) {
     try {
       for (const url of urls(readTorrentAnnounces(row.torrent_bytes))) (row.provider === provider ? owned : other).add(url);
     } catch {
@@ -89,11 +89,11 @@ export async function rotateTrackerAnnounces(input: {
     (!confirmed || confirmed.previous.includes(fingerprint));
 
   const rows = z.array(torrentSchema).parse((await rpc.call("torrent-get", { fields })).torrents);
-  const binding = db.query<TorrentRecord, [string, string]>(`SELECT * FROM ${torrentRecords} WHERE client_id=? AND native_id=?`);
+  const binding = (hash: string) => typedGet(db, sql<TorrentRecord>`SELECT * FROM ${sql.raw(torrentRecords)} WHERE client_id=${clientId} AND native_id=${hash}`);
   function isOwned(row: z.infer<typeof torrentSchema>) {
     const hash = row.hashString;
     if (!/^[a-f0-9]{40}$/.test(hash)) return false;
-    const record = binding.get(clientId, hash);
+    const record = binding(hash);
     if (record?.backend !== "transmission") return false;
     const { rootId, relativePath } = torrentLocation(JSON.parse(record.location_json));
     if (!Object.hasOwn(managedRoots, rootId)) return false;
@@ -105,7 +105,7 @@ export async function rotateTrackerAnnounces(input: {
   }
   function assertDonorUnchanged() {
     if (confirmed) return confirmed.assertCurrent();
-    const latest = newest.get(provider);
+    const latest = typedGet(db, newest);
     if (!latest || latest.key !== donor!.key || latest.updated_at !== donor!.updated_at ||
         !Buffer.from(latest.torrent_bytes).equals(donor!.torrent_bytes))
       throw new TrackerRotationError("Newest metainfo changed during rotation; preview again");
@@ -138,13 +138,9 @@ export async function rotateTrackerAnnounces(input: {
     result.registered++;
   }
 
-  const byKey = db.query<CacheRow, [string, string]>(
-    "SELECT key,provider,torrent_bytes,updated_at FROM torrent_cache WHERE key=? AND provider=?",
-  );
-  const update = db.query("UPDATE torrent_cache SET torrent_bytes=? WHERE key=? AND provider=? AND torrent_bytes=? AND updated_at=?");
   // Keep timestamps as fetch provenance. Only replace bytes for cache rows still matching the scan.
-  for (const key of (db.query("SELECT key FROM torrent_cache WHERE provider=?").all(provider) as { key: string }[])) {
-    const row = byKey.get(key.key, provider);
+  for (const { key } of typedAll(db, dbSql.selectFrom("torrent_cache").select("key").where("provider", "=", provider))) {
+    const row = typedGet(db, byProvider.where("key", "=", key));
     if (!row) continue;
     let previous;
     try { previous = readTorrentAnnounces(row.torrent_bytes); } catch { continue; }
@@ -153,7 +149,9 @@ export async function rotateTrackerAnnounces(input: {
     if (result.cached >= (input.maxWrites ?? Infinity)) return { ...result, remaining: true };
     if (apply) {
       assertDonorUnchanged();
-      if (update.run(rewriteTorrentAnnounces(row.torrent_bytes, announces), row.key, provider, row.torrent_bytes, row.updated_at).changes !== 1)
+      if (typedRun(db, dbSql.updateTable("torrent_cache").set({ torrent_bytes: rewriteTorrentAnnounces(row.torrent_bytes, announces) })
+        .where("key", "=", row.key).where("provider", "=", provider)
+        .where("torrent_bytes", "=", row.torrent_bytes).where("updated_at", "=", row.updated_at)).changes !== 1)
         throw new TrackerRotationError("Cached metainfo changed during rotation; preview again");
     }
     result.cached++;

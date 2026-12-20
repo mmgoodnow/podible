@@ -1,6 +1,7 @@
+import type { Access } from "../runtime/store-ports";
+import type { WorkerTask, WorkerServices } from "./context";
 import type { TorrentRef } from "../media/torrent-client";
 import { assertActive as assertWorkerActive } from "@podible/application/capabilities";
-import { type WorkerContext } from "./context";
 import { assertVideoStorage } from "../media/video-storage";
 import { assertPublicationInventory, recoverCommitted, verificationWindow } from "@podible/engine/activation";
 import { fingerprint } from "../media/ranking";
@@ -18,7 +19,7 @@ function physicalMember(root: string, file: {id:string;relativePath:string;sizeB
 
 // The attempt identifies what to look up, not what is still selected.
 // Multiple members of a pack may refer to the same physical file.
-export async function recoverPublishedView<Roots extends {contentRoot:string;viewRoot:string}>(ctx: WorkerContext, input: {
+export async function recoverPublishedView<Roots extends {contentRoot:string;viewRoot:string}>(ctx: WorkerTask<"transaction" | "getJsonState">, input: {
   roots(): Roots;
   selected(): readonly { itemId:string; versionId:number; episodeId:number|null }[];
   files(id:number): readonly { id:string; relativePath:string; sizeBytes:number; episodeIds?:readonly number[] }[];
@@ -67,7 +68,7 @@ const projection = z.strictObject({
   promotion: z.string().length(64).optional(),
 });
 
-export function pendingProjection(ctx: WorkerContext, media:"movie"|"tv", target:number, owner:number) {
+export function pendingProjection(ctx: WorkerTask<"itemJobs">, media:"movie"|"tv", target:number, owner:number) {
   const verifying = projection.optional().parse(ctx.publicationWait?.pending);
   const version = ctx.repo.itemJobs.store.publication(media+":"+owner,media+":"+target);
   const recordedVersion = version ? Number(version.slice(media.length+1)) : undefined;
@@ -77,7 +78,7 @@ export function pendingProjection(ctx: WorkerContext, media:"movie"|"tv", target
   return {verifying,recordedVersion};
 }
 
-export function plexSubscription(ctx: Pick<WorkerContext,"connectPublisher"|"onPlexChange">,
+export function plexSubscription(ctx: Pick<WorkerServices,"connectPublisher"|"onPlexChange">,
   section:string, identity:z.infer<typeof projection>, timing?:{plexAttempts?:number;plexRetryMs?:number}) {
   return {
     source:"plex:" + section, identity:projection.parse(identity),
@@ -91,8 +92,8 @@ export function plexSubscription(ctx: Pick<WorkerContext,"connectPublisher"|"onP
 
 // Snapshot the imported version, not the mutable selection or daemon
 // telemetry. A second policy may publish the same movie without changing it.
-export async function videoPublicationInventory(ctx: Pick<WorkerContext,"publicationWait">,
-  repo: WorkerContext["repo"]["movies" | "tv"], contentRoot: string, versionId: number,
+export async function videoPublicationInventory(ctx: Pick<WorkerServices,"publicationWait">,
+  repo: Access<"movies" | "tv">["movies" | "tv"], contentRoot: string, versionId: number,
   expected?: { ref: TorrentRef; offerKey: string; downloadId?: number }) {
   const snapshot = () => {
     const version = repo.version(versionId);

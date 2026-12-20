@@ -302,15 +302,15 @@ client-authored indexer URLs or returns credentials/download payloads.
 
 ## Typed Persistence
 
-The new inbox repository uses Kysely only to compile SQL. `typedGet`, `typedAll`
-and `typedRun` execute on the caller's existing synchronous `bun:sqlite`
+The inbox uses the same [database package](../packages/database/index.ts) as
+other stores. Kysely compiles SQL. `typedGet`, `typedAll` and `typedRun`
+execute on the caller's existing synchronous `bun:sqlite`
 connection and preserve transaction ownership. SQLite scalar values are not
 silently converted into JSON, dates, booleans or domain enums; Zod validates
 stored payloads.
 
-`bun run generate:db-types` generates `src/db/schema.ts` from a fresh in-memory
-installation. The primary compiler sees only physical tables. A second empty
-database supplies the few pre-cutover types still needed by legacy adapters.
+`bun run generate:db-types` generates `packages/database/schema.ts` from the
+physical tables of one fresh in-memory installation.
 CI runs `bun run check:db-types` to detect drift without editing files.
 Neither command opens production data.
 

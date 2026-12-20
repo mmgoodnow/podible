@@ -1,11 +1,11 @@
 import { Hono } from "hono";
 
-import { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 import { requireAdminSession, type HttpEnv } from "./middleware";
 import { formString } from "./route-helpers";
 import type { BuildInfo } from "../build-info";
 
-export function createAdminRoutes(repo: BooksRepo, _startTime: number, _buildInfo: BuildInfo | null): Hono<HttpEnv> {
+export function createAdminRoutes(repo: Access<"getSettings" | "updateSettings" | "createJob">, _startTime: number, _buildInfo: BuildInfo | null): Hono<HttpEnv> {
   const app = new Hono<HttpEnv>();
 
   app.use("*", async (c, next) => {

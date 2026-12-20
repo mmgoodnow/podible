@@ -1,5 +1,5 @@
 import type { MediaType } from "../app-types";
-import type { Repository, Settings } from "../runtime/capabilities";
+import type { Stores, Settings } from "../runtime/capabilities";
 import type { ModelProvider } from "@openai/agents-core";
 import type { TvFeedMatcher } from "../tv/feed";
 import { rememberFeedMatch, type FeedDecisions } from "./feed-decisions";
@@ -19,12 +19,13 @@ export type FeedMatchers = {
   feedDecisions?: FeedDecisions;
   recentWorkMatches?: RecentWorkMatches;
 };
-export type ReuseMatching = Repository & Settings & FeedMatchers;
+type MatcherContext = Settings & FeedMatchers;
+export type ReuseMatching = Stores<"movies" | "tv" | "catalog"> & MatcherContext;
 type Entry = { id: number; result: SearchResult<IndexerMedia> };
 
 // Reuse receipts identify a work only. Neither a cached match nor a feed
 // decision can establish file coverage, byte reuse or download authority.
-function identify<T, M extends FeedMatch>(ctx: ReuseMatching, entries: Entry[], items: T[],
+function identify<T, M extends FeedMatch>(ctx: FeedMatchers, entries: Entry[], items: T[],
   adapter: IdentityAdapter<T, M>, receipt: IdentityReceipt | undefined, match: (pending: T[], subset: Entry[]) => Promise<M[]>) {
   return matchUnidentified(items, adapter, receipt, entries, pending =>
     rememberFeedMatch(ctx.feedDecisions, "reuse:v1", entries, pending, adapter, () => ctx.recentWorkMatches
@@ -32,7 +33,7 @@ function identify<T, M extends FeedMatch>(ctx: ReuseMatching, entries: Entry[], 
       : match(structuredClone(pending), structuredClone(entries))));
 }
 
-export function matchRetainedBooks(ctx: ReuseMatching, media: MediaType, targets: BookFeedTarget[],
+export function matchRetainedBooks(ctx: MatcherContext, media: MediaType, targets: BookFeedTarget[],
   entries: Entry[], receipt?: IdentityReceipt) {
   return identify(ctx, entries, targets, bookIdentity, receipt, (pending, subset) => {
     const releases = subset.map(({ result }) => {
@@ -43,7 +44,7 @@ export function matchRetainedBooks(ctx: ReuseMatching, media: MediaType, targets
   });
 }
 
-export function matchRetainedVideo(ctx: ReuseMatching, media: "movie" | "tv", scopes: CrossSeedScope[],
+export function matchRetainedVideo(ctx: MatcherContext & Stores<"movies" | "tv">, media: "movie" | "tv", scopes: CrossSeedScope[],
   entries: Entry[], receipt?: IdentityReceipt) {
   if (scopes.some(scope => scope.media !== media) || entries.some(e => e.result.mediaType !== media))
     throw new Error("Mixed reuse feed media");

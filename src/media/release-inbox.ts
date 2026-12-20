@@ -1,11 +1,10 @@
+import { dbSql, sql, typedAll, typedGet, typedRun } from "@podible/database";
 import { libraryFormats } from "@podible/application/formats";
 import { feedDecisions } from "../db/lifecycle/decisions";
 import { releaseOfferFromResult } from "./release-offer";
 import { createHash } from "node:crypto";
 import type { Database } from "bun:sqlite";
-import { sql } from "kysely";
 import { z } from "zod";
-import { dbSql, typedAll, typedGet, typedRun } from "../db/typed";
 import type {
   IndexerMedia,
   SearchResult,
@@ -82,19 +81,17 @@ export class ReleaseInboxRepo {
   retainItemOffer(family:string, provider:string, key:string, payload:string) {
     this.beforeWrite();
     const media = "items:"+family, feed = digest(JSON.stringify([media,provider])), now = new Date().toISOString();
-    this.db.run("INSERT OR IGNORE INTO indexer_feeds(id,provider,media_type,updated_at) VALUES(?,?,?,?)",
-      [feed,provider,media,now]);
-    const row = this.db.query<{id:number},string[]>(`INSERT INTO release_inbox(feed_id,release_key,content_key,payload_json,first_seen_at)
-      SELECT id,?,?,?,? FROM indexer_feeds WHERE id=? AND media_type=? AND provider=?
+    typedRun(this.db, dbSql.insertInto("indexer_feeds").orIgnore().values({ id: feed, provider, media_type: media, updated_at: now }));
+    const row = typedGet(this.db, sql<{id:number}>`INSERT INTO release_inbox(feed_id,release_key,content_key,payload_json,first_seen_at)
+      SELECT id,${digest(key)},${digest(payload)},${payload},${now} FROM indexer_feeds WHERE id=${feed} AND media_type=${media} AND provider=${provider}
       ON CONFLICT(feed_id,release_key,content_key) DO UPDATE SET release_key=excluded.release_key
-      WHERE release_inbox.payload_json=excluded.payload_json RETURNING id`)
-      .get(digest(key),digest(payload),payload,now,feed,media,provider);
+      WHERE release_inbox.payload_json=excluded.payload_json RETURNING id`);
     if (!row) throw Error("Changed retained feed identity");
     return row.id;
   }
   itemOffer(id:number,family:string) {
-    const row = this.db.query<{payload_json:string;content_key:string},[number,string]>(`SELECT payload_json,content_key
-      FROM release_inbox i JOIN indexer_feeds f ON f.id=i.feed_id WHERE i.id=? AND f.media_type=?`).get(id,"items:"+family);
+    const row = typedGet(this.db, dbSql.selectFrom("release_inbox as i").innerJoin("indexer_feeds as f", "f.id", "i.feed_id")
+      .select(["i.payload_json", "i.content_key"]).where("i.id", "=", id).where("f.media_type", "=", "items:" + family));
     if (!row || digest(row.payload_json)!==row.content_key) throw Error("Missing retained item offer");
     return JSON.parse(row.payload_json) as unknown;
   }
@@ -179,15 +176,14 @@ export class ReleaseInboxRepo {
   }
   /** Explicit backfills pin an inbox high-water mark without moving RSS boundaries. */
   retainedHighWater(): number {
-    return (this.db.query("SELECT COALESCE(MAX(id),0) AS id FROM release_inbox").get() as { id: number }).id;
+    return (typedGet(this.db, dbSql.selectFrom("release_inbox").select(sql<number>`COALESCE(MAX(id),0)`.as("id")))!).id;
   }
   recordPick(releaseId: number | undefined, media: IndexerMedia, targetId: number, purpose: Exclude<ReleasePurpose, "cross-seed">) {
     if (releaseId === undefined) return;
     this.beforeWrite();
     const kind = media === "audio" || media === "ebook" ? `book:${media}` : media;
-    this.db.query(`INSERT OR IGNORE INTO release_feed_picks(release_id,target_kind,target_id,purpose)
-      SELECT i.id,?,?,? FROM release_inbox i JOIN indexer_feeds f ON f.id=i.feed_id WHERE i.id=? AND f.media_type=?`)
-      .run(kind,targetId,purpose,releaseId,media);
+    typedRun(this.db, sql`INSERT OR IGNORE INTO release_feed_picks(release_id,target_kind,target_id,purpose)
+      SELECT i.id,${kind},${targetId},${purpose} FROM release_inbox i JOIN indexer_feeds f ON f.id=i.feed_id WHERE i.id=${releaseId} AND f.media_type=${media}`);
   }
 
   releaseFeedPage({ media, cursor, limit, pickedOnly }: { media?: IndexerMedia; cursor?: number; limit: number; pickedOnly?: boolean }) {
@@ -248,12 +244,12 @@ export class ReleaseInboxRepo {
 
     const ids = pageRows.map(row => row.id);
     const actions = releaseActions(this.db, ids);
-    const reviews = this.db.query<{release:number;kind:string;item:number;job:number;payload:string},[string]>(`
+    const reviews = typedAll(this.db, sql<{release:number;kind:string;item:number;job:number;payload:string}>`
       SELECT c.release_id AS release,replace(c.target_kind,'book:','') AS kind,c.target_id AS item,
         c.job_id AS job,i.payload_json AS payload
-      FROM json_each(?) p CROSS JOIN release_considerations c ON c.release_id=p.value
+      FROM json_each(${JSON.stringify(ids)}) p CROSS JOIN release_considerations c ON c.release_id=p.value
       JOIN release_inbox i ON i.id=c.release_id
-      ORDER BY c.created_at DESC,c.job_id DESC`).all(JSON.stringify(ids));
+      ORDER BY c.created_at DESC,c.job_id DESC`);
     const history=feedDecisions(this.db,reviews.map(row=>row.job));
     const seen=new Set<string>();
     for (const row of reviews) {

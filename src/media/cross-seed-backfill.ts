@@ -1,7 +1,7 @@
+import type { Access } from "../runtime/store-ports";
 import { createHash } from "node:crypto";
 import { isExecutionInterruption } from "../runtime/execution-control";
 import { z } from "zod";
-import type { BooksRepo } from "../repo";
 import { matchRetainedItem, type ReuseMatching } from "./reuse-matching";
 import { canReuse } from "./reuse-policy";
 import { sourceInventory } from "./indexer-discovery";
@@ -28,7 +28,7 @@ export type CrossSeedBackfillAdapters = {
   gateway?: Pick<IndexerGateway, "search">;
 };
 
-function snapshot(repo: BooksRepo): Snapshot {
+function snapshot(repo: Parameters<typeof canReuse>[0] & Access<"movies" | "tv" | "catalog" | "releaseInbox">): Snapshot {
   const targets: Target[] = [];
   for (const book of repo.catalog.listAllBooks()) for (const media of ["audio", "ebook"] as const) {
     const scope = { media, targetId: book.id };
@@ -47,7 +47,10 @@ function snapshot(repo: BooksRepo): Snapshot {
   return { targets, throughId: repo.releaseInbox.retainedHighWater() };
 }
 
-export function startCrossSeedBackfill(repo: BooksRepo, raw: z.input<typeof backfillStartSchema>): Summary {
+type BackfillStatus = Access<"getJsonState" | "getJobStatus">;
+type BackfillChange = Access<"transaction" | "getJsonState" | "setJsonState">;
+
+export function startCrossSeedBackfill(repo: BackfillChange & BackfillStatus & Access<"createJob">, raw: z.input<typeof backfillStartSchema>): Summary {
   const input = backfillStartSchema.parse(raw);
   return repo.transaction(() => {
     const prior = repo.getJsonState<Summary>(key(input.requestId));
@@ -66,13 +69,13 @@ export function startCrossSeedBackfill(repo: BooksRepo, raw: z.input<typeof back
   });
 }
 
-export function latestCrossSeedBackfill(repo: BooksRepo): { backfill: Summary | null } {
+export function latestCrossSeedBackfill(repo: BackfillStatus): { backfill: Summary | null } {
   const id = repo.getJsonState<string>(latestKey);
   if (!id) return { backfill: null };
   return { backfill: backfillSummarySchema.parse(crossSeedBackfillStatus(repo, { requestId: id, limit: 1 })) };
 }
 
-export function cancelCrossSeedBackfill(repo: BooksRepo, id: string): Summary {
+export function cancelCrossSeedBackfill(repo: BackfillChange & BackfillStatus & Access<"markJobCancelled">, id: string): Summary {
   return repo.transaction(() => {
     const state = backfillSummarySchema.parse(repo.getJsonState(key(id)));
     repo.markJobCancelled(state.jobId, "Administrator cancelled cross-seed backfill");
@@ -82,7 +85,7 @@ export function cancelCrossSeedBackfill(repo: BooksRepo, id: string): Summary {
   });
 }
 
-export function crossSeedBackfillStatus(repo: BooksRepo, raw: z.input<typeof backfillStatusParamsSchema>) {
+export function crossSeedBackfillStatus(repo: BackfillStatus, raw: z.input<typeof backfillStatusParamsSchema>) {
   const input = backfillStatusParamsSchema.parse(raw), stored = repo.getJsonState<Summary>(key(input.requestId));
   if (!stored) throw new Error("Unknown cross-seed backfill");
   const state = backfillSummarySchema.parse(stored), jobStatus = repo.getJobStatus(state.jobId);
@@ -96,7 +99,7 @@ export function crossSeedBackfillStatus(repo: BooksRepo, raw: z.input<typeof bac
   return { ...state, targets, nextOffset: input.offset + input.limit < state.total ? input.offset + input.limit : null };
 }
 
-function updateTarget(repo: BooksRepo, id: string, index: number, change: (target: TargetProgress) => void, marker?: string) {
+function updateTarget(repo: BackfillChange, id: string, index: number, change: (target: TargetProgress) => void, marker?: string) {
   return repo.transaction(() => {
     const markerKey = marker ? `${key(id)}:record:${createHash("sha256").update(`${index}:${marker}`).digest("hex")}` : null;
     if (markerKey && repo.getJsonState(markerKey)) return;
@@ -110,7 +113,11 @@ function updateTarget(repo: BooksRepo, id: string, index: number, change: (targe
   });
 }
 
-async function route(ctx: ReuseMatching, id: string, target: Target, entries: { id: number; result: SearchResult<IndexerMedia> }[],
+type BackfillContext = ReuseMatching & {
+  readonly repo: Parameters<typeof queueMatchedReuse>[0] & Access<"getJsonState" | "setJsonState" | "releaseInbox">;
+};
+
+async function route(ctx: BackfillContext, id: string, target: Target, entries: { id: number; result: SearchResult<IndexerMedia> }[],
   step: string, origin: "backfill-history" | "backfill-search") {
   const receiptKey = `${key(id)}:batch:${createHash("sha256").update(step).digest("hex")}`;
   const saved = ctx.repo.getJsonState<{ queued: number; skipped: number }>(receiptKey);
@@ -126,7 +133,7 @@ async function route(ctx: ReuseMatching, id: string, target: Target, entries: { 
   });
 }
 
-export async function prepareBackfill(ctx: ReuseMatching, id: string, active: () => void) {
+export async function prepareBackfill(ctx: BackfillContext, id: string, active: () => void) {
   const inventory = ctx.repo.transaction(() => {
     active();
     const prior = ctx.repo.getJsonState<Snapshot>(`${key(id)}:snapshot`);
@@ -160,7 +167,7 @@ export async function prepareBackfill(ctx: ReuseMatching, id: string, active: ()
 }
 
 /** One provider pass. Never repeat inventory or retained matching after handoff. */
-export async function providerRound(ctx: ReuseMatching, state: Summary, inventory: Snapshot,
+export async function providerRound(ctx: BackfillContext, state: Summary, inventory: Snapshot,
   generation: number | null, round: number, active: () => void, adapters: CrossSeedBackfillAdapters, now = Date.now) {
   const id = state.requestId;
   const sourceList = async (media: IndexerMedia) => adapters.sources
@@ -224,7 +231,7 @@ export async function providerRound(ctx: ReuseMatching, state: Summary, inventor
         { media, query: target.query, title: target.title, author: book?.author };
       const options = movie ? { ids: movieSearchIds(movie) } : tv?.options;
       const cacheKey = `${key(id)}:search:${createHash("sha256").update(JSON.stringify([evidence, options, provider.key])).digest("hex")}`;
-      type Cached = { generation: number | null; round: number; entries: ReturnType<BooksRepo["releaseInbox"]["retainSearchResults"]>; failure: import("@podible/application/providers").IndexerFailure | null };
+      type Cached = { generation: number | null; round: number; entries: ReturnType<Access<"releaseInbox">["releaseInbox"]["retainSearchResults"]>; failure: import("@podible/application/providers").IndexerFailure | null };
       const cached = ctx.repo.getJsonState<Cached>(cacheKey);
       if (cached && (!cached.failure || cached.failure.retryAt !== null && cached.failure.retryAt > now() || cached.failure.retryAt === null && cached.generation === generation && cached.round >= round))
         return cached;

@@ -1,3 +1,4 @@
+import { dbSql, sql, typedAll, typedGet } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { lstat,realpath,opendir } from "node:fs/promises";
 import path from "node:path";
@@ -91,10 +92,11 @@ export class LibraryIntake {
   async scan(settings:AppSettings,input:z.infer<typeof scanInput>,connection:StewardshipConnection|null) {
     if(input.transmission && !connection) throw new Error("Transmission is unavailable.");
     const rows=await collect(input.transmission ? connection : null,input.directory);
-    const current=()=>this.db.query<{id:string;path:string;size:number;format:string},[]>(`
-      SELECT DISTINCT f.id,f.path,f.size_bytes size,i.format FROM lifecycle_publications p
-      JOIN lifecycle_version_files v USING(item_id,version_id) JOIN lifecycle_files f ON f.id=v.file_id
-      JOIN lifecycle_items i ON i.id=p.item_id WHERE p.status='active' ORDER BY f.id,i.format`).all();
+    const current=()=>typedAll(this.db, dbSql.selectFrom("lifecycle_publications as p")
+      .innerJoin("lifecycle_version_files as v", j => j.onRef("v.item_id", "=", "p.item_id").onRef("v.version_id", "=", "p.version_id"))
+      .innerJoin("lifecycle_files as f", "f.id", "v.file_id").innerJoin("lifecycle_items as i", "i.id", "p.item_id")
+      .select(["f.id", "f.path", "f.size_bytes as size", "i.format"]).distinct()
+      .where("p.status", "=", "active").orderBy("f.id").orderBy("i.format"));
     const files=current(), matches=new Map<string,Set<string>>();
     const sizes=new Set(rows.map(row=>row.size));
     for (const f of files) {
@@ -112,8 +114,8 @@ export class LibraryIntake {
     }).immediate();
   }
   async confirm(input:z.infer<typeof confirmInput>) {
-    const file=this.db.query<{path:string;size:number},[string]>(`SELECT f.path,f.size_bytes size FROM lifecycle_imports a
-      JOIN lifecycle_files f ON f.id=a.file_id WHERE a.id=?`).get(input.id);
+    const file=typedGet(this.db, dbSql.selectFrom("lifecycle_imports as a").innerJoin("lifecycle_files as f", "f.id", "a.file_id")
+      .select(["f.path", "f.size_bytes as size"]).where("a.id", "=", input.id));
     const key=file && await identity(file.path,file.size);
     if (!file || !key || importEvidence(key,file.size)!==input.evidence)
       throw new Error("File missing, incomplete or changed. Rescan before confirming.");
@@ -122,14 +124,13 @@ export class LibraryIntake {
   }
   review(input:z.infer<typeof reviewInput>, label:(s:string)=>string) {
     const missing="matched_file IS NULL AND confirmed_item IS NULL";
-    const counts=this.db.query(`SELECT count(DISTINCT transfer_id) transfers,count(DISTINCT file_id) files,
-      count(*) FILTER(WHERE ${missing}) unresolved FROM lifecycle_imports`).get() as {transfers:number;files:number;unresolved:number};
-    const rows=this.db.query<{id:string;evidence:string;label:string;size:number|null;torrent:number},[number]>(`
+    const counts=typedGet(this.db, sql<{transfers:number;files:number;unresolved:number}>`SELECT count(DISTINCT transfer_id) transfers,count(DISTINCT file_id) files,
+      count(*) FILTER(WHERE ${sql.raw(missing)}) unresolved FROM lifecycle_imports`)!;
+    const rows=typedAll(this.db, sql<{id:string;evidence:string;label:string;size:number|null;torrent:number}>`
       SELECT a.id,a.evidence,a.label,f.size_bytes size,a.transfer_id IS NOT NULL torrent
       FROM lifecycle_imports a LEFT JOIN lifecycle_files f ON f.id=a.file_id
-      WHERE ${missing} ORDER BY a.label,a.id LIMIT 25 OFFSET ?`).all(input.offset);
-    const items=input.query ? this.db.query<{id:string;title:string},[string]>(
-      `SELECT * FROM (${catalog}) WHERE instr(lower(title),lower(?)) ORDER BY title,id LIMIT 50`).all(input.query) : [];
+      WHERE ${sql.raw(missing)} ORDER BY a.label,a.id LIMIT 25 OFFSET ${input.offset}`);
+    const items=input.query ? typedAll(this.db, sql<{id:string;title:string}>`SELECT * FROM (${sql.raw(catalog)}) WHERE instr(lower(title),lower(${input.query})) ORDER BY title,id LIMIT 50`) : [];
     return {...counts,review:rows.map(row=>({...row,label:label(row.label),torrent:!!row.torrent})),
       items:items.map(item=>({...item,title:label(item.title)}))};
   }

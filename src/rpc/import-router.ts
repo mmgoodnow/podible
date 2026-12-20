@@ -15,7 +15,10 @@ import {
   releaseRowSchema,
   jobIdResultSchema,
 } from "./schemas";
-import { RpcError, uniqueManualInfoHash } from "./shared";
+import { RpcError, uniqueManualInfoHash, type RpcContext } from "./shared";
+import type { Access } from "../runtime/store-ports";
+
+export type ImportStores = Access<"createJob" | "catalog" | "transaction" | "bookReleases">;
 
 export const importRouter = defineRouter({
   reconcile: defineMethod({
@@ -23,7 +26,7 @@ export const importRouter = defineRouter({
     summary: "Queue reconcile job for downloaded releases missing assets.",
     paramsSchema: emptyParamsSchema,
     resultSchema: jobIdResultSchema,
-    async handler(ctx) {
+    async handler(ctx: RpcContext<ImportStores>) {
       const job = ctx.repo.createJob({ type: "reconcile" });
       return { jobId: job.id };
     },
@@ -40,7 +43,7 @@ export const importRouter = defineRouter({
       path: z.string(),
       files: z.array(importInspectionFileSchema),
     }),
-    async handler(_ctx, params) {
+    async handler(_ctx: RpcContext<ImportStores>, params) {
       return {
         path: params.path.trim(),
         files: await inspectImportPath(params.path.trim()),
@@ -62,7 +65,7 @@ export const importRouter = defineRouter({
       release: releaseRowSchema,
       jobId: positiveIntSchema,
     }),
-    async handler(ctx, params) {
+    async handler(ctx: RpcContext<ImportStores>, params) {
       const sourcePath = params.path.trim();
       const title = params.title?.trim() || path.basename(sourcePath);
       const book = ctx.repo.catalog.getBookRow(params.bookId);

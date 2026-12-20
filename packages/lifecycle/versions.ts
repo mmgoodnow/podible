@@ -1,3 +1,4 @@
+import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { AttemptStore, attemptScope } from "./attempts";
 import { fingerprint } from "./rankings";
@@ -16,9 +17,9 @@ type Coverage = { itemId: string; files: readonly FileRef[] };
 export function publicationFileUse(db: Database, fileIds: readonly string[],
   selections: readonly { item:string; version:string }[]) {
   if (!fileIds.length || !selections.length) return "unselected";
-  const rows = db.query<{ selected:number|null; shared:number|null },[string,string]>(`
-    WITH requested AS (SELECT value FROM json_each(?1)), owned AS (
-      SELECT value ->> '$.item' AS item_id,value ->> '$.version' AS version_id FROM json_each(?2)
+  const rows = typedAll(db, sql<{ selected:number|null; shared:number|null }>`
+    WITH requested AS (SELECT value FROM json_each(${JSON.stringify(fileIds)})), owned AS (
+      SELECT value ->> '$.item' AS item_id,value ->> '$.version' AS version_id FROM json_each(${JSON.stringify(selections)})
     )
     SELECT max(p.status='active' AND o.item_id IS NOT NULL) AS selected,
       max(b.version_id IS NOT NULL OR p.status='staged' OR
@@ -27,7 +28,7 @@ export function publicationFileUse(db: Database, fileIds: readonly string[],
     LEFT JOIN lifecycle_publications p USING(version_id,item_id)
     LEFT JOIN lifecycle_publication_intents b ON b.version_id=f.version_id
     LEFT JOIN owned o ON o.item_id=p.item_id AND o.version_id=p.version_id
-    GROUP BY requested.value`).all(JSON.stringify(fileIds),JSON.stringify(selections));
+    GROUP BY requested.value`);
   if (rows.some(row => !row.selected)) return "unselected";
   return rows.some(row => row.shared) ? "shared" : "exclusive";
 }
@@ -45,12 +46,12 @@ export const fileManifest = `(SELECT json_group_array(json_array(i.item_id,inven
 
 // Check the entire recorded version once, before filtering by the wanted
 // items or candidate sizes. A surviving part cannot certify a damaged pack.
-export const retainedVersionFiles = `
-  WITH wanted(item_id) AS (SELECT value FROM json_each(?1)),
+export const retainedVersionFiles = (itemsJson: string) => sql`
+  WITH wanted(item_id) AS (SELECT value FROM json_each(${itemsJson})),
   intact AS MATERIALIZED (
     SELECT v.id FROM lifecycle_versions v WHERE v.id IN (
       SELECT version_id FROM lifecycle_version_items WHERE item_id IN wanted
-    ) AND v.file_manifest=${fileManifest}
+    ) AND v.file_manifest=${sql.raw(fileManifest)}
   )
   SELECT m.version_id,m.item_id,m.sequence,f.id,f.path,f.size_bytes FROM intact v
   JOIN lifecycle_version_files m ON m.version_id=v.id
@@ -59,8 +60,9 @@ export const retainedVersionFiles = `
 // Older installations may lack a seal. Never turn their surviving links
 // into proof, and never accept a known mismatch as a smaller version.
 export function assertVersionMembership(db: Database, version: string) {
-  if (db.query(`SELECT 1 FROM lifecycle_versions v WHERE id=? AND file_manifest IS NOT NULL
-    AND file_manifest<>${fileManifest}`).get(version)) throw new Error("Incomplete version membership");
+  if (typedGet(db, dbSql.selectFrom("lifecycle_versions as v").select("id")
+    .where("id", "=", version).where("file_manifest", "is not", null)
+    .where("file_manifest", "<>", sql.raw<string>(fileManifest)))) throw new Error("Incomplete version membership");
 }
 
 export const lostVersionFiles = `(SELECT m.version_id,m.item_id FROM lifecycle_version_files m
@@ -79,13 +81,14 @@ export class VersionStore {
   }
 
   ensureScope(scope: string) {
-    this.db.run("INSERT INTO lifecycle_publication_scopes(id) VALUES(?) ON CONFLICT DO NOTHING",[scope]);
+    typedRun(this.db, dbSql.insertInto("lifecycle_publication_scopes").values({ id: scope })
+      .onConflict(oc => oc.doNothing()));
   }
 
   // A one-shot destination belongs to this attempt, not to a permanent library view.
   close(scope:string,version:string) {
     this.clear(scope,version);
-    this.db.run("DELETE FROM lifecycle_publication_scopes WHERE id=?",[scope]);
+    typedRun(this.db, dbSql.deleteFrom("lifecycle_publication_scopes").where("id", "=", scope));
   }
 
   // Omitted coverage resumes the committed selection. Only an explicit
@@ -110,42 +113,51 @@ export class VersionStore {
       throw Error("Selection changed during publication");
     if (!items.length) throw new Error("Missing publication coverage");
     assertVersionMembership(this.db,version);
-    if (!this.db.run(`INSERT INTO lifecycle_publication_intents
-      SELECT id,revision,?,?,?,? FROM lifecycle_publication_scopes WHERE id=? AND revision=?`,
-      [at,version,items.length,publisher,scope,revision]).changes) throw new Error("Stale publication revision");
+    const intent = dbSql.insertInto("lifecycle_publication_intents")
+      .columns(["scope", "expected_revision", "created_at", "version_id", "item_count", "publisher_id"])
+      .expression(dbSql.selectFrom("lifecycle_publication_scopes")
+        .select(eb => ["id", "revision", eb.val(at).as("created_at"), eb.val(version).as("version_id"),
+          eb.val(items.length).as("item_count"), eb.val(publisher).as("publisher_id")])
+        .where("id", "=", scope).where("revision", "=", revision));
+    if (!typedRun(this.db, intent).changes) throw new Error("Stale publication revision");
     for (const item of items) this.stageItem(item,version,scope);
     this.recordPin(this.incumbents(scope,revision,version,publisher),at);
   }
 
   private matchesPin(pin:{anchor:string;event:string;reference:string}) {
-    return this.db.query<{reference:string},[string,string]>(
-      "SELECT reference FROM lifecycle_events WHERE item_id=? AND event=? ORDER BY sequence DESC LIMIT 1")
-      .get(pin.anchor,pin.event)?.reference===pin.reference;
+    return typedGet(this.db, dbSql.selectFrom("lifecycle_events").select("reference")
+      .where("item_id", "=", pin.anchor).where("event", "=", pin.event).orderBy("sequence", "desc").limit(1))?.reference===pin.reference;
   }
 
   private recordPin(pin:{anchor:string;event:string;reference:string},at:string) {
-    this.db.run("INSERT INTO lifecycle_events(item_id,event,reference,occurred_at) VALUES(?,?,?,?)",
-      [pin.anchor,pin.event,pin.reference,at]);
+    typedRun(this.db, dbSql.insertInto("lifecycle_events").values({
+        item_id: pin.anchor, event: pin.event, reference: pin.reference, occurred_at: at,
+      }));
   }
 
   // Revision alone cannot detect changes made by another scope or a lost
   // incumbent. Pin before publisher I/O; retries must not renew this proof.
   private incumbents(scope:string, revision:number, version:string, publisher:string|null) {
-    const rows = this.db.query<{id:string;active:string|null},[string]>(`
-      SELECT s.item_id AS id,p.version_id AS active FROM lifecycle_publications s
-      LEFT JOIN lifecycle_publications p ON p.item_id=s.item_id AND p.status='active'
-      WHERE s.scope=? ORDER BY s.item_id`).all(scope);
+    const rows = typedAll(this.db, dbSql.selectFrom("lifecycle_publications as s")
+      .leftJoin("lifecycle_publications as p", join => join
+        .onRef("p.item_id", "=", "s.item_id").on("p.status", "=", "active"))
+      .select(["s.item_id as id", "p.version_id as active"])
+      .where("s.scope", "=", scope).orderBy("s.item_id"));
     if (!rows.length) throw new IncompletePublication(scope);
-    const files = this.db.query(`SELECT m.item_id,m.sequence,m.file_id,f.path,f.size_bytes
-      FROM lifecycle_publications p JOIN lifecycle_version_files m USING(version_id,item_id)
-      JOIN lifecycle_files f ON f.id=m.file_id WHERE p.scope=?
-      ORDER BY m.item_id,m.sequence,m.file_id`).values(scope);
+    const files = typedAll(this.db, dbSql.selectFrom("lifecycle_publications as p")
+      .innerJoin("lifecycle_version_files as m", join => join
+        .onRef("m.version_id", "=", "p.version_id").onRef("m.item_id", "=", "p.item_id"))
+      .innerJoin("lifecycle_files as f", "f.id", "m.file_id")
+      .select(["m.item_id", "m.sequence", "m.file_id", "f.path", "f.size_bytes"])
+      .where("p.scope", "=", scope).orderBy("m.item_id").orderBy("m.sequence").orderBy("m.file_id"))
+      .map(row => [row.item_id, row.sequence, row.file_id, row.path, row.size_bytes]);
     return {anchor:rows[0]!.id,event:"promotion:"+scope,rows,
       reference:fingerprint([scope,revision,version,publisher,rows,files])};
   }
 
   deselect(scope:string, revision:number, item:string) {
-    if (this.db.query("SELECT 1 FROM lifecycle_publication_intents WHERE scope=?").get(scope))
+    if (typedGet(this.db, dbSql.selectFrom("lifecycle_publication_intents").select("scope")
+      .where("scope", "=", scope)))
       throw Error("Another publication is pending");
     const changed = this.advance(scope,revision);
     if (changed.changes) this.unpublish(item);
@@ -153,17 +165,18 @@ export class VersionStore {
   }
 
   advance(scope: string, revision: number) {
-    return this.db.run("UPDATE lifecycle_publication_scopes SET revision=revision+1 WHERE id=? AND revision=?",
-      [scope,revision]);
+    return typedRun(this.db, dbSql.updateTable("lifecycle_publication_scopes")
+      .set(eb => ({ revision: eb("revision", "+", 1) }))
+      .where("id", "=", scope).where("revision", "=", revision));
   }
 
   static batch(db:Database, scope: string, version?: string) {
-    const intent = db.query<{ version_id:string; expected_revision:number; item_count:number; publisher_id:string|null },[string]>(
-      "SELECT version_id,expected_revision,item_count,publisher_id FROM lifecycle_publication_intents WHERE scope=?").get(scope);
+    const intent = typedGet(db, dbSql.selectFrom("lifecycle_publication_intents").select(["version_id", "expected_revision", "item_count", "publisher_id"])
+      .where("scope", "=", scope));
     if (!intent) return null;
     if (version !== undefined && intent.version_id !== version) throw new Error("Another publication is pending");
-    const rows = db.query<{ item_id:string; version_id:string },[string]>(
-      "SELECT item_id,version_id FROM lifecycle_publications WHERE scope=?").all(scope);
+    const rows = typedAll(db, dbSql.selectFrom("lifecycle_publications").select(["item_id", "version_id"])
+      .where("scope", "=", scope));
     if (rows.length !== intent.item_count || rows.some(row => row.version_id !== intent.version_id))
       throw new IncompletePublication(scope);
     return { scope, version:intent.version_id, revision:intent.expected_revision, items:rows.map(row => row.item_id), publisher:intent.publisher_id };
@@ -172,10 +185,11 @@ export class VersionStore {
   recovery(scope: string, version: string) {
     const batch = VersionStore.batch(this.db,scope,version);
     if (!batch) return "gone";
-    const selected = this.db.query<{n:number},[string]>(`
-      SELECT count(*) AS n FROM lifecycle_publications p JOIN lifecycle_publications active
-        ON active.item_id=p.item_id AND active.version_id=p.version_id AND active.status='active'
-      WHERE p.scope=?`).get(scope)!.n;
+    const selected = typedGet(this.db, dbSql.selectFrom("lifecycle_publications as p")
+      .innerJoin("lifecycle_publications as active", join => join
+        .onRef("active.item_id", "=", "p.item_id").onRef("active.version_id", "=", "p.version_id"))
+      .select(eb => eb.fn.countAll<number>().as("n"))
+      .where("active.status", "=", "active").where("p.scope", "=", scope))!.n;
     if (!selected) return "abort";
     if (selected !== batch.items.length) throw new IncompletePublication(scope);
     return "verify";
@@ -183,8 +197,8 @@ export class VersionStore {
 
   clear(scope: string, version: string) {
     if (!VersionStore.batch(this.db,scope,version)) return;
-    this.db.run("DELETE FROM lifecycle_publications WHERE scope=?",[scope]);
-    this.db.run("DELETE FROM lifecycle_publication_intents WHERE scope=?",[scope]);
+    typedRun(this.db, dbSql.deleteFrom("lifecycle_publications").where("scope", "=", scope));
+    typedRun(this.db, dbSql.deleteFrom("lifecycle_publication_intents").where("scope", "=", scope));
   }
 
   // All acquisition destinations commit under the caller's write lock. A
@@ -206,7 +220,8 @@ export class VersionStore {
     equalCoverage(wanted,verified);
     if (!input.partial) equalCoverage(ids,verified);
     else if (verified.some(id=>!ids.includes(id))) throw Error("Incomplete or ambiguous item coverage");
-    if (!this.db.query(`SELECT 1 FROM lifecycle_versions v WHERE id=? AND file_manifest=${fileManifest}`).get(version))
+    if (!typedGet(this.db, dbSql.selectFrom("lifecycle_versions as v").select("id")
+      .where("id", "=", version).where("file_manifest", "=", sql.raw<string>(fileManifest))))
       throw Error("Incomplete version membership");
     if (expected) {
       equalCoverage(ids,expected.map(row=>row.id));
@@ -215,17 +230,17 @@ export class VersionStore {
     if (!this.matchesPin(pin)) throw Error("Selection changed during publication");
     if (quality!=="replacement" && (quality!=="initial" || members.some(row=>row.active && row.active!==version)))
       return null;
-    if (publisher && !this.db.query(`SELECT 1 FROM lifecycle_acquisitions a WHERE a.id=? AND a.status<>'cancelled'
-      AND NOT EXISTS (SELECT 1 FROM json_each(?) i WHERE NOT EXISTS (
-        SELECT 1 FROM lifecycle_acquisition_items m WHERE m.acquisition_id=a.id AND m.item_id=i.value))`)
-      .get(publisher,JSON.stringify(verified))) throw Error("Missing publication authority");
+    if (publisher && !typedGet(this.db, sql`SELECT 1 FROM lifecycle_acquisitions a WHERE a.id=${publisher} AND a.status<>'cancelled'
+      AND NOT EXISTS (SELECT 1 FROM json_each(${JSON.stringify(verified)}) i WHERE NOT EXISTS (
+        SELECT 1 FROM lifecycle_acquisition_items m WHERE m.acquisition_id=a.id AND m.item_id=i.value))`)) throw Error("Missing publication authority");
     if (!this.advance(fence.scope,fence.revision).changes) throw Error("Scope changed during publication");
     const first = verified.filter(item=>this.publishItem(item,version,publisher));
     if (input.finishAt && publisher) {
       const {finishAt} = input;
       this.close(attemptScope(publisher),version);
-      for (const item of verified) this.db.run(`INSERT INTO lifecycle_events(item_id,event,reference,occurred_at)
-        VALUES(?,'activated',?,?)`,[item,version,finishAt]);
+      for (const item of verified) typedRun(this.db, dbSql.insertInto("lifecycle_events").values({
+          item_id: item, event: "activated", reference: version, occurred_at: finishAt,
+        }));
       new AttemptStore(this.db).finish(publisher,finishAt);
     }
     return first;
@@ -237,24 +252,32 @@ export class VersionStore {
     // Record what the attempt supplied without inventing new demand.
     if (input.acquisitionId !== null)
       new AttemptStore(this.db).cover(input.acquisitionId,input.items.map(item => item.itemId),"evidence");
-    this.db.run("INSERT INTO lifecycle_versions(id,acquisition_id,created_at) VALUES(?,?,?)",[input.id,input.acquisitionId,input.createdAt]);
+    typedRun(this.db, dbSql.insertInto("lifecycle_versions").values({
+        id: input.id, acquisition_id: input.acquisitionId, created_at: input.createdAt,
+      }));
     for (const { itemId, files } of input.items) {
-      this.db.run("INSERT INTO lifecycle_version_items VALUES(?,?)",[input.id,itemId]);
+      typedRun(this.db, dbSql.insertInto("lifecycle_version_items").values({ version_id: input.id, item_id: itemId }));
       this.link(input.id,itemId,files,input.acquisitionId);
     }
     this.seal(input.id);
   }
 
   private seal(version: string) {
-    this.db.run(`UPDATE lifecycle_versions AS v SET file_manifest=${fileManifest} WHERE id=?`,[version]);
+    typedRun(this.db, dbSql.updateTable("lifecycle_versions as v")
+      .set({ file_manifest: sql.raw<string>(fileManifest) }).where("id", "=", version));
   }
 
   private link(version: string, item: string, files: readonly FileRef[], acquisition: string | null) {
     for (const file of files) {
-      this.db.run("INSERT INTO lifecycle_version_files VALUES(?,?,?,?)",[version,item,file.id,file.sequence]);
+      typedRun(this.db, dbSql.insertInto("lifecycle_version_files").values({
+          version_id: version, item_id: item, file_id: file.id, sequence: file.sequence,
+        }));
       const source = file.sourceId === undefined ? acquisition : file.sourceId;
       if (source !== null)
-        this.db.run("INSERT INTO lifecycle_file_sources VALUES(?,?,?,?,?)",[version,item,file.id,source,file.part ?? 0]);
+        typedRun(this.db, dbSql.insertInto("lifecycle_file_sources").values({
+            version_id: version, item_id: item, file_id: file.id, acquisition_id: source,
+            part: file.part ?? 0,
+          }));
     }
   }
 
@@ -262,94 +285,109 @@ export class VersionStore {
   // cannot be edited underneath another publication.
   spliceFiles(version: string, item: string, at: number, removed: readonly string[],
     added: readonly Omit<FileRef, "sequence">[]) {
-    const coverage = this.db.query<{size:number},[string,string]>(`
+    const coverage = typedGet(this.db, sql<{size:number}>`
       SELECT count(f.file_id) AS size FROM lifecycle_version_items i
       LEFT JOIN lifecycle_version_files f USING(version_id,item_id)
-      WHERE i.version_id=? GROUP BY i.version_id HAVING MIN(i.item_id=?)`).get(version,item);
+      WHERE i.version_id=${version} GROUP BY i.version_id HAVING MIN(i.item_id=${item})`);
     if (!coverage || !Number.isSafeInteger(at) || at < 0 || at + removed.length > coverage.size)
       throw new Error("Unexpected version coverage");
     // Cleanup may discard every survivor of a broken seal, never certify a subset.
     const clearing = !added.length && removed.length === coverage.size;
     if (!clearing) assertVersionMembership(this.db,version);
-    if (removed.length && this.db.run(`DELETE FROM lifecycle_version_files AS f
-      WHERE version_id=? AND EXISTS (SELECT 1 FROM json_each(?) d
-        WHERE d.value=f.file_id AND (? OR f.sequence=?+d.key))`,
-      [version,JSON.stringify(removed),Number(clearing),at]).changes !== removed.length)
+    if (removed.length && typedRun(this.db, sql`DELETE FROM lifecycle_version_files AS f
+      WHERE version_id=${version} AND EXISTS (SELECT 1 FROM json_each(${JSON.stringify(removed)}) d
+        WHERE d.value=f.file_id AND (${Number(clearing)} OR f.sequence=${at}+d.key))`).changes !== removed.length)
       throw new Error("Unexpected version component");
     const delta = added.length - removed.length;
-    if (delta) this.db.run("UPDATE lifecycle_version_files SET sequence=sequence+? WHERE version_id=? AND sequence>=?",
-      [delta,version,at+removed.length]);
+    if (delta) typedRun(this.db, dbSql.updateTable("lifecycle_version_files")
+      .set(eb => ({ sequence: eb("sequence", "+", delta) }))
+      .where("version_id", "=", version).where("sequence", ">=", at + removed.length));
     this.link(version,item,added.map((file,i) => ({...file,sequence:at+i})),null);
-    this.db.run(`UPDATE lifecycle_versions SET acquisition_id=(
+    typedRun(this.db, sql`UPDATE lifecycle_versions SET acquisition_id=(
       SELECT CASE WHEN count(*)=count(s.acquisition_id) AND min(s.acquisition_id)=max(s.acquisition_id)
         THEN min(s.acquisition_id) END FROM lifecycle_version_files f
-      LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id) WHERE f.version_id=?1
-    ) WHERE id=?1`,[version]);
-    this.db.run("UPDATE lifecycle_publications SET publisher_id=NULL WHERE version_id=? AND publisher_id IS NOT NULL",[version]);
+      LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id) WHERE f.version_id=${version}
+    ) WHERE id=${version}`);
+    typedRun(this.db, dbSql.updateTable("lifecycle_publications").set({ publisher_id: null })
+      .where("version_id", "=", version).where("publisher_id", "is not", null));
     this.seal(version);
   }
 
   // A second policy on the same work can select an existing version.
   share(version: string, from: string, to: string) {
     this.requireFiles(from,version);
-    const verified = this.db.query(`SELECT 1 FROM lifecycle_versions v WHERE id=? AND file_manifest=${fileManifest}`).get(version);
-    if (!this.db.query(`SELECT 1 FROM lifecycle_items a JOIN lifecycle_items b USING(work_id,format)
-      WHERE a.id=? AND b.id=?`).get(from,to)) throw new Error("Incompatible version items");
-    if (!this.db.run("INSERT INTO lifecycle_version_items VALUES(?,?) ON CONFLICT DO NOTHING",[version,to]).changes) return;
-    this.db.run(`INSERT INTO lifecycle_version_files SELECT version_id,?,file_id,sequence
-      FROM lifecycle_version_files WHERE version_id=? AND item_id=?`,[to,version,from]);
-    this.db.run(`INSERT INTO lifecycle_file_sources SELECT version_id,?,file_id,acquisition_id,part
-      FROM lifecycle_file_sources WHERE version_id=? AND item_id=?`,[to,version,from]);
+    const verified = typedGet(this.db, dbSql.selectFrom("lifecycle_versions as v").select("id")
+      .where("id", "=", version).where("file_manifest", "=", sql.raw<string>(fileManifest)));
+    if (!typedGet(this.db, dbSql.selectFrom("lifecycle_items as a")
+      .innerJoin("lifecycle_items as b", join => join
+        .onRef("b.work_id", "=", "a.work_id").onRef("b.format", "=", "a.format"))
+      .select("a.id").where("a.id", "=", from).where("b.id", "=", to))) throw new Error("Incompatible version items");
+    if (!typedRun(this.db, dbSql.insertInto("lifecycle_version_items").values({ version_id: version, item_id: to })
+      .onConflict(oc => oc.doNothing())).changes) return;
+    typedRun(this.db, dbSql.insertInto("lifecycle_version_files")
+      .columns(["version_id", "item_id", "file_id", "sequence"])
+      .expression(dbSql.selectFrom("lifecycle_version_files")
+        .select(eb => ["version_id", eb.val(to).as("item_id"), "file_id", "sequence"])
+        .where("version_id", "=", version).where("item_id", "=", from)));
+    typedRun(this.db, dbSql.insertInto("lifecycle_file_sources")
+      .columns(["version_id", "item_id", "file_id", "acquisition_id", "part"])
+      .expression(dbSql.selectFrom("lifecycle_file_sources")
+        .select(eb => ["version_id", eb.val(to).as("item_id"), "file_id", "acquisition_id", "part"])
+        .where("version_id", "=", version).where("item_id", "=", from)));
     if (verified) this.seal(version);
   }
 
   coverPolicy(version:string, from:string, to:string, publisher:string) {
     const attempts = new AttemptStore(this.db);
-    const sources = this.db.query<{id:string},[string,string,string]>(`
-      SELECT acquisition_id AS id FROM lifecycle_file_sources WHERE version_id=? AND item_id=? UNION SELECT ?`)
-      .all(version,from,publisher);
+    const sources = typedAll(this.db, sql<{id:string}>`
+      SELECT acquisition_id AS id FROM lifecycle_file_sources WHERE version_id=${version} AND item_id=${from} UNION SELECT ${publisher}`);
     for (const {id} of sources) attempts.cover(id,[to],"evidence");
   }
 
   sourceChanged(item:string, release:string, failed:boolean) {
-    const affected = `SELECT s.version_id FROM lifecycle_file_sources s
-      JOIN lifecycle_release_sources r USING(acquisition_id,part) WHERE r.release_id=? AND s.item_id=?`;
-    if (failed) this.db.run(`DELETE FROM lifecycle_publications WHERE status='active' AND item_id<>?
-      AND version_id IN (SELECT version_id FROM lifecycle_file_sources
-        JOIN lifecycle_release_sources USING(acquisition_id,part) WHERE release_id=?)`,[item,release]);
+    const sources = dbSql.selectFrom("lifecycle_file_sources as s")
+      .innerJoin("lifecycle_release_sources as r", join => join
+        .onRef("r.acquisition_id", "=", "s.acquisition_id").onRef("r.part", "=", "s.part"))
+      .select("s.version_id").where("r.release_id", "=", release);
+    if (failed) typedRun(this.db, dbSql.deleteFrom("lifecycle_publications")
+      .where("status", "=", "active").where("item_id", "<>", item).where("version_id", "in", sources));
     // Reconsider a failed incumbent or a newly available vacant slot, never an alternate.
-    return !!this.db.query(`SELECT 1 FROM (${affected}) s LEFT JOIN lifecycle_publications p
-      ON p.item_id=? AND p.status='active'
-      WHERE CASE WHEN ? THEN p.version_id=s.version_id ELSE p.version_id IS NULL END LIMIT 1`)
-      .get(release,item,item,Number(failed));
+    const affected = dbSql.selectFrom(sources.where("s.item_id", "=", item).as("s"))
+      .leftJoin("lifecycle_publications as p", join => join.on("p.item_id", "=", item).on("p.status", "=", "active"))
+      .select("s.version_id").limit(1);
+    return !!typedGet(this.db, failed ? affected.whereRef("p.version_id", "=", "s.version_id")
+      : affected.where("p.version_id", "is", null));
   }
 
   invalidate(selections:readonly {item:string;version:string}[],files:string[],at:string) {
     if (publicationFileUse(this.db,files,selections)!=="exclusive") throw Error("Lost file ownership changed");
     for (const {item,version} of selections) {
       assertVersionMembership(this.db,version);
-      if (!this.db.run(`INSERT INTO lifecycle_events(item_id,event,reference,occurred_at)
-        SELECT item_id,'content-lost',file_id,? FROM lifecycle_version_files
-        WHERE item_id=? AND version_id=? AND file_id IN (SELECT value FROM json_each(?))`,
-        [at,item,version,JSON.stringify(files)]).changes || !this.unpublish(item,version).changes)
+      if (!typedRun(this.db, sql`INSERT INTO lifecycle_events(item_id,event,reference,occurred_at)
+        SELECT item_id,'content-lost',file_id,${at} FROM lifecycle_version_files
+        WHERE item_id=${item} AND version_id=${version} AND file_id IN (SELECT value FROM json_each(${JSON.stringify(files)}))`).changes || !this.unpublish(item,version).changes)
         throw Error("Lost selection changed");
     }
   }
 
   private requireFiles(item: string, version: string) {
-    if (this.db.query(`SELECT 1 FROM ${lostVersionFiles} WHERE version_id=? AND item_id=?`).get(version,item)) throw Error("Version contains confirmed missing content");
-    if (!this.db.query("SELECT 1 FROM lifecycle_version_files WHERE version_id=? AND item_id=?").get(version,item))
+    if (typedGet(this.db, sql`SELECT 1 FROM ${sql.raw(lostVersionFiles)} WHERE version_id=${version} AND item_id=${item}`)) throw Error("Version contains confirmed missing content");
+    if (!typedGet(this.db, dbSql.selectFrom("lifecycle_version_files").select("version_id")
+      .where("version_id", "=", version).where("item_id", "=", item)))
       throw new Error("Missing item files");
   }
 
   private stageItem(item: string, version: string, scope: string) {
     this.requireFiles(item,version);
-    this.db.run("INSERT INTO lifecycle_publications(item_id,version_id,status,scope) VALUES(?,?,'staged',?)",[item,version,scope]);
+    typedRun(this.db, dbSql.insertInto("lifecycle_publications").values({
+        item_id: item, version_id: version, status: "staged", scope,
+      }));
   }
 
   unpublish(item: string, expected: string | null = null) {
-    return this.db.run(`DELETE FROM lifecycle_publications WHERE item_id=?1 AND status='active'
-      AND (?2 IS NULL OR version_id=?2)`,[item,expected]);
+    return typedRun(this.db, dbSql.deleteFrom("lifecycle_publications")
+      .where("item_id", "=", item).where("status", "=", "active")
+      .where(eb => eb.or([sql<boolean>`${expected} IS NULL`, eb("version_id", "=", expected)])));
   }
 
   publish(item: string, version: string | null, publisher: string | null = null, intent:"select"|"refresh" = "select") {
@@ -368,14 +406,13 @@ export class VersionStore {
     const available = new Set(present);
     const selected = new Set<string>();
     if (new Set(rows.map(row => row.item)).size !== rows.length) throw new Error("Ambiguous restoration");
-    if (fence && this.db.query("SELECT 1 FROM lifecycle_publication_intents WHERE scope=?").get(fence.scope))
+    if (fence && typedGet(this.db, dbSql.selectFrom("lifecycle_publication_intents").select("scope")
+      .where("scope", "=", fence.scope)))
       return selected;
-    const files = this.db.query<{file_id:string},[string,string]>(
-      "SELECT file_id FROM lifecycle_version_files WHERE item_id=? AND version_id=?");
-    const occupied = this.db.query("SELECT 1 FROM lifecycle_publications WHERE item_id=?");
     for (const {item,version} of rows) {
-      if (occupied.get(item)) return new Set<string>();
-      const members = files.all(item,version);
+      if (typedGet(this.db, dbSql.selectFrom("lifecycle_publications").select("item_id").where("item_id", "=", item))) return new Set<string>();
+      const members = typedAll(this.db, dbSql.selectFrom("lifecycle_version_files").select("file_id")
+        .where("item_id", "=", item).where("version_id", "=", version));
       if (members.length && members.every(row => available.has(row.file_id))) selected.add(item);
     }
     if (selected.size && fence && !this.advance(fence.scope,fence.revision).changes) return new Set<string>();
@@ -388,43 +425,53 @@ export class VersionStore {
     this.requireFiles(item,version);
     // Only the write that fills an empty slot announces availability.
     // A replay or replacement changes the active copy, not availability.
-    const added = this.db.run(`INSERT INTO lifecycle_publications(item_id,version_id,status,publisher_id)
-      VALUES(?,?,'active',?) ON CONFLICT(item_id,status) DO NOTHING`,[item,version,publisher]);
+    const added = typedRun(this.db, dbSql.insertInto("lifecycle_publications").values({
+        item_id: item, version_id: version, status: "active", publisher_id: publisher,
+      })
+      .onConflict(oc => oc.columns(["item_id", "status"]).doNothing()));
     if (added.changes) return true;
-    if (!this.db.run(`UPDATE lifecycle_publications SET
-      publisher_id=CASE WHEN ? AND version_id=? THEN publisher_id ELSE ? END, version_id=?
-      WHERE item_id=? AND status='active'`,[Number(refresh),version,publisher,version,item]).changes) throw Error("Publication disappeared");
+    if (!typedRun(this.db, dbSql.updateTable("lifecycle_publications")
+      .set(eb => ({
+        publisher_id: eb.case().when(eb.and([sql<boolean>`${Number(refresh)}`, eb("version_id", "=", version)]))
+          .then(eb.ref("publisher_id")).else(publisher).end(),
+        version_id: version,
+      }))
+      .where("item_id", "=", item).where("status", "=", "active")).changes) throw Error("Publication disappeared");
     return false;
   }
 
   // A later request can supply another part but cannot reparent the choice.
   pinCoordinator(version:string, parent:number, writer:number) {
-    const result = this.db.run(`UPDATE lifecycle_versions AS v SET coordinator_id=j.acquisition_id
+    const result = typedRun(this.db, sql`UPDATE lifecycle_versions AS v SET coordinator_id=j.acquisition_id
       FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
-      WHERE v.id=?1 AND j.id=?2 AND a.status='open' AND v.coordinator_id IS NULL
+      WHERE v.id=${version} AND j.id=${parent} AND a.status='open' AND v.coordinator_id IS NULL
         AND NOT EXISTS (SELECT 1 FROM lifecycle_publications WHERE version_id=v.id)
         AND (EXISTS (SELECT 1 FROM lifecycle_version_items i JOIN lifecycle_job_handoffs h USING(item_id)
-          WHERE i.version_id=v.id AND h.previous_job_id=j.id AND h.job_id=?3)
-          OR (?3=j.id AND j.type='acquire' AND EXISTS (SELECT 1 FROM lifecycle_contributions d
+          WHERE i.version_id=v.id AND h.previous_job_id=j.id AND h.job_id=${writer})
+          OR (${writer}=j.id AND j.type='acquire' AND EXISTS (SELECT 1 FROM lifecycle_contributions d
             JOIN lifecycle_release_sources r ON r.acquisition_id=d.acquisition_id AND r.release_id=d.release_id
             JOIN lifecycle_source_pairs p ON p.acquisition_id=r.acquisition_id AND p.release_id=r.release_id
               AND p.transfer_id=d.transfer_id
             LEFT JOIN lifecycle_choices c ON c.version_id=v.id OR c.id=v.id
             WHERE d.version_id=v.id AND d.job_id=j.id AND d.position=0
-              AND (c.owner_job_id=j.id OR c.id IS NULL))))`,[version,parent,writer]);
+              AND (c.owner_job_id=j.id OR c.id IS NULL))))`);
     if (!result.changes) throw new Error("Invalid publication coordinator");
   }
 
   removeWork(workId: string) {
-    if (this.db.query(`SELECT 1 FROM lifecycle_version_items m JOIN lifecycle_items i ON i.id=m.item_id
-      JOIN lifecycle_version_items sibling USING(version_id) JOIN lifecycle_items other ON other.id=sibling.item_id
-      WHERE i.work_id=? AND other.work_id<>i.work_id LIMIT 1`).get(workId))
+    if (typedGet(this.db, dbSql.selectFrom("lifecycle_version_items as m")
+      .innerJoin("lifecycle_items as i", "i.id", "m.item_id")
+      .innerJoin("lifecycle_version_items as sibling", "sibling.version_id", "m.version_id")
+      .innerJoin("lifecycle_items as other", "other.id", "sibling.item_id")
+      .select("m.item_id").where("i.work_id", "=", workId).whereRef("other.work_id", "<>", "i.work_id").limit(1)))
       throw new Error("Cannot remove a version shared with another work");
-    this.db.run(`DELETE FROM lifecycle_versions WHERE id IN (
-      SELECT v.version_id FROM lifecycle_version_items v JOIN lifecycle_items i ON i.id=v.item_id WHERE i.work_id=?)`,[workId]);
+    typedRun(this.db, dbSql.deleteFrom("lifecycle_versions").where("id", "in",
+        dbSql.selectFrom("lifecycle_version_items as v")
+          .innerJoin("lifecycle_items as i", "i.id", "v.item_id")
+          .select("v.version_id").where("i.work_id", "=", workId)));
   }
 
   remove(version: string) {
-    this.db.run("DELETE FROM lifecycle_versions WHERE id=?",[version]);
+    typedRun(this.db, dbSql.deleteFrom("lifecycle_versions").where("id", "=", version));
   }
 }

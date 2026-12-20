@@ -3,11 +3,21 @@ import type { AppSettings } from "@podible/application/settings-schema";
 import type { JobRow } from "../app-types";
 import { crossSeedOffer } from "../media/cross-seed";
 import { crossSeedCommandSchema, type CrossSeedScope } from "../media/cross-seed-state";
-import type { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 
 const payload = z.object({ operationId: z.uuid() }).strict();
 
-export function reuseItem(repo: BooksRepo, scope: CrossSeedScope, label: (value: string) => string) {
+type ReuseTitles = {
+  readonly activityReads: Pick<Access<"activityReads">["activityReads"], "tvTitle">;
+  readonly catalog: Pick<Access<"catalog">["catalog"], "getBook">;
+  readonly tv: Pick<Access<"tv">["tv"], "target" | "availableEpisodeCount">;
+  readonly movies: Pick<Access<"movies">["movies"], "target" | "movie">;
+};
+type IncidentReads = ReuseTitles & Parameters<typeof crossSeedOffer>[0] & Access<"activityReuseFailure"> & {
+  readonly crossSeed: Pick<Access<"crossSeed">["crossSeed"], "receipt">;
+};
+
+export function reuseItem(repo: ReuseTitles, scope: CrossSeedScope, label: (value: string) => string) {
   let work: string | undefined, href: string | null = null;
   if (scope.media === "tv") {
     const target = repo.tv.target(scope.targetId);
@@ -29,7 +39,7 @@ export function reuseItem(repo: BooksRepo, scope: CrossSeedScope, label: (value:
   return { title, href };
 }
 
-export function describeReuseIncident(repo: BooksRepo, settings: AppSettings, job: JobRow, label: (value: string) => string) {
+export function describeReuseIncident(repo: IncidentReads, settings: AppSettings, job: JobRow, label: (value: string) => string) {
   if (job.type !== "torrent_reuse" || job.status !== "failed") return null;
   try {
     const { operationId } = payload.parse(JSON.parse(job.payload_json ?? "{}"));
@@ -38,7 +48,7 @@ export function describeReuseIncident(repo: BooksRepo, settings: AppSettings, jo
     const command = crossSeedCommandSchema.parse(receipt.command);
     const { scope } = command;
     const { title, href } = reuseItem(repo, scope, label);
-    let failure: ReturnType<BooksRepo["activityReuseFailure"]> = null;
+    let failure: ReturnType<Access<"activityReuseFailure">["activityReuseFailure"]> = null;
     try { failure = repo.activityReuseFailure(job.id); } catch { /* Missing evidence cannot establish the failing step. */ }
     if (!failure) return { title, href, detail: null };
     if (failure.stage === "inventory") return { title, href, code: "reuse-local-files",

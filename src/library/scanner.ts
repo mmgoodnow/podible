@@ -1,5 +1,4 @@
 import { assertActive, type Lease } from "@podible/application/capabilities";
-import { type Repository } from "../runtime/capabilities";
 import { preferredBookFiles, supportsAudio, supportsEbook } from "@podible/books/files";
 import { promises as fs } from "node:fs";
 import path from "node:path";
@@ -8,7 +7,10 @@ import { importReleaseFromPath } from "./importer";
 import { reconcileBookStorage } from "./book-publication";
 
 import { hydrateBookFromOpenLibrary } from "./hydration";
-import type { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
+
+type ScanStores = Parameters<typeof hydrateBookFromOpenLibrary>[0] &
+  Parameters<typeof importReleaseFromPath>[0] & Access<"assets">;
 
 /**
  * Filesystem-first scanner for existing libraries.
@@ -67,7 +69,7 @@ async function listFiles(dir: string): Promise<FileInfo[]> {
  * Import loose files that already exist under the library root into the
  * database model. This does not call rTorrent or perform search/snatch.
  */
-export async function scanLibraryRoot<C extends Repository & Lease>(repo: BooksRepo, libraryRoot: string, ctx?: C): Promise<ScanResult> {
+export async function scanLibraryRoot<C extends { readonly repo: ScanStores } & Lease>(repo: ScanStores, libraryRoot: string, ctx?: C): Promise<ScanResult> {
   // The execution-scoped repository fences every mutation inside its transaction.
   repo = ctx?.repo ?? repo;
   assertActive(ctx);

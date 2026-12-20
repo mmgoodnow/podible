@@ -1,12 +1,12 @@
 import { movieFeedFacts } from "@podible/movies/feed";
 import { createHash } from "node:crypto";
 import type { MatchVideoFeed, VideoFeed } from "../media/feed-routing";
-import type { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 import { filmIdentity, type MovieFeedMatcher } from "./agents";
 
 type Scope = {targetId:number;movieId:number;revision:string;upgrade:boolean};
 
-export function routeMovieFeed(repo:Pick<BooksRepo,"movies"|"releaseHealth">, feed:VideoFeed,
+export function routeMovieFeed(repo:Access<"movies"|"releaseHealth">, feed:VideoFeed,
   matcher:MovieFeedMatcher, matchFeedItems:MatchVideoFeed<Scope>) {
   return matchFeedItems({
     decisionScope: "rss:match:", adapter: filmIdentity,

@@ -1,3 +1,4 @@
+import { dbSql, sql, typedAll, typedGet } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { stewardshipSources, bookContext, readStewardshipAttention } from "./stewardship-attention-query";
@@ -15,29 +16,28 @@ export type StewardshipInventoryPage = { rows: { source: "books" | "screen"; row
 export function readStewardshipInventory(db: Database, input: StewardshipInventoryInput): StewardshipInventoryPage {
   const parsed = schema.parse(input), { source, offset, limit } = parsed;
   if (parsed.packRetirementAtOrAfter !== undefined) {
-    const keys = db.query<{ key: string }, [string, string, string, number]>(`SELECT key FROM app_state
-      WHERE key>? AND key<? AND key>=? AND length(key)<128 ORDER BY key LIMIT ?`)
-      .all(nominationPrefix, nominationPrefix + "~", parsed.packRetirementAtOrAfter, limit).map(row => row.key);
+    const keys = typedAll(db, dbSql.selectFrom("app_state").select("key").where("key", ">", nominationPrefix).where("key", "<", nominationPrefix + "~")
+      .where("key", ">=", parsed.packRetirementAtOrAfter).where(sql<number>`length(key)`, "<", 128).orderBy("key").limit(limit)).map(row => row.key!);
     return { rows: [], total: keys.length, packNominationKeys: keys };
   }
   if (parsed.attention) return readStewardshipAttention(db, parsed, parsed.attention);
   const sources = stewardshipSources(db);
-  const counts = db.query(`SELECT (SELECT COUNT(*) FROM ${sources.books}) AS books,
-    (SELECT COUNT(*) FROM ${sources.screen}) AS screen`).get() as { books: number; screen: number };
+  const counts = typedGet(db, sql<{ books: number; screen: number }>`SELECT (SELECT COUNT(*) FROM ${sql.raw(sources.books)}) AS books,
+    (SELECT COUNT(*) FROM ${sql.raw(sources.screen)}) AS screen`)!;
   const rows: StewardshipInventoryPage["rows"] = [];
   const bookLimit = source !== "screen" && offset < counts.books ? Math.min(limit, counts.books - offset) : 0;
   if (bookLimit) {
-    const bookSelect = `SELECT t.native_id AS info_hash,b.book_id,${bookContext} AS release_context,t.backend,t.client_id,t.root_path,t.root_token,b.torrent_id IS NULL AS reuse,
+    const books = typedAll(db, sql<Record<string, unknown>>`
+      SELECT t.native_id AS info_hash,b.book_id,${sql.raw(bookContext)} AS release_context,t.backend,t.client_id,t.root_path,t.root_token,b.torrent_id IS NULL AS reuse,
       CASE WHEN json_valid(t.location_json) THEN json_extract(t.location_json,'$.rootId') END AS root_id,
       CASE WHEN json_valid(t.location_json) THEN json_extract(t.location_json,'$.relativePath') END AS relative_path,b.created_at
-      FROM ${sources.books} ORDER BY t.native_id,t.client_id`;
-    const books = db.query(`${bookSelect} LIMIT ? OFFSET ?`).all(bookLimit, offset) as Record<string, unknown>[];
+      FROM ${sql.raw(sources.books)} ORDER BY t.native_id,t.client_id LIMIT ${bookLimit} OFFSET ${offset}`);
     rows.push(...books.map(row => ({ source: "books" as const, row })));
   }
   const screenLimit = source === "books" ? 0 : limit - rows.length;
   if (screenLimit) {
     const screenOffset = source === "screen" ? offset : Math.max(0, offset - counts.books);
-    const screen = db.query(`SELECT t.* FROM ${sources.screen} ORDER BY t.id LIMIT ? OFFSET ?`).all(screenLimit, screenOffset) as Record<string, unknown>[];
+    const screen = typedAll(db, sql<Record<string, unknown>>`SELECT t.* FROM ${sql.raw(sources.screen)} ORDER BY t.id LIMIT ${screenLimit} OFFSET ${screenOffset}`);
     rows.push(...screen.map(row => ({ source: "screen" as const, row })));
   }
   return { rows, total: source === "books" ? counts.books : source === "screen" ? counts.screen : counts.books + counts.screen };

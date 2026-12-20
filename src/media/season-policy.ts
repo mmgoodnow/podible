@@ -1,4 +1,3 @@
-import type { BooksRepo } from "../repo";
 import path from "node:path";
 import { type EvictionPolicy, retireLinks, videoMount } from "./eviction";
 import { retentionDigest } from "./retention-filesystem";
@@ -7,7 +6,7 @@ import { observeIndependentSeeds } from "./retention-seeds";
 import { tvEvictionKey } from "./tv-retention-repo";
 import { tvRoots, tvViewEntries } from "../tv/publication";
 
-export function seasonPolicy(repo: BooksRepo, id:string, adapters: TvRetentionAdapters = {}): EvictionPolicy {
+export function seasonPolicy(repo: ConstructorParameters<typeof TvRetentionService>[0], id:string, adapters: TvRetentionAdapters = {}): EvictionPolicy {
   const service = new TvRetentionService(repo, adapters);
   const repository = adapters.repository ?? repo.tvRetention;
   const eviction = repository.eviction(id);

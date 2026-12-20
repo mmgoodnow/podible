@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { dbSql, typedGet, typedRun, sql } from "@podible/database";
 import { z } from "zod";
 
 export const rankingsSchema = `
@@ -20,22 +21,22 @@ export class RankingStore {
   save(plan: { acquisitionId: string }) {
     if (!this.db.inTransaction) throw new Error("Ranking must be committed with its checkpoint");
     const id = fingerprint(plan);
-    const inserted = this.db.query(`INSERT INTO lifecycle_rankings(ranking_id,plan_json)
-      VALUES(?,?) ON CONFLICT(ranking_id) DO NOTHING`).run(id,JSON.stringify(plan));
+    const inserted = typedRun(this.db, dbSql.insertInto("lifecycle_rankings")
+      .values({ ranking_id: id, plan_json: JSON.stringify(plan) }).onConflict(oc => oc.column("ranking_id").doNothing()));
     if (!inserted.changes && fingerprint(this.read(id)) !== id)
       throw new Error("Mismatched selection checkpoint");
     return id;
   }
 
   read(id: string): unknown {
-    const row = this.db.query<{plan_json:string},[string]>(
-      "SELECT plan_json FROM lifecycle_rankings WHERE ranking_id=?").get(rankingId.parse(id));
+    const row = typedGet(this.db, dbSql.selectFrom("lifecycle_rankings").select("plan_json")
+      .where("ranking_id", "=", rankingId.parse(id)));
     return row ? JSON.parse(row.plan_json) : null;
   }
 
   has(id: string) {
     // Pre-ranking recovery tails have a source job but no acquisition.
-    return !!this.db.query(`SELECT 1 FROM lifecycle_rankings WHERE ranking_id=?
-      AND json_type(plan_json,'$.acquisitionId') IS NOT NULL`).get(rankingId.parse(id));
+    return !!typedGet(this.db, dbSql.selectFrom("lifecycle_rankings").select("ranking_id")
+      .where("ranking_id", "=", rankingId.parse(id)).where(sql<boolean>`json_type(plan_json,'$.acquisitionId') IS NOT NULL`));
   }
 }

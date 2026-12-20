@@ -1,3 +1,4 @@
+import { dbSql, sql, typedAll, typedGet } from "@podible/database";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import { link, unlink } from "node:fs/promises";
@@ -14,10 +15,12 @@ export const missingInventory = `SELECT 1 FROM asset_file_keys k
   LEFT JOIN lifecycle_files f ON f.id=k.inventory_id WHERE f.id IS NULL LIMIT 1`;
 
 export function assetFileSource(db: Database) {
-  if (!db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='asset_file_keys'").get())
+  if (!typedGet(db, sql`SELECT 1 FROM sqlite_schema WHERE type='table' AND name='asset_file_keys'`))
     return "asset_files";
   // An inner join must not silently shorten a recording on an incomplete backup.
-  if (db.query(missingInventory).get())
+  if (typedGet(db, dbSql.selectFrom("asset_file_keys as k")
+    .leftJoin("lifecycle_files as f", "f.id", "k.inventory_id")
+    .select("k.id").where("f.id", "is", null).limit(1)))
     throw new Error("Missing lifecycle inventory for asset files");
   return sharedAssetFiles;
 }
@@ -29,10 +32,8 @@ export async function runRepair(repair: (db: Database, transcriptsDir: string) =
 }
 
 export function orderedAssets(db: Database, manifestationId: number) {
-  return db.query<{ id: number; duration_ms: number | null }, [number]>(`
-    SELECT id, duration_ms FROM assets WHERE manifestation_id = ?
-    ORDER BY sequence_in_manifestation, id
-  `).all(manifestationId);
+  return typedAll(db, dbSql.selectFrom("assets").select(["id", "duration_ms"])
+    .where("manifestation_id", "=", manifestationId).orderBy("sequence_in_manifestation").orderBy("id"));
 }
 
 const CHAPTER_ANALYSIS_ALGORITHM_VERSION = "2026-04-22-atempo-2x-v1";
@@ -40,11 +41,11 @@ type FileRow = { path: string; identity_path?: string | null; size: number };
 
 // Mirror chapter-analysis.ts: stat the physical path but hash the original identity.
 export function fingerprintReader(db: Database) {
-  const files = db.query<FileRow, [number]>(
-    `SELECT * FROM ${assetFileSource(db)} WHERE asset_id = ? ORDER BY start, id`
-  );
+  const source = sql.raw(assetFileSource(db));
+  const files = (id: number) => typedAll(db, sql<FileRow>`SELECT * FROM ${source}
+    WHERE asset_id = ${id} ORDER BY start, id`);
   return async (manifestationId: number) => {
-    const containers = orderedAssets(db, manifestationId).map(asset => ({ asset, rows: files.all(asset.id) }));
+    const containers = orderedAssets(db, manifestationId).map(asset => ({ asset, rows: files(asset.id) }));
     if (!containers.length || containers.some(c => !c.rows.length)) return null;
     const parts = await Promise.all(containers.map(async ({ asset, rows }) => {
       const fingerprint = createHash("sha256").update(JSON.stringify({

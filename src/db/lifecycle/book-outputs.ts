@@ -1,6 +1,7 @@
+import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
-import type { Selectable } from "kysely";
-import type { DB } from "../schema";
+import type { Selectable } from "@podible/database";
+import type { DB } from "@podible/database/schema";
 import { fileManifest, reservationManifest } from "@podible/lifecycle/store";
 import { requireDestination } from "./writer-destinations";
 
@@ -15,12 +16,12 @@ export function editionPublisher(db:Database, input:{
   const {edition,writers,owner,request,direct} = input;
   if (!writers.length || (writers.length > 1 && !owner) ||
       (owner != null && writers.some(writer => writer !== owner))) return null;
-  const rows = db.query<{version:string;item:string;writer:number|null;source:string;independent:number;parent:number|null},[number]>(`
+  const rows = typedAll(db, sql<{version:string;item:string;writer:number|null;source:string;independent:number;parent:number|null}>`
     SELECT m.version_id AS version,m.kind || ':' || m.book_id AS item,
       CASE WHEN MIN(s.acquisition_id IS r.acquisition_id AND s.part IS r.part) THEN j.id END AS writer,
       a.id AS source,r.authority IN ('independent','both') AS independent,CASE WHEN j.type='acquire' THEN j.id ELSE h.previous_job_id END AS parent
     FROM manifestation_keys m
-    JOIN lifecycle_versions v ON v.id=m.version_id AND v.file_manifest=${fileManifest}
+    JOIN lifecycle_versions v ON v.id=m.version_id AND v.file_manifest=${sql.raw(fileManifest)}
     JOIN assets b ON b.manifestation_id=m.id
     LEFT JOIN asset_file_keys f ON f.asset_id=b.id
     LEFT JOIN lifecycle_version_files vf ON vf.version_id=m.version_id AND vf.item_id=m.kind || ':' || m.book_id
@@ -33,8 +34,8 @@ export function editionPublisher(db:Database, input:{
       (j.type IN ('import','download') AND j.acquisition_id=a.id AND j.release_id=b.source_release_id) OR
       (j.type='acquire' AND j.acquisition_id=v.coordinator_id AND x.version_id=v.id AND x.position=b.sequence_in_manifestation))
     LEFT JOIN lifecycle_job_handoffs h ON h.job_id=j.id AND h.item_id=m.kind || ':' || m.book_id
-    WHERE m.id=? AND a.reservation_manifest=${reservationManifest}
-    GROUP BY b.id ORDER BY MIN(vf.sequence),b.id`).all(edition);
+    WHERE m.id=${edition} AND a.reservation_manifest=${sql.raw(reservationManifest)}
+    GROUP BY b.id ORDER BY MIN(vf.sequence),b.id`);
   const first = rows[0];
   if (!first || rows.length !== writers.length || rows.some((row,i) => row.writer !== writers[i])) return null;
   const {version,item,source} = first;
@@ -42,12 +43,12 @@ export function editionPublisher(db:Database, input:{
   if (direct === "manual") return writers.length === 1 && !request && !first.parent && first.independent
     ? {version,item,acquisition:source} : null;
   // Handing off a choice releases its reservation, not its membership.
-  const discovery = `SELECT a.id,j.id AS job FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
-    JOIN lifecycle_acquisition_items i ON i.acquisition_id=a.id AND i.item_id=?2
+  const discovery = sql`SELECT a.id,j.id AS job FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
+    JOIN lifecycle_acquisition_items i ON i.acquisition_id=a.id AND i.item_id=${item}
     WHERE j.type='acquire' AND a.id='discovery:' || j.id AND a.authority<>'unknown'
-      AND a.status<>'cancelled' AND a.reservation_manifest=${reservationManifest}`;
-  const selected = db.query<{id:string;job:number},[string,string]>(`${discovery}
-    AND a.id=(SELECT coordinator_id FROM lifecycle_versions WHERE id=?1)`).get(version,item);
+      AND a.status<>'cancelled' AND a.reservation_manifest=${sql.raw(reservationManifest)}`;
+  const selected = typedGet(db, sql<{id:string;job:number}>`${discovery}
+    AND a.id=(SELECT coordinator_id FROM lifecycle_versions WHERE id=${version})`);
   if (!selected || (owner && selected.job !== owner) || (request && selected.job !== request)) return null;
   if (rows.some(row => row.parent !== selected.job)) return null;
   return {version,item,acquisition:selected.id};
@@ -67,25 +68,24 @@ const bookOutputJoin = `
 
 export function recordBookOutput(db: Database, jobId: number, assetId: number, part:number) {
   if (!db.inTransaction) throw new Error("Book output requires an asset transaction");
-  const current = db.query<Parameters<typeof requireDestination>[1] & {edition:number;position:number},[number,number,number]>(
-    `SELECT j.id,j.type,j.book_id,j.release_id,j.payload_json,a.manifestation_id AS edition,
-      a.sequence_in_manifestation AS position ${bookOutputJoin} AND j.id=? AND a.id=? AND d.part=?`).get(jobId,assetId,part);
+  const current = typedGet(db, sql<Parameters<typeof requireDestination>[1] & {edition:number;position:number}>`SELECT j.id,j.type,j.book_id,j.release_id,j.payload_json,a.manifestation_id AS edition,
+      a.sequence_in_manifestation AS position ${sql.raw(bookOutputJoin)} AND j.id=${jobId} AND a.id=${assetId} AND d.part=${part}`);
   if (!current) throw new Error("Book output does not match its producer or destination");
   const grant = requireDestination(db,current,part);
   if (grant.manifestationId !== null &&
       (current.edition !== grant.manifestationId || current.position !== grant.sequenceInManifestation))
     throw new Error("Book output changed destination");
-  if (!db.run("UPDATE assets SET contribution_id=? WHERE id=? AND contribution_id IS NULL",
-      [grant.contributionId,assetId]).changes) throw Error("Output already assigned");
+  if (!typedRun(db, dbSql.updateTable("assets").set({ contribution_id: grant.contributionId })
+    .where("id", "=", assetId).where("contribution_id", "is", null)).changes) throw Error("Output already assigned");
   return grant.contributionId;
 }
 
 export function bookOutput(db: Database, jobId: number, part:number) {
-  return db.query<Selectable<DB["assets"]>,[number,number]>(`
-    SELECT a.* ${bookOutputJoin} AND j.id=?1 AND a.contribution_id=d.id AND d.part=?2`).get(jobId,part);
+  return typedGet(db, sql<Selectable<DB["assets"]>>`
+    SELECT a.* ${sql.raw(bookOutputJoin)} AND j.id=${jobId} AND a.contribution_id=d.id AND d.part=${part}`);
 }
 
 export function bookProducer(db: Database, assetId: number) {
-  return db.query<{id:number},[number]>(`
-    SELECT j.id ${bookOutputJoin} AND a.id=?1 AND a.contribution_id=d.id`).get(assetId)?.id ?? null;
+  return typedGet(db, sql<{id:number}>`
+    SELECT j.id ${sql.raw(bookOutputJoin)} AND a.id=${assetId} AND a.contribution_id=d.id`)?.id ?? null;
 }

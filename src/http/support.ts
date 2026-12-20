@@ -5,7 +5,7 @@ import {
   fetchPlexUser,
 } from "../plex";
 
-import { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 import type { AppSettings } from "@podible/application/settings-schema";
 import type { PlexJwk } from "../app-types";
 import { capturePlexOwnerCredential } from "../plex-owner";
@@ -15,8 +15,13 @@ import {
   sanitizeRedirectPath,
 } from "./common";
 
+type PlexLogin = Parameters<typeof capturePlexOwnerCredential>[0] & {
+  readonly identity: Pick<Access<"identity">["identity"], "getPlexLoginAttempt" | "deletePlexLoginAttempt"
+    | "listUsers" | "upsertUser" | "createSession">;
+};
+
 async function waitForPlexLoginResult(
-  repo: BooksRepo,
+  repo: PlexLogin,
   settings: AppSettings,
   pinId: number,
   apiKey: string | null,
@@ -43,7 +48,7 @@ async function waitForPlexLoginResult(
 }
 
 async function resolvePlexLoginStatus(
-  repo: BooksRepo,
+  repo: PlexLogin,
   settings: AppSettings,
   pinId: number,
   apiKey: string | null = null,

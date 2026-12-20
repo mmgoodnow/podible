@@ -8,9 +8,19 @@ import {
   streamAudioManifestation,
   streamExtension,
 } from "../library/media";
-import { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 import { requireAuthenticatedRequest, type HttpEnv } from "./middleware";
 import { jsonResponse, parseId } from "./route-helpers";
+
+type CoverRead = { readonly catalog: Pick<Access<"catalog">["catalog"], "getBookRow"> };
+type ReaderAccess = { readonly itemJobs: {
+  readonly store: Pick<Access<"itemJobs">["itemJobs"]["store"], "accessed">;
+} };
+type AssetIndex = { readonly assets: Pick<Access<"assets">["assets"], "listAssetsByBook" | "getAssetFiles"> };
+type EbookRead = ReaderAccess & {
+  readonly assets: Pick<Access<"assets">["assets"], "getAssetWithFiles" | "editions">;
+};
+type StreamRead = ReaderAccess & CoverRead & Parameters<typeof streamAudioManifestation>[1];
 
 function contentDispositionAttachment(filename: string): string {
   const fallback = filename
@@ -21,7 +31,7 @@ function contentDispositionAttachment(filename: string): string {
   return `attachment; filename="${fallback}"; filename*=UTF-8''${encodeURIComponent(filename)}`;
 }
 
-export function createAssetsIndexRoutes(repo: BooksRepo): Hono<HttpEnv> {
+export function createAssetsIndexRoutes(repo: AssetIndex): Hono<HttpEnv> {
   const app = new Hono<HttpEnv>();
   app.use("*", requireAuthenticatedRequest);
   app.get("/", (c) => {
@@ -36,7 +46,7 @@ export function createAssetsIndexRoutes(repo: BooksRepo): Hono<HttpEnv> {
   return app;
 }
 
-export function createStreamRoutes(repo: BooksRepo): Hono<HttpEnv> {
+export function createStreamRoutes(repo: StreamRead): Hono<HttpEnv> {
   const app = new Hono<HttpEnv>();
   app.use("*", requireAuthenticatedRequest);
   app.get("/m/:idPart", async (c) => {
@@ -54,7 +64,7 @@ export function createStreamRoutes(repo: BooksRepo): Hono<HttpEnv> {
   return app;
 }
 
-export function createChaptersRoutes(repo: BooksRepo): Hono<HttpEnv> {
+export function createChaptersRoutes(repo: Access<"assets"> & Parameters<typeof buildManifestationChapters>[0]): Hono<HttpEnv> {
   const app = new Hono<HttpEnv>();
   app.use("*", requireAuthenticatedRequest);
   app.get("/m/:idPart", async (c) => {
@@ -72,7 +82,7 @@ export function createChaptersRoutes(repo: BooksRepo): Hono<HttpEnv> {
   return app;
 }
 
-export function createTranscriptsRoutes(repo: BooksRepo): Hono<HttpEnv> {
+export function createTranscriptsRoutes(repo: Parameters<typeof currentTranscriptPath>[0]): Hono<HttpEnv> {
   const app = new Hono<HttpEnv>();
   app.use("*", requireAuthenticatedRequest);
   app.get("/m/:idPart", async (c) => {
@@ -93,7 +103,7 @@ export function createTranscriptsRoutes(repo: BooksRepo): Hono<HttpEnv> {
   return app;
 }
 
-export function createCoverRoutes(repo: BooksRepo): Hono<HttpEnv> {
+export function createCoverRoutes(repo: CoverRead): Hono<HttpEnv> {
   const app = new Hono<HttpEnv>();
   app.use("*", async (c, next) => {
     await next();
@@ -140,7 +150,7 @@ export function createCoverRoutes(repo: BooksRepo): Hono<HttpEnv> {
   return app;
 }
 
-export function createEbookRoutes(repo: BooksRepo): Hono<HttpEnv> {
+export function createEbookRoutes(repo: EbookRead): Hono<HttpEnv> {
   const app = new Hono<HttpEnv>();
   app.use("*", requireAuthenticatedRequest);
   app.get("/:assetId", async (c) => {

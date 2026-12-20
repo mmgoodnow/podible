@@ -1,6 +1,6 @@
+import type { Access } from "../runtime/store-ports";
 export { selectedCopyId } from "@podible/lifecycle/selections";
 import { z } from "zod";
-import type { BooksRepo } from "../repo";
 import { releaseOfferSchema as offerSchema, type ReleaseOffer } from "./release-offer";
 import { crossSeedScopeSchema, isBookCrossSeedScope, type CrossSeedScope } from "./cross-seed-state";
 
@@ -14,10 +14,10 @@ const groupSchema = z.object({
   copies: z.array(z.object({ id: z.string().uuid(), ...copySchema.shape })).max(2000),
 });
 
-type Reader = Pick<BooksRepo, "selections">;
+type Reader = Access<"selections">;
 
 /** Server-owned search evidence, captured before downloading, independent of RSS retention. */
-export function rememberSelectedCopies(repo: Pick<BooksRepo, "bookReleases" | "selections">, scope: CrossSeedScope, acquisitionId: number,
+export function rememberSelectedCopies(repo: Access<"bookReleases" | "selections">, scope: CrossSeedScope, acquisitionId: number,
   selected: ReleaseOffer, alternatives: ReleaseOffer[] = [], review?: unknown) {
   scope = crossSeedScopeSchema.parse(scope);
   z.number().int().positive().parse(acquisitionId);

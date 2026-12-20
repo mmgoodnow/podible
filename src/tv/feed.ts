@@ -2,7 +2,7 @@ import { feedBatches } from "@podible/engine/feed";
 import { episodeBatches } from "@podible/tv/episodes";
 import { feedRouting, isAired, jointMatches, wantedMatches } from "@podible/tv/feed";
 import { createHash } from "node:crypto";
-import type { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 import type { ReleaseOffer } from "../media/release-offer";
 import type { TvEntry, TvEpisode } from "./types";
 import type { TvFeedInventory } from "./repo";
@@ -44,7 +44,7 @@ export type TvFeedBatch = Scope["requests"][number] & { ids: number[]; episodes:
 const exclusive = (scope: Scope) => !!scope.promotionSeasons;
 
 /** Shared feed intake only. No per-title search, quality decision, or publication occurs here. */
-export function routeTvFeed(repo:Pick<BooksRepo,"tv"|"retention"|"getJsonState">, feed:VideoFeed,
+export function routeTvFeed(repo:Access<"tv"|"retention"|"getJsonState">, feed:VideoFeed,
   matcher:TvFeedMatcher, joint:TvFeedMatcher|undefined, matchFeedItems:MatchVideoFeed<TvFeedBatch>) {
   const { entries, offers } = feed;
   const { packSeasons, projectedOffers, coverage } = feedRouting(offers);

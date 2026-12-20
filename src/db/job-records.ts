@@ -1,8 +1,7 @@
+import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
-import { sql } from "kysely";
 import type { JobType } from "../app-types";
 import { JOB_TYPES, jobPolicy } from "../job-types";
-import { dbSql, typedAll, typedGet, typedRun } from "./typed";
 
 export function ensureJob(db: Database, input: {
   type: JobType;
@@ -31,8 +30,8 @@ export function ensureJob(db: Database, input: {
  * Never parse payloads or idempotency keys to discover ownership. */
 export function linkJob(db: Database, jobId: number, acquisitionId: string) {
   if (!db.inTransaction) throw new Error("Job attachment requires a transaction");
-  if (!db.run(`UPDATE jobs SET acquisition_id=?1 WHERE id=?2
-    AND (acquisition_id IS NULL OR acquisition_id=?1)`,[acquisitionId,jobId]).changes)
+  if (!typedRun(db, dbSql.updateTable("jobs").set({ acquisition_id: acquisitionId })
+    .where("id", "=", jobId).where(eb => eb.or([eb("acquisition_id", "is", null), eb("acquisition_id", "=", acquisitionId)]))).changes)
     throw new Error("Job is missing or belongs to another acquisition");
 }
 

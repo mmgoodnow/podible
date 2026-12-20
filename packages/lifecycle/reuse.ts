@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { dbSql, typedRun, sql } from "@podible/database";
 
 export const reuseSchema = `
 CREATE TABLE IF NOT EXISTS lifecycle_reuse_operations(
@@ -43,42 +44,52 @@ export class ReuseStore {
   constructor(private db:Database, private beforeWrite:()=>void) {}
   receipt(value:{command:{operationId:string}}) {
     this.beforeWrite();
-    const result = this.db.query(`INSERT INTO lifecycle_reuse_operations(operation_id,value_json,updated_at) VALUES(?,?,?)
-      ON CONFLICT(operation_id) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at
-      WHERE lifecycle_reuse_operations.job_id=excluded.job_id
-        AND lifecycle_reuse_operations.value_json->>'$.commandHash'=excluded.value_json->>'$.commandHash'`)
-      .run(value.command.operationId,JSON.stringify(value),new Date().toISOString());
+    const result = typedRun(this.db, dbSql.insertInto("lifecycle_reuse_operations").values({
+      operation_id: value.command.operationId, value_json: JSON.stringify(value), updated_at: new Date().toISOString(),
+    }).onConflict(oc => oc.column("operation_id").doUpdateSet(eb => ({
+      value_json: eb.ref("excluded.value_json"), updated_at: eb.ref("excluded.updated_at"),
+    })).whereRef("lifecycle_reuse_operations.job_id", "=", "excluded.job_id")
+      .where(sql<boolean>`lifecycle_reuse_operations.value_json->>'$.commandHash'=excluded.value_json->>'$.commandHash'`)));
     if (!result.changes) throw Error("Reuse operation UUID belongs to another command");
   }
   plan(operation:string,value:unknown) {
     this.beforeWrite();
-    this.db.query(`INSERT INTO lifecycle_reuse_plans VALUES(?,?,?)
-      ON CONFLICT(operation_id) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at`)
-      .run(operation,JSON.stringify(value),new Date().toISOString());
+    typedRun(this.db, dbSql.insertInto("lifecycle_reuse_plans").values({
+      operation_id: operation, value_json: JSON.stringify(value), updated_at: new Date().toISOString(),
+    }).onConflict(oc => oc.column("operation_id").doUpdateSet(eb => ({
+      value_json: eb.ref("excluded.value_json"), updated_at: eb.ref("excluded.updated_at"),
+    }))));
   }
   pending(operation:string,value:unknown) {
     this.beforeWrite();
-    this.db.run("INSERT INTO lifecycle_reuse_pending VALUES(?,?)",[operation,JSON.stringify(value)]);
+    typedRun(this.db, dbSql.insertInto("lifecycle_reuse_pending")
+      .values({ operation_id: operation, value_json: JSON.stringify(value) }));
   }
   clear(operation:string) {
     this.beforeWrite();
-    this.db.run("DELETE FROM lifecycle_reuse_pending WHERE operation_id=?",[operation]);
+    typedRun(this.db, dbSql.deleteFrom("lifecycle_reuse_pending").where("operation_id", "=", operation));
   }
   layout(operation:string,value:unknown) {
     this.beforeWrite();
-    this.db.run("INSERT INTO lifecycle_reuse_layouts VALUES(?,?) ON CONFLICT(operation_id) DO UPDATE SET value_json=excluded.value_json",[operation,JSON.stringify(value)]);
+    typedRun(this.db, dbSql.insertInto("lifecycle_reuse_layouts")
+      .values({ operation_id: operation, value_json: JSON.stringify(value) })
+      .onConflict(oc => oc.column("operation_id").doUpdateSet(eb => ({ value_json: eb.ref("excluded.value_json") }))));
   }
   bind(digest:string,operation:string) {
     this.beforeWrite();
-    this.db.run("INSERT INTO lifecycle_reuse_owners VALUES(?,?) ON CONFLICT(registration_digest) DO UPDATE SET operation_id=excluded.operation_id",[digest,operation]);
+    typedRun(this.db, dbSql.insertInto("lifecycle_reuse_owners")
+      .values({ registration_digest: digest, operation_id: operation })
+      .onConflict(oc => oc.column("registration_digest").doUpdateSet(eb => ({ operation_id: eb.ref("excluded.operation_id") }))));
   }
   release(digest:string,operation:string) {
     this.beforeWrite();
-    if (!this.db.run("DELETE FROM lifecycle_reuse_owners WHERE registration_digest=? AND operation_id=?",[digest,operation]).changes)
+    if (!typedRun(this.db, dbSql.deleteFrom("lifecycle_reuse_owners")
+      .where("registration_digest", "=", digest).where("operation_id", "=", operation)).changes)
       throw Error("Reuse ownership changed");
   }
   reject(hash:string,plan:string,reason:string,at:string) {
     this.beforeWrite();
-    this.db.run("INSERT OR IGNORE INTO lifecycle_reuse_defects VALUES(?,?,?,?)",[hash,plan,reason,at]);
+    typedRun(this.db, dbSql.insertInto("lifecycle_reuse_defects").orIgnore()
+      .values({ candidate_hash: hash, plan_id: plan, reason, observed_at: at }));
   }
 }

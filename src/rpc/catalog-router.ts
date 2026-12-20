@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { defineMethod, defineRouter } from "./framework";
-import { RpcError } from "./shared";
+import { RpcError, type RpcContext } from "./shared";
 import { catalogMovieSchema } from "../movies/types";
 import { tvCatalogEntrySchema } from "../tv/types";
 import { homeRecentSchema } from "../media/home-recent";
@@ -11,22 +11,32 @@ import { configuredTvCatalog } from "../tv/catalog";
 import { prepareTvRequestProgress, tvRequestProgress, tvRequestProgressSchema } from "../tv/request-progress";
 import { nativeTvRequestScope, nativeTvRequestSeasonNumbers } from "../tv/service";
 import { adminTorrentKey, readAdminTorrents, type AdminTransmissionReader } from "./admin-torrents";
+import type { Access } from "../runtime/store-ports";
+
+export type CatalogStores = Access<"readHomeRecent" | "readSettings" | "getSettings" | "getJobStatuses"> & {
+  readonly movies: Pick<Access<"movies">["movies"], "movieByTmdb" | "availableCatalog">;
+  readonly tv: Pick<Access<"tv">["tv"], "availableCatalog" | "publishedEpisodeIds" | "showRequests" | "entry"
+    | "showAcquisitions" | "showProgressEvents" | "showRequestedEpisodeIds" | "requestDownloadObservations"
+    | "publishingEpisodeIds" | "requestHistory">;
+  readonly crossSeed: Pick<Access<"crossSeed">["crossSeed"], "showRegistrations">;
+};
+
 const id = z.number().int().positive();
 export const createCatalogRouter = (transmission?: AdminTransmissionReader | null) => defineRouter({
   recent: defineMethod({ auth: "user", readOnly: true,
     summary: "Bounded shared library rails ordered by verified publication and actual episode air dates.",
     paramsSchema: z.object({ limit: z.number().int().min(1).max(20).default(12) }).strict(),
     resultSchema: homeRecentSchema,
-    handler(ctx, input) { return ctx.repo.readHomeRecent({ ...input, userId: ctx.session!.user_id }); } }),
+    handler(ctx: RpcContext<CatalogStores>, input) { return ctx.repo.readHomeRecent({ ...input, userId: ctx.session!.user_id }); } }),
   discovery: defineMethod({ auth: "user", readOnly: true,
     summary: "Server-cached public trending lists using the existing TMDB configuration, without per-card lookups.",
     paramsSchema: z.object({}).strict(), resultSchema: homeDiscoverySchema,
-    handler(ctx) { return homeDiscovery.get(ctx.repo.readSettings()?.movies.tmdbAccessToken); } }),
+    handler(ctx: RpcContext<CatalogStores>) { return homeDiscovery.get(ctx.repo.readSettings()?.movies.tmdbAccessToken); } }),
   backdrop: defineMethod({ auth: "user", readOnly: true,
     summary: "Read landscape artwork for the focused title without enriching the whole library.",
     paramsSchema: z.object({ kind: z.enum(["movie", "tv"]), tmdbId: id.safe() }).strict(),
     resultSchema: z.object({ backdropUrl: backdropUrlSchema }),
-    async handler(ctx, { kind, tmdbId }) {
+    async handler(ctx: RpcContext<CatalogStores>, { kind, tmdbId }) {
       const settings = ctx.repo.getSettings();
       if (kind === "movie") {
         const saved = ctx.repo.movies.movieByTmdb(tmdbId)?.backdropUrl;
@@ -46,7 +56,7 @@ export const createCatalogRouter = (transmission?: AdminTransmissionReader | nul
     resultSchema: z.object({ movies: z.array(catalogMovieSchema), tv: z.array(tvCatalogEntrySchema.pick({ key: true, title: true,
       year: true, tmdbId: true, posterUrl: true, backdropUrl: true }).extend({ entryId: id, availableEpisodes: z.number().int().nonnegative() })),
       movieTruncated: z.boolean(), tvTruncated: z.boolean() }),
-    handler(ctx, input) {
+    handler(ctx: RpcContext<CatalogStores>, input) {
       const movies = ctx.repo.movies.availableCatalog(input.query, input.limit + 1);
       const tv = ctx.repo.tv.availableCatalog(input.query, input.limit + 1);
       return { movies: movies.slice(0, input.limit), tv: tv.slice(0, input.limit), movieTruncated: movies.length > input.limit, tvTruncated: tv.length > input.limit };
@@ -61,7 +71,7 @@ export const createCatalogRouter = (transmission?: AdminTransmissionReader | nul
         status: z.enum(["queued", "preparing", "registered"]), reusedBytes: z.number().nonnegative().nullable(),
         episodeIds: z.array(id) })),
     }),
-    async handler(ctx, input) {
+    async handler(ctx: RpcContext<CatalogStores>, input) {
       const tv = ctx.repo.tv;
       const available = new Set(tv.publishedEpisodeIds(input.entryId));
       const requests = tv.showRequests(input.entryId, ctx.session!.user_id);

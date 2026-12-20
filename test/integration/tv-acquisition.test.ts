@@ -72,7 +72,7 @@ async function setup(keys = ["tvdb:201", "tvdb:202", "tvdb:203", "tvdb:204"], in
   const request = nativeSeason === undefined ? repo.tv.request(user.id, input, defaultVideoQualityPolicy, keys) :
     repo.tv.requestSeasons(user.id, input, defaultVideoQualityPolicy, [nativeSeason]);
   const fixture = fixtureServices(root);
-  const context: WorkerContext = { get repo() { return repo; }, getSettings: () => repo.getSettings(), onLog() {}, tvServices: fixture.services };
+  const context: WorkerContext & { repo: typeof repo } = { get repo() { return repo; }, getSettings: () => repo.getSettings(), onLog() {}, tvServices: fixture.services };
   const enqueue = (reason: "initial" | "recovery" = "initial") => admittedJob(repo, queueTvAcquisition(repo, request.requestId, reason), { maxAttempts: 1 }).acquisition;
   return {
     continuation() {

@@ -1,9 +1,9 @@
+import type { Access } from "../runtime/store-ports";
 import { randomUUID } from "node:crypto";
 import { linkSync, lstatSync, mkdirSync, realpathSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import type { AppSettings } from "@podible/application/settings-schema";
-import type { BooksRepo } from "../repo";
 import { migrationSourceSchema, readMigrationInventory } from "./library-migration";
 
 const id = z.number().int().positive().safe();
@@ -77,19 +77,21 @@ function privateDirectory(name: string) {
   if ((stat.mode & 0o077) !== 0 || (process.getuid && stat.uid !== process.getuid()))
     fail("The rehearsal directory is not private to Podible.");
 }
-function read(repo: BooksRepo, operationId: string) {
+type RehearsalChanges = Access<"transaction" | "getSettings" | "getJsonState" | "setJsonState">;
+
+function read(repo: Access<"getJsonState">, operationId: string) {
   const value = repo.getJsonState(operationKey(operationId));
   return value === null ? null : operation.parse(value);
 }
-function ids(repo: BooksRepo) { return list.parse(repo.getJsonState(recentKey) ?? []); }
+function ids(repo: Access<"getJsonState">) { return list.parse(repo.getJsonState(recentKey) ?? []); }
 const result = (op: Operation | null) => ({ rehearsal: op ? rehearsalState.parse(op) : null });
-export function rehearsalStatus(repo: BooksRepo) {
+export function rehearsalStatus(repo: Access<"getJsonState">) {
   const latest = ids(repo).at(-1);
   return result(latest ? read(repo, latest) : null);
 }
 
 function sourceName(source: Source) { return source === "radarr" ? "Radarr" : "Sonarr"; }
-export async function prepareRehearsal(repo: BooksRepo, settings: AppSettings, input: z.infer<typeof rehearsalInput>,
+export async function prepareRehearsal(repo: RehearsalChanges, settings: AppSettings, input: z.infer<typeof rehearsalInput>,
   options: { fetcher?: typeof fetch; label?: (title: string) => string } = {}) {
   const { source, sourceId, catalogId, sourceRoot } = rehearsalInput.parse(input);
   const destination = settings.storageRoot;
@@ -162,7 +164,7 @@ export async function prepareRehearsal(repo: BooksRepo, settings: AppSettings, i
   });
 }
 
-export function advanceRehearsal(repo: BooksRepo, input: AdvanceInput) {
+export function advanceRehearsal(repo: RehearsalChanges, input: AdvanceInput) {
   const { id: operationId, action } = rehearsalAdvanceInput.parse(input);
   return repo.transaction(() => {
     const op = read(repo, operationId);

@@ -1,9 +1,15 @@
+import type { claimAcquisitionLatency, readAcquisitionEventTime } from "../db/acquisition-latency";
+import type { SettingsStore } from "../db/settings-store";
 import { BroadcastChannel, isMainThread } from "node:worker_threads";
 import { currentEffects } from "../runtime/execution-effects";
-import type { BooksRepo } from "../repo";
 import type { TorrentSnapshot } from "./torrent-client";
 
-type LatencyStore = Pick<BooksRepo, "transaction" | "getJsonState" | "setJsonState">;
+type LatencyStore = Pick<SettingsStore, "transaction" | "getJsonState" | "setJsonState">;
+type Bound<F> = F extends (db: infer _Db, ...args: infer Args) => infer Result ? (...args: Args) => Result : never;
+type PublicationLatencyStore = LatencyStore & {
+  readAcquisitionEventTime: Bound<typeof readAcquisitionEventTime>;
+  claimAcquisitionLatency: Bound<typeof claimAcquisitionLatency>;
+};
 type Media = "movie" | "tv";
 type Phase = "queued_to_ready" | "complete_to_ready" | "complete_to_publish" | "publish_to_ready" | "view_reconcile";
 type Histogram = { buckets: number[]; count: number; sum: number };
@@ -124,7 +130,7 @@ function observe(state: State, media: Media, phase: Phase, seconds: number) {
   observeHistogram(phases[phase] ??= histogram(buckets), buckets, seconds);
 }
 
-export function recordPublicationLatency(repo: LatencyStore & Pick<BooksRepo, "readAcquisitionEventTime" | "claimAcquisitionLatency">, input: {
+export function recordPublicationLatency(repo: PublicationLatencyStore, input: {
   media: Media; acquisitionId: number; queuedAt: string; completeAt?: string | null;
   publishingEvent: string; publicationEvent: string;
 }) {
@@ -171,7 +177,7 @@ export async function measureView<T>(operation: () => Promise<T>, report?: (ms: 
   return result;
 }
 
-export function acquisitionLatencyPrometheus(repo: Pick<BooksRepo, "getJsonState">) {
+export function acquisitionLatencyPrometheus(repo: Pick<SettingsStore, "getJsonState">) {
   const state = repo.getJsonState<State>(key) ?? {};
   const lines = [`# HELP ${metric} Successful acquisition and filesystem reconciliation durations.`, `# TYPE ${metric} histogram`];
   for (const media of mediaTypes) {

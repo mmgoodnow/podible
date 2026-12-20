@@ -8,6 +8,7 @@
  * combineStoredTranscriptPayloads) and write a new combined file.
  */
 
+import { dbSql, sql, typedAll, typedGet, typedRun } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import path from "node:path";
@@ -62,26 +63,20 @@ function combinePayloads(parts: Array<{ payload: Payload; durationMs: number }>)
     words: combined.flatMap((p) => p.words),
     ...(combined.some((p) => p.utterances?.length) ? { utterances: combined.flatMap((p) => p.utterances ?? []) } : {}),
     ...(combined.some((p) => p.chunks?.length) ? { chunks: combined.flatMap((p) => p.chunks ?? []) } : {}),
-    rawText: combined.map((p) => (p as any).rawText ?? p.text).filter(Boolean).join("\n\n"),
-    rawWords: combined.flatMap((p) => (p as any).rawWords ?? p.words),
+    rawText: combined.map((p) => p.rawText ?? p.text).filter(Boolean).join("\n\n"),
+    rawWords: combined.flatMap((p) => p.rawWords ?? p.words),
   };
 }
 
 export async function migrateManifestationTranscripts(db: Database, transcriptsDir: string) {
-  const duration = db.query<{ total: number | null }, [number]>(
-    `SELECT SUM(duration_ms) AS total FROM ${assetFileSource(db)} WHERE asset_id = ?`
-  );
+  const source = sql.raw(assetFileSource(db));
   const now = new Date().toISOString();
 
   // Find manifestations with chapter_analysis succeeded but no manifestation_transcripts
-  const stuck = db.query<{ manifestation_id: number }, []>(`
-    SELECT ca.manifestation_id
-    FROM chapter_analysis ca
-    LEFT JOIN manifestation_transcripts mt ON mt.manifestation_id = ca.manifestation_id
-    WHERE ca.status = 'succeeded'
-      AND ca.chapters_json IS NULL
-      AND mt.manifestation_id IS NULL
-  `).all();
+  const stuck = typedAll(db, dbSql.selectFrom("chapter_analysis as ca")
+    .leftJoin("manifestation_transcripts as mt", "mt.manifestation_id", "ca.manifestation_id")
+    .select("ca.manifestation_id").where("ca.status", "=", "succeeded")
+    .where("ca.chapters_json", "is", null).where("mt.manifestation_id", "is", null));
 
   console.log(`Found ${stuck.length} stuck manifestations: ${stuck.map(r => r.manifestation_id).join(", ")}`);
 
@@ -126,7 +121,8 @@ export async function migrateManifestationTranscripts(db: Database, transcriptsD
       // Get duration from asset files if not on asset row
       let durationMs = asset.duration_ms ?? 0;
       if (!durationMs) {
-        durationMs = duration.get(asset.id)?.total ?? 0;
+        durationMs = typedGet(db, sql<{ total: number | null }>`SELECT SUM(duration_ms) AS total
+          FROM ${source} WHERE asset_id = ${asset.id}`)?.total ?? 0;
         if (!durationMs && asset !== assets.at(-1)) {
           console.log(`  manifestation ${manifestation_id}: missing duration for asset ${asset.id}, skipping`);
           missing = true;
@@ -168,16 +164,13 @@ export async function migrateManifestationTranscripts(db: Database, transcriptsD
     console.log(`  manifestation ${manifestation_id}: wrote ${outPath}`);
 
     // Get algorithm_version from chapter_analysis
-    const ca = db.query<{ algorithm_version: string }, [number]>(
-      "SELECT algorithm_version FROM chapter_analysis WHERE manifestation_id = ?"
-    ).get(manifestation_id)!;
+    const ca = typedGet(db, dbSql.selectFrom("chapter_analysis").select("algorithm_version")
+      .where("manifestation_id", "=", manifestation_id))!;
 
-    // Insert manifestation_transcripts row
-    db.query(`
-      INSERT INTO manifestation_transcripts
-        (manifestation_id, status, source, algorithm_version, fingerprint, transcript_path, error, updated_at)
-      VALUES (?, 'succeeded', 'whisper_transcript', ?, ?, ?, NULL, ?)
-    `).run(manifestation_id, ca.algorithm_version, combinedFingerprint, outPath, now);
+    typedRun(db, dbSql.insertInto("manifestation_transcripts").values({
+      manifestation_id, status: "succeeded", source: "whisper_transcript", algorithm_version: ca.algorithm_version,
+      fingerprint: combinedFingerprint, transcript_path: outPath, error: null, updated_at: now,
+    }));
 
     console.log(`  manifestation ${manifestation_id}: inserted manifestation_transcripts row`);
   }

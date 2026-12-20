@@ -1,3 +1,4 @@
+import { typedAll, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { DemandStore } from "@podible/lifecycle/store";
 import type { Claim } from "@podible/engine/demand";
@@ -41,10 +42,10 @@ export const requestReads = {
 export function latestRetentionRequest(db: Database, prior: string | null,
   scope: { movie: number } | { series: number; episodes: number[] }) {
   const items = "movie" in scope ? ["movie:" + scope.movie] :
-    db.query<{ item: string }, [string,number]>(`
+    typedAll(db, sql<{ item: string }>`
       SELECT 'tv:' || k.id || ':' || e.value AS item
-      FROM tv_target_keys k CROSS JOIN json_each(?) e WHERE k.entry_id=?
-    `).all(JSON.stringify(scope.episodes), scope.series).map(row => row.item);
+      FROM tv_target_keys k CROSS JOIN json_each(${JSON.stringify(scope.episodes)}) e WHERE k.entry_id=${scope.series}
+    `).map(row => row.item);
   const date = new DemandStore(db).latestRequestAt(items);
   return date && (prior === null || Date.parse(date) > Date.parse(prior)) ? date : prior;
 }
@@ -52,11 +53,11 @@ export function latestRetentionRequest(db: Database, prior: string | null,
 // Format-level book membership is stored once per item. A library claim
 // has no catalog request key, but still represents real demand.
 export function bookClaims(db: Database, bookId: number): Claim[] {
-  const history = db.query<{ requestId:number|null; source:string; userId:number|null; createdAt:string; withdrawn:string|null },[string,number]>(`
+  const history = typedAll(db, sql<{ requestId:number|null; source:string; userId:number|null; createdAt:string; withdrawn:string|null }>`
     SELECT DISTINCT k.id AS requestId,d.source,d.user_id AS userId,d.created_at AS createdAt,d.withdrawn_at AS withdrawn
     FROM lifecycle_items i JOIN lifecycle_demands d ON d.item_id=i.id
-    LEFT JOIN book_request_keys k ON 'book:' || k.id=d.id AND k.book_id=?2 AND k.user_id=d.user_id
-    WHERE i.work_id=?1 ORDER BY k.id`).all("book:" + bookId,bookId);
+    LEFT JOIN book_request_keys k ON 'book:' || k.id=d.id AND k.book_id=${bookId} AND k.user_id=d.user_id
+    WHERE i.work_id=${"book:" + bookId} ORDER BY k.id`);
   if (!history.length) throw new Error("Missing book demand");
   return history.filter(row => row.withdrawn === null)
     .map(({source,userId,createdAt,requestId}): Claim => {

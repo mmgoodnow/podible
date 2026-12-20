@@ -1,9 +1,11 @@
+import type { Stores } from "../runtime/capabilities";
+import type { Access } from "../runtime/store-ports";
+import type { WorkerTask } from "./context";
 import { bookCandidates, bookFeedScope, bookFeedTarget } from "@podible/books/feed";
 import { bookFormats, bookJobs } from "@podible/application/formats";
 import { createHash } from "node:crypto";
 import { matchFeedItems, readFeed } from "./feed-matching";
 import type { JobRow, LibraryBook, MediaType } from "../app-types";
-import type { BooksRepo } from "../repo";
 import {
   bookIdentity,
   createBookFeedMatcher,
@@ -11,21 +13,21 @@ import {
   type BookFeedTarget,
 } from "../library/feed-matcher";
 import type { TorznabResult } from "../media/indexer-gateway";
-import type { WorkerContext } from "./context";
 import { bookDemand } from "./book-demand";
 
-export type BookFeedContext = WorkerContext & {
+type BookReview = WorkerTask<"catalog" | "assets" | "bookReleases" | "retention" | "getJsonState">;
+export type BookFeedContext = BookReview & Parameters<typeof matchFeedItems>[0] & Stores<"bookReservations"> & {
   bookFeedMatcher?: BookFeedMatcher;
 };
 
 /** Missing slots plus compatible RSS upgrades; no recurring per-title searches. */
-export function hasWantedBookMedia(repo: BooksRepo): boolean {
+export function hasWantedBookMedia(repo: Access<"getSettings" | "catalog"> & Parameters<typeof bookDemand>[0]): boolean {
   const canReview = !!repo.getSettings().agents.apiKey.trim();
   return repo.catalog.listAllBooks().some(book =>
     bookFormats.some(media => bookDemand(repo, book, media, canReview)));
 }
 
-function bookScope(ctx: WorkerContext, book: LibraryBook, media: MediaType) {
+function bookScope(ctx: BookReview, book: LibraryBook, media: MediaType) {
   const bookId = book.id;
   const agents = ctx.getSettings().agents;
   const demand = bookDemand(ctx.repo, book, media, !!ctx.modelProvider || !!agents.apiKey.trim());
@@ -36,7 +38,7 @@ function bookScope(ctx: WorkerContext, book: LibraryBook, media: MediaType) {
   return { bookId, media, book, revision, releases, upgrade: demand.purpose === "replacement" };
 }
 
-export function bookFeedRevision(ctx: WorkerContext, bookId: number, media: MediaType): string | null {
+export function bookFeedRevision(ctx: BookReview, bookId: number, media: MediaType): string | null {
   const book = ctx.repo.catalog.getBook(bookId);
   return book ? bookScope(ctx, book, media)?.revision ?? null : null;
 }

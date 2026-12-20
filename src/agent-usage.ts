@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { ModelProvider, ModelResponse } from "@openai/agents-core";
 import { feedRoutingDefaults, TEXT_AGENT_MODEL } from "./ai-models";
-import type { BooksRepo } from "./repo";
+import type { Access } from "./runtime/store-ports";
 
 const key = "agent-usage:v1";
 const decisionsKey = "acquisition-decisions:v1";
@@ -13,7 +13,9 @@ const feedDecisionReasons = ["match", "no_match", "low_match_confidence", "low_n
 export type FeedDecisionReason = typeof feedDecisionReasons[number];
 const feedQuestions = ["book_feed", "movie_feed", "tv_feed"] as const;
 type DecisionTotals = Partial<Record<DecisionQuestion, Partial<Record<DecisionOutcome | FeedDecisionReason, number>>>>;
-const scope = new AsyncLocalStorage<BooksRepo>();
+type UsageAccounting = Access<"transaction" | "getJsonState" | "setJsonState">;
+
+const scope = new AsyncLocalStorage<UsageAccounting>();
 const workflows = ["book-selection", "book-import", "book-feed", "book-upgrade", "chapter-curation", "chapter-judge",
   "movie", "tv", "tv-feed", "tv-episode-mapping", "indexer-query", "transcription"] as const;
 type Workflow = typeof workflows[number];
@@ -26,7 +28,7 @@ type State = Partial<Record<`${Workflow}:${Api}:${string}`, Totals>>;
 const count = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
 const empty = (): Totals => ({ calls: 0, missing: 0, unpriced: 0, input: 0, output: 0, cached: 0, cacheWrite: 0, usd: 0, seconds: 0 });
 
-export function withAgentUsageAccounting<T>(repo: BooksRepo, work: () => T): T {
+export function withAgentUsageAccounting<T>(repo: UsageAccounting, work: () => T): T {
   return scope.run(repo, work);
 }
 
@@ -146,7 +148,7 @@ export function meterAgentProvider(provider: ModelProvider, workflow: Workflow):
   } };
 }
 
-export function agentUsagePrometheus(repo: BooksRepo): string {
+export function agentUsagePrometheus(repo: Access<"getJsonState">): string {
   const state = repo.getJsonState<State>(key) ?? {};
   // Give Prometheus a zero baseline for each wired API before the first paid call.
   for (const workflow of workflows) {

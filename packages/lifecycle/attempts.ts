@@ -1,3 +1,4 @@
+import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
 import { sourceOrigin, SourceStore } from "./contributions";
 import { ReleaseStore } from "./releases";
 import type { Database } from "bun:sqlite";
@@ -69,41 +70,51 @@ export class AttemptStore {
     // Freeze coverage before writing the receipt. A rejected batch must
     // not leave a decision behind even if the enclosing command catches it.
     if (batch?.length) this.reserve(id,batch,"share");
-    if (!this.db.run("UPDATE lifecycle_acquisitions SET decision_json=? WHERE id=?", [json,id]).changes)
+    if (!typedRun(this.db, dbSql.updateTable("lifecycle_acquisitions").set({ decision_json: json })
+      .where("id", "=", id)).changes)
       throw new Error("Missing acquisition for decision");
   }
 
   removeForWork(work: string, ids: readonly string[]) {
     if (!this.db.inTransaction) throw new Error("Attempt removal requires a transaction");
     const selected = JSON.stringify(ids);
-    if (this.db.query(`SELECT 1 FROM lifecycle_acquisition_items m JOIN lifecycle_items i ON i.id=m.item_id
-      WHERE m.acquisition_id IN (SELECT value FROM json_each(?)) AND i.work_id<>? LIMIT 1`).get(selected,work))
+    if (typedGet(this.db, dbSql.selectFrom("lifecycle_acquisition_items as m")
+      .innerJoin("lifecycle_items as i", "i.id", "m.item_id")
+      .select("m.item_id")
+      .where("m.acquisition_id", "in", sql<string>`(select value from json_each(${selected}))`)
+      .where("i.work_id", "<>", work).limit(1)))
       throw new Error("Cannot remove an acquisition shared with another work");
-    this.db.run("DELETE FROM lifecycle_acquisition_items WHERE acquisition_id IN (SELECT value FROM json_each(?))",[selected]);
-    this.db.run("DELETE FROM lifecycle_acquisitions WHERE id IN (SELECT value FROM json_each(?))",[selected]);
+    typedRun(this.db, dbSql.deleteFrom("lifecycle_acquisition_items")
+      .where("acquisition_id", "in", sql<string>`(select value from json_each(${selected}))`));
+    typedRun(this.db, dbSql.deleteFrom("lifecycle_acquisitions")
+      .where("id", "in", sql<string>`(select value from json_each(${selected}))`));
   }
 
   private sealReservation(id:string) {
     if (!this.db.inTransaction) throw new Error("Expected reservation transaction");
-    this.db.run(`UPDATE lifecycle_acquisitions AS a SET reservation_manifest=${reservationManifest} WHERE id=?`,[id]);
+    typedRun(this.db, dbSql.updateTable("lifecycle_acquisitions as a")
+      .set({ reservation_manifest: sql.raw<string>(reservationManifest) }).where("id", "=", id));
   }
 
   authority(id:string) {
-    const row = this.db.query<{authority:Authority; intact:number},[string]>(`
-      SELECT a.authority, a.reservation_manifest IS ${reservationManifest}
+    const row = typedGet(this.db, sql<{authority:Authority; intact:number}>`
+      SELECT a.authority, a.reservation_manifest IS ${sql.raw(reservationManifest)}
         AND NOT EXISTS (SELECT 1 FROM lifecycle_acquisition_items m
-          WHERE m.acquisition_id=a.id AND m.reserved=1 AND ${missingClaim}) AS intact
-      FROM lifecycle_acquisitions a WHERE a.id=?`).get(id);
+          WHERE m.acquisition_id=a.id AND m.reserved=1 AND ${sql.raw(missingClaim)}) AS intact
+      FROM lifecycle_acquisitions a WHERE a.id=${id}`);
     if (!row || !row.intact) throw new Error("Incomplete acquisition authorization");
     return row.authority;
   }
 
   joinTransfer(owner:string, source:string, item:string, reference:string, at:string) {
     if (!this.db.inTransaction) throw new Error("Expected transfer authorization transaction");
-    const result = this.db.run(`INSERT INTO lifecycle_events(item_id,event,reference,occurred_at)
-      SELECT i.item_id,'manual-join',?,? FROM lifecycle_acquisition_items i
-      JOIN lifecycle_acquisition_items s ON s.item_id=i.item_id AND s.acquisition_id=?
-      WHERE i.acquisition_id=? AND i.reserved=1 AND i.item_id=?`,[reference,at,sourceOrigin(this.db,source).acquisition_id,owner,item]);
+    const result = typedRun(this.db, dbSql.insertInto("lifecycle_events")
+      .columns(["item_id", "event", "reference", "occurred_at"])
+      .expression(dbSql.selectFrom("lifecycle_acquisition_items as i")
+        .innerJoin("lifecycle_acquisition_items as s", "s.item_id", "i.item_id")
+        .select(eb => ["i.item_id", eb.val("manual-join").as("event"), eb.val(reference).as("reference"), eb.val(at).as("occurred_at")])
+        .where("s.acquisition_id", "=", sourceOrigin(this.db,source).acquisition_id)
+        .where("i.acquisition_id", "=", owner).where("i.reserved", "=", 1).where("i.item_id", "=", item)));
     if (result.changes !== 1) throw new Error("Invalid download authorization");
     new SourceStore(this.db).authorize(source,"independent");
   }
@@ -117,36 +128,40 @@ export class AttemptStore {
   // A verified import can later be reported as the wrong file. Record
   // rejection of that exact source without reopening selection on it.
   rejectAttached(id: string, choice: Required<Pick<Decision,"releaseId"|"jobId"|"reason"|"action">>, at: string, itemId: string) {
-    if (!this.db.query(`SELECT 1 FROM lifecycle_acquisition_releases
-      WHERE acquisition_id=? AND release_id=?`).get(id,choice.releaseId))
+    if (!typedGet(this.db, dbSql.selectFrom("lifecycle_acquisition_releases").select("acquisition_id")
+      .where("acquisition_id", "=", id).where("release_id", "=", choice.releaseId)))
       throw new Error("Rejected release is not part of this acquisition");
     this.appendDecision(id,choice,at,itemId,choice.reason === "wrong-file");
   }
 
   private appendDecision(id: string, choice: Decision, at: string, itemId: string | null, allowFinished: boolean) {
     if (!this.db.inTransaction) throw new Error("Expected acquisition decision transaction");
-    const result = this.db.run(`INSERT INTO lifecycle_events(item_id,event,reference,occurred_at)
-      SELECT m.item_id,?,?,? FROM lifecycle_acquisition_items m
-      JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id AND (a.status='open' OR (? AND a.status='finished'))
-      WHERE m.acquisition_id=? AND m.reserved=1 AND (? IS NULL OR m.item_id=?)`,
-      [choice.reason ? "candidate-rejected" : "candidate-selected",
-        JSON.stringify({ ...choice,acquisitionId:id,decisionId:crypto.randomUUID() }),at,Number(allowFinished),id,itemId,itemId]);
+    const event = choice.reason ? "candidate-rejected" : "candidate-selected";
+    const reference = JSON.stringify({ ...choice, acquisitionId:id, decisionId:crypto.randomUUID() });
+    const members = dbSql.selectFrom("lifecycle_acquisition_items as m")
+      .innerJoin("lifecycle_acquisitions as a", "a.id", "m.acquisition_id")
+      .select(eb => ["m.item_id", eb.val(event).as("event"), eb.val(reference).as("reference"), eb.val(at).as("occurred_at")])
+      .where("a.status", "in", allowFinished ? ["open", "finished"] : ["open"])
+      .where("m.acquisition_id", "=", id).where("m.reserved", "=", 1);
+    const result = typedRun(this.db, dbSql.insertInto("lifecycle_events")
+      .columns(["item_id", "event", "reference", "occurred_at"])
+      .expression(itemId === null ? members : members.where("m.item_id", "=", itemId)));
     if (!result.changes) throw new Error("Decision requires a reserved item in an open acquisition");
   }
 
   decisions(id: string, itemId: string | null = null) {
     // A batch choice must be identical for every reserved item. When a
     // caller supplies an item, it has an independent ranking and budget.
-    const rows = this.db.query<{event:string;reference:string;members:number;expected:number},[string,string|null]>(`
+    const rows = typedAll(this.db, sql<{event:string;reference:string;members:number;expected:number}>`
       WITH members AS (
         SELECT item_id FROM lifecycle_acquisition_items
-        WHERE acquisition_id=?1 AND reserved=1 AND (?2 IS NULL OR item_id=?2)
+        WHERE acquisition_id=${id} AND reserved=1 AND (${itemId} IS NULL OR item_id=${itemId})
       )
       SELECT e.event,e.reference,count(DISTINCT m.item_id) AS members,(SELECT count(*) FROM members) AS expected
       FROM members m
       JOIN lifecycle_events e ON e.item_id=m.item_id
-      WHERE ${decisionEvents} AND (${decisionOwner})=?1
-      GROUP BY e.event,e.reference ORDER BY max(e.sequence)`).all(id,itemId);
+      WHERE ${sql.raw(decisionEvents)} AND (${sql.raw(decisionOwner)})=${id}
+      GROUP BY e.event,e.reference ORDER BY max(e.sequence)`);
     if (rows.some(row => row.members !== row.expected)) throw new Error("Mismatched selection checkpoint");
     return rows.map(({event,reference}) => ({event,reference}));
   }
@@ -156,10 +171,11 @@ export class AttemptStore {
   // external write must stay with its writer until it has been retracted.
   reservation(id: string): Reservation {
     const authority = this.authority(id);
-    const uncertain = !!this.db.query(`SELECT 1 FROM lifecycle_acquisition_items m
-      WHERE m.acquisition_id=? AND m.reserved=1 AND ${uncertainClaim} LIMIT 1`).get(id);
-    const stagedWrites = !!this.db.query(`SELECT 1 FROM lifecycle_publication_intents
-      WHERE scope=?`).get(attemptScope(id));
+    const uncertain = !!typedGet(this.db, dbSql.selectFrom("lifecycle_acquisition_items as m").select("m.item_id")
+      .where("m.acquisition_id", "=", id).where("m.reserved", "=", 1)
+      .where(sql.raw<boolean>(uncertainClaim)).limit(1));
+    const stagedWrites = !!typedGet(this.db, dbSql.selectFrom("lifecycle_publication_intents").select("scope")
+      .where("scope", "=", attemptScope(id)));
     return { id, authority, wanted:this.wanted(id).length > 0, uncertain, stagedWrites };
   }
 
@@ -167,34 +183,35 @@ export class AttemptStore {
     if (!this.db.inTransaction) throw new Error("Expected withdrawal transaction");
     // A contribution is a source, not a second writer. Only its coordinator
     // can settle the whole group. Do not revoke a sibling on the same transfer.
-    return this.db.query<{id:string},[string]>(`
-      SELECT id FROM lifecycle_acquisitions WHERE required_request_id=?1 AND status='open'
+    return typedAll(this.db, sql<{id:string}>`
+      SELECT id FROM lifecycle_acquisitions WHERE required_request_id=${request} AND status='open'
       UNION
       SELECT a.id FROM lifecycle_request_items r
       JOIN lifecycle_acquisition_items m ON m.item_id=r.item_id AND m.reserved=1
       JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id AND a.status='open' AND a.required_request_id IS NULL
-      WHERE r.id=?1
+      WHERE r.id=${request}
         AND NOT EXISTS (
           SELECT 1 FROM lifecycle_contributions c JOIN jobs writer ON writer.id=c.job_id
           WHERE c.acquisition_id=a.id AND c.release_id=a.id AND c.purpose<>'history' AND writer.acquisition_id<>a.id
-        )`).all(request).map(row => this.reservation(row.id));
+        )`).map(row => this.reservation(row.id));
   }
 
   // Read every reserved member, including withdrawn parts. Claim counts on
   // the item alone cannot establish permission for a directed acquisition.
   scope(id:string, expected?:{workId:string;reason:string;settling:boolean}) {
     if (this.authority(id) !== "request") throw Error("Incomplete acquisition authorization");
-    if (expected?.settling && this.db.query("SELECT 1 FROM lifecycle_versions WHERE acquisition_id=?").get(id))
+    if (expected?.settling && typedGet(this.db, dbSql.selectFrom("lifecycle_versions").select("acquisition_id")
+      .where("acquisition_id", "=", id)))
       throw Error("Cannot settle registration after staging");
-    const members = this.db.query<{
+    const members = typedAll(this.db, sql<{
       id:string;workId:string;reason:string;format:string;policyKey:string;active:string|null;wanted:number;uncertain:number;
-    },[string,string]>(`
+    }>`
       SELECT i.id,i.work_id AS workId,a.reason,i.format,i.policy_key AS policyKey,
-        p.version_id AS active,max(m.request_id IS NOT NULL) AS wanted,${uncertainClaim} AS uncertain
-      FROM (${attemptDemand}) m LEFT JOIN lifecycle_items i ON i.id=m.item_id
+        p.version_id AS active,max(m.request_id IS NOT NULL) AS wanted,${sql.raw(uncertainClaim)} AS uncertain
+      FROM (${sql.raw(attemptDemand)}) m LEFT JOIN lifecycle_items i ON i.id=m.item_id
       JOIN lifecycle_acquisitions a ON a.id=m.acquisition_id
       LEFT JOIN lifecycle_publications p ON p.item_id=i.id AND p.status='active'
-      WHERE a.id=? AND a.status=? GROUP BY m.item_id ORDER BY i.id`).all(id,expected?.settling ? "cancelled" : "open");
+      WHERE a.id=${id} AND a.status=${expected?.settling ? "cancelled" : "open"} GROUP BY m.item_id ORDER BY i.id`);
     if (members.some(m => !m.id || m.uncertain)) throw Error("Incomplete acquisition authorization");
     if (expected && (!members.length || members.some(m => m.workId !== expected.workId || m.reason !== expected.reason)))
       throw Error("Missing or mismatched acquisition coverage");
@@ -202,18 +219,20 @@ export class AttemptStore {
   }
 
   wanted(id: string) {
-    return this.db.query<{ item_id: string }, [string]>(`
-      SELECT DISTINCT item_id FROM (${attemptDemand}) WHERE acquisition_id=? AND request_id IS NOT NULL`)
-      .all(id).map(row => row.item_id);
+    return typedAll(this.db, sql<{ item_id: string }>`
+      SELECT DISTINCT item_id FROM (${sql.raw(attemptDemand)}) WHERE acquisition_id=${id} AND request_id IS NOT NULL`).map(row => row.item_id);
   }
 
   start(input: { id: string; reason: string; createdAt: string; itemIds: readonly string[]; requiredRequest?: string; authority?:Authority }) {
     this.db.transaction(() => {
-      if (input.requiredRequest !== undefined && !this.db.query(
-        "SELECT 1 FROM lifecycle_requests WHERE id=? AND withdrawn_at IS NULL").get(input.requiredRequest))
+      if (input.requiredRequest !== undefined && !typedGet(this.db, dbSql.selectFrom("lifecycle_requests").select("id")
+        .where("id", "=", input.requiredRequest).where("withdrawn_at", "is", null)))
         throw new Error("Missing active acquisition authorization");
-      this.db.run("INSERT INTO lifecycle_acquisitions(id,reason,status,created_at,required_request_id,authority) VALUES(?,?,'open',?,?,?)",
-        [input.id,input.reason,input.createdAt,input.requiredRequest ?? null,input.authority ?? "request"]);
+      typedRun(this.db, dbSql.insertInto("lifecycle_acquisitions").values({
+          id: input.id, reason: input.reason, status: "open", created_at: input.createdAt,
+          required_request_id: input.requiredRequest ?? null,
+          authority: input.authority ?? "request",
+        }));
       this.addItems(input.id,input.itemIds,"reservation");
     }).immediate();
   }
@@ -226,10 +245,12 @@ export class AttemptStore {
       if (authorization === "share") {
         if (!itemIds.length) throw new Error("Cannot share an empty reservation");
         // An upgrade is never transferable to another viewer.
-        this.db.run("UPDATE lifecycle_acquisitions SET required_request_id=NULL WHERE id=? AND reason<>'upgrade'",[id]);
+        typedRun(this.db, dbSql.updateTable("lifecycle_acquisitions").set({ required_request_id: null })
+          .where("id", "=", id).where("reason", "<>", "upgrade"));
       }
-      this.db.run(`UPDATE lifecycle_acquisition_items SET reserved=0 WHERE acquisition_id=? AND reserved=1
-        AND item_id NOT IN (SELECT value FROM json_each(?))`,[id,JSON.stringify(itemIds)]);
+      typedRun(this.db, dbSql.updateTable("lifecycle_acquisition_items").set({ reserved: 0 })
+        .where("acquisition_id", "=", id).where("reserved", "=", 1)
+        .where("item_id", "not in", sql<string>`(select value from json_each(${JSON.stringify(itemIds)}))`));
       this.addItems(id,itemIds,"reservation");
     }).immediate();
   }
@@ -238,8 +259,9 @@ export class AttemptStore {
     if (!this.db.inTransaction) throw new Error("Expected handoff transaction");
     if (!items.length) return;
     this.authority(id);
-    const result = this.db.run(`UPDATE lifecycle_acquisition_items SET reserved=0
-      WHERE acquisition_id=? AND reserved=1 AND item_id IN (SELECT value FROM json_each(?))`,[id,JSON.stringify(items)]);
+    const result = typedRun(this.db, dbSql.updateTable("lifecycle_acquisition_items").set({ reserved: 0 })
+      .where("acquisition_id", "=", id).where("reserved", "=", 1)
+      .where("item_id", "in", sql<string>`(select value from json_each(${JSON.stringify(items)}))`));
     if (result.changes) this.sealReservation(id);
   }
 
@@ -250,12 +272,17 @@ export class AttemptStore {
   private addItems(id: string, itemIds: readonly string[], purpose: "reservation" | "evidence") {
     this.db.transaction(() => {
       for (const itemId of itemIds) {
-        const added = this.db.run(`INSERT INTO lifecycle_acquisition_items(acquisition_id,item_id,reserved)
-          VALUES(?,?,?) ON CONFLICT DO NOTHING`,[id,itemId,Number(purpose === "reservation")]);
+        const added = typedRun(this.db, dbSql.insertInto("lifecycle_acquisition_items").values({
+            acquisition_id: id, item_id: itemId, reserved: Number(purpose === "reservation"),
+          })
+          .onConflict(oc => oc.doNothing()));
         if (!added.changes && purpose === "reservation")
-          this.db.run("UPDATE lifecycle_acquisition_items SET reserved=1 WHERE acquisition_id=? AND item_id=? AND reserved=0",[id,itemId]);
-        if (added.changes) this.db.run(`INSERT INTO lifecycle_events(item_id,event,reference,occurred_at)
-          SELECT ?,reason,id,created_at FROM lifecycle_acquisitions WHERE id=?`,[itemId,id]);
+          typedRun(this.db, dbSql.updateTable("lifecycle_acquisition_items").set({ reserved: 1 })
+            .where("acquisition_id", "=", id).where("item_id", "=", itemId).where("reserved", "=", 0));
+        if (added.changes) typedRun(this.db, dbSql.insertInto("lifecycle_events")
+          .columns(["item_id", "event", "reference", "occurred_at"])
+          .expression(dbSql.selectFrom("lifecycle_acquisitions")
+            .select(eb => [eb.val(itemId).as("item_id"), "reason", "id", "created_at"]).where("id", "=", id)));
       }
       if (purpose === "reservation") this.sealReservation(id);
     }).immediate();
@@ -268,10 +295,12 @@ export class AttemptStore {
     if (writer === undefined) {
       this.start({id:owner,reason,createdAt:at,authority:"unknown",itemIds:[item]});
     } else {
-      const row = this.db.query<{id:string},[number,string,string]>(`
-        SELECT a.id FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
-        JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id AND m.reserved=1
-        WHERE j.id=? AND m.item_id=? AND (a.status='open' OR ?='cancelled')`).get(writer,item,phase);
+      const row = typedGet(this.db, dbSql.selectFrom("jobs as j")
+        .innerJoin("lifecycle_acquisitions as a", "a.id", "j.acquisition_id")
+        .innerJoin("lifecycle_acquisition_items as m", "m.acquisition_id", "a.id")
+        .select("a.id").where("m.reserved", "=", 1)
+        .where("j.id", "=", writer).where("m.item_id", "=", item)
+        .where(eb => eb.or([eb("a.status", "=", "open"), sql<boolean>`${phase} = 'cancelled'`])));
       if (!row || this.authority(row.id)==="unknown") throw Error("Missing release writer");
       owner = row.id;
     }
@@ -290,20 +319,23 @@ export class AttemptStore {
 
   private settleSource(id:string, phase:string, error:string|null, at:string) {
     if (phase !== "snatched" && phase !== "cancelled" &&
-        this.db.query("SELECT 1 FROM lifecycle_acquisitions WHERE id=? AND status='cancelled'").get(id))
+        typedGet(this.db, dbSql.selectFrom("lifecycle_acquisitions").select("id").where("id", "=", id)
+          .where("status", "=", "cancelled")))
       throw Error("Missing or cancelled acquisition");
     // Standalone imports retain their original receipt for inventory conversion.
-    this.db.run("UPDATE lifecycle_acquisitions SET phase=?,error=?,updated_at=? WHERE id=?",[phase,error,at,id]);
+    typedRun(this.db, dbSql.updateTable("lifecycle_acquisitions").set({ phase, error, updated_at: at })
+      .where("id", "=", id));
     if (phase === "cancelled") this.finish(id,at,"cancelled");
     else if (phase === "imported" || phase === "failed") this.finish(id,at);
-    else if (this.db.query("SELECT 1 FROM lifecycle_acquisitions WHERE id=? AND status<>'open'").get(id))
+    else if (typedGet(this.db, dbSql.selectFrom("lifecycle_acquisitions").select("id").where("id", "=", id)
+      .where("status", "<>", "open")))
       this.reopen(id,at);
   }
 
   retrySource(release:string, at:string) {
-    const source = this.db.query<{phase:string;status:string;id:string},[string]>(`
-      SELECT s.phase,a.status,a.id FROM lifecycle_release_sources s JOIN lifecycle_acquisitions a ON a.id=s.acquisition_id
-      WHERE s.release_id=?`).get(release);
+    const source = typedGet(this.db, dbSql.selectFrom("lifecycle_release_sources as s")
+      .innerJoin("lifecycle_acquisitions as a", "a.id", "s.acquisition_id")
+      .select(["s.phase", "a.status", "a.id"]).where("s.release_id", "=", release));
     if (!source) throw Error("Missing release origin");
     if (source.phase === "cancelled") this.sourceProgress(release,"snatched",null,at);
     else if (source.id === release && source.phase === "failed" && source.status === "finished") this.reopen(release,at);
@@ -311,19 +343,26 @@ export class AttemptStore {
 
   finish(id: string, at: string, status: "finished" | "cancelled" = "finished") {
     this.db.transaction(() => {
-      const result = this.db.run("UPDATE lifecycle_acquisitions SET status=?,finished_at=? WHERE id=? AND status='open'",
-        [status,at,id]);
-      if (result.changes) this.db.run(`INSERT INTO lifecycle_events(item_id,event,reference,occurred_at)
-        SELECT item_id,?,acquisition_id,? FROM lifecycle_acquisition_items WHERE acquisition_id=?`, [status,at,id]);
+      const result = typedRun(this.db, dbSql.updateTable("lifecycle_acquisitions").set({ status, finished_at: at })
+        .where("id", "=", id).where("status", "=", "open"));
+      if (result.changes) typedRun(this.db, dbSql.insertInto("lifecycle_events")
+        .columns(["item_id", "event", "reference", "occurred_at"])
+        .expression(dbSql.selectFrom("lifecycle_acquisition_items")
+          .select(eb => ["item_id", eb.val(status).as("event"), "acquisition_id", eb.val(at).as("occurred_at")])
+          .where("acquisition_id", "=", id)));
     }).immediate();
   }
 
   reopen(id: string, at: string) {
     this.db.transaction(() => {
-      if (!this.db.run("UPDATE lifecycle_acquisitions SET status='open',finished_at=NULL WHERE id=? AND status!='open'",[id]).changes)
+      if (!typedRun(this.db, dbSql.updateTable("lifecycle_acquisitions").set({ status: "open", finished_at: null })
+        .where("id", "=", id).where("status", "!=", "open")).changes)
         throw new Error("Expected a closed acquisition");
-      this.db.run(`INSERT INTO lifecycle_events(item_id,event,reference,occurred_at)
-        SELECT item_id,'retried',acquisition_id,? FROM lifecycle_acquisition_items WHERE acquisition_id=? AND reserved=1`, [at,id]);
+      typedRun(this.db, dbSql.insertInto("lifecycle_events")
+        .columns(["item_id", "event", "reference", "occurred_at"])
+        .expression(dbSql.selectFrom("lifecycle_acquisition_items")
+          .select(eb => ["item_id", eb.val("retried").as("event"), "acquisition_id", eb.val(at).as("occurred_at")])
+          .where("acquisition_id", "=", id).where("reserved", "=", 1)));
     }).immediate();
   }
 }

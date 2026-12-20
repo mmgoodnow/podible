@@ -12,9 +12,11 @@ import { readFfprobeChapters } from "../media/probe-cache";
 import { PENDING_EDITION_SCORE } from "@podible/books/quality";
 import { configDir } from "../config";
 
-import type { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 import type { AssetFileRow, AssetRow, BookRow, LibraryBook, ManifestationRow } from "../app-types";
 import type { AudioSegment } from "../types";
+
+type ChapterReads = Access<"assets" | "chapters">;
 
 
 export type PreferredManifestation = {
@@ -186,7 +188,7 @@ export function applyTranscriptLabels(timings: ChapterTiming[], utterances: Stor
   });
 }
 
-async function buildChapterTimings(repo: BooksRepo, asset: AssetRow, files: AssetFileRow[]): Promise<ChapterTiming[] | null> {
+async function buildChapterTimings(repo: ChapterReads, asset: AssetRow, files: AssetFileRow[]): Promise<ChapterTiming[] | null> {
   const timings = await buildFallbackChapterTimings(asset, files);
   if (!timings || timings.length === 0) return timings;
   const manifestationId = asset.manifestation_id;
@@ -246,7 +248,7 @@ async function buildManifestationFallbackChapterTimings(containers: Array<{ asse
 }
 
 async function buildTranscriptProposedChapterTimings(
-  repo: BooksRepo,
+  repo: Access<"chapters">,
   manifestation: ManifestationRow,
   containers: Array<{ asset: AssetRow; files: AssetFileRow[] }>
 ): Promise<ChapterTiming[] | null> {
@@ -276,7 +278,7 @@ async function buildTranscriptProposedChapterTimings(
 }
 
 export async function buildChapters(
-  repo: BooksRepo,
+  repo: ChapterReads,
   asset: AssetRow,
   files: AssetFileRow[]
 ): Promise<{ version: string; chapters: ServedChapter[] } | null> {
@@ -293,7 +295,7 @@ export async function buildChapters(
 }
 
 async function buildManifestationChapterTimings(
-  repo: BooksRepo,
+  repo: ChapterReads,
   manifestation: ManifestationRow,
   containers: Array<{ asset: AssetRow; files: AssetFileRow[] }>
 ): Promise<ChapterTiming[] | null> {
@@ -310,7 +312,7 @@ async function buildManifestationChapterTimings(
 }
 
 export async function buildManifestationChapters(
-  repo: BooksRepo,
+  repo: ChapterReads,
   manifestation: ManifestationRow,
   containers: Array<{ asset: AssetRow; files: AssetFileRow[] }>
 ): Promise<{ version: string; chapters: ServedChapter[] } | null> {
@@ -561,7 +563,7 @@ async function streamRemuxedMp4(request: Request, owner: ManifestationRow | Asse
 
 export async function streamAudioAsset(
   request: Request,
-  repo: BooksRepo,
+  repo: ChapterReads,
   asset: AssetRow,
   files: AssetFileRow[],
   coverPath?: string | null
@@ -586,7 +588,7 @@ export async function streamAudioAsset(
 
 export async function streamAudioManifestation(
   request: Request,
-  repo: BooksRepo,
+  repo: ChapterReads,
   manifestation: ManifestationRow,
   containers: Array<{ asset: AssetRow; files: AssetFileRow[] }>,
   coverPath?: string | null
@@ -614,7 +616,7 @@ export async function streamAudioManifestation(
   );
 }
 
-export function preferredAudioManifestationsForBooks(repo: BooksRepo): PreferredManifestation[] {
+export function preferredAudioManifestationsForBooks(repo: Access<"catalog" | "assets">): PreferredManifestation[] {
   const books = repo.catalog.listAllBooks();
   const out: PreferredManifestation[] = [];
 

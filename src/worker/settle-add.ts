@@ -1,3 +1,4 @@
+import type { Access } from "../runtime/store-ports";
 import path from "node:path";
 import type { JobRow } from "../app-types";
 import type { Claim } from "../db/operations";
@@ -5,7 +6,6 @@ import { inspectPinnedDownload, type PinnedDownload } from "../media/transfer-ma
 import type { DownloadLocation, TorrentClient, TorrentRef } from "../media/torrent-client";
 import { downloadAddId, settleRegistration, withRegistrationLock } from "../media/torrent-use";
 import { assertVideoStorage } from "../media/video-storage";
-import type { BooksRepo } from "../repo";
 
 export type RegistrationCheck = {
   identity: { clientId:string; infoHash:string };
@@ -19,7 +19,7 @@ export type RegistrationCheck = {
 
 // A definite absence is a result; a timeout is not. Bind and acknowledge
 // under the same lease and lock even when the request was withdrawn.
-export function reconcileRegistration(repo: BooksRepo, check:RegistrationCheck, claim?:Claim) {
+export function reconcileRegistration(repo: Access<"operations" | "transaction" | "registrations">, check:RegistrationCheck, claim?:Claim) {
   const {identity,validate} = check;
   function guard() {
     validate();
@@ -52,14 +52,14 @@ type PendingAdd = {
   acquisitionId: number;
   clientId: string;
   location: DownloadLocation;
-  cache: Parameters<BooksRepo["registrationCache"]["resolve"]>[0];
+  cache: Parameters<Access<"registrationCache">["registrationCache"]["resolve"]>[0];
   offer: { key: string; provider: string; infoHash?: string | null };
 };
 
 // Withdrawal ends demand, not responsibility for a daemon request already sent.
 // Never re-enter selection or issue another add on this path.
-export function withdrawnRegistration(repo: BooksRepo, job: JobRow, active: () => void,
-  input: { pin: PendingAdd; client: TorrentClient; records: BooksRepo["movies"|"tv"];
+export function withdrawnRegistration(repo: Access<"registrationCache" | "getJsonState">, job: JobRow, active: () => void,
+  input: { pin: PendingAdd; client: TorrentClient; records: Access<"movies"|"tv">["movies"|"tv"];
     root: string; owner: string; validate(targetId: number): void }): RegistrationCheck {
   const { pin, client, records, root, owner } = input;
   const { acquisitionId, location, offer, cache } = pin;

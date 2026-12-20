@@ -1,3 +1,4 @@
+import { dbSql, sql, typedAll, typedGet, typedRun } from "@podible/database";
 import { ReuseStore } from "@podible/lifecycle/reuse";
 import { videoMembership } from "../db/lifecycle/video-members";
 import { publicationSql } from "../db/lifecycle/publication-reads";
@@ -127,17 +128,17 @@ export class CrossSeedRepo {
   private get writes() { return new ReuseStore(this.db,this.beforeWrite); }
   // Match a live, complete request. A work ID alone grants no access to files.
   reuseOwner(work:string, version?:string, release?:string) {
-    return this.db.query<{requestId:string;userId:number;version:string},[string,string|null,string|null]>(`
+    return typedGet(this.db, sql<{requestId:string;userId:number;version:string}>`
       SELECT d.id requestId,d.user_id userId,min(p.version_id) version
       FROM lifecycle_demands d JOIN lifecycle_items i ON i.id=d.item_id
       LEFT JOIN lifecycle_publications p ON p.item_id=i.id AND p.status='active'
-      WHERE i.work_id=?1 AND d.withdrawn_at IS NULL AND d.user_id IS NOT NULL GROUP BY d.id
+      WHERE i.work_id=${work} AND d.withdrawn_at IS NULL AND d.user_id IS NOT NULL GROUP BY d.id
       HAVING count(*)=(SELECT count(*) FROM lifecycle_request_items r WHERE r.id=d.id)
         AND count(*)=count(p.version_id)
-        AND count(DISTINCT p.version_id)=1 AND (?2 IS NULL OR min(p.version_id)=?2)
-        AND (?3 IS NULL OR EXISTS (SELECT 1 FROM lifecycle_version_origins o
-          WHERE o.version_id=?2 AND o.release_id=?3))
-      ORDER BY d.id LIMIT 1`).get(work,version ?? null,release ?? null);
+        AND count(DISTINCT p.version_id)=1 AND (${version ?? null} IS NULL OR min(p.version_id)=${version ?? null})
+        AND (${release ?? null} IS NULL OR EXISTS (SELECT 1 FROM lifecycle_version_origins o
+          WHERE o.version_id=${version ?? null} AND o.release_id=${release ?? null}))
+      ORDER BY d.id LIMIT 1`);
   }
   saveReceipt(receipt:SeedReceipt) {
     this.writes.receipt(receiptSchema.parse(receipt));
@@ -168,7 +169,7 @@ export class CrossSeedRepo {
   }
   isIncompatible(candidateHash: string, planId: string): boolean {
     hashSchema.parse(candidateHash); planIdSchema.parse(planId);
-    return !!this.db.query("SELECT 1 FROM lifecycle_reuse_defects WHERE candidate_hash=? AND plan_id=?").get(candidateHash,planId);
+    return !!typedGet(this.db, dbSql.selectFrom("lifecycle_reuse_defects").select("plan_id").where("candidate_hash", "=", candidateHash).where("plan_id", "=", planId));
   }
   markIncompatible(candidateHash: string, planId: string, reason: string, operationId: string, removalDigest?:string): void {
     hashSchema.parse(candidateHash); planIdSchema.parse(planId); z.string().trim().min(1).max(500).parse(reason);
@@ -190,7 +191,7 @@ export class CrossSeedRepo {
     });
   }
   pendingAdd(operationId: string) {
-    const row = this.db.query("SELECT value_json FROM lifecycle_reuse_pending WHERE operation_id=?").get(operationId) as { value_json: string } | null;
+    const row = typedGet(this.db, dbSql.selectFrom("lifecycle_reuse_pending").select("value_json").where("operation_id", "=", operationId));
     return row ? JSON.parse(row.value_json) as Pick<OptimisticRegistration, "planId" | "ref" | "location" | "plan"> : null;
   }
   prepareAdd(operationId: string, input: NonNullable<ReturnType<CrossSeedRepo["pendingAdd"]>>) {
@@ -235,15 +236,15 @@ export class CrossSeedRepo {
   }
   optimisticRegistration(operationId: string): OptimisticRegistration | null {
     z.string().uuid().parse(operationId);
-    const row = this.db.query("SELECT value_json FROM lifecycle_reuse_plans WHERE operation_id=?").get(operationId) as { value_json: string } | null;
+    const row = typedGet(this.db, dbSql.selectFrom("lifecycle_reuse_plans").select("value_json").where("operation_id", "=", operationId));
     return row ? JSON.parse(row.value_json) : null;
   }
   optimisticRegistrations(limit = 25, afterOperationId = ""): OptimisticRegistration[] {
     z.number().int().min(1).max(25).parse(limit);
     if (afterOperationId) z.string().uuid().parse(afterOperationId);
-    return (this.db.query(`SELECT value_json FROM lifecycle_reuse_plans WHERE operation_id>?
-      AND json_extract(value_json,'$.status')!='removed' ORDER BY operation_id LIMIT ?`)
-      .all(afterOperationId, limit) as { value_json: string }[]).map(row => JSON.parse(row.value_json));
+    return typedAll(this.db, dbSql.selectFrom("lifecycle_reuse_plans").select("value_json")
+      .where("operation_id", ">", afterOperationId)
+      .where(sql<string>`json_extract(value_json, '$.status')`, "!=", "removed").orderBy("operation_id").limit(limit)).map(row => JSON.parse(row.value_json));
   }
   ownsOptimisticRegistration(operationId: string): boolean {
     const registration = this.optimisticRegistration(operationId);
@@ -295,23 +296,24 @@ export class CrossSeedRepo {
     });
   }
   registrationOwner(ref: TorrentRef): string | null {
-    return this.db.query<{operation_id:string},[string]>("SELECT operation_id FROM lifecycle_reuse_owners WHERE registration_digest=?").get(digest(ref))?.operation_id ?? null;
+    return typedGet(this.db, dbSql.selectFrom("lifecycle_reuse_owners").select("operation_id").where("registration_digest", "=", digest(ref)))?.operation_id ?? null;
   }
   receipt(operationId: string): CrossSeedReceipt | null {
     const receipt = this.seedReceipt(operationId);
     return receipt && scopedReceipt(receipt) ? receipt : null;
   }
   seedReceipt(operationId:string):SeedReceipt|null {
-    const row = this.db.query("SELECT value_json FROM lifecycle_reuse_operations WHERE operation_id=?").get(z.string().uuid().parse(operationId)) as { value_json: string } | null;
+    const row = typedGet(this.db, dbSql.selectFrom("lifecycle_reuse_operations").select("value_json").where("operation_id", "=", z.string().uuid().parse(operationId)));
     return row ? receiptSchema.parse(JSON.parse(row.value_json)) : null;
   }
   attemptsForOffer(scope: CrossSeedScope, offerKey: string, hash?: string): CrossSeedReceipt[];
   attemptsForOffer(scope: {workId:string}, offerKey: string, hash?: string): SeedReceipt[];
   attemptsForOffer(scope: CrossSeedScope | {workId:string}, offerKey: string, hash?: string): SeedReceipt[] {
-    const target = "media" in scope ? "media=? AND scope_id=?" : "media IS NULL AND value_json->>'$.command.grant.workId'=?";
-    return this.db.query<{value_json:string},(string|number|null)[]>(`SELECT value_json FROM lifecycle_reuse_operations
-      WHERE (offer_key=? OR advertised_hash=?) AND ${target} ORDER BY job_id DESC`)
-      .all(offerKey,hash ?? null,...("media" in scope ? [scope.media,scope.targetId] : [scope.workId]))
+    return typedAll(this.db, dbSql.selectFrom("lifecycle_reuse_operations").select("value_json").where(eb => eb.or([eb("offer_key", "=", offerKey), eb("advertised_hash", "=", hash ?? null)]))
+      .where(eb => "media" in scope
+        ? eb.and([eb("media", "=", scope.media), eb("scope_id", "=", scope.targetId)])
+        : eb.and([eb("media", "is", null), eb(sql<string>`value_json->>'$.command.grant.workId'`, "=", scope.workId)]))
+      .orderBy("job_id desc"))
       .map(row=>receiptSchema.parse(JSON.parse(row.value_json)));
   }
   hasRegistration(receipt: SeedReceipt): boolean {
@@ -321,11 +323,11 @@ export class CrossSeedRepo {
   }
   receipts(limit = 25): CrossSeedReceipt[] {
     z.number().int().min(1).max(100).parse(limit);
-    return (this.db.query("SELECT value_json FROM lifecycle_reuse_operations WHERE media IS NOT NULL ORDER BY updated_at DESC,operation_id LIMIT ?")
-      .all(limit) as { value_json: string }[]).map(readScoped);
+    return typedAll(this.db, dbSql.selectFrom("lifecycle_reuse_operations").select("value_json")
+      .where("media", "is not", null).orderBy("updated_at desc").orderBy("operation_id").limit(limit)).map(readScoped);
   }
   tvLayoutCoverageCandidates(after: string, limit: number) {
-    return this.db.query<TvLayoutCoverageCandidate, [string, number]>(`
+    return typedAll(this.db, sql<TvLayoutCoverageCandidate>`
       SELECT json_extract(op.value_json,'$.command.operationId') AS operationId,t.registration_id AS torrentId,
         t.client_id AS clientId,t.native_id AS nativeId,t.location_json AS locationJson
       FROM lifecycle_reuse_operations op
@@ -333,10 +335,10 @@ export class CrossSeedRepo {
       LEFT JOIN lifecycle_reuse_plans p ON p.operation_id=op.operation_id
       LEFT JOIN lifecycle_reuse_layouts c ON c.operation_id=op.operation_id
         AND json_extract(c.value_json,'$.torrentId')=t.registration_id AND json_extract(c.value_json,'$.locationJson')=t.location_json
-      WHERE op.operation_id>?
+      WHERE op.operation_id>${after}
         AND op.media='tv'
         AND op.outcome_kind='seeding' AND p.operation_id IS NULL AND c.operation_id IS NULL
-      ORDER BY op.operation_id LIMIT ?`).all(after, limit);
+      ORDER BY op.operation_id LIMIT ${limit}`);
   }
   recordTvLayoutCoverage(candidate: TvLayoutCoverageCandidate, relativePaths: string[]) {
     const { operationId, torrentId, clientId, nativeId, locationJson } = candidate;
@@ -353,10 +355,10 @@ export class CrossSeedRepo {
   showRegistrations(entryId: number) {
     const members = videoMembership(this.db);
     const { tvPolicies } = publicationSql();
-    const rows = this.db.query<{
+    const rows = typedAll(this.db, sql<{
       title: string | null; provider: string | null; jobId: number; registered: 0 | 1;
       reusedBytes: number | null; episodeIds: string | null;
-    }, { $entryId: number }>(`
+    }>`
       WITH operations AS MATERIALIZED (
         SELECT op.*,t.registration_id AS torrent_id,t.location_json,
           row_number() OVER (PARTITION BY t.registration_id IS NOT NULL ORDER BY op.updated_at DESC,op.operation_id) AS position
@@ -364,12 +366,12 @@ export class CrossSeedRepo {
         LEFT JOIN lifecycle_transfers t ON t.registration_id=json_extract(op.value_json,'$.outcome.torrentId')
           AND t.ownership_tag='Podible TV'
         WHERE op.media='tv'
-          AND op.scope_id IN (SELECT id FROM ${tvPolicies} WHERE entry_id=$entryId)
+          AND op.scope_id IN (SELECT id FROM ${sql.raw(tvPolicies)} WHERE entry_id=${entryId})
           AND (op.outcome_kind IS NULL
             OR (op.outcome_kind='seeding' AND t.registration_id IS NOT NULL))
       ), show_files AS MATERIALIZED (
         SELECT DISTINCT m.file_id,m.episode_id,m.relative_path
-        FROM ${members.files("tv")} m WHERE m.entry_id=$entryId
+        FROM ${sql.raw(members.files("tv"))} m WHERE m.entry_id=${entryId}
       ), members AS (
         SELECT op.operation_id,m.episode_id
         FROM operations op
@@ -399,20 +401,18 @@ export class CrossSeedRepo {
       LEFT JOIN release_inbox release ON release.id=json_extract(op.value_json,'$.command.releaseId')
       LEFT JOIN lifecycle_selected_copies copy ON copy.id=json_extract(op.value_json,'$.command.selectionCopyId')
       WHERE op.torrent_id IS NOT NULL OR op.position <= 50
-      ORDER BY op.updated_at DESC,op.operation_id`).all({ $entryId: entryId });
+      ORDER BY op.updated_at DESC,op.operation_id`);
     return rows.map(row => ({ ...row, episodeIds: row.episodeIds ? JSON.parse(row.episodeIds) as number[] : [] }));
   }
   owns(scope: CrossSeedScope, clientId: string, nativeId: string): boolean {
     crossSeedScopeSchema.parse(scope);
-    if (isBookFormat(scope.media)) return !!this.db.query(`SELECT 1 FROM lifecycle_transfers t
-      JOIN ${bookEdges} b ON b.torrent_id=t.registration_id JOIN book_offers r ON r.id=b.release_id
-      WHERE b.book_id=? AND r.book_id=b.book_id AND r.media_type=? AND t.client_id=? AND t.native_id=? LIMIT 1`)
-      .get(scope.targetId, scope.media, clientId, nativeId);
-    return !!this.db.query(`SELECT 1 FROM lifecycle_transfers t
+    if (isBookFormat(scope.media)) return !!typedGet(this.db, sql`SELECT 1 FROM lifecycle_transfers t
+      JOIN ${sql.raw(bookEdges)} b ON b.torrent_id=t.registration_id JOIN book_offers r ON r.id=b.release_id
+      WHERE b.book_id=${scope.targetId} AND r.book_id=b.book_id AND r.media_type=${scope.media} AND t.client_id=${clientId} AND t.native_id=${nativeId} LIMIT 1`);
+    return !!typedGet(this.db, sql`SELECT 1 FROM lifecycle_transfers t
       JOIN lifecycle_acquisition_transfers x ON x.transfer_id=t.id
-      JOIN ${scope.media}_attempt_keys d ON x.acquisition_id='${scope.media}:' || d.id
-      WHERE d.target_id=? AND t.client_id=? AND t.native_id=? LIMIT 1`)
-      .get(scope.targetId, clientId, nativeId);
+      JOIN ${sql.table(scope.media + "_attempt_keys")} d ON x.acquisition_id=${scope.media + ":"} || d.id
+      WHERE d.target_id=${scope.targetId} AND t.client_id=${clientId} AND t.native_id=${nativeId} LIMIT 1`);
   }
   hasFiles(scope: CrossSeedScope) {
     return new FileInventory(this.db).hasFiles(scope);
@@ -433,16 +433,16 @@ export class CrossSeedRepo {
     crossSeedScopeSchema.parse(scope);
     const media = scope.media;
     const book = isBookFormat(media);
-    const owners = book ? `JOIN ${bookEdges} b ON b.torrent_id=t.id JOIN book_offers r ON r.id=b.release_id
-      WHERE b.book_id=? AND r.book_id=b.book_id AND r.media_type=?`
-      : `JOIN ${sharedVideoTransfers(media)} d ON d.torrent_id=t.id WHERE d.target_id=?`;
-    const query = this.db.query<TorrentRecord, (number | string)[]>(`SELECT DISTINCT t.* FROM ${torrentRecords} t
+    const owners = book ? sql`JOIN ${sql.raw(bookEdges)} b ON b.torrent_id=t.id JOIN book_offers r ON r.id=b.release_id
+      WHERE b.book_id=${scope.targetId} AND r.book_id=b.book_id AND r.media_type=${media}`
+      : sql`JOIN ${sql.raw(sharedVideoTransfers(media))} d ON d.torrent_id=t.id WHERE d.target_id=${scope.targetId}`;
+    const query = (cursor: number) => typedAll(this.db, sql<TorrentRecord>`SELECT DISTINCT t.* FROM ${sql.raw(torrentRecords)} t
       JOIN lifecycle_transfers tr ON tr.registration_id=t.id ${owners}
-      AND t.id>? AND NOT EXISTS (SELECT 1 FROM (${unprovenSources}) u WHERE u.transfer_id=tr.id)
+      AND t.id>${cursor} AND NOT EXISTS (SELECT 1 FROM (${sql.raw(unprovenSources)}) u WHERE u.transfer_id=tr.id)
       ORDER BY t.id LIMIT 128`);
     let cursor = 0;
     for (;;) {
-      const rows = book ? query.all(scope.targetId, scope.media, cursor) : query.all(scope.targetId, cursor);
+      const rows = query(cursor);
       if (!rows.length) return;
       yield rows;
       if (rows.length < 128) return;
@@ -455,19 +455,17 @@ export class CrossSeedRepo {
     if (!/^tv:(attempt|reuse):\d+$/.test(attempt) || source.ref.nativeId !== source.manifest.infoHash)
       throw new Error("Invalid TV source identity");
     immediateTransaction(this.db, this.beforeWrite, () => {
-      const owner = this.db.query<{ id: number; generation: number }, [number, number, string, string, string]>(`
+      const owner = typedGet(this.db, sql<{ id: number; generation: number }>`
         SELECT t.registration_id AS id,j.execution_generation generation FROM jobs j
-        JOIN ${videoHistory(this.db,"tv").attempts} a ON a.job_id=j.id JOIN ${sharedVideoTransfers("tv")} d ON d.acquisition_id=a.id
-        JOIN lifecycle_transfers t ON d.torrent_id=t.registration_id WHERE j.id=? AND j.type='tv_acquire' AND a.id=?
-        AND t.client_id=? AND t.native_id=? AND t.ownership_tag='Podible TV'
-        AND json_extract(t.location_json,'$.rootId')='tv' AND json_extract(t.location_json,'$.relativePath')=?`)
-        .get(jobId, acquisitionId, source.ref.clientId, source.ref.nativeId, source.location.relativePath);
+        JOIN ${sql.raw(videoHistory(this.db,"tv").attempts)} a ON a.job_id=j.id JOIN ${sql.raw(sharedVideoTransfers("tv"))} d ON d.acquisition_id=a.id
+        JOIN lifecycle_transfers t ON d.torrent_id=t.registration_id WHERE j.id=${jobId} AND j.type='tv_acquire' AND a.id=${acquisitionId}
+        AND t.client_id=${source.ref.clientId} AND t.native_id=${source.ref.nativeId} AND t.ownership_tag='Podible TV'
+        AND json_extract(t.location_json,'$.rootId')='tv' AND json_extract(t.location_json,'$.relativePath')=${source.location.relativePath}`);
       if (!owner || source.location.rootId !== "tv") throw new Error("TV evidence is not bound to this acquisition");
       const key = `tv:download-proof:v1:${jobId}:${owner.generation}:${owner.id}:${attempt}`;
       const encoded = JSON.stringify(source);
-      this.db.query("INSERT OR IGNORE INTO app_state (key,value_json,updated_at) VALUES(?,?,?)")
-        .run(key, encoded, new Date().toISOString());
-      if (!this.db.query("SELECT 1 FROM app_state WHERE key=? AND value_json=?").get(key, encoded))
+      typedRun(this.db, dbSql.insertInto("app_state").orIgnore().values({ key, value_json: encoded, updated_at: new Date().toISOString() }));
+      if (!typedGet(this.db, dbSql.selectFrom("app_state").select("key").where("key", "=", key).where("value_json", "=", encoded)))
         throw new Error("Conflicting TV source evidence");
     });
   }
@@ -475,18 +473,18 @@ export class CrossSeedRepo {
     crossSeedScopeSchema.parse(scope);
     // Only TV records pre-publication file evidence. Movie facts use "source" for WEB/Blu-ray/etc.
     if (scope.media !== "tv") return;
-    const query = this.db.query<{ job_id: number | null; source_json: string | null }, [number, number, number]>(`SELECT DISTINCT a.job_id,
+    const query = (offset: number) => typedAll(this.db, sql<{ job_id: number | null; source_json: string | null }>`SELECT DISTINCT a.job_id,
       CASE WHEN json_type(v.facts_json,'$.source')='object' THEN json_extract(v.facts_json,'$.source') ELSE p.value_json END AS source_json
-      FROM ${sharedVideoTransfers("tv")} d JOIN ${videoHistory(this.db,"tv").attempts} a ON a.id=d.acquisition_id
-      LEFT JOIN ${versionHistory("tv")} h ON h.acquisition_id=a.id
-      LEFT JOIN ${videoVersionKeys(this.db,"tv")} v ON v.id=h.version_id
+      FROM ${sql.raw(sharedVideoTransfers("tv"))} d JOIN ${sql.raw(videoHistory(this.db,"tv").attempts)} a ON a.id=d.acquisition_id
+      LEFT JOIN ${sql.raw(versionHistory("tv"))} h ON h.acquisition_id=a.id
+      LEFT JOIN ${sql.raw(videoVersionKeys(this.db,"tv"))} v ON v.id=h.version_id
       LEFT JOIN jobs j ON j.id=a.job_id
       LEFT JOIN app_state p ON p.key >= 'tv:download-proof:v1:'||j.id||':'||j.execution_generation||':'||d.torrent_id||':'
         AND p.key < 'tv:download-proof:v1:'||j.id||':'||j.execution_generation||':'||d.torrent_id||';'
-      WHERE a.target_id=? AND d.torrent_id=? ORDER BY a.job_id,source_json LIMIT 32 OFFSET ?`);
+      WHERE a.target_id=${scope.targetId} AND d.torrent_id=${torrentId} ORDER BY a.job_id,source_json LIMIT 32 OFFSET ${offset}`);
     for (let offset = 0; ; offset += 32) {
       let count = 0;
-      for (const row of query.iterate(scope.targetId, torrentId, offset)) { count++; yield row; }
+      for (const row of query(offset)) { count++; yield row; }
       if (count < 32) return;
     }
   }

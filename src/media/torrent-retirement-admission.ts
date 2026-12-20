@@ -1,20 +1,24 @@
+import type { Access } from "../runtime/store-ports";
 import type { RegistrationRef } from "@podible/lifecycle/registration";
 import { managedRegistration } from "../db/torrent-records";
-import type { BooksRepo } from "../repo";
 import { readTransmissionIdentity } from "./managed-transmission";
 import { unusedRegistration } from "@podible/engine/retirement";
 import { findBinding } from "./torrent-stewardship";
 import { retirementDigest } from "./torrent-retirement-evidence";
 import type { RetirementBinding, RetirementConsumerSnapshot, TorrentRetirementFence } from "./torrent-retirement-types";
 
-type AdmissionRepo = Pick<BooksRepo, "registrations">;
+type OrphanFenceAccess = Parameters<typeof findBinding>[0] & Access<
+  "registrations" | "testRequests" | "readTorrentRetirementConsumers" | "getJob" | "transaction"
+>;
+
+type AdmissionRepo = Access<"registrations">;
 export function idleTorrentUseRevision(repo: AdmissionRepo, ref: RegistrationRef): number | null {
   const review = repo.registrations.review(managedRegistration.parse(ref));
   return review.status === "idle" ? review.revision : null;
 }
 
 /** Default durable claim implementation; global '*' excludes worker callbacks, admission tokens exclude async HTTP producers. */
-export function createOrphanRetirementFence(repo: BooksRepo, options: {
+export function createOrphanRetirementFence(repo: OrphanFenceAccess, options: {
   globalMaintenanceHeld: () => boolean;
   readIdentityDigest?: () => string;
   testItem?: import("./torrent-retirement-types").TestItem;

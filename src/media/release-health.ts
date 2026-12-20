@@ -1,3 +1,9 @@
+import type { IdentityStore } from "../db/identity-store";
+import type { JobStore } from "../db/job-store";
+import type { SettingsStore } from "../db/settings-store";
+import type { MovieRepo } from "../movies/repo";
+import type { RetentionRepo } from "./retention-repo";
+import { dbSql, sql, typedAll, typedGet, typedRun } from "@podible/database";
 import type { TorrentRecord } from "@podible/lifecycle/registration";
 import { TorrentRecordsRepo } from "../db/torrent-records";
 import { publicationSql } from "../db/lifecycle/publication-reads";
@@ -10,7 +16,6 @@ import { blockedFile, blockedOrigin } from "../db/lifecycle/release-evidence";
 import { assertEligible, blockedOffer, evidenceSchema, sourceSchema, stateKey, InventoryStore } from "@podible/lifecycle/store";
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import type { BooksRepo } from "../repo";
 import type { ReleaseOffer } from "../media/offers";
 import { assessConfirmedNukeReplacement, videoFactsSchema, videoQualityPolicySchema } from "@podible/video/quality";
 
@@ -41,7 +46,7 @@ export class ReleaseHealthRepo {
   }
 
   evidence(torrentId: number): ReleaseHealthEvidence | null {
-    const row = this.db.query("SELECT value_json FROM app_state WHERE key=?").get(stateKey(torrentId)) as { value_json: string } | null;
+    const row = typedGet(this.db, dbSql.selectFrom("app_state").select("value_json").where("key", "=", stateKey(torrentId)));
     if (!row) return null;
     const evidence = evidenceSchema.parse(JSON.parse(row.value_json));
     if (evidence.source.id !== torrentId) throw new Error("Release health evidence references another torrent");
@@ -65,12 +70,12 @@ export class ReleaseHealthRepo {
   importedMovieSources(targetId: number, fileIds: string[]): Set<number> {
     const sources = new Set<number>();
     if (!fileIds.length) return sources;
-    const versions = this.db.query<{ version: number }, [number, string]>(`
-      SELECT DISTINCT v.version_id AS version FROM ${attributedVideoVersions(this.db, "movie")} v
-      JOIN ${videoMembers(this.db, "movie")} f USING(version_id)
-      JOIN ${videoHistory(this.db, "movie").attempts} a ON a.id=v.acquisition_id
-      WHERE a.target_id=? AND a.finished_at IS NOT NULL AND f.file_id IN (SELECT value FROM json_each(?))
-    `).all(targetId, JSON.stringify(fileIds));
+    const versions = typedAll(this.db, sql<{ version: number }>`
+      SELECT DISTINCT v.version_id AS version FROM ${sql.raw(attributedVideoVersions(this.db, "movie"))} v
+      JOIN ${sql.raw(videoMembers(this.db, "movie"))} f USING(version_id)
+      JOIN ${sql.raw(videoHistory(this.db, "movie").attempts)} a ON a.id=v.acquisition_id
+      WHERE a.target_id=${targetId} AND a.finished_at IS NOT NULL AND f.file_id IN (SELECT value FROM json_each(${JSON.stringify(fileIds)}))
+    `);
     for (const { version } of versions) {
       const origins = this.versionSources(version);
       if (origins.length === 1) sources.add(origins[0]!.id);
@@ -83,12 +88,12 @@ export class ReleaseHealthRepo {
   }
 
   private pinMovieSource(versionId: number, sourceTorrentId: number, importedOffer?: string) {
-    const origin = this.db.query<{version:string;attempt:string;transfer:string;release:string},[number,number]>(`
+    const origin = typedGet(this.db, sql<{version:string;attempt:string;transfer:string;release:string}>`
       SELECT v.id AS version,v.acquisition_id AS attempt,d.transfer_id AS transfer,'offer:' || t.offer_key AS release
       FROM movie_version_keys k JOIN lifecycle_versions v ON v.id=k.version_id
       JOIN lifecycle_acquisition_transfers d ON d.acquisition_id=v.acquisition_id
       JOIN lifecycle_transfers t ON t.id=d.transfer_id
-      WHERE k.id=? AND t.registration_id=?`).get(id.parse(versionId),id.parse(sourceTorrentId));
+      WHERE k.id=${id.parse(versionId)} AND t.registration_id=${id.parse(sourceTorrentId)}`);
     if (!origin) throw new Error("Movie source does not belong to the version acquisition");
     this.beforeWrite();
     const release = importedOffer === undefined ? origin.release : "offer:" + importedOffer;
@@ -99,10 +104,10 @@ export class ReleaseHealthRepo {
 
   currentMovieNuke(targetId: number): { versionId: number; acquisitionId: number; evidence: ReleaseHealthEvidence } | null {
     const { movies } = publicationSql();
-    const target = this.db.query(`SELECT t.active_version_id,h.acquisition_id FROM ${movies} t
-      JOIN ${versionHistory("movie")} h ON h.version_id=t.active_version_id WHERE t.id=?`).get(id.parse(targetId)) as {
+    const target = typedGet(this.db, sql<{
       active_version_id: number | null; acquisition_id: number | null;
-    } | null;
+    }>`SELECT t.active_version_id,h.acquisition_id FROM ${sql.raw(movies)} t
+      JOIN ${sql.raw(versionHistory("movie"))} h ON h.version_id=t.active_version_id WHERE t.id=${id.parse(targetId)}`);
     if (!target?.active_version_id) return null;
     const sources = this.versionSources(target.active_version_id);
     if (sources.length !== 1) return null;
@@ -142,20 +147,20 @@ export class ReleaseHealthRepo {
 
     // A tried download is not an origin. Every file of the selected movie
     // must resolve to the same proved producing acquisition, even across policies.
-    return this.db.query<Target, [number]>(`
-      SELECT target.id AS targetId,h.acquisition_id AS acquisitionId FROM ${movies} target
-      JOIN ${versionHistory("movie")} h ON h.version_id=target.active_version_id
-      JOIN ${videoOrigins} o ON o.version_id=h.storage_id AND o.acquisition_id='movie:' || h.acquisition_id
-      WHERE o.id=?
+    return typedAll(this.db, sql<Target>`
+      SELECT target.id AS targetId,h.acquisition_id AS acquisitionId FROM ${sql.raw(movies)} target
+      JOIN ${sql.raw(versionHistory("movie"))} h ON h.version_id=target.active_version_id
+      JOIN ${sql.raw(videoOrigins)} o ON o.version_id=h.storage_id AND o.acquisition_id='movie:' || h.acquisition_id
+      WHERE o.id=${torrentId}
         AND EXISTS (SELECT 1 FROM lifecycle_version_items WHERE version_id=o.version_id AND item_id='movie:' || target.id)
         AND NOT EXISTS (
           SELECT 1 FROM lifecycle_file_sources s WHERE s.version_id=o.version_id AND s.acquisition_id IS NOT o.acquisition_id)
-      ORDER BY target.id`).all(torrentId);
+      ORDER BY target.id`);
   }
 
   recordConfirmedNuke(input: ConfirmedReleaseNuke, actorUserId: number): ReleaseHealthEvidence {
     const command = confirmedReleaseNukeSchema.parse(input);
-    const actor = this.db.query("SELECT is_admin FROM users WHERE id=?").get(id.parse(actorUserId)) as { is_admin: number } | null;
+    const actor = typedGet(this.db, dbSql.selectFrom("users").select("is_admin").where("id", "=", id.parse(actorUserId)));
     if (!actor?.is_admin) throw new Error("Only administrators may confirm a release nuke");
     const source = this.source(command.sourceTorrentId);
     if (!source) throw new Error("Unknown source torrent");
@@ -168,15 +173,24 @@ export class ReleaseHealthRepo {
       reports: [...(previous?.reports ?? []), { reportId: command.reportId, reportedByUserId: actorUserId,
         reason: command.reason, reportedAt: new Date().toISOString() }] };
     this.beforeWrite();
-    this.db.query(`INSERT INTO app_state(key,value_json,updated_at) VALUES(?,?,?)
-      ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at`)
-      .run(stateKey(source.id), JSON.stringify(evidence), new Date().toISOString());
+    typedRun(this.db, dbSql.insertInto("app_state").values({
+      key: stateKey(source.id), value_json: JSON.stringify(evidence), updated_at: new Date().toISOString(),
+    }).onConflict(oc => oc.column("key").doUpdateSet(eb => ({
+      value_json: eb.ref("excluded.value_json"), updated_at: eb.ref("excluded.updated_at"),
+    }))));
     return evidence;
   }
 }
 
 /** The caller supplies the authenticated actor, never an actor ID from RPC parameters. */
-export function reportConfirmedReleaseNuke(repo: BooksRepo, raw: ConfirmedReleaseNuke, actorUserId: number) {
+type NukeReportStore = Pick<JobStore, "transaction" | "admit"> & Pick<SettingsStore, "getJsonState" | "setJsonState"> & {
+  readonly identity: Pick<IdentityStore, "getUserById">;
+  readonly releaseHealth: Pick<ReleaseHealthRepo, "recordConfirmedNuke" | "activeMovieTargets">;
+  readonly movies: Pick<MovieRepo, "activeRequestCount" | "event">;
+  readonly retention: Pick<RetentionRepo, "get">;
+};
+
+export function reportConfirmedReleaseNuke(repo: NukeReportStore, raw: ConfirmedReleaseNuke, actorUserId: number) {
   const command = confirmedReleaseNukeSchema.parse(raw);
   if (!repo.identity.getUserById(actorUserId)?.is_admin) throw new Error("Only administrators may confirm a release nuke");
   const commandHash = createHash("sha256").update(JSON.stringify([command, actorUserId])).digest("hex");
@@ -211,9 +225,9 @@ export function canReplaceConfirmedNuke(db: Database, targetId: number, versionI
     throw new Error("A confirmed nuked release cannot be published");
   const current = health.currentMovieNuke(targetId);
   if (!current || current.versionId === versionId) return false;
-  const target = db.query(`SELECT policy_json FROM ${publicationSql().moviePolicies} WHERE id=?`).get(targetId) as { policy_json: string };
-  const query = db.query<{ facts_json: string }, [number]>(`SELECT facts_json FROM ${videoVersionKeys(db,"movie")} WHERE id=?`);
-  const facts = (id: number) => videoFactsSchema.parse(JSON.parse(query.get(id)!.facts_json));
+  const target = typedGet(db, sql<{ policy_json: string }>`SELECT policy_json FROM ${sql.raw(publicationSql().moviePolicies)} WHERE id=${targetId}`)!;
+  const query = (id: number) => typedGet(db, sql<{ facts_json: string }>`SELECT facts_json FROM ${sql.raw(videoVersionKeys(db,"movie"))} WHERE id=${id}`);
+  const facts = (id: number) => videoFactsSchema.parse(JSON.parse(query(id)!.facts_json));
   const assessment = assessConfirmedNukeReplacement(videoQualityPolicySchema.parse(JSON.parse(target.policy_json)), facts(current.versionId), facts(versionId));
   if (!assessment.allowed) throw new Error(assessment.reason);
   return true;

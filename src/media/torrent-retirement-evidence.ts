@@ -1,6 +1,6 @@
+import type { SettingsStore } from "../db/settings-store";
 import { journalDigest } from "@podible/lifecycle/registration";
 import { z } from "zod";
-import type { BooksRepo } from "../repo";
 import { retirementEvidenceSchema, type RetirementEvidence } from "./torrent-retirement-types";
 
 export const retirementDigest = journalDigest;
@@ -35,12 +35,12 @@ export function allTrackerRetirementEvidence(value: unknown, now: number) {
 export function knownTrackerSet(value: unknown, now: number) {
   return trackerSet(value,now,false);
 }
-export function readRetirementEvidence(repo: Pick<BooksRepo, "getJsonState">, bindingKey: string): RetirementEvidence | null {
+export function readRetirementEvidence(repo: Pick<SettingsStore, "getJsonState">, bindingKey: string): RetirementEvidence | null {
   const parsed = retirementEvidenceSchema.safeParse(repo.getJsonState(prefix + bindingKey));
   return parsed.success ? parsed.data : null;
 }
 /** Synchronous, inside the collector's already-open application transaction. Raw tracker data is never persisted. */
-export function recordRetirementEvidence(repo: Pick<BooksRepo, "getJsonState" | "setJsonState">, input: {
+export function recordRetirementEvidence(repo: Pick<SettingsStore, "getJsonState" | "setJsonState">, input: {
   bindingKey: string; bindingDigest: string; observedAt: string; ownershipVerified: boolean;
   complete: boolean; actualSeedSeconds: number | null; trackerStats?: unknown;
 }): RetirementEvidence {

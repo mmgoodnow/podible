@@ -1,16 +1,20 @@
+import type { Access } from "../runtime/store-ports";
 import { z } from "zod";
 import type { Claim } from "../db/operations";
 import { chapterInputs, computeManifestationFingerprint, processChapterAnalysisJob } from "../library/chapter-analysis";
 import type { LogSink } from "@podible/application/capabilities";
-import type { Repository, Settings } from "../runtime/capabilities";
-import { runJobOperation } from "./job-operation";
+import type { Settings } from "../runtime/capabilities";
+import { runJobOperation, type JobOwner } from "./job-operation";
 
 const cursor = z.object({
   v: z.literal(1), fingerprint: z.string(), ebook: z.string().nullable(),
   transcript: z.string().nullable(), decisions: z.record(z.string(), z.json()),
 }).strict();
 
-export async function advanceChapters(ctx: Repository & Settings & LogSink,
+type ChapterStores = Access<"operations"> & Parameters<typeof chapterInputs>[0]
+  & Parameters<typeof processChapterAnalysisJob>[0]["repo"];
+
+export async function advanceChapters(ctx: { repo: JobOwner<ChapterStores> } & Settings & LogSink,
   claim: Claim, deps?: Parameters<typeof processChapterAnalysisJob>[2]) {
   if (claim.kind !== "chapter_analysis")
     throw new Error("Invalid chapter operation");

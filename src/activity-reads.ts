@@ -1,3 +1,4 @@
+import { dbSql, typedGet, typedAll, sql } from "@podible/database";
 import { pendingPublications } from "./db/lifecycle/publications";
 import { decisionCounts, jobDecisions, recentStopIds } from "./db/lifecycle/decisions";
 import { publicationSql } from "./db/lifecycle/publication-reads";
@@ -28,109 +29,106 @@ export class ActivityReads {
   decisionCounts(now: number) { return decisionCounts(this.db,now); }
 
   jobCommands() {
-    return this.db.query<{ job_id: number; kind: "retry" | "cancel" }, []>(`SELECT c.job_id,c.kind
-      FROM job_commands c JOIN jobs j ON j.id=c.job_id AND j.execution_generation=c.generation
-      WHERE c.kind IN ('retry','cancel')`).all();
+    return typedAll(this.db, dbSql.selectFrom("job_commands as c").innerJoin("jobs as j", "j.id", "c.job_id")
+      .select(["c.job_id", "c.kind"]).whereRef("j.execution_generation", "=", "c.generation")
+      .where("c.kind", "in", ["retry", "cancel"]).$narrowType<{ kind: "retry" | "cancel" }>());
   }
 
   newerJobs(ids: number[]) {
     if (!ids.length) return new Set<number>();
-    return new Set(this.db.query<{ id: number }, [string]>(`SELECT j.id
-      FROM json_each(?) ids JOIN jobs j ON j.id=ids.value
+    return new Set(typedAll(this.db, sql<{ id: number }>`SELECT j.id
+      FROM json_each(${JSON.stringify(ids)}) ids JOIN jobs j ON j.id=ids.value
       WHERE EXISTS (SELECT 1 FROM jobs n WHERE n.id>j.id AND n.type=j.type
-        AND n.book_id IS j.book_id AND n.release_id IS j.release_id)`).all(JSON.stringify(ids)).map(row => row.id));
+        AND n.book_id IS j.book_id AND n.release_id IS j.release_id)`).map(row => row.id));
   }
 
   bookJobs(jobIds: number[]) {
     if (!jobIds.length) return new Map();
-    const rows = this.db.query<{
+    const rows = typedAll(this.db, sql<{
       job_id: number; stage: string | null; title: string | null; media_type: string | null; audio_ready: number; ebook_ready: number;
-    }, [string]>(`WITH published AS (${publishedBooks(this.db)})
+    }>`WITH published AS (${sql.raw(publishedBooks(this.db))})
       SELECT j.id AS job_id,o.stage,b.title,r.media_type,
       EXISTS(SELECT 1 FROM published WHERE book_id=b.id AND kind='audio') AS audio_ready,
       EXISTS(SELECT 1 FROM published WHERE book_id=b.id AND kind='ebook') AS ebook_ready
-      FROM json_each(?) ids JOIN jobs j ON j.id=ids.value
+      FROM json_each(${JSON.stringify(jobIds)}) ids JOIN jobs j ON j.id=ids.value
       LEFT JOIN job_executions e ON e.job_id=j.id LEFT JOIN operations o ON o.id=e.run_id
-      LEFT JOIN books b ON b.id=j.book_id LEFT JOIN book_offers r ON r.id=j.release_id`).all(JSON.stringify(jobIds));
+      LEFT JOIN books b ON b.id=j.book_id LEFT JOIN book_offers r ON r.id=j.release_id`);
     return new Map(rows.map(row => [row.job_id, row]));
   }
 
   movieAcquisitions(jobIds: number[]) {
     const history = requestReads;
     const {attempts,keys} = videoHistory(this.db,"movie");
-    return this.db.query<MovieActivity, [string]>(`SELECT a.id,a.job_id,a.target_id,a.finished_at,
+    return typedAll(this.db, sql<MovieActivity>`SELECT a.id,a.job_id,a.target_id,a.finished_at,
       CASE WHEN a.finished_at IS NULL THEN a.decision_json END AS decision_json, json_extract(m.metadata_json,'$.title') AS title, m.tmdb_id,
       t.active_version_id IS NOT NULL AS available, a.id=latest.id AS latest,
-      EXISTS(SELECT 1 FROM ${history.movie} r WHERE r.target_id=t.id AND r.withdrawn_at IS NULL) AS active_request,
+      EXISTS(SELECT 1 FROM ${sql.raw(history.movie)} r WHERE r.target_id=t.id AND r.withdrawn_at IS NULL) AS active_request,
       COALESCE(rr.desired_presence='evicted',0) AS evicted,
       (SELECT e.stage FROM movie_events e WHERE e.target_id=t.id AND e.acquisition_id=a.id ORDER BY e.id DESC LIMIT 1) AS stage
-      FROM ${publicationSql().movies} t JOIN ${keys} latest ON latest.id=(
-        SELECT id FROM ${keys} WHERE target_id=t.id ORDER BY id DESC LIMIT 1
+      FROM ${sql.raw(publicationSql().movies)} t JOIN ${sql.raw(keys)} latest ON latest.id=(
+        SELECT id FROM ${sql.raw(keys)} WHERE target_id=t.id ORDER BY id DESC LIMIT 1
       )
-      JOIN ${attempts} a ON a.target_id=t.id
+      JOIN ${sql.raw(attempts)} a ON a.target_id=t.id
       JOIN movies m ON m.id=t.movie_id
       LEFT JOIN retention_resources rr ON rr.namespace='movie-target' AND rr.resource_id=CAST(t.id AS TEXT)
-      WHERE a.job_id IN (SELECT value FROM json_each(?))
+      WHERE a.job_id IN (SELECT value FROM json_each(${JSON.stringify(jobIds)}))
         OR (a.id=latest.id AND a.job_id IS NOT NULL AND a.finished_at IS NOT NULL AND t.active_version_id IS NULL)
-      ORDER BY t.id,a.id DESC`).all(JSON.stringify(jobIds));
+      ORDER BY t.id,a.id DESC`);
   }
 
   tvAcquisitions(jobIds: number[]) {
     const history = requestReads;
     const { tvPolicies, episodes } = publicationSql();
     const {attempts,keys} = videoHistory(this.db,"tv");
-    return this.db.query<TvActivity, [string]>(`SELECT a.id,a.job_id,a.target_id,a.finished_at,a.decision_json,
+    return typedAll(this.db, sql<TvActivity>`SELECT a.id,a.job_id,a.target_id,a.finished_at,a.decision_json,
       json_extract(e.metadata_json,'$.title') AS title, t.entry_id, r.user_id AS request_user_id, r.id AS request_id,
       a.id=latest.id AS latest,
-      EXISTS(SELECT 1 FROM ${history.tv} live WHERE live.target_id=t.id AND live.withdrawn_at IS NULL) AS active_request,
-      EXISTS(SELECT 1 FROM ${episodes} active WHERE active.entry_id=t.entry_id) AS available,
+      EXISTS(SELECT 1 FROM ${sql.raw(history.tv)} live WHERE live.target_id=t.id AND live.withdrawn_at IS NULL) AS active_request,
+      EXISTS(SELECT 1 FROM ${sql.raw(episodes)} active WHERE active.entry_id=t.entry_id) AS available,
       COALESCE(rr.desired_presence='evicted',0) AS evicted, h.acquisition_id AS publishing_acquisition,
       (SELECT evt.stage FROM tv_events evt WHERE evt.target_id=t.id AND evt.acquisition_id=a.id ORDER BY evt.id DESC LIMIT 1) AS stage,
       (SELECT json_group_array(DISTINCT json_extract(ep.metadata_json,'$.airDate'))
-        FROM ${history.tv} live JOIN ${history.wanted} re ON re.request_id=live.id JOIN tv_episodes ep ON ep.id=re.episode_id
+        FROM ${sql.raw(history.tv)} live JOIN ${sql.raw(history.wanted)} re ON re.request_id=live.id JOIN tv_episodes ep ON ep.id=re.episode_id
         WHERE live.target_id=t.id AND live.withdrawn_at IS NULL AND NOT EXISTS (
-          SELECT 1 FROM ${episodes} active WHERE active.target_id=t.id AND active.episode_id=re.episode_id
+          SELECT 1 FROM ${sql.raw(episodes)} active WHERE active.target_id=t.id AND active.episode_id=re.episode_id
         )) AS missing_dates
-      FROM ${tvPolicies} t JOIN ${keys} latest ON latest.id=(
-        SELECT id FROM ${keys} WHERE target_id=t.id ORDER BY id DESC LIMIT 1
+      FROM ${sql.raw(tvPolicies)} t JOIN ${sql.raw(keys)} latest ON latest.id=(
+        SELECT id FROM ${sql.raw(keys)} WHERE target_id=t.id ORDER BY id DESC LIMIT 1
       )
-      JOIN ${attempts} a ON a.target_id=t.id
+      JOIN ${sql.raw(attempts)} a ON a.target_id=t.id
       JOIN tv_entries e ON e.id=t.entry_id
-      LEFT JOIN ${history.tv} r ON r.id=a.request_id AND r.target_id=t.id
-      LEFT JOIN ${pendingPublications(this.db,"tv")} p ON p.target_id=t.id
-      LEFT JOIN ${versionHistory("tv")} h ON h.version_id=p.version_id
+      LEFT JOIN ${sql.raw(history.tv)} r ON r.id=a.request_id AND r.target_id=t.id
+      LEFT JOIN ${sql.raw(pendingPublications(this.db,"tv"))} p ON p.target_id=t.id
+      LEFT JOIN ${sql.raw(versionHistory("tv"))} h ON h.version_id=p.version_id
       LEFT JOIN retention_resources rr ON rr.namespace='tv-target' AND rr.resource_id=CAST(t.id AS TEXT)
-      WHERE EXISTS (SELECT 1 FROM ${history.tv} WHERE target_id=t.id)
-        AND (a.job_id IN (SELECT value FROM json_each(?))
+      WHERE EXISTS (SELECT 1 FROM ${sql.raw(history.tv)} WHERE target_id=t.id)
+        AND (a.job_id IN (SELECT value FROM json_each(${JSON.stringify(jobIds)}))
           OR (a.id=latest.id AND a.job_id IS NOT NULL AND a.finished_at IS NOT NULL))
-      ORDER BY t.id,a.id DESC`).all(JSON.stringify(jobIds));
+      ORDER BY t.id,a.id DESC`);
   }
 
   acquisitionTorrents(media: "movie" | "tv", jobIds: number[]) {
     if (!jobIds.length) return [];
     const attempts = sharedVideoHistory(media);
-    return this.db.query<{ id: number; client_id: string; native_id: string; location_json: string; job_id: number }, [string]>(
-      `SELECT t.registration_id AS id,t.client_id,t.native_id,t.location_json,a.job_id
-      FROM ${attempts} a JOIN ${sharedVideoTransfers(media)} d ON d.acquisition_id=a.id
+    return typedAll(this.db, sql<{ id: number; client_id: string; native_id: string; location_json: string; job_id: number }>`SELECT t.registration_id AS id,t.client_id,t.native_id,t.location_json,a.job_id
+      FROM ${sql.raw(attempts)} a JOIN ${sql.raw(sharedVideoTransfers(media))} d ON d.acquisition_id=a.id
       JOIN lifecycle_transfers t ON t.registration_id=d.torrent_id
-      WHERE a.job_id IN (SELECT value FROM json_each(?)) ORDER BY a.id,t.registration_id DESC`).all(JSON.stringify(jobIds));
+      WHERE a.job_id IN (SELECT value FROM json_each(${JSON.stringify(jobIds)})) ORDER BY a.id,t.registration_id DESC`);
   }
 
   tvTitle(entryId: number) {
-    return this.db.query<{ title: string }, [number]>(
-      "SELECT json_extract(metadata_json,'$.title') AS title FROM tv_entries WHERE id=?"
-    ).get(entryId)?.title ?? null;
+    return typedGet(this.db, dbSql.selectFrom("tv_entries").select(sql<string>`json_extract(metadata_json,'$.title')`.as("title")).where("id", "=", entryId))?.title ?? null;
   }
 
   tvBatchScopes(batches: { jobId: number; entryId: number; episodeIds: number[] }[]) {
     const result = new Map<number, string>();
     if (!batches.length) return result;
-    const rows = this.db.query<{ jobId: number; count: number; seasons: string }, [string]>(`SELECT
+    const rows = typedAll(this.db, sql<{ jobId: number; count: number; seasons: string }>`SELECT
       json_extract(b.value,'$.jobId') AS jobId, COUNT(*) AS count, json_group_array(DISTINCT n.season) AS seasons
-      FROM json_each(?) b, json_each(b.value,'$.episodeIds') ids
+      FROM json_each(${JSON.stringify(batches.map(batch => ({ ...batch, episodeIds: [...new Set(batch.episodeIds)] })))}) b, json_each(b.value,'$.episodeIds') ids
       JOIN tv_entry_episodes e ON e.episode_id=ids.value AND e.entry_id=json_extract(b.value,'$.entryId')
       LEFT JOIN tv_episode_numbering n ON n.entry_id=e.entry_id AND n.episode_id=e.episode_id AND n.scheme='tvdb:aired'
-      GROUP BY jobId`).all(JSON.stringify(batches.map(batch => ({ ...batch, episodeIds: [...new Set(batch.episodeIds)] }))));
+      GROUP BY jobId`);
     for (const row of rows) {
       const seasons = (JSON.parse(row.seasons) as (number | null)[]).filter(season => season !== null).sort((a, b) => a - b);
       const label = seasons.length === 1 ? seasons[0] === 0 ? "Specials" : `Season ${seasons[0]}`

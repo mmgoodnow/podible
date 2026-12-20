@@ -1,3 +1,4 @@
+import { dbSql, sql, typedAll, typedGet, typedRun } from "@podible/database";
 import { snapshotVideo } from "./snapshot-video";
 import { versionHistory } from "../src/db/lifecycle/video-versions";
 import { Database, constants } from "bun:sqlite";
@@ -19,7 +20,7 @@ using db = new Database(values.db, constants.SQLITE_OPEN_READONLY | constants.SQ
 if (values["execution-db"]) {
   const uri = pathToFileURL(values["execution-db"]);
   uri.searchParams.set("mode", "ro");
-  db.query("ATTACH DATABASE ? AS execution").run(uri.toString());
+  typedRun(db, sql`ATTACH DATABASE ${uri.toString()} AS execution`);
 }
 db.exec("PRAGMA query_only=ON; PRAGMA busy_timeout=2000");
 
@@ -44,14 +45,14 @@ function readPhaseReceipt(output: string | null, phase: keyof typeof receiptPhas
 }
 
 function readTimeline(job: number, complete: number, ready: number) {
-  const steps = db.query<{ name: string; kind: string; start: number; end: number; output: string | null }, [number, number, number]>(`
+  const steps = typedAll(db, sql<{ name: string; kind: string; start: number; end: number; output: string | null }>`
     SELECT s.name,s.kind,s.started_at AS start,s.updated_at AS end,
       CASE WHEN s.kind='step' AND (s.name LIKE '%:seal-download' OR s.name GLOB '*:plex-publication:[0-9]*')
         AND length(s.output)<=8192 THEN s.output END AS output
     FROM job_executions j JOIN execution.workflow_steps s ON s.run_id=j.run_id
-    WHERE j.job_id=? AND s.status='completed' AND s.updated_at>=? AND s.started_at<=?
+    WHERE j.job_id=${job} AND s.status='completed' AND s.updated_at>=${complete} AND s.started_at<=${ready}
     ORDER BY s.started_at,s.created_at LIMIT 401
-  `).all(job, complete, ready);
+  `);
   const segments = steps.slice(0, 400).flatMap(({ name, kind, start, end, output }) => {
     const phase = /:plex-publication:\d+$/.test(name) ? "publication_attempt"
       : /:plex-publication:\d+:event:\d+$/.test(name) && kind === "wait" ? "wait_for_plex_event"
@@ -77,45 +78,46 @@ function readTimeline(job: number, complete: number, ready: number) {
 const report = db.transaction(() => (["movie", "tv"] as const).map(media => {
   const { attempts, transfers, shared } = snapshotVideo(db,media);
   // Immutable snapshots may predate the writable installation revision.
-  const revision = shared ? db.query<{revision:number},[]>("SELECT revision FROM lifecycle_installation").get()!.revision : 0;
+  const revision = shared ? typedGet(db, dbSql.selectFrom("lifecycle_installation").select("revision"))!.revision : 0;
   const attachment = revision >= 9
-    ? "JOIN lifecycle_acquisition_transfers d ON d.acquisition_id=origin.acquisition_id AND d.transfer_id=origin.transfer_id"
-    : `JOIN ${transfers} d ON d.acquisition_id=a.id AND d.torrent_id=t.id`;
-  const { keys, source } = shared ? {
-    keys: `${media}_version_keys`,
-    source: `JOIN ${revision >= 55 ? "lifecycle_version_origins" : "lifecycle_version_transfers"} origin
-        ON origin.version_id=?1||':'||v.id AND origin.acquisition_id=?1||':'||a.id
+    ? sql`JOIN lifecycle_acquisition_transfers d ON d.acquisition_id=origin.acquisition_id AND d.transfer_id=origin.transfer_id`
+    : sql`JOIN ${sql.raw(transfers)} d ON d.acquisition_id=a.id AND d.torrent_id=t.id`;
+  const keys = sql.table(shared ? `${media}_version_keys` : `${media}_versions`);
+  const history = shared ? sql.raw(versionHistory(media))
+    : sql`(SELECT id AS version_id,acquisition_id,created_at FROM ${keys})`;
+  const source = shared
+    ? sql`JOIN ${sql.table(revision >= 55 ? "lifecycle_version_origins" : "lifecycle_version_transfers")} origin
+        ON origin.version_id=${media}||':'||v.id AND origin.acquisition_id=${media}||':'||a.id
         AND NOT EXISTS (SELECT 1 FROM lifecycle_origin_holds hold WHERE hold.version_id=origin.version_id)
       ${revision >= 45
-        ? "JOIN lifecycle_transfers t ON t.id=origin.transfer_id AND t.registration_id IS NOT NULL"
-        : "JOIN torrent_keys t ON t.transfer_id=origin.transfer_id"}`,
-  } : {
-    keys: `${media}_versions`,
-    source: media === "movie" ? `JOIN app_state pin ON pin.key='release-health:movie-version-source:'||v.id
+        ? sql`JOIN lifecycle_transfers t ON t.id=origin.transfer_id AND t.registration_id IS NOT NULL`
+        : sql`JOIN torrent_keys t ON t.transfer_id=origin.transfer_id`}`
+    : media === "movie" ? sql`JOIN app_state pin ON pin.key='release-health:movie-version-source:'||v.id
       JOIN media_torrents t ON t.id=json_extract(pin.value_json,'$.id')`
-      : `JOIN media_torrents t ON t.client_id=json_extract(v.facts_json,'$.source.ref.clientId')
-        AND t.native_id=json_extract(v.facts_json,'$.source.ref.nativeId')`,
-  };
+      : sql`JOIN media_torrents t ON t.client_id=json_extract(v.facts_json,'$.source.ref.clientId')
+        AND t.native_id=json_extract(v.facts_json,'$.source.ref.nativeId')`;
   const prefix = media === "movie" ? "published:" : "tv-published:";
-  const tvAttempt = "json_extract(v.facts_json,'$.attemptKey')";
-  const matchAttempt = media === "tv" ? `AND (${tvAttempt} IS NULL OR published.event_key =
+  const tvAttempt = sql`json_extract(v.facts_json,'$.attemptKey')`;
+  const matchAttempt = media === "tv" ? sql`AND (${tvAttempt} IS NULL OR published.event_key =
     'tv-acquisition:'||a.id||':'||
-    CASE WHEN ${tvAttempt} GLOB 'tv:attempt:*' THEN substr(${tvAttempt},12) ELSE ${tvAttempt} END||':publishing')` : "";
-  const rows = db.query<Receipt, [string, string, string | null, number]>(`
+    CASE WHEN ${tvAttempt} GLOB 'tv:attempt:*' THEN substr(${tvAttempt},12) ELSE ${tvAttempt} END||':publishing')` : sql``;
+  const events = sql.table(`${media}_events`);
+  const cutoff = since === null ? null : new Date(since).toISOString();
+  const rows = typedAll(db, sql<Receipt>`
     SELECT a.id AS acquisitionId,v.id AS versionId,a.job_id AS jobId,a.reason,a.created_at AS queuedAt,ready.created_at AS readyAt,
-      (SELECT CASE WHEN count(*)=1 THEN min(published.created_at) END FROM ${media}_events published
+      (SELECT CASE WHEN count(*)=1 THEN min(published.created_at) END FROM ${events} published
        WHERE published.target_id=a.target_id AND published.acquisition_id=a.id
          AND published.stage='publishing' AND published.id<ready.id ${matchAttempt}) AS publishingAt,
       t.observation_json AS observation
-    FROM ${attempts} a JOIN ${shared ? versionHistory(media) : `(SELECT id AS version_id,acquisition_id,created_at FROM ${media}_versions)`} h ON h.acquisition_id=a.id
+    FROM ${sql.raw(attempts)} a JOIN ${history} h ON h.acquisition_id=a.id
     JOIN ${keys} v ON v.id=h.version_id
-    JOIN acquisition_latency_receipts r ON r.media=?1 AND r.acquisition_id=a.id
-    JOIN ${media}_events ready ON ready.event_key=?2||a.target_id||':'||v.id AND ready.stage='available'
+    JOIN acquisition_latency_receipts r ON r.media=${media} AND r.acquisition_id=a.id
+    JOIN ${events} ready ON ready.event_key=${prefix}||a.target_id||':'||v.id AND ready.stage='available'
     ${source}
     ${attachment}
-    WHERE (?3 IS NULL OR ready.created_at>=?3)
-    ORDER BY ready.created_at DESC,ready.id DESC LIMIT ?4
-  `).all(media, prefix, since === null ? null : new Date(since).toISOString(), limit * 10);
+    WHERE (${cutoff} IS NULL OR ready.created_at>=${cutoff})
+    ORDER BY ready.created_at DESC,ready.id DESC LIMIT ${limit * 10}
+  `);
   const targetMs = media === "movie" ? 12_000 : 20_000;
   const samples = rows.flatMap(({ observation, jobId, ...row }) => {
     const completeAt = savedCompletionTime(observation);

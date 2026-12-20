@@ -1,3 +1,4 @@
+import { dbSql, sql, typedAll, typedGet } from "@podible/database";
 import { videoMembership } from "../db/lifecycle/video-members";
 import { assertPublicationLinks, publicationSql } from "../db/lifecycle/publication-reads";
 import { retentionClaims } from "../db/lifecycle/retention-claims";
@@ -6,69 +7,67 @@ import { bookReferences } from "./file-inventory";
 import { assertRetentionMembership, retentionFiles, retentionRelations, sharedVersionFiles } from "../db/retention-relations";
 import { groupSeedOrigins, seedDownload } from "./retention";
 import { tvSeedBindings } from "../db/lifecycle/origins";
-import type { Database, SQLQueryBindings } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { tvRetentionSeasonSchema, type TvRetentionInventory, type TvRetentionSeason } from "./tv-retention-types";
 
 type Row = Record<string, unknown>;
-/** Parent may expose this through a read-only BooksRepo bridge. No migration number or write capability. */
+/** Parent may expose this through a read-only store. No migration number or write capability. */
 export function readTvRetentionInventory(db: Database, input: TvRetentionSeason): TvRetentionInventory {
   const scope = tvRetentionSeasonSchema.parse(input);
   return db.transaction(() => {
-    const all = (sql: string, ...params: SQLQueryBindings[]) => db.query(sql).all(...params) as Row[];
     const members = videoMembership(db);
     const publications = publicationSql();
     assertPublicationLinks(db, "tv", scope.targetId);
-    const target = all(`SELECT id,entry_id,revision FROM ${publications.tv} WHERE id=?`, scope.targetId)[0];
+    const target = typedAll(db, sql<Row>`SELECT id,entry_id,revision FROM ${sql.raw(publications.tv)} WHERE id=${scope.targetId}`)[0];
     const empty: TvRetentionInventory = { target: null, work: null, episodes: [], requests: [], selectedEpisodeIds: [], files: [],
       claims: { activeAcquisitions: 0, publishing: false, libraryWriter: false }, downloads: [], lossInventoryKnown: false, overflow: false, lastRequestedAt: null,
       allSelectedEpisodeIds: [], allRequestedEpisodeIds: [] };
     if (!target) return empty;
     const entryId = Number(target.entry_id);
-    const rawEntry = all("SELECT catalog_key,metadata_json FROM tv_entries WHERE id=?", entryId)[0]!;
+    const rawEntry = typedGet(db, dbSql.selectFrom("tv_entries").select(["catalog_key", "metadata_json"]).where("id", "=", entryId))!;
     const entry = JSON.parse(String(rawEntry.metadata_json));
-    const episodes = all(`SELECT e.id,e.episode_key,e.metadata_json FROM tv_episodes e
-      JOIN tv_episode_numbering n ON n.episode_id=e.id WHERE n.entry_id=? AND n.scheme=? AND n.season=?
-      ORDER BY e.id LIMIT 51`, entryId, scope.scheme, scope.seasonNumber);
+    const episodes = typedAll(db, dbSql.selectFrom("tv_episodes as e")
+      .innerJoin("tv_episode_numbering as n", "n.episode_id", "e.id").select(["e.id", "e.episode_key", "e.metadata_json"])
+      .where("n.entry_id", "=", entryId).where("n.scheme", "=", scope.scheme).where("n.season", "=", scope.seasonNumber)
+      .orderBy("e.id").limit(51));
     const history = requestReads;
-    const ids = episodes.map((episode) => Number(episode.id)), marks = ids.map(() => "?").join(",") || "NULL";
-    const requests = all(`SELECT DISTINCT r.* FROM ${history.tv} r JOIN ${publications.tvPolicies} t ON t.id=r.target_id
-      JOIN ${history.episodes} e ON e.request_id=r.id WHERE t.entry_id=? AND e.episode_id IN (${marks}) ORDER BY r.id LIMIT 101`, entryId, ...ids);
-    const requestIds = requests.map((request) => Number(request.id)), requestMarks = requestIds.map(() => "?").join(",") || "NULL";
+    const ids = episodes.map((episode) => Number(episode.id)), marks = ids.length ? sql.join(ids) : sql`NULL`;
+    const requests = typedAll(db, sql<Row>`SELECT DISTINCT r.* FROM ${sql.raw(history.tv)} r JOIN ${sql.raw(publications.tvPolicies)} t ON t.id=r.target_id
+      JOIN ${sql.raw(history.episodes)} e ON e.request_id=r.id WHERE t.entry_id=${entryId} AND e.episode_id IN (${marks}) ORDER BY r.id LIMIT 101`);
+    const requestIds = requests.map((request) => Number(request.id)), requestMarks = requestIds.length ? sql.join(requestIds) : sql`NULL`;
     const targetIds = [...new Set([scope.targetId, ...requests.map((request) => Number(request.target_id))])];
-    const targetMarks = targetIds.map(() => "?").join(",");
     const seasonKeys = targetIds.map((id) => `${id}:${scope.scheme}:${scope.seasonNumber}`);
-    const latest = all(`SELECT MAX(created_at) AS latest FROM retention_events WHERE action='requested' AND
-      ((namespace='tv-target' AND resource_id IN (${targetMarks})) OR (namespace='tv-season' AND resource_id IN (${targetMarks})))`,
-      ...targetIds.map(String), ...seasonKeys)[0];
-    const requested = all(`SELECT request_id,episode_id FROM ${history.episodes} WHERE request_id IN (${requestMarks}) ORDER BY request_id,episode_id LIMIT 5001`, ...requestIds);
-    const selected = all(`SELECT a.episode_id,f.file_id,a.version_id FROM ${publications.episodes} a
-      LEFT JOIN ${members.tv} f ON f.version_id=a.version_id AND f.episode_id=a.episode_id
-      WHERE a.target_id=? AND a.episode_id IN (${marks}) ORDER BY a.episode_id,f.file_id LIMIT 501`, scope.targetId, ...ids);
-    const allSelected = all(`SELECT episode_id FROM ${publications.episodes} WHERE target_id=? ORDER BY episode_id LIMIT 501`, scope.targetId);
-    const allRequested = all(`SELECT DISTINCT e.episode_id FROM ${history.episodes} e JOIN ${history.tv} r ON r.id=e.request_id
-      WHERE r.target_id=? ORDER BY e.episode_id LIMIT 501`, scope.targetId);
+    const latest = typedAll(db, sql<Row>`SELECT MAX(created_at) AS latest FROM retention_events WHERE action='requested' AND
+      ((namespace='tv-target' AND resource_id IN (${sql.join(targetIds.map(String))})) OR (namespace='tv-season' AND resource_id IN (${sql.join(seasonKeys)})))`)[0];
+    const requested = typedAll(db, sql<Row>`SELECT request_id,episode_id FROM ${sql.raw(history.episodes)} WHERE request_id IN (${requestMarks}) ORDER BY request_id,episode_id LIMIT 5001`);
+    const selected = typedAll(db, sql<Row>`SELECT a.episode_id,f.file_id,a.version_id FROM ${sql.raw(publications.episodes)} a
+      LEFT JOIN ${sql.raw(members.tv)} f ON f.version_id=a.version_id AND f.episode_id=a.episode_id
+      WHERE a.target_id=${scope.targetId} AND a.episode_id IN (${marks}) ORDER BY a.episode_id,f.file_id LIMIT 501`);
+    const allSelected = typedAll(db, sql<Row>`SELECT episode_id FROM ${sql.raw(publications.episodes)} WHERE target_id=${scope.targetId} ORDER BY episode_id LIMIT 501`);
+    const allRequested = typedAll(db, sql<Row>`SELECT DISTINCT e.episode_id FROM ${sql.raw(history.episodes)} e JOIN ${sql.raw(history.tv)} r ON r.id=e.request_id
+      WHERE r.target_id=${scope.targetId} ORDER BY e.episode_id LIMIT 501`);
     if (selected.some(row => row.file_id == null)) throw new Error("TV retention selection has missing membership");
-    const fileIds = [...new Set(selected.map((row) => String(row.file_id)))], fileMarks = fileIds.map(() => "?").join(",") || "NULL";
+    const fileIds = [...new Set(selected.map((row) => String(row.file_id)))], fileMarks = fileIds.length ? sql.join(fileIds) : sql`NULL`;
     assertRetentionMembership(db, "tv", [...new Set(selected.map(row => Number(row.version_id)))]);
-    const files = all(`SELECT id,relative_path,size_bytes FROM ${retentionFiles()}
-      WHERE id IN (${fileMarks}) ORDER BY id LIMIT 21`, ...fileIds);
+    const files = typedAll(db, sql<Row>`SELECT id,relative_path,size_bytes FROM ${sql.raw(retentionFiles())}
+      WHERE id IN (${fileMarks}) ORDER BY id LIMIT 21`);
     if (fileIds.length <= 20 && files.length !== fileIds.length) throw new Error("TV retention file inventory is incomplete");
-    const coverage = all(`SELECT DISTINCT file_id,episode_id FROM ${members.tv}
-      WHERE file_id IN (${fileMarks}) ORDER BY file_id,episode_id LIMIT 1001`, ...fileIds);
-    const associations = all(`SELECT DISTINCT f.file_id,v.target_id FROM ${members.tv} f
-      JOIN tv_version_keys v ON v.id=f.version_id WHERE f.file_id IN (${fileMarks}) LIMIT 1001`, ...fileIds);
+    const coverage = typedAll(db, sql<Row>`SELECT DISTINCT file_id,episode_id FROM ${sql.raw(members.tv)}
+      WHERE file_id IN (${fileMarks}) ORDER BY file_id,episode_id LIMIT 1001`);
+    const associations = typedAll(db, sql<Row>`SELECT DISTINCT f.file_id,v.target_id FROM ${sql.raw(members.tv)} f
+      JOIN tv_version_keys v ON v.id=f.version_id WHERE f.file_id IN (${fileMarks}) LIMIT 1001`);
     const downloads = tvSeedBindings(db, fileIds);
-    const hasLossTable = !!all("SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_content_losses'").length;
-    const losses = hasLossTable ? all(`SELECT file_id FROM media_content_losses WHERE file_id IN (${fileMarks}) LIMIT 21`, ...fileIds) : [];
+    const hasLossTable = !!typedGet(db, sql`SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_content_losses'`);
+    const losses = hasLossTable && fileIds.length ? typedAll(db, dbSql.selectFrom("media_content_losses").select("file_id").where("file_id", "in", fileIds).limit(21)) : [];
     const shared = new Set(sharedVersionFiles(db, fileIds, { tv: scope.targetId, episodes: ids }).map(row => row.file_id));
     let referencesKnown = true;
-    for (const { name, quoted } of retentionRelations(db)) {
+    for (const { name } of retentionRelations(db)) {
       if (["tv_version_files", "tv_version_file_episodes", "media_content_losses"].includes(name)) continue;
-      for (const row of all(`SELECT DISTINCT file_id FROM ${quoted} WHERE file_id IN (${fileMarks}) LIMIT 21`, ...fileIds)) shared.add(String(row.file_id));
+      for (const row of typedAll(db, sql<Row>`SELECT DISTINCT file_id FROM ${sql.id(name)} WHERE file_id IN (${fileMarks}) LIMIT 21`)) shared.add(String(row.file_id));
     }
-    const settings = all("SELECT value_json FROM settings WHERE id=1")[0];
+    const settings = typedGet(db, dbSql.selectFrom("settings").select("value_json").where("id", "=", 1));
     const root = settings ? JSON.parse(String(settings.value_json))?.tv?.managedRoot : null;
     if (typeof root !== "string" || !path.isAbsolute(root)) referencesKnown = false;
     else {

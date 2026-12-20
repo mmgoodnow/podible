@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { dbSql, typedAll, typedGet, typedRun, sql } from "@podible/database";
 import { z } from "zod";
 
 const receipt = z.looseObject({
@@ -22,11 +23,6 @@ export type RemovalResult = ReturnType<typeof removalResult>;
 
 type Resource = { namespace:string; id:string };
 type Plan = { id:string; createdAt:string; device:string };
-type EvictionRow = {
-  id:string;
-  namespace:string; resource_id:string; job_id:number; plan_json:string;
-  created_at:string; finished_at:string|null; result_json:string|null;
-};
 
 export function installEvictions(db:Database) {
   db.exec(`
@@ -52,25 +48,23 @@ export class EvictionStore {
   constructor(private db:Database) {}
 
   forJob(job:number) {
-    return this.db.query<Pick<EvictionRow,"id"|"namespace">,[number]>(
-      "SELECT id,namespace FROM lifecycle_evictions WHERE job_id=? ORDER BY created_at,id").all(job);
+    return typedAll(this.db, dbSql.selectFrom("lifecycle_evictions").select(["id", "namespace"])
+      .where("job_id", "=", job).orderBy("created_at").orderBy("id"));
   }
 
   completed(key:Resource) {
-    return this.db.query<Pick<EvictionRow,"plan_json"|"result_json">,[string,string]>(`
-      SELECT plan_json,result_json FROM lifecycle_evictions
-      WHERE namespace=? AND resource_id=? AND finished_at IS NOT NULL`).all(key.namespace,key.id);
+    return typedAll(this.db, dbSql.selectFrom("lifecycle_evictions").select(["plan_json", "result_json"])
+      .where("namespace", "=", key.namespace).where("resource_id", "=", key.id).where("finished_at", "is not", null));
   }
 
   pending(device:string) {
-    return !!this.db.query(`SELECT 1 FROM lifecycle_evictions
-      WHERE finished_at IS NULL AND (json_extract(plan_json,'$.device')=? OR
-        json_type(plan_json,'$.device') IS NOT 'text' OR json_extract(plan_json,'$.device')='')
-      LIMIT 1`).get(device);
+    return !!typedGet(this.db, dbSql.selectFrom("lifecycle_evictions").select("id")
+      .where("finished_at", "is", null).where(sql<boolean>`(json_extract(plan_json,'$.device')=${device} OR
+        json_type(plan_json,'$.device') IS NOT 'text' OR json_extract(plan_json,'$.device')='')`).limit(1));
   }
 
   read<P extends Plan>(id:string, schema:{parse(value:unknown):P}, resource:(plan:P)=>Resource) {
-    const row = this.db.query<EvictionRow,[string]>("SELECT * FROM lifecycle_evictions WHERE id=?").get(id);
+    const row = typedGet(this.db, dbSql.selectFrom("lifecycle_evictions").selectAll().where("id", "=", id));
     if (!row) return null;
     const plan = schema.parse(JSON.parse(row.plan_json));
     const key = resource(plan);
@@ -84,8 +78,10 @@ export class EvictionStore {
   reserve(key:Resource, plan:Plan, jobId:number) {
     if (!this.db.inTransaction || !Number.isSafeInteger(jobId) || jobId<1 || !plan.device)
       throw new Error("Invalid cleanup reservation");
-    this.db.run(`INSERT INTO lifecycle_evictions(id,namespace,resource_id,plan_json,job_id,created_at)
-      VALUES(?,?,?,?,?,?)`,[plan.id,key.namespace,key.id,JSON.stringify(plan),jobId,plan.createdAt]);
+    typedRun(this.db, dbSql.insertInto("lifecycle_evictions").values({
+      id: plan.id, namespace: key.namespace, resource_id: key.id, plan_json: JSON.stringify(plan),
+      job_id: jobId, created_at: plan.createdAt,
+    }));
   }
 
   finish(id:string, evidence:
@@ -93,8 +89,8 @@ export class EvictionStore {
     | {outcome:"superseded";present:string[];absent:string[];restore(present:string[]):Record<string,unknown>}
   ) {
     if (!this.db.inTransaction) throw new Error("Cleanup requires a transaction");
-    const row = this.db.query<Pick<EvictionRow,"finished_at"|"plan_json">,[string]>(
-      "SELECT finished_at,plan_json FROM lifecycle_evictions WHERE id=?").get(id);
+    const row = typedGet(this.db, dbSql.selectFrom("lifecycle_evictions")
+      .select(["finished_at", "plan_json"]).where("id", "=", id));
     if (!row) throw new Error("Missing cleanup reservation");
     if (row.finished_at !== null) {
       if (evidence.outcome === "superseded") return;
@@ -102,8 +98,9 @@ export class EvictionStore {
     }
     const {outcome,present,absent} = removalResult(JSON.parse(row.plan_json),evidence);
     const details = evidence.outcome === "superseded" ? evidence.restore([...present]) : evidence;
-    if (this.db.run(`UPDATE lifecycle_evictions SET finished_at=?,result_json=?
-      WHERE id=? AND finished_at IS NULL`,[new Date().toISOString(),JSON.stringify({...details,outcome,present,absent}),id]).changes!==1)
+    if (typedRun(this.db, dbSql.updateTable("lifecycle_evictions").set({
+      finished_at: new Date().toISOString(), result_json: JSON.stringify({...details,outcome,present,absent}),
+    }).where("id", "=", id).where("finished_at", "is", null)).changes !== 1)
       throw new Error("Missing or completed cleanup reservation");
   }
 }

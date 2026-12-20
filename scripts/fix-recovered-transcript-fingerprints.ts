@@ -3,16 +3,17 @@
  * processChapterAnalysisJob will compute from the live audio files, so the
  * recovered transcripts hit the cache instead of triggering re-transcription.
  */
+import { dbSql, typedAll, typedRun } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import path from "node:path";
 import { fingerprintReader, installTranscript, isRecoveryFile, runRepair } from "./transcript-storage";
 
 export async function fixRecoveredFingerprints(db: Database, transcriptsDir: string) {
   const fingerprint = fingerprintReader(db);
-  const rows = db.query<{ manifestation_id: number; fingerprint: string; transcript_path: string }, []>(`
-    SELECT manifestation_id, fingerprint, transcript_path FROM manifestation_transcripts
-    WHERE status = 'succeeded' AND transcript_path IS NOT NULL
-  `).all();
+  const rows = typedAll(db, dbSql.selectFrom("manifestation_transcripts")
+    .select(["manifestation_id", "fingerprint", "transcript_path"])
+    .where("status", "=", "succeeded").where("transcript_path", "is not", null)
+    .$narrowType<{ transcript_path: string }>());
 
   for (const row of rows) {
     const id = row.manifestation_id;
@@ -23,9 +24,9 @@ export async function fixRecoveredFingerprints(db: Database, transcriptsDir: str
 
     const newPath = path.join(transcriptsDir, `m${id}-${correctFp}.json`);
     await installTranscript(db, row.transcript_path, newPath, () => {
-      db.query("UPDATE manifestation_transcripts SET fingerprint = ?, transcript_path = ? WHERE manifestation_id = ?")
-        .run(correctFp, newPath, id);
-      db.query("UPDATE chapter_analysis SET fingerprint = ? WHERE manifestation_id = ?").run(correctFp, id);
+      typedRun(db, dbSql.updateTable("manifestation_transcripts")
+        .set({ fingerprint: correctFp, transcript_path: newPath }).where("manifestation_id", "=", id));
+      typedRun(db, dbSql.updateTable("chapter_analysis").set({ fingerprint: correctFp }).where("manifestation_id", "=", id));
     });
     console.log(`m${id}: ${row.fingerprint.slice(0, 12)} -> ${correctFp.slice(0, 12)}`);
   }

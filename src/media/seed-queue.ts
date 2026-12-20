@@ -1,5 +1,5 @@
+import type { Access } from "../runtime/store-ports";
 import type { z } from "zod";
-import type { BooksRepo } from "../repo";
 import { reusePolicy, type ReuseDemand } from "./reuse-policy";
 import { selectedCopyOffer, selectedCopyId } from "./selected-copies";
 import { releaseOfferFromResult } from "./release-offer";
@@ -8,11 +8,11 @@ import {
   type CrossSeedScope, type CrossSeedCommand, type CrossSeedOrigin, type CrossSeedReceipt, type SeedCommand, type SeedReceipt,
 } from "./cross-seed-state";
 
-type ReuseOffers = Pick<BooksRepo, "selections"> & {
-  releaseInbox: Pick<BooksRepo["releaseInbox"], "entries">;
+type ReuseOffers = Access<"selections"> & {
+  releaseInbox: Pick<Access<"releaseInbox">["releaseInbox"], "entries">;
 };
-export type ReuseQueue = ReuseDemand & ReuseOffers & Pick<BooksRepo, "transaction" | "createJob" | "getJobStatus"> & {
-  crossSeed: Pick<BooksRepo["crossSeed"], "saveReceipt" | "contentRevision" | "receipt" | "hasFiles" | "hasRegistration" | "optimisticRegistration" | "attemptsForOffer">;
+export type ReuseQueue = ReuseDemand & ReuseOffers & Access<"transaction" | "createJob" | "getJobStatus"> & {
+  crossSeed: Pick<Access<"crossSeed">["crossSeed"], "saveReceipt" | "contentRevision" | "receipt" | "hasFiles" | "hasRegistration" | "optimisticRegistration" | "attemptsForOffer">;
 };
 
 export function assertCrossSeedDemand(repo: ReuseDemand, scope: CrossSeedScope) {

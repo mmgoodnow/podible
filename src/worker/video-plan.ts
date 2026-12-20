@@ -6,7 +6,6 @@ import { prepared, RejectedRelease } from "@podible/engine/acquisition";
 import { restoreDownload } from "./attach-download";
 import { transferSteps } from "./download-plan";
 import { acquisitionInput } from "./acquisition-input";
-import { type WorkerContext } from "./context";
 import type { JobRow } from "../app-types";
 import { fingerprint } from "../media/ranking";
 import { prepareMovie, prepareTv } from "./video-attempt";
@@ -27,7 +26,7 @@ function releaseSource(progress:{clear(stage:string):void;clearRegistration(stag
 }
 
 
-export async function movieInputs(ctx:WorkerContext, job:JobRow, services:MovieServices, inspections:MovieProgress) {
+export async function movieInputs(ctx: Parameters<typeof prepareMovie>[0], job:JobRow, services:MovieServices, inspections:MovieProgress) {
   const run = await prepareMovie(ctx,job,services);
   if (!run) return null;
   const {repo,acquisition,target,configuration} = run;
@@ -73,7 +72,7 @@ export async function movieInputs(ctx:WorkerContext, job:JobRow, services:MovieS
   }));
 }
 
-export async function tvInputs(ctx: WorkerContext, job: JobRow, services: TvServices,
+export async function tvInputs(ctx: Parameters<typeof prepareTv>[0], job: JobRow, services: TvServices,
   inspections: TvInspectionStore) {
   const run = await prepareTv(ctx, job, services, inspections);
   if (!run) return null;

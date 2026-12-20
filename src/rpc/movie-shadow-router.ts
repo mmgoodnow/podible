@@ -2,9 +2,13 @@ import { failureMessage } from "../job-outcome";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { defineMethod, defineRouter } from "./framework";
-import { RpcError } from "./shared";
+import { RpcError, type RpcContext } from "./shared";
 import { emptyParamsSchema, positiveIntSchema } from "./schemas";
 import { shadowCaseSchema, shadowReviewSchema } from "../movies/shadow-types";
+import type { Access } from "../runtime/store-ports";
+
+export type MovieShadowStores = Access<"getSettings" | "latestJobByType" | "movieShadow" | "createJob" | "retryJob">;
+
 const caseParams = z.object({ caseId: positiveIntSchema });
 export const movieShadowRouter = defineRouter({
   status: defineMethod({
@@ -32,7 +36,7 @@ export const movieShadowRouter = defineRouter({
         })
         .nullable(),
     }),
-    handler(ctx) {
+    handler(ctx: RpcContext<MovieShadowStores>) {
       const { radarrApiKey, ...settings } =
         ctx.repo.getSettings().movies.shadow;
       const job = ctx.repo.latestJobByType("movie_shadow_sync");
@@ -63,7 +67,7 @@ export const movieShadowRouter = defineRouter({
       items: z.array(shadowCaseSchema),
       nextCursor: z.number().nullable(),
     }),
-    handler(ctx, p) {
+    handler(ctx: RpcContext<MovieShadowStores>, p) {
       const items = ctx.repo.movieShadow.list(p.cursor, p.limit, p.includeHistory);
       return {
         items,
@@ -77,7 +81,7 @@ export const movieShadowRouter = defineRouter({
     summary: "Read shadow evidence, independent decision and human review.",
     paramsSchema: caseParams,
     resultSchema: z.object({ case: shadowCaseSchema }),
-    handler(ctx, p) {
+    handler(ctx: RpcContext<MovieShadowStores>, p) {
       const row = ctx.repo.movieShadow.get(p.caseId);
       if (!row) throw new RpcError(-32602, "Shadow case not found");
       return { case: row };
@@ -88,7 +92,7 @@ export const movieShadowRouter = defineRouter({
     summary: "Queue a read-only Radarr observation pass.",
     paramsSchema: emptyParamsSchema,
     resultSchema: z.object({ jobId: z.number() }),
-    handler(ctx) {
+    handler(ctx: RpcContext<MovieShadowStores>) {
       if (!ctx.repo.getSettings().movies.shadow.enabled)
         throw new RpcError(-32602, "Shadow mode is disabled");
       return {
@@ -105,7 +109,7 @@ export const movieShadowRouter = defineRouter({
     summary: "Retry failed shadow execution without changing external media.",
     paramsSchema: caseParams,
     resultSchema: z.object({ jobId: z.number() }),
-    handler(ctx, p) {
+    handler(ctx: RpcContext<MovieShadowStores>, p) {
       const row = ctx.repo.movieShadow.get(p.caseId);
       if (!row?.jobId || !["failed", "cancelled"].includes(row.status))
         throw new RpcError(-32602, "Case has no failed execution to retry");
@@ -120,7 +124,7 @@ export const movieShadowRouter = defineRouter({
       notes: z.string().max(4000),
     }),
     resultSchema: z.object({ case: shadowCaseSchema }),
-    handler(ctx, p) {
+    handler(ctx: RpcContext<MovieShadowStores>, p) {
       if (!ctx.repo.movieShadow.get(p.caseId))
         throw new RpcError(-32602, "Shadow case not found");
       ctx.repo.movieShadow.review(p.caseId, {

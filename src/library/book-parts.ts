@@ -1,9 +1,9 @@
 import type { AssetRow, JobRow } from "../app-types";
-import type { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 
-type Reader = Pick<BooksRepo,"acquisitionParts"|"getJob"> & {
-  assets:Pick<BooksRepo["assets"],"getAssetFiles"|"producerForAsset"|"editionPublisher">;
-  bookReleases:Pick<BooksRepo["bookReleases"],"get">;
+type Reader = Access<"acquisitionParts"|"getJob"> & {
+  assets:Pick<Access<"assets">["assets"],"getAssetFiles"|"producerForAsset"|"editionPublisher">;
+  bookReleases:Pick<Access<"bookReleases">["bookReleases"],"get">;
 };
 
 type Publication = {
@@ -62,7 +62,7 @@ export function bookPartWriters(repo:Reader, intent:Publication,
 
 // A request returning after file commit must follow the actual writers.
 // Their status decides whether to resume inspection or only publication.
-export function importedBookWriters(repo:BooksRepo, intent:Publication) {
+export function importedBookWriters(repo:Reader & Access<"assets">, intent:Publication) {
   const assets = repo.assets.listAssetsByManifestation(intent.candidateId);
   if (assets.length !== intent.parts) return;
   const parts = bookPartWriters(repo,intent,assets);

@@ -3,8 +3,7 @@ import { pathToFileURL } from "node:url";
 import { constants, Database } from "bun:sqlite";
 import { existsSync, lstatSync } from "node:fs";
 import { z } from "zod";
-import { sql } from "kysely";
-import { dbSql, typedGet } from "../src/db/typed";
+import { dbSql, sql, typedGet } from "@podible/database";
 
 function state(app: Database, key: string): unknown {
   const row = typedGet(app, dbSql.selectFrom("app_state").select("value_json").where("key", "=", key));
@@ -90,7 +89,7 @@ export function measureWindow(first: string, last: string, start: string, end: s
   }
   const outcome = sql<string>`json_extract(value_json,'$.outcome.kind')`;
   const created = sql<string>`json_extract(value_json,'$.createdAt')`;
-  const receipts = after.query("SELECT 1 FROM sqlite_schema WHERE name='lifecycle_reuse_operations'").get()
+  const receipts = typedGet(after, sql`SELECT 1 FROM sqlite_schema WHERE name='lifecycle_reuse_operations'`)
     ? sql<{value_json:string}>`lifecycle_reuse_operations`
     : sql<{value_json:string}>`(SELECT value_json FROM app_state WHERE key GLOB 'cross-seed:operation:*')`;
   const reuse = typedGet(after, dbSql.selectFrom(receipts.as("receipts")).select([

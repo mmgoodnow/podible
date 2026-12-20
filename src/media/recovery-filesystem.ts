@@ -1,3 +1,4 @@
+import type { Access } from "../runtime/store-ports";
 import {
   adoptedFilePath, adoptedRecordName, adoptedRecordSchema, finalizationPath, finalizedSchema, matchesIdentity, objectPath,
 } from "./storage-paths";
@@ -9,7 +10,6 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import type { BooksRepo } from "../repo";
 import type { LibraryViewEntry } from "./library-view";
 import { RECOVERY_ROW_LIMIT } from "./recovery-types";
 
@@ -60,7 +60,7 @@ export type RecoveryMount = {
   root: string; contentRoot: string; viewRoot: string; evidence: unknown;
 };
 /** The exact existing movie-content-mount pin is also used by owned TV storage. Never initializes it. */
-export function observeRecoveryMount(repo: BooksRepo, root: string, kind: "movies" | "tv" | "objects"): RecoveryMount {
+export function observeRecoveryMount(repo: Access<"getJsonState">, root: string, kind: "movies" | "tv" | "objects"): RecoveryMount {
   const contentRoot = kind === "objects" ? root : path.join(root, "objects"), viewRoot = path.join(root, "views", "plex", kind);
   try {
     if (!recoveryDirectory(root) || !recoveryDirectory(contentRoot) || realpathSync(root) !== root)

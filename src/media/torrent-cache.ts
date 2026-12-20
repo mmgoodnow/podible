@@ -1,7 +1,7 @@
+import type { RegistrationCache } from "../db/registration-cache";
 import { inspectMetainfo } from "./metainfo";
 import { fetchAutobrrTorrentBytes, fetchTorrentBytes, MetainfoHold, MetainfoHttpError, MAX_METAINFO_BYTES } from "./metainfo-client";
 
-import type { BooksRepo } from "../repo";
 import { normalizeInfoHash } from "./torrent";
 import { recordIndexerTraffic, type TrafficPurpose } from "./indexer-traffic";
 import { AUTOBRR_ID_PREFIX } from "./autobrr";
@@ -39,7 +39,10 @@ const pendingByDatabase = new WeakMap<object, Map<string, Promise<Manifest>>>();
 const unpinnedMetainfoMaxAgeMs = 30 * 60_000;
 
 export async function getOrFetchCachedTorrentBytes(
-  repo: BooksRepo,
+  repo: Parameters<typeof recordIndexerTraffic>[0] & {
+    readonly registrationCache: Pick<RegistrationCache<ReturnType<typeof inspectMetainfo>>,
+      "get" | "namespace" | "blockedUntil" | "defer" | "put">;
+  },
   identity: TorrentCacheIdentity,
   options: { onLog?: (message: string) => void; revalidate?: boolean; purpose?: TrafficPurpose;
     // Mutable book listings use the hash as a cache hint. Pinned offers must match even on a fresh fetch.

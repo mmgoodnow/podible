@@ -1,3 +1,4 @@
+import type { WorkerTask } from "./context";
 import { pollFeed } from "@podible/engine/feed";
 import { ingestItemFeed } from "../media/reuse-items";
 import { activeFormats } from "../media/formats";
@@ -15,10 +16,10 @@ import { IndexerError, indexerFailure, type IndexerFailure } from "@podible/appl
 import { boundedFeedBoundary, feedIdentity, feedReleaseKey } from "../media/release-inbox";
 import { enqueueReleaseMatches } from "../media/enqueue-release-matches";
 import { assertActive as assertWorkerActive } from "@podible/application/capabilities";
-import { type WorkerContext } from "./context";
 import type { FeedGapDiagnostics } from "../media/feed-gap";
 
-export type IndexerFeedContext = WorkerContext & {
+export type IndexerFeedContext = WorkerTask<"releaseInbox" | "transaction" | "catalog" | "movies" | "tv"> & {
+  repo: Parameters<typeof enqueueReleaseMatches>[0] & Parameters<typeof ingestItemFeed>[0];
   indexerFeedMediaSources?: (
     media: IndexerMedia,
   ) => Promise<DiscoveredIndexer[]>;

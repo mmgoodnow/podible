@@ -1,3 +1,4 @@
+import { dbSql, typedGet, typedAll, sql } from "@podible/database";
 import { ReleaseStore } from "@podible/lifecycle/store";
 import type { Database } from "bun:sqlite";
 
@@ -41,8 +42,8 @@ export function recordTvRejectionRelease(db: Database, acquisitionId: number, of
 // Re-read only the attempts linked to this key. 'unknown' may mean no
 // provider or conflicting providers; a retry must not break a tie.
 function refreshProvider(db: Database, store: ReleaseStore, id: string) {
-  const row = db.query<{provider:string},[string]>(`WITH linked AS (
-      SELECT acquisition_id FROM lifecycle_acquisition_releases WHERE release_id=?1
+  const row = typedGet(db, sql<{provider:string}>`WITH linked AS (
+      SELECT acquisition_id FROM lifecycle_acquisition_releases WHERE release_id=${id}
     ), movie_decisions(acquisition_id,body) AS (
       SELECT x.acquisition_id,m.decision_json FROM linked x
       JOIN lifecycle_acquisitions m ON m.id=x.acquisition_id AND m.id GLOB 'movie:*'
@@ -51,8 +52,8 @@ function refreshProvider(db: Database, store: ReleaseStore, id: string) {
       JOIN lifecycle_versions version ON version.acquisition_id=x.acquisition_id
       JOIN tv_version_keys v ON v.version_id=version.id
       WHERE version.acquisition_id GLOB 'tv:*'
-    ), evidence AS (${movieEvidence} UNION ALL ${tvEvidence})
-    SELECT ${supportedProvider} AS provider FROM evidence WHERE 'offer:' || key=?1`).get(id)!;
+    ), evidence AS (${sql.raw(movieEvidence)} UNION ALL ${sql.raw(tvEvidence)})
+    SELECT ${sql.raw(supportedProvider)} AS provider FROM evidence WHERE 'offer:' || key=${id}`)!;
   store.updateProvider(id,row.provider);
 }
 
@@ -60,20 +61,19 @@ export function recordDecisionReleases(db: Database, kind: "movie" | "tv", id: n
   if (kind !== "movie") return;
   const store = new ReleaseStore(db);
   const acquisition = "movie:" + id;
-  const keys = db.query<{ key: string }, [string,string]>(`
-    WITH movie_decisions(acquisition_id,body) AS (VALUES(?,?)), evidence AS (${movieEvidence})
-    SELECT DISTINCT key FROM evidence WHERE key IS NOT NULL`).all(acquisition, decisionJson);
+  const keys = typedAll(db, sql<{ key: string }>`
+    WITH movie_decisions(acquisition_id,body) AS (VALUES(${acquisition},${decisionJson})), evidence AS (${sql.raw(movieEvidence)})
+    SELECT DISTINCT key FROM evidence WHERE key IS NOT NULL`);
   for (const { key } of keys) reserveRelease(db,key,acquisition);
 
   // A replacement decision can retract a selection, but not an actual download.
-  const links = db.query<{ release_id: string }, [string]>(`
-    SELECT release_id FROM lifecycle_acquisition_releases
-    WHERE acquisition_id=? AND release_id GLOB 'offer:*'`).all(acquisition);
+  const links = typedAll(db, dbSql.selectFrom("lifecycle_acquisition_releases").select("release_id")
+    .where("acquisition_id", "=", acquisition).where(sql<boolean>`release_id GLOB 'offer:*'`));
   for (const { release_id } of links) {
     if (!keys.some(({ key }) => release_id === "offer:" + key)) {
-      const reservation = db.query<{bound:number|null},[string,string]>(`SELECT max(x.acquisition_id=?1) AS bound
+      const reservation = typedGet(db, sql<{bound:number|null}>`SELECT max(x.acquisition_id=${acquisition}) AS bound
         FROM lifecycle_transfers t LEFT JOIN lifecycle_acquisition_transfers x ON t.id=x.transfer_id
-        WHERE 'offer:' || t.offer_key=?2 GROUP BY t.offer_key`).get(acquisition,release_id);
+        WHERE 'offer:' || t.offer_key=${release_id} GROUP BY t.offer_key`);
       if (!reservation?.bound) store.retractSelection(acquisition,release_id,!!reservation);
     }
     refreshProvider(db, store, release_id);
@@ -84,9 +84,9 @@ export function recordTvVersionReleases(db: Database, acquisitionId: number, fac
 
   const store = new ReleaseStore(db);
   const acquisition = "tv:" + acquisitionId;
-  const keys = db.query<{ key: string }, [string,string]>(`
-    WITH tv_facts(acquisition_id,body) AS (VALUES(?,?)), evidence AS (${tvEvidence})
-    SELECT DISTINCT key FROM evidence WHERE key IS NOT NULL`).all(acquisition, factsJson);
+  const keys = typedAll(db, sql<{ key: string }>`
+    WITH tv_facts(acquisition_id,body) AS (VALUES(${acquisition},${factsJson})), evidence AS (${sql.raw(tvEvidence)})
+    SELECT DISTINCT key FROM evidence WHERE key IS NOT NULL`);
   for (const { key } of keys) {
     reserveRelease(db,key,acquisition);
     refreshProvider(db, store, "offer:" + key);

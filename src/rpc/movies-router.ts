@@ -8,8 +8,17 @@ import { movieCatalog, searchMovieReleases } from "../movies/runtime";
 import { movieRequestView } from "../movies/service";
 import { withdrawMediaRequest } from "../media/request-lifecycle";
 import { movieVersionSpecSchema, policyForMovieVersion } from "@podible/movies/versions";
+import type { Access } from "../runtime/store-ports";
 
-function owned(ctx: RpcContext, requestId: number) {
+type MovieReads = Parameters<typeof movieRequestView>[0] & {
+  readonly movies: Pick<Access<"movies">["movies"], "movieByTmdb" | "requestsForMovie" | "availableByTmdb" | "requests" | "requestById">;
+};
+export type MoviesStores = Access<"movies" | "getSettings" | "readSettings" | "transaction" | "admit">
+  & Parameters<typeof movieRequestView>[0]
+  & Parameters<typeof withdrawMediaRequest>[0]
+  & Parameters<typeof searchMovieReleases>[0];
+
+function owned(ctx: RpcContext<{ readonly movies: Pick<Access<"movies">["movies"], "requestById"> }>, requestId: number) {
   const request = ctx.repo.movies.requestById(requestId);
   if (!request || request.user_id !== ctx.session!.user_id)
     throw new RpcError(-32003, "Movie request not found");
@@ -29,7 +38,7 @@ export const moviesRouter = defineRouter({
       catalogConfigured: z.boolean(),
       acquisitionConfigured: z.boolean(),
     }),
-    handler(ctx) {
+    handler(ctx: RpcContext<Access<"getSettings">>) {
       const s = ctx.repo.getSettings();
       return {
         catalogConfigured: Boolean(
@@ -53,7 +62,7 @@ export const moviesRouter = defineRouter({
     summary: "Search the movie catalog.",
     paramsSchema: z.object({ query: z.string().trim().min(1).max(200) }),
     resultSchema: z.object({ results: z.array(catalogMovieSchema) }),
-    async handler(ctx, input) {
+    async handler(ctx: RpcContext<Access<"getSettings">>, input) {
       return {
         results: await (
           ctx.movieServices?.catalog ?? movieCatalog(ctx.repo.getSettings())
@@ -71,7 +80,7 @@ export const moviesRouter = defineRouter({
       requests: z.array(movieRequestViewSchema),
       availableInLibrary: z.boolean(),
     }),
-    async handler(ctx, input) {
+    async handler(ctx: RpcContext<MovieReads & Access<"getSettings">>, input) {
       const movie = ctx.repo.movies.movieByTmdb(input.tmdbId) ?? await (
         ctx.movieServices?.catalog ?? movieCatalog(ctx.repo.getSettings())
       ).get(input.tmdbId);
@@ -86,7 +95,7 @@ export const moviesRouter = defineRouter({
     summary: "Read optional movie credits, genres, runtime and related titles without blocking movie availability.",
     paramsSchema: z.object({ tmdbId: positiveIntSchema }).strict(),
     resultSchema: moviePageExtrasSchema.nullable(),
-    async handler(ctx, { tmdbId }) {
+    async handler(ctx: RpcContext<Access<"readSettings">>, { tmdbId }) {
       const settings = ctx.repo.readSettings();
       const catalog = ctx.movieServices?.catalog ?? (settings?.movies.tmdbAccessToken.trim() ? movieCatalog(settings) : null);
       return await catalog?.pageExtras?.(tmdbId) ?? null;
@@ -97,7 +106,7 @@ export const moviesRouter = defineRouter({
     summary: "Request a movie, sharing compatible acquisition work.",
     paramsSchema: z.object({ tmdbId: positiveIntSchema, version: movieVersionSpecSchema.optional() }).strict(),
     resultSchema: requestResult,
-    async handler(ctx, input) {
+    async handler(ctx: RpcContext<MoviesStores>, input) {
       const movie = ctx.repo.movies.movieByTmdb(input.tmdbId) ?? await (
         ctx.movieServices?.catalog ?? movieCatalog(ctx.repo.getSettings())
       ).get(input.tmdbId);
@@ -122,7 +131,7 @@ export const movieRequestsRouter = defineRouter({
     summary: "List the user's movie requests and progress.",
     paramsSchema: emptyParamsSchema,
     resultSchema: z.object({ requests: z.array(movieRequestViewSchema) }),
-    handler(ctx) {
+    handler(ctx: RpcContext<MovieReads>) {
       return {
         requests: ctx.repo.movies
           .requests(ctx.session!.user_id)
@@ -136,7 +145,7 @@ export const movieRequestsRouter = defineRouter({
     summary: "Read request availability and its semantic timeline.",
     paramsSchema: requestParams,
     resultSchema: requestResult,
-    handler(ctx, input) {
+    handler(ctx: RpcContext<MovieReads>, input) {
       owned(ctx, input.requestId);
       return { request: movieRequestView(ctx.repo, input.requestId) };
     },
@@ -147,7 +156,7 @@ export const movieRequestsRouter = defineRouter({
       "Start a fresh movie search, retaining previous versions and downloads.",
     paramsSchema: requestParams,
     resultSchema: requestResult,
-    handler(ctx, input) {
+    handler(ctx: RpcContext<MoviesStores>, input) {
       const request = owned(ctx, input.requestId);
       if (request.withdrawn_at)
         throw new RpcError(
@@ -164,7 +173,7 @@ export const movieRequestsRouter = defineRouter({
       "Search for a policy-eligible upgrade without removing the current version.",
     paramsSchema: requestParams,
     resultSchema: requestResult,
-    handler(ctx, input) {
+    handler(ctx: RpcContext<MoviesStores>, input) {
       const request = owned(ctx, input.requestId);
       if (request.withdrawn_at)
         throw new RpcError(-32602, "Request was withdrawn");
@@ -178,7 +187,7 @@ export const movieRequestsRouter = defineRouter({
       "Withdraw this request; shared acquisitions continue for other users.",
     paramsSchema: requestParams,
     resultSchema: requestResult,
-    handler(ctx, input) {
+    handler(ctx: RpcContext<MoviesStores>, input) {
       const request = owned(ctx, input.requestId);
       withdrawMediaRequest(ctx.repo, "movies", request.id);
       return { request: movieRequestView(ctx.repo, input.requestId) };
@@ -205,7 +214,7 @@ export const movieRequestsRouter = defineRouter({
         }),
       ),
     }),
-    async handler(ctx, input) {
+    async handler(ctx: RpcContext<MoviesStores>, input) {
       const request = owned(ctx, input.requestId);
       const target = ctx.repo.movies.target(request.target_id)!;
       const movie = ctx.repo.movies.movie(target.movie_id)!;
@@ -238,7 +247,7 @@ export const movieRequestsRouter = defineRouter({
       resultIndex: z.number().int().nonnegative(),
     }),
     resultSchema: requestResult,
-    handler(ctx, input) {
+    handler(ctx: RpcContext<MoviesStores>, input) {
       const request = owned(ctx, input.requestId);
       if (request.withdrawn_at)
         throw new RpcError(-32602, "Request was withdrawn");

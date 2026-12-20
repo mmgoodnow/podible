@@ -1,10 +1,10 @@
 import { observedFiles } from "../media/observed-files";
 import type { JobRow } from "../app-types";
 import type { AppSettings } from "@podible/application/settings-schema";
-import type { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 import { TEXT_AGENT_MODEL } from "../ai-models";
 import type { ModelProvider } from "@openai/agents-core";
-import type { Repository, Settings } from "../runtime/capabilities";
+import type { Stores, Settings } from "../runtime/capabilities";
 import { assertActive, type Lease } from "@podible/application/capabilities";
 import { createMovieDecider } from "./agents";
 import type { MovieDecider } from "./operations";
@@ -25,7 +25,7 @@ export type MovieShadowServices = {
   probe: typeof probeVideo;
 };
 type Configuration = Settings & { modelProvider?: ModelProvider };
-type Context = Configuration & Repository & Lease & { movieShadowServices?: MovieShadowServices };
+type Context = Configuration & Stores<"movieShadow"> & Lease & { movieShadowServices?: MovieShadowServices };
 
 export function configuredShadowServices(
   ctx: Configuration,
@@ -51,7 +51,7 @@ export async function shadowInventory(
     files: inventory.files.map(({ path, name, sizeBytes, mtimeMs }) => ({ path, name, sizeBytes, mtimeMs })),
   };
 }
-export function queueShadowCase(repo: BooksRepo, caseId: number) {
+export function queueShadowCase(repo: Access<"movieShadow" | "createJob">, caseId: number) {
   return repo.movieShadow.transaction(() => {
     const job = repo.createJob({
       type: "movie_shadow_evaluate",
@@ -64,7 +64,7 @@ export function queueShadowCase(repo: BooksRepo, caseId: number) {
   });
 }
 export async function syncMovieShadow(
-  ctx: Context,
+  ctx: Context & Stores<"createJob">,
   services = ctx.movieShadowServices ?? configuredShadowServices(ctx),
 ) {
   const settings = ctx.getSettings();

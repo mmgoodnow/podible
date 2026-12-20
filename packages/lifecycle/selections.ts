@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { dbSql, typedAll, typedGet, typedRun, sql } from "@podible/database";
 
 export const selectionsSchema = `
   CREATE TABLE IF NOT EXISTS lifecycle_selections (
@@ -44,26 +45,24 @@ function sameIdentity(a: Offer, b: Offer) {
 export class SelectionStore {
   constructor(private readonly db: Database) {}
   keys(media:string, acquisitionId: Identity) {
-    return this.db.query<{selected_key:string},[string,Identity]>(
-      "SELECT selected_key FROM lifecycle_selections WHERE media=? AND acquisition_id=? ORDER BY rowid"
-    ).all(media,acquisitionId).map(row => row.selected_key);
+    return typedAll(this.db, dbSql.selectFrom("lifecycle_selections").select("selected_key")
+      .where("media", "=", media).where("acquisition_id", "=", String(acquisitionId)).orderBy(sql`rowid`))
+      .map(row => row.selected_key);
   }
 
   get(media: string, acquisitionId: Identity, key: string): Group | null {
-    const row = this.db.query<{ selected_json: string; review_json: string | null }, [string, Identity, string]>(
-      `SELECT selected_json, review_json FROM lifecycle_selections
-       WHERE media=? AND acquisition_id=? AND selected_key=?`).get(media, acquisitionId, key);
+    const row = typedGet(this.db, dbSql.selectFrom("lifecycle_selections").select(["selected_json", "review_json"])
+      .where("media", "=", media).where("acquisition_id", "=", String(acquisitionId)).where("selected_key", "=", key));
     if (!row) return null;
-    const copies = this.db.query<{ copy_json: string }, [string, Identity, string]>(
-      `SELECT copy_json FROM lifecycle_selected_copies
-       WHERE media=? AND acquisition_id=? AND selected_key=? ORDER BY sequence`).all(media, acquisitionId, key);
+    const copies = typedAll(this.db, dbSql.selectFrom("lifecycle_selected_copies").select("copy_json")
+      .where("media", "=", media).where("acquisition_id", "=", String(acquisitionId))
+      .where("selected_key", "=", key).orderBy("sequence"));
     return { selected: JSON.parse(row.selected_json), copies: copies.map(c => JSON.parse(c.copy_json)),
       ...(row.review_json === null ? {} : { review: JSON.parse(row.review_json) }) };
   }
 
   copy(id: string): Copy | null {
-    const row = this.db.query<{ copy_json: string }, [string]>(
-      "SELECT copy_json FROM lifecycle_selected_copies WHERE id=?").get(id);
+    const row = typedGet(this.db, dbSql.selectFrom("lifecycle_selected_copies").select("copy_json").where("id", "=", id));
     return row ? JSON.parse(row.copy_json) : null;
   }
 
@@ -73,9 +72,9 @@ export class SelectionStore {
     const local = this.get(scope.media, acquisitionId, key)?.copies ?? [];
     if (local.some(c => c.scope.targetId !== scope.targetId))
       throw new Error("Selected copies do not belong to this source and target");
-    const rows = this.db.query<{ copy_json: string }, [string, Identity, string]>(
-      `SELECT copy_json FROM lifecycle_selected_copies
-       WHERE media=? AND target_id=? AND selected_key=? ORDER BY sequence`).all(scope.media, scope.targetId, key);
+    const rows = typedAll(this.db, dbSql.selectFrom("lifecycle_selected_copies").select("copy_json")
+      .where("media", "=", scope.media).where("target_id", "=", String(scope.targetId))
+      .where("selected_key", "=", key).orderBy("sequence"));
     const known = new Map(local.map(c => [c.offer.key, c]));
     for (const row of rows) {
       const copy: Copy = JSON.parse(row.copy_json);
@@ -95,10 +94,12 @@ export class SelectionStore {
           previous.copies.some(c => c.scope.targetId !== scope.targetId)))
         throw new Error("Selection identity changed");
       if (!previous || review !== undefined) {
-        this.db.run(`INSERT INTO lifecycle_selections(media, acquisition_id, selected_json, review_json)
-          VALUES(?,?,?,?) ON CONFLICT(media, acquisition_id, selected_key) DO UPDATE SET
-          selected_json=excluded.selected_json, review_json=excluded.review_json`,
-          [scope.media, acquisitionId, JSON.stringify(selected), review === undefined ? null : JSON.stringify(review)]);
+        typedRun(this.db, dbSql.insertInto("lifecycle_selections").values({
+          media: scope.media, acquisition_id: String(acquisitionId), selected_json: JSON.stringify(selected),
+          review_json: review === undefined ? null : JSON.stringify(review),
+        }).onConflict(oc => oc.columns(["media", "acquisition_id", "selected_key"]).doUpdateSet(eb => ({
+          selected_json: eb.ref("excluded.selected_json"), review_json: eb.ref("excluded.review_json"),
+        }))));
       }
       const known = new Map(previous?.copies.map(c => [c.offer.key, c]));
       for (const offer of alternatives) {
@@ -111,7 +112,7 @@ export class SelectionStore {
         if (known.size >= 2000) throw new Error("Too many selected copies");
         const copy = { id: selectedCopyId(JSON.stringify([scope, acquisitionId, selected.key, offer.key])),
           scope, acquisitionId, selectedOfferKey: selected.key, offer };
-        this.db.run("INSERT INTO lifecycle_selected_copies(copy_json) VALUES(?)", [JSON.stringify(copy)]);
+        typedRun(this.db, dbSql.insertInto("lifecycle_selected_copies").values({ copy_json: JSON.stringify(copy) }));
         known.set(offer.key, copy);
       }
       return { selected: previous && review === undefined ? previous.selected : selected,

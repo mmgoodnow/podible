@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import { HTTPException } from "hono/http-exception";
 
 import { BUILD_INFO, type BuildInfo } from "./build-info";
-import { BooksRepo } from "./repo";
+
 import { createAdminRoutes } from "./http/admin-routes";
 import {
   createAssetsIndexRoutes,
@@ -33,8 +33,26 @@ import { AcquisitionEvents } from "./runtime/acquisition-events";
 import { linkedFamilies } from "./media/formats";
 import { bindCatalogs } from "./runtime/family-host";
 
+type HttpStores = Parameters<typeof createRequestContextMiddleware>[0]
+  & Parameters<typeof createLoginRoutes>[0]
+  & Parameters<typeof createLogoutRoutes>[0]
+  & Parameters<typeof createAppAuthRoutes>[0]
+  & Parameters<typeof createActivityRoutes>[0]
+  & Parameters<typeof createAdminRoutes>[0]
+  & Parameters<typeof createRpcRoutes>[0]
+  & Parameters<typeof createTrpcRoutes>[0]
+  & Parameters<typeof createMetricsRoutes>[0]
+  & Parameters<typeof createAutobrrRoutes>[0]
+  & Parameters<typeof createAssetsIndexRoutes>[0]
+  & Parameters<typeof createStreamRoutes>[0]
+  & Parameters<typeof createChaptersRoutes>[0]
+  & Parameters<typeof createTranscriptsRoutes>[0]
+  & Parameters<typeof createCoverRoutes>[0]
+  & Parameters<typeof createEbookRoutes>[0]
+  & Parameters<typeof createFeedRoutes>[0];
+
 export function createPodibleFetchHandler(
-  repo: BooksRepo,
+  repo: HttpStores,
   startTime: number,
   buildInfo: BuildInfo | null = BUILD_INFO,
   dependencies: {

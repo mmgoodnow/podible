@@ -1,3 +1,9 @@
+import type { JobStore } from "../db/job-store";
+import type { SettingsStore } from "../db/settings-store";
+import type { setStewardshipBindingProof } from "../db/lifecycle/transfers";
+import type { MovieRepo } from "../movies/repo";
+import type { BookTorrentsRepo } from "./book-torrents";
+import type { readStewardshipInventory } from "./stewardship-inventory";
 import { managedRoots } from "./managed-roots";
 import { seedObligation } from "@podible/engine/retirement";
 import { captureReuseRoot, publishedReuseLayoutCapabilities } from "./reuse-layout";
@@ -6,7 +12,6 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import type { BooksRepo } from "../repo";
 import { readTransmissionIdentity } from "./managed-transmission";
 import { completeTransmissionSeed, TransmissionRpc } from "./transmission-client";
 import { readRetirementEvidence, recordRetirementEvidence } from "./torrent-retirement-evidence";
@@ -15,11 +20,20 @@ import {
   stewardshipObservationSchema, stewardshipStatusParamsSchema, stewardshipStatusSchema,
   type StewardshipSource, type StewardshipStatusSource, type StewardshipObservation, type StewardshipCollectResult,
 } from "./torrent-stewardship-types";
-import type { StewardshipTitleInput } from "./stewardship-titles";
+import type { readStewardshipTitles, StewardshipTitleInput } from "./stewardship-titles";
 import { stewardshipBindingFromSettings, stewardshipPrivateIdSchema, type Binding } from "./stewardship-binding";
 import { stewardshipStatusIndex } from "./stewardship-status-index";
 import type { StewardshipAttentionScope } from "./stewardship-attention-query";
 export type { Binding } from "./stewardship-binding";
+
+type BoundQuery<F> = F extends (db: infer _Db, ...args: infer Args) => infer Result ? (...args: Args) => Result : never;
+type InventoryRead = { readStewardshipInventory: BoundQuery<typeof readStewardshipInventory> };
+type TitleRead = { readStewardshipTitles: BoundQuery<typeof readStewardshipTitles> };
+type SettingsRead = Pick<SettingsStore, "readSettings">;
+type BindingRead = SettingsRead & {
+  readonly bookTorrents: Pick<BookTorrentsRepo, "get">;
+  readonly movies: Pick<MovieRepo, "torrent">;
+};
 
 const PREFIX = "torrent-stewardship:v1:";
 const ANNOUNCEMENT_SPACING_SECONDS = 15 * 60;
@@ -53,7 +67,7 @@ export type StewardshipAdapters = {
   now?: () => number;
   deadlineMs?: number;
   assertActive?: () => void;
-  retirement?: import("./torrent-retirement").TorrentRetirementAdapters;
+  retirement?: import("./torrent-retirement-types").TorrentRetirementAdapters;
 };
 
 /** Bound response bytes before the existing private RPC parser sees JSON. */
@@ -84,17 +98,17 @@ export function stewardshipConnection(adapters: StewardshipAdapters): Stewardshi
       get: (ids, selected) => rpc.call("torrent-get", { ids, fields: selected }) };
   } catch { return null; }
 }
-export function stewardshipBinding(repo: BooksRepo, source: StewardshipSource, row: Record<string, unknown>, privateId: string): Binding | null {
+export function stewardshipBinding(repo: SettingsRead, source: StewardshipSource, row: Record<string, unknown>, privateId: string): Binding | null {
   return stewardshipBindingFromSettings(repo.readSettings(), source, row, privateId);
 }
-export function findBinding(repo: BooksRepo, {source, clientId, infoHash}: {
+export function findBinding(repo: BindingRead, {source, clientId, infoHash}: {
   source: StewardshipSource; clientId: string; infoHash: string;
 }) {
   const row = source === "books" ? repo.bookTorrents.get(infoHash) : repo.movies.torrent(clientId, infoHash);
   return row ? stewardshipBinding(repo, source, { ...row }, clientId) : null;
 }
 
-export function stewardshipBindingPage(repo: BooksRepo, source: StewardshipStatusSource, offset: number, limit: number, privateId: string | null, attention?: StewardshipAttentionScope) {
+export function stewardshipBindingPage(repo: InventoryRead & SettingsRead, source: StewardshipStatusSource, offset: number, limit: number, privateId: string | null, attention?: StewardshipAttentionScope) {
   const raw = repo.readStewardshipInventory({ source, offset, limit, ...(attention ? { attention } : {}) });
   const settings = repo.readSettings();
   const titleIds = new Map<string, { source: StewardshipSource; id: number }>();
@@ -113,7 +127,7 @@ export function stewardshipBindingPage(repo: BooksRepo, source: StewardshipStatu
     sourceRows: raw.total, nextOffset: offset + raw.rows.length < matching ? offset + raw.rows.length : null };
 }
 
-export function stewardshipPageTitles(repo: BooksRepo, current: Pick<ReturnType<typeof stewardshipBindingPage>, "titleIds">) {
+export function stewardshipPageTitles(repo: TitleRead, current: Pick<ReturnType<typeof stewardshipBindingPage>, "titleIds">) {
   const input: StewardshipTitleInput = { books: [], screen: [] };
   for (const ref of current.titleIds.values()) if (!input[ref.source].includes(ref.id)) input[ref.source].push(ref.id);
   return new Map(repo.readStewardshipTitles(input).map(row => [`${row.source}:${row.id}`, row]));
@@ -131,7 +145,7 @@ async function marker(file: string): Promise<Record<string, unknown>> {
     return z.record(z.string(), z.unknown()).parse(JSON.parse(await handle.readFile("utf8")));
   } finally { await handle.close(); }
 }
-export async function verifyStewardshipDirectory(repo: BooksRepo, target: Binding) {
+export async function verifyStewardshipDirectory(repo: SettingsRead, target: Binding) {
   await canonicalDirectory(target.root); await canonicalDirectory(target.directory);
   if (target.media === "books") {
     const library = await fs.realpath(repo.readSettings()!.libraryRoot);
@@ -211,12 +225,12 @@ function observation(target: Binding, row: z.infer<typeof torrentSchema>, now: n
     consistentUnregisteredAnnouncements: streak, repeatedUnregistered: streak >= 3,
   };
 }
-function saved(repo: BooksRepo, target: Binding) {
+function saved(repo: Pick<SettingsStore, "getJsonState">, target: Binding) {
   const result = historySchema.safeParse(repo.getJsonState(PREFIX + "observation:" + target.key));
   return result.success && result.data.latest.bindingDigest === target.bindingDigest ? result.data : null;
 }
 
-export function observedSeedFloor(repo: BooksRepo, binding: Binding, evidence = readRetirementEvidence(repo,binding.key)): number {
+export function observedSeedFloor(repo: Pick<SettingsStore, "getJsonState">, binding: Binding, evidence = readRetirementEvidence(repo,binding.key)): number {
   const history = saved(repo, binding);
   const floor = evidence?.bindingDigest === binding.bindingDigest ? evidence.actualSeedSeconds ?? 0 : 0;
   if (!history) return floor;
@@ -225,12 +239,17 @@ export function observedSeedFloor(repo: BooksRepo, binding: Binding, evidence = 
 }
 
 /** Scheduling hint only; collection still verifies private-client ownership. Tombstones retain seed obligations. */
-export function hasTorrentStewardshipBindings(repo: BooksRepo): boolean {
+export function hasTorrentStewardshipBindings(repo: InventoryRead): boolean {
   return repo.readStewardshipInventory({ source: "all", offset: 0, limit: 1 }).total > 0;
 }
 
+type StewardshipStore = InventoryRead & TitleRead & SettingsRead & Pick<JobStore, "transaction"> &
+  Pick<SettingsStore, "getJsonState" | "setJsonState"> & {
+    setStewardshipBindingProof: BoundQuery<typeof setStewardshipBindingProof>;
+  };
+
 export class TorrentStewardship {
-  constructor(private repo: BooksRepo, private adapters: StewardshipAdapters = {}) {}
+  constructor(private repo: StewardshipStore, private adapters: StewardshipAdapters = {}) {}
   status(input: z.input<typeof stewardshipStatusParamsSchema> = {}) {
     const params = stewardshipStatusParamsSchema.parse(input), now = (this.adapters.now ?? Date.now)();
     const engine = stewardshipConnection(this.adapters);

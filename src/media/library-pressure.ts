@@ -1,5 +1,5 @@
 import { assertActive, type Lease } from "@podible/application/capabilities";
-import { type Maintenance, type Repository } from "../runtime/capabilities";
+import { type Maintenance, type Stores } from "../runtime/capabilities";
 import { auditPressurePage, type PressureSource } from "@podible/engine/retention";
 import { requesterCount } from "@podible/engine/demand";
 import path from "node:path";
@@ -14,7 +14,11 @@ function cursor(value: unknown) {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
 }
 
-export function seasons(ctx: Repository & Maintenance<"id">, job: number, adapters: TvRetentionAdapters = {}): PressureSource {
+type PressureCursor = Stores<"getJsonState" | "setJsonState" | "testRequests">;
+type SeasonPressure = PressureCursor & Maintenance<"id"> & { readonly repo: ConstructorParameters<typeof TvRetentionService>[0] };
+type FilmPressure = PressureCursor & Lease & { readonly repo: Parameters<typeof prepareMovieEviction>[0] };
+
+export function seasons(ctx: SeasonPressure, job: number, adapters: TvRetentionAdapters = {}): PressureSource {
   const { repo } = ctx;
   const service = new TvRetentionService(repo, adapters);
   return {
@@ -48,7 +52,7 @@ export function seasons(ctx: Repository & Maintenance<"id">, job: number, adapte
   };
 }
 
-export function films(ctx: Repository & Lease, job: number, adapters: RetentionAdapters): PressureSource {
+export function films(ctx: FilmPressure, job: number, adapters: RetentionAdapters): PressureSource {
   const { repo } = ctx;
   return {
     async observe() {

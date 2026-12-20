@@ -6,7 +6,7 @@ import { z } from "zod";
 import { hasStoredManifestationTranscriptPayload } from "../library/chapter-analysis";
 import { streamExtensionForManifestation } from "../library/media";
 import { computeDownloadFraction, pseudoProgressForMediaStatus, pseudoProgressForRelease } from "../library/progress";
-import { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 import type { BookDownloadClient } from "../media/book-torrents";
 import type { JobRow, LibraryBook, SessionWithUserRow } from "../app-types";
 import { distinctReadings, readBookTransfers } from "../runtime/acquisition-transfer";
@@ -40,14 +40,52 @@ export type RpcFailure = {
 
 export type RpcAuthLevel = "public" | "user" | "admin";
 
-export type RpcContext = {
+// Only the transport must satisfy every registered handler.
+type DispatchStores = import("./admin-web-router").AdminWebStores
+  & import("./agent-router").AgentStores
+  & import("./auth-router").AuthStores
+  & import("./book-web-router").BookWebStores
+  & import("./catalog-router").CatalogStores
+  & import("./cross-seed-router").CrossSeedStores
+  & import("./downloads-router").DownloadsStores
+  & import("./import-router").ImportStores
+  & import("./indexer-feeds-router").IndexerFeedsStores
+  & import("./issues-router").IssuesStores
+  & import("./items-router").ItemsStores
+  & import("./jobs-router").JobsStores
+  & import("./library-router").LibraryStores
+  & import("./movie-dual-write-router").MovieDualWriteStores
+  & import("./movie-shadow-router").MovieShadowStores
+  & import("./movies-router").MoviesStores
+  & import("./notifications-router").NotificationsStores
+  & import("./openlibrary-router").OpenLibraryStores
+  & import("./recovery-router").RecoveryStores
+  & import("./retention-router").RetentionStores
+  & import("./search-router").SearchStores
+  & import("./settings-router").SettingsStores
+  & import("./stewardship-router").StewardshipStores
+  & import("./system-router").SystemStores
+  & import("./torrent-retirement-router").TorrentRetirementStores
+  & import("./transfer-metrics-router").TransferMetricsStores
+  & import("./tv-retention-router").TvRetentionStores
+  & import("./tv-router").TvStores
+  & import("./tv-shadow-router").TvShadowStores
+  & Parameters<typeof import("../runtime/acquisition-transfer").transferSamples>[0]
+  & Parameters<typeof import("../runtime/acquisition-transfer").canWatchTransfer>[0]
+  & { readonly identity: Pick<Access<"identity">["identity"], "getSessionByTokenHash"> };
+
+type PlaybackReads = Parameters<typeof hasStoredManifestationTranscriptPayload>[0] & {
+  readonly assets: Pick<Access<"assets">["assets"], "editions" | "getAssetFiles">;
+};
+
+export type RpcContext<Repo = DispatchStores> = {
   itemServices?: Pick<import("../media/item-family").ItemServices,"families"> &
     Partial<Pick<import("../media/item-family").ItemServices,"storage"|"discover">> & {client?:{id:string}};
   acquisitionEvents?: import("../runtime/acquisition-events").AcquisitionEvents;
   acquisitionTransmission?: import("./admin-torrents").AdminTransmissionReader;
   bookTorrentClient?: import("../media/torrent-client").TorrentClient;
   movieServices?: import("../movies/operations").MovieServices;
-  repo: BooksRepo;
+  readonly repo: Repo;
   startTime: number;
   request: Request;
   session: SessionWithUserRow | null;
@@ -105,13 +143,14 @@ type DownloadProgress = {
   percent: number | null;
 };
 
-export type DownloadRpcView = ReturnType<BooksRepo["listDownloads"]>[number] & {
+type Download = ReturnType<Access<"listDownloads">["listDownloads"]>[number];
+export type DownloadRpcView = Download & {
   fullPseudoProgress: number;
   downloadProgress?: DownloadProgress;
 };
 
 export async function enrichDownload(
-  download: ReturnType<BooksRepo["listDownloads"]>[number],
+  download: Download,
   client: BookDownloadClient | null
 ): Promise<DownloadRpcView> {
   if (!download.current || download.registration_id === null || !["running","queued"].includes(download.job_status) ||
@@ -150,7 +189,7 @@ export async function enrichDownload(
   }
 }
 
-export function enrichJob(ctx: RpcContext, job: JobRow): JobRow {
+export function enrichJob(ctx: RpcContext<{ readonly catalog: Pick<Access<"catalog">["catalog"], "getBookRow"> }>, job: JobRow): JobRow {
   if (job.book_id == null) return job;
   const book = ctx.repo.catalog.getBookRow(job.book_id);
   return {
@@ -167,7 +206,7 @@ function mediaPseudoProgress(status: LibraryBook["audioStatus"] | LibraryBook["e
 }
 
 export async function enrichLibraryBookProgress(
-  repo: BooksRepo,
+  repo: Parameters<typeof readBookTransfers>[0],
   book: LibraryBook,
   client: BookDownloadClient | null
 ): Promise<LibraryBook> {
@@ -204,7 +243,7 @@ function requestOrigin(request: Request): string {
   return `${proto}://${url.host}`;
 }
 
-export function buildLibraryPlayback(repo: BooksRepo, request: Request, bookId: number): LibraryPlayback {
+export function buildLibraryPlayback(repo: PlaybackReads, request: Request, bookId: number): LibraryPlayback {
   const origin = requestOrigin(request);
   const { audio: audioChoice, options: audioCandidates, ebookAsset } = repo.assets.editions(bookId);
   const buildAudioOption = (candidate: (typeof audioCandidates)[number]): LibraryPlaybackAudio | null => {
@@ -241,7 +280,7 @@ export function buildLibraryPlayback(repo: BooksRepo, request: Request, bookId: 
   return { audio, audioOptions, ebook };
 }
 
-export function enrichLibraryBookPlayback(repo: BooksRepo, request: Request, book: LibraryBook): LibraryBookWithPlayback {
+export function enrichLibraryBookPlayback(repo: PlaybackReads, request: Request, book: LibraryBook): LibraryBookWithPlayback {
   return {
     ...book,
     playback: buildLibraryPlayback(repo, request, book.id),

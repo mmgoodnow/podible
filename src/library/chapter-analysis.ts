@@ -1,5 +1,5 @@
 import { assertActive, log, type LogSink } from "@podible/application/capabilities";
-import { type Repository, type Settings } from "../runtime/capabilities";
+import { type Stores, type Settings } from "../runtime/capabilities";
 import { checkChunk, chunkDigest, type EpubChapterEntry, type EpubTextKind, type EpubWord, type StoredTranscriptPayload,
   type StoredTranscriptUtterance, type TranscriptChunkPlan, type TranscriptSegment, type TranscriptWord,
   type PersistedTranscriptChunk, type TranscribedChunk } from "./chapter-evidence";
@@ -23,11 +23,15 @@ import { configDir, ensureConfigDirSync } from "../config";
 import type { AppSettings } from "@podible/application/settings-schema";
 import type { AssetFileRow, AssetRow, BookRow, JobRow, ManifestationRow } from "../app-types";
 import { readFfprobeChapters } from "../media/probe-cache";
-import type { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 import { slugify } from "../utils/strings";
 import { runAgenticChapterCurationDetailed } from "./chapter-curation";
 import { rethrowChapterExecutionError, type ChapterExecutionContext } from "./chapter-execution";
 import type { ChapterCurationTiming } from "./chapter-curation";
+
+type TranscriptReads = Access<"assets" | "chapters">;
+type TranscriptStatusReads = TranscriptReads & Access<"findQueuedOrRunningJobByManifestation">;
+type ChapterQueue = Access<"assets" | "findQueuedOrRunningJobByManifestation" | "createJob">;
 
 const CHAPTER_ANALYSIS_SOURCE = "whisper_transcript";
 const CHAPTER_ANALYSIS_ALGORITHM_VERSION = "2026-04-22-atempo-2x-v1";
@@ -216,7 +220,7 @@ type GlossaryTermStats = {
   chapterHits: Set<number>;
 };
 
-type ChapterAnalysisContext = ChapterExecutionContext & Repository & Settings & LogSink & {
+type ChapterAnalysisContext = ChapterExecutionContext & Stores<"catalog" | "assets" | "chapters"> & Settings & LogSink & {
   chapterStage?: { fingerprint: string; ebookAssetId: number | null; transcript: string | null; ready: (path: string) => void };
 };
 
@@ -471,11 +475,11 @@ export async function computeEpubWordCount(epubPath: string): Promise<number | n
   return entries.reduce((sum, entry) => sum + entry.wordCount, 0);
 }
 
-function selectPreferredAudioAssetsForBook(repo: BooksRepo, bookId: number): AssetRow[] {
+function selectPreferredAudioAssetsForBook(repo: Access<"assets">, bookId: number): AssetRow[] {
   return repo.assets.editions(bookId).audio?.containers ?? [];
 }
 
-function selectAudioAssetsForManifestation(repo: BooksRepo, bookId: number, manifestationId: number): AssetRow[] {
+function selectAudioAssetsForManifestation(repo: Access<"assets">, bookId: number, manifestationId: number): AssetRow[] {
   return repo.assets.editions(bookId).options.find(entry =>
     entry.manifestation.id === manifestationId && entry.manifestation.kind === "audio")?.containers ?? [];
 }
@@ -1110,14 +1114,14 @@ async function persistTranscriptArtifact(manifestationId: number, fingerprint: s
   return filePath;
 }
 
-export function hasStoredManifestationTranscriptPayload(repo: BooksRepo, manifestationId: number): boolean {
+export function hasStoredManifestationTranscriptPayload(repo: Access<"chapters">, manifestationId: number): boolean {
   const row = repo.chapters.transcript(manifestationId);
   return Boolean(row && row.status === "succeeded" && row.transcript_path);
 }
 
 // Listing a library must not stat every recording. Verify at the point of use,
 // including a previously issued URL, even when the title and edition haven't changed.
-export async function currentTranscriptPath(repo: BooksRepo, manifestationId: number) {
+export async function currentTranscriptPath(repo: TranscriptReads, manifestationId: number) {
   const row = repo.chapters.transcript(manifestationId);
   if (row?.status !== "succeeded" || !row.transcript_path) return null;
   const audio = repo.assets.getManifestationWithContainers(manifestationId);
@@ -1127,7 +1131,7 @@ export async function currentTranscriptPath(repo: BooksRepo, manifestationId: nu
 }
 
 export async function loadStoredManifestationTranscriptPayload(
-  repo: BooksRepo,
+  repo: TranscriptReads,
   manifestationId: number
 ): Promise<StoredTranscriptPayload | null> {
   const current = await currentTranscriptPath(repo, manifestationId);
@@ -1251,7 +1255,7 @@ async function computeManifestationFingerprint(containers: Array<{ asset: AssetR
     .digest("hex");
 }
 
-async function loadGlossary(ctx: ChapterAnalysisContext, deps: ChapterAnalysisDeps, epubPath: string | null): Promise<string[]> {
+async function loadGlossary(ctx: LogSink, deps: ChapterAnalysisDeps, epubPath: string | null): Promise<string[]> {
   if (!epubPath) return [];
   try {
     return extractGlossaryTerms(await deps.loadEpubEntries(epubPath));
@@ -1262,7 +1266,7 @@ async function loadGlossary(ctx: ChapterAnalysisContext, deps: ChapterAnalysisDe
 }
 
 async function transcribeAssetWithDeps(
-  ctx: ChapterAnalysisContext,
+  ctx: ChapterExecutionContext & LogSink,
   asset: AssetRow,
   files: AssetFileRow[],
   book: BookRow,
@@ -1358,14 +1362,14 @@ async function transcribeAssetWithDeps(
   }
 }
 
-export async function queueChapterAnalysisForBook(repo: BooksRepo, bookId: number): Promise<JobRow | null> {
+export async function queueChapterAnalysisForBook(repo: ChapterQueue, bookId: number): Promise<JobRow | null> {
   const chosen = repo.assets.editions(bookId).audio;
   if (!chosen) return null;
   return queueChapterAnalysisForManifestationRow(repo, bookId, chosen.manifestation.id);
 }
 
 export async function queueChapterAnalysisForManifestation(
-  repo: BooksRepo,
+  repo: ChapterQueue,
   bookId: number,
   manifestationId: number
 ): Promise<JobRow | null> {
@@ -1374,7 +1378,7 @@ export async function queueChapterAnalysisForManifestation(
   return queueChapterAnalysisForManifestationRow(repo, bookId, manifestationId);
 }
 
-async function queueChapterAnalysisForManifestationRow(repo: BooksRepo, bookId: number, manifestationId: number): Promise<JobRow | null> {
+async function queueChapterAnalysisForManifestationRow(repo: Access<"findQueuedOrRunningJobByManifestation" | "createJob">, bookId: number, manifestationId: number): Promise<JobRow | null> {
   const existing = repo.findQueuedOrRunningJobByManifestation("chapter_analysis", manifestationId);
   if (existing) return existing;
   return repo.createJob({
@@ -1391,7 +1395,7 @@ const chapterPayload = z.object({
 
 // Requests pin the recording, including a reader's explicit alternate. The
 // companion text is resolved at execution, then fenced by the stage fingerprint.
-export function chapterInputs(repo: BooksRepo, job: JobRow) {
+export function chapterInputs(repo: Access<"assets">, job: JobRow) {
   const input = chapterPayload.parse(JSON.parse(job.payload_json ?? "null"));
   const audio = repo.assets.getManifestationWithContainers(input.manifestationId);
   if (!audio?.containers.length || audio.manifestation.kind !== "audio") return null;
@@ -1411,7 +1415,7 @@ export function chapterInputs(repo: BooksRepo, job: JobRow) {
  * no chapters_json. Called once at server startup so existing books get curated
  * without manual intervention.
  */
-export async function queuePendingCurationJobs(repo: BooksRepo): Promise<number> {
+export async function queuePendingCurationJobs(repo: ChapterQueue & Access<"chapters">): Promise<number> {
   const bookIds = repo.chapters.booksNeedingCuration();
   for (const bookId of bookIds) {
     await queueChapterAnalysisForBook(repo, bookId);
@@ -1437,7 +1441,7 @@ export type TranscriptRequestResult = {
 };
 
 async function buildTranscriptStatus(
-  repo: BooksRepo,
+  repo: TranscriptStatusReads,
   bookId: number,
   options: { apiKeyConfigured: boolean; manifestationId?: number | null }
 ): Promise<{
@@ -1512,7 +1516,7 @@ async function buildTranscriptStatus(
 }
 
 export async function getBookTranscriptStatus(
-  repo: BooksRepo,
+  repo: TranscriptStatusReads,
   bookId: number,
   options: { apiKeyConfigured: boolean; manifestationId?: number | null }
 ): Promise<TranscriptRequestResult> {
@@ -1521,7 +1525,7 @@ export async function getBookTranscriptStatus(
 }
 
 export async function requestBookTranscription(
-  repo: BooksRepo,
+  repo: TranscriptStatusReads & ChapterQueue,
   bookId: number,
   options: { apiKeyConfigured: boolean; manifestationId?: number | null; force?: boolean }
 ): Promise<TranscriptRequestResult> {
@@ -1589,7 +1593,7 @@ async function buildEmbeddedChaptersForContainers(
 }
 
 async function tryAgenticCuration(
-  ctx: ChapterAnalysisContext,
+  ctx: ChapterExecutionContext & Stores<"assets" | "catalog">,
   manifestation: ManifestationRow,
   audioContainers: Array<{ asset: AssetRow; files: AssetFileRow[] }>,
   payload: { manifestationId?: number; ebookAssetId?: number },

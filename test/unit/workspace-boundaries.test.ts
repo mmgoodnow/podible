@@ -33,8 +33,9 @@ test("runtime modules form an acyclic graph after TypeScript erasure", async () 
 const edges: Record<string, string[]> = {
   application: ["@podible/engine", "@podible/video", "zod"],
   books: ["@podible/policy", "zod"],
+  database: ["kysely"],
   engine: [],
-  lifecycle: ["@podible/engine", "zod"],
+  lifecycle: ["@podible/database", "@podible/engine", "zod"],
   movies: ["@podible/engine", "@podible/video", "zod"],
   operations: [],
   policy: [],
@@ -82,7 +83,7 @@ function violations(file: string, source: string) {
       errors.push(name);
     if (local && (owner || dest.startsWith("packages/")) && (!owner || !dest.startsWith("packages/" + owner + "/")))
       errors.push(name);
-    const builtin = (owner === "lifecycle" && name === "bun:sqlite") ||
+    const builtin = ((owner === "lifecycle" || owner === "database") && name === "bun:sqlite") ||
       (file === "packages/application/settings.ts" && name === "node:path") ||
       (file === "packages/application/reuse-digest.ts" && name === "node:crypto") ||
       (file === "packages/books/performance.ts" && name === "node:crypto");
@@ -128,6 +129,8 @@ test("guards reject cross-format, deep relative, undeclared and reverse dependen
   expect(violations("packages/engine/item.ts", 'import "../../src/repo"')).toHaveLength(1);
   expect(violations("packages/engine/item.ts", 'import "bun:sqlite"')).toHaveLength(1);
   expect(violations("packages/lifecycle/store.ts", 'import "../../src/repo"')).toHaveLength(1);
+  expect(violations("packages/database/index.ts", 'import type { JobRow } from "../../src/app-types"')).toHaveLength(1);
+  expect(violations("packages/database/index.ts", 'import "@podible/lifecycle/store"')).toHaveLength(1);
   expect(violations("packages/lifecycle/store.ts", 'import "@podible/engine/acquisition"')).toHaveLength(1);
   expect(violations("packages/engine/demand.ts", 'import "@podible/lifecycle/store"')).toHaveLength(1);
   expect(violations("packages/engine/acquisition.ts", 'import "reflow-ts"')).toHaveLength(1);

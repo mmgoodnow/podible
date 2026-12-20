@@ -1,3 +1,4 @@
+import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { DemandStore, LifecycleStore } from "@podible/lifecycle/store";
 import { requestReads } from "./request-reads";
@@ -22,13 +23,13 @@ class CatalogDemand {
     if (family !== "books") {
       if (!requestKey) throw new Error("Missing request key");
       const table = family === "tv" ? "tv_request_keys" : "movie_request_keys";
-      return this.db.query<{ id: number }, [number,number,string]>(`
-        INSERT INTO ${table}(user_id,target_id,request_key) VALUES(?,?,?)
-        ON CONFLICT(user_id,target_id,request_key) DO UPDATE SET user_id=excluded.user_id RETURNING id`)
-        .get(userId,scopeId,requestKey)!.id;
+      return typedGet(this.db, dbSql.insertInto(table).values({ user_id: userId, target_id: scopeId, request_key: requestKey })
+        .onConflict(c => c.columns(["user_id", "target_id", "request_key"]).doUpdateSet(eb => ({ user_id: eb.ref("excluded.user_id") })))
+        .returning("id"))!.id;
     }
-    return this.db.query<{ id: number },[number,number]>(`INSERT INTO book_request_keys(user_id,book_id) VALUES(?,?)
-      ON CONFLICT(user_id,book_id) DO UPDATE SET user_id=excluded.user_id RETURNING id`).get(userId,scopeId)!.id;
+    return typedGet(this.db, dbSql.insertInto("book_request_keys").values({ user_id: userId, book_id: scopeId })
+      .onConflict(c => c.columns(["user_id", "book_id"]).doUpdateSet(eb => ({ user_id: eb.ref("excluded.user_id") })))
+      .returning("id"))!.id;
   }
 
   private scope(family: Family, scopeId: number, episodes?: readonly number[]) {
@@ -37,15 +38,13 @@ class CatalogDemand {
         return { workId: "book:" + scopeId, items: ["audio","ebook"].map(format =>
           ({ id: format + ":" + scopeId, format, policyKey: "default" })) };
       case "movies": {
-        const row = this.db.query<{ movie_id: number; policy_key: string },[number]>(
-          "SELECT movie_id,policy_key FROM movie_target_keys WHERE id=?").get(scopeId);
+        const row = typedGet(this.db, dbSql.selectFrom("movie_target_keys").select(["movie_id", "policy_key"]).where("id", "=", scopeId));
         if (!row) throw new Error("Missing movie");
         return { workId: "movie:" + row.movie_id,
           items: [{ id: "movie:" + scopeId, format: "movie", policyKey: row.policy_key }] };
       }
       case "tv": {
-        const row = this.db.query<{ entry_id: number; policy_key: string },[number]>(
-          "SELECT entry_id,policy_key FROM tv_target_keys WHERE id=?").get(scopeId);
+        const row = typedGet(this.db, dbSql.selectFrom("tv_target_keys").select(["entry_id", "policy_key"]).where("id", "=", scopeId));
         if (!row || !episodes?.length) throw new Error("Missing TV coverage");
         return { workId: "tv:" + row.entry_id, items: episodes.map(episode =>
           ({ id: "tv:" + scopeId + ":" + episode, format: "tv", policyKey: row.policy_key })) };
@@ -63,18 +62,17 @@ class CatalogDemand {
       const {itemIds} = this.store.submit({ id, family, userId, source, ...scope, mode },at);
       if (family === "books") this.store.withdraw("library:" + scopeId,null,at);
       if (family === "tv") {
-        for (const [index, itemId] of itemIds.entries()) this.db.run(`
-          INSERT INTO lifecycle_tv_items(item_id,target_id,entry_id,episode_id)
-          SELECT ?,id,entry_id,? FROM tv_target_keys WHERE id=? ON CONFLICT(item_id) DO NOTHING`,
-          [itemId,episodeIds[index]!,scopeId]);
+        for (const [index, itemId] of itemIds.entries()) typedRun(this.db, dbSql.insertInto("lifecycle_tv_items").columns(["item_id", "target_id", "entry_id", "episode_id"])
+          .expression(dbSql.selectFrom("tv_target_keys").select(eb => [
+            eb.val(itemId).as("item_id"), "id as target_id", "entry_id", eb.val(episodeIds[index]!).as("episode_id"),
+          ]).where("id", "=", scopeId)).onConflict(c => c.column("item_id").doNothing()));
       }
       return key;
     }).immediate();
   }
 
   extendTv(requestId: number, episodeIds: readonly number[]) {
-    const prior = this.db.query<{ target_id: number; user_id: number; request_key: string },[number]>(
-      "SELECT * FROM tv_request_keys WHERE id=?").get(requestId);
+    const prior = typedGet(this.db, dbSql.selectFrom("tv_request_keys").selectAll().where("id", "=", requestId));
     if (!prior) throw new Error("Missing TV request");
     this.request({ family:"tv", userId:prior.user_id, scopeId:prior.target_id, requestKey:prior.request_key,
       source:"seerr", episodeIds, at:new Date().toISOString() }, "extend");
@@ -82,25 +80,30 @@ class CatalogDemand {
 
   withdraw(family: Family, requestId: number, at: string) {
     const id = prefix[family] + requestId;
-    const row = this.db.query<{ user_id: number },[string]>("SELECT user_id FROM lifecycle_requests WHERE id=?").get(id);
+    const row = typedGet(this.db, dbSql.selectFrom("lifecycle_requests").select("user_id").where("id", "=", id));
     if (!row) throw new Error("Missing lifecycle request");
     return this.store.withdraw(id,row.user_id,at);
   }
 
   ensureBook(bookId: number) {
-    const row = this.db.query<{ added_at: string },[number]>("SELECT added_at FROM books WHERE id=?").get(bookId);
-    if (!row || this.db.query(`SELECT 1 FROM ${requestReads.book} WHERE book_id=?`).get(bookId)) return;
+    const row = typedGet(this.db, dbSql.selectFrom("books").select("added_at").where("id", "=", bookId));
+    if (!row || typedGet(this.db, sql`SELECT 1 FROM ${sql.raw(requestReads.book)} WHERE book_id=${bookId}`)) return;
     this.store.submit({ family:"books", userId:null, source:"library", id:"library:" + bookId,
       ...this.scope("books",bookId),mode:"renew" },row.added_at);
   }
 
   removeBook(bookId: number) {
-    const ids = (sql: string) => this.db.query<{id:string},[number]>(sql).all(bookId).map(row => row.id);
-    const privateReleases = ids("SELECT 'book:' || id AS id FROM book_offers WHERE book_id=?");
+    const privateReleases = typedAll(this.db, dbSql.selectFrom("book_offers").select("id")
+      .where("book_id", "=", bookId)).map(row => "book:" + row.id);
+    const attempts = typedAll(this.db, dbSql.selectFrom("jobs").select("acquisition_id")
+      .distinct().where("type", "=", "acquire").where("book_id", "=", bookId)
+      .where("release_id", "is", null).where("acquisition_id", "is not", null)
+      .$narrowType<{ acquisition_id: string }>()).map(row => row.acquisition_id);
+    const requests = typedAll(this.db, dbSql.selectFrom("book_request_keys").select("id")
+      .where("book_id", "=", bookId)).map(row => "book:" + row.id);
     new LifecycleStore(this.db).forgetWork("book:" + bookId,{
-      attempts: [...privateReleases, ...ids(`SELECT DISTINCT acquisition_id AS id FROM jobs
-        WHERE type='acquire' AND book_id=? AND release_id IS NULL AND acquisition_id IS NOT NULL`)],
-      requests: ["library:" + bookId, ...ids("SELECT 'book:' || id AS id FROM book_request_keys WHERE book_id=?")],
+      attempts: [...privateReleases, ...attempts],
+      requests: ["library:" + bookId, ...requests],
       privateReleases,
     });
   }

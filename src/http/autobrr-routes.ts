@@ -2,10 +2,10 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { Hono } from "hono";
 import { parseAutobrrRelease, type AutobrrConfig } from "../media/autobrr";
 import { enqueueReleaseMatches } from "../media/enqueue-release-matches";
-import type { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 import type { HttpEnv } from "./middleware";
 
-export function createAutobrrRoutes(repo: BooksRepo, config: AutobrrConfig) {
+export function createAutobrrRoutes(repo: Access<"transaction" | "releaseInbox"> & Parameters<typeof enqueueReleaseMatches>[0], config: AutobrrConfig) {
   const app = new Hono<HttpEnv>();
   const hash = (value: string) => createHash("sha256").update(value).digest();
   const expected = hash(config.authorization);

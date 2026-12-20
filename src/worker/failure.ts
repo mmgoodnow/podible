@@ -1,9 +1,10 @@
+import type { Stores } from "../runtime/capabilities";
+import type { WorkerServices } from "./context";
 import { jobFailure } from "../job-outcome";
 import { sendPushoverNotification } from "../notify";
 import type { JobRow } from "../app-types";
 
 import { log as workerLog } from "@podible/application/capabilities";
-import { type WorkerContext } from "./context";
 import { z } from "zod";
 
 const alert = z.object({
@@ -12,9 +13,9 @@ const alert = z.object({
   failureContext: z.string().nullish(),
 });
 
-type FailureContext = Pick<WorkerContext, "repo" | "getSettings" | "onLog">;
+type FailureContext = Stores<"catalog"> & Pick<WorkerServices, "getSettings" | "onLog">;
 
-async function notifyBestEffort(ctx: FailureContext, title: string, message: string): Promise<boolean> {
+async function notifyBestEffort(ctx: Pick<FailureContext, "getSettings" | "onLog">, title: string, message: string): Promise<boolean> {
   try {
     const result = await sendPushoverNotification(ctx.getSettings(), { title, message });
     if (!result.delivered) {

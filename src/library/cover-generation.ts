@@ -1,5 +1,5 @@
 import { assertActive, log, type Lease, type LogSink } from "@podible/application/capabilities";
-import { type Repository, type Settings } from "../runtime/capabilities";
+import { type Stores, type Settings } from "../runtime/capabilities";
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -9,7 +9,7 @@ import { runEffectId } from "../runtime/execution-effects";
 import { createHash } from "node:crypto";
 
 import type { BookRow, JobRow } from "../app-types";
-import type { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 import { htmlToPlainText } from "../utils/strings";
 
 import { coverDirectoryForBook } from "./covers";
@@ -51,11 +51,11 @@ export function buildGeneratedCoverPrompt(book: BookRow, settingsTitle: string):
 }
 
 type CoverGenerationDeps = {
-  generateImage?: (book: BookRow, apiKey: string, repo: BooksRepo) => Promise<Buffer>;
+  generateImage?: (book: BookRow, apiKey: string, repo: Access<"getSettings">) => Promise<Buffer>;
   watermark?: (bytes: Uint8Array) => Promise<Buffer>;
 };
 
-async function generateImage(book: BookRow, apiKey: string, repo: BooksRepo): Promise<Buffer> {
+async function generateImage(book: BookRow, apiKey: string, repo: Access<"getSettings">): Promise<Buffer> {
   if (!apiKey.trim()) throw new Error("OpenAI API key not configured");
   const settings = repo.getSettings();
   const client = new OpenAI({ apiKey, timeout: settings.agents.timeoutMs });
@@ -76,7 +76,7 @@ async function generateImage(book: BookRow, apiKey: string, repo: BooksRepo): Pr
 }
 
 export async function generateCoverForBook(
-  repo: BooksRepo,
+  repo: Access<"catalog" | "transaction" | "getSettings">,
   bookId: number,
   apiKey: string,
   options?: { ctx: Lease; deps?: CoverGenerationDeps }
@@ -171,7 +171,7 @@ export async function watermarkGeneratedCover(bytes: Uint8Array): Promise<Buffer
 }
 
 export async function watermarkLegacyGeneratedCovers(
-  repo: BooksRepo,
+  repo: Access<"catalog">,
   onLog: (message: string) => void = console.log
 ): Promise<{ updated: number; failed: number }> {
   let updated = 0;
@@ -267,7 +267,7 @@ async function runFfmpeg(args: string[]): Promise<void> {
   }
 }
 
-export function queueMissingCoverGeneration(repo: BooksRepo, bookId: number): JobRow | null {
+export function queueMissingCoverGeneration(repo: Access<"catalog" | "getSettings" | "listJobsByType" | "createJob">, bookId: number): JobRow | null {
   const book = repo.catalog.getBookRow(bookId);
   if (!book || book.cover_path) return null;
   if (!repo.getSettings().agents.apiKey.trim()) return null;
@@ -284,7 +284,7 @@ export function queueMissingCoverGeneration(repo: BooksRepo, bookId: number): Jo
   });
 }
 
-export async function processCoverGenerationJob(ctx: Repository & Settings<"agents"> & Lease & LogSink, job: JobRow, deps?: CoverGenerationDeps): Promise<"done"> {
+export async function processCoverGenerationJob(ctx: Stores<"catalog" | "transaction" | "getSettings"> & Settings<"agents"> & Lease & LogSink, job: JobRow, deps?: CoverGenerationDeps): Promise<"done"> {
   assertActive(ctx);
   if (!job.book_id) {
     return "done";

@@ -1,3 +1,4 @@
+import { typedGet, typedAll, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { InventoryStore } from "@podible/lifecycle/store";
 
@@ -28,7 +29,7 @@ export const tvIdentity = `json_type(v.facts_json,'$.source.ref.clientId')='text
 export function bindBookSources(db: Database, scope: {version:string} | {acquisition:string}) {
   const inventory = new InventoryStore(db);
   if ("version" in scope) inventory.pruneSources(scope.version);
-  const sources = db.query<{version_id:string;acquisition_id:string;transfer_id:string;release_id:string;part:number},[string]>(`
+  const sources = typedAll(db, sql<{version_id:string;acquisition_id:string;transfer_id:string;release_id:string;part:number}>`
     SELECT DISTINCT s.version_id,s.acquisition_id,d.transfer_id,r.release_id,s.part
     FROM lifecycle_file_sources s JOIN manifestation_keys v ON v.version_id=s.version_id
     JOIN lifecycle_release_sources r ON r.acquisition_id=s.acquisition_id AND r.part=s.part
@@ -36,7 +37,7 @@ export function bindBookSources(db: Database, scope: {version:string} | {acquisi
     JOIN lifecycle_source_pairs d ON d.acquisition_id=r.acquisition_id AND d.release_id=r.release_id
     JOIN lifecycle_transfer_custody owner ON owner.transfer_id=d.transfer_id AND owner.work_id='book:' || b.book_id
     JOIN lifecycle_transfers t ON t.id=d.transfer_id AND t.registration_id IS NOT NULL AND t.native_id=lower(b.info_hash)
-    WHERE ${"version" in scope ? "s.version_id" : "s.acquisition_id"}=?`).all("version" in scope ? scope.version : scope.acquisition);
+    WHERE ${sql.ref("version" in scope ? "s.version_id" : "s.acquisition_id")}=${"version" in scope ? scope.version : scope.acquisition}`);
   for (const row of sources)
     inventory.source(row.version_id,row.acquisition_id,row.transfer_id,row.release_id,row.part);
 }
@@ -46,13 +47,13 @@ export function bindBookSources(db: Database, scope: {version:string} | {acquisi
 export function bindTvSource(db: Database, id: number, attempt: number, facts: string) {
   const inventory = new InventoryStore(db);
   const version = "tv:" + id, acquisition = "tv:" + attempt;
-  const row = db.query<{client:string|null;native:string|null;transfer:string|null;release:string|null;bound:number},[string,string]>(`
-    WITH v(facts_json) AS (VALUES(?1))
+  const row = typedGet(db, sql<{client:string|null;native:string|null;transfer:string|null;release:string|null;bound:number}>`
+    WITH v(facts_json) AS (VALUES(${facts}))
     SELECT v.facts_json ->> '$.source.ref.clientId' AS client,v.facts_json ->> '$.source.ref.nativeId' AS native,
       t.transfer_id AS transfer,'offer:' || coalesce(v.facts_json ->> '$.source.offerKey',t.offer_key) AS release,
       EXISTS (SELECT 1 FROM lifecycle_acquisition_transfers d
-        WHERE d.acquisition_id=?2 AND d.transfer_id=t.transfer_id) AS bound
-    FROM v LEFT JOIN ${torrentRecords} t ON ${tvIdentity}`).get(facts,acquisition)!;
+        WHERE d.acquisition_id=${acquisition} AND d.transfer_id=t.transfer_id) AS bound
+    FROM v LEFT JOIN ${sql.raw(torrentRecords)} t ON ${sql.raw(tvIdentity)}`)!;
   if (row.bound && row.transfer && row.release) {
     inventory.pair(acquisition,row.transfer,row.release);
     inventory.source(version,acquisition,row.transfer,row.release);

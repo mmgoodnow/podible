@@ -1,6 +1,5 @@
 import type { ModelProvider } from "@openai/agents-core";
 import type { AppSettings } from "@podible/application/settings-schema";
-import type { BooksRepo } from "../repo";
 import type { TorrentClient } from "../media/torrent-client";
 import { managedTvTransmission } from "../media/managed-transmission";
 import { cachedReleaseMetainfo, type MetainfoFetcher, type ReleaseSearch } from "../media/offers";
@@ -22,7 +21,7 @@ export type TvServices = {
   seasonCatalog?: Pick<TvCatalog, "resolve">;
   timing?: { stallMs?: number; plexAttempts?: number; plexRetryMs?: number };
 };
-export function configuredTvServices(settings: AppSettings, modelProvider: ModelProvider | undefined, repo: BooksRepo): TvServices {
+export function configuredTvServices(settings: AppSettings, modelProvider: ModelProvider | undefined, repo: Parameters<typeof cachedReleaseMetainfo>[0]): TvServices {
   return {
     search: (entry, query, episodes) => searchTvReleases(settings, entry, query, { repo, modelProvider, episodes }),
     decider: (entry, mode) => createTvDecider(settings, modelProvider,

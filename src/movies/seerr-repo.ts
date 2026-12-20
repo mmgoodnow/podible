@@ -1,3 +1,4 @@
+import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { immediateTransaction } from "../db-transaction";
 import type { SeerrRequest } from "./seerr";
@@ -7,64 +8,39 @@ export class MovieSeerrRepo {
     private beforeWrite: () => void,
   ) {}
   feed(instance: string) {
-    return this.db
-      .query(
-        "SELECT baseline_id AS baselineId,cursor,created_at AS createdAt FROM movie_request_feeds WHERE instance=?",
-      )
-      .get(instance) as {
-      baselineId: number;
-      cursor: string;
-      createdAt: string;
-    } | null;
+    return typedGet(this.db, dbSql.selectFrom("movie_request_feeds").select(["baseline_id as baselineId", "cursor", "created_at as createdAt"])
+      .where("instance", "=", instance));
   }
   start(instance: string, baselineId: number, cursor: string) {
     this.beforeWrite();
-    this.db
-      .query("INSERT OR IGNORE INTO movie_request_feeds VALUES(?,?,?,?)")
-      .run(instance, baselineId, cursor, new Date().toISOString());
+    typedRun(this.db, dbSql.insertInto("movie_request_feeds").orIgnore().values({
+      instance, baseline_id: baselineId, cursor, created_at: new Date().toISOString(),
+    }));
     return this.feed(instance)!;
   }
   advance(instance: string, cursor: string) {
     this.beforeWrite();
-    this.db
-      .query(
-        "UPDATE movie_request_feeds SET cursor=MAX(cursor,?) WHERE instance=?",
-      )
-      .run(cursor, instance);
+    typedRun(this.db, dbSql.updateTable("movie_request_feeds").set({ cursor: sql<string>`max(cursor, ${cursor})` })
+      .where("instance", "=", instance));
   }
   origin(instance: string, id: number) {
-    return this.db
-      .query(
-        "SELECT request_id AS requestId FROM movie_request_origins WHERE instance=? AND external_request_id=?",
-      )
-      .get(instance, id) as { requestId: number } | null;
+    return typedGet(this.db, dbSql.selectFrom("movie_request_origins").select("request_id as requestId")
+      .where("instance", "=", instance).where("external_request_id", "=", id));
   }
   attach(instance: string, source: SeerrRequest, requestId: number) {
     immediateTransaction(this.db, this.beforeWrite, () => {
-      this.db
-        .query("INSERT INTO movie_request_origins VALUES(?,?,?,?,?)")
-        .run(
-          instance,
-          source.id,
-          requestId,
-          JSON.stringify(source),
-          new Date().toISOString(),
-        );
+      typedRun(this.db, dbSql.insertInto("movie_request_origins").values({
+        instance, external_request_id: source.id, request_id: requestId,
+        source_json: JSON.stringify(source), created_at: new Date().toISOString(),
+      }));
     });
   }
   list(limit = 50, instance?: string) {
     return (
-      this.db
-        .query(
-          "SELECT instance,external_request_id AS externalRequestId,request_id AS requestId,source_json,created_at AS createdAt FROM movie_request_origins WHERE (? IS NULL OR instance=?) ORDER BY created_at DESC,external_request_id DESC LIMIT ?",
-        )
-        .all(instance ?? null, instance ?? null, limit) as {
-        instance: string;
-        externalRequestId: number;
-        requestId: number;
-        source_json: string;
-        createdAt: string;
-      }[]
+      typedAll(this.db, dbSql.selectFrom("movie_request_origins")
+        .select(["instance", "external_request_id as externalRequestId", "request_id as requestId", "source_json", "created_at as createdAt"])
+        .$if(instance != null, q => q.where("instance", "=", instance!))
+        .orderBy("created_at", "desc").orderBy("external_request_id", "desc").limit(limit))
     ).map((r) => ({
       instance: r.instance,
       externalRequestId: r.externalRequestId,

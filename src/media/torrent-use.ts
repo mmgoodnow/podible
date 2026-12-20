@@ -1,11 +1,13 @@
-import type { RegistrationRef } from "@podible/lifecycle/registration";
+import type { JobStore } from "../db/job-store";
+import type { RegistrationJournal, RegistrationRef } from "@podible/lifecycle/registration";
 import { settleObservedAdd } from "@podible/engine/parts";
-import type { BooksRepo } from "../repo";
 import type { TorrentRef } from "./torrent-client";
 import { withKeyedMutex } from "../runtime/keyed-mutex";
 import { effectCheckpoint, manualEffectId, runEffectId } from "../runtime/execution-effects";
 
-export type AdmissionStore = Pick<BooksRepo,"transaction"|"registrations">;
+export type AdmissionStore = Pick<JobStore, "transaction"> & {
+  readonly registrations: Pick<RegistrationJournal, "admit" | "assertWritable" | "release" | "settleAdd">;
+};
 
 export function reservedAddId(ref:RegistrationRef, admission:string) {
   const key = [admission,ref.clientId,ref.infoHash];

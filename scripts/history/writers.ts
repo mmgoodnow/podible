@@ -3,11 +3,12 @@ import { readFileSync } from "node:fs";
 import * as ts from "typescript/unstable/ast";
 import { API } from "typescript/unstable/async";
 import { createVirtualFileSystem } from "typescript/unstable/fs";
+import { productionGuards } from "./production-guards";
 
 type Sources = Map<string, string>;
 type Write = { file: string; line: number; table: string; verb: string; fields: string };
 
-function sources(revision?: string): Sources {
+export function sources(revision?: string): Sources {
   const git = (args: string[], input?: string) =>
     execFileSync("git", args, { input, maxBuffer: 128 << 20 });
   const production = (path: string) =>
@@ -45,7 +46,10 @@ async function writes(files: Sources, api: API) {
     if (depth > 6) return ["?"];
     const next = (e: ts.Expression) => literals(e, depth + 1);
     if (ts.isStringLiteralLikeNode(expr)) return [expr.text];
-    if (ts.isParenthesizedExpression(expr)) return next(expr.expression);
+    if (ts.isParenthesizedExpression(expr) || ts.isAsExpression(expr)) return next(expr.expression);
+    if (ts.isCallExpression(expr) && ts.isPropertyAccessExpression(expr.expression) &&
+        /^(table|id|ref|raw)$/.test(expr.expression.name.text) && expr.arguments.length === 1)
+      return next(expr.arguments[0]);
     const type = await checker.getTypeAtLocation(expr);
     if (type?.isStringLiteralType()) return [type.value];
     if (type?.isUnionType()) return (await type.getTypes()).map(t => t.isStringLiteralType() ? t.value : "?");
@@ -83,12 +87,14 @@ async function writes(files: Sources, api: API) {
         token => /^["`\[]/.test(token) ? token.slice(1,-1) : token.replace(/[^\n]/g," "));
       const dml = /\b(insert(?:\s+or\s+\w+)?\s+into|replace\s+into|delete\s+from|update(?:\s+or\s+\w+)?)\s+(?:\w+\s*\.\s*)?([\w$]+)(?=\s|\(|;|$)/gi;
       for (const match of clean.matchAll(dml)) {
-        const verb = match[1].toLowerCase().split(/\s/)[0];
+        let verb = match[1].toLowerCase().split(/\s/)[0];
         const tail = clean.slice(match.index! + match[0].length).split(";")[0];
         if (verb === "update" && !/^\s+(?:as\s+\w+\s+)?set\b/i.test(tail)) continue;
         const at = line + clean.slice(0,match.index).split("\n").length - 1;
         const fields = verb === "update" ? tail.split(/\bwhere\b/i)[0] :
           tail.split(/\b(?:values|select)\b/i)[0] + (tail.match(/\bdo\s+update\s+set\b[\s\S]*/i)?.[0] ?? "");
+        if (/insert\s+or\s+replace/i.test(match[1])) verb = "replace";
+        else if (verb === "insert" && /\bdo\s+update\s+set\b/i.test(tail)) verb = "upsert";
         const dynamic = /\$(\d+)\$/.exec(match[2]);
         const emit = (target: string) => add(at, verb, target, fields);
         const expr = dynamic && spans[Number(dynamic[1])];
@@ -112,10 +118,26 @@ async function writes(files: Sources, api: API) {
         }
         const verb = methods[method];
         if (Object.hasOwn(methods, method) && node.arguments.length) {
-          let chain: ts.Node = node;
-          while (ts.isPropertyAccessExpression(chain.parent) && ts.isCallExpression(chain.parent.parent))
+          let chain = node;
+          let keys: string[] | undefined;
+          let operation = verb;
+          while (ts.isPropertyAccessExpression(chain.parent) && ts.isCallExpression(chain.parent.parent)) {
+            const method = chain.parent.name.text;
             chain = chain.parent.parent;
-          const emit = (table: string) => add(line(), verb, table, chain.getText().split(".where(")[0]);
+            const arg = chain.arguments[0];
+            if (verb !== "insert") continue;
+            if (method === "orReplace") operation = "replace";
+            if (method === "onConflict" && !/\.doNothing\s*\(/.test(chain.getText())) operation = "upsert";
+            if (method === "onDuplicateKeyUpdate" || /\.doUpdateSet\s*\(/.test(chain.getText())) operation = "upsert";
+            if (method === "columns" && arg && ts.isArrayLiteralExpression(arg))
+              keys = arg.elements.map(e => ts.isStringLiteralLikeNode(e) ? e.text : "?");
+            if (method === "values" && arg && ts.isObjectLiteralExpression(arg))
+              keys = arg.properties.map(p => (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) &&
+                (ts.isIdentifier(p.name) || ts.isStringLiteralLikeNode(p.name)) ? p.name.text : "?");
+          }
+          const fields = operation === "insert" && keys ? "(" + keys.join(",") + ")" :
+            chain.getText().replace(/\.where(?:Ref)?\([^();]*\)/g, "");
+          const emit = (table: string) => add(line(), operation, table, fields);
           const expr = node.arguments[0];
           if (ts.isStringLiteral(expr)) emit(expr.text);
           else pending.push({ expr, emit });
@@ -133,7 +155,7 @@ async function writes(files: Sources, api: API) {
   }
   for (const { expr, emit } of pending)
     for (const value of await literals(expr)) emit(value);
-  return result;
+  return { result, guards: await productionGuards(files, program, checker) };
 }
 
 // Identity links, catalog facts and publisher evidence are projections. A
@@ -150,11 +172,18 @@ function parallel({ table, fields, verb }: Write) {
 export async function audit(files: Sources) {
   const fs = createVirtualFileSystem({
     ...Object.fromEntries([...files].map(([path, source]) => ["/audit/" + path, source])),
+    // The virtual tree has no node_modules. Retain explicit row types, e.g.
+    // the numeric busy timeout restored after a transaction.
+    "/audit/sqlite.d.ts": `
+      type ReturnType<T> = T extends (...args: never[]) => infer R ? R : never;
+      type Pick<T, K extends keyof T> = { [P in K]: T[P] };
+      declare module "bun:sqlite" { export class Database { query<R, P>(sql: string): { get(...params: P): R | null } } }`,
     "/audit/tsconfig.json": JSON.stringify({ compilerOptions: { noLib: true, allowJs: true, strict: true,
-      module: "esnext", moduleResolution: "bundler", target: "esnext" } }),
+      module: "esnext", moduleResolution: "bundler", target: "esnext",
+      paths: { "@podible/*": ["./packages/*"] } } }),
   });
   const api = new API({ cwd: "/audit", fs });
-  const all = await writes(files, api).finally(() => api.close());
+  const { result: all, guards } = await writes(files, api).finally(() => api.close());
   // A one-to-one catalog extension keyed by the canonical item is different
   // from deciding membership in a request, acquisition or version.
   const extensions = new Set<string>();
@@ -181,6 +210,15 @@ export async function audit(files: Sources) {
     return { id, label, pass: !violations.length,
       detail: violations.length ? [...evidence.values()].sort().join("; ") : all.length + " writes inspected" };
   }
+  // A single token write must not let a missing or invisible store pass.
+  const required = ["lifecycle_requests", "lifecycle_acquisitions", "lifecycle_transfers",
+    "lifecycle_versions", "lifecycle_publications", "lifecycle_removals", "lifecycle_reuse_operations",
+    "jobs", "job_executions", "operations"];
+  const missing = required.flatMap(table => {
+    const writes = (table.startsWith("lifecycle_") ? shared : all).filter(w => w.table === table);
+    return ["insert", "update"].filter(verb => !writes.some(w => w.verb === verb || w.verb === "upsert"))
+      .map(verb => table + " " + verb);
+  });
   return [
     { id: "WR01", label: "Lifecycle authority present", pass: shared.length > 0,
       detail: shared.length + " shared state writes of " + core.length + " lifecycle writes" },
@@ -191,6 +229,9 @@ export async function audit(files: Sources) {
     check("WR05", "One writer module per execution table",
       all.filter(w => ["operations","jobs","job_executions"].includes(w.table) && owners.get(w.table)!.size > 1)),
     check("WR06", "All write targets resolved", all.filter(w => w.table === "?")),
+    { id: "WR07", label: "Lifecycle and execution creation and update owners present", pass: !missing.length,
+      detail: missing.length ? "Missing: " + missing.join(", ") : required.join(", ") },
+    ...guards,
   ];
 }
 

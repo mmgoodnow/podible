@@ -1,5 +1,5 @@
+import type { Access } from "../runtime/store-ports";
 import { z } from "zod";
-import type { BooksRepo } from "../repo";
 import { bookCandidate } from "./book-ranking";
 import { fingerprint } from "./ranking";
 import { bookFormats } from "@podible/application/formats";
@@ -14,7 +14,7 @@ const selected = z.strictObject({
   selection:bookCandidate,
 });
 
-export function queueBookSelection(repo: BooksRepo, input: {
+export function queueBookSelection(repo: Access<"transaction" | "catalog" | "assets" | "rankings" | "admit">, input: {
   bookId:number; mediaType:typeof bookFormats[number]; manifestationId?:number|null; sequenceInManifestation?:number|null;
   manifestation?:{label?:string|null; editionNote?:string|null; selectionNote?:string};
   parts: readonly {title:string;provider:string;mediaType:string;url:string;guid?:string|null;infoHash?:string|null;sizeBytes?:number|null}[];
@@ -42,7 +42,7 @@ export function queueBookSelection(repo: BooksRepo, input: {
   });
 }
 
-export function readBookSelection(repo:BooksRepo, id:string, bookId:number, media:string) {
+export function readBookSelection(repo: Access<"rankings">, id:string, bookId:number, media:string) {
   const raw = repo.rankings.read(id);
   const plan = selected.parse(raw);
   if (fingerprint(raw) !== id || plan.bookId !== bookId || plan.mediaType !== media ||

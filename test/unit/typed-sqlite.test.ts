@@ -1,8 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { CompiledQuery, sql } from "kysely";
+import { CompiledQuery, dbSql, sql, typedAll, typedGet, typedIterate, typedRun } from "@podible/database";
 import { initializeApplication } from "../../src/db";
-import { dbSql, typedAll, typedGet, typedRun } from "../../src/db/typed";
 
 function database() {
   const db = new Database(":memory:");
@@ -14,6 +13,31 @@ const insertSetting = (value: string) => dbSql.insertInto("settings").values({ i
 const settings = () => dbSql.selectFrom("settings").selectAll();
 
 describe("synchronous typed SQLite", () => {
+  test("tagged statements bind values and share the builder's transaction", () => {
+    using db = database();
+    const value = "O'Brien?; --";
+    const read = sql<{ stored: string }>`select ${sql.ref("value_json")} as stored from settings
+      where id in (${sql.join([1, 2])}) and value_json = ${value}`;
+    expect(read.compile(dbSql).parameters).toEqual([1, 2, value]);
+    expect(() => db.transaction(() => {
+      typedRun(db, dbSql.replaceInto("settings").values({ id: 1, value_json: "before" }));
+      expect(typedRun(db, sql`update settings set value_json = ${value} where id = ${1}`).changes).toBe(1);
+      expect(typedGet(db, read)).toEqual({ stored: value });
+      expect(typedAll(db, read)).toEqual([{ stored: value }]);
+      expect([...typedIterate(db, read)]).toEqual([{ stored: value }]);
+      expect(typedGet(db, settings())?.value_json).toBe(value);
+      throw new Error("rollback tagged write");
+    })()).toThrow("rollback tagged write");
+    expect(typedGet(db, read)).toBeNull();
+  });
+
+  test("tagged statements cannot reuse cached bindings or bypass validation", () => {
+    using db = database();
+    expect(typedGet(db, sql<{ n: number }>`select ${7} as n`)).toEqual({ n: 7 });
+    expect(() => typedGet(db, sql`select ? as n`)).toThrow("parameter count mismatch");
+    expect(() => typedGet(db, sql`select ${true} as n`)).toThrow("Invalid SQLite parameter at index 0");
+  });
+
   test("compiles SQLite placeholders and preserves aliases, nulls and missing rows", () => {
     using db = database();
     const query = dbSql.selectFrom("books").select(["id", "cover_path as cover"]).where("title", "=", "O'Brien");
@@ -83,6 +107,7 @@ describe("synchronous typed SQLite", () => {
     expect(typedGet(db, query)).toEqual({ id: 1, value_json: "first" });
     expect(() => typedGet(db, { ...query, parameters: [] })).toThrow("parameter count mismatch");
     expect(() => typedAll(db, { ...query, parameters: [1, 2] })).toThrow("parameter count mismatch");
+    expect(() => typedIterate(db, { ...query, parameters: [] })).toThrow("parameter count mismatch");
     expect(() => typedRun(db, CompiledQuery.raw("delete from settings where id = ?", [])))
       .toThrow("parameter count mismatch");
     expect(typedGet(db, query)).toEqual({ id: 1, value_json: "first" });

@@ -1,16 +1,16 @@
 import { assertActive, type Lease } from "@podible/application/capabilities";
-import { type Repository } from "../runtime/capabilities";
+import { type Stores } from "../runtime/capabilities";
 import type { JobRow } from "../app-types";
-import type { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 import { diagnoseScreenIssueSchema } from "./contracts";
 import { diagnoseScreenIssue } from "./diagnosis";
 
-export function queueScreenIssueDiagnosis(repo: BooksRepo, reportId: number): JobRow {
+export function queueScreenIssueDiagnosis(repo: Access<"createJob">, reportId: number): JobRow {
   return repo.createJob({ type: "screen_issue_diagnosis", payload: { reportId },
     idempotencyKey: `screen-issue-diagnosis:${reportId}`, maxAttempts: 1 });
 }
 
-export async function processScreenIssueDiagnosisJob(ctx: Repository & Lease, job: JobRow): Promise<"done"> {
+export async function processScreenIssueDiagnosisJob(ctx: Stores<"screenIssues" | "readSettings"> & Lease, job: JobRow): Promise<"done"> {
   const { reportId } = readPayload(job.payload_json);
   const result = await diagnoseScreenIssue(ctx.repo, reportId);
   assertActive(ctx);

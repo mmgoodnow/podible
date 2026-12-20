@@ -1,3 +1,4 @@
+import { dbSql, sql, typedAll, typedGet, typedRun } from "@podible/database";
 import { executionJoin, liveExecution } from "../db/execution-link";
 import { videoMembership } from "../db/lifecycle/video-members";
 import { bookClaims, latestRetentionRequest, requestReads } from "../db/lifecycle/request-reads";
@@ -15,9 +16,8 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import { parseSettings } from "@podible/application/settings";
 import { retentionEvictionPlanSchema, type RetentionEviction, type RetentionEvictionPlan } from "./retention-policy-types";
-import { dbSql, typedAll, typedGet } from "../db/typed";
-import type { DB } from "../db/schema";
-import type { Selectable } from "kysely";
+import type { DB } from "@podible/database/schema";
+import type { Selectable } from "@podible/database";
 import {
   actualPresence, desiredPresence, retentionAction,
   groupSeedOrigins, validateResourceKey,
@@ -61,7 +61,7 @@ function resource(row: ResourceRow): RetentionResource {
 // coverage is additional evidence, never a substitute for physical ownership.
 export function assertRemovalSet(db: Database, plan: Pick<RetentionEvictionPlan, "settingsHash" | "files">,
   scope: Parameters<typeof sharedVersionFiles>[2], ownedRelations: readonly string[]) {
-  const row = db.query("SELECT value_json FROM settings WHERE id=1").get() as { value_json: string } | null;
+  const row = typedGet(db, dbSql.selectFrom("settings").select("value_json").where("id", "=", 1));
   const settings = row && parseSettings(row.value_json);
   const movie = "movie" in scope;
   if (!settings || createHash("sha256").update(JSON.stringify(settings)).digest("hex") !== plan.settingsHash)
@@ -69,15 +69,14 @@ export function assertRemovalSet(db: Database, plan: Pick<RetentionEvictionPlan,
   const ids = plan.files.map(file => file.id);
   if (!ids.length || new Set(ids).size !== ids.length || sharedVersionFiles(db, ids, scope).length)
     throw new Error("Invalid removal membership or object shared outside the eviction set");
-  for (const { name, quoted } of retentionRelations(db)) {
+  for (const { name } of retentionRelations(db)) {
     if (!ownedRelations.includes(name) &&
-        db.query(`SELECT 1 FROM ${quoted} WHERE file_id IN (SELECT value FROM json_each(?)) LIMIT 1`).get(JSON.stringify(ids)))
+        typedGet(db, sql`SELECT 1 FROM ${sql.id(name)} WHERE file_id IN (SELECT value FROM json_each(${JSON.stringify(ids)})) LIMIT 1`))
       throw new Error("Object is referenced by another media domain");
   }
-  const files = db.query<{relative_path:string; size_bytes:number}, [string]>(
-    `SELECT relative_path,size_bytes FROM ${retentionFiles()} WHERE id=?`);
+  const files = (id: string) => typedGet(db, sql<{relative_path:string; size_bytes:number}>`SELECT relative_path,size_bytes FROM ${sql.raw(retentionFiles())} WHERE id=${id}`);
   for (const file of plan.files) {
-    const object = files.get(file.id);
+    const object = files(file.id);
     if (object?.relative_path !== file.relativePath || object.size_bytes !== file.sizeBytes)
       throw new Error("Canonical object identity changed");
   }
@@ -141,20 +140,20 @@ export class RetentionRepo implements TransactionalRepository {
   }
 
   hasPublications() {
-    return !!this.db.query("SELECT 1 FROM lifecycle_publications WHERE status='active' LIMIT 1").get();
+    return !!typedGet(this.db, dbSql.selectFrom("lifecycle_publications").select("item_id").where("status", "=", "active").limit(1));
   }
 
   pendingItemRemoval(acquisitionId: string) {
     // An eviction of one shared version can stage bytes for several items.
     // Its resource_id names only the first; use the sealed roster instead.
-    return !!this.db.query(`SELECT 1 FROM lifecycle_acquisition_items a
+    return !!typedGet(this.db, sql`SELECT 1 FROM lifecycle_acquisition_items a
       JOIN lifecycle_version_items v ON v.item_id=a.item_id
-      WHERE a.acquisition_id=? AND a.reserved=1 AND EXISTS (
+      WHERE a.acquisition_id=${acquisitionId} AND a.reserved=1 AND EXISTS (
         SELECT 1 FROM lifecycle_version_items sibling
         JOIN lifecycle_evictions e ON e.resource_id=sibling.item_id AND e.namespace='item'
         WHERE sibling.version_id=v.version_id AND e.finished_at IS NULL
           AND e.plan_json ->> '$.version'=v.version_id
-      ) LIMIT 1`).get(acquisitionId);
+      ) LIMIT 1`);
   }
 
   // A fresh request can reserve a writer while its prior publication is
@@ -163,23 +162,23 @@ export class RetentionRepo implements TransactionalRepository {
     if (!this.db.inTransaction) throw Error("Restoration must commit with the operation");
     const attempts = new AttemptStore(this.db);
     const current = attempts.scope(id);
-    const restored = this.db.query(`SELECT 1 FROM lifecycle_acquisitions a
-      JOIN lifecycle_version_items m ON m.version_id=?2
+    const restored = (version: string | null) => typedGet(this.db, sql`SELECT 1 FROM lifecycle_acquisitions a
+      JOIN lifecycle_version_items m ON m.version_id=${version}
       JOIN lifecycle_evictions e ON e.resource_id=m.item_id AND e.namespace='item'
-      WHERE a.id=?1 AND a.reason='initial' AND e.finished_at>=a.created_at
+      WHERE a.id=${id} AND a.reason='initial' AND e.finished_at>=a.created_at
         AND e.plan_json ->> '$.version'=m.version_id AND e.result_json ->> '$.outcome'='superseded'
         AND NOT EXISTS (SELECT 1 FROM lifecycle_acquisition_transfers WHERE acquisition_id=a.id)
       LIMIT 1`);
     const versions = new Map(items.map(item => [item.id,item.active]));
     if (!current.length || current.length !== versions.size ||
         current.some(row => !row.active || versions.get(row.id) !== row.active) ||
-        [...new Set(versions.values())].some(version => !restored.get(id,version)))
+        [...new Set(versions.values())].some(version => !restored(version)))
       throw Error("Restored publication changed");
     attempts.finish(id,new Date().toISOString());
   }
 
   suspended(id: string) {
-    return !!this.db.query("SELECT 1 FROM lifecycle_suspensions WHERE item_id=? LIMIT 1").get(id);
+    return !!typedGet(this.db, sql`SELECT 1 FROM lifecycle_suspensions WHERE item_id=${id} LIMIT 1`);
   }
 
   evict(key: ResourceKey, change: RetentionChange): RetentionResource {
@@ -210,53 +209,53 @@ export class RetentionRepo implements TransactionalRepository {
   get journal() { return new BookRemovalInventory(this.db); }
 
   publishedVersions(family:string, after="") {
-    return this.db.query<{version:string},[string,string]>(`
-      SELECT DISTINCT p.version_id version FROM lifecycle_publications p
-      JOIN lifecycle_items i ON i.id=p.item_id JOIN lifecycle_works w ON w.id=i.work_id
-      WHERE w.family=? AND p.status='active' AND p.version_id>? ORDER BY version LIMIT 20`).all(family,after);
+    return typedAll(this.db, dbSql.selectFrom("lifecycle_publications as p")
+      .innerJoin("lifecycle_items as i", "i.id", "p.item_id").innerJoin("lifecycle_works as w", "w.id", "i.work_id")
+      .select("p.version_id as version").distinct().where("w.family", "=", family)
+      .where("p.status", "=", "active").where("p.version_id", ">", after).orderBy("version").limit(20));
   }
 
   // Audit the sealed set, not just the still-visible subset. Re-read the
   // same relationships after detachment, under the filesystem write fence.
   holding(family:string,version:string,exclusive?:{item:string;book:number}) {
-    const header = this.db.query<{created:string},[string,string,string|null]>(`
-      SELECT v.created_at created FROM lifecycle_versions v WHERE v.id=?1 AND v.file_manifest=${fileManifest}
+    const header = typedGet(this.db, sql<{created:string}>`
+      SELECT v.created_at created FROM lifecycle_versions v WHERE v.id=${version} AND v.file_manifest=${sql.raw(fileManifest)}
       AND NOT EXISTS (SELECT 1 FROM lifecycle_origin_holds WHERE version_id=v.id)
-      AND (?3 IS NULL OR NOT EXISTS (SELECT 1 FROM lifecycle_version_origins WHERE version_id=v.id))
+      AND (${exclusive?.item ?? null} IS NULL OR NOT EXISTS (SELECT 1 FROM lifecycle_version_origins WHERE version_id=v.id))
       AND NOT EXISTS (SELECT 1 FROM lifecycle_version_items m
         LEFT JOIN lifecycle_items i ON i.id=m.item_id LEFT JOIN lifecycle_works w ON w.id=i.work_id
-        WHERE m.version_id=v.id AND (w.family IS NOT ?2 OR (?3 IS NOT NULL AND i.id<>?3)
+        WHERE m.version_id=v.id AND (w.family IS NOT ${family} OR (${exclusive?.item ?? null} IS NOT NULL AND i.id<>${exclusive?.item ?? null})
           OR EXISTS (SELECT 1 FROM lifecycle_transfer_custody WHERE work_id=w.id)
           OR EXISTS (SELECT 1 FROM lifecycle_publications WHERE item_id=i.id AND status='staged')
           OR EXISTS (SELECT 1 FROM lifecycle_acquisition_items a JOIN lifecycle_acquisitions x ON x.id=a.acquisition_id
-            LEFT JOIN jobs j ON j.acquisition_id=x.id ${executionJoin}
-            WHERE a.item_id=i.id AND a.reserved=1 AND (x.finished_at IS NULL OR (j.id IS NOT NULL AND (${liveExecution(this.db)}) IS NOT 0)))
+            LEFT JOIN jobs j ON j.acquisition_id=x.id ${sql.raw(executionJoin)}
+            WHERE a.item_id=i.id AND a.reserved=1 AND (x.finished_at IS NULL OR (j.id IS NOT NULL AND (${sql.raw(liveExecution(this.db))}) IS NOT 0)))
           OR NOT EXISTS (SELECT 1 FROM lifecycle_version_files WHERE item_id=i.id AND version_id=v.id)))
       AND NOT EXISTS (SELECT 1 FROM lifecycle_version_files f JOIN lifecycle_files l ON l.id=f.file_id
         WHERE f.version_id=v.id AND (
           EXISTS (SELECT 1 FROM lifecycle_version_files x WHERE x.file_id=l.id AND x.version_id<>v.id)
           OR EXISTS (SELECT 1 FROM lifecycle_files x WHERE x.path=l.path AND x.id<>l.id)
-          OR EXISTS (SELECT 1 FROM asset_file_keys WHERE (?3 IS NULL OR inventory_id<>l.id) AND (identity_path=l.path OR source_path=l.path))
+          OR EXISTS (SELECT 1 FROM asset_file_keys WHERE (${exclusive?.item ?? null} IS NULL OR inventory_id<>l.id) AND (identity_path=l.path OR source_path=l.path))
           OR EXISTS (SELECT 1 FROM lifecycle_seed_files WHERE file_id=l.id OR pending_file=l.id)
-          OR EXISTS (SELECT 1 FROM lifecycle_imports WHERE file_id=l.id OR matched_file=l.id)))`).get(version,family,exclusive?.item ?? null);
+          OR EXISTS (SELECT 1 FROM lifecycle_imports WHERE file_id=l.id OR matched_file=l.id)))`);
     if (!header) return;
-    const rows = this.db.query<{item:string;id:string;path:string;size:number;clientId:string;nativeId:string;location:string;registration:number},[string]>(`
+    const rows = typedAll(this.db, sql<{item:string;id:string;path:string;size:number;clientId:string;nativeId:string;location:string;registration:number}>`
       SELECT f.item_id item,l.id,l.path,l.size_bytes size,t.client_id clientId,t.native_id nativeId,t.location_json location,t.registration_id registration
       FROM lifecycle_version_files f JOIN lifecycle_files l ON l.id=f.file_id
       LEFT JOIN lifecycle_file_sources s USING(version_id,item_id,file_id)
       LEFT JOIN lifecycle_version_origins o USING(version_id,acquisition_id,part)
       LEFT JOIN lifecycle_transfers t ON t.id=o.transfer_id AND t.registration_id IS NOT NULL
-      WHERE f.version_id=? ORDER BY f.item_id,f.sequence,f.file_id`).all(version);
+      WHERE f.version_id=${version} ORDER BY f.item_id,f.sequence,f.file_id`);
     if (!rows.length) return;
     if (exclusive) {
       if (rows.length>20 || rows.some(row=>row.item!==exclusive.item)) return;
       return {...header,rows,claims:bookClaims(this.db,exclusive.book)};
     }
     if (rows.some(row=>!row.clientId || !row.nativeId || !row.location)) return;
-    const claims = this.db.query<{userId:number|null;createdAt:string},[string]>(`
+    const claims = typedAll(this.db, sql<{userId:number|null;createdAt:string}>`
       SELECT DISTINCT d.user_id userId,d.created_at createdAt FROM lifecycle_demands d
-      JOIN lifecycle_version_items m USING(item_id) WHERE m.version_id=? AND d.withdrawn_at IS NULL
-      ORDER BY userId,createdAt`).all(version);
+      JOIN lifecycle_version_items m USING(item_id) WHERE m.version_id=${version} AND d.withdrawn_at IS NULL
+      ORDER BY userId,createdAt`);
     return {...header,rows,claims};
   }
   get removals() { return new EvictionStore(this.db); }
@@ -280,10 +279,10 @@ export class RetentionRepo implements TransactionalRepository {
   }
 
   lastRequestAt(targetId: number): string | null {
-    const row = this.db.query(`SELECT MAX(created_at) AS requested FROM (
-      SELECT created_at FROM ${requestReads.movie} WHERE target_id=?
-      UNION ALL SELECT created_at FROM retention_events WHERE namespace='movie-target' AND resource_id=? AND action='requested'
-    )`).get(targetId, String(targetId)) as { requested: string | null };
+    const row = typedGet(this.db, sql<{ requested: string | null }>`SELECT MAX(created_at) AS requested FROM (
+      SELECT created_at FROM ${sql.raw(requestReads.movie)} WHERE target_id=${targetId}
+      UNION ALL SELECT created_at FROM retention_events WHERE namespace='movie-target' AND resource_id=${String(targetId)} AND action='requested'
+    )`)!;
     return latestRetentionRequest(this.db, row.requested, { movie: targetId });
   }
 
@@ -347,13 +346,13 @@ export class RetentionRepo implements TransactionalRepository {
         if (versions.unpublish(row.item,row.version).changes!==1) throw Error("Selection changed");
       }
       if (scope && (scope.next!==scope.revision+1 ||
-          this.db.query("SELECT 1 FROM lifecycle_publication_intents WHERE scope=?").get(scope.id) ||
+          typedGet(this.db, dbSql.selectFrom("lifecycle_publication_intents").select("scope").where("scope", "=", scope.id)) ||
           versions.advance(scope.id,scope.revision).changes!==1)) throw Error("Invalid eviction revision fence");
       this.evict(key, {expectedRevision,reason:plan.reason});
       const jobId = enqueue(plan.id);
       this.removals.reserve(key,plan,jobId);
       if (absences) for (const {id} of absences.episodes)
-        this.db.query("INSERT INTO tv_episode_absences(target_id,episode_id,eviction_id) VALUES(?,?,?)").run(absences.target,id,plan.id);
+        typedRun(this.db, dbSql.insertInto("tv_episode_absences").values({ target_id: absences.target, episode_id: id, eviction_id: plan.id }));
       return {id:plan.id,plan,jobId,finishedAt:null,result:null};
     }).immediate();
   }
@@ -410,7 +409,7 @@ export class RetentionRepo implements TransactionalRepository {
     if (current?.desiredPresence !== "present" || current.revision <= plan.intentRevision) throw new Error("Eviction has no newer present intent");
     const members = videoMembership(this.db);
     const target = retentionMovieTarget(this.db, plan.targetId);
-    const required = (this.db.query(`SELECT DISTINCT file_id FROM ${members.movie} WHERE version_id=?`).all(plan.activeVersionId) as { file_id: string }[]).map((row) => row.file_id);
+    const required = typedAll(this.db, sql<{ file_id: string }>`SELECT DISTINCT file_id FROM ${sql.raw(members.movie)} WHERE version_id=${plan.activeVersionId}`).map((row) => row.file_id);
     const available = required.length > 0 && required.every((fileId) => present.includes(fileId));
     const selectionRestored = available && target.active_version_id === null &&
       restoreVideo(this.db,"movie",plan.targetId,plan.targetRevision,[{versionId:plan.activeVersionId}],present).length === 1;
@@ -430,8 +429,8 @@ export class RetentionRepo implements TransactionalRepository {
     if (!ownedVersionIds.includes(plan.activeVersionId)) throw new Error("Movie version ownership changed");
     if (moviePublicationConflict(this.db, plan.targetId, ownedVersionIds))
       throw new Error("Movie version remains selected outside the eviction set");
-    const references = this.db.query<{file_id:string},[string]>(`SELECT DISTINCT file_id
-      FROM ${videoMembership(this.db).movie} WHERE version_id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(ownedVersionIds));
+    const references = typedAll(this.db, sql<{file_id:string}>`SELECT DISTINCT file_id
+      FROM ${sql.raw(videoMembership(this.db).movie)} WHERE version_id IN (SELECT value FROM json_each(${JSON.stringify(ownedVersionIds)}))`);
     const retired = new Set(this.retiredFileIds(plan.targetId));
     const actual = references.map(row => row.file_id).filter(id => !retired.has(id) || plan.files.some(file => file.id === id)).sort();
     const expected = plan.files.map(file => file.id).sort();

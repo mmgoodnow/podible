@@ -1,10 +1,10 @@
+import { dbSql, typedGet, typedRun, sql } from "@podible/database";
 import { publicationSql } from "./lifecycle/publication-reads";
 import type { Database } from "bun:sqlite";
 import { RegistrationJournal } from "@podible/lifecycle/registration";
 import { parseSettings, defaultSettings } from "@podible/application/settings";
 import type { AppSettings } from "@podible/application/settings-schema";
 import { immediateTransaction, type SyncTransactionCallback } from "../db-transaction";
-import { dbSql, typedGet, typedRun } from "./typed";
 
 function stringifySettings(value: AppSettings): string {
   return JSON.stringify(value, null, 2);
@@ -32,9 +32,7 @@ export class SettingsStore {
   }
 
   getJsonState<T>(key: string): T | null {
-    const row = this.db.query("SELECT value_json FROM app_state WHERE key = ?").get(key) as {
-      value_json: string;
-    } | null;
+    const row = typedGet(this.db, dbSql.selectFrom("app_state").select("value_json").where("key", "=", key));
     if (!row) return null;
     try {
       return JSON.parse(row.value_json) as T;
@@ -58,27 +56,24 @@ export class SettingsStore {
       if (previous) {
         const current = this.readSettings()?.auth.plex;
         if (current?.ownerToken !== next.auth.plex.ownerToken || previous.clientIdentifier !== next.auth.plex.ownerClientIdentifier) {
-          this.db.query("DELETE FROM app_state WHERE key = ?").run(PLEX_OWNER_DEVICE_STATE);
+          typedRun(this.db, dbSql.deleteFrom("app_state").where("key", "=", PLEX_OWNER_DEVICE_STATE));
         }
       }
-      this.db
-        .query(
-          "INSERT INTO settings (id, value_json) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET value_json = excluded.value_json"
-        )
-        .run(stringifySettings(next));
+      typedRun(this.db, dbSql.insertInto("settings").values({ id: 1, value_json: stringifySettings(next) })
+        .onConflict(c => c.column("id").doUpdateSet(eb => ({ value_json: eb.ref("excluded.value_json") }))));
       return next;
     });
   }
 
   hasLibraryStorageHistory(): boolean {
     const policies = publicationSql();
-    const history = this.db.query<{ present: number }, []>(`
+    const history = typedGet(this.db, sql<{ present: number }>`
       SELECT EXISTS(SELECT 1 FROM books)
-          OR EXISTS(SELECT 1 FROM ${policies.moviePolicies})
-          OR EXISTS(SELECT 1 FROM ${policies.tvPolicies})
+          OR EXISTS(SELECT 1 FROM ${sql.raw(policies.moviePolicies)})
+          OR EXISTS(SELECT 1 FROM ${sql.raw(policies.tvPolicies)})
           OR EXISTS(SELECT 1 FROM lifecycle_files)
           OR EXISTS(SELECT 1 FROM lifecycle_transfers) AS present
-    `).get();
+    `);
     return history?.present === 1;
   }
 }

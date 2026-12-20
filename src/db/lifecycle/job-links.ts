@@ -1,3 +1,4 @@
+import { dbSql, typedGet, typedAll, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { executionJoin, liveExecution } from "../execution-link";
 import { ownsReservation, type Writer } from "@podible/engine/demand";
@@ -76,23 +77,22 @@ function binding(db:Database) {
 export function reservedJobs(db:Database, ids:readonly string[], lookup:Lookup = {}) {
   const {aliases,request,unscoped,exclude,pinned,directed,reason} = lookup;
   if (directed) return [];
-  const rows = db.query<Binding & {claims:string},[string|null,string,string|null]>(`
-    SELECT ${binding(db)},
-      (SELECT json_group_array(item_id) FROM (${attemptDemand}) d
-        WHERE d.acquisition_id=a.id AND d.request_id=?) AS claims
+  const rows = typedAll(db, sql<Binding & {claims:string}>`
+    SELECT ${sql.raw(binding(db))},
+      (SELECT json_group_array(item_id) FROM (${sql.raw(attemptDemand)}) d
+        WHERE d.acquisition_id=a.id AND d.request_id=${request ?? null}) AS claims
     FROM lifecycle_acquisitions a LEFT JOIN jobs j ON j.acquisition_id=a.id
-    ${executionJoin}
+    ${sql.raw(executionJoin)}
     WHERE a.status='open' AND a.id IN (
       SELECT m.acquisition_id FROM lifecycle_acquisition_items m WHERE m.reserved=1 AND m.item_id IN (
         SELECT sibling.item_id FROM lifecycle_acquisition_items wanted
         JOIN lifecycle_acquisitions batch ON batch.id=wanted.acquisition_id AND batch.status='open'
         JOIN lifecycle_acquisition_items sibling ON sibling.acquisition_id=batch.id AND sibling.reserved=1
-        WHERE wanted.reserved=1 AND wanted.item_id IN (SELECT value FROM json_each(?))
+        WHERE wanted.reserved=1 AND wanted.item_id IN (SELECT value FROM json_each(${JSON.stringify(ids)}))
       )
-      UNION SELECT value FROM json_each(?)
-      UNION SELECT id FROM lifecycle_acquisitions WHERE required_request_id=?1 AND reservation_manifest='[]'
-    ) ORDER BY j.id ${aliases ? "DESC" : "ASC"}`).all(request ?? null,JSON.stringify(ids),
-      aliases ? JSON.stringify([...aliases.keys()]) : null);
+      UNION SELECT value FROM json_each(${aliases ? JSON.stringify([...aliases.keys()]) : null})
+      UNION SELECT id FROM lifecycle_acquisitions WHERE required_request_id=${request ?? null} AND reservation_manifest='[]'
+    ) ORDER BY j.id ${aliases ? sql`DESC` : sql`ASC`}`);
   const seen = new Set<string>();
   const requested = new Set(ids);
   return rows.flatMap(row => {
@@ -140,11 +140,11 @@ export function reservationWriter(db: Database, id: number, attempt: string, row
 // Only the current execution can release or reacquire its coordinator's grant.
 // A release import may be a contributor, not the owner of the entire choice.
 export function transitionWriter(db:Database,run:string,status:string,at:string,guard:()=>void) {
-  const row = db.query<Binding & {
+  const row = typedGet(db, sql<Binding & {
     phase:string; release_id:number|null; payload_json:string|null;
-  },[string]>(`SELECT ${binding(db)},a.status AS phase,j.release_id,j.payload_json
+  }>`SELECT ${sql.raw(binding(db))},a.status AS phase,j.release_id,j.payload_json
     FROM jobs j JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
-    ${executionJoin} WHERE e.run_id=?`).get(run);
+    ${sql.raw(executionJoin)} WHERE e.run_id=${run}`);
   if (!row) return;
   if (row.live===null) throw Error("Invalid reservation execution link");
   const {attempt,job,kind,stage,phase,book_id,release_id,payload_json} = row;
@@ -169,18 +169,16 @@ export function transitionWriter(db:Database,run:string,status:string,at:string,
   // A fresh search generation has no checkpoint. Recover the original
   // membership from the ledger, not the worker's encoded media list.
   const reset = status==="restart" && (row.reason==="discovery" || row.reason==="specific-discovery");
-  const items:string[] = reset ? db.query<{item_id:string},[string]>(
-    "SELECT item_id FROM lifecycle_acquisition_items WHERE acquisition_id=?").all(attempt).map(m=>m.item_id)
+  const items:string[] = reset ? typedAll(db, dbSql.selectFrom("lifecycle_acquisition_items").select("item_id").where("acquisition_id", "=", attempt)).map(m=>m.item_id)
     : JSON.parse(row.footprint);
   const request = row.required_request_id ?? undefined;
   const unscoped = !items.length && request;
   if (unscoped) {
     // Suspension prevents a new grant. It does not revoke an open search:
     // its live retry must fence the queued eviction before either can write.
-    items.push(...db.query<{item_id:string},[string,number]>(`SELECT item_id FROM lifecycle_demands
-      WHERE id=? AND withdrawn_at IS NULL AND (? OR NOT EXISTS (
-        SELECT 1 FROM lifecycle_suspensions s WHERE s.item_id=lifecycle_demands.item_id))`)
-      .all(request,Number(phase==="open")).map(m=>m.item_id));
+    items.push(...typedAll(db, sql<{item_id:string}>`SELECT item_id FROM lifecycle_demands
+      WHERE id=${request} AND withdrawn_at IS NULL AND (${Number(phase==="open")} OR NOT EXISTS (
+        SELECT 1 FROM lifecycle_suspensions s WHERE s.item_id=lifecycle_demands.item_id))`).map(m=>m.item_id));
     if (!items.length) throw Error("Missing acquisition authorization");
   }
   const others = reservedJobs(db,items,{request});

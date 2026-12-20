@@ -110,7 +110,7 @@ CONTROLS = {
     **AUTHORITIES,
 }
 EXPECTED = [f"DL{i}" for i in range(1, 5)] + [
-    f"{prefix}{i:02}" for prefix, count in (("BD", 16), ("WR", 6), ("EX", 4))
+    f"{prefix}{i:02}" for prefix, count in (("BD", 16), ("WR", 10), ("EX", 4))
     for i in range(1, count + 1)] + list(CONTROLS)
 CONTROLLERS = {
     "Book": ["worker/" + name for name in ("acquire", "book-operation", "book-registration", "downloads", "imports")],
@@ -352,7 +352,7 @@ def measure(baseline=False):
     if checkout != acceptance.checkout():
         raise RuntimeError("Checkout changed during architecture measurement")
     revision = hashlib.sha256()
-    for path in [HERE / "consolidation.py", *PROBES.values(), ARCH / "execution.ts",
+    for path in [HERE / "consolidation.py", *PROBES.values(), HERE / "production-guards.ts", ARCH / "execution.ts",
                  ARCH / "trace-preload.ts", ARCH / "journeys.test.ts", ARCH / "upgrade.ts",
                  ARCH / "coverage.test.ts"]:
         revision.update(path.read_bytes())

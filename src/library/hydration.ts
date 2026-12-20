@@ -3,7 +3,7 @@ import { downloadCover } from "./covers";
 import { queueMissingCoverGeneration } from "./cover-generation";
 import { fetchOpenLibraryMetadata } from "./openlibrary";
 import type { BookRow, LibraryBook } from "../app-types";
-import type { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 import { runEffectId } from "../runtime/execution-effects";
 
 export const CURRENT_OPENLIBRARY_METADATA_VERSION = 4;
@@ -16,7 +16,7 @@ export function openLibraryMetadataStatus(book: BookRow): OpenLibraryMetadataSta
 }
 
 export async function hydrateBookFromOpenLibrary(
-  repo: BooksRepo,
+  repo: Parameters<typeof queueMissingCoverGeneration>[0] & Access<"transaction">,
   book: LibraryBook,
   ctx?: Lease
 ): Promise<boolean> {

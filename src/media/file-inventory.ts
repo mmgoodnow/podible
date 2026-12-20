@@ -1,3 +1,4 @@
+import { dbSql, sql, typedAll, typedGet, typedIterate, typedRun } from "@podible/database";
 import { inventoryScopeSchema } from "@podible/application/reuse-command";
 import { InventoryStore, retainedVersionFiles, unprovenSources } from "@podible/lifecycle/store";
 import { bookPathClaims } from "../db/lifecycle/files";
@@ -26,11 +27,11 @@ export type AssetFileClaim = {
 export function claimAssetFiles(db: Database, assetId: number, files: AssetFileClaim[], now: string) {
   if (!db.inTransaction) throw new Error("File claims require a transaction");
   const inventory = new InventoryStore(db);
-  const insert = db.query(`INSERT INTO asset_file_keys
-    (asset_id,source_path,identity_path,start,end,duration_ms,title,updated_at) VALUES(?,?,?,?,?,?,?,?)`);
   return files.map(file => {
-    const { lastInsertRowid } = insert.run(assetId, file.sourcePath ?? null, file.identityPath ?? null,
-      file.start, file.end, file.durationMs, file.title ?? null, now);
+    const { lastInsertRowid } = typedRun(db, dbSql.insertInto("asset_file_keys").values({
+      asset_id: assetId, source_path: file.sourcePath ?? null, identity_path: file.identityPath ?? null,
+      start: file.start, end: file.end, duration_ms: file.durationMs, title: file.title ?? null, updated_at: now,
+    }));
     const id = "asset:" + lastInsertRowid;
     inventory.claim({ id, path: file.path, sizeBytes: file.size });
     return { id, start: file.start };
@@ -51,26 +52,25 @@ export function claimManagedFile(db: Database, file: { id: string; relativePath:
       return;
     }
   }
-  db.query("INSERT INTO managed_content_file_keys(id,probe_json,created_at) VALUES(?,?,?)")
-    .run(file.id, encode(file.probe), now);
+  typedRun(db, dbSql.insertInto("managed_content_file_keys").values({ id: file.id, probe_json: encode(file.probe), created_at: now }));
   new InventoryStore(db).claim({ id: "managed:" + file.id, path: file.relativePath, sizeBytes: file.sizeBytes });
 }
 
 export function managedFile(db: Database, id: string) {
-  const sql = `SELECT f.path AS relative_path,f.size_bytes,k.probe_json FROM managed_content_file_keys k
-        JOIN lifecycle_files f ON f.id=k.inventory_id WHERE k.id=?`;
-  return db.query<{relative_path:string;size_bytes:number;probe_json:string},[string]>(sql).get(id);
+  return typedGet(db, dbSql.selectFrom("managed_content_file_keys as k")
+    .innerJoin("lifecycle_files as f", "f.id", "k.inventory_id")
+    .select(["f.path as relative_path", "f.size_bytes", "k.probe_json"]).where("k.id", "=", id));
 }
 
 export function bookReferences(db: Database, paths: string[]) {
   const wanted = new Set(paths);
   const found = new Set<string>();
   if (!wanted.size) return found;
-  const rows = db.query<{path:string;identity_path:string|null;source_path:string|null},[string]>(`
-    WITH wanted AS MATERIALIZED (SELECT value FROM json_each(?))
-    SELECT path,identity_path,source_path FROM ${bookPathClaims(db)}
+  const rows = typedIterate(db, sql<{path:string;identity_path:string|null;source_path:string|null}>`
+    WITH wanted AS MATERIALIZED (SELECT value FROM json_each(${JSON.stringify(paths)}))
+    SELECT path,identity_path,source_path FROM ${sql.raw(bookPathClaims(db))}
     WHERE path IN wanted OR identity_path IN wanted OR source_path IN wanted`);
-  for (const row of rows.iterate(JSON.stringify(paths))) {
+  for (const row of rows) {
     for (const path of [row.path,row.identity_path,row.source_path])
       if (path !== null && wanted.has(path)) found.add(path);
   }
@@ -79,10 +79,9 @@ export function bookReferences(db: Database, paths: string[]) {
 
 export function bookFilesUnder(db: Database, directory: string) {
   const prefix = directory + "/", upper = directory + "0";
-  return db.query<{ n: number }, string[]>(`SELECT COUNT(*) AS n FROM ${bookPathClaims(db)} WHERE
-    path=? OR (path>=? AND path<?) OR source_path=? OR (source_path>=? AND source_path<?)
-    OR identity_path=? OR (identity_path>=? AND identity_path<?)`)
-    .get(directory, prefix, upper, directory, prefix, upper, directory, prefix, upper)!.n;
+  return typedGet(db, sql<{ n: number }>`SELECT COUNT(*) AS n FROM ${sql.raw(bookPathClaims(db))} WHERE
+    path=${directory} OR (path>=${prefix} AND path<${upper}) OR source_path=${directory} OR (source_path>=${prefix} AND source_path<${upper})
+    OR identity_path=${directory} OR (identity_path>=${prefix} AND identity_path<${upper})`)!.n;
 }
 
 /** Detect a changed file across async checks without reading the media payload. */
@@ -116,7 +115,7 @@ function retainedFiles(db:Database, scope:InventoryScope) {
   const {media,targetId} = inventoryScopeSchema.parse(scope);
 
   const items = media === "tv"
-    ? db.query<{item_id:string},[number]>("SELECT item_id FROM lifecycle_tv_items WHERE target_id=?").all(targetId).map(row => row.item_id)
+    ? typedAll(db, dbSql.selectFrom("lifecycle_tv_items").select("item_id").where("target_id", "=", targetId)).map(row => row.item_id)
     : [media+":"+targetId];
   const storage = isBookFormat(media)
     ? "SELECT inventory_id,'book-file:' || id AS id FROM asset_file_keys"
@@ -124,32 +123,29 @@ function retainedFiles(db:Database, scope:InventoryScope) {
       WHERE NOT EXISTS(SELECT 1 FROM media_content_losses l WHERE l.file_id=k.id)`;
   const origin = media === "movie" || media === "tv"
     ? `JOIN ${attributedVideoVersions(db,media)} h ON h.storage_id=f.version_id` : "";
-  return {
-    sql:`SELECT DISTINCT s.id,f.path AS relative_path,f.size_bytes FROM (${retainedVersionFiles}) f
-      ${origin}
-      JOIN (${storage}) s ON s.inventory_id=f.id
+  return sql`SELECT DISTINCT s.id,f.path AS relative_path,f.size_bytes FROM (${retainedVersionFiles(JSON.stringify(items))}) f
+      ${sql.raw(origin)}
+      JOIN (${sql.raw(storage)}) s ON s.inventory_id=f.id
       -- Independently adopted files have no source acquisition. They can
       -- coexist with an unusable download without inheriting its claim.
       WHERE NOT EXISTS (SELECT 1 FROM lifecycle_file_sources x
         WHERE x.version_id=f.version_id AND x.item_id=f.item_id AND x.file_id=f.id)
-        OR NOT EXISTS (SELECT 1 FROM (${unprovenSources}) u WHERE u.version_id=f.version_id)`,
-    args:[JSON.stringify(items)],
-  };
+        OR NOT EXISTS (SELECT 1 FROM (${sql.raw(unprovenSources)}) u WHERE u.version_id=f.version_id)`;
 }
 
 export class FileInventory {
   constructor(private readonly db: Database) {}
 
   hasFiles(scope: InventoryScope): boolean {
-    const {sql,args} = retainedFiles(this.db,scope);
-    return !!this.db.query(`SELECT 1 FROM (${sql}) LIMIT 1`).get(...args);
+    const retained = retainedFiles(this.db,scope);
+    return !!typedGet(this.db, sql`SELECT 1 FROM (${retained}) LIMIT 1`);
   }
 
   contentRevision(scope: InventoryScope): string {
-    const {sql,args} = retainedFiles(this.db,scope);
+    const retained = retainedFiles(this.db,scope);
     const hash = createHash("sha256");
-    const files = this.db.query<Entry,(string|number)[]>(`SELECT * FROM (${sql}) ORDER BY id`);
-    for (const file of files.iterate(...args)) hash.update(JSON.stringify([file.id,file.relative_path,file.size_bytes]));
+    const files = typedIterate(this.db, sql<Entry>`SELECT * FROM (${retained}) ORDER BY id`);
+    for (const file of files) hash.update(JSON.stringify([file.id,file.relative_path,file.size_bytes]));
     return hash.digest("hex");
   }
 
@@ -158,13 +154,13 @@ export class FileInventory {
   }
 
   *filePages(scope: InventoryScope, sizes: number[]) {
-    const {sql,args} = retainedFiles(this.db,scope);
+    const retained = retainedFiles(this.db,scope);
     const unique = [...new Set(z.array(z.number().int().nonnegative().safe()).parse(sizes))];
     if (!unique.length) return;
     // Prove each pack once. Page the matching metadata, not a live SQLite
     // cursor: the caller awaits filesystem work between pages.
-    const rows = this.db.query<Entry,(string|number)[]>(`SELECT * FROM (${sql})
-      WHERE size_bytes IN (SELECT value FROM json_each(?)) ORDER BY id`).all(...args, JSON.stringify(unique));
+    const rows = typedAll(this.db, sql<Entry>`SELECT * FROM (${retained})
+      WHERE size_bytes IN (SELECT value FROM json_each(${JSON.stringify(unique)})) ORDER BY id`);
     for (let i = 0; i < rows.length; i += 250) yield rows.slice(i, i + 250);
   }
 }

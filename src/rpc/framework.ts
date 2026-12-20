@@ -15,13 +15,13 @@ export function validMutationOrigin(request: Request) {
   return (origin === null || origin === external.origin) && request.headers.get("sec-fetch-site") !== "cross-site";
 }
 
-type MethodConfig<TParams extends ZodType, TResult> = {
+type MethodConfig<TParams extends ZodType, TResult, Context = RpcContext> = {
   auth: RpcAuthLevel;
   readOnly?: boolean;
   summary: string;
   paramsSchema: TParams;
   resultSchema: ZodType<TResult>;
-  handler: (ctx: RpcContext, params: output<TParams>) => MaybePromise<TResult>;
+  handler: (ctx: Context, params: output<TParams>) => MaybePromise<TResult>;
 };
 
 export type RpcMethodDefinition<TParams = unknown, TResult = unknown> =
@@ -37,10 +37,10 @@ export interface RpcRouterDefinition<
 export type RpcNode = RpcMethodDefinition<any, any> | RpcRouterDefinition;
 
 // Keep the declared access mode available to typed transports. Omission means a write.
-export function defineMethod<P extends ZodType, R, const Access extends { auth: RpcAuthLevel; readOnly?: boolean }>(
-  config: MethodConfig<P, R> & Access,
-): MethodConfig<P, R> & { kind: "method"; readOnly: Access extends { readOnly: infer Mode } ? Mode : false };
-export function defineMethod<P extends ZodType, R>(config: MethodConfig<P, R>) {
+export function defineMethod<P extends ZodType, R, const Access extends { auth: RpcAuthLevel; readOnly?: boolean }, Context = RpcContext>(
+  config: MethodConfig<P, R, Context> & Access,
+): MethodConfig<P, R, Context> & { kind: "method"; readOnly: Access extends { readOnly: infer Mode } ? Mode : false };
+export function defineMethod<P extends ZodType, R, Context>(config: MethodConfig<P, R, Context>) {
   return { ...config, kind: "method" as const, readOnly: Boolean(config.readOnly) };
 }
 

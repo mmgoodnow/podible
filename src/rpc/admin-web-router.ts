@@ -11,7 +11,7 @@ import path from "node:path";
 import { z } from "zod";
 import type { AppSettings } from "@podible/application/settings-schema";
 import type { JobRow } from "../app-types";
-import type { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 import { fetchPlexServerDevices, decodePlexTokenExpiry, type PlexServerDevice } from "../plex";
 import { defaultSettings, parseSettings } from "@podible/application/settings";
 import { assertVideoStorage } from "../media/video-storage";
@@ -31,6 +31,20 @@ import { migrationPlanParams, migrationPlanSchema, planLibraryMigration,
   migrationPreviewParams, migrationPreviewSchema, previewLibraryMigration } from "../media/library-migration";
 import { advanceRehearsal, prepareRehearsal, rehearsalAdvanceInput, rehearsalInput, rehearsalStatus,
   rehearsalStatusResult } from "../media/library-rehearsal";
+
+type IntakeReview = Access<"readSettings"> & { readonly intake: Pick<Access<"intake">["intake"], "review"> };
+type IntakeScan = IntakeReview & { readonly intake: Pick<Access<"intake">["intake"], "scan"> };
+type IntakeConfirmation = IntakeReview & { readonly intake: Pick<Access<"intake">["intake"], "confirm"> };
+type UserList = Access<"readSettings"> & { readonly identity: Pick<Access<"identity">["identity"], "listUsers"> };
+type ServerDiscovery = Access<"readSettings" | "getJsonState" | "setJsonState">;
+type ServerSelection = Access<"readSettings" | "setJsonState" | "transaction" | "updateSettings">;
+
+export type AdminWebStores = Access<"readMigrationCoverage" | "listJobsByType" | "createJob">
+  & IntakeScan & IntakeConfirmation & UserList & ServerDiscovery & ServerSelection & OperationsView
+  & Parameters<typeof rehearsalStatus>[0]
+  & Parameters<typeof prepareRehearsal>[0]
+  & Parameters<typeof advanceRehearsal>[0]
+  & Parameters<typeof retryCopyDispatch>[0];
 
 const empty = z.object({}).strict();
 const id = z.number().int().positive().safe();
@@ -112,7 +126,7 @@ const tokenHash = (token: string) => createHash("sha256").update(token).digest("
 const iso = (value: string | null | undefined) => value && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : null;
 const active = (job: JobRow) => jobActive(job.status);
 
-function settingsForRead(repo: BooksRepo): AppSettings {
+function settingsForRead(repo: Access<"readSettings">): AppSettings {
   return repo.readSettings() ?? defaultSettings();
 }
 
@@ -149,16 +163,16 @@ function publicServers(devices: readonly PublicServer[], settings: AppSettings):
       owned: device.owned, sourceTitle: device.sourceTitle === null ? null : label(device.sourceTitle) }));
 }
 
-function cachedServers(repo: BooksRepo, settings: AppSettings, now: number) {
+function cachedServers(repo: Access<"getJsonState">, settings: AppSettings, now: number) {
   const parsed = cacheSchema.safeParse(repo.getJsonState(CACHE_KEY));
   if (!parsed.success || parsed.data.ownerTokenHash !== tokenHash(settings.auth.plex.ownerToken) || parsed.data.fetchedAtMs > now) return null;
   return { ...parsed.data, servers: publicServers(parsed.data.servers, settings) };
 }
-function storeServers(repo: BooksRepo, settings: AppSettings, servers: PublicServer[], now: number) {
+function storeServers(repo: Access<"setJsonState">, settings: AppSettings, servers: PublicServer[], now: number) {
   repo.setJsonState(CACHE_KEY, { ownerTokenHash: tokenHash(settings.auth.plex.ownerToken), fetchedAtMs: now, servers });
 }
 
-async function storageView(repo: BooksRepo, settings: AppSettings): Promise<AdminWebOps["storage"]> {
+async function storageView(repo: Access<"getJsonState">, settings: AppSettings): Promise<AdminWebOps["storage"]> {
   const label = labelSanitizer(settings);
   const roots = [{ media: "book" as const, root: settings.libraryRoot },
     { media: "movie" as const, root: settings.movies.managedRoot }, { media: "tv" as const, root: settings.tv.managedRoot }];
@@ -202,8 +216,18 @@ async function storageView(repo: BooksRepo, settings: AppSettings): Promise<Admi
   return result;
 }
 
-async function operationalView(repo: BooksRepo, settings: AppSettings, includeJobs: boolean, now: number, actorUserId: number,
-  transmission?: AdminTransmissionReader | null, bookClient?: RpcContext["bookTorrentClient"]): Promise<AdminWebOps> {
+type OperationsView = Access<"listActivityJobs" | "activityReads" | "getJobs" | "getJobStatuses" | "jobWaits"
+  | "latestJobByType" | "listRecentJobs" | "getJsonState"> & {
+  readonly tvShadow: Pick<Access<"tvShadow">["tvShadow"], "get">;
+  readonly movieShadow: Pick<Access<"movieShadow">["movieShadow"], "get">;
+  readonly releaseInbox: Pick<Access<"releaseInbox">["releaseInbox"], "feeds">;
+} & Parameters<typeof failedCopyDispatches>[0]
+  & Parameters<typeof describeReuseIncident>[0]
+  & Parameters<typeof readBookTransfers>[0]
+  & Parameters<typeof bookDownloadClient>[0];
+
+async function operationalView(repo: OperationsView, settings: AppSettings, includeJobs: boolean, now: number, actorUserId: number,
+  transmission?: AdminTransmissionReader | null, bookClient?: RpcContext<OperationsView>["bookTorrentClient"]): Promise<AdminWebOps> {
   const label = labelSanitizer(settings);
   const warnings: string[] = [];
   const incidents: AdminWebOps["incidents"] = [];
@@ -473,51 +497,51 @@ export function createAdminWebRouter(deps: AdminWebDependencies = {}) {
   return defineRouter({
     migrationPlan: defineMethod({ auth: "admin", readOnly: true, summary: "Compare existing libraries against saved Podible records. Does not change libraries, files or clients.",
       paramsSchema: migrationPlanParams, resultSchema: migrationPlanSchema,
-      handler(ctx, params) {
+      handler(ctx: RpcContext<Access<"readMigrationCoverage" | "readSettings">>, params) {
         const settings = settingsForRead(ctx.repo);
         return planLibraryMigration(settings, params, (source, ids) => ctx.repo.readMigrationCoverage(source, ids),
           { fetcher: deps.migrationFetcher, now, label: labelSanitizer(settings) });
       } }),
     migrationPreview: defineMethod({ auth: "admin", readOnly: true, summary: "Preview existing Radarr or Sonarr inventory without importing, acquiring or claiming files.",
       paramsSchema: migrationPreviewParams, resultSchema: migrationPreviewSchema,
-      handler(ctx, params) {
+      handler(ctx: RpcContext<Access<"readSettings">>, params) {
         const settings = settingsForRead(ctx.repo);
         return previewLibraryMigration(settings, params, { fetcher: deps.migrationFetcher, now, label: labelSanitizer(settings) });
       } }),
     migrationRehearsal: defineMethod({ auth: "admin", readOnly: true, summary: "Read the current isolated migration rehearsal.",
-      paramsSchema: empty, resultSchema: rehearsalStatusResult, handler: ctx => rehearsalStatus(ctx.repo) }),
+      paramsSchema: empty, resultSchema: rehearsalStatusResult, handler: (ctx: RpcContext<Parameters<typeof rehearsalStatus>[0]>) => rehearsalStatus(ctx.repo) }),
     prepareMigrationRehearsal: defineMethod({ auth: "admin", readOnly: false, summary: "Record a bounded, exact single-title staging manifest.",
       paramsSchema: rehearsalInput, resultSchema: rehearsalStatusResult,
-      handler(ctx, input) {
+      handler(ctx: RpcContext<Access<"readSettings"> & Parameters<typeof prepareRehearsal>[0]>, input) {
         const settings = settingsForRead(ctx.repo);
         return prepareRehearsal(ctx.repo, settings, input, { fetcher: deps.migrationFetcher, label: labelSanitizer(settings) });
       } }),
     advanceMigrationRehearsal: defineMethod({ auth: "admin", readOnly: false, summary: "Stage or roll back a bounded batch of rehearsal links.",
-      paramsSchema: rehearsalAdvanceInput, resultSchema: rehearsalStatusResult, handler: (ctx, input) => advanceRehearsal(ctx.repo,input) }),
+      paramsSchema: rehearsalAdvanceInput, resultSchema: rehearsalStatusResult, handler: (ctx: RpcContext<Parameters<typeof advanceRehearsal>[0]>, input) => advanceRehearsal(ctx.repo,input) }),
     importReview: defineMethod({auth:"admin",readOnly:true,summary:"Review protected files and torrents.",
       paramsSchema:reviewInput,resultSchema:reviewOutput,
-      handler:(ctx,input)=>ctx.repo.intake.review(input,labelSanitizer(settingsForRead(ctx.repo))) }),
+      handler:(ctx: RpcContext<IntakeReview>,input)=>ctx.repo.intake.review(input,labelSanitizer(settingsForRead(ctx.repo))) }),
     importInventory: defineMethod({auth:"admin",readOnly:false,summary:"Record existing files and torrents without controlling them.",
       paramsSchema:scanInput,resultSchema:reviewOutput,
-      async handler(ctx,input) {
+      async handler(ctx: RpcContext<IntakeScan>,input) {
         const settings=settingsForRead(ctx.repo);
         await ctx.repo.intake.scan(settings,input,input.transmission ? deps.inventoryConnection ?? stewardshipConnection({}) : null);
         return ctx.repo.intake.review({query:"",offset:0},labelSanitizer(settings));
       }}),
     confirmImport: defineMethod({auth:"admin",readOnly:false,summary:"Associate a protected file with a library item.",
       paramsSchema:confirmInput,resultSchema:reviewOutput,
-      async handler(ctx,input) {
+      async handler(ctx: RpcContext<IntakeConfirmation>,input) {
         await ctx.repo.intake.confirm(input);
         return ctx.repo.intake.review({query:"",offset:0},labelSanitizer(settingsForRead(ctx.repo)));
       }}),
     users: defineMethod({ auth: "admin", readOnly: true, summary: "Read user account metadata, never sessions or credentials.", paramsSchema: empty, resultSchema: adminWebUsersSchema,
-      handler(ctx) {
+      handler(ctx: RpcContext<UserList>) {
         const label = labelSanitizer(settingsForRead(ctx.repo));
         return { users: ctx.repo.identity.listUsers().map((user) => ({ id: user.id, provider: user.provider, username: label(user.username),
           displayName: user.display_name === null ? null : label(user.display_name), isAdmin: user.is_admin === 1, createdAt: user.created_at, updatedAt: user.updated_at })) };
       } }),
     plexServers: defineMethod({ auth: "admin", readOnly: true, summary: "Read Plex access-control server metadata with token-scoped cache freshness.", paramsSchema: empty, resultSchema: adminWebPlexServersSchema,
-      async handler(ctx) {
+      async handler(ctx: RpcContext<ServerDiscovery>) {
         const settings = settingsForRead(ctx.repo), token = settings.auth.plex.ownerToken;
         const expiry = decodePlexTokenExpiry(token);
         const result: z.infer<typeof adminWebPlexServersSchema> = { authMode: "plex", ownerTokenConfigured: Boolean(token),
@@ -542,7 +566,7 @@ export function createAdminWebRouter(deps: AdminWebDependencies = {}) {
       } }),
     selectPlexServer: defineMethod({ auth: "admin", summary: "Select an exact freshly verified Plex server without replacing other settings.",
       paramsSchema: z.object({ machineId }).strict(), resultSchema: z.object({ selectedMachineId: z.string() }),
-      async handler(ctx, params) {
+      async handler(ctx: RpcContext<ServerSelection>, params) {
         const settings = settingsForRead(ctx.repo), token = settings.auth.plex.ownerToken;
         if (!token) throw new RpcError(-32602, "Link a Plex owner account before selecting a server");
         let devices: PlexServerDevice[];
@@ -560,16 +584,16 @@ export function createAdminWebRouter(deps: AdminWebDependencies = {}) {
       } }),
     ops: defineMethod({ auth: "admin", readOnly: true, summary: "Read active media work, genuine failures, provider cooldowns, and verified/unknown storage facts.",
       paramsSchema: z.object({ includeJobs: z.boolean().default(false) }).strict(), resultSchema: adminWebOpsSchema,
-      handler: (ctx, params) => operationalView(ctx.repo, settingsForRead(ctx.repo), params.includeJobs, now(), ctx.session!.user_id, deps.transmission, ctx.bookTorrentClient) }),
+      handler: (ctx: RpcContext<OperationsView & Access<"readSettings">>, params) => operationalView(ctx.repo, settingsForRead(ctx.repo), params.includeJobs, now(), ctx.session!.user_id, deps.transmission, ctx.bookTorrentClient) }),
     retryCopyDispatch: defineMethod({ auth: "admin", summary: "Retry only a stopped check for selected release alternatives.",
       paramsSchema: z.object({ id: copyDispatchId }).strict(), resultSchema: z.object({ queued: z.literal(true) }),
-      handler(ctx, { id }) {
+      handler(ctx: RpcContext<Parameters<typeof retryCopyDispatch>[0]>, { id }) {
         if (!retryCopyDispatch(ctx.repo, id)) throw new RpcError(-32602, "This check is no longer stopped. Refresh Activity.");
         return { queued: true as const };
       } }),
     refresh: defineMethod({ auth: "admin", summary: "Queue one bounded full-library refresh through the existing transactional outbox.", paramsSchema: empty,
       resultSchema: z.object({ jobId: id, shared: z.boolean() }),
-      handler(ctx) {
+      handler(ctx: RpcContext<Access<"transaction" | "listJobsByType" | "createJob">>) {
         return ctx.repo.transaction(() => {
           const existing = ctx.repo.listJobsByType("full_library_refresh").find((job) =>
             active(job));

@@ -64,7 +64,7 @@ function setup() {
   initializeApplication(db);
   const repo = new BooksRepo(db);
   repo.ensureSettings();
-  const ctx: BookFeedContext & IndexerFeedContext = {
+  const ctx: BookFeedContext & IndexerFeedContext & { repo: typeof repo } = {
     repo,
     getSettings: () => repo.getSettings(),
     onLog() {},

@@ -15,7 +15,6 @@ import { acquisitionProgress } from "./transfer-wait";
 import { advanceAcquisition, acquisitionProgram, type Controller, type Scope } from "./acquisition-operation";
 import type { JobRow } from "../app-types";
 import { bookJobs, formatJobs } from "@podible/application/formats";
-import type { WorkerContext } from "./context";
 import { matchMovieFeed, matchTvFeed } from "./feed-matching";
 import { matchBookFeed } from "./book-feeds";
 import type { JobClaim } from "./job-operation";
@@ -23,7 +22,9 @@ import type { JobClaim } from "./job-operation";
 type Route = (typeof formatJobs)[keyof typeof formatJobs];
 type AcquisitionKind = Route["acquire"] | typeof bookJobs.import | "item_lifecycle" | "torrent_reuse";
 type MediaJob = Route["feed"];
-type Handler = (ctx: WorkerContext, job: JobRow) => Promise<"done">;
+export type FeedContext = Parameters<typeof matchMovieFeed>[0] & Parameters<typeof matchTvFeed>[0]
+  & Parameters<typeof matchBookFeed>[0];
+type Handler = (ctx: FeedContext, job: JobRow) => Promise<"done">;
 
 export const mediaJobs = {
   [formatJobs.movie.feed]: matchMovieFeed,
@@ -42,7 +43,12 @@ const failure = {
 
 // Job names are durable ingress protocols. They determine how to authenticate
 // the request and decode existing receipts, never which program runs.
-function readRequest(scope:Scope, afterBatch?:TvInspectionStore["afterBatch"]) {
+export type RequestTask = Parameters<typeof bookImport>[0]["ctx"] & Parameters<typeof bookSettlement>[0]["ctx"]
+  & Parameters<typeof bookFacts>[0]["ctx"] & Parameters<typeof orderedSettlement>[0]["ctx"]
+  & Parameters<typeof orderedInputs>[0]["ctx"] & Parameters<typeof movieInputs>[0] & Parameters<typeof tvInputs>[0]
+  & { repo: Parameters<typeof seedAdmission>[0] };
+
+function readRequest(scope: Scope<RequestTask>, afterBatch?:TvInspectionStore["afterBatch"]) {
   const {ctx,claim,job,journal,waits,active} = scope;
   const {repo} = ctx;
   const settling = claim.stage === "settle-add";
@@ -97,7 +103,7 @@ function readRequest(scope:Scope, afterBatch?:TvInspectionStore["afterBatch"]) {
   }
 }
 
-export function mediaOperations(ctx:WorkerContext, afterBatch?:TvInspectionStore["afterBatch"]) {
+export function mediaOperations(ctx: Parameters<typeof advanceAcquisition>[0], afterBatch?:TvInspectionStore["afterBatch"]) {
   const read:Controller["read"] = scope => readRequest(scope,afterBatch);
   const handlers = {} as Record<AcquisitionKind,(claim:JobClaim) => Promise<void>>;
   for (const kind of Object.keys(failure) as AcquisitionKind[])

@@ -1,3 +1,4 @@
+import { sql, typedAll } from "@podible/database";
 import { z } from "zod";
 import type { Database } from "bun:sqlite";
 import { publicationSql } from "../db/lifecycle/publication-reads";
@@ -140,17 +141,17 @@ type LocalCoverage = { catalogId: number; candidates: number; recordedFiles: num
 export function readMigrationCoverage(db: Database, source: Source, catalogIds: readonly number[]): LocalCoverage[] {
   if (!catalogIds.length) return [];
   const { movies, episodes } = publicationSql();
-  const wanted = "WITH wanted(id) AS (SELECT DISTINCT value FROM json_each(?))";
-  const sql = source === "radarr" ? `${wanted}
+  const wanted = sql`WITH wanted(id) AS (SELECT DISTINCT value FROM json_each(${JSON.stringify(catalogIds)}))`;
+  const query = source === "radarr" ? sql<LocalCoverage>`${wanted}
     SELECT m.tmdb_id AS catalogId, 1 AS candidates,
       max(CASE WHEN t.active_version_id IS NOT NULL THEN 1 ELSE 0 END) AS recordedFiles
     FROM wanted JOIN movies m ON m.tmdb_id=wanted.id
-    LEFT JOIN ${movies} t ON t.movie_id=m.id GROUP BY m.tmdb_id` : `${wanted}
+    LEFT JOIN ${sql.raw(movies)} t ON t.movie_id=m.id GROUP BY m.tmdb_id` : sql<LocalCoverage>`${wanted}
     SELECT wanted.id AS catalogId, count(DISTINCT r.entry_id) AS candidates,
       count(DISTINCT a.episode_id) AS recordedFiles
     FROM wanted JOIN tv_entry_refs r ON r.provider='tvdb' AND r.instance='' AND r.external_id=CAST(wanted.id AS TEXT)
-    LEFT JOIN ${episodes} a ON a.entry_id=r.entry_id GROUP BY wanted.id`;
-  return db.query<LocalCoverage, [string]>(sql).all(JSON.stringify(catalogIds));
+    LEFT JOIN ${sql.raw(episodes)} a ON a.entry_id=r.entry_id GROUP BY wanted.id`;
+  return typedAll(db, query);
 }
 
 async function destinationCapacity(root: string, label: (value: string) => string): Promise<MigrationPlan["destination"]> {

@@ -1,3 +1,4 @@
+import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import type { JobRow } from "../app-types";
@@ -9,14 +10,6 @@ import {
   type ShadowResult,
 } from "./shadow-types";
 
-type Row = {
-  id: number;
-  input_json: string;
-  job_id: number | null;
-  result_json: string | null;
-  review_json: string | null;
-  created_at: string;
-};
 export class MovieShadowRepo {
   constructor(
     private db: Database,
@@ -37,42 +30,31 @@ export class MovieShadowRepo {
       .update(JSON.stringify({ ...input, observation: evidence }))
       .digest("hex");
     return this.transaction(() => {
-      const existing = this.db
-        .query("SELECT id FROM movie_shadow_cases WHERE input_hash=?")
-        .get(hash) as { id: number } | null;
+      const existing = typedGet(this.db, dbSql.selectFrom("movie_shadow_cases").select("id").where("input_hash", "=", hash));
       if (existing) return { caseId: existing.id, created: false };
-      const row = this.db
-        .query(
-          "INSERT INTO movie_shadow_cases(input_hash,input_json,created_at) VALUES(?,?,?) RETURNING id",
-        )
-        .get(hash, JSON.stringify(input), new Date().toISOString()) as {
-        id: number;
-      };
+      const row = typedGet(this.db, dbSql.insertInto("movie_shadow_cases").values({
+        input_hash: hash, input_json: JSON.stringify(input), created_at: new Date().toISOString(),
+      }).returning("id"))!;
       return { caseId: row.id, created: true };
     });
   }
   attachJob(id: number, jobId: number) {
     this.beforeWrite();
-    this.db
-      .query("UPDATE movie_shadow_cases SET job_id=? WHERE id=?")
-      .run(jobId, id);
+    typedRun(this.db, dbSql.updateTable("movie_shadow_cases")
+      .set({ job_id: jobId }).where("id", "=", id));
   }
   finish(id: number, result: ShadowResult) {
     this.beforeWrite();
-    this.db
-      .query("UPDATE movie_shadow_cases SET result_json=? WHERE id=?")
-      .run(JSON.stringify(shadowResultSchema.parse(result)), id);
+    typedRun(this.db, dbSql.updateTable("movie_shadow_cases")
+      .set({ result_json: JSON.stringify(shadowResultSchema.parse(result)) }).where("id", "=", id));
   }
   review(id: number, review: Parameters<typeof shadowReviewSchema.parse>[0]) {
     this.beforeWrite();
-    this.db
-      .query("UPDATE movie_shadow_cases SET review_json=? WHERE id=?")
-      .run(JSON.stringify(shadowReviewSchema.parse(review)), id);
+    typedRun(this.db, dbSql.updateTable("movie_shadow_cases")
+      .set({ review_json: JSON.stringify(shadowReviewSchema.parse(review)) }).where("id", "=", id));
   }
   get(id: number) {
-    const row = this.db
-      .query("SELECT * FROM movie_shadow_cases WHERE id=?")
-      .get(id) as Row | null;
+    const row = typedGet(this.db, dbSql.selectFrom("movie_shadow_cases").selectAll().where("id", "=", id));
     if (!row) return null;
     const job = row.job_id ? this.getJob(row.job_id) : null;
     return {
@@ -92,14 +74,10 @@ export class MovieShadowRepo {
   }
   list(before?: number, limit = 50, includeHistory = false) {
     return (
-      this.db
-        .query(
-        `SELECT c.id FROM movie_shadow_cases c WHERE c.id < ? AND (? OR NOT EXISTS (
+      typedAll(this.db, sql<{ id: number }>`SELECT c.id FROM movie_shadow_cases c WHERE c.id < ${before ?? Number.MAX_SAFE_INTEGER} AND (${includeHistory ? 1 : 0} OR NOT EXISTS (
           SELECT 1 FROM movie_shadow_cases newer WHERE newer.id > c.id
           AND json_extract(newer.input_json, '$.observation.key') = json_extract(c.input_json, '$.observation.key')
-        )) ORDER BY c.id DESC LIMIT ?`,
-        )
-      .all(before ?? Number.MAX_SAFE_INTEGER, includeHistory ? 1 : 0, limit) as { id: number }[]
+        )) ORDER BY c.id DESC LIMIT ${limit}`)
     ).map(({ id }) => this.get(id)!);
   }
 }

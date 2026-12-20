@@ -1,18 +1,19 @@
+import type { WorkerServices } from "./context";
 import { drive, fulfill, remainingDemand, type OutcomeKind, type AcquisitionPlan, type Program } from "@podible/engine/acquisition";
 import { resumeRetirement } from "../media/torrent-retirement-worker";
 import { executeSeed } from "../media/seed-execution";
 import type { JobRow } from "../app-types";
 import type { Transition } from "../db/operations";
 import { jobPolicy, type MachineJob } from "../job-types";
-import type { WorkerContext } from "./context";
+import type { RequestTask } from "./media-adapters";
 import { notifyJobFailure } from "./failure";
-import { runJobOperation, type JobClaim } from "./job-operation";
+import { runJobOperation, type JobClaim, type JobOwner } from "./job-operation";
 import { reconcileRegistration, type RegistrationCheck } from "./settle-add";
 import { acquisitionTurn, acquisitionJournal, type AcquisitionWaits } from "./transfer-wait";
 
 type State = Extract<Transition,{to:"ready"|"waiting"}>["state"];
-export type Scope = {
-  ctx:WorkerContext;
+export type Scope<C> = {
+  ctx: C;
   job:JobRow;
   claim:JobClaim;
   journal:ReturnType<typeof acquisitionJournal>;
@@ -30,17 +31,20 @@ export type Intent =
       demand?:{outcome?:OutcomeKind;wanted():boolean;complete():boolean;state():State};
     });
 
+type AcquisitionTask = RequestTask & Parameters<typeof resumeRetirement>[0] & Parameters<typeof executeSeed>[0]["ctx"]
+  & { repo: Parameters<typeof reconcileRegistration>[0] };
+
 export type Controller = {
   failure:string | ((error:unknown)=>string);
-  read(scope:Scope):Intent|null|Promise<Intent|null>;
+  read(scope: Scope<AcquisitionTask>):Intent|null|Promise<Intent|null>;
   plan:typeof acquisitionProgram;
 };
 
 type Result = Transition | "parked";
-type Turn = Omit<Scope,"commit">;
+type Turn = Omit<Scope<AcquisitionTask>,"commit">;
 export async function* acquisitionProgram(turn:Turn, read:Controller["read"]):Program<Result> {
   let write:(()=>void)|undefined;
-  const scope:Scope = {...turn,commit(effect) {
+  const scope: Scope<AcquisitionTask> = {...turn,commit(effect) {
     if (write) throw Error("Conflicting terminal writes");
     write = effect;
   }};
@@ -82,7 +86,7 @@ export async function* acquisitionProgram(turn:Turn, read:Controller["read"]):Pr
   return "parked";
 }
 
-export async function advanceAcquisition(ctx:WorkerContext, claim:JobClaim, kind:MachineJob,
+export async function advanceAcquisition(ctx: WorkerServices & Parameters<typeof notifyJobFailure>[0] & { repo: JobOwner<AcquisitionTask["repo"]> }, claim:JobClaim, kind:MachineJob,
   controller:Controller) {
   if (claim.kind !== kind) throw Error("Acquisition claim does not match its handler");
   return runJobOperation(ctx.repo,claim,controller.failure,async (repo,job,active) => {

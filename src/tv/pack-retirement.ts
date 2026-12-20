@@ -1,7 +1,7 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import type { BooksRepo } from "../repo";
+import type { Access } from "../runtime/store-ports";
 import { finalizedCanonicalObject, readCanonicalDownload, resolveDownloadMembers } from "../media/canonical-download";
 import { idleTorrentUseRevision } from "../media/torrent-retirement-admission";
 import { retirementDigest } from "../media/torrent-retirement-evidence";
@@ -24,7 +24,10 @@ const same = (a: unknown, b: unknown) => retirementDigest(a) === retirementDiges
 const ids = (values: readonly number[]) => [...values].sort((a, b) => a - b);
 
 /** Synchronous domain proof, also re-run by the writer fence at the dispatch boundary. */
-export function inspectTvPackRetirement(repo: BooksRepo, locator: PackRetirementLocator, binding: RetirementBinding) {
+export function inspectTvPackRetirement(
+  repo: Access<"tv" | "readSettings" | "retention" | "reuseTorrent" | "crossSeed" | "getJob" | "registrations">,
+  locator: PackRetirementLocator, binding: RetirementBinding,
+) {
   const tv = repo.tv, { targetId, packVersionId } = locator;
   const nomination = tv.packRetirementNomination(targetId, packVersionId);
   const settings = repo.readSettings(), target = tv.target(targetId);
@@ -108,7 +111,7 @@ export function verifyPackCandidate(pack: Pack, snapshot: RetirementDaemonSnapsh
   return exactDaemonSource(pack.displaced, snapshot);
 }
 
-async function verifyLayout(repo: BooksRepo, source: Source, contentRoot: string) {
+async function verifyLayout(repo: Access<"readSettings">, source: Source, contentRoot: string) {
   const { binding, proof, version } = source, expected = source.source.manifest.files;
   await verifyStewardshipDirectory(repo, binding);
   const plan = await readCanonicalDownload(contentRoot, binding.directory);
@@ -135,7 +138,7 @@ async function verifyLayout(repo: BooksRepo, source: Source, contentRoot: string
 }
 
 /** Only read-only layout, daemon and Plex verification. Never stages publication, scans Plex, or modifies a file. */
-export async function verifyTvPackRetirement(repo: BooksRepo, pack: Pack, candidate: RetirementDaemonSnapshot,
+export async function verifyTvPackRetirement(repo: Access<"readSettings" | "getJsonState">, pack: Pack, candidate: RetirementDaemonSnapshot,
   daemon: RetirementDaemon, active: () => void, library?: PackRetirementLibrary) {
   const deadline = AbortSignal.any([AbortSignal.timeout(8_000), ...(currentEffects() ? [currentEffects()!.signal] : [])]);
   const plex = library ?? new PlexTvLibrary(pack.plex, Object.assign((input: Parameters<typeof fetch>[0], init?: RequestInit) =>

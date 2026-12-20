@@ -1,3 +1,4 @@
+import { typedGet, sql } from "@podible/database";
 import { mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { Database } from "bun:sqlite";
@@ -29,7 +30,7 @@ export function initializeApplication(db: Database) {
   db.exec("PRAGMA foreign_keys = ON;");
   if (!db.query<{ foreign_keys: number }, []>("PRAGMA foreign_keys").get()?.foreign_keys)
     throw new Error("Lifecycle storage requires foreign keys");
-  const empty = () => !db.query("SELECT 1 FROM sqlite_schema LIMIT 1").get();
+  const empty = () => !typedGet(db, sql`SELECT 1 FROM sqlite_schema LIMIT 1`);
   // Journal mode is persistent. Don't even change that on a legacy backup.
   const fresh = empty();
   if (!fresh) requireCurrentInstallation(db);

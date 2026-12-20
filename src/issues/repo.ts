@@ -1,8 +1,9 @@
+import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
 import { createHash } from "node:crypto";
 import { videoMembers } from "../db/lifecycle/video-members";
 import { publicationSql } from "../db/lifecycle/publication-reads";
 import { requestReads } from "../db/lifecycle/request-reads";
-import type { Database, SQLQueryBindings } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import type { JobRow } from "../app-types";
 import { immediateTransaction } from "../db-transaction";
 import { issueCopy, screenIssueAssessmentSchema, screenIssueEvidenceSchema, type CreateScreenIssue, type ListScreenIssues,
@@ -24,9 +25,7 @@ function reference(media:"movie"|"tv",versionId:number,label:string) {
   return {versionId,key,label:label+" #"+key.slice(0,6)};
 }
 
-function publishedMovie() {
-  return "t.active_version_id IS NOT NULL";
-}
+const publishedMovie = sql`t.active_version_id IS NOT NULL`;
 
 function readAssessment(json: string | null | undefined): ScreenIssueAssessment | null {
   if (!json) return null;
@@ -50,17 +49,14 @@ export class ScreenIssuesRepo {
   private copies(subject: CreateScreenIssue["subject"]) {
     const {movies,episodes}=publicationSql();
     if (subject.media==="movie") {
-      return this.db.query<{versionId:number;height:number|null;cut:string|null},[number]>(`
-        SELECT DISTINCT v.id AS versionId,json_extract(v.facts_json,'$.height') AS height,
+      return typedAll(this.db, sql<{versionId:number;height:number|null;cut:string|null}>`SELECT DISTINCT v.id AS versionId,json_extract(v.facts_json,'$.height') AS height,
           json_extract(v.facts_json,'$.cut') AS cut
-        FROM ${movies} t JOIN movies m ON m.id=t.movie_id JOIN movie_version_keys v ON v.id=t.active_version_id
-        WHERE m.tmdb_id=? ORDER BY versionId`).all(subject.tmdbId)
+        FROM ${sql.raw(movies)} t JOIN movies m ON m.id=t.movie_id JOIN movie_version_keys v ON v.id=t.active_version_id
+        WHERE m.tmdb_id=${subject.tmdbId} ORDER BY versionId`)
         .map(({versionId,height,cut})=>reference("movie",versionId,[height && height+"p",cut].filter(Boolean).join(" ") || "Copy"));
     }
     if (!subject.episodeId) return [];
-    return this.db.query<{versionId:number},[number,number]>(`
-      SELECT DISTINCT version_id AS versionId FROM ${episodes} WHERE entry_id=? AND episode_id=? ORDER BY versionId`)
-      .all(subject.entryId,subject.episodeId).map(({versionId})=>reference("tv",versionId,"Copy"));
+    return typedAll(this.db, sql<{versionId:number}>`SELECT DISTINCT version_id AS versionId FROM ${sql.raw(episodes)} WHERE entry_id=${subject.entryId} AND episode_id=${subject.episodeId} ORDER BY versionId`).map(({versionId})=>reference("tv",versionId,"Copy"));
   }
 
   create(userId: number, input: CreateScreenIssue, enqueueDiagnosis: (reportId: number) => JobRow): ScreenIssue | null {
@@ -70,13 +66,11 @@ export class ScreenIssuesRepo {
       const title = subject.media === "movie" ? this.movie(userId, subject.tmdbId, history) : this.show(userId, subject.entryId, history);
       if (!title?.visible) return null;
       const episodeId = subject.media === "tv" ? subject.episodeId ?? null : null;
-      const episode = episodeId === null ? null : this.db.query<{ title: string }, [number, number]>(`
-        SELECT json_extract(e.metadata_json,'$.title') AS title
+      const episode = episodeId === null ? null : typedGet(this.db, sql<{ title: string }>`SELECT json_extract(e.metadata_json,'$.title') AS title
         FROM tv_entry_episodes member JOIN tv_episodes e ON e.id=member.episode_id
-        WHERE member.entry_id=? AND e.id=? AND e.episode_key NOT LIKE 'ephemeral:%'
+        WHERE member.entry_id=${title.id} AND e.id=${episodeId} AND e.episode_key NOT LIKE 'ephemeral:%'
           AND json_extract(e.metadata_json,'$.identity.stability')='provider'
-          AND EXISTS (SELECT 1 FROM tv_episode_refs r WHERE r.episode_id=e.id)`
-      ).get(title.id, episodeId);
+          AND EXISTS (SELECT 1 FROM tv_episode_refs r WHERE r.episode_id=e.id)`);
       if (episodeId !== null && !episode) return null;
 
       const copies=this.copies(subject);
@@ -85,13 +79,15 @@ export class ScreenIssuesRepo {
 
       const finding = this.triage(userId, subject.media, title.id, episodeId, history);
       const createdAt = new Date().toISOString();
-      const { id } = this.db.query<{ id: number }, SQLQueryBindings[]>(`
-        INSERT INTO screen_issues(user_id,movie_id,tv_entry_id,tv_episode_id,title,episode_title,category,description,triage_finding,created_at)
-        VALUES(?,?,?,?,?,?,?,?,?,?) RETURNING id`
-      ).get(userId, subject.media === "movie" ? title.id : null, subject.media === "tv" ? title.id : null,
-        episodeId, title.title, episode?.title ?? null, category, description, finding, createdAt)!;
-      if (copy) this.db.query("INSERT INTO app_state(key,value_json,updated_at) VALUES(?,?,?)")
-        .run(copyPrefix+id,JSON.stringify(copy),createdAt);
+      const { id } = typedGet(this.db, dbSql.insertInto("screen_issues").values({
+        user_id: userId, movie_id: subject.media === "movie" ? title.id : null,
+        tv_entry_id: subject.media === "tv" ? title.id : null, tv_episode_id: episodeId,
+        title: title.title, episode_title: episode?.title ?? null, category, description,
+        triage_finding: finding, created_at: createdAt,
+      }).returning("id"))!;
+      if (copy) typedRun(this.db, dbSql.insertInto("app_state").values({
+        key: copyPrefix+id, value_json: JSON.stringify(copy), updated_at: createdAt,
+      }));
       enqueueDiagnosis(id);
       return { id, subject, ...(copy && {copy:issueCopy.parse(copy)}), title: title.title, episodeTitle: episode?.title ?? null, category, description,
         status: "open", createdAt, triage: { finding, checkedAt: createdAt } };
@@ -99,46 +95,44 @@ export class ScreenIssuesRepo {
   }
 
   listMine(userId: number, { title, beforeId, limit }: ListScreenIssues): ScreenIssuePage {
-    const filters = ["i.user_id=?"];
-    const bindings: SQLQueryBindings[] = [userId];
-    if (title) {
-      filters.push(title.media === "movie" ? "i.movie_id=(SELECT id FROM movies WHERE tmdb_id=?)" : "i.tv_entry_id=?");
-      bindings.push(title.media === "movie" ? title.tmdbId : title.entryId);
-    }
-    const { rows, nextBeforeId } = this.page(filters, bindings, beforeId, limit, false);
+    const { rows, nextBeforeId } = this.page(beforeId, limit, { userId, title });
     const copies=title ? this.copies(title) : [];
     return { reports: rows.map(view), nextBeforeId, ...(copies.length && {copies:copies.map(c=>issueCopy.parse(c))}) };
   }
 
   inbox({ beforeId, limit }: Omit<ListScreenIssues, "title">): ScreenIssueInboxPage {
-    const { rows, nextBeforeId } = this.page([], [], beforeId, limit, true);
+    const { rows, nextBeforeId } = this.page(beforeId, limit);
     return { reports: rows.map(row => ({ ...view(row), assessment: readAssessment(row.assessmentJson) })), nextBeforeId };
   }
 
-  private page(filters: string[], bindings: SQLQueryBindings[], beforeId: number | undefined, limit: number, inbox: boolean) {
-    if (beforeId !== undefined) { filters.push("i.id<?"); bindings.push(beforeId); }
-    const where = filters.length ? ` WHERE ${filters.join(" AND ")}` : "";
-    const rows = this.db.query<ReportRow, SQLQueryBindings[]>(`
-      SELECT i.id,m.tmdb_id AS tmdbId,i.tv_entry_id AS entryId,i.tv_episode_id AS episodeId,
-        c.value_json AS copyJson,
-        i.title,i.episode_title AS episodeTitle,i.category,i.description,i.triage_finding AS finding,i.created_at AS createdAt
-        ${inbox ? ",s.value_json AS assessmentJson" : ""}
-      FROM screen_issues i LEFT JOIN movies m ON m.id=i.movie_id
-      LEFT JOIN app_state c ON c.key='${copyPrefix}' || i.id
-      ${inbox ? `LEFT JOIN app_state s ON s.key='${assessmentPrefix}' || i.id` : ""}
-      ${where} ORDER BY i.id DESC LIMIT ?`)
-      .all(...bindings, limit + 1);
+  private page(beforeId: number | undefined, limit: number, mine?: { userId: number; title: ListScreenIssues["title"] }) {
+    let query = dbSql.selectFrom("screen_issues as i")
+      .leftJoin("movies as m", "m.id", "i.movie_id")
+      .leftJoin("app_state as c", join => join.on("c.key", "=", sql<string>`${copyPrefix} || i.id`))
+      .select(["i.id", "m.tmdb_id as tmdbId", "i.tv_entry_id as entryId", "i.tv_episode_id as episodeId",
+        "c.value_json as copyJson", "i.title", "i.episode_title as episodeTitle", "i.category", "i.description",
+        "i.triage_finding as finding", "i.created_at as createdAt"])
+      .$narrowType<Pick<ReportRow, "category" | "finding">>();
+    if (mine) {
+      query = query.where("i.user_id", "=", mine.userId);
+      if (mine.title?.media === "movie") query = query.where("m.tmdb_id", "=", mine.title.tmdbId);
+      if (mine.title?.media === "tv") query = query.where("i.tv_entry_id", "=", mine.title.entryId);
+    }
+    if (beforeId !== undefined) query = query.where("i.id", "<", beforeId);
+    const rows = typedAll(this.db, query
+      .$if(!mine, q => q.leftJoin("app_state as s", join => join.on("s.key", "=", sql<string>`${assessmentPrefix} || i.id`))
+        .select("s.value_json as assessmentJson"))
+      .orderBy("i.id", "desc").limit(limit + 1));
     return { rows: rows.slice(0, limit), nextBeforeId: rows.length > limit ? rows[limit - 1]!.id : null };
   }
 
   diagnosisInput(reportId: number) {
     return this.db.transaction(() => {
-      const row = this.db.query<{
-        userId: number; movieId: number | null; entryId: number | null; episodeId: number | null;
-        category: ScreenIssue["category"]; filedFinding: ScreenIssueFinding; assessmentJson: string | null;
-      }, [string, number]>(`SELECT i.user_id AS userId,i.movie_id AS movieId,i.tv_entry_id AS entryId,
-        i.tv_episode_id AS episodeId,i.category,i.triage_finding AS filedFinding,s.value_json AS assessmentJson
-        FROM screen_issues i LEFT JOIN app_state s ON s.key=? WHERE i.id=?`).get(`${assessmentPrefix}${reportId}`, reportId);
+      const row = typedGet(this.db, dbSql.selectFrom("screen_issues as i")
+        .leftJoin("app_state as s", join => join.on("s.key", "=", assessmentPrefix + reportId))
+        .select(["i.user_id as userId", "i.movie_id as movieId", "i.tv_entry_id as entryId", "i.tv_episode_id as episodeId",
+          "i.category", "i.triage_finding as filedFinding", "s.value_json as assessmentJson"])
+        .where("i.id", "=", reportId));
       if (!row) return null;
       const saved = readAssessment(row.assessmentJson);
       if (saved) return { saved } as const;
@@ -154,33 +148,36 @@ export class ScreenIssuesRepo {
   saveAssessment(reportId: number, assessment: ScreenIssueAssessment): ScreenIssueAssessment | null {
     const key = `${assessmentPrefix}${reportId}`;
     return immediateTransaction(this.db, this.beforeWrite, () => {
-      if (!this.db.query("SELECT 1 FROM screen_issues WHERE id=?").get(reportId)) return null;
-      const saved = readAssessment(this.db.query<{ value_json: string }, [string]>(
-        "SELECT value_json FROM app_state WHERE key=?").get(key)?.value_json);
+      if (!typedGet(this.db, dbSql.selectFrom("screen_issues").select("id").where("id", "=", reportId))) return null;
+      const saved = readAssessment(typedGet(this.db, dbSql.selectFrom("app_state").select("value_json").where("key", "=", key))?.value_json);
       if (saved) return saved;
-      this.db.query(`INSERT INTO app_state(key,value_json,updated_at) VALUES(?,?,?)
-        ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at`)
-        .run(key, JSON.stringify(screenIssueAssessmentSchema.parse(assessment)), new Date().toISOString());
+      typedRun(this.db, dbSql.insertInto("app_state").values({
+        key, value_json: JSON.stringify(screenIssueAssessmentSchema.parse(assessment)),
+        updated_at: new Date().toISOString(),
+      })
+        .onConflict(oc => oc.column("key").doUpdateSet(eb => ({
+          value_json: eb.ref("excluded.value_json"), updated_at: eb.ref("excluded.updated_at"),
+        }))));
       return assessment;
     });
   }
 
   private movie(userId: number, tmdbId: number, history: typeof requestReads) {
     const { movies } = publicationSql();
-    return this.db.query<SubjectRow, [number, number]>(`SELECT m.id,json_extract(m.metadata_json,'$.title') AS title,
-      EXISTS (SELECT 1 FROM ${movies} t WHERE t.movie_id=m.id AND (
-        ${publishedMovie()}
-        OR EXISTS (SELECT 1 FROM ${history.movie} r WHERE r.target_id=t.id AND r.user_id=? AND r.withdrawn_at IS NULL))) AS visible
-      FROM movies m WHERE m.tmdb_id=?`).get(userId, tmdbId);
+    return typedGet(this.db, sql<SubjectRow>`SELECT m.id,json_extract(m.metadata_json,'$.title') AS title,
+      EXISTS (SELECT 1 FROM ${sql.raw(movies)} t WHERE t.movie_id=m.id AND (
+        ${publishedMovie}
+        OR EXISTS (SELECT 1 FROM ${sql.raw(history.movie)} r WHERE r.target_id=t.id AND r.user_id=${userId} AND r.withdrawn_at IS NULL))) AS visible
+      FROM movies m WHERE m.tmdb_id=${tmdbId}`);
   }
 
   private show(userId: number, entryId: number, history: typeof requestReads) {
     const { tvPolicies, episodes } = publicationSql();
-    return this.db.query<SubjectRow, [number, number]>(`SELECT e.id,json_extract(e.metadata_json,'$.title') AS title,
-      EXISTS (SELECT 1 FROM ${tvPolicies} t WHERE t.entry_id=e.id AND (
-        EXISTS (SELECT 1 FROM ${episodes} a WHERE a.target_id=t.id AND a.entry_id=e.id)
-        OR EXISTS (SELECT 1 FROM ${history.tv} r WHERE r.target_id=t.id AND r.user_id=? AND r.withdrawn_at IS NULL))) AS visible
-      FROM tv_entries e WHERE e.id=? AND EXISTS (SELECT 1 FROM tv_entry_refs r WHERE r.entry_id=e.id)`).get(userId, entryId);
+    return typedGet(this.db, sql<SubjectRow>`SELECT e.id,json_extract(e.metadata_json,'$.title') AS title,
+      EXISTS (SELECT 1 FROM ${sql.raw(tvPolicies)} t WHERE t.entry_id=e.id AND (
+        EXISTS (SELECT 1 FROM ${sql.raw(episodes)} a WHERE a.target_id=t.id AND a.entry_id=e.id)
+        OR EXISTS (SELECT 1 FROM ${sql.raw(history.tv)} r WHERE r.target_id=t.id AND r.user_id=${userId} AND r.withdrawn_at IS NULL))) AS visible
+      FROM tv_entries e WHERE e.id=${entryId} AND EXISTS (SELECT 1 FROM tv_entry_refs r WHERE r.entry_id=e.id)`);
   }
 
   // Read only the committed publication projection, never Plex, the filesystem, or the report text.
@@ -188,24 +185,23 @@ export class ScreenIssuesRepo {
     history = requestReads): ScreenIssueFinding {
     const publication = publicationSql();
     const published = media === "movie"
-      ? this.db.query(`SELECT 1 FROM ${publication.movies} t WHERE t.movie_id=? AND ${publishedMovie()} LIMIT 1`).get(titleId)
-      : this.db.query(`SELECT 1 FROM ${publication.episodes} a WHERE a.entry_id=? AND (? IS NULL OR a.episode_id=?) LIMIT 1`)
-          .get(titleId, episodeId, episodeId);
+      ? typedGet(this.db, sql`SELECT 1 FROM ${sql.raw(publication.movies)} t WHERE t.movie_id=${titleId} AND ${publishedMovie} LIMIT 1`)
+      : typedGet(this.db, sql`SELECT 1 FROM ${sql.raw(publication.episodes)} a WHERE a.entry_id=${titleId} AND (${episodeId} IS NULL OR a.episode_id=${episodeId}) LIMIT 1`);
     if (published) return "publication-recorded";
 
     // Loss recovery clears active selection. Consult historical markers only for the reporter's own active request.
     const lost = media === "movie"
-      ? this.db.query(`SELECT 1 FROM ${publication.moviePolicies} t JOIN media_content_losses l ON l.namespace='movie-target' AND l.target_id=t.id
-          WHERE t.movie_id=? AND EXISTS (SELECT 1 FROM ${history.movie} r WHERE r.target_id=t.id AND r.user_id=? AND r.withdrawn_at IS NULL)
-          LIMIT 1`).get(titleId, userId)
-      : this.db.query(`SELECT 1 FROM ${publication.tvPolicies} t JOIN media_content_losses l ON l.namespace='tv-target' AND l.target_id=t.id
-          WHERE t.entry_id=? AND EXISTS (
-            SELECT 1 FROM ${history.tv} r JOIN ${history.wanted} ep ON ep.request_id=r.id AND ep.entry_id=t.entry_id
-            WHERE r.target_id=t.id AND r.user_id=? AND r.withdrawn_at IS NULL AND (? IS NULL OR ep.episode_id=?)
+      ? typedGet(this.db, sql`SELECT 1 FROM ${sql.raw(publication.moviePolicies)} t JOIN media_content_losses l ON l.namespace='movie-target' AND l.target_id=t.id
+          WHERE t.movie_id=${titleId} AND EXISTS (SELECT 1 FROM ${sql.raw(history.movie)} r WHERE r.target_id=t.id AND r.user_id=${userId} AND r.withdrawn_at IS NULL)
+          LIMIT 1`)
+      : typedGet(this.db, sql`SELECT 1 FROM ${sql.raw(publication.tvPolicies)} t JOIN media_content_losses l ON l.namespace='tv-target' AND l.target_id=t.id
+          WHERE t.entry_id=${titleId} AND EXISTS (
+            SELECT 1 FROM ${sql.raw(history.tv)} r JOIN ${sql.raw(history.wanted)} ep ON ep.request_id=r.id AND ep.entry_id=t.entry_id
+            WHERE r.target_id=t.id AND r.user_id=${userId} AND r.withdrawn_at IS NULL AND (${episodeId} IS NULL OR ep.episode_id=${episodeId})
               AND EXISTS (SELECT 1 FROM tv_version_keys v
-                JOIN ${videoMembers(this.db,"tv")} f ON f.version_id=v.id
+                JOIN ${sql.raw(videoMembers(this.db,"tv"))} f ON f.version_id=v.id
                 WHERE v.target_id=t.id AND f.entry_id=t.entry_id AND f.file_id=l.file_id AND f.episode_id=ep.episode_id))
-          LIMIT 1`).get(titleId, userId, episodeId, episodeId);
+          LIMIT 1`);
     return lost ? "content-loss-recorded" : "no-publication-recorded";
   }
 }
