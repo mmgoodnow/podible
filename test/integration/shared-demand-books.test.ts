@@ -11,7 +11,7 @@ import { threeVolumes } from "../fixtures/three-volumes";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
 import { BooksRepo } from "../../src/repo";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { bookDemand } from "../../src/worker/book-demand";
 import { bookTorrentMetainfo, FakeBookTorrentClient } from "../mocks/book-torrent";

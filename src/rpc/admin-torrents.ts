@@ -1,7 +1,7 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import type { AppSettings } from "../app-types";
+import type { AppSettings } from "@podible/application/settings-schema";
 import { readTransmissionIdentity } from "../media/managed-transmission";
 import { TransmissionRpc } from "../media/transmission-client";
 

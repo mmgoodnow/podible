@@ -9,7 +9,7 @@ import {
   runNodeParallelAgenticChapterCurationDetailed,
   type ChapterCurationTiming,
 } from "../src/library/chapter-curation";
-import { defaultSettings } from "../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 
 type Metadata = {
   book: BookRow;

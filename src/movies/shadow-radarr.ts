@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import type { AppSettings } from "../app-types";
+import type { AppSettings } from "@podible/application/settings-schema";
 import type { ShadowObservation } from "./shadow-types";
 
 const movieSchema = z.object({

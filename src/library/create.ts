@@ -1,4 +1,4 @@
-import { BooksRepo } from "../repo";
+import type { BooksRepo } from "../repo";
 
 import { hydrateBookFromOpenLibrary } from "./hydration";
 import { resolveOpenLibraryCandidate } from "./openlibrary";

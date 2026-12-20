@@ -8,7 +8,7 @@ import path from "node:path";
 import { openDatabase } from "../../src/db";
 import { processImportJob } from "../fixtures/acquisition-plans";
 import { processReconcileJob } from "../../src/worker/maintenance";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import { ImportSelectionError } from "@podible/books/files";
 import { importReleaseFromPath } from "../../src/library/importer";
 import { BooksRepo } from "../../src/repo";

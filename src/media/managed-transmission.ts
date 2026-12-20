@@ -11,7 +11,7 @@ import { z } from "zod";
 import { configDir } from "../config";
 import { TransmissionAdapter, TransmissionRpc } from "./transmission-client";
 import { prepareSeedOnlyResumes, seedOnlyIntentDirectory } from "./seed-only-state";
-import { managedRoots, type RootId } from "./formats";
+import { managedRoots, type RootId } from "./managed-roots";
 import { managedPaths } from "./managed-storage";
 const identitySchema = z.object({
   id: z.string().uuid(),

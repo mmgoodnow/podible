@@ -1,4 +1,4 @@
-import { managedRoots } from "./formats";
+import { managedRoots } from "./managed-roots";
 import { z } from "zod";
 import { readTransmissionIdentity } from "./managed-transmission";
 import { completeTransmissionSeed, TransmissionRpc } from "./transmission-client";

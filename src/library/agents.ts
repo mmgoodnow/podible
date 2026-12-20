@@ -1,4 +1,4 @@
-import type { bookFamily } from "../media/formats";
+import type { bookFamily } from "@podible/books/family";
 import type { acquisitionSubject } from "@podible/engine/acquisition";
 import { rankReviewed } from "@podible/engine/choices";
 import { releaseOfferFromResult } from "../media/release-offer";
@@ -18,7 +18,8 @@ import type { TorznabResult } from "../media/indexer-gateway";
 import { getOrFetchCachedTorrentBytes } from "../media/torrent-cache";
 import { normalizeInfoHash } from "../media/torrent";
 import { type inspectMetainfo, METAINFO_INSPECTION_FAILED } from "../media/metainfo";
-import type { AppSettings, MediaType, ReleaseRow } from "../app-types";
+import type { AppSettings } from "@podible/application/settings-schema";
+import type { MediaType, ReleaseRow } from "../app-types";
 import type { AudioEdition } from "./audio-editions";
 import { modelEvidencePage, modelEvidenceText } from "../media/model-evidence";
 import { tryAcquisitionDecision, type DecisionOptions, type DecisionsTransport } from "../media/decisions";

@@ -16,7 +16,7 @@ import { model } from "../fixtures/model";
 import { manualSnatch } from "../fixtures/snatch";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
 import { randomUUID } from "node:crypto";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import { RtorrentClient } from "../../src/rtorrent";
 import {
   bookDownloadClient,

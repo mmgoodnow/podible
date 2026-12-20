@@ -1,4 +1,5 @@
-import type { AppSettings, JobRow } from "../app-types";
+import type { AppSettings } from "@podible/application/settings-schema";
+import type { JobRow } from "../app-types";
 import type { BooksRepo } from "../repo";
 import { TEXT_AGENT_MODEL } from "../ai-models";
 import { observedFiles } from "../media/observed-files";

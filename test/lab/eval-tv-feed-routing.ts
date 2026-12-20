@@ -4,7 +4,7 @@ import { agentUsagePrometheus, estimateAgentUsageUsd, withAgentUsageAccounting }
 import { TEXT_AGENT_MODEL } from "../../src/ai-models";
 import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import { identityByItem, matchUnidentified, feedEvidence } from "../../src/media/feed-identity";
 import { createTvFeedMatcher, seriesIdentity, type TvFeedRoutingPolicy } from "../../src/tv/feed-agent";
 import type { TvFeedMatch, TvFeedMatcher } from "../../src/tv/feed";

@@ -5,7 +5,7 @@ import path from "node:path";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import { assertVideoStorage } from "../media/video-storage";
-import { defaultMovieSettings } from "../movies/settings";
+import { defaultMovieSettings } from "@podible/application/settings-schema";
 import { observeIndependentSeeds, movieSeeds, type SeedReader } from "./retention-seeds";
 export type { PhysicalFile } from "./retention-filesystem";
 import { inspectRetentionFile, observeObject, recheckObjects, unknownAllocation, verifiedAllocation, type PhysicalFile } from "./retention-filesystem";

@@ -110,7 +110,7 @@ CONTROLS = {
     **AUTHORITIES,
 }
 EXPECTED = [f"DL{i}" for i in range(1, 5)] + [
-    f"{prefix}{i:02}" for prefix, count in (("BD", 14), ("WR", 6), ("EX", 4))
+    f"{prefix}{i:02}" for prefix, count in (("BD", 16), ("WR", 6), ("EX", 4))
     for i in range(1, count + 1)] + list(CONTROLS)
 CONTROLLERS = {
     "Book": ["worker/" + name for name in ("acquire", "book-operation", "book-registration", "downloads", "imports")],

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { defaultSettings, parseSettings } from "../../src/settings";
+import { defaultSettings, parseSettings } from "@podible/application/settings";
 import { reconcileMovies } from "../../src/worker/video-maintenance";
 
 test("stored movie settings drop retired controls without resetting the quality policy", () => {

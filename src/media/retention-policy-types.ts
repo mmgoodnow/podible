@@ -4,11 +4,6 @@ import { z } from "zod";
 
 const count = z.number().int().nonnegative().safe();
 const id = z.number().int().positive().safe();
-export const retentionPolicySchema = z.object({
-  minimumFreeBytes: count.default(20 * 1024 ** 3),
-}).strict();
-export type RetentionPolicy = z.infer<typeof retentionPolicySchema>;
-export const DEFAULT_RETENTION_POLICY = retentionPolicySchema.parse({});
 export const RETENTION_PRESSURE_INTERVAL_MS = 5 * 60_000;
 export const retentionPreviewParamsSchema = z.object({ targetId: id.optional(), afterTargetId: count.optional(), limit: id.max(100).optional() }).strict();
 export const retentionEvictParamsSchema = z.object({ targetId: id, expectedRevision: id, reason: z.string().trim().min(1).max(1000) }).strict();

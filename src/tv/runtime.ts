@@ -1,5 +1,5 @@
 import type { ModelProvider } from "@openai/agents-core";
-import type { AppSettings } from "../app-types";
+import type { AppSettings } from "@podible/application/settings-schema";
 import type { BooksRepo } from "../repo";
 import type { TorrentClient } from "../media/torrent-client";
 import { managedTvTransmission } from "../media/managed-transmission";

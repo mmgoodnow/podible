@@ -13,7 +13,7 @@ import { inspectMetainfo } from "../../src/media/metainfo";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
 import { TorrentRecordsRepo } from "../../src/db/torrent-records";
 import { BooksRepo } from "../../src/repo";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import * as registration from "../../src/worker/book-registration";
 import { machineHandlers } from "../../src/worker/operation-dispatcher";
 import { MockBookTorrentClient } from "../mocks/book-torrents";

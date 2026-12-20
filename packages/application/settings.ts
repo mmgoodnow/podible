@@ -1,10 +1,8 @@
-import type { AppSettings } from "./app-types";
 import path from "node:path";
-import { defaultMovieSettings, movieSettingsSchema } from "./movies/settings";
-import { prowlarrSettingsSchema } from "./media/prowlarr";
-import { tvSettingsSchema } from "./tv/settings";
-import { retentionPolicySchema } from "./media/retention-policy-types";
-import { parseNotificationSettings } from "./notifications/settings";
+import {
+  defaultMovieSettings, movieSettingsSchema, parseNotificationSettings, prowlarrSettingsSchema,
+  retentionPolicySchema, tvSettingsSchema, type AppSettings,
+} from "./settings-schema";
 
 type SettingsOverrides = Partial<Omit<AppSettings, "rtorrent" | "polling" | "feed" | "auth" | "agents" | "notifications">> & {
   rtorrent?: Partial<AppSettings["rtorrent"]>;

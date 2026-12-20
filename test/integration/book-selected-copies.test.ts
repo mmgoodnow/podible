@@ -10,7 +10,7 @@ import bencode from "bencode";
 import { initializeApplication } from "../../src/db";
 import { AcquisitionParts } from "../../src/db/lifecycle/parts";
 import { BooksRepo } from "../../src/repo";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import * as service from "../../src/library/service";
 import { processAcquireJob } from "../fixtures/acquisition-plans";
 import { importReleaseFromPath } from "../../src/library/importer";

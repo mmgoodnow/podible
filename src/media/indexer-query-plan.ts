@@ -5,7 +5,7 @@ import { isExecutionInterruption } from "../runtime/execution-control";
 import { z } from "zod";
 import { TEXT_AGENT_MODEL } from "../ai-models";
 import { meterAgentProvider } from "../agent-usage";
-import type { AppSettings } from "../app-types";
+import type { AppSettings } from "@podible/application/settings-schema";
 import type { Movie } from "../movies/types";
 import type { TvEntry, TvEpisode } from "../tv/types";
 import type { IndexerMedia, SearchOptions } from "./indexer-gateway";

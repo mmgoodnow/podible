@@ -20,7 +20,8 @@ import { promises as fsPromises } from "node:fs";
 
 import { meterWhisperTranscription, WHISPER_TRANSCRIPTION_MODEL } from "../agent-usage";
 import { configDir, ensureConfigDirSync } from "../config";
-import type { AppSettings, AssetFileRow, AssetRow, BookRow, JobRow, ManifestationRow } from "../app-types";
+import type { AppSettings } from "@podible/application/settings-schema";
+import type { AssetFileRow, AssetRow, BookRow, JobRow, ManifestationRow } from "../app-types";
 import { readFfprobeChapters } from "../media/probe-cache";
 import type { BooksRepo } from "../repo";
 import { slugify } from "../utils/strings";

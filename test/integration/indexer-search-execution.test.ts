@@ -7,7 +7,7 @@ import path from "node:path";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import { testWorker } from "../fixtures/native-worker";
 import bencode from "bencode";
 import { MockBookTorrentClient } from "../mocks/book-torrents";

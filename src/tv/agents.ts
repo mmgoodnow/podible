@@ -6,7 +6,7 @@ import { fileClaims } from "@podible/engine/rules";
 import { Agent, OpenAIProvider, Runner, tool } from "@openai/agents";
 import type { AgentInputItem, ModelProvider } from "@openai/agents-core";
 import { z } from "zod";
-import type { AppSettings } from "../app-types";
+import type { AppSettings } from "@podible/application/settings-schema";
 import { TEXT_AGENT_MODEL } from "../ai-models";
 import { meterAgentProvider } from "../agent-usage";
 import { inspectMetainfo, METAINFO_INSPECTION_FAILED } from "../media/metainfo";

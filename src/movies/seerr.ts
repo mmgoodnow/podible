@@ -1,7 +1,8 @@
 import { z } from "zod";
 import { tmdbImageUrl } from "../media/tmdb-artwork";
-import { seerrBaseUrl, seerrRequestSchema, seerrSettingsSchema, seerrTimestamp, type SeerrRequest } from "../media/seerr";
-export { seerrInstance, seerrRequestSchema, seerrSettingsSchema, type SeerrRequest } from "../media/seerr";
+import { seerrBaseUrl, seerrSettingsSchema } from "@podible/application/settings-schema";
+import { seerrRequestSchema, seerrTimestamp, type SeerrRequest } from "../media/seerr";
+export { seerrInstance, seerrRequestSchema, type SeerrRequest } from "../media/seerr";
 import type { MovieCatalog } from "./catalog";
 import type { CatalogMovie } from "./types";
 export interface SeerrSource {

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { AppSettings } from "../app-types";
+import type { AppSettings } from "@podible/application/settings-schema";
 import type { ModelProvider } from "@openai/agents-core";
 import type { BooksRepo } from "../repo";
 import { managedTransmission } from "../media/managed-transmission";

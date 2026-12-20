@@ -1,15 +1,14 @@
 import { Agent, OpenAIProvider, Runner } from "@openai/agents";
 import type { ModelProvider } from "@openai/agents-core";
 import { output, jointOutput, unpackJoint } from "@podible/tv/feed";
-import type { AppSettings } from "../app-types";
-import { TEXT_AGENT_MODEL } from "../ai-models";
+import type { AppSettings } from "@podible/application/settings-schema";
+import { feedRoutingDefaults, TEXT_AGENT_MODEL } from "../ai-models";
 import { meterAgentProvider } from "../agent-usage";
 import { evidenceRow, smallerAgentEvidence } from "../media/agent-tables";
 import { modelEvidenceText } from "../media/model-evidence";
 import { DECISION_MAX_CANDIDATES, routeFeedWithDecisions, type DecisionsTransport, type FeedDecisionsPolicy } from "../media/decisions";
 import type { IdentityAdapter } from "../media/feed-identity";
 import type { TvFeedMatcher, TvFeedMatch, TvFeedTarget } from "./feed";
-import { defaultTvFeedRoutingPolicy } from "./feed-routing-policy";
 
 // Series identity survives changes to requested episodes. It is never a claim of coverage.
 export const seriesIdentity: IdentityAdapter<TvFeedTarget, TvFeedMatch> = {
@@ -25,7 +24,7 @@ const compactInstructions = "Episode rows are [episode title, [[scheme index, se
 
 /** Broad, semantic RSS routing; the normal selector/importer still verifies every candidate. */
 export function createTvFeedMatcher(settings: AppSettings, modelProvider?: ModelProvider, mode: "acquire" | "reuse" | "joint" = "acquire",
-  decisionsFetch: DecisionsTransport | undefined = modelProvider ? undefined : fetch, policy: TvFeedRoutingPolicy = defaultTvFeedRoutingPolicy): TvFeedMatcher {
+  decisionsFetch: DecisionsTransport | undefined = modelProvider ? undefined : fetch, policy: TvFeedRoutingPolicy = feedRoutingDefaults.tv_feed): TvFeedMatcher {
   const scope = mode === "reuse"
     ? "Route releases for the same retained work, including completed episodes and season packs. This is work-level byte-reuse discovery, not episode selection."
     : mode === "joint"

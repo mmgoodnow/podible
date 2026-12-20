@@ -9,7 +9,7 @@ import { loadStoredManifestationTranscriptPayload } from "../../src/library/chap
 import { chapterArtifactStep } from "../../src/library/chapter-execution";
 import type { ChapterCurationContext } from "../../src/library/chapter-curation-tools";
 import { BooksRepo } from "../../src/repo";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import { z } from "zod";
 import { advanceChapters } from "../../src/worker/chapter-operation";
 import { claimJob } from "../../src/worker/operation-admission";

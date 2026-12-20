@@ -7,7 +7,7 @@ import { hashSessionToken } from "../../src/auth";
 import { initializeApplication } from "../../src/db";
 import { CURRENT_OPENLIBRARY_METADATA_VERSION } from "../../src/library/hydration";
 import { BooksRepo } from "../../src/repo";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 
 test("server starts durable media execution, serves its published asset, and drains on SIGTERM", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "podible-server-execution-"));

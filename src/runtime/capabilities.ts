@@ -1,5 +1,5 @@
 import type { Lease } from "@podible/application/capabilities";
-import type { AppSettings } from "../app-types";
+import type { AppSettings } from "@podible/application/settings-schema";
 import type { BooksRepo } from "../repo";
 import type { RetentionDisk } from "../media/retention-policy-types";
 

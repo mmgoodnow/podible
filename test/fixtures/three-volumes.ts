@@ -11,7 +11,7 @@ import {inspectMetainfo} from "../../src/media/metainfo";
 import {torrentCacheKeyFor} from "../../src/media/torrent-cache";
 import type {TorrentRef} from "../../src/media/torrent-client";
 import {BooksRepo} from "../../src/repo";
-import {defaultSettings} from "../../src/settings";
+import {defaultSettings} from "@podible/application/settings";
 import {operationDispatcher} from "../../src/worker/operation-dispatcher";
 import {MockBookTorrentClient} from "../mocks/book-torrents";
 

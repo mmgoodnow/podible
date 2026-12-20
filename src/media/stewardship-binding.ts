@@ -1,9 +1,9 @@
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import type { AppSettings } from "../app-types";
+import type { AppSettings } from "@podible/application/settings-schema";
 import type { StewardshipSource } from "./torrent-stewardship-types";
-import { managedRoots, rootIds, type RootId } from "./formats";
+import { managedRoots, rootIds, type RootId } from "./managed-roots";
 
 export type Binding = { key: string; media: RootId; label: string; hash: string;
   clientId: string; directory: string; root: string; rootToken: string | null; bindingDigest: string };

@@ -1,5 +1,6 @@
 import { z } from "zod";
-import type { AppSettings, JobRow } from "../app-types";
+import type { AppSettings } from "@podible/application/settings-schema";
+import type { JobRow } from "../app-types";
 import { crossSeedOffer } from "../media/cross-seed";
 import { crossSeedCommandSchema, type CrossSeedScope } from "../media/cross-seed-state";
 import type { BooksRepo } from "../repo";

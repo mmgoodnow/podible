@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { Usage, type ModelProvider } from "@openai/agents-core";
 import { planIndexerQuery, tvSearchEvidence } from "../../src/media/indexer-query-plan";
 import type { TvEpisode } from "../../src/tv/types";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 
 const evidence = { media: "tv" as const, query: "Example S02", title: "Example", aliases: ["Rei"],
   numbering: [["tvdb:aired", 2, null, null]] as [string, number, null, null][] };

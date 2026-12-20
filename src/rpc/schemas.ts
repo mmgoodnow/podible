@@ -1,12 +1,10 @@
 import { z } from "zod";
 
-import type { AppSettings } from "../app-types";
-import { defaultMovieSettings, movieSettingsSchema } from "../movies/settings";
-import { tvSettingsSchema } from "../tv/settings";
-import { retentionPolicySchema } from "../media/retention-policy-types";
+import {
+  type AppSettings, defaultMovieSettings, emailSettingsSchema, movieSettingsSchema,
+  prowlarrSettingsSchema, retentionPolicySchema, tvSettingsSchema,
+} from "@podible/application/settings-schema";
 import { JOB_TYPES } from "../job-types";
-import { prowlarrSettingsSchema } from "../media/prowlarr";
-import { emailSettingsSchema } from "../notifications/settings";
 
 const emptyToUndefined = (value: unknown) => {
   if (value === undefined || value === null || value === "") return undefined;

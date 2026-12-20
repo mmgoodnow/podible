@@ -5,7 +5,7 @@ import { agentUsagePrometheus, estimateAgentUsageUsd, meterAgentProvider, meterW
 import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { decideFeedRoutes } from "../../src/media/decisions";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 
 test("current TV routing default stays separate from persisted historical Decisions outcomes", () => {
   using db = new Database(":memory:"); initializeApplication(db);

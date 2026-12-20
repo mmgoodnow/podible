@@ -1,7 +1,8 @@
 import { createHash, createHmac } from "node:crypto";
 import { z } from "zod";
 import type { IndexerMedia, SearchResult } from "./indexer-gateway";
-import { ProwlarrDiscovery, prowlarrProviderIdentity, type ProviderDownloadOrigins, type prowlarrSettingsSchema } from "./prowlarr";
+import { ProwlarrDiscovery, prowlarrProviderIdentity, type ProviderDownloadOrigins } from "./prowlarr";
+import { type prowlarrSettingsSchema } from "@podible/application/settings-schema";
 
 export const AUTOBRR_WEBHOOK_PATH = "/hooks/autobrr";
 export const AUTOBRR_ID_PREFIX = "autobrr:";

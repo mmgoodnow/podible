@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import { searchInventory } from "../../src/media/indexer-discovery";
 import { runSearchBatch } from "../../src/library/service";
 import { searchTvReleases } from "../../src/tv/indexers";

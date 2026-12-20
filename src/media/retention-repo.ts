@@ -13,7 +13,7 @@ import { assertRetentionIdle, pastRequestGrace } from "@podible/engine/retention
 import { fileOrigins } from "../db/lifecycle/origins";
 import { createHash } from "node:crypto";
 import path from "node:path";
-import { parseSettings } from "../settings";
+import { parseSettings } from "@podible/application/settings";
 import { retentionEvictionPlanSchema, type RetentionEviction, type RetentionEvictionPlan } from "./retention-policy-types";
 import { dbSql, typedAll, typedGet } from "../db/typed";
 import type { DB } from "../db/schema";

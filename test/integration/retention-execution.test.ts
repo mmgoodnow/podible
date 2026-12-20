@@ -15,7 +15,8 @@ import { movieViewEntries, reconcileMovieView } from "../../src/movies/publicati
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { testWorker } from "../fixtures/native-worker";
 import { LostLease } from "../../src/runtime/lease";
-import { DEFAULT_RETENTION_POLICY, retentionPreviewSchema } from "../../src/media/retention-policy-types";
+import { DEFAULT_RETENTION_POLICY } from "@podible/application/settings-schema";
+import { retentionPreviewSchema } from "../../src/media/retention-policy-types";
 import { inspectRetentionCandidate, previewRetention, queueMovieEviction } from "../../src/media/retention-policy";
 import { executeFileEviction } from "../../src/media/eviction";
 import { runRetentionCleanup } from "../../src/media/retention-execution";

@@ -5,7 +5,7 @@ import { BooksRepo } from "../../src/repo";
 import { videoTarget, videoAttempt } from "../fixtures/current-inventory";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { fixtureFacts } from "../fixtures/movie-services";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import { planLibraryMigration, previewLibraryMigration, readMigrationCoverage } from "../../src/media/library-migration";
 
 test("migration inventories preserve unknowns, source numbering and paging without commands or file claims", async () => {

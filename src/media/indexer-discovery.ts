@@ -1,7 +1,7 @@
 import { libraryFormats } from "@podible/application/formats";
 import { createHash } from "node:crypto";
 import { isExecutionInterruption } from "../runtime/execution-control";
-import type { AppSettings } from "../app-types";
+import type { AppSettings } from "@podible/application/settings-schema";
 import { indexerGateway, type IndexerMedia, type SearchOptions } from "./indexer-gateway";
 import { ProwlarrDiscovery, type DiscoveredIndexer } from "./prowlarr";
 import { INDEXER_RETRY_MS, IndexerError, indexerFailure, type IndexerFailure } from "@podible/application/providers";

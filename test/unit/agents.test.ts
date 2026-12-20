@@ -7,7 +7,7 @@ import { Usage } from "@openai/agents-core";
 import { selectManualImportPaths, selectSearchCandidates } from "../../src/library/agents";
 import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { defaultSettings, parseSettings } from "../../src/settings";
+import { defaultSettings, parseSettings } from "@podible/application/settings";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
 import type { TorznabResult } from "../../src/media/indexer-gateway";
 

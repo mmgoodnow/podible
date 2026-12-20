@@ -3,7 +3,8 @@ import type { DiscoveredIndexer } from "./prowlarr";
 import { createHash } from "node:crypto";
 import { isExecutionInterruption } from "../runtime/execution-control";
 
-import type { MediaType, TorznabSource } from "../app-types";
+import type { MediaType } from "../app-types";
+import type { TorznabSource } from "@podible/application/settings-schema";
 import { normalizeInfoHash } from "./torrent";
 import { INDEXER_RETRY_MS, IndexerError, indexerCooldown, indexerFailure, parseIndexerRetryAfter, type IndexerFailure } from "@podible/application/providers";
 

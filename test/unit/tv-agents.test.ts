@@ -6,7 +6,7 @@ import { expect, test } from "bun:test";
 import { Usage, type ModelProvider, type ModelRequest } from "@openai/agents-core";
 import { validateTvImportPlan } from "@podible/tv/import";
 import { createTvDecider } from "../../src/tv/agents";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import { TEXT_AGENT_MODEL } from "../../src/ai-models";
 import { createTvFeedMatcher } from "../../src/tv/feed-agent";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";

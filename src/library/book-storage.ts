@@ -1,10 +1,10 @@
-import { segment } from "@podible/books/family";
-import { bookFamily } from "../media/formats";
+import { bookFamily, segment } from "@podible/books/family";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, promises as fs, type BigIntStats } from "node:fs";
 import path from "node:path";
 import { withKeyedMutex } from "../runtime/keyed-mutex";
 import { finalizedCanonicalObject } from "../media/canonical-download";
+import { adoptedFilePath, adoptedRecordName, adoptedRecordSchema, matchesIdentity } from "../media/storage-paths";
 import { z } from "zod";
 import {
   initializeManagedContent,
@@ -33,15 +33,7 @@ export type BookStorageRepo = {
 };
 
 const markerName = ".podible-content.json";
-const recordName = ".podible-file.json";
 const markerSchema = z.object({ id: z.string().uuid() });
-export const recordSchema = z.object({
-  dev: z.string().regex(/^\d+$/),
-  ino: z.string().regex(/^\d+$/),
-  size: z.string().regex(/^\d+$/),
-  mtimeNs: z.string().regex(/^-?\d+$/),
-  name: z.string().regex(/^content(?:\.[a-z0-9]{1,16})?$/),
-});
 const roots = new Map<string, string>();
 const owners = new Map<string, string>();
 
@@ -135,16 +127,8 @@ export async function prepareBookStorage(libraryRoot: string): Promise<string> {
   return contentRoot;
 }
 
-export const ownedBookPath = /^files\/([a-f0-9]{2})\/\1[a-f0-9]{62}\/content(?:\.[a-z0-9]{1,16})?$/;
-
-export function verifyBookRecord(source:string, file:{device:string;inode:string;sizeBytes:number;mtimeNs:string}, raw:unknown) {
-  const record = recordSchema.parse(raw);
-  return path.basename(source) === record.name && file.device===record.dev && file.inode===record.ino &&
-    String(file.sizeBytes)===record.size && file.mtimeNs===record.mtimeNs;
-}
-
 async function assertBookRecord(source:string, before:BigIntStats) {
-  const record = recordSchema.parse(await readRecord(path.join(path.dirname(source), recordName)));
+  const record = adoptedRecordSchema.parse(await readRecord(path.join(path.dirname(source), adoptedRecordName)));
   if (path.basename(source) !== record.name || !matches(before, record))
     throw new Error("Canonical book content identity changed");
 }
@@ -154,7 +138,7 @@ function fingerprint(info: BigIntStats) {
 }
 
 function matches(info: BigIntStats, record: ReturnType<typeof fingerprint>) {
-  return info.isFile() && Object.entries(fingerprint(info)).every(([key, value]) => record[key as keyof typeof record] === value);
+  return info.isFile() && matchesIdentity(info, record);
 }
 
 async function assertSource(source: string, before: BigIntStats) {
@@ -162,8 +146,8 @@ async function assertSource(source: string, before: BigIntStats) {
     throw new Error("Book source changed or traverses a symlink");
 }
 
-async function claimRecord(file: string, record: z.infer<typeof recordSchema>) {
-  if (await lstat(file)) return recordSchema.parse(await readRecord(file));
+async function claimRecord(file: string, record: z.infer<typeof adoptedRecordSchema>) {
+  if (await lstat(file)) return adoptedRecordSchema.parse(await readRecord(file));
   const temporary = path.join(path.dirname(file), `.podible-claim-${randomUUID()}`);
   const handle = await fs.open(temporary, "wx", 0o600);
   try {
@@ -180,7 +164,7 @@ async function claimRecord(file: string, record: z.infer<typeof recordSchema>) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     }
     await syncDirectory(path.dirname(file));
-    return recordSchema.parse(await readRecord(file));
+    return adoptedRecordSchema.parse(await readRecord(file));
   } finally {
     await fs.unlink(temporary);
   }
@@ -205,7 +189,7 @@ export async function adoptBookContent(libraryRoot: string, sourcePath: string, 
       throw new Error("Cannot adopt a book ownership marker");
     if (source.startsWith(`${contentRoot}${path.sep}`)) {
       const relative = path.relative(contentRoot, source);
-      if (!ownedBookPath.test(relative))
+      if (!adoptedFilePath.test(relative))
         throw new Error("Source is not owned canonical book content");
       await assertBookRecord(source,before);
       await assertOwner(contentRoot);
@@ -223,7 +207,7 @@ export async function adoptBookContent(libraryRoot: string, sourcePath: string, 
         await directory(parent);
       }
       const extension = path.extname(source).toLowerCase();
-      const record = await claimRecord(path.join(parent, recordName), {
+      const record = await claimRecord(path.join(parent, adoptedRecordName), {
         ...fingerprint(before),
         name: `content${/^\.[a-z0-9]{1,16}$/.test(extension) ? extension : ""}`,
       });

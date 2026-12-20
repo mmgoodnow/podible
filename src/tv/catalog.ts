@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import type { AppSettings } from "../app-types";
+import type { AppSettings } from "@podible/application/settings-schema";
 import { SonarrCatalog, type SonarrSeriesRef } from "./sonarr";
 import { tvCatalogEntrySchema, tvPosterFromImages, type TvCatalogEntry } from "./types";
 import type { TvFetcher } from "./upstream";

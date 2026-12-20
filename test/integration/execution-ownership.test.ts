@@ -5,7 +5,7 @@ import { BooksRepo } from "../../src/repo";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import { testWorker } from "../fixtures/native-worker";
 import { notifyJobFailure } from "../../src/worker/failure";
 

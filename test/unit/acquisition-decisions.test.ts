@@ -19,7 +19,7 @@ import type { DecisionsTransport } from "../../src/media/decisions";
 import { createMovieDecider } from "../../src/movies/agents";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
 import { BooksRepo } from "../../src/repo";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import { createTvDecider } from "../../src/tv/agents";
 import type { TvEntry, TvEpisode } from "../../src/tv/types";
 import { processImportJob } from "../fixtures/acquisition-plans";

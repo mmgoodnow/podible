@@ -1,4 +1,4 @@
-import type { AppSettings } from "../app-types";
+import type { AppSettings } from "@podible/application/settings-schema";
 import { movieRoots } from "../movies/acquisition-input";
 import { publishMovieVersion, reconcileMovieView } from "../movies/publication";
 import { configuredMovieServices } from "../movies/runtime";

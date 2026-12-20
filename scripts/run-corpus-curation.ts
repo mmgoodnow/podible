@@ -9,7 +9,7 @@ import {
   runNodeParallelAgenticChapterCurationDetailed,
   type ChapterCurationTiming,
 } from "../src/library/chapter-curation";
-import { defaultSettings } from "../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 
 const slug = process.env.CORPUS_SLUG?.trim() || process.argv[2];
 if (!slug) throw new Error("Usage: CORPUS_SLUG=<slug> bun scripts/run-corpus-curation.ts");

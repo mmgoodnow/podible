@@ -21,7 +21,7 @@ import { hashSessionToken } from "../../src/auth";
 import { CHAPTER_ANALYSIS_ALGORITHM_VERSION } from "../../src/library/chapter-analysis";
 import { handleRpcMethod, handleRpcRequest } from "../../src/rpc";
 import { BooksRepo } from "../../src/repo";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import { testWorker } from "../fixtures/native-worker";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
 import type { TorrentClient } from "../../src/media/torrent-client";

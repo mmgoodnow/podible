@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react";
-import type { AppSettings, TorznabSource } from "../../src/app-types";
+import type { AppSettings, TorznabSource } from "@podible/application/settings-schema";
 import { numericSetting, settingAt, type SettingsDraft } from "./settings-draft";
 
 type Issue = { path: string; message: string };

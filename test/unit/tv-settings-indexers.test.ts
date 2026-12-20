@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import { defaultSettings, parseSettings } from "../../src/settings";
-import { tvSettingsSchema } from "../../src/tv/settings";
+import { defaultSettings, parseSettings } from "@podible/application/settings";
+import { tvSettingsSchema } from "@podible/application/settings-schema";
 import { IndexerGateway } from "../../src/media/indexer-gateway";
 import { ProwlarrDiscovery } from "../../src/media/prowlarr";
 

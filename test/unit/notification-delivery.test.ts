@@ -4,7 +4,7 @@ import { initializeApplication } from "../../src/db";
 import { deliverNextNotification } from "../../src/notifications/delivery";
 import { smtpTransport, type SendSmtp } from "../../src/notifications/smtp";
 import { BooksRepo } from "../../src/repo";
-import { defaultSettings, parseSettings } from "../../src/settings";
+import { defaultSettings, parseSettings } from "@podible/application/settings";
 
 function fixture() {
   const db = new Database(":memory:");

@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
 import { BooksRepo } from "../../src/repo";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import { application } from "./application";
 import { createFixtureMovieServices, fixtureMovie } from "./movie-services";
 

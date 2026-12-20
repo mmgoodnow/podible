@@ -1,7 +1,7 @@
 import { bookFormats, bookJobs } from "@podible/application/formats";
 import { type AutoAcquireOptions } from "@podible/application/book-search";
 import { orderedRegistration, ownsPart, resumeParts, type PartEvidence } from "@podible/engine/parts";
-import { BooksRepo } from "../repo";
+import type { BooksRepo } from "../repo";
 import type { DownloadDescriptor, DownloadStep, Registration } from "../media/transfer-manager";
 import type { attached } from "../media/book-ranking";
 import type { RejectedRelease } from "@podible/engine/acquisition";
@@ -13,7 +13,8 @@ import { searchInventory } from "../media/indexer-discovery";
 import { IndexerSearchError } from "@podible/application/providers";
 import { inferLanguageFromReleaseTitles, normalizeLanguageCode } from "@podible/policy/language";
 import type { IndexerSearchBatch, TorznabResult } from "../media/indexer-gateway";
-import type { AppSettings, JobRow, MediaType, ReleaseRow } from "../app-types";
+import type { AppSettings } from "@podible/application/settings-schema";
+import type { JobRow, MediaType, ReleaseRow } from "../app-types";
 import { releaseOfferFromResult, type ReleaseOffer } from "../media/release-offer";
 import { rememberSelectedCopies } from "../media/selected-copies";
 import { scheduleBookCopies } from "../media/reuse-dispatch";

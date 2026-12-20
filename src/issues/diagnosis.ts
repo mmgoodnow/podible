@@ -1,7 +1,7 @@
 import OpenAI, { type ClientOptions } from "openai";
 import { zodTextFormat } from "openai/helpers/zod";
 import { TEXT_AGENT_MODEL } from "../ai-models";
-import type { AppSettings } from "../app-types";
+import type { AppSettings } from "@podible/application/settings-schema";
 import type { BooksRepo } from "../repo";
 import { currentEffects, effectCheckpoint } from "../runtime/execution-effects";
 import { screenIssueAssessmentSchema, screenIssueCheckForFocus, screenIssueDecisionSchema, screenIssueEvidenceSchema,

@@ -4,7 +4,7 @@ import { initializeApplication } from "../../src/db";
 import { factsFromVideoProbe } from "@podible/video/facts";
 import { defaultVideoQualityPolicy, evaluateVideoQuality } from "@podible/video/quality";
 import { BooksRepo } from "../../src/repo";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import { createTvDecider, type TvDecider, type TvFileCandidate } from "../../src/tv/agents";
 import { compactTvImportEvidence, compactTvImportLegend, inlineTvImportEvidence } from "../../src/tv/agent-evidence";
 import type { TvEntry, TvEpisode } from "../../src/tv/types";

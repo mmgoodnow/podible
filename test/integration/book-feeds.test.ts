@@ -9,7 +9,7 @@ import { machineHandlers, operationDispatcher } from "../../src/worker/operation
 import { initializeApplication } from "../../src/db";
 import type { MediaType } from "../../src/app-types";
 import { BooksRepo } from "../../src/repo";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import {
   IndexerGateway,
   type SearchResult,

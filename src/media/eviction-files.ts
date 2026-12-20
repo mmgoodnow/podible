@@ -1,3 +1,4 @@
+import { finalizationPath } from "./storage-paths";
 import { linkSync, lstatSync, realpathSync, renameSync, unlinkSync, type BigIntStats } from "node:fs";
 import path from "node:path";
 import type { EvictionStorage } from "@podible/engine/eviction";
@@ -14,7 +15,7 @@ type Digest = (path: string) => Promise<string>;
 // rechecked the digest-proven inode. Link/unlink changes ctime, not content.
 export function refreshFinalization(root:string,owner:string,file:File) {
   const canonical = path.join(root,file.relativePath);
-  const name = canonical+".podible-finalized.json";
+  const name = finalizationPath(canonical);
   const proof = recoveryJson(name) as Record<string,unknown>|null;
   const ctimeNs = String(lstatSync(canonical,{bigint:true}).ctimeNs);
   if (proof?.version!==2 || proof.contentOwner!==owner || proof.id!==file.id ||

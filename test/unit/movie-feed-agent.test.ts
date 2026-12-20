@@ -3,7 +3,7 @@ import { readFeedEvidence } from "../support/agent-table";
 import type { ModelProvider, ModelRequest } from "@openai/agents-core";
 import { Usage } from "@openai/agents-core";
 import { createMovieFeedMatcher } from "../../src/movies/agents";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import { fixtureMovie } from "../fixtures/movie-services";
 import { TEXT_AGENT_MODEL } from "../../src/ai-models";
 import type { ReleaseOffer } from "../../src/media/offers";

@@ -10,10 +10,8 @@ import { effectCheckpoint, effectPhase } from "../runtime/execution-effects";
 import { recordCanonicalFinalization } from "./acquisition-latency";
 import { prefillReuseFile } from "./reuse-layout";
 import type { ReuseSourceFile } from "./reuse-plan";
+import { finalizationPath, finalizedSchema, objectPath, storageRelativePath as relative, storageSize as count } from "./storage-paths";
 
-const relative = z.string().min(1).refine(value => !path.isAbsolute(value) &&
-  !/[\\\x00-\x1f\x7f]/.test(value) && value.split("/").every(part => part && part !== "." && part !== ".."));
-const count = z.number().int().nonnegative().safe();
 const schema = z.object({
   version: z.literal(1), clientId: z.string().min(1), infoHash: z.string().regex(/^[a-f0-9]{40}$/),
   contentRoot: z.string(), contentOwner: z.string().uuid(), sourceRoot: z.string(), ready: z.boolean(), sealed: z.boolean(),
@@ -76,7 +74,7 @@ export async function readCanonicalDownload(contentRoot: string, sourceRoot: str
     new Set(plan.files.map(file => file.path)).size !== plan.files.length)
     throw new Error("Canonical download intent identity changed");
   for (const file of plan.files) {
-    const expected = `files/${file.id.slice(0, 2)}/${file.id}${path.extname(file.path).toLowerCase()}`;
+    const expected = objectPath(file.id, path.extname(file.path).toLowerCase());
     if (file.relativePath !== null && file.relativePath !== expected) throw new Error("Canonical reservation escaped its object identity");
   }
   return plan;
@@ -120,7 +118,7 @@ async function prepare(input: PrepareInput | (Inspection & {allowCreate:false; p
       files: metadata.files.map(file => {
         const id = randomUUID();
         return { ...file, id, relativePath: torrentFileRole(file.path) === "content"
-          ? `files/${id.slice(0, 2)}/${id}${path.extname(file.path).toLowerCase()}` : null };
+          ? objectPath(id, path.extname(file.path).toLowerCase()) : null };
       }) };
     active(); await directory(contentRoot, ".podible-downloads", true);
     await writeJson(manifestPath(contentRoot, sourceRoot), plan, false);
@@ -255,20 +253,13 @@ async function seal(contentRoot: string, sourceRoot: string, client: Pick<Torren
   }
 }
 
-const finalizedFields = { relativePath: relative, id: z.string().uuid(), sizeBytes: count,
-  sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(), device: z.string(), inode: z.string(), mtimeNs: z.string(), ctimeNs: z.string() };
-export const finalizedSchema = z.union([
-  z.object({ ...finalizedFields, version: z.literal(2), contentOwner: z.string().uuid() }),
-  z.object({ ...finalizedFields, sourceRoot: z.string() }),
-]);
 type FinalizedObject = Pick<z.infer<typeof finalizedSchema>, "id" | "relativePath" | "sizeBytes" | "sha256">;
-const proofPath = (canonical: string) => canonical + ".podible-finalized.json";
 export async function finalizedCanonicalObject(contentRoot: string, canonical: string, currentSourceRoot?: string): Promise<FinalizedObject | null> {
-  if (!canonical.startsWith(contentRoot + "/files/") || !await stat(proofPath(canonical))) return null;
+  if (!canonical.startsWith(contentRoot + "/files/") || !await stat(finalizationPath(canonical))) return null;
   await directory(contentRoot, path.relative(contentRoot, path.dirname(canonical)));
-  const proof = finalizedSchema.parse(await readJson(proofPath(canonical)));
+  const proof = finalizedSchema.parse(await readJson(finalizationPath(canonical)));
   if (path.join(contentRoot, proof.relativePath) !== canonical || proof.relativePath !==
-      `files/${proof.id.slice(0, 2)}/${proof.id}${path.extname(canonical).toLowerCase()}`)
+      objectPath(proof.id, path.extname(canonical).toLowerCase()))
     throw new Error("Canonical finalization proof differs from its object identity");
   if ("version" in proof) {
     // A finalized object outlives its original torrent view and absolute storage path.
@@ -313,7 +304,7 @@ export async function finalizeCanonicalDownloadFile(contentRoot: string, sourceR
   const result = { id: resolved.file.id, relativePath: resolved.file.relativePath!, sizeBytes: expectedSize };
   effectPhase("canonical-proof-persist");
   const proofStarted = performance.now();
-  await writeJson(proofPath(resolved.path), { ...result, version: 2, contentOwner: resolved.plan!.contentOwner,
+  await writeJson(finalizationPath(resolved.path), { ...result, version: 2, contentOwner: resolved.plan!.contentOwner,
     device: String(after.dev), inode: String(after.ino), mtimeNs: String(after.mtimeNs), ctimeNs: String(after.ctimeNs) });
   recordCanonicalFinalization(expectedSize, { revalidate, proof_persist: performance.now() - proofStarted });
   return result;

@@ -1,4 +1,4 @@
-import { managedRoots } from "./formats";
+import { managedRoots } from "./managed-roots";
 import { seedObligation } from "@podible/engine/retirement";
 import { captureReuseRoot, publishedReuseLayoutCapabilities } from "./reuse-layout";
 import { constants } from "node:fs";

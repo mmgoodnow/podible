@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { appSettingsSchema } from "../../src/rpc/schemas";
-import { defaultSettings, parseSettings } from "../../src/settings";
+import { defaultSettings, parseSettings } from "@podible/application/settings";
 
 test("retention observation never initializes absent settings", () => {
   using db = new Database(":memory:");

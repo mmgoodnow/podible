@@ -1,5 +1,5 @@
 import { createMovieDecider } from "../src/movies/agents";
-import { defaultSettings } from "../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import { TEXT_AGENT_MODEL } from "../src/ai-models";
 import { promises as fs } from "node:fs";
 if (!process.argv.includes("--live"))

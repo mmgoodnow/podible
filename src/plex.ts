@@ -1,7 +1,8 @@
 import { createPrivateKey, generateKeyPairSync, randomBytes, sign as cryptoSign } from "node:crypto";
 import { XMLParser } from "fast-xml-parser";
 
-import type { AppSettings, PlexJwk } from "./app-types";
+import type { AppSettings } from "@podible/application/settings-schema";
+import type { PlexJwk } from "./app-types";
 
 type PlexPinResponse = {
   id: number;

@@ -6,7 +6,7 @@ import {
   type BookFeedTarget,
 } from "../../src/library/feed-matcher";
 import type { TorznabResult } from "../../src/media/indexer-gateway";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import { readFeedEvidence } from "../support/agent-table";
 
 type Projection = {

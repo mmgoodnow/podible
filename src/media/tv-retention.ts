@@ -5,7 +5,8 @@ import type { BooksRepo } from "../repo";
 import path from "node:path";
 import { tvViewEntries, tvRoots } from "../tv/publication";
 import { configuredTvCatalog, type TvCatalog } from "../tv/catalog";
-import { observeRecoveryFile, observeRecoveryMount, observeRecoveryView } from "./recovery-filesystem";
+import { observeRecoveryMount, observeRecoveryView } from "./recovery-filesystem";
+import { observeVideoFile } from "./video-storage";
 import { freezeRemoval, observeObject, recheckObjects, unknownAllocation, verifiedAllocation, type PhysicalFile } from "./retention-filesystem";
 import { assessRemoval } from "./retention";
 import { verifiedUsage, pastRequestGrace } from "@podible/engine/retention";
@@ -179,7 +180,7 @@ export class TvRetentionService {
       if (!inventory.files.length) block("no-files", "There is no complete selected canonical season file inventory.");
       const covered = new Set<number>();
       for (const file of inventory.files) {
-        const observed = observeRecoveryFile(mount, file);
+        const observed = observeVideoFile(mount, file);
         const detail: TvRetentionAudit["files"][number] = { id: file.id, relativePath: file.relativePath, episodeIds: file.episodeIds,
           presence: observed.presence, ownership: observed.presence === "present" ? "verified-owned" : "unknown", references: file.references,
           lost: file.lost, ...unknownAllocation };

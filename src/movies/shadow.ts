@@ -1,5 +1,6 @@
 import { observedFiles } from "../media/observed-files";
-import type { JobRow, AppSettings } from "../app-types";
+import type { JobRow } from "../app-types";
+import type { AppSettings } from "@podible/application/settings-schema";
 import type { BooksRepo } from "../repo";
 import { TEXT_AGENT_MODEL } from "../ai-models";
 import type { ModelProvider } from "@openai/agents-core";

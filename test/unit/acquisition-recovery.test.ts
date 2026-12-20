@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { drive, fulfill, prepared, RejectedRelease } from "@podible/engine/acquisition";
 import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import { bookImportStages } from "../../src/worker/imports";
 
 for (const mismatch of ["key","infoHash",null] as const) {

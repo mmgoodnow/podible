@@ -11,7 +11,6 @@ export type AssetTranscriptStatus = "pending" | "succeeded" | "failed";
 
 export type AssetKind = "single" | "multi";
 
-export type AuthMode = "plex";
 export type AuthProvider = "plex" | "local";
 export type SessionKind = "browser" | "app";
 
@@ -22,73 +21,6 @@ export type PlexJwk = {
   kid: string;
   alg: "EdDSA";
   use?: "sig";
-};
-
-export type TorznabSource = {
-  name: string;
-  baseUrl: string;
-  apiKey?: string;
-  categories?: {
-    audio?: string;
-    ebook?: string;
-  };
-};
-
-export type AppSettings = {
-  prowlarr: import("zod").infer<typeof import("./media/prowlarr").prowlarrSettingsSchema>;
-  movies: import("./movies/settings").MovieSettings;
-  tv: import("./tv/settings").TvSettings;
-  retention: import("./media/retention-policy-types").RetentionPolicy;
-  torznab: TorznabSource[];
-  rtorrent: {
-    transport: "http-xmlrpc";
-    url: string;
-    username?: string;
-    password?: string;
-    downloadPath?: string;
-  };
-  libraryRoot: string;
-  storageRoot?: string;
-  polling: {
-    rtorrentMs: number;
-  };
-  feed: {
-    title: string;
-    author: string;
-  };
-  auth: {
-    mode: AuthMode;
-    appRedirectURIs: string[];
-    plex: {
-      productName: string;
-      ownerToken: string;
-      ownerClientIdentifier: string;
-      machineId: string;
-    };
-  };
-  agents: {
-    apiKey: string;
-    editionPreference: string;
-    timeoutMs: number;
-  };
-  notifications: {
-    delivery?: "dry-run" | "live";
-    email: {
-      host: string;
-      port: number;
-      security: "starttls" | "tls";
-      username: string;
-      password: string;
-      from: string;
-      recipients: string;
-    };
-    pushover: {
-      enabled: boolean;
-      lifecycleEnabled: boolean;
-      apiToken: string;
-      userKey: string;
-    };
-  };
 };
 
 export type BookRow = {

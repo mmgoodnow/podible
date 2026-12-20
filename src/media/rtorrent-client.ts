@@ -1,5 +1,5 @@
 import path from "node:path";
-import type { AppSettings } from "../app-types";
+import type { AppSettings } from "@podible/application/settings-schema";
 import { normalizeInfoHash } from "./torrent";
 import { RtorrentClient } from "../rtorrent";
 import { inspectMetainfo } from "./metainfo";

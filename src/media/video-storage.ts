@@ -1,3 +1,6 @@
+import { isVideoExtension } from "@podible/video/containers";
+import { recoveryContained, recoveryDirectory, recoveryIdentity, recoveryStat, type RecoveryMount } from "./recovery-filesystem";
+import { objectPath } from "./storage-paths";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -38,4 +41,20 @@ export async function prepareVideoStorage(
     repo.setJsonState(key(contentRoot), id);
   }
   await assertVideoStorage(repo, contentRoot);
+}
+
+export function observeVideoFile(mount: RecoveryMount, file: { id: string; relativePath: string; sizeBytes: number }) {
+  const unknown = { presence: "unknown" as const, evidence: null as ReturnType<typeof recoveryIdentity> };
+  if (mount.state !== "verified") return unknown;
+  try {
+    if (!z.string().uuid().safeParse(file.id).success || !Number.isSafeInteger(file.sizeBytes) || file.sizeBytes < 0 ||
+        !isVideoExtension(path.extname(file.relativePath)) ||
+        file.relativePath !== objectPath(file.id, path.extname(file.relativePath))) return unknown;
+    const full = recoveryContained(mount.contentRoot, file.relativePath);
+    if (!recoveryDirectory(path.dirname(full))) return { presence: "missing" as const, evidence: null };
+    const found = recoveryStat(full);
+    if (!found) return { presence: "missing" as const, evidence: null };
+    if (!found.isFile() || found.isSymbolicLink() || found.size !== BigInt(file.sizeBytes)) return unknown;
+    return { presence: "present" as const, evidence: recoveryIdentity(found) };
+  } catch { return unknown; }
 }

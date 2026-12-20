@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { linkSync, lstatSync, mkdirSync, realpathSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import type { AppSettings } from "../app-types";
+import type { AppSettings } from "@podible/application/settings-schema";
 import type { BooksRepo } from "../repo";
 import { migrationSourceSchema, readMigrationInventory } from "./library-migration";
 

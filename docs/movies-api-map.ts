@@ -6,7 +6,8 @@
  */
 import type { inferRouterInputs, inferRouterOutputs } from "@trpc/server";
 import type { AppRouter } from "../src/trpc";
-import type { AppSettings, JobRow } from "../src/app-types";
+import type { AppSettings } from "@podible/application/settings-schema";
+import type { JobRow } from "../src/app-types";
 import type { moviesRouter, movieRequestsRouter } from "../src/rpc/movies-router";
 import type { settingsRouter } from "../src/rpc/settings-router";
 import type { Movie, CatalogMovie } from "../src/movies/types";
@@ -38,7 +39,7 @@ export type {
 };
 export type { VideoProbe } from "@podible/video/facts";
 export type { TorrentRef, DownloadLocation, TorrentSnapshot } from "../src/media/torrent-client";
-export type { MovieSettings } from "../src/movies/settings";
+
 export type CanonicalFile = Awaited<ReturnType<typeof adoptContentFile>>;
 
 // PUBLIC: user-authenticated RPC. Params/results are inferred from the real

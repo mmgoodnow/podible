@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import path from "node:path";
 import { initializeApplication } from "../../../src/db";
 import { BooksRepo } from "../../../src/repo";
-import { defaultSettings } from "../../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import { lab } from "./lab";
 import { packServices, createPackJob } from "./pack";
 import { chapterDeps, createChapterJob } from "./chapters";

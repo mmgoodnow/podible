@@ -3,7 +3,7 @@ import path from "node:path";
 
 import { XMLParser } from "fast-xml-parser";
 
-import type { AppSettings } from "./app-types";
+import type { AppSettings } from "@podible/application/settings-schema";
 
 type RtorrentDownloadState = {
   name: string | null;

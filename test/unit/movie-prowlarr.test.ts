@@ -2,7 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import { ProwlarrDiscovery } from "../../src/media/prowlarr";
 import { movieSearch } from "../fixtures/movie-search";
 import { searchInventory } from "../../src/media/indexer-discovery";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import { ReleaseIndexerError } from "../../src/media/offers";
 import { fixtureMovie } from "../fixtures/movie-services";
 

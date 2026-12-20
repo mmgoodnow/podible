@@ -1,7 +1,7 @@
 import { libraryFormats } from "@podible/application/formats";
 import path from "node:path";
 import { z } from "zod";
-import { resolveLibraryStorage } from "../settings";
+import { resolveLibraryStorage } from "@podible/application/settings";
 import { indexerDiscoveryStatus } from "../media/indexer-discovery";
 import { RpcError } from "./shared";
 

@@ -3,7 +3,7 @@ import { LostLease } from "../../src/runtime/lease";
 import { IndexerSearchError, parseIndexerRetryAfter } from "@podible/application/providers";
 import { parseTorznabSearch, TorznabSearchClient } from "../../src/media/indexer-gateway";
 import { runSearch, runSearchBatch } from "../../src/library/service";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import { selectWithIndexerRecovery } from "../../src/worker/indexer-search";
 import type { WorkerContext } from "../../src/worker/context";
 

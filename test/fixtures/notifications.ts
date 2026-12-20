@@ -8,7 +8,7 @@ import { initializeManagedContent } from "../../src/media/library-view";
 import { BooksRepo } from "../../src/repo";
 import { deliverNextNotification } from "../../src/notifications/delivery";
 import type { NotificationFetch } from "../../src/notify";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import { expect } from "bun:test";
 
 export async function fixture() {

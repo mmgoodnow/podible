@@ -5,7 +5,7 @@ import { BooksRepo } from "../../src/repo";
 import { initializeApplication } from "../../src/db";
 import { mapRequestedEpisodes, validateEpisodeMappingDecisions, type EpisodeMappingResearch } from "../../src/tv/episode-crosswalk";
 import { createEpisodeMappingResearch } from "../../src/tv/episode-mapping-agent";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import { TEXT_AGENT_MODEL } from "../../src/ai-models";
 import type { TvCatalogEntry } from "../../src/tv/types";
 import type { SeerrTvSeason } from "../../src/tv/upstream";

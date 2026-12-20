@@ -5,7 +5,7 @@ import type { BooksRepo } from "../repo";
 import { finalizedCanonicalObject, readCanonicalDownload, resolveDownloadMembers } from "./canonical-download";
 import { isBookCrossSeedScope, type CrossSeedScope } from "./cross-seed-state";
 import { formatJobs } from "@podible/application/formats";
-import { managedRoots } from "./formats";
+import { managedRoots } from "./managed-roots";
 import { captureReuseFile, captureReuseRoot } from "./reuse-layout";
 import type { ReuseRootSnapshot, ReuseSourceFile } from "./reuse-plan";
 import { effectCheckpoint } from "../runtime/execution-effects";

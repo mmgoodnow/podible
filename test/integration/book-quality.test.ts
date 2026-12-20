@@ -9,7 +9,7 @@ import bencode from "bencode";
 import { openDatabase } from "../../src/db";
 import { bridge } from "../fixtures/application";
 import { BooksRepo } from "../../src/repo";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import { adoptBookContent } from "../../src/library/book-storage";
 import { assessBookQuality, type BookQualityAssessment } from "@podible/books/quality";
 import { assessBookUpgrade } from "../../src/library/quality-agent";

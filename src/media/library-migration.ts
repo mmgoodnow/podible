@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { Database } from "bun:sqlite";
 import { publicationSql } from "../db/lifecycle/publication-reads";
 import { stat, statfs } from "node:fs/promises";
-import type { AppSettings } from "../app-types";
+import type { AppSettings } from "@podible/application/settings-schema";
 
 export const migrationSourceSchema = z.enum(["radarr", "sonarr"]);
 const count = z.number().int().nonnegative().safe();

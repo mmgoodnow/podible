@@ -1,6 +1,6 @@
-import { ownedBookPath, recordSchema } from "../library/book-storage";
-import { finalizedSchema } from "./canonical-download";
-import { isVideoExtension } from "@podible/video/containers";
+import {
+  adoptedFilePath, adoptedRecordName, adoptedRecordSchema, finalizationPath, finalizedSchema, matchesIdentity, objectPath,
+} from "./storage-paths";
 import { createHash, randomUUID } from "node:crypto";
 import {
   constants, closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync,
@@ -24,7 +24,7 @@ export function recoveryContained(root: string, relative: string): string {
   if (!result.startsWith(root + path.sep)) throw new Error("Recovery path escaped root");
   return result;
 }
-function stat(file: string): BigIntStats | null {
+export function recoveryStat(file: string): BigIntStats | null {
   try { return lstatSync(file, { bigint: true }); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
 }
@@ -37,14 +37,14 @@ export function recoveryDirectory(root: string, create = false): boolean {
   let current = path.parse(root).root;
   for (const part of root.split(path.sep).filter(Boolean)) {
     current = path.join(current, part);
-    const found = stat(current);
+    const found = recoveryStat(current);
     if (found && (!found.isDirectory() || found.isSymbolicLink())) throw new Error("Noncanonical recovery directory");
     if (!found) { if (!create) return false; mkdirSync(current); }
   }
   return true;
 }
 export function recoveryJson(file: string): unknown | null {
-  const found = stat(file);
+  const found = recoveryStat(file);
   if (!found) return null;
   if (!found.isFile() || found.isSymbolicLink() || found.size > 1024n * 1024n) throw new Error("Unsafe ownership marker");
   const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -71,9 +71,9 @@ export function observeRecoveryMount(repo: BooksRepo, root: string, kind: "movie
     return { state: "verified", contentId: marker.id, root, contentRoot, viewRoot,
       reason: kind==="objects" ? "Storage marker verified; individual object proof required." : "Canonical root and existing retained mount pin match the content marker; absence can be inspected.",
       evidence: [marker.id, ...[root, contentRoot].map((directory) => {
-        const found = stat(directory)!;
+        const found = recoveryStat(directory)!;
         return [found.dev, found.ino, found.mode].map(String);
-      }), recoveryIdentity(stat(path.join(contentRoot, ".podible-content.json")))],
+      }), recoveryIdentity(recoveryStat(path.join(contentRoot, ".podible-content.json")))],
     };
   } catch {
     return { state: "unavailable", contentId: null, root, contentRoot, viewRoot, evidence: null,
@@ -88,43 +88,26 @@ export function observeFinalizedFile(mount:RecoveryMount, file:{id:string;relati
   try {
     const full = recoveryContained(mount.contentRoot,file.relativePath);
     if (mount.state !== "verified" || !recoveryDirectory(path.dirname(full))) throw Error();
-    const found = stat(full);
-    if (file.id.startsWith("asset:") && ownedBookPath.test(file.relativePath)) {
+    const found = recoveryStat(full);
+    if (file.id.startsWith("asset:") && adoptedFilePath.test(file.relativePath)) {
       const parent = path.dirname(full);
-      const proof = recordSchema.parse(recoveryJson(path.join(parent,".podible-file.json")));
+      const proof = adoptedRecordSchema.parse(recoveryJson(path.join(parent, adoptedRecordName)));
       const view = path.dirname(path.dirname(mount.contentRoot));
       const manifest = manifestSchema.parse(recoveryJson(path.join(view,".podible-view.json")));
-      if (manifest.contentId!==mount.contentId || stat(path.join(view,".podible-view-pending.json")) ||
+      if (manifest.contentId!==mount.contentId || recoveryStat(path.join(view,".podible-view-pending.json")) ||
           !Object.values(manifest.files).some(paths=>paths.length===1 && paths[0]===file.relativePath) ||
           proof.name!==path.basename(full) || proof.size!==String(file.sizeBytes) ||
-          (found && (!found.isFile() || String(found.dev)!==proof.dev || String(found.ino)!==proof.ino ||
-            String(found.mtimeNs)!==proof.mtimeNs || String(found.size)!==proof.size))) throw Error();
+          (found && (!found.isFile() || !matchesIdentity(found, proof)))) throw Error();
       return {presence:found ? "present" as const : "missing" as const,evidence:[proof,recoveryIdentity(found)]};
     }
-    const proof = finalizedSchema.parse(recoveryJson(full+".podible-finalized.json"));
+    const proof = finalizedSchema.parse(recoveryJson(finalizationPath(full)));
     if (!("version" in proof) || proof.contentOwner !== mount.contentId || proof.sizeBytes !== file.sizeBytes ||
         proof.relativePath !== file.relativePath || (!file.id.startsWith("asset:") && proof.id !== file.id) ||
-        proof.relativePath !== `files/${proof.id.slice(0,2)}/${proof.id}${path.extname(full).toLowerCase()}`) throw Error();
+        proof.relativePath !== objectPath(proof.id, path.extname(full).toLowerCase())) throw Error();
     if (found && (!found.isFile() || String(found.dev)!==proof.device || String(found.ino)!==proof.inode ||
         String(found.mtimeNs)!==proof.mtimeNs || String(found.ctimeNs)!==proof.ctimeNs || found.size!==BigInt(file.sizeBytes))) throw Error();
     return {presence:found ? "present" as const : "missing" as const,evidence:[proof,recoveryIdentity(found)]};
   } catch { return {presence:"unknown" as const,evidence:null}; }
-}
-
-export function observeRecoveryFile(mount: RecoveryMount, file: { id: string; relativePath: string; sizeBytes: number }) {
-  const unknown = { presence: "unknown" as const, evidence: null as ReturnType<typeof recoveryIdentity> };
-  if (mount.state !== "verified") return unknown;
-  try {
-    if (!z.string().uuid().safeParse(file.id).success || !Number.isSafeInteger(file.sizeBytes) || file.sizeBytes < 0 ||
-        !isVideoExtension(path.extname(file.relativePath)) ||
-        file.relativePath !== `files/${file.id.slice(0, 2)}/${file.id}${path.extname(file.relativePath)}`) return unknown;
-    const full = recoveryContained(mount.contentRoot, file.relativePath);
-    if (!recoveryDirectory(path.dirname(full))) return { presence: "missing" as const, evidence: null };
-    const found = stat(full);
-    if (!found) return { presence: "missing" as const, evidence: null };
-    if (!found.isFile() || found.isSymbolicLink() || found.size !== BigInt(file.sizeBytes)) return unknown;
-    return { presence: "present" as const, evidence: recoveryIdentity(found) };
-  } catch { return unknown; }
 }
 
 const manifestSchema = z.object({ contentId: z.string().uuid(), files: z.record(z.string(), z.array(z.string()).max(20)) }).strict();
@@ -140,7 +123,7 @@ export function observeRecoveryView(mount: RecoveryMount, entries: LibraryViewEn
   try {
     const exists = recoveryDirectory(mount.viewRoot);
     const raw = exists ? recoveryJson(path.join(mount.viewRoot, ".podible-view.json")) : null;
-    if (exists && stat(path.join(mount.viewRoot, ".podible-view-pending.json"))) return unknown;
+    if (exists && recoveryStat(path.join(mount.viewRoot, ".podible-view-pending.json"))) return unknown;
     const manifest = raw === null ? { contentId: mount.contentId!, files: {} } : manifestSchema.parse(raw);
     if (manifest.contentId !== mount.contentId || Object.keys(manifest.files).length > RECOVERY_ROW_LIMIT) return unknown;
     if (exists && raw === null && readdirSync(mount.viewRoot).length) return unknown;
@@ -156,7 +139,7 @@ export function observeRecoveryView(mount: RecoveryMount, entries: LibraryViewEn
       if (!recoveryDirectory(path.dirname(destination))) {
         files.push({ relativePath: entry.relativePath, presence: "missing" }); evidence.push(null); continue;
       }
-      const found = stat(destination);
+      const found = recoveryStat(destination);
       let presence: RecoveryView["files"][number]["presence"] = "missing";
       let link: string | null = null;
       if (found?.isSymbolicLink()) {
@@ -164,7 +147,7 @@ export function observeRecoveryView(mount: RecoveryMount, entries: LibraryViewEn
         presence = path.resolve(path.dirname(destination), link) === entry.contentPath &&
           manifest.files[entry.relativePath]?.includes(path.relative(mount.contentRoot, entry.contentPath)) ? "present" : "conflict";
       } else if (found) {
-        const canonical = stat(entry.contentPath);
+        const canonical = recoveryStat(entry.contentPath);
         presence = found.isFile() && canonical?.isFile() && !canonical.isSymbolicLink() &&
           found.dev === canonical.dev && found.ino === canonical.ino ? "present" : "conflict";
       }
@@ -179,10 +162,10 @@ export function observeRecoveryView(mount: RecoveryMount, entries: LibraryViewEn
 /** Short command fence: metadata and at most 20 exact projected paths, not a tree/manifest scan. */
 export function recoveryViewFence(mount: RecoveryMount, entries: LibraryViewEntry[]) {
   return [recoveryDirectory(mount.viewRoot), ...[".podible-view.json", ".podible-view-pending.json"].map((name) =>
-    recoveryIdentity(stat(path.join(mount.viewRoot, name)))), ...entries.map((entry) => {
+    recoveryIdentity(recoveryStat(path.join(mount.viewRoot, name)))), ...entries.map((entry) => {
       const destination = recoveryContained(mount.viewRoot, entry.relativePath);
       const parent = recoveryDirectory(path.dirname(destination));
-      const found = parent ? stat(destination) : null;
+      const found = parent ? recoveryStat(destination) : null;
       return [entry.relativePath, parent, recoveryIdentity(found), found?.isSymbolicLink() ? readlinkSync(destination) : null];
     })];
 }
@@ -212,7 +195,7 @@ export function repairRecoveryView(mount: RecoveryMount, entries: LibraryViewEnt
   for (const entry of entries) {
     const destination = recoveryContained(mount.viewRoot, entry.relativePath);
     recoveryDirectory(path.dirname(destination), true);
-    if (stat(destination)) continue;
+    if (recoveryStat(destination)) continue;
     symlinkSync(path.relative(path.dirname(destination), entry.contentPath), destination);
     const directory = openSync(path.dirname(destination), "r");
     try { fsyncSync(directory); } finally { closeSync(directory); }

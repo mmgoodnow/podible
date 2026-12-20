@@ -1,5 +1,5 @@
 import { searchInventory } from "../media/indexer-discovery";
-import type { AppSettings } from "../app-types";
+import type { AppSettings } from "@podible/application/settings-schema";
 import { videoSearchResult, type ReleaseSearch } from "../media/offers";
 import type { TvEntry, TvEpisode } from "./types";
 import type { BooksRepo } from "../repo";

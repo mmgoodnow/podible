@@ -6,7 +6,7 @@ import { openDatabase } from "../../src/db";
 import * as service from "../../src/library/service";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
 import { BooksRepo } from "../../src/repo";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { bookTorrentMetainfo } from "../mocks/book-torrent";
 import { model } from "../fixtures/model";

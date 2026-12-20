@@ -127,16 +127,16 @@ class SourceSelectionTest(unittest.TestCase):
 class ArchitectureTest(unittest.TestCase):
     def test_boundary_contract_only_applies_to_new_measurements(self):
         current = [key for key in consolidation.EXPECTED if key.startswith("BD")]
-        self.assertEqual(current, [f"BD{i:02}" for i in range(1, 15)])
+        self.assertEqual(current, [f"BD{i:02}" for i in range(1, 17)])
         with TemporaryDirectory() as tmp, patch.object(acceptance, "STORE", Path(tmp)):
             audits = {}
-            for tree, ids in (("baseline", current[:8]), ("new", current)):
+            for tree, ids in (("baseline", current[:8]), ("previous", current[:14]), ("new", current)):
                 rows = [{"id": key, "label": key, "detail": tree, "pass": key != "BD09"} for key in ids]
                 audit = dict(tree=tree, rows=rows, contract=tree)
                 audits[tree] = audit
                 (Path(tmp) / (tree + ".architecture.json")).write_text(json.dumps(audit))
             report = server.matrix({"data": [{"commit": ["sha", "date", "title", tree]}
-                                             for tree in ("baseline", "new", "unmeasured")]})
+                                             for tree in ("baseline", "previous", "new", "unmeasured")]})
             self.assertEqual(report["audits"], audits)
 
     @contextmanager

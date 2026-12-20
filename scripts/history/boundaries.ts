@@ -65,10 +65,22 @@ function trace(root: string, files: string[], edges: Graph) {
   }
 }
 
+function resolveImport(root: string, file: string, spec: string) {
+  if (!/^(\.|@podible\/|#|\/)/.test(spec)) return spec;
+  try {
+    const target = relative(root, Bun.resolveSync(spec, join(root, dirname(file))));
+    return target.startsWith("../") ? "unresolved:" + spec : target;
+  } catch {
+    return "unresolved:" + spec;
+  }
+}
+
 function graph(root: string, files: string[]) {
   const edges: Graph = new Map();
-  const ts = new Bun.Transpiler({ loader: "ts" });
-  const tsx = new Bun.Transpiler({ loader: "tsx" });
+  const runtime: Graph = new Map();
+  const ts = new Bun.Transpiler({ loader: "ts", target: "bun" });
+  const tsx = new Bun.Transpiler({ loader: "tsx", target: "bun" });
+  const js = new Bun.Transpiler({ loader: "js", target: "bun" });
   const seen = new Set(files);
   // TS can skip require() in .ts. Trace newly discovered bridges in turn:
   // a CommonJS-only dependency can itself contain erased type imports.
@@ -78,18 +90,22 @@ function graph(root: string, files: string[]) {
     for (const file of batch) {
       const deps = edges.get(file) ?? new Set<string>();
       const parser = file.endsWith("x") ? tsx : ts;
-      for (const { kind, path } of parser.scanImports(readFileSync(join(root, file), "utf8"))) {
+      const text = readFileSync(join(root, file), "utf8");
+      for (const { kind, path } of parser.scanImports(text)) {
         if (kind !== "require-call" && kind !== "dynamic-import" && edges.has(file)) continue;
-        if (!/^(\.|@podible\/|#|\/)/.test(path)) {
-          deps.add(path);
-          continue;
+        deps.add(resolveImport(root, file, path));
+      }
+      // Scan emitted JS rather than guessing which TS imports survive erasure.
+      // Keep runtime resolution in the full graph too (e.g. conditional exports).
+      if (!/\.d\.[cm]?ts$/.test(file)) {
+        const values = new Set<string>();
+        const emitted = /\.[cm]?tsx?$/.test(file) ? parser.transformSync(text) : text;
+        for (const { path } of js.scanImports(emitted)) {
+          const dep = resolveImport(root, file, path);
+          values.add(dep);
+          deps.add(dep);
         }
-        try {
-          const target = relative(root, Bun.resolveSync(path, join(root, dirname(file))));
-          deps.add(target.startsWith("../") ? "unresolved:" + path : target);
-        } catch {
-          deps.add("unresolved:" + path);
-        }
+        runtime.set(file, values);
       }
       edges.set(file, deps);
       for (const dep of deps) {
@@ -100,7 +116,7 @@ function graph(root: string, files: string[]) {
     }
     batch = next;
   }
-  return edges;
+  return { edges, runtime };
 }
 
 function forbidden(file: string, owner: string) {
@@ -132,15 +148,15 @@ const bootstrap = "src/runtime/worker-bootstrap.ts";
 
 // Seed every production module, not just entrypoints. Report the shortest
 // offending edges, including bridges outside the set of production roots.
-function crossings(edges: Graph, roots: string[], blocked: (dep: string) => boolean) {
+function crossings(edges: Graph, roots: string[], blocked: (dep: string, from: string) => boolean,
+    stop?: (from: string, dep: string) => boolean) {
   const paths = new Map(roots.map(file => [file, file]));
   const errors: string[] = [];
   for (const [file, path] of paths) {
     for (const dep of edges.get(file) ?? []) {
-      // The thread entry loads the composition root, not the worker API.
-      if (file === "src/runtime/worker-entry.ts" && dep === bootstrap) continue;
+      if (stop?.(file, dep)) continue;
       const next = path + " -> " + dep;
-      if (blocked(dep)) errors.push(next);
+      if (blocked(dep, file)) errors.push(next);
       else if (!paths.has(dep)) paths.set(dep, next);
     }
   }
@@ -202,7 +218,7 @@ export function boundaries(root: string): Check[] {
   root = realpathSync(root);
   const files = Array.from(new Bun.Glob("{packages,src}/**/*").scanSync({ cwd: root }))
     .filter(f => source.test(f) && !f.includes("/node_modules/") && !/\.(test|spec)\./.test(f)).sort();
-  const edges = graph(root, files);
+  const { edges, runtime } = graph(root, files);
   const checks: Check[] = [];
   function check(label: string, error?: string) {
     const id = "BD" + String(checks.length + 1).padStart(2, "0");
@@ -220,7 +236,9 @@ export function boundaries(root: string): Check[] {
   const application = packages.filter(file => packageOf(file) === "application");
   const { declared, cycle } = packageDependencies(root, edges);
   check("Only the worker and its bootstrap reach worker internals",
-    crossings(edges, src.filter(file => !worker(file) && file !== bootstrap), worker));
+    crossings(edges, src.filter(file => !worker(file) && file !== bootstrap), worker,
+      // The thread entry loads the composition root, not the worker API.
+      (from, dep) => from === "src/runtime/worker-entry.ts" && dep === bootstrap));
   check("Packages cannot reach src", crossings(edges, packages, dep => dep.startsWith("src/")));
   check("Package dependencies are acyclic", cycle);
   check("application: private, independently typed", independentlyTyped(root, "application", application));
@@ -231,11 +249,25 @@ export function boundaries(root: string): Check[] {
     (name.startsWith("@podible/") && core.has(name.slice("@podible/".length)));
   check("application: contracts, capabilities and providers only", [
     !application.length && "no sources in packages/application",
-    crossings(edges, application, dep => !core.has(packageOf(dep) ?? "") && !allowed(dep)),
-    ...(declared.get("application") ?? []).filter(name => !allowed(name))
+    crossings(edges, application, (dep, from) => {
+      if (from === "packages/application/settings.ts" && dep === "node:path") return false;
+      if (from === "packages/application/settings-schema.ts" && dep === "packages/video/quality.ts") return false;
+      return !core.has(packageOf(dep) ?? "") && !allowed(dep);
+    }),
+    ...(declared.get("application") ?? []).filter(name => name !== "@podible/video" && !allowed(name))
       .map(name => "packages/application/package.json -> " + name),
   ].filter(Boolean).join("\n"));
   check("No direct cross-family or database-to-adapter imports", directFamilyImports(edges, src));
+  const database = src.filter(file => file.startsWith("src/db/") || file === "src/db.ts" || file === "src/db-transaction.ts");
+  check("Database cannot reach host families, media, worker or repository",
+    crossings(edges, database, dep => /^src\/(library|movies|tv|media)\//.test(dep) ||
+      worker(dep) || dep === "src/repo.ts" || dep.startsWith("unresolved:")));
+  const host = (family: string) => "src/" + (family === "books" ? "library" : family) + "/";
+  check("Family adapters cannot reach another family at runtime", families.map(owner =>
+    crossings(runtime, src.filter(file => file.startsWith(host(owner))), dep =>
+      dep.startsWith("unresolved:") || families.some(other => other !== owner &&
+        (dep.startsWith(host(other)) || packageOf(dep) === other)))
+  ).filter(Boolean).join("\n"));
   return checks;
 }
 

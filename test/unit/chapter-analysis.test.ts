@@ -23,7 +23,7 @@ import {
 } from "../../src/library/chapter-analysis";
 import { buildChapters } from "../../src/library/media";
 import { BooksRepo } from "../../src/repo";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 
 async function createMinimalEpub(filePath: string): Promise<void> {
   const zip = new JSZip();

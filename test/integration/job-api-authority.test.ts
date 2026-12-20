@@ -1,6 +1,6 @@
 import { queueBookSelection } from "../../src/media/book-selection";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import { bookTorrentMetainfo } from "../mocks/book-torrent";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
 import { expect, test } from "bun:test";

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import { decodePlexTokenExpiry, pingPlexOwnerToken } from "../../src/plex";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 
 function makeJwt(payload: Record<string, unknown>): string {
   const header = Buffer.from(JSON.stringify({ alg: "EdDSA", typ: "JWT" })).toString("base64url");

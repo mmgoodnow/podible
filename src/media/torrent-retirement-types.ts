@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { removalIntent, removalProofSchema } from "@podible/lifecycle/registration";
-import { rootIds } from "./formats";
+import { rootIds } from "./managed-roots";
 
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const count = z.number().int().nonnegative().safe();

@@ -4,7 +4,7 @@ import path from "node:path";
 import { constants, promises as fs } from "node:fs";
 import { z } from "zod";
 import { formatJobs } from "@podible/application/formats";
-import { managedRoots } from "./formats";
+import { managedRoots } from "./managed-roots";
 import { managedPaths } from "./managed-storage";
 import type { OptimisticRegistration } from "./cross-seed-state";
 import { captureReuseFile, captureReuseRoot, publishedReuseLayoutCapabilities } from "./reuse-layout";

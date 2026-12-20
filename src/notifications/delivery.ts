@@ -1,6 +1,6 @@
 import { postPushoverMessage, type NotificationFetch } from "../notify";
 import { emailTarget, pushoverTarget, type DeliveryClaim, type DeliveryOutcome, type NotificationOutbox } from "./outbox";
-import { recipientAddresses } from "./settings";
+import { recipientAddresses } from "@podible/application/settings-schema";
 import { sendSmtp, type SendSmtp } from "./smtp";
 
 const backoffMs = [30_000, 120_000, 600_000, 1_800_000, 7_200_000];

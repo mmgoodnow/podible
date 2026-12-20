@@ -10,7 +10,7 @@ import { initializeApplication, openDatabase } from "../../src/db";
 import { bookDownloadClient } from "../../src/media/book-torrents";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { BooksRepo } from "../../src/repo";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import * as importer from "../../src/library/importer";
 import { bookManualSelectionKey } from "../../src/library/quality-state";
 import { PENDING_EDITION_SCORE } from "@podible/books/quality";

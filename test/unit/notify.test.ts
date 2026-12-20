@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 
 import { sendPushoverNotification } from "../../src/notify";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 
 describe("pushover notifications", () => {
   test("defaults to dry run even when an existing Pushover account is configured", async () => {

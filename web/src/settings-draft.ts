@@ -1,4 +1,4 @@
-import type { AppSettings } from "../../src/app-types";
+import type { AppSettings } from "@podible/application/settings-schema";
 
 export type SettingsEdit = { original: unknown; value: unknown; label: string; input?: string };
 export type SettingsDraft = Readonly<Record<string, SettingsEdit>>;

@@ -6,7 +6,8 @@ import {
 } from "../plex";
 
 import { BooksRepo } from "../repo";
-import type { AppSettings, PlexJwk } from "../app-types";
+import type { AppSettings } from "@podible/application/settings-schema";
+import type { PlexJwk } from "../app-types";
 import { capturePlexOwnerCredential } from "../plex-owner";
 
 import {

@@ -48,7 +48,8 @@ import { NotificationsRepo } from "./notifications/repo";
 import { JobStore } from "./db/job-store";
 import { ItemJobs } from "./db/lifecycle/item-jobs";
 import { RegistrationJournal } from "@podible/lifecycle/registration";
-import type { AppSettings, DownloadView } from "./app-types";
+import type { AppSettings } from "@podible/application/settings-schema";
+import type { DownloadView } from "./app-types";
 import { bookDownloads } from "./db/lifecycle/book-attempts";
 
 import { SettingsStore } from "./db/settings-store";

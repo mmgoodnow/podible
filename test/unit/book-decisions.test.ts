@@ -7,7 +7,7 @@ import { selectSearchCandidates } from "../../src/library/agents";
 import { decideBookRelease } from "../../src/media/decisions";
 import type { TorznabResult } from "../../src/media/indexer-gateway";
 import { BooksRepo } from "../../src/repo";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { selectWithIndexerRecovery } from "../../src/worker/indexer-search";
 

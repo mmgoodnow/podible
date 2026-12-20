@@ -10,7 +10,7 @@ import { MAX_SCREEN_ISSUE_DESCRIPTION, screenIssueInboxPageSchema, screenIssuePa
 import { diagnoseScreenIssue } from "../../src/issues/diagnosis";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { BooksRepo } from "../../src/repo";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import type { TvCatalogEntry, TvRequestResult } from "../../src/tv/types";
 import { testWorker } from "../fixtures/native-worker";
 import { fixtureMovie } from "../fixtures/movie-services";

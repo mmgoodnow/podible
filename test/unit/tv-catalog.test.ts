@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { canonicalTvSeasons, configuredTvCatalog, TmdbTvCatalog, TvCatalogError } from "../../src/tv/catalog";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import type { TvFetcher } from "../../src/tv/upstream";
 import { fixtureTvEntry } from "../fixtures/tv-catalog";
 

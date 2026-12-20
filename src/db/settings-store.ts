@@ -1,8 +1,8 @@
 import { publicationSql } from "./lifecycle/publication-reads";
 import type { Database } from "bun:sqlite";
 import { RegistrationJournal } from "@podible/lifecycle/registration";
-import { parseSettings, defaultSettings } from "../settings";
-import type { AppSettings } from "../app-types";
+import { parseSettings, defaultSettings } from "@podible/application/settings";
+import type { AppSettings } from "@podible/application/settings-schema";
 import { immediateTransaction, type SyncTransactionCallback } from "../db-transaction";
 import { dbSql, typedGet, typedRun } from "./typed";
 

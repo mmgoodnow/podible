@@ -7,7 +7,7 @@ import { versionHistory, videoVersionKeys } from "../db/lifecycle/video-versions
 import { FileInventory, isBookFormat } from "./file-inventory";
 import { inventoryScopeSchema } from "@podible/application/reuse-command";
 import { formatJobs } from "@podible/application/formats";
-import { managedRoots } from "./formats";
+import { managedRoots } from "./managed-roots";
 import { createHash } from "node:crypto";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";

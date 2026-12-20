@@ -3,7 +3,7 @@ import { lstat,realpath,opendir } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { recordImports,confirmImport,importEvidence,type Incoming } from "@podible/lifecycle/store";
-import type { AppSettings } from "../app-types";
+import type { AppSettings } from "@podible/application/settings-schema";
 import type { StewardshipConnection } from "./torrent-stewardship";
 
 const number=z.number().int().nonnegative().safe();

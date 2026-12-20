@@ -11,7 +11,7 @@ import { Usage } from "@openai/agents-core";
 
 import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 import { manualSnatch } from "../fixtures/snatch";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";

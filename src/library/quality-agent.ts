@@ -2,7 +2,7 @@ import { Agent, OpenAIProvider, Runner } from "@openai/agents";
 import type { ModelProvider } from "@openai/agents-core";
 import { TEXT_AGENT_MODEL } from "../ai-models";
 import { meterAgentProvider } from "../agent-usage";
-import type { AppSettings } from "../app-types";
+import type { AppSettings } from "@podible/application/settings-schema";
 import { acceptCandidate } from "@podible/engine/rules";
 import { assessBookQuality, bookQualityAssessmentSchema, type BookQualityAssessment, type BookQualityEvidence } from "@podible/books/quality";
 

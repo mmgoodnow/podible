@@ -1,4 +1,4 @@
-import { bookFamily } from "../media/formats";
+import { bookFamily } from "@podible/books/family";
 import { PENDING_EDITION_SCORE } from "@podible/books/quality";
 import { preferredBookFiles, supportsAudio, supportsEbook } from "@podible/books/files";
 import { fileClaims } from "@podible/engine/rules";

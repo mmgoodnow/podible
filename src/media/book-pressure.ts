@@ -9,7 +9,8 @@ import {seedWitness} from "./pressure-seeds";
 import {originalProof,refreshFinalization} from "./eviction-files";
 import { assessRemoval } from "./retention";
 import { auditPressurePage, holdingUsage, type PressureSource } from "@podible/engine/retention";
-import { bookContentRoot, bookViewEntries, ownedBookPath, verifyBookRecord } from "../library/book-storage";
+import { bookContentRoot, bookViewEntries } from "../library/book-storage";
+import { adoptedFilePath, adoptedRecordName, adoptedRecordSchema, matchesIdentity } from "./storage-paths";
 import { observeRecoveryView, recoveryDirectory, recoveryJson, type RecoveryMount } from "./recovery-filesystem";
 import { freezeRemoval, observeObject, observeRetentionDisk, retentionDigest, unknownAllocation, verifiedAllocation } from "./retention-filesystem";
 import { physicalRemovalFile, type ObservedFile } from "./retention-policy-types";
@@ -23,7 +24,7 @@ const edition = z.object({
   item:z.string().regex(/^(audio|ebook):[1-9]\d*$/), version:z.string().regex(/^book:[1-9]\d*$/),
   book:z.number().int().positive(), publisher:z.string().nullable(), latest:z.string().datetime(),
   contentId:z.string().uuid(), device:z.string().regex(/^\d+$/),
-  files:z.array(physicalRemovalFile.refine(f=>ownedBookPath.test(f.relativePath))).min(1).max(20),
+  files:z.array(physicalRemovalFile.refine(f=>adoptedFilePath.test(f.relativePath))).min(1).max(20),
   views:z.array(z.object({relativePath:z.string(),contentRelativePath:z.string()})).min(1).max(20),
 }).strict();
 const member = z.object({item:z.string().min(1),publisher:z.string().nullable(),latest:z.string().datetime(),
@@ -56,8 +57,11 @@ function mount(ctx:Context,family?:string):RecoveryMount {
 
 function owned(root:string,file:Plan["files"][number]) {
   const source = path.join(root,file.relativePath);
-  return recoveryDirectory(path.dirname(source)) && verifyBookRecord(source,file,
-    recoveryJson(path.join(path.dirname(source),".podible-file.json")));
+  if (!recoveryDirectory(path.dirname(source))) return false;
+  const record = adoptedRecordSchema.parse(recoveryJson(path.join(path.dirname(source), adoptedRecordName)));
+  return path.basename(source) === record.name && matchesIdentity({
+    dev: file.device, ino: file.inode, size: file.sizeBytes, mtimeNs: file.mtimeNs,
+  }, record);
 }
 
 function fingerprint(value:unknown) {
@@ -199,7 +203,7 @@ export function holdings(ctx:Context & Lease,job:number,adapters:RetentionAdapte
           const observed:ObservedFile[] = [];
           for (const member of inventory) {
             const relativePath = path.relative(contentRoot,member.path);
-            if (path.join(contentRoot,relativePath)!==member.path || (book && !ownedBookPath.test(relativePath))) return;
+            if (path.join(contentRoot,relativePath)!==member.path || (book && !adoptedFilePath.test(relativePath))) return;
             const file:ObservedFile = {id:book ? randomUUID() : member.id,relativePath,...unknownAllocation,
               presence:"present",ownership:"verified-owned",references:"verified-unshared"};
             const object = await observeObject(contentRoot,file,member.size);

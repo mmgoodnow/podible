@@ -1,7 +1,8 @@
 import { Agent, OpenAIProvider, Runner } from "@openai/agents";
 import type { ModelProvider } from "@openai/agents-core";
 import { z } from "zod";
-import type { AppSettings, MediaType } from "../app-types";
+import type { AppSettings } from "@podible/application/settings-schema";
+import type { MediaType } from "../app-types";
 import { TEXT_AGENT_MODEL } from "../ai-models";
 import { meterAgentProvider } from "../agent-usage";
 import { feedEvidenceTable } from "../media/agent-tables";

@@ -1,11 +1,8 @@
 import { ProviderFailure } from "@podible/application/providers";
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import {
-  seerrInstance,
-  seerrRequestSchema,
-  seerrSettingsSchema,
-} from "../media/seerr";
+import { seerrInstance, seerrRequestSchema } from "../media/seerr";
+import { seerrSettingsSchema } from "@podible/application/settings-schema";
 
 export type TvProvider = "sonarr" | "seerr";
 export type TvFetcher = (

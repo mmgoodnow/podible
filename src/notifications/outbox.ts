@@ -1,8 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import type { AppSettings } from "../app-types";
 import { immediateTransaction } from "../db-transaction";
-import { parseNotificationSettings, recipientAddresses } from "./settings";
+import { parseNotificationSettings, recipientAddresses, type AppSettings } from "@podible/application/settings-schema";
 
 const prefix = "notifications:delivery:v1:";
 const pending = prefix + "pending:";

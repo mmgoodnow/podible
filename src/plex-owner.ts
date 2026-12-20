@@ -1,4 +1,4 @@
-import type { AppSettings } from "./app-types";
+import type { AppSettings } from "@podible/application/settings-schema";
 import { decodePlexTokenExpiry, refreshPlexDeviceToken, type PlexClientIdentity } from "./plex";
 import { BooksRepo, PLEX_OWNER_DEVICE_STATE } from "./repo";
 

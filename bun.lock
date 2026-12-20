@@ -49,6 +49,7 @@
       "name": "@podible/application",
       "dependencies": {
         "@podible/engine": "workspace:*",
+        "@podible/video": "workspace:*",
         "zod": "^4.3.6",
       },
     },

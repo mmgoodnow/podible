@@ -1,7 +1,7 @@
 import path from "node:path";
 import { realpath } from "node:fs/promises";
-import type { AppSettings } from "../app-types";
-import { managedRoots, type RootId } from "./formats";
+import type { AppSettings } from "@podible/application/settings-schema";
+import { managedRoots, type RootId } from "./managed-roots";
 
 export function managedPaths(id: RootId, root: string) {
   const library = managedRoots[id].layout === "library";

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { appSettingsSchema } from "../../src/rpc/schemas";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import { applySettingsDraft, changeSetting, conflictingSettings, numericSetting, rebaseSettingsDraft } from "../../web/src/settings-draft";
 
 describe("web settings draft", () => {

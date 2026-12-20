@@ -15,7 +15,7 @@ import { openDatabase } from "../../src/db";
 import { OperationStore } from "../../src/db/operations";
 import { LostLease } from "../../src/runtime/lease";
 import { BooksRepo } from "../../src/repo";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { acquireTv } from "../fixtures/acquisition-plans";

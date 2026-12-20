@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { rootIds } from "./formats";
+import { rootIds } from "./managed-roots";
 
 import { MINIMUM_SEED_SECONDS } from "@podible/engine/retirement";
 export { MINIMUM_SEED_SECONDS };

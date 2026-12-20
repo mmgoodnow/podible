@@ -2,8 +2,8 @@ import type { Database } from "bun:sqlite";
 import { bookRegistrationSql } from "../db/lifecycle/transfer-links";
 import { setStewardshipBindingProof, torrentRecords } from "../db/lifecycle/transfers";
 import { bookContext } from "./stewardship-attention-query";
-import { parseSettings } from "../settings";
-import type { AppSettings } from "../app-types";
+import { parseSettings } from "@podible/application/settings";
+import type { AppSettings } from "@podible/application/settings-schema";
 import { stewardshipObservationSchema, type StewardshipSource } from "./torrent-stewardship-types";
 import { stewardshipBindingFromSettings, stewardshipIndexContext, stewardshipIndexKey, type Binding } from "./stewardship-binding";
 

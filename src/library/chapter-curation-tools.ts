@@ -7,7 +7,8 @@ import { rgPath } from "@vscode/ripgrep";
 import uFuzzy from "@leeoniya/ufuzzy";
 import { z } from "zod";
 
-import type { AppSettings, AssetFileRow, AssetRow, BookRow, ManifestationRow } from "../app-types";
+import type { AppSettings } from "@podible/application/settings-schema";
+import type { AssetFileRow, AssetRow, BookRow, ManifestationRow } from "../app-types";
 import type { ChapterExecutionContext } from "./chapter-execution";
 import type { EpubChapterEntry, StoredTranscriptPayload, StoredTranscriptUtterance } from "./chapter-evidence";
 

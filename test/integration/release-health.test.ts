@@ -11,7 +11,7 @@ import { randomUUID } from "node:crypto";
 import { openDatabase } from "../../src/db";
 import type { JobRow } from "../../src/app-types";
 import { BooksRepo } from "../../src/repo";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import { acquireMovie } from "../fixtures/acquisition-plans";
 import { matchMovieFeed } from "../../src/worker/feed-matching";
 import type { ReleaseOffer } from "../../src/media/offers";

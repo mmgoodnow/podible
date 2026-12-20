@@ -1,12 +1,8 @@
 import { expect, test } from "bun:test";
-import {
-  SeerrClient,
-  seerrInstance,
-  seerrRequestSchema,
-  seerrSettingsSchema,
-} from "../../src/movies/seerr";
+import { SeerrClient, seerrInstance, seerrRequestSchema } from "../../src/movies/seerr";
+import { seerrSettingsSchema } from "@podible/application/settings-schema";
 import { movieCatalog } from "../../src/movies/runtime";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import { seerrRequest } from "../fixtures/seerr";
 
 const settings = {

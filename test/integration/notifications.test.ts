@@ -9,7 +9,7 @@ import { createPodibleFetchHandler } from "../../src/http";
 import { publishMovieVersion } from "../../src/movies/publication";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
 import { BooksRepo } from "../../src/repo";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import { PlexTvLibrary } from "../../src/tv/plex";
 import { publishTvVersion, tvRoots, tvViewEntries } from "../../src/tv/publication";
 import { requestTvSelection } from "../../src/tv/service";

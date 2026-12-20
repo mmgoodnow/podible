@@ -7,8 +7,8 @@ import { z } from "zod";
 import { readTorrentAnnounces, rewriteTorrentAnnounces } from "./torrent";
 import { torrentLocation, type TorrentRecord } from "@podible/lifecycle/registration";
 import type { TransmissionRpc } from "./transmission-client";
-import type { AppSettings } from "../app-types";
-import { managedRoots, rootIds, type RootId } from "./formats";
+import type { AppSettings } from "@podible/application/settings-schema";
+import { managedRoots, rootIds, type RootId } from "./managed-roots";
 import { managedPaths } from "./managed-storage";
 
 type CacheRow = { key: string; provider: string | null; torrent_bytes: Uint8Array; updated_at: string };

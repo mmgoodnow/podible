@@ -9,9 +9,10 @@ import { tvRoots, tvViewEntries } from "../tv/publication";
 import { publicationRepair } from "@podible/engine/activation";
 import type { LibraryViewEntry } from "./library-view";
 import {
-  observeFinalizedFile, observeRecoveryFile, observeRecoveryMount, observeRecoveryView, recoveryDigest, recoveryViewFence, repairRecoveryView,
+  observeFinalizedFile, observeRecoveryMount, observeRecoveryView, recoveryDigest, recoveryViewFence, repairRecoveryView,
   type RecoveryMount, type RecoveryView,
 } from "./recovery-filesystem";
+import { observeVideoFile } from "./video-storage";
 import {
   recoveryInventoryParamsSchema, recoveryOperationParamsSchema,
   recoveryOperationSchema, recoveryPreviewParamsSchema,
@@ -192,7 +193,7 @@ export class RecoveryService {
   }
 
   private observe(key:RecoveryTarget,mount:RecoveryMount,files:File[]) {
-    return files.map(file=>key.namespace==="item" ? observeFinalizedFile(mount,file) : observeRecoveryFile(mount,file));
+    return files.map(file=>key.namespace==="item" ? observeFinalizedFile(mount,file) : observeVideoFile(mount,file));
   }
 
   private quickFence(snapshot:Snapshot) {

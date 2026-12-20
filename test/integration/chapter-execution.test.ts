@@ -7,7 +7,7 @@ import path from "node:path";
 import { initializeApplication, openDatabase } from "../../src/db";
 import { loadStoredManifestationTranscriptPayload, queueChapterAnalysisForManifestation } from "../../src/library/chapter-analysis";
 import { BooksRepo } from "../../src/repo";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import { testWorker } from "../fixtures/native-worker";
 
 async function until(check: () => Promise<boolean>) {

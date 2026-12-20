@@ -45,9 +45,10 @@ import {
   type NodeBoundaryDecision,
   type ResearchEpubBoundaryResult,
 } from "../../src/library/chapter-curation";
-import type { AppSettings, AssetFileRow, AssetRow, BookRow, ManifestationRow } from "../../src/app-types";
+import type { AppSettings } from "@podible/application/settings-schema";
+import type { AssetFileRow, AssetRow, BookRow, ManifestationRow } from "../../src/app-types";
 import type { EpubChapterEntry, StoredTranscriptPayload } from "../../src/library/chapter-analysis";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 
 function word(text: string) {
   return { text, token: text.toLowerCase() };

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { indexerDiscoveryStatus, sourceInventory } from "../../src/media/indexer-discovery";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 
 test("summarizes discovered indexers and identifies manual aliases by endpoint, not name", async () => {
   const settings = defaultSettings({

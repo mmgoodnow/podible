@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import type { ModelProvider, ModelRequest } from "@openai/agents-core";
 import { Usage } from "@openai/agents-core";
 import { createMovieDecider } from "../../src/movies/agents";
-import { defaultSettings } from "../../src/settings";
+import { defaultSettings } from "@podible/application/settings";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { fixtureFacts, fixtureMovie } from "../fixtures/movie-services";
 import { TEXT_AGENT_MODEL } from "../../src/ai-models";

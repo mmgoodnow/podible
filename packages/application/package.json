@@ -3,6 +3,8 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./settings": "./settings.ts",
+    "./settings-schema": "./settings-schema.ts",
     "./capabilities": "./capabilities.ts",
     "./providers": "./providers.ts",
     "./book-search": "./book-search.ts",
@@ -17,6 +19,7 @@
   },
   "dependencies": {
     "@podible/engine": "workspace:*",
+    "@podible/video": "workspace:*",
     "zod": "^4.3.6"
   }
 }

@@ -7,7 +7,7 @@ import { boundaries } from "./boundaries";
 test("current checkout satisfies every production boundary", () => {
   const checks = boundaries(join(import.meta.dir, "../.."));
   expect(checks.map(check => check.id)).toEqual(
-    Array.from({ length: 14 }, (_, i) => "BD" + String(i + 1).padStart(2, "0")),
+    Array.from({ length: 16 }, (_, i) => "BD" + String(i + 1).padStart(2, "0")),
   );
   expect(checks.filter(check => !check.pass)).toEqual([]);
 }, 60_000);
@@ -20,7 +20,7 @@ function analyze(changes: Record<string, string>) {
   }
   try {
     mkdirSync(join(root, "node_modules/@podible"), { recursive: true });
-    for (const name of ["engine", "books", "movies", "tv", "shared", "application"]) {
+    for (const name of ["engine", "books", "movies", "tv", "shared", "application", "video"]) {
       const dir = "packages/" + name;
       write(dir + "/package.json", JSON.stringify({
         name: "@podible/" + name, private: true, exports: { ".": "./entry.ts" },
@@ -48,8 +48,8 @@ test("generic contracts, cycles inside a package and the worker composition root
     "src/worker.ts": 'import "./worker/context";',
     "src/worker/context.ts": 'import "../worker";',
     "src/movies/service.ts": 'import "../media/shared"; import "../media/torrent-worker"; import "@podible/movies";',
-    "src/media/shared.ts": 'import "../tv/entry";',
-    "src/tv/entry.ts": 'export {};',
+    "src/media/shared.ts": 'export type { Item } from "../tv/entry";',
+    "src/tv/entry.ts": 'export type Item = string;',
     "src/media/torrent-worker.ts": 'export const label = "src/worker/context";',
     "src/db/types.ts": 'import type { Item } from "@podible/tv";',
   });
@@ -121,6 +121,27 @@ test("application must be private and cannot import concrete stores even through
   expect(checks.BD13.detail).toContain("packages/engine/entry.ts -> packages/lifecycle/store.ts");
 });
 
+test("settings alone can use path and the video quality contract, not other video code", () => {
+  const settings = {
+    "packages/application/package.json": '{"name":"@podible/application","private":true,"dependencies":{"@podible/video":"workspace:*"}}',
+    "packages/application/settings.ts": 'import "node:path"; import "./settings-schema";',
+    "packages/application/settings-schema.ts": 'import "@podible/video/quality";',
+    "packages/video/package.json": '{"name":"@podible/video","exports":{"./quality":"./quality.ts"}}',
+    "packages/video/quality.ts": 'export {};',
+  };
+  expect(analyze(settings).BD13.pass).toBe(true);
+  const checks = analyze({
+    ...settings,
+    "packages/application/entry.ts": 'import "node:path"; import "@podible/video/quality";',
+    "packages/application/settings-schema.ts": 'import "@podible/video/quality"; import "../video/entry";',
+    "packages/video/quality.ts": 'import "./adapter";',
+    "packages/video/adapter.ts": 'export {};',
+  });
+  for (const edge of ["entry.ts -> node:path", "entry.ts -> packages/video/quality.ts",
+    "settings-schema.ts -> packages/video/entry.ts", "quality.ts -> packages/video/adapter.ts"])
+    expect(checks.BD13.detail).toContain(edge);
+});
+
 test("family adapters and database code cannot directly import another source family", () => {
   const checks = analyze({
     "src/library/entry.ts": 'export type { Episode } from "../tv/entry.js";',
@@ -134,6 +155,43 @@ test("family adapters and database code cannot directly import another source fa
   });
   for (const path of ["library/entry", "tv/entry", "movies/entry", "library/types", "db/lifecycle/video-versions", "db/load", "db/media"])
     expect(checks.BD14.detail).toContain("src/" + path + ".ts -> ");
+});
+
+test("database isolation follows type, require and bootstrap bridges", () => {
+  const checks = analyze({
+    "src/db/load.ts": 'import type { Item } from "../app-types";',
+    "src/app-types.ts": 'export type { Item } from "./media/shared"; export type { Item as Other } from "./tv/entry";',
+    "src/media/shared.ts": "export type Item = string;",
+    "src/tv/entry.ts": "export type Item = string;",
+    "src/db.ts": 'require("../bridge");',
+    "bridge.ts": 'type T = import("./src/repo").Repo;',
+    "src/repo.ts": "export type Repo = {};",
+    "src/db-transaction.ts": 'import "./runtime/worker-entry";',
+    "src/runtime/worker-entry.ts": 'import "./worker-bootstrap";',
+    "src/runtime/worker-bootstrap.ts": 'import "../worker";',
+    "src/worker.ts": "export {};",
+  });
+  expect(checks.BD14.pass).toBe(true);
+  for (const path of ["db/load.ts -> src/app-types.ts -> src/media/shared.ts",
+    "db/load.ts -> src/app-types.ts -> src/tv/entry.ts", "db.ts -> bridge.ts -> src/repo.ts",
+    "db-transaction.ts -> src/runtime/worker-entry.ts -> src/runtime/worker-bootstrap.ts -> src/worker.ts"])
+    expect(checks.BD15.detail).toContain("src/" + path);
+});
+
+test("runtime family isolation follows host and package bridges through cycles", () => {
+  const checks = analyze({
+    "src/movies/service.ts": 'import "../media/shared";',
+    "src/media/shared.ts": 'import "../tv/entry"; export * from "../registry";',
+    "src/tv/entry.ts": 'export {};',
+    "src/registry.ts": 'require("./media/shared"); void import("@podible/books");',
+    "src/library/service.ts": 'void import("../helper");',
+    "src/helper.ts": 'require("./movies/service");',
+  });
+  expect(checks.BD14.pass).toBe(true);
+  for (const path of ["movies/service.ts -> src/media/shared.ts -> src/tv/entry.ts",
+    "movies/service.ts -> src/media/shared.ts -> src/registry.ts -> packages/books/entry.ts",
+    "library/service.ts -> src/helper.ts -> src/movies/service.ts"])
+    expect(checks.BD16.detail).toContain("src/" + path);
 });
 
 test("type-only imports and reexports cannot tunnel through shared exports", () => {

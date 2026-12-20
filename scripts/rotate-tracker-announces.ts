@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { parseArgs } from "node:util";
 import { booksDbPath } from "../src/config";
-import { parseSettings } from "../src/settings";
+import { parseSettings } from "@podible/application/settings";
 import { readTransmissionIdentity } from "../src/media/managed-transmission";
 import { TransmissionRpc } from "../src/media/transmission-client";
 import { rotateTrackerAnnounces, trackerRotationRoots, TrackerRotationError } from "../src/media/tracker-rotation";

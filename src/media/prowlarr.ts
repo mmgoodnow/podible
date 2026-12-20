@@ -1,8 +1,5 @@
 import { z } from "zod";
-import type { TorznabSource } from "../app-types";
-export const prowlarrSettingsSchema = z
-  .object({ url: z.string().default(""), apiKey: z.string().default("") })
-  .strict();
+import type { TorznabSource, prowlarrSettingsSchema } from "@podible/application/settings-schema";
 type Category = { id: number; subCategories?: Category[] | null };
 const categorySchema: z.ZodType<Category> = z.lazy(() =>
   z.object({

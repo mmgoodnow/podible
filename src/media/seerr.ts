@@ -1,44 +1,8 @@
+import { seerrBaseUrl, type AppSettings } from "@podible/application/settings-schema";
 import { z } from "zod";
 import { createHash } from "node:crypto";
 import type { BooksRepo } from "../repo";
-import type { AppSettings } from "../app-types";
 
-export function seerrBaseUrl(url: string): URL {
-  try {
-    const base = new URL(url.replace(/\/+$/, "") + "/");
-    if (
-      !["http:", "https:"].includes(base.protocol) ||
-      base.username ||
-      base.password ||
-      base.search ||
-      base.hash
-    )
-      throw new Error();
-    return base;
-  } catch {
-    throw new Error(
-      "Configure a valid Seerr URL without embedded credentials or query parameters",
-    );
-  }
-}
-export const seerrSettingsSchema = z
-  .object({
-    url: z
-      .string()
-      .refine((value) => {
-        if (!value) return true;
-        try {
-          seerrBaseUrl(value);
-          return true;
-        } catch {
-          return false;
-        }
-      }, "Invalid Seerr URL")
-      .default(""),
-    apiKey: z.string().default(""),
-    pollIntervalMinutes: z.number().int().min(1).max(60).default(1),
-  })
-  .strict();
 export const seerrTimestamp = z.string().datetime({ offset: true });
 export const seerrRequestSchema = z.object({
   id: z.number().int().positive(),

@@ -1,4 +1,4 @@
-import { movieFamily } from "../media/formats";
+import { movieFamily } from "@podible/movies/family";
 import type { MovieRepo } from "./repo";
 import type { Movie } from "./types";
 import { contentFile, plexEvidence, publishToPlex, reconcileView, type PublicationRequest, type ViewRoots } from "../media/publication";

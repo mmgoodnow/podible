@@ -1,0 +1,36 @@
+import path from "node:path";
+import { z } from "zod";
+
+export const storageRelativePath = z.string().min(1).refine(value => !path.isAbsolute(value) &&
+  !/[\\\x00-\x1f\x7f]/.test(value) && value.split("/").every(part => part && part !== "." && part !== ".."));
+export const storageSize = z.number().int().nonnegative().safe();
+
+export function objectPath(id: string, extension: string) {
+  return `files/${id.slice(0, 2)}/${id}${extension}`;
+}
+
+export const finalizationPath = (canonical: string) => canonical + ".podible-finalized.json";
+const finalizedFields = { relativePath: storageRelativePath, id: z.string().uuid(), sizeBytes: storageSize,
+  sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(), device: z.string(), inode: z.string(), mtimeNs: z.string(), ctimeNs: z.string() };
+export const finalizedSchema = z.union([
+  z.object({ ...finalizedFields, version: z.literal(2), contentOwner: z.string().uuid() }),
+  z.object({ ...finalizedFields, sourceRoot: z.string() }),
+]);
+
+export const adoptedFilePath = /^files\/([a-f0-9]{2})\/\1[a-f0-9]{62}\/content(?:\.[a-z0-9]{1,16})?$/;
+export const adoptedRecordName = ".podible-file.json";
+export const adoptedRecordSchema = z.object({
+  dev: z.string().regex(/^\d+$/),
+  ino: z.string().regex(/^\d+$/),
+  size: z.string().regex(/^\d+$/),
+  mtimeNs: z.string().regex(/^-?\d+$/),
+  name: z.string().regex(/^content(?:\.[a-z0-9]{1,16})?$/),
+});
+
+export function matchesIdentity(
+  file: { dev: bigint | string; ino: bigint | string; size: bigint | number; mtimeNs: bigint | string },
+  record: { dev: string; ino: string; size: string; mtimeNs: string },
+) {
+  return String(file.dev) === record.dev && String(file.ino) === record.ino &&
+    String(file.size) === record.size && String(file.mtimeNs) === record.mtimeNs;
+}

@@ -1,4 +1,4 @@
-import { tvFamily } from "../media/formats";
+import { tvFamily } from "@podible/tv/family";
 import { tvdbAiredNumber } from "@podible/tv/plex";
 import path from "node:path";
 import { contentFile, plexEvidence, publishToPlex, reconcileView, type PublicationGuard, type PublicationRequest, type ViewRoots } from "../media/publication";
