@@ -199,8 +199,17 @@ jobs:
           done
       # Keep the current image available if the receiver is unreachable.
       # A connection is not a deployment receipt: check the live SHA separately.
+      - name: Connect Tailscale
+        if: &trusted-deployment >-
+          github.repository == 'mmgoodnow/podible' && github.ref == 'refs/heads/main' &&
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_CLIENT_SECRET }}
+          tags: tag:ci
       - name: Check deployment connectivity before publishing
-        if: github.repository == 'mmgoodnow/podible' && github.ref == 'refs/heads/main'
+        if: *trusted-deployment
         env:
           RECEIVER: ${{ secrets.WATCHTOWER_UPDATE_URL }}
         run: |
@@ -224,5 +233,6 @@ jobs:
 
   docker:
     needs: verify
+    if: *trusted-deployment
     uses: mmgoodnow/cd/.github/workflows/docker.yml@main
     secrets: inherit
