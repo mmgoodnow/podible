@@ -1,4 +1,4 @@
-import { movieFamily } from "@podible/movies/family";
+import { movieFamily } from "../media/formats";
 import { acquisitionSubject } from "@podible/engine/acquisition";
 import { readMovieIntake } from "./acquisition-state";
 import path from "node:path";

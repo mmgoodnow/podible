@@ -87,7 +87,7 @@ test.each([true, false])("TV file defects respect exact origins and deny ambiguo
     expect(blocked()).toBe(true);
     expect((await reuse()).sources).toEqual([]);
     if (withSource) expect(() => f.repo.tv.promotePublication(f.request.targetId, version,
-      f.repo.tv.target(f.request.targetId)!.revision)).toThrow("confirmed defective");
+      f.repo.tv.target(f.request.targetId)!.revision, {verified:f.request.episodeIds.map(id=>"tv:"+f.request.targetId+":"+id)})).toThrow("confirmed defective");
     expect(f.repo.tv.activeEpisodes(f.request.targetId)).toEqual([]);
   } finally { await f.close(); }
 });

@@ -1,41 +1,24 @@
 import type { BooksRepo } from "../repo";
 import { DestinationPending } from "@podible/engine/activation";
-import type { CandidateHistory, Choice } from "@podible/engine/choices";
-import { acquisitionSubject, type AcquisitionPage, type Checkpoints, type RecoveryAction, type RejectedRelease } from "@podible/engine/acquisition";
+import type { CandidateHistory } from "@podible/engine/choices";
+import { acquisitionSubject, type AcquisitionPage, type OutcomeKind, type RejectionEffects, recordRejection } from "@podible/engine/acquisition";
 import { authorize, assessChoice } from "./member-import";
-import type { SealedSource, WatchedMember } from "../media/download-observation";
+import type { SealedSource } from "../media/download-observation";
 import type { ReleaseChoice, ItemScope } from "../media/item-family";
 import type { Scope } from "./acquisition-operation";
 import { admission, orderedOffers } from "./selection";
-import { transferSteps, type Transfer } from "./download-plan";
+import { transferSteps } from "./download-plan";
 import { orderedTransfer, BlockedRegistration } from "./ordered-transfer";
 import { orderedDestination, orderedPublisher } from "./publish-versions";
-import { retire } from "./item-operation";
 
 // A saved choice identifies the whole group. The add waiting for a reply
 // can be a later member, whose identity must still fence reconciliation.
-export function acquisitionInput<A,R,D,S,I,V,P,T,M extends WatchedMember>(repo:BooksRepo, history:CandidateHistory,
-  ports:{
-    subject:ReturnType<typeof acquisitionSubject>;
-    choices:Pick<AcquisitionPage<A,R,D,S,I,V>,"discovery"|"select"|"exhausted"|"failed">;
-    destination:Pick<AcquisitionPage<A,R,D,S,I,V>,"inspect"|"claim"|"publish"|"stagedVersion"|"reusableVersions"|"fileReview">;
-    transfer:Transfer<R,D,S,P,T,M>;
-  }, binding:Pick<Checkpoints<A,R,D,S>,"registration"|"transfer"|"inspection">, policy:{
-    fixed?:boolean;
-    groupKey?:string;
-    clearAbsentRegistration?():void;
-    rejection?(failure:RejectedRelease):{offer:RejectedRelease;save?(action:RecoveryAction):Choice|void};
-    stopped?():void;
-  }): AcquisitionPage<A,R,D,S,I,V> {
-  const guard = admission(repo);
-  const {subject:{items,assertActive},choices,destination,transfer} = ports;
+export function acquisitionInput<A,R,D,S,I,V>(repo:BooksRepo, history:CandidateHistory,
+  facts:Omit<AcquisitionPage<A,R,D,S,I,V>,"admission"|"recovery">, policy:RejectionEffects): AcquisitionPage<A,R,D,S,I,V> {
   return {
-    items,assertActive,admission:guard,
-    discovery:choices.discovery,select:choices.select,exhausted:choices.exhausted,failed:choices.failed,
-    ...destination,
-    ...transferSteps(repo,transfer),
+    ...facts,admission:admission(repo),
     checkpoints:{
-      ...binding, isBlocked:guard.blocked,
+      ...facts.checkpoints,
       history:{
         find:(key,hash) => history.find(key,hash),
         assertSelection:(position,key) => history.assertSelection(position,policy.groupKey ?? key),
@@ -45,12 +28,7 @@ export function acquisitionInput<A,R,D,S,I,V,P,T,M extends WatchedMember>(repo:B
       transaction: decide => repo.transaction(decide),
       substitution:policy.fixed ? "fixed" : "allowed",
       clearAbsentRegistration:policy.clearAbsentRegistration,
-      record(failure,action) {
-        const {offer,save} = policy.rejection?.(failure) ?? {offer:failure};
-        const committed = history.record(offer,action,save);
-        if (committed === "stop") policy.stopped?.();
-        return committed;
-      },
+      record:(failure,action)=>recordRejection(history,policy,failure,action),
     },
   };
 }
@@ -67,7 +45,7 @@ export type CompletedChoice = {choice:ReleaseChoice; sources:SealedSource[]};
 export function orderedInputs(turn:Scope) {
   const {ctx,journal:{phase,cursor,initial},waits} = turn;
   const {jobs,command,family,services,active} = authorize(turn);
-  if (command.action === "retire") return retire(ctx,jobs,command,services,active);
+  if (command.action === "retire") return {intent:"retire" as const,command,active};
   const demand = jobs.scope(command,phase === "publication" ? "reconcile" : "acquire",family.position);
   const store = jobs.store;
   const subject = acquisitionSubject(family,command.workId,demand,demand,() => {
@@ -77,29 +55,35 @@ export function orderedInputs(turn:Scope) {
   const {scope,items,assertActive} = subject;
   const input:OrderedInput = {turn,jobs,command,scope,family,services,assertActive,subject};
   const publisher = orderedPublisher(input);
+  if (phase ? !["registration","transfer","publication"].includes(phase) : cursor.stage !== initial)
+    throw Error("Unexpected item job stage");
   const inventory = {
-    items,assertActive,...publisher,
+    items,assertActive,
     async stagedVersion() {
       if (phase === "publication") return waits.publicationWait.pending ?? JSON.parse(cursor.state_json ?? "null");
     },
-  };
-  return {intent:"offers" as const,inventory,requiresCommit:true,async ranking() {
-    if (phase ? phase !== "registration" && phase !== "transfer" : cursor.stage !== initial)
-      throw Error("Unexpected item job stage");
-    if (!phase && command.action === "initial") {
+    *reusableVersions() {
+      if (phase || command.action !== "initial") return;
       if (ctx.repo.retention.pendingItemRemoval(command.id)) throw new DestinationPending();
-      if (scope.items.every(item => item.active)) {
-        for (const version of new Set(scope.items.map(item => item.active!))) {
-          const ids = scope.items.filter(item => item.active === version).map(item => item.id);
-          const visible = await services.verify(version, jobs.versionFiles(version,ids));
-          if (visible === "pending") throw new DestinationPending();
-          if (visible.length !== ids.length || ids.some(id => !visible.includes(id)))
-            throw Error("Restored publication not visible");
-        }
-        turn.commit(() => ctx.repo.retention.finishRestoredItems(command.id,scope.items));
-        return null;
+      if (scope.items.every(item=>item.active)) yield scope.items;
+    },
+    async publish(receipt:unknown) {
+      if (phase === "publication") return publisher.publish(receipt);
+      for (const version of new Set(scope.items.map(item=>item.active!))) {
+        const ids = scope.items.filter(item => item.active === version).map(item => item.id);
+        const visible = await services.verify(version,jobs.versionFiles(version,ids));
+        if (visible === "pending") throw new DestinationPending();
+        if (visible.length !== ids.length || ids.some(id=>!visible.includes(id)))
+          throw Error("Restored publication not visible");
       }
-    }
+      turn.commit(()=>ctx.repo.retention.finishRestoredItems(command.id,scope.items));
+      return "done" as const;
+    },
+  };
+  return {intent:"offers" as const,inventory,requiresCommit:true,terminal:{
+    transaction:(write:()=>void)=>ctx.repo.transaction(write),
+    close(result:OutcomeKind) { if (result === "exhausted") turn.commit(() => store.exhausted(command.id)); },
+  },async ranking() {
     const offers = await orderedOffers(turn,command,scope,family,services,input.assertActive,choice=>assessChoice(input,choice));
     const {plan,current,discovery,select} = offers;
     const pinned = phase ? current()[plan.part ?? 0]! : undefined;
@@ -111,14 +95,11 @@ export function orderedInputs(turn:Scope) {
       },
     };
     const page = acquisitionInput(ctx.repo,plan.history,{
-      subject,
-      choices:{discovery,select,async exhausted() {
-        turn.commit(() => store.exhausted(command.id));
-        return "done" as const;
-      }},
-      transfer:orderedTransfer(input,offers),
-      destination:{...orderedDestination(input,offers),...publisher},
-    },phase === "registration" ? {registration:saved} : {transfer:saved},{
+      items,assertActive,discovery,select,
+      ...transferSteps(ctx.repo,orderedTransfer(input,offers)),
+      ...orderedDestination(input,offers),...publisher,
+      checkpoints:phase === "registration" ? {registration:saved} : {transfer:saved},
+    },{
       groupKey:pinned && current()[0].release.id,
       rejection:failure=>failure instanceof BlockedRegistration ?
         offers.rejection(failure.failed,failure.through) : offers.rejection(failure),

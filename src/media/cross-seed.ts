@@ -1,30 +1,25 @@
-import type { AcquisitionWaits } from "../worker/transfer-wait";
-import { retrieveRelease } from "./release-retrieval";
+import type { FileRecord, ItemServices } from "./item-family";
 import { ReuseStepFailure } from "./reuse-failure";
-import { MetainfoHold } from "./metainfo-client";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
-import type { AppSettings, JobRow } from "../app-types";
+import type { AppSettings } from "../app-types";
 import type { WorkerContext } from "../worker/context";
 import { managedClient } from "./managed-transmission";
 import { formatJobs, managedRoots } from "./formats";
-import { canReuse } from "./reuse-policy";
+import { canReuse, sourceBlocked } from "./reuse-policy";
 import { storagePaths } from "./managed-storage";
 import { adoptBookContent } from "../library/book-storage";
 import { finalizedCanonicalObject } from "./canonical-download";
-import { cachedReleaseMetainfo, MetainfoHttpError } from "../media/offers";
 import { queueCrossSeed, assertCrossSeedDemand, crossSeedOffer, type ReuseQueue } from "./seed-queue";
 export { queueCrossSeed, assertCrossSeedDemand, crossSeedOffer, type ReuseQueue };
 import type { ReleaseOffer } from "./release-offer";
 import { assertVideoStorage } from "../media/video-storage";
-import { validateSeedLayout } from "./cross-seed-monitor";
-import type { TorrentClient, DownloadLocation } from "./torrent-client";
-import { executeSeed, seedPlan } from "./seed-execution";
+import type { TorrentClient } from "./torrent-client";
 import { isBookCrossSeedScope,
-  type OptimisticRegistration, type CrossSeedCommand, type CrossSeedReceipt, type CrossSeedScope, type CrossSeedOutcome } from "./cross-seed-state";
-import { reuseDigest, type ReuseCandidateManifest, type ReusePlan, type ReuseSourceFile } from "./reuse-plan";
+  type CrossSeedCommand, type CrossSeedReceipt, type CrossSeedScope, type CrossSeedPolicy } from "./cross-seed-state";
+import { planContentReuse, type ReuseCandidateManifest, type ReusePlan, type ReuseSourceFile } from "./reuse-plan";
 import { captureReuseFile, captureReuseRoot, materializeReuseLayout, reuseCandidate } from "./reuse-layout";
 import { selectedCopies, selectedCopyId } from "./selected-copies";
 import { completedCanonicalReuseSources } from "./reuse-source-inventory";
@@ -39,12 +34,12 @@ export type CrossSeedAdapters = {
 };
 const root = (settings: AppSettings, scope: CrossSeedScope) =>
   path.resolve(managedRoots[formatJobs[scope.media].rootId].storageRoot(settings));
-const storageRoots = (settings: AppSettings, scope: CrossSeedScope) => storagePaths(settings, formatJobs[scope.media].rootId);
-const configuredClient = async (settings: AppSettings, scope: CrossSeedScope) => {
+export const storageRoots = (settings: AppSettings, scope: CrossSeedScope) => storagePaths(settings, formatJobs[scope.media].rootId);
+export const configuredClient = async (settings: AppSettings, scope: CrossSeedScope) => {
   const { rootId } = formatJobs[scope.media];
   return managedClient(rootId, (await storagePaths(settings, rootId)).downloadRoot);
 };
-const configuration = (settings: AppSettings, scope: CrossSeedScope) => createHash("sha256")
+export const configuration = (settings: AppSettings, scope: CrossSeedScope) => createHash("sha256")
   .update(JSON.stringify([root(settings, scope), settings.prowlarr, settings.torznab])).digest("hex");
 
 const advertisedIdentity = (hash: string | null) => hash && /^[a-f0-9]{40}$/i.test(hash) ? hash.toLowerCase() : undefined;
@@ -104,25 +99,40 @@ export { reuseCandidate } from "./reuse-layout";
 export async function crossSeedPlan(repo: BooksRepo, settings: AppSettings, command: CrossSeedCommand,
   bytes: Uint8Array, ctx?: WorkerContext): Promise<ReusePlan> {
   const candidate = reuseCandidate(bytes);
-  return seedPlan(candidate,await availableSources(repo,settings,command,candidate,ctx),command.policy);
+  return qualifySeed(repo,settings,command,candidate,command.policy,ctx);
 }
 
-async function availableSources(repo:BooksRepo,settings:AppSettings,command:CrossSeedCommand,
+export async function qualifySeed(repo:BooksRepo,settings:AppSettings,inventory:CrossSeedCommand | ExactInventory,
+  candidate:ReuseCandidateManifest,policy:CrossSeedPolicy,ctx?:WorkerContext) {
+  const sources = await availableSources(repo,settings,inventory,candidate,ctx);
+  return planContentReuse({candidate,sources,policy:{version:1,minReuseRatio:policy.minimumReuseRatio,
+    maxExtraDownloadBytes:policy.maximumExtraBytes}});
+}
+
+export type ExactInventory = {storage:ItemServices["storage"]; files:FileRecord[]; checkCurrent():void};
+
+async function availableSources(repo:BooksRepo,settings:AppSettings,inventory:CrossSeedCommand | ExactInventory,
   candidate:ReuseCandidateManifest,ctx?:WorkerContext) {
-  assertCrossSeedDemand(repo, command.scope);
-  const { contentRoot, downloadRoot } = await storageRoots(settings, command.scope);
-  if (!isBookCrossSeedScope(command.scope)) await assertVideoStorage(repo, contentRoot);
+  const scope = "scope" in inventory ? inventory.scope : undefined;
+  if (scope) assertCrossSeedDemand(repo,scope);
+  const {contentRoot,downloadRoot} = "storage" in inventory ? inventory.storage : await storageRoots(settings,inventory.scope);
+  if (scope && !isBookCrossSeedScope(scope)) await assertVideoStorage(repo, contentRoot);
   const ownedRoot = await captureReuseRoot({ rootPath: contentRoot, markerName: ".podible-content.json" });
   const sizes = [...new Set(candidate.files.map(file => file.size))];
   const sources = new Map<string, ReuseSourceFile>();
   try {
-    for (const page of repo.crossSeed.filePages(command.scope, sizes)) {
+    const pages = "files" in inventory
+      ? [inventory.files.map(({id,path,sizeBytes})=>({id,relative_path:path,size_bytes:sizeBytes}))]
+      : repo.crossSeed.filePages(inventory.scope,sizes);
+    for (const page of pages) {
       for (const file of page) {
         effectCheckpoint();
-        if (repo.releaseHealth.isContentFileBlocked(file.id)) continue;
+        if ("files" in inventory) inventory.checkCurrent();
+        if (sourceBlocked(repo,!!scope,file.id)) continue;
         try {
           let sourcePath: string;
-          if (isBookCrossSeedScope(command.scope)) {
+          if (!scope) sourcePath = file.relative_path;
+          else if (isBookCrossSeedScope(scope)) {
             sourcePath = file.relative_path;
             const relative = path.relative(contentRoot, sourcePath);
             if (!path.isAbsolute(sourcePath) || path.resolve(sourcePath) !== sourcePath ||
@@ -138,113 +148,20 @@ async function availableSources(repo:BooksRepo,settings:AppSettings,command:Cros
             sourcePath = path.resolve(contentRoot, file.relative_path);
           }
           const source = await captureReuseFile({ root: ownedRoot, sourceId: file.id, sourcePath });
-          if (source.size === file.size_bytes) sources.set(source.path, source);
+          if (source.size === file.size_bytes) sources.set(scope ? source.path : source.id, source);
+          else if (!scope) throw Error("Seed source changed size");
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          if (!scope || (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
         }
       }
     }
-    const completed = await completedCanonicalReuseSources({ repo, scope: command.scope, root: ownedRoot, downloadRoot, sizes });
+    if (!scope) return [...sources.values()];
+    const completed = await completedCanonicalReuseSources({ repo, scope, root: ownedRoot, downloadRoot, sizes });
     for (const source of completed) if (!sources.has(source.path)) sources.set(source.path, source);
   } catch (error) {
-    if (ctx) ReuseStepFailure.fail("inventory", error);
+    if (ctx && scope) ReuseStepFailure.fail("inventory", error);
     throw error;
   }
   return [...sources.values()];
-}
-
-const continuation = z.object({
-  v: z.literal(1), config: z.string(), offer: z.string(), client: z.string(),
-  attempted: z.boolean().optional(), holds: z.number().int().min(0).max(3).optional(),
-  layout: z.string().nullable(),
-}).strict();
-type Cursor = z.infer<typeof continuation>;
-export async function stepSeed(ctx: WorkerContext, job: JobRow, stage: string, state: unknown,
-  waits: Pick<AcquisitionWaits,"deferProvider"|"deferRegistration"|"resumeGroup"|"group">) {
-  const guard = ctx.assertOperationActive;
-  if (!guard) throw new Error("Missing application ownership");
-  const adapters = ctx.crossSeedAdapters ?? {};
-  const resume = state === null ? undefined : continuation.parse(state);
-  const watching = stage === "observe-transfer";
-  if (watching ? !resume?.layout : stage !== (resume?.layout ? "register" : "plan"))
-    throw new Error("Invalid seed continuation");
-  const { operationId } = z.object({ operationId: z.string().uuid() }).strict().parse(JSON.parse(job.payload_json ?? "{}"));
-  const receipt = ctx.repo.crossSeed.receipt(operationId);
-  if (!receipt || receipt.jobId !== job.id) throw new Error("Unknown reuse execution");
-  if (receipt.outcome) return "done";
-  const { command } = receipt, settings = ctx.getSettings();
-  const expected = configuration(settings, command.scope);
-  const active = () => {
-    guard();
-    assertCrossSeedDemand(ctx.repo, command.scope);
-    if (configuration(ctx.getSettings(), command.scope) !== expected) throw new Error("Reuse configuration changed");
-  };
-  const finish = (outcome: Omit<CrossSeedOutcome, "at">, sourceIds: string[] = []) => {
-    active();
-    ctx.repo.crossSeed.recordOutcome(receipt, { ...outcome, at: new Date().toISOString() }, sourceIds);
-    return "done" as const;
-  };
-  active();
-  const services = command.scope.media === "movie" ? ctx.movieServices : command.scope.media === "tv" ? ctx.tvServices : undefined;
-  const offer = crossSeedOffer(ctx.repo, command);
-  const client = adapters.client?.(command.scope) ?? services?.client ?? await configuredClient(settings, command.scope);
-  const cursor: Cursor = {
-    v: 1, config: expected, client: client.id, offer: reuseDigest([offer.key, receipt.commandHash]), layout: null,
-  };
-  if (resume && (cursor.config !== resume.config || cursor.client !== resume.client || cursor.offer !== resume.offer))
-    throw new Error("Seed configuration or offer changed");
-  const signatureOf = ({ ref, location, planId }: Pick<OptimisticRegistration, "ref" | "location" | "planId">) =>
-    reuseDigest([ref.clientId, ref.nativeId, location.rootId, location.relativePath, planId]);
-  // Even a rejected offer may already have a paused torrent in the daemon.
-  function bind(input:NonNullable<ReturnType<BooksRepo["crossSeed"]["pendingAdd"]>>) {
-    if (!ctx.repo.reuseTorrent(input.ref))
-      ctx.repo.reserveReuseTorrent(input.ref,input.location,offer.key,command.scope,operationId);
-  }
-  return executeSeed<"done">({
-    repo:ctx.repo,receipt,client,active,bind,unavailable:finish,watching,
-    validate(intent) {
-      if (resume?.layout !== signatureOf(intent)) throw Error("Seed registration no longer matches its intent");
-    },
-    offer,
-    owns:hash => ctx.repo.crossSeed.owns(command.scope,client.id,hash),
-    sourceBlocked:(id,torrent) => ctx.repo.releaseHealth.isContentFileBlocked(id,torrent),
-    sources:candidate => availableSources(ctx.repo,settings,command,candidate,ctx),
-    metadata:() => retrieveRelease(offer, () => crossSeedOffer(ctx.repo, command),
-        current => adapters.fetchMetainfo?.(current) ?? services?.fetchMetainfo(current, "reuse") ??
-          cachedReleaseMetainfo(ctx.repo, current, "reuse")),
-    metadataFailure(error) {
-      const holds = resume?.holds ?? 0, attempted = resume?.attempted ?? !!resume;
-      // A proxy hold caused by another candidate doesn't spend this one's retry.
-      if (error instanceof MetainfoHold) {
-        if (holds >= 3 || resume?.layout) throw error;
-        return waits.deferProvider(error.retryAfterMs,{ ...cursor, attempted, holds: holds + 1 });
-      }
-      if (!(error instanceof MetainfoHttpError) || error.status !== 429 || attempted)
-        return ReuseStepFailure.fail("metainfo", error);
-      return waits.deferProvider(error.retryAfterMs,{ ...cursor, holds, attempted: true });
-    },
-    refresh:bytes => ctx.repo.trackerAnnounces.currentMetainfo(crossSeedOffer(ctx.repo,command).provider,bytes),
-    async storage() {
-      const { downloadRoot, contentRoot } = await storageRoots(settings, command.scope);
-      active();
-      if (isBookCrossSeedScope(command.scope)) {
-        await captureReuseRoot({ rootPath: contentRoot, markerName: ".podible-content.json" });
-      } else await assertVideoStorage(ctx.repo, contentRoot);
-      return {downloadRoot,rootId:formatJobs[command.scope.media].rootId,materialize:adapters.materialize};
-    },
-    prepare(intent,wait) {
-      const layout = signatureOf(intent);
-      if (resume?.layout && resume.layout !== layout) throw new Error("Seed identity or layout changed before registration");
-      if (!resume?.layout || wait > 0)
-        waits.deferRegistration(Math.max(0,wait),{...cursor,layout});
-    },
-    layout:saved => validateSeedLayout(ctx,saved),
-    observation(saved,id) {
-      const group = [{...saved.ref,id}];
-      if (watching) waits.resumeGroup(group);
-      return {wait:waits.group(group,{...cursor,layout:signatureOf(saved)}),delay:adapters.pollMs,limit:adapters.maxPolls};
-    },
-    finish(_,record) { record(); return "done"; },
-  });
 }
 

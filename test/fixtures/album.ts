@@ -1,15 +1,16 @@
 import bencode from "bencode";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { inspectCanonicalDownload } from "../../src/media/canonical-download";
 import { TorrentNotFoundError, type TorrentRef, type TorrentSnapshot } from "../../src/media/torrent-client";
 import { inspectMetainfo } from "../../src/media/metainfo";
-import { existsSync, mkdirSync, realpathSync, readFileSync, utimesSync } from "node:fs";
+import { readFileSync, utimesSync } from "node:fs";
 import assert from "node:assert/strict";
 import { join, relative } from "node:path";
 import { writeFileSync } from "node:fs";
-import type { Coverage, ItemPolicy, ItemServices, Selection } from "../../src/media/item-family";
-import { transmissionRetirementDaemon } from "../../src/media/torrent-retirement-transmission";
-import { album, assessment, coverage, rank, resolve, tracks } from "./album-family";
+import type { CatalogClients, CatalogPolicy, Coverage, Selection } from "../../src/media/item-family";
+import { bindItemServices, itemStorage } from "../../src/runtime/family-host";
+import { linkFamilies } from "../../src/media/formats";
+import { album, albumPolicy, tracks, workId } from "./album-family";
 
 export { album, itemIds, tracks, workId } from "./album-family";
 export const day = 86_400;
@@ -38,12 +39,12 @@ function listing(name:string, source:string): Selection {
 }
 
 export function albumClients(parent:string) {
-  const base = realpathSync(parent);
-  const root = join(base,"disc-files");
-  const downloadRoot = join(base,"downloads");
-  mkdirSync(root,{recursive:true});
-  const marker = join(root,".podible-content.json");
-  if (!existsSync(marker)) writeFileSync(marker,JSON.stringify({id:randomUUID()}),{flag:"wx"});
+  const {clients,policy,...disc} = albumIntegrations(parent);
+  return {...disc,services:bindItemServices(linkFamilies(clients,policy))!};
+}
+
+export function albumIntegrations(parent:string,complete=()=>true) {
+  const {contentRoot:root,downloadRoot} = itemStorage(parent);
   const destinations = new Map<string,string>();
   const ids = new Map<string,string>();
   const disc = (name: string) => ({ id: ids.get(name)!, path: destinations.get(name)!, sizeBytes: 4096 });
@@ -57,7 +58,7 @@ export function albumClients(parent:string) {
   const published = new Map<string, Coverage>();
   const observations: string[] = [];
   const removals: string[] = [];
-  const state = { interrupt: false, missingEncore: false, mirror: "mirror-a", paused:false, session:"session-1", seedSeconds: 30 * day - 1, online:true };
+  const state = { complete:true, interrupt: false, missingEncore: false, mirror: "mirror-a", paused:false, session:"session-1", seedSeconds: 30 * day - 1, online:true };
   const resumes:string[] = [];
   const managed = (ref:TorrentRef) => {
     const row = records.get(key(ref));
@@ -128,41 +129,28 @@ export function albumClients(parent:string) {
     };
     return success({torrents:[Object.fromEntries(Object.entries(fields).filter(([name]) => args.fields.includes(name)))]});
   }) as typeof fetch;
-  const policy: ItemPolicy = {
-    family: album.family,
-    catalog(_id, work) {
-      return { workId: work.workId, items: work.items.map(({ id }) => {
-        const track = tracks.find(track => track.id === id);
-        if (!track) throw new Error("Unknown album track");
-        return track;
-      }) };
+  const policy:CatalogPolicy = albumPolicy({ids,get mirror(){return state.mirror},get complete(){return state.complete}});
+  const clients:CatalogClients = {
+    root:parent,
+    async resolve(family,id) {
+      if (family !== album.family || id !== album.catalogId) throw Error("Unknown album");
+      return {workId,items:tracks};
     },
-    rank: (scope, offers) => rank(state.mirror, scope, offers),
-    assess: assessment(name => ids.get(name)),
-    coverage: (scope, files) => coverage(true, scope, files),
-    publication(itemId, destinationId) {
-      if (!tracks.some(track => track.id === itemId)) throw new Error("Unknown album track");
-      return destinationId;
-    },
-  };
-  const services: ItemServices = {
-    ownershipTag:"Podible Items",
-    retirement:transmissionRetirementDaemon("fixture",{
-      readIdentity:() => ({username:"fixture",password:"fixture"}),fetcher,
-    }),
-    families: [{ ...policy, resolve: async id => policy.catalog(id, await resolve(id)) }],
-    storage:{contentRoot:root,downloadRoot},
-    async metainfo({transfer}) {
-      return torrent(display(transfer.id),records.has("transfer:remaster") ? "remaster" : "original");
-    },
-    async discover() {
-      return ["unrelated", "original", "remaster", "mirror-a", "mirror-b"].map(name=>listing(name,records.has("transfer:remaster") ? "remaster" : "original"));
+    transmission:{readIdentity:() => ({username:"fixture",password:"fixture"}),fetcher},
+    indexer:{
+      async fetch({transfer}) {
+        return torrent(display(transfer.id),records.has("transfer:remaster") ? "remaster" : "original");
+      },
+      async search() {
+        return ["unrelated", "original", "remaster", "mirror-a", "mirror-b"].map(name=>listing(name,records.has("transfer:remaster") ? "remaster" : "original"));
+      },
     },
     client: {
       id: "fixture",
       capabilities: { pausedAdd:true, recheck:false, derivedLayouts:true, metainfoVersions:[1],
         readOnlySeeding:true, optimisticSeeding:true, canonicalDownloads:true },
       async files(ref) {
+        state.complete = complete();
         const path = downloads.get(ref.nativeId);
         if (!path || !managed(ref)) throw new TorrentNotFoundError();
         return [{index:0,path}];
@@ -215,7 +203,7 @@ export function albumClients(parent:string) {
         if (expected) {
           const root = join(downloadRoot,record.location.relativePath);
           const members = record.seedOnly && !sealed.has(transfer.nativeId)
-            ? await services.client.files(transfer).catch(() => { throw Error("Missing seed members"); })
+            ? await clients.client.files(transfer).catch(() => { throw Error("Missing seed members"); })
             : [{index:0,path:join(root,manifestNames.get(transfer.nativeId)!)}];
           if (members.length !== expected.length || members.some(({index,path}) =>
               expected[index]?.size !== 4096 || path !== join(root,expected[index]!.path)))
@@ -267,25 +255,27 @@ export function albumClients(parent:string) {
         return { clientId:transfer.clientId, nativeId:metadata.infoHash };
       },
     },
-    async publish(version, coverage) {
-      const prior = published.get(version) ?? [];
-      assert(!coverage.some(row => prior.some(old => old.itemId === row.itemId)));
-      published.set(version, [...prior,...structuredClone(coverage)]);
-    },
-    async submitted(version, ids) {
-      return ids.filter(id => published.get(version)?.some(row => row.itemId === id));
-    },
-    async retract(version, ids) {
-      const keep = published.get(version)?.filter(row => !ids.includes(row.itemId));
-      if (keep?.length) published.set(version,keep);
-      else published.delete(version);
-    },
-    async verify(version, coverage) {
-      const visible = published.get(version);
-      if (!visible) return [];
-      return coverage.filter(entry => visible.some(old => old.itemId === policy.publication(entry.itemId, entry.itemId)))
-        .map(entry => entry.itemId).filter(id => !state.missingEncore || !id.endsWith(":encore"));
+    publisher:{
+      async publish(version, coverage) {
+        const prior = published.get(version) ?? [];
+        assert(!coverage.some(row => prior.some(old => old.itemId === row.itemId)));
+        published.set(version, [...prior,...structuredClone(coverage)]);
+      },
+      async submitted(version, ids) {
+        return ids.filter(id => published.get(version)?.some(row => row.itemId === id));
+      },
+      async retract(version, ids) {
+        const keep = published.get(version)?.filter(row => !ids.includes(row.itemId));
+        if (keep?.length) published.set(version,keep);
+        else published.delete(version);
+      },
+      async verify(version, coverage) {
+        const visible = published.get(version);
+        if (!visible) return [];
+        return coverage.filter(entry => visible.some(old => old.itemId === entry.itemId))
+          .map(entry => entry.itemId).filter(id => !state.missingEncore || !id.endsWith(":encore"));
+      },
     },
   };
-  return { services, state, disc, resumes, downloads, records, registrations, published, observations, removals, rpc };
+  return { clients,policy,manifestNames,sealed, state, disc, resumes, downloads, records, registrations, published, observations, removals, rpc };
 }

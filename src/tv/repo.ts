@@ -883,7 +883,7 @@ export class TvRepo extends VideoRepo<"tv", TvStage> {
       .run(tvPackRetirementNominationKey(targetId, version.id), json(receipt.data), new Date().toISOString());
   }
 
-  promotePublication(targetId: number, versionId: number, expectedRevision: number, options?: { plexVerified: true; verifiedSeasonPack?: true }): void {
+  promotePublication(targetId: number, versionId: number, expectedRevision: number, options: { plexVerified?: true; verifiedSeasonPack?: true; verified:readonly string[] }): void {
     this.transaction(() => {
       assertPublicationLinks(this.db,"tv",targetId);
       assertVersionContentAvailable(this.db, "tv", versionId);
@@ -906,8 +906,10 @@ export class TvRepo extends VideoRepo<"tv", TvStage> {
             throw new Error("TV promotion would partially invalidate an active multi-episode file");
         }
       }
-      const first = promoteVideo(this.db,"tv",targetId,versionId,expectedRevision,version.episodeIds);
-      if (options?.plexVerified) {
+      const first = promoteVideo(this.db,"tv",targetId,versionId,expectedRevision,
+        version.episodeIds.map(id=>"tv:"+targetId+":"+id),options.verified,
+        this.acquisition(version.acquisitionId)?.reason !== "upgrade" || !!options.verifiedSeasonPack);
+      if (options.plexVerified) {
         new NotificationsRepo(this.db, this.beforeWrite).tvPublished(targetId, expectedRevision + 1,
           version.episodeIds.filter(id => first.has(`tv:${targetId}:${id}`)));
         if (options.verifiedSeasonPack) this.recordPackRetirementNomination(targetId, version, expectedRevision, active, previousFiles);

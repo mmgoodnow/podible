@@ -16,7 +16,8 @@ import { migrateRegistrationJournal } from "@podible/lifecycle/registration";
 import { PublicationReviews, publicationReviewSchema } from "@podible/lifecycle/publication-reviews";
 import { intentSchema, repairSchema } from "../../library/quality-intent";
 
-export const revision = 55;
+import { migrateSelectionIdentities } from "@podible/lifecycle/selections";
+export const revision = 56;
 
 function migrateOutputs(db:Database) {
   if (db.query("SELECT 1 FROM sqlite_schema WHERE name='lifecycle_contributions'").get()) return;
@@ -97,6 +98,10 @@ function upgradeInventory(db: Database, prior: number) {
   if (prior < 51) ChoiceStore.migrateMultipart(db);
   if (prior >= 45 && prior < 52) InventoryStore.migrateOpaqueRegistrations(db);
   if (prior < 53) migrateRegistrationCheckpoints(db);
+  if (prior < 56) {
+    migrateSelectionIdentities(db);
+    new LifecycleStore(db).migratePublicationPins();
+  }
   if (db.query("PRAGMA foreign_key_check").get()) throw new Error("Broken inventory reference");
 }
 
@@ -137,6 +142,8 @@ export function requireCurrentInstallation(db: Database) {
     "lifecycle_choices","lifecycle_choice_parts","lifecycle_contributions","lifecycle_source_pairs"];
   const origins = ["lifecycle_version_origins","lifecycle_file_sources"];
   if (tables.has("lifecycle_version_transfers") || tables.has("lifecycle_version_releases") ||
+      !db.query("SELECT 1 FROM pragma_table_info('lifecycle_selections') WHERE name='acquisition_id' AND type='TEXT'").get() ||
+      !db.query("SELECT count(*) FROM pragma_table_xinfo('lifecycle_selected_copies') WHERE name IN ('target_id','acquisition_id') AND type='TEXT' HAVING count(*)=2").get() ||
       !db.query(`SELECT id FROM pragma_foreign_key_list('lifecycle_version_origins')
         WHERE "table"='lifecycle_source_pairs' AND "from"="to"
         GROUP BY id HAVING group_concat("from",',' ORDER BY seq)='acquisition_id,transfer_id,release_id'`).get() ||

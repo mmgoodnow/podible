@@ -143,7 +143,7 @@ export function publishToPlex<E>(input:PublicationRequest & {
   requestScan(evidence:E):Promise<void>;
   verify(evidence:E):Promise<boolean>;
   failure:string;
-  promote(revision:number):void;
+  promote(revision:number,verified:readonly string[]):void;
   complete():void;
 }) {
   const {media,repo,roots,targetId,versionId,batch,recovery,members} = input;
@@ -208,13 +208,13 @@ export function publishToPlex<E>(input:PublicationRequest & {
       },
       pending:()=>false,
       failure:input.failure,
-      promote() {
+      promote(verified) {
         if (recovery) {
           if (!recovery.finish()) return false;
         } else {
           effectPhase("publication:promote");
           guard?.validate();
-          input.promote(revision);
+          input.promote(revision,verified);
           active();
           repo.clearPublication(targetId,versionId);
           guard?.onPromote?.();

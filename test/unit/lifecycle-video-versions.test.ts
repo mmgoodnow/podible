@@ -114,7 +114,7 @@ test("recording evidence is required for publication and reuse, not ownership by
       expect(() => tv.recordVersion(6,facts,pack)).toThrow("conflicting acquisition evidence");
     }
     expect(() => movies.stagePublication(4,movie)).toThrow("Invalid movie publication identity");
-    expect(() => movies.selectVersion(4,movie,0)).toThrow("Version belongs to another movie");
+    expect(() => movies.selectVersion(4,movie,0, {verified:["movie:4"]})).toThrow("Version belongs to another movie");
     expect(() => tv.stagePublication(8,show)).toThrow();
     expect(movies.target(4)?.revision).toBe(0);
     db.exec("ROLLBACK TO damage; RELEASE damage");
@@ -167,7 +167,7 @@ test("losing staged pack members never grants a smaller promotion or clears the 
   ]);
   tv.stagePublication(8,show);
   db.run("DELETE FROM lifecycle_publications WHERE item_id='tv:8:12'");
-  expect(() => tv.promotePublication(8,show,0)).toThrow("Incomplete staged publication");
+  expect(() => tv.promotePublication(8,show,0, {verified:["tv:8:11","tv:8:12"]})).toThrow("Incomplete staged publication");
   expect(tv.target(8)?.revision).toBe(0);
   expect(tv.activeEpisodes(8)).toEqual([]);
   db.run("DELETE FROM lifecycle_publications");
@@ -219,7 +219,7 @@ test("reselecting one episode without a publisher does not give its original pac
   const attempt = tv.acquisition(5)!;
   tv.stagePublication(8,id);
   expect(tv.publishedItems(attempt)).toEqual([]);
-  tv.promotePublication(8,id,0);
+  tv.promotePublication(8,id,0, {verified:["tv:8:11","tv:8:12"]});
   expect(tv.publishedItems(attempt).map(item => item.episodeId)).toEqual([11,12]);
   db.transaction(() => new VersionStore(db).publish("tv:8:12","tv:" + id))();
   expect(tv.activeEpisodes(8)).toHaveLength(2);
@@ -260,7 +260,7 @@ test("lost pack membership cannot pass replay, staging or promotion with partial
   db.exec("ROLLBACK TO before_loss; RELEASE before_loss");
   tv.stagePublication(8,id);
   damage();
-  expect(() => tv.promotePublication(8,id,0)).toThrow("Incomplete version membership");
+  expect(() => tv.promotePublication(8,id,0, {verified:["tv:8:11","tv:8:12"]})).toThrow("Incomplete version membership");
   expect(tv.activeEpisodes(8)).toEqual([]);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
@@ -287,7 +287,7 @@ test.each(["catalog","inventory","episode"])("a missing %s row cannot turn a pac
   expect(inventory.files(scope,[100])).toEqual([]);
   expect(tv.version(id)).toBeNull();
   expect(() => assertRetentionMembership(db,"tv",[id])).toThrow(/membership is incomplete/);
-  expect(() => tv.promotePublication(8,id,0)).toThrow();
+  expect(() => tv.promotePublication(8,id,0, {verified:["tv:8:11","tv:8:12"]})).toThrow();
   expect(tv.activeEpisodes(8)).toEqual([]);
   expect(() => tv.abortPublication(9,id)).toThrow(/another target/);
   expect(tv.publications()).toHaveLength(1);
@@ -303,7 +303,7 @@ test("a mismatched item policy rolls back staging and direct selection before ei
   const show = tv.recordVersion(5,facts,pack);
   db.run("UPDATE lifecycle_items SET policy_key='other' WHERE id IN ('movie:3','tv:8:12')");
   expect(() => movies.stagePublication(3,film)).toThrow("Incomplete publication links");
-  expect(() => movies.selectVersion(3,film,0)).toThrow("Scope changed during publication");
+  expect(() => movies.selectVersion(3,film,0, {verified:["movie:"+3]})).toThrow("Scope changed during publication");
   expect(() => tv.stagePublication(8,show)).toThrow("Incomplete publication links");
   expect(movies.target(3)?.revision).toBe(0);
   expect(db.query("SELECT * FROM lifecycle_publications").all()).toEqual([]);
@@ -319,7 +319,7 @@ test("a hidden active movie cannot be overwritten as an empty slot or block an i
   db.run("DELETE FROM movie_version_keys WHERE id=?",[old]);
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
   expect(movies.target(3)?.active_version_id).toBeNull();
-  expect(() => movies.selectVersion(3,next,1)).toThrow("Incomplete publication links");
+  expect(() => movies.selectVersion(3,next,1, {verified:["movie:"+3]})).toThrow("Incomplete publication links");
   expect(movies.target(3)?.revision).toBe(1);
   publishFixtureMovie(movies, 4, next, 0);
   expect(db.query("SELECT item_id,version_id FROM lifecycle_publications ORDER BY item_id").values())
@@ -332,7 +332,7 @@ test("missing active episode identity blocks replacement even when the new pack 
   const old = tv.recordVersion(5,facts,pack);
   const next = tv.recordVersion(6,facts,[{...file("upgrade"),episodeIds:[11]}]);
   tv.stagePublication(8,old);
-  tv.promotePublication(8,old,0);
+  tv.promotePublication(8,old,0, {verified:["tv:8:11","tv:8:12"]});
   tv.clearPublication(8,old);
   assertPublicationLinks(db,"tv",8);
   db.run("DELETE FROM lifecycle_tv_items WHERE item_id='tv:8:12'");
@@ -349,7 +349,7 @@ test("a lost episode mapping cannot make an active version abortable", () => {
   const { tv } = start(db);
   const id = tv.recordVersion(5,facts,pack);
   tv.stagePublication(8,id);
-  tv.promotePublication(8,id,0);
+  tv.promotePublication(8,id,0, {verified:["tv:8:11","tv:8:12"]});
   db.run("DELETE FROM lifecycle_tv_items WHERE target_id=8");
   expect(tv.activeEpisodes(8)).toEqual([]);
   expect(() => tv.abortPublication(8,id)).toThrow("Cannot abort an active TV version");

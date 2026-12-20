@@ -47,7 +47,7 @@ async function checkPosterShelves(browser: Awaited<ReturnType<typeof chromium.la
     const id = randomUUID();
     const version = repo.tv.recordVersion(acquisition.id, { identityVerified: true }, [{ id, relativePath: `files/${id.slice(0, 2)}/${id}.mkv`, sizeBytes: 10, probe: {}, episodeIds: [requested.episodeIds[0]!] }]);
     repo.tv.stagePublication(requested.targetId, version, 0);
-    repo.tv.promotePublication(requested.targetId, version, 0);
+    repo.tv.promotePublication(requested.targetId, version, 0, {verified:["tv:"+requested.targetId+":"+requested.episodeIds[0]!]});
     repo.tv.clearPublication(requested.targetId, version);
     repo.tv.finishAcquisition(acquisition.id);
     repo.tv.event(requested.targetId, null, `tv-published:${requested.targetId}:${version}`, "available", "Episode identity and file paths verified in Plex");

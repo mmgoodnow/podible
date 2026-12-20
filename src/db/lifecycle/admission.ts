@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { admissionGroups, dispatchAdmission, planAdmission, type Admission } from "@podible/engine/demand";
+import { admissionGroups, dispatchAdmission, planAdmission } from "@podible/engine/demand";
 import { admitOnce, AttemptStore, DemandStore, LifecycleStore, type Owner } from "@podible/lifecycle/store";
 import { maxEpisodes } from "@podible/tv/episodes";
 import { ensureJob } from "../job-records";
@@ -9,10 +9,10 @@ import { bookFormats, type BookFormat, formatJobs } from "../../media/formats";
 import { directedSearch, type AutoAcquireOptions } from "../../media/book-search";
 import { bookReleaseRows } from "./book-attempts";
 import { dbSql, typedAll } from "../typed";
-import { bookScope, bookWriters, reservation } from "./discovery";
-import { linkJob, relinquishFailed, reservedJobs } from "./job-links";
+import { bookScope, reservation } from "./discovery";
+import { linkJob, relinquishFailed, reservedJobs, type Lookup } from "./job-links";
 import { recordDecisionReleases } from "./releases";
-import { videoAllocation, videoKey } from "./video-attempts";
+import { videoScope, videoKey } from "./video-attempts";
 import { satisfactoryMovie } from "./video-versions";
 import { requestReads } from "./request-reads";
 
@@ -70,8 +70,7 @@ function coverage(db:Database, command:AdmissionCommand) {
 type Book = Extract<AdmissionCommand,{kind:"book"}>;
 type Facts = {
   reason:Reason|"reuse";
-  writers:Admission<string,Owner>[];
-  candidates:ReturnType<typeof reservedJobs>;
+  lookup:Lookup;
   groups:Map<string,string>;
   satisfied:Set<string>;
   deferred:string[];
@@ -104,30 +103,24 @@ function facts(db:Database,jobs:JobStore,command:AdmissionCommand,
   const store = new LifecycleStore(db);
   const groups = new Map(ids.map(id=>[id,"group"]));
   const satisfied = new Set<string>(), deferred:string[] = [];
-  const common = {groups,satisfied,deferred,candidates:[],qualification:{
+  const common = {groups,satisfied,deferred,qualification:{
     independent:false,exclusive:false,availability:"any" as const,
   }};
   if (command.kind==="items") {
     const {reason} = command;
-    const candidates = reservedJobs(db,ids).filter(row =>
-      row.kind===(row.reason==="reuse" ? "torrent_reuse" : "item_lifecycle") &&
-      (reason==="initial" ? row.reason!=="reuse" : row.reason===reason));
     if (reason==="initial") for (const id of ids) if (store.item(id).active) satisfied.add(id);
-    return {groups,satisfied,deferred,candidates,reason,task:{kind:"items",workId:workId!},
-      writers:candidates.map(row=>({...row,job:{id:row.attempt,jobId:row.job}}))};
+    return {groups,satisfied,deferred,reason,task:{kind:"items",workId:workId!},
+      lookup:{reuse:reason==="reuse",reason:reason==="initial" ? undefined : reason}};
   }
   if (command.kind==="book") {
-    const {performance,formats} = command;
+    const {performance} = command;
     if (!command.job) for (const id of ids) groups.set(id,id);
     const scope = command.job && bookScope(JSON.stringify(command.job.payload) ?? null);
     // A continuation needs a new child to validate and persist its item handoff.
     const directed = command.job?.previousJobId !== undefined || scope?.specific || scope?.independent ||
       command.publication || command.selection || directedSearch(command.options ?? {});
-    const writers = directed ? [] :
-      bookWriters(db,target,formats.length ? formats : bookFormats)
-        .filter(row=>performance ? row.specific && row.job===performance.existing : !row.specific)
-        .map(row=>({...row,job:{id:row.attempt,jobId:row.job},items:row.items.map(f=>f+":"+target)}));
-    return {...common,reason:"initial",writers,task:command,existing:selectionOwner(db,jobs,command),
+    return {...common,reason:"initial",task:command,existing:selectionOwner(db,jobs,command),
+      lookup:{directed:!!directed,pinned:performance ? performance.existing ?? -1 : 0},
       missingOwner:performance?.required ? "Missing audiobook request reservation" : undefined};
   }
   const {kind,reason,decision} = command;
@@ -145,7 +138,7 @@ function facts(db:Database,jobs:JobStore,command:AdmissionCommand,
     satisfied.add(ids[0]!);
   return {...common,reason,unscoped,limit:seasons ? maxEpisodes : undefined,
     requiredRequest:request!==undefined && (unscoped || reason==="upgrade") ? "tv:"+request : undefined,
-    writers:videoAllocation(db,kind,target,request ?? null,ids,!!unscoped,kind==="movie" ? command.exclude : undefined),
+    lookup:videoScope(db,kind,target,request,unscoped,kind==="movie" ? command.exclude : undefined),
     task:{kind,target,request,decision,searchGroup:seasons ? crypto.randomUUID() : undefined}};
 }
 
@@ -217,19 +210,21 @@ export function admit(db:Database, command:AdmissionCommand, jobs:JobStore) {
     const input = facts(db,jobs,command,scope);
     const {reason,satisfied,deferred,existing,requiredRequest,qualification} = input;
     const eligible = scope.ids.filter(id=>!deferred.includes(id));
-    const plan = planAdmission(existing ? [] : eligible,input.writers,satisfied);
+    const writers = reservedJobs(db,eligible,input.lookup);
+    const plan = planAdmission<string,Owner>(existing ? [] : eligible,writers,satisfied);
     if (existing) plan.joined.push(existing);
     if (input.missingOwner && plan.needed.length) throw Error(input.missingOwner);
     const store = new LifecycleStore(db);
     const attempts = new AttemptStore(db);
+    const wholeRoster = reason==="upgrade";
+    if (!input.unscoped && !(wholeRoster && plan.joined.length)) relinquishFailed(db,writers,plan.needed);
     const result = dispatchAdmission(plan,{
       resume:actions=>jobs.resumeWriters(actions),
-      wholeRoster:reason==="upgrade",
+      wholeRoster,
       partition:needed=>admissionGroups(needed,input.groups,input.limit ?? Number.MAX_SAFE_INTEGER),
       start(batch):Owner {
         const now = new Date().toISOString();
         const itemIds = input.unscoped ? [] : batch;
-        relinquishFailed(db,input.candidates,itemIds);
         const binding = bind(db,input,itemIds,now);
         const {id,key,authority} = binding;
         if (itemIds.length) store.qualify({reason,itemIds},qualification && {

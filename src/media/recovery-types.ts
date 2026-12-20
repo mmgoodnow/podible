@@ -6,11 +6,14 @@ export const RECOVERY_FILE_LIMIT = 500;
 export const RECOVERY_OPERATION_LIMIT = 256;
 const id = z.string().regex(/^[1-9]\d*$/).refine((value) => Number.isSafeInteger(Number(value)), "Unsafe ID");
 const count = z.number().int().nonnegative().safe();
-export const recoveryKeySchema = z.object({ namespace: z.enum(["movie-target", "tv-target"]), id }).strict();
-export type RecoveryKey = z.infer<typeof recoveryKeySchema>;
+const videoKey = z.object({ namespace: z.enum(["movie-target", "tv-target"]), id }).strict();
+export type RecoveryKey = z.infer<typeof videoKey>;
+export const recoveryKeySchema = z.union([videoKey,
+  z.strictObject({namespace:z.literal("item"),id:z.string().min(1).max(512).regex(/^[^\x00-\x1f\x7f]+$/)})]);
+export type RecoveryTarget = z.infer<typeof recoveryKeySchema>;
 const unique = <T extends { namespace: string; id: string }>(keys: T[]) => new Set(keys.map((key) => `${key.namespace}:${key.id}`)).size === keys.length;
 export const recoveryInventoryParamsSchema = z.object({
-  namespace: recoveryKeySchema.shape.namespace,
+  namespace: videoKey.shape.namespace,
   afterTargetId: count.default(0), limit: z.number().int().min(1).max(RECOVERY_BATCH_LIMIT).default(20),
 }).strict();
 export const recoveryPreviewParamsSchema = z.object({

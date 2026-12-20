@@ -46,7 +46,7 @@ function episodeFixture(s: Awaited<ReturnType<typeof setup>>, request: TvRequest
   return (episode: number) => s.repo.transaction(() => {
     const revision = s.repo.tv.target(targetId)!.revision;
     s.repo.tv.stagePublication(targetId,version,revision,[episode]);
-    s.repo.tv.promotePublication(targetId,version,revision);
+    s.repo.tv.promotePublication(targetId,version,revision, {verified:["tv:"+targetId+":"+episode]});
     s.repo.tv.clearPublication(targetId,version);
   });
 }

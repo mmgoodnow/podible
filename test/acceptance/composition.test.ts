@@ -1,4 +1,4 @@
-import { expect,test } from "bun:test";
+import { expect,spyOn,test } from "bun:test";
 import { z } from "zod";
 import { mkdtemp,realpath,rm,writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -21,8 +21,10 @@ test("HTTP and the background worker hold an incomplete disc then publish both t
   const user=repo.identity.upsertUser({provider:"local",providerUserId:"listener",username:"listener",isAdmin:false});
   repo.identity.createSession(user.id,hashSessionToken("listener"),null,"browser");
   const worker=new BackgroundWorker({databasePath,entrypoint:new URL("../fixtures/ordered-worker.ts",import.meta.url)});
+  const itemServices=orderedAlbum(root);
+  using catalog=spyOn(itemServices.families[0]!,"catalog");
   const server=Bun.serve({hostname:"127.0.0.1",port:0,
-    fetch:createPodibleFetchHandler(repo,Date.now(),null,{itemServices:orderedAlbum(root)})});
+    fetch:createPodibleFetchHandler(repo,Date.now(),null,{itemServices})});
   const published=join(root,"published.json");
   const until=async(check:()=>boolean)=>{
     const deadline=Date.now()+10000;
@@ -32,22 +34,27 @@ test("HTTP and the background worker hold an incomplete disc then publish both t
     }
   };
   try {
-    await worker.start();
+    const initial = await worker.start();
     const response=await fetch(new URL("/rpc",server.url),{
       method:"POST",headers:{cookie:"podible_session=listener","Content-Type":"application/json"},
       body:JSON.stringify({jsonrpc:"2.0",id:1,method:"items.request",params:album}),
     });
     const {result:{jobId:id}}=z.object({result:z.object({jobId:z.number().int().positive()})}).parse(await response.json());
+    expect(catalog).toHaveBeenCalledWith(album.catalogId,expect.objectContaining({items:tracks}));
     await until(()=>repo.getJob(id)!.attempt_count>0 && repo.getJobStatus(id)==="queued");
+    expect(await Bun.file(join(root,"daemon.json")).exists()).toBe(true);
     expect(await Bun.file(published).exists()).toBe(false);
     expect(db.query("SELECT * FROM lifecycle_publications").all()).toEqual([]);
-    const contentRoot=join(root,"disc-files");
+    const contentRoot=join(root,"item-content");
     const member=join(root,"downloads","transfer-"+offer("original").transfer.nativeId,"original.flac");
     const path=await realpath(member);
     expect(path.startsWith(join(contentRoot,"files")+"/")).toBe(true);
     const proof = await finalizedCanonicalObject(contentRoot,path);
     expect(proof).not.toBeNull();
     expect(Buffer.from(await Bun.file(path).arrayBuffer())).toEqual(Buffer.alloc(4096,"original"));
+    const restarted = await worker.restart();
+    expect(restarted.threadId).not.toBe(initial.threadId);
+    expect(await Bun.file(published).exists()).toBe(false);
     await writeFile(join(root,"complete.cue"),"");
     await until(()=>repo.getJobStatus(id)==="succeeded");
     expect(await Bun.file(published).json()).toEqual(tracks.map(track=>({itemId:track.id,

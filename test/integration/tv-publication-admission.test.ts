@@ -48,7 +48,7 @@ test.each([false, true])(`reconciliation clears an abandoned publication; select
     const versionId = repo.tv.recordVersion(owner.id, { identityVerified: true }, [{ id, relativePath, sizeBytes: 7,
       probe: {}, episodeIds: [request.episodeIds[0]!] }]);
     repo.tv.stagePublication(request.targetId, versionId);
-    if (selected) repo.tv.promotePublication(request.targetId, versionId, 0);
+    if (selected) repo.tv.promotePublication(request.targetId, versionId, 0, {verified:["tv:"+request.targetId+":"+request.episodeIds[0]!]});
     expect(repo.tv.publicationAcquisitionId(request.targetId)).toBe(owner.id);
     expect(repo.tv.transaction(() => repo.tv.publicationRecovery(repo.tv.publications()[0]!))).toBe("wait");
     repo.markJobCancelled(owner.job_id!);

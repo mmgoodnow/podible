@@ -178,8 +178,20 @@ for (const { family } of journeys) for (const late of [false,true]) test(family 
   const sequence:string[] = [];
   const instrumentation = globalThis as typeof globalThis & {
     architecturePath():string[];
+    architectureWrites(db:Host["db"]):{
+      collect():{effect:string;identity:string;evidence:string}[];
+      persisted():{effect:string;identities:string[]}[];
+    };
     architectureGenerators:AsyncLocalStorage<{site?:string}>;
   };
+  const audit = () => process.env.PODIBLE_TRACE_DIR ? instrumentation.architectureWrites(f.db) : undefined;
+  let observer = audit();
+  const writes:ReturnType<NonNullable<typeof observer>["collect"]> = [];
+  async function reopen() {
+    if (observer) writes.push(...observer.collect());
+    await f.reopen();
+    observer = audit();
+  }
   function trace(effect:string) {
     if (!process.env.PODIBLE_TRACE_DIR) return;
     sequence.push(effect);
@@ -309,7 +321,7 @@ for (const { family } of journeys) for (const late of [false,true]) test(family 
   const first = waiting();
   expect(adds).toEqual([failed]);
   expect(inventory(f).files).toEqual([]);
-  await f.reopen();
+  await reopen();
   expect(waiting()).toEqual(first);
   if (late) {
     await dispatchUntil(f,services,() => deferred);
@@ -317,7 +329,7 @@ for (const { family } of journeys) for (const late of [false,true]) test(family 
     expect(adds).toEqual([failed]);
     expect(f.db.query("SELECT sequence FROM lifecycle_events WHERE event='candidate-rejected'").values()).toEqual([]);
     if (pause) expect(pause).not.toHaveBeenCalled();
-    await f.reopen();
+    await reopen();
   }
 
   const run = () => dispatchUntil(f,services,() => inventory(f).files.length === items.length);
@@ -335,11 +347,11 @@ for (const { family } of journeys) for (const late of [false,true]) test(family 
   const decisions = [...items].sort().map(id => [id,"stalled","next"]);
   expect(rejected()).toEqual(decisions);
   expect(f.db.query("SELECT item_id FROM lifecycle_publications").values()).toEqual([]);
-  await f.reopen();
+  await reopen();
   expect(inventory(f)).toEqual(pending);
   expect(holds()).toEqual(pendingHold);
   await run();
-  await f.reopen();
+  await reopen();
   if (search) expect(search).toHaveBeenCalledTimes(late ? 2 : 0);
   expect(holds()).toEqual([]);
   expect(revision()).toBe(pendingRevision + 1);
@@ -373,6 +385,13 @@ for (const { family } of journeys) for (const late of [false,true]) test(family 
     promoted:[[...items].sort()],
   });
   if (process.env.PODIBLE_TRACE_DIR) {
+    writes.push(...observer!.collect());
+    for (const {effect,identities} of observer!.persisted()) {
+      const rows = writes.filter(row=>row.effect===effect);
+      const complete = JSON.stringify(rows.map(row=>row.identity).sort()) === JSON.stringify(identities.sort());
+      // Persist sites and proof of coverage, never the raw application keys.
+      paths.set(effect,new Set(rows.map(row=>JSON.stringify({...JSON.parse(row.evidence),complete}))));
+    }
     writeFileSync(join(process.env.PODIBLE_TRACE_DIR,family+"-"+(late?"late":"saved")+".json"),
       JSON.stringify({sequence,generators:[...generators].sort(),
         ...Object.fromEntries([...paths].map(([key,set])=>[key,[...set].sort().map(s=>JSON.parse(s))]))}),{flag:"wx"});

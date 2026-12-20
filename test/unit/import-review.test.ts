@@ -1,31 +1,28 @@
 import { expect, test } from "bun:test";
-import { advance, RejectedRelease } from "@podible/engine/acquisition";
+import { drive, fulfill, resume, RejectedRelease } from "@podible/engine/acquisition";
 
 function inspection(initial: "optional" | "required" | "none", selected: number | null) {
   const events: string[] = [];
-  const run = () => advance({
-    stage:"inspect", source:1,
-    ports:{
-      items:["item"], assertActive() {},
-      async inspect(source:number) { return source; },
-      fileReview:{
-        policy:() => ({initial,onInvalid:true}),
-        async select(_:number, failure?:RejectedRelease) {
-          events.push(failure?.reason ?? "initial");
-          return selected;
-        },
-      },
-      async claim(file:number) {
-        events.push("claim:" + file);
-        return file === 3 ? file : new RejectedRelease("invalid-files","release");
-      },
-      async publish(file:number) { events.push("publish:" + file); return "done" as const; },
-      recovery:{
-        substitution:"fixed", transaction: decide => decide(),
-        record(reason, action) { events.push("reject:" + reason.reason); return action; },
+  const run = () => drive(fulfill(resume(1,{
+    items:["item"], assertActive() {},
+    async inspect(source:number) { return source; },
+    fileReview:{
+      policy:() => ({initial,onInvalid:true}),
+      async select(_:number, failure?:RejectedRelease) {
+        events.push(failure?.reason ?? "initial");
+        return selected;
       },
     },
-  });
+    async claim(file:number) {
+      events.push("claim:" + file);
+      return file === 3 ? file : new RejectedRelease("invalid-files","release");
+    },
+    async publish(file:number) { events.push("publish:" + file); return "done" as const; },
+    recovery:{
+      substitution:"fixed", transaction: decide => decide(),
+      record(reason, action) { events.push("reject:" + reason.reason); return action; },
+    },
+  })));
   return {events,run};
 }
 

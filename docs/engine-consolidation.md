@@ -182,6 +182,7 @@ historical changes and limitations at each revision, not current guarantees.
 | Video replacement probe controller and duplicate selection | Shared discovery and recovery | `ba7143ab` |
 | Direct book promotion at claim | Shared publisher sequence verifies readiness before promotion | `ba7143ab` |
 | Test-only candidate garbage collector | Registered eviction path; maintenance-to-worker backedges removed | `ba7143ab` |
+| Alternate admission via `startAcquisition` | Retired across 51 files. Family policy checks exercised injected coverage denial. | `9d2870b3` |
 
 ## Historical local results
 
@@ -267,20 +268,26 @@ Counts held at 609 acquisitions, 486 transfers, 2,616 files, 379 versions,
 1,966 publications, 140 requests, 2,616 version-file links and 550 source
 pairs. After restoring the pristine copy, the old build reopened it at 38.
 
-## Committed checkpoint: `ba7143ab` (tree `10f0c61d2428`)
+## Committed checkpoint: `9d2870b3` (tree `96b04c0c59b7`)
 
 Across `f005bc1c`, `fd606443` and `ba7143ab`, runtime dependency links
 numbered 1,047, 1,028 and 1,031 respectively. Links into the worker fell
 from 67 to 39 to 22. All three graphs were acyclic.
 
-The five new CT checks cover stalled recovery, not full convergence.
-Still needed: prove shared policies actually govern decisions, retire
-parallel protocols and reduce application code (597 lines above baseline).
-Subsequent uncommitted work needs separate measurement and review.
+At `9d2870b3`: 1,055 runtime links, 22 into the worker, zero cycles.
+Application: 84,773 lines (+1,352 from baseline); tests: 90,417 lines.
+Local passes: 3,380 tests, 51/51 requirements, 49/49 applicable journeys
+and 27 architecture checks.
 
-CI run `50552357948` passed all six validation jobs. Watchtower connectivity
-failed at DNS resolution (`gaierror`), so Docker was skipped. Cyprus remained
-on `f005bc1c`; no production journeys counted.
+Normal CI run `50555286707` passed all six validations. Receiver DNS failure
+(`gaierror`) prevented publishing. Cyprus: `f005bc1c`, 0/12 journeys.
+
+## Next evidence (uncommitted)
+
+CT06–08 trace which code commits each SQL effect. These probes and their
+negative controls have not yet passed on the new tree. Remeasuring archived
+`9d2870b3` separately: CT06 (admission) passed; CT07 (registration, assignment
+and release pairing) and CT08 (verified item activation) failed.
 
 ## Production evidence required after rollout
 

@@ -1,7 +1,7 @@
-import { candidatePolicy, inventory, replacementAvailable, type CandidateHistory, type Choice, type SearchInput, type Member as SourceMember } from "@podible/engine/choices";
+import { candidatePolicy, inventory, replacementAvailable, type CandidateHistory, type SearchInput, type Member as SourceMember } from "@podible/engine/choices";
 import { discoverReleases, providerRetryDelay, type Deadline, type Ranking } from "./provider-step";
 import { fingerprint, rankingId, rankings, type RankingMember } from "../media/ranking";
-import { rejectionReasons, type Admission, type Approval, type Alternatives, RejectedRelease, type RecoveryAction } from "@podible/engine/acquisition";
+import { rejectionReasons, type Admission, reviewedChoices, type Cursor, RejectedRelease, type RecoveryAction } from "@podible/engine/acquisition";
 import type { BooksRepo } from "../repo";
 import { z } from "zod";
 import { resolveReleaseIndexes } from "@podible/engine/rules";
@@ -12,6 +12,7 @@ import { orderedChoice, releaseChoice, selection, type ItemCommand, type ItemSco
 import type { WorkerContext } from "./context";
 import type { Scope } from "./acquisition-operation";
 import { queueSelectedSeed } from "../media/seed-queue";
+import { itemSeedEvidence, saveItemCopies } from "../media/reuse-items";
 
 export function admission(repo:BooksRepo): Admission {
   return {transaction:write => repo.transaction(write),
@@ -127,81 +128,6 @@ const itemRankings = rankings(releaseChoice,z.strictObject({baseline,choiceId:z.
   parts.map(({release,transfer}) => ({key:release.id,id:transfer.id,hash:transfer.nativeId,
     transfer:JSON.stringify([transfer.clientId,transfer.nativeId.toLowerCase()])})), context => context.rejection?.part ?? 0);
 
-// An ordered ranking uses absolute positions in history and local offsets in
-// the saved page. A probe never changes the selected member.
-type Probe<T,I> = Parameters<typeof replacementAvailable<T,I>>[0];
-type Page<T> = { current:T; remaining:readonly T[]; reviewSaved?:Probe<T,never>["reviewSaved"]; retain?(choices:T[]):Choice|void };
-type Cursor = Alternatives<number>["cursor"];
-type Reservation = {existing?:string; transferId?:string; groupKey?:string; assessment?:unknown; pin():string};
-type Selected = Extract<ReturnType<CandidateHistory["cursor"]>,{kind:"resume"}>["choice"];
-
-export function reviewedChoices<T,I=never>(choices:readonly T[] | ((selected:Selected)=>Page<T>), policy:{
-  resume?:ReturnType<typeof selectionCheckpoint>["cursor"];
-  first?:number; offset:number; end?():number|undefined;
-  fixed:boolean; checkpoint:ReturnType<typeof selectionCheckpoint>;
-  coverage?(position:number):Probe<T,I>["coverage"];
-} & Pick<Probe<T,I>,"members"|"eligible"|"search"|"retain">) {
-  const {first=0,offset,resume=policy.checkpoint.cursor,members,eligible,search,retain} = policy;
-  const {history} = policy.checkpoint;
-  let rows = typeof choices === "function" ? [] : choices;
-  let start = first;
-  let restored = false;
-  function window(position:number):Page<T> {
-    const index = position-start, current = rows[index];
-    if (current === undefined) throw Error("Mismatched selection checkpoint");
-    return {current,remaining:rows.slice(index+1),retain};
-  }
-  function select(index:number,cursor:Cursor) {
-    const position = first+index, loaded = restored;
-    if (cursor.kind === "resume" && cursor.position !== position) throw Error("Mismatched selection checkpoint");
-    const {current:choice,remaining} = window(position);
-    return {choice,restored:loaded,remaining,approve({existing,groupKey,...reservation}:Reservation):Approval {
-      if (cursor.kind === "resume") {
-        const selected = cursor.choice;
-        if (loaded) existing ??= selected.rankingId;
-        if (selected.rankingId !== existing || selected.key !== (groupKey ?? members(choice)[0]?.key) ||
-            selected.transferId !== reservation.transferId || history.find(selected.key))
-          throw Error("Mismatched selection checkpoint");
-      }
-      if (existing) return {existing,groupKey};
-      return {checkpoint:policy.checkpoint,position,groupKey,...reservation};
-    }};
-  }
-  return {
-    select,
-    discovery:{first:first+offset,resume,attempt:(position:number)=>position-first,
-      get end() {return policy.end?.() ?? (typeof choices === "function" ? undefined : first+rows.length);}},
-    async prepare(position:number,cursor:Cursor,accept:(row:T)=>boolean,search:()=>Promise<T[]>) {
-      if (typeof choices !== "function") return;
-      start = position;
-      const page = cursor.kind !== "fresh" && cursor.position === position && choices(cursor.choice);
-      rows = !page ? [] : cursor.kind === "resume" ? [page.current] : policy.fixed ? [] : page.remaining.filter(accept);
-      restored = !!rows.length;
-      if (!restored) rows = await search();
-    },
-    async canReplace(position:number,observed:SourceMember[] = []) {
-      if (policy.fixed) return false;
-      const cursor = resume();
-      if (cursor.kind !== "resume" || cursor.position !== position) return false;
-      const {choice} = cursor;
-      const page = typeof choices === "function" ? choices(choice) : window(position);
-      let commit:(()=>Choice|void)|undefined;
-      const result = await probeReplacement({position,allowed:true,members,eligible,search,reviewSaved:page.reviewSaved,
-        end:policy.end?.(),coverage:policy.coverage?.(position),
-        current:[...members(page.current),...observed],remaining:page.remaining,
-        stage(rows,write) {
-          if (rows.length === page.remaining.length && rows.every((row,i)=>row === page.remaining[i])) return;
-          commit = write ? () => { write(rows); } : () => page.retain?.(rows);
-        },
-      });
-      const latest = resume();
-      if (latest.kind !== "resume" || latest.choice.cursor !== choice.cursor) return false;
-      if (commit) history.prepareReplacement(choice,commit);
-      return result;
-    },
-  };
-}
-
 export function incumbents(scope: ItemScope) {
   return scope.items.map(({id,format,policyKey,active}) => ({id,format,policyKey,active}));
 }
@@ -221,6 +147,7 @@ export function discoveryStage(command:ItemCommand) {
 export function rankOffers(scope:ItemScope, family:Pick<ItemFamily,"rank">, listingsFromProvider:Selection[], history:CandidateHistory,
   first:number, distinct?:Distinct) {
   const offers = selection.array().parse(listingsFromProvider)
+    .map(({release,transfer})=>({release,transfer}))
     .filter(({release,transfer}) => !distinct || distinct({key:release.id,hash:transfer.nativeId}));
   if (!offers.length) return [];
   const claimed = new Set<number>();
@@ -270,9 +197,16 @@ export async function orderedOffers(turn:Scope,command:ItemCommand,scope:ItemSco
   const jobs = repo.itemJobs;
   const {id:acquisitionId} = command;
   const history = repo.candidateHistory(job.id,command.id);
+  const retained = () => itemSeedEvidence(repo,acquisitionId,scope,services.client.id);
+  const copies = new Map<string,Selection[]>();
   const search = (first:number,distinct?:Distinct) => searchRanked(ctx,{
     probe:!!distinct,
-    search:async () => ({offers:await services.discover(scope)}),
+    search:async () => {
+      const offers = retained()?.map(row=>row.offer) ?? await services.discover(scope);
+      if (scope.action!=="reuse") for (const {release,transfer,matchingCopies} of selection.array().parse(offers))
+        if (matchingCopies?.length) copies.set(fingerprint([release,transfer]),matchingCopies);
+      return {offers};
+    },
     review:async offers => ({selections:rankOffers(scope,family,offers,history,first,distinct)}),
   });
   const claim = journal.cursor;
@@ -289,7 +223,7 @@ export async function orderedOffers(turn:Scope,command:ItemCommand,scope:ItemSco
   guard();
   const reserve = itemRankings.reserve(repo.rankings,acquisitionId,checkpoint);
   const {discovery,canReplace,select} = reviewedChoices(attempts,{
-    checkpoint,offset:plan.position,fixed:false,eligible:choice=>!assess(choice),members:itemRankings.members,
+    probe:probeReplacement,checkpoint,offset:plan.position,fixed:false,eligible:choice=>!assess(choice),members:itemRankings.members,
     async search(distinct,first) {
       const {selections:choices,retryInMs} = await search(first,distinct);
       guard();
@@ -299,7 +233,7 @@ export async function orderedOffers(turn:Scope,command:ItemCommand,scope:ItemSco
   });
   return {
     plan,current,guard,discovery,canReplace:()=>canReplace(plan.position),
-    async select(position:number,{cursor}:Alternatives<number>) {
+    async select(position:number,cursor:Cursor) {
       Object.assign(plan,{position,ordered:undefined,part:undefined,confirmed:undefined,rankingId:undefined});
       guard();
       const {choice:release,approve} = select(position,cursor);
@@ -313,8 +247,11 @@ export async function orderedOffers(turn:Scope,command:ItemCommand,scope:ItemSco
           jobs.reservePart(acquisitionId,parts,0,plan.ordered);
           plan.rankingId = reserve(position,attempts,{baseline,choiceId:plan.ordered?.id},0).rankingId;
           journal.registration({v:3,rankingId:plan.rankingId});
-          if (scope.action === "reuse") queueSelectedSeed(repo,job.id,acquisitionId,plan.rankingId,
-            first.transfer.id,first.release.id,first.transfer.nativeId);
+          if (scope.action === "reuse") queueSelectedSeed(repo,job.id,acquisitionId,plan.rankingId,first,retained());
+          else if (copies.size) for (const attempt of attempts) for (const part of attempt.parts) {
+            const group = copies.get(fingerprint([part.release,part.transfer]));
+            if (group) saveItemCopies(repo,scope,acquisitionId,part,group);
+          }
           return plan.rankingId;
         }}),
       };

@@ -1,9 +1,13 @@
-import { assignPart, completeParts, resumeParts, type PartOutput } from "@podible/engine/parts";
+import { assignPart, completeParts, type PartOutput } from "@podible/engine/parts";
 import { ChoiceStore } from "@podible/lifecycle/coordination";
-import { fileManifest, InventoryStore, provenFiles, ReleaseStore } from "@podible/lifecycle/store";
+import { fileManifest, InventoryStore, LifecycleStore, provenFiles, ReleaseStore } from "@podible/lifecycle/store";
 import { approveDestination, contributionOffer, destinationApproval, placeDestination } from "@podible/lifecycle/contributions";
 import { cancelledExecution, executionJoin } from "../execution-link";
 import { assignDestination, writerDestination, requireDestination, selfRequest } from "./writer-destinations";
+
+type BookPart = {id:string|null;writer:number;position:number;offer:string;releaseId:number;transfer:string};
+type Destination = Parameters<typeof assignDestination>[2];
+type Order = {id:string;writer:number};
 
 export class AcquisitionParts extends ChoiceStore {
   protected readonly assignment = assignPart;
@@ -34,13 +38,30 @@ export class AcquisitionParts extends ChoiceStore {
       WHERE j.id=? AND ${cancelledExecution(this.db)}`).get(writer);
   }
 
-  assignSource(binding:{id:string|null;writer:number;position:number;offer:string;releaseId:number;transfer:string},
-    destination:Parameters<typeof assignDestination>[2], candidate?:unknown) {
+  // The source proof and its ordered slot are one commit. A failed slot
+  // assignment must not leave a consumer behind on an interrupted add.
+  private contribute(position:number, ordered:Order|undefined,
+    record:()=>{offer:string;release:string;transfer:string}, coordinator?:Order) {
     this.writing();
-    const {writer,position,releaseId,id,offer,transfer} = binding;
-    const release = "book:"+releaseId;
     this.db.transaction(() => {
-      const group = id && this.get(id);
+      const source = record();
+      if (ordered) this.bind({...ordered,position,...source});
+      if (coordinator) this.pinCoordinator(coordinator.id,coordinator.writer,coordinator.writer);
+    })();
+  }
+
+  attachSource(input:Parameters<LifecycleStore["attach"]>[0],position:number,ordered?:Order,phase?:"settle-add") {
+    this.contribute(position,ordered,() => {
+      new LifecycleStore(this.db).attach(input,phase);
+      return {offer:input.release.id,release:input.release.id,transfer:input.transfer.id};
+    });
+  }
+
+  assignSource({writer,position,releaseId,id,offer,transfer}:BookPart,destination:Destination,candidate?:unknown) {
+    const group = id && this.get(id);
+    const owner = id ? {id,writer} : undefined;
+    this.contribute(position,group ? owner : undefined,() => {
+      const release = "book:"+releaseId;
       // A fallback restarts its slot numbering, not the writer's output numbering.
       const next = this.db.query<{part:number},[number,string]>(`
         SELECT coalesce(max(part)+1,0) AS part FROM lifecycle_contributions WHERE job_id=?
@@ -65,12 +86,9 @@ export class AcquisitionParts extends ChoiceStore {
         releases.attach(registered.acquisition,"offer:"+offer);
         new InventoryStore(this.db).pair(registered.acquisition,transfer,"offer:"+offer);
       }
-      if (id === null) {
-        return approveDestination(this.db,writer,registered.contribution,candidate);
-      }
-      if (group) this.bind({...binding,id,release});
-      if (destination.sequenceInManifestation === 0) this.pinCoordinator(id,writer,writer);
-    })();
+      if (id === null) approveDestination(this.db,writer,registered.contribution,candidate);
+      return {offer,release,transfer};
+    },destination.sequenceInManifestation === 0 ? owner : undefined);
   }
 
   place(job:Parameters<typeof writerDestination>[1],releaseId:number,part:number,edition:number,reference:string) {
@@ -166,14 +184,5 @@ export class AcquisitionParts extends ChoiceStore {
     if (!choice || ("version" in choice && choice.version !== version)) return null;
     const origins = rows.map(({choiceId,...origin}) => origin);
     return completeParts(choice,outputs,origins) ? {...choice,origins} : null;
-  }
-
-  assertPrefix(id:string,writer:number,parts:readonly {release:string;transfer:string}[],through:number) {
-    const group = this.get(id);
-    const owner = {id:writer,state:"live" as const,outstanding:true};
-    if (!group || !resumeParts(group,parts.map((part,i) => ({
-      offer:part.release, source:i <= through ? {...part,writer:owner} : undefined,
-    })),{writer,through}))
-      throw new Error("Mismatched selection checkpoint");
   }
 }

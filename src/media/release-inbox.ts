@@ -77,6 +77,27 @@ export class ReleaseInboxRepo {
     private db: Database,
     private beforeWrite: () => void = () => {},
   ) {}
+  // A registered provider retains only the host's opaque locator, never a
+  // retrievable URL. Use the same feed/inbox identity and uniqueness fence.
+  retainItemOffer(family:string, provider:string, key:string, payload:string) {
+    this.beforeWrite();
+    const media = "items:"+family, feed = digest(JSON.stringify([media,provider])), now = new Date().toISOString();
+    this.db.run("INSERT OR IGNORE INTO indexer_feeds(id,provider,media_type,updated_at) VALUES(?,?,?,?)",
+      [feed,provider,media,now]);
+    const row = this.db.query<{id:number},string[]>(`INSERT INTO release_inbox(feed_id,release_key,content_key,payload_json,first_seen_at)
+      SELECT id,?,?,?,? FROM indexer_feeds WHERE id=? AND media_type=? AND provider=?
+      ON CONFLICT(feed_id,release_key,content_key) DO UPDATE SET release_key=excluded.release_key
+      WHERE release_inbox.payload_json=excluded.payload_json RETURNING id`)
+      .get(digest(key),digest(payload),payload,now,feed,media,provider);
+    if (!row) throw Error("Changed retained feed identity");
+    return row.id;
+  }
+  itemOffer(id:number,family:string) {
+    const row = this.db.query<{payload_json:string;content_key:string},[number,string]>(`SELECT payload_json,content_key
+      FROM release_inbox i JOIN indexer_feeds f ON f.id=i.feed_id WHERE i.id=? AND f.media_type=?`).get(id,"items:"+family);
+    if (!row || digest(row.payload_json)!==row.content_key) throw Error("Missing retained item offer");
+    return JSON.parse(row.payload_json) as unknown;
+  }
   ensureFeed(id: string, provider: string, media: IndexerMedia, now: string) {
     this.beforeWrite();
     typedRun(
@@ -106,6 +127,7 @@ export class ReleaseInboxRepo {
         .selectFrom("indexer_feeds")
         .selectAll()
         .where("id", "not like", AUTOBRR_ID_PREFIX + "%")
+        .where("media_type","in",libraryFormats)
         .orderBy("provider")
         .orderBy("media_type"),
     );
@@ -172,7 +194,8 @@ export class ReleaseInboxRepo {
     const pageSize = limit + 1;
     const seededReleaseId = sql.raw(crossSeedFeedReleaseId);
     const beforeCursor = cursor === undefined ? sql`` : sql`AND release_inbox.id < ${cursor}`;
-    const matchMedia = media === undefined ? sql`` : sql`AND feed.media_type = ${media}`;
+    const matchMedia = media === undefined ? sql`AND feed.media_type IN (${sql.join(releaseFeedMedia)})`
+      : sql`AND feed.media_type = ${media}`;
     // For sparse media, seek each matching feed's (feed_id, id) index rather than walking unrelated releases.
     const page = (pickedOnly ? sql<{ id: number }>`(
         WITH acquired AS (

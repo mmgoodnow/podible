@@ -3,6 +3,7 @@ import { isExecutionInterruption } from "../runtime/execution-control";
 import { effectCheckpoint, validateStallMs } from "../runtime/execution-effects";
 import { underPressure } from "@podible/engine/retention";
 import { acquisitionRoot } from "../media/formats";
+import { retirementWake } from "../media/torrent-retirement-worker";
 import type { observeRetentionDisk } from "../media/retention-filesystem";
 import { maintenanceReceipts } from "./maintenance-operation";
 import { JOB_TYPES, isMachineJob, jobPolicy, type JobName, type MachineJob } from "../job-types";
@@ -103,7 +104,10 @@ export function operationDispatcher(ctx: WorkerContext, options: Options = {}) {
       if (claim.kind !== kind || claim.stage !== jobPolicy[kind].stage || !activeLocks.has("*"))
         throw new Error("Maintenance requires exclusive admission");
       const maintenance = maintenanceReceipts(repo.operations, claim, active);
-      await (options.processJob ?? processJob)({ ...ctx, repo, activeLocks, maintenance, assertOperationActive: active }, job);
+      const context = { ...ctx, repo, activeLocks, maintenance, assertOperationActive: active };
+      const wake = retirementWake(context, job, claim.stage);
+      if (wake) return wake;
+      await (options.processJob ?? processJob)(context, job);
       return { to: "done" };
     });
   }

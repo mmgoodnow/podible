@@ -39,10 +39,10 @@ async function fixture() {
   const roots = tvRoots(root, "/data/views/plex/tv");
   await prepareVideoStorage(repo, roots.contentRoot);
 
-  async function makeVersion(coverage: number[][], options: { pack?: true; fault?: SourceFault } = {}) {
+  async function makeVersion(coverage: number[][], options: { pack?: true; ordinary?: true; fault?: SourceFault } = {}) {
     const sourceRoot = path.join(root, randomUUID());
     await fs.mkdir(sourceRoot);
-    const acquisition = queueTvAcquisition(repo, requestId, options.pack ? "upgrade" : "initial").acquisition;
+    const acquisition = queueTvAcquisition(repo, requestId, options.pack && !options.ordinary ? "upgrade" : "initial").acquisition;
     if (options.pack) repo.tv.decision(acquisition.id, { seasonPromotion: { season: 1, revision: revision(), fingerprint, episodeIds: coverage.flat() } });
     const ref = { clientId: options.fault === "foreign-client" ? `transmission:${randomUUID()}` : clientId,
       nativeId: createHash("sha1").update(sourceRoot).digest("hex") };
@@ -192,13 +192,25 @@ for (const fault of ["legacy", "unbound", "wrong-location", "extra-member", "wro
   });
 }
 
+test("Plex verification alone cannot approve a season upgrade", async () => {
+  const s = await fixture();
+  try {
+    await s.previous();
+    const selected = s.repo.tv.activeEpisodes(s.targetId);
+    const pack = await s.makeVersion(s.episodeIds.slice(0,3).map(id=>[id]),{pack:true});
+    await expect(s.publish(pack.versionId)).rejects.toThrow("Selection changed during publication");
+    expect(s.repo.tv.activeEpisodes(s.targetId)).toEqual(selected);
+    expect(s.read(pack.versionId)).toBeNull();
+  } finally { await s.close(); }
+});
+
 for (const mode of ["unguarded", "unbound-pack", "partial-roster", "invalid-receipt"] as const) {
   test(`${mode} publication does not nominate any displaced sources`, async () => {
     const s = await fixture();
     try {
       await s.previous();
       const pack = await s.makeVersion(s.episodeIds.slice(0, mode === "partial-roster" ? 2 : 3).map(id => [id]),
-        { pack: true, fault: mode === "unbound-pack" ? "unbound" : undefined });
+        { pack: true, ordinary:mode==="unguarded" ? true : undefined, fault: mode === "unbound-pack" ? "unbound" : undefined });
       if (mode === "invalid-receipt") s.repo.setJsonState(tvPackRetirementNominationKey(s.targetId, pack.versionId), { invalid: true });
       const guard = s.guard();
       await expect(s.publish(pack.versionId, mode === "unguarded" ? {} : { guard })).resolves.toBe(true);

@@ -98,10 +98,25 @@ test("withdrawal settles cooling adds and cancels provider waits without touchin
     FROM jobs j JOIN job_executions e ON e.job_id=j.id WHERE j.id=?`, [archived.job.id]);
   db.run("DELETE FROM operations WHERE id=?", [archived.id]);
   const current = new BooksRepo(db);
-  const operations = () => db.query("SELECT * FROM operations WHERE id NOT IN (?,?) ORDER BY id").all(delayed.id,cooldown.id);
+  const operations = () => db.query<{id:string},[string,string]>(
+    "SELECT * FROM operations WHERE id NOT IN (?,?) ORDER BY id").all(delayed.id,cooldown.id);
   const before = operations();
+  const withdrawn = Date.now();
   expect(current.catalog.withdrawRequest(bookId, first)).toBe(true);
-  expect(operations()).toEqual(before);
+  const reviews = current.listJobsByType("torrent_stewardship_collect");
+  expect(reviews).toHaveLength(1);
+  const review = reviews[0]!;
+  const {operationId} = JSON.parse(review.payload_json!);
+  expect(current.jobDedupeKey(review.id)).toBe(`retirement:${operationId}:book:${bookId}`);
+  const run = current.getJobExecution(review.id)!.run_id;
+  const wake = current.operations.get(run)!;
+  expect(wake).toMatchObject({kind:review.type,stage:"maintain",status:"ready",lease:null});
+  expect(JSON.parse(wake.input_json)).toMatchObject({jobId:review.id});
+  expect(wake.due_ms).toBeGreaterThanOrEqual(withdrawn + 30 * 86_400_000);
+  expect(wake.due_ms).toBeLessThanOrEqual(Date.now() + 30 * 86_400_000);
+  const after = operations();
+  expect(after).toHaveLength(before.length+1);
+  expect(after.filter(row=>row.id!==run)).toEqual(before);
   expect(current.operations.get(delayed.id)).toMatchObject({stage:"settle-add",status:"ready"});
   expect(current.operations.get(cooldown.id)?.status).toBe("cancelled");
   expect(current.getJobStatus(archived.job.id)).toBe("failed");

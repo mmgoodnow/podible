@@ -5,6 +5,7 @@ export const repairSchema = z.object({
   bookId: z.number().int().positive(), media: z.enum(["audio", "ebook"]),
   candidateId: z.number().int().positive(), parts: z.number().int().positive(),
   reviewJobId: z.number().int().positive(), manualStamp: z.string(),
+  incumbent:z.int().positive().nullable().optional(),
   reported: z.object({releaseId:z.number().int().positive(),nativeId:z.string().min(1),clientId:z.string().min(1).nullable()}).optional(),
   status: z.enum(["staged", "active", "retained"]), reason: z.string().nullable(),
 });

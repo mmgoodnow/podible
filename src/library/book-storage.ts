@@ -1,4 +1,5 @@
-import { bookFamily, segment } from "@podible/books/family";
+import { segment } from "@podible/books/family";
+import { bookFamily } from "../media/formats";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, promises as fs, type BigIntStats } from "node:fs";
 import path from "node:path";
@@ -34,7 +35,7 @@ export type BookStorageRepo = {
 const markerName = ".podible-content.json";
 const recordName = ".podible-file.json";
 const markerSchema = z.object({ id: z.string().uuid() });
-const recordSchema = z.object({
+export const recordSchema = z.object({
   dev: z.string().regex(/^\d+$/),
   ino: z.string().regex(/^\d+$/),
   size: z.string().regex(/^\d+$/),

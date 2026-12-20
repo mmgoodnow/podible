@@ -9,8 +9,6 @@ import type { VideoAttempt } from "../../media/video-attempt";
 
 type Video = "movie" | "tv";
 
-// Read the key and job binding once per attempt, not once per pack member.
-// Job creation can inspect an attempt before its job has been attached.
 // A shared TV job must resolve every reserved item and live claimant back
 // to the same series. Use the same projection for admission and execution.
 function tvCoverage(target: string) {
@@ -19,7 +17,7 @@ function tvCoverage(target: string) {
     LEFT JOIN tv_request_keys viewer ON 'tv:' || viewer.id=m.request_id AND viewer.target_id=${target}`;
 }
 
-function videoWriters<K extends Video>(db:Database, kind:K, targetId:number) {
+export function videoScope(db:Database,kind:Video, targetId:number, requestId?:number|null, unscoped=false, exclude?:number) {
   const validMembership = kind === "movie" ? `EXISTS(
       SELECT 1 FROM lifecycle_acquisition_items m
       WHERE m.acquisition_id=a.id AND m.item_id='movie:' || k.target_id AND m.reserved=1
@@ -28,17 +26,19 @@ function videoWriters<K extends Video>(db:Database, kind:K, targetId:number) {
         SELECT min(i.episode_id IS NOT NULL AND (m.request_id IS NULL OR viewer.id IS NOT NULL))
         ${tvCoverage("k.target_id")} WHERE m.acquisition_id=a.id
       )))`;
-  type Keys = { id:number; target_id:number; request_id:number; decision_json:string|null;
-    finished_at:string|null; created_at:string };
-  return reservedJobs<Keys>(db,{
-    target:targetId, kind:formatJobs[kind].acquire, membership:validMembership,
-    fields:videoFields(kind), join:`JOIN ${kind}_attempt_keys k ON a.id='${kind}:' || k.id`,
-  }).map(({job,reason,footprint,writers,row}) => {
-    const {id,target_id,decision_json,finished_at,created_at} = row;
-    const attempt = {id,target_id,reason,job_id:job,decision_json,finished_at,created_at,
-      ...(kind === "tv" && {request_id:row.request_id})} as VideoAttempt<K>;
-    return {attempt,footprint,writers};
-  });
+  // Include empty searches and damaged bindings even when membership alone
+  // cannot find them. Keys are evidence, never permission to reserve an item.
+  const projections = db.query<{attempt:string;valid:number} & VideoAttempt<Video>,[number]>(`
+    SELECT a.id AS attempt,a.reason,${validMembership} AS valid${videoFields(kind)}
+    FROM ${kind}_attempt_keys k JOIN lifecycle_acquisitions a ON a.id='${kind}:'||k.id
+    WHERE k.target_id=? AND a.status='open' ORDER BY k.id DESC`).all(targetId);
+  const aliases = new Map<string,number>();
+  for (const row of projections) {
+    if (!row.valid) throw Error("Missing acquisition reservation or authorization");
+    aliases.set(row.attempt,row.id);
+  }
+  return {aliases,projections,kind:formatJobs[kind].acquire,
+    request:kind==="tv" && requestId!=null ? "tv:"+requestId : undefined,unscoped,exclude};
 }
 
 function videoFields(kind: Video) {
@@ -46,57 +46,37 @@ function videoFields(kind: Video) {
     a.decision_json,a.finished_at,a.created_at`;
 }
 
-function sharedAttempts(kind:Video) {
-  return {
-    query: `SELECT a.reason,j.id AS job_id${videoFields(kind)}
-      FROM ${kind}_attempt_keys k
-      JOIN lifecycle_acquisitions a ON a.id='${kind}:' || k.id
-      LEFT JOIN jobs j ON j.acquisition_id=a.id`,
-    keys: kind + "_attempt_keys",
-  };
-}
-
-export function sharedVideoHistory(kind: Video) {
-  return "(" + sharedAttempts(kind).query + ")";
+export function sharedVideoHistory(kind:Video) {
+  return `(SELECT a.reason,j.id AS job_id${videoFields(kind)}
+    FROM ${kind}_attempt_keys k
+    JOIN lifecycle_acquisitions a ON a.id='${kind}:' || k.id
+    LEFT JOIN jobs j ON j.acquisition_id=a.id)`;
 }
 
 export function videoHistory(db: Database, kind: Video) {
-  const { query,keys } = sharedAttempts(kind);
-  return { attempts: "(" + query + ")",keys };
+  return {attempts:sharedVideoHistory(kind),keys:kind+"_attempt_keys"};
 }
 
 export function videoAttempts<K extends Video>(db: Database, kind: K, filter:
   { id: number } | { targetId: number; latest?: boolean }) {
-  const { query } = sharedAttempts(kind);
-  const where = "id" in filter ? "k.id=?" : "k.target_id=? ORDER BY k.id DESC" + (filter.latest ? " LIMIT 1" : "");
-  return db.query<VideoAttempt<K>,[number]>(`${query} WHERE ${where}`).all("id" in filter ? filter.id : filter.targetId);
+  const where = "id" in filter ? "id=?" : "target_id=? ORDER BY id DESC" + (filter.latest ? " LIMIT 1" : "");
+  return db.query<VideoAttempt<K>,[number]>(`SELECT * FROM ${sharedVideoHistory(kind)} WHERE ${where}`).all("id" in filter ? filter.id : filter.targetId);
 }
 
 export function openVideoJobs<K extends Video>(db: Database, kind: K, targetId: number) {
-  return videoWriters(db,kind,targetId).map(({attempt,writers}) => ({attempt,active:writers[0].state === "live"}));
-}
-
-// Feed previews use the same reservations as explicit admission, without
-// touching the execution. History and withdrawal still use openVideoJobs.
-export function videoAllocation(db:Database, kind:Video, targetId:number, requestId:number|null,
-  ids:readonly string[], unscoped:boolean, exclude?:number) {
-  return videoWriters(db,kind,targetId).map(({attempt,footprint,writers}) => {
-    const id = kind+":"+attempt.id;
-    const same = kind === "movie" || ("request_id" in attempt && attempt.request_id === requestId);
-    const batch = kind === "tv" && attempt.reason !== "upgrade" ? tvAttemptDemand(db,attempt.id,targetId) : null;
-    const covered = batch ? [...batch].filter(([,claims]) => requestId !== null && claims.includes(requestId))
-      .map(([episode]) => "tv:"+targetId+":"+episode) : same ? footprint : [];
-    const items = attempt.id === exclude ? [] :
-      (unscoped && covered.length) || (same && !footprint.length) ? ids : covered;
-    return {job:{id,jobId:attempt.job_id!,key:attempt.id},footprint,writers,items};
+  const lookup = videoScope(db,kind,targetId);
+  const writers = new Map(reservedJobs(db,[],lookup).map(row=>[row.job.id,row]));
+  return lookup.projections.map(({attempt:id,valid,...row})=>{
+    const {job,writers:[writer]} = writers.get(id)!;
+    return {attempt:{...row,job_id:job.jobId} as VideoAttempt<K>,active:writer.state==="live"};
   });
 }
 
 export function previewVideo<K extends Video>(db:Database,kind:K,target:number,request:number|null,episodes?:number[]) {
   const scope = kind+":"+target;
   const ids = episodes?.map(ep=>scope+":"+ep) ?? [scope];
-  const plan = planAdmission(ids,videoAllocation(db,kind,target,request,ids,!episodes));
-  return {joined:plan.joined.map(job=>videoAttempts(db,kind,{id:job.key})[0]!),
+  const plan = planAdmission(ids,reservedJobs(db,ids,videoScope(db,kind,target,request,!episodes)));
+  return {joined:plan.joined.map(job=>videoAttempts(db,kind,{id:job.key!})[0]!),
     needed:plan.needed.map(id=>Number(id.split(":").at(-1)))};
 }
 

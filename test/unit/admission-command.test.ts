@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 
 test("lost acknowledgement replays the entire split and rejects a changed command", () => {
   using db = openDatabase(":memory:");
@@ -31,7 +32,7 @@ test("a failed receipt rolls back reservations, scheduler records and request me
     expect(db.query("SELECT count(*) FROM "+table).values()).toEqual([[0]]);
 });
 
-test("raw item and selected reuse jobs cannot replace admission, even with a plausible job key", () => {
+test("raw item and selected reuse jobs cannot replace admission, even with a plausible job key", async () => {
   using db = openDatabase(":memory:");
   const repo = new BooksRepo(db);
   const id = crypto.randomUUID();
@@ -49,6 +50,23 @@ test("raw item and selected reuse jobs cannot replace admission, even with a pla
   expect(db.query("SELECT * FROM job_executions").all()).toEqual([]);
 
   const request = repo.itemJobs.request(1,"album",{workId,items:[{id:"track",format:"audio",policyKey:"standard"}]});
+  const before = Date.now();
   const review = repo.itemJobs.change(request.requestId,1,"withdraw");
-  expect(JSON.parse(repo.getJob(review.jobId!)!.payload_json!)).toMatchObject({action:"retire",workId});
+  const job = repo.getJob(review.jobId!)!;
+  expect(job.type).toBe("torrent_stewardship_collect");
+  const payload = JSON.parse(job.payload_json!);
+  expect(payload).toEqual({operationId:expect.any(String)});
+  expect(repo.jobDedupeKey(job.id)).toBe(`retirement:${payload.operationId}:${workId}`);
+  const run = repo.getJobExecution(job.id)!.run_id;
+  const wake = repo.operations.get(run)!;
+  expect(wake).toMatchObject({kind:job.type,stage:"maintain",status:"ready"});
+  expect(JSON.parse(wake.input_json)).toMatchObject({jobId:job.id});
+  expect(wake.due_ms).toBeGreaterThanOrEqual(before + 30 * 86_400_000);
+  expect(wake.due_ms).toBeLessThanOrEqual(Date.now() + 30 * 86_400_000);
+
+  // A valid UUID from a different command must not authorize this wake.
+  db.run("UPDATE jobs SET payload_json=? WHERE id=?", [JSON.stringify({operationId:id}),job.id]);
+  db.run("UPDATE operations SET due_ms=0 WHERE id=?", [run]);
+  const tick = operationDispatcher({repo,getSettings:()=>repo.ensureSettings()});
+  await expect(tick()).rejects.toThrow("Invalid retirement wake");
 });

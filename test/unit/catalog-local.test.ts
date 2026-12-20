@@ -40,7 +40,7 @@ test("shared local catalog is user-safe, published-only, bounded and independent
   const fileId = randomUUID();
   const version = repo.tv.recordVersion(acquisition.id, { identityVerified: true }, [{ id: fileId, relativePath: `files/${fileId.slice(0, 2)}/${fileId}.mkv`, sizeBytes: 10, probe: {}, episodeIds: [tv.episodeIds[0]!] }]);
   repo.tv.stagePublication(tv.targetId, version, 0);
-  repo.tv.promotePublication(tv.targetId, version, 0);
+  repo.tv.promotePublication(tv.targetId, version, 0, {verified:["tv:"+tv.targetId+":"+tv.episodeIds[0]!]});
   repo.tv.clearPublication(tv.targetId, version);
   repo.tv.finishAcquisition(acquisition.id);
   repo.tv.requestSeasons(owner.id, { ...fixtureTvEntry(), key: "tvdb:800", tvdbId: 800, tmdbId: 80, title: "Private pending TV" }, settings.movies.qualityPolicy, [2]);

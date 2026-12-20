@@ -57,8 +57,8 @@ export async function runWorker(
         }
         const prowlarr = ctx.getSettings().prowlarr;
         const feedSettings = ctx.getSettings();
-        if ((prowlarr.url || feedSettings.torznab.length) &&
-            activeFormats(ctx.repo).length && Date.now() >= nextFeedSync) {
+        if ((ctx.itemServices?.recent || ((prowlarr.url || feedSettings.torznab.length) &&
+            activeFormats(ctx.repo).length)) && Date.now() >= nextFeedSync) {
           const key = createHash("sha256").update(JSON.stringify([prowlarr, feedSettings.torznab])).digest("hex");
           schedule({
             type: "indexer_feed_sync",

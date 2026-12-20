@@ -11,7 +11,7 @@ type Row = Record<string, unknown>;
 export type RecoveryDatabase = {
   target: Row | null; entry: Row | null; requests: Row[]; acquisitions: Row[];
   versions: Row[]; files: Row[]; links: Row[]; publications: Row[];
-  activeEpisodes: Row[]; requestEpisodes: Row[]; episodeMetadata: Row[]; numbering: Row[]; coverage: Row[];
+  episodeMetadata: Row[]; numbering: Row[];
   overflow: boolean;
 };
 export type RecoveryReadInput = { namespace: RecoveryKey["namespace"]; targetId?: number; afterTargetId?: number; limit?: number; fence?: boolean };
@@ -68,20 +68,14 @@ function queryRecoveryInventory(db: Database, input: RecoveryReadInput) {
   const requests = all(`SELECT * FROM ${history[prefix]} WHERE target_id=? ORDER BY id LIMIT 21`, id);
   const acquisitions = all(`SELECT * FROM ${attempts.attempts} WHERE target_id=? ORDER BY id DESC LIMIT ${historyLimit}`, id);
   const publications = all(`SELECT * FROM ${pendingPublications(db,prefix)} WHERE target_id=? LIMIT 2`, id);
-  const activeEpisodes = movie ? [] : all(`SELECT * FROM ${reads.episodes} WHERE target_id=? ORDER BY episode_id LIMIT 501`, id);
-  const requestEpisodes = movie ? [] : all(`SELECT e.* FROM ${history.wanted} e JOIN ${history.tv} r ON r.id=e.request_id
-    WHERE r.target_id=? ORDER BY e.request_id,e.episode_id LIMIT 501`, id);
-  const episodeIds = `SELECT episode_id FROM ${reads.episodes} WHERE target_id=?1 UNION
-    SELECT q.episode_id FROM ${history.wanted} q JOIN ${history.tv} r ON r.id=q.request_id WHERE r.target_id=?1`;
+  const episodeIds = "SELECT episode_id FROM lifecycle_tv_items WHERE target_id=?1";
   const episodeMetadata = movie ? [] : all(`SELECT e.* FROM tv_episodes e WHERE e.id IN (${episodeIds}) ORDER BY e.id LIMIT 501`, id);
   const numbering = movie ? [] : all(`SELECT n.* FROM tv_episode_numbering n
     WHERE n.entry_id=?2 AND n.scheme='tvdb:aired' AND n.episode_id IN (${episodeIds})
     ORDER BY n.episode_id LIMIT 501`, id, target ? Number(target.entry_id) : null);
-  const coverage = movie ? [] : all(`SELECT f.version_id,f.file_id,f.entry_id,f.episode_id FROM ${members} f ${memberScope}
-    ORDER BY f.version_id,f.file_id,f.episode_id LIMIT 501`, id);
   const snapshot: RecoveryDatabase = { target, entry, requests, acquisitions, versions, files, links, publications,
-    activeEpisodes, requestEpisodes, episodeMetadata, numbering, coverage,
+    episodeMetadata, numbering,
     overflow: requests.length > 20 || versions.length > 100 || acquisitions.length > 100 ||
-      [files, links, activeEpisodes, requestEpisodes, episodeMetadata, numbering, coverage].some((rows) => rows.length > 500) };
+      [files, links, episodeMetadata, numbering].some((rows) => rows.length > 500) };
   return { targetIds: [], hasMore: false, snapshot };
 }

@@ -1,6 +1,6 @@
 import { bookFormats, bookJobs } from "../media/formats";
 import { type AutoAcquireOptions } from "../media/book-search";
-import { ownsPart, resumeParts, type PartEvidence } from "@podible/engine/parts";
+import { orderedRegistration, ownsPart, resumeParts, type PartEvidence } from "@podible/engine/parts";
 import { BooksRepo } from "../repo";
 import type { DownloadStep } from "../media/transfer-manager";
 import type { attached } from "../media/book-ranking";
@@ -213,42 +213,47 @@ function selectedOffers(runtime: SnatchRuntimeOptions) {
   return runtime.selectedCopiesByPart.map(({selected}) => releaseOfferFromResult(selected).key);
 }
 
+function bookGrant(repo:BooksRepo, runtime:SnatchRuntimeOptions, job:JobRow, release:ReleaseRow,
+  edition:number|null, position:number|null) {
+  const source = repo.acquisitionParts.source(job,release.id);
+  if (source && (source.infoHash !== release.info_hash || source.manifestationId !== edition ||
+      source.sequenceInManifestation !== position || source.audioEditionRequestId !== runtime.audioEditionRequestId ||
+      source.repairReviewJobId !== runtime.bookRepair?.reviewJobId))
+    throw new Error("Submitted book part changed ownership");
+  return source;
+}
+
 // A join need not have an add checkpoint. Read the committed contribution
 // and independently resolve its transfer before skipping any client work.
-function submittedPrefix(repo:BooksRepo, request:SnatchGroupRequest, runtime:SnatchRuntimeOptions,
+function bookRegistration(repo:BooksRepo, request:SnatchGroupRequest, runtime:SnatchRuntimeOptions,
   choiceId:string, writer:number) {
   const choices = repo.acquisitionParts;
-  const choice = choices.get(choiceId);
   const job = repo.getJob(writer);
   if (!job || job.type !== bookJobs.acquire || (job.status !== "running" && job.status !== "queued") ||
-      job.book_id !== request.bookId || choice?.owner !== writer || choice.version !== choiceId ||
-      choice.slots.length !== request.parts.length) throw new Error("Ordered choice changed");
-  const results:SnatchResult[] = [];
-  const evidence = request.parts.map((part,index) => {
-    const selected = releaseOfferFromResult(runtime.selectedCopiesByPart[index]!.selected);
-    const offer = selected.key;
-    const slot = choice.slots[index]!;
-    if (!slot.writer) return {offer};
-    const release = repo.bookReleases.get(Number(slot.release?.slice(5)));
-    const source = release && choices.source(job,release.id);
-    const pinned = runtime.registration.restore(index,selected);
-    if (!release || release.book_id !== request.bookId || release.media_type !== request.mediaType ||
-        release.status === "cancelled" || release.status === "failed" ||
-        !source || source.sequenceInManifestation !== index ||
-        "book:"+source.manifestationId !== choiceId || source.infoHash !== release.info_hash ||
-        source.audioEditionRequestId !== runtime.audioEditionRequestId ||
-        source.repairReviewJobId !== runtime.bookRepair?.reviewJobId ||
-        (part.infoHash && resolveInfoHash(part.infoHash) !== release.info_hash) ||
-        (pinned && inspectMetainfo(pinned).infoHash !== release.info_hash))
-      throw new Error("Submitted book part changed ownership");
-    repo.releaseHealth.assertEligible(offer,release.info_hash);
-    const receipt = choices.transferReceipt("book:"+release.id,release.info_hash);
-    if (receipt.transfer !== source.transfer) throw new Error("Submitted book part changed transfer");
-    results.push({release,jobId:writer,idempotent:true});
-    return {offer,source:{...receipt,writer:{id:writer,state:"live" as const,outstanding:true}}};
+      job.book_id !== request.bookId) throw new Error("Ordered choice changed");
+  return orderedRegistration<SnatchResult>({
+    writer,offers:selectedOffers(runtime),
+    read() {
+      const choice = choices.get(choiceId);
+      return choice?.version === choiceId ? choice : null;
+    },
+    receipt:result => ({...choices.transferReceipt("book:"+result.release.id,result.release.info_hash),writer:result.jobId}),
+    restore(index,key,transfer) {
+      const part = request.parts[index]!;
+      const selected = releaseOfferFromResult(runtime.selectedCopiesByPart[index]!.selected);
+      const release = repo.bookReleases.get(Number(key.slice(5)));
+      const source = release && bookGrant(repo,runtime,job,release,Number(choiceId.slice(5)),index);
+      const pinned = runtime.registration.restore(index,selected);
+      if (!release || release.book_id !== request.bookId || release.media_type !== request.mediaType ||
+          release.status === "cancelled" || release.status === "failed" ||
+          source?.transfer !== transfer ||
+          (part.infoHash && resolveInfoHash(part.infoHash) !== release.info_hash) ||
+          (pinned && inspectMetainfo(pinned).infoHash !== release.info_hash))
+        throw new Error("Submitted book part changed ownership");
+      repo.releaseHealth.assertEligible(selected.key,release.info_hash);
+      return {release,jobId:writer,idempotent:true};
+    },
   });
-  if (!resumeParts(choice,evidence,{writer,through:results.length-1})) throw new Error("Ordered choice changed");
-  return results;
 }
 
 // Reuse only an exact inline selection, either live or withdrawn.
@@ -263,7 +268,7 @@ function returningEdition(repo: BooksRepo, request: SnatchGroupRequest, runtime:
   if (!runtime.automatic && !runtime.requiresDemand &&
       choice.slots.every(slot => slot.writer === choice.owner)) {
     if (job.status === "queued" || job.status === "running") {
-      const prefix = submittedPrefix(repo,request,runtime,choice.id,choice.owner);
+      const {prefix} = bookRegistration(repo,request,runtime,choice.id,choice.owner);
       return {id:Number(choice.id.slice(5)),parts:prefix.map(result => result.release),join:choice.owner};
     }
   }
@@ -509,21 +514,13 @@ export async function planSnatchGroup(
     const join = (existing:ReleaseRow): SnatchResult => {
       checkEditionReplay(existing);
       const current = repo.getJob(writerId);
-      const source = current && choices.source(current,existing.id);
-      let assigned:JobRow|undefined;
-      if (current && source) {
-        if (source.infoHash !== derivedHash ||
-            source.manifestationId !== (reserved ?? null) ||
-            source.sequenceInManifestation !== (deferred ? null : sequenceInManifestation) ||
-            (deferred && !Bun.deepEquals(source.approval?.candidate,deferred,true)) ||
-            source.audioEditionRequestId !== runtime.audioEditionRequestId ||
-            source.repairReviewJobId !== runtime.bookRepair?.reviewJobId)
-          throw new Error("Submitted book part changed ownership");
-        assigned = current;
-      }
+      const source = current && bookGrant(repo,runtime,current,existing,reserved ?? null,deferred ? null : sequenceInManifestation);
+      if (source && deferred && !Bun.deepEquals(source.approval?.candidate,deferred,true))
+        throw new Error("Submitted book part changed ownership");
+      const assigned = source ? current : undefined;
       if (choiceId) {
         const choice = choices.get(choiceId);
-        if (!choice || !assigned || !source || !ownsPart(choice,sequenceInManifestation,{
+        if (!choice || !source || !ownsPart(choice,sequenceInManifestation,{
           writer:writerId,release:"book:"+existing.id,offer:offer.key,transfer:source.transfer,
         })) {
           if (!runtime.automatic) throw new Error("This release already belongs to a different edition");
@@ -532,7 +529,7 @@ export async function planSnatchGroup(
       }
       retainExisting(existing);
       registration.bound(selectionIndex, existing.id);
-      return idempotentResult(repo, existing, runtime, !choiceId, assigned);
+      return idempotentResult(repo, existing, runtime, !choiceId, assigned ?? undefined);
     };
     const existingByDerived = repo.bookReleases.byInfoHash(derivedHash,request.mediaType);
     if (returningPart && existingByDerived?.id !== returningPart.releaseId)
@@ -630,17 +627,10 @@ export async function planSnatchGroup(
   try {
     if (reserved) stageReview(reserved);
     const writer = joined ?? writerId;
-    const prefix = choiceId ? submittedPrefix(repo,request,runtime,choiceId,writer) : [];
     return {
-      parts: request.parts, prefix,
+      parts: request.parts,
+      ...choiceId && bookRegistration(repo,request,runtime,choiceId,writer),
       before: () => runtime.assertWanted?.(),
-      reservation: choiceId ? {
-        read:() => choices.get(choiceId),
-        receipt:(_part,result) => ({
-          ...choices.transferReceipt("book:"+result.release.id,result.release.info_hash),
-          writer:result.jobId,
-        }),
-      } : undefined,
       rejected: rejectedSnatch,
       prepare:registerPart,
       cleanup,

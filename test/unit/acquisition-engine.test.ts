@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { CandidateHistory, discover } from "@podible/engine/choices";
-import { acquire, advance, drive, fulfill, prepared, ReconciledRejection, RejectedRelease, type Alternatives } from "@podible/engine/acquisition";
+import { resume, drive, fulfill, prepared, ReconciledRejection, RejectedRelease, NoMatch } from "@podible/engine/acquisition";
 import { acquisitionRoot, formatJobs, libraryFormats, managedRoots, type LibraryFormat } from "../../src/media/formats";
 import { isMachineJob } from "../../src/job-types";
 import { managedPaths } from "../../src/media/managed-storage";
@@ -66,7 +66,7 @@ function example(media: LibraryFormat, events: string[]) {
     inspect: phase("inspect"),
     claim: phase("claim"),
     async publish({ id }: { id: number }) { events.push("publish" + id); return "done" as const; },
-    async exhausted() { events.push("exhausted"); return "done" as const; },
+    terminal:{transaction,close(result:string) { if (result === "exhausted") events.push(result); }},
   };
 }
 
@@ -79,7 +79,7 @@ for (const action of ["resume","advance","stop","swap","skip"] as const)
     const history = new CandidateHistory([],saved);
     if (action === "advance" || action === "stop")
       history.record(new RejectedRelease("blocked","2"),action === "stop" ? "stop" : "next");
-    const run = acquire({
+    const run = drive(fulfill(prepared({
       ...adapter,
       discovery:{...adapter.discovery,resume:() => history.cursor("policy",choice => choice.cursor === "approved")},
       async select(id:number) {
@@ -89,7 +89,7 @@ for (const action of ["resume","advance","stop","swap","skip"] as const)
         const offer = action === "swap" ? 3 : id;
         return {release:{id:offer},parts:[{key:String(offer)}],approval:{existing:rankingId}};
       },
-    });
+    })));
     if (action === "swap" || action === "skip") {
       await expect(run).rejects.toThrow(/unsettled/i);
       expect(events).toEqual(["select2"]);
@@ -103,7 +103,7 @@ for (const action of ["resume","advance","stop","swap","skip"] as const)
 
 test("a failed decision write cannot reach the client or advance to another offer", async () => {
   const events:string[] = [];
-  await expect(acquire({
+  await expect(drive(fulfill(prepared({
     ...example("movie",events),
     async select(id:number) {
       const proposal = ranked(id);
@@ -111,7 +111,7 @@ test("a failed decision write cannot reach the client or advance to another offe
       proposal.approval.checkpoint.save = () => { throw new Error("lost reservation"); };
       return proposal;
     },
-  })).rejects.toThrow("lost reservation");
+  })))).rejects.toThrow("lost reservation");
   expect(events).toEqual(["pin1"]);
 });
 
@@ -123,7 +123,7 @@ for (const media of libraryFormats) {
     const events: string[] = [];
     const adapter = example(media, events);
     const stages: string[] = [];
-    await drive(fulfill(async () => prepared({
+    await drive(fulfill(prepared({
       ...adapter,
       async inspect(input: {id:number}) {
         const inspected = await adapter.inspect(input);
@@ -146,13 +146,13 @@ for (const media of libraryFormats) {
     for (const substitution of ["fixed", "allowed"] as const) {
       const events: string[] = [];
       const adapter = example(media, events);
-      await acquire({
+      await drive(fulfill(prepared({
         ...adapter,
         recovery: { transaction, substitution, record({ key }, action) { events.push(action + key); return action; } },
         async download(input) {
           return input.id === 1 ? new RejectedRelease("stalled", "1") : adapter.download(input);
         },
-      });
+      })));
       expect(events).toEqual(substitution === "fixed" ? ["select1", "attach1", "stop1"] :
         ["select1", "attach1", "next1", "select2", "attach2", "download2", "inspect2", "claim2", "publish2"]);
     }
@@ -162,7 +162,7 @@ for (const media of libraryFormats) {
 for (const stage of ["select","attach"] as const) test("a fixed choice cannot substitute after a "+stage+" skip",async () => {
   const events:string[] = [];
   const adapter = example("audio",events);
-  await acquire({
+  await drive(fulfill(prepared({
     ...adapter,
     recovery:{...adapter.recovery,substitution:"fixed"},
     async select(id) {
@@ -174,7 +174,7 @@ for (const stage of ["select","attach"] as const) test("a fixed choice cannot su
       return id === 1 ? new RejectedRelease("blocked","1") : {id};
     },
     async download(): Promise<never> { throw new Error("Unexpected observation"); },
-  });
+  })));
   expect(events).toEqual(stage === "select" ? ["select1","exhausted"] : ["select1","submit1"]);
 });
 
@@ -196,7 +196,7 @@ async function exerciseRanking(media:LibraryFormat) {
         return new RejectedRelease("blocked",String(id));
       },
     });
-    await drive(fulfill(async () => prepared(page(first,end),()=>true,continuation ? async position => {
+    await drive(fulfill(prepared(page(first,end),continuation ? async position => {
       events.push("search"+position);
       return page(position,position+1);
     } : undefined)));
@@ -211,7 +211,6 @@ async function exerciseRanking(media:LibraryFormat) {
 }
 
 const offer = {key:"offer",infoHash:"hash"};
-const eligible = {isBlocked:() => false};
 const receipt = (position:number) => ({ ...offer,position,read:(id:number) => ({id}) });
 
 test("a missing identity or conflicting receipts fail before any effects",async () => {
@@ -222,7 +221,7 @@ test("a missing identity or conflicting receipts fail before any effects",async 
     {registration:saved,transfer:saved}, {registration:{...saved,infoHash:""}},
     {transfer:{...saved,key:""}}, {registration:{...saved,position:-1}},
   ]) {
-    await expect(acquire({...adapter,checkpoints:{...eligible,...checkpoints}})).rejects.toThrow();
+    await expect(drive(fulfill(prepared({...adapter,checkpoints})))).rejects.toThrow();
   }
   expect(events).toEqual([]);
 });
@@ -230,28 +229,28 @@ test("a missing identity or conflicting receipts fail before any effects",async 
 test("a saved out-of-budget registration can settle, never grant an additional search",async () => {
   const events:string[] = [];
   const adapter = example("tv",events);
-  await acquire({...adapter,
-    checkpoints:{...eligible,registration:receipt(3)},
+  await drive(fulfill(prepared({...adapter,
+    checkpoints:{registration:receipt(3)},
     async download(input) {
       events.push("download"+input.id);
       return new RejectedRelease("stalled","old");
     },
-  });
+  })));
   expect(events).toEqual(["attach4","download4","exhausted"]);
 });
 
 test("the absolute budget excludes retained material and bounds the end of a reviewed batch",async () => {
   const events:string[] = [];
-  await acquire({...example("audio",events),discovery:{retained:[-1],first:1,end:100,attempt:n => n},
+  await drive(fulfill(prepared({...example("audio",events),discovery:{retained:[-1],first:1,end:100,attempt:n => n},
     async select(id:number) { events.push("check"+id); return "retry" as const; },
-  });
+  })));
   expect(events).toEqual(["check-1","check1","check2","exhausted"]);
 });
 
 test("a part blocked during selection cannot be approved or submitted", async () => {
   const events:string[] = [];
   const adapter = example("ebook",events);
-  await acquire({
+  await drive(fulfill(prepared({
     ...adapter,
     admission:{transaction,blocked:part => part.key === "tail"},
     async select(id) {
@@ -261,21 +260,21 @@ test("a part blocked during selection cannot be approved or submitted", async ()
       events.push(rejected.key+":"+action);
       return action;
     }},
-  });
+  })));
   expect(events).toEqual(["tail:stop"]);
 });
 
 test("a newly available pack gets priority without spending another search position", async () => {
   const events: string[] = [];
   const adapter = example("tv", events);
-  await acquire({
+  await drive(fulfill(prepared({
     ...adapter,
-    async select(id: number, next: Alternatives<number>) {
-      if (id === 1) next.insertRetained(4, 5);
+    fallback:{scoped:false,retained:async () => [4,5],async *nearby() { throw Error("Retained choices take priority"); }},
+    async select(id: number) {
       events.push("check" + id);
-      return "retry" as const;
+      return id === 1 ? new NoMatch("not found") : "retry" as const;
     },
-  });
+  })));
   expect(events).toEqual(["check1", "check4", "check5", "check2", "check3", "exhausted"]);
   expect(adapter.discovery.attempt(0)).toBe(1);
 });
@@ -284,19 +283,21 @@ test("a lost request stops before claiming files, not a fallback to a different 
   const events: string[] = [];
   const adapter = example("movie", events);
   let active = true;
-  await expect(acquire({
+  await expect(drive(fulfill(prepared({
     ...adapter,
     assertActive() { if (!active) throw new Error("withdrawn"); },
     async inspect(input) { active = false; return adapter.inspect(input); },
-  })).rejects.toThrow("withdrawn");
+  })))).rejects.toThrow("withdrawn");
   expect(events).toEqual(["select1", "attach1", "download1", "inspect1"]);
 });
 
 test("only a fresh registration may skip an unattached release", async () => {
   const events: string[] = [];
   const adapter = { ...example("movie", events), async attach() { return new RejectedRelease("blocked", "offer"); } };
-  expect(await advance({stage:"register",ports:adapter,release:{id:1}})).toBe("retry");
-  await expect(advance({stage:"register",ports:adapter,release:{id:1},pending:offer})).rejects.toThrow("Cannot reconcile pending registration");
+  await drive(fulfill(prepared(adapter)));
+  expect(events).toEqual(["select1","select2","select3","exhausted"]);
+  events.length = 0;
+  await expect(drive(fulfill(prepared({...adapter,checkpoints:{registration:receipt(0)}})))).rejects.toThrow("Cannot reconcile pending registration");
   expect(events).toEqual([]);
 });
 
@@ -305,19 +306,19 @@ test("restart checks publication before restoring a transfer or discovering alte
   const adapter = {
     ...example("movie",events),
     async select(): Promise<never> { throw new Error("rediscovered releases"); },
-    checkpoints:{...eligible,transfer:{...receipt(0),read(id:number) {events.push("restore");return {id};}}},
+    checkpoints:{transfer:{...receipt(0),read(id:number) {events.push("restore");return {id};}}},
   };
   const version = {
     async stagedVersion() { events.push("resume"); return {id:4}; },
     *reusableVersions() { events.push("reuse"); yield {id:2}; },
   };
-  await acquire({...adapter,...version});
+  await drive(fulfill(prepared({...adapter,...version})));
   expect(events.splice(0)).toEqual(["resume","publish4"]);
-  await acquire({...adapter,reusableVersions:version.reusableVersions});
+  await drive(fulfill(prepared({...adapter,reusableVersions:version.reusableVersions})));
   expect(events.splice(0)).toEqual(["restore","download1","inspect1","claim1","publish1"]);
-  await acquire({...adapter,checkpoints:eligible,reusableVersions:version.reusableVersions});
+  await drive(fulfill(prepared({...adapter,checkpoints:{},reusableVersions:version.reusableVersions})));
   expect(events.splice(0)).toEqual(["reuse","publish2"]);
-  await expect(acquire({...adapter,...version,checkpoints:{...eligible,registration:receipt(1)}}))
+  await expect(drive(fulfill(prepared({...adapter,...version,checkpoints:{registration:receipt(1)}}))))
     .rejects.toThrow("pending registration");
   expect(events).toEqual(["resume"]);
 });
@@ -326,23 +327,23 @@ test("only a confirmed rejection can advance past the recovered attempt", async 
   const events: string[] = [];
   const adapter = {
     ...example("movie",events),
-    checkpoints:{...eligible,registration:receipt(1)},
+    checkpoints:{registration:receipt(1)},
     recovery: { transaction, substitution:"allowed" as const, record(_:RejectedRelease, action:"next"|"stop") { events.push("rejected"); return action; } },
   };
   for (const reason of ["blocked", "capacity", "reuse"] as const) {
-    await expect(acquire({ ...adapter, async attach() { return new RejectedRelease(reason, "offer", "hash"); } }))
+    await expect(drive(fulfill(prepared({ ...adapter, async attach() { return new RejectedRelease(reason, "offer", "hash"); } }))))
       .rejects.toThrow("Cannot reconcile pending registration");
   }
   for (const [key,hash] of [["different","hash"],["offer","different"]] as const)
-    await expect(acquire({...adapter,async attach():Promise<RejectedRelease> { return new ReconciledRejection("blocked",key,hash,"absent"); }}))
+    await expect(drive(fulfill(prepared({...adapter,async attach():Promise<RejectedRelease> { return new ReconciledRejection("blocked",key,hash,"absent"); }}))))
       .rejects.toThrow("Cannot reconcile pending registration");
-  await expect(acquire({ ...adapter, async attach() { throw new Error("Interrupted"); } }))
+  await expect(drive(fulfill(prepared({ ...adapter, async attach() { throw new Error("Interrupted"); } }))))
     .rejects.toThrow("Interrupted");
   expect(events).toEqual([]);
-  await acquire({ ...adapter, async download(input) {
+  await drive(fulfill(prepared({ ...adapter, async download(input) {
     if (input.id === 2) return new RejectedRelease("stalled", "offer");
     return adapter.download(input);
-  } });
+  } })));
   expect(events).toEqual(["attach2","rejected","select3","attach3","download3","inspect3","claim3","publish3"]);
 });
 
@@ -351,9 +352,10 @@ test("a settled blocked registration follows policy before trying any later atte
     for (const substitution of ["fixed", "allowed"] as const) {
       const events: string[] = [];
       const adapter = example("tv", events);
-      await acquire({
+      await drive(fulfill(prepared({
         ...adapter,
-        checkpoints:{isBlocked:() => true,registration:receipt(1)},
+        admission:{transaction,blocked:part=>part.key === offer.key},
+        checkpoints:{registration:receipt(1)},
         async attach(input) {
           return input.id === 2 ? new ReconciledRejection("blocked", "offer", "hash", proof) : adapter.attach(input);
         },
@@ -361,7 +363,7 @@ test("a settled blocked registration follows policy before trying any later atte
           events.push([action, reason, key, hash].join(":"));
           return action;
         } },
-      });
+      })));
       expect(events).toEqual(substitution === "fixed" ? ["stop:blocked:offer:hash"] :
         ["next:blocked:offer:hash", "select3", "attach3", "download3", "inspect3", "claim3", "publish3"]);
     }
@@ -372,28 +374,28 @@ test("an ambiguous or missing cursor fails before effects", async () => {
   const events: string[] = [];
   const adapter = example("tv",events);
   for (const attempts of [[1],[1,2,2]]) {
-    await expect(acquire({ ...adapter,discovery:{attempt:i => attempts[i]!},
-      checkpoints:{...eligible,transfer:receipt(1)},
-    })).rejects.toThrow("ambiguous recovery attempt");
+    await expect(drive(fulfill(prepared({ ...adapter,discovery:{attempt:i => attempts[i]!},
+      checkpoints:{transfer:receipt(1)},
+    })))).rejects.toThrow("ambiguous recovery attempt");
   }
-  await expect(acquire({ ...adapter,discovery:{...adapter.discovery,retained:[-2,-1]},
-    checkpoints:{...eligible,inspection:{...offer,position:{retained:() => true},read:() => ({id:2})}},
-  })).rejects.toThrow("Ambiguous retained source");
+  await expect(drive(fulfill(prepared({ ...adapter,discovery:{...adapter.discovery,retained:[-2,-1]},
+    checkpoints:{inspection:{...offer,position:{retained:() => true},read:() => ({id:2})}},
+  })))).rejects.toThrow("Ambiguous retained source");
   expect(events).toEqual([]);
 });
 
 test("an interrupted retained inspection cannot widen; a rejected local source spends no search position", async () => {
   const events: string[] = [];
   const adapter = example("tv",events);
-  const checkpoints = {...eligible,inspection:{...offer,position:{retained:() => false},read:() => ({id:-1})}};
-  await expect(acquire({...adapter,checkpoints,async inspect() { throw new Error("Interrupted"); }}))
+  const checkpoints = {inspection:{...offer,position:{retained:() => false},read:() => ({id:-1})}};
+  await expect(drive(fulfill(prepared({...adapter,checkpoints,async inspect() { throw new Error("Interrupted"); }}))))
     .rejects.toThrow("Interrupted");
   expect(events).toEqual([]);
-  await acquire({ ...adapter,checkpoints,
+  await drive(fulfill(prepared({ ...adapter,checkpoints,
     async inspect(input) {
       return input.id < 0 ? new RejectedRelease("invalid-files","offer") : adapter.inspect(input);
     },
-  });
+  })));
   expect(events).toEqual(["select1","attach1","download1","inspect1","claim1","publish1"]);
 });
 
@@ -401,9 +403,10 @@ for (const media of libraryFormats) test(media + ": a blocked attachment and ins
   for (const substitution of ["fixed","allowed"] as const) {
     for (const saved of [{transfer:receipt(1)},{inspection:{...offer,position:1,read:() => ({id:2})}}]) {
       const events:string[] = [];
-      await acquire({...example(media,events),checkpoints:{...saved,isBlocked:() => true},
+      await drive(fulfill(prepared({...example(media,events),checkpoints:saved,
+        admission:{transaction,blocked:part=>part.key === offer.key},
         recovery:{transaction,substitution,record(r,action) { events.push(action+":"+r.reason); return action; }},
-      });
+      })));
       expect(events).toEqual(substitution === "fixed" ? ["stop:blocked"] :
         ["next:blocked","select3","attach3","download3","inspect3","claim3","publish3"]);
     }
@@ -412,10 +415,10 @@ for (const media of libraryFormats) test(media + ": a blocked attachment and ins
 
 test("publication failure propagates without selecting another release", async () => {
   const events: string[] = [];
-  await expect(acquire({
+  await expect(drive(fulfill(prepared({
     ...example("tv", events),
     async publish() { throw new Error("pending verification"); },
-  })).rejects.toThrow("pending verification");
+  })))).rejects.toThrow("pending verification");
   expect(events).toEqual(["select1", "attach1", "download1", "inspect1", "claim1"]);
 });
 
@@ -442,7 +445,7 @@ function multipart(events:string[], reject?:number) {
 for (const reject of [undefined, 12]) test("partial arrival parks only after all ready parts succeed: "+reject, async () => {
   const events:string[] = [];
   const adapter = multipart(events,reject);
-  const run = acquire({
+  const run = drive(fulfill(prepared({
     ...adapter,
     recovery:{transaction,substitution:"fixed",record(rejection,action) {
       events.push(action+rejection.key);
@@ -455,7 +458,7 @@ for (const reject of [undefined, 12]) test("partial arrival parks only after all
         throw new Error("Waiting for third part");
       }};
     },
-  });
+  })));
   if (reject) await run;
   else await expect(run).rejects.toThrow("Waiting for third part");
   expect(events).toEqual(["select1","attach1","download1","inspect11","claim11","publish11","inspect12",
@@ -466,17 +469,17 @@ test("multipart observation cannot bypass the original registration or run under
   const events:string[] = [];
   const adapter = {
     ...multipart(events),
-    checkpoints:{...eligible,registration:receipt(1)},
+    checkpoints:{registration:receipt(1)},
   };
-  await expect(acquire({...adapter,async attach() { return new RejectedRelease("blocked","offer"); }}))
+  await expect(drive(fulfill(prepared({...adapter,async attach() { return new RejectedRelease("blocked","offer"); }}))))
     .rejects.toThrow("Cannot reconcile pending registration");
   let revoked = false;
-  await expect(acquire({...adapter,assertActive() { if (revoked) throw new Error("Lost lease"); },
-    async attach(input) { revoked = true; return input; }})).rejects.toThrow("Lost lease");
+  await expect(drive(fulfill(prepared({...adapter,assertActive() { if (revoked) throw new Error("Lost lease"); },
+    async attach(input) { revoked = true; return input; }})))).rejects.toThrow("Lost lease");
   expect(events).toEqual([]);
-  await acquire({...adapter,async attach(input) {
+  await drive(fulfill(prepared({...adapter,async attach(input) {
     return input.id === 2 ? new ReconciledRejection("blocked",offer.key,offer.infoHash,"absent") : input;
-  }});
+  }})));
   expect(events).toEqual(["select3","download3",
     "inspect31","claim31","publish31","inspect32","claim32","publish32","inspect33","claim33","publish33"]);
 });
@@ -487,20 +490,20 @@ for (const substitution of ["fixed","allowed"] as const)
     const adapter = multipart(events,22);
     const rankingId = "a".repeat(64);
     const history = new CandidateHistory([],{key:"22",position:1,baseline:"policy",cursor:"approved",rankingId});
-    await acquire({
+    await drive(fulfill(prepared({
       ...adapter,
       discovery:{...adapter.discovery,resume() {
         const cursor = history.cursor("policy",choice => choice.rankingId === rankingId);
         events.push(cursor.kind);
         return cursor;
       }},
-      checkpoints:{...eligible,transfer:{...receipt(1),key:"22"}},
+      checkpoints:{transfer:{...receipt(1),key:"22"}},
       recovery:{transaction,substitution,record(rejection,action) {
         history.record(rejection,action);
         events.push(action+rejection.key);
         return action;
       }},
-    });
+    })));
     expect(events).toEqual([
       "download2","inspect21","claim21","publish21","inspect22",
       ...(substitution === "fixed" ? ["stop22"] : [
@@ -515,28 +518,27 @@ test("multipart transfers resume without rerunning earlier phases or exhausting 
   const { items, assertActive, download, inspect, claim, publish } = example("audio", events);
   const scope = { items, assertActive };
   const adapter = multipart(events);
-  await acquire(adapter);
+  await drive(fulfill(prepared(adapter)));
   expect(events).toEqual(["select1","attach1","download1",
     "inspect11","claim11","publish11","inspect12","claim12","publish12","inspect13","claim13","publish13"]);
   events.length = 0;
-  await acquire({...adapter,checkpoints:{...eligible,transfer:receipt(1)}});
+  await drive(fulfill(prepared({...adapter,checkpoints:{transfer:receipt(1)}})));
   expect(events).toEqual(["download2",
     "inspect21","claim21","publish21","inspect22","claim22","publish22","inspect23","claim23","publish23"]);
   events.length = 0;
   const inspection = {...offer,position:1,read:() => ({id:22})};
-  await expect(acquire({...adapter,checkpoints:{...eligible,inspection:{...inspection,
+  await expect(drive(fulfill(prepared({...adapter,checkpoints:{inspection:{...inspection,
     validate() { throw new Error("Missing part receipts"); },
-  }}}))
+  }}}))))
     .rejects.toThrow("Missing part receipts");
   expect(events).toEqual([]);
-  await acquire({...adapter,checkpoints:{...eligible,inspection}});
+  await drive(fulfill(prepared({...adapter,checkpoints:{inspection}})));
   expect(events).toEqual(["inspect22","claim22","publish22"]);
   events.length = 0;
-  await advance({stage:"resume",ports:{...scope, download, inspect, claim, publish},
-    eligibility:{isBlocked:() => false},saved:{...offer,attachment:{id:3}}});
+  await drive(fulfill(prepared({...example("audio",events),download,inspect,claim,publish,checkpoints:{transfer:receipt(2)}})));
   expect(events).toEqual(["download3", "inspect3", "claim3", "publish3"]);
   events.length = 0;
-  await advance({stage:"inspect",ports:{...scope, inspect, claim, publish},source:{id:3}});
+  await drive(fulfill(resume({id:3},{...scope,inspect,claim,publish})));
   expect(events).toEqual(["inspect3", "claim3", "publish3"]);
 });
 
@@ -544,7 +546,7 @@ test("an empty or duplicated item scope cannot start any attempt", async () => {
   const events: string[] = [];
   const adapter = example("tv", events);
   for (const items of [[], [...adapter.items, ...adapter.items]]) {
-    await expect(acquire({ ...adapter, items })).rejects.toThrow("distinct acquisition items");
+    await expect(drive(fulfill(prepared({ ...adapter, items })))).rejects.toThrow("distinct acquisition items");
   }
   expect(events).toEqual([]);
 });

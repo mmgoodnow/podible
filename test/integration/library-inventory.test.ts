@@ -71,7 +71,7 @@ test("library inventory counts only available publications, rolls up formats, an
     const acquisition = queueTvAcquisition(f.repo, request.requestId, "initial").acquisition;
     const version = f.repo.tv.recordVersion(acquisition.id, { identityVerified: true }, [{ id: randomUUID(), relativePath: tv.relativePath, sizeBytes: tv.size, probe: {}, episodeIds: request.episodeIds.slice(0, 2) }]);
     f.repo.tv.stagePublication(request.targetId, version);
-    f.repo.tv.promotePublication(request.targetId, version, 0); f.repo.tv.clearPublication(request.targetId, version);
+    f.repo.tv.promotePublication(request.targetId, version, 0, {verified:request.episodeIds.slice(0,2).map(id=>"tv:"+request.targetId+":"+id)}); f.repo.tv.clearPublication(request.targetId, version);
     await fs.symlink(tv.path, path.join(f.root, "plex-view.mkv")); // Derived views add no payload bytes.
     await fs.writeFile(path.join(f.roots.tv, "unregistered-download.mkv"), Buffer.alloc(9999));
     const inventory = libraryInventorySchema.parse(await readLibraryInventory(f.repo));

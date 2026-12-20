@@ -1,5 +1,7 @@
 import { ProviderFailure } from "../../src/media/provider-failure";
 import { processOptimisticCrossSeeds } from "../../src/media/cross-seed-monitor";
+import { ingestItemFeed } from "../../src/media/reuse-items";
+import { runCopyDispatch } from "../../src/media/reuse-dispatch";
 import { claimMaintenance } from "../fixtures/pressure";
 import { RegistrationJournal } from "@podible/lifecycle/registration";
 import { configureDelivery, drainDeliveries, addressFor } from "../fixtures/notifications";
@@ -624,6 +626,105 @@ test("a mismatch on first observation survives a lost removal reply without remo
   expect(f.records.has(offer("original").transfer.id)).toBe(true);
   expect(removals).toBe(1);
   expect(f.registrations).toEqual(["original","mirror-a"]);
+});
+
+test.each(["saved","feed"] as const)("registered %s offer seeds the approved files without rediscovery",async origin=>{
+  using f = fixture("fresh");
+  const discover = f.services.discover;
+  let rows:Awaited<ReturnType<typeof discover>> = [];
+  f.services.discover = async scope=>{
+    rows = await discover(scope);
+    const primary = rows.find(row=>row.release.externalId==="original")!;
+    const matchingCopies = rows.filter(row=>row.release.externalId.startsWith("mirror-")).reverse();
+    return origin==="saved" ? [{...primary,matchingCopies}] : [primary];
+  };
+  await f.app.run((await f.app.command("first")).jobId!);
+  const app = f.restart();
+  f.services.discover = async ()=>{throw Error("Unexpected rediscovery");};
+  if (origin==="feed") {
+    const mirrors = rows.filter(row=>row.release.externalId.startsWith("mirror-")).reverse();
+    expect(()=>ingestItemFeed(app.repo,f.services,workId,[{...mirrors[0]!,
+      release:{...mirrors[0]!.release,externalId:"https://private.invalid/token"}}])).toThrow();
+    f.services.recent = async family=>{
+      expect(family).toBe(album.family);
+      return [{workId,offers:mirrors}];
+    };
+    await app.run(app.repo.createJob({type:"indexer_feed_sync"}).id);
+    const [feed] = app.repo.listJobsByType("torrent_reuse_feed");
+    await app.run(feed!.id);
+  } else {
+    expect(runCopyDispatch(app.repo)).toBe(true);
+    expect(app.db.query("SELECT DISTINCT target_id FROM lifecycle_selected_copies").values()).toEqual([[workId]]);
+  }
+  const [job] = app.repo.listJobsByType("torrent_reuse");
+  const claimed = f.restart();
+  f.state.interrupt = true;
+  await expect(claimed.step(job!.id)).rejects.toThrow("Lost register response");
+  expect(claimed.db.query("SELECT count(*) FROM lifecycle_reuse_pending").values()).toEqual([[1]]);
+  if (origin==="feed") claimed.db.run("DELETE FROM release_inbox");
+  else claimed.db.run("DELETE FROM lifecycle_selected_copies");
+  f.services.metainfo = async ()=>{throw Error("Provider offline");};
+  const resumed = f.restart();
+  await resumed.run(job!.id);
+  const receipt = resumed.repo.crossSeed.selectedReceipt(job!.id,"transfer:mirror-a")!;
+  expect(receipt.origin).toBe(origin==="feed"?"rss":"acquisition-search");
+  expect(receipt.command.source).toBeDefined();
+  expect(receipt.outcome?.kind).toBe("seeding");
+  expect(f.registrations).toEqual(["original","mirror-a"]);
+  expect(resumed.db.query("SELECT transfer_id,file_id,seeded_at IS NOT NULL FROM lifecycle_seed_files").values())
+    .toEqual([["transfer:mirror-a",f.disc("original").id,1]]);
+});
+
+test.each(["decision","feed","policy","foreign"] as const)("registered reuse rejects changed %s evidence",async fault=>{
+  using f = fixture("fresh");
+  const {repo,command,run,db} = f.app;
+  const discover = f.services.discover;
+  let mirrors:Awaited<ReturnType<typeof discover>> = [];
+  f.services.discover = async scope=>{
+    const rows = await discover(scope);
+    mirrors = rows.filter(row=>row.release.externalId==="mirror-a");
+    return rows;
+  };
+  await run((await command("first")).jobId!);
+  if (fault==="foreign") {
+    const mirror = mirrors[0]!;
+    expect(()=>ingestItemFeed(repo,f.services,workId,[{...mirror,transfer:{...mirror.transfer,clientId:"foreign"}}]))
+      .toThrow("Foreign seed client");
+    expect(repo.listJobsByType("torrent_reuse_feed")).toHaveLength(0);
+    return;
+  }
+  const feed = ingestItemFeed(repo,f.services,workId,mirrors);
+  await run(feed.id);
+  const [job] = repo.listJobsByType("torrent_reuse");
+  f.services.discover = async ()=>{throw Error("Unexpected rediscovery");};
+  if (fault==="decision") db.run("UPDATE lifecycle_acquisitions SET decision_json=NULL WHERE reason='reuse'");
+  if (fault==="feed") db.run("UPDATE release_inbox SET payload_json='{}'");
+  if (fault==="policy") f.state.mirror = "not-an-offer";
+  const resumed = f.restart();
+  if (fault==="policy") await resumed.run(job!.id);
+  else await expect(resumed.run(job!.id)).rejects.toThrow(fault==="decision"?"Changed seed admission":"Missing retained item offer");
+  expect(f.registrations).toEqual(["original"]);
+  expect(resumed.db.query("SELECT * FROM lifecycle_seed_files").all()).toEqual([]);
+});
+
+test("scheduled seed monitoring uses the approved file origin after restart", async () => {
+  using f = fixture("fresh");
+  const {command,run,repo} = f.app;
+  const first = await command("first");
+  await run(first.jobId!);
+  const owner = {requestId:first.requestId};
+  await run((await command("first","upgrade",owner)).jobId!);
+  await run((await command("first","reuse",owner)).jobId!);
+  const id = offer("mirror-a").transfer.id;
+  expect(f.records.get(id)?.state).toBe("seeding");
+  blockRelease(repo,"remaster");
+  const resumed = f.restart();
+  const job = resumed.repo.createJob({type:"torrent_stewardship_collect",maxAttempts:1});
+  const claim = claimMaintenance(resumed.repo,job.id);
+  await processOptimisticCrossSeeds({...claim(resumed.repo),itemServices:f.services});
+  expect(f.records.get(id)?.state).toBe("inactive");
+  expect(f.records.has(offer("remaster").transfer.id)).toBe(true);
+  expect(resumed.repo.crossSeed.optimisticRegistrations()[0]?.status).toBe("monitoring");
 });
 
 test("scheduled monitoring settles a lost mismatch removal after the acquisition finished", async () => {

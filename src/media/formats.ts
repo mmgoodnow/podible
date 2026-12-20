@@ -1,4 +1,30 @@
 import type { AppSettings, JobType } from "../app-types";
+import { bookFamily as book } from "@podible/books/family";
+import { movieFamily as movie } from "@podible/movies/family";
+import { tvFamily as tv } from "@podible/tv/family";
+import type { CatalogClients, CatalogPolicy } from "./item-family";
+
+const localCatalogs = [book,movie,tv] as const;
+
+// Both processes import the same statically linked policies. No descriptor
+// owns an external client or loads code based on a request or setting.
+export function linkFamilies(clients?:CatalogClients,...catalogs:CatalogPolicy[]) {
+  if (!!clients !== !!catalogs.length) throw Error("Catalog policies and clients must be linked together");
+  const policies = [...localCatalogs,...catalogs] as const;
+  const names = new Set<string>();
+  for (const {family} of policies) {
+    if (!family.trim() || names.has(family)) throw Error("Unsupported or ambiguous media family");
+    names.add(family);
+  }
+  return {policies,clients};
+}
+
+export const linkedFamilies = linkFamilies();
+export const [bookFamily,movieFamily,tvFamily] = linkedFamilies.policies;
+
+export function usesExternalCatalog(policy:typeof linkedFamilies.policies[number]):policy is CatalogPolicy {
+  return !localCatalogs.some(local => local === policy);
+}
 
 type Inventory = {
   catalog: { hasBooks(): boolean };

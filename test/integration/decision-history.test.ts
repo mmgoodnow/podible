@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { application } from "../fixtures/application";
 import { AttemptStore } from "@podible/lifecycle/store";
-import { recover, RejectedRelease } from "@podible/engine/acquisition";
+import { drive, fulfill, prepared, RejectedRelease } from "@podible/engine/acquisition";
 import { hashSessionToken } from "../../src/auth";
 import { openDatabase } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
@@ -96,10 +96,18 @@ test("a committed stop survives a restart even when a new policy would allow ano
   history.record(new RejectedRelease("blocked","one"),"stop");
   const replay = new BooksRepo(db).candidateHistory(job.id,acquisitionId);
   expect(replay.cursor(baseline,() => true)).toMatchObject({kind:"stop",position:0});
-  expect(await recover({items:["pack"],assertActive() {},recovery:{
-    transaction: decide => repo.transaction(decide), substitution:"allowed",
-    record: (offer,action) => replay.record(offer,action),
-  }},replay.find("one")!)).toBe("done");
+  const unexpected = async ():Promise<never> => { throw Error("Stopped source reopened"); };
+  expect(await drive(fulfill(prepared({
+    items:["pack"],assertActive() {},
+    discovery:{attempt:position=>position}, select:unexpected,
+    admission:{transaction:write=>repo.transaction(write),blocked:()=>false},
+    checkpoints:{history:replay,transfer:{key:"one",infoHash:"a".repeat(40),position:0,read:()=>1}},
+    attach:unexpected,download:unexpected,inspect:unexpected,claim:unexpected,publish:unexpected,
+    recovery:{
+      transaction: decide => repo.transaction(decide), substitution:"allowed",
+      record: (offer,action) => replay.record(offer,action),
+    },
+  })))).toBe("done");
   expect(new AttemptStore(db).decisions(acquisitionId)).toHaveLength(2);
 });
 

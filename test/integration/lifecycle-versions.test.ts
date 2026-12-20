@@ -5,6 +5,7 @@ import { VersionStore } from "@podible/lifecycle/store";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { expect, test } from "bun:test";
 import { LifecycleStore } from "@podible/lifecycle/store";
+import { requireCurrentInstallation } from "../../src/db/lifecycle/installation";
 import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -81,6 +82,30 @@ test("use belongs to the served edition and counts days rather than range reques
   expect(store.history("audio:1").filter(e=>e.event==="accessed")).toHaveLength(2);
 });
 
+for (const scope of ["movie:4","tv:4"]) test("upgrade refuses an unproven pending selection: "+scope,()=>{
+  using db = fixture();
+  db.run("UPDATE lifecycle_installation SET revision=55");
+  db.run("DELETE FROM lifecycle_events WHERE event=?",["promotion:"+scope]);
+  const before = db.query("SELECT * FROM lifecycle_publications ORDER BY item_id,status").all();
+  expect(()=>requireCurrentInstallation(db)).toThrow("Finish or abort this publication with the previous worker");
+  expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[55]]);
+  expect(db.query("SELECT * FROM lifecycle_publications ORDER BY item_id,status").all()).toEqual(before);
+  expect(db.query("SELECT 1 FROM lifecycle_events WHERE event=?").get("promotion:"+scope)).toBeNull();
+});
+
+test("upgrade preserves fully promoted batches for acknowledgement without minting grants",()=>{
+  using db = fixture();
+  const repo = new BooksRepo(db);
+  repo.movies.selectVersion(4,2,0,{verified:["movie:4"]});
+  repo.tv.promotePublication(4,2,0,{verified:["tv:4:10","tv:4:11"],verifiedSeasonPack:true});
+  db.exec("UPDATE lifecycle_installation SET revision=55; DELETE FROM lifecycle_events WHERE event LIKE 'promotion:%'");
+  requireCurrentInstallation(db);
+  expect(db.query("SELECT 1 FROM lifecycle_events WHERE event LIKE 'promotion:%'").all()).toEqual([]);
+  repo.movies.clearPublication(4,2);
+  repo.tv.clearPublication(4,2);
+  expect(db.query("SELECT * FROM lifecycle_publication_intents").all()).toEqual([]);
+});
+
 test("mixed catalog reopens with only one writable request and attempt history", () => {
   using source = fixture();
   const directory = mkdtempSync(join(tmpdir(), "application-test-"));
@@ -104,16 +129,16 @@ test("mixed catalog reopens with only one writable request and attempt history",
     expect(db.query(`SELECT name FROM sqlite_schema WHERE name IN
       ('movie_targets','tv_targets','tv_active_episodes','media_torrents')`).all()).toEqual([]);
     const store = new LifecycleStore(db);
-    expect(() => repo.movies.selectVersion(4,2,1)).toThrow("changed during publication");
-    expect(() => repo.tv.promotePublication(4,2,1)).toThrow("expected revision");
+    expect(() => repo.movies.selectVersion(4,2,1, {verified:["movie:4"]})).toThrow("changed during publication");
+    expect(() => repo.tv.promotePublication(4,2,1, {verified:["tv:4:10","tv:4:11"],verifiedSeasonPack:true})).toThrow("expected revision");
     expect(store.item("movie:4")).toMatchObject({ active: "movie:1", staged: "movie:2" });
     expect(store.item("tv:4:10")).toMatchObject({ active: "tv:1", staged: "tv:2" });
-    repo.movies.selectVersion(4,2,0);
-    repo.tv.promotePublication(4,2,0);
+    repo.movies.selectVersion(4,2,0, {verified:["movie:4"]});
+    repo.tv.promotePublication(4,2,0, {verified:["tv:4:10","tv:4:11"],verifiedSeasonPack:true});
     // Crash after selecting but before acknowledging. Repeating the selection
     // must not change revisions or touch a second policy on the same movie.
-    repo.movies.selectVersion(4,2,0);
-    repo.tv.promotePublication(4,2,0);
+    repo.movies.selectVersion(4,2,0, {verified:["movie:4"]});
+    repo.tv.promotePublication(4,2,0, {verified:["tv:4:10","tv:4:11"],verifiedSeasonPack:true});
     repo.movies.clearPublication(4,2);
     repo.tv.clearPublication(4,2);
     expect(db.query("SELECT * FROM lifecycle_publication_intents").all()).toEqual([]);

@@ -2,7 +2,8 @@ import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { installVersionOrigins, installTransferFiles, registrationColumn, registrationIndex, installRegistrations, transferCustodySchema } from "./schema";
 import { reservationManifest } from "./attempts";
-import { RegistrationJournal } from "./registration";
+import { ReleaseStore } from "./releases";
+import { RegistrationJournal, torrentLocation, type TorrentOwnership } from "./registration";
 import { contributionOffer, sourceOrigin } from "./contributions";
 import { assertVersionMembership, fileManifest } from "./versions";
 
@@ -252,29 +253,57 @@ export class InventoryStore {
       DROP TABLE temp.saved_registrations;`);
   }
 
-  registerReservedTransfer(id: string, client: string, native: string, location: string, offer: string): number {
-    return this.db.transaction(() => {
-      const row = this.db.query<{registration_id:number|null},[string,string,string,string,string]>(`
-        SELECT registration_id FROM lifecycle_transfers WHERE id=? AND id<>'' AND client_id=? AND native_id=?
-          AND (registration_id IS NULL OR (location_json=? AND offer_key=?))`).get(id,client,native,location,offer);
-      if (!row) throw new Error("Transfer registration conflict");
-      if (row.registration_id !== null) return row.registration_id;
-      this.writable(id);
-      const registration = this.nextRegistration();
-      if (!this.db.run(`UPDATE lifecycle_transfers SET registration_id=?,location_json=?,offer_key=?
-        WHERE id=? AND registration_id IS NULL`,[registration,location,offer,id]).changes)
-        throw new Error("Transfer registration conflict");
-      return registration;
-    })();
+  // An opaque receipt must name the existing reservation. A new identity
+  // may allocate a key, but must never adopt an unregistered client row.
+  registerReservedTransfer(id:string, client:string, native:string, location:string, offer:string) {
+    return this.registration(client,native,location,offer,{id}).registration;
   }
 
-  reserveRegistration(clientId: string, nativeId: string, location: string, offer: string) {
-    const registration = this.nextRegistration();
-    const id = "torrent:" + registration;
-    if (!this.db.run(`INSERT INTO lifecycle_transfers(id,client_id,native_id,consumer_manifest,registration_id,location_json,offer_key)
-      VALUES(?,?,?,'[]',?,?,?) ON CONFLICT DO NOTHING`,[id,clientId,nativeId,registration,location,offer]).changes)
-      throw new Error("Transfer identity conflict");
-    return id;
+  reserveRegistration(client:string, native:string, location:string, offer:string, storage?:TorrentOwnership) {
+    return this.registration(client,native,location,offer,{storage}).id;
+  }
+
+  private registration(clientId:string, nativeId:string, location:string, offer:string,
+    {id:pin,storage}:{id?:string;storage?:TorrentOwnership}) {
+    if (!clientId || !nativeId) throw Error("Transfer identity conflict");
+    return this.db.transaction(() => {
+      new RegistrationJournal(this.db).assertWritable({clientId,infoHash:nativeId});
+      const row = this.db.query<TorrentOwnership & {
+        id:string; registration_id:number|null; location_json:string; offer_key:string; consumer_manifest:string|null;
+      },[string,string]>(`SELECT id,registration_id,location_json,offer_key,consumer_manifest,
+          backend,root_path,root_token,ownership_tag FROM lifecycle_transfers WHERE client_id=? AND native_id=?`)
+        .get(clientId,nativeId);
+      if (pin!==undefined && (!pin || row?.id!==pin || row.consumer_manifest===null ||
+          row.backend!==null || row.ownership_tag!==null || row.root_path!==null || row.root_token!==null ||
+          (row.registration_id!==null && row.offer_key!==offer))) throw Error("Transfer registration conflict");
+      if (pin===undefined && row && row.registration_id===null) throw Error("Transfer identity conflict");
+      // A selected release owns its exact transfer even without a catalog tag.
+      if (storage && row && !row.backend && !row.ownership_tag && (storage.backend || storage.ownership_tag) &&
+          this.db.query("SELECT 1 FROM lifecycle_source_pairs WHERE transfer_id=? AND release_id=?").get(row.id,row.offer_key))
+        throw Error("Torrent ownership conflicts with assigned release");
+      if (row?.registration_id!=null && row.location_json!==location &&
+          (!storage || JSON.stringify(torrentLocation(JSON.parse(row.location_json)))!==location))
+        throw Error("Torrent binding uses another layout");
+      const registration = row?.registration_id ?? this.nextRegistration();
+      const id = row?.id ?? "torrent:"+registration;
+      if (!row) {
+        this.register({id,clientId,nativeId});
+        if (offer) new ReleaseStore(this.db).reserve("offer:"+offer);
+      }
+      if (row?.registration_id==null && !this.db.run(`UPDATE lifecycle_transfers
+        SET registration_id=?,location_json=?,offer_key=? WHERE id=? AND registration_id IS NULL`,
+        [registration,location,offer,id]).changes) throw Error("Transfer registration conflict");
+      if (storage) {
+        if (row) for (const key of ["backend","root_path","root_token","ownership_tag"] as const)
+          if (storage[key]!==null && row[key]!==null && storage[key]!==row[key])
+            throw Error("Torrent ownership conflicts at "+key);
+        if (!this.db.run(`UPDATE lifecycle_transfers SET backend=coalesce(backend,?),root_path=coalesce(root_path,?),
+          root_token=coalesce(root_token,?),ownership_tag=coalesce(ownership_tag,?) WHERE id=?`,
+          [storage.backend,storage.root_path,storage.root_token,storage.ownership_tag,id]).changes)
+          throw Error("Transfer storage identity changed");
+      }
+      return {id,registration};
+    })();
   }
 
   observeRegistration(id: number, snapshot: string) {
@@ -291,20 +320,6 @@ export class InventoryStore {
       VALUES(?,?,?) ON CONFLICT(transfer_id) DO NOTHING`, [transfer,work,new Date().toISOString()]);
     if (!this.db.query("SELECT 1 FROM lifecycle_transfer_custody WHERE transfer_id=? AND work_id=?").get(transfer,work))
       throw new Error("Transfer belongs to another work");
-  }
-
-  bindStorage(id: string, authority: {
-    backend: string | null; root_path: string | null; root_token: string | null; ownership_tag: string | null;
-  }) {
-    const { backend,root_path,root_token,ownership_tag } = authority;
-    const result = this.db.run(`UPDATE lifecycle_transfers SET backend=coalesce(backend,?2),root_path=coalesce(root_path,?3),
-      root_token=coalesce(root_token,?4),ownership_tag=coalesce(ownership_tag,?5)
-      WHERE id=?1 AND (backend IS NULL OR ?2 IS NULL OR backend=?2)
-        AND (root_path IS NULL OR ?3 IS NULL OR root_path=?3)
-        AND (root_token IS NULL OR ?4 IS NULL OR root_token=?4)
-        AND (ownership_tag IS NULL OR ?5 IS NULL OR ownership_tag=?5)`,
-      [id,backend,root_path,root_token,ownership_tag]);
-    if (result.changes !== 1) throw new Error("Transfer storage identity changed");
   }
 
   // Install after the catalog tables, in the same transaction as the inventory.
@@ -345,6 +360,27 @@ export class InventoryStore {
     if (!this.db.query("SELECT 1 FROM lifecycle_transfers WHERE id=? AND client_id=? AND native_id=?")
       .get(id,clientId,nativeId)) throw new Error("Transfer identity conflict");
     return true;
+  }
+
+  // Only confirmation adds a consumer. A transfer can retain its original
+  // offer while a contribution identifies a different, exact source release.
+  assign(acquisition:string, transfer:{id:string;clientId:string;nativeId:string;offerKey:string},
+    release:string|null, at:string, offer?:string) {
+    if (!this.db.query(`SELECT 1 FROM lifecycle_transfers
+      WHERE id=? AND client_id=? AND native_id=? AND (registration_id IS NULL OR offer_key=?)`)
+      .get(transfer.id,transfer.clientId,transfer.nativeId,transfer.offerKey))
+      throw Error("Transfer identity conflict");
+    const releases = new ReleaseStore(this.db);
+    if (offer) {
+      releases.reserve(offer);
+      releases.attach(acquisition,offer);
+    }
+    const added = this.attach(acquisition,transfer.id,at);
+    if (release) {
+      if (release!==offer) releases.attach(acquisition,release);
+      this.pair(acquisition,transfer.id,release);
+    }
+    if (added) this.settleSources(acquisition,transfer.id);
   }
 
   attach(acquisitionId: string, transferId: string, at: string) {
@@ -432,7 +468,7 @@ export class InventoryStore {
 
   // A late transfer can settle only the exact claim saved before attachment.
   // Neither a sibling transfer nor a changed decision can substitute for it.
-  settleSources(acquisition: string, transfer: string) {
+  private settleSources(acquisition: string, transfer: string) {
     const pending = this.db.query<{version_id:string;expected_release:string},[string,string]>(`
       SELECT h.version_id,h.expected_release FROM lifecycle_origin_holds h
       JOIN lifecycle_versions v ON v.id=h.version_id

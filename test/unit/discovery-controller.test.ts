@@ -3,9 +3,9 @@ import { Database } from "bun:sqlite";
 import { z } from "zod";
 import { RankingStore, rankingsSchema } from "@podible/lifecycle/rankings";
 import { rankings } from "../../src/media/ranking";
-import { RejectedRelease } from "@podible/engine/acquisition";
+import { reviewedChoices, RejectedRelease } from "@podible/engine/acquisition";
 import { CandidateHistory } from "@podible/engine/choices";
-import { reviewedChoices, selectionCheckpoint } from "../../src/worker/selection";
+import { probeReplacement, selectionCheckpoint } from "../../src/worker/selection";
 
 const initial = {position:0,key:"first",rankingId:"original"};
 
@@ -28,7 +28,7 @@ test("replay does not write another approval and a probe only revises the reject
       return checkpoint.receipt({...initial,rankingId:"updated"},undefined);
     },
   }),{
-    checkpoint,resume:checkpoint.cursor,fixed:false,offset:0,
+    probe:probeReplacement,checkpoint,resume:checkpoint.cursor,fixed:false,offset:0,
     eligible:()=>true,members:key=>[{key}],
     async search() { throw Error("Saved source already suffices"); },
   });
@@ -45,7 +45,7 @@ test("a fresh replacement cannot commit against a cursor that closed during sear
   const checkpoint = selectionCheckpoint(history,"scope");
   checkpoint.save(initial);
   const plan = reviewedChoices(["first"],{
-    checkpoint,resume:checkpoint.cursor,fixed:false,offset:0,
+    probe:probeReplacement,checkpoint,resume:checkpoint.cursor,fixed:false,offset:0,
     eligible:()=>true,members:key=>[{key}],
     async search() {
       history.record(new RejectedRelease("stalled","first"),"stop");
@@ -59,7 +59,7 @@ test("a fresh replacement cannot commit against a cursor that closed during sear
 test("a later page reserves absolute positions and cannot replay another edition", () => {
   const history = new CandidateHistory([]);
   const checkpoint = selectionCheckpoint(history,"books");
-  const policy = {checkpoint,first:1,offset:0,resume:checkpoint.cursor,fixed:false,
+  const policy = {probe:probeReplacement,checkpoint,first:1,offset:0,resume:checkpoint.cursor,fixed:false,
     eligible:()=>true,members:(key:string)=>[{key}]};
   const page = reviewedChoices(["edition","other"],policy);
   const pin = () => "ranking";
@@ -80,7 +80,7 @@ test("the selected row is immutable but only permitted alternatives survive adva
   const checkpoint = selectionCheckpoint(history,"scope");
   checkpoint.save(initial);
   const page = reviewedChoices<string>(()=>({current:"first",remaining:["excluded","next"]}),{
-    checkpoint,offset:0,resume:checkpoint.cursor,fixed:false,
+    probe:probeReplacement,checkpoint,offset:0,resume:checkpoint.cursor,fixed:false,
     eligible:()=>true,members:key=>[{key}],
   });
   const unexpected = () => { throw Error("Unexpected provider call or approval"); };

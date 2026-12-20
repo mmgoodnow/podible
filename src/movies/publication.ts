@@ -1,4 +1,4 @@
-import { movieFamily } from "@podible/movies/family";
+import { movieFamily } from "../media/formats";
 import type { MovieRepo } from "./repo";
 import type { Movie } from "./types";
 import { contentFile, plexEvidence, publishToPlex, reconcileView, type PublicationRequest, type ViewRoots } from "../media/publication";
@@ -71,7 +71,7 @@ export function publishMovieVersion(input:PublicationRequest & {
     requestScan:({paths})=>library.scan(paths),
     verify:({movie,paths})=>library.verify(movie,paths),
     failure: "Plex has not verified the expected movie and content paths; previous version remains active",
-    promote:revision=>repo.selectVersion(targetId,versionId,revision,{plexVerified:true}),
+    promote:(revision,verified)=>repo.selectVersion(targetId,versionId,revision,{plexVerified:true,verified}),
     complete:()=>repo.event(targetId,null,`published:${targetId}:${versionId}`,"available","Verified in Plex and ready to watch"),
   });
 }

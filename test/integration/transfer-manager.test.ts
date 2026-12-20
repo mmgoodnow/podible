@@ -1,7 +1,7 @@
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { advance, type RejectedRelease } from "@podible/engine/acquisition";
+import { drive, fulfill, prepared, type RejectedRelease } from "@podible/engine/acquisition";
 import { lstat, mkdir, mkdtemp, realpath, rm, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -370,10 +370,13 @@ test.each(["reuse", "capacity"] as const)("a pinned %s refusal reconciles fresh 
   await expect(withExecutionEffects(scope, () => attach(false))).rejects.toThrow("Interrupted add");
   const rejected: RejectedRelease[] = [];
   const unexpected = async (): Promise<never> => { throw new Error("Unexpected transfer"); };
-  const retry = (pending = source) => withExecutionEffects(scope, () => advance({stage:"register",ports:{
+  const retry = (pending = source) => withExecutionEffects(scope, () => drive(fulfill(prepared({
+    discovery:{attempt:position=>position},select:unexpected,
+    admission:{transaction:write=>f.repo.transaction(write),blocked:()=>false},
+    checkpoints:{registration:{...pending,position:0,read:()=>true}},
     items: ["item"], assertActive() {}, attach, download: unexpected, inspect: unexpected, claim: unexpected, publish: unexpected,
     recovery: { substitution: "fixed", transaction: decide => decide(), record(rejection,action) { rejected.push(rejection); return action; } },
-  }, release:true,pending}));
+  }))));
   expect(await retry()).toBe("done");
   expect(await retry()).toBe("done");
   expect(rejected).toHaveLength(2);

@@ -624,6 +624,25 @@ test("a local report cannot switch to a newly attached client during file select
   } finally { await f.close(); }
 });
 
+test("a restarted repair cannot replace the edition selected after approval", async () => {
+  const f = await fixture("audio",true);
+  try {
+    const {repo,book} = f;
+    const old = await f.add(f.manifestation().id,"audio/mpeg");
+    const report = repo.createJob({type:"import",bookId:book.id,releaseId:old.source_release_id,
+      payload:{userReportedIssue:true}});
+    const candidate = f.manifestation();
+    stageBookRepair(repo,{bookId:book.id,media:"audio",candidateId:candidate.id,parts:1,reviewJobId:report.id});
+    await f.add(candidate.id,"audio/mp4",0,{repairReviewJobId:report.id});
+    const newer = f.manifestation();
+    await f.add(newer.id,"audio/mp4");
+    repo.assets.setManifestationPreference(newer.id,5);
+    f.reopen();
+    expect(await finalizeBookUpgrade(f.repo,f.settings,candidate.id)).toBe("retained");
+    expect(f.chosen()).toBe(newer.id);
+  } finally { await f.close(); }
+});
+
 test("overlapping book repairs commit the verified preference only once", async () => {
   const f = await fixture("audio", true);
   try {

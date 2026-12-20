@@ -1,7 +1,8 @@
-import { drive, fulfill, resumePublication } from "@podible/engine/acquisition";
+import { drive, fulfill } from "@podible/engine/acquisition";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { AttemptStore, VersionStore, fileManifest } from "@podible/lifecycle/store";
+import { requireCurrentInstallation } from "../../src/db/lifecycle/installation";
 import { initializeApplication, openDatabase } from "../../src/db";
 import type { ItemServices, Selection } from "../../src/media/item-family";
 import { historicalWriter } from "../fixtures/jobs";
@@ -56,6 +57,31 @@ function fixture(through = 1, tracks = ["track"]) {
 function linkPublisher(db:Database) {
   expect(historicalWriter(db,{type:"item_lifecycle",acquisitionId,workId:command.workId})).toBe(writer);
 }
+
+for (const timing of ["before","after"] as const) test("changed incumbent "+timing+" upgrade cannot receive a new publication grant",()=>{
+  using db = fixture();
+  stageChoice(db);
+  db.run("DELETE FROM lifecycle_events WHERE event=?",["promotion:attempt:"+acquisitionId]);
+  db.run("UPDATE lifecycle_installation SET revision=55");
+  const replace = db.transaction(()=>{
+    const versions = new VersionStore(db);
+    versions.record({id:"other",acquisitionId:null,createdAt:"then",
+      items:[{itemId:"track",files:[{id:"a",sequence:0}]}]});
+    versions.publish("track","other");
+  });
+  if (timing==="before") {
+    replace();
+    expect(()=>requireCurrentInstallation(db)).toThrow("Incomplete staged publication");
+    expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[55]]);
+  } else {
+    requireCurrentInstallation(db);
+    replace();
+    initializeApplication(db);
+    const store = new BooksRepo(db).itemJobs.store;
+    expect(()=>store.activate(versionId,["track"])).toThrow("Selection changed during publication");
+    expect(store.item("track")).toMatchObject({active:"other",staged:versionId});
+  }
+});
 
 test("a checkpoint cannot combine an attached release with another transfer from the same search", () => {
   using db = fixture();
@@ -163,9 +189,9 @@ async function resume(repo:BooksRepo, seal:string | null, services:Partial<ItemS
     command,services:services as ItemServices,family:{},assertActive(){},
     turn:{ctx:{repo},job:{id:writer},waits:{publicationWait:wait},commit(write){ commit=write; }},
   });
-  await drive(fulfill(async () => resumePublication({
-    items:baseline.map(item=>item.id),assertActive(){},...publisher,
-  },receipt)));
+  await drive(fulfill({intent:"offers",inventory:{
+    items:baseline.map(item=>item.id),assertActive(){},...publisher,stagedVersion:async()=>receipt,
+  }}));
   if (!commit) throw new Error("Expected a publication commit");
   return commit;
 }

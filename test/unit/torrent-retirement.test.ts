@@ -25,14 +25,17 @@ import { RetirementStore } from "@podible/lifecycle/retirement";
 import { BooksRepo } from "../../src/repo";
 
 test("an item removal and a producer cannot both own a client registration across restart", async () => {
-  const s = await retirementFixture({ converted: true });
+  const release = {id:"r",provider:"fixture",externalId:"r"};
+  const s = await retirementFixture({ converted: true, offerKey: release.id });
   try {
     const lifecycle = new LifecycleStore(s.db,() => "2000-01-01T00:00:00.000Z");
     lifecycle.request({ id:"request",userId:1,workId:"album",family:"fixture",items:[{id:"a",format:"part",policyKey:"default"}] });
     lifecycle.begin({id:"attempt",reason:"initial",itemIds:["a"]});
     const transfer = {id:"torrent:1",clientId:s.ref.clientId,nativeId:s.ref.infoHash};
-    lifecycle.attach({acquisitionId:"attempt",transfer,release:{id:"r",provider:"fixture",externalId:"r"}});
-    lifecycle.stage({acquisitionId:"attempt",transferId:transfer.id,releaseId:"r",versionId:"v",
+    expect(() => lifecycle.attach({acquisitionId:"attempt",transfer,release:{...release,id:"other"}}))
+      .toThrow("Transfer identity conflict");
+    lifecycle.attach({acquisitionId:"attempt",transfer,release});
+    lifecycle.stage({acquisitionId:"attempt",transferId:transfer.id,releaseId:release.id,versionId:"v",
       items:[{itemId:"a",files:[{id:"file",path:"sample",sizeBytes:1}]}]});
     lifecycle.activate("v",["a"]);
     lifecycle.withdraw("request",1);

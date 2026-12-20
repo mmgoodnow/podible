@@ -210,7 +210,7 @@ if (process.env.TV_FIXTURE) {
   }]);
   // Synthetic persisted coverage, not a transfer or real Plex publication assertion.
   repo.tv.stagePublication(native.targetId, version, 0);
-  repo.tv.promotePublication(native.targetId, version, 0);
+  repo.tv.promotePublication(native.targetId, version, 0, {verified:["tv:"+native.targetId+":"+native.episodeIds[0]!]});
   repo.tv.clearPublication(native.targetId, version);
   repo.tv.finishAcquisition(acquisition.id);
   seedTvCrossSeed(repo, native.targetId, "Fixture Sequel 01 WEB", ["tv-browser-content"]);

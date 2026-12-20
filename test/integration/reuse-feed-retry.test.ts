@@ -43,7 +43,10 @@ async function fixture(beforeMatch: () => void = () => {}, media: "movie" | "tv"
     const acquisition = queueTvAcquisition(repo, request.requestId, "initial").acquisition;
     const version = repo.tv.recordVersion(acquisition.id, { identityVerified: true }, [{ ...file, episodeIds: request.episodeIds }]);
     const revision = repo.tv.target(request.targetId)!.revision;
-    repo.tv.stagePublication(request.targetId, version, revision); repo.tv.promotePublication(request.targetId, version, revision);
+    repo.tv.stagePublication(request.targetId, version, revision);
+    repo.tv.promotePublication(request.targetId, version, revision, {
+      verified: request.episodeIds.map(id => "tv:" + request.targetId + ":" + id)
+    });
     repo.tv.clearPublication(request.targetId, version); repo.tv.finishAcquisition(acquisition.id);
   }
   const now = new Date().toISOString();

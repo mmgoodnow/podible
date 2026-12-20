@@ -1,21 +1,29 @@
 import { isExecutionInterruption } from "../runtime/execution-control";
-import { copyId, copyInput as input, dispatch } from "./reuse-command";
+import { copyId, copyInput as input, dispatch, type publicationCopies } from "./reuse-command";
+import { admitItemCopies } from "./reuse-items";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import type { ReleaseRow } from "../app-types";
 import { isBookCrossSeedScope, type CrossSeedScope } from "./cross-seed-state";
+import { rememberSelectedCopies } from "./selected-copies";
+import type { ReleaseOffer } from "./release-offer";
 import { queueSelectedCrossSeeds, type ReuseQueue } from "./cross-seed";
 
-type DispatchRepo = ReuseQueue & Pick<BooksRepo, "operations"> & { assets: Pick<BooksRepo["assets"], "listAssetsByBook"> };
+type DispatchRepo = ReuseQueue & Parameters<typeof admitItemCopies>[0] & Pick<BooksRepo,"operations"|"bookReleases"> &
+  {assets:Pick<BooksRepo["assets"],"listAssetsByBook">};
 
 export const copyDispatchId = z.string().regex(/^dispatch-selected-copies:[a-f0-9]{64}$/);
 
 export function failedCopyDispatches(repo: Pick<DispatchRepo, "operations">) {
   return repo.operations.failed(dispatch.kind).map(row => {
     let scope: CrossSeedScope | undefined;
-    try { scope = input.parse(JSON.parse(row.input_json)).scope; } catch { /* Do not expose malformed inputs. */ }
+    let invalid = row.failure==="invalid-copy-evidence";
+    try {
+      const parsed = input.parse(JSON.parse(row.input_json));
+      if ("scope" in parsed) scope = parsed.scope;
+    } catch { invalid = true; }
     return { id: copyDispatchId.parse(row.id), scope, attempts: row.failures,
-      invalid: !scope || row.failure === "invalid-copy-evidence" };
+      invalid };
   });
 }
 
@@ -23,29 +31,34 @@ export function retryCopyDispatch(repo: Pick<DispatchRepo, "operations">, id: st
   return repo.operations.retryFailed(dispatch.kind, id);
 }
 
-function schedule(repo: DispatchRepo, scope: CrossSeedScope, acquisitionId: number, selectedKey?: string) {
-  const payload = { scope, acquisitionId, selectedKey };
+type Approval = z.infer<typeof input>;
+type Promotion = {
+  rankingId():string|undefined;
+  readRanking(key:string,id:string):{offer:ReleaseOffer;review:{matchingOffers?:ReleaseOffer[]}};
+};
+
+// Persist alongside approval. The returned kick is only an optimization;
+// a lost acknowledgement is recovered by the independent dispatch worker.
+export function approvedCopies(repo:DispatchRepo, payload:Approval, promotion?:Promotion) {
+  const {selectedKey} = payload;
+  const rankingId = promotion?.rankingId();
+  if (promotion && rankingId) {
+    if (!selectedKey || !("scope" in payload)) throw Error("Missing promotion offer");
+    const {scope} = payload;
+    const {offer,review} = promotion.readRanking(selectedKey,rankingId);
+    if (offer.key !== selectedKey) throw Error("Changed promotion offer");
+    rememberSelectedCopies(repo,scope,payload.acquisitionId,offer,review.matchingOffers);
+  }
   const id = copyId(JSON.stringify(payload));
-  // A later import can make more files available for the same selected release.
-  // Each actual reuse receipt remains keyed by copy and content revision.
   repo.operations.enqueue(id, dispatch.kind, dispatch.stage, payload, { repeatCompleted: true });
-  return id;
+  return {id,dispatch:()=>runCopyDispatch(repo,id)};
 }
 
 export function scheduleBookCopies(repo: DispatchRepo, release: Pick<ReleaseRow, "media_type" | "book_id" | "id">) {
-  return schedule(repo, { media: release.media_type, targetId: release.book_id }, release.id);
+  return approvedCopies(repo,{scope:{media:release.media_type,targetId:release.book_id},acquisitionId:release.id}).id;
 }
 
-export function scheduleVideoCopies(repo: DispatchRepo, scope: CrossSeedScope, acquisitionId: number, selectedKey: string) {
-  if (isBookCrossSeedScope(scope)) throw new Error("Expected a video scope");
-  return schedule(repo, scope, acquisitionId, selectedKey);
-}
-
-export function dispatchVideoCopies(repo: DispatchRepo, scope: CrossSeedScope, acquisitionId: number, selectedKey: string) {
-  runCopyDispatch(repo, scheduleVideoCopies(repo, scope, acquisitionId, selectedKey));
-}
-
-function selectedKeys(repo: DispatchRepo, { scope, acquisitionId, selectedKey }: z.infer<typeof input>) {
+function selectedKeys(repo: DispatchRepo, { scope, acquisitionId, selectedKey }: z.infer<typeof publicationCopies>) {
   if (!isBookCrossSeedScope(scope)) return [z.string().min(1).parse(selectedKey)];
   if (!repo.assets.listAssetsByBook(scope.targetId).some(asset => asset.source_release_id === acquisitionId)) return [];
   return repo.selections.keys(scope.media,acquisitionId);
@@ -58,7 +71,8 @@ export function runCopyDispatch(repo: DispatchRepo, id?: string) {
   try {
     operations.advance(claim, () => {
       const selection = input.parse(JSON.parse(claim.input_json));
-      for (const key of new Set(selectedKeys(repo, selection))) {
+      if ("workId" in selection) admitItemCopies(repo,selection);
+      else for (const key of new Set(selectedKeys(repo, selection))) {
         queueSelectedCrossSeeds(repo, selection.scope, selection.acquisitionId, key);
       }
       return { to: "done" };

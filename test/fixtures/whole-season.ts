@@ -52,7 +52,11 @@ export async function fixture(options: { identicalMembers?: boolean; multi?: boo
   const versionId = repo.tv.recordVersion(acquisition.id, { identityVerified: true,
     source: { ref: { clientId, nativeId: torrentHash }, offerKey: "verified-season-pack" } },
     files.map(({ id, relativePath, sizeBytes, probe, episodeIds }) => ({ id, relativePath, sizeBytes, probe, episodeIds })));
-  repo.tv.stagePublication(request.targetId, versionId, 0); repo.tv.promotePublication(request.targetId, versionId, 0); repo.tv.clearPublication(request.targetId, versionId);
+  repo.tv.stagePublication(request.targetId, versionId, 0);
+  repo.tv.promotePublication(request.targetId, versionId, 0, {
+    verified:files.flatMap(file=>file.episodeIds.map(id=>"tv:"+request.targetId+":"+id)),
+  });
+  repo.tv.clearPublication(request.targetId, versionId);
   repo.tv.finishAcquisition(acquisition.id);
   // Plex cannot render a combined file across seasons. Audit the selected file directly.
   if (!options.crossSeasonFile) await reconcileTvView(repo.tv, roots);

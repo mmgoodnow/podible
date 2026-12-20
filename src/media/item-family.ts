@@ -1,4 +1,4 @@
-import type { DaemonBinding, RetirementDaemon } from "./torrent-retirement-transmission";
+import type { DaemonBinding, RetirementDaemon, transmissionRetirementDaemon } from "./torrent-retirement-transmission";
 import { z } from "zod";
 import type { TorrentClient } from "./torrent-client";
 import type { Coverage, ItemFamily, ItemScope, Listing, Work } from "@podible/engine/item";
@@ -12,10 +12,11 @@ export const catalogWork = z.strictObject({
     .refine(items => new Set(items.map(item => item.id)).size === items.length, "Duplicate catalog item"),
 }) satisfies z.ZodType<Work>;
 const transfer = z.strictObject({ id: key, clientId: key, nativeId: key });
-export const selection = z.strictObject({
+export const itemOffer = z.strictObject({
   release: z.strictObject({ id: key, provider: key, externalId: key }) satisfies z.ZodType<Listing>, transfer,
 });
-export const releaseChoice = z.strictObject({parts:z.tuple([selection]).rest(selection)});
+export const selection = itemOffer.extend({matchingCopies:itemOffer.array().max(2000).optional()});
+export const releaseChoice = z.strictObject({parts:z.tuple([itemOffer]).rest(itemOffer)});
 export type ReleaseChoice = z.infer<typeof releaseChoice>;
 export function orderedChoice(writer:number, position:number) {
   return {id:"choice:"+writer+":"+position,writer};
@@ -26,6 +27,16 @@ export const itemCommand = z.strictObject({
 export type ItemCommand = z.infer<typeof itemCommand>;
 export type Selection = z.infer<typeof selection>;
 export type Transfer = Selection["transfer"];
+
+export type CatalogPolicy = Omit<ItemFamily,"resolve">;
+export type CatalogClients = {
+  root:string;
+  resolve(family:string,id:string):Promise<Work>;
+  client:TorrentClient;
+  transmission:Parameters<typeof transmissionRetirementDaemon>[1];
+  indexer:{search:ItemServices["discover"];fetch:ItemServices["metainfo"];recent?:ItemServices["recent"]};
+  publisher:Pick<ItemServices,"publish"|"submitted"|"verify"|"retract">;
+};
 
 export function familyFor(families: readonly ItemFamily[] | undefined, key: string) {
   const matches = families?.filter(entry => entry.family === key);
@@ -40,6 +51,7 @@ export type ItemServices = {
   storage: {contentRoot:string; downloadRoot:string};
   metainfo(selection: Selection): Promise<Uint8Array>;
   discover(scope: ItemScope): Promise<Selection[]>;
+  recent?(family:string):Promise<readonly {workId:string;offers:Selection[]}[]>;
   client: TorrentClient;
   // Idempotent per (version, item): a crash can hide both the acknowledgement
   // and the external effect until the consumer's index catches up.

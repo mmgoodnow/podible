@@ -1,11 +1,10 @@
 import { assertPositiveInt } from "../db/positive-id";
 import { PublicationReviews } from "@podible/lifecycle/publication-reviews";
-import { hiddenVersions } from "../db/lifecycle/evictions";
 import { sql } from "kysely";
-import { InventoryStore } from "@podible/lifecycle/store";
+import { InventoryStore, VersionStore } from "@podible/lifecycle/store";
 import { BookVersions, editionRows } from "../db/lifecycle/book-versions";
 import { bookOutput, bookProducer, editionPublisher, recordBookOutput, type EditionPublisher } from "../db/lifecycle/book-outputs";
-import { bookPublicationGuard, isBookEditionBlocked, readBookEditions } from "../db/lifecycle/book-editions";
+import { availableVersion, bookPublicationGuard, isBookEditionBlocked, readBookEditions } from "../db/lifecycle/book-editions";
 import { NotificationOutbox } from "../notifications/outbox";
 import { dbSql, typedGet, typedAll } from "../db/typed";
 import { z } from "zod";
@@ -201,32 +200,56 @@ export class BookAssets {
       { title:"Book available in Podible",message:title },[{item,title}],"Podible");
   }
 
-  publishPerformance(id:number, policy:string, publisher:EditionPublisher | null, label:string) {
-    this.writeManifestation(versions => {
-      const edition = this.getManifestation(id);
-      if (!edition || !publisher) throw new Error("Missing verified audiobook performance");
-      const item = versions.publishPerformance(edition,policy,publisher);
-      if (item) this.notifyEdition(edition.book_id,publisher.version,item,label);
-    });
+  private preference(id:number, score:number) {
+    if (!Number.isSafeInteger(score)) throw Error("Invalid manifestation preference");
+    this.db.run("UPDATE manifestation_keys SET preferred_score=?,updated_at=? WHERE id=?",[score,nowIso(),id]);
   }
 
-  setManifestationPreference(manifestationId: number, score: number, publisher?: EditionPublisher | null): void {
+  promoteEdition(edition:ManifestationRow, publisher:EditionPublisher, verified:readonly string[],
+    incumbent:number|null, quality:"initial"|"replacement"|"denied",
+    performance?:{key:string;label:string;includeDefault:boolean}) {
+    this.beforeWrite();
+    const {id,book_id,kind} = edition;
+    const item = kind+":"+book_id, version = "book:"+id;
+    if (publisher.version !== version || publisher.item !== item) throw Error("Mismatched edition publisher");
+    const store = new VersionStore(this.db);
+    const primary = !performance || performance.includeDefault;
+    const wanted = primary ? [item] : [];
+    if (performance) {
+      if (kind !== "audio") throw Error("Performance requires an audiobook");
+      const specific = item+":"+performance.key;
+      store.sharePolicy(version,item,specific,publisher.acquisition);
+      wanted.push(specific);
+    }
+    const first = store.promote({
+      version,publisher:publisher.acquisition,verified,wanted,quality,
+      expected:wanted.map(id=>({id,active:incumbent===null ? null : "book:"+incumbent})),
+    });
+    if (!first) {
+      if (performance) throw Error("Requested performance changed during verification");
+      return false;
+    }
+    const score = quality==="initial" ? 0 : Math.max(0,...this.listManifestationsByBook(book_id)
+      .filter(row=>row.kind===kind).map(row=>row.preferred_score))+1;
+    this.preference(id,primary ? score : -1);
+    if ((primary && this.editions(book_id)[kind]?.manifestation.id !== id) || this.isManifestationBlocked(id))
+      throw Error("Verified edition unavailable");
+    for (const key of first) this.notifyEdition(book_id,version,key,
+      key===item ? (kind==="audio" ? "audiobook" : "ebook") : performance!.label);
+    return true;
+  }
+
+  setManifestationPreference(manifestationId: number, score: number): void {
     this.writeManifestation(versions => {
       assertPositiveInt(manifestationId);
-      if (!Number.isSafeInteger(score)) throw new Error("Invalid manifestation preference");
       const manifestation = this.getManifestation(manifestationId);
       if (!manifestation) throw new Error("Manifestation not found");
       if (score > manifestation.preferred_score && this.isManifestationBlocked(manifestationId))
         throw new Error("Book contains a confirmed defective release");
       const publication = bookPublicationGuard(this.db, manifestation.book_id, manifestation.kind);
-      const table = "manifestation_keys";
-      this.db.query(`UPDATE ${table} SET preferred_score = ?, updated_at = ? WHERE id = ?`)
-        .run(score, nowIso(), manifestationId);
-      const first = (score >= 0 || publication.previous === manifestationId) && versions.publish(manifestation,publisher);
-      const selected = publication.verify();
-      if (first && selected === manifestationId && publisher) {
-        this.notifyEdition(manifestation.book_id,publisher.version,publisher.item,manifestation.kind === "audio" ? "audiobook" : "ebook");
-      }
+      this.preference(manifestationId,score);
+      if (score >= 0 || publication.previous === manifestationId) versions.publish(manifestation);
+      publication.verify();
     });
   }
 
@@ -298,7 +321,7 @@ export class BookAssets {
   getAsset(assetId: number): AssetRow | null {
     assertPositiveInt(assetId);
     const row = typedGet(this.db, dbSql.selectFrom("assets").selectAll().where("id", "=", assetId)
-      .where(sql<boolean>`(manifestation_id IS NULL OR 'book:' || manifestation_id NOT IN (${sql.raw(hiddenVersions)}))`));
+      .where(sql<boolean>`(manifestation_id IS NULL OR ${sql.raw(availableVersion("'book:' || manifestation_id"))})`));
     return row && assetRow(row);
   }
 
@@ -331,7 +354,7 @@ export class BookAssets {
     return typedAll(this.db, dbSql.selectFrom("assets as a").leftJoin(editionRows(this.db), "m.id", "a.manifestation_id")
       .selectAll("a").select("m.preferred_score as manifestation_preferred_score")
       .where("a.book_id", "=", bookId)
-      .where(sql<boolean>`(a.manifestation_id IS NULL OR 'book:' || a.manifestation_id NOT IN (${sql.raw(hiddenVersions)}))`)
+      .where(sql<boolean>`(a.manifestation_id IS NULL OR ${sql.raw(availableVersion("'book:' || a.manifestation_id"))})`)
       .orderBy("a.created_at", "desc").orderBy("a.id", "desc")).map(assetRow);
   }
 

@@ -1,5 +1,4 @@
 import { ReleaseStore } from "@podible/lifecycle/store";
-import { sourceOrigin } from "@podible/lifecycle/contributions";
 import type { Database } from "bun:sqlite";
 
 // SQLite's ->> also returns text for arrays and objects. Only JSON strings
@@ -26,38 +25,17 @@ export const tvEvidence = `
   FROM tv_facts WHERE json_valid(body)`;
 export const supportedProvider = "CASE WHEN count(DISTINCT provider)=1 THEN min(provider) ELSE 'unknown' END";
 
-export function reserveRelease(db: Database, offerKey: string) {
+export function reserveRelease(db: Database, offerKey: string, acquisition?:string) {
   if (!offerKey) return;
-  new ReleaseStore(db).reserve("offer:" + offerKey);
-}
-
-function attachOffer(store: ReleaseStore, acquisition: string, key: string) {
-  if (!key) return;
-  const id = "offer:" + key;
-  store.reserve(id);
-  store.attach(acquisition, id);
-}
-
-export function transferAcquisition(db: Database, family: "movie" | "tv" | "book", attemptId: number) {
-  const id = family + ":" + attemptId;
-  return family === "book" ? sourceOrigin(db,id).acquisition_id : id;
-}
-
-export function bindRelease(db: Database, family: "movie" | "tv" | "book", attemptId: number, torrentId: number) {
-
   const store = new ReleaseStore(db);
-  const acquisition = transferAcquisition(db, family, attemptId);
-  const row = db.query<{ offer_key: string }, [string, number]>(`
-    SELECT t.offer_key FROM lifecycle_transfers t JOIN lifecycle_acquisition_transfers x ON x.transfer_id=t.id
-    WHERE x.acquisition_id=? AND t.registration_id=?`).get(acquisition, torrentId);
-  if (!row) throw new Error("Missing release transfer binding");
-  attachOffer(store, acquisition, row.offer_key);
-  return family === "book" ? "book:" + attemptId : row.offer_key ? "offer:" + row.offer_key : null;
+  const id = "offer:" + offerKey;
+  store.reserve(id);
+  if (acquisition) store.attach(acquisition,id);
 }
 
 export function recordTvRejectionRelease(db: Database, acquisitionId: number, offerKey: string) {
 
-  attachOffer(new ReleaseStore(db), "tv:" + acquisitionId, offerKey);
+  reserveRelease(db,offerKey,"tv:"+acquisitionId);
 }
 
 // Re-read only the attempts linked to this key. 'unknown' may mean no
@@ -85,7 +63,7 @@ export function recordDecisionReleases(db: Database, kind: "movie" | "tv", id: n
   const keys = db.query<{ key: string }, [string,string]>(`
     WITH movie_decisions(acquisition_id,body) AS (VALUES(?,?)), evidence AS (${movieEvidence})
     SELECT DISTINCT key FROM evidence WHERE key IS NOT NULL`).all(acquisition, decisionJson);
-  for (const { key } of keys) attachOffer(store, acquisition, key);
+  for (const { key } of keys) reserveRelease(db,key,acquisition);
 
   // A replacement decision can retract a selection, but not an actual download.
   const links = db.query<{ release_id: string }, [string]>(`
@@ -110,7 +88,7 @@ export function recordTvVersionReleases(db: Database, acquisitionId: number, fac
     WITH tv_facts(acquisition_id,body) AS (VALUES(?,?)), evidence AS (${tvEvidence})
     SELECT DISTINCT key FROM evidence WHERE key IS NOT NULL`).all(acquisition, factsJson);
   for (const { key } of keys) {
-    attachOffer(store, acquisition, key);
+    reserveRelease(db,key,acquisition);
     refreshProvider(db, store, "offer:" + key);
   }
 }

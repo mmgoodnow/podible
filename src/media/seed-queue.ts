@@ -65,17 +65,24 @@ export function queueCrossSeed(repo: ReuseQueue, raw: z.input<typeof crossSeedCo
   }));
 }
 
-export function queueSelectedSeed(repo: BooksRepo, jobId: number, acquisitionId: string, rankingId:string, transferId: string,
-  offerKey: string, advertisedHash: string): SelectedSeedReceipt {
+export function queueSelectedSeed(repo: BooksRepo, jobId: number, acquisitionId: string, rankingId:string,
+  selected:import("./item-family").Selection,
+  retained?:ReturnType<typeof import("./reuse-items").itemSeedEvidence>): SelectedSeedReceipt {
   return repo.transaction(() => {
+    const {release:{id:offerKey},transfer:{id:transferId,nativeId:advertisedHash}} = selected;
+    const matches = retained?.filter(({offer})=>Bun.deepEquals(offer,selected,true));
+    if (matches && matches.length!==1) throw Error("Unknown or ambiguous seed source");
+    const source = matches?.[0]?.source;
     const previous = repo.crossSeed.selectedReceipt(jobId, transferId);
     const pinned = selectedSeedCommandSchema.parse({
       operationId: previous?.command.operationId ?? crypto.randomUUID(), acquisitionId, transferId, offerKey, advertisedHash,
+      source,
       policy: {version:2,minimumReuseRatio:1,maximumExtraBytes:0},
     });
     const receipt = enqueue(repo, pinned, previous, () => {
       repo.crossSeed.assertSelectedReservation(jobId,acquisitionId,rankingId,transferId,advertisedHash);
-      return { jobId, offerKey, advertisedHash };
+      const feedReleaseId = source && "releaseId" in source ? source.releaseId : undefined;
+      return {jobId,offerKey,advertisedHash,feedReleaseId,origin:feedReleaseId ? "rss" : "acquisition-search"};
     });
     return { ...receipt, offerKey, advertisedHash };
   });

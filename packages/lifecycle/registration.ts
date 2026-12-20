@@ -1,6 +1,10 @@
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 
+export type TorrentOwnership = { backend:string|null; root_path:string|null; root_token:string|null; ownership_tag:string|null };
+const locationSchema = z.strictObject({rootId:z.string().min(1),relativePath:z.string().min(1)});
+export function torrentLocation(value:unknown) { return locationSchema.parse(value); }
+
 const refSchema = z.strictObject({clientId:z.string().min(1),infoHash:z.string().min(1)});
 export type RegistrationRef = z.infer<typeof refSchema>;
 const owner = z.union([z.string().uuid(),z.string().regex(/^item:[a-f0-9]{64}$/)]);

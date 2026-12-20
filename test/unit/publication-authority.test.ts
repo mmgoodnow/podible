@@ -28,6 +28,44 @@ test("stale deselection and cleanup of another batch preserve the incumbent and 
   })();
 });
 
+test("promotion requires exact verification and the incumbent pinned before I/O", () => {
+  using db = new Database(":memory:");
+  db.exec("PRAGMA foreign_keys=ON");
+  installLifecycle(db);
+  const at = new Date().toISOString();
+  const fence = {scope:"group",revision:0};
+  const wanted = ["a","b"];
+  db.transaction(() => {
+    const store = new VersionStore(db);
+    new DemandStore(db).request({id:"request",workId:"work",userId:null,source:"test",family:"test",
+      items:wanted.map(id=>({id,format:"part",policyKey:"default"}))},at);
+    const items = wanted.map(itemId=>{
+      new InventoryStore(db).claim({id:itemId,path:"/"+itemId,sizeBytes:1});
+      return {itemId,files:[{id:itemId,sequence:0}]};
+    });
+    for (const id of ["old","candidate","other"]) store.record({id,items,acquisitionId:null,createdAt:at});
+    for (const item of wanted) store.publish(item,"old");
+    store.ensureScope(fence.scope);
+    store.begin(fence.scope,0,at,"candidate",wanted);
+  })();
+  const commit = (verified:string[]) => db.transaction(() => new VersionStore(db).promote({
+    version:"candidate",fence,wanted,verified,quality:"replacement",
+  }))();
+  for (const invalid of [[],["a"],["a","a"],["a","b","b"],["a","c"]])
+    expect(()=>commit(invalid)).toThrow("coverage");
+  expect(()=>commit(undefined as never)).toThrow("Missing publisher verification");
+  db.transaction(()=>{
+    const store = new VersionStore(db);
+    store.publish("b","other");
+    store.begin(fence.scope,0,at,"candidate",wanted);
+  })();
+  expect(()=>commit(["a","b"])).toThrow("Selection changed");
+  expect(db.query("SELECT item_id,version_id FROM lifecycle_publications WHERE status='active' ORDER BY item_id").values())
+    .toEqual([["a","old"],["b","other"]]);
+  expect(VersionStore.batch(db,fence.scope,"candidate")?.items.sort()).toEqual(wanted);
+  expect(db.query("SELECT revision FROM lifecycle_publication_scopes WHERE id=?").values(fence.scope)).toEqual([[0]]);
+});
+
 test("cleanup restores only complete items into a vacant, unchanged publication scope", () => {
   using db = new Database(":memory:");
   db.exec("PRAGMA foreign_keys=ON");

@@ -7,12 +7,12 @@ import { assertPositiveInt } from "./positive-id";
 import { dbSql, typedGet } from "./typed";
 import { ensureJob, linkJob } from "./job-records";
 import { operationId, operationJobs } from "./operation-jobs";
-import { handoff, pendingRegistration } from "./lifecycle/job-links";
+import { handoff, pendingRegistration, reservedJobs, transitionWriter } from "./lifecycle/job-links";
 import { AcquisitionParts } from "./lifecycle/parts";
 import { assignDestination, splitDestination } from "./lifecycle/writer-destinations";
 import { applyWithdrawal, type WithdrawalService } from "./lifecycle/withdrawal";
 import { bookDownloads, reviewProducer } from "./lifecycle/book-attempts";
-import { assertDiscovery, attachedSources, bookSelection, bookWriters, bookScope, retryReservation,
+import { assertDiscovery, attachedSources, bookSelection, bookScope,
   selectedSources } from "./lifecycle/discovery";
 import { itemCommand } from "../media/item-family";
 import { bookJobs, type BookFormat } from "../media/formats";
@@ -146,13 +146,7 @@ export class JobStore {
       throw new Error("New jobs must be enqueued, not assigned an execution status");
     if (input.type === "movie_acquire" || input.type === "tv_acquire")
       throw new Error("Video acquisition jobs require admission");
-    if (input.type === "item_lifecycle") {
-      const command = itemCommand.safeParse(input.payload);
-      if (!command.success || command.data.action !== "retire" || !this.db.inTransaction ||
-          input.idempotencyKey !== "item-job:" + command.data.id || !input.nextRunAt ||
-          input.releaseId != null || input.bookId != null)
-        throw new Error("Item acquisition jobs require admission");
-    }
+    if (input.type === "item_lifecycle") throw new Error("Item acquisition jobs require admission");
     if (input.type === "torrent_reuse" && itemCommand.safeParse(input.payload).success)
       throw new Error("Selected reuse jobs require admission");
     return this.transaction(() => {
@@ -212,7 +206,9 @@ export class JobStore {
   }
 
   bookReservations(bookId: number, formats: readonly BookFormat[]) {
-    return bookWriters(this.db,bookId,formats).filter(row => row.items.length).map(({job,items,specific}) => ({job,items,specific}));
+    const keys = new Map(formats.map(format=>[format+":"+bookId,format]));
+    return reservedJobs(this.db,[...keys.keys()]).filter(row=>row.occupied && row.items.length)
+      .map(({job,items,specific})=>({job:job.jobId,items:items.map(id=>keys.get(id)!),specific}));
   }
 
   protected hasEditionWork(id:number) {
@@ -493,9 +489,10 @@ export class JobStore {
       if (!job) throw new Error(`Job ${jobId} not found`);
       if (!["failed", "cancelled"].includes(job.status)) return job;
       if (!isOperationJob(job.type)) throw new Error("Historical job cannot be retried");
+      const previous = this.getJobExecution(jobId)?.run_id;
       this.lifecycle.control(jobId, "retry");
-      if (job.type === bookJobs.acquire || job.type === bookJobs.import)
-        retryReservation(this.db,job,this.acquisitionParts,nowIso());
+      const run = this.getJobExecution(jobId)!.run_id;
+      if (run!==previous) transitionWriter(this.db,run,"restart",nowIso(),this.beforeWrite);
       return this.getJob(jobId)!;
     });
   }

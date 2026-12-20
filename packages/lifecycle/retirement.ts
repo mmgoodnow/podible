@@ -69,7 +69,7 @@ export function maintenanceCandidate(db: Database, ref: RegistrationRef) {
 // Attachment is not ownership. Prove each attempted item from that exact
 // registration, then expand to consumers of its files (including other
 // policies and seed registrations). Never filter away a foreign sibling.
-const consumers = `sources AS (
+const qualification = `sources AS (
     SELECT c.id, o.acquisition_id, o.version_id, s.item_id, s.file_id FROM candidates c
     JOIN lifecycle_version_origins o ON o.transfer_id=c.id
     LEFT JOIN lifecycle_file_sources s USING(version_id,acquisition_id,part)
@@ -119,6 +119,40 @@ const consumers = `sources AS (
     SELECT b.id FROM bindings b JOIN lifecycle_file_sources s USING(acquisition_id)
       LEFT JOIN lifecycle_version_origins o USING(version_id,acquisition_id,part)
       WHERE o.transfer_id IS NULL
+    UNION ALL
+    SELECT b.id FROM bindings b JOIN lifecycle_acquisition_items i USING(acquisition_id)
+    WHERE i.item_id IS NULL OR NOT (
+      EXISTS (SELECT 1 FROM lifecycle_version_origins o JOIN lifecycle_file_sources s USING(version_id,acquisition_id,part)
+        WHERE o.transfer_id=b.transfer_id AND o.acquisition_id=b.acquisition_id AND s.item_id=i.item_id)
+      -- A finished attempt can have no files at all. It cannot excuse a
+      -- missing source for a version that actually exists.
+      OR (NOT EXISTS (SELECT 1 FROM lifecycle_versions v WHERE v.acquisition_id=b.acquisition_id)
+        AND EXISTS (SELECT 1 FROM exemptions e WHERE e.acquisition_id=b.acquisition_id AND e.request IS NOT NULL))
+      -- The parent reserves the union of the parts. Its transfer must
+      -- actually contribute to the same version as the reserved item.
+      OR EXISTS (SELECT 1 FROM versions x JOIN lifecycle_versions v ON v.id=x.version_id
+        JOIN lifecycle_choices c ON c.version_id=v.id
+        JOIN lifecycle_choice_parts p ON p.choice_id=c.id AND p.writer_job_id=c.owner_job_id
+        JOIN lifecycle_version_items m ON m.version_id=v.id
+        WHERE x.id=b.id AND v.acquisition_id=b.acquisition_id AND p.transfer_id=b.transfer_id AND m.item_id=i.item_id)
+      OR EXISTS (SELECT 1 FROM lifecycle_seed_files s JOIN lifecycle_version_files f USING(file_id)
+        WHERE s.transfer_id=b.transfer_id AND s.acquisition_id=b.acquisition_id AND f.item_id=i.item_id)
+    )
+    UNION ALL
+    SELECT s.id FROM seeds s WHERE NOT EXISTS (
+      SELECT 1 FROM lifecycle_acquisition_items i JOIN lifecycle_version_files f USING(item_id)
+      WHERE i.acquisition_id=s.acquisition_id AND f.file_id=s.file_id
+    )
+    UNION ALL
+    SELECT m.id FROM members m LEFT JOIN lifecycle_items i ON i.id=m.item_id
+    WHERE i.id IS NULL
+      OR EXISTS (SELECT 1 FROM lifecycle_publications WHERE item_id=m.item_id AND status='staged')
+      OR EXISTS (SELECT 1 FROM lifecycle_acquisition_items ai JOIN lifecycle_acquisitions a ON a.id=ai.acquisition_id
+        WHERE ai.item_id=m.item_id AND a.status='open')
+      OR EXISTS (SELECT 1 FROM lifecycle_demands d WHERE d.item_id=m.item_id AND d.withdrawn_at IS NULL
+        AND NOT EXISTS (SELECT 1 FROM exemptions e WHERE e.replacement IS NOT NULL OR e.request=d.id))
+  ), qualified AS (
+    SELECT * FROM candidates WHERE id NOT IN (SELECT id FROM unsafe)
   )`;
 
 // Check the whole withdrawal footprint, including versions unreachable
@@ -150,11 +184,11 @@ export function retainedHistory(db: Database, transfer: string, history: History
   const version = displaced ? history.versionId : null;
   const request = displaced ? null : history.requestId;
   return db.query<{attempts: string; versions: string},[string,string,string|null,string|null,number]>(`
-    ${oneRegistration}, ${consumers}, approved AS (SELECT value FROM json_each(?2)),
+    ${oneRegistration}, exemptions AS (
+      SELECT value acquisition_id,?3 replacement,?4 request FROM json_each(?2)
+    ), ${qualification},
     conflicts AS (
-      SELECT 1 FROM unsafe
-      UNION ALL
-      SELECT 1 FROM bindings b WHERE b.transfer_id<>?1 OR b.acquisition_id NOT IN approved
+      SELECT 1 FROM bindings b WHERE b.transfer_id<>?1 OR b.acquisition_id NOT IN (SELECT acquisition_id FROM exemptions)
       UNION ALL SELECT 1 FROM seeds
       UNION ALL SELECT 1 FROM versions v
         WHERE (?3 IS NOT NULL AND v.version_id<>?3)
@@ -171,8 +205,8 @@ export function retainedHistory(db: Database, transfer: string, history: History
     )
     SELECT (SELECT json_group_array(acquisition_id ORDER BY acquisition_id) FROM bindings) attempts,
       (SELECT json_group_array(version_id ORDER BY version_id) FROM versions) versions
-    FROM candidates WHERE NOT seeded AND NOT EXISTS (SELECT 1 FROM conflicts)
-      AND NOT EXISTS (SELECT 1 FROM approved WHERE value NOT IN (SELECT acquisition_id FROM bindings))
+    FROM qualified WHERE NOT seeded AND NOT EXISTS (SELECT 1 FROM conflicts)
+      AND NOT EXISTS (SELECT 1 FROM exemptions WHERE acquisition_id NOT IN (SELECT acquisition_id FROM bindings))
       AND (?3 IS NULL OR EXISTS (SELECT 1 FROM versions WHERE version_id=?3))`)
     .get(transfer,JSON.stringify(attempts),version,request,Number(displaced || history.withdrawn));
 }
@@ -183,38 +217,12 @@ const eligible = `
     FROM lifecycle_items i JOIN lifecycle_acquisition_items ai ON ai.item_id=i.id
     JOIN lifecycle_acquisition_transfers a USING(acquisition_id)
     WHERE i.work_id=?1 AND (?2 IS NULL OR a.transfer_id=?2)
-  ), ${inventory}, ${consumers}, blocked AS (
-    SELECT id FROM unsafe
-    UNION ALL
-    SELECT b.id FROM bindings b JOIN lifecycle_acquisition_items i USING(acquisition_id)
-    WHERE i.item_id IS NULL OR NOT (
-      EXISTS (SELECT 1 FROM lifecycle_version_origins o JOIN lifecycle_file_sources s USING(version_id,acquisition_id,part)
-        WHERE o.transfer_id=b.transfer_id AND o.acquisition_id=b.acquisition_id AND s.item_id=i.item_id)
-      -- The parent reserves the union of the parts. Its transfer must
-      -- actually contribute to the same version as the reserved item.
-      OR EXISTS (SELECT 1 FROM versions x JOIN lifecycle_versions v ON v.id=x.version_id
-        JOIN lifecycle_choices c ON c.version_id=v.id
-        JOIN lifecycle_choice_parts p ON p.choice_id=c.id AND p.writer_job_id=c.owner_job_id
-        JOIN lifecycle_version_items m ON m.version_id=v.id
-        WHERE x.id=b.id AND v.acquisition_id=b.acquisition_id AND p.transfer_id=b.transfer_id AND m.item_id=i.item_id)
-      OR EXISTS (SELECT 1 FROM lifecycle_seed_files s JOIN lifecycle_version_files f USING(file_id)
-        WHERE s.transfer_id=b.transfer_id AND s.acquisition_id=b.acquisition_id AND f.item_id=i.item_id)
-    )
-    UNION ALL
-    SELECT s.id FROM seeds s WHERE NOT EXISTS (
-      SELECT 1 FROM lifecycle_acquisition_items i JOIN lifecycle_version_files f USING(item_id)
-      WHERE i.acquisition_id=s.acquisition_id AND f.file_id=s.file_id
-    )
-    UNION ALL
-    SELECT m.id FROM members m JOIN lifecycle_items i ON i.id=m.item_id
-    WHERE i.work_id<>?1
-      OR EXISTS (SELECT 1 FROM lifecycle_demands WHERE item_id=i.id AND withdrawn_at IS NULL)
-      OR EXISTS (SELECT 1 FROM lifecycle_publications WHERE item_id=i.id AND status='staged')
-      OR EXISTS (SELECT 1 FROM lifecycle_acquisition_items ai JOIN lifecycle_acquisitions a ON a.id=ai.acquisition_id
-        WHERE ai.item_id=i.id AND a.status='open')
-  )
-  SELECT c.id,c.clientId,c.nativeId,m.item_id FROM candidates c JOIN members m USING(id)
-  WHERE (c.origins>0)<>c.seeded AND c.id NOT IN (SELECT id FROM blocked) ORDER BY c.id,m.item_id`;
+  ), ${inventory}, exemptions(acquisition_id,replacement,request) AS (
+    SELECT NULL,NULL,NULL WHERE 0
+  ), ${qualification}
+  SELECT c.id,c.clientId,c.nativeId,m.item_id FROM qualified c JOIN members m USING(id)
+  WHERE (c.origins>0)<>c.seeded AND NOT EXISTS (SELECT 1 FROM members x JOIN lifecycle_items i ON i.id=x.item_id
+    WHERE x.id=c.id AND i.work_id<>?1) ORDER BY c.id,m.item_id`;
 
 /** Retire the client registration only. Preserve files, publications and
  * provenance even after the caller has verified external removal. */
@@ -236,6 +244,25 @@ export class RetirementStore {
     });
   }
 
+  // Periodic maintenance repairs missed wakes, not just jobs with a live
+  // command. A work only nominates transfers; coverage proves all owners.
+  page(after:string) {
+    return this.db.query<{workId:string},[string]>(`
+      SELECT w.id workId FROM lifecycle_works w WHERE w.id>? AND EXISTS (SELECT 1 FROM lifecycle_items i JOIN lifecycle_demands d ON d.item_id=i.id
+          WHERE i.work_id=w.id AND d.withdrawn_at IS NOT NULL)
+      ORDER BY w.id LIMIT 20`).all(after);
+  }
+
+  workFamily(workId:string) {
+    return this.db.query<{family:string},[string]>("SELECT family FROM lifecycle_works WHERE id=?").get(workId)?.family;
+  }
+
+  unfinished() {
+    return pendingItems(this.db).map(({command,clientId,infoHash})=>({
+      ...command, transfer:{id:command.transferId,clientId,nativeId:infoHash},
+    }));
+  }
+
   reviews(workId: string) {
     const journal = new RegistrationJournal(this.db);
     // A producer or a different pending removal defers the job, not
@@ -246,10 +273,6 @@ export class RetirementStore {
 
   candidates(workId: string): Registration[] {
     return this.reviews(workId).map(review => review.transfer);
-  }
-
-  busy(row: Registration) {
-    return new RegistrationJournal(this.db).review(reference(row)).status !== "idle";
   }
 
   // A hold can block a retry without changing how the original registration
@@ -264,9 +287,8 @@ export class RetirementStore {
   // Lost removal acknowledgements must be reconciled even if the original
   // evidence has since changed. Do not rediscover eligibility here.
   pending(workId: string, operationId: string): Registration[] {
-    return pendingItems(this.db).filter(intent => intent.command.workId===workId && intent.command.operationId===operationId)
-      .map(intent => ({id:intent.command.transferId,clientId:intent.clientId,nativeId:intent.infoHash}))
-      .sort((a,b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+    return this.unfinished().filter(row => row.workId===workId && row.operationId===operationId)
+      .map(row=>row.transfer).sort((a,b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
   }
 
   private record(items: string[], event: "removal-planned" | "retiring" | "retired", command: Command, at: string) {

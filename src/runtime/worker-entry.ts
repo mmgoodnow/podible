@@ -1,3 +1,4 @@
 import { bootBackgroundWorker } from "./worker-bootstrap";
+import { linkedFamilies } from "../media/formats";
 
-await bootBackgroundWorker();
+await bootBackgroundWorker({families:linkedFamilies});

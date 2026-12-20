@@ -64,14 +64,15 @@ function fingerprint(value:unknown) {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
 }
 
-function current(ctx:Context,plan:Plan,root:string) {
+function current(ctx:Context,plan:Plan,root:string,expected="family" in plan ? plan.fingerprint : undefined) {
   const {repo} = ctx, journal = repo.retention.journal;
   for (const row of members(plan))
     if (repo.itemJobs.store.usage(row.item,plan.version).latest!==row.latest) throw Error("Usage changed");
+  const holding = "family" in plan ? repo.retention.holding(plan.family,plan.version)
+    : repo.retention.holding("books",plan.version,plan);
+  if (!holding || (expected!==undefined && fingerprint(holding)!==expected)) throw Error("Removal inventory changed");
   if ("family" in plan) {
-    const holding = repo.retention.holding(plan.family,plan.version);
-    if (!holding || fingerprint(holding)!==plan.fingerprint ||
-        plan.members[0]?.item!==plan.item || plan.members[0].intentRevision!==plan.intentRevision ||
+    if (plan.members[0]?.item!==plan.item || plan.members[0].intentRevision!==plan.intentRevision ||
         plan.members.length!==new Set(holding.rows.map(r=>r.item)).size ||
         plan.files.length!==new Set(holding.rows.map(r=>r.id)).size ||
         holding.rows.some(row=>!plan.members.some(m=>m.item===row.item && m.ids.includes(row.id)) ||
@@ -79,7 +80,7 @@ function current(ctx:Context,plan:Plan,root:string) {
             f.sizeBytes===row.size && f.device===plan.device))) throw Error("Removal inventory changed");
     return holding;
   }
-  const files = journal.exclusiveFiles(plan.item,plan.version);
+  const files = holding.rows;
   if (!plan.item.endsWith(":"+plan.book) || repo.testRequests.get("book",plan.book) || journal.bookBusy(plan.book) ||
       files.length!==plan.files.length || files.some((entry,index)=>{
         const file = plan.files[index]!;
@@ -186,13 +187,11 @@ export function holdings(ctx:Context & Lease,job:number,adapters:RetentionAdapte
           const {version} = entry;
           const book = "book" in entry ? entry : undefined;
           if (book && (journal.bookBusy(book.book) || repo.testRequests.get("book",book.book))) return;
-          const holding = family ? repo.retention.holding(family,version) : undefined;
-          if (!book && !holding) return;
-          const created = book ? book.created : holding!.created;
-          const claims = book ? repo.catalog.claims({id:book.book,addedAt:created}) : holding!.claims;
-          const inventory = book ? journal.exclusiveFiles(book.item,version) :
-            [...new Map(holding!.rows.map(row=>[row.id,row])).values()];
-          const items = book ? [book.item] : [...new Set(holding!.rows.map(row=>row.item))];
+          const holding = repo.retention.holding(family ?? "books",version,book);
+          if (!holding) return;
+          const {created,claims} = holding, snapshot = fingerprint(holding);
+          const inventory = [...new Map(holding.rows.map(row=>[row.id,row])).values()];
+          const items = [...new Set(holding.rows.map(row=>row.item))];
           if (!inventory.length || inventory.length>20) return;
           const now = adapters.now?.() ?? Date.now();
           const usage = holdingUsage(created,claims,items.map(item=>({item,...repo.itemJobs.store.usage(item,version)})),now);
@@ -224,7 +223,7 @@ export function holdings(ctx:Context & Lease,job:number,adapters:RetentionAdapte
           const rows = items.map((item,index)=>({
             item,publisher:journal.selection(item)?.publisher ?? null,latest:usage.history[index]!.lastViewedAt!,
             intentRevision:(repo.retention.get({namespace:"item",id:item})?.revision ?? 0)+1,
-            ids:holding ? holding.rows.filter(r=>r.item===item).map(r=>r.id) : files.map(f=>f.id),
+            ids:book ? files.map(f=>f.id) : holding.rows.filter(r=>r.item===item).map(r=>r.id),
           }));
           const {item,intentRevision} = rows[0]!;
           const base = {id:randomUUID(),createdAt:new Date().toISOString(),item,intentRevision,device,contentId,files,version};
@@ -236,7 +235,7 @@ export function holdings(ctx:Context & Lease,job:number,adapters:RetentionAdapte
             plan = schema.parse({...base,reason:"Free disk space after book use",book:book.book,
               publisher:book.publisher,latest:usage.lastDownload,
               views:selected.map(e=>({relativePath:e.relativePath,contentRelativePath:path.relative(contentRoot,e.contentPath)}))});
-          } else if (family && holding) {
+          } else if (family) {
             const services = registered(ctx,family);
             try {
               const visible = await services.verify(version,repo.itemJobs.versionFiles(version,items));
@@ -244,12 +243,12 @@ export function holdings(ctx:Context & Lease,job:number,adapters:RetentionAdapte
               witness = await seedWitness(services,holding,files,proofs);
               witness();
             } catch { return; }
-            plan = schema.parse({...base,reason:"Free disk space after use",family,members:rows,fingerprint:fingerprint(holding)});
+            plan = schema.parse({...base,reason:"Free disk space after use",family,members:rows,fingerprint:snapshot});
           } else return;
           const resource = key(plan);
           const audit = auditProposal({
             resource:{desiredPresence:repo.retention.get(resource)?.desiredPresence ?? "present",actualPresence:"present"},
-            watchState:"watched", seeding:holding ? {kind:"obligations",obligations:files.map(f=>({
+            watchState:"watched", seeding:family ? {kind:"obligations",obligations:files.map(f=>({
               id:f.id,remainingSeedableCopies:1,verifiedSecondsSeeded:null,requiredSecondsSeeded:null,otherRequirements:"unknown",
             }))} : {kind:"verified-not-applicable"},
             claims:{activeAcquisitions:0,publishing:false,libraryWriter:false},
@@ -261,17 +260,14 @@ export function holdings(ctx:Context & Lease,job:number,adapters:RetentionAdapte
             reclaimableBytes:audit.reclaimableBytes,
             async commit(guard) {
               if (!await guard(device)) return;
-              repo.retention.reserveRemoval(plan,resource,intentRevision-1,()=>job,()=>{
-                assertActive(ctx);
-                if (mount(ctx,family).contentId!==contentId) throw Error("Mount changed");
-                current(ctx,plan,contentRoot);
-                witness?.();
-                for (const row of rows) {
-                  const active = journal.selection(row.item);
-                  if (active?.version!==version || active.publisher!==row.publisher) throw Error("Selection changed");
-                  if (row.item!==item) repo.retention.evict(key(row),{expectedRevision:row.intentRevision-1,reason:plan.reason});
-                  journal.withdraw(row.item,version);
-                }
+              repo.retention.reserveRemoval(plan,resource,intentRevision-1,()=>job,{
+                selections:rows.map(row=>({...row,version})),
+                verify:()=>{
+                  assertActive(ctx);
+                  if (mount(ctx,family).contentId!==contentId) throw Error("Mount changed");
+                  current(ctx,plan,contentRoot,snapshot);
+                  witness?.();
+                },
               });
             },
           };

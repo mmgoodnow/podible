@@ -52,7 +52,7 @@ function pack(db: Database) {
     }, [file]);
     const revision = repo.tv.target(targetId)!.revision;
     repo.tv.stagePublication(targetId, versionId, revision);
-    repo.tv.promotePublication(targetId, versionId, revision);
+    repo.tv.promotePublication(targetId, versionId, revision, {verified:file.episodeIds.map(id=>"tv:"+targetId+":"+id)});
     repo.tv.clearPublication(targetId, versionId);
     repo.tv.finishAcquisition(acquisition.id);
     return { versionId, torrentId, acquisitionId: acquisition.id };

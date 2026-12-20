@@ -11,8 +11,8 @@ import type { PublicationWait } from "./publication-wait";
 import { baseline, checkBaseline } from "./selection";
 import { evaluateVideoQuality } from "@podible/video/quality";
 import { recordPublicationLatency, recordViewLatency, savedCompletionTime } from "../media/acquisition-latency";
-import { dispatchVideoCopies, runCopyDispatch, scheduleVideoCopies } from "../media/reuse-dispatch";
-import { rememberSelectedCopies } from "../media/selected-copies";
+import { approvedCopies } from "../media/reuse-dispatch";
+import { approvedItemSource } from "../media/reuse-items";
 import type { ReleaseOffer } from "../media/release-offer";
 import type { TorrentRef } from "../media/torrent-client";
 import { assertVideoStorage } from "../media/video-storage";
@@ -142,7 +142,11 @@ export function orderedPublisher({turn,command,services,assertActive:active,fami
         submit:({coverage},ids)=>services.publish(version,publicationSubset(coverage,ids)),
         verify:({coverage},ids)=>services.verify(version,publicationSubset(coverage,ids)),
         promote(verified) {
-          const first = jobs.store.activate(version,verified);
+          const first = jobs.store.activate(version,verified,receipt.baseline);
+          for (const {source} of jobs.store.versionSources(version,command.id)) {
+            const approved = approvedItemSource(repo,command.workId,command.id,source.key);
+            if (approved) approvedCopies(repo,approved);
+          }
           if (first.length) repo.notifications.delivery.fulfilled("items:"+version,
             {title:"Available in Podible",message:command.workId},first.map(item=>({item,title:item})),"Podible");
           return done;
@@ -194,21 +198,12 @@ function publication<V extends { versionId: number }>(run: MovieRun | TvRun, des
       inventory, scope: reserved, partial: guard ? undefined : destination.partial,
       finish() { active(); repo.finishAcquisition(acquisitionId); },
     } satisfies PublicationBatch;
-    let dispatchId: string | undefined;
-    if (guard) {
-      // Persist inside the promotion transaction; dispatch only after commit.
-      guard.onPromote = () => {
-        if (!copyKey) throw new Error("Missing TV promotion offer");
-        const rankingId = guard.rankingId();
-        if (rankingId) {
-          const { offer, review } = guard.readRanking(copyKey, rankingId);
-          rememberSelectedCopies(ctx.repo, scope, acquisitionId, offer, review.matchingOffers);
-        }
-        dispatchId = scheduleVideoCopies(ctx.repo, scope, acquisitionId, copyKey);
-      };
-    } else if (copyKey !== undefined) {
-      active();
-      dispatchVideoCopies(ctx.repo, scope, acquisitionId, copyKey);
+    let promotedCopies:ReturnType<typeof approvedCopies> | undefined;
+    if (guard && !copyKey) throw Error("Missing TV promotion offer");
+    if (copyKey) {
+      const approve = () => approvedCopies(ctx.repo,{scope,acquisitionId,selectedKey:copyKey},guard);
+      if (guard) guard.onPromote = () => { promotedCopies = approve(); };
+      else approve().dispatch();
     }
     run.emit(event, "publishing", message);
     const completeAt = source && savedCompletionTime(repo.torrent(source.ref.clientId, source.ref.nativeId)?.observation_json);
@@ -231,7 +226,7 @@ function publication<V extends { versionId: number }>(run: MovieRun | TvRun, des
       guard.retain(error.message);
       return "done" as const;
     }
-    if (dispatchId) runCopyDispatch(ctx.repo, dispatchId);
+    promotedCopies?.dispatch();
     if (!withdrawn) recordPublicationLatency(ctx.repo, { media, acquisitionId, queuedAt: acquisition.created_at, completeAt,
       publishingEvent: `${eventPrefix}acquisition:${acquisitionId}:${event}`,
       publicationEvent: `${eventPrefix}published:${targetId}:${versionId}` });

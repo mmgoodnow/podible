@@ -1,6 +1,6 @@
 import { z } from "zod";
-import { fileClaims, itemKey } from "@podible/engine/rules";
-import { assessImportFile, importClaims, type Candidate, type ImportDecision, type ImportEvidence } from "@podible/video/import";
+import { fileClaims } from "@podible/engine/rules";
+import { assessImportFile, importClaims, type Accepted, type Candidate, type ImportDecision, type ImportEvidence } from "@podible/video/import";
 import { factsFromVideoProbe, videoProbeSchema } from "@podible/video/facts";
 import { compareVideoQuality, evaluateVideoQuality, type VideoQualityPolicy } from "@podible/video/quality";
 import { contradictsSeason, episodeFileSchema } from "./episodes";
@@ -59,7 +59,8 @@ export function eligibleTvSeasonPlan(selection: Season, plan: TvImportPlan, file
 }
 
 export function assessTvImport(plan: TvImportPlan, evidence: ImportEvidence, reusable: boolean,
-  promotion?: { selection: Season; intact: boolean }): ImportDecision<Mapping> {
+  promotion?: { selection: Season; intact: boolean }):
+  {eligible:Accepted<Mapping>[]} | Extract<ImportDecision<Mapping>,{rejection:string}> {
   const coverageFailure = { rejection: "coverage", event: "promotion-ineligible", stage: "retained",
     message: "Pack is incomplete or would regress selected episode quality; existing episodes retained" } as const;
   if (promotion && (!promotion.intact || !eligibleTvSeasonPlan(promotion.selection, plan, evidence.files, evidence.count)))
@@ -70,8 +71,7 @@ export function assessTvImport(plan: TvImportPlan, evidence: ImportEvidence, reu
     return file ? assessImportFile(evidence, file, mapping).accepted ?? [] : [];
   });
   if (promotion && eligible.length !== plan.files.length) return coverageFailure;
-  if (eligible.length) return { eligible, assignments: eligible.flatMap(({ file, mapping }) =>
-    mapping.episodeIds.map(id => ({ itemId: itemKey({ media: "tv", id }), fileIds: [String(file.index)] }))) };
+  if (eligible.length) return { eligible };
   return { rejection: reusable ? "reuse" : "invalid-files", event: "invalid", stage: "replacing",
-    message: plan.reason, recordRejection: evidence.complete };
+    message: plan.reason, recordRejection: evidence.complete } as const;
 }

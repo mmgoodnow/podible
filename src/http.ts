@@ -30,6 +30,8 @@ import { createMetricsRoutes } from "./http/metrics-routes";
 import { createAutobrrRoutes } from "./http/autobrr-routes";
 import { AUTOBRR_WEBHOOK_PATH, type AutobrrConfig } from "./media/autobrr";
 import { AcquisitionEvents } from "./runtime/acquisition-events";
+import { linkedFamilies } from "./media/formats";
+import { bindCatalogs } from "./runtime/family-host";
 
 export function createPodibleFetchHandler(
   repo: BooksRepo,
@@ -46,6 +48,7 @@ export function createPodibleFetchHandler(
   } = {},
 ): (request: Request) => Promise<Response> {
   const app = new Hono<HttpEnv>();
+  if (!dependencies.itemServices) dependencies = {...dependencies,itemServices:bindCatalogs(linkedFamilies)};
 
   app.use("*", createRequestContextMiddleware(repo));
   const acquisitionEvents = dependencies.acquisitionEvents ?? new AcquisitionEvents();

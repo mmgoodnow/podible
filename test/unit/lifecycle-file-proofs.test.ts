@@ -181,8 +181,10 @@ test("retracting a seed cannot remove a finished reuse obligation", () => {
   const store = new LifecycleStore(db);
   store.request({ id:"wanted", userId:1, workId:"movie:1",family:"movies",items:[{id:"movie:1",format:"movie",policyKey:"p"}] });
   store.begin({id:"mirror",reason:"reuse",itemIds:["movie:1"]});
-  store.attach({acquisitionId:"mirror",release:{id:"mirror",provider:"test",externalId:"copy"},
-    transfer:{id:"torrent:3",clientId:"c",nativeId:"cc"}});
+  const mirror = {acquisitionId:"mirror",release:{id:"mirror",provider:"test",externalId:"copy"},
+    transfer:{id:"torrent:3",clientId:"c",nativeId:"cc"}};
+  store.attach(mirror);
+  expect(()=>store.attach({...mirror,release:{...mirror.release,id:"different"}})).toThrow("Mirror source changed");
   store.reuse("mirror","torrent:3",["managed:film"],4,"acquisition:mirror");
   const record = db.query("SELECT operation_id,seeded_at,registration_no FROM lifecycle_seed_files WHERE acquisition_id='mirror'").get();
   expect(record).toEqual({operation_id:"acquisition:mirror",seeded_at:expect.any(String),registration_no:4});
@@ -194,6 +196,9 @@ test("retracting a seed cannot remove a finished reuse obligation", () => {
   })();
   expect(db.query("SELECT acquisition_id FROM lifecycle_seed_files").values()).toEqual([["mirror"]]);
   expect(links(db)).toEqual([["torrent:1","managed:film"],["torrent:3","managed:film"]]);
+  expect(db.query(`SELECT registration_id,offer_key,release_id FROM lifecycle_transfers t
+    JOIN lifecycle_source_pairs p ON p.transfer_id=t.id WHERE p.acquisition_id='mirror'`).values())
+    .toEqual([[3,"reuse","mirror"]]);
 });
 
 test("neither attached alternatives nor mutable catalog receipts replace recorded origins", () => {

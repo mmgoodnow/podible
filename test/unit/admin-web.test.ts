@@ -633,7 +633,7 @@ describe("operational facts from the execution authority", () => {
         const version = f.repo.tv.recordVersion(acquisition.id, { identityVerified: true }, [{ id: fileId, relativePath: `files/${fileId}.mkv`,
           sizeBytes: 10, probe: {}, episodeIds: [request.episodeIds[0]!] }]);
         f.repo.tv.stagePublication(request.targetId, version, 0);
-        f.repo.tv.promotePublication(request.targetId, version, 0);
+        f.repo.tv.promotePublication(request.targetId, version, 0, {verified:["tv:"+request.targetId+":"+request.episodeIds[0]!]});
         f.repo.tv.clearPublication(request.targetId, version);
       }
       cases.push({ jobId: acquisition.job_id!, requestId: request.requestId, entryId: request.entryId, owner, published,

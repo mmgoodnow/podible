@@ -2,10 +2,9 @@ import { sourceOrigin } from "@podible/lifecycle/contributions";
 import { AttemptStore, reservationManifest } from "@podible/lifecycle/store";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
-import { bookFormats, bookJobs, type BookFormat } from "../../media/formats";
+import { bookFormats } from "../../media/formats";
 import { bookSearchOptions, bookTransferIntent, directedSearch } from "../../media/book-search";
 import { bookDownloads } from "./book-attempts";
-import { reservedJobs, pendingRegistration } from "./job-links";
 import type { AcquisitionParts } from "./parts";
 import type { JobRow } from "../../app-types";
 
@@ -95,13 +94,13 @@ export function selectedSources(raw:string|null, book:number|null) {
   };
 }
 
-function outstandingSource(db:Database, job:number, book:number|null, raw:string|null) {
+export function outstandingSource(db:Database, job:number, book:number|null, raw:string|null) {
   return !!raw && bookDownloads(db,job).some(selectedSources(raw,book));
 }
 
 // A cancelled discovery can have a committed prefix even while the next
 // add is uncertain. Retain the registrations, but release unfinished slots.
-function cancelSources(db:Database, writer:number, at:string) {
+export function cancelSources(db:Database, writer:number, at:string) {
   const attempts = new AttemptStore(db);
   for (const row of bookDownloads(db,writer)) {
     if (!row.current || !["snatched","downloading","downloaded"].includes(row.release_status)) continue;
@@ -114,89 +113,15 @@ function cancelSources(db:Database, writer:number, at:string) {
   }
 }
 
-export function syncDiscovery(db: Database, runId: string, kind: string,
-  change: { status?:string; updated_ms:number; state_json?:string|null; stage?:string }) {
-  if (kind !== bookJobs.acquire) return;
-  const link = db.query<{id:string;book_id:number;writer:number;stage:string;state_json:string|null},[string]>(`
-    SELECT a.id,j.book_id,j.id AS writer,o.stage,o.state_json FROM job_executions e JOIN jobs j ON j.id=e.job_id
-    JOIN operations o ON o.id=e.run_id
-    JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
-    WHERE e.run_id=? AND a.reason IN ('discovery','specific-discovery')`).get(runId);
-  if (!link) return;
-  const at = new Date(change.updated_ms).toISOString();
-  if (change.stage === "settle-add" && change.status === "ready") {
-    cancelSources(db,link.writer,at);
-    new AttemptStore(db).finish(link.id,at,"cancelled");
-    return;
+// Only a pinned inspection can resume a previously selected source.
+export function restoreInspection(db:Database,job:Pick<JobRow,"id"|"book_id"|"release_id"|"type"|"payload_json"|"status">,choices:AcquisitionParts,checkpoint:string|null,at:string) {
+  const rows = bookDownloads(db,job.id);
+  for (const part of attachedSources(checkpoint,job.book_id)) {
+    const row = rows.find(row => row.current && row.part === part.part && row.release_id === part.release &&
+      row.info_hash === part.hash && row.registration_id === part.registration);
+    if (!row || choices.source(job,part.release)?.part !== part.part ||
+        (row.release_status === "cancelled" && job.status !== "cancelled"))
+      throw new Error("Book inspection source changed");
+    new AttemptStore(db).retrySource("book:"+part.release,at);
   }
-  const checkpoint = bookSelection(link.stage,link.state_json);
-  const { status } = change;
-  if (status === "failed" || status === "cancelled") {
-    if (pendingRegistration(kind,link.stage)) {
-      if (status === "cancelled") throw new Error("Unsettled book registration");
-      return;
-    }
-    if (status === "failed" && outstandingSource(db,link.writer,link.book_id,checkpoint)) return;
-    if (status === "cancelled") cancelSources(db,link.writer,at);
-  }
-  if (status === "done" || status === "failed" || status === "cancelled")
-    new AttemptStore(db).finish(link.id,at,status === "cancelled" ? "cancelled" : "finished");
-}
-
-export function retryReservation(db: Database, job: JobRow, choices:AcquisitionParts, at: string) {
-  const jobId = job.id;
-  const attempt = db.query<{id:string;reason:string;status:string;state_json:string|null;stage:string;specific:number;items:string},[number]>(`
-    SELECT a.id,a.reason,a.status,o.state_json,o.stage,${specific} AS specific,
-      ${reservationManifest} AS items
-    FROM jobs j
-    JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
-    JOIN job_executions e ON e.job_id=j.id JOIN operations o ON o.id=e.run_id
-    WHERE j.id=?`).get(jobId);
-  if (!attempt || attempt.stage === "settle-add") return;
-  if (job.type === bookJobs.acquire) attempt.state_json = bookSelection(attempt.stage,attempt.state_json);
-  const store = new AttemptStore(db);
-  const search = job.type === bookJobs.acquire;
-  // Failed jobs resume their checkpoint. Cancelled jobs start a new generation.
-  const itemIds:string[] = search && !attempt.state_json
-    ? reservation({...job,book_id:job.book_id!}).itemIds : JSON.parse(attempt.items);
-  if (search && !attempt.state_json) store.reserve(attempt.id,itemIds);
-  if (bookOwners(db,itemIds).some(row => row.items.length && row.job !== jobId &&
-      (row.attempt === attempt.id || (!attempt.specific && !row.specific))))
-    throw new Error("Another job already owns this item");
-  if (!search) {
-    if (job.release_id && attempt.id === "book:"+job.release_id && attempt.status === "finished") store.retrySource(attempt.id,at);
-    return;
-  }
-  if (attempt.status !== "open") store.reopen(attempt.id,at);
-  if (attempt.stage === "inspect") {
-    const rows = bookDownloads(db,jobId);
-    for (const part of attachedSources(attempt.state_json,job.book_id)) {
-      const row = rows.find(row => row.current && row.part === part.part && row.release_id === part.release &&
-        row.info_hash === part.hash && row.registration_id === part.registration);
-      if (!row || choices.source(job,part.release)?.part !== part.part ||
-          (row.release_status === "cancelled" && job.status !== "cancelled"))
-        throw new Error("Book inspection source changed");
-      store.retrySource("book:"+part.release,at);
-    }
-  }
-}
-
-const specific = `CASE WHEN j.type='acquire' THEN a.reason='specific-discovery' ELSE
-  EXISTS(SELECT 1 FROM lifecycle_contributions WHERE job_id=j.id AND requested_by IS NOT NULL) END`;
-
-function bookOwners(db:Database, ids:readonly string[]) {
-  return reservedJobs<{specific:number;book_id:number;state_json:string|null}>(db,ids,{
-    fields:`,${specific} AS specific,j.book_id,o.state_json`,
-    attached(row) {
-      if (row.kind !== bookJobs.acquire) return false;
-      const checkpoint = bookSelection(row.stage,row.state_json);
-      return outstandingSource(db,row.job,row.book_id,checkpoint);
-    },
-  }).filter(row => row.occupied).map(({row,...binding}) => ({...binding,specific:!!row.specific}));
-}
-
-export function bookWriters(db: Database, bookId:number, formats:readonly BookFormat[]) {
-  const keys = new Map(formats.map(format => [format + ":" + bookId,format]));
-  return bookOwners(db,[...keys.keys()]).filter(({kind}) => kind === bookJobs.acquire || kind === bookJobs.import)
-    .map(row => ({...row,items:row.items.map(id => keys.get(id)!)}));
 }

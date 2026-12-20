@@ -11,24 +11,24 @@ export const recoveryRouter = defineRouter({
     auth: "admin", readOnly: true,
     summary: "Inspect a bounded page of owned movie/TV recovery evidence without changing intent or files.",
     paramsSchema: recoveryInventoryParamsSchema, resultSchema: recoveryInventorySchema,
-    handler: (ctx, params) => new RecoveryService(ctx.repo).inventory(params),
+    handler: (ctx, params) => new RecoveryService(ctx.repo,ctx.itemServices).inventory(params),
   }),
   preview: defineMethod({
     auth: "admin", readOnly: true,
     summary: "Preview at most 20 namespaced recovery targets; missing mounts block recovery.",
     paramsSchema: recoveryPreviewParamsSchema, resultSchema: recoveryPreviewSchema,
-    handler: (ctx, params) => new RecoveryService(ctx.repo).preview(params),
+    handler: (ctx, params) => new RecoveryService(ctx.repo,ctx.itemServices).preview(params),
   }),
   operation: defineMethod({
     auth: "admin", readOnly: true,
     summary: "Read the exact submitted recovery batch and committed receipts by ID, or the latest submitted batch.",
     paramsSchema: recoveryOperationParamsSchema, resultSchema: recoveryOperationSchema,
-    handler: (ctx, params) => new RecoveryService(ctx.repo).operation(params),
+    handler: (ctx, params) => new RecoveryService(ctx.repo,ctx.itemServices).operation(params),
   }),
   recover: defineMethod({
     auth: "admin",
     summary: "Explicitly revalidate recovery: add missing view links or enqueue supported acquisition through the outbox.",
     paramsSchema: recoveryRecoverParamsSchema, resultSchema: recoveryRecoverSchema,
-    handler: (ctx, params) => new RecoveryService(ctx.repo).recover(params),
+    handler: (ctx, params) => new RecoveryService(ctx.repo,ctx.itemServices).recover(params),
   }),
 });

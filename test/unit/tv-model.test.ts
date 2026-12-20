@@ -41,10 +41,10 @@ function version(ctx: ReturnType<typeof setup>, requested: ReturnType<typeof sel
   ctx.repo.finishAcquisition(acquisition.id);
   return id;
 }
-function publish(ctx: ReturnType<typeof setup>, targetId: number, versionId: number) {
+function publish(ctx: ReturnType<typeof setup>, targetId: number, versionId: number, episodes:number[]) {
   const revision = ctx.repo.target(targetId)!.revision;
   ctx.repo.stagePublication(targetId, versionId, revision);
-  ctx.repo.promotePublication(targetId, versionId, revision);
+  ctx.repo.promotePublication(targetId, versionId, revision, {verified:episodes.map(id=>"tv:"+targetId+":"+id)});
   ctx.repo.clearPublication(targetId, versionId);
 }
 
@@ -264,11 +264,11 @@ test("partial packs only activate covered episodes and missing-episode continuat
     ctx.repo.stagePublication(request.targetId, first, 0);
     expect(ctx.repo.activeEpisodes(request.targetId)).toEqual([]);
     expect(ctx.repo.missingEpisodes(request.requestId)).toHaveLength(3);
-    ctx.repo.promotePublication(request.targetId, first, 0);
+    ctx.repo.promotePublication(request.targetId, first, 0, {verified:[one,two].map(id=>"tv:"+request.targetId+":"+id)});
     ctx.repo.clearPublication(request.targetId, first);
     expect(ctx.repo.missingEpisodes(request.requestId).map((e) => e.id)).toEqual([three]);
     const second = version(ctx, request, [file("continuation", [three])]);
-    publish(ctx, request.targetId, second);
+    publish(ctx, request.targetId, second, [three]);
     expect(ctx.repo.missingEpisodes(request.requestId)).toEqual([]);
     expect(ctx.repo.activeEpisodes(request.targetId)).toEqual([
       { episode_id: one, version_id: first }, { episode_id: two, version_id: first }, { episode_id: three, version_id: second },
@@ -286,14 +286,14 @@ test("publication requires staged ownership and exact revisions, with crash-safe
     expect(() => ctx.repo.stagePublication(other.targetId, id)).toThrow("another target");
     const otherPolicy = ctx.repo.request(ctx.users[0]!, catalog(), { minimumHeight: 1080 }, ["tvdb:1001"]);
     expect(() => ctx.repo.stagePublication(otherPolicy.targetId, id)).toThrow("another target");
-    expect(() => ctx.repo.promotePublication(request.targetId, id, 0)).toThrow("not staged");
+    expect(() => ctx.repo.promotePublication(request.targetId, id, 0, {verified:["tv:"+request.targetId+":"+request.episodeIds[0]!]})).toThrow("not staged");
     expect(() => ctx.repo.stagePublication(request.targetId, id, 9)).toThrow("changed");
     ctx.repo.stagePublication(request.targetId, id, 0);
     expect(() => ctx.repo.clearPublication(request.targetId, id)).toThrow("unpromoted");
-    expect(() => ctx.repo.promotePublication(request.targetId, id, 9)).toThrow("not staged");
-    ctx.repo.promotePublication(request.targetId, id, 0);
+    expect(() => ctx.repo.promotePublication(request.targetId, id, 9, {verified:["tv:"+request.targetId+":"+request.episodeIds[0]!]})).toThrow("not staged");
+    ctx.repo.promotePublication(request.targetId, id, 0, {verified:["tv:"+request.targetId+":"+request.episodeIds[0]!]});
     ctx.repo.stagePublication(request.targetId, id, 0);
-    ctx.repo.promotePublication(request.targetId, id, 0);
+    ctx.repo.promotePublication(request.targetId, id, 0, {verified:["tv:"+request.targetId+":"+request.episodeIds[0]!]});
     expect(ctx.repo.target(request.targetId)!.revision).toBe(1);
     expect(() => ctx.repo.abortPublication(request.targetId, id)).toThrow("active");
     ctx.repo.clearPublication(request.targetId, id);
@@ -310,7 +310,7 @@ test("stale publication cannot change any episode or refresh its original revisi
     ctx.db.query("UPDATE lifecycle_publication_scopes SET revision=revision+1 WHERE id='tv:' || ?").run(request.targetId);
     ctx.repo.stagePublication(request.targetId, id);
     expect(ctx.repo.publications()[0]!.expected_revision).toBe(0);
-    expect(() => ctx.repo.promotePublication(request.targetId, id, 0)).toThrow("changed");
+    expect(() => ctx.repo.promotePublication(request.targetId, id, 0, {verified:request.episodeIds.map(id=>"tv:"+request.targetId+":"+id)})).toThrow("changed");
     expect(ctx.repo.activeEpisodes(request.targetId)).toEqual([]);
     ctx.repo.abortPublication(request.targetId, id);
     expect(ctx.repo.publications()).toEqual([]);
@@ -323,16 +323,16 @@ test("multi-episode file partial replacement is rejected atomically; complete co
     const request = selected(ctx);
     const [one, two, three] = request.episodeIds as [number, number, number];
     const old = version(ctx, request, [file("double", [one, two]), file("single", [three])]);
-    publish(ctx, request.targetId, old);
+    publish(ctx, request.targetId, old, [one,two,three]);
     const partial = version(ctx, request, [file("replacement-one", [one])]);
     ctx.repo.stagePublication(request.targetId, partial, 1);
     const before = ctx.repo.activeEpisodes(request.targetId);
-    expect(() => ctx.repo.promotePublication(request.targetId, partial, 1)).toThrow("partially invalidate");
+    expect(() => ctx.repo.promotePublication(request.targetId, partial, 1, {verified:["tv:"+request.targetId+":"+one]})).toThrow("partially invalidate");
     expect(ctx.repo.activeEpisodes(request.targetId)).toEqual(before);
     expect(ctx.repo.target(request.targetId)!.revision).toBe(1);
     ctx.repo.abortPublication(request.targetId, partial);
     const complete = version(ctx, request, [file("new-one", [one]), file("new-two", [two])]);
-    publish(ctx, request.targetId, complete);
+    publish(ctx, request.targetId, complete, [one,two]);
     expect(ctx.repo.activeEpisodes(request.targetId)).toEqual([
       { episode_id: one, version_id: complete }, { episode_id: two, version_id: complete }, { episode_id: three, version_id: old },
     ]);
@@ -387,7 +387,7 @@ test("execution fence protects model writes, publications, events and torrent ob
     ctx.repo.stagePublication(request.targetId, id, 0);
     ctx.fence();
     expect(() => ctx.repo.upsertEntry({ ...catalog(), title: "bad" })).toThrow("stale owner");
-    expect(() => ctx.repo.promotePublication(request.targetId, id, 0)).toThrow("stale owner");
+    expect(() => ctx.repo.promotePublication(request.targetId, id, 0, {verified:request.episodeIds.map(id=>"tv:"+request.targetId+":"+id)})).toThrow("stale owner");
     expect(() => ctx.repo.decision(a.id, {})).toThrow("stale owner");
     expect(() => ctx.repo.finishAcquisition(a.id)).toThrow("stale owner");
     expect(() => ctx.repo.event(request.targetId, a.id, "stale-event", "available", "bad")).toThrow("stale owner");

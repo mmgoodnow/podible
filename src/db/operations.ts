@@ -14,7 +14,8 @@ import { bookRankings, pinned, selection as bookCheckpoint } from "../media/book
 import { bookFormats } from "../media/formats";
 import { releaseOfferFromResult } from "../media/release-offer";
 import { validExecutionLink } from "./execution-link";
-import { assertDiscovery, reservation, syncDiscovery } from "./lifecycle/discovery";
+import { transitionWriter } from "./lifecycle/job-links";
+import { assertDiscovery, reservation } from "./lifecycle/discovery";
 import { verificationStage, publicationCursor } from "../media/publication-cursor";
 import { AttemptStore } from "@podible/lifecycle/store";
 
@@ -154,16 +155,15 @@ function operationRows(db: Database, guard: () => void): OperationRows {
     start: (id, change) => typedRun(db, dbSql.updateTable("operations").set(change).where("id", "=", id)),
     update(where, change) {
       const query = dbSql.updateTable("operations").set(change);
-      if ("kind" in where) return typedRun(db, query.where("kind", "=", where.kind)
-        .where("id", "=", where.id).where("status", "=", where.status)).changes;
       const row = query.where("id", "=", where.id);
-      const fenced = "lease" in where
-        ? row.where("lease", "=", where.lease).where("due_ms", ">", where.unexpiredAt)
+      const fenced = "kind" in where ? row.where("kind","=",where.kind).where("status","=",where.status)
+        : "lease" in where ? row.where("lease", "=", where.lease).where("due_ms", ">", where.unexpiredAt)
         : row.where("status", "in", where.statuses);
-      if (!change.status && !change.state_json) return typedRun(db,fenced).changes;
-      const applied = typedGet(db,fenced.returning("kind"));
-      if (!applied) return 0;
-      syncDiscovery(db,where.id,applied.kind,change);
+      if (!typedRun(db,fenced).changes) return 0;
+      const status = "kind" in where ? "retry" : change.status;
+      if (status && (status==="retry" || status==="failed" || status==="cancelled" || status==="done" ||
+          (status==="ready" && change.stage==="settle-add")))
+        transitionWriter(db,where.id,status,new Date(change.updated_ms).toISOString(),guard);
       return 1;
     },
     wake: (id, now) => typedRun(db, wakeQuery(now).where("id", "=", id).where("status", "in", live)).changes,

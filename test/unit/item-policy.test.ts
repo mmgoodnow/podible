@@ -92,12 +92,13 @@ test("one file supplies two episodes without claiming the missing third", () => 
   ] };
   const coverage = { plan, inspection, reusable: false, promotion: undefined };
   const result = review(tvFamily, {
-    catalog: [10, 11, 12], rank, assess: { policy, facts, current: null, confirmedDefect: false }, coverage,
+    catalog: {targetId:2,episodeIds:[10, 11, 12]}, rank, assess: { policy, facts, current: null, confirmedDefect: false }, coverage,
     publication: { entry: { title: "Series", tvdbId: 1 }, targetId: 2,
       coordinates: [{ season: 1, episode: 1 }, { season: 1, episode: 2 }], extension: ".mkv" },
   }, inventory);
-  expect(result.assignments).toEqual(["tv:10", "tv:11"].map(itemId => ({ itemId, fileIds: ["object"] })));
+  expect(result.assignments).toEqual(["tv:2:10", "tv:2:11"].map(itemId => ({ itemId, fileIds: ["object"] })));
   expect(result.destination).toContain("S01E01-E02");
-  const narrower = itemScope(tvFamily.catalog(7, [10]), "initial");
+  expect(tvFamily.catalog(7,{targetId:3,episodeIds:[10]}).items[0]!.id).toBe("tv:3:10");
+  const narrower = itemScope(tvFamily.catalog(7, {targetId:2,episodeIds:[10]}), "initial");
   expect(() => tvFamily.coverage(narrower, inventory, coverage)).toThrow("Unexpected video item");
 });

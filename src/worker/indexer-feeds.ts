@@ -1,4 +1,5 @@
 import { pollFeed } from "@podible/engine/feed";
+import { ingestItemFeed } from "../media/reuse-items";
 import { activeFormats, libraryFormats } from "../media/formats";
 import { createHash } from "node:crypto";
 import { isExecutionInterruption } from "../runtime/execution-control";
@@ -107,6 +108,19 @@ export async function syncIndexerFeeds(
       } : null;
       ctx.repo.releaseInbox.succeed(id, keys[0] ?? null, gap, now, feed.head_key, boundary, feed.boundary_json, diagnostics);
       ctx.syncReceipts?.recordFeed(key, "committed");
+    });
+  }
+  const services = ctx.itemServices;
+  if (services?.recent) for (const {family} of services.families) {
+    active();
+    const batches = await services.recent(family);
+    ctx.repo.transaction(()=>{
+      active();
+      for (const {workId,offers} of batches) {
+        if (!ctx.repo.crossSeed.reuseOwner(workId)) continue;
+        if (ctx.repo.itemJobs.family(workId)!==family) throw Error("Feed returned another catalog's work");
+        ingestItemFeed(ctx.repo,services,workId,offers);
+      }
     });
   }
   if (discoveryError) throw new IndexerError(discoveryError);

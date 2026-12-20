@@ -1,4 +1,4 @@
-import { bookFamily } from "@podible/books/family";
+import { bookFamily } from "../media/formats";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import type { MediaType, ReleaseRow } from "../app-types";
@@ -7,7 +7,7 @@ import { restoreBookRanking, saveBookRanking } from "./book-selection";
 import { offer, pinned, attached, selection } from "../media/book-ranking";
 import { requestedForJob } from "./book-demand";
 import type { Scope } from "./acquisition-operation";
-import { acquisitionSubject, resume, RejectedRelease } from "@podible/engine/acquisition";
+import { acquisitionSubject, resume, RejectedRelease, type OutcomeKind } from "@podible/engine/acquisition";
 import type { JobRow } from "../app-types";
 import type { SealedSource, Watch } from "../media/download-observation";
 import { bookRecovery } from "./book-recovery";
@@ -18,20 +18,7 @@ import { pendingBookRegistration } from "./book-registration";
 
 type Attachment = z.infer<typeof attached>;
 
-export interface BookProgress {
-  readonly attachment?:Attachment;
-  restore(pin:Attachment):Attachment;
-  readonly inspecting:boolean;
-  inventory(pin:Attachment,wanted:()=>void):ReturnType<typeof bookSources>;
-  bind(key:string,position:number,releases:ReleaseRow[]):Attachment;
-  observation(pin:Attachment,wanted:()=>void,canReplace:()=>Promise<boolean | {retryInMs:number}>):ReturnType<typeof bookObservation>;
-  clear():void;
-  readonly media: MediaType;
-  withdrawn(skipped: boolean): void;
-  read(): (z.infer<typeof offer> & {rankingId:string}) | undefined;
-  save(value: unknown, settled?: z.infer<typeof offer>["adding"]): string;
-  finish(): void;
-}
+export type BookProgress = NonNullable<ReturnType<typeof readProgress>>;
 
 function checkpoint(job:JobRow, raw:string|null) {
   const state = selection.parse(raw === null ? {v:1,book:job.book_id} : JSON.parse(raw));
@@ -64,7 +51,12 @@ export function bookSettlement({ctx,claim,job}:Scope) {
     repair ? "recovery" : saved.approved?.assessment ? "upgrade" : "initial");
 }
 
-export async function bookFacts({ctx,journal,job,active,waits:waitsFor}:Scope) {
+export function bookFacts(scope:Scope) {
+  const progress = readProgress(scope);
+  return progress && bookInputs(scope.ctx,scope.job,progress);
+}
+
+function readProgress({ctx,journal,job,active,waits:waitsFor}:Scope) {
   const {repo} = ctx;
   const {cursor,phase} = journal;
   const state = checkpoint(job,cursor.state_json);
@@ -74,11 +66,17 @@ export async function bookFacts({ctx,journal,job,active,waits:waitsFor}:Scope) {
     throw Error("Book registration checkpoint changed");
   if (!media && !state.completed) throw Error("Missing book reservation");
   if (!media || state.completed) return null;
-  let skipped = false, cancelled = false;
-  const progress: BookProgress = {
+  let outcome:OutcomeKind|undefined;
+  return {
     media,
+    demand:{
+      get outcome() { return outcome; },
+      wanted:()=>requestedForJob(repo,job.id,state.book,media),
+      complete:()=>!!state.attached?.parts.every(({part})=>repo.assets.findAssetByProducer(job.id,part)),
+      state:()=>z.json().parse(state),
+    },
     get attachment() { return state.attached; },
-    restore(pin) {
+    restore(pin:Attachment) {
       // Recovery can skip observation entirely for a blocked transfer.
       journal.validateSubscription(() => pin.parts.map(saved => {
         const {source} = boundSource(ctx,job,saved);
@@ -88,7 +86,7 @@ export async function bookFacts({ctx,journal,job,active,waits:waitsFor}:Scope) {
       }));
       return pin;
     },
-    bind(key,position,releases) {
+    bind(key:string,position:number,releases:ReleaseRow[]) {
       active();
       const parts = releases.map(release => pinSource(ctx,job,release));
       state.attached = attached.parse({key,position,parts});
@@ -100,23 +98,22 @@ export async function bookFacts({ctx,journal,job,active,waits:waitsFor}:Scope) {
       journal.selection(state);
     },
     inspecting:phase === "inspection",
-    inventory(pin,wanted) {
+    inventory(pin:Attachment,wanted:()=>void) {
       const parts = bookSources(ctx,job,pin,wanted);
       const outstanding = parts.filter((_,i)=>!repo.assets.findAssetByProducer(job.id,pin.parts[i]!.part));
       return outstanding.length ? outstanding : parts;
     },
-    observation(pin,wanted,canReplace) {
+    observation(pin:Attachment,wanted:()=>void,canReplace:Parameters<typeof bookObservation>[4]) {
       if (!isDeepStrictEqual(state.attached,pin)) throw Error("Book choice changed");
       return bookObservation(ctx,job,pin,wanted,canReplace,
         transfers => waitsFor.group(transfers,z.json().parse(state)),
         () => journal.inspected(state));
     },
-    withdrawn(missingDemand) { skipped = missingDemand; cancelled = true; },
     read() {
       const saved = state.selection;
       return saved ? restore(repo,job,media,saved) : undefined;
     },
-    save(value, settled) {
+    save(value:unknown, settled?:z.infer<typeof offer>["adding"]) {
       active();
       const prior = state.selection;
       if (!isDeepStrictEqual(prior?.adding,settled))
@@ -131,28 +128,17 @@ export async function bookFacts({ctx,journal,job,active,waits:waitsFor}:Scope) {
         return id;
       });
     },
-    finish() {
+    close(result:OutcomeKind) {
+      outcome = result;
       active();
       if (state.selection?.adding) throw new Error("Unsettled book registration");
+      if (result !== "fulfilled") return;
       delete state.attached;
       delete state.selection;
       state.completed = true;
       journal.selection(state);
     },
   };
-  const facts = await bookInputs(ctx,job,progress);
-  if (!facts || "publisher" in facts) return facts;
-  return {...facts,demand() {
-      if (state.selection?.adding) throw new Error("Unsettled book registration");
-      // Recheck under the terminal write lock: demand can return after inspection.
-      if (skipped && requestedForJob(repo,job.id,state.book,media))
-        return {returned:z.json().parse(state)};
-      // Withdrawal stops publication, but a fully committed import remains
-      // a valid local source if a reader requests the edition again.
-      if (cancelled && !state.attached?.parts.every(({part}) => repo.assets.findAssetByProducer(job.id,part)))
-        return {withdrawn:true};
-      return {};
-  }};
 }
 
 function inspectionReceipt(release:ReleaseRow, row:BookTorrentBinding|null) {
@@ -241,9 +227,10 @@ export function bookImport({ctx,job}:Scope) {
   const release = job.release_id && repo.bookReleases.get(job.release_id);
   if (!release || release.book_id !== job.book_id) throw Error("Missing book import source");
   const payload = {...JSON.parse(job.payload_json ?? "{}"),...repo.acquisitionParts.requireDestination(job)};
-  return resume({stage:"inspect",source:{release,payload},ports:{
+  const {recovery,terminal} = bookRecovery(ctx,job,release,payload);
+  return resume({release,payload},{
         ...acquisitionSubject(bookFamily,release.book_id,[release.media_type],"initial",()=>assertWorkerActive(ctx)),
-        recovery:bookRecovery(ctx,job,release,payload),
+        recovery,
         ...bookImportStages(ctx,job),
-  }});
+  },terminal);
 }

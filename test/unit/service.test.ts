@@ -411,9 +411,16 @@ describe("snatch transport", () => {
         expect(await tick()).toBe(true);
         expect(repo.getJobStatus(jobId)).toBe(explicit ? "queued" : "cancelled");
         if (scenario === "retry") {
-          repo.retryJob(jobId);
-          expect(await tick()).toBe(true);
-          expect(repo.getJobStatus(jobId)).toBe("cancelled");
+          const execution = repo.getJobExecution(jobId);
+          const effects = () => structuredClone([client.adds,client.resumes,client.controls,client.records]);
+          const before = effects();
+          expect(() => repo.retryJob(jobId)).toThrow("Missing acquisition authorization");
+          expect(await tick()).toBe(false);
+          const restarted = new BooksRepo(f.db);
+          expect(restarted.getJobExecution(jobId)).toEqual(execution);
+          expect(restarted.getJobStatus(jobId)).toBe("cancelled");
+          expect(restarted.bookReservations(book.id,["audio"])).toEqual([]);
+          expect(effects()).toEqual(before);
         }
         if (scenario === "multipart") {
           initializeApplication(f.db);

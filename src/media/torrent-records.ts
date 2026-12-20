@@ -1,10 +1,9 @@
 import type { Database } from "bun:sqlite";
 import { InventoryStore } from "@podible/lifecycle/store";
-import { torrentRecords } from "../db/lifecycle/transfers";
-import { reserveRelease } from "../db/lifecycle/releases";
-import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "./torrent-client";
 import { assertTorrentUseWritable } from "./torrent-use";
-import { assertTorrentRecordAgreement, torrentLocation, type TorrentOwnership, type TorrentRecord } from "./torrent-records-schema";
+import { torrentRecords } from "../db/lifecycle/transfers";
+import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "./torrent-client";
+import { torrentLocation, type TorrentOwnership, type TorrentRecord } from "./torrent-records-schema";
 export type { TorrentOwnership, TorrentRecord } from "./torrent-records-schema";
 
 /** One durable record per client/native identity. Domain associations live elsewhere. */
@@ -23,20 +22,12 @@ export class TorrentRecordsRepo {
   reserve(ref: TorrentRef, location: DownloadLocation, offerKey: string, ownership: Partial<TorrentOwnership> = {}): TorrentRecord {
     return this.db.transaction(() => {
       this.beforeWrite();
-      assertTorrentUseWritable(this.db, { clientId: ref.clientId, infoHash: ref.nativeId });
-      const canonical = torrentLocation(location);
-      const expected: TorrentOwnership = { backend: ref.clientId.startsWith("transmission:") ? "transmission" : null,
-        root_path: null, root_token: null, ownership_tag: null, ...ownership };
-      const existing = this.get(ref.clientId, ref.nativeId);
-      const inventory = new InventoryStore(this.db);
-      if (existing) {
-        assertTorrentRecordAgreement(existing, canonical, expected);
-        inventory.bindStorage(existing.transfer_id, expected);
-        return this.get(ref.clientId, ref.nativeId)!;
-      }
-      reserveRelease(this.db, offerKey);
-      const transferId = inventory.reserveRegistration(ref.clientId,ref.nativeId,JSON.stringify(canonical),offerKey);
-      inventory.bindStorage(transferId,expected);
+      assertTorrentUseWritable(this.db,{clientId:ref.clientId,infoHash:ref.nativeId});
+      new InventoryStore(this.db).reserveRegistration(ref.clientId,ref.nativeId,
+        JSON.stringify(torrentLocation(location)),offerKey,{
+          backend:ref.clientId.startsWith("transmission:") ? "transmission" : null,
+          root_path:null,root_token:null,ownership_tag:null,...ownership,
+        });
       return this.get(ref.clientId, ref.nativeId)!;
     }).immediate();
   }
@@ -46,7 +37,9 @@ export class TorrentRecordsRepo {
       this.beforeWrite();
       const record = this.get(snapshot.ref.clientId, snapshot.ref.nativeId);
       if (!record || record.id !== id) throw new Error("Torrent health observation has another identity");
-      assertTorrentRecordAgreement(record, torrentLocation(snapshot.location), { backend: null, root_path: null, root_token: null, ownership_tag: null });
+      const saved = torrentLocation(JSON.parse(record.location_json));
+      if (JSON.stringify(saved)!==JSON.stringify(torrentLocation(snapshot.location)))
+        throw Error("Torrent binding uses another layout");
       new InventoryStore(this.db).observeRegistration(id, JSON.stringify(snapshot));
     })();
   }

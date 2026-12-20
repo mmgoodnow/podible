@@ -4,6 +4,8 @@ import { configDir, ensureConfigDir, booksDbPath, port } from "./src/config";
 import { openDatabase } from "./src/db";
 import { bindProbeCache } from "./src/media/probe-cache";
 import { createPodibleFetchHandler } from "./src/http";
+import { linkedFamilies } from "./src/media/formats";
+import { bindCatalogs } from "./src/runtime/family-host";
 import { decodePlexTokenExpiry, pingPlexOwnerToken } from "./src/plex";
 import { renewPlexOwnerToken } from "./src/plex-owner";
 import { BooksRepo } from "./src/repo";
@@ -98,7 +100,7 @@ export async function startServer(frontend?: HTMLBundle) {
     } catch (error) {
       console.warn("[autobrr] " + (error as Error).message + "; RSS remains enabled");
     }
-    const fetchHandler = createPodibleFetchHandler(repo, startTime, undefined, { autobrr, acquisitionEvents });
+    const fetchHandler = createPodibleFetchHandler(repo, startTime, undefined, { autobrr, acquisitionEvents, itemServices:bindCatalogs(linkedFamilies) });
     server = Bun.serve({
       port,
       idleTimeout: 60,

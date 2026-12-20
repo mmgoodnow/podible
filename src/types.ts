@@ -40,54 +40,6 @@ export type Book = {
   chapters?: ChapterTiming[];
 };
 
-export type TranscodeState = "pending" | "working" | "done" | "failed";
-
-export type TranscodeStatus = {
-  source: string;
-  target: string;
-  mtimeMs: number;
-  state: TranscodeState;
-  error?: string;
-  outTimeMs?: number;
-  speed?: number;
-  durationMs?: number;
-  meta?: PendingSingleMeta;
-};
-
-export type PendingSingleMeta = {
-  id: string;
-  title: string;
-  author: string;
-  coverPath?: string;
-  durationSeconds?: number;
-  publishedAt?: Date;
-  addedAt?: Date;
-  description?: string;
-  descriptionHtml?: string;
-  language?: string;
-  isbn?: string;
-  identifiers?: Record<string, string>;
-  chapters?: ChapterTiming[];
-};
-
-export type TranscodeJob = {
-  source: string;
-  target: string;
-  mtimeMs: number;
-  meta: PendingSingleMeta;
-};
-
-export type BookBuildResult = {
-  ready?: Book;
-  pendingJob?: TranscodeJob;
-  sourcePath?: string;
-};
-
-export type JobChannel<T> = {
-  push: (job: T) => void;
-  stream: () => AsyncGenerator<T, void, unknown>;
-};
-
 export type OpfMetadata = {
   title?: string;
   author?: string;

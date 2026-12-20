@@ -257,7 +257,7 @@ async function seal(contentRoot: string, sourceRoot: string, client: Pick<Torren
 
 const finalizedFields = { relativePath: relative, id: z.string().uuid(), sizeBytes: count,
   sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(), device: z.string(), inode: z.string(), mtimeNs: z.string(), ctimeNs: z.string() };
-const finalizedSchema = z.union([
+export const finalizedSchema = z.union([
   z.object({ ...finalizedFields, version: z.literal(2), contentOwner: z.string().uuid() }),
   z.object({ ...finalizedFields, sourceRoot: z.string() }),
 ]);

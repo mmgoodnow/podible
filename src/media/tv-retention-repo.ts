@@ -3,7 +3,7 @@ import { assertPublicationLinks, publicationSql } from "../db/lifecycle/publicat
 import { assertRetentionMembership } from "../db/retention-relations";
 import { assertRetentionIdle } from "@podible/engine/retention";
 import type { Database } from "bun:sqlite";
-import { advanceTv, deselectEpisode, restoreVideo } from "../db/lifecycle/publications";
+import { restoreVideo } from "../db/lifecycle/publications";
 import { tvSeedBindings } from "../db/lifecycle/origins";
 import { assertRemovalSet, RetentionRepo } from "./retention-repo";
 import { readTvRetentionInventory, tvRetentionDemandHash } from "./tv-retention-query";
@@ -104,21 +104,17 @@ export class TvRetentionRepo {
   queue(raw: TvRetentionPlan, enqueue: (id: string) => number): TvRetentionEviction {
     const plan = tvRetentionPlanSchema.parse(raw);
     const retention = new RetentionRepo(this.db,this.beforeWrite);
-    return retention.reserveRemoval(plan,tvEvictionKey(plan),plan.expectedIntentRevision,enqueue,() => {
-      this.check(plan, false);
-      if (plan.retiredRevision !== plan.expectedTargetRevision + 1)
-        throw new Error("Invalid TV eviction revision plan");
-      if (this.db.query(`SELECT 1 FROM lifecycle_evictions WHERE namespace IN ('tv-season','tv-target')
-          AND plan_json ->> '$.scope.targetId'=? AND finished_at IS NULL`).get(plan.scope.targetId))
-        throw new Error("TV cleanup already pending for this show");
-      for (const { episodeId, versionId } of plan.selected) {
-        if (deselectEpisode(this.db, plan.scope.targetId, episodeId, versionId).changes !== 1)
-          throw new Error("TV season selection changed");
-      }
-      advanceTv(this.db, plan.scope.targetId, plan.expectedTargetRevision);
-    }, () => {
-      if (plan.seasonOnly) for (const { id } of plan.episodes)
-        this.db.query("INSERT INTO tv_episode_absences(target_id,episode_id,eviction_id) VALUES(?,?,?)").run(plan.scope.targetId, id, plan.id);
+    const target = plan.scope.targetId, id = "tv:"+target;
+    return retention.reserveRemoval(plan,tvEvictionKey(plan),plan.expectedIntentRevision,enqueue,{
+      scope:{id,revision:plan.expectedTargetRevision,next:plan.retiredRevision},
+      selections:plan.selected.map(row=>({item:id+":"+row.episodeId,version:"tv:"+row.versionId})),
+      absences:plan.seasonOnly ? {target,episodes:plan.episodes} : undefined,
+      verify:() => {
+        this.check(plan,false);
+        if (this.db.query(`SELECT 1 FROM lifecycle_evictions WHERE namespace IN ('tv-season','tv-target')
+            AND plan_json ->> '$.scope.targetId'=? AND finished_at IS NULL`).get(target))
+          throw new Error("TV cleanup already pending for this show");
+      },
     });
   }
 

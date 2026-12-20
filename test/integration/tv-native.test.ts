@@ -229,7 +229,7 @@ test("one show exposes exact Plex coverage and safe cross-seeds, not another vie
     }));
     const version = s.repo.tv.recordVersion(a.id, { identityVerified: true }, files);
     s.repo.tv.stagePublication(request.targetId, version, 0);
-    s.repo.tv.promotePublication(request.targetId, version, 0);
+    s.repo.tv.promotePublication(request.targetId, version, 0, {verified:published.map(ep=>"tv:"+request.targetId+":"+ep.id)});
     s.repo.tv.clearPublication(request.targetId, version);
     s.repo.tv.finishAcquisition(a.id);
     expect((await details()).showId).toBe(request.entryId);
@@ -381,7 +381,7 @@ test("special selection verifies provider identity and queues only selected aire
       id: randomUUID(), relativePath: "files/special.mkv", sizeBytes: 5, probe: {}, episodeIds: [members[0]!.id],
     }]);
     s.repo.tv.stagePublication(request.targetId, version, 0);
-    s.repo.tv.promotePublication(request.targetId, version, 0);
+    s.repo.tv.promotePublication(request.targetId, version, 0, {verified:["tv:"+request.targetId+":"+members[0]!.id]});
     expect((await details())[0]).toMatchObject({ available: true });
     await expect(s.call("request", { tmdbId: 70, specialEpisodeKeys: ["tvdb:7000"] }, "two")).rejects.toThrow("already in Plex");
     const single = await s.call("request", { tmdbId: 70, specialEpisodeKeys: ["tvdb:7010"] }, "two") as any;

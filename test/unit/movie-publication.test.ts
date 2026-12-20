@@ -172,7 +172,7 @@ test("movie upgrade keeps the old playable view until verified and recovers a cr
     expect(movieViewEntries(repo.movies, roots)).toHaveLength(2);
     // Older workers could commit selection and crash before clearing the intent.
     const staged = repo.movies.publications()[0]!;
-    repo.movies.selectVersion(requested.targetId, second, staged.expected_revision, { plexVerified:true });
+    repo.movies.selectVersion(requested.targetId, second, staged.expected_revision, { plexVerified:true,verified:["movie:"+requested.targetId] });
     expect(repo.movies.target(requested.targetId)?.active_version_id).toBe(
       second,
     );

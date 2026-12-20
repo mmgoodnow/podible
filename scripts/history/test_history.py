@@ -5,6 +5,7 @@ import json
 import re
 import shutil
 import subprocess
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -124,13 +125,13 @@ class SourceSelectionTest(unittest.TestCase):
 
 
 class ArchitectureTest(unittest.TestCase):
-    def test_pre_consolidation_execution(self):
+    @contextmanager
+    def archive(self, rev):
         # Do not import workspace packages via node_modules/@podible: they
         # can change or disappear independently of the archived controllers.
         root = acceptance.ROOT
-        rev = "fd606443"
         if subprocess.run(["git","cat-file","-e",rev], cwd=root, capture_output=True).returncode:
-            self.skipTest("requires fd606443 history")
+            self.skipTest(f"requires {rev} history")
         with TemporaryDirectory() as tmp:
             archived = Path(tmp).resolve()
             archive = subprocess.check_output(["git","archive",rev], cwd=root)
@@ -143,6 +144,10 @@ class ArchitectureTest(unittest.TestCase):
             (modules / "@podible").symlink_to(archived / "packages")
             for name in ("journeys.test.ts", "trace-preload.ts", "execution.ts", "upgrade.ts"):
                 shutil.copyfile(consolidation.ARCH / name, archived / "test/architecture" / name)
+            yield archived
+
+    def test_pre_consolidation_execution(self):
+        with self.archive("fd606443") as archived:
             rows, journeys = consolidation.execution(archived)
             self.assertTrue(all(state == "passed" for row in journeys for state in row["states"].values()))
             checks = {row["id"]:row for row in rows}
@@ -166,6 +171,56 @@ class ArchitectureTest(unittest.TestCase):
                 dispatch = next(row for row in mutant if row["id"] == "CT01")
                 self.assertIs(dispatch["pass"], False)
                 self.assertIn("generators (synthetic album):", dispatch["detail"])
+
+    def test_durable_authorities_and_split_promotion(self):
+        def probe():
+            with TemporaryDirectory() as out:
+                traced, traces = consolidation.trace_journeys(archived, out)
+            self.assertEqual(len(traces), 8)
+            self.assertTrue(all(state == "passed" for row in traced[:2] for state in row["states"].values()))
+            checks = {row["id"]: row for row in consolidation.execution_rows({}, [], traced, traces)}
+            for i in range(1, 7):
+                row = checks[f"CT{i:02}"]
+                self.assertIs(row["pass"], True, row["detail"])
+            for key in ("CT07", "CT08"):
+                self.assertIs(checks[key]["pass"], False)
+                self.assertNotIn("not executed", checks[key]["detail"])
+            for scenario in ("saved", "late"):
+                def paths(family, effect):
+                    return consolidation.authority_paths(traces[family, scenario], effect)
+                for effect in ("register", "assign", "pair"):
+                    self.assertNotEqual(paths("synthetic album", effect), paths("movie", effect))
+                self.assertNotEqual(paths("book", "activate"), paths("movie", "activate"))
+                yield paths("synthetic album", "activate"), paths("movie", "activate")
+
+        with self.archive("9d2870b3") as archived:
+            # At this revision only book bypasses the guarded promotion. Split
+            # registered from movie without changing the leaf writer or result.
+            for album, movie in probe():
+                self.assertEqual(album, movie)
+            versions = archived / "packages/lifecycle/versions.ts"
+            source = versions.read_text()
+            start = source.index("  promote(version:")
+            end = source.index("\n  }", start) + 4
+            clone = source[start:end].replace("  promote(", "  alternate(", 1)
+            versions.write_text(source[:end] + "\n" + clone + source[end:])
+            store = archived / "packages/lifecycle/store.ts"
+            self.assertEqual(store.read_text().count("versions.promote("), 1)
+            store.write_text(store.read_text().replace("versions.promote(", "versions.alternate("))
+            for album, movie in probe():
+                self.assertNotEqual(album, movie)
+                self.assertEqual(album[0].split(" > ")[-1], movie[0].split(" > ")[-1])
+
+    def test_forwarders_and_incomplete_writes_are_not_authority(self):
+        write = dict(path=["wrapper", "decision", "leaf"], guards=[None, 1, None], driven=True, complete=True)
+        self.assertEqual(consolidation.authority_paths({"activate":[write]}, "activate"), ("decision > leaf",))
+        for bad in (dict(complete=False), dict(driven=False), dict(guards=[None, None, 2])):
+            with self.assertRaises(ValueError):
+                consolidation.authority_paths({"activate":[write, {**write, **bad}]}, "activate")
+        admission = {effect:[dict(write, driven=False)] for effect in consolidation.ADMISSION}
+        admission["link"] = [dict(write, driven=False, guards=[None, 2, None])]
+        with self.assertRaises(ValueError):
+            consolidation.authority_paths(admission, "reserve")
 
     def test_unknown_execution_does_not_count_as_failure(self):
         checks = consolidation.execution_rows({}, [], [], {})
@@ -238,3 +293,7 @@ class PollingTest(unittest.TestCase):
             history.refresh()
             self.assertEqual(history.report["sha"], "b")
             self.assertEqual(history.status, "Watching main")
+
+
+if __name__ == "__main__":
+    unittest.main()

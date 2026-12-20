@@ -8,7 +8,7 @@ import { assertDownloadObservation, DOWNLOAD_STALL_MS } from "../media/download-
 import { TorrentNotFoundError, type TorrentSnapshot } from "../media/torrent-client";
 import { capacityStop } from "../media/download-capacity";
 import { isExecutionInterruption } from "../runtime/execution-control";
-import { RejectedRelease, type Alternatives } from "@podible/engine/acquisition";
+import { NoMatch, reviewedChoices, RejectedRelease, type Cursor, type Terminal } from "@podible/engine/acquisition";
 import { z } from "zod";
 import { refreshFeedOffer, refreshFeedOffers } from "../media/feed-offers";
 import { releaseOfferSchema, type ReleaseOffer } from "../media/release-offer";
@@ -16,7 +16,7 @@ import type { ReleaseSearch } from "../media/offers";
 import { rememberSelectedCopies } from "../media/selected-copies";
 import { nextProviderDelay } from "../media/indexer-errors";
 import { rankings } from "../media/ranking";
-import { reviewedChoices, searchRanked, selectionCheckpoint, sourceMember, sourcePolicy } from "./selection";
+import { probeReplacement, searchRanked, selectionCheckpoint, sourceMember, sourcePolicy } from "./selection";
 
 type Alternative<T> = { offer:ReleaseOffer; review:T };
 
@@ -51,8 +51,9 @@ function videoEvidence<P,T extends {reason:string},R,Local=never>(run: MovieRun 
   release(plan:P,offer:ReleaseOffer,review:T,restored:boolean):R;
   reject?(review:T):string|undefined;
   repair?():number|null;
+  fixedMiss?():void;
   miss(reason?:string):{message:string; decision?:object; report?(message:string,blocked:boolean):void};
-  promotion?:{valid():unknown; stop(message:string):"done"; stale:string; exhausted:string; defer(review:T,copies:ReleaseOffer[]):T};
+  promotion?:{readonly retained?:string; valid():unknown; stale:string; exhausted:string; defer(review:T,copies:ReleaseOffer[]):T};
   packs?:ReturnType<typeof packEvidence> & {
     source(plan:P):TvSource|null;
     reuse(source:TvSource,skip:number[]):P;
@@ -119,7 +120,7 @@ function videoEvidence<P,T extends {reason:string},R,Local=never>(run: MovieRun 
       return reserve(position,plans.rank([current,...backups],position),null);
     }};
   },{
-    checkpoint,offset:0,fixed:fixed || input.kind === "feed-only",end:() => discovery.end,members:plans.members,
+    probe:probeReplacement,checkpoint,offset:0,fixed:fixed || input.kind === "feed-only",end:() => discovery.end,members:plans.members,
     eligible:row => eligible(row.offer) && !spec.reject?.(row.review),
     async search(distinct,first) {
       const {selections:choices,retryInMs} = await search(spec.query(first-1,true),first-1,distinct);
@@ -139,21 +140,27 @@ function videoEvidence<P,T extends {reason:string},R,Local=never>(run: MovieRun 
     } : undefined,
   });
 
-  async function finish(reason?:string) {
-    if (promotion) return promotion.stop(promotion.exhausted);
-    if (packs && await packs.split()) return "done" as const;
-    const miss = spec.miss(reason);
-    if (miss.decision) run.repo.decision(acquisitionId,miss.decision);
-    const message = history.capacityBlocked ? capacityStop : miss.message;
-    if (miss.report) miss.report(message,history.capacityBlocked);
-    else emit("blocked","blocked",message);
-    active();
-    run.repo.finishAcquisition(acquisitionId);
-    return "done" as const;
-  }
+  const terminal:Terminal = {
+    transaction:write=>repo.transaction(write),
+    closed:()=>!!run.repo.acquisition(acquisitionId)?.finished_at,
+    continuation:promotion ? undefined : packs?.group,
+    facts:()=>({held:!!promotion?.retained}),
+    record(result,reason) {
+      if (result === "fulfilled") return;
+      if (result === "continued") return packs!.record();
+      if (result === "fixed") return spec.fixedMiss?.();
+      if (promotion) return emit("promotion-retained","retained",promotion.retained ?? (reason === promotion.stale ? reason : promotion.exhausted));
+      const miss = spec.miss(reason);
+      if (miss.decision) run.repo.decision(acquisitionId,miss.decision);
+      const message = history.capacityBlocked ? capacityStop : miss.message;
+      if (miss.report) miss.report(message,history.capacityBlocked);
+      else emit("blocked","blocked",message);
+    },
+    close(result) { if (result !== "fulfilled") run.repo.finishAcquisition(acquisitionId); },
+  };
 
-  let fresh:Picked<T> & {matchingOffers:ReleaseOffer[];unreviewed:ReleaseOffer[]}|undefined;
-  async function prepare(plan:P,cursor:Alternatives<P>["cursor"]) {
+  let fresh:Picked<T> & {position:number;matchingOffers:ReleaseOffer[];unreviewed:ReleaseOffer[]}|undefined;
+  async function prepare(plan:P,cursor:Cursor) {
     if (packs?.source(plan) || (promotion && !promotion.valid())) return;
     const position = spec.position(plan), batch = sources();
     fresh = undefined;
@@ -161,23 +168,22 @@ function videoEvidence<P,T extends {reason:string},R,Local=never>(run: MovieRun 
       const query = spec.query(position,false);
       const {pick,selections} = await search(query,position,undefined,batch);
       if (!pick) throw Error("Missing source review");
-      fresh = {...pick,unreviewed:query.titleWide && input.kind === "search" ? pick.unreviewed : []};
-      if (!pick.offer) repo.transaction(()=>run.repo.decision(acquisitionId,{...spec.decision(pick),attempt:position}));
+      fresh = {...pick,position,unreviewed:query.titleWide && input.kind === "search" ? pick.unreviewed : []};
       return selections;
     });
   }
   const includes = (source:ReturnType<typeof sources>[number],offer:ReleaseOffer) =>
     source.kind === "search" || source.offers.some(row => row.key === offer.key);
 
-  async function select(plan:P, alternatives:Alternatives<P>) {
-    if (promotion && !promotion.valid()) return promotion.stop(promotion.stale);
+  async function select(plan:P, cursor:Cursor) {
+    if (promotion && !promotion.valid()) return new NoMatch(promotion.stale);
     const source = packs?.source(plan);
     if (packs && source) return history.excludes(source.offerKey,source.ref.nativeId) ? "retry" as const :
       {release:packs.retained(plan,source),approval:{retained:true} as const,parts:[{key:source.offerKey,infoHash:source.ref.nativeId}]};
     const position = spec.position(plan);
     const pick = fresh;
     if (!pick || pick.offer) {
-      const {choice,remaining,restored,approve} = ranked.select(position,alternatives.cursor);
+      const {choice,remaining,restored,approve} = ranked.select(position,cursor);
       const {review} = choice;
       const offer = restored ? refreshFeedOffer(repo,scope.media,choice.offer) : choice.offer;
       const failure = restored && (reason(offer) ?? (!sources().some(s=>includes(s,offer)) ? "coverage" : undefined));
@@ -201,25 +207,27 @@ function videoEvidence<P,T extends {reason:string},R,Local=never>(run: MovieRun 
       }});
       return {release:spec.release(plan,offer,review,restored),parts:[offer],approval};
     }
-    const {review} = pick;
-    if (packs && !promotion) {
-      const available = await packs.available();
-      if (available.length) {
-        alternatives.insertRetained(...available.map(row => packs.reuse(row.source,row.skipFileIndexes)));
-        return "retry" as const;
-      }
-      const live = await packs.candidates();
-      for (const row of live) {
-        if (!packs.blocked(row.source) && (await packs.coverPack(row.source)).length === packs.count)
-          return {release:packs.sibling(plan,row,review.reason),
-            approval:{retained:true} as const,parts:[{key:row.source.offerKey,infoHash:row.source.ref.nativeId}]};
-      }
-      if ((!position && packs.scopedRetry) || position+1 < (discovery.end ?? 0)) return "retry" as const;
-    }
-    return finish(review.reason);
+    // A standalone negative review is durable selection evidence, not a
+    // writer close. A grouped search can still satisfy the miss locally.
+    if (!packs) repo.transaction(() => run.repo.decision(acquisitionId,{...spec.decision(pick),attempt:position}));
+    return new NoMatch(pick.review.reason);
   }
-  return {select,canReplace:(plan:P,hash:string) => ranked.canReplace(spec.position(plan),[{hash}]),
-    discovery:{...discovery,prepare,resume:ranked.discovery.resume},readRanking,exhausted:() => finish()};
+  const fallback = packs && !promotion ? {
+    scoped:packs.scopedRetry,
+    retained:async () => (await packs.available()).map(row => packs.reuse(row.source,row.skipFileIndexes)),
+    async *nearby(plan:P,reason:string) {
+      for await (const row of packs.candidates()) {
+        if (packs.blocked(row.source)) continue;
+        const covered = await packs.coverPack(row.source);
+        yield {covered:covered.map(packs.episodeKey),proposal:{
+          release:packs.sibling(plan,row,reason),approval:{retained:true} as const,
+          parts:[{key:row.source.offerKey,infoHash:row.source.ref.nativeId}],
+        }};
+      }
+    },
+  } : undefined;
+  return {select,fallback,terminal,canReplace:(plan:P,hash:string) => ranked.canReplace(spec.position(plan),[{hash}]),
+    discovery:{...discovery,prepare,resume:ranked.discovery.resume},readRanking};
 }
 
 const movieReview = z.object({facts:videoFactsSchema,reason:z.string()});
@@ -262,12 +270,13 @@ export function movieSelection(run:MovieRun) {
       return {...manual,selection:{...review,offerKey:offer?.key ?? null,matchingOffers}};
     },
     reject({facts}) {
-      const {family,scope} = run.subject;
-      const quality = family.assess(scope.items[0]!,[],{phase:"release"},{policy,facts,current,confirmedDefect:run.replacingNukedCurrent()});
+      const quality = run.subject.assess(run.subject.items[0]!,[],{phase:"release"},{policy,facts,current,confirmedDefect:run.replacingNukedCurrent()});
       if (!acceptCandidate("release",{eligibility:quality.eligibility,improvesOrRepairs:() => quality.improvesOrRepairs}))
         return quality.reasons.join("; ") || "Release does not improve the current version";
     },
     release:(attempt,offer,review,restored) => ({attempt,prefix:"movie:attempt:"+attempt,offer,selection:{...review,offerKey:offer.key},restored}),
+    fixedMiss:()=>emit("manual-rejected",current ? "retained" : "blocked",
+      "The selected release couldn't be used. Choose another release to try again."),
     miss:reason => ({
       message:reason === undefined ? "Acquisition attempts exhausted; inspect releases or retry to search again" : current ? reason : "No matching release has been found yet. Watching incoming indexer releases automatically.",
       report:(message,blocked) => emit("blocked",current ? "retained" : blocked || reason === undefined ? "blocked" : "waiting",message),
@@ -304,10 +313,13 @@ function packEvidence(run:TvRun,single:(item:Episode) => Search<PackReview>) {
     try {
       const matches = await services.decider(entry).matchPack?.({entry,episodes,title:source.title,files:source.manifest.files});
       return [...new Set(matches)].filter(item => snapshot.episodeIds.includes(item));
-    } catch { return []; }
+    } catch (error) {
+      if (isExecutionInterruption(error)) throw error;
+      return [];
+    }
   }
   return {
-    count:episodes.length,single,missing:run.missing,splittable:!intake.stalledPacks,
+    count:episodes.length,episodeKey:run.episodeKey,single,missing:run.missing,splittable:!intake.stalledPacks,
     scopedRetry:!!intake.searchGroup && !intake.feedOffers?.length,
     blocked,livePacks,canWaitForPack,coverPack,stallDeadlineMs:services.timing?.stallMs ?? DOWNLOAD_STALL_MS,
     async available() {
@@ -317,9 +329,8 @@ function packEvidence(run:TvRun,single:(item:Episode) => Search<PackReview>) {
       for (const row of fresh) tried.add(identity(row.source));
       return fresh;
     },
-    async candidates() {
+    async *candidates() {
       active();
-      const viable:LivePack[] = [];
       for (const row of livePacks()) {
         const parsed = tvSourceSchema.safeParse(JSON.parse(row.evidence));
         if (!parsed.success) continue;
@@ -330,30 +341,19 @@ function packEvidence(run:TvRun,single:(item:Episode) => Search<PackReview>) {
           const seen = await client.inspect(source.ref);
           assertDownloadObservation(seen,source.ref,source.location);
           if (seen.sizeBytes === source.manifest.size && !seen.integrityError && !seen.seedOnly &&
-              (completeTvSource(source,seen) || canWaitForPack(seen))) viable.push({...row,source});
+              (completeTvSource(source,seen) || canWaitForPack(seen))) yield {...row,source};
         } catch (error) {
           if (!(error instanceof TorrentNotFoundError)) throw error;
         }
       }
-      return viable;
     },
-    async split() {
-      const committed = ctx.repo.transaction(() => {
-        active();
-        const prior = repo.acquisition(id);
-        if (prior?.finished_at) return Boolean(JSON.parse(prior.decision_json ?? "{}").splitStalledPack);
-        const missing = new Set(run.missing().map(item => item.id));
-        const split = history.splitAfterStall(intake.stalledPacks ? "already-split" : "splittable",snapshot.episodeIds,missing);
-        if (!split) return false;
-        repo.decision(id,{...intake,splitStalledPack:true});
-        repo.finishAcquisition(id);
-        for (const group of split.groups) run.recover(group,split.stalled);
-        repo.event(target.id,id,"tv-acquisition:"+id+":pack-fallback","replacing",
-          "Pack downloads stalled; searching for the remaining episodes in smaller groups");
-        return true;
-      });
-      if (committed) ctx.onAcquisitionChange?.();
-      return committed;
+    group:intake.stalledPacks ? undefined : {
+      items:snapshot.episodeIds.map(String),split:{history,missing:()=>new Set(run.missing().map(item=>String(item.id)))},
+      enqueue:(ids:readonly string[],excluded:{key:string;hash:string}[])=>run.recover(ids.map(Number),excluded),
+    },
+    record() {
+      repo.decision(id,{...intake,splitStalledPack:true});
+      run.emit("pack-fallback","replacing","Pack downloads stalled; searching for the remaining episodes in smaller groups");
     },
   };
 }
@@ -409,7 +409,8 @@ export function tvSelection(run:TvRun) {
       sibling:(plan,{id,source,evidence,jobs},reason):LocalPack => ({kind:"sibling",plan,source,downloadId:id,evidence,jobs,reason}),
     },
     promotion:promotion ? {
-      valid:run.promotionScope,stop:run.stopPromotion,defer:(review,matchingOffers) => ({...review,matchingOffers}),
+      get retained() { return run.retained; },
+      valid:run.promotionScope,defer:(review,matchingOffers) => ({...review,matchingOffers}),
       stale:"TV season pack is no longer opted in or in scope; existing episodes retained",
       exhausted:"No complete non-regressing TV season pack found in this feed batch",
     } : undefined,

@@ -368,10 +368,11 @@ async function observe<T,E>(input: Publication<T,E>, batch: PublicationBatch | u
       if (input.pending) return input.pending();
       throw new DestinationPending();
     }
-    if (!verified) return input.unverified();
+    if (!verified || proof.status!=="ready") return input.unverified();
     input.eligible?.(evidence);
-    const result = input.promote([...wanted]);
-    if (batch) settle(batch, wanted);
+    const ids = proof.bindings.map(binding=>binding.itemId);
+    const result = input.promote([...ids]);
+    if (batch) settle(batch,ids);
     return result;
   };
 }
@@ -480,7 +481,7 @@ export async function activateSelection<E,T>(input: {
   assertActive?(): void;
   verify(evidence:E): Promise<boolean>;
   transaction(commit: () => T): T;
-  promote(evidence:E): T;
+  promote(evidence:E, verified:readonly string[]): T;
   handoff?(result:NoInfer<T>):Promise<void>;
   changed(): NoInfer<T>;
   unverified(): NoInfer<T>;
@@ -497,7 +498,7 @@ export async function activateSelection<E,T>(input: {
     verify: () => input.verify(selected.evidence),
     changed: input.changed,
     unverified: input.unverified,
-    promote: () => input.promote(selected.evidence),
+    promote: verified => input.promote(selected.evidence,verified),
   });
   const result = input.transaction(commit);
   if (input.handoff) {

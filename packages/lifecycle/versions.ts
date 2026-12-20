@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { AttemptStore, attemptScope } from "./attempts";
+import { fingerprint } from "./rankings";
 
 export function equalCoverage(expected: readonly string[], actual: readonly string[]) {
   const ids = new Set(actual);
@@ -62,6 +63,9 @@ export function assertVersionMembership(db: Database, version: string) {
     AND file_manifest<>${fileManifest}`).get(version)) throw new Error("Incomplete version membership");
 }
 
+export const lostVersionFiles = `(SELECT m.version_id,m.item_id FROM lifecycle_version_files m
+  JOIN lifecycle_events e ON e.item_id=m.item_id AND e.event='content-lost' AND e.reference=m.file_id)`;
+
 export class IncompletePublication extends Error {
   constructor(readonly scope: string) {
     super("Incomplete staged publication: " + scope);
@@ -123,6 +127,68 @@ export class VersionStore {
       SELECT id,revision,?,?,?,? FROM lifecycle_publication_scopes WHERE id=? AND revision=?`,
       [at,version,items.length,publisher,scope,revision]).changes) throw new Error("Stale publication revision");
     for (const item of items) this.stageItem(item,version,scope);
+    this.recordPin(this.incumbents(scope,revision,version,publisher),at);
+  }
+
+  // Before revision 56, attempt publications recorded the stage and every
+  // activation, but not the comparison digest. Never bless a new incumbent
+  // observed during conversion, or overwrite a prior (possibly stale) pin.
+  migrateAttemptPin(owner:string,version:string,at:string) {
+    if (!this.db.query("SELECT 1 FROM lifecycle_installation WHERE revision BETWEEN 38 AND 55").get())
+      throw Error("Publication pins can only be migrated during upgrade");
+    const scope = attemptScope(owner);
+    const pin = this.incumbents(scope,0,version,owner);
+    if (this.db.query("SELECT 1 FROM lifecycle_events WHERE event=? LIMIT 1").get(pin.event)) return;
+    const history = this.db.query<{active:string|null;changed:number},[string,string]>(`
+      SELECT (SELECT reference FROM lifecycle_events WHERE item_id=?1 AND event='activated'
+        AND sequence<s.sequence ORDER BY sequence DESC LIMIT 1) AS active,
+        EXISTS(SELECT 1 FROM lifecycle_events WHERE item_id=?1 AND event IN ('activated','content-lost')
+          AND sequence>s.sequence) AS changed
+      FROM lifecycle_events s WHERE s.item_id=?1 AND s.event='staged' AND s.reference=?2 LIMIT 2`);
+    for (const {id,active} of pin.rows) {
+      const rows = history.all(id,version);
+      if (rows.length!==1 || rows[0]!.changed || rows[0]!.active!==active)
+        throw new IncompletePublication(scope);
+    }
+    this.recordPin(pin,at);
+  }
+
+  // An old destination scope has no attempt history proving its incumbent.
+  // A fully promoted batch only needs acknowledgement, never a new grant.
+  requireRecoverablePublication(scope:string,version:string) {
+    const batch = VersionStore.batch(this.db,scope,version);
+    const current = this.db.query<{revision:number},[string]>(
+      "SELECT revision FROM lifecycle_publication_scopes WHERE id=?").get(scope);
+    if (batch && current) {
+      if (current.revision===batch.revision+1 && this.recovery(scope,version)==="verify") return;
+      if (current.revision===batch.revision &&
+          this.matchesPin(this.incumbents(scope,batch.revision,version,batch.publisher))) return;
+    }
+    throw Error("Cannot prove the staged incumbent for "+scope+
+      ". Finish or abort this publication with the previous worker, then retry the upgrade on a fresh backup.");
+  }
+
+  private matchesPin(pin:{anchor:string;event:string;reference:string}) {
+    return this.db.query<{reference:string},[string,string]>(
+      "SELECT reference FROM lifecycle_events WHERE item_id=? AND event=? ORDER BY sequence DESC LIMIT 1")
+      .get(pin.anchor,pin.event)?.reference===pin.reference;
+  }
+
+  private recordPin(pin:{anchor:string;event:string;reference:string},at:string) {
+    this.db.run("INSERT INTO lifecycle_events(item_id,event,reference,occurred_at) VALUES(?,?,?,?)",
+      [pin.anchor,pin.event,pin.reference,at]);
+  }
+
+  // Revision alone cannot detect changes made by another scope or a lost
+  // incumbent. Pin before publisher I/O; retries must not renew this proof.
+  private incumbents(scope:string, revision:number, version:string, publisher:string|null) {
+    const rows = this.db.query<{id:string;active:string|null},[string]>(`
+      SELECT s.item_id AS id,p.version_id AS active FROM lifecycle_publications s
+      LEFT JOIN lifecycle_publications p ON p.item_id=s.item_id AND p.status='active'
+      WHERE s.scope=? ORDER BY s.item_id`).all(scope);
+    if (!rows.length) throw new IncompletePublication(scope);
+    return {anchor:rows[0]!.id,event:"promotion:"+scope,rows,
+      reference:fingerprint([scope,revision,version,publisher,rows])};
   }
 
   deselect(scope:string, revision:number, item:string) {
@@ -168,20 +234,62 @@ export class VersionStore {
     this.db.run("DELETE FROM lifecycle_publication_intents WHERE scope=?",[scope]);
   }
 
-  // Verification can cover a subset of a pack after withdrawal. The staged
-  // inventory itself must still match what was inspected before the wait.
-  promote(version: string, members: readonly string[], verified: readonly string[],
-    {scope, revision}: { scope:string; revision:number }) {
-    const batch = VersionStore.batch(this.db,scope,version);
-    if (batch?.revision !== revision) throw new Error("Scope changed during publication");
-    equalCoverage(batch.items,members);
-    const staged = new Set(batch.items);
-    if (!verified.length || verified.some(id => !staged.delete(id)))
-      throw Error("Incomplete or ambiguous item coverage");
-    assertVersionMembership(this.db,version);
-    if (!this.advance(scope,revision).changes) throw new Error("Scope changed during publication");
-    // The attempt selecting a reused version need not have supplied its files.
-    return verified.filter(item => this.publishItem(item,version,batch.publisher));
+  // All acquisition destinations commit under the caller's write lock. A
+  // withdrawal can narrow demand, never the approved inventory or its seal.
+  promote(input: {
+    version:string; wanted:readonly string[]; verified:readonly string[];
+    quality:"initial"|"replacement"|"denied";
+  } & ({
+    fence:{scope:string;revision:number}; partial?:boolean; finishAt?:string;
+    expected?:readonly {id:string;active:string|null}[];
+  } | {
+    fence?:never; publisher:string; expected:readonly {id:string;active:string|null}[];
+  })) {
+    if (!this.db.inTransaction) throw Error("Promotion requires a transaction");
+    const {version,wanted,verified,quality,fence,expected} = input;
+    let publisher:string|null;
+    let members:readonly {id:string;active:string|null}[];
+    if (fence) {
+      const batch = VersionStore.batch(this.db,fence.scope,version);
+      if (batch?.revision !== fence.revision) throw Error("Scope changed during publication");
+      publisher = batch.publisher;
+      const pin = this.incumbents(fence.scope,fence.revision,version,publisher);
+      if (!this.matchesPin(pin)) throw Error("Selection changed during publication");
+      members = pin.rows;
+    } else {
+      publisher = input.publisher;
+      if (!publisher) throw Error("Missing publication owner");
+      members = expected;
+    }
+    if (!Array.isArray(verified)) throw Error("Missing publisher verification");
+    equalCoverage(wanted,verified);
+    const ids = members.map(row=>row.id);
+    if (!fence || !input.partial) equalCoverage(ids,verified);
+    else if (verified.some(id=>!ids.includes(id))) throw Error("Incomplete or ambiguous item coverage");
+    if (!this.db.query(`SELECT 1 FROM lifecycle_versions v WHERE id=? AND file_manifest=${fileManifest}`).get(version))
+      throw Error("Incomplete version membership");
+    if (expected) {
+      equalCoverage(ids,expected.map(row=>row.id));
+      const current = this.db.query<{active:string},[string]>(
+        "SELECT version_id AS active FROM lifecycle_publications WHERE item_id=? AND status='active'");
+      if (expected.some(row=>(current.get(row.id)?.active ?? null)!==row.active)) return null;
+    }
+    if (quality!=="replacement" && (quality!=="initial" || members.some(row=>row.active && row.active!==version)))
+      return null;
+    if (publisher && !this.db.query(`SELECT 1 FROM lifecycle_acquisitions a WHERE a.id=? AND a.status<>'cancelled'
+      AND NOT EXISTS (SELECT 1 FROM json_each(?) i WHERE NOT EXISTS (
+        SELECT 1 FROM lifecycle_acquisition_items m WHERE m.acquisition_id=a.id AND m.item_id=i.value))`)
+      .get(publisher,JSON.stringify(verified))) throw Error("Missing publication authority");
+    if (fence && !this.advance(fence.scope,fence.revision).changes) throw Error("Scope changed during publication");
+    const first = verified.filter(item=>this.publishItem(item,version,publisher));
+    if (fence && input.finishAt && publisher) {
+      const {finishAt} = input;
+      this.closeAttempt(publisher,version);
+      for (const item of verified) this.db.run(`INSERT INTO lifecycle_events(item_id,event,reference,occurred_at)
+        VALUES(?,'activated',?,?)`,[item,version,finishAt]);
+      new AttemptStore(this.db).finish(publisher,finishAt);
+    }
+    return first;
   }
 
   record(input: { id: string; acquisitionId: string | null; createdAt: string; items: readonly Coverage[] }) {
@@ -256,14 +364,13 @@ export class VersionStore {
     if (verified) this.seal(version);
   }
 
-  publishPolicy(version:string, from:string, to:string, publisher:string) {
+  sharePolicy(version:string, from:string, to:string, publisher:string) {
     const attempts = new AttemptStore(this.db);
     const sources = this.db.query<{id:string},[string,string,string]>(`
       SELECT acquisition_id AS id FROM lifecycle_file_sources WHERE version_id=? AND item_id=? UNION SELECT ?`)
       .all(version,from,publisher);
     for (const {id} of sources) attempts.cover(id,[to],"evidence");
     this.share(version,from,to);
-    return this.publish(to,version,publisher);
   }
 
   sourceChanged(item:string, release:string, failed:boolean) {
@@ -279,7 +386,20 @@ export class VersionStore {
       .get(release,item,item,Number(failed));
   }
 
+  invalidate(selections:readonly {item:string;version:string}[],files:string[],at:string) {
+    if (publicationFileUse(this.db,files,selections)!=="exclusive") throw Error("Lost file ownership changed");
+    for (const {item,version} of selections) {
+      assertVersionMembership(this.db,version);
+      if (!this.db.run(`INSERT INTO lifecycle_events(item_id,event,reference,occurred_at)
+        SELECT item_id,'content-lost',file_id,? FROM lifecycle_version_files
+        WHERE item_id=? AND version_id=? AND file_id IN (SELECT value FROM json_each(?))`,
+        [at,item,version,JSON.stringify(files)]).changes || !this.unpublish(item,version).changes)
+        throw Error("Lost selection changed");
+    }
+  }
+
   private requireFiles(item: string, version: string) {
+    if (this.db.query(`SELECT 1 FROM ${lostVersionFiles} WHERE version_id=? AND item_id=?`).get(version,item)) throw Error("Version contains confirmed missing content");
     if (!this.db.query("SELECT 1 FROM lifecycle_version_files WHERE version_id=? AND item_id=?").get(version,item))
       throw new Error("Missing item files");
   }

@@ -160,20 +160,6 @@ export function dispatchAdmission<Id, Job>(
   return { primary:created[0] ?? joined[0], all:[...joined,...created] };
 }
 
-export type RequestLifetime = Readonly<{ createdAt: string; withdrawnAt: string | null }>;
-
-/** Only a new lifetime restarts retention grace. Replays preserve both timestamps. */
-export function transitionRequest(previous: RequestLifetime | null, action: "request" | "withdraw", now: string) {
-  if (action === "request")
-    return previous?.withdrawnAt === null ? previous : { createdAt: now, withdrawnAt: null };
-  return previous?.withdrawnAt === null ? { ...previous, withdrawnAt: now } : previous;
-}
-
-/** Scope is the work's actual owner, not the user who happened to queue it. */
-export function endsAcquisition(scope: "shared" | "withdrawn-request" | "other-request", remainingClaims: number) {
-  return scope === "shared" ? remainingClaims === 0 : scope === "withdrawn-request";
-}
-
 export type Authority = "request" | "independent" | "both" | "unknown";
 export type Reservation = {
   id: string;

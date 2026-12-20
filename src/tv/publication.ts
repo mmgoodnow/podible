@@ -1,4 +1,4 @@
-import { tvFamily } from "@podible/tv/family";
+import { tvFamily } from "../media/formats";
 import { tvdbAiredNumber } from "@podible/tv/plex";
 import path from "node:path";
 import { contentFile, plexEvidence, publishToPlex, reconcileView, type PublicationGuard, type PublicationRequest, type ViewRoots } from "../media/publication";
@@ -35,7 +35,7 @@ export function renderTvFileEntry(entry: Pick<TvEntry, "title" | "year" | "tvdbI
   versionId: number, filePath: string, coordinates: ReturnType<typeof tvdbAiredNumber>[], episodeIds:readonly number[]): LibraryViewEntry {
   const {extension,contentPath} = contentFile(roots.contentRoot,filePath);
   const paths = episodeIds.map(id =>
-    tvFamily.publication("tv:"+id,String(versionId),{entry,targetId,coordinates,extension}));
+    tvFamily.publication("tv:"+targetId+":"+id,String(versionId),{entry,targetId,coordinates,extension}));
   if (!paths[0] || new Set(paths).size!==1) throw Error("Combined episodes require one projection");
   return {relativePath:paths[0],contentPath};
 }
@@ -103,7 +103,9 @@ export function publishTvVersion(input:PublicationRequest & {
     requestScan:()=>library.scan(),
     verify:({entry,files})=>library.verify(entry,files),
     failure:"Plex has not verified the exact TV episodes and paths; existing episodes remain selected",
-    promote:revision=>repo.promotePublication(targetId,versionId,revision,{plexVerified:true,verifiedSeasonPack:guard && true}),
+    promote:(revision,verified)=>repo.promotePublication(targetId,versionId,revision,{
+      plexVerified:true,verifiedSeasonPack:guard && true,verified,
+    }),
     complete:()=>repo.event(targetId,null,`tv-published:${targetId}:${versionId}`,"available","Episode identity and file paths verified in Plex"),
   });
 }

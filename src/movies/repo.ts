@@ -313,11 +313,21 @@ export class MovieRepo extends VideoRepo<"movie", MovieStage> {
         JOIN ${attributedVideoVersions(this.db,"movie")} h ON h.version_id=v.id WHERE v.id=?`,
     ).get(versionId)?.movie_id;
   }
+  private publicationQuality(target:NonNullable<ReturnType<MovieRepo["target"]>>, versionId:number) {
+    const policy = videoQualityPolicySchema.parse(JSON.parse(target.policy_json));
+    const version = this.version(versionId)!;
+    if (evaluateVideoQuality(policy, version.facts).eligibility !== "eligible")
+      throw new Error("Version does not satisfy quality policy");
+    const repair = canReplaceConfirmedNuke(this.db, target.id, versionId);
+    const active = target.active_version_id;
+    return !active || active===versionId || repair || assessVideoUpgrade(policy,this.version(active)!.facts,version.facts).upgrade;
+  }
+
   selectVersion(
     targetId: number,
     versionId: number,
     expectedRevision: number,
-    options?: { plexVerified: true },
+    options: { plexVerified?: true; verified:readonly string[] },
   ): void {
     this.transaction(() => {
       assertPublicationLinks(this.db,"movie",targetId);
@@ -326,9 +336,9 @@ export class MovieRepo extends VideoRepo<"movie", MovieStage> {
       if (!target || this.versionMovieId(versionId) !== target.movie_id)
         throw new Error("Version belongs to another movie");
       if (target.active_version_id === versionId) return;
-      canReplaceConfirmedNuke(this.db, targetId, versionId);
-      const first = promoteVideo(this.db,"movie",targetId,versionId,expectedRevision);
-      if (options?.plexVerified && first.size)
+      const first = promoteVideo(this.db,"movie",targetId,versionId,expectedRevision,
+        ["movie:"+targetId],options.verified,this.publicationQuality(target,versionId));
+      if (options.plexVerified && first.size)
         new NotificationsRepo(this.db, this.beforeWrite).moviePublished(targetId, expectedRevision + 1);
     });
   }
@@ -340,19 +350,7 @@ export class MovieRepo extends VideoRepo<"movie", MovieStage> {
       const version = this.version(versionId);
       if (!target || !version || this.versionMovieId(versionId) !== target.movie_id)
         throw new Error("Invalid movie publication identity");
-      const policy = videoQualityPolicySchema.parse(
-        JSON.parse(target.policy_json),
-      );
-      if (
-        evaluateVideoQuality(policy, version.facts).eligibility !== "eligible"
-      )
-        throw new Error("Version does not satisfy quality policy");
-      const nukeReplacement = canReplaceConfirmedNuke(this.db, targetId, versionId);
-      if (target.active_version_id && target.active_version_id !== versionId) {
-        const current = this.version(target.active_version_id)!;
-        if (!assessVideoUpgrade(policy, current.facts, version.facts).upgrade && !nukeReplacement)
-          throw new Error("Replacement is not an upgrade");
-      }
+      if (!this.publicationQuality(target,versionId)) throw new Error("Replacement is not an upgrade");
       stagePublication(this.db, "movie", targetId, versionId, target.revision, undefined, publisherId);
     });
   }

@@ -1,4 +1,4 @@
-import type { RejectionPolicy } from "@podible/engine/acquisition";
+import { substitution, type RejectionPolicy, type Terminal } from "@podible/engine/acquisition";
 import type { JobRow, ReleaseRow } from "../app-types";
 import { bookJobs } from "../media/formats";
 import { bookAutomaticUpgradeAllowed } from "../library/quality-state";
@@ -6,20 +6,17 @@ import { assertWorkerActive, type WorkerContext } from "./context";
 import { requestedForJob } from "./book-demand";
 
 export function bookRecovery(ctx: WorkerContext, job: JobRow, release: ReleaseRow,
-  payload: { audioEditionRequestId?: number; repairReviewJobId?: number; userReportedIssue?: boolean },
-  onCancelled?: () => void): RejectionPolicy {
+  payload: { audioEditionRequestId?: number; repairReviewJobId?: number; userReportedIssue?: boolean }) {
   const { repo } = ctx;
-  function replacement() {
-    if (payload.audioEditionRequestId !== undefined) return "fixed";
-    // Explicit repairs may replace the bad copy, but a stall alone cannot lift a manual hold.
-    if (payload.userReportedIssue || payload.repairReviewJobId !== undefined) return "allowed";
-    if (!bookAutomaticUpgradeAllowed(repo, release.book_id, release.media_type)) return "fixed";
-    return requestedForJob(repo, job.id, release.book_id, release.media_type) ? "allowed" : "withdrawn";
-  }
-  return {
+  const recovery:RejectionPolicy = {
     transaction: decide => repo.transaction(decide),
-    get substitution(): RejectionPolicy["substitution"] {
-      return replacement() === "allowed" ? "allowed" : "fixed";
+    get substitution() {
+      return substitution({
+        fixed:payload.audioEditionRequestId !== undefined,
+        directed:!!payload.userReportedIssue || payload.repairReviewJobId !== undefined,
+        automatic:()=>bookAutomaticUpgradeAllowed(repo,release.book_id,release.media_type),
+        requested:()=>requestedForJob(repo,job.id,release.book_id,release.media_type),
+      });
     },
     record({ key, reason, detail }, action) {
       assertWorkerActive(ctx);
@@ -38,8 +35,12 @@ export function bookRecovery(ctx: WorkerContext, job: JobRow, release: ReleaseRo
       repo.bookReleases.setStatus(release.id, "failed", detail ?? reason);
       return action;
     },
-    finish({reason},action) {
-      if (action === "next") repo.createJob({
+  };
+  const terminal:Terminal = {
+    transaction:write=>repo.transaction(write),
+    continuation:{
+      items:[release.media_type+":"+release.book_id],
+      enqueue:(_items,_excluded,reason)=>repo.createJob({
         type:bookJobs.acquire,bookId:release.book_id,previousJobId:job.id,
         idempotencyKey:`${job.type}:${job.id}:${repo.jobExecutionGeneration(job.id)}:recover`,
         payload: {
@@ -51,9 +52,9 @@ export function bookRecovery(ctx: WorkerContext, job: JobRow, release: ReleaseRo
           rejectedGuids:release.provider_guid ? [release.provider_guid] : [],
           rejectedInfoHashes:release.info_hash ? [release.info_hash] : [],
         },
-      });
-      repo.markJobCancelled(job.id);
-      onCancelled?.();
+      }),
     },
+    close:()=>repo.markJobCancelled(job.id),
   };
+  return {recovery,terminal};
 }

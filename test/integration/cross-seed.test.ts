@@ -683,7 +683,10 @@ test("TV publication advances selection while same-target reuse proofs remain se
     const oldFile = { id: oldId, relativePath: oldPath, sizeBytes: 8, probe: {} };
     const oldVersion = f.repo.tv.recordVersion(oldAcquisition.id, { identityVerified: true }, [{ ...oldFile, episodeIds: request.episodeIds }]);
     f.repo.tv.stagePublication(request.targetId, oldVersion, 0);
-    f.repo.tv.promotePublication(request.targetId, oldVersion, 0); f.repo.tv.clearPublication(request.targetId, oldVersion);
+    f.repo.tv.promotePublication(request.targetId, oldVersion, 0, {
+      verified: request.episodeIds.map(id => "tv:" + request.targetId + ":" + id)
+    });
+    f.repo.tv.clearPublication(request.targetId, oldVersion);
     f.repo.tv.finishAcquisition(oldAcquisition.id);
     setJob(f.repo, oldAcquisition.job_id!, { status: "succeeded" });
     const feed = f.repo.releaseInbox.ensureFeed("tv-concurrent-reuse", "Other tracker", "tv", new Date().toISOString());
@@ -880,7 +883,9 @@ test("TV reuse reads its own canonical pool and leaves episode publication uncha
       probe: {}, episodeIds: request.episodeIds }]);
     const revision = f.repo.tv.target(request.targetId)!.revision;
     f.repo.tv.stagePublication(request.targetId, version, revision);
-    f.repo.tv.promotePublication(request.targetId, version, revision);
+    f.repo.tv.promotePublication(request.targetId, version, revision, {
+      verified: request.episodeIds.map(id => "tv:" + request.targetId + ":" + id)
+    });
     f.repo.tv.clearPublication(request.targetId, version); f.repo.tv.finishAcquisition(acquisition.id);
     setJob(f.repo, acquisition.job_id!, { status: "succeeded" });
     const published = f.repo.tv.activeEpisodes(request.targetId);

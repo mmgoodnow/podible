@@ -6,17 +6,27 @@ import type { JobRow } from "../app-types";
 import { assertWorkerActive, type WorkerContext } from "../worker/context";
 import { matchRetainedBooks, matchRetainedVideo, type ReuseMatching } from "./reuse-matching";
 import { canReuse } from "./reuse-policy";
+import { admitItemCopies, itemFeed } from "./reuse-items";
+import { familyFor } from "./item-family";
 import { queueMatchedReuse } from "./cross-seed";
 import { bookIdentity } from "../library/feed-matcher";
 import { AUTOBRR_ID_PREFIX } from "./autobrr";
 
-type Context = ReuseMatching & Pick<WorkerContext, "assertOperationActive" | "deferProvider">;
+type Context = ReuseMatching & Pick<WorkerContext, "assertOperationActive" | "deferProvider" | "itemServices">;
 const payload = feedBatch.pick({ releaseIds: true }).extend({ identity: identityReceipt.optional() });
 const feedOrigin = (feedId: string) => feedId.startsWith(AUTOBRR_ID_PREFIX) ? "autobrr" as const : "rss" as const;
 
 /** New feed events route to retained content too, independently of missing/upgrade requests. */
 export async function discoverCrossSeeds(ctx: Context, job: JobRow): Promise<"done"> {
-  const input = payload.parse(JSON.parse(job.payload_json ?? "{}"));
+  const raw = JSON.parse(job.payload_json ?? "{}");
+  if (raw?.workId !== undefined) {
+    const batch = itemFeed.parse(raw);
+    familyFor(ctx.itemServices?.families,batch.family);
+    assertWorkerActive(ctx);
+    admitItemCopies(ctx.repo,batch);
+    return "done";
+  }
+  const input = payload.parse(raw);
   const entries = inboxEntries(ctx, input.releaseIds);
   const media = entries[0]!.result.mediaType;
   const receipt = input.identity?.evidence === feedEvidence(entries) ? input.identity : undefined;

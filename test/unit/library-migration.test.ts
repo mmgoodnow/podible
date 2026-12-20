@@ -129,7 +129,7 @@ test("coverage selects the real TMDB and unscoped TVDB IDs and counts distinct a
     const version = repo.tv.recordVersion(id,{identityVerified:true},
       [{id:"ep",relativePath:"ep.mkv",sizeBytes:99,probe:{},episodeIds:[1]}]);
     repo.tv.stagePublication(id,version);
-    repo.tv.promotePublication(id,version,0);
+    repo.tv.promotePublication(id,version,0, {verified:["tv:"+id+":"+1]});
   }
   expect(readMigrationCoverage(db, "radarr", [10, 11, 99])).toEqual([
     { catalogId: 10, candidates: 1, recordedFiles: 1 }, { catalogId: 11, candidates: 1, recordedFiles: 0 },

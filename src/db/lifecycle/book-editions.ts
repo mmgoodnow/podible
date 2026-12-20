@@ -1,9 +1,15 @@
 import type { Database } from "bun:sqlite";
-import { fileManifest } from "@podible/lifecycle/store";
+import { fileManifest, lostVersionFiles } from "@podible/lifecycle/store";
 import type { AssetRow, ManifestationRow } from "../../app-types";
 import { PENDING_EDITION_SCORE, selectPreferredAudioManifestation, selectPreferredDownloadableEbookAsset } from "@podible/books/quality";
 import { blockedFile } from "./release-evidence";
 import { hiddenVersions } from "./evictions";
+
+// Asset readers and election must exclude the same unavailable versions.
+export function availableVersion(version:"v.id" | "'book:' || manifestation_id" | "'book:' || a.manifestation_id") {
+  return `${version} NOT IN (${hiddenVersions})
+    AND NOT EXISTS (SELECT 1 FROM ${lostVersionFiles} lost WHERE lost.version_id=${version})`;
+}
 
 type ManifestationWithContainers = {manifestation:ManifestationRow; containers:AssetRow[]};
 
@@ -42,7 +48,7 @@ function availableEditions() {
     p.version_id IS NOT NULL AND m.preferred_score>=0 AS published
     FROM ${source}
     WHERE m.preferred_score<>${PENDING_EDITION_SCORE}
-    AND v.id NOT IN (${hiddenVersions})
+    AND ${availableVersion("v.id")}
     AND (v.file_manifest IS NULL OR v.file_manifest=${fileManifest})
     AND EXISTS (SELECT 1 FROM assets a JOIN ${files} f ON f.asset_id=a.id
       WHERE a.manifestation_id=m.id AND a.book_id=m.book_id

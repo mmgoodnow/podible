@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { acquire, RejectedRelease } from "@podible/engine/acquisition";
+import { drive, fulfill, prepared, RejectedRelease } from "@podible/engine/acquisition";
 import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
@@ -12,11 +12,11 @@ for (const mismatch of ["key","infoHash",null] as const) {
   test("registration recovery checks the exact pending member before continuing: "+mismatch, async () => {
     const effects:string[] = [];
     const identity = {key:"second",infoHash:"hash"};
-    const result = acquire({
+    const result = drive(fulfill(prepared({
       items:["recording"],assertActive() {},
       admission:{transaction:write=>write(),blocked:()=>false},
       discovery:{attempt:(position:number)=>position},
-      checkpoints:{isBlocked:()=>false,registration:{
+      checkpoints:{registration:{
         ...identity,position:1,read:(position:number)=>({position}),
         async reconcile() {
           effects.push("settle");
@@ -29,7 +29,7 @@ for (const mismatch of ["key","infoHash",null] as const) {
       async inspect(input) { return input; },
       async claim(input) { return input; },
       async publish() { effects.push("publish"); return "done" as const; },
-    });
+    })));
     if (mismatch) await expect(result).rejects.toThrow("Cannot reconcile pending registration");
     else await result;
     expect(effects).toEqual(mismatch ? ["settle"] : ["settle","bind:1","publish"]);

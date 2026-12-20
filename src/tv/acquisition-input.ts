@@ -1,5 +1,5 @@
-import { acquisitionSubject } from "@podible/engine/acquisition";
-import { tvFamily } from "@podible/tv/family";
+import { acquisitionSubject, continueItems, settlement } from "@podible/engine/acquisition";
+import { tvFamily } from "../media/formats";
 import type { TvInspectionStore } from "./inspection";
 import { openVideoAttempt, startReview } from "../worker/video-attempt";
 import { createHash } from "node:crypto";
@@ -86,26 +86,14 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
     const batch = repo.batchDemand(acquisition);
     return repo.missingEpisodes(requestId).filter(ep => !batch || batch.get(ep.id)?.length);
   };
-  // Keep the original acquisition identity stable across a restart. When
-  // splitting remaining work, each new batch needs a live requesting claim.
-  const recover = (ids: number[], stalled?: StalledPack[]) => {
-    const batch = repo.batchDemand(acquisition);
-    const groups = new Map<number,number[]>();
-    for (const id of ids) {
-      const owner = batch ? batch.get(id)?.[0] : requestId;
-      if (owner === undefined) continue;
-      const members = groups.get(owner) ?? [];
-      members.push(id);
-      groups.set(owner,members);
-    }
-    for (const [owner,members] of groups) {
-      const queued = stalled ? [queueTvPackFallback(ctx.repo,owner,members,stalled)]
-        : queueTvSeasons(ctx.repo,owner,"recovery",members);
-      for (const child of queued) {
-        if (!child.shared && child.acquisition.job_id !== null) ctx.repo.linkContinuation(job.id,child.acquisition.job_id);
-      }
-    }
+  const continuation = {
+    request:requestId,owners:() => repo.batchDemand(acquisition),
+    enqueue:(owner:number,ids:number[],excluded?:StalledPack[]) => (excluded
+      ? [queueTvPackFallback(ctx.repo,owner,ids,excluded)] : queueTvSeasons(ctx.repo,owner,"recovery",ids))
+      .flatMap(({shared,acquisition})=>shared || acquisition.job_id === null ? [] : [acquisition.job_id]),
+    link:(child:number) => ctx.repo.linkContinuation(job.id,child),
   };
+  const recover = (ids:number[],excluded?:StalledPack[]) => continueItems(continuation,ids,excluded);
   const intake = tvIntakeSchema.parse(JSON.parse(acquisition.decision_json ?? "{}"));
   const promotion = intake.seasonPromotion === undefined ? null : tvSeasonPromotionSchema.parse(intake.seasonPromotion);
   if (promotion && (acquisition.reason !== "upgrade" || !intake.feedOffers?.length ||
@@ -161,15 +149,11 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
     const scope = promotionScope();
     return scope ? readTvSeasonSelection(ctx.repo, target.id, scope) : null;
   };
-  const stopPromotion = (message: string) => {
-    ctx.repo.transaction(() => {
-      ctx.assertOperationActive?.();
-      repo.event(target.id, acquisition.id, `tv-acquisition:${acquisition.id}:promotion-retained`, "retained", message);
-      repo.finishAcquisition(acquisition.id);
-    });
-    ctx.onAcquisitionChange?.();
-    return "done" as const;
-  };
+  const retain = settlement({
+    transaction:write=>ctx.repo.transaction(write),
+    record:(_,reason)=>emit(promotion ? "promotion-retained" : "waiting","retained",reason!),
+    close:()=>repo.finishAcquisition(acquisition.id),
+  });
   const verifyRoster = async (selection: Pick<TvSeasonSelection, "entry" | "episodes" | "intent">) => {
     try {
       return await matchesTvSeasonRoster(services.seasonCatalog ?? configuredTvCatalog(settings, { fresh: true }),
@@ -243,8 +227,8 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
   const packProbes = intake.stalledPacks ? recoveryProbes(episodes) : [];
   const policy = videoQualityPolicySchema.parse(snapshot.policy);
   if (!episodes.length && !promotion) {
-    emit("waiting", "retained", missing().length ? "Waiting for requested episodes to air and arrive in indexer feeds" : "All requested episodes are already available");
-    repo.finishAcquisition(acquisition.id); return null;
+    retain("exhausted",missing().length ? "Waiting for requested episodes to air and arrive in indexer feeds" : "All requested episodes are already available");
+    return null;
   }
   const history = await startReview(ctx,job,"tv",acquisition.id,roots,active,snapshot);
   if (promotion && !recordedVersion) {
@@ -252,17 +236,21 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
     // A resumed transfer passed admission. Publication still checks the
     // live roster and selection before changing what is available.
     if (!selection || (!resumed && !await verifyRoster(selection)) || !promotionScope()) {
-      stopPromotion("Complete authoritative TV season scope could not be verified; existing episodes retained");
+      retain("exhausted","Complete authoritative TV season scope could not be verified; existing episodes retained");
       return null;
     }
   }
   for (const row of [...intake.unsupported ?? [],...intake.stalledPacks ?? []])
     history.exclude([row.key],[row.hash]);
+  let retained:string|undefined;
   return {
-    subject:acquisitionSubject(tvFamily,entry.id,snapshot.episodeIds,promotion ? "upgrade" : "initial",active),
+    episodeKey:(id:number)=>`tv:${target.id}:${id}`,
+    subject:acquisitionSubject(tvFamily,entry.id,{targetId:target.id,episodeIds:snapshot.episodeIds},promotion ? "upgrade" : "initial",active),
     ctx, job, services, inspections, acquisition, repo, target, entry, requestId, intake,
     promotion, settings, roots, expected, destination, resumeInspection, pending, adding, resumed, active,
-    emit, promotionAllowed, promotionScope, promotionSelection, stopPromotion, verifyRoster,
+    emit, promotionAllowed, promotionScope, promotionSelection, verifyRoster,
+    get retained() { return retained; },
+    stopPromotion(reason:string) { retained = reason; return "done" as const; },
     sharedSearch, snapshot, episodes, packProbes, policy, history, missing, recover, recordedVersion,
   };
 }

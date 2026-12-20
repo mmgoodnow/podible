@@ -1,15 +1,11 @@
-import path from "node:path";
-import { completeTransmissionSeed } from "./transmission-client";
-import { daemonRemovalProof, RemovalNotSent, validateDaemonBinding, type DaemonBinding, type RetirementDaemon, type RetirementDaemonSnapshot } from "./torrent-retirement-transmission";
+import { daemonRemovalProof, RemovalNotSent, type DaemonBinding, type RetirementDaemon, type RetirementDaemonSnapshot } from "./torrent-retirement-transmission";
 import { executeRetirement, type RetirementEvidence, type RetirementReceipt } from "@podible/engine/retirement";
-import { retirementDigest } from "./torrent-retirement-evidence";
 import { assertDownloadIdentity, matchesTorrent } from "./download-lifecycle";
 import { torrentLocation, type TorrentRecord } from "./torrent-records-schema";
 import type { CrossSeedRepo, OptimisticRegistration } from "./cross-seed-state";
 import { TorrentNotFoundError, type DownloadLocation, type SeedClient, type TorrentClient, type TorrentRef, type TorrentSnapshot } from "./torrent-client";
 import { withRegistrationLock } from "./torrent-use";
-import type { RetirementStore } from "@podible/lifecycle/retirement";
-import type { FileRecord, ItemServices, Transfer } from "./item-family";
+import type { FileRecord, Transfer } from "./item-family";
 
 export function downloadLocation(ref:TorrentRef) {
   return {rootId:"items",relativePath:"transfer-"+ref.nativeId};
@@ -84,56 +80,6 @@ export function retireDaemonRecord<T extends RetirementReceipt & {daemonIdentity
       };
     },
   });
-}
-
-export function itemRetirementReview(services: ItemServices, input: {
-  transfer: Transfer; operationId: string; store: RetirementStore; workId:string; files(): FileRecord[];
-  directory():string;
-  verify(members:{index:number;path:string;size:number}[],files:FileRecord[]):Promise<void>;
-  assertActive(): void;
-}) {
-  const {transfer,operationId,store,assertActive} = input;
-  const {clientId,nativeId} = transfer;
-  return {
-    clientId,nativeId,busy:() => store.busy(transfer),
-    run:() => withRegistrationLock({clientId,infoHash:nativeId}, async () => {
-      assertActive();
-      if (clientId !== services.client.id) throw Error("Registration client changed");
-      const removal = store.removal(input.workId,transfer,operationId);
-      const directory = input.directory(), owner = services.ownershipTag;
-      const binding = {clientId,hash:nativeId,directory,owner,bindingDigest:retirementDigest([transfer.id,directory,owner])};
-      return retireDaemonRecord(services.retirement,binding,{
-        prior:removal.prior, advance:removal.advance, active:assertActive, includeFiles:true,
-        async qualify(current) {
-          if (!current.record) return {kind:"blocked",blocker:"missing-dispatch"};
-          const row = validateDaemonBinding(binding,current);
-          if (!row.labels.includes("Podible Seed Only") || !row.files?.length ||
-              row.fileStats?.length !== row.files.length || row.fileStats.some(file => file.wanted))
-            throw Error("Transfer mode changed");
-          if (!completeTransmissionSeed(row) || row.files.some(file => file.bytesCompleted !== file.length) ||
-              row.files.reduce((sum,file)=>sum+file.length,0) !== row.totalSize)
-            return {kind:"blocked",blocker:"incomplete-transfer"};
-          const files = input.files();
-          const members = row.files.map(({name,length},index) => {
-            if (path.isAbsolute(name) || /[\\\x00-\x1f]/.test(name) || name.split("/").some(part => !part || part==="." || part===".."))
-              throw Error("Invalid registration member");
-            return {index,path:path.join(directory,name),size:length};
-          });
-          return {
-            kind:"present",obligation:"minimum",seedFloor:() => 0,
-            verifyFiles:() => input.verify(members,files),
-            plan:proof => removal.plan(proof,current.identityDigest),
-            eligible:value => removal.eligible(value) && sameFiles(files,input.files()) && input.directory() === directory,
-            async validateCandidate(_,fresh) {
-              if (JSON.stringify(fresh.record?.files) !== JSON.stringify(row.files) ||
-                  JSON.stringify(fresh.record?.fileStats) !== JSON.stringify(row.fileStats))
-                throw Error("Registration members changed");
-            },
-          };
-        },
-      });
-    }),
-  };
 }
 
 type Binding = {

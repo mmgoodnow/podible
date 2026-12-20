@@ -60,7 +60,10 @@ async function fixture(options: { sealed?: boolean; published?: boolean; journal
     const file = plan.files[0]!;
     const stored = await finalizeCanonicalDownloadFile(contentRoot, sourceRoot, path.join(sourceRoot, file.path), file.size);
     const version = repo.tv.recordVersion(acquisition.id, { identityVerified: true, source }, [{ ...stored!, probe: {}, episodeIds: [requested.episodeIds[0]!] }]);
-    repo.tv.stagePublication(requested.targetId, version, 0); repo.tv.promotePublication(requested.targetId, version, 0);
+    repo.tv.stagePublication(requested.targetId, version, 0);
+    repo.tv.promotePublication(requested.targetId, version, 0, {
+      verified: ["tv:" + requested.targetId + ":" + requested.episodeIds[0]]
+    });
   }
   if (options.journal) {
     using journal = new Database(path.join(root,"execution.sqlite"));

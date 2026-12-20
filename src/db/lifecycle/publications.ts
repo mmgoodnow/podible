@@ -128,10 +128,13 @@ export function clearMovie(db:Database, target:number, revision:number) {
 }
 
 export function promoteVideo(db:Database, family:Family, target:number, version:number, revision:number,
-  episodes?:readonly number[]) {
+  wanted:readonly string[], verified:readonly string[], approved:boolean) {
   const scope = family + ":" + target;
-  const items = episodes?.map(id => scope + ":" + id) ?? [scope];
-  const first = new VersionStore(db).promote(family + ":" + version,items,items,{scope,revision});
+  const first = new VersionStore(db).promote({
+    version:family+":"+version,wanted,verified,quality:approved ? "replacement" : "denied",
+    fence:{scope,revision},
+  });
+  if (!first) throw Error("Selection changed during publication");
   checkSharedLinks(db,family,target);
   return new Set(first);
 }

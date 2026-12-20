@@ -225,7 +225,7 @@ export function tvImport(run: TvRun) {
       validate: (plan, files) => validateTvImportPlan(plan, files, episodes, entry),
       decision: plan => ({ ...run.intake, releaseTitle:offer.title, provider:offer.provider, plan, attempt }),
       eventPrefix: prefix,
-      mappings:plan=>plan.files.map(mapping=>({index:mapping.fileIndex,items:mapping.episodeIds.map(id=>"tv:"+id),mapping})),
+      mappings:plan=>plan.files.map(mapping=>({index:mapping.fileIndex,items:mapping.episodeIds.map(id=>"tv:"+run.target.id+":"+id),mapping})),
       async coverage(plan,files,evidence) {
         if (!promotion) return run.subject.coverage(files,{plan,inspection:evidence(),reusable,promotion:undefined});
         const selection = run.promotionSelection();

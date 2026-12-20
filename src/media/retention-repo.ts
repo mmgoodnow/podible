@@ -1,12 +1,13 @@
+import { executionJoin, liveExecution } from "../db/execution-link";
 import { videoMembership } from "../db/lifecycle/video-members";
-import { latestRetentionRequest, requestReads } from "../db/lifecycle/request-reads";
+import { bookClaims, latestRetentionRequest, requestReads } from "../db/lifecycle/request-reads";
 import { moviePublicationConflict, movieVersionsForTarget, retentionFiles, retentionMovieTarget, retentionRelations, sharedVersionFiles } from "../db/retention-relations";
 import { bookReferences } from "./file-inventory";
 import type { Database } from "bun:sqlite";
 import { EvictionStore, removalResult } from "@podible/lifecycle/evictions";
 import { BookRemovalInventory } from "../db/lifecycle/evictions";
-import { AttemptStore, fileManifest } from "@podible/lifecycle/store";
-import { clearMovie, restoreVideo } from "../db/lifecycle/publications";
+import { AttemptStore, VersionStore, fileManifest } from "@podible/lifecycle/store";
+import { restoreVideo } from "../db/lifecycle/publications";
 import { retentionClaims } from "../db/lifecycle/retention-claims";
 import { assertRetentionIdle, pastRequestGrace } from "@podible/engine/retention";
 import { fileOrigins } from "../db/lifecycle/origins";
@@ -217,25 +218,27 @@ export class RetentionRepo implements TransactionalRepository {
 
   // Audit the sealed set, not just the still-visible subset. Re-read the
   // same relationships after detachment, under the filesystem write fence.
-  holding(family:string,version:string) {
-    const header = this.db.query<{created:string},[string,string]>(`
+  holding(family:string,version:string,exclusive?:{item:string;book:number}) {
+    const header = this.db.query<{created:string},[string,string,string|null]>(`
       SELECT v.created_at created FROM lifecycle_versions v WHERE v.id=?1 AND v.file_manifest=${fileManifest}
       AND NOT EXISTS (SELECT 1 FROM lifecycle_origin_holds WHERE version_id=v.id)
+      AND (?3 IS NULL OR NOT EXISTS (SELECT 1 FROM lifecycle_version_origins WHERE version_id=v.id))
       AND NOT EXISTS (SELECT 1 FROM lifecycle_version_items m
         LEFT JOIN lifecycle_items i ON i.id=m.item_id LEFT JOIN lifecycle_works w ON w.id=i.work_id
-        WHERE m.version_id=v.id AND (w.family IS NOT ?2
+        WHERE m.version_id=v.id AND (w.family IS NOT ?2 OR (?3 IS NOT NULL AND i.id<>?3)
           OR EXISTS (SELECT 1 FROM lifecycle_transfer_custody WHERE work_id=w.id)
           OR EXISTS (SELECT 1 FROM lifecycle_publications WHERE item_id=i.id AND status='staged')
           OR EXISTS (SELECT 1 FROM lifecycle_acquisition_items a JOIN lifecycle_acquisitions x ON x.id=a.acquisition_id
-            WHERE a.item_id=i.id AND a.reserved=1 AND x.finished_at IS NULL)
+            LEFT JOIN jobs j ON j.acquisition_id=x.id ${executionJoin}
+            WHERE a.item_id=i.id AND a.reserved=1 AND (x.finished_at IS NULL OR (j.id IS NOT NULL AND (${liveExecution(this.db)}) IS NOT 0)))
           OR NOT EXISTS (SELECT 1 FROM lifecycle_version_files WHERE item_id=i.id AND version_id=v.id)))
       AND NOT EXISTS (SELECT 1 FROM lifecycle_version_files f JOIN lifecycle_files l ON l.id=f.file_id
         WHERE f.version_id=v.id AND (
           EXISTS (SELECT 1 FROM lifecycle_version_files x WHERE x.file_id=l.id AND x.version_id<>v.id)
           OR EXISTS (SELECT 1 FROM lifecycle_files x WHERE x.path=l.path AND x.id<>l.id)
-          OR EXISTS (SELECT 1 FROM asset_file_keys WHERE identity_path=l.path OR source_path=l.path)
+          OR EXISTS (SELECT 1 FROM asset_file_keys WHERE (?3 IS NULL OR inventory_id<>l.id) AND (identity_path=l.path OR source_path=l.path))
           OR EXISTS (SELECT 1 FROM lifecycle_seed_files WHERE file_id=l.id OR pending_file=l.id)
-          OR EXISTS (SELECT 1 FROM lifecycle_imports WHERE file_id=l.id OR matched_file=l.id)))`).get(version,family);
+          OR EXISTS (SELECT 1 FROM lifecycle_imports WHERE file_id=l.id OR matched_file=l.id)))`).get(version,family,exclusive?.item ?? null);
     if (!header) return;
     const rows = this.db.query<{item:string;id:string;path:string;size:number;clientId:string;nativeId:string;location:string;registration:number},[string]>(`
       SELECT f.item_id item,l.id,l.path,l.size_bytes size,t.client_id clientId,t.native_id nativeId,t.location_json location,t.registration_id registration
@@ -244,7 +247,12 @@ export class RetentionRepo implements TransactionalRepository {
       LEFT JOIN lifecycle_version_origins o USING(version_id,acquisition_id,part)
       LEFT JOIN lifecycle_transfers t ON t.id=o.transfer_id AND t.registration_id IS NOT NULL
       WHERE f.version_id=? ORDER BY f.item_id,f.sequence,f.file_id`).all(version);
-    if (!rows.length || rows.some(row=>!row.clientId || !row.nativeId || !row.location)) return;
+    if (!rows.length) return;
+    if (exclusive) {
+      if (rows.length>20 || rows.some(row=>row.item!==exclusive.item)) return;
+      return {...header,rows,claims:bookClaims(this.db,exclusive.book)};
+    }
+    if (rows.some(row=>!row.clientId || !row.nativeId || !row.location)) return;
     const claims = this.db.query<{userId:number|null;createdAt:string},[string]>(`
       SELECT DISTINCT d.user_id userId,d.created_at createdAt FROM lifecycle_demands d
       JOIN lifecycle_version_items m USING(item_id) WHERE m.version_id=? AND d.withdrawn_at IS NULL
@@ -311,7 +319,12 @@ export class RetentionRepo implements TransactionalRepository {
 
   reserveRemoval<P extends {id:string; createdAt:string; device:string; reason:string; intentRevision:number}>(
     plan:P, key:ResourceKey, expectedRevision:number, enqueue:(id:string)=>number,
-    detach:()=>void, afterReserve?:()=>void,
+    evidence:{
+      selections:readonly {item:string;version:string;publisher?:string|null;intentRevision?:number}[];
+      scope?:{id:string;revision:number;next:number};
+      absences?:{target:number;episodes:readonly {id:number}[]};
+      verify():void;
+    },
   ) {
     return this.db.transaction(() => {
       this.beforeWrite();
@@ -323,11 +336,31 @@ export class RetentionRepo implements TransactionalRepository {
       const resource = this.get(key);
       if ((resource?.revision ?? 0) !== expectedRevision || (resource && resource.desiredPresence !== "present") ||
           plan.intentRevision !== expectedRevision + 1) throw new Error("Retention intent changed before eviction");
-      detach();
+      evidence.verify();
+      const {selections,scope,absences} = evidence;
+      if (!selections.length || new Set(selections.map(row=>row.item)).size!==selections.length)
+        throw Error("Invalid removal membership");
+      const versions = new VersionStore(this.db);
+      const inventory = this.journal;
+      for (const row of selections) {
+        const selected = inventory.selection(row.item);
+        if (selected?.version!==row.version || (row.publisher!==undefined && selected.publisher!==row.publisher))
+          throw Error("Selection changed before eviction");
+        if (row.intentRevision!==undefined && row.item!==key.id) {
+          const sibling = {namespace:"item",id:row.item};
+          if ((this.get(sibling)?.desiredPresence ?? "present")!=="present") throw Error("Sibling intent changed");
+          this.evict(sibling,{expectedRevision:row.intentRevision-1,reason:plan.reason});
+        }
+        if (versions.unpublish(row.item,row.version).changes!==1) throw Error("Selection changed");
+      }
+      if (scope && (scope.next!==scope.revision+1 ||
+          this.db.query("SELECT 1 FROM lifecycle_publication_intents WHERE scope=?").get(scope.id) ||
+          versions.advance(scope.id,scope.revision).changes!==1)) throw Error("Invalid eviction revision fence");
       this.evict(key, {expectedRevision,reason:plan.reason});
       const jobId = enqueue(plan.id);
       this.removals.reserve(key,plan,jobId);
-      afterReserve?.();
+      if (absences) for (const {id} of absences.episodes)
+        this.db.query("INSERT INTO tv_episode_absences(target_id,episode_id,eviction_id) VALUES(?,?,?)").run(absences.target,id,plan.id);
       return {id:plan.id,plan,jobId,finishedAt:null,result:null};
     }).immediate();
   }
@@ -335,13 +368,16 @@ export class RetentionRepo implements TransactionalRepository {
   queueEviction(raw: RetentionEvictionPlan, enqueue: (id: string) => number): RetentionEviction {
     const plan = retentionEvictionPlanSchema.parse(raw);
     const key = {namespace:"movie-target",id:String(plan.targetId)};
-    return this.reserveRemoval(plan,key,plan.expectedRevision,enqueue,() => {
-      const target = retentionMovieTarget(this.db, plan.targetId);
-      if (target.revision !== plan.expectedTargetRevision || target.active_version_id !== plan.activeVersionId)
-        throw new Error("Movie selection changed before eviction");
-      this.guardMovieReferences(plan);
-      if (plan.targetRevision !== target.revision + 1) throw new Error("Invalid eviction revision fence");
-      clearMovie(this.db, plan.targetId, plan.expectedTargetRevision);
+    const item = "movie:"+plan.targetId;
+    return this.reserveRemoval(plan,key,plan.expectedRevision,enqueue,{
+      scope:{id:item,revision:plan.expectedTargetRevision,next:plan.targetRevision},
+      selections:[{item,version:"movie:"+plan.activeVersionId}],
+      verify:() => {
+        const target = retentionMovieTarget(this.db, plan.targetId);
+        if (target.revision !== plan.expectedTargetRevision || target.active_version_id !== plan.activeVersionId)
+          throw new Error("Movie selection changed before eviction");
+        this.guardMovieReferences(plan);
+      },
     });
   }
 

@@ -48,7 +48,7 @@ export { choiceSlots, consumerManifest, provenConsumers, provenFiles, provenOrig
 export { migrateDecisions, attemptDemand, transferClaims, reservationManifest, type Authority } from "./attempts";
 export { IncompletePublication } from "./versions";
 export { DemandStore, AttemptStore, InventoryStore, VersionStore };
-export { assertVersionMembership, fileManifest, publicationFileUse, retainedVersionFiles } from "./versions";
+export { assertVersionMembership, fileManifest, lostVersionFiles, publicationFileUse, retainedVersionFiles } from "./versions";
 
 type Request = Omit<ClaimInput,"source"> & { userId:number };
 type Attempt = {
@@ -159,6 +159,18 @@ export class LifecycleStore {
       this.assertStaged(owner,id);
     }
   }
+  migratePublicationPins() {
+    const versions = new VersionStore(this.db);
+    const intents = this.db.query<{scope:string;owner:string|null;version:string;at:string},[]>(`
+      SELECT scope,publisher_id AS owner,version_id AS version,created_at AS at
+      FROM lifecycle_publication_intents ORDER BY scope`).all();
+    for (const {scope,owner,version,at} of intents) {
+      if (owner && scope===attemptScope(owner)) {
+        this.assertStaged(owner,version);
+        versions.migrateAttemptPin(owner,version,at);
+      } else versions.requireRecoverablePublication(scope,version);
+    }
+  }
   assertStaged(id: string, versionId: string) {
     if (this.status(id) !== "open" ||
         !this.row("SELECT 1 FROM lifecycle_versions WHERE id=? AND acquisition_id=?",versionId,id) ||
@@ -228,12 +240,21 @@ export class LifecycleStore {
     const { acquisitionId, release, transfer } = input;
     this.transaction(at => {
       if (phase === "active") this.reserveSource(input);
-      else if (!this.row("SELECT 1 FROM lifecycle_acquisitions WHERE id=? AND status='cancelled'",acquisitionId))
+      else if (!this.row(`SELECT 1 FROM lifecycle_acquisitions a, lifecycle_releases r
+        WHERE a.id=? AND a.status='cancelled' AND r.id=? AND r.provider=? AND r.external_id IS ?`,
+        acquisitionId,release.id,release.provider,release.externalId))
         throw new Error("Expected cancelled registration");
-      const inventory = new InventoryStore(this.db);
-      new ReleaseStore(this.db).attach(acquisitionId,release.id);
-      inventory.attach(acquisitionId,transfer.id,at);
-      inventory.pair(acquisitionId,transfer.id,release.id);
+      // A mirror contributes a new release to an already confirmed seed.
+      // Its source is not the offer that originally registered the transfer.
+      const seed = this.row(`SELECT t.offer_key FROM lifecycle_transfers t
+        JOIN lifecycle_seed_files s ON s.transfer_id=t.id AND s.seeded_at IS NOT NULL AND s.file_id IS NOT NULL
+        JOIN lifecycle_acquisitions a ON a.id=? AND a.reason='reuse' AND a.status='open'
+        WHERE t.id=? AND t.registration_id IS NOT NULL`,acquisitionId,transfer.id);
+      if (seed && this.row(`SELECT 1 FROM lifecycle_source_pairs
+        WHERE acquisition_id=? AND transfer_id=? AND release_id<>?`,acquisitionId,transfer.id,release.id))
+        throw Error("Mirror source changed");
+      const offerKey = seed ? String(seed.offer_key) : release.id;
+      new InventoryStore(this.db).assign(acquisitionId,{...transfer,offerKey},release.id,at);
     });
   }
 
@@ -291,21 +312,20 @@ export class LifecycleStore {
     return rows.map(({files,...source}) => ({source,fileIds:sourceFiles.parse(JSON.parse(files))}));
   }
 
-  activate(versionId: string, verifiedItems: readonly string[]) {
+  activate(versionId:string, verifiedItems:readonly string[],
+    baseline?:readonly {id:string;active:string|null}[]) {
     return this.transaction(at => {
       const id = this.row("SELECT acquisition_id FROM lifecycle_versions WHERE id=?",versionId)?.acquisition_id;
       if (typeof id !== "string") throw new Error("Unknown acquisition version");
       const {members,wanted} = this.assertStaged(id,versionId);
-      // A pack's file inventory stays intact even if only part is still
-      // requested. Never activate a member added back during verification.
-      equalCoverage(wanted,verifiedItems);
-      const sources = this.versionSources(versionId,id);
-      for (const {source} of sources) assertEligible(this.db,source.key,source.infoHash);
-      const versions = new VersionStore(this.db);
-      const first = versions.promote(versionId,members,wanted,{scope:attemptScope(id),revision:0});
-      versions.closeAttempt(id,versionId);
-      this.record(wanted,"activated",versionId,at);
-      new AttemptStore(this.db).finish(id,at);
+      if (baseline) equalCoverage(members,baseline.map(item=>item.id));
+      for (const {source} of this.versionSources(versionId,id)) assertEligible(this.db,source.key,source.infoHash);
+      const first = new VersionStore(this.db).promote({
+        version:versionId,expected:baseline,wanted,verified:verifiedItems,partial:true,
+        quality:this.row("SELECT reason FROM lifecycle_acquisitions WHERE id=?",id)?.reason==="upgrade" ? "replacement" : "initial",
+        fence:{scope:attemptScope(id),revision:0},finishAt:at,
+      });
+      if (!first) throw Error("Candidate comparison baseline changed");
       return first;
     });
   }

@@ -442,15 +442,15 @@ export interface DB {
     "copy_json": string;
     "id": GeneratedAlways<string>;
     "media": GeneratedAlways<string>;
-    "target_id": GeneratedAlways<number>;
-    "acquisition_id": GeneratedAlways<number>;
+    "target_id": GeneratedAlways<string>;
+    "acquisition_id": GeneratedAlways<string>;
     "selected_key": GeneratedAlways<string>;
     "offer_key": GeneratedAlways<string>;
   };
 
   "lifecycle_selections": {
     "media": string;
-    "acquisition_id": number;
+    "acquisition_id": string;
     "selected_json": string;
     "selected_key": GeneratedAlways<string>;
     "review_json": string | null;

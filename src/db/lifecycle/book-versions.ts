@@ -4,7 +4,6 @@ import type { Database } from "bun:sqlite";
 import type { Insertable } from "kysely";
 import type { AssetRow, ManifestationRow } from "../../app-types";
 import { chooseBookPublications } from "./book-editions";
-import type { EditionPublisher } from "./book-outputs";
 import type { DB } from "../schema";
 import { dbSql, typedGet } from "../typed";
 import { bindBookSources } from "./file-proofs";
@@ -68,24 +67,14 @@ export class BookVersions {
     if (edition.preferred_score >= 0) this.publish(edition);
   }
 
-  publishPerformance(edition:ManifestationRow, policy:string, publisher:EditionPublisher) {
-    const version = "book:"+edition.id;
-    const from = itemId(edition), to = from+":"+policy;
-    if (edition.kind !== "audio" || publisher.item !== from || publisher.version !== version)
-      throw new Error("Performance does not match the verified recording");
-    return this.store.publishPolicy(version,from,to,publisher.acquisition) ? to : null;
-  }
-
   sourceChanged(item: Item, releaseId: number, failed: boolean) {
     if (this.store.sourceChanged(itemId(item),"book:"+releaseId,failed)) this.publish(item);
   }
 
-  publish(item: Item, publisher?:EditionPublisher|null) {
+  publish(item: Item) {
     const winner = chooseBookPublications(this.db, item.book_id)[item.kind]?.manifestation.id;
     const id = itemId(item);
     const version = winner == null ? null : "book:" + winner;
-    if (publisher && (publisher.version !== version || publisher.item !== id))
-      throw new Error("Verified book publisher does not match the selected edition");
-    return this.store.publish(id,version,publisher?.acquisition,"refresh");
+    return this.store.publish(id,version,null,"refresh");
   }
 }

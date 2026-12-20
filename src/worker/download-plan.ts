@@ -1,19 +1,16 @@
-import { executeSeed } from "../media/seed-execution";
 import { submitDownloads, type DownloadGroup } from "../media/transfer-manager";
 import { watchDownloads, type Watch, type WatchedMember } from "../media/download-observation";
 import { RejectedRelease, type RegistrationProof } from "@podible/engine/acquisition";
 import type { BooksRepo } from "../repo";
 
-export type SelectedSeed = Omit<Parameters<typeof executeSeed<RejectedRelease|"done">>[0],"watching"|"repo">;
-type SeedIntent = {seed:SelectedSeed};
 type Finish<T> = T | RejectedRelease | "done";
 export type Registration<P,T,D> = DownloadGroup<P,T> & {
   complete(dispatch:{results:T[];assertAssigned():void}):Finish<D>;
   cleanup?():void;
 };
 export type Transfer<R,D,S,P,T,M extends WatchedMember> = {
-  registration(choice:R, settlement?:RegistrationProof):Promise<Finish<Registration<P,T,D>|{retained:D}|SeedIntent>>;
-  observation(attachment:D):Promise<Finish<Watch<M,S>|{ready:readonly S[]}|SeedIntent>>;
+  registration(choice:R, settlement?:RegistrationProof):Promise<Finish<Registration<P,T,D>|{retained:D}>>;
+  observation(attachment:D):Promise<Finish<Watch<M,S>|{ready:readonly S[]}>>;
 };
 
 // Both singleton and ordered registrations stop at the first refused
@@ -49,13 +46,11 @@ export function transferSteps<R,D,S,P,T,M extends WatchedMember>(repo:BooksRepo,
     async attach(release:R,settlement?:RegistrationProof) {
       const plan = await transfer.registration(release,settlement);
       if (plan === "done" || plan instanceof RejectedRelease) return plan;
-      if ("seed" in plan) return executeSeed({...plan.seed,repo,watching:false});
       return "retained" in plan ? plan.retained : registerGroup(repo,plan);
     },
     async download(attachment:D) {
       const plan = await transfer.observation(attachment);
       if (plan === "done" || plan instanceof RejectedRelease || "ready" in plan) return plan;
-      if ("seed" in plan) return executeSeed({...plan.seed,repo,watching:true});
       return watchDownloads(plan);
     },
   };

@@ -1,3 +1,4 @@
+import { orderedRegistration } from "@podible/engine/parts";
 import type { Database } from "bun:sqlite";
 import { AttemptStore, InventoryStore, DemandStore, LifecycleStore, retainedVersionFiles } from "@podible/lifecycle/store";
 import { RetirementStore } from "@podible/lifecycle/retirement";
@@ -78,11 +79,6 @@ export class ItemJobs {
             return command.id === id && command.workId === workId && command.action === reason && key === jobKey(id);
           },
         },
-        review: at => {
-          const id = crypto.randomUUID();
-          return this.jobs.createJob({type:"item_lifecycle",payload:{v:1,id,workId,action:"retire"},
-            idempotencyKey:jobKey(id),nextRunAt:new Date(at).toISOString()}).id;
-        },
       });
       return { requestId,jobId };
     });
@@ -120,14 +116,8 @@ export class ItemJobs {
     return {command,active:guard};
   }
 
-  assertSelection(id: string, {release,transfer}: Selection) {
-    if (!this.db.query(`
-      SELECT 1 FROM lifecycle_source_pairs t JOIN lifecycle_transfers client ON client.id=t.transfer_id
-      JOIN lifecycle_releases offer ON offer.id=t.release_id
-      WHERE t.acquisition_id=? AND client.id=? AND client.client_id=? AND client.native_id=?
-        AND offer.id=? AND offer.provider=? AND offer.external_id=?`)
-      .get(id,transfer.id,transfer.clientId,transfer.nativeId,release.id,release.provider,release.externalId))
-      throw new Error("Mismatched selection checkpoint");
+  assertSelection(id:string, part:Selection) {
+    this.assertPartPrefix(id,[part],0);
   }
 
   reservePart(acquisitionId: string, parts: readonly Selection[], position: number, ordered?: OrderedChoice) {
@@ -144,35 +134,38 @@ export class ItemJobs {
   }
 
   confirmPart(acquisitionId:string, {release,transfer}:Selection, position:number, ordered?:OrderedChoice, phase?:"settle-add") {
-    this.store.attach({acquisitionId,release,transfer},phase);
-    if (ordered) this.jobs.acquisitionParts.bind({
-      ...ordered, position, offer:release.id, release:release.id, transfer:transfer.id,
+    this.jobs.acquisitionParts.attachSource({acquisitionId,release,transfer},position,ordered,phase);
+  }
+
+  registration(parts:readonly Selection[], ordered:OrderedChoice, confirmed:number) {
+    return orderedRegistration<null>({
+      writer:ordered.writer,offers:parts.map(part => part.release.id),confirmed,
+      read:() => this.jobs.acquisitionParts.get(ordered.id),
+      restore:() => null,
+      receipt:(_,i) => ({writer:ordered.writer,release:parts[i]!.release.id,transfer:parts[i]!.transfer.id}),
     });
   }
 
   assertPartPrefix(id: string, parts: readonly Selection[], through: number, ordered?: OrderedChoice, pending = false) {
     if (!Number.isSafeInteger(through) || through < 0 || through >= parts.length)
       throw new Error("Mismatched selection checkpoint");
-    if (pending) {
-      const {release,transfer} = parts[through]!;
-      if (!this.db.query(`SELECT 1 FROM lifecycle_transfers t, lifecycle_releases r
-        WHERE t.id=? AND t.client_id=? AND t.native_id=? AND r.id=? AND r.provider=? AND r.external_id=?`)
-        .get(transfer.id,transfer.clientId,transfer.nativeId,release.id,release.provider,release.externalId))
-        throw new Error("Mismatched selection checkpoint");
-      // Confirmation advances the cursor atomically except on the final part,
-      // where the next checkpoint is the download observation.
-      const confirmed = through === parts.length - 1 && this.db.query(`SELECT 1 FROM lifecycle_acquisition_transfers
-        WHERE acquisition_id=? AND transfer_id=?`).get(id,transfer.id);
-      if (!confirmed) through--;
-    }
-    for (let index = 0; index <= through; index++) this.assertSelection(id,parts[index]!);
-    const later = parts.slice(through + 1).map(part => part.transfer.id);
-    if (later.length && this.db.query(`SELECT 1 FROM lifecycle_acquisition_transfers
-      WHERE acquisition_id=? AND transfer_id IN (SELECT value FROM json_each(?)) LIMIT 1`).get(id,JSON.stringify(later)))
+    const identities = parts.map(({release:r,transfer:t}) => [t.id,t.clientId,t.nativeId,r.id,r.provider,r.externalId]);
+    const rows = this.db.query<{reserved:number;attached:number;paired:number},[string,string]>(`
+      SELECT t.id IS NOT NULL AND r.id IS NOT NULL AS reserved,
+        x.transfer_id IS NOT NULL AS attached, p.release_id IS NOT NULL AS paired
+      FROM json_each(?2) i
+      LEFT JOIN lifecycle_transfers t ON t.id=i.value->>0 AND t.client_id=i.value->>1 AND t.native_id=i.value->>2
+      LEFT JOIN lifecycle_releases r ON r.id=i.value->>3 AND r.provider=i.value->>4 AND r.external_id=i.value->>5
+      LEFT JOIN lifecycle_acquisition_transfers x ON x.acquisition_id=?1 AND x.transfer_id=i.value->>0
+      LEFT JOIN lifecycle_source_pairs p ON p.acquisition_id=?1 AND p.transfer_id=t.id AND p.release_id=r.id
+      ORDER BY i.key`).all(id,JSON.stringify(identities));
+    // Only the final confirmation can precede its next (observation) checkpoint.
+    const confirmed = pending && !(through === parts.length-1 && rows[through]?.attached) ? through : through+1;
+    if (rows.length !== parts.length || !rows[through]?.reserved ||
+        rows.some((row,i) => i < confirmed ? !row.paired : row.attached))
       throw new Error("Mismatched selection checkpoint");
-    if (ordered) this.jobs.acquisitionParts.assertPrefix(ordered.id,ordered.writer,
-      parts.map(({release,transfer}) => ({release:release.id,transfer:transfer.id})),through);
-    return through + 1;
+    if (ordered) this.registration(parts,ordered,confirmed);
+    return confirmed;
   }
 
   scope({ id, workId, action }: ItemCommand, phase: "acquire" | "reconcile" | "settle-add" = "acquire",

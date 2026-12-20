@@ -1,4 +1,4 @@
-import type { bookFamily } from "@podible/books/family";
+import type { bookFamily } from "../media/formats";
 import type { acquisitionSubject } from "@podible/engine/acquisition";
 import { rankReviewed } from "@podible/engine/choices";
 import { releaseOfferFromResult } from "../media/release-offer";

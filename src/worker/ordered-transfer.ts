@@ -3,14 +3,14 @@ import { assertReadable } from "@podible/engine/observation";
 import { allocatedDownload, inspectPinnedDownload, requireDownloadClient, type DownloadStep } from "../media/transfer-manager";
 import { registeredMember, sealedSources, type Watch } from "../media/download-observation";
 import { downloadLocation, observedRegistration } from "../media/transfer-controls";
-import { verifySeedLayout } from "../media/cross-seed-monitor";
-import { captureReuseFile, captureReuseRoot } from "../media/reuse-layout";
+import { verifySeedLayout } from "../media/seed-layout-evidence";
+import { executeSeed } from "../media/seed-execution";
 import { inspectIfPresent } from "../media/torrent-client";
 import type { ReleaseChoice, Selection } from "../media/item-family";
 import type { Scope } from "./acquisition-operation";
 import { authorize, blockedChoice } from "./member-import";
 import type { CompletedChoice, OrderedInput, OrderedOffers } from "./acquisition-input";
-import { assignedGroup, type SelectedSeed } from "./download-plan";
+import { assignedGroup } from "./download-plan";
 import { restorePlan } from "./selection";
 
 // Reconcile the pinned call, but charge the refusal to the offending member.
@@ -102,67 +102,31 @@ export function orderedTransfer(input:OrderedInput, {plan,current,guard:checkCur
     descriptors.set(part,saved);
     return saved;
   }
-  function seed(choice:ReleaseChoice):SelectedSeed {
-    const [part] = choice.parts;
-    const {release,transfer} = part;
-    const {contentRoot,downloadRoot} = services.storage;
-    const files = [...new Map(scope.items.flatMap(item => item.files).map(file => [file.id,file])).values()];
-    return {
-      receipt:selectedSeed(turn,acquisitionId,part),reservationId:acquisitionId,client:services.client,
-      active:assertActive,item:{transfer,files,checkCurrent},
-      sourceBlocked:id => repo.releaseHealth.isLibraryFileBlocked(id),
-      offer:{key:release.id,infoHash:transfer.nativeId},
+  function seed(choice:ReleaseChoice,watching:boolean) {
+    const [part] = choice.parts, {transfer} = part;
+    const files = [...new Map(scope.items.flatMap(item=>item.files).map(file=>[file.id,file])).values()];
+    return executeSeed({ctx,waits,
+      receipt:selectedSeed(turn,acquisitionId,part),client:services.client,active:assertActive,
+      item:{transfer,files,storage:services.storage,checkCurrent},watching,checkpoint:registration(),
       metadata:async () => (await descriptor(part)).bytes,
-      storage:async () => ({downloadRoot,rootId:"items"}),
-      async sources() {
-        const root = await captureReuseRoot({rootPath:contentRoot,markerName:".podible-content.json"});
-        const sources = [];
-        for (const file of files) {
-          assertActive();
-          const source = await captureReuseFile({root,sourceId:file.id,sourcePath:file.path});
-          if (source.size !== file.sizeBytes) throw Error("Seed source changed size");
-          sources.push(source);
-        }
-        return sources;
-      },
-      unavailable({reason}) { throw Error(reason); },
-      prepare(_,wait) { if (wait > 0) waits.deferRegistration(wait,registration()); },
       async decline() {
         if (await inspectIfPresent(services.client,transfer)) throw Error("Seed identity already in use");
         checkCurrent();
         const failure = blocked(choice);
         if (failure) return new BlockedRegistration(part,"absent",failure,-1);
       },
-      bind:() => jobs.confirmPart(acquisitionId,part,0),
-      layout:saved => verifySeedLayout(ctx,saved,"items",downloadRoot),
-      observation:() => ({wait:waits.group([transfer],registration())}),
-      finish(outcome,record) {
-        if (outcome.kind !== "seeding") {
-          record();
-          return new ReconciledRejection("reuse",release.id,transfer.nativeId,"bound",outcome.reason);
-        }
-        turn.commit(() => {
-          checkCurrent();
-          repo.releaseHealth.assertEligible(release.id,transfer.nativeId);
-          record();
-        });
-        return "done";
-      },
-    };
+      bind:() => jobs.confirmPart(acquisitionId,part,0),commit:turn.commit,
+    });
   }
 
   return {
     async registration(choice:ReleaseChoice) {
-      if (seedOnly) return {seed:seed(choice)};
+      if (seedOnly) return seed(choice,false);
       const {parts} = choice;
       requireDownloadClient(services.client,parts.length);
       const {ordered,confirmed=0,part:start=0} = plan;
       return assignedGroup<Selection,null,ReleaseChoice>({
-        parts,prefix:ordered ? parts.slice(0,confirmed).map(() => null) : [],
-        reservation:ordered && {
-          read:() => repo.acquisitionParts.get(ordered.id),
-          receipt:({release,transfer}) => ({writer:ordered.writer,release:release.id,transfer:transfer.id}),
-        },
+        parts,...ordered && jobs.registration(parts,ordered,confirmed),
         prepare(part,index):DownloadStep<RejectedRelease|null> {
           const pin = allocatedDownload(repo,services,acquisitionId,part);
           let failure:RejectedRelease|undefined;
@@ -193,7 +157,7 @@ export function orderedTransfer(input:OrderedInput, {plan,current,guard:checkCur
     async observation(choice:ReleaseChoice) {
       const failure = blocked(choice);
       if (failure) return failure;
-      if (seedOnly) return {seed:seed(choice)};
+      if (seedOnly) return seed(choice,true);
       const members = choice.parts.map(part => registeredMember({
         client:services.client,storage:services.storage,ref:part.transfer,key:part.release.id,
         metadata:async () => (await descriptor(part)).metadata,

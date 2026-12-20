@@ -87,7 +87,7 @@ async function fixture(distinctIds = false) {
     } else {
       if (selected) {
         const revision = repo.tv.target(request.targetId)!.revision;
-        repo.tv.stagePublication(request.targetId, versionId, revision); repo.tv.promotePublication(request.targetId, versionId, revision);
+        repo.tv.stagePublication(request.targetId, versionId, revision); repo.tv.promotePublication(request.targetId, versionId, revision, {verified:requestedTv.episodeIds.map(id=>"tv:"+request.targetId+":"+id)});
         repo.tv.clearPublication(request.targetId, versionId);
       }
       repo.tv.finishAcquisition(acquisition.id);
@@ -207,7 +207,7 @@ for (const [kind, index] of [["movies", 0], ["tv", 1]] as const) {
       expect(() => f.repo.tv.stagePublication(f.requestedTv.targetId, version.versionId)).toThrow("confirmed missing");
     } else {
       expect(f.repo.movies.target(f.requestedMovie.targetId)!.active_version_id).toBeNull();
-      expect(() => f.repo.movies.selectVersion(f.requestedMovie.targetId, version.versionId, 2)).toThrow("confirmed missing");
+      expect(() => f.repo.movies.selectVersion(f.requestedMovie.targetId, version.versionId, 2, {verified:["movie:"+f.requestedMovie.targetId]})).toThrow("confirmed missing");
       expect(() => f.repo.movies.stagePublication(f.requestedMovie.targetId, version.versionId)).toThrow("confirmed missing");
     }
     const replacements = f.repo.listJobsByType(kind === "movies" ? "movie_acquire" : "tv_acquire")

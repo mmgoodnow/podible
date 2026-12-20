@@ -136,10 +136,10 @@ test("movie writes respect execution fencing, version identity and publication r
         },
       ]),
     ).toBe(id);
-    expect(() => repo.movies.selectVersion(target.targetId, id, 0)).toThrow("changed during publication");
+    expect(() => repo.movies.selectVersion(target.targetId, id, 0, {verified:["movie:"+target.targetId]})).toThrow("changed during publication");
     expect(repo.movies.target(target.targetId)).toMatchObject({ active_version_id: null, revision: 0 });
     publishFixtureMovie(repo.movies, target.targetId, id, 0);
-    repo.movies.selectVersion(target.targetId, id, 0);
+    repo.movies.selectVersion(target.targetId, id, 0, {verified:["movie:"+target.targetId]});
     expect(repo.movies.target(target.targetId)?.revision).toBe(1);
     expect(repo.movies.target(target.targetId)?.active_version_id).toBe(id);
     expect(repo.movies.version(id)?.files[0]?.id).toBe("file-a");
@@ -148,7 +148,7 @@ test("movie writes respect execution fencing, version identity and publication r
       { ...movie, tmdbId: 43 },
       policy,
     );
-    expect(() => repo.movies.selectVersion(other.targetId, id, 0)).toThrow(
+    expect(() => repo.movies.selectVersion(other.targetId, id, 0, {verified:["movie:"+other.targetId]})).toThrow(
       "another movie",
     );
     const fenced = repo.forExecution(() => {

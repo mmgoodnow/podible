@@ -33,6 +33,14 @@ function getRequest(repo: BooksRepo, jobId: number): EditionRequest {
   return request;
 }
 
+export function recoveryPerformance(repo:BooksRepo,bookId:number,key:string) {
+  const existing = repo.latestDiscovery(bookId,key);
+  if (existing===null) throw Error("Missing performance evidence");
+  const {edition,spec,policy,bookId:owner} = getRequest(repo,existing);
+  if (owner!==bookId || policy!==key) throw Error("Changed performance evidence");
+  return {existing,edition,policy,required:false,decision:{bookId,edition,spec,policy}};
+}
+
 export function readAudioEditionStatus(repo: BooksRepo, bookId: number, edition: AudioEdition, spec:Constraints={}): Status {
   const jobId = repo.latestDiscovery(bookId,policy(edition,spec));
   const status = (value: Status["status"], manifestationId: number | null = null): Status =>
@@ -137,21 +145,22 @@ export async function finalizeAudioEdition(repo: BooksRepo, jobId: number, manif
       if (!current) return;
       const {bookId, edition, spec} = current.request;
       const item = "audio:" + bookId;
-      const bindings = [{itemId:item, identity:current.identity}];
-      if (spec) bindings.push({itemId:item + ":" + policy(edition,spec), identity:current.identity});
-      return {bindings, evidence:current};
+      const performance = spec && {
+        key:policy(edition,spec), includeDefault:!repo.assets.editions(bookId).audio,
+        label:[audioEditionLabels[edition],spec.language,spec.narrator].filter(Boolean).join(", "),
+      };
+      const bindings = !performance || performance.includeDefault ? [{itemId:item,identity:current.identity}] : [];
+      if (performance) bindings.push({itemId:item+":"+performance.key,identity:current.identity});
+      return {bindings,evidence:{...current,performance}};
     },
     verify:async selected => await physicalFileProof(selected.files) !== null,
     changed() { throw new Error("Publication changed during verification"); },
     unverified() { throw new Error("Requested audiobook files could not be verified"); },
-    promote(selected) {
-      const incumbent = repo.assets.editions(selected.request.bookId).audio;
-      repo.assets.setManifestationPreference(manifestationId, incumbent ? -1 : 0, incumbent ? null : selected.publisher);
-      const {spec,edition} = selected.request;
-      if (spec) {
-        const label = [audioEditionLabels[edition],spec.language,spec.narrator].filter(Boolean).join(", ");
-        repo.assets.publishPerformance(manifestationId,policy(edition,spec),selected.publisher,label);
-      }
+    promote(selected,verified) {
+      const editionRow = repo.assets.getManifestation(manifestationId);
+      if (!editionRow || !selected.publisher) throw Error("Missing verified audiobook performance");
+      if (!repo.assets.promoteEdition(editionRow,selected.publisher,verified,null,"initial",selected.performance))
+        repo.assets.setManifestationPreference(manifestationId,-1);
       selected.candidate.ready = true;
       repo.saveDiscoveryDecision(jobId, selected.request);
     },

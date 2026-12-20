@@ -13,7 +13,7 @@ import type { TorrentRef } from "./torrent-client";
 import type { TorrentRecord } from "./torrent-records-schema";
 import type { DownloadLocation } from "./torrent-client";
 import { immediateTransaction } from "../db-transaction";
-import { LifecycleStore, InventoryStore, unprovenSources } from "@podible/lifecycle/store";
+import { AttemptStore, LifecycleStore, InventoryStore, unprovenSources } from "@podible/lifecycle/store";
 import { RegistrationJournal } from "@podible/lifecycle/registration";
 import { torrentRecords } from "../db/lifecycle/transfers";
 import { TorrentRecordsRepo } from "./torrent-records";
@@ -49,6 +49,7 @@ const hashSchema = z.string().regex(/^[a-f0-9]{40}$/), planIdSchema = z.string()
 export const selectedSeedCommandSchema = z.strictObject({
   operationId: z.string().uuid(), acquisitionId: z.string().uuid(), transferId: z.string().min(1).max(512),
   offerKey: z.string().min(1).max(512), advertisedHash: hashSchema,
+  source:z.union([z.strictObject({releaseId:id}),z.strictObject({selectionCopyId:z.string().uuid()})]).optional(),
   policy:z.strictObject({version:z.literal(2),minimumReuseRatio:z.literal(1),maximumExtraBytes:z.literal(0)}),
 });
 export type SelectedSeedCommand = z.infer<typeof selectedSeedCommandSchema>;
@@ -93,8 +94,11 @@ const receiptSchema = z.looseObject({
   offerKey: z.string().optional(), advertisedHash: z.string().optional(), inventoryRevision: z.string().optional(),
   origin: crossSeedOriginSchema.optional(), origins: crossSeedOriginSchema.array().optional(), feedReleaseId: id.optional(),
   outcome: outcomeSchema.optional(),
-}).refine(({command,commandHash,offerKey,advertisedHash}) => commandHash === seedCommandHash(command) &&
-  ("scope" in command || (command.offerKey === offerKey && command.advertisedHash === advertisedHash)),
+}).refine(({command,commandHash,offerKey,advertisedHash,origin,feedReleaseId}) => commandHash === seedCommandHash(command) &&
+  ("scope" in command || (command.offerKey === offerKey && command.advertisedHash === advertisedHash &&
+    (!command.source || ("releaseId" in command.source
+      ? origin==="rss" && feedReleaseId===command.source.releaseId
+      : origin==="acquisition-search" && feedReleaseId===undefined)))),
   "Seed selection changed");
 
 function scopedReceipt(receipt: SeedReceipt): receipt is CrossSeedReceipt {
@@ -119,6 +123,38 @@ const seedFiles = (ids: Iterable<string>) => Array.from(ids,key => key.startsWit
 export class CrossSeedRepo {
   constructor(private db: Database, private beforeWrite: () => void = () => {}) {}
   private get writes() { return new ReuseStore(this.db,this.beforeWrite); }
+  // Match a live, complete request. A work ID alone grants no access to files.
+  reuseOwner(work:string, version?:string, release?:string) {
+    return this.db.query<{requestId:string;userId:number;version:string},[string,string|null,string|null]>(`
+      SELECT d.id requestId,d.user_id userId,min(p.version_id) version
+      FROM lifecycle_demands d JOIN lifecycle_items i ON i.id=d.item_id
+      LEFT JOIN lifecycle_publications p ON p.item_id=i.id AND p.status='active'
+      WHERE i.work_id=?1 AND d.withdrawn_at IS NULL AND d.user_id IS NOT NULL GROUP BY d.id
+      HAVING count(*)=(SELECT count(*) FROM lifecycle_request_items r WHERE r.id=d.id)
+        AND count(*)=count(p.version_id)
+        AND count(DISTINCT p.version_id)=1 AND (?2 IS NULL OR min(p.version_id)=?2)
+        AND (?3 IS NULL OR EXISTS (SELECT 1 FROM lifecycle_version_origins o
+          WHERE o.version_id=?2 AND o.release_id=?3))
+      ORDER BY d.id LIMIT 1`).get(work,version ?? null,release ?? null);
+  }
+  reuseDecision(id:string) {
+    const row = this.db.query<{decision_json:string|null},[string]>(
+      "SELECT decision_json FROM lifecycle_acquisitions WHERE id=? AND reason='reuse'").get(id);
+    if (!row) throw Error("Unknown reuse acquisition");
+    // A supplied source cannot silently become a fresh provider search.
+    const receipts = this.db.query<{event:string},[string]>(`SELECT e.event FROM lifecycle_acquisition_items a
+      JOIN lifecycle_events e ON e.item_id=a.item_id AND e.event GLOB 'admission:seed:*'
+      WHERE a.acquisition_id=?1 AND CASE WHEN e.event GLOB 'admission:seed:*'
+        THEN e.reference->>'$.receipt.primary.acquisition.id' END=?1 LIMIT 2`).all(id);
+    if (row.decision_json===null ? receipts.length : receipts.length!==1 ||
+        receipts[0]!.event!=="admission:seed:"+reuseDigest(row.decision_json)) throw Error("Changed seed admission");
+    return row.decision_json;
+  }
+  bindDecision(id:string, json:string) {
+    if (!this.db.query("SELECT 1 FROM lifecycle_acquisitions WHERE id=? AND decision_json IS NOT NULL").get(id))
+      new AttemptStore(this.db).saveDecision(id,json);
+    if (this.reuseDecision(id)!==json) throw Error("Reuse acquisition already has a source");
+  }
   assertSelectedReservation(jobId:number, acquisitionId:string, ranking:string, transfer:string, hash:string) {
     if (!this.db.query(`SELECT 1 FROM jobs j JOIN job_executions e ON e.job_id=j.id
       JOIN operations o ON o.id=e.run_id AND o.kind=j.type

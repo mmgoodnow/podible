@@ -28,7 +28,7 @@ export function publishRailTv(repo: BooksRepo, db: Database, userId: number, ext
   const fileId = randomUUID();
   const version = repo.tv.recordVersion(acquisition.id, { identityVerified: true }, [{ id: fileId,
     relativePath: `files/${fileId.slice(0, 2)}/${fileId}.mkv`, sizeBytes: 10, probe: {}, episodeIds: [request.episodeIds[0]!] }]);
-  repo.tv.stagePublication(request.targetId, version, 0); repo.tv.promotePublication(request.targetId, version, 0);
+  repo.tv.stagePublication(request.targetId, version, 0); repo.tv.promotePublication(request.targetId, version, 0, {verified:["tv:"+request.targetId+":"+request.episodeIds[0]!]});
   repo.tv.clearPublication(request.targetId, version); repo.tv.finishAcquisition(acquisition.id);
   const key = `tv-published:${request.targetId}:${version}`;
   repo.tv.event(request.targetId, null, key, "available", "Episode identity and file paths verified in Plex");

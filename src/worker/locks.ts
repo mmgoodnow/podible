@@ -1,8 +1,7 @@
 import { isOperationJob, jobPolicy } from "../job-types";
 import { IncompletePublication } from "@podible/lifecycle/store";
 import { itemCommand } from "../media/item-family";
-import { z } from "zod";
-import { bookLockKey, reusePolicy, videoLockKey } from "../media/reuse-policy";
+import { bookLockKey, seedAdmission, videoLockKey } from "../media/reuse-policy";
 import type { JobRow, MediaType } from "../app-types";
 import type { BooksRepo } from "../repo";
 
@@ -40,33 +39,13 @@ export { lockSetsConflict } from "@podible/operations/admission";
 
 type Resources = { keys: string[]; blocked?: () => boolean };
 
-const suppliedOffer = z.strictObject({ operationId: z.string().uuid() });
-
-export function reuseSource(repo: BooksRepo, job: JobRow) {
-  const binding = repo.reuseBinding(job);
-  if (!binding) return null;
-  const payload = parseJson(job.payload_json);
-  // Selected work can itself mint receipts as parts register. Its acquisition
-  // remains the owner through observation and withdrawn-add settlement.
-  if (binding.attempt !== null) {
-    const parsed = itemCommand.safeParse(payload);
-    return parsed.success && parsed.data.action === "reuse" && parsed.data.id === binding.attempt &&
-      parsed.data.workId === binding.workId ? { source: "selected" as const, key: "work:" + binding.workId } : null;
-  }
-  const parsed = suppliedOffer.safeParse(payload);
-  if (!parsed.success) return null;
-  const receipt = repo.crossSeed.receipt(parsed.data.operationId);
-  if (receipt?.jobId !== job.id) return null;
-  const { media, targetId } = receipt.command.scope;
-  return { source: "supplied" as const, key: reusePolicy[media].lockKey(targetId) };
-}
 
 export function jobResources(repo: BooksRepo, job: JobRow): Resources {
   if (!isOperationJob(job.type)) throw Error("Retired operation");
   const { resource, exclusive } = jobPolicy[job.type];
   if (exclusive || resource === "exclusive" || resource === "stewardship") return { keys: [GLOBAL_LOCK_KEY] };
   if (resource === "metrics") return { keys: [metricsLane] };
-  if (resource === "reuse") return { keys: [reuseSource(repo,job)?.key ?? GLOBAL_LOCK_KEY] };
+  if (resource === "reuse") return { keys: [seedAdmission(repo,job)?.key ?? GLOBAL_LOCK_KEY] };
   if (resource === "work") {
     const parsed = itemCommand.safeParse(parseJson(job.payload_json));
     return { keys: parsed.success && parsed.data.action !== "reuse"

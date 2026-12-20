@@ -1,15 +1,13 @@
-import path from "node:path";
-import { finalizedCanonicalObject, readCanonicalDownload } from "../media/canonical-download";
 import type { SealedSource } from "../media/download-observation";
 import { downloadComplete } from "../media/download-lifecycle";
-import { adoptReservedMembers, inspectDownloadMembers } from "../media/download-members";
+import { adoptReservedMembers } from "../media/download-members";
 import { RejectedRelease } from "@podible/engine/acquisition";
 import { candidateRejection } from "@podible/engine/rules";
 import { familyFor } from "../media/item-family";
 import type { Scope } from "./acquisition-operation";
 import type { OrderedInput } from "./acquisition-input";
-import type { Coverage, ReleaseChoice, FileRecord, ItemServices, Selection } from "../media/item-family";
-import { downloadLocation, observedRegistration, sameFiles } from "../media/transfer-controls";
+import type { Coverage, ReleaseChoice, ItemServices, Selection } from "../media/item-family";
+import { downloadLocation, observedRegistration } from "../media/transfer-controls";
 import { downloadDirectory } from "../media/transfer-manager";
 
 export function authorize({ctx:{repo,itemServices:services},job,active:lease}:Scope) {
@@ -37,24 +35,6 @@ export function assessChoice(input:OrderedInput,choice:ReleaseChoice,coverage?:C
       : { phase:"release" as const };
     const reason = candidateRejection(evidence.phase,scope.action === "upgrade",subject.assess(item.id,listings,evidence,undefined));
     if (reason) return new RejectedRelease(reason,choice.parts[0].release.id);
-  }
-}
-
-export async function verifyOriginalMembers({contentRoot,downloadRoot:downloads}:ItemServices["storage"],
-  ref:Selection["transfer"], members:{index:number; path:string; size:number}[], expected:FileRecord[]) {
-  const location = downloadLocation(ref);
-  const sourceRoot = downloadDirectory({downloadRoot:downloads,rootId:location.rootId},location);
-  const plan = await readCanonicalDownload(contentRoot,sourceRoot);
-  if (!plan?.sealed || plan.infoHash !== ref.nativeId || plan.clientId !== ref.clientId ||
-      members.some(member => plan.files[member.index]?.size !== member.size))
-    throw Error("Registration inventory changed");
-  await inspectDownloadMembers({contentRoot,downloads,sourceRoot,files:members,manifest:plan.files});
-  const files = plan.files.flatMap(file => file.relativePath
-    ? [{id:file.id,path:path.join(contentRoot,file.relativePath),sizeBytes:file.size}] : []);
-  if (!sameFiles(files,expected)) throw Error("Registration inventory changed");
-  for (const file of files) {
-    const proof = await finalizedCanonicalObject(contentRoot,file.path,sourceRoot);
-    if (proof?.id !== file.id || proof.sizeBytes !== file.sizeBytes) throw Error("Registration file changed");
   }
 }
 

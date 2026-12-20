@@ -1,18 +1,39 @@
-import { existsSync,writeFileSync } from "node:fs";
+import { existsSync,readFileSync,writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { albumClients } from "./album";
-import { coverage, position } from "./album-family";
+import { bindCatalogs } from "../../src/runtime/family-host";
+import { linkFamilies } from "../../src/media/formats";
+import { albumIntegrations,offer } from "./album";
+import { position } from "./album-family";
 
-// A ready cue sheet identifies both tracks on the same physical file.
 export function orderedAlbum(root:string) {
-  const {services} = albumClients(root);
-  const family = services.families[0]!;
-  family.position = position;
-  family.coverage = (scope, files) => coverage(existsSync(join(root, "complete.cue")), scope, files);
-  const publish = services.publish;
-  services.publish = async (version,rows)=>{
+  return bindCatalogs(orderedInstallation(root));
+}
+
+export function orderedInstallation(root:string) {
+  const {clients,policy,records,downloads,sealed,manifestNames} =
+    albumIntegrations(root,()=>existsSync(join(root,"complete.cue")));
+  policy.position = position;
+  // Simulate an external daemon that outlives its caller. A second seal
+  // cannot replace the first daemon receipt.
+  const receipt = join(root,"daemon.json");
+  const {id,nativeId} = offer("original").transfer;
+  if (existsSync(receipt)) {
+    const {row,path,name} = JSON.parse(readFileSync(receipt,"utf8"));
+    records.set(id,row);
+    downloads.set(nativeId,path);
+    manifestNames.set(nativeId,name);
+    sealed.add(nativeId);
+  }
+  const {client,publisher} = clients;
+  const seal = client.sealDownload!;
+  client.sealDownload = async ref => {
+    await seal(ref);
+    writeFileSync(receipt,JSON.stringify({row:records.get(id),path:downloads.get(nativeId),name:manifestNames.get(nativeId)}),{flag:"wx"});
+  };
+  const publish = publisher.publish;
+  publisher.publish = async (version,rows)=>{
     await publish(version,rows);
     writeFileSync(join(root,"published.json"),JSON.stringify(rows),{flag:"wx"});
   };
-  return services;
+  return linkFamilies(clients,policy);
 }

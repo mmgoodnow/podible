@@ -91,7 +91,7 @@ function publish(f: Fixture, episodeIds: number[]) {
     relativePath: `files/${a.id}.mkv`, sizeBytes: 42, probe: { streams: [] }, episodeIds }]);
   const revision = f.repo.tv.target(f.requested.targetId)!.revision;
   f.repo.tv.stagePublication(f.requested.targetId, versionId, revision);
-  f.repo.tv.promotePublication(f.requested.targetId, versionId, revision);
+  f.repo.tv.promotePublication(f.requested.targetId, versionId, revision, {verified:episodeIds.map(id=>"tv:"+f.requested.targetId+":"+id)});
   f.repo.tv.clearPublication(f.requested.targetId, versionId);
   f.repo.tv.finishAcquisition(a.id);
   return a.id;

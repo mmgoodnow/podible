@@ -1,5 +1,5 @@
 import { ReuseStepFailure } from "../media/reuse-failure";
-import { reuseSource } from "./locks";
+import { seedAdmission } from "../media/reuse-policy";
 import { bookFacts, bookImport, bookSettlement } from "./book-operation";
 import { orderedInputs } from "./acquisition-input";
 import { orderedSettlement } from "./ordered-transfer";
@@ -88,13 +88,10 @@ function readRequest(scope:Scope, afterBatch?:TvInspectionStore["afterBatch"]) {
     }
     case "torrent_reuse":
     case "item_lifecycle": {
-      if (settling) return settle(orderedSettlement(scope));
-      if (job.type === "torrent_reuse") {
-        const owner = reuseSource(repo,job);
-        if (!owner) throw Error("Unknown reuse execution");
-        if (owner.source !== "selected") return {intent:"reuse" as const,receipt:JSON.parse(journal.cursor.state_json ?? "null")};
-      }
-      return orderedInputs(scope);
+      const admission = job.type === "torrent_reuse" ? seedAdmission(repo,job) : undefined;
+      if (admission === null) throw Error("Unknown reuse execution");
+      if (admission?.receipt) return {intent:"reuse" as const,receipt:admission.receipt};
+      return settling ? settle(orderedSettlement(scope)) : orderedInputs(scope);
     }
     default: throw Error("Unsupported acquisition request");
   }

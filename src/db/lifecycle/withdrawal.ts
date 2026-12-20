@@ -14,12 +14,11 @@ type Binding = {
 export type WithdrawalService = {
   ownership: Binding;
   repair?: () => void;
-  review?: (at: number) => number;
 };
 
 // The caller holds the request transaction. Check every writer before
 // redirecting any of them: a mutable job link alone isn't proof of ownership.
-export function applyWithdrawal(db: Database, jobs: Pick<JobStore,"resumeWriters"|"cancelAcquisition">,
+export function applyWithdrawal(db: Database, jobs: Pick<JobStore,"resumeWriters"|"cancelAcquisition"|"createJob">,
   plan: WithdrawalPlan, service: WithdrawalService) {
   if (!db.inTransaction) throw new Error("Expected withdrawal transaction");
   const commands = withdrawalCommands(plan, attempt => {
@@ -45,5 +44,12 @@ export function applyWithdrawal(db: Database, jobs: Pick<JobStore,"resumeWriters
   const at = new Date().toISOString();
   for (const id of commands.close) attempts.finish(id,at,"cancelled");
   if (commands.repair) service.repair?.();
-  return commands.reviewAt === null ? null : service.review?.(commands.reviewAt) ?? null;
+  if (commands.reviewAt === null) return null;
+  const works = db.query<{work:string},[string]>(`SELECT DISTINCT work_id work FROM lifecycle_items
+    WHERE id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(plan.released));
+  if (works.length !== 1) throw Error("Ambiguous withdrawal scope");
+  const operationId = crypto.randomUUID();
+  return jobs.createJob({type:"torrent_stewardship_collect",payload:{operationId},
+    idempotencyKey:"retirement:"+operationId+":"+works[0]!.work,
+    nextRunAt:new Date(commands.reviewAt).toISOString()}).id;
 }

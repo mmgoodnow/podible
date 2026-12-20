@@ -14,8 +14,8 @@ import { reviewBookCandidate } from "./quality-agent";
 import { bookPartWriters } from "./book-parts";
 
 type BookQualityStore = Pick<BooksRepo, "getJob" | "acquisitionParts" | "bookReleases" | "transaction" | "getJsonState"> & {
-  assets: Pick<BooksRepo["assets"], "reviews" | "getManifestation" | "setManifestationPreference" | "listAssetsByManifestation" |
-    "producerForAsset" | "editionPublisher" | "getAssetFiles" | "listManifestationsByBook" | "editions" | "isManifestationBlocked">;
+  assets: Pick<BooksRepo["assets"], "reviews" | "getManifestation" | "setManifestationPreference" | "promoteEdition" | "listAssetsByManifestation" |
+    "producerForAsset" | "editionPublisher" | "getAssetFiles" | "editions" | "isManifestationBlocked">;
   catalog: Pick<BooksRepo["catalog"], "getBookRow">;
   bookTorrents: Pick<BooksRepo["bookTorrents"],"get">;
 };
@@ -56,7 +56,7 @@ export function stageBookRepair(repo: BookQualityStore, input: {
       throw new Error("Book repair candidate changed identity");
     repo.assets.setManifestationPreference(candidate.id, PENDING_EDITION_SCORE);
     repo.assets.reviews.stage("book:" + candidate.id, input.media + ":" + input.bookId, "repair", repairSchema.parse({ ...input, status: "staged", reason: null,
-      reported,
+      reported, incumbent:repo.assets.editions(input.bookId)[input.media]?.manifestation.id ?? null,
       manualStamp: JSON.stringify(repo.getJsonState(bookManualSelectionKey(input.bookId, input.media))) }));
   });
 }
@@ -165,6 +165,7 @@ export async function finalizeBookUpgrade(repo: BookQualityStore, settings: AppS
     throw new Error(repairing ? "Book repair candidate changed identity" : "Book upgrade candidate changed identity");
   if (repo.assets.listAssetsByManifestation(candidateId).length < intent.parts) return "waiting";
 
+  const incumbent = repairing ? intent.incumbent : intent.baseline?.id ?? null;
   const changed = repairing ? "Files, ordered parts or manual choice changed" : "Selection changed while reviewing imported upgrade";
   const defective = "Book contains a confirmed defective release";
   let reason = changed;
@@ -174,44 +175,45 @@ export async function finalizeBookUpgrade(repo: BookQualityStore, settings: AppS
   }
   let assessment: BookQualityAssessment | null = null;
   // Every outcome, including a failed proof, must defer to an earlier finalizer.
-  function finish(outcome: string | { assets:Assets; publisher:ReturnType<BookQualityStore["assets"]["editionPublisher"]> }) {
-    let rejection = typeof outcome === "string" ? outcome : null;
+  function finish(outcome: string | { assets:Assets; publisher:ReturnType<BookQualityStore["assets"]["editionPublisher"]> },
+    verified:readonly string[]) {
     const current = schema.parse(repo.assets.reviews.get(version, purpose));
     if (current.status !== "staged") return current.status;
     if (!isDeepStrictEqual(current, intent)) throw new Error("Book publication intent changed");
+    let rejection = typeof outcome === "string" ? outcome : null;
     if (typeof outcome !== "string") {
       assertWanted?.();
-      if (repo.assets.isManifestationBlocked(candidateId)) rejection = defective;
+      const choice = repo.getJsonState<{releaseId?:number;writerJobId?:number;releaseIds?:number[]}>(
+        bookManualSelectionKey(bookId,media));
+      let selected = false;
+      if (!outcome.publisher) rejection = changed;
+      else if (repo.assets.isManifestationBlocked(candidateId)) rejection = defective;
       else if (repairing) {
-        if (intent.manualStamp !== JSON.stringify(repo.getJsonState(bookManualSelectionKey(bookId, media)))) rejection = changed;
-      } else if (intent.baseline === null) {
-        // A verified initial edition may become an alternate, never replace a concurrent selection.
-        const choice = repo.getJsonState<{releaseId?:number;writerJobId?:number;releaseIds?:number[]}>(
-          bookManualSelectionKey(bookId,media));
-        // A manual join authorizes the original writer's entire ordered set,
-        // never just the last release or a later writer of the same files.
-        let selected = !!intent.manual;
-        if (choice && (choice.writerJobId !== undefined || choice.releaseIds !== undefined)) {
-          const {writerJobId,releaseIds} = choice;
+        if (intent.incumbent === undefined || intent.manualStamp !== JSON.stringify(choice)) rejection = changed;
+      } else if (intent.baseline) {
+        if (currentBookQualityBaseline(repo,bookId,media)?.fingerprint !== intent.baseline.fingerprint ||
+            choice !== null || !assessment || !assessBookQuality(assessment).upgrade) rejection = changed;
+      } else {
+        // A manual join authorizes the original writer's entire ordered set.
+        const {writerJobId,releaseIds,releaseId} = choice ?? {};
+        selected = !!intent.manual;
+        if (writerJobId !== undefined || releaseIds !== undefined)
           selected = intent.parts > 1 && !!writerJobId && Array.isArray(releaseIds) &&
-            releaseIds.length === intent.parts && choice.releaseId === releaseIds.at(-1) &&
+            releaseIds.length === intent.parts && releaseId === releaseIds.at(-1) &&
             outcome.assets.every((asset,i) => asset.source_release_id === releaseIds[i] &&
               repo.assets.producerForAsset(asset.id) === writerJobId);
-        } else if (choice?.releaseId !== undefined) {
-          selected = (intent.manual || intent.parts === 1) && outcome.assets.some(a => a.source_release_id === choice.releaseId);
-        }
-        if (repo.assets.editions(bookId)[media] || (choice !== null && !selected)) {
-          repo.assets.setManifestationPreference(candidateId, -1);
-          rejection = selected ? "Verified manual alternate" : changed;
-        }
-      } else if (currentBookQualityBaseline(repo, bookId, media)?.fingerprint !== intent.baseline.fingerprint ||
-          !bookAutomaticUpgradeAllowed(repo, bookId, media)) rejection = changed;
+        else if (releaseId !== undefined)
+          selected = (intent.manual || intent.parts === 1) && outcome.assets.some(a=>a.source_release_id===releaseId);
+        if (choice !== null && !selected) rejection = changed;
+      }
+      if (outcome.publisher && incumbent !== undefined && (!rejection || (initial && rejection===changed)) &&
+          !repo.assets.promoteEdition(candidate!,outcome.publisher,verified,incumbent,
+            rejection ? "denied" : initial ? "initial" : "replacement")) {
+        if (initial) repo.assets.setManifestationPreference(candidateId,-1);
+        rejection = selected ? "Verified manual alternate" : changed;
+      }
     }
     const status = rejection === null ? "active" : "retained";
-    if (status === "active" && typeof outcome !== "string") {
-      const score = initial ? 0 : Math.max(0, ...repo.assets.listManifestationsByBook(bookId).filter(row => row.kind === media).map(row => row.preferred_score)) + 1;
-      repo.assets.setManifestationPreference(candidateId, score, outcome.publisher);
-    }
     repo.assets.reviews.finish(version, purpose, repairing
       ? { ...intent, status, reason: rejection ?? "Verified replacement of a user-reported invalid edition; original bytes retained" }
       : { ...intent, status, reason: rejection ?? (initial ? "Verified initial edition" : assessment!.reason), assessment });
@@ -255,9 +257,9 @@ export async function finalizeBookUpgrade(repo: BookQualityStore, settings: AppS
       if (!review.accepted) return reject(assessment?.reason ?? "No quality reviewer available");
       return await physicalProof() === proof || reject("Imported bytes changed while reviewing upgrade");
     },
-    unverified: () => finish(reason),
-    changed: () => finish(changed),
-    promote: evidence => finish(evidence),
+    unverified: () => finish(reason,[]),
+    changed: () => finish(changed,[]),
+    promote: (evidence,verified) => finish(evidence,verified),
   });
   if (!activation) throw new Error("Book publication candidate disappeared");
   return activation.result;

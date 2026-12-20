@@ -95,12 +95,19 @@ HERE = acceptance.HERE
 PROBES = {"BD": HERE / "boundaries.ts", "WR": HERE / "writers.ts"}
 ARCH = acceptance.ROOT / "test/architecture"
 ROUTES = ("synthetic album", "book", "movie", "TV pack")
+ADMISSION = ("reserve", "link", "receipt")
+AUTHORITIES = {
+    "CT06": ("Durable admission: reservation, job link and receipt", ADMISSION),
+    "CT07": ("Durable transfer registration, assignment and release pairing", ("register", "assign", "pair")),
+    "CT08": ("Durable activation of verified items", ("activate",)),
+}
 CONTROLS = {
     "CT01": ("Dispatcher and emitting transition sites", ("drive", "generators")),
     "CT02": ("Discovery controller", ("discover",)),
     "CT03": ("Stall replacement controller", ("replace",)),
     "CT04": ("Committed selection and client submission", ("select", "add")),
     "CT05": ("Controller transitions and ordered effects through promotion", ("sequence",)),
+    **AUTHORITIES,
 }
 EXPECTED = [f"DL{i}" for i in range(1, 5)] + [
     f"{prefix}{i:02}" for prefix, count in (("BD", 8), ("WR", 6), ("EX", 4))
@@ -189,6 +196,31 @@ def transitions(sequence):
     return tuple(result)
 
 
+def authority_paths(trace, effect):
+    # A common SQL helper is insufficient. Follow every committed mutation
+    # back to the nearest caller that actually evaluated an exit guard.
+    # Admission must enclose all three writes in the same guarded invocation,
+    # not just call three shared primitives from separate family controllers.
+    admission = effect in ADMISSION
+    common = None
+    if admission:
+        for name in ADMISSION:
+            for write in trace.get(name, []):
+                callers = set(write.get("guards", [])[:-1]) - {None}
+                common = callers if common is None else common & callers
+    sites = set()
+    for write in trace.get(effect, []):
+        path, guards = write["path"], write.get("guards", [])
+        if not write.get("complete") or len(path) != len(guards) or write["driven"] == admission:
+            raise ValueError("unverified write coverage or driver scope")
+        start = next((i for i in reversed(range(len(path)-1))
+                      if guards[i] and (common is None or guards[i] in common)), None)
+        if start is None:
+            raise ValueError("no guarded authority above durable write")
+        sites.add(" > ".join(path[start:]))
+    return tuple(sorted(sites))
+
+
 def execution_rows(entries, journeys, traced, traces):
     rows = []
     for n, family in enumerate(ROUTES, 1):
@@ -224,7 +256,13 @@ def execution_rows(entries, journeys, traced, traces):
                         detail.append(f"{scenario} {family}: {state if state != 'passed' else 'missing trace'}")
                         continue
                     paths = trace.get(effect, [])
-                    if effect == "sequence":
+                    if key in AUTHORITIES:
+                        try:
+                            observed[family] = authority_paths(trace, effect)
+                        except ValueError as exc:
+                            failed = True
+                            detail.append(f"{scenario} {family}: {effect} {exc}")
+                    elif effect == "sequence":
                         observed[family] = transitions(paths)
                         if not trace.get("promote") or any(not p["driven"] for p in trace["promote"]):
                             failed = True

@@ -1,4 +1,4 @@
-import { bookFamily } from "@podible/books/family";
+import { bookFamily } from "../media/formats";
 import { supportsAudio, supportsEbook } from "@podible/books/files";
 import { fileClaims } from "@podible/engine/rules";
 import { activateVerified, publicationFiles } from "@podible/engine/activation";
@@ -12,7 +12,7 @@ import { computeEpubWordCount } from "./chapter-analysis";
 import { inferLanguageFromReleaseTitles } from "@podible/policy/language";
 import { type BookStorageRepo, adoptBookContent, bookViewDirectory, reconcileBookView, prepareBookStorage } from "./book-storage";
 import { readCanonicalDownload, resolveDownloadFile } from "../media/canonical-download";
-import { runCopyDispatch, scheduleBookCopies } from "../media/reuse-dispatch";
+import { approvedCopies } from "../media/reuse-dispatch";
 
 import type { BooksRepo } from "../repo";
 import type { ReleaseRow } from "../app-types";
@@ -107,7 +107,7 @@ type ImportRepo = {
     bookReleases: Pick<BooksRepo["bookReleases"], "get" | "setStatus">;
     assets: Pick<BooksRepo["assets"], "getAssetFiles" | "findAssetByImportKey" | "findAssetByProducer" | "addManifestation" | "addAsset">;
     catalog: Pick<BooksRepo["catalog"], "updateBookMetadata">;
-  } & BookStorageRepo & Parameters<typeof scheduleBookCopies>[0];
+  } & BookStorageRepo & Parameters<typeof approvedCopies>[0];
 type PreparedImport = Awaited<ReturnType<typeof prepareBookImport>>;
 
 // Adoption is private. A crash here can leave reusable objects, never a
@@ -220,9 +220,9 @@ export async function importReleaseFromPath(
         (current.status === "failed" && (release.status !== "failed" || !options.canResumeFailed?.())))
       throw new Error("Book release changed during import");
     if (current.status !== "imported") repo.bookReleases.setStatus(current.id, "imported");
-    return scheduleBookCopies(repo, release);
+    return approvedCopies(repo,{scope:{media:release.media_type,targetId:book.id},acquisitionId:release.id});
   };
-  const afterCommit = async (assetId: number, dispatchId?: string) => {
+  const afterCommit = async (assetId: number, copies: ReturnType<typeof approvedCopies>) => {
     try {
       await reconcileBookView(repo, libraryRoot, assertActive, assetId);
     } catch (error) {
@@ -231,7 +231,7 @@ export async function importReleaseFromPath(
       options.onViewFailure();
     }
     assertActive();
-    runCopyDispatch(repo, dispatchId);
+    copies.dispatch();
   };
   const itemId = `${release.media_type}:${book.id}`;
   const existing = committed();
@@ -262,9 +262,9 @@ export async function importReleaseFromPath(
       (!existing || selection.files.reduce((sum,file)=>sum+file.size,0)===existing.total_size) &&
       await physicalFileProof(selection.files)!==null,
     unverified(){ throw new Error(existing ? "Committed import files are unavailable" : "Book files changed before import"); },
-    handoff:({asset,dispatchId})=>afterCommit(asset.id,dispatchId),
+    handoff:({asset,copies})=>afterCommit(asset.id,copies),
     promote() {
-      if (existing) return {asset:existing,dispatchId:finish()};
+      if (existing) return {asset:existing,copies:finish()};
       const {selected,assetFiles,totalSize,durationMsTotal,existingCover,coverRoot,wordCount} = prepared!;
       if (committed()) throw new Error("Another import committed during verification; retry to verify its files");
       const manifestationId =
@@ -293,7 +293,7 @@ export async function importReleaseFromPath(
       if (wordCount !== null) {
         repo.catalog.updateBookMetadata(book.id, { wordCount });
       }
-      return { asset, dispatchId: finish() };
+      return { asset, copies: finish() };
     },
   });
 

@@ -1,6 +1,6 @@
 import { movieLibrary } from "../fixtures/movie-library";
 import { BooksRepo } from "../../src/repo";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { join } from "node:path";
 import bencode from "bencode";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
@@ -10,7 +10,8 @@ import { fixture } from "../fixtures/pressure";
 import { catalog, fixtureServices } from "../fixtures/tv-services";
 import { queueTvSeasons } from "../../src/tv/acquisition-input";
 
-test.each(["invalid-files","capacity"])("restart after a saved pack replacement fails: %s", async reason => {
+test.each(["invalid-files","capacity","interrupted split"])("restart after a saved pack replacement fails: %s", async scenario => {
+  const reason = scenario === "interrupted split" ? "invalid-files" : scenario;
   await using f = await fixture();
   const root = join(f.root,"tv");
   f.settings.tv = {...f.settings.tv,managedRoot:root,plexViewPath:"/fixture/tv"};
@@ -50,6 +51,22 @@ test.each(["invalid-files","capacity"])("restart after a saved pack replacement 
   expect(reasons()).toEqual([reason,"stalled"]);
   services.search = search;
   f.repo.retryJob(id);
+  if (scenario === "interrupted split") {
+    const link = BooksRepo.prototype.linkContinuation;
+    {
+      let count = 0;
+      using interrupted = spyOn(BooksRepo.prototype,"linkContinuation").mockImplementation(function(this:BooksRepo,from,to) {
+        link.call(this,from,to);
+        if (from === id && ++count === 2) throw Error("Second child interrupted");
+      });
+      await expect(run()).rejects.toThrow("Second child interrupted");
+    }
+    await f.reopen();
+    expect(f.repo.tv.acquisitions(request.targetId).map(row => row.id)).toEqual([parent.id]);
+    expect(f.repo.tv.acquisition(parent.id)!.finished_at).toBeNull();
+    expect(reasons()).toEqual([reason,"stalled"]);
+    f.repo.retryJob(id);
+  }
   await run();
   expect(f.repo.getJobStatus(id)).toBe("succeeded");
   expect(reasons()).toEqual([reason,"stalled"]);

@@ -111,11 +111,14 @@ test("media workflows share the attempt loop and screen registration checkpoints
   expect(selection.match(/\bsearchSources\s*\(/g)).toHaveLength(1);
   expect(selection.match(/\bsearchRanked\s*\(/g)).toHaveLength(1);
   const discoveryOwners: string[] = [];
+  const retirementOwners: string[] = [];
   for await (const file of new Bun.Glob("**/*.ts").scan(src)) {
     const source = await Bun.file(path.join(src, file)).text();
     if (/\bdiscoverReleases\b/.test(source)) discoveryOwners.push(file);
+    for (const _ of source.matchAll(/\bbeginRetirementPass\s*\(/g)) retirementOwners.push(file);
   }
   expect(discoveryOwners.sort()).toEqual(["worker/provider-step.ts", "worker/selection.ts"]);
+  expect(retirementOwners).toEqual(["media/torrent-retirement-worker.ts"]);
   const shared = await Bun.file(path.join(src, "worker/selection.ts")).text();
   expect(shared.match(/\bdiscoverReleases\s*\(/g)).toHaveLength(1);
   expect(shared).toMatch(/export async function searchRanked\b[^]*?await discoverReleases\s*\(ctx,/);
@@ -128,9 +131,12 @@ test("media workflows share the attempt loop and screen registration checkpoints
   expect(downloads).not.toContain("createJob(");
   const imports = await Bun.file(path.join(src, "worker/imports.ts")).text();
   expect(imports).not.toMatch(/\b(?:processImportJob|resume|drive|advance|fulfill)\s*\(/);
-  expect(downloads).toContain('resume({stage:"inspect"');
-  for (const adapter of ["book-operation", "item-operation", "media-adapters"]) {
-    const source = await Bun.file(path.join(src,"worker",adapter+".ts")).text();
+  expect(downloads).toMatch(/return resume\(\{release,payload\},\{[^]*?\.\.\.bookImportStages\(ctx,job\)/);
+  const engine = await Bun.file(path.join(src,"../packages/engine/acquisition.ts")).text();
+  expect(engine).toMatch(/export function resume<[^]*?\):Inspection\s*\{\s*return \{intent:"inspect",source,/);
+  expect(await Bun.file(path.join(src,"worker/item-operation.ts")).exists()).toBe(false);
+  for (const adapter of ["worker/book-operation", "media/torrent-retirement-worker", "worker/media-adapters"]) {
+    const source = await Bun.file(path.join(src,adapter+".ts")).text();
     expect(source).not.toMatch(/\b(?:drive|fulfill)\s*\(/);
   }
 });
