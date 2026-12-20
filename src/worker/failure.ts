@@ -2,7 +2,8 @@ import { jobFailure } from "../job-outcome";
 import { sendPushoverNotification } from "../notify";
 import type { JobRow } from "../app-types";
 
-import { workerLog, type WorkerContext } from "./context";
+import { log as workerLog } from "@podible/application/capabilities";
+import { type WorkerContext } from "./context";
 import { z } from "zod";
 
 const alert = z.object({

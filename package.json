@@ -22,9 +22,10 @@
     "acceptance": "python3 -B scripts/history/acceptance.py",
     "generate:db-types": "bun run scripts/generate-db-types.ts",
     "check:db-types": "bun run scripts/generate-db-types.ts --check",
-    "typecheck": "bun check && bun check -p web && bun check -p packages/books && bun check -p packages/video && bun check -p packages/movies && bun check -p packages/tv"
+    "typecheck": "bun check && bun check -p web && bun check -p packages/application && bun check -p packages/books && bun check -p packages/video && bun check -p packages/movies && bun check -p packages/tv"
   },
   "dependencies": {
+    "@podible/application": "workspace:*",
     "@podible/books": "workspace:*",
     "@podible/engine": "workspace:*",
     "@podible/lifecycle": "workspace:*",

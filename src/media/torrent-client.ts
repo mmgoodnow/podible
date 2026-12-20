@@ -1,23 +1,9 @@
-import type { TransferObservation } from "@podible/engine/observation";
+import type { TorrentRef, DownloadLocation, TorrentSnapshot } from "@podible/engine/observation";
+export type { TorrentRef, DownloadLocation, TorrentSnapshot } from "@podible/engine/observation";
 
-export type TorrentRef = { clientId: string; nativeId: string };
-export type DownloadLocation = { rootId: string; relativePath: string };
 export class TorrentNotFoundError extends Error {
   constructor() { super("Managed torrent record is missing"); this.name = "TorrentNotFoundError"; }
 }
-export type TorrentSnapshot = TransferObservation & {
-  ref: TorrentRef;
-  location: DownloadLocation;
-  /** Clients with instance IDs can fence a replacement across a lost removal reply. */
-  registrationDigest?: string;
-  verifiedBytes?: number;
-  uncheckedBytes?: number;
-  downloadedEver?: number;
-  sizeBytes: number | null;
-  message: string | null;
-  completedAt?: string;
-  seedOnly?: boolean;
-};
 
 export type TorrentManifest = readonly { path: string; size: number }[];
 

@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { initializeApplication } from "../../src/db";
-import { libraryFormats } from "../../src/media/formats";
+import { libraryFormats } from "@podible/application/formats";
 import { stewardshipBindingFromSettings } from "../../src/media/stewardship-binding";
 import { BooksRepo } from "../../src/repo";
 

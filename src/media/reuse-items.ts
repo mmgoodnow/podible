@@ -3,9 +3,11 @@ import { enqueueSeed, matchOffer } from "./seed-queue";
 import type { SeedCommand } from "./cross-seed-state";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
-import { familyFor, feedSource, itemOffer, type ItemServices, type ItemScope, type Selection } from "./item-family";
-import { reuseDigest } from "./reuse-plan";
-import { itemCopies } from "./reuse-command";
+import { familyFor, type ItemServices } from "./item-family";
+import { feedSource, itemOffer, type Selection } from "@podible/application/item-command";
+import { type ItemScope } from "@podible/engine/item";
+import { reuseDigest } from "@podible/application/reuse-digest";
+import { itemCopies } from "@podible/application/reuse-command";
 
 const opaque = z.string().min(1).max(512).regex(/^[a-zA-Z0-9_.:-]+$/);
 const locator = itemOffer.superRefine(({release,transfer},ctx)=>{

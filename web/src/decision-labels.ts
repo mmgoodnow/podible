@@ -1,4 +1,4 @@
-import type { DecisionSummary as Decision } from "../../src/media/decision-summary";
+import type { DecisionSummary as Decision } from "@podible/application/decision-summary";
 
 export const rejectionLabels: Record<NonNullable<Decision["reason"]>, string> = {
   blocked: "Release blocked",

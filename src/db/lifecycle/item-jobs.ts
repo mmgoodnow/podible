@@ -4,9 +4,11 @@ import type { Database } from "bun:sqlite";
 import { AttemptStore, InventoryStore, DemandStore, LifecycleStore, retainedVersionFiles } from "@podible/lifecycle/store";
 import { RetirementStore } from "@podible/lifecycle/retirement";
 import type { JobStore } from "../job-store";
-import type { RetentionRepo } from "../../media/retention-repo";
-import type { FileRecord, ItemCommand, ItemScope, Selection, Work } from "../../media/item-family";
-import { itemCommand, itemJobKey } from "../../media/item-family";
+import type { RequestRestoration } from "../retention-relations";
+import type { DownloadLocation } from "@podible/engine/observation";
+import type { FileRecord, ItemScope, Work } from "@podible/engine/item";
+import type { ItemCommand, Selection } from "@podible/application/item-command";
+import { itemCommand, itemJobKey } from "@podible/application/item-command";
 import { reservedJobs } from "./job-links";
 
 type Jobs = Pick<JobStore,"transaction" | "createJob" | "withdrawWork" | "cancelAcquisition" | "admit" | "acquisitionParts">;
@@ -20,7 +22,7 @@ export class ItemJobs {
   readonly store: LifecycleStore;
   readonly retirement: RetirementStore;
   constructor(private db: Database, private jobs: Jobs, guard: () => void,
-    private retention: Pick<RetentionRepo,"restoreRequestedItems">) {
+    private retention: RequestRestoration) {
     this.store = new LifecycleStore(db);
     this.retirement = new RetirementStore(db,guard);
   }
@@ -35,7 +37,7 @@ export class ItemJobs {
     return decision.transferId === transfer.id && decision.releaseId === release.id;
   }
 
-  assertDownload(acquisitionId:string, part:Selection, location:import("../../media/torrent-client").DownloadLocation) {
+  assertDownload(acquisitionId:string, part:Selection, location:DownloadLocation) {
     this.assertSelection(acquisitionId,part);
     if (!this.db.query(`SELECT 1 FROM lifecycle_transfers WHERE id=? AND registration_id IS NOT NULL
       AND backend IS NULL AND ownership_tag IS NULL AND offer_key=? AND location_json=?`)
@@ -169,7 +171,7 @@ export class ItemJobs {
     this.store.reserveSource({acquisitionId,release,transfer});
   }
 
-  registerDownload({transfer,release}:Selection, location: import("../../media/torrent-client").DownloadLocation) {
+  registerDownload({transfer,release}:Selection, location: DownloadLocation) {
     return new InventoryStore(this.db).registerReservedTransfer(transfer.id,transfer.clientId,transfer.nativeId,
       JSON.stringify(location),release.id);
   }

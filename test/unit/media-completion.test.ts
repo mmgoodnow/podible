@@ -17,7 +17,7 @@ import { OperationStore } from "../../src/db/operations";
 import { acquisitionTurn } from "../../src/worker/transfer-wait";
 import { downloadNetworkProbe } from "../../src/worker/download-network";
 import { publicationWait } from "../../src/worker/publication-wait";
-import { publicationCursor, verificationStage } from "../../src/media/publication-cursor";
+import { publicationCursor, verificationStage } from "@podible/application/publication-cursor";
 import type { Claim } from "../../src/db/operations";
 
 test("publication retries require a seal and preserve the deadline and inventory", async () => {

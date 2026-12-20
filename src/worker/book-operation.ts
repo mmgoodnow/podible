@@ -11,7 +11,8 @@ import type { JobRow } from "../app-types";
 import type { SealedSource, Watch } from "../media/download-observation";
 import { bookRecovery } from "./book-recovery";
 import { bookImportStages, type BookSource } from "./imports";
-import { assertWorkerActive, type WorkerContext } from "./context";
+import { assertActive as assertWorkerActive } from "@podible/application/capabilities";
+import { type WorkerContext } from "./context";
 import { bookTransfer, bookMember, type BookTorrentBinding } from "../media/book-torrents";
 import { pendingBookRegistration } from "./book-registration";
 

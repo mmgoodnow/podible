@@ -1,5 +1,5 @@
 import { operationFailure } from "../job-outcome";
-import { publicationCursor, verificationStage } from "../media/publication-cursor";
+import { publicationCursor, verificationStage } from "@podible/application/publication-cursor";
 import { DestinationPending, PublicationDemandChanged } from "@podible/engine/activation";
 import { isJobStage } from "../job-types";
 import { currentEffects, defaultStallMs, StepDeadlineError, withExecutionEffects } from "../runtime/execution-effects";

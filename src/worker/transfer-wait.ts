@@ -4,7 +4,7 @@ import { z } from "zod";
 import type { OperationStore, Claim, Transition } from "../db/operations";
 import type { ObservationWait, SavedProgress } from "@podible/engine/observation";
 import type { TorrentRef, DownloadLocation } from "../media/torrent-client";
-import { verificationStage } from "../media/publication-cursor";
+import { verificationStage } from "@podible/application/publication-cursor";
 import { publicationWait, type PublicationWait } from "./publication-wait";
 
 const progress = z.object({

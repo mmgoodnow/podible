@@ -4,7 +4,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { initializeApplication } from "../../src/db";
-import { IndexerError, indexerFailure } from "../../src/media/indexer-errors";
+import { IndexerError, indexerFailure } from "@podible/application/providers";
 import {
   IndexerGateway,
   type SearchResult,

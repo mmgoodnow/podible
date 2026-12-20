@@ -11,7 +11,7 @@ import { prepareVideoStorage } from "../../src/media/video-storage";
 import { publishTvVersion, tvRoots } from "../../src/tv/publication";
 import { testWorker } from "../fixtures/native-worker";
 import { jobAdmissionBlocked } from "../../src/worker/locks";
-import { reconcileTv } from "../../src/tv/maintenance";
+import { reconcileTv } from "../../src/worker/video-maintenance";
 import { createFixtureMovieServices } from "../fixtures/movie-services";
 
 async function until(check: () => boolean | Promise<boolean>) {

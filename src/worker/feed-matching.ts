@@ -1,34 +1,26 @@
-import { createHash } from "node:crypto";
 import { z } from "zod";
-import { itemKey } from "@podible/engine/item";
 import { APIConnectionError, APIError, APIUserAbortError } from "openai";
 import { isExecutionInterruption } from "../runtime/execution-control";
-import { admitFeed, discoverFeed, type FeedCoverage, type FeedDemand } from "@podible/engine/feed";
+import { admitFeed, discoverFeed } from "@podible/engine/feed";
 import { refreshFeedOffers } from "../media/feed-offers";
 import { releaseOfferFromResult } from "../media/release-offer";
 import type { JobRow } from "../app-types";
-import { assertWorkerActive, type WorkerContext } from "./context";
+import { assertActive } from "@podible/application/capabilities";
+import type { WorkerContext } from "./context";
 import {
-  feedBatch, feedEvidence, identityByItem, validateMatches,
-  type FeedEntry, type FeedMatch, type IdentityAdapter,
+  feedBatch, feedEvidence, identityByItem, identityReceipt, type FeedEntry, type FeedMatch,
 } from "../media/feed-identity";
-
-// Cache only typed routing decisions. Identity-only receipts intentionally omit
-// reuseOnly, so they cannot authorize a download after a busy-item wait.
-const route = z.object({ item: z.number().int().nonnegative(), reason: z.string(),
-  releaseIndexes: z.array(z.number().int().nonnegative()), reuseOnly: z.boolean().optional() }).strict();
-const savedRoutes = z.record(z.string(), z.array(route));
-export function feedDecisions(input: unknown, save: (next: z.infer<typeof savedRoutes>) => void) {
-  const rows = savedRoutes.parse(input);
-  return {
-    read: (id: string) => rows[id],
-    write(decisions: z.infer<typeof savedRoutes>) {
-      Object.assign(rows, savedRoutes.parse(decisions));
-      save(rows);
-    },
-  };
-}
-export type FeedDecisions = ReturnType<typeof feedDecisions>;
+import { rememberFeedMatch } from "../media/feed-decisions";
+import type { FeedRouting, VideoFeed, VideoRouting } from "../media/feed-routing";
+import { routeMovieFeed } from "../movies/feed";
+import { createMovieFeedMatcher } from "../movies/agents";
+import { queueMovieAcquisition } from "../movies/service";
+import { routeTvFeed, type TvFeedMatcher } from "../tv/feed";
+import { createTvFeedMatcher } from "../tv/feed-agent";
+import { queueTvAcquisition } from "../tv/acquisition-input";
+import { routeRetainedFeed } from "../media/cross-seed-feed";
+import { admitItemCopies, itemFeed, retryItemFeed } from "../media/reuse-items";
+import { familyFor } from "../media/item-family";
 
 function transientMatcherFailure(error: unknown): boolean {
   return error instanceof APIConnectionError || error instanceof APIUserAbortError ||
@@ -37,74 +29,27 @@ function transientMatcherFailure(error: unknown): boolean {
     error instanceof DOMException && (error.name === "AbortError" || error.name === "TimeoutError");
 }
 
-export function deferBusyFeed(ctx:Pick<WorkerContext,"assertOperationActive"|"deferProvider">):never {
-  assertWorkerActive(ctx);
+function deferBusyFeed(ctx:Pick<WorkerContext,"assertOperationActive"|"deferProvider">):never {
+  assertActive(ctx);
   ctx.deferProvider?.(60_000);
   throw new Error("Active acquisition requires a scheduled retry");
 }
 
-export async function matchWithRetry<T>(ctx: Pick<WorkerContext, "assertOperationActive" | "deferProvider">, match: () => Promise<T[]>): Promise<T[]> {
-  assertWorkerActive(ctx);
+async function matchWithRetry<T>(ctx: Pick<WorkerContext, "assertOperationActive" | "deferProvider">, match: () => Promise<T[]>): Promise<T[]> {
+  assertActive(ctx);
   try {
     const result = await match();
-    assertWorkerActive(ctx);
+    assertActive(ctx);
     return result;
   } catch (error) {
     if (isExecutionInterruption(error)) throw error;
-    assertWorkerActive(ctx);
+    assertActive(ctx);
     if (transientMatcherFailure(error)) ctx.deferProvider?.(60_000);
     throw error;
   }
 }
 
-export async function rememberFeedMatch<T, M extends FeedMatch>(
-  decisions: FeedDecisions | undefined, name: string, entries: FeedEntry[], batch: T[],
-  adapter: IdentityAdapter<T, M>, matchBatch: (pending: T[]) => Promise<M[]>,
-  revision?: (item: T) => string,
-): Promise<M[]> {
-  if (!decisions) {
-    const matches = await matchBatch(batch);
-    validateMatches(adapter, batch, entries, matches);
-    return matches;
-  }
-  // Acquisition retries can lose already dispatched siblings or move across
-  // batch boundaries. Keep one receipt per scope, but checkpoint once per call.
-  // Retained-work consumers still evaluate their entire batch as a unit.
-  const evidence = feedEvidence(entries);
-  const groups = revision ? batch.map(item => [item]) : [batch];
-  const pending: T[] = [], known: M[] = [];
-  const writes: z.infer<typeof savedRoutes> = {};
-  const destinations = new Map<string, { key: string; item: number }>();
-  for (const group of groups) {
-    const key = createHash("sha256").update(JSON.stringify(revision
-      ? [name, evidence, group[0], revision(group[0]!)] : [name, evidence, group])).digest("hex");
-    const saved = decisions.read(key);
-    if (!saved) {
-      writes[key] = [];
-      pending.push(...group);
-      group.forEach((target, item) => destinations.set(itemKey(adapter.reference(target)), { key, item }));
-      continue;
-    }
-    for (const { item, releaseIndexes, reason, reuseOnly } of saved) {
-      if (!group[item]) throw new Error("Feed decision outside its batch");
-      known.push({ ...adapter.restore(group[item], releaseIndexes), reason,
-        ...(reuseOnly === undefined ? {} : { reuseOnly }) });
-    }
-  }
-  validateMatches(adapter, batch, entries, known);
-  if (!pending.length) return known;
-  const fresh = await matchBatch(pending);
-  validateMatches(adapter, pending, entries, fresh);
-  for (const match of fresh) {
-    const { key, item } = destinations.get(itemKey(adapter.reference(match)))!;
-    writes[key]!.push({ item, releaseIndexes: match.releaseIndexes, reason: match.reason,
-      ...(match.reuseOnly === undefined ? {} : { reuseOnly: match.reuseOnly }) });
-  }
-  decisions.write(writes);
-  return [...known, ...fresh];
-}
-
-export function inboxEntries(ctx: Pick<WorkerContext, "repo">, releaseIds: number[]) {
+function inboxEntries(ctx: Pick<WorkerContext, "repo">, releaseIds: number[]) {
   const entries = ctx.repo.releaseInbox.entries(releaseIds);
   const wanted = new Set(releaseIds);
   if (entries.length !== wanted.size || entries.some(e => !wanted.delete(e.id)))
@@ -121,7 +66,7 @@ export function readFeed(ctx: WorkerContext, job: JobRow, formats: readonly stri
   return { entries, shareIdentity, jobId: job.id };
 }
 
-export function readVideoFeed(ctx: WorkerContext, job: JobRow, media: "movie" | "tv") {
+function readVideoFeed(ctx: WorkerContext, job: JobRow, media: "movie" | "tv") {
   const feed = readFeed(ctx, job, [media], media === "tv" ? "TV" : media);
   const offers = feed.entries.map(entry => ({ ...releaseOfferFromResult(entry.result), inboxId: entry.id }));
   return { ...feed, media, offers };
@@ -131,31 +76,22 @@ type Repo = WorkerContext["repo"];
 type Intake<R, S, B> = {
   evaluate(row: R): S | null;
   job(batch: B, ids: number[], reasons: string[]): Parameters<Repo["createJob"]>[0];
-} | (ReturnType<typeof readVideoFeed> & {
-  demand(row: R): Iterable<FeedDemand>;
-  evaluateAdmitted(row: R, admitted: NonNullable<ReturnType<typeof admitFeed>>): S | null;
+} | (VideoFeed & VideoRouting<R,S,B> & {
+  media:"movie"|"tv";
   store: Pick<Repo["movies"], "decision">;
-  upgrade(batch: B): boolean;
   queue(batch: B, reason: "upgrade" | "recovery"): {
     shared: boolean;
     acquisition: { id: number; job_id: number | null; decision_json: string | null };
   };
-  evidence?(batch: B, current: S, indexes: number[], reasons: string[]): object;
 });
 
 export async function matchFeedItems<R, T, M extends FeedMatch, S extends { revision: string }, B>(
   ctx: WorkerContext,
-  input: FeedCoverage<S, B> & Intake<R, S, B> & {
+  input: FeedRouting<R,T,M,S,B> & Intake<R, S, B> & {
     jobId: number;
     kind: (item: T) => string;
-    inventory: Iterable<R>;
-    lookup(item: T): R | null | undefined;
-    project(scope: S): T;
     shareIdentity?: 1;
-    decisionScope: string;
     entries: FeedEntry[];
-    adapter: IdentityAdapter<T, M>;
-    match: (batch: T[], joint: boolean) => Promise<M[]>;
   },
 ) {
   const { entries, shareIdentity, adapter } = input;
@@ -166,7 +102,7 @@ export async function matchFeedItems<R, T, M extends FeedMatch, S extends { revi
       releaseInbox.consideredForDispatch(release, kind, id, input.jobId));
   }
   const evidence = shareIdentity && feedEvidence(entries);
-  assertWorkerActive(ctx);
+  assertActive(ctx);
   return discoverFeed<T, M, R, S, B>({
     ...input, reference, considered,
     evaluate(row) {
@@ -178,7 +114,7 @@ export async function matchFeedItems<R, T, M extends FeedMatch, S extends { revi
       rememberFeedMatch(ctx.feedDecisions, input.decisionScope + (joint ? "joint" : "match"), entries, batch, adapter,
         pending => matchWithRetry(ctx, () => input.match(structuredClone(pending), joint)), revision),
     share: evidence ? (items, matches) => {
-      assertWorkerActive(ctx);
+      assertActive(ctx);
       const byTarget = identityByItem(adapter, items, entries, matches);
       ctx.repo.createJob({
         type: "torrent_reuse_feed",
@@ -187,7 +123,7 @@ export async function matchFeedItems<R, T, M extends FeedMatch, S extends { revi
         maxAttempts: 3,
       });
     } : undefined,
-    transaction: commit => ctx.repo.transaction(() => { assertWorkerActive(ctx); return commit(); }),
+    transaction: commit => ctx.repo.transaction(() => { assertActive(ctx); return commit(); }),
     enqueue(batch, current, indexes, reasons) {
       if ("job" in input)
         return ctx.repo.createJob(input.job(batch, indexes.map(i => entries[i]!.id), reasons)).id;
@@ -205,4 +141,45 @@ export async function matchFeedItems<R, T, M extends FeedMatch, S extends { revi
     },
     defer:()=>deferBusyFeed(ctx),
   });
+}
+
+export async function matchMovieFeed(ctx: WorkerContext, job: JobRow) {
+  const feed = readVideoFeed(ctx, job, "movie");
+  const matcher = ctx.movieFeedMatcher ?? createMovieFeedMatcher(ctx.getSettings(),ctx.modelProvider);
+  return routeMovieFeed(ctx.repo,feed,matcher,routing=>matchFeedItems(ctx,{
+    ...feed, ...routing, kind:()=>"movie", store:ctx.repo.movies,
+    queue:({targetId},reason)=>queueMovieAcquisition(ctx.repo,targetId,reason),
+  }));
+}
+
+export async function matchTvFeed(ctx: WorkerContext, job: JobRow, injectedMatcher?:TvFeedMatcher) {
+  const feed = readVideoFeed(ctx, job, "tv");
+  const injected = injectedMatcher ?? ctx.tvFeedMatcher;
+  const matcher = injected ?? createTvFeedMatcher(ctx.getSettings(),ctx.modelProvider);
+  const joint = feed.shareIdentity && (injected ?? createTvFeedMatcher(ctx.getSettings(),ctx.modelProvider,"joint"));
+  return routeTvFeed(ctx.repo,feed,matcher,joint,routing=>matchFeedItems(ctx,{
+    ...feed, ...routing, kind:()=>"tv", store:ctx.repo.tv,
+    queue:(batch,reason)=>queueTvAcquisition(ctx.repo,batch.requestId,reason,batch.ids),
+  }));
+}
+
+const retainedBatch = feedBatch.pick({ releaseIds: true }).extend({ identity: identityReceipt.optional() });
+export async function discoverCrossSeeds(ctx: WorkerContext, job: JobRow): Promise<"done"> {
+  const raw = JSON.parse(job.payload_json ?? "{}");
+  if (raw?.workId !== undefined) {
+    if (raw.pending!==undefined) {
+      assertActive(ctx);
+      if (!ctx.itemServices) throw Error("Missing registered family");
+      if (retryItemFeed(ctx.repo,ctx.itemServices,job.id,raw)) deferBusyFeed(ctx);
+      return "done";
+    }
+    const batch = itemFeed.parse(raw);
+    familyFor(ctx.itemServices?.families,batch.family);
+    assertActive(ctx);
+    admitItemCopies(ctx.repo,batch,ctx.itemServices);
+    return "done";
+  }
+  const input = retainedBatch.parse(raw);
+  const entries = inboxEntries(ctx, input.releaseIds);
+  return routeRetainedFeed(ctx,entries,input.identity,run=>matchWithRetry(ctx,run));
 }

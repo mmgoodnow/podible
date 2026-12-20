@@ -59,6 +59,8 @@ checks were green on that revision. Neither number alone proves completion.
 | --- | --- |
 | DL1-4 | Retained controller blocks, including moved copies. Review matches for legitimate extracted domain knowledge. |
 | BD01-08 | Missing packages, incomplete independent typechecking, forbidden dependencies or engine family dispatch. |
+| BD09-11 | Worker internals reachable outside the worker and its bootstrap, packages importing `src`, or package dependency cycles. |
+| BD12-14 | Application contracts not private and independently typed, dependencies outside the allowlist, or direct cross-family or database-to-adapter imports. |
 | WR01-06 | Missing authority, competing writers, parallel state or unresolved writes. |
 | EX01-04 | Album publication fails or real request handlers instantiate a different acquisition program. |
 | CT01–05 | Stalled recovery with saved or late alternatives uses a different controller or changes the order of effects. |
@@ -429,26 +431,28 @@ the pristine revision 38 copy. Counts held: 609 acquisitions, 486 transfers,
 `version_files` rows and 550 source pairs.
 
 All six validation jobs in CI run `50566889314` passed, but the reachability
-preflight timed out. No rollout occurred. Live remains at `f005bc1c`;
-0/12 replacement production journeys completed. Post-cutover checks remain
-on hold.
+preflight timed out before deployment.
 
-## Production evidence required after rollout
+## Production evidence: 2026-12-20
 
-Record revision, safe request identifier, verified outcome and cleanup state.
-Count each scenario once. An external outage or unavailable source is not a pass.
+Confirmed live SHA `484f0fdc`, schema revision 56, no active fence. **4/12 passed.**
 
-| Journey | Required end state |
+| Journey | Live evidence |
 | --- | --- |
-| Ebook | Imported file opens through the reader |
-| Audiobook | Playable audio bytes and correct requested recording |
-| Movie | Verified file in Plex and successful range read |
-| TV pack | Each requested episode verified against its file |
-| Partial fulfillment | Independent success retained; missing item still actionable |
-| Shared demand | Second request causes no redundant transfer |
-| Recovery | Interrupted operation resumes without a duplicate client effect |
-| Upgrade | Replacement verified before promotion; prior copy protected |
-| Local reuse | Existing version fulfills a new claim without downloading |
-| Cross-seed | Same content registered and observed seeding without repair downloads |
-| Seed protection | Ineligible test registration retained through a cleanup pass |
-| Retirement | Eligible test registration retired; unrelated content and claims intact |
+| Ebook | Pass. Book 82, job 370737 seeding. Podible's `loadEpubEntries` opened imported asset 162 and read 16 text entries. Kindling UI not tested. |
+| Audiobook | Failed. Book 82, job 370736: invalid selection. No playback proof. |
+| Movie | Pass. Job 370731: verified the exact linked file, Plex identity, path and size. HTTP 206 returned the requested 16 bytes. |
+| TV pack | Pass. Job 370732 paused the stalled transfer. One replacement supplied all six episodes. Each active episode matched its linked file and the exact Plex identity, path and size. |
+| Partial fulfillment | Not passed. Book 82 test released after ebook success; continued actionability of missing audio not verified. |
+| Shared demand | Unverified: second request without a redundant transfer. |
+| Recovery | Unverified: resumption without a duplicate client effect. |
+| Upgrade | Unverified: replacement verified before promotion with prior copy protected. |
+| Local reuse | Unverified: new claim fulfilled from an existing version without downloading. |
+| Cross-seed | Unverified: same content registered and seeding without repair downloads. |
+| Seed protection | Pass. All seven registrations across six earlier tests had under 30 actual seed days and were present before and after a completed stewardship run. |
+| Retirement | Unverified: eligible registration retired with unrelated content and claims intact. |
+
+**Local only:** `bun scripts/history/boundaries.ts` passed BD01-14, including
+the new checks on `packages/application` contracts, capabilities and providers.
+Startup now accepts fresh databases or valid revision 56 installations only;
+it no longer migrates pre-56 databases.

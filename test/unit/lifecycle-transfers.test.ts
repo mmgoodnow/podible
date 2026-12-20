@@ -4,7 +4,7 @@ import { openDatabase } from "../../src/db";
 import { claimManagedFile } from "../../src/media/file-inventory";
 import { torrentRecords } from "../../src/db/lifecycle/transfers";
 import { crossSeedCommandHash, crossSeedCommandSchema } from "../../src/media/cross-seed-state";
-import { TorrentRecordsRepo } from "../../src/media/torrent-records";
+import { TorrentRecordsRepo } from "../../src/db/torrent-records";
 import { BooksRepo } from "../../src/repo";
 
 const ref = { clientId: "transmission:" + randomUUID(), nativeId: "a".repeat(40) };

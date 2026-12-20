@@ -1,6 +1,6 @@
-import { INDEXER_RETRY_MS, nextProviderDelay } from "./indexer-errors";
+import { INDEXER_RETRY_MS, nextProviderDelay } from "@podible/application/providers";
 import type { SearchResult } from "./indexer-gateway";
-import type { IndexerFailure } from "./indexer-errors";
+import type { IndexerFailure } from "@podible/application/providers";
 import { ReleaseIndexerError, fetchAutobrrTorrentBytes, fetchTorrentBytes } from "./metainfo-client";
 export { MetainfoHttpError, ReleaseIndexerError } from "./metainfo-client";
 import { inspectMetainfo } from "./metainfo";

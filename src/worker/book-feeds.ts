@@ -1,5 +1,5 @@
 import { bookCandidates, bookFeedScope, bookFeedTarget } from "@podible/books/feed";
-import { bookFormats, bookJobs } from "../media/formats";
+import { bookFormats, bookJobs } from "@podible/application/formats";
 import { createHash } from "node:crypto";
 import { matchFeedItems, readFeed } from "./feed-matching";
 import type { JobRow, LibraryBook, MediaType } from "../app-types";

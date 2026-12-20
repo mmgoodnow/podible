@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { provenFiles, provenOrigins } from "@podible/lifecycle/store";
-import type { TorrentRecord } from "../../media/torrent-records-schema";
+import type { TorrentRecord } from "@podible/lifecycle/registration";
 
 // Only read through a proved origin. The registration's original offer is
 // not necessarily the one that supplied this version.

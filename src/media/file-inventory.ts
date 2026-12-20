@@ -1,4 +1,4 @@
-import { libraryFormats } from "./formats";
+import { inventoryScopeSchema } from "@podible/application/reuse-command";
 import { InventoryStore, retainedVersionFiles, unprovenSources } from "@podible/lifecycle/store";
 import { bookPathClaims } from "../db/lifecycle/files";
 import { attributedVideoVersions } from "../db/lifecycle/video-versions";
@@ -8,10 +8,6 @@ import path from "node:path";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 
-// Existing database scopes group versions; they are not individual episodes.
-export const inventoryScopeSchema = z.object({
-  media: z.enum(libraryFormats), targetId: z.number().int().positive().safe(),
-}).strict();
 type InventoryScope = z.infer<typeof inventoryScopeSchema>;
 export const isBookFormat = (media: InventoryScope["media"]) => media === "audio" || media === "ebook";
 

@@ -1,6 +1,5 @@
-import { RegistrationJournal } from "@podible/lifecycle/registration";
-import { z } from "zod";
-import type { Database } from "bun:sqlite";
+import type { RegistrationRef } from "@podible/lifecycle/registration";
+import { managedRegistration } from "../db/torrent-records";
 import type { BooksRepo } from "../repo";
 import { readTransmissionIdentity } from "./managed-transmission";
 import { unusedRegistration } from "@podible/engine/retirement";
@@ -8,18 +7,10 @@ import { findBinding } from "./torrent-stewardship";
 import { retirementDigest } from "./torrent-retirement-evidence";
 import type { RetirementBinding, RetirementConsumerSnapshot, TorrentRetirementFence } from "./torrent-retirement-types";
 
-export type TorrentRecordRef = { clientId: string; infoHash: string };
 type AdmissionRepo = Pick<BooksRepo, "registrations">;
-const refSchema = z.object({ clientId: z.string().regex(/^transmission:[a-f0-9-]{36}$/), infoHash: z.string().regex(/^[a-f0-9]{40}$/) }).strict();
-export function idleTorrentUseRevision(repo: AdmissionRepo, ref: TorrentRecordRef): number | null {
-  const review = repo.registrations.review(refSchema.parse(ref));
+export function idleTorrentUseRevision(repo: AdmissionRepo, ref: RegistrationRef): number | null {
+  const review = repo.registrations.review(managedRegistration.parse(ref));
   return review.status === "idle" ? review.revision : null;
-}
-export function assertTorrentDatabaseWritable(db: Database, ref: TorrentRecordRef): void {
-  new RegistrationJournal(db).assertWritable(refSchema.parse(ref));
-}
-export function assertNoPendingTorrentRetirements(repo: AdmissionRepo): void {
-  if (repo.registrations.pending().length) throw new Error("Torrent record retirement is unresolved; configuration changes are fenced");
 }
 
 /** Default durable claim implementation; global '*' excludes worker callbacks, admission tokens exclude async HTTP producers. */
@@ -31,7 +22,7 @@ export function createOrphanRetirementFence(repo: BooksRepo, options: {
 }): TorrentRetirementFence {
   const refFor = (binding: RetirementBinding) => ({ clientId: binding.clientId, infoHash: binding.hash });
   const inspect = (binding: RetirementBinding): RetirementConsumerSnapshot => {
-    const ref = refFor(binding), current = repo.registrations.state(refSchema.parse(ref)), settings = repo.readSettings();
+    const ref = refFor(binding), current = repo.registrations.state(managedRegistration.parse(ref)), settings = repo.readSettings();
     const actual = findBinding(repo, { ...ref, source: binding.media === "books" ? "books" : "screen" });
     const retainedHistory = options.retainedTvHistory?.(binding);
     const test = options.testItem;

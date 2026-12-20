@@ -1,6 +1,7 @@
 import { discoverSeed } from "../media/reuse-items";
 import { z } from "zod";
-import { catalogWork, familyFor } from "../media/item-family";
+import { catalogWork } from "@podible/application/item-command";
+import { familyFor } from "../media/item-family";
 import { defineMethod, defineRouter } from "./framework";
 
 const resultSchema = z.strictObject({ requestId: z.string().uuid(), jobId: z.number().int().positive().nullable() });

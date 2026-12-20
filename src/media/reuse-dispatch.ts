@@ -1,5 +1,5 @@
 import { isExecutionInterruption } from "../runtime/execution-control";
-import { copyId, copyInput as input, dispatch, type publicationCopies } from "./reuse-command";
+import { copyId, copyInput as input, dispatch, type publicationCopies } from "@podible/application/reuse-command";
 import { admitItemCopies } from "./reuse-items";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";

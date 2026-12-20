@@ -1,3 +1,4 @@
+import type { RejectedRelease } from "@podible/engine/acquisition";
 import { assertReadable } from "@podible/engine/observation";
 import { promises as fs } from "node:fs";
 import { ensureRegistration, registrationCustody, submitParts, type PartGroup } from "@podible/engine/parts";
@@ -8,7 +9,7 @@ import { inspectMetainfo } from "./metainfo";
 import type { ReuseSourceFile } from "./reuse-plan";
 import { inspectIfPresent, TorrentNotFoundError, type DownloadLocation, type TorrentClient, type TorrentManifest, type TorrentRef, type TorrentSnapshot } from "./torrent-client";
 import { matchesTorrent, downloadComplete } from "./download-lifecycle";
-import { torrentLocation, type TorrentRecord } from "./torrent-records-schema";
+import { torrentLocation, type TorrentRecord } from "@podible/lifecycle/registration";
 import { downloadAddId, type AdmissionStore, reservedAddId, settleRegistration, withRegistrationLock } from "./torrent-use";
 import { effectCheckpoint } from "../runtime/execution-effects";
 type Client = Pick<TorrentClient, "id" | "ensureAdded">;
@@ -243,6 +244,11 @@ export type DownloadStep<R> = {history:R & {jobId:null; idempotent:true}} | Tran
 
 export type DownloadGroup<P,R> = PartGroup<P,R> & {
   prepare(part:P,index:number,assertCurrent:()=>void):DownloadStep<R> | Promise<DownloadStep<R>>;
+};
+
+export type Registration<P,T,D> = DownloadGroup<P,T> & {
+  complete(dispatch:{results:T[];assertAssigned():void}):D | RejectedRelease | "done";
+  cleanup?():void;
 };
 
 export function submitDownloads<P,R>(store:AdmissionStore, group:DownloadGroup<P,R>) {

@@ -1,4 +1,5 @@
-import { TorrentRecordsRepo, type TorrentRecord } from "./torrent-records";
+import type { TorrentRecord } from "@podible/lifecycle/registration";
+import { TorrentRecordsRepo } from "../db/torrent-records";
 import { publicationSql } from "../db/lifecycle/publication-reads";
 import { attributedVideoVersions, versionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
 import { videoMembers } from "../db/lifecycle/video-members";

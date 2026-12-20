@@ -1,4 +1,5 @@
-import { assertActive, type Lease, type Repository } from "../runtime/capabilities";
+import { assertActive, type Lease } from "@podible/application/capabilities";
+import { type Repository } from "../runtime/capabilities";
 import { preferredBookFiles, supportsAudio, supportsEbook } from "@podible/books/files";
 import { promises as fs } from "node:fs";
 import path from "node:path";

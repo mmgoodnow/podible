@@ -6,7 +6,7 @@ import { matchRetainedItem, type ReuseMatching } from "./reuse-matching";
 import { canReuse } from "./reuse-policy";
 import { sourceInventory } from "./indexer-discovery";
 import { indexerGateway, type IndexerGateway, type IndexerMedia, type SearchResult } from "./indexer-gateway";
-import { IndexerError, indexerFailure } from "./indexer-errors";
+import { IndexerError, indexerFailure } from "@podible/application/providers";
 import type { DiscoveredIndexer } from "./prowlarr";
 import { feedIdentity } from "./release-inbox";
 import { queueMatchedReuse } from "./cross-seed";
@@ -171,7 +171,7 @@ export async function providerRound(ctx: ReuseMatching, state: Summary, inventor
   const providers: Partial<Record<IndexerMedia, Provider[]>> = {};
   for (const media of [...new Set(inventory.targets.map(target => target.scope.media))]) {
     const step = `backfill:sources:${media}:g${generation}:${round}`, cacheKey = `${key(id)}:sources:${media}`;
-    type Discovery = { generation: number | null; round: number; sources: Provider[]; failure: import("./indexer-errors").IndexerFailure | null };
+    type Discovery = { generation: number | null; round: number; sources: Provider[]; failure: import("@podible/application/providers").IndexerFailure | null };
     async function discover(): Promise<Discovery> {
       active(); const cached = ctx.repo.getJsonState<Discovery>(cacheKey);
       if (cached && (!cached.failure && cached.sources.length || cached.failure?.retryAt !== null && cached.failure?.retryAt !== undefined && cached.failure.retryAt > now() ||
@@ -224,7 +224,7 @@ export async function providerRound(ctx: ReuseMatching, state: Summary, inventor
         { media, query: target.query, title: target.title, author: book?.author };
       const options = movie ? { ids: movieSearchIds(movie) } : tv?.options;
       const cacheKey = `${key(id)}:search:${createHash("sha256").update(JSON.stringify([evidence, options, provider.key])).digest("hex")}`;
-      type Cached = { generation: number | null; round: number; entries: ReturnType<BooksRepo["releaseInbox"]["retainSearchResults"]>; failure: import("./indexer-errors").IndexerFailure | null };
+      type Cached = { generation: number | null; round: number; entries: ReturnType<BooksRepo["releaseInbox"]["retainSearchResults"]>; failure: import("@podible/application/providers").IndexerFailure | null };
       const cached = ctx.repo.getJsonState<Cached>(cacheKey);
       if (cached && (!cached.failure || cached.failure.retryAt !== null && cached.failure.retryAt > now() || cached.failure.retryAt === null && cached.generation === generation && cached.round >= round))
         return cached;

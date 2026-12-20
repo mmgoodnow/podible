@@ -1,6 +1,12 @@
-import { createHash } from "node:crypto";
+import { digestText } from "./reuse-digest";
 import { z } from "zod";
-import { inventoryScopeSchema } from "./file-inventory";
+import { libraryFormats } from "./formats";
+
+// Existing database scopes group versions; they are not individual episodes.
+export const inventoryScopeSchema = z.object({
+  media: z.enum(libraryFormats), targetId: z.number().int().positive().safe(),
+}).strict();
+export const seedJobPayload = z.strictObject({operationId:z.string().uuid()});
 
 export const dispatch = { kind: "dispatch-selected-copies", stage: "enqueue", concurrency: 1, leaseMs: 30_000, limit: 8, accepts: isCopyCommand };
 export const publicationCopies = z.object({
@@ -14,7 +20,7 @@ export const itemCopies = z.strictObject({
 export const copyInput = z.union([publicationCopies,itemCopies]);
 
 export function copyId(inputJson: string) {
-  return dispatch.kind + ":" + createHash("sha256").update(inputJson).digest("hex");
+  return dispatch.kind + ":" + digestText(inputJson);
 }
 
 export function isCopyCommand(row: { kind: string; stage: string; id: string; input_json: string }) {

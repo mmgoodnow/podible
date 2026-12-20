@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { feedIdentity, feedReleaseKey } from "../../src/media/release-inbox";
-import { IndexerError, indexerFailure } from "../../src/media/indexer-errors";
+import { IndexerError, indexerFailure } from "@podible/application/providers";
 import { readFeedGapDiagnostics } from "../../src/media/feed-gap";
 import type { SearchResult } from "../../src/media/indexer-gateway";
 import type { WorkerContext } from "../../src/worker/context";

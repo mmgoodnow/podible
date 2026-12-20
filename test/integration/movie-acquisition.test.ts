@@ -11,7 +11,8 @@ import { LostLease } from "../../src/runtime/lease";
 import { OperationStore } from "../../src/db/operations";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
 import { acquireMovie } from "../fixtures/acquisition-plans";
-import { movieRoots, prepareMovie } from "../../src/movies/acquisition-input";
+import { movieRoots } from "../../src/movies/acquisition-input";
+import { prepareMovie } from "../../src/worker/video-attempt";
 import { movieViewEntries } from "../../src/movies/publication";
 import { movieRequestView, queueMovieAcquisition } from "../../src/movies/service";
 import { withdrawMediaRequest } from "../../src/media/request-lifecycle";
@@ -21,7 +22,7 @@ import { rememberSelectedCopies, selectedCopies } from "../../src/media/selected
 import { MetainfoHttpError } from "../../src/media/metainfo-client";
 import { readCanonicalDownload } from "../../src/media/canonical-download";
 import { queueMovieEviction, type RetentionAdapters } from "../../src/media/retention-policy";
-import { TorrentRecordsRepo } from "../../src/media/torrent-records";
+import { TorrentRecordsRepo } from "../../src/db/torrent-records";
 import {
   fixtureMovie,
 } from "../fixtures/movie-services";

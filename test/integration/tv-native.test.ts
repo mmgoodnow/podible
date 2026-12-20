@@ -23,7 +23,7 @@ import { fixtureTvCatalog } from "../fixtures/tv-catalog";
 import { seedTvCrossSeed } from "../fixtures/tv-cross-seed";
 import { readTvCrossSeedLayoutCoverage } from "../../src/media/cross-seed-monitor";
 import { captureReuseRoot, prepareReuseLayoutRoot } from "../../src/media/reuse-layout";
-import { reuseDigest } from "../../src/media/reuse-plan";
+import { reuseDigest } from "@podible/application/reuse-digest";
 
 async function setup() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "native-tv-"));

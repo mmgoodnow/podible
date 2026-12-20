@@ -1,15 +1,9 @@
-import { movieFamily } from "../media/formats";
-import { acquisitionSubject } from "@podible/engine/acquisition";
 import { readMovieIntake } from "./acquisition-state";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { openVideoAttempt, startReview } from "../worker/video-attempt";
-import type { JobRow } from "../app-types";
-import { type WorkerContext } from "../worker/context";
-import { videoQualityPolicySchema } from "@podible/video/quality";
-import type { MovieServices } from "./operations";
-import { movieViewEntries } from "./publication";
-import { pendingProjection } from "../worker/media-completion";
+import type { AppSettings } from "../app-types";
+import type { BooksRepo } from "../repo";
+import type { MovieAcquisition, MovieTarget } from "./repo";
 
 export function movieRoots(root: string, serverViewRoot: string) {
   if (!path.isAbsolute(root) || !path.isAbsolute(serverViewRoot))
@@ -20,13 +14,13 @@ export function movieRoots(root: string, serverViewRoot: string) {
     serverViewRoot,
   };
 }
-export function movieConfigurationIdentity(ctx: WorkerContext, services: MovieServices): string {
-  const settings = ctx.getSettings();
+
+export function movieConfigurationIdentity(settings: AppSettings, clientId: string): string {
   return createHash("sha256")
     .update(
       JSON.stringify([
         settings.movies.managedRoot,
-        services.client.id,
+        clientId,
         settings.movies.plexUrl,
         settings.movies.plexSectionId,
         settings.movies.plexViewPath,
@@ -35,47 +29,31 @@ export function movieConfigurationIdentity(ctx: WorkerContext, services: MovieSe
     .digest("hex");
 }
 
-export async function prepareMovie(
-  ctx: WorkerContext,
-  job: JobRow,
-  services: MovieServices,
-) {
-  const repo = ctx.repo.movies;
-  const settings = ctx.getSettings();
-  const configuredRoots = () => movieRoots(settings.movies.managedRoot, settings.movies.plexViewPath);
-  const acquisition = await openVideoAttempt(ctx,job,repo,configuredRoots,roots => movieViewEntries(repo,roots));
-  if (!acquisition) return null;
+export function movieRequest(repo: BooksRepo["movies"], acquisition: MovieAcquisition) {
   const target = repo.target(acquisition.target_id);
   const movie = target && repo.movie(target.movie_id);
   if (!target || !movie) throw Error("Invalid movie acquisition identity");
-  const roots = configuredRoots();
-  const configuration = movieConfigurationIdentity(ctx,services);
-  const active = () => {
-    ctx.assertOperationActive?.();
-    if (movieConfigurationIdentity(ctx,services) !== configuration)
-      throw new Error(
-        "Movie storage/client configuration changed; start a new acquisition",
-      );
+  const assertDemand = () => {
     const demand = repo.demand(target);
     if (!demand.claims.length)
       throw new Error("All requests for this target were withdrawn");
     if (demand.evicted)
       throw new Error("Movie target is intentionally evicted; only an explicit re-request restores demand");
   };
-  active();
+  return { target, movie, assertDemand };
+}
+
+export function movieCandidates(books: BooksRepo, acquisition: MovieAcquisition, target: MovieTarget, jobId: number) {
+  const repo = books.movies;
   // Search inputs may be cached. A later committed effect always supersedes
   // the corresponding state in that initial snapshot.
   const { manualOffer, feedOffers } = readMovieIntake(acquisition.decision_json) ?? {};
-  const {verifying,recordedVersion} = pendingProjection(ctx,"movie",target.id,acquisition.id);
-  if (verifying && (verifying.configuration !== configuration ||
-      verifying.items.length !== 1 || verifying.items[0] !== target.id))
-    throw new Error("Pending movie publication changed identity");
   const manual = { manualOffer, feedOffers };
-  const repairs = ctx.repo.contentLoss.retryDownloads({ namespace: "movie-target", id: String(target.id) });
+  const repairs = books.contentLoss.retryDownloads({ namespace: "movie-target", id: String(target.id) });
   const retry = new Set(repairs.map(d => d.offer_key));
   // Eviction permits selection again, not missing-seed recovery.
   const retired = target.active_version_id === null
-    ? ctx.repo.releaseHealth.importedMovieSources(target.id, ctx.repo.retention.retiredFileIds(target.id))
+    ? books.releaseHealth.importedMovieSources(target.id, books.retention.retiredFileIds(target.id))
     : null;
   const prior = repo.downloads(target.id).filter(download => !retry.has(download.offer_key) && !retired?.has(download.id));
   const initial = {
@@ -88,48 +66,21 @@ export async function prepareMovie(
     priorHashes: prior.map(download => download.native_id),
     lossRecoveryKeys: [...retry],
   };
-  const policy = videoQualityPolicySchema.parse(initial.policy);
   // Compare inside the transaction that commits a new choice. Do not
   // prevent reconciliation of an add the client may have accepted already.
   const assertChoice = () => {
-    active();
     const latest = repo.target(target.id);
     const row = repo.acquisition(acquisition.id);
     const selected = row && readMovieIntake(row.decision_json)?.manualOffer;
-    if (!row || row.finished_at || row.job_id !== job.id ||
+    if (!row || row.finished_at || row.job_id !== jobId ||
         selected?.key !== manualOffer?.key || selected?.infoHash !== manualOffer?.infoHash ||
         latest?.revision !== target.revision || latest.active_version_id !== initial.currentVersionId ||
         latest.policy_json !== target.policy_json)
       throw new Error("Movie selection changed during review");
   };
   const current = initial.current;
-  const subject = acquisitionSubject(movieFamily,movie.id,target.id,current ? "upgrade" : "initial",active);
-  if (initial.currentVersionId !== null) subject.scope.items[0]!.active = String(initial.currentVersionId);
   const replacingNukedCurrent = () => Boolean(current &&
-    ctx.repo.releaseHealth.currentMovieNuke(target.id)?.versionId ===
+    books.releaseHealth.currentMovieNuke(target.id)?.versionId ===
       (initial.currentVersionId ?? target.active_version_id));
-  const history = await startReview(ctx,job,"movie",acquisition.id,roots,active,initial,manualOffer?.key);
-  const emit = (
-    key: string,
-    stage: Parameters<typeof repo.event>[3],
-    message: string,
-  ) => {
-    active();
-    repo.event(
-      target.id,
-      acquisition.id,
-      `acquisition:${acquisition.id}:${key}`,
-      stage,
-      message,
-    );
-    ctx.onAcquisitionChange?.();
-  };
-  return {
-    subject,
-    ctx, job, services, repo, acquisition, target, movie, settings, roots, configuration,
-    active, assertChoice, manual, recordedVersion, initial, policy, current, replacingNukedCurrent, emit,
-    history,
-  };
+  return { initial, manual, current, replacingNukedCurrent, assertChoice };
 }
-
-export type MovieRun = NonNullable<Awaited<ReturnType<typeof prepareMovie>>>;

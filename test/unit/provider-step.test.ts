@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { providerStep } from "../../src/worker/provider-step";
+import { providerStep } from "@podible/application/providers";
 import { ReleaseIndexerError } from "../../src/media/offers";
 import { TvUpstreamError } from "../../src/tv/upstream";
 

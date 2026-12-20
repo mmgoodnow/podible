@@ -18,8 +18,8 @@ import { managedBookTransmission } from "./managed-transmission";
 import { bookContentRoot, prepareBookStorage } from "../library/book-storage";
 import { registeredMember, sealObservedDownload, verifyCompletion, type SealedSource } from "./download-observation";
 import { resolveDownloadMembers, readCanonicalDownload } from "./canonical-download";
-import { assertTorrentUseWritable } from "./torrent-use";
-import { TorrentRecordsRepo } from "./torrent-records";
+import { assertTorrentUseWritable } from "../db/torrent-records";
+import { TorrentRecordsRepo } from "../db/torrent-records";
 import { bindTransfer } from "../db/lifecycle/bindings";
 import { downloadComplete, assertDownloadIdentity } from "./download-lifecycle";
 import type {

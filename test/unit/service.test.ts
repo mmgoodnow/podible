@@ -667,7 +667,7 @@ describe("snatch transport", () => {
     } finally { await f.close(); }
   });
 
-  test("shared installation upgrade keeps a queued registration and rolls back atomically", async () => {
+  test("shared installation restart keeps a queued registration", async () => {
     const f = await fixture();
     try {
       const {db,repo} = f;
@@ -675,26 +675,15 @@ describe("snatch transport", () => {
       const before = repo.bookTorrents.get(release.info_hash);
       const run = repo.getJobExecution(jobId)!.run_id;
       const pending = JSON.parse(repo.operations.get(run)!.state_json!);
-      const {selection,...attachment} = pending.attachment;
-      expect(selection.rankingId).toBeString();
-      db.run("UPDATE operations SET state_json=? WHERE id=?",
-        [JSON.stringify({...pending,attachment:{...attachment,audio:selection}}),run]);
-      db.exec(`DROP TABLE lifecycle_publication_reviews;
-        UPDATE lifecycle_installation SET revision=48;
-        CREATE TRIGGER interrupt BEFORE UPDATE ON lifecycle_installation BEGIN SELECT RAISE(ABORT,'interrupted upgrade'); END;`);
-      expect(()=>initializeApplication(db)).toThrow("interrupted upgrade");
-      expect(db.query("SELECT acquisition_id FROM lifecycle_acquisition_transfers").values()).toEqual([["discovery:" + jobId]]);
-      const reviews = () => db.query("SELECT name FROM sqlite_schema WHERE name='lifecycle_publication_reviews'").values();
-      expect(reviews()).toEqual([]);
-      expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[48]]);
-      db.exec("DROP TRIGGER interrupt");
+      expect(pending.attachment.selection.rankingId).toBeString();
       initializeApplication(db);
+      expect(db.query("SELECT acquisition_id FROM lifecycle_acquisition_transfers").values()).toEqual([["discovery:" + jobId]]);
       expect(JSON.parse(repo.operations.get(run)!.state_json!)).toEqual(pending);
       expect(db.query("SELECT acquisition_id,release_id,part FROM lifecycle_release_sources").values())
         .toEqual([["discovery:"+jobId,"book:"+release.id,0]]);
       expect(repo.bookTorrents.get(release.info_hash)).toEqual(before);
       expect(repo.getJobStatus(jobId)).toBe("queued");
-      expect(reviews()).toEqual([["lifecycle_publication_reviews"]]);
+      expect(db.query("SELECT name FROM sqlite_schema WHERE name='lifecycle_publication_reviews'").values()).toEqual([["lifecycle_publication_reviews"]]);
       expect(db.query("PRAGMA integrity_check").values()).toEqual([["ok"]]);
       expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
     } finally { await f.close(); }

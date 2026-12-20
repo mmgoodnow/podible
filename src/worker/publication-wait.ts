@@ -1,5 +1,5 @@
 import type { z } from "zod";
-import { publicationCursor as cursor, verificationStage } from "../media/publication-cursor";
+import { publicationCursor as cursor, verificationStage } from "@podible/application/publication-cursor";
 import { assertPublicationSeal, verificationCheck, verificationWindow, type PublicationBatch, type VerificationWindow } from "@podible/engine/activation";
 import type { Claim, OperationStore, Transition } from "../db/operations";
 import { currentEffects } from "../runtime/execution-effects";

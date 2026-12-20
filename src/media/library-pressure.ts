@@ -1,4 +1,5 @@
-import { assertActive, type Lease, type Maintenance, type Repository } from "../runtime/capabilities";
+import { assertActive, type Lease } from "@podible/application/capabilities";
+import { type Maintenance, type Repository } from "../runtime/capabilities";
 import { auditPressurePage, type PressureSource } from "@podible/engine/retention";
 import { requesterCount } from "@podible/engine/demand";
 import path from "node:path";

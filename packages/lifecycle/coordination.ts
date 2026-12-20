@@ -1,5 +1,4 @@
 import type { Database } from "bun:sqlite";
-import { installParts } from "./schema";
 import { choiceSlots } from "./inventory";
 import { VersionStore } from "./versions";
 
@@ -17,25 +16,6 @@ type Choice = { id:string; owner:number; version:string|null; slots:Slot[] };
 type Binding = { id:string; position:number; writer:number; offer:string; release:string; transfer:string };
 
 export abstract class ChoiceStore extends Coordination {
-  static migrateMultipart(db:Database) {
-    if (!db.inTransaction) throw Error("Multipart migration requires a transaction");
-    if (!db.query("SELECT 1 FROM pragma_table_info('lifecycle_choice_parts') WHERE name='role'").get()) return;
-    // No child workers remain. Never discard a pending handoff or reinterpret
-    // a delegated assignment as one made by its parent.
-    if (db.query("SELECT 1 FROM lifecycle_choice_recovery LIMIT 1").get() ||
-        db.query(`SELECT 1 FROM lifecycle_choice_parts p LEFT JOIN lifecycle_choices c ON c.id=p.choice_id
-          WHERE p.role IS NOT NULL AND (p.role!='inline' OR p.writer_job_id IS NULL
-            OR p.writer_job_id IS NOT c.owner_job_id) LIMIT 1`).get())
-      throw Error("Cannot upgrade delegated multipart work");
-    db.exec(`DROP TABLE lifecycle_choice_recovery;
-      DROP INDEX lifecycle_choice_writers;
-      ALTER TABLE lifecycle_choice_parts RENAME TO old_choice_parts;`);
-    installParts(db);
-    db.exec(`INSERT INTO lifecycle_choice_parts(choice_id,position,offer,writer_job_id,release_id,transfer_id)
-      SELECT choice_id,position,offer,writer_job_id,release_id,transfer_id FROM old_choice_parts;
-      DROP TABLE old_choice_parts;`);
-  }
-
   protected abstract assignment(choice:Choice, position:number, binding:Binding):
     {action:"assign"|"keep"} | undefined;
 

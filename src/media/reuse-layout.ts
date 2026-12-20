@@ -6,11 +6,8 @@ import { constants, promises as fs } from "node:fs";
 import type { BigIntStats } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
-import {
-  assertReusePath, planContentReuse, reuseDigest,
-  type ReuseFileIdentity, type ReusePlan,
-  type ReuseRootSnapshot, type ReuseSourceFile,
-} from "./reuse-plan";
+import { assertReusePath, planContentReuse, type ReuseFileIdentity, type ReusePlan, type ReuseRootSnapshot, type ReuseSourceFile } from "./reuse-plan";
+import { reuseDigest } from "@podible/application/reuse-digest";
 
 const ROOT_MARKER = ".podible-reuse-root.json";
 const LAYOUT_MARKER = ".podible-reuse-layout.json";

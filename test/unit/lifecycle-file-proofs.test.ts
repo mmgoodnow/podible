@@ -13,7 +13,7 @@ import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { MovieRepo } from "../../src/movies/repo";
 import { TvRepo } from "../../src/tv/repo";
 import { BookReleases } from "../../src/library/book-releases";
-import { TorrentRecordsRepo } from "../../src/media/torrent-records";
+import { TorrentRecordsRepo } from "../../src/db/torrent-records";
 import { recordTvVersion } from "../../src/db/lifecycle/video-versions";
 import { bindTvSource } from "../../src/db/lifecycle/file-proofs";
 import { finishVideoAttempt } from "../../src/db/lifecycle/video-attempts";

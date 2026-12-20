@@ -6,7 +6,7 @@ import path from "node:path";
 import { hashSessionToken } from "../../src/auth";
 import { defaultSettings } from "../../src/settings";
 import { initializeApplication } from "../../src/db";
-import { application } from "../fixtures/application";
+import { application, bridge } from "../fixtures/application";
 import {
   movieRequestViewSchema,
   type MovieRequestView,
@@ -48,6 +48,7 @@ async function setup(mode: Mode) {
       .cwd(previous).env({...process.env,FIXTURE:database});
   }
   let db = mode === "fresh" || mode === "converted" ? application(database, mode) : new Database(database);
+  const sourceRevision = Number(process.env.PODIBLE_UPGRADE_FROM ?? 38);
   db.exec("PRAGMA foreign_keys=ON");
   const settings = defaultSettings();
   Object.assign(settings.movies, { managedRoot: root, plexViewPath: upgradeServerViewRoot });
@@ -136,13 +137,25 @@ async function setup(mode: Mode) {
     return movieRequestViewSchema.parse(body.result?.request);
   };
   const view = (requestId: number) => rpc("requests.get", { requestId });
-  const settled = (requestId: number, status = "succeeded") =>
-    waitFor(`request job ${status}`, async () => {
-      const current = await view(requestId);
+  const settled = (requestId: number, status = "succeeded") => {
+    const child = worker?.child;
+    let resetRetries = 2;
+    return waitFor(`request job ${status}`, async () => {
+      if (!child || child !== worker?.child || child.exitCode !== null || child.signalCode !== null)
+        throw new Error("Movie worker exited before request settled");
+      const current = await view(requestId).catch((error: unknown) => {
+        // Only poll requests.get again, within this wait and on the same live worker.
+        if (!(error instanceof TypeError) || !("code" in error) || error.code !== "ECONNRESET" ||
+            child.exitCode !== null || child.signalCode !== null || !resetRetries) throw error;
+        resetRetries--;
+        return undefined;
+      });
+      if (!current) return undefined;
       if (current.job?.status === "failed" && status !== "failed")
         throw new Error(JSON.stringify(current));
       return current.job?.status === status ? current : undefined;
     });
+  };
   const paused = (name: string) =>
     waitFor(`upgrade checkpoint ${name}`, async () => {
       if (!worker || worker.child.exitCode !== null)
@@ -206,6 +219,12 @@ async function setup(mode: Mode) {
   };
   function convert() {
     if (worker) throw new Error("Stop the previous worker before offline conversion");
+    expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[sourceRevision]]);
+    if (sourceRevision === 38) {
+      db.close();
+      bridge(database);
+      db = new Database(database);
+    }
     initializeApplication(db);
   }
   async function restoreAfter(exercise: () => Promise<number>) {
@@ -227,7 +246,7 @@ async function setup(mode: Mode) {
     await fs.rename(backup,database);
     db = new Database(database);
     db.exec("PRAGMA foreign_keys=ON");
-    expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[38]]);
+    expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[sourceRevision]]);
     expect(db.query("PRAGMA integrity_check").values()).toEqual([["ok"]]);
     expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
     return id;

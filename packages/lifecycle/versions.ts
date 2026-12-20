@@ -82,18 +82,6 @@ export class VersionStore {
     this.db.run("INSERT INTO lifecycle_publication_scopes(id) VALUES(?) ON CONFLICT DO NOTHING",[scope]);
   }
 
-  // Revision 38 staged members without a publication scope. Preserve their
-  // exact membership; promotion checks the files again.
-  adoptStaged(owner:string,version:string,at:string) {
-    const scope = attemptScope(owner);
-    this.ensureScope(scope);
-    this.db.run(`INSERT INTO lifecycle_publication_intents
-      (scope,expected_revision,created_at,version_id,item_count,publisher_id)
-      SELECT ?,0,?,?,count(*),? FROM lifecycle_publications
-      WHERE version_id=? AND status='staged' AND scope IS NULL`,[scope,at,version,owner,version]);
-    this.db.run("UPDATE lifecycle_publications SET scope=? WHERE version_id=? AND status='staged' AND scope IS NULL",[scope,version]);
-  }
-
   // A one-shot destination belongs to this attempt, not to a permanent library view.
   close(scope:string,version:string) {
     this.clear(scope,version);
@@ -127,61 +115,6 @@ export class VersionStore {
       [at,version,items.length,publisher,scope,revision]).changes) throw new Error("Stale publication revision");
     for (const item of items) this.stageItem(item,version,scope);
     this.recordPin(this.incumbents(scope,revision,version,publisher),at);
-  }
-
-  // Before revision 56, attempt publications recorded the stage and every
-  // activation, but not the comparison digest. Never bless a new incumbent
-  // observed during conversion, or overwrite a prior (possibly stale) pin.
-  migrateAttemptPin(owner:string,version:string,at:string) {
-    if (!this.db.query("SELECT 1 FROM lifecycle_installation WHERE revision BETWEEN 38 AND 55").get())
-      throw Error("Publication pins can only be migrated during upgrade");
-    const scope = attemptScope(owner);
-    const pin = this.incumbents(scope,0,version,owner);
-    if (this.db.query("SELECT 1 FROM lifecycle_events WHERE event=? LIMIT 1").get(pin.event)) return;
-    const history = this.db.query<{active:string|null;changed:number},[string,string]>(`
-      SELECT (SELECT reference FROM lifecycle_events WHERE item_id=?1 AND event='activated'
-        AND sequence<s.sequence ORDER BY sequence DESC LIMIT 1) AS active,
-        EXISTS(SELECT 1 FROM lifecycle_events WHERE item_id=?1 AND event IN ('activated','content-lost')
-          AND sequence>s.sequence) AS changed
-      FROM lifecycle_events s WHERE s.item_id=?1 AND s.event='staged' AND s.reference=?2 LIMIT 2`);
-    for (const {id,active} of pin.rows) {
-      const rows = history.all(id,version);
-      if (rows.length!==1 || rows[0]!.changed || rows[0]!.active!==active)
-        throw new IncompletePublication(scope);
-    }
-    this.recordPin(pin,at);
-  }
-
-  // Revision 38 screen workers persisted the comparison in their selection
-  // evidence rather than the publication log. Never renew an existing fence.
-  migrateDestinationPin(scope:string, version:string, publisher:string, revision:number,
-    expected:ReadonlyMap<string,string|null>, at:string) {
-    if (!this.db.query("SELECT 1 FROM lifecycle_installation WHERE revision=38").get())
-      throw Error("Unexpected publication migration");
-    const batch = VersionStore.batch(this.db,scope,version);
-    const pin = this.incumbents(scope,revision,version,publisher);
-    if (this.db.query("SELECT 1 FROM lifecycle_events WHERE event=?").get(pin.event)) return;
-    if (batch?.revision!==revision || batch.publisher!==publisher || expected.size!==pin.rows.length ||
-        pin.rows.some(row=>expected.get(row.id)!==row.active || row.active===version))
-      throw new IncompletePublication(scope);
-    if (!this.db.query(`SELECT 1 FROM lifecycle_versions v
-      WHERE v.id=? AND v.acquisition_id=? AND v.file_manifest=${fileManifest}`).get(version,publisher))
-      throw new IncompletePublication(scope);
-    this.recordPin(pin,at);
-  }
-
-  // A fully promoted batch only needs acknowledgement, never a new grant.
-  requireRecoverablePublication(scope:string,version:string) {
-    const batch = VersionStore.batch(this.db,scope,version);
-    const current = this.db.query<{revision:number},[string]>(
-      "SELECT revision FROM lifecycle_publication_scopes WHERE id=?").get(scope);
-    if (batch && current) {
-      if (current.revision===batch.revision+1 && this.recovery(scope,version)==="verify") return;
-      if (current.revision===batch.revision &&
-          this.matchesPin(this.incumbents(scope,batch.revision,version,batch.publisher))) return;
-    }
-    throw Error("Cannot prove the staged incumbent for "+scope+
-      ". Finish or abort this publication with the previous worker, then retry the upgrade on a fresh backup.");
   }
 
   private matchesPin(pin:{anchor:string;event:string;reference:string}) {

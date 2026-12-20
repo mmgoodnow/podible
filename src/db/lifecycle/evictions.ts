@@ -1,36 +1,6 @@
-import { readFileSync } from "node:fs";
-import { EvictionStore, installEvictions, type EvictionRow } from "@podible/lifecycle/evictions";
 import type { Database } from "bun:sqlite";
 import { VersionStore } from "@podible/lifecycle/store";
 import { executionJoin, liveExecution } from "../execution-link";
-
-export function migrateEvictions(db:Database) {
-  if (!db.inTransaction) throw new Error("Cleanup conversion requires a transaction");
-  if (!db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='retention_evictions'").get()) {
-    if (db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='lifecycle_evictions'").get()) return;
-    throw new Error("Missing cleanup journal");
-  }
-  installEvictions(db);
-  const catalog = readFileSync(new URL("../catalog.sql",import.meta.url),"utf8");
-  const bindings = catalog.match(/-- Eviction bindings([\s\S]+?)-- End eviction bindings/)?.[1];
-  const table = catalog.match(/CREATE TABLE tv_episode_absences [^;]+;/)?.[0];
-  const index = catalog.match(/CREATE INDEX tv_absences_by_eviction [^;]+;/)?.[0];
-  if (!bindings || !table || !index) throw new Error("Missing cleanup schema");
-  db.exec(`DROP INDEX IF EXISTS retention_tv_job; ${bindings}`);
-  const store = new EvictionStore(db);
-  for (const row of db.query<EvictionRow,[]>("SELECT * FROM retention_evictions ORDER BY rowid").iterate())
-    store.insert(row);
-
-  db.exec(`CREATE TEMP TABLE eviction_links AS SELECT target_id,episode_id,eviction_id FROM tv_episode_absences;
-    DROP TABLE tv_episode_absences;
-    ${table}
-    ${index}
-    INSERT INTO tv_episode_absences SELECT * FROM eviction_links;
-    DROP TABLE eviction_links;
-    DROP TABLE retention_evictions;`);
-  if (db.query("PRAGMA foreign_key_check(tv_episode_absences)").get())
-    throw new Error("Invalid cleanup references");
-}
 
 // Retaining version history must not make an evicted file readable again.
 // A superseding request can restore the edition only if every part survived.

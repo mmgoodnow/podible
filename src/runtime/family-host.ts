@@ -2,7 +2,8 @@ import { join } from "node:path";
 import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { z } from "zod";
 import type { linkedFamilies } from "../media/formats";
-import { selection, type ItemFamily, type ItemServices } from "../media/item-family";
+import { selection } from "@podible/application/item-command";
+import { type ItemFamily, type ItemServices } from "../media/item-family";
 import { transmissionRetirementDaemon } from "../media/torrent-retirement-transmission";
 
 export function bindCatalogs({descriptors,clients}:typeof linkedFamilies) {

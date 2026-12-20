@@ -1,5 +1,5 @@
 import type { JobRow, JobStatus } from "../app-types";
-import type { ReuseFailure } from "../media/reuse-failure";
+import type { ReuseFailure } from "@podible/application/reuse-failure";
 
 export type JobLifecycle = Pick<JobRow, "status" | "error" | "attempt_count" | "next_run_at" | "updated_at">;
 export type JobWait = { reason: "provider-search"; media: "audio" | "ebook" };

@@ -1,5 +1,6 @@
 import type { TorrentRef } from "../media/torrent-client";
-import { assertWorkerActive, type WorkerContext } from "./context";
+import { assertActive as assertWorkerActive } from "@podible/application/capabilities";
+import { type WorkerContext } from "./context";
 import { assertVideoStorage } from "../media/video-storage";
 import { assertPublicationInventory, recoverCommitted, verificationWindow } from "@podible/engine/activation";
 import { fingerprint } from "../media/ranking";

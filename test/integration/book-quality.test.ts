@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import bencode from "bencode";
 import { openDatabase } from "../../src/db";
-import { requireCurrentInstallation } from "../../src/db/lifecycle/installation";
+import { bridge } from "../fixtures/application";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { adoptBookContent } from "../../src/library/book-storage";
@@ -17,7 +17,7 @@ import { currentBookQualityBaseline, stageBookUpgrade, stageBookRepair, finalize
 import { PENDING_EDITION_SCORE } from "@podible/books/quality";
 import { finalizeAudioEdition, queueAudioEditionRequest, readAudioEditionStatus,
   stageAudioEdition } from "../../src/library/audio-editions";
-import { TorrentRecordsRepo } from "../../src/media/torrent-records";
+import { TorrentRecordsRepo } from "../../src/db/torrent-records";
 import { selectPreferredAudioManifestation, selectPreferredDownloadableEbookAsset } from "@podible/books/quality";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
@@ -41,9 +41,10 @@ async function fixture(media: MediaType = "audio", fileBacked = false) {
   let db = openDatabase(fileBacked ? file : ":memory:");
   let repo = new BooksRepo(db);
   const settings = defaultSettings({ libraryRoot: root });
-  function reopen() {
+  function reopen(convert = false) {
     if (!fileBacked) throw new Error("Cannot reopen an in-memory fixture");
     db.close();
+    if (convert) bridge(file);
     db = openDatabase(file);
     repo = new BooksRepo(db);
   }
@@ -102,7 +103,7 @@ async function fixture(media: MediaType = "audio", fileBacked = false) {
     async close() { db.close(); await fs.rm(root, { recursive: true, force: true }); } };
 }
 
-test("revision 48 moves upgrade and repair evidence atomically and only once", async () => {
+test("restart preserves both upgrade and repair evidence", async () => {
   const f = await fixture("audio", true);
   try {
     const { db, repo, book } = f;
@@ -115,22 +116,6 @@ test("revision 48 moves upgrade and repair evidence atomically and only once", a
     const evidence = "SELECT version_id,item_id,purpose,value_json,updated_at FROM lifecycle_publication_reviews ORDER BY version_id";
     const expected = db.query(evidence).values();
     expect(expected).toHaveLength(2);
-    db.exec(`INSERT INTO app_state(key,value_json,updated_at)
-      SELECT 'book-quality-' || purpose || ':' || (value_json ->> '$.candidateId'),value_json,updated_at
-      FROM lifecycle_publication_reviews;
-      DROP TABLE lifecycle_publication_reviews;
-      UPDATE lifecycle_installation SET revision=48`);
-    const key = "book-quality-repair:" + repair.id;
-    db.run("UPDATE app_state SET key='book-quality-repair:999' WHERE key=?", [key]);
-    expect(() => requireCurrentInstallation(db)).toThrow("Publication review candidate mismatch");
-    expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[48]]);
-    expect(db.query("SELECT name FROM sqlite_schema WHERE name='lifecycle_publication_reviews'").all()).toEqual([]);
-    const legacy = "SELECT key FROM app_state WHERE key GLOB 'book-quality-upgrade:*' OR key GLOB 'book-quality-repair:*'";
-    expect(db.query(legacy).all()).toHaveLength(2);
-    db.run("UPDATE app_state SET key=? WHERE key='book-quality-repair:999'", [key]);
-    f.reopen();
-    expect(f.db.query(legacy).all()).toEqual([]);
-    expect(f.db.query(evidence).values()).toEqual(expected);
     f.reopen();
     expect(f.db.query(evidence).values()).toEqual(expected);
     expect(await finalizeBookUpgrade(f.repo,f.settings,upgrade.id)).toBe("waiting");
@@ -1504,7 +1489,7 @@ test.each(["same","changed","changed-later","lost-add","absent-add","old partial
             FROM lifecycle_publication_reviews;
             DROP TABLE lifecycle_publication_reviews;
             UPDATE lifecycle_installation SET revision=48`);
-          f.reopen();
+          f.reopen(true);
         }
         if (interrupted) expect(f.db.run("DELETE FROM lifecycle_rankings").changes).toBeGreaterThan(0);
         review = reviewer();

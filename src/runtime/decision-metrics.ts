@@ -1,6 +1,6 @@
 import { rejectionReasons, type RejectionReason } from "@podible/engine/acquisition";
 
-import type { DecisionCount } from "../media/decision-summary";
+import type { DecisionCount } from "@podible/application/decision-summary";
 
 export function decisionMetricsPrometheus(rows: readonly DecisionCount[] | null): string {
   if (rows === null) return "";

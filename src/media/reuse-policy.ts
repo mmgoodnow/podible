@@ -1,6 +1,6 @@
 import type { BooksRepo } from "../repo";
-import { z } from "zod";
-import type { BookFormat, LibraryFormat } from "./formats";
+import { seedJobPayload } from "@podible/application/reuse-command";
+import type { BookFormat, LibraryFormat } from "@podible/application/formats";
 import type { CrossSeedScope } from "./cross-seed-state";
 import type { ReusePlan } from "./reuse-plan";
 
@@ -69,7 +69,6 @@ export const reusePolicy = {
   tv: video("tv"),
 } satisfies Record<LibraryFormat, ReusePolicy>;
 
-export const seedJobPayload = z.strictObject({operationId:z.string().uuid()});
 
 export function seedAdmission(repo:BooksRepo, job:import("../app-types").JobRow) {
   let payload:unknown;

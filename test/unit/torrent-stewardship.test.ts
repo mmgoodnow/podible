@@ -3,7 +3,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { TorrentRecordsRepo } from "../../src/media/torrent-records";
+import { TorrentRecordsRepo } from "../../src/db/torrent-records";
 import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { hasTorrentStewardshipBindings, TorrentStewardship, type StewardshipConnection } from "../../src/media/torrent-stewardship";

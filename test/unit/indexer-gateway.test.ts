@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { IndexerGateway } from "../../src/media/indexer-gateway";
-import { IndexerError } from "../../src/media/indexer-errors";
+import { IndexerError } from "@podible/application/providers";
 import { ProwlarrDiscovery } from "../../src/media/prowlarr";
 
 const source = { name: "Shared", baseUrl: "https://indexer.invalid/1/api", apiKey: "private-key", categories: { audio: "3030", ebook: "7020" } };

@@ -1,7 +1,6 @@
 import { publicationSql } from "./lifecycle/publication-reads";
 import type { Database } from "bun:sqlite";
 import { RegistrationJournal } from "@podible/lifecycle/registration";
-import { assertNoPendingTorrentRetirements } from "../media/torrent-retirement-admission";
 import { parseSettings, defaultSettings } from "../settings";
 import type { AppSettings } from "../app-types";
 import { immediateTransaction, type SyncTransactionCallback } from "../db-transaction";
@@ -54,7 +53,7 @@ export class SettingsStore {
 
   updateSettings(next: AppSettings): AppSettings {
     return this.transaction(() => {
-      assertNoPendingTorrentRetirements(this);
+      this.registrations.assertNoPendingRetirements();
       const previous = this.getJsonState<{ clientIdentifier: string }>(PLEX_OWNER_DEVICE_STATE);
       if (previous) {
         const current = this.readSettings()?.auth.plex;

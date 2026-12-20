@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { assertTorrentDatabaseWritable } from "../../src/media/torrent-retirement-admission";
+import { assertTorrentDatabaseWritable } from "../../src/db/torrent-records";
 import { TorrentRetirement } from "../../src/media/torrent-retirement";
 import { MINIMUM_SEED_SECONDS } from "../../src/media/torrent-stewardship-types";
 import { processJob } from "../../src/worker/dispatcher";

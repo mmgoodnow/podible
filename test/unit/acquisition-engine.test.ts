@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { CandidateHistory, discover } from "@podible/engine/choices";
 import { reviewedPage, resume, drive, fulfill, prepared, ReconciledRejection, RejectedRelease, NoMatch } from "@podible/engine/acquisition";
-import { acquisitionRoot, formatJobs, libraryFormats, managedRoots, type LibraryFormat } from "../../src/media/formats";
+import { acquisitionRoot, managedRoots } from "../../src/media/formats";
+import { formatJobs, libraryFormats, type LibraryFormat } from "@podible/application/formats";
 import { isMachineJob } from "../../src/job-types";
 import { managedPaths } from "../../src/media/managed-storage";
 

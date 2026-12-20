@@ -3,7 +3,7 @@ import { infiniteQueryOptions, useInfiniteQuery, useQueryClient } from "@tanstac
 import { Link } from "./router";
 import { rpc, useTRPC } from "./rpc";
 import "./release-feed.css";
-import type { DecisionSummary } from "../../src/media/decision-summary";
+import type { DecisionSummary } from "@podible/application/decision-summary";
 import { rejectionLabels } from "./decision-labels";
 
 const mediaLabels = { movie: "Movie", tv: "TV", audio: "Audiobook", ebook: "Ebook" } as const;

@@ -17,12 +17,12 @@ import { testWorker } from "../fixtures/native-worker";
 import { startCrossSeedBackfill, crossSeedBackfillStatus, latestCrossSeedBackfill, cancelCrossSeedBackfill,
   type CrossSeedBackfillAdapters } from "../../src/media/cross-seed-backfill";
 import type { IndexerGateway, IndexerMedia, SearchResult } from "../../src/media/indexer-gateway";
-import { IndexerError, indexerFailure, type IndexerFailure } from "../../src/media/indexer-errors";
+import { IndexerError, indexerFailure, type IndexerFailure } from "@podible/application/providers";
 import { fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
 import { hashSessionToken } from "../../src/auth";
 import { createPodibleFetchHandler } from "../../src/http";
 import { queueCrossSeed, queueSelectedCrossSeeds } from "../../src/media/cross-seed";
-import { discoverCrossSeeds } from "../../src/media/cross-seed-feed";
+import { discoverCrossSeeds } from "../../src/worker/feed-matching";
 import { releaseOfferFromResult } from "../../src/media/release-offer";
 import { rememberSelectedCopies } from "../../src/media/selected-copies";
 import { feedIdentity } from "../../src/media/release-inbox";
@@ -155,22 +155,9 @@ for (const first of ["rss", "acquisition-search"] as const) {
       if (first === "rss") await rss();
       else selected();
       const [receipt] = f.repo.crossSeed.receipts();
-      // Hand off a queued operation in the revision 39 layout before the
-      // opposite discovery path sees it. Nothing has been sent to the client.
-      f.db.exec(`
-        INSERT INTO app_state(key,value_json,updated_at)
-          SELECT 'cross-seed:operation:' || operation_id,value_json,updated_at FROM lifecycle_reuse_operations;
-        DROP TABLE lifecycle_reuse_pending;
-        DROP TABLE lifecycle_reuse_owners;
-        DROP TABLE lifecycle_reuse_plans;
-        DROP TABLE lifecycle_reuse_layouts;
-        DROP TABLE lifecycle_reuse_defects;
-        DROP TABLE lifecycle_reuse_operations;
-        DROP TABLE lifecycle_test_demands; UPDATE lifecycle_installation SET revision=39;
-      `);
-      const reopened = openDatabase(path.join(f.root, "app.sqlite"));
-      reopened.close();
-      expect(f.repo.crossSeed.receipt(receipt!.command.operationId)).toMatchObject({
+      // The opposite discovery path must recognize the same durable command.
+      using reader = openDatabase(path.join(f.root, "app.sqlite"));
+      expect(new BooksRepo(reader).crossSeed.receipt(receipt!.command.operationId)).toMatchObject({
         commandHash: receipt!.commandHash, offerKey: copy.key,
       });
       if (first === "rss") expect(selected()[0]?.jobId).toBe(receipt!.jobId);

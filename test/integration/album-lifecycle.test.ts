@@ -1,4 +1,4 @@
-import { ProviderFailure } from "../../src/media/provider-failure";
+import { ProviderFailure } from "@podible/application/providers";
 import { processOptimisticCrossSeeds } from "../../src/media/cross-seed-monitor";
 import { ingestItemFeed } from "../../src/media/reuse-items";
 import { runCopyDispatch } from "../../src/media/reuse-dispatch";
@@ -17,7 +17,7 @@ import { join } from "node:path";
 import { hashSessionToken } from "../../src/auth";
 import { openDatabase } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
-import type { Coverage } from "../../src/media/item-family";
+import type { Coverage } from "@podible/engine/item";
 import { TorrentNotFoundError } from "../../src/media/torrent-client";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 import { finalizedCanonicalObject } from "../../src/media/canonical-download";

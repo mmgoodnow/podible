@@ -2,7 +2,9 @@ import { observedFiles } from "../media/observed-files";
 import type { JobRow, AppSettings } from "../app-types";
 import type { BooksRepo } from "../repo";
 import { TEXT_AGENT_MODEL } from "../ai-models";
-import { assertWorkerActive, type WorkerContext } from "../worker/context";
+import type { ModelProvider } from "@openai/agents-core";
+import type { Repository, Settings } from "../runtime/capabilities";
+import { assertActive, type Lease } from "@podible/application/capabilities";
 import { createMovieDecider } from "./agents";
 import type { MovieDecider } from "./operations";
 import { probeVideo } from "../media/probe-video";
@@ -21,8 +23,11 @@ export type MovieShadowServices = {
   inspect: MovieDecider["inspect"];
   probe: typeof probeVideo;
 };
+type Configuration = Settings & { modelProvider?: ModelProvider };
+type Context = Configuration & Repository & Lease & { movieShadowServices?: MovieShadowServices };
+
 export function configuredShadowServices(
-  ctx: WorkerContext,
+  ctx: Configuration,
 ): MovieShadowServices {
   const settings = ctx.getSettings();
   const observer = new RadarrObserver(settings.movies.shadow);
@@ -58,7 +63,7 @@ export function queueShadowCase(repo: BooksRepo, caseId: number) {
   });
 }
 export async function syncMovieShadow(
-  ctx: WorkerContext,
+  ctx: Context,
   services = ctx.movieShadowServices ?? configuredShadowServices(ctx),
 ) {
   const settings = ctx.getSettings();
@@ -69,7 +74,7 @@ export async function syncMovieShadow(
   for (const observation of observations) {
     if (created >= settings.movies.shadow.maxCasesPerSync) break;
     const input = await shadowInventory(observation, settings.movies);
-    assertWorkerActive(ctx);
+    assertActive(ctx);
     ctx.repo.movieShadow.transaction(() => {
       const captured = ctx.repo.movieShadow.capture(input);
       if (captured.created) {
@@ -81,7 +86,7 @@ export async function syncMovieShadow(
   return "done" as const;
 }
 export async function evaluateMovieShadow(
-  ctx: WorkerContext,
+  ctx: Context,
   job: JobRow,
   services = ctx.movieShadowServices ?? configuredShadowServices(ctx),
 ) {
@@ -114,12 +119,12 @@ export async function evaluateMovieShadow(
       "Source files changed since capture; a later poll will create a new evidence snapshot";
   } else if (input.files.length) {
     for (const [index, file] of input.files.entries()) {
-      assertWorkerActive(ctx);
+      assertActive(ctx);
       try {
         const probe = await services.probe(file.path);
         result.probes.push({ index, name: file.name, probe });
       } catch {
-        assertWorkerActive(ctx);
+        assertActive(ctx);
         result.probeErrors.push({
           name: file.name,
           message: "File probe failed or timed out",
@@ -148,7 +153,7 @@ export async function evaluateMovieShadow(
         audioLanguages: [],
         proper: null,
       });
-      assertWorkerActive(ctx);
+      assertActive(ctx);
       const decision = await services.inspect({
         movie: { id: caseId, ...input.observation.movie },
         policy: input.policy,
@@ -183,7 +188,7 @@ export async function evaluateMovieShadow(
     } else
       result.reason = "No candidate has readable audio/video probe evidence";
   }
-  assertWorkerActive(ctx);
+  assertActive(ctx);
   ctx.repo.movieShadow.finish(caseId, result);
   return "done" as const;
 }

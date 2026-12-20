@@ -3,6 +3,10 @@ import { fileManifest } from "@podible/lifecycle/store";
 import { assertPublicationLinks, publicationSql } from "./lifecycle/publication-reads";
 import { attributedVideoVersions, versionHistory } from "./lifecycle/video-versions";
 
+export interface RequestRestoration {
+  restoreRequestedItems(ids: readonly string[]): void;
+}
+
 export function retentionMovieTarget(db: Database, targetId: number) {
   assertPublicationLinks(db, "movie", targetId);
   // Include policy and movie identity in the audit fingerprint as well as the fence.

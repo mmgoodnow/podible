@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { EvictionStore, installEvictions } from "@podible/lifecycle/evictions";
-import { migrateEvictions } from "../../src/db/lifecycle/evictions";
+import { bridge, historicalFixture } from "../fixtures/application";
 
 test("cleanup reservations require no application tables and finish only once", () => {
   using db = new Database(":memory:");
@@ -34,20 +34,15 @@ test("cleanup reservations require no application tables and finish only once", 
   expect(store.completed(key)).toEqual([{plan_json:JSON.stringify(plan),result_json:JSON.stringify(result)}]);
 });
 
-test("an orphaned episode rolls back the entire cleanup migration even with FK enforcement disabled", () => {
-  using db = new Database(":memory:");
-  db.exec(`PRAGMA foreign_keys=OFF;
-    CREATE TABLE jobs(id INTEGER PRIMARY KEY);
-    CREATE TABLE retention_resources(namespace TEXT,resource_id TEXT);
-    CREATE TABLE tv_target_keys(id INTEGER PRIMARY KEY);
-    CREATE TABLE tv_episodes(id INTEGER PRIMARY KEY);
-    INSERT INTO tv_target_keys VALUES(1);
-    INSERT INTO tv_episodes VALUES(2);
-    CREATE TABLE retention_evictions(id TEXT PRIMARY KEY,namespace TEXT,resource_id TEXT,plan_json TEXT,
-      job_id INTEGER,created_at TEXT,finished_at TEXT,result_json TEXT);
-    CREATE TABLE tv_episode_absences(target_id INTEGER,episode_id INTEGER,eviction_id TEXT REFERENCES retention_evictions(id));
-    INSERT INTO tv_episode_absences VALUES(1,2,'missing')`);
-  expect(()=>db.transaction(()=>migrateEvictions(db))()).toThrow("Invalid cleanup references");
+test("an orphaned episode rolls back the entire cleanup migration with a damaged source database", () => {
+  const file = historicalFixture();
+  {
+    using old = new Database(file);
+    old.exec("PRAGMA foreign_keys=OFF; INSERT INTO tv_episode_absences VALUES(1,2,'missing')");
+  }
+  expect(()=>bridge(file)).toThrow("FOREIGN KEY constraint failed");
+  using db = new Database(file,{readonly:true});
+  expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[38]]);
   expect(db.query("SELECT * FROM tv_episode_absences").values()).toEqual([[1,2,"missing"]]);
   expect(db.query("SELECT * FROM retention_evictions").all()).toEqual([]);
   expect(db.query("SELECT name FROM sqlite_schema WHERE name='lifecycle_evictions'").get()).toBeNull();

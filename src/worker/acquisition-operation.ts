@@ -51,7 +51,17 @@ export async function* acquisitionProgram(turn:Turn, read:Controller["read"]):Pr
     case "settle": return reconcileRegistration(ctx.repo,input.check,claim);
     case "retire": return resumeRetirement(ctx,input.command,input.active);
     case "reuse":
-      await executeSeed({ctx,waits,journal:scope.journal,receipt:input.receipt,stage:claim.stage,state:JSON.parse(scope.journal.cursor.state_json ?? "null")});
+      await executeSeed({ctx,receipt:input.receipt,stage:claim.stage,state:JSON.parse(scope.journal.cursor.state_json ?? "null"),
+        progress:{
+          deferProvider:waits.deferProvider,
+          deferRegistration:waits.deferRegistration,
+          registration:scope.journal.registration,
+          observe(transfer,state) {
+            const group = [transfer];
+            if (claim.stage==="observe-transfer") waits.resumeGroup(group);
+            return waits.group(group,state);
+          },
+        }});
       return {to:claim.stage==="settle-add"?"cancelled":"done"};
     default:
       yield* fulfill(input);

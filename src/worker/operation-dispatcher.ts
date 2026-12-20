@@ -12,7 +12,7 @@ import { createAdmission } from "./operation-admission";
 import { runJobOperation, type JobClaim } from "./job-operation";
 import { mediaOperations } from "./media-adapters";
 import { processJob } from "./dispatcher";
-import { feedDecisions } from "./feed-matching";
+import { feedDecisions } from "../media/feed-decisions";
 import { periodicPrefix } from "./periodic";
 import { z } from "zod";
 import { advanceBackfill } from "./backfill-operation";

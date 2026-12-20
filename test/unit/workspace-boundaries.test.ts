@@ -31,6 +31,7 @@ test("runtime modules form an acyclic graph after TypeScript erasure", async () 
   for (const file of files) visit(file);
 });
 const edges: Record<string, string[]> = {
+  application: ["@podible/engine", "zod"],
   books: ["@podible/policy", "zod"],
   engine: [],
   lifecycle: ["@podible/engine", "zod"],
@@ -82,6 +83,7 @@ function violations(file: string, source: string) {
     if (local && (owner || dest.startsWith("packages/")) && (!owner || !dest.startsWith("packages/" + owner + "/")))
       errors.push(name);
     const builtin = (owner === "lifecycle" && name === "bun:sqlite") ||
+      (file === "packages/application/reuse-digest.ts" && name === "node:crypto") ||
       (file === "packages/books/performance.ts" && name === "node:crypto");
     if (owner && ["movies","tv","video"].includes(owner) && name.startsWith("@podible/engine") && name !== "@podible/engine/rules")
       errors.push(name);

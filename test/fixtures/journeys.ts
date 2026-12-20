@@ -1,5 +1,5 @@
 import { expect, spyOn } from "bun:test";
-import { ProviderFailure } from "../../src/media/provider-failure";
+import { ProviderFailure } from "@podible/application/providers";
 import { readFile } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { hashSessionToken } from "../../src/auth";

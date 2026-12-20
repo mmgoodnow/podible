@@ -2,9 +2,9 @@ import { drive, fulfill } from "@podible/engine/acquisition";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { AttemptStore, VersionStore, fileManifest } from "@podible/lifecycle/store";
-import { requireCurrentInstallation } from "../../src/db/lifecycle/installation";
 import { initializeApplication, openDatabase } from "../../src/db";
-import type { ItemServices, Selection } from "../../src/media/item-family";
+import type { ItemServices } from "../../src/media/item-family";
+import type { Selection } from "@podible/application/item-command";
 import { historicalWriter } from "../fixtures/jobs";
 import { BooksRepo } from "../../src/repo";
 import { publicationSnapshot, orderedPublisher } from "../../src/worker/publish-versions";
@@ -58,29 +58,21 @@ function linkPublisher(db:Database) {
   expect(historicalWriter(db,{type:"item_lifecycle",acquisitionId,workId:command.workId})).toBe(writer);
 }
 
-for (const timing of ["before","after"] as const) test("changed incumbent "+timing+" upgrade cannot receive a new publication grant",()=>{
+for (const timing of ["before","after"] as const) test("changed incumbent "+timing+" restart cannot receive a new publication grant",()=>{
   using db = fixture();
   stageChoice(db);
-  db.run("DELETE FROM lifecycle_events WHERE event=?",["promotion:attempt:"+acquisitionId]);
-  db.run("UPDATE lifecycle_installation SET revision=55");
   const replace = db.transaction(()=>{
     const versions = new VersionStore(db);
     versions.record({id:"other",acquisitionId:null,createdAt:"then",
       items:[{itemId:"track",files:[{id:"a",sequence:0}]}]});
     versions.publish("track","other");
   });
-  if (timing==="before") {
-    replace();
-    expect(()=>requireCurrentInstallation(db)).toThrow("Incomplete staged publication");
-    expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[55]]);
-  } else {
-    requireCurrentInstallation(db);
-    replace();
-    initializeApplication(db);
-    const store = new BooksRepo(db).itemJobs.store;
-    expect(()=>store.activate(versionId,["track"])).toThrow("Selection changed during publication");
-    expect(store.item("track")).toMatchObject({active:"other",staged:versionId});
-  }
+  if (timing==="before") replace();
+  initializeApplication(db);
+  if (timing==="after") replace();
+  const store = new BooksRepo(db).itemJobs.store;
+  expect(()=>store.activate(versionId,["track"])).toThrow("Selection changed during publication");
+  expect(store.item("track")).toMatchObject({active:"other",staged:versionId});
 });
 
 test("a checkpoint cannot combine an attached release with another transfer from the same search", () => {

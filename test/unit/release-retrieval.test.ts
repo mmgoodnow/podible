@@ -1,6 +1,6 @@
 import bencode from "bencode";
 import { expect, test } from "bun:test";
-import { nextProviderDelay, providerDelay } from "../../src/media/indexer-errors";
+import { nextProviderDelay, providerDelay } from "@podible/application/providers";
 import { readRelease, retrieveRelease } from "../../src/media/release-retrieval";
 
 test("alternatives use the first usable deadline, not a one-hour retry loop", () => {

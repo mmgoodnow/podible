@@ -8,7 +8,7 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { publishSharedVersion, requestSharedItem } from "../fixtures/shared-version";
-import { TorrentRecordsRepo } from "../../src/media/torrent-records";
+import { TorrentRecordsRepo } from "../../src/db/torrent-records";
 import { BooksRepo } from "../../src/repo";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { movieViewEntries, reconcileMovieView } from "../../src/movies/publication";

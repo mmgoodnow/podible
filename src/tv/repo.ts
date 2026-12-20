@@ -22,7 +22,7 @@ import { ReleaseHealthRepo } from "../media/release-health";
 import { backdropUrlSchema } from "../media/tmdb-artwork";
 import { NotificationsRepo } from "../notifications/repo";
 import { TV_SEASON_PACK_PROMOTION_MAX_TARGETS, TV_SEASON_PACK_PROMOTION_PILOT } from "./season-promotion-pilot";
-import type { TorrentRecord } from "../media/torrent-records";
+import type { TorrentRecord } from "@podible/lifecycle/registration";
 import { tvSeasonPromotionSchema } from "./season-promotion";
 import { readTvNominationJson, tvPackRetirementNominationKey, tvPackRetirementNominationSchema, tvPackRetirementSource } from "./pack-retirement-nominations";
 import {

@@ -14,11 +14,10 @@ import { withdrawnRegistration } from "./settle-add";
 import { acquisitionProgress } from "./transfer-wait";
 import { advanceAcquisition, acquisitionProgram, type Controller, type Scope } from "./acquisition-operation";
 import type { JobRow } from "../app-types";
-import { bookJobs, formatJobs } from "../media/formats";
+import { bookJobs, formatJobs } from "@podible/application/formats";
 import type { WorkerContext } from "./context";
-import { matchMovieFeed } from "../movies/feed";
+import { matchMovieFeed, matchTvFeed } from "./feed-matching";
 import { matchBookFeed } from "./book-feeds";
-import { matchTvFeed } from "../tv/feed";
 import type { JobClaim } from "./job-operation";
 
 type Route = (typeof formatJobs)[keyof typeof formatJobs];
@@ -59,7 +58,7 @@ function readRequest(scope:Scope, afterBatch?:TvInspectionStore["afterBatch"]) {
       return settle(withdrawnRegistration(repo,job,active,{
         pin, client:services.client, records:repo.movies, root:ctx.getSettings().movies.managedRoot, owner:"Podible Movies",
         validate(targetId) {
-          if (pin.jobId !== job.id || pin.targetId !== targetId || pin.configuration !== movieConfigurationIdentity(ctx,services))
+          if (pin.jobId !== job.id || pin.targetId !== targetId || pin.configuration !== movieConfigurationIdentity(ctx.getSettings(),services.client.id))
             throw new Error("Movie registration no longer matches its request");
         },
       }));
@@ -70,7 +69,7 @@ function readRequest(scope:Scope, afterBatch?:TvInspectionStore["afterBatch"]) {
         const pin = tvRegistration.parse(JSON.parse(claim.state_json ?? "null"));
         return settle(withdrawnRegistration(repo,job,active,{
           pin, client:services.client, records:repo.tv, root:ctx.getSettings().tv.managedRoot, owner:"Podible TV",
-          validate() { assertTvRegistration(ctx,services,pin); },
+          validate() { assertTvRegistration(repo.tv,ctx.getSettings(),services.client.id,pin); },
         }));
       }
       const progress = acquisitionProgress(journal,waits,{

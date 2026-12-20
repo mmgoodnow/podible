@@ -1,7 +1,7 @@
 import { tvNumberingSchema } from "@podible/tv/episodes";
 import { z } from "zod";
 import { backdropUrlSchema } from "../media/tmdb-artwork";
-import type { VideoAttempt } from "../media/video-attempt";
+import type { VideoAttempt } from "@podible/application/video-attempt";
 
 /** Only public provider artwork, never credentialed/local Sonarr media-cover URLs. */
 export function tvPosterUrl(value: unknown): string | null {

@@ -2,7 +2,8 @@ import { watchPlexCompletions } from "../runtime/plex-completion";
 import { executionDiagnostics } from "../runtime/execution-effects";
 import { reportStalledOperations } from "../runtime/operation-metrics";
 import { watchTorrentCompletions } from "../runtime/completion-signals";
-import { workerLog, type WorkerContext } from "./context";
+import { log as workerLog } from "@podible/application/capabilities";
+import { type WorkerContext } from "./context";
 import { operationDispatcher } from "./operation-dispatcher";
 import { observeRetentionDisk } from "../media/retention-filesystem";
 

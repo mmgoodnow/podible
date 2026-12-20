@@ -4,7 +4,7 @@ import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { hashSessionToken } from "../../src/auth";
 import { createPodibleFetchHandler } from "../../src/http";
-import { indexerFailure } from "../../src/media/indexer-errors";
+import { indexerFailure } from "@podible/application/providers";
 import type { IndexerMedia } from "../../src/media/indexer-gateway";
 import { indexerFeedsRouter } from "../../src/rpc/indexer-feeds-router";
 import { makeReleaseFeedFixture, stamp } from "../fixtures/release-feed";

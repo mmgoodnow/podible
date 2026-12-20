@@ -22,7 +22,7 @@ export type RemovalResult = ReturnType<typeof removalResult>;
 
 type Resource = { namespace:string; id:string };
 type Plan = { id:string; createdAt:string; device:string };
-export type EvictionRow = {
+type EvictionRow = {
   id:string;
   namespace:string; resource_id:string; job_id:number; plan_json:string;
   created_at:string; finished_at:string|null; result_json:string|null;
@@ -84,16 +84,8 @@ export class EvictionStore {
   reserve(key:Resource, plan:Plan, jobId:number) {
     if (!this.db.inTransaction || !Number.isSafeInteger(jobId) || jobId<1 || !plan.device)
       throw new Error("Invalid cleanup reservation");
-    this.insert({id:plan.id,namespace:key.namespace,resource_id:key.id,plan_json:JSON.stringify(plan),
-      job_id:jobId,created_at:plan.createdAt,finished_at:null,result_json:null});
-  }
-
-  // Preserve serialized evidence verbatim when importing an existing journal.
-  insert(row:EvictionRow) {
-    if (!this.db.inTransaction) throw new Error("Cleanup import requires a transaction");
-    if (row.result_json !== null) removalResult(JSON.parse(row.plan_json),JSON.parse(row.result_json));
-    this.db.run(`INSERT INTO lifecycle_evictions(id,namespace,resource_id,plan_json,job_id,created_at,finished_at,result_json)
-      VALUES(?,?,?,?,?,?,?,?)`,[row.id,row.namespace,row.resource_id,row.plan_json,row.job_id,row.created_at,row.finished_at,row.result_json]);
+    this.db.run(`INSERT INTO lifecycle_evictions(id,namespace,resource_id,plan_json,job_id,created_at)
+      VALUES(?,?,?,?,?,?)`,[plan.id,key.namespace,key.id,JSON.stringify(plan),jobId,plan.createdAt]);
   }
 
   finish(id:string, evidence:

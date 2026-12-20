@@ -1,50 +1,73 @@
-import { recoverPublications, withPublicationLock, type PublicationRecovery } from "../media/publication";
+import type { AppSettings } from "../app-types";
+import { movieRoots } from "../movies/acquisition-input";
+import { publishMovieVersion, reconcileMovieView } from "../movies/publication";
+import { configuredMovieServices } from "../movies/runtime";
+import { publishTvVersion, reconcileTvView, tvRoots } from "../tv/publication";
+import { configuredTvServices } from "../tv/runtime";
+import { recoverPublications, withPublicationLock, type PublicationRequest, type ViewRoots } from "../media/publication";
 import { assertVideoStorage, prepareVideoStorage } from "../media/video-storage";
-import { assertWorkerActive, type WorkerContext } from "./context";
+import { assertActive as assertWorkerActive } from "@podible/application/capabilities";
+import { type WorkerContext } from "./context";
 
-type Maintenance = {
-  repo: WorkerContext["repo"]["movies" | "tv"];
-  roots: { contentRoot: string; viewRoot: string };
-  verify(input: {targetId:number; versionId:number; assertActive():void; recovery:PublicationRecovery}): Promise<boolean>;
-  reconcile(active: () => void): Promise<unknown>;
-  scan(): Promise<void>;
-};
+type Catalog = WorkerContext["repo"];
 
-/** Repair existing views only. A retry must read today's intents, not replay
- * an old list after a publisher has resumed or another batch has staged. */
-export async function reconcileVideoLibrary(ctx: WorkerContext, input: Maintenance): Promise<"done"> {
-  const {repo,roots} = input;
-  const active = () => assertWorkerActive(ctx);
-  active();
-  await prepareVideoStorage(ctx.repo, roots.contentRoot);
-  await assertVideoStorage(ctx.repo, roots.contentRoot);
-  await recoverPublications(repo.publications(), async row => {
-    const {target_id:targetId,version_id:versionId} = row;
-    const decision = () => {
-      active();
-      return repo.publicationRecovery(row);
-    };
-    const action = repo.transaction(decision);
-    if (action === "abort") {
-      await withPublicationLock(roots.viewRoot, async () => repo.transaction(() => {
-        if (decision() === "abort") repo.abortPublication(targetId,versionId);
-      }));
-    } else if (action === "verify") {
-      return () => input.verify({targetId,versionId,assertActive:active,recovery:{
-        stage: stage => repo.transaction(() => decision() === "verify" ? stage() : false),
-        finish: () => repo.transaction(() => {
-          if (decision() !== "verify") return false;
-          repo.clearPublication(targetId,versionId);
-          return true;
-        }),
-      }});
-    }
-  }, async () => {
+// A retry reads today's intents, not an old list from before another publisher resumed.
+function maintenance<K extends "movies" | "tv", Library extends { scan(): Promise<void> }>(screen: {
+  key: K;
+  roots(root: string, view: string): ViewRoots;
+  library(ctx: WorkerContext, settings: AppSettings): Library;
+  publish(input: PublicationRequest & { repo: Catalog[K]; library: Library }): Promise<boolean>;
+  reconcile(repo: Catalog[K], roots: ViewRoots, active: () => void): Promise<unknown>;
+}) {
+  return async (ctx: WorkerContext): Promise<"done"> => {
+    const repo = ctx.repo[screen.key];
+    if (!repo.hasTargets()) return "done";
+    const settings = ctx.getSettings();
+    const { managedRoot, plexViewPath } = settings[screen.key];
+    const roots = screen.roots(managedRoot, plexViewPath);
+    const library = screen.library(ctx, settings);
+    const active = () => assertWorkerActive(ctx);
     active();
+    await prepareVideoStorage(ctx.repo, roots.contentRoot);
     await assertVideoStorage(ctx.repo, roots.contentRoot);
-    await input.reconcile(active);
-    active();
-    await input.scan();
-  });
-  return "done";
+    await recoverPublications(repo.publications(), async row => {
+      const {target_id:targetId,version_id:versionId} = row;
+      const decision = () => {
+        active();
+        return repo.publicationRecovery(row);
+      };
+      const action = repo.transaction(decision);
+      if (action === "abort") {
+        await withPublicationLock(roots.viewRoot, async () => repo.transaction(() => {
+          if (decision() === "abort") repo.abortPublication(targetId,versionId);
+        }));
+      } else if (action === "verify") {
+        return () => screen.publish({repo,roots,library,targetId,versionId,assertActive:active,recovery:{
+          stage: stage => repo.transaction(() => decision() === "verify" ? stage() : false),
+          finish: () => repo.transaction(() => {
+            if (decision() !== "verify") return false;
+            repo.clearPublication(targetId,versionId);
+            return true;
+          }),
+        }});
+      }
+    }, async () => {
+      active();
+      await assertVideoStorage(ctx.repo, roots.contentRoot);
+      await screen.reconcile(repo, roots, active);
+      active();
+      await library.scan();
+    });
+    return "done";
+  };
 }
+
+export const reconcileMovies = maintenance({
+  key: "movies", roots: movieRoots, publish: publishMovieVersion, reconcile: reconcileMovieView,
+  library: (ctx, settings) => (ctx.movieServices ?? configuredMovieServices(settings, ctx.modelProvider, ctx.repo)).library,
+});
+
+export const reconcileTv = maintenance({
+  key: "tv", roots: tvRoots, publish: publishTvVersion, reconcile: reconcileTvView,
+  library: (ctx, settings) => (ctx.tvServices ?? configuredTvServices(settings, ctx.modelProvider, ctx.repo)).library,
+});

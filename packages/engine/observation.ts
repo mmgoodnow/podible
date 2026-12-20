@@ -11,6 +11,22 @@ export type TransferObservation = {
   observedAt: string;
 };
 
+export type TorrentRef = { clientId: string; nativeId: string };
+export type DownloadLocation = { rootId: string; relativePath: string };
+export type TorrentSnapshot = TransferObservation & {
+  ref: TorrentRef;
+  location: DownloadLocation;
+  /** Clients with instance IDs can fence a replacement across a lost removal reply. */
+  registrationDigest?: string;
+  verifiedBytes?: number;
+  uncheckedBytes?: number;
+  downloadedEver?: number;
+  sizeBytes: number | null;
+  message: string | null;
+  completedAt?: string;
+  seedOnly?: boolean;
+};
+
 type Prefill = TransferObservation & {
   sizeBytes:number|null; verifiedBytes?:number; uncheckedBytes?:number;
   seedOnly?:boolean; downloadedEver?:number;

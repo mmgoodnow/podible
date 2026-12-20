@@ -12,7 +12,7 @@ export type TestRequest = z.infer<typeof marker>;
 // The receipt outlives the request and sometimes its entire catalog entry.
 // Never cascade its removal while a daemon acknowledgement is outstanding.
 export function installTestDemands(db:Database) {
-  if (!db.inTransaction) throw new Error("Test demand conversion must be atomic");
+  if (!db.inTransaction) throw new Error("Test demand installation must be atomic");
   db.exec(`CREATE TABLE lifecycle_test_demands(
     family TEXT NOT NULL, subject_id INTEGER NOT NULL, user_id INTEGER NOT NULL, request_id INTEGER NOT NULL,
     after_torrent INTEGER NOT NULL, created_at TEXT NOT NULL,
@@ -20,13 +20,6 @@ export function installTestDemands(db:Database) {
     registrations_json TEXT NOT NULL CHECK(json_type(registrations_json)='array'),
     PRIMARY KEY(family,subject_id)
   ) STRICT`);
-  for (const {key,value_json} of db.query<{key:string;value_json:string},[]>(
-    "SELECT key,value_json FROM app_state WHERE key GLOB 'test-request:v1:*'").all()) {
-    const row = marker.parse(JSON.parse(value_json));
-    if (key !== "test-request:v1:"+row.kind+":"+row.itemId) throw new Error("Test request identity changed");
-    saveTestDemand(db,row);
-    db.run("DELETE FROM app_state WHERE key=?",[key]);
-  }
 }
 
 // A real request, even from the original admin, adopts the item permanently.

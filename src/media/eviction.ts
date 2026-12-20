@@ -1,4 +1,5 @@
-import { assertActive, ownsMaintenance, type Lease, type Maintenance, type Stores } from "../runtime/capabilities";
+import { assertActive, type Lease } from "@podible/application/capabilities";
+import { ownsMaintenance, type Maintenance, type Stores } from "../runtime/capabilities";
 import { relievePressure, type PressureSource } from "@podible/engine/retention";
 import { lstatSync, readFileSync, unlinkSync, readlinkSync as readFileLink, openSync, fsyncSync, closeSync } from "node:fs";
 import path from "node:path";

@@ -1,0 +1,22 @@
+{
+  "name": "@podible/application",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./capabilities": "./capabilities.ts",
+    "./providers": "./providers.ts",
+    "./book-search": "./book-search.ts",
+    "./video-attempt": "./video-attempt.ts",
+    "./decision-summary": "./decision-summary.ts",
+    "./publication-cursor": "./publication-cursor.ts",
+    "./formats": "./formats.ts",
+    "./item-command": "./item-command.ts",
+    "./reuse-command": "./reuse-command.ts",
+    "./reuse-failure": "./reuse-failure.ts",
+    "./reuse-digest": "./reuse-digest.ts"
+  },
+  "dependencies": {
+    "@podible/engine": "workspace:*",
+    "zod": "^4.3.6"
+  }
+}

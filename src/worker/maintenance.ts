@@ -3,7 +3,8 @@ import { scanLibraryRoot } from "../library/scanner";
 import { reconcileBookStorage } from "../library/book-publication";
 import { reconcileBookView } from "../library/book-storage";
 import type { JobRow } from "../app-types";
-import { assertActive, type Lease, type Repository, type Settings } from "../runtime/capabilities";
+import { assertActive, type Lease } from "@podible/application/capabilities";
+import { type Repository, type Settings } from "../runtime/capabilities";
 
 export async function processReconcileJob(ctx: Repository & Lease & Settings<"libraryRoot">, job: JobRow): Promise<"done"> {
   assertActive(ctx);

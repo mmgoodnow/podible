@@ -11,7 +11,7 @@ import { adoptBookContent } from "../../src/library/book-storage";
 import * as service from "../../src/library/service";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
-import { TorrentRecordsRepo } from "../../src/media/torrent-records";
+import { TorrentRecordsRepo } from "../../src/db/torrent-records";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import * as registration from "../../src/worker/book-registration";

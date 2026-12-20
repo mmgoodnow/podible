@@ -27,7 +27,7 @@ import type { factsFromVideoProbe } from "@podible/video/facts";
 import type { evaluateVideoQuality, assessVideoUpgrade } from "@podible/video/quality";
 import type { queueMovieAcquisition, movieRequestView } from "../src/movies/service";
 import type { movieInputs } from "../src/worker/video-plan";
-import type { reconcileMovies } from "../src/movies/maintenance";
+import type { reconcileMovies } from "../src/worker/video-maintenance";
 import type { createOperationRuntime } from "../src/worker/operation-runtime";
 
 // These are the actual implementation types, not copied approximations.

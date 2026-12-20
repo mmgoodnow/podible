@@ -46,40 +46,11 @@ CREATE TRIGGER require_contribution_source BEFORE INSERT ON lifecycle_contributi
 WHEN NOT EXISTS (SELECT 1 FROM lifecycle_release_sources WHERE release_id=NEW.release_id AND acquisition_id=NEW.acquisition_id)
 BEGIN SELECT RAISE(ABORT,'Unknown contribution source'); END;`;
 
-export function migrateReleaseSources(db:Database) {
-  if (!db.inTransaction) throw Error("Source migration requires a transaction");
-  if (db.query("SELECT 1 FROM sqlite_schema WHERE name='lifecycle_release_sources'").get()) return;
-  db.exec(sourceSchema);
-  db.exec(`INSERT INTO lifecycle_release_sources
-    SELECT x.release_id,a.id,0,a.reason,CASE WHEN a.status='cancelled' THEN 'cancelled' ELSE a.phase END,
-      a.error,a.created_at,a.updated_at,a.authority
-    FROM lifecycle_acquisition_releases x JOIN lifecycle_acquisitions a ON a.id=x.acquisition_id
-    WHERE x.release_id=a.id;
-    `);
-  if (db.query("SELECT 1 FROM sqlite_schema WHERE name='lifecycle_contributions'").get()) {
-    db.exec(`ALTER TABLE lifecycle_contributions ADD COLUMN release_id TEXT REFERENCES lifecycle_release_sources(release_id);
-      UPDATE lifecycle_contributions SET release_id=acquisition_id;` + sourceGuards);
-  }
-}
-
 export function sourceOrigin(db:Database, release:string) {
   const row = db.query<{acquisition_id:string;part:number;authority:string},[string]>(
     "SELECT acquisition_id,part,authority FROM lifecycle_release_sources WHERE release_id=?").get(release);
   if (!row) throw Error("Missing release origin");
   return row;
-}
-
-export function migrateContributions(db:Database, producers:readonly number[]) {
-  if (!db.inTransaction) throw Error("Contribution migration must be atomic");
-  db.exec(`DROP INDEX lifecycle_destination_versions;
-    ${contributionSchema + sourceGuards}
-    INSERT INTO lifecycle_contributions(job_id,acquisition_id,release_id,version_id,position,transfer_id,purpose,requested_by,review_first)
-      SELECT job_id,acquisition_id,acquisition_id,version_id,position,transfer_id,purpose,requested_by,review_first
-      FROM lifecycle_writer_destinations;
-    DROP TABLE lifecycle_writer_destinations;`);
-  db.run(`INSERT INTO lifecycle_contributions(job_id,acquisition_id,release_id,purpose,review_first)
-    SELECT j.id,j.acquisition_id,j.acquisition_id,'history',0 FROM jobs j JOIN json_each(?) p ON p.value=j.id
-    WHERE NOT EXISTS (SELECT 1 FROM lifecycle_contributions c WHERE c.job_id=j.id)`,[JSON.stringify(producers)]);
 }
 
 export class SourceStore {

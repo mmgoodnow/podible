@@ -1,4 +1,4 @@
-import { ProviderFailure } from "../media/provider-failure";
+import { ProviderFailure } from "@podible/application/providers";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import {

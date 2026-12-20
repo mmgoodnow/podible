@@ -6,7 +6,7 @@ import { requests } from "../../src/db/lifecycle/demand";
 import { recordVideoDecision } from "../../src/db/lifecycle/video-attempts";
 import { reserveRelease } from "../../src/db/lifecycle/releases";
 import { BookReleases } from "../../src/library/book-releases";
-import { TorrentRecordsRepo } from "../../src/media/torrent-records";
+import { TorrentRecordsRepo } from "../../src/db/torrent-records";
 import { TvRepo } from "../../src/tv/repo";
 
 function setup() {

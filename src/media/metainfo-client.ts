@@ -1,5 +1,4 @@
-import { ProviderFailure } from "./provider-failure";
-import { providerDelay, INDEXER_RETRY_MS, parseIndexerRetryAfter } from "./indexer-errors";
+import { ProviderFailure, providerDelay, INDEXER_RETRY_MS, parseIndexerRetryAfter } from "@podible/application/providers";
 
 export class ReleaseIndexerError extends ProviderFailure {
   constructor(message: string, retryAfterMs = 60_000, retryable = true) {

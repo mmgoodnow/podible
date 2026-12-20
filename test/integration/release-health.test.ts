@@ -13,7 +13,7 @@ import type { JobRow } from "../../src/app-types";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "../../src/settings";
 import { acquireMovie } from "../fixtures/acquisition-plans";
-import { matchMovieFeed } from "../../src/movies/feed";
+import { matchMovieFeed } from "../../src/worker/feed-matching";
 import type { ReleaseOffer } from "../../src/media/offers";
 import { defaultVideoQualityPolicy, type VideoQualityPolicy } from "@podible/video/quality";
 import {

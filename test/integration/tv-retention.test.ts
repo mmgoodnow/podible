@@ -8,7 +8,6 @@ import path from "node:path";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { processJob } from "../../src/worker/dispatcher";
 import { observeRetentionDisk } from "../../src/media/retention-filesystem";
-import { requireCurrentInstallation } from "../../src/db/lifecycle/installation";
 import { publishSharedVersion, requestSharedItem } from "../fixtures/shared-version";
 import { BooksRepo } from "../../src/repo";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
@@ -70,18 +69,6 @@ test.each(["queued","finished"])("the shared removal journal preserves a %s seas
   const links = () => f.db.query("SELECT * FROM tv_episode_absences ORDER BY episode_id").values();
   const original = links();
   expect(original).toHaveLength(3);
-  // Recreate the previous installation around a real, immutable plan.
-  f.db.exec(`DROP TRIGGER eviction_bindings;
-    DROP TRIGGER eviction_job_delete;
-    DROP TRIGGER eviction_job_update;
-    DROP TRIGGER eviction_resource_delete;
-    DROP TRIGGER eviction_resource_update;
-    DROP TRIGGER lifecycle_eviction_plan_immutable;
-    DROP INDEX lifecycle_evictions_job;
-    DROP INDEX lifecycle_evictions_resource;
-    ALTER TABLE lifecycle_evictions RENAME TO retention_evictions;
-    DROP TABLE lifecycle_test_demands; UPDATE lifecycle_installation SET revision=38`);
-  requireCurrentInstallation(f.db);
   expect(f.db.query("SELECT name FROM sqlite_schema WHERE name='retention_evictions'").get()).toBeNull();
   expect(()=>f.db.run("DELETE FROM lifecycle_evictions WHERE id=?",[id])).toThrow("FOREIGN KEY");
   expect(()=>f.db.run("UPDATE lifecycle_evictions SET plan_json='{}' WHERE id=?",[id])).toThrow("immutable");

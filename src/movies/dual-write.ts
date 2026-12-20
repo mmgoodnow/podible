@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { JobRow } from "../app-types";
-import type { WorkerContext } from "../worker/context";
-import { assertWorkerActive } from "../worker/context";
+import type { Settings, Stores } from "../runtime/capabilities";
+import { assertActive, type Lease } from "@podible/application/capabilities";
 import {
   SeerrClient,
   seerrInstance,
@@ -21,7 +21,8 @@ export const dualWritePayloadSchema = z
   })
   .strict();
 export async function syncSeerrRequests(
-  ctx: WorkerContext,
+  ctx: Stores<"movieSeerr" | "transaction" | "identity" | "movies" | "admit"> &
+    Settings<"movies"> & Lease & { seerrSource?: SeerrSource },
   job: JobRow,
   source: SeerrSource = ctx.seerrSource ??
     new SeerrClient(ctx.getSettings().movies.seerr),
@@ -34,7 +35,7 @@ export async function syncSeerrRequests(
   );
   const qualityPolicy = ctx.getSettings().movies.qualityPolicy;
   const active = () => {
-    assertWorkerActive(ctx);
+    assertActive(ctx);
     if (instance !== seerrInstance(ctx.getSettings().movies.seerr.url))
       throw new Error("Seerr connection changed; start a new sync");
   };

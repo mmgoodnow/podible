@@ -1,13 +1,13 @@
-import type { FileRecord, ItemServices } from "./item-family";
-import { ReuseStepFailure } from "./reuse-failure";
+import type { FileRecord } from "@podible/engine/item";
+import type { ItemServices } from "./item-family";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import type { AppSettings } from "../app-types";
-import type { WorkerContext } from "../worker/context";
 import { managedClient } from "./managed-transmission";
-import { formatJobs, managedRoots } from "./formats";
+import { formatJobs } from "@podible/application/formats";
+import { managedRoots } from "./formats";
 import { canReuse, sourceBlocked } from "./reuse-policy";
 import { storagePaths } from "./managed-storage";
 import { adoptBookContent } from "../library/book-storage";
@@ -73,14 +73,14 @@ export { reuseCandidate } from "./reuse-layout";
 
 /** Read a bounded pool of exact registered objects, not a synthetic season/torrent. */
 export async function crossSeedPlan(repo: BooksRepo, settings: AppSettings, command: CrossSeedCommand,
-  bytes: Uint8Array, ctx?: WorkerContext): Promise<ReusePlan> {
+  bytes: Uint8Array): Promise<ReusePlan> {
   const candidate = reuseCandidate(bytes);
-  return qualifySeed(repo,settings,command,candidate,command.policy,ctx);
+  return qualifySeed(repo,settings,command,candidate,command.policy);
 }
 
 export async function qualifySeed(repo:BooksRepo,settings:AppSettings,inventory:CrossSeedCommand | ExactInventory,
-  candidate:ReuseCandidateManifest,policy:CrossSeedPolicy,ctx?:WorkerContext) {
-  const sources = await availableSources(repo,settings,inventory,candidate,ctx);
+  candidate:ReuseCandidateManifest,policy:CrossSeedPolicy,onInventoryFailure?:(error:unknown)=>never) {
+  const sources = await availableSources(repo,settings,inventory,candidate,onInventoryFailure);
   return planContentReuse({candidate,sources,policy:{version:1,minReuseRatio:policy.minimumReuseRatio,
     maxExtraDownloadBytes:policy.maximumExtraBytes}});
 }
@@ -88,7 +88,7 @@ export async function qualifySeed(repo:BooksRepo,settings:AppSettings,inventory:
 export type ExactInventory = {storage:ItemServices["storage"]; files:FileRecord[]; checkCurrent():void};
 
 async function availableSources(repo:BooksRepo,settings:AppSettings,inventory:CrossSeedCommand | ExactInventory,
-  candidate:ReuseCandidateManifest,ctx?:WorkerContext) {
+  candidate:ReuseCandidateManifest,onInventoryFailure?:(error:unknown)=>never) {
   const scope = "scope" in inventory ? inventory.scope : undefined;
   if (scope) assertCrossSeedDemand(repo,scope);
   const {contentRoot,downloadRoot} = "storage" in inventory ? inventory.storage : await storageRoots(settings,inventory.scope);
@@ -135,7 +135,7 @@ async function availableSources(repo:BooksRepo,settings:AppSettings,inventory:Cr
     const completed = await completedCanonicalReuseSources({ repo, scope, root: ownedRoot, downloadRoot, sizes });
     for (const source of completed) if (!sources.has(source.path)) sources.set(source.path, source);
   } catch (error) {
-    if (ctx && scope) ReuseStepFailure.fail("inventory", error);
+    if (scope) onInventoryFailure?.(error);
     throw error;
   }
   return [...sources.values()];

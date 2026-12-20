@@ -2,7 +2,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import bencode from "bencode";
 import { createHash } from "node:crypto";
-import { TorrentRecordsRepo } from "../../src/media/torrent-records";
+import { TorrentRecordsRepo } from "../../src/db/torrent-records";
 import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { dispatchSelection, manualSnatch } from "../fixtures/snatch";

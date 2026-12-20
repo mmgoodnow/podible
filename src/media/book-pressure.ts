@@ -1,4 +1,5 @@
-import { assertActive, type Lease, type Repository, type Settings } from "../runtime/capabilities";
+import { assertActive, type Lease } from "@podible/application/capabilities";
+import { type Repository, type Settings } from "../runtime/capabilities";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { z } from "zod";

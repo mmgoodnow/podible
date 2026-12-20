@@ -9,15 +9,8 @@ import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { dbSql, typedAll, typedGet, typedRun } from "./typed";
 import { immediateTransaction, type SyncTransactionCallback } from "../db-transaction";
-import { RankingStore, rankingId } from "@podible/lifecycle/rankings";
-import { bookRankings, pinned, selection as bookCheckpoint } from "../media/book-ranking";
-import { bookFormats } from "../media/formats";
-import { releaseOfferFromResult } from "../media/release-offer";
-import { validExecutionLink } from "./execution-link";
 import { transitionWriter } from "./lifecycle/job-links";
-import { assertDiscovery, reservation } from "./lifecycle/discovery";
-import { verificationStage, publicationCursor } from "../media/publication-cursor";
-import { AttemptStore } from "@podible/lifecycle/store";
+import { verificationStage, publicationCursor } from "@podible/application/publication-cursor";
 
 export type { Claim, IndependentWork, Transition } from "@podible/operations/store";
 export const metricsId = "periodic:transfer-metrics";
@@ -36,97 +29,6 @@ const policy: OperationPolicy = {
   },
   LostLease,
 };
-
-// Translate the previous worker's movie checkpoint once, without changing
-// its lease, attempts, deadlines or ability to retry a failed operation.
-export function migrateMovieCheckpoints(db:Database) {
-  if (!db.inTransaction) throw new Error("Movie checkpoint migration requires a transaction");
-  const attempts = new AttemptStore(db);
-  for (const row of db.query<{id:string;decision_json:string;run:string|null;stage:string;state_json:string|null;job:number},[]>(
-    `SELECT a.id,a.decision_json,o.id AS run,o.stage,o.state_json,j.id AS job FROM lifecycle_acquisitions a
-      LEFT JOIN jobs j ON j.acquisition_id=a.id AND j.type='movie_acquire'
-      LEFT JOIN job_executions e ON e.job_id=j.id
-      LEFT JOIN operations o ON o.id=e.run_id AND o.kind=j.type
-      WHERE a.id GLOB 'movie:*' AND a.status='open' AND json_valid(a.decision_json)`).all()) {
-    const {adding,transfer,...rest} = JSON.parse(row.decision_json);
-    const receipt = adding ?? transfer;
-    if (!receipt && !(rest.publication && row.stage === "observe-transfer")) continue;
-    if (!row.run || (adding && transfer) || (receipt && (receipt.jobId !== row.job || "movie:"+receipt.acquisitionId !== row.id)))
-      throw new Error("Finish pending movie registrations with the previous worker before upgrading");
-    let stage = adding ? "register" : transfer ? "attached" : "acquire";
-    let state = receipt ?? null;
-    if (transfer && (row.stage === "inspect" || row.stage === "observe-transfer")) {
-      const prior = JSON.parse(row.state_json ?? "null");
-      if (row.stage === "inspect" || prior?.v === 2) {
-        stage = row.stage;
-        state = {...prior,[stage === "inspect" ? "transfer" : "attachment"]:transfer};
-      }
-    }
-    if (transfer) rest.transfer = {downloadId:transfer.downloadId};
-    attempts.saveDecision(row.id,JSON.stringify(rest));
-    db.run("UPDATE operations SET stage=?,state_json=? WHERE id=?",[stage,JSON.stringify(state),row.run]);
-  }
-}
-
-const legacyFormat = z.union([z.literal("queued"), pinned.extend({
-  approved:pinned.shape.approved.unwrap().extend({remainingChoices:rankingId.optional()}).optional(),
-})]).optional();
-const legacySearch = bookCheckpoint.omit({selection:true}).extend({
-  audio:legacyFormat, ebook:legacyFormat, waiting:z.array(z.enum(bookFormats)).max(2).optional(),
-});
-
-export function migrateRegistrationCheckpoints(db:Database) {
-  if (!db.inTransaction) throw Error("Registration migration requires a transaction");
-  db.exec("UPDATE operations SET stage='register' WHERE stage='adding' AND kind IN ('tv_acquire','movie_acquire')");
-  const attempts = new AttemptStore(db), rankings = new RankingStore(db);
-  type Search = {id:number; book_id:number; created_at:string; payload_json:string; run:string; stage:string; state_json:string|null; valid:number};
-  // Only current executions can resume. Failed searches can have finished acquisitions.
-  const jobs = db.query<Search,[]>(`SELECT j.id,j.book_id,j.created_at,j.payload_json,o.id AS run,o.stage,o.state_json,
-      ${validExecutionLink(false)} AS valid FROM jobs j JOIN job_executions e ON e.job_id=j.id
-      JOIN operations o ON o.id=e.run_id WHERE j.type='acquire' AND o.status IN ('ready','running','waiting','failed')`).all();
-  for (const job of jobs) {
-    const unsafe = () => Error("Unsafe book checkpoint: " + job.run);
-    const {id,itemIds} = reservation(job);
-    const observing = job.stage === "observe-transfer";
-    const raw = job.state_json === null ? {v:1,book:job.book_id} : JSON.parse(job.state_json);
-    const state = legacySearch.safeParse(observing ? raw?.attachment : raw).data;
-    if (!job.valid || !state || state.book !== job.book_id || JSON.parse(job.payload_json)?.bookId !== state.book) throw unsafe();
-    const item = (media:string) => media + ":" + state.book;
-    const queued = bookFormats.filter(m => state[m] === "queued").map(item);
-    const remaining = bookFormats.filter(m => itemIds.includes(item(m)) && state[m] !== "queued");
-    const [media] = remaining;
-    if (remaining.length > 1 || state.waiting?.some(m => m !== media) ||
-        bookFormats.some(m => state[m] && !itemIds.includes(item(m)))) throw unsafe();
-    // Never reacquire a missing sibling. Check the sealed manifest even on a closed attempt.
-    attempts.handoff(id,queued);
-    if (assertDiscovery(db,job,true) !== media) throw unsafe();
-    const selection = media && state[media];
-    const completed = state.completed || !media;
-    if (selection === "queued" || (completed && (selection || state.attached)) ||
-        ((observing || job.stage === "inspect" || job.stage === "attached") && !state.attached) ||
-        (job.stage === "settle-add" && !selection?.adding)) throw unsafe();
-    let stage = job.stage;
-    if (selection) {
-      const {approved,adding,rankingId} = selection;
-      if (approved?.remainingChoices !== undefined) {
-        if (approved.remainingChoices !== rankingId) throw unsafe();
-        delete approved.remainingChoices;
-      }
-      const plan = bookRankings.read(rankings,rankingId,id,{offset:approved?.position ?? 0});
-      if (plan.attempts.some(a => a.selection.parts.some(p => p.mediaType !== media))) throw unsafe();
-      if (adding) {
-        const source = plan.current.selection.parts[adding.part];
-        if (!approved || state.attached || !source || (adding.admissionFormat && adding.admissionFormat !== media) ||
-            releaseOfferFromResult(source).key !== adding.key ||
-            (source.infoHash && source.infoHash.toLowerCase() !== adding.cache.infoHash)) throw unsafe();
-        if (stage !== "settle-add") stage = "register";
-      }
-    }
-    const next = {v:1,book:state.book,selection,attached:state.attached,completed:completed || undefined};
-    db.run("UPDATE operations SET stage=?,state_json=? WHERE id=?",
-      [stage,JSON.stringify(observing ? {...raw,attachment:next} : next),job.run]);
-  }
-}
 
 function wakeQuery(now: number) {
   return dbSql.updateTable("operations").set(eb => ({

@@ -21,7 +21,7 @@ import { crossSeedCommandSchema, crossSeedCommandHash } from "../../src/media/cr
 import { queueCrossSeed, crossSeedPlan, crossSeedOffer, queueSelectedCrossSeeds, reuseCandidate } from "../../src/media/cross-seed";
 import { indexerTrafficPrometheus } from "../../src/media/indexer-traffic";
 import { rememberSelectedCopies, selectedCopyOffer } from "../../src/media/selected-copies";
-import { discoverCrossSeeds } from "../../src/media/cross-seed-feed";
+import { discoverCrossSeeds } from "../../src/worker/feed-matching";
 import { canReuse } from "../../src/media/reuse-policy";
 import { assertCrossSeedDemand } from "../../src/media/cross-seed";
 import { hashSessionToken } from "../../src/auth";

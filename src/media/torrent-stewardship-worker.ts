@@ -1,4 +1,5 @@
-import { log, ownsMaintenance, type Maintenance, type Repository } from "../runtime/capabilities";
+import { log } from "@podible/application/capabilities";
+import { ownsMaintenance, type Maintenance, type Repository } from "../runtime/capabilities";
 import { z } from "zod";
 import type { JobRow } from "../app-types";
 import { boundedStewardshipFetch, TorrentStewardship, type StewardshipAdapters } from "./torrent-stewardship";

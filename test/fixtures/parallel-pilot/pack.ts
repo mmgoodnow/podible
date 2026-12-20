@@ -10,7 +10,7 @@ import type { JobRow } from "../../../src/app-types";
 import type { BooksRepo } from "../../../src/repo";
 import { inspectMetainfo } from "../../../src/media/metainfo";
 import { finalizeCanonicalDownloadFile, sealCanonicalDownload } from "../../../src/media/canonical-download";
-import { torrentLocation } from "../../../src/media/torrent-records-schema";
+import { torrentLocation } from "@podible/lifecycle/registration";
 import { videoProbeSchema, factsFromVideoProbe } from "@podible/video/facts";
 import {
   defaultVideoQualityPolicy,

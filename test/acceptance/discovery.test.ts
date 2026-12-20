@@ -3,7 +3,7 @@ import { defaultSettings } from "../../src/settings";
 import { searchInventory } from "../../src/media/indexer-discovery";
 import { runSearchBatch } from "../../src/library/service";
 import { searchTvReleases } from "../../src/tv/indexers";
-import { libraryFormats } from "../../src/media/formats";
+import { libraryFormats } from "@podible/application/formats";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { queueMovieAcquisition } from "../../src/movies/service";

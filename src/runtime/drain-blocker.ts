@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { metricsWork } from "../db/operation-jobs";
-import { dispatch } from "../media/reuse-command";
+import { dispatch } from "@podible/application/reuse-command";
 
 // Advisory while workers run. Check again after the last writer exits.
 export function drainBlocker(db: Database) {

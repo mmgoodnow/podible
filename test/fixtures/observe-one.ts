@@ -1,6 +1,7 @@
 import type { TorrentSnapshot } from "../../src/media/torrent-client";
 import { watchDownloads } from "../../src/media/download-observation";
-import { assertWorkerActive, type WorkerContext } from "../../src/worker/context";
+import { assertActive as assertWorkerActive } from "@podible/application/capabilities";
+import { type WorkerContext } from "../../src/worker/context";
 
 export async function observeOne(ctx: Partial<Pick<WorkerContext,
   "transferWait" | "downloadNetworkAvailable" | "assertOperationActive">>, name:string,

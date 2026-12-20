@@ -5,7 +5,7 @@ import { realpathSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import { readTorrentAnnounces, rewriteTorrentAnnounces } from "./torrent";
-import { torrentLocation, type TorrentRecord } from "./torrent-records-schema";
+import { torrentLocation, type TorrentRecord } from "@podible/lifecycle/registration";
 import type { TransmissionRpc } from "./transmission-client";
 import type { AppSettings } from "../app-types";
 import { managedRoots, rootIds, type RootId } from "./formats";

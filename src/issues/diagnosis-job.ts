@@ -1,4 +1,5 @@
-import { assertActive, type Lease, type Repository } from "../runtime/capabilities";
+import { assertActive, type Lease } from "@podible/application/capabilities";
+import { type Repository } from "../runtime/capabilities";
 import type { JobRow } from "../app-types";
 import type { BooksRepo } from "../repo";
 import { diagnoseScreenIssueSchema } from "./contracts";

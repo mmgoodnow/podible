@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { initializeApplication } from "../../src/db";
-import { indexerFailure } from "../../src/media/indexer-errors";
+import { indexerFailure } from "@podible/application/providers";
 import type { SearchResult } from "../../src/media/indexer-gateway";
 import { feedIdentity, feedReleaseKey } from "../../src/media/release-inbox";
 import { BooksRepo } from "../../src/repo";

@@ -1,6 +1,7 @@
 import { pollFeed } from "@podible/engine/feed";
 import { ingestItemFeed } from "../media/reuse-items";
-import { activeFormats, libraryFormats } from "../media/formats";
+import { activeFormats } from "../media/formats";
+import { libraryFormats } from "@podible/application/formats";
 import { createHash } from "node:crypto";
 import { isExecutionInterruption } from "../runtime/execution-control";
 import { sourceInventory } from "../media/indexer-discovery";
@@ -10,13 +11,13 @@ import {
   type SearchResult,
 } from "../media/indexer-gateway";
 import type { DiscoveredIndexer } from "../media/prowlarr";
-import { IndexerError, indexerFailure, type IndexerFailure } from "../media/indexer-errors";
+import { IndexerError, indexerFailure, type IndexerFailure } from "@podible/application/providers";
 import { boundedFeedBoundary, feedIdentity, feedReleaseKey } from "../media/release-inbox";
 import { enqueueReleaseMatches } from "../media/enqueue-release-matches";
-import { assertWorkerActive, type WorkerContext } from "./context";
+import { assertActive as assertWorkerActive } from "@podible/application/capabilities";
+import { type WorkerContext } from "./context";
 import type { FeedGapDiagnostics } from "../media/feed-gap";
 
-export const INDEXER_FEED_INTERVAL_MS = 15 * 60_000;
 export type IndexerFeedContext = WorkerContext & {
   indexerFeedMediaSources?: (
     media: IndexerMedia,

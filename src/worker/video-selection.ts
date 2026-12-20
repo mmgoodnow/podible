@@ -1,6 +1,6 @@
 import { rankReviewed, searchSources, type Discovery, type Member, type SearchInput } from "@podible/engine/choices";
-import type { MovieRun } from "../movies/acquisition-input";
-import type { TvRun } from "../tv/acquisition-input";
+import { createHash } from "node:crypto";
+import type { MovieRun, TvRun } from "./video-attempt";
 import { acceptCandidate } from "@podible/engine/rules";
 import { videoFactsSchema } from "@podible/video/quality";
 import { completeTvSource, reusableTvSources, tvSourceSchema, type TvSource } from "../tv/source-reuse";
@@ -14,7 +14,7 @@ import { refreshFeedOffer, refreshFeedOffers } from "../media/feed-offers";
 import { releaseOfferSchema, type ReleaseOffer } from "../media/release-offer";
 import type { ReleaseSearch } from "../media/offers";
 import { rememberSelectedCopies } from "../media/selected-copies";
-import { nextProviderDelay } from "../media/indexer-errors";
+import { nextProviderDelay } from "@podible/application/providers";
 import { rankings } from "../media/ranking";
 import { probeReplacement, searchRanked, selectionCheckpoint, sourceMember, sourcePolicy } from "./selection";
 
@@ -355,7 +355,18 @@ type LocalPack = {kind:"reuse";plan:Attempt;reusable:TvSource} |
   {kind:"sibling";plan:Attempt;source:TvSource;downloadId:number;evidence:string;jobs:number[];reason:string};
 
 export function tvSelection(run:TvRun) {
-  const {ctx,entry,episodes,policy,history,settings,promotion,intake,sharedSearch,services,snapshot,packProbes} = run;
+  const {ctx,entry,episodes,policy,history,settings,promotion,intake,services,snapshot,packProbes} = run;
+  const sharedSearch = async (wave: string, scoped = false, queryEpisodes = episodes) => {
+    const key=intake.searchGroup && !scoped ? `tv-search:${intake.searchGroup}:${wave}` : null;
+    const fingerprint=createHash("sha256").update(JSON.stringify([ctx.getSettings(),entry.key,entry.title])).digest("hex");
+    const saved=key ? ctx.repo.getJsonState<{fingerprint:string;capturedAt:number;value:Awaited<ReturnType<typeof services["search"]>>}>(key) : null;
+    if(saved?.fingerprint===fingerprint && !saved.value.deferred?.length &&
+        Date.now()-saved.capturedAt>=0 && Date.now()-saved.capturedAt<30*60_000) return saved.value;
+    const value=await services.search(entry, undefined, key ? undefined : queryEpisodes);
+    run.active();
+    if(key && !value.deferred?.length) ctx.repo.setJsonState(key,{fingerprint,capturedAt:Date.now(),value});
+    return value;
+  };
   const maximumBytes = settings.tv.maximumReleaseBytes;
   const review = (wanted:Episode[]):Search<PackReview>["review"] => async (offers,{limited,allowDecisions,discovered}) => {
     const facts = {entry,episodes:wanted,policy,offers,excludedHashes:history.excludedTransfers,maximumReleaseBytes:maximumBytes ?? undefined};

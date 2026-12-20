@@ -2,8 +2,8 @@ import { assertPositiveInt } from "../db/positive-id";
 import { requests } from "../db/lifecycle/demand";
 import type { JobStore } from "../db/job-store";
 import { keepRequestedItem } from "@podible/lifecycle/test-demands";
-import { bookFormats } from "../media/formats";
-import type { RetentionRepo } from "../media/retention-repo";
+import { bookFormats } from "@podible/application/formats";
+import type { RequestRestoration } from "../db/retention-relations";
 import { bookPathClaims } from "../db/lifecycle/files";
 import { bookClaims, requestReads } from "../db/lifecycle/request-reads";
 import { immediateTransaction } from "../db-transaction";
@@ -118,7 +118,7 @@ export class BookCatalog {
     private readonly activeWork: (bookId: number) => boolean,
     private readonly retireJobs: (bookId: number) => void,
     private readonly jobs: Pick<JobStore,"withdrawWork">,
-    private readonly retention: Pick<RetentionRepo,"restoreRequestedItems">) {}
+    private readonly retention: RequestRestoration) {}
 
   createReleaseSearch(input: CreateReleaseSearchInput): ReleaseSearchRow {
     assertPositiveInt(input.bookId);

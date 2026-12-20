@@ -4,7 +4,7 @@ import { copyFileSync, readFileSync } from "node:fs";
 import { mkdtempDisposable } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { withPreviousWorker } from "../fixtures/application";
+import { archivedWorker, bridge } from "../fixtures/application";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import type { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
@@ -116,7 +116,8 @@ test("a second TV offer for the same registration retains its own source and los
 test("offline conversion preserves a pack's offer aliases and independent seed history", async () => {
   await using temp = await mkdtempDisposable(path.join(os.tmpdir(),"pack-"));
   const file = path.join(temp.path,"pack.sqlite");
-  const {f,first,late,mirror} = withPreviousWorker(cwd => {
+  const {f,first,late,mirror} = (() => {
+    const cwd = archivedWorker(38);
     // Use the frozen worker's own pack builder and client receipt format.
     const source = readFileSync(path.join(cwd,"test/integration/lifecycle-provenance.test.ts"),"utf8");
     const builder = source.slice(source.indexOf("function pack("),source.indexOf("\ntest("));
@@ -140,7 +141,8 @@ test("offline conversion preserves a pack's offer aliases and independent seed h
       late:string; mirror:number} = JSON.parse(result);
     copyFileSync(path.join(cwd,"pack.sqlite"),file);
     return facts;
-  });
+  })();
+  bridge(file);
   using db = openDatabase(file);
   const repo = new BooksRepo(db);
   expect(db.query("SELECT file_id,transfer_id FROM lifecycle_seed_consumers").values()).toEqual([[late,"torrent:" + mirror]]);

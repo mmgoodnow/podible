@@ -1,4 +1,4 @@
-export type MediaType = import("../media/formats").BookFormat;
+export type MediaType = import("@podible/application/formats").BookFormat;
 
 export type ReleaseStatus = import("../app-types").ReleaseStatus;
 

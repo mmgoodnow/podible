@@ -1,3 +1,7 @@
+import type { Lease } from "./capabilities";
+
+export const INDEXER_FEED_INTERVAL_MS = 15 * 60_000;
+
 export type IndexerFailure = {
   provider: string;
   kind: "unavailable" | "configuration";
@@ -89,4 +93,37 @@ export function indexerFailure(
         ? `Indexer ${name} is unavailable (HTTP 429). Prowlarr may be blocking an upstream failure, not rate limiting; check indexer health and credentials before retrying.`
         : `Indexer ${name} is temporarily unavailable${status === null ? "" : ` (HTTP ${status})`}; waiting before retrying.`,
   };
+}
+
+/** A typed retry instruction. Never infer retryability from text in a response. */
+export class ProviderFailure extends Error {
+  constructor(message: string, readonly retryAfterMs: number, readonly retryable: boolean) {
+    super(message);
+  }
+}
+
+export type ProviderContext = Lease & { deferProvider?: (delayMs: number) => never };
+
+export function providerRetryDelay(error: unknown) {
+  if (error instanceof IndexerSearchError) return error.retryAfterMs;
+  if (error instanceof ProviderFailure && error.retryable) return providerDelay(error.retryAfterMs);
+}
+
+// Workers release the lease immediately. Only standalone callers retry in place.
+export async function providerStep<T>(ctx: ProviderContext, action: () => Promise<T>, standaloneRetries = 2): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    ctx.assertOperationActive?.();
+    try {
+      const result = await action();
+      ctx.assertOperationActive?.();
+      return result;
+    } catch (error) {
+      ctx.assertOperationActive?.();
+      const delay = providerRetryDelay(error);
+      if (delay == null) throw error;
+      ctx.deferProvider?.(delay);
+      if (attempt >= standaloneRetries) throw error;
+      await Bun.sleep(delay);
+    }
+  }
 }

@@ -5,8 +5,9 @@ import { VersionStore } from "@podible/lifecycle/store";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { expect, test } from "bun:test";
 import { LifecycleStore } from "@podible/lifecycle/store";
-import { requireCurrentInstallation } from "../../src/db/lifecycle/installation";
-import { openDatabase } from "../../src/db";
+import { bridge } from "../fixtures/application";
+import { Database } from "bun:sqlite";
+import { initializeApplication, openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -87,19 +88,25 @@ for (const scope of ["movie:4","tv:4"]) test("upgrade refuses an unproven pendin
   db.run("UPDATE lifecycle_installation SET revision=55");
   db.run("DELETE FROM lifecycle_events WHERE event=?",["promotion:"+scope]);
   const before = db.query("SELECT * FROM lifecycle_publications ORDER BY item_id,status").all();
-  expect(()=>requireCurrentInstallation(db)).toThrow("Finish or abort this publication with the previous worker");
-  expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[55]]);
-  expect(db.query("SELECT * FROM lifecycle_publications ORDER BY item_id,status").all()).toEqual(before);
-  expect(db.query("SELECT 1 FROM lifecycle_events WHERE event=?").get("promotion:"+scope)).toBeNull();
+  const root = mkdtempSync(join(tmpdir(),"pending-"));
+  try {
+    const file = join(root,"backup.sqlite");
+    db.run("VACUUM INTO ?",[file]);
+    expect(()=>bridge(file)).toThrow("Finish or abort this publication with the previous worker");
+    using intact = new Database(file,{readonly:true});
+    expect(intact.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[55]]);
+    expect(intact.query("SELECT * FROM lifecycle_publications ORDER BY item_id,status").all()).toEqual(before);
+    expect(intact.query("SELECT 1 FROM lifecycle_events WHERE event=?").get("promotion:"+scope)).toBeNull();
+  } finally { rmSync(root,{recursive:true,force:true}); }
 });
 
-test("upgrade preserves fully promoted batches for acknowledgement without minting grants",()=>{
+test("restart preserves fully promoted batches for acknowledgement without minting grants",()=>{
   using db = fixture();
   const repo = new BooksRepo(db);
   repo.movies.selectVersion(4,2,0,{verified:["movie:4"]});
   repo.tv.promotePublication(4,2,0,{verified:["tv:4:10","tv:4:11"],verifiedSeasonPack:true});
-  db.exec("UPDATE lifecycle_installation SET revision=55; DELETE FROM lifecycle_events WHERE event LIKE 'promotion:%'");
-  requireCurrentInstallation(db);
+  db.exec("DELETE FROM lifecycle_events WHERE event LIKE 'promotion:%'");
+  initializeApplication(db);
   expect(db.query("SELECT 1 FROM lifecycle_events WHERE event LIKE 'promotion:%'").all()).toEqual([]);
   repo.movies.clearPublication(4,2);
   repo.tv.clearPublication(4,2);

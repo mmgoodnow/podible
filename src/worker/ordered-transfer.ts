@@ -2,7 +2,8 @@ import { ReconciledRejection, RejectedRelease } from "@podible/engine/acquisitio
 import { requireDownloadClient, type DownloadDescriptor, type DownloadStep } from "../media/transfer-manager";
 import { registeredMember, sealedSources, type Watch } from "../media/download-observation";
 import { downloadLocation } from "../media/transfer-controls";
-import type { ItemServices, ReleaseChoice, Selection } from "../media/item-family";
+import type { ItemServices } from "../media/item-family";
+import type { ReleaseChoice, Selection } from "@podible/application/item-command";
 import type { Scope } from "./acquisition-operation";
 import { authorize, blockedChoice } from "./member-import";
 import type { CompletedChoice, OrderedInput, OrderedOffers } from "./acquisition-input";

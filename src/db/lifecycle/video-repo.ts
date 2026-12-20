@@ -1,9 +1,10 @@
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import { immediateTransaction, type SyncTransactionCallback } from "../../db-transaction";
-import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "../../media/torrent-client";
-import { TorrentRecordsRepo, type TorrentRecord } from "../../media/torrent-records";
-import type { VideoAttempt } from "../../media/video-attempt";
+import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "@podible/engine/observation";
+import type { TorrentRecord } from "@podible/lifecycle/registration";
+import { TorrentRecordsRepo } from "../torrent-records";
+import type { VideoAttempt } from "@podible/application/video-attempt";
 import { bindTransfer } from "./bindings";
 import { versionDownloads } from "./origins";
 import { publishedItems } from "./publication-reads";

@@ -14,8 +14,8 @@ import { applyWithdrawal, type WithdrawalService } from "./lifecycle/withdrawal"
 import { bookDownloads, reviewProducer } from "./lifecycle/book-attempts";
 import { assertDiscovery, attachedSources, bookSelection, bookScope,
   selectedSources } from "./lifecycle/discovery";
-import { bookJobs, type BookFormat } from "../media/formats";
-import { seedJobPayload } from "../media/reuse-policy";
+import { bookJobs, type BookFormat } from "@podible/application/formats";
+import { seedJobPayload } from "@podible/application/reuse-command";
 import { candidateHistory } from "./lifecycle/decisions";
 import type { RejectionReason } from "@podible/engine/acquisition";
 import { OperationStore } from "./operations";

@@ -2,10 +2,15 @@ import path from "node:path";
 import { z } from "zod";
 import { approvedOffers, inventory, checkRetained } from "./reuse-items";
 import { admitSeed, assertReadable } from "@podible/engine/observation";
-import type { WorkerContext } from "../worker/context";
-import type { AcquisitionWaits } from "../worker/transfer-wait";
+import type { Lease } from "@podible/application/capabilities";
+import type { Repository, Settings } from "../runtime/capabilities";
+import type { ObservationWait } from "@podible/engine/observation";
+import type { TorrentClient } from "./torrent-client";
+import type { MetainfoFetcher } from "./offers";
+import type { ItemServices } from "./item-family";
+import type { CrossSeedAdapters } from "./cross-seed";
 import { inspectIfPresent } from "./torrent-client";
-import { formatJobs } from "./formats";
+import { formatJobs } from "@podible/application/formats";
 import { configuredClient, configuration, storageRoots, qualifySeed } from "./cross-seed";
 import { seedBlocked } from "./reuse-policy";
 import { crossSeedOffer, assertCrossSeedDemand } from "./seed-queue";
@@ -17,7 +22,8 @@ import { ReuseStepFailure } from "./reuse-failure";
 import { validateSeedLayout, verifySeedLayout } from "./seed-layout-evidence";
 import { assertVideoStorage } from "./video-storage";
 import { captureReuseRoot, reuseCandidate, stageSeedLayout } from "./reuse-layout";
-import { reuseDigest, type ReusePlan } from "./reuse-plan";
+import { reuseDigest } from "@podible/application/reuse-digest";
+import { type ReusePlan } from "./reuse-plan";
 import { seedControls } from "./transfer-controls";
 import type { TorrentRef } from "./torrent-client";
 import { recordIndexerTraffic } from "./indexer-traffic";
@@ -33,8 +39,20 @@ const continuation = z.object({
   layout: z.string().nullable(),
 }).strict();
 type Cursor = z.infer<typeof continuation>;
-type Waits = Pick<AcquisitionWaits,"deferProvider"|"deferRegistration"|"resumeGroup"|"group">;
-function catalogProvider(ctx:WorkerContext,command:CrossSeedCommand,key:string) {
+type VideoProvider = {client:TorrentClient; fetchMetainfo:MetainfoFetcher};
+type SeedContext = Repository & Settings & Lease & {
+  crossSeedAdapters?:CrossSeedAdapters;
+  itemServices?:ItemServices;
+  movieServices?:VideoProvider;
+  tvServices?:VideoProvider;
+};
+type SeedProgress = {
+  deferProvider(delay:number,state:Cursor):never;
+  deferRegistration(delay:number,state:Cursor):never;
+  registration(state:Cursor):void;
+  observe(transfer:TorrentRef & {id:string},state:Cursor):ObservationWait;
+};
+function catalogProvider(ctx:SeedContext,command:CrossSeedCommand,key:string) {
   const {repo,crossSeedAdapters:adapters} = ctx, {scope} = command;
   const services = scope.media === "movie" ? ctx.movieServices : scope.media === "tv" ? ctx.tvServices : undefined;
   const retained = () => {
@@ -53,8 +71,8 @@ function catalogProvider(ctx:WorkerContext,command:CrossSeedCommand,key:string) 
   };
 }
 
-export async function executeSeed({ctx,waits,journal,receipt,stage,state}:{
-  ctx:WorkerContext;waits:Waits;journal:Pick<import("../worker/acquisition-operation").Scope["journal"],"registration">;
+export async function executeSeed({ctx,progress,receipt,stage,state}:{
+  ctx:SeedContext;progress:SeedProgress;
   receipt:SeedReceipt;stage:string;state:unknown;
 }) {
   const {repo,assertOperationActive:guard,crossSeedAdapters:adapters,itemServices:services} = ctx;
@@ -186,10 +204,10 @@ export async function executeSeed({ctx,waits,journal,receipt,stage,state}:{
       const holds = resume?.holds ?? 0, attempted = resume?.attempted ?? !!resume;
       if (error instanceof MetainfoHold) {
         if (holds >= 3 || resume?.layout) throw error;
-        return waits.deferProvider(error.retryAfterMs,{...cursor,attempted,holds:holds+1});
+        return progress.deferProvider(error.retryAfterMs,{...cursor,attempted,holds:holds+1});
       }
       if (error instanceof MetainfoHttpError && error.status===429 && !attempted)
-        return waits.deferProvider(error.retryAfterMs,{...cursor,holds,attempted:true});
+        return progress.deferProvider(error.retryAfterMs,{...cursor,holds,attempted:true});
       if (command) return ReuseStepFailure.fail("metainfo",error);
       throw error;
     }
@@ -201,7 +219,8 @@ export async function executeSeed({ctx,waits,journal,receipt,stage,state}:{
     if (item && (item.transfer.clientId!==client.id || item.transfer.nativeId!==hash)) throw Error("Seed registration changed");
     const rejected = ineligible(hash);
     if (rejected) return unavailable(rejected);
-    const plan = await qualifySeed(repo,settings,item ?? command!,candidate,receipt.command.policy,ctx);
+    const plan = await qualifySeed(repo,settings,item ?? command!,candidate,receipt.command.policy,
+      error=>ReuseStepFailure.fail("inventory",error));
     active();
     exact(plan);
     if (blocked(plan)) return unavailable({kind:"skipped",reason:"Reuse source was confirmed nuked after planning"});
@@ -224,8 +243,8 @@ export async function executeSeed({ctx,waits,journal,receipt,stage,state}:{
       return unavailable({kind:"unsupported",reason:"Reuse plan exceeds the 32 MiB ownership record limit"});
     const signature = signatureOf(intent);
     if (resume?.layout && resume.layout !== signature) throw Error("Seed identity or layout changed before registration");
-    if ((!item?.transfer && !resume?.layout) || staged.wait > 0) waits.deferRegistration(Math.max(0,staged.wait),checkpoint(signature));
-    if (!resume?.layout) journal.registration(checkpoint(signature));
+    if ((!item?.transfer && !resume?.layout) || staged.wait > 0) progress.deferRegistration(Math.max(0,staged.wait),checkpoint(signature));
+    if (!resume?.layout) progress.registration(checkpoint(signature));
     const stopped = await withRegistrationLock(key(identity),async () => {
       active();
       if (claimed(identity)) return unavailable({kind:"skipped",reason:foreign,infoHash:hash});
@@ -271,9 +290,8 @@ export async function executeSeed({ctx,waits,journal,receipt,stage,state}:{
     throw Error("Seed registration changed");
   await layout();
   const controls = seedControls(client,repo.crossSeed,saved,active,layout,() => blocked(plan),item);
-  const group = [{...saved.ref,id:torrent.transfer_id}];
-  if (watching) waits.resumeGroup(group);
-  const result = await admitSeed({...controls,wait:waits.group(group,checkpoint(signatureOf(saved))),
+  const result = await admitSeed({...controls,
+    wait:progress.observe({...saved.ref,id:torrent.transfer_id},checkpoint(signatureOf(saved))),
     delay:adapters?.pollMs,limit:adapters?.maxPolls});
   active();
   repo.transaction(() => {

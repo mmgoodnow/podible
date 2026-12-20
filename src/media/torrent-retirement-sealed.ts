@@ -1,14 +1,16 @@
 import path from "node:path";
 import { completeTransmissionSeed } from "./transmission-client";
 import { retirementDigest } from "./torrent-retirement-evidence";
-import type { Lease, Repository } from "../runtime/capabilities";
+import type { Lease } from "@podible/application/capabilities";
+import type { Repository } from "../runtime/capabilities";
 import { assertSeedMembers, verifySeedLayout } from "./seed-layout-evidence";
 import { downloadDirectory } from "./transfer-manager";
 import { readCanonicalDownload, finalizedCanonicalObject } from "./canonical-download";
 import { inspectDownloadMembers } from "./download-members";
 import { validateDaemonBinding, type RetirementDaemonSnapshot } from "./torrent-retirement-transmission";
 import { downloadLocation, sameFiles, type Qualification } from "./transfer-controls";
-import type { ItemServices, Transfer } from "./item-family";
+import type { ItemServices } from "./item-family";
+import type { Transfer } from "@podible/application/item-command";
 
 // Sealed downloads and optimistic registrations use different vault layouts.
 // Neither a file list nor a catalog match proves ownership of that layout.

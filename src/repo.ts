@@ -10,6 +10,7 @@ import { IdentityStore } from "./db/identity-store";
 import { assertPositiveInt } from "./db/positive-id";
 import { BookReleases } from "./library/book-releases";
 import { RegistrationCache } from "./db/registration-cache";
+import { inspectMetainfo } from "./media/metainfo";
 import { ChapterStore } from "./library/chapter-store";
 import { OperationStore } from "./db/operations";
 import { Database } from "bun:sqlite";
@@ -21,12 +22,13 @@ import { MovieShadowRepo } from "./movies/shadow-repo";
 import { MovieSeerrRepo } from "./movies/seerr-repo";
 import { ReleaseInboxRepo } from "./media/release-inbox";
 import { CrossSeedRepo } from "./media/cross-seed-state";
-import { formatJobs, managedRoots } from "./media/formats";
+import { formatJobs } from "@podible/application/formats";
+import { managedRoots } from "./media/formats";
 import { TransferMetricsRepo } from "./media/transfer-metrics";
 import { TrackerAnnounceState } from "./media/tracker-announce-state";
 import { ReleaseHealthRepo } from "./media/release-health";
 import { setStewardshipBindingProof, type StewardshipProof } from "./db/lifecycle/transfers";
-import { TorrentRecordsRepo } from "./media/torrent-records";
+import { TorrentRecordsRepo } from "./db/torrent-records";
 import type { TorrentRef, DownloadLocation } from "./media/torrent-client";
 import type { CrossSeedScope } from "./media/cross-seed-state";
 import { BookTorrentsRepo } from "./media/book-torrents";
@@ -63,7 +65,19 @@ export class BooksRepo extends JobStore {
   readonly catalog: BookCatalog;
   readonly assets: BookAssets;
   get notifications() { return new NotificationsRepo(this.db, this.beforeWrite); }
-  get registrationCache() { return new RegistrationCache(this.db, this.beforeWrite, this.trackerAnnounces, this.transferMetrics); }
+  get registrationCache() {
+    const announces = this.trackerAnnounces, metrics = this.transferMetrics;
+    return new RegistrationCache(this.db, this.beforeWrite, {
+      inspect: inspectMetainfo,
+      beforeFetch: (provider, bytes) => announces.initialize(provider, bytes),
+      stored(key, provider, bytes, at, url, fetched) {
+        metrics.learnMetainfo(bytes, provider, at, url);
+        if (!fetched || !provider) return bytes;
+        announces.recordFetch(provider, key, bytes);
+        return announces.currentMetainfo(provider, bytes);
+      },
+    });
+  }
   get trackerAnnounces() { return new TrackerAnnounceState(this.db, this.beforeWrite); }
   get activityReads() { return new ActivityReads(this.db); }
   get transferMetrics() {
@@ -73,7 +87,7 @@ export class BooksRepo extends JobStore {
   get releaseHealth() { return new ReleaseHealthRepo(this.db, this.beforeWrite); }
   get transfers() { return new TorrentRecordsRepo(this.db, this.beforeWrite); }
   reuseTorrent(ref: TorrentRef) { return this.transfers.get(ref.clientId, ref.nativeId); }
-  reserveReuseTorrent(ref: TorrentRef, location: DownloadLocation, offerKey: string, scope: CrossSeedScope | {transfer:import('./media/item-family').Transfer}, operationId: string) {
+  reserveReuseTorrent(ref: TorrentRef, location: DownloadLocation, offerKey: string, scope: CrossSeedScope | {transfer:import("@podible/application/item-command").Transfer}, operationId: string) {
     return this.transaction(() => {
       const rootId = "media" in scope ? formatJobs[scope.media].rootId : "items";
       if (rootId !== location.rootId) throw new Error("Reuse location belongs to another media root");

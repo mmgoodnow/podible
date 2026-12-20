@@ -7,7 +7,7 @@ import path from "node:path";
 import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { adoptContentFile } from "../../src/media/content-store";
-import { reuseDigest } from "../../src/media/reuse-plan";
+import { reuseDigest } from "@podible/application/reuse-digest";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { tvPackRetirementNominationKey } from "../../src/tv/pack-retirement-nominations";

@@ -1,7 +1,7 @@
 import { contributionOffer, grantDestination, writerSource } from "@podible/lifecycle/contributions";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
-import { bookTransferIntent } from "../../media/book-search";
+import { bookTransferIntent } from "@podible/application/book-search";
 
 const placement = bookTransferIntent.pick({manifestationId:true,sequenceInManifestation:true,
   audioEditionRequestId:true,repairReviewJobId:true});

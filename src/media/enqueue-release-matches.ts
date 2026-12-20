@@ -1,4 +1,4 @@
-import { formatJobs } from "./formats";
+import { formatJobs } from "@podible/application/formats";
 import type { BooksRepo } from "../repo";
 import type { IndexerMedia } from "./indexer-gateway";
 

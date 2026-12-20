@@ -6,7 +6,8 @@ import { bookAddObservation } from "../media/book-torrents";
 import { reconcileRegistration, type RegistrationCheck } from "./settle-add";
 import { registrationReference, releaseOfferFromResult } from "../media/offers";
 import type { BookProgress } from "./book-operation";
-import { assertWorkerActive, type WorkerContext } from "./context";
+import { assertActive as assertWorkerActive } from "@podible/application/capabilities";
+import { type WorkerContext } from "./context";
 
 type Selection = NonNullable<ReturnType<BookProgress["read"]>>;
 

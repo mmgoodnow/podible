@@ -1,4 +1,5 @@
-import { assertActive, log, type LogSink, type Repository, type Settings } from "../runtime/capabilities";
+import { assertActive, log, type LogSink } from "@podible/application/capabilities";
+import { type Repository, type Settings } from "../runtime/capabilities";
 import { checkChunk, chunkDigest, type EpubChapterEntry, type EpubTextKind, type EpubWord, type StoredTranscriptPayload,
   type StoredTranscriptUtterance, type TranscriptChunkPlan, type TranscriptSegment, type TranscriptWord,
   type PersistedTranscriptChunk, type TranscribedChunk } from "./chapter-evidence";

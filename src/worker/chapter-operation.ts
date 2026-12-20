@@ -1,7 +1,8 @@
 import { z } from "zod";
 import type { Claim } from "../db/operations";
 import { chapterInputs, computeManifestationFingerprint, processChapterAnalysisJob } from "../library/chapter-analysis";
-import type { LogSink, Repository, Settings } from "../runtime/capabilities";
+import type { LogSink } from "@podible/application/capabilities";
+import type { Repository, Settings } from "../runtime/capabilities";
 import { runJobOperation } from "./job-operation";
 
 const cursor = z.object({

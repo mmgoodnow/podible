@@ -1,7 +1,7 @@
 import { playableVideoMember } from "@podible/video/containers";
 import { z } from "zod";
-import { reuseDigest } from "../media/reuse-plan";
-import type { TorrentRecord } from "../media/torrent-records";
+import { reuseDigest } from "@podible/application/reuse-digest";
+import type { TorrentRecord } from "@podible/lifecycle/registration";
 import { tvSourceSchema } from "./source-reuse";
 import type { TvContentFile, TvVersion } from "./types";
 

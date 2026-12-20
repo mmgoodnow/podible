@@ -1,11 +1,12 @@
 import { daemonRemovalProof, RemovalNotSent, type DaemonBinding, type RetirementDaemon, type RetirementDaemonSnapshot } from "./torrent-retirement-transmission";
 import { executeRetirement, type RetirementEvidence, type RetirementReceipt } from "@podible/engine/retirement";
 import { assertDownloadIdentity, matchesTorrent } from "./download-lifecycle";
-import { torrentLocation, type TorrentRecord } from "./torrent-records-schema";
+import { torrentLocation, type TorrentRecord } from "@podible/lifecycle/registration";
 import type { CrossSeedRepo, OptimisticRegistration } from "./cross-seed-state";
 import { TorrentNotFoundError, type DownloadLocation, type SeedClient, type TorrentClient, type TorrentRef, type TorrentSnapshot } from "./torrent-client";
 import { withRegistrationLock } from "./torrent-use";
-import type { FileRecord, Transfer } from "./item-family";
+import type { FileRecord } from "@podible/engine/item";
+import type { Transfer } from "@podible/application/item-command";
 
 export function downloadLocation(ref:TorrentRef) {
   return {rootId:"items",relativePath:"transfer-"+ref.nativeId};

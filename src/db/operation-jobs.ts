@@ -1,5 +1,5 @@
-import { dispatch as copyWork } from "../media/reuse-command";
-import { reuseFailure } from "../media/reuse-failure";
+import { dispatch as copyWork } from "@podible/application/reuse-command";
+import { reuseFailure } from "@podible/application/reuse-failure";
 import { isJobStage, isOperationJob, JOB_TYPES, jobPolicy } from "../job-types";
 import { terminalHistoryReader } from "./terminal-history";
 import { sql } from "kysely";

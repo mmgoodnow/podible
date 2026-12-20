@@ -6,7 +6,9 @@ import { candidateRejection } from "@podible/engine/rules";
 import { familyFor } from "../media/item-family";
 import type { Scope } from "./acquisition-operation";
 import type { OrderedInput } from "./acquisition-input";
-import type { Coverage, ReleaseChoice, ItemServices, Selection } from "../media/item-family";
+import type { Coverage } from "@podible/engine/item";
+import type { ReleaseChoice, Selection } from "@podible/application/item-command";
+import type { ItemServices } from "../media/item-family";
 import { downloadLocation, observedRegistration } from "../media/transfer-controls";
 import { downloadDirectory } from "../media/transfer-manager";
 

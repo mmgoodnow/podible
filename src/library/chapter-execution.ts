@@ -1,4 +1,4 @@
-import { assertActive, type Lease } from "../runtime/capabilities";
+import { assertActive, type Lease } from "@podible/application/capabilities";
 import { isExecutionInterruption } from "../runtime/execution-control";
 
 export type ChapterExecutionContext = Lease & {

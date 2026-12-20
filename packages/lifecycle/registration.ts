@@ -2,6 +2,9 @@ import type { Database } from "bun:sqlite";
 import { z } from "zod";
 
 export type TorrentOwnership = { backend:string|null; root_path:string|null; root_token:string|null; ownership_tag:string|null };
+export type TorrentRecord = TorrentOwnership & {
+  id: number; transfer_id: string; client_id: string; native_id: string; location_json: string; offer_key: string; observation_json: string | null;
+};
 const locationSchema = z.strictObject({rootId:z.string().min(1),relativePath:z.string().min(1)});
 export function torrentLocation(value:unknown) { return locationSchema.parse(value); }
 
@@ -80,44 +83,6 @@ export function installRegistrationJournal(db: Database) {
       ON lifecycle_removals(json_extract(value_json,'$.bindingKey')) WHERE ${liveBinding}`);
 }
 
-export function migrateRegistrationJournal(db: Database) {
-  if (!db.inTransaction) throw new Error("Registration migration requires a transaction");
-  installRegistrationJournal(db);
-  const journal = new RegistrationJournal(db);
-  for (const kind of ["intent","admission"]) {
-    const prefix = "torrent-retirement:"+kind+":v1:";
-    const insert = kind === "intent"
-      ? db.query("INSERT INTO lifecycle_removals(key,value_json) VALUES(?,?)")
-      : db.query("INSERT INTO lifecycle_admissions(key,value_json) VALUES(?,?)");
-    for (const row of db.query<{key:string;value_json:string},[string]>(
-      "SELECT key,value_json FROM app_state WHERE key GLOB ?").all(prefix+"*")) {
-      const id = row.key.slice(prefix.length);
-      const value = JSON.parse(row.value_json);
-      if (kind === "intent") {
-        if (removalIntent.strip().parse(value).operationId !== id) throw new Error("Retirement identity mismatch");
-      } else {
-        digest.parse(id);
-        if (value?.claim && value.claim.ref === undefined) {
-          const prior = db.query<{value_json:string},[string]>("SELECT value_json FROM lifecycle_removals WHERE key=?").get(value.claim.operationId);
-          if (!prior) throw new Error("Missing retirement intent");
-          value.claim.ref = refSchema.strip().parse(JSON.parse(prior.value_json));
-        }
-        stateSchema.parse(value);
-      }
-      insert.run(id,JSON.stringify(value));
-    }
-    db.run("DELETE FROM app_state WHERE key GLOB ?",[prefix+"*"]);
-  }
-  journal.pending();
-  const bindings = "torrent-retirement:binding:v1:";
-  for (const row of db.query<{key:string;value_json:string},[string]>(
-    "SELECT key,value_json FROM app_state WHERE key GLOB ?").all(bindings+"*")) {
-    if (journal.bindingOperation(row.key.slice(bindings.length)) !== JSON.parse(row.value_json))
-      throw new Error("Conflicting retirement owner");
-  }
-  db.run("DELETE FROM app_state WHERE key GLOB ?",[bindings+"*"]);
-  db.exec("DROP INDEX IF EXISTS lifecycle_pending_registrations");
-}
 export const journalDigest = (value: unknown) => new Bun.CryptoHasher("sha256").update(JSON.stringify(value)).digest("hex");
 const key = (ref: RegistrationRef) => journalDigest([ref.clientId,ref.infoHash]);
 type Table = "lifecycle_removals" | "lifecycle_admissions";
@@ -222,6 +187,10 @@ export class RegistrationJournal {
     if (state.claim) return {status:"pending"} as const;
     if (state.users.length) return {status:"busy"} as const;
     return {status:"idle",revision:state.useRevision} as const;
+  }
+
+  assertNoPendingRetirements() {
+    if (this.pending().length) throw new Error("Torrent record retirement is unresolved; configuration changes are fenced");
   }
 
   pending() {

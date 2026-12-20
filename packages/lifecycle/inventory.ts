@@ -1,6 +1,5 @@
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
-import { installVersionOrigins, installTransferFiles, registrationColumn, registrationIndex, installRegistrations, transferCustodySchema } from "./schema";
 import { reservationManifest } from "./attempts";
 import { ReleaseStore } from "./releases";
 import { RegistrationJournal, torrentLocation, type TorrentOwnership } from "./registration";
@@ -144,39 +143,6 @@ const layout = z.union([z.literal("canonical"), z.array(z.object({
 })).nonempty()]);
 
 export class InventoryStore {
-  static migrateVersionOrigins(db: Database) {
-    if (!db.inTransaction) throw Error("Origin conversion requires a transaction");
-    if (db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='lifecycle_version_origins'").get()) return;
-    db.exec("DROP VIEW lifecycle_transfer_files; DROP INDEX lifecycle_transfer_versions; DROP INDEX lifecycle_release_versions");
-    installVersionOrigins(db);
-    db.exec(`INSERT INTO lifecycle_version_origins
-      SELECT t.version_id,t.acquisition_id,t.transfer_id,r.release_id,t.part
-      FROM lifecycle_version_transfers t FULL JOIN lifecycle_version_releases r USING(version_id,acquisition_id,part);`);
-    db.exec("DROP TABLE lifecycle_version_releases; DROP TABLE lifecycle_version_transfers");
-    installTransferFiles(db);
-  }
-
-  static migrateLayouts(db: Database) {
-    if (!db.inTransaction) throw Error("Layout conversion must be atomic");
-    if (!db.query("SELECT 1 FROM pragma_table_info('lifecycle_transfers') WHERE name='layout_json'").get())
-      db.exec("ALTER TABLE lifecycle_transfers ADD COLUMN layout_json TEXT CHECK(layout_json IS NULL OR json_valid(layout_json))");
-    const rows = db.query<{key:string;value_json:string},[]>(`SELECT key,value_json FROM app_state
-      WHERE key GLOB 'canonical-book-download:*' OR key GLOB 'download-members:*'`).all();
-    for (const {key,value_json} of rows) {
-      const canonical = key.startsWith("canonical-book-download:");
-      const value = canonical ? "canonical" : layout.parse(JSON.parse(value_json));
-      const root = canonical ? z.string().min(1).parse(JSON.parse(value_json).rootToken) : null;
-      if (!canonical && !Array.isArray(value)) throw Error("Invalid file list");
-      const result = db.run(`UPDATE lifecycle_transfers SET layout_json=? WHERE layout_json IS NULL
-        AND id IN (SELECT transfer_id FROM lifecycle_transfer_custody)
-        AND CASE WHEN ? IS NULL THEN 'download-members:'||native_id=?
-          ELSE 'canonical-book-download:'||client_id||':'||native_id=? AND root_token=? END`,
-        [JSON.stringify(value),root,key,key,root]);
-      if (result.changes !== 1) throw Error("Cannot associate download layout with one transfer");
-      db.run("DELETE FROM app_state WHERE key=?", [key]);
-    }
-  }
-
   pinLayout(id: string, value: z.input<typeof layout>) {
     const encoded = JSON.stringify(layout.parse(value));
     if (!this.db.run(`UPDATE lifecycle_transfers SET layout_json=?
@@ -196,61 +162,11 @@ export class InventoryStore {
       .run(proof,clientId,nativeId);
   }
 
-  static migrateCustody(db: Database) {
-    if (!db.inTransaction) throw new Error("Custody migration requires a transaction");
-    if (!db.query("SELECT 1 FROM sqlite_schema WHERE name='book_torrent_owners'").get()) return;
-    const fields = ["backend","root_path","root_token","ownership_tag","stewardship_binding_json"];
-    if (!db.query("SELECT 1 FROM sqlite_schema WHERE name='lifecycle_transfer_custody'").get()) {
-      db.exec(transferCustodySchema);
-      for (const field of fields) db.exec("ALTER TABLE lifecycle_transfers ADD COLUMN " + field + " TEXT");
-    }
-    db.exec(`INSERT INTO lifecycle_transfer_custody(transfer_id,work_id,created_at)
-      SELECT 'torrent:'||torrent_id,'book:'||book_id,created_at FROM book_torrent_owners;
-      UPDATE lifecycle_transfers AS t SET (${fields.join(",")})=(${fields.map(field => "k."+field).join(",")})
-        FROM torrent_keys k WHERE k.transfer_id=t.id`);
-    if (db.query(`SELECT 1 FROM torrent_keys k LEFT JOIN lifecycle_transfers t ON k.transfer_id=t.id
-          WHERE t.id IS NULL OR ${fields.map(field => "k."+field+" IS NOT t."+field).join(" OR ")} LIMIT 1`).get())
-      throw new Error("Unmatched transfer authority");
-    db.exec("DROP TABLE book_torrent_owners");
-    for (const field of fields) db.exec("ALTER TABLE torrent_keys DROP COLUMN " + field);
-  }
-
-  static migrateRegistrations(db: Database) {
-    if (!db.inTransaction) throw new Error("Transfer migration requires a transaction");
-    if (!db.query("SELECT 1 FROM sqlite_schema WHERE name='lifecycle_transfer_sequence'").get())
-      installRegistrations(db);
-    db.exec(`UPDATE lifecycle_transfers AS t SET registration_id=k.id,location_json=k.location_json,
-        offer_key=k.offer_key,observation_json=k.observation_json FROM torrent_keys k WHERE k.transfer_id=t.id`);
-    if (db.query(`SELECT id,transfer_id,location_json,offer_key,observation_json FROM torrent_keys
-      EXCEPT SELECT registration_id,id,location_json,offer_key,observation_json FROM lifecycle_transfers`).get())
-      throw new Error("Unmatched transfer registration");
-    db.exec(`INSERT INTO lifecycle_transfer_sequence SELECT max(
-      coalesce((SELECT seq FROM sqlite_sequence WHERE name='torrent_keys'),0),
-      coalesce((SELECT max(registration_id) FROM lifecycle_transfers),0))`);
-  }
-
   private nextRegistration() {
     const row = this.db.query<{issued:number},[]>(
       "UPDATE lifecycle_transfer_sequence SET issued=issued+1 RETURNING issued").get();
     if (!row) throw new Error("Missing transfer sequence");
     return row.issued;
-  }
-
-  static migrateOpaqueRegistrations(db: Database) {
-    if (!db.inTransaction) throw new Error("Registration migration requires a transaction");
-    // Replace only the column that owns the CHECK. Keep referenced transfer rows in place.
-    db.exec(`CREATE TEMP TABLE saved_registrations AS
-        SELECT id,registration_id,location_json,offer_key,observation_json
-        FROM lifecycle_transfers WHERE registration_id IS NOT NULL;
-      DROP INDEX lifecycle_registration;
-      ALTER TABLE lifecycle_transfers DROP COLUMN registration_id;
-      UPDATE lifecycle_transfers SET location_json=NULL,offer_key=NULL,observation_json=NULL
-        WHERE id IN (SELECT id FROM saved_registrations);
-      ALTER TABLE lifecycle_transfers ADD COLUMN ${registrationColumn};
-      ${registrationIndex};
-      UPDATE lifecycle_transfers AS t SET registration_id=s.registration_id,location_json=s.location_json,
-        offer_key=s.offer_key,observation_json=s.observation_json FROM saved_registrations s WHERE s.id=t.id;
-      DROP TABLE temp.saved_registrations;`);
   }
 
   // An opaque receipt must name the existing reservation. A new identity

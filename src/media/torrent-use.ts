@@ -1,35 +1,27 @@
-import type { Database } from "bun:sqlite";
+import type { RegistrationRef } from "@podible/lifecycle/registration";
 import { settleObservedAdd } from "@podible/engine/parts";
 import type { BooksRepo } from "../repo";
 import type { TorrentRef } from "./torrent-client";
 import { withKeyedMutex } from "../runtime/keyed-mutex";
 import { effectCheckpoint, manualEffectId, runEffectId } from "../runtime/execution-effects";
-import { assertTorrentDatabaseWritable, type TorrentRecordRef } from "./torrent-retirement-admission";
-
-const privateRef = (ref: TorrentRecordRef) => /^transmission:[a-f0-9-]{36}$/.test(ref.clientId);
-
-/** Repository guard; called inside the same transaction as publishing a new binding. */
-export function assertTorrentUseWritable(db: Database, ref: TorrentRecordRef) {
-  if (privateRef(ref)) assertTorrentDatabaseWritable(db, ref);
-}
 
 export type AdmissionStore = Pick<BooksRepo,"transaction"|"registrations">;
 
-export function reservedAddId(ref:TorrentRecordRef, admission:string) {
+export function reservedAddId(ref:RegistrationRef, admission:string) {
   const key = [admission,ref.clientId,ref.infoHash];
   return runEffectId(key) ?? manualEffectId(key);
 }
 
 /** Caller holds the registration mutex. Only the matching successful binding
  * transaction can release an add whose daemon acknowledgement may be lost. */
-export function downloadAddId(ref: TorrentRecordRef, owner: string, acquisitionId: number, location: string) {
+export function downloadAddId(ref: RegistrationRef, owner: string, acquisitionId: number, location: string) {
   const key = ["download-add", owner, acquisitionId, ref.clientId, ref.infoHash, location];
   return runEffectId(key) ?? manualEffectId(key);
 }
 
 // Observe outside SQLite. Publish the binding, advance the operation and
 // release only this dispatch's protection in one synchronous transaction.
-export function settleRegistration<T>(store:AdmissionStore, key:TorrentRecordRef, observed:TorrentRef|null, input:{
+export function settleRegistration<T>(store:AdmissionStore, key:RegistrationRef, observed:TorrentRef|null, input:{
   operationId:string;
   token?:string;
   requirePriorHold?:boolean;
@@ -47,7 +39,7 @@ export function settleRegistration<T>(store:AdmissionStore, key:TorrentRecordRef
   });
 }
 
-export function withRegistrationLock<T>(ref: TorrentRecordRef, action: () => Promise<T>) {
+export function withRegistrationLock<T>(ref: RegistrationRef, action: () => Promise<T>) {
   const key = JSON.stringify([ref.clientId, ref.infoHash]);
   return withKeyedMutex({ kind: "registration", key }, action);
 }

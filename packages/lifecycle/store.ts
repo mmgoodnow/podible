@@ -45,7 +45,7 @@ export function admitOnce(db:Database, commandId:string|undefined, digest:string
 }
 export { recordImports, confirmImport, importEvidence, type Incoming } from "./imports";
 export { choiceSlots, consumerManifest, provenConsumers, provenFiles, provenOrigins, unprovenSources, versionsWithOrigins } from "./inventory";
-export { migrateDecisions, attemptDemand, transferClaims, reservationManifest, type Authority } from "./attempts";
+export { attemptDemand, transferClaims, reservationManifest, type Authority } from "./attempts";
 export { IncompletePublication } from "./versions";
 export { DemandStore, AttemptStore, InventoryStore, VersionStore };
 export { assertVersionMembership, fileManifest, lostVersionFiles, publicationFileUse, retainedVersionFiles } from "./versions";
@@ -146,30 +146,6 @@ export class LifecycleStore {
       if (!plan) throw new Error("No active request for this user");
       return plan;
     });
-  }
-  migrateStagedPublications() {
-    const versions = new VersionStore(this.db);
-    const batches = this.db.query<{id:string; owner:string|null; at:string},[]>(
-      `SELECT DISTINCT p.version_id AS id,v.acquisition_id AS owner,v.created_at AS at
-       FROM lifecycle_publications p JOIN lifecycle_versions v ON v.id=p.version_id
-       WHERE p.status='staged' AND p.scope IS NULL`).all();
-    for (const {id,owner,at} of batches) {
-      if (!owner) throw new Error("Unowned staged publication");
-      versions.adoptStaged(owner,id,at);
-      this.assertStaged(owner,id);
-    }
-  }
-  migratePublicationPins() {
-    const versions = new VersionStore(this.db);
-    const intents = this.db.query<{scope:string;owner:string|null;version:string;at:string},[]>(`
-      SELECT scope,publisher_id AS owner,version_id AS version,created_at AS at
-      FROM lifecycle_publication_intents ORDER BY scope`).all();
-    for (const {scope,owner,version,at} of intents) {
-      if (owner && scope===attemptScope(owner)) {
-        this.assertStaged(owner,version);
-        versions.migrateAttemptPin(owner,version,at);
-      } else versions.requireRecoverablePublication(scope,version);
-    }
   }
   // A checkpoint can attest to publisher I/O, never choose the version.
   // Before a projection is reserved, an interrupted import has only the

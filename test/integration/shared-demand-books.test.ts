@@ -4,7 +4,7 @@ import { expect, test } from "bun:test";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { previousBook } from "../fixtures/application";
+import { bridge, previousBook } from "../fixtures/application";
 import { openDatabase, initializeApplication } from "../../src/db";
 import { queueBookSelection } from "../../src/media/book-selection";
 import { threeVolumes } from "../fixtures/three-volumes";
@@ -28,6 +28,7 @@ test("last withdrawal stops discovery without losing the book, even across offli
   await using temp = await fs.mkdtempDisposable(path.join(os.tmpdir(),"book-claim-"));
   const file = path.join(temp.path,"library.sqlite");
   const {id,reader,requestId} = previousBook(file,"withdraw");
+  bridge(file);
   using db = openDatabase(file);
   const repo = new BooksRepo(db);
   const check = () => {

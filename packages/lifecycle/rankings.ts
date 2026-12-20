@@ -39,12 +39,3 @@ export class RankingStore {
       AND json_type(plan_json,'$.acquisitionId') IS NOT NULL`).get(rankingId.parse(id));
   }
 }
-
-export function migrateRankingStore(db: Database) {
-  if (!db.inTransaction) throw new Error("Ranking migration requires a transaction");
-  for (const prefix of ["acquisition:ranking:", "release-selection:book:"]) {
-    db.run(`INSERT INTO lifecycle_rankings(ranking_id,plan_json)
-      SELECT substr(key,?),value_json FROM app_state WHERE key GLOB ?`, [prefix.length+1,prefix+"*"]);
-    db.run("DELETE FROM app_state WHERE key GLOB ?",[prefix+"*"]);
-  }
-}

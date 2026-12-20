@@ -1,4 +1,4 @@
-import { assertActive, type Lease } from "../runtime/capabilities";
+import { assertActive, type Lease } from "@podible/application/capabilities";
 import { downloadCover } from "./covers";
 import { queueMissingCoverGeneration } from "./cover-generation";
 import { fetchOpenLibraryMetadata } from "./openlibrary";

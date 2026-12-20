@@ -1,6 +1,6 @@
 import { isOperationJob, jobPolicy } from "../job-types";
 import { IncompletePublication } from "@podible/lifecycle/store";
-import { itemCommand } from "../media/item-family";
+import { itemCommand } from "@podible/application/item-command";
 import { bookLockKey, seedAdmission, videoLockKey } from "../media/reuse-policy";
 import type { JobRow, MediaType } from "../app-types";
 import type { BooksRepo } from "../repo";

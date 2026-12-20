@@ -1,8 +1,9 @@
 import { substitution, type RejectionPolicy, type Terminal } from "@podible/engine/acquisition";
 import type { JobRow, ReleaseRow } from "../app-types";
-import { bookJobs } from "../media/formats";
+import { bookJobs } from "@podible/application/formats";
 import { bookAutomaticUpgradeAllowed } from "../library/quality-state";
-import { assertWorkerActive, type WorkerContext } from "./context";
+import { assertActive as assertWorkerActive } from "@podible/application/capabilities";
+import { type WorkerContext } from "./context";
 import { requestedForJob } from "./book-demand";
 
 export function bookRecovery(ctx: WorkerContext, job: JobRow, release: ReleaseRow,

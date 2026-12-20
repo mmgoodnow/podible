@@ -2,11 +2,13 @@ import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
+import { Database } from "bun:sqlite";
+import { execFileSync } from "node:child_process";
+import { archivedWorker, bridge, historicalFixture } from "../fixtures/application";
 import { openDatabase } from "../../src/db";
 import { journalDigest } from "@podible/lifecycle/registration";
-import { requireCurrentInstallation } from "../../src/db/lifecycle/installation";
 import { BooksRepo } from "../../src/repo";
-import { TorrentRecordsRepo } from "../../src/media/torrent-records";
+import { TorrentRecordsRepo } from "../../src/db/torrent-records";
 import type { TorrentSnapshot } from "../../src/media/torrent-client";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 
@@ -25,26 +27,41 @@ function fixture() {
   return { db, repo, book, release, reserve, records: new TorrentRecordsRepo(db) };
 }
 
-test("layout conversion restores both download modes and rolls back on a changed root", () => {
-  const {db, repo, reserve} = fixture();
-  try {
-    const direct = repo.bookTorrents.reserve(reserve);
-    const managed = repo.bookTorrents.reserve({...reserve, infoHash:"b".repeat(40)});
-    const files = [{path:"book.mp3",size:42}];
-    const key = "canonical-book-download:" + clientId + ":" + managed.info_hash;
-    db.exec("ALTER TABLE lifecycle_transfers DROP COLUMN layout_json; DROP TABLE lifecycle_test_demands; UPDATE lifecycle_installation SET revision=40");
-    for (const [id, value] of [["download-members:"+hash, files], [key, {rootToken:randomUUID()}]] as const)
-      db.run("INSERT INTO app_state VALUES(?,?,?)", [id,JSON.stringify(value),new Date().toISOString()]);
-    expect(() => requireCurrentInstallation(db)).toThrow("Cannot associate");
-    expect(db.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[40]]);
-    expect(db.query("SELECT count(*) FROM app_state WHERE key IN (?,?)").values(key,"download-members:"+hash)).toEqual([[2]]);
-    db.run("UPDATE app_state SET value_json=? WHERE key=?", [JSON.stringify({rootToken}),key]);
-    requireCurrentInstallation(db);
-    requireCurrentInstallation(db);
-    expect(repo.bookTorrents.members(direct)).toEqual(files);
-    expect(repo.bookTorrents.layout(managed)).toBe("canonical");
-    expect(db.query("SELECT count(*) FROM app_state WHERE key IN (?,?)").values(key,"download-members:"+hash)).toEqual([[0]]);
-  } finally { db.close(); }
+test("historical layouts restore both download modes and roll back on a changed root", () => {
+  const file = historicalFixture();
+  const managed = "b".repeat(40);
+  const files = [{path:"book.mp3",size:42}];
+  const key = "canonical-book-download:"+clientId+":"+managed;
+  const members = "download-members:"+hash;
+  execFileSync(process.execPath,["-e",`
+    import { openDatabase } from "./src/db";
+    import { BooksRepo } from "./src/repo";
+    using db = openDatabase(process.env.FIXTURE);
+    const repo = new BooksRepo(db);
+    repo.ensureSettings();
+    const book = repo.catalog.createBook({title:"Consolidation",author:"Fixture"});
+    for (const infoHash of ["${hash}","${managed}"])
+      repo.bookTorrents.reserve({infoHash,bookId:book.id,clientId:"${clientId}",rootPath:"/library/.podible/downloads",rootToken:"${rootToken}"});
+  `],{cwd:archivedWorker(38),env:{...process.env,FIXTURE:file}});
+  {
+    using old = new Database(file);
+    for (const [id,value] of [[members,files],[key,{rootToken:randomUUID()}]] as const)
+      old.run("INSERT INTO app_state VALUES(?,?,?)",[id,JSON.stringify(value),new Date().toISOString()]);
+  }
+  expect(()=>bridge(file)).toThrow("Cannot associate");
+  const count = "SELECT count(*) FROM app_state WHERE key IN (?,?)";
+  {
+    using old = new Database(file);
+    expect(old.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[38]]);
+    expect(old.query(count).values(key,members)).toEqual([[2]]);
+    old.run("UPDATE app_state SET value_json=? WHERE key=?",[JSON.stringify({rootToken}),key]);
+  }
+  bridge(file);
+  using db = openDatabase(file);
+  const {bookTorrents} = new BooksRepo(db);
+  expect(bookTorrents.members(bookTorrents.get(hash)!)).toEqual(files);
+  expect(bookTorrents.layout(bookTorrents.get(managed)!)).toBe("canonical");
+  expect(db.query(count).values(key,members)).toEqual([[0]]);
 });
 
 function screenAcquisitions(repo: BooksRepo) {

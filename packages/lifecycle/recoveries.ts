@@ -105,35 +105,3 @@ export class RecoveryStore {
       throw new Error("Missing, mismatched or completed recovery target");
   }
 }
-
-export function migrateRecoveryStore(db:Database) {
-  const store = new RecoveryStore(db);
-  db.transaction(() => {
-    const legacy = new Map(db.query<{key:string;value_json:string},[]>(`SELECT key,value_json FROM app_state
-      WHERE key='recovery-operation-index' OR key GLOB 'recovery-operation:*'`).all().map(row => [row.key, row.value_json]));
-    if (!legacy.size) return;
-    const index = z.array(z.string().uuid()).max(operationLimit).parse(JSON.parse(legacy.get("recovery-operation-index") ?? "[]"));
-    legacy.delete("recovery-operation-index");
-    const binding = z.strictObject({descriptor:digest, targets:targets.optional()});
-    for (const id of index) {
-      const name = "recovery-operation:" + id;
-      const prior = binding.parse(JSON.parse(legacy.get(name) ?? "null"));
-      legacy.delete(name);
-      db.run("INSERT INTO lifecycle_recovery_operations(operation_id,descriptor) VALUES(?,?)",[id,prior.descriptor]);
-      if (prior.targets && store.bind({operationId:id,targets:prior.targets}) !== true)
-        throw new Error("Invalid recovery command digest");
-      for (const [path,json] of legacy) {
-        if (!path.startsWith(name + ":")) continue;
-        const result = receipt.parse(JSON.parse(json));
-        const {key,revision,...data} = result;
-        if (path !== [name,key.namespace,key.id].join(":")) throw new Error("Invalid recovery receipt identity");
-        if (prior.targets) store.record(id,result);
-        else db.run(`INSERT INTO lifecycle_recovery_targets(operation_id,namespace,resource_id,revision,receipt_json)
-          VALUES(?,?,?,?,?)`,[id,key.namespace,key.id,revision,JSON.stringify(data)]);
-        legacy.delete(path);
-      }
-    }
-    if (legacy.size) throw new Error("Unindexed recovery records");
-    db.run("DELETE FROM app_state WHERE key='recovery-operation-index' OR key GLOB 'recovery-operation:*'");
-  })();
-}

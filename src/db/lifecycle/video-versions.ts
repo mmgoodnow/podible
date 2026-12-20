@@ -1,7 +1,6 @@
 import { evaluateVideoQuality, videoFactsSchema, videoQualityPolicySchema } from "@podible/video/quality";
 import { DemandStore, VersionStore } from "@podible/lifecycle/store";
 import type { Database } from "bun:sqlite";
-import type { TvContentFile, TvTarget } from "../../tv/types";
 
 type Video = "movie" | "tv";
 
@@ -62,8 +61,8 @@ export function recordMovieVersion(db: Database, target: { id: number; movie_id:
   return id;
 }
 
-export function recordTvVersion(db: Database, target: TvTarget, acquisitionId: number,
-  facts: string, createdAt: string, files: TvContentFile[]) {
+export function recordTvVersion(db: Database, target: { id: number; entry_id: number },
+  acquisitionId: number, facts: string, createdAt: string, files: { id: string; episodeIds: number[] }[]) {
   const { id } = db.query<{ id: number }, [number, number, string]>(
     "INSERT INTO tv_version_keys(target_id,entry_id,facts_json) VALUES(?,?,?) RETURNING id"
   ).get(target.id, target.entry_id, facts)!;

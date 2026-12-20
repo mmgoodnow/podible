@@ -1,7 +1,7 @@
 import { explainFailure as normalizedAdminError, jobActive, jobOutcome } from "../job-outcome";
 export { normalizedAdminError };
 import { isOperationJob, jobPolicy } from "../job-types";
-import { decisionSummary, historyLimit } from "../media/decision-summary";
+import { decisionSummary, historyLimit } from "@podible/application/decision-summary";
 import { underPressure } from "@podible/engine/retention";
 import { movieProgress } from "../movies/acquisition-state";
 import { tvDecisionProgress, waitingPackSchema } from "../tv/decision";

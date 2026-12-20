@@ -6,7 +6,8 @@ import {
 } from "../library/hydration";
 import type { BooksRepo } from "../repo";
 
-import { assertActive, type Lease, type Repository, log, type LogSink } from "../runtime/capabilities";
+import { assertActive, type Lease, log, type LogSink } from "@podible/application/capabilities";
+import { type Repository } from "../runtime/capabilities";
 
 export function queueStaleMetadataHydration(repo: BooksRepo): JobRow | null {
   const stale = repo.catalog.listBooksWithStaleOpenLibraryMetadata(CURRENT_OPENLIBRARY_METADATA_VERSION);

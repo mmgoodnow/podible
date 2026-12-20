@@ -7,7 +7,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { retirementFixture, retirementFixtureClient, retirementFixtureHash, retirementFixtureSecret } from "../fixtures/torrent-retirement";
 import { TorrentRetirement } from "../../src/media/torrent-retirement";
-import { assertTorrentDatabaseWritable, assertNoPendingTorrentRetirements, createOrphanRetirementFence } from "../../src/media/torrent-retirement-admission";
+import { createOrphanRetirementFence } from "../../src/media/torrent-retirement-admission";
 import { allTrackerRetirementEvidence, qualifiedRetirementEvidence, readRetirementEvidence, recordRetirementEvidence, retirementDigest } from "../../src/media/torrent-retirement-evidence";
 import { daemonRemovalProof, privateRetirementDaemon } from "../../src/media/torrent-retirement-transmission";
 import { testWorker } from "../fixtures/native-worker";
@@ -19,7 +19,7 @@ import { stewardshipBinding } from "../../src/media/torrent-stewardship";
 import { hashSessionToken } from "../../src/auth";
 import { openDatabase } from "../../src/db";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
-import { TorrentRecordsRepo } from "../../src/media/torrent-records";
+import { assertTorrentDatabaseWritable, TorrentRecordsRepo } from "../../src/db/torrent-records";
 import { InventoryStore, LifecycleStore } from "@podible/lifecycle/store";
 import { RetirementStore } from "@podible/lifecycle/retirement";
 import { BooksRepo } from "../../src/repo";
@@ -51,13 +51,13 @@ test("an item removal and a producer cannot both own a client registration acros
     turn.advance(planned!,"dispatching","send",authorize());
     using reopened = openDatabase(s.db.filename);
     const repo = new BooksRepo(reopened);
-    expect(() => assertNoPendingTorrentRetirements(repo)).toThrow("unresolved");
+    expect(() => repo.registrations.assertNoPendingRetirements()).toThrow("unresolved");
     expect(() => repo.transaction(() => repo.registrations.admit(s.ref,randomUUID()))).toThrow("retiring");
     expect(() => assertTorrentDatabaseWritable(reopened,s.ref)).toThrow("retiring");
     const resumed = new RetirementStore(reopened).removal("album",transfer,"op");
     expect(resumed.prior?.daemonIdentityDigest).toBe(daemonIdentityDigest);
     resumed.advance(resumed.prior!,"retired","absent");
-    expect(() => assertNoPendingTorrentRetirements(s.repo)).not.toThrow();
+    expect(() => s.repo.registrations.assertNoPendingRetirements()).not.toThrow();
     expect(() => s.repo.transaction(() => s.repo.registrations.admit(s.ref,randomUUID()))).toThrow("retired");
   } finally { await s.close(); }
 });
@@ -207,7 +207,7 @@ test("default orphan fence retires only the daemon record, with durable intent b
     expect(readRetirementEvidence(s.repo, s.binding.key)?.samples).toHaveLength(3);
     expect(() => s.repo.transaction(() => s.repo.registrations.admit(s.ref,randomUUID()))).toThrow("retired");
     expect(() => assertTorrentDatabaseWritable(s.db, s.ref)).toThrow("retired");
-    expect(() => assertNoPendingTorrentRetirements(s.repo)).not.toThrow();
+    expect(() => s.repo.registrations.assertNoPendingRetirements()).not.toThrow();
     const reads = s.readCount();
     expect(await s.service.execute(s.ctx, s.job, { ...s.locator, operationId })).toMatchObject({ status: "retired" });
     expect(s.readCount()).toBe(reads); expect(s.removeCount()).toBe(1);
@@ -469,7 +469,7 @@ test("unknown pre-effect acknowledgement retains admission closure and safely re
   try {
     const operationId = randomUUID(); s.rejectBeforeEffect();
     expect(await s.service.execute(s.ctx, s.job, { ...s.locator, operationId })).toMatchObject({ status: "pending" });
-    expect(s.record()).not.toBeNull(); expect(() => assertNoPendingTorrentRetirements(s.repo)).toThrow();
+    expect(s.record()).not.toBeNull(); expect(() => s.repo.registrations.assertNoPendingRetirements()).toThrow();
     expect(await s.service.execute(s.ctx, s.job, { ...s.locator, operationId })).toMatchObject({ status: "retired" });
     expect(s.removeCount()).toBe(2);
   } finally { await s.close(); }
@@ -520,7 +520,7 @@ test("intent persistence failure rolls back the claim and never performs removal
       BEGIN SELECT RAISE(ABORT,'intent persistence rejected'); END`);
     await expect(s.service.execute(s.ctx, s.job, { ...s.locator, operationId: randomUUID() })).rejects.toThrow("intent persistence rejected");
     expect(s.removeCount()).toBe(0); expect(s.service.pending()).toEqual([]);
-    expect(() => assertNoPendingTorrentRetirements(s.repo)).not.toThrow();
+    expect(() => s.repo.registrations.assertNoPendingRetirements()).not.toThrow();
     expect(() => assertTorrentDatabaseWritable(s.db, s.ref)).not.toThrow();
   } finally { await s.close(); }
 });

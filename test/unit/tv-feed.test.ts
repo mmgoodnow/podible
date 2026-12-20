@@ -1,5 +1,5 @@
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
-import { discoverCrossSeeds } from "../../src/media/cross-seed-feed";
+import { discoverCrossSeeds } from "../../src/worker/feed-matching";
 import { enqueueReleaseMatches } from "../../src/media/enqueue-release-matches";
 import { expect, test } from "bun:test";
 import { plausibleEpisodes } from "@podible/tv/episodes";
@@ -8,7 +8,9 @@ import { withdrawTvRequest } from "../../src/tv/service";
 import { BooksRepo } from "../../src/repo";
 import { ReleaseIndexerError, type ReleaseOffer } from "../../src/media/offers";
 import { refreshFeedOffer } from "../../src/media/feed-offers";
-import { matchTvFeed, type TvFeedContext, type TvFeedMatcher } from "../../src/tv/feed";
+import type { TvFeedMatcher } from "../../src/tv/feed";
+import { matchTvFeed } from "../../src/worker/feed-matching";
+import type { WorkerContext } from "../../src/worker/context";
 import { queueTvAcquisition, queueTvSeasons } from "../../src/tv/acquisition-input";
 import type { TvCatalogEntry } from "../../src/tv/types";
 import type { IndexerMedia, SearchResult } from "../../src/media/indexer-gateway";
@@ -47,7 +49,7 @@ function setup() {
   const ingest = (...results: SearchResult<IndexerMedia>[]) => repo.releaseInbox.ingest(feedId, results, new Date().toISOString());
   const ids = ingest(release("one"), release("two"));
   const job = (releaseIds = ids) => repo.createJob({ type: "tv_feed_match", payload: { releaseIds }, maxAttempts: 3 });
-  const ctx: TvFeedContext = { repo, getSettings: () => settings };
+  const ctx: WorkerContext = { repo, getSettings: () => settings };
   const matches: TvFeedMatcher = async ({ targets, offers }) => targets.map(t => ({
     targetId: t.targetId, releaseIndexes: offers.map((_, i) => i), reason: "Plausible native numbering or partial pack; verify downstream",
   }));

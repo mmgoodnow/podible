@@ -1,8 +1,8 @@
 import { contributionSchema, sourceSchema, sourceGuards } from "./contributions";
-import { rankingsSchema, migrateRankingStore } from "./rankings";
-import { recoveriesSchema, migrateRecoveryStore } from "./recoveries";
-import { selectionsSchema, migrateSelectionStore } from "./selections";
-import { reuseSchema, migrateReuse } from "./reuse";
+import { rankingsSchema } from "./rankings";
+import { recoveriesSchema } from "./recoveries";
+import { selectionsSchema } from "./selections";
+import { reuseSchema } from "./reuse";
 import type { Database } from "bun:sqlite";
 import { installRegistrationJournal } from "./registration";
 
@@ -36,8 +36,6 @@ export function indexDecisions(db: Database) {
 }
 
 function createDemand(db: Database) {
-  // The admission journal can precede a transfer (e.g. an add whose
-  // acknowledgement was lost). Keep existing registrations on conversion.
   db.exec(`CREATE TABLE IF NOT EXISTS app_state (
   key TEXT PRIMARY KEY,
   value_json TEXT NOT NULL,
@@ -85,7 +83,7 @@ export const authorizationIndex = "CREATE INDEX lifecycle_required_request ON li
 
 // Removing a catalog entry must not erase the authority needed to finish
 // seeding its files. The work identifier therefore survives as a tombstone.
-export const transferCustodySchema = `
+const transferCustodySchema = `
   CREATE TABLE lifecycle_transfer_custody(
     transfer_id TEXT PRIMARY KEY REFERENCES lifecycle_transfers(id),
     work_id TEXT NOT NULL, created_at TEXT NOT NULL
@@ -116,36 +114,21 @@ function installAttempts(db: Database) {
   `);
 }
 
-export const registrationColumn = `registration_id INTEGER CHECK(
-    (registration_id IS NULL AND location_json IS NULL AND offer_key IS NULL AND observation_json IS NULL)
-    OR (registration_id IS NOT NULL AND registration_id>0 AND id<>''
-      AND location_json IS NOT NULL AND offer_key IS NOT NULL))`;
-const registrationColumns = [
-  "location_json TEXT", "offer_key TEXT", "observation_json TEXT", registrationColumn,
-];
-export const registrationIndex = "CREATE UNIQUE INDEX lifecycle_registration ON lifecycle_transfers(registration_id)";
-const registrationSchema = `
-    ${registrationIndex};
-    CREATE INDEX torrent_by_offer ON lifecycle_transfers(offer_key);
-    CREATE TABLE lifecycle_transfer_sequence(issued INTEGER NOT NULL CHECK(issued>=0)) STRICT;
-    CREATE UNIQUE INDEX lifecycle_single_sequence ON lifecycle_transfer_sequence((1));
-  `;
-
-export function installRegistrations(db: Database) {
-  for (const column of registrationColumns)
-    db.exec("ALTER TABLE lifecycle_transfers ADD COLUMN " + column);
-  db.exec(registrationSchema);
-}
-
 function installInventory(db: Database) {
   db.exec(`
     CREATE TABLE lifecycle_transfers(
       id TEXT PRIMARY KEY, client_id TEXT NOT NULL, native_id TEXT NOT NULL, consumer_manifest TEXT,
       backend TEXT, root_path TEXT, root_token TEXT, ownership_tag TEXT, stewardship_binding_json TEXT,
       layout_json TEXT CHECK(layout_json IS NULL OR json_valid(layout_json)),
-      ${registrationColumns.join(", ")}
+      location_json TEXT, offer_key TEXT, observation_json TEXT, registration_id INTEGER CHECK(
+    (registration_id IS NULL AND location_json IS NULL AND offer_key IS NULL AND observation_json IS NULL)
+    OR (registration_id IS NOT NULL AND registration_id>0 AND id<>''
+      AND location_json IS NOT NULL AND offer_key IS NOT NULL))
     ) STRICT;
-    ${registrationSchema}
+    CREATE UNIQUE INDEX lifecycle_registration ON lifecycle_transfers(registration_id);
+    CREATE INDEX torrent_by_offer ON lifecycle_transfers(offer_key);
+    CREATE TABLE lifecycle_transfer_sequence(issued INTEGER NOT NULL CHECK(issued>=0)) STRICT;
+    CREATE UNIQUE INDEX lifecycle_single_sequence ON lifecycle_transfer_sequence((1));
     ${transferCustodySchema}
     CREATE UNIQUE INDEX lifecycle_transfer_identity ON lifecycle_transfers(client_id,native_id);
     CREATE TABLE lifecycle_acquisition_transfers(
@@ -189,7 +172,7 @@ export function installSeedFiles(db: Database) {
   `);
 }
 
-export function installTransferFiles(db: Database) {
+function installTransferFiles(db: Database) {
   db.exec(`
     CREATE VIEW lifecycle_transfer_files AS
       SELECT t.transfer_id,s.file_id FROM lifecycle_version_origins t
@@ -201,7 +184,7 @@ export function installTransferFiles(db: Database) {
 
 // Planned slots are reservations, not proof that files exist. The latter
 // still requires inspection and the inventory's version/file sources.
-export function installParts(db: Database) {
+function installParts(db: Database) {
   db.exec(`CREATE TABLE IF NOT EXISTS lifecycle_choices(
     id TEXT PRIMARY KEY, owner_job_id INTEGER REFERENCES jobs(id) ON DELETE SET NULL,
     version_id TEXT UNIQUE REFERENCES lifecycle_versions(id) ON DELETE CASCADE,
@@ -231,20 +214,8 @@ function installImports(db:Database) {
   CREATE INDEX IF NOT EXISTS lifecycle_import_transfer ON lifecycle_imports(transfer_id);`);
 }
 
-export function installCheckpoints(db: Database) {
-  db.exec(rankingsSchema + recoveriesSchema + selectionsSchema + reuseSchema);
-}
-
-export function migrateCheckpoints(db: Database) {
-  if (!db.inTransaction) throw Error("Checkpoint conversion must be atomic");
-  migrateRankingStore(db);
-  migrateRecoveryStore(db);
-  migrateSelectionStore(db);
-  migrateReuse(db);
-}
-
 export function installLifecycle(db: Database) {
-  installCheckpoints(db);
+  db.exec(rankingsSchema + recoveriesSchema + selectionsSchema + reuseSchema);
   installImports(db);
   createDemand(db);
   installAttempts(db);
@@ -254,7 +225,7 @@ export function installLifecycle(db: Database) {
 
 // A registration can be advertised under different offers. Record which
 // release actually supplied each contribution, not just which ones we tried.
-export function installVersionOrigins(db: Database) {
+function installVersionOrigins(db: Database) {
   db.exec(`
     CREATE TABLE lifecycle_version_origins(
       version_id TEXT NOT NULL REFERENCES lifecycle_versions ON DELETE CASCADE,

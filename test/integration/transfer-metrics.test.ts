@@ -6,7 +6,7 @@ import path from "node:path";
 import os from "node:os";
 import { randomUUID } from "node:crypto";
 import { BooksRepo } from "../../src/repo";
-import { TorrentRecordsRepo } from "../../src/media/torrent-records";
+import { TorrentRecordsRepo } from "../../src/db/torrent-records";
 import { collectTransferMetrics } from "../../src/media/transfer-metrics-collect";
 import { crossSeedCommandHash, crossSeedCommandSchema } from "../../src/media/cross-seed-state";
 import { prepareReuseLayoutRoot } from "../../src/media/reuse-layout";

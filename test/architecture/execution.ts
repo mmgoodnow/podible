@@ -12,7 +12,7 @@ import { createPodibleFetchHandler } from "../../src/http";
 import { BooksRepo } from "../../src/repo";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
-import { bookJobs, formatJobs } from "../../src/media/formats";
+import { bookJobs, formatJobs } from "@podible/application/formats";
 import * as acquisition from "../../src/worker/acquisition-operation";
 import { claimJob } from "../../src/worker/operation-admission";
 import { machineHandlers } from "../../src/worker/operation-dispatcher";

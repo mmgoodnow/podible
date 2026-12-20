@@ -1,38 +1,31 @@
 import { $ } from "bun";
 import { Database } from "bun:sqlite";
 import { InventoryStore } from "@podible/lifecycle/store";
-import { copyFile, mkdtemp, mkdtempDisposable, rm } from "node:fs/promises";
+import { copyFile } from "node:fs/promises";
 import { strict as assert } from "node:assert";
 import { openDatabase } from "../src/db";
-import { baseline as revision } from "../test/fixtures/application";
+import { archivedWorker, bridge } from "../test/fixtures/application";
 import { BooksRepo } from "../src/repo";
-import os from "node:os";
 import path from "node:path";
 
-// Cyprus revision 38. Its dependencies and
-// workspace packages must never resolve through the current checkout.
-const previous = await mkdtemp(path.join(os.tmpdir(), "podible-previous-"));
-try {
-  await $`git archive ${revision} src packages test/fixtures package.json bun.lock tsconfig.json | tar -x -C ${previous}`;
-  // Revision 38 journals adds only for Transmission client IDs. Configure the
-  // fake daemon, leaving the archived production code completely untouched.
-  const fixture = path.join(previous,"test/fixtures/movie-services.ts");
-  const services = await Bun.file(fixture).text();
-  await Bun.write(fixture,services.replaceAll("fixture-client","transmission:00000000-0000-4000-8000-000000000001"));
-  await $`bun install --frozen-lockfile --ignore-scripts`.cwd(previous);
-  await $`PODIBLE_PREVIOUS_WORKER=${previous} bun test test/integration/movie-upgrade-acceptance.test.ts -t "SQLite RPC upgrade"`;
-  await $`PODIBLE_ROLLBACK_WORKER=${previous} bun test test/integration/movie-upgrade-acceptance.test.ts -t "SQLite RPC upgrade"`;
-} finally {
-  await rm(previous, { recursive: true, force: true });
+// Crash both production workers, then retry from the stopped database or
+// restore the untouched backup into the exact worker that wrote it.
+for (const revision of [38,56] as const) {
+  const previous = archivedWorker(revision);
+  if (revision === 38) {
+    // This worker journals adds only for Transmission client IDs.
+    const fixture = path.join(previous,"test/fixtures/movie-services.ts");
+    const services = await Bun.file(fixture).text();
+    await Bun.write(fixture,services.replaceAll("fixture-client","transmission:00000000-0000-4000-8000-000000000001"));
+  }
+  for (const key of ["PODIBLE_PREVIOUS_WORKER","PODIBLE_ROLLBACK_WORKER"]) {
+    await $`bun test test/integration/movie-upgrade-acceptance.test.ts -t "SQLite RPC upgrade"`
+      .env({...process.env,[key]:previous,PODIBLE_UPGRADE_FROM:String(revision)});
+  }
 }
 
-// Cyprus cut over on this image. Exercise its actual binary and untouched backup.
 async function checkMixedLibrary() {
-  const commit = revision;
-  await using scratch = await mkdtempDisposable(path.join(os.tmpdir(), "podible-versions-"));
-  const video = scratch.path;
-  await $`git archive ${commit} src packages test/fixtures package.json bun.lock tsconfig.json | tar -x -C ${video}`;
-  await $`bun install --frozen-lockfile --ignore-scripts`.cwd(video);
+  const video = archivedWorker(38);
   const backup = path.join(video,"original.sqlite");
   const live = path.join(video,"live.sqlite");
   const blocked = path.join(video,"blocked.sqlite");
@@ -146,6 +139,7 @@ async function checkMixedLibrary() {
     if (phase !== "restore") db.run("VACUUM INTO ?",[process.env.BACKUP]);
   `;
   await $`PHASE=create BACKUP=${blocked} FIXTURE=${live} bun -e ${oldWorker}`.cwd(video);
+  bridge(blocked);
   {
     using db = openDatabase(blocked);
     assert.deepEqual(db.query(`SELECT c.id FROM lifecycle_contributions c LEFT JOIN lifecycle_release_sources s
@@ -166,6 +160,7 @@ async function checkMixedLibrary() {
   assert.throws(() => openDatabase(unsupported), /Unsupported lifecycle installation/);
   assert.deepEqual(await Bun.file(unsupported).bytes(), before);
   await copyFile(backup,candidate);
+  bridge(candidate);
   {
     using original = new Database(backup,{readonly:true});
     using db = openDatabase(candidate);

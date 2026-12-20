@@ -1,4 +1,4 @@
-import { libraryFormats } from "./formats";
+import { libraryFormats } from "@podible/application/formats";
 import { feedDecisions } from "../db/lifecycle/decisions";
 import { releaseOfferFromResult } from "./release-offer";
 import { createHash } from "node:crypto";
@@ -11,7 +11,7 @@ import type {
   SearchResult,
   SearchSource,
 } from "./indexer-gateway";
-import type { IndexerFailure } from "./indexer-errors";
+import type { IndexerFailure } from "@podible/application/providers";
 import { feedGapDiagnosticsSchema, type FeedGapDiagnostics } from "./feed-gap";
 import { AUTOBRR_ID_PREFIX } from "./autobrr";
 import { crossSeedFeedReleaseId, releaseActions, type ReleasePurpose } from "./release-feed-history";

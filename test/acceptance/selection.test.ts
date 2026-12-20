@@ -60,9 +60,11 @@ test("invented primary releases cannot download and bad optional copies never ve
         {selections:[{parts:[invented?99:0],matchingIndexes:[[98]]}],confidence:1,reason:"fixture"}]);
       service.admitBookFormats(book.repo,book.book.id,["ebook"]);
       const run=operationDispatcher({repo:book.repo,getSettings:()=>book.settings,bookTorrentClient:book.client,modelProvider:review.provider,onLog(){}});
-      if (invented) await expect(run()).rejects.toThrow("unknown index");
-      else await run();
-      expect(book.client.adds).toEqual(invented?[]:[book.hashes[0]!]);
+      expect(await run()).toBe(true);
+      expect(review.calls).toHaveLength(2);
+      const expected = invented ? [] : [book.hashes[0]!];
+      expect(book.client.adds).toEqual(expected);
+      expect(book.repo.bookReleases.forBook(book.book.id).map(row => row.info_hash)).toEqual(expected);
       expect(book.repo.crossSeed.receipts()).toEqual([]);
     } finally {search.mockRestore();}
   }

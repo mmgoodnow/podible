@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import { bookCandidate } from "./book-ranking";
 import { fingerprint } from "./ranking";
-import { bookFormats } from "./formats";
+import { bookFormats } from "@podible/application/formats";
 
 export const queuedSelection = z.object({jobId:z.int().positive(),idempotent:z.boolean(),parts:z.int().positive()});
 

@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { bookInventory } from "../fixtures/current-inventory";
 import { InventoryStore } from "@podible/lifecycle/store";
 import { bindTransfer } from "../../src/db/lifecycle/bindings";
-import { TorrentRecordsRepo } from "../../src/media/torrent-records";
+import { TorrentRecordsRepo } from "../../src/db/torrent-records";
 import { BookAssets } from "../../src/library/book-assets";
 import { BookReleases } from "../../src/library/book-releases";
 import { claimManagedFile, managedFile } from "../../src/media/file-inventory";

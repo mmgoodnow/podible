@@ -4,7 +4,7 @@ import { ImportSelectionError } from "@podible/books/files";
 import { prepareBookImport, importReleaseFromPath, inspectImportPath, manualSourceHash } from "../library/importer";
 import { bookDownloadClient } from "../media/book-torrents";
 import type { SealedSource } from "../media/download-observation";
-import { bookJobs } from "../media/formats";
+import { bookJobs } from "@podible/application/formats";
 import { isExecutionInterruption } from "../runtime/execution-control";
 import { z } from "zod";
 import { baselineSchema } from "../library/quality-intent";
@@ -13,7 +13,8 @@ import { finalizeBookUpgrade, stageBookRepair, stageBookUpgrade } from "../libra
 import { audioEditionPart, finalizeAudioEdition } from "../library/audio-editions";
 import { PENDING_EDITION_SCORE } from "@podible/books/quality";
 import type { JobRow, ReleaseRow } from "../app-types";
-import { assertWorkerActive, workerLog, type WorkerContext } from "./context";
+import { assertActive as assertWorkerActive, log as workerLog } from "@podible/application/capabilities";
+import { type WorkerContext } from "./context";
 
 function contribution(job:JobRow, payload:ImportJobPayload) {
   if (job.type !== "acquire") return 0;

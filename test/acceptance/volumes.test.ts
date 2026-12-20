@@ -7,7 +7,7 @@ import { observeRetentionDisk } from "../../src/media/retention-filesystem";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { addEdition, clientId, fixture } from "../fixtures/pressure";
 import { InventoryStore } from "@podible/lifecycle/store";
-import { TorrentRecordsRepo } from "../../src/media/torrent-records";
+import { TorrentRecordsRepo } from "../../src/db/torrent-records";
 import { randomUUID } from "node:crypto";
 
 // Keep the second volume isolated from both the SQLite journal and the

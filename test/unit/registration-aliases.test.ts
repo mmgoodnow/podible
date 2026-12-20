@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { hasOtherOwner } from "../../src/db/lifecycle/transfer-links";
 import { BookReleases } from "../../src/library/book-releases";
 import { BookTorrentsRepo } from "../../src/media/book-torrents";
-import { TorrentRecordsRepo } from "../../src/media/torrent-records";
+import { TorrentRecordsRepo } from "../../src/db/torrent-records";
 import { bookInventory } from "../fixtures/current-inventory";
 
 test("book storage, custody and release binding follow the registered transfer, not its numeric alias", () => {

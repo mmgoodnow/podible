@@ -2,7 +2,7 @@ import { sharedVideoHistory } from "../db/lifecycle/video-attempts";
 import { publicationSql } from "../db/lifecycle/publication-reads";
 import type { Database } from "bun:sqlite";
 import type { IndexerMedia } from "./indexer-gateway";
-import type { DecisionSummary } from "./decision-summary";
+import type { DecisionSummary } from "@podible/application/decision-summary";
 
 export const releasePurposes = ["initial", "upgrade", "recovery", "cross-seed"] as const;
 export type ReleasePurpose = typeof releasePurposes[number];

@@ -2,7 +2,7 @@ import { test, expect } from "bun:test";
 import bencode from "bencode";
 import { infoHashFromTorrentBytes, readTorrentAnnounces } from "../../src/media/torrent";
 import { rotateTrackerAnnounces } from "../../src/media/tracker-rotation";
-import { TorrentRecordsRepo } from "../../src/media/torrent-records";
+import { TorrentRecordsRepo } from "../../src/db/torrent-records";
 import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { getOrFetchCachedTorrentBytes } from "../../src/media/torrent-cache";

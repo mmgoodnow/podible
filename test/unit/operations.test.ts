@@ -1,6 +1,5 @@
 import { observeTransfers } from "@podible/engine/observation";
-import { providerStep } from "../../src/worker/provider-step";
-import { ProviderFailure } from "../../src/media/provider-failure";
+import { providerStep, ProviderFailure } from "@podible/application/providers";
 import { acquisitionTurn, transferAttachment } from "../../src/worker/transfer-wait";
 import type { TransferWait } from "../../src/worker/transfer-wait";
 import { observeOne } from "../fixtures/observe-one";

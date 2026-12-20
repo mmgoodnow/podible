@@ -11,7 +11,8 @@ import path from "node:path";
 import { openDatabase } from "../../src/db";
 import { stagePublication } from "../../src/db/lifecycle/publications";
 import { VersionStore } from "@podible/lifecycle/store";
-import { migrateRecoveryStore } from "@podible/lifecycle/recoveries";
+import { bridge, historicalFixture } from "../fixtures/application";
+import { Database } from "bun:sqlite";
 import { RecoveryService } from "../../src/media/recovery";
 import { readMigrationCoverage } from "../../src/media/library-migration";
 import { recoveryDigest } from "../../src/media/recovery-filesystem";
@@ -319,7 +320,9 @@ test("legacy digest-only bindings are hydrated only by the original exact comman
   const result = { operationId: command.operationId, results: [{
     key: f.keys[0]!, revision: command.targets[0]!.expectedRevision, status: "queued" as const, jobIds: [42], reasons: [],
   }] };
-  const seed = (key:string, value:unknown) => f.db.run(
+  const file = historicalFixture();
+  const old = new Database(file);
+  const seed = (key:string, value:unknown) => old.run(
     "INSERT INTO app_state(key,value_json,updated_at) VALUES(?,?,'fixture')", [key,JSON.stringify(value)]);
   seed("recovery-operation-index", [previous.operationId, command.operationId]);
   seed(key, { descriptor: recoveryDigest(command.targets) });
@@ -328,20 +331,26 @@ test("legacy digest-only bindings are hydrated only by the original exact comman
   const previousKey = `recovery-operation:${previous.operationId}:tv-target:${f.keys[1]!.id}`;
   const previousReceipt = {key:f.keys[1]!, revision:previous.targets[0]!.expectedRevision, status:"queued" as const, jobIds:[41], reasons:[]};
   seed(previousKey, {...previousReceipt, revision:"f".repeat(64)});
-  expect(() => migrateRecoveryStore(f.db)).toThrow("Missing, mismatched or completed recovery target");
-  expect(f.service.operation({})).toEqual({ status: "not-found", operationId: null });
-  expect(f.db.run("UPDATE app_state SET value_json=? WHERE key=?", [JSON.stringify(previousReceipt),previousKey]).changes).toBe(1);
-  migrateRecoveryStore(f.db);
-  expect(f.db.query("SELECT key FROM app_state WHERE key GLOB 'recovery-operation*'").all()).toEqual([]);
-  expect(f.service.operation({operationId:previous.operationId})).toEqual({status:"recorded",command:previous,receipts:[previousReceipt]});
-  expect(f.service.recover(previous).results).toEqual([previousReceipt]);
-  expect(f.service.operation({})).toEqual({ status: "legacy", operationId: command.operationId });
+  old.close();
+  expect(() => bridge(file)).toThrow("Missing, mismatched or completed recovery target");
+  {
+    using intact = new Database(file);
+    expect(intact.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[38]]);
+    expect(intact.run("UPDATE app_state SET value_json=? WHERE key=?", [JSON.stringify(previousReceipt),previousKey]).changes).toBe(1);
+  }
+  bridge(file);
+  using db = openDatabase(file);
+  const repo = new BooksRepo(db), service = new RecoveryService(repo);
+  expect(db.query("SELECT key FROM app_state WHERE key GLOB 'recovery-operation*'").all()).toEqual([]);
+  expect(service.operation({operationId:previous.operationId})).toEqual({status:"recorded",command:previous,receipts:[previousReceipt]});
+  expect(service.recover(previous).results).toEqual([previousReceipt]);
+  expect(service.operation({})).toEqual({ status: "legacy", operationId: command.operationId });
   const wrong = { ...command, targets: [{ ...command.targets[0]!, expectedRevision: "f".repeat(64) }] };
-  expect(codes(f.service.recover(wrong).results[0]!)).toContain("operation-conflict");
-  expect(f.service.operation({})).toEqual({ status: "legacy", operationId: command.operationId });
-  expect(f.service.recover(command)).toEqual(result);
-  expect(f.service.operation({})).toEqual({ status: "recorded", command, receipts: result.results });
-  expect(f.repo.pendingJobs()).toHaveLength(0);
+  expect(codes(service.recover(wrong).results[0]!)).toContain("operation-conflict");
+  expect(service.operation({})).toEqual({ status: "legacy", operationId: command.operationId });
+  expect(service.recover(command)).toEqual(result);
+  expect(service.operation({})).toEqual({ status: "recorded", command, receipts: result.results });
+  expect(repo.pendingJobs()).toHaveLength(0);
 });
 
 test("outbox failure rolls back acquisition, job, and success receipt; exact operation retry remains usable", async () => {

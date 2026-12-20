@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { queueCrossSeed } from "../../src/media/cross-seed";
 import { processOptimisticCrossSeeds } from "../../src/media/cross-seed-monitor";
 import { storagePaths } from "../../src/media/managed-storage";
-import { formatJobs } from "../../src/media/formats";
+import { formatJobs } from "@podible/application/formats";
 import { TorrentNotFoundError, type DownloadLocation, type TorrentClient } from "../../src/media/torrent-client";
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as library from "../../src/library/service";

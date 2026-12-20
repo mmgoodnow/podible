@@ -1,5 +1,5 @@
 import type { BooksRepo } from "../repo";
-import { videoAcquisitionCommand } from "./video-attempt";
+import { videoAcquisitionCommand } from "@podible/application/video-attempt";
 
 /** Request, execution commands and attempt closure commit together. Never retire
  * downloads, versions or selections on the strength of a withdrawal. */

@@ -1,5 +1,6 @@
 import { z } from "zod";
-import { log, ownsMaintenance, type LogSink, type Maintenance, type Repository } from "../runtime/capabilities";
+import { log, type LogSink } from "@podible/application/capabilities";
+import { ownsMaintenance, type Maintenance, type Repository } from "../runtime/capabilities";
 import { beginRetirementPass, type RetirementGroup } from "@podible/engine/retirement";
 import type { JobRow } from "../app-types";
 import { observedSeedFloor, findBinding, stewardshipBindingPage, verifyStewardshipDirectory } from "./torrent-stewardship";
@@ -8,7 +9,8 @@ import { TorrentRetirement, type TorrentRetirementAdapters } from "./torrent-ret
 import { withRegistrationLock } from "./torrent-use";
 import { retireDaemonRecord } from "./transfer-controls";
 import { sealedRegistration } from "./torrent-retirement-sealed";
-import type { ItemServices, Transfer } from "./item-family";
+import type { ItemServices } from "./item-family";
+import type { Transfer } from "@podible/application/item-command";
 import type { TestRequest } from "./test-requests";
 import { nextPackRetirementCandidate } from "../tv/pack-retirement-discovery";
 

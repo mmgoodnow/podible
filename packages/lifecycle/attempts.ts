@@ -9,25 +9,6 @@ export type { Authority };
 // One-shot publications have a single writer, independent of persistent view IDs.
 export const attemptScope = (id:string) => "attempt:" + id;
 
-export function migrateDecisions(db: Database) {
-  db.transaction(() => {
-    const hasDecision = db.query("SELECT 1 FROM pragma_table_info(?) WHERE name='decision_json'");
-    if (!hasDecision.get("lifecycle_acquisitions"))
-      db.exec("ALTER TABLE lifecycle_acquisitions ADD COLUMN decision_json TEXT");
-    for (const kind of ["movie", "tv"]) {
-      const table = kind + "_attempt_keys";
-      if (!hasDecision.get(table)) continue;
-      // Preserve opaque receipts byte-for-byte, including unreadable legacy JSON.
-      db.run(`UPDATE lifecycle_acquisitions AS a SET decision_json=k.decision_json
-        FROM ${table} k WHERE a.id=? || k.id AND a.decision_json IS NULL AND k.decision_json IS NOT NULL`, [kind + ":"]);
-      if (db.query(`SELECT 1 FROM ${table} k LEFT JOIN lifecycle_acquisitions a ON a.id=? || k.id
-        WHERE k.decision_json IS NOT NULL AND a.decision_json IS NOT k.decision_json LIMIT 1`).get(kind + ":"))
-        throw new Error("Unmatched acquisition decision in " + table);
-      db.exec(`ALTER TABLE ${table} DROP COLUMN decision_json`);
-    }
-  }).immediate();
-}
-
 type Decision = {
   releaseId: string; transferId?: string; cursor?: string; rankingId?: string; reason?: string;
   hash?: string; action?: "next" | "stop"; position?: number; baseline?: string; jobId?: number;
@@ -278,13 +259,6 @@ export class AttemptStore {
       }
       if (purpose === "reservation") this.sealReservation(id);
     }).immediate();
-  }
-
-  static migrateRetainedRegistrations(db: Database) {
-    if (!db.inTransaction) throw new Error("Retained registration migration requires a transaction");
-    db.exec(`UPDATE lifecycle_acquisitions SET status='cancelled',phase='snatched',error=NULL
-      WHERE status='finished' AND phase='failed' AND error='Registration retained without a download'
-        AND id GLOB 'book:*'`);
   }
 
   recordSource(release:Parameters<ReleaseStore["register"]>[0], item:string, reason:string,

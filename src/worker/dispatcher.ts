@@ -7,16 +7,15 @@ import { isOperationJob, isMachineJob, type MachineJob } from "../job-types";
 import type { WorkerContext } from "./context";
 import { processFullLibraryRefreshJob, processReconcileJob } from "./maintenance";
 import { processMetadataHydrationJob } from "./metadata-hydration";
-import { reconcileMovies } from "../movies/maintenance";
+import { reconcileMovies, reconcileTv } from "./video-maintenance";
 import { syncMovieShadow, evaluateMovieShadow } from "../movies/shadow";
 import { syncSeerrRequests } from "../movies/dual-write";
 import { syncIndexerFeeds } from "./indexer-feeds";
 import { syncTvShadow, evaluateTvShadow } from "../tv/shadow";
 import { syncTvRequests } from "../tv/sync";
-import { reconcileTv } from "../tv/maintenance";
 import { runRetentionCleanup } from "../media/retention-execution";
 import { processStewardshipCollection } from "../media/torrent-stewardship-worker";
-import { discoverCrossSeeds } from "../media/cross-seed-feed";
+import { discoverCrossSeeds } from "./feed-matching";
 import { collectTransferMetrics } from "../media/transfer-metrics-collect";
 
 export type JobProcessResult = "done";

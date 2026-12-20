@@ -27,20 +27,8 @@ export class PublicationReviews {
   stage(version: string, item: string, purpose: Purpose, intent: Review) {
     this.beforeWrite();
     if (!this.db.inTransaction || intent.status !== "staged") throw Error("Invalid publication review staging");
-    this.insert(version,item,purpose,JSON.stringify(intent),new Date().toISOString());
-  }
-
-  private insert(version:string|null,item:string,purpose:Purpose,json:string,updated:string) {
     this.db.run(`INSERT INTO lifecycle_publication_reviews(version_id,item_id,purpose,value_json,updated_at)
-      VALUES(?,?,?,?,?)`,[version,item,purpose,json,updated]);
-  }
-
-  restore(version:string,item:string,purpose:Purpose,json:string,updated:string) {
-    this.beforeWrite();
-    if (!this.db.inTransaction) throw Error("Expected review migration transaction");
-    // Historical evidence for a deleted version cannot authorize publication.
-    const exists = this.db.query("SELECT 1 FROM lifecycle_versions WHERE id=?").get(version);
-    this.insert(exists ? version : null,item,purpose,json,updated);
+      VALUES(?,?,?,?,?)`,[version,item,purpose,JSON.stringify(intent),new Date().toISOString()]);
   }
 
   finish<T extends Review>(version: string, purpose: Purpose, result: T) {

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { inventoryScopeSchema as crossSeedScopeSchema } from "./file-inventory";
+import { inventoryScopeSchema as crossSeedScopeSchema } from "@podible/application/reuse-command";
 
 const prefix = "cross-seed:backfill:";
 export const latestKey = prefix + "latest";

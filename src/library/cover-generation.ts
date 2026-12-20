@@ -1,4 +1,5 @@
-import { assertActive, log, type Lease, type LogSink, type Repository, type Settings } from "../runtime/capabilities";
+import { assertActive, log, type Lease, type LogSink } from "@podible/application/capabilities";
+import { type Repository, type Settings } from "../runtime/capabilities";
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";

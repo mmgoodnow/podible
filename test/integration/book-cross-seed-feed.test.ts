@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { discoverCrossSeeds } from "../../src/media/cross-seed-feed";
+import { discoverCrossSeeds } from "../../src/worker/feed-matching";
 import { enqueueReleaseMatches } from "../../src/media/enqueue-release-matches";
 import { matchBookFeed } from "../../src/worker/book-feeds";
 import { bookManualSelectionKey } from "../../src/library/quality-state";

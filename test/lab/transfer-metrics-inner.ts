@@ -6,7 +6,7 @@ import { Database } from "bun:sqlite";
 import bencode from "bencode";
 import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { TorrentRecordsRepo } from "../../src/media/torrent-records";
+import { TorrentRecordsRepo } from "../../src/db/torrent-records";
 import { managedRoots } from "../../src/media/formats";
 import { managedTransmission, managedTvTransmission, managedBookTransmission, prepareTransmission } from "../../src/media/managed-transmission";
 import { TransmissionRpc } from "../../src/media/transmission-client";

@@ -2,10 +2,10 @@ import { AttemptStore, attemptDemand } from "@podible/lifecycle/store";
 import { planAdmission } from "@podible/engine/demand";
 import { recordDecisionReleases } from "./releases";
 import { reservedJobs } from "./job-links";
-import { formatJobs } from "../../media/formats";
+import { formatJobs } from "@podible/application/formats";
 import type { Database } from "bun:sqlite";
 import { dbSql, typedGet } from "../typed";
-import type { VideoAttempt } from "../../media/video-attempt";
+import type { VideoAttempt } from "@podible/application/video-attempt";
 
 type Video = "movie" | "tv";
 

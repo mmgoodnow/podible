@@ -92,6 +92,54 @@ class FakeModelProvider implements ModelProvider {
 }
 
 describe("agent decisions", () => {
+  test("audio release IDs are bounded to the reviewed table and invalid groups never cause guessing or a second call", async () => {
+    const results: TorznabResult[] = ["Part 1 of 2", "Part 2 of 2", "Excluded"].map((title, i) => ({
+      title: `Dune Frank Herbert MP3 ${title}`, provider: "fixture", mediaType: "audio",
+      guid: String(i), url: `https://example.invalid/${i}`, infoHash: null, sizeBytes: 100,
+      seeders: 5 + i, leechers: 0, raw: {},
+    }));
+    // After filtering and ranking, index 0 is part 2 and index 1 is part 1.
+    for (const parts of [[1, 2], [1, 1], [0, 1], [1], [-1], [0.5], ["1", "0"], [1, 0]]) {
+      const provider = new FakeModelProvider([textModelResponse(JSON.stringify({
+        selections: [{ parts }], confidence: 1, reason: "Selected edition",
+      }))]);
+      const result = await selectSearchCandidates(defaultSettings({ agents: agentSettings() }), {
+        query: "Dune Frank Herbert", media: "audio", results, rejectedGuids: ["2"], forceAgent: true,
+      }, { modelProvider: provider });
+      expect(provider.requests).toHaveLength(1);
+      expect(provider.requests[0]!.outputType).toMatchObject({
+        type: "json_schema", strict: true, schema: { properties: { selections: { items: { properties: {
+          parts: { items: { type: "integer", minimum: 0, maximum: 1 } },
+        } } } } },
+      });
+      if (parts[0] === 1 && parts[1] === 0) {
+        expect(result.selections.map(row => row.parts)).toEqual([[results[0], results[1]]]);
+      } else {
+        expect(result.selections).toEqual([]);
+        expect(result.confidence).toBe(0);
+      }
+    }
+  });
+
+  test("only independently approved alternatives survive a bad audio group; fixed performance never widens", async () => {
+    const results: TorznabResult[] = ["audio", "ebook"].map((_, i) => ({
+      title: "Dune Frank Herbert narrated by Simon Vance MP3", provider: "fixture", mediaType: i ? "ebook" : "audio",
+      guid: String(i), url: `https://example.invalid/${i}`, infoHash: null, sizeBytes: 100,
+      seeders: 10 - i, leechers: 0, raw: {},
+    }));
+    for (const audioEdition of [undefined, "narrated"] as const) {
+      const provider = new FakeModelProvider([textModelResponse(JSON.stringify({
+        selections: [{ parts: [0, 99] }, { parts: [1] }, { parts: [0], audioEdition: "narrated" }],
+        confidence: 1, reason: "Reviewed alternatives",
+      }))]);
+      const result = await selectSearchCandidates(defaultSettings({ agents: agentSettings() }), {
+        query: "Dune Frank Herbert", media: "audio", results, forceAgent: true, audioEdition,
+      }, { modelProvider: provider });
+      expect(result.selections.map(row => row.parts)).toEqual(audioEdition ? [] : [[results[0]]]);
+      expect(provider.requests).toHaveLength(1);
+    }
+  });
+
   test("book selector resolves equivalent copies per ordered part from server evidence", async () => {
     const results: TorznabResult[] = [0, 1, 2, 3].map(index => ({
       title: "Dune Frank Herbert [MP3]", provider: `provider-${index}`, mediaType: "audio",

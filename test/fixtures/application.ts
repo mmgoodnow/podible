@@ -4,27 +4,56 @@ import os from "node:os";
 import path from "node:path";
 import { openDatabase } from "../../src/db";
 
-export const baseline = "f005bc1ccb597a6c803dd890af297bed6008501f";
+const pins = {
+  38:"f005bc1ccb597a6c803dd890af297bed6008501f",
+  56:"618077a0b1dcb3d599fe988fef89eddb3fad279f",
+};
 let pristine: Buffer;
+const archives = new Map<number,string>();
 
-// Boot the actual previous application once. Only the closed SQLite file
-// crosses the process boundary, never code or dependencies.
-export function withPreviousWorker<T>(run:(cwd:string)=>T) {
-  const cwd = mkdtempSync(path.join(os.tmpdir(),"podible-previous-"));
-  try {
-    const input = execFileSync("git",["archive",baseline,"src","packages","test/fixtures/jobs.ts","test/integration/lifecycle-provenance.test.ts","package.json","bun.lock","tsconfig.json"],
-      {cwd:path.resolve(import.meta.dir,"../.."),maxBuffer:32<<20});
-    execFileSync("tar",["-x"],{cwd,input});
-    execFileSync(process.execPath,["install","--frozen-lockfile","--ignore-scripts"],{cwd});
-    return run(cwd);
-  } finally {
-    rmSync(cwd,{recursive:true,force:true});
-  }
+// One isolated install per worker per suite. Only closed disposable databases
+// cross the process boundary, never application code or workspace dependencies.
+export function archivedWorker(revision: keyof typeof pins) {
+  const cached = archives.get(revision);
+  if (cached) return cached;
+  const cwd = mkdtempSync(path.join(os.tmpdir(),"podible-worker-"+revision+"-"));
+  process.once("exit",()=>rmSync(cwd,{recursive:true,force:true}));
+  const input = execFileSync("git",["archive",pins[revision],"src","packages","test/fixtures",
+    "test/integration/lifecycle-provenance.test.ts","package.json","bun.lock","tsconfig.json"],
+    {cwd:path.resolve(import.meta.dir,"../.."),maxBuffer:32<<20});
+  execFileSync("tar",["-x"],{cwd,input});
+  execFileSync(process.execPath,["install","--frozen-lockfile","--ignore-scripts",...(process.env.BUN_CONFIG_OFFLINE ? ["--offline"] : [])],{cwd});
+  archives.set(revision,cwd);
+  return cwd;
+}
+
+export function bridge(file:string) {
+  const script = `
+    import { openDatabase } from "./src/db";
+    import { strict as assert } from "node:assert";
+    assert.ok(await Bun.file(process.env.FIXTURE).exists());
+    using db = openDatabase(process.env.FIXTURE);
+    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[56]]);
+    assert.deepEqual(db.query("PRAGMA foreign_key_check").all(),[]);
+  `;
+  execFileSync(process.execPath,["-e",script],{cwd:archivedWorker(56),
+    env:{...process.env,FIXTURE:path.resolve(file)},stdio:"pipe"});
+}
+
+export function historicalDatabase(file:string) {
+  execFileSync(process.execPath,["-e",'import {openDatabase} from "./src/db"; openDatabase(process.env.FIXTURE).close()'],
+    {cwd:archivedWorker(38),env:{...process.env,FIXTURE:path.resolve(file)}});
+}
+
+export function historicalFixture() {
+  const file = path.join(archivedWorker(38),crypto.randomUUID()+".sqlite");
+  historicalDatabase(file);
+  return file;
 }
 
 export function previousBook(file:string, scenario:"withdraw"|"pending"|"specific") {
-  return withPreviousWorker(cwd => {
-    const script = `
+  const cwd = archivedWorker(38);
+  const script = `
       import {openDatabase} from "./src/db";
       import {BooksRepo} from "./src/repo";
       import {triggerAutoAcquire} from "./src/library/service";
@@ -53,18 +82,19 @@ export function previousBook(file:string, scenario:"withdraw"|"pending"|"specifi
         console.log(JSON.stringify({id,cancelled,specific,ebook}));
       }
     `;
-    return JSON.parse(execFileSync(process.execPath,["-e",script],{
+  return JSON.parse(execFileSync(process.execPath,["-e",script],{
       cwd,encoding:"utf8",env:{...process.env,FIXTURE:file,SCENARIO:scenario},
-    }));
-  });
+  }));
 }
 
 export function application(file:string, layout:"fresh"|"converted") {
   if (layout==="converted") {
-    pristine ??= withPreviousWorker(cwd => {
-      execFileSync(process.execPath,["-e",'import {openDatabase} from "./src/db"; openDatabase("fixture.sqlite").close()'],{cwd});
-      return readFileSync(path.join(cwd,"fixture.sqlite"));
-    });
+    if (!pristine) {
+      const backup = path.join(archivedWorker(38),"fixture.sqlite");
+      historicalDatabase(backup);
+      bridge(backup);
+      pristine = readFileSync(backup);
+    }
     writeFileSync(file,pristine,{flag:"wx"});
   }
   return openDatabase(file);

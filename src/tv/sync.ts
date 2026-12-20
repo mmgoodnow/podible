@@ -3,8 +3,9 @@ import { createHash } from "node:crypto";
 import type { JobRow } from "../app-types";
 import { seerrDemand, seerrInstance } from "../media/seerr";
 import { ensurePresentIntent } from "../media/retention-service";
-import { assertWorkerActive, workerLog, type WorkerContext } from "../worker/context";
-import { providerStep } from "../worker/provider-step";
+import type { Repository, Settings } from "../runtime/capabilities";
+import { assertActive, log, type LogSink } from "@podible/application/capabilities";
+import { providerStep, type ProviderContext } from "@podible/application/providers";
 import { enrichAnimeEntry, type AnimeCatalogProjection } from "./anime";
 import { SonarrCatalog, MissingSonarrSeries } from "./sonarr";
 import { approvedSeerrTv, selectedSeerrTvSeasons, SeerrTvClient, TvUpstreamError, type SeerrTvRequest, type SeerrTvSource, type SeerrTvSeason } from "./upstream";
@@ -14,6 +15,14 @@ import { configuredTvCatalog, canonicalTvSeasons, TvCatalogError, type TvCatalog
 import { nativeTvRequestScope, refreshNativeTvRequests } from "./service";
 import { EpisodeMappingError, episodeMappingDecisionSchema, mapRequestedEpisodes, type EpisodeMappingResearch } from "./episode-crosswalk";
 import { createEpisodeMappingResearch } from "./episode-mapping-agent";
+
+type Context = Repository & Settings & LogSink & ProviderContext & {
+  tvSyncServices?: TvSyncServices;
+  syncReceipts?: {
+    research(key: string): unknown;
+    recordResearch(key: string, value: z.infer<typeof episodeMappingDecisionSchema>[]): void;
+  };
+};
 
 export const tvSyncPayloadSchema = z.object({
   backfillRequestIds: z.array(z.number().int().positive()).min(1).max(5).optional(),
@@ -42,16 +51,16 @@ export type TvSyncServices = {
 };
 
 /** Backfill old, unchanged works without loading episodes or doing HTTP on Library reads. */
-export async function hydrateMissingTvArtwork(ctx: WorkerContext, supplied?: TvSyncServices["catalog"]) {
+export async function hydrateMissingTvArtwork(ctx: Repository & Settings & LogSink & ProviderContext, supplied?: TvSyncServices["catalog"]) {
   const settings = ctx.getSettings();
   if (!settings.tv.sonarrUrl || !settings.tv.sonarrApiKey || (supplied && !supplied.poster)) return;
   let catalog: TvSyncServices["catalog"];
   try { catalog = supplied ?? new SonarrCatalog({ url: settings.tv.sonarrUrl, apiKey: settings.tv.sonarrApiKey }); }
-  catch { workerLog(ctx, "[tv-artwork] Sonarr artwork configuration unavailable; existing artwork retained"); return; }
+  catch { log(ctx, "[tv-artwork] Sonarr artwork configuration unavailable; existing artwork retained"); return; }
   if (!catalog.poster || !catalog.instance) return;
   const configuration = JSON.stringify([settings.tv.sonarrUrl, settings.tv.sonarrApiKey]);
   const active = () => {
-    assertWorkerActive(ctx);
+    assertActive(ctx);
     const current = ctx.getSettings();
     if (JSON.stringify([current.tv.sonarrUrl, current.tv.sonarrApiKey]) !== configuration)
       throw new Error("TV artwork connection changed during refresh");
@@ -65,7 +74,7 @@ export async function hydrateMissingTvArtwork(ctx: WorkerContext, supplied?: TvS
     let poster = null;
     if (refs.length === 1 && (entry.tvdbId || entry.tmdbId)) {
       try { poster = await catalog.poster({ sonarrSeriesId: Number(refs[0]!.id), tvdbId: entry.tvdbId, tmdbId: entry.tmdbId }); }
-      catch { active(); workerLog(ctx, `[tv-artwork] metadata unavailable for entry=${entry.id}; existing artwork retained`); }
+      catch { active(); log(ctx, `[tv-artwork] metadata unavailable for entry=${entry.id}; existing artwork retained`); }
     }
     ctx.repo.transaction(() => {
       active();
@@ -75,14 +84,14 @@ export async function hydrateMissingTvArtwork(ctx: WorkerContext, supplied?: TvS
   }
 }
 
-export function configuredTvSyncServices(ctx: WorkerContext): TvSyncServices {
+export function configuredTvSyncServices(ctx: Settings): TvSyncServices {
   const settings = ctx.getSettings();
   return { source: new SeerrTvClient(settings.movies.seerr),
     fallbackCatalog: settings.movies.tmdbAccessToken ? configuredTvCatalog(settings) : undefined,
     catalog: new SonarrCatalog({ url: settings.tv.sonarrUrl, apiKey: settings.tv.sonarrApiKey }), enrich: enrichAnimeEntry,
     researchEpisodes: createEpisodeMappingResearch(settings) };
 }
-export async function syncTvRequests(ctx: WorkerContext, job: JobRow,
+export async function syncTvRequests(ctx: Context, job: JobRow,
   services?: TvSyncServices, nativeCatalog?: TvCatalog): Promise<"done"> {
   const input = tvSyncPayloadSchema.parse(JSON.parse(job.payload_json ?? "{}"));
   const settings = ctx.getSettings();
@@ -93,13 +102,13 @@ export async function syncTvRequests(ctx: WorkerContext, job: JobRow,
       ctx.getSettings().movies.tmdbAccessToken, ctx.getSettings().tv.sonarrUrl, ctx.getSettings().tv.sonarrApiKey,
     ]);
     const expected = nativeConfiguration();
-    const assertActive = () => {
-      assertWorkerActive(ctx);
+    const assertCurrent = () => {
+      assertActive(ctx);
       if (nativeConfiguration() !== expected) throw new Error("Native TV metadata configuration changed; start a new sync");
     };
-    const result = await refreshNativeTvRequests(ctx.repo, nativeCatalog ?? configuredTvCatalog(settings), { assertActive });
-    assertActive();
-    for (const error of result.errors) workerLog(ctx, `[tv-native] request=${error.requestId} metadata unavailable: ${error.message}`);
+    const result = await refreshNativeTvRequests(ctx.repo, nativeCatalog ?? configuredTvCatalog(settings), { assertActive: assertCurrent });
+    assertCurrent();
+    for (const error of result.errors) log(ctx, `[tv-native] request=${error.requestId} metadata unavailable: ${error.message}`);
   }
   // Native season metadata is independent of the optional Seerr ingestion bridge.
   const bridgeConfigured = services || ctx.tvSyncServices || (settings.tv.sonarrUrl && settings.tv.sonarrApiKey &&
@@ -112,7 +121,7 @@ export async function syncTvRequests(ctx: WorkerContext, job: JobRow,
   const instance = seerrInstance(settings.movies.seerr.url);
   const configuration = createHash("sha256").update(JSON.stringify([settings.tv, settings.movies.seerr, settings.movies.qualityPolicy])).digest("hex");
   const active = () => {
-    assertWorkerActive(ctx);
+    assertActive(ctx);
     const now = ctx.getSettings();
     if (createHash("sha256").update(JSON.stringify([now.tv, now.movies.seerr, now.movies.qualityPolicy])).digest("hex") !== configuration)
       throw new Error("TV request configuration changed; start a new sync");
@@ -159,7 +168,7 @@ export async function syncTvRequests(ctx: WorkerContext, job: JobRow,
         active();
         ctx.repo.setJsonState(tvSeerrMappingKey(instance), tvSeerrMappingIssues(ctx.repo, instance).map(item =>
           item.requestId === issue.requestId ? { ...item, lastAttemptAt: new Date().toISOString() } : item));
-        workerLog(ctx, `[tv-seerr] request=${issue.requestId} metadata unavailable${error.status ? ` (HTTP ${error.status})` : ""}; approved season mapping remains pending`);
+        log(ctx, `[tv-seerr] request=${issue.requestId} metadata unavailable${error.status ? ` (HTTP ${error.status})` : ""}; approved season mapping remains pending`);
         continue;
       }
       if (request.id !== issue.requestId) throw new Error("Deferred Seerr request returned another identity");
@@ -182,7 +191,7 @@ export async function syncTvRequests(ctx: WorkerContext, job: JobRow,
           firstSeenAt: previous.find(item => item.requestId === request.id)?.firstSeenAt ?? now, lastAttemptAt: now,
           reason: `${reason} Approval retained; no partial request, ordinal remapping or download performed.` });
         ctx.repo.setJsonState(tvSeerrMappingKey(instance), [...previous.filter(item => item.requestId !== request.id), issue]);
-        workerLog(ctx, `[tv-seerr] request=${request.id} pending episode mapping`);
+        log(ctx, `[tv-seerr] request=${request.id} pending episode mapping`);
       });
     // An approved work need not exist in Sonarr. Never turn an ambiguous
     // identity, authentication error or provider outage into an alternate match.
@@ -223,7 +232,7 @@ export async function syncTvRequests(ctx: WorkerContext, job: JobRow,
             if (saved !== undefined) return episodeMappingDecisionSchema.array().parse(saved);
             active();
             const decisions = await (services.researchEpisodes ?? createEpisodeMappingResearch(settings))(input);
-            workerLog(ctx, `[tv-episode-mapping] request=${request.id} researched ${decisions.length} episodes; ${decisions.filter(d => d.targetKey === null).length} unresolved`);
+            log(ctx, `[tv-episode-mapping] request=${request.id} researched ${decisions.length} episodes; ${decisions.filter(d => d.targetKey === null).length} unresolved`);
             active();
             ctx.syncReceipts?.recordResearch(fingerprint, episodeMappingDecisionSchema.array().parse(decisions));
             return decisions;

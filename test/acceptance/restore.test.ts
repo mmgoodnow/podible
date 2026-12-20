@@ -1,20 +1,15 @@
 import { expect,test } from "bun:test";
 import { $ } from "bun";
 import { Database } from "bun:sqlite";
-import { mkdtempDisposable, copyFile } from "node:fs/promises";
-import os from "node:os";
+import { copyFile } from "node:fs/promises";
 import path from "node:path";
 import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { baseline } from "../fixtures/application";
+import { archivedWorker, bridge } from "../fixtures/application";
 
 // Recover a pending multipart publication from the Cyprus build.
 test("convert the previous worker backup, restart and restore the old worker independently",async()=>{
-  const commit = baseline;
-  await using scratch = await mkdtempDisposable(path.join(os.tmpdir(),"podible-parts-"));
-  const dir = scratch.path;
-  await $`git archive ${commit} src packages package.json bun.lock tsconfig.json | tar -x -C ${dir}`;
-  await $`bun install --frozen-lockfile --ignore-scripts`.cwd(dir).quiet();
+  const dir = archivedWorker(38);
   const previous = `
     import { strict as assert } from "node:assert";
     import { openDatabase } from "./src/db";
@@ -48,6 +43,7 @@ test("convert the previous worker backup, restart and restore the old worker ind
   await $`CREATE=yes FIXTURE=original.sqlite bun -e ${previous}`.cwd(dir);
   const candidate = path.join(dir,"candidate.sqlite");
   await copyFile(path.join(dir,"backup.sqlite"),candidate);
+  bridge(candidate);
   {
     using first = openDatabase(candidate);
     expect(first.query("PRAGMA foreign_key_check").all()).toEqual([]);

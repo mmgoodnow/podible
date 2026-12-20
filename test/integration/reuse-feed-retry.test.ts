@@ -13,7 +13,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { discoverCrossSeeds } from "../../src/media/cross-seed-feed";
+import { discoverCrossSeeds } from "../../src/worker/feed-matching";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import type { WorkerContext } from "../../src/worker/context";
 import { fixtureMovie, fixtureFacts } from "../fixtures/movie-services";

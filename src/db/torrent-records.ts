@@ -1,10 +1,22 @@
 import type { Database } from "bun:sqlite";
 import { InventoryStore } from "@podible/lifecycle/store";
-import { assertTorrentUseWritable } from "./torrent-use";
-import { torrentRecords } from "../db/lifecycle/transfers";
-import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "./torrent-client";
-import { torrentLocation, type TorrentOwnership, type TorrentRecord } from "./torrent-records-schema";
-export type { TorrentOwnership, TorrentRecord } from "./torrent-records-schema";
+import { z } from "zod";
+import { torrentRecords } from "./lifecycle/transfers";
+import type { DownloadLocation, TorrentRef, TorrentSnapshot } from "@podible/engine/observation";
+import { RegistrationJournal, torrentLocation, type RegistrationRef, type TorrentOwnership, type TorrentRecord } from "@podible/lifecycle/registration";
+
+const managedClient = /^transmission:[a-f0-9-]{36}$/;
+export const managedRegistration = z.strictObject({
+  clientId:z.string().regex(managedClient), infoHash:z.string().regex(/^[a-f0-9]{40}$/),
+});
+
+export function assertTorrentDatabaseWritable(db:Database, ref:RegistrationRef) {
+  new RegistrationJournal(db).assertWritable(managedRegistration.parse(ref));
+}
+
+export function assertTorrentUseWritable(db:Database, ref:RegistrationRef) {
+  if (managedClient.test(ref.clientId)) assertTorrentDatabaseWritable(db,ref);
+}
 
 /** One durable record per client/native identity. Domain associations live elsewhere. */
 export class TorrentRecordsRepo {

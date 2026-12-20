@@ -5,7 +5,7 @@ import { requests } from "../db/lifecycle/demand";
 import { publicationScope, promoteVideo, stagePublication, clearPublication } from "../db/lifecycle/publications";
 import { attributedVideoVersions, recordMovieVersion, versionHistory, videoVersionKeys } from "../db/lifecycle/video-versions";
 import { previewVideo, recordVideoDecision, videoAttempts } from "../db/lifecycle/video-attempts";
-import type { VideoAttempt } from "../media/video-attempt";
+import type { VideoAttempt } from "@podible/application/video-attempt";
 import { VideoRepo } from "../db/lifecycle/video-repo";
 import type { ItemDemand, RequestClaim } from "@podible/engine/demand";
 import { releaseOfferSchema } from "../media/release-offer";

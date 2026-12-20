@@ -4,7 +4,8 @@ import { searchRanked } from "./selection";
 import type { MediaType } from "../app-types";
 import { runSearchBatch } from "../library/service";
 import type { TorznabResult } from "../media/indexer-gateway";
-import { workerLog, type WorkerContext } from "./context";
+import { log as workerLog } from "@podible/application/capabilities";
+import { type WorkerContext } from "./context";
 import { planIndexerQuery } from "../media/indexer-query-plan";
 import { recordIndexerTraffic } from "../media/indexer-traffic";
 

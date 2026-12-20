@@ -1,13 +1,9 @@
-import { submitDownloads, type DownloadGroup } from "../media/transfer-manager";
+import { submitDownloads, type DownloadGroup, type Registration } from "../media/transfer-manager";
 import { watchDownloads, type Watch, type WatchedMember } from "../media/download-observation";
 import { RejectedRelease, type RegistrationProof } from "@podible/engine/acquisition";
 import type { BooksRepo } from "../repo";
 
 type Finish<T> = T | RejectedRelease | "done";
-export type Registration<P,T,D> = DownloadGroup<P,T> & {
-  complete(dispatch:{results:T[];assertAssigned():void}):Finish<D>;
-  cleanup?():void;
-};
 export type Transfer<R,D,S,P,T,M extends WatchedMember> = {
   registration(choice:R, settlement?:RegistrationProof):Promise<Finish<Registration<P,T,D>|{retained:D}>>;
   observation(attachment:D):Promise<Finish<Watch<M,S>|{ready:readonly S[]}>>;

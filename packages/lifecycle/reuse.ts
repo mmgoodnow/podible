@@ -39,32 +39,6 @@ CREATE TABLE IF NOT EXISTS lifecycle_reuse_defects(
   PRIMARY KEY(candidate_hash,plan_id)
 ) STRICT;`;
 
-export function migrateReuse(db: Database) {
-  if (!db.inTransaction) throw Error("Reuse conversion must be atomic");
-  db.exec(`
-    DROP INDEX IF EXISTS cross_seed_operations_by_show;
-    DROP INDEX IF EXISTS release_feed_picked_seeds;
-    DROP INDEX IF EXISTS release_feed_seed_operations;
-    DROP INDEX IF EXISTS reuse_by_offer;
-    INSERT INTO lifecycle_reuse_operations(operation_id,value_json,updated_at)
-      SELECT substr(key,length('cross-seed:operation:')+1),value_json,updated_at FROM app_state WHERE key GLOB 'cross-seed:operation:*';
-    INSERT INTO lifecycle_reuse_plans
-      SELECT substr(key,length('cross-seed:optimistic:')+1),value_json,updated_at FROM app_state WHERE key GLOB 'cross-seed:optimistic:*';
-    INSERT INTO lifecycle_reuse_pending
-      SELECT substr(key,length('cross-seed:adding:')+1),value_json FROM app_state WHERE key GLOB 'cross-seed:adding:*';
-    INSERT INTO lifecycle_reuse_layouts
-      SELECT substr(key,length('cross-seed:layout-coverage:')+1),value_json FROM app_state WHERE key GLOB 'cross-seed:layout-coverage:*';
-    INSERT INTO lifecycle_reuse_owners
-      SELECT substr(key,length('cross-seed:registration:')+1),value_json->>'$.operationId' FROM app_state WHERE key GLOB 'cross-seed:registration:*';
-    INSERT INTO lifecycle_reuse_defects
-      SELECT value_json->>'$.candidateHash',value_json->>'$.planId',value_json->>'$.reason',value_json->>'$.at'
-      FROM app_state WHERE key GLOB 'cross-seed:incompatible:*';
-    DELETE FROM app_state WHERE key GLOB 'cross-seed:operation:*' OR key GLOB 'cross-seed:optimistic:*'
-      OR key GLOB 'cross-seed:adding:*' OR key GLOB 'cross-seed:layout-coverage:*'
-      OR key GLOB 'cross-seed:registration:*' OR key GLOB 'cross-seed:incompatible:*';
-  `);
-}
-
 export class ReuseStore {
   constructor(private db:Database, private beforeWrite:()=>void) {}
   receipt(value:{command:{operationId:string}}) {

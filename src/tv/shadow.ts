@@ -2,7 +2,9 @@ import type { AppSettings, JobRow } from "../app-types";
 import type { BooksRepo } from "../repo";
 import { TEXT_AGENT_MODEL } from "../ai-models";
 import { observedFiles } from "../media/observed-files";
-import { assertWorkerActive, type WorkerContext } from "../worker/context";
+import type { ModelProvider } from "@openai/agents-core";
+import type { Repository, Settings } from "../runtime/capabilities";
+import { assertActive, type Lease } from "@podible/application/capabilities";
 import { probeVideo } from "../media/probe-video";
 import { factsFromVideoProbe, videoProbeSchema } from "@podible/video/facts";
 import { evaluateVideoQuality } from "@podible/video/quality";
@@ -23,9 +25,10 @@ export type TVShadowServices = {
   probe: typeof probeVideo;
 };
 export type TvShadowServices = TVShadowServices;
-type Context = WorkerContext & { tvShadowServices?: TVShadowServices };
+type Configuration = Settings & { modelProvider?: ModelProvider };
+type Context = Configuration & Repository & Lease & { tvShadowServices?: TVShadowServices };
 
-export function configuredTvShadowServices(ctx: WorkerContext): TVShadowServices {
+export function configuredTvShadowServices(ctx: Configuration): TVShadowServices {
   const settings = ctx.getSettings();
   const observer = new SonarrObserver({ url: settings.tv.sonarrUrl, apiKey: settings.tv.sonarrApiKey, lookbackDays: settings.tv.lookbackDays });
   return { observe: async () => {
@@ -97,14 +100,14 @@ export async function syncTvShadow(ctx: Context, services = ctx.tvShadowServices
   const catalogs = new Map<string, { snapshot: string; entry: TvEntry }>();
   let created = 0;
   for (const raw of observations) {
-    assertWorkerActive(ctx);
+    assertActive(ctx);
     if (created >= settings.tv.maxCasesPerSync) break;
     const parsed = tvShadowObservationSchema.safeParse(raw);
     if (!parsed.success) throw new Error("TV observation has malformed episode metadata");
     const observation = redactTvShadow(parsed.data, settings);
     const inventory = await observedFiles(observation, settings.tv.pathMappings);
     const snapshot = JSON.stringify(observation.entry);
-    assertWorkerActive(ctx);
+    assertActive(ctx);
     ctx.repo.tvShadow.transaction(() => {
       const prior = catalogs.get(observation.entry.key);
       const entry = prior?.snapshot === snapshot ? prior.entry : ctx.repo.tv.upsertEntry(observation.entry);
@@ -142,7 +145,7 @@ export async function evaluateTvShadow(ctx: Context, job: JobRow, services = ctx
   if (!await unchanged(input, settings)) result.reason = changedReason;
   else if (input.files.length) {
     for (const [index, file] of input.files.entries()) {
-      assertWorkerActive(ctx);
+      assertActive(ctx);
       if (!await unchanged(input, settings)) { result.reason = changedReason; break; }
       try {
         const raw = await services.probe(file.path);
@@ -153,7 +156,7 @@ export async function evaluateTvShadow(ctx: Context, job: JobRow, services = ctx
           throw new Error("Missing playable stream or duration evidence");
         result.probes.push({ index, name: file.name, probe });
       } catch {
-        assertWorkerActive(ctx);
+        assertActive(ctx);
         result.probeErrors.push({ name: file.name, message: "Candidate probe is unavailable, incomplete or timed out" });
       }
     }
@@ -163,13 +166,13 @@ export async function evaluateTvShadow(ctx: Context, job: JobRow, services = ctx
       const candidates = result.probes.map((probe) => ({ ...probe, sizeBytes: input.files[probe.index]!.sizeBytes }));
       let plan;
       try {
-        assertWorkerActive(ctx);
+        assertActive(ctx);
         plan = validateTvImportPlan(await services.inspect({
           entry: input.entry, episodes, policy: input.policy,
           offer: { key: "tv-shadow-candidate", title: input.observation.releaseTitle, provider: "Read-only TV evidence" }, files: candidates,
         }), candidates, episodes, input.entry);
       } catch {
-        assertWorkerActive(ctx);
+        assertActive(ctx);
         throw new Error("TV audit inspection failed or returned an invalid episode mapping; no decision was recorded");
       }
       result.reason = plan.reason;
@@ -189,7 +192,7 @@ export async function evaluateTvShadow(ctx: Context, job: JobRow, services = ctx
     } else if (result.reason !== changedReason) result.reason = "No candidate has complete playable audio/video and duration evidence";
   }
   if (!await unchanged(input, settings)) { result.decision = "unobservable"; result.reason = changedReason; }
-  assertWorkerActive(ctx);
+  assertActive(ctx);
   ctx.repo.tvShadow.finish(caseId!, job.id, tvShadowResultSchema.parse(redactTvShadow(result, settings)));
   return "done" as const;
 }

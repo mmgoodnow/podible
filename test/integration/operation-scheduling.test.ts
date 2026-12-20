@@ -1,4 +1,4 @@
-import { copyId } from "../../src/media/reuse-command";
+import { copyId } from "@podible/application/reuse-command";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { initializeApplication } from "../../src/db";

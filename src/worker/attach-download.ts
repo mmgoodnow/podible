@@ -1,9 +1,9 @@
 import type { BooksRepo } from "../repo";
 import { realpath } from "node:fs/promises";
-import type { TorrentRecord } from "../media/torrent-records-schema";
+import type { TorrentRecord } from "@podible/lifecycle/registration";
 import { ReconciledRejection, RejectedRelease } from "@podible/engine/acquisition";
-import { assertBoundTransfer, downloadDirectory, type Download, type Join } from "../media/transfer-manager";
-import { assignedGroup, type Registration } from "./download-plan";
+import { assertBoundTransfer, downloadDirectory, type Download, type Join, type Registration } from "../media/transfer-manager";
+import { assignedGroup } from "./download-plan";
 import type { DownloadLocation } from "../media/torrent-client";
 
 type Saved = Pick<Download,"client"|"layout"|"acquisitionId"|"assertActive"> & {

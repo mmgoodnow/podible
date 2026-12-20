@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { LostLease } from "../../src/runtime/lease";
 import { initializeApplication } from "../../src/db";
-import { IndexerError, indexerFailure } from "../../src/media/indexer-errors";
+import { IndexerError, indexerFailure } from "@podible/application/providers";
 import { feedIdentity } from "../../src/media/release-inbox";
 import { BooksRepo } from "../../src/repo";
 import type { WorkerContext } from "../../src/worker/context";

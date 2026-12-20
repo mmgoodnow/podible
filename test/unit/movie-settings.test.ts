@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings, parseSettings } from "../../src/settings";
-import { reconcileMovies } from "../../src/movies/maintenance";
+import { reconcileMovies } from "../../src/worker/video-maintenance";
 
 test("stored movie settings drop retired controls without resetting the quality policy", () => {
   const settings = defaultSettings();

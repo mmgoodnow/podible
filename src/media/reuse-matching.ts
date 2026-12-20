@@ -1,16 +1,25 @@
 import type { MediaType } from "../app-types";
-import type { WorkerContext } from "../worker/context";
-import { rememberFeedMatch } from "../worker/feed-matching";
+import type { Repository, Settings } from "../runtime/capabilities";
+import type { ModelProvider } from "@openai/agents-core";
+import type { TvFeedMatcher } from "../tv/feed";
+import { rememberFeedMatch, type FeedDecisions } from "./feed-decisions";
 import { bookIdentity, createBookFeedMatcher, type BookFeedTarget } from "../library/feed-matcher";
 import { createMovieFeedMatcher, filmIdentity } from "../movies/agents";
 import { createTvFeedMatcher, seriesIdentity } from "../tv/feed-agent";
 import type { CrossSeedScope } from "./cross-seed-state";
-import { matchUnidentified, type FeedMatch, type IdentityAdapter, type IdentityReceipt } from "./feed-identity";
+import { matchUnidentified, type FeedMatch, type IdentityAdapter, type IdentityReceipt, type RecentWorkMatches } from "./feed-identity";
 import type { IndexerMedia, SearchResult } from "./indexer-gateway";
 import { releaseOfferFromResult } from "./release-offer";
 
-export type ReuseMatching = Pick<WorkerContext, "repo" | "getSettings" | "modelProvider" |
-  "bookFeedMatcher" | "movieFeedMatcher" | "tvFeedMatcher" | "feedDecisions" | "recentWorkMatches">;
+export type FeedMatchers = {
+  modelProvider?: ModelProvider;
+  bookFeedMatcher?: ReturnType<typeof createBookFeedMatcher>;
+  movieFeedMatcher?: ReturnType<typeof createMovieFeedMatcher>;
+  tvFeedMatcher?: TvFeedMatcher;
+  feedDecisions?: FeedDecisions;
+  recentWorkMatches?: RecentWorkMatches;
+};
+export type ReuseMatching = Repository & Settings & FeedMatchers;
 type Entry = { id: number; result: SearchResult<IndexerMedia> };
 
 // Reuse receipts identify a work only. Neither a cached match nor a feed
