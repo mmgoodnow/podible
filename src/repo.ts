@@ -1,3 +1,4 @@
+import { InventoryStore } from "@podible/lifecycle/store";
 import { RankingStore } from "@podible/lifecycle/rankings";
 import { RecoveryStore } from "@podible/lifecycle/recoveries";
 import { SelectionStore } from "@podible/lifecycle/selections";
@@ -72,16 +73,20 @@ export class BooksRepo extends JobStore {
   get releaseHealth() { return new ReleaseHealthRepo(this.db, this.beforeWrite); }
   get transfers() { return new TorrentRecordsRepo(this.db, this.beforeWrite); }
   reuseTorrent(ref: TorrentRef) { return this.transfers.get(ref.clientId, ref.nativeId); }
-  reserveReuseTorrent(ref: TorrentRef, location: DownloadLocation, offerKey: string, scope: CrossSeedScope, operationId: string) {
+  reserveReuseTorrent(ref: TorrentRef, location: DownloadLocation, offerKey: string, scope: CrossSeedScope | {transfer:import('./media/item-family').Transfer}, operationId: string) {
     return this.transaction(() => {
-      const { rootId } = formatJobs[scope.media];
+      const rootId = "media" in scope ? formatJobs[scope.media].rootId : "items";
       if (rootId !== location.rootId) throw new Error("Reuse location belongs to another media root");
       const owner = this.crossSeed.registrationOwner(ref);
       if (owner && owner !== operationId && this.reuseTorrent(ref)) throw new Error("Reuse registration belongs to another operation");
-      const record = new TorrentRecordsRepo(this.db, this.beforeWrite).reserve(ref, location, offerKey,
-        { ownership_tag: managedRoots[rootId].label });
+      const records = new TorrentRecordsRepo(this.db,this.beforeWrite);
+      if ("transfer" in scope) {
+        const inventory = new InventoryStore(this.db);
+        inventory.register(scope.transfer);
+        inventory.registerReservedTransfer(scope.transfer.id,ref.clientId,ref.nativeId,JSON.stringify(location),offerKey);
+      } else records.reserve(ref,location,offerKey,{ownership_tag:managedRoots[formatJobs[scope.media].rootId].label});
       this.crossSeed.bind(ref,operationId);
-      return record;
+      return records.get(ref.clientId,ref.nativeId)!;
     });
   }
   get movieSeerr() { return new MovieSeerrRepo(this.db, this.beforeWrite); }

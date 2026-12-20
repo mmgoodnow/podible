@@ -11,8 +11,7 @@ import { orderedChoice, releaseChoice, selection, type ItemCommand, type ItemSco
 
 import type { WorkerContext } from "./context";
 import type { Scope } from "./acquisition-operation";
-import { queueSelectedSeed } from "../media/seed-queue";
-import { itemSeedEvidence, saveItemCopies } from "../media/reuse-items";
+import { saveItemCopies } from "../media/reuse-items";
 
 export function admission(repo:BooksRepo): Admission {
   return {transaction:write => repo.transaction(write),
@@ -140,11 +139,7 @@ export function checkBaseline(scope: ItemScope, expected: Baseline) {
 
 type Checkpoint = {stage:string; state_json:string|null};
 
-export function discoveryStage(command:ItemCommand) {
-  return command.action === "reuse" ? "plan" : "discover";
-}
-
-export function rankOffers(scope:ItemScope, family:Pick<ItemFamily,"rank">, listingsFromProvider:Selection[], history:CandidateHistory,
+export function rankOffers(scope:ItemScope, family:Pick<ItemFamily,"rank"> & {sources:Pick<ItemFamily["sources"],"listings">}, listingsFromProvider:Selection[], history:CandidateHistory,
   first:number, distinct?:Distinct) {
   const offers = selection.array().parse(listingsFromProvider)
     .map(({release,transfer})=>({release,transfer}))
@@ -152,9 +147,8 @@ export function rankOffers(scope:ItemScope, family:Pick<ItemFamily,"rank">, list
   if (!offers.length) return [];
   const claimed = new Set<number>();
   const listings = offers.map(({release}) => Object.freeze(release));
-  const ranked = family.rank(scope,Object.freeze(listings)).map(indexes => {
+  const ranked = family.rank(scope,Object.freeze(listings),family.sources.listings(listings)).map(indexes => {
     const parts = resolveReleaseIndexes(offers,indexes,claimed);
-    if (scope.action === "reuse" && parts.length !== 1) throw new Error("Reuse requires one exact registration");
     return releaseChoice.parse({parts});
   });
   return itemRankings.rank(ranked,first,history);
@@ -162,7 +156,7 @@ export function rankOffers(scope:ItemScope, family:Pick<ItemFamily,"rank">, list
 
 export function restorePlan(repo: BooksRepo, jobs: ItemJobs, command: ItemCommand, scope: ItemScope, claim: Checkpoint,
   jobId:number, history = repo.candidateHistory(jobId,command.id)): Plan {
-  const discovering = claim.stage === discoveryStage(command);
+  const discovering = claim.stage === "discover";
   const ref = reference.safeParse(JSON.parse(claim.state_json ?? "null")).data;
   if (!ref) throw Error("Mismatched selection checkpoint");
   const {rankingId:id,part} = ref;
@@ -197,20 +191,19 @@ export async function orderedOffers(turn:Scope,command:ItemCommand,scope:ItemSco
   const jobs = repo.itemJobs;
   const {id:acquisitionId} = command;
   const history = repo.candidateHistory(job.id,command.id);
-  const retained = () => itemSeedEvidence(repo,acquisitionId,scope,services.client.id);
   const copies = new Map<string,Selection[]>();
   const search = (first:number,distinct?:Distinct) => searchRanked(ctx,{
     probe:!!distinct,
     search:async () => {
-      const offers = retained()?.map(row=>row.offer) ?? await services.discover(scope);
-      if (scope.action!=="reuse") for (const {release,transfer,matchingCopies} of selection.array().parse(offers))
+      const offers = await services.discover(scope);
+      for (const {release,transfer,matchingCopies} of selection.array().parse(offers))
         if (matchingCopies?.length) copies.set(fingerprint([release,transfer]),matchingCopies);
       return {offers};
     },
     review:async offers => ({selections:rankOffers(scope,family,offers,history,first,distinct)}),
   });
   const claim = journal.cursor;
-  const plan:Plan = claim.stage !== discoveryStage(command) || claim.state_json !== null || history.checkpoint || history.entries.length
+  const plan:Plan = claim.stage !== "discover" || claim.state_json !== null || history.checkpoint || history.entries.length
     ? restorePlan(repo,jobs,command,scope,claim,job.id,history)
     : {history,baseline:incumbents(scope),attempts:(await search(0)).selections,position:0};
   const {attempts,baseline} = plan;
@@ -247,8 +240,7 @@ export async function orderedOffers(turn:Scope,command:ItemCommand,scope:ItemSco
           jobs.reservePart(acquisitionId,parts,0,plan.ordered);
           plan.rankingId = reserve(position,attempts,{baseline,choiceId:plan.ordered?.id},0).rankingId;
           journal.registration({v:3,rankingId:plan.rankingId});
-          if (scope.action === "reuse") queueSelectedSeed(repo,job.id,acquisitionId,plan.rankingId,first,retained());
-          else if (copies.size) for (const attempt of attempts) for (const part of attempt.parts) {
+          if (copies.size) for (const attempt of attempts) for (const part of attempt.parts) {
             const group = copies.get(fingerprint([part.release,part.transfer]));
             if (group) saveItemCopies(repo,scope,acquisitionId,part,group);
           }

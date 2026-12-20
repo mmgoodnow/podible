@@ -205,30 +205,44 @@ export class BookAssets {
     this.db.run("UPDATE manifestation_keys SET preferred_score=?,updated_at=? WHERE id=?",[score,nowIso(),id]);
   }
 
-  promoteEdition(edition:ManifestationRow, publisher:EditionPublisher, verified:readonly string[],
-    incumbent:number|null, quality:"initial"|"replacement"|"denied",
-    performance?:{key:string;label:string;includeDefault:boolean}) {
+  stageSelection(edition:ManifestationRow,{version,item,acquisition}:EditionPublisher, wanted:readonly string[]) {
+    if (version!=="book:"+edition.id || item!==edition.kind+":"+edition.book_id ||
+        wanted.some(id=>id!==item && (edition.kind!=="audio" || !id.startsWith(item+":"))))
+      throw Error("Mismatched edition publisher");
+    this.db.transaction(()=>{
+      this.beforeWrite();
+      const store = new VersionStore(this.db), scope = "selection:"+version;
+      if (store.isPublicationReplay(scope,version,wanted,acquisition,0)) return;
+      for (const id of wanted) if (id!==item) store.share(version,item,id);
+      store.ensureScope(scope);
+      store.begin(scope,0,nowIso(),version,wanted,acquisition);
+    }).immediate();
+  }
+
+  settleSelection(edition:ManifestationRow, verified:readonly string[], incumbent:number|null,
+    quality:"initial"|"replacement"|"denied", performance?:{key:string;label:string;includeDefault:boolean}) {
     this.beforeWrite();
     const {id,book_id,kind} = edition;
-    const item = kind+":"+book_id, version = "book:"+id;
-    if (publisher.version !== version || publisher.item !== item) throw Error("Mismatched edition publisher");
+    const item = kind+":"+book_id, version = "book:"+id, scope = "selection:"+version;
     const store = new VersionStore(this.db);
-    const primary = !performance || performance.includeDefault;
-    const wanted = primary ? [item] : [];
-    if (performance) {
-      if (kind !== "audio") throw Error("Performance requires an audiobook");
-      const specific = item+":"+performance.key;
-      store.sharePolicy(version,item,specific,publisher.acquisition);
-      wanted.push(specific);
+    const batch = VersionStore.batch(this.db,scope,version);
+    if (!batch) {
+      if (quality==="denied") return false;
+      throw Error("Missing staged edition");
     }
-    const first = store.promote({
-      version,publisher:publisher.acquisition,verified,wanted,quality,
+    const wanted = batch.items;
+    if (quality!=="denied" && batch.publisher)
+      for (const id of wanted) if (id!==item) store.coverPolicy(version,item,id,batch.publisher);
+    const first = quality==="denied" ? null : store.promote({
+      version,fence:batch,verified,wanted,quality,
       expected:wanted.map(id=>({id,active:incumbent===null ? null : "book:"+incumbent})),
     });
+    store.close(scope,version);
     if (!first) {
-      if (performance) throw Error("Requested performance changed during verification");
+      if (quality==="initial") this.preference(id,-1);
       return false;
     }
+    const primary = wanted.includes(item);
     const score = quality==="initial" ? 0 : Math.max(0,...this.listManifestationsByBook(book_id)
       .filter(row=>row.kind===kind).map(row=>row.preferred_score))+1;
     this.preference(id,primary ? score : -1);

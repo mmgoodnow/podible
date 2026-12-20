@@ -16,6 +16,7 @@ import { approvedItemSource } from "../media/reuse-items";
 import type { ReleaseOffer } from "../media/release-offer";
 import type { TorrentRef } from "../media/torrent-client";
 import { assertVideoStorage } from "../media/video-storage";
+import { readMovieIntake } from "../movies/acquisition-state";
 import type { MovieRun } from "../movies/acquisition-input";
 import { publishMovieVersion } from "../movies/publication";
 import type { TvRun } from "../tv/acquisition-input";
@@ -65,8 +66,8 @@ export function orderedDestination(input:OrderedInput,{plan,current,guard}:Order
       const claim = fileClaims(items,files,file=>file.id,{multipart:true});
       // Registered publishers use the item key as their durable receipt key.
       // A policy cannot redirect one item's staged grant onto a sibling.
-      const coverage = claim.complete(subject.coverage(files,undefined).map(row=>{
-        const itemId = subject.publication(row.itemId,row.itemId,undefined);
+      const coverage = claim.complete(subject.coverage(files,input.family.sources.inventory(files)).map(row=>{
+        const itemId = subject.publication(row.itemId,row.itemId,input.family.sources.destination(row.itemId));
         if (itemId!==row.itemId) throw Error("Publisher changed the registered item identity");
         return {itemId,fileIds:row.fileIds};
       }));
@@ -107,24 +108,20 @@ export function orderedPublisher({turn,command,services,assertActive:active,fami
   const jobs = repo.itemJobs;
   return {async publish(raw:unknown) {
     const receipt = receiptSchema.parse(raw);
-    const version = "version:"+command.id;
+    const {version,wanted} = jobs.store.assertStaged(command.id);
     if (receipt.versionId!==version) throw Error("Publication changed identity");
     const read = () => jobs.scope(command,"reconcile",position);
-    const scope = read();
-    const items = Object.freeze(scope.items.map(item=>item.id));
-    const requested = (s:typeof scope)=>s.items.filter(item=>item.wanted).map(item=>item.id);
+    const items = Object.freeze(read().items.map(item=>item.id));
     const done = "done" as const, failure = "Publication not verified";
     await publishProjection<ReturnType<typeof publicationSnapshot>,typeof done,void>({
         verification:attempt=>wait.verify({
           source:"publication:"+version,identity:receipt,seal:receipt.seal,assertActive:active,failure,
         },attempt),
-        batch:{scope:requested(scope)},assertActive:active,failure,
+        batch:{scope:wanted},assertActive:active,failure,
         transaction:commit=>turn.commit(()=>repo.transaction(commit)),
         current() {
-          const current = read();
-          checkBaseline(current,receipt.baseline);
-          jobs.store.assertStaged(command.id,version);
-          return requested(current);
+          checkBaseline(read(),receipt.baseline);
+          return jobs.store.assertStaged(command.id,version).wanted;
         },
         evidence() {
           const value = publicationSnapshot(repo,writer,command.id,version,items);
@@ -166,19 +163,18 @@ type Projection = {
     fingerprint:string; retain(message:string):void; rankingId():string|undefined; readRanking:ReadRanking;
   };
 };
-type Destination<V> = {
+type Destination = {
   media: "movie" | "tv";
   configuration: string;
   items: number[];
   scope(): string[];
   partial?: PublicationBatch["partial"];
   failure: string;
-  saved(staged?: number): Promise<V | undefined>;
-  project(version: V): Projection;
+  project(versionId:number,resuming:boolean): Projection | Promise<Projection>;
   apply(options: Omit<Parameters<typeof publishTvVersion>[0], "repo" | "roots" | "library">): Promise<boolean>;
 };
 
-function publication<V extends { versionId: number }>(run: MovieRun | TvRun, destination: Destination<V>) {
+function publication(run: MovieRun | TvRun, destination: Destination) {
   const { ctx, repo, roots, active, acquisition, target, services } = run;
   const { media, configuration, items } = destination;
   const eventPrefix = media === "movie" ? "" : "tv-";
@@ -187,9 +183,9 @@ function publication<V extends { versionId: number }>(run: MovieRun | TvRun, des
   const scope = { media, targetId };
   const staged = () => repo.publications().find(row => row.target_id === targetId)?.version_id;
 
-  async function publish(version: V) {
-    const { versionId } = version;
-    const { event, message, source, guard, wanted } = destination.project(version);
+  async function publish({versionId,resuming=false}:{versionId:number;resuming?:boolean}) {
+    active();
+    const {event,message,source,guard,wanted} = await destination.project(versionId,resuming);
     const copyKey = source?.selectedOfferKey ?? source?.offerKey;
     const reserved = destination.scope();
     const inventory = await videoPublicationInventory(ctx, repo, roots.contentRoot, versionId, source);
@@ -233,7 +229,9 @@ function publication<V extends { versionId: number }>(run: MovieRun | TvRun, des
     ctx.onAcquisitionChange?.();
     return "done" as const;
   }
-  return { stagedVersion:() => destination.saved(staged()), publish };
+  return {publish,async stagedVersion() {
+    if (run.recordedVersion) return {versionId:run.recordedVersion,resuming:true};
+  }};
 }
 
 export function bestReusableVersion(candidates: { id: number; quality: ReturnType<typeof evaluateVideoQuality> }[]) {
@@ -241,50 +239,38 @@ export function bestReusableVersion(candidates: { id: number; quality: ReturnTyp
     .sort((a, b) => b.quality.tier! - a.quality.tier! || b.quality.preferenceScore - a.quality.preferenceScore || a.id - b.id)[0]?.id ?? null;
 }
 
-type Single = { versionId: number } & ({ attempt: number; offerKey: string; ref: TorrentRef } | { reused: true });
-
 export function moviePublication(run: MovieRun) {
-  const { ctx, repo, acquisition, target, pinned, configuration, current, manual } = run;
-  const intent = pinned.publication;
-  const stages = publication<Single>(run, {
+  const {repo,acquisition,target,configuration,current,manual} = run;
+  const stages = publication(run, {
     media: "movie", configuration,
     items: [target.id], scope: () => ["movie:" + target.id],
     failure: "Plex did not verify the published movie; previous version retained",
     apply: options => publishMovieVersion({ repo, roots: run.roots, library: run.services.library, publisherId: acquisition.id, ...options }),
-    async saved(staged) {
-      const mismatch = "Movie publication no longer matches its saved import";
-      const id = intent?.versionId ?? pinned.reusedVersionId;
-      if (staged && (staged !== id || repo.publicationAcquisitionId(target.id) !== acquisition.id)) throw new Error(mismatch);
-      if (!intent) {
-        if (!staged && !ctx.publicationWait?.pending) return;
-        if (!id || (!staged && current)) throw new Error("Missing saved movie publication");
-        run.active();
-        return { versionId: id, reused: true };
+    project(versionId) {
+      const evidence = readMovieIntake(repo.acquisition(acquisition.id)!.decision_json);
+      if (evidence?.reusedVersionId !== undefined) {
+        if (evidence.reusedVersionId !== versionId) throw Error("Pending movie publication changed identity");
+        return {event:"existing:publish",message:"Adding the existing matching version to this target; no new download"};
       }
-      const { versionId, attempt, offerKey, downloadId, revision } = intent;
-      const download = repo.downloads(target.id, acquisition.id).find(row => row.id === downloadId);
-      if (!download || download.client_id !== run.services.client.id || intent.configuration !== configuration ||
-          intent.acquisitionId !== acquisition.id || intent.targetId !== target.id || intent.jobId !== run.job.id ||
-          repo.importedVersion(acquisition.id) !== versionId || (revision !== target.revision && target.active_version_id !== versionId))
-        throw new Error(mismatch);
-      run.active();
-      return { versionId, attempt, offerKey, ref: { clientId: download.client_id, nativeId: download.native_id } };
-    },
-    project(version) {
-      if ("reused" in version) return { event: "existing:publish", message: "Adding the existing matching version to this target; no new download" };
-      const { attempt, ref, offerKey } = version;
-      return { event: attempt + ":publish", message: "Publishing to Plex; the previous version stays available until verification",
-        source: { ref, offerKey, downloadId: intent?.downloadId } };
+      const intent = evidence?.publication;
+      const download = intent && repo.downloads(target.id,acquisition.id).find(row=>row.id===intent.downloadId);
+      if (!download || !intent || intent.versionId!==versionId || download.client_id!==run.services.client.id ||
+          intent.configuration!==configuration || intent.acquisitionId!==acquisition.id || intent.targetId!==target.id ||
+          intent.jobId!==run.job.id || repo.importedVersion(acquisition.id)!==versionId ||
+          (intent.revision!==target.revision && target.active_version_id!==versionId))
+        throw Error("Movie publication no longer matches its saved import");
+      return {event:intent.attempt+":publish",message:"Publishing to Plex; the previous version stays available until verification",
+        source:{ref:{clientId:download.client_id,nativeId:download.native_id},offerKey:intent.offerKey,downloadId:intent.downloadId}};
     },
   });
-  function* reusableVersions(): Iterable<Single> {
+  function* reusableVersions() {
     const versionId = current || manual.manualOffer || manual.feedOffers ? null : bestReusableVersion(
         repo.publishedVersionsForMovie(run.movie.id).map(({ id, facts }) => ({ id, quality: evaluateVideoQuality(run.policy, facts) })));
     if (versionId === null) return;
     run.active();
     repo.decision(acquisition.id, { reusedVersionId: versionId,
       importDecision: { reason: "An already published canonical version satisfies this target; no download needed" } });
-    yield { versionId, reused: true };
+    yield {versionId};
   }
   return { ...stages, reusableVersions };
 }
@@ -315,7 +301,7 @@ function seasonGuard(run: TvRun, versionId: number, source: TvSource, readRankin
 }
 
 export function tvPublication(run: TvRun, readRanking: ReadRanking) {
-  const { repo, intake, promotion, recordedVersion, settings } = run;
+  const { repo, intake, promotion, settings } = run;
   const key = (id: number) => `tv:${run.target.id}:${id}`;
   const requested = () => repo.requestedEpisodeIds(run.requestId);
   const members = new Map<string, number>();
@@ -323,7 +309,7 @@ export function tvPublication(run: TvRun, readRanking: ReadRanking) {
     for (const id of ids) members.set(key(id), id);
     return [...members.keys()];
   }
-  return publication<{ versionId: number; prefix: string; ref: TorrentRef }>(run, {
+  return publication(run, {
     media: "tv", configuration: run.destination,
     items: run.snapshot.episodeIds, scope: () => include(intake.batchEpisodeIds ?? requested()),
     failure: "Plex did not verify the TV episodes; existing episodes remain selected",
@@ -336,32 +322,23 @@ export function tvPublication(run: TvRun, readRanking: ReadRanking) {
       },
       enqueue(ids) { run.recover(ids.map(id => members.get(id)!), intake.stalledPacks); },
     },
-    async saved() {
-      if (!recordedVersion) return;
-      const facts = repo.version(recordedVersion)?.facts as { source?: unknown; attemptKey?: string } | undefined;
-      const prefix = facts?.attemptKey;
-      const parsed = tvSourceSchema.safeParse(facts?.source);
-      if (!parsed.success || !prefix || !/^tv:(?:attempt|reuse):\d+$/.test(prefix))
-        throw new Error("Cannot prove the recorded TV publication source");
-      // Old unsealed waits need transfer proof. Promotions prove the full pack at commit.
-      run.active();
-      if (!promotion && !run.ctx.publicationWait?.sealed) {
+    async project(versionId,resuming) {
+      const {files,facts} = repo.version(versionId)!;
+      const metadata = facts as {source?:unknown;attemptKey?:string;selectedOfferKey?:string};
+      const prefix = metadata.attemptKey;
+      const parsed = tvSourceSchema.safeParse(metadata.source);
+      if (!parsed.success || !prefix || !/^tv:(?:attempt|reuse):\d+$/.test(prefix)) throw Error("Cannot prove the recorded TV publication source");
+      const source = parsed.data;
+      if (resuming && !promotion && !run.ctx.publicationWait?.sealed) {
         const {client} = run.services;
-        if (!completeTvSource(parsed.data,await client.inspect(parsed.data.ref)))
-          throw new Error("Recorded TV source is no longer complete and owned");
-        await tvSourceFiles(parsed.data,client,settings.tv.managedRoot);
+        if (!completeTvSource(source,await client.inspect(source.ref))) throw Error("Recorded TV source is no longer complete and owned");
+        await tvSourceFiles(source,client,settings.tv.managedRoot);
         run.active();
       }
-      return { versionId:recordedVersion, ref:parsed.data.ref, prefix };
-    },
-    project({ versionId, prefix, ref }) {
-      const { files, facts } = repo.version(versionId)!;
-      const metadata = facts as { source?: unknown; selectedOfferKey?: string };
-      const source = tvSourceSchema.parse(metadata.source);
       return {
         event: prefix.replace(/^tv:attempt:/, "") + ":publishing",
         message: "Publishing an isolated TV view and verifying each episode in Plex",
-        source: { ref, offerKey: source.offerKey, selectedOfferKey:metadata.selectedOfferKey },
+        source: { ref:source.ref, offerKey: source.offerKey, selectedOfferKey:metadata.selectedOfferKey },
         guard: promotion ? seasonGuard(run, versionId, source, readRanking) : undefined,
         wanted: promotion ? undefined : () => {
           const claims = repo.batchDemand(run.acquisition);

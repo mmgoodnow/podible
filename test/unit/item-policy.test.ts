@@ -1,8 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { album, albumClients } from "../fixtures/album";
+import { album, albumPolicy, tracks, workId } from "../fixtures/album-family";
 import { bookFamily } from "@podible/books/family";
 import { movieFamily } from "@podible/movies/family";
 import { tvFamily } from "@podible/tv/family";
@@ -24,19 +21,14 @@ function review<E extends PolicyEvidence>(family: ItemPolicy<E>, evidence: E, fi
   return { ranked, grade, assignments, destination };
 }
 
-test("registered album uses the same policy calls for both tracks on a single recording", async () => {
-  const root = mkdtempSync(join(tmpdir(), "album-policy-"));
-  try {
-    const family = albumClients(root).services.families[0]!;
-    const catalog = await family.resolve(album.catalogId);
-    const result = review(family, {
-      catalog, rank: undefined, assess: undefined, coverage: undefined, publication: undefined,
-    }, [{ id: "disc", path: "original.flac", sizeBytes: 4096 }], album.catalogId);
-    expect(result.ranked).toEqual([[0]]);
-    expect(result.assignments).toEqual(catalog.items.map(item => ({ itemId: item.id, fileIds: ["disc"] })));
-  } finally {
-    rmSync(root, { recursive: true });
-  }
+test("registered album uses the same policy calls for both tracks on a single recording", () => {
+  const catalog = {workId,items:tracks};
+  const result = review(albumPolicy, {
+    catalog, rank: {mirror:"mirror-a"}, assess: {current:null,recording:"original"},
+    coverage: {cues:2}, publication: {formats:["album-track"]},
+  }, [{ id: "disc", path: "original.flac", sizeBytes: 4096 }], album.catalogId);
+  expect(result.ranked).toEqual([[0]]);
+  expect(result.assignments).toEqual(catalog.items.map(item => ({ itemId: item.id, fileIds: ["disc"] })));
 });
 
 test("book formats keep distinct items and explicit part order", () => {

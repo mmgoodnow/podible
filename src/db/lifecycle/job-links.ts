@@ -59,7 +59,7 @@ export function writerFields(db: Database) {
 export type Lookup = {
   aliases?:ReadonlyMap<string,number>; kind?:JobName;
   request?:string; unscoped?:boolean; exclude?:number;
-  reuse?:boolean; reason?:string; pinned?:number; directed?:boolean;
+  reason?:string; pinned?:number; directed?:boolean;
 };
 const specific = `CASE WHEN a.reason IN ('discovery','specific-discovery') THEN a.reason='specific-discovery' ELSE
   EXISTS(SELECT 1 FROM lifecycle_contributions WHERE job_id=j.id AND requested_by IS NOT NULL) END`;
@@ -74,7 +74,7 @@ function binding(db:Database) {
 // Read once per writer, including competitors on the unrequested part of a
 // batch. Target-scoped searches can exist before any item has been selected.
 export function reservedJobs(db:Database, ids:readonly string[], lookup:Lookup = {}) {
-  const {aliases,request,unscoped,exclude,pinned,directed,reason,reuse} = lookup;
+  const {aliases,request,unscoped,exclude,pinned,directed,reason} = lookup;
   if (directed) return [];
   const rows = db.query<Binding & {claims:string},[string|null,string,string|null]>(`
     SELECT ${binding(db)},
@@ -105,7 +105,6 @@ export function reservedJobs(db:Database, ids:readonly string[], lookup:Lookup =
     const writer = reservationWriter(db,job,attempt,row);
     if (!row.footprint) throw Error("Incomplete acquisition authorization");
     if ((exclude !== undefined && key===exclude) || (reason && reason!==row.reason) ||
-        (reuse!==undefined && reuse!==(row.reason==="reuse")) ||
         (pinned!==undefined && (pinned ? !row.specific || pinned!==job : !!row.specific))) return [];
     const footprint:string[] = JSON.parse(row.footprint);
     const covered:string[] = request ? JSON.parse(row.claims) : footprint;
@@ -184,7 +183,7 @@ export function transitionWriter(db:Database,run:string,status:string,at:string,
       .all(request,Number(phase==="open")).map(m=>m.item_id));
     if (!items.length) throw Error("Missing acquisition authorization");
   }
-  const others = reservedJobs(db,items,{request,reuse:row.reason==="reuse"});
+  const others = reservedJobs(db,items,{request});
   for (const other of others) {
     if (other.job.jobId===job || !other.items.length || !other.occupied) continue;
     // A cancelled contender can queue behind an existing publisher for view

@@ -24,18 +24,18 @@ export type ItemScope = {
 export type Assignments = readonly { itemId: string; fileIds: readonly string[] }[];
 export type Inspection = { phase: "release" } | { phase: "imported"; files: readonly FileRecord[] };
 export type PolicyEvidence = {
-  catalog: unknown;
-  rank: unknown;
-  assess: unknown;
-  coverage: unknown;
-  publication: unknown;
+  catalog: string | number | object;
+  rank: object;
+  assess: object;
+  coverage: object;
+  publication: object;
 };
-type ResolvedEvidence = { catalog: Work; rank: void; assess: void; coverage: void; publication: void };
 
 /** All policy calls are synchronous. Evidence can describe domain facts, never
  * effects. The controller owns the item roster, discovery indexes and file IDs. */
-export type ItemPolicy<E extends PolicyEvidence = ResolvedEvidence> = {
+export type ItemPolicy<E extends PolicyEvidence> = {
   family: string;
+  position?(itemId: string): number;
   catalog(catalogId: string | number, evidence: E["catalog"]): Work;
   rank(scope: ItemScope, offers: readonly Listing[], evidence: E["rank"]): readonly (readonly number[])[];
   assess(item: ItemScope["items"][number], parts: readonly Listing[], inspection: Inspection,
@@ -49,9 +49,3 @@ export function itemScope(work: Work, action: ItemScope["action"]): ItemScope {
     ...item, wanted: true, active: null, files: [],
   })) };
 }
-
-/** Host binding for external catalogs. Resolution is not a policy method. */
-export type ItemFamily = ItemPolicy & {
-  position?(itemId: string): number;
-  resolve(catalogId: string): Promise<Work>;
-};

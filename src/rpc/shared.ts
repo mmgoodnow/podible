@@ -42,7 +42,7 @@ export type RpcAuthLevel = "public" | "user" | "admin";
 
 export type RpcContext = {
   itemServices?: Pick<import("../media/item-family").ItemServices,"families"> &
-    Partial<Pick<import("../media/item-family").ItemServices,"storage">>;
+    Partial<Pick<import("../media/item-family").ItemServices,"storage"|"discover">> & {client?:{id:string}};
   acquisitionEvents?: import("../runtime/acquisition-events").AcquisitionEvents;
   acquisitionTransmission?: import("./admin-torrents").AdminTransmissionReader;
   bookTorrentClient?: import("../media/torrent-client").TorrentClient;

@@ -1,11 +1,7 @@
 import { ReconciledRejection, RejectedRelease } from "@podible/engine/acquisition";
-import { assertReadable } from "@podible/engine/observation";
 import { allocatedDownload, inspectPinnedDownload, requireDownloadClient, type DownloadStep } from "../media/transfer-manager";
 import { registeredMember, sealedSources, type Watch } from "../media/download-observation";
-import { downloadLocation, observedRegistration } from "../media/transfer-controls";
-import { verifySeedLayout } from "../media/seed-layout-evidence";
-import { executeSeed } from "../media/seed-execution";
-import { inspectIfPresent } from "../media/torrent-client";
+import { downloadLocation } from "../media/transfer-controls";
 import type { ReleaseChoice, Selection } from "../media/item-family";
 import type { Scope } from "./acquisition-operation";
 import { authorize, blockedChoice } from "./member-import";
@@ -20,17 +16,10 @@ export class BlockedRegistration extends ReconciledRejection {
   }
 }
 
-function selectedSeed({ctx:{repo},job}:Scope, acquisition:string, {transfer,release}:Selection) {
-  const receipt = repo.crossSeed.selectedReceipt(job.id,transfer.id);
-  if (!receipt || receipt.command.acquisitionId !== acquisition || receipt.offerKey !== release.id ||
-      receipt.advertisedHash !== transfer.nativeId) throw Error("Seed selection changed");
-  return receipt;
-}
-
 export function orderedSettlement(turn:Scope):import("./settle-add").RegistrationCheck {
   const {ctx,claim,job} = turn;
   const {jobs,command,services,family,active} = authorize(turn);
-  const {repo} = ctx, seeds = repo.crossSeed;
+  const {repo} = ctx;
   const validate = () => {
     active();
     const scope = jobs.scope(command,"settle-add",family.position);
@@ -40,35 +29,17 @@ export function orderedSettlement(turn:Scope):import("./settle-add").Registratio
   };
   const {part} = validate();
   const {transfer} = part;
-  const seed = command.action === "reuse" ? selectedSeed(turn,command.id,part).command.operationId : undefined;
-  const pin = seed ? undefined : allocatedDownload(repo,services,command.id,part);
+  const pin = allocatedDownload(repo,services,command.id,part);
   return {
     identity:{clientId:transfer.clientId,infoHash:transfer.nativeId},validate,operationId:command.id,requirePriorHold:false,
-    acknowledge(binding) {
-      if (!seed) return;
-      const pending = seeds.pendingAdd(seed);
-      if (binding === null) seeds.clearAdd(seed);
-      else if (pending) seeds.recordOptimistic(seed,pending);
-      else if (!seeds.optimisticRegistration(seed)) throw Error("Missing seed intent");
-    },
-    bind(ref) {
+    bind() {
       const current = validate();
-      if (pin) pin.records.bindDownload();
+      pin.records.bindDownload();
       jobs.confirmPart(command.id,current.part,current.index,current.ordered,"settle-add");
       return transfer.id;
     },
     async observe() {
-      if (pin) return inspectPinnedDownload({...pin,assertActive:active},pin.pinned,pin.metadata);
-      if (!seed) throw Error("Missing seed intent");
-      const saved = seeds.pendingAdd(seed) ?? seeds.optimisticRegistration(seed);
-      const row = await inspectIfPresent(services.client,transfer,saved?.plan.candidate.files);
-      if (!row) return null;
-      if (!saved || saved.ref.nativeId !== transfer.nativeId || saved.ref.clientId !== transfer.clientId ||
-          !row.seedOnly || row.sizeBytes !== saved.plan.summary.totalBytes) throw Error("Seed registration changed");
-      observedRegistration(row,transfer,saved.location);
-      assertReadable(row);
-      await verifySeedLayout(ctx,saved,"items",services.storage.downloadRoot);
-      return row.ref;
+      return inspectPinnedDownload({...pin,assertActive:active},pin.pinned,pin.metadata);
     },
   };
 }
@@ -77,9 +48,8 @@ export function orderedTransfer(input:OrderedInput, {plan,current,guard:checkCur
   const {turn,services,jobs,scope,command:{id:acquisitionId},assertActive} = input;
   const {ctx,journal,waits,job} = turn;
   const {repo} = ctx;
-  const seedOnly = scope.action === "reuse";
   const blocked = (choice:ReleaseChoice) => blockedChoice(input,choice);
-  if (journal.phase && !seedOnly) requireDownloadClient(services.client,current().length);
+  if (journal.phase) requireDownloadClient(services.client,current().length);
   function registration() {
     if (!plan.rankingId) throw Error("Missing selection checkpoint");
     return {v:3,rankingId:plan.rankingId};
@@ -102,26 +72,8 @@ export function orderedTransfer(input:OrderedInput, {plan,current,guard:checkCur
     descriptors.set(part,saved);
     return saved;
   }
-  function seed(choice:ReleaseChoice,watching:boolean) {
-    const [part] = choice.parts, {transfer} = part;
-    const files = [...new Map(scope.items.flatMap(item=>item.files).map(file=>[file.id,file])).values()];
-    return executeSeed({ctx,waits,
-      receipt:selectedSeed(turn,acquisitionId,part),client:services.client,active:assertActive,
-      item:{transfer,files,storage:services.storage,checkCurrent},watching,checkpoint:registration(),
-      metadata:async () => (await descriptor(part)).bytes,
-      async decline() {
-        if (await inspectIfPresent(services.client,transfer)) throw Error("Seed identity already in use");
-        checkCurrent();
-        const failure = blocked(choice);
-        if (failure) return new BlockedRegistration(part,"absent",failure,-1);
-      },
-      bind:() => jobs.confirmPart(acquisitionId,part,0),commit:turn.commit,
-    });
-  }
-
   return {
     async registration(choice:ReleaseChoice) {
-      if (seedOnly) return seed(choice,false);
       const {parts} = choice;
       requireDownloadClient(services.client,parts.length);
       const {ordered,confirmed=0,part:start=0} = plan;
@@ -157,7 +109,6 @@ export function orderedTransfer(input:OrderedInput, {plan,current,guard:checkCur
     async observation(choice:ReleaseChoice) {
       const failure = blocked(choice);
       if (failure) return failure;
-      if (seedOnly) return seed(choice,true);
       const members = choice.parts.map(part => registeredMember({
         client:services.client,storage:services.storage,ref:part.transfer,key:part.release.id,
         metadata:async () => (await descriptor(part)).metadata,

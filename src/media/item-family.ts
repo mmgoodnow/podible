@@ -1,8 +1,8 @@
 import type { DaemonBinding, RetirementDaemon, transmissionRetirementDaemon } from "./torrent-retirement-transmission";
 import { z } from "zod";
 import type { TorrentClient } from "./torrent-client";
-import type { Coverage, ItemFamily, ItemScope, Listing, Work } from "@podible/engine/item";
-export type { Coverage, FileRecord, ItemFamily, ItemPolicy, ItemScope, Work } from "@podible/engine/item";
+import type { Coverage, FileRecord, Inspection, ItemPolicy, PolicyEvidence, ItemScope, Listing, Work } from "@podible/engine/item";
+export type { Coverage, FileRecord, ItemPolicy, ItemScope, Work } from "@podible/engine/item";
 
 // Only opaque identifiers cross checkpoints. Provider credentials, paths and
 // release bodies are never part of the job or supplied by the requesting user.
@@ -22,16 +22,32 @@ export function orderedChoice(writer:number, position:number) {
   return {id:"choice:"+writer+":"+position,writer};
 }
 export const itemCommand = z.strictObject({
-  v: z.literal(1), workId: key, id: z.string().uuid(), action: z.enum(["initial","upgrade","reuse","retire"]),
+  v: z.literal(1), workId: key, id: z.string().uuid(), action: z.enum(["initial","upgrade","retire"]),
 });
 export type ItemCommand = z.infer<typeof itemCommand>;
 export type Selection = z.infer<typeof selection>;
 export type Transfer = Selection["transfer"];
 
-export type CatalogPolicy = Omit<ItemFamily,"resolve">;
+// Check each integration against its concrete policy before heterogeneous
+// descriptors enter the registry. Only observations cross into the policy.
+export function catalogDescriptor<P extends ItemPolicy<PolicyEvidence>>(policy:P, sources:{
+  lookup(id:string):Promise<Parameters<P["catalog"]>[1]>;
+  snapshot(work:Work):Parameters<P["catalog"]>[1];
+  listings(offers:readonly Listing[]):Parameters<P["rank"]>[2];
+  probe(current:readonly FileRecord[], parts:readonly Listing[], inspection:Inspection):Parameters<P["assess"]>[3];
+  inventory(files:readonly FileRecord[]):Parameters<P["coverage"]>[2];
+  destination(itemId:string):Parameters<P["publication"]>[2];
+}) {
+  return {
+    ...policy, sources,
+    async resolve(id:string):Promise<Work> {
+      return this.catalog(id,await sources.lookup(id));
+    },
+  };
+}
+export type ItemFamily = ReturnType<typeof catalogDescriptor>;
 export type CatalogClients = {
   root:string;
-  resolve(family:string,id:string):Promise<Work>;
   client:TorrentClient;
   transmission:Parameters<typeof transmissionRetirementDaemon>[1];
   indexer:{search:ItemServices["discover"];fetch:ItemServices["metainfo"];recent?:ItemServices["recent"]};

@@ -1,7 +1,7 @@
 import { bookFamily } from "../media/formats";
 import { supportsAudio, supportsEbook } from "@podible/books/files";
 import { fileClaims } from "@podible/engine/rules";
-import { activateVerified, publicationFiles } from "@podible/engine/activation";
+import { activateVerified, prepareActivation, publicationFiles } from "@podible/engine/activation";
 import { physicalFileProof } from "../media/file-inventory";
 import { constants, promises as fs } from "node:fs";
 import path from "node:path";
@@ -252,50 +252,57 @@ export async function importReleaseFromPath(
     ])}]);
   };
   const selection = read();
-  const {asset} = await activateVerified({
-    batch:{scope:[itemId]},
-    assertActive, initial:selection.bindings, bindings:()=>read().bindings,
+  const verify = async()=>selection.files.length>0 &&
+    (!existing || selection.files.reduce((sum,file)=>sum+file.size,0)===existing.total_size) &&
+    await physicalFileProof(selection.files)!==null;
+  const unavailable = () => { throw new Error(existing ? "Committed import files are unavailable" : "Book files changed before import"); };
+  const attach = () => {
+    if (existing) return {asset:existing,copies:finish()};
+    const {selected,assetFiles,totalSize,durationMsTotal,existingCover,coverRoot,wordCount} = prepared!;
+    if (committed()) throw new Error("Another import committed during verification; retry to verify its files");
+    const manifestationId =
+      options.manifestationId ?? options.allocateEdition?.() ??
+      repo.assets.addManifestation({
+        bookId: book.id,
+        kind: release.media_type === "ebook" ? "ebook" : "audio",
+        language: inferLanguageFromReleaseTitles([release.title])
+      }).id;
+    const asset = repo.assets.addAsset({
+      bookId: book.id,
+      kind: selected.kind,
+      mime: selected.mime,
+      totalSize,
+      durationMs: release.media_type === "audio" ? durationMsTotal : null,
+      sourceReleaseId: release.id,
+      manifestationId,
+      sequenceInManifestation: options.sequenceInManifestation ?? undefined,
+      importNote: options.importNote ?? null,
+      importKey: options.importKey,
+      producerJobId: options.producerJobId,
+      producerPart: options.producerPart,
+      files: assetFiles
+    });
+    if (existingCover) repo.catalog.updateBookMetadata(book.id, { coverPath: path.join(coverRoot, existingCover.name) });
+    if (wordCount !== null) {
+      repo.catalog.updateBookMetadata(book.id, { wordCount });
+    }
+    return { asset, copies: finish() };
+  };
+  const attachment = {
+    batch:{scope:[itemId]}, assertActive, initial:selection.bindings, bindings:()=>read().bindings,
     eligible:existing ? undefined : options.assertWanted,
     changed:existing ? ()=>{ throw new Error("Import changed during recovery"); } : undefined,
-    transaction:commit=>repo.transaction(commit),
-    verify:async()=>selection.files.length>0 &&
-      (!existing || selection.files.reduce((sum,file)=>sum+file.size,0)===existing.total_size) &&
-      await physicalFileProof(selection.files)!==null,
-    unverified(){ throw new Error(existing ? "Committed import files are unavailable" : "Book files changed before import"); },
-    handoff:({asset,copies})=>afterCommit(asset.id,copies),
-    promote() {
-      if (existing) return {asset:existing,copies:finish()};
-      const {selected,assetFiles,totalSize,durationMsTotal,existingCover,coverRoot,wordCount} = prepared!;
-      if (committed()) throw new Error("Another import committed during verification; retry to verify its files");
-      const manifestationId =
-        options.manifestationId ?? options.allocateEdition?.() ??
-        repo.assets.addManifestation({
-          bookId: book.id,
-          kind: release.media_type === "ebook" ? "ebook" : "audio",
-          language: inferLanguageFromReleaseTitles([release.title])
-        }).id;
-      const asset = repo.assets.addAsset({
-        bookId: book.id,
-        kind: selected.kind,
-        mime: selected.mime,
-        totalSize,
-        durationMs: release.media_type === "audio" ? durationMsTotal : null,
-        sourceReleaseId: release.id,
-        manifestationId,
-        sequenceInManifestation: options.sequenceInManifestation ?? undefined,
-        importNote: options.importNote ?? null,
-        importKey: options.importKey,
-        producerJobId: options.producerJobId,
-        producerPart: options.producerPart,
-        files: assetFiles
-      });
-      if (existingCover) repo.catalog.updateBookMetadata(book.id, { coverPath: path.join(coverRoot, existingCover.name) });
-      if (wordCount !== null) {
-        repo.catalog.updateBookMetadata(book.id, { wordCount });
-      }
-      return { asset, copies: finish() };
-    },
-  });
+    verify,unverified:unavailable,promote:attach,
+  };
+  // An ordered input must survive inspection before attachment. Only the
+  // complete edition goes through activation, never its individual parts.
+  const result = options.allocateEdition || options.manifestationId != null
+    ? repo.transaction(await prepareActivation(attachment))
+    : await activateVerified({...attachment,transaction:commit=>repo.transaction(commit)});
+  const {asset,copies} = result;
+  assertActive();
+  await afterCommit(asset.id,copies);
+  assertActive();
 
   return {assetId:asset.id,linkedFiles:prepared?.linkedFiles ?? selection.files.map(file=>file.path)};
 }

@@ -220,7 +220,7 @@ async function checkMixedLibrary() {
       const expected = rows(original,projections.get(table) ?? sql);
       assert.deepEqual(rows(db,destinations.get(table) ?? sql).sort(),expected.sort(),table);
     }
-    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[55]]);
+    assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[56]]);
     assert.deepEqual(db.query("SELECT version_id,item_id,purpose,status FROM lifecycle_publication_reviews").values(),
       [["book:2","ebook:1","upgrade","active"]]);
     assert.deepEqual(db.query("SELECT key FROM app_state WHERE key GLOB 'book-quality-upgrade:*' OR key GLOB 'book-quality-repair:*'").all(),[]);

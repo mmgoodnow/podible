@@ -98,7 +98,7 @@ export abstract class ChoiceStore extends Coordination {
         AND EXISTS (SELECT 1 FROM lifecycle_choices WHERE id=?4 AND owner_job_id=?1)
         AND (EXISTS (
           SELECT 1 FROM jobs j JOIN lifecycle_source_pairs s USING(acquisition_id)
-          WHERE j.id=?1 AND j.type IN ('item_lifecycle','torrent_reuse') AND s.release_id=?2 AND s.transfer_id=?3)
+          WHERE j.id=?1 AND j.type='item_lifecycle' AND s.release_id=?2 AND s.transfer_id=?3)
         OR EXISTS (
           SELECT 1 FROM lifecycle_contributions d JOIN lifecycle_choices c ON c.version_id=d.version_id
           JOIN lifecycle_release_sources r ON r.acquisition_id=d.acquisition_id AND r.release_id=d.release_id

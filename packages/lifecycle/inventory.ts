@@ -482,11 +482,6 @@ export class InventoryStore {
       [transfer,file]);
   }
 
-  recordSelectedSeed(transfer:string, registration:number, operation:string, at:string|null, files:Iterable<string>, acquisition:string) {
-    this.recordSeed(transfer,registration,operation,at,
-      Array.from(files,id => ({key:"file:"+id,id,mayArriveLater:false})),acquisition);
-  }
-
   // Registration order is feed history, not permission to attach another
   // file. An operation replay must describe exactly the same contribution.
   recordSeed(transfer: string, registration: number, operation: string, at: string | null,
@@ -503,7 +498,10 @@ export class InventoryStore {
       if (previous.length !== sources.size || previous.some(row => row.acquisition_id !== acquisition || row.transfer_id !== transfer ||
         row.registration_no !== registration || sources.get(row.source_key)?.id !== row.expected))
         throw new Error("Seed operation changed its registration or files");
-      if (at) this.db.run("UPDATE lifecycle_seed_files SET seeded_at=? WHERE operation_id=? AND seeded_at IS NULL",[at,operation]);
+      if (at && this.db.run("UPDATE lifecycle_seed_files SET seeded_at=? WHERE operation_id=? AND seeded_at IS NULL",[at,operation]).changes)
+        this.db.run(`INSERT INTO lifecycle_events(item_id,event,reference,occurred_at)
+          SELECT DISTINCT v.item_id,'reused',?,? FROM lifecycle_seed_files s JOIN lifecycle_version_files v USING(file_id)
+          JOIN lifecycle_publications p USING(item_id,version_id) WHERE s.operation_id=? AND p.status='active'`,[transfer,at,operation]);
       return;
     }
     this.db.run(`INSERT INTO lifecycle_seed_files(transfer_id,file_id,operation_id,seeded_at,source_key,registration_no,pending_file,acquisition_id)
@@ -519,21 +517,10 @@ export class InventoryStore {
       [operation,transfer]);
   }
 
-  retractRegistration(transfer: string, registration: number, operation: string, acquisition: string|null) {
+  retractRegistration(transfer: string, registration: number, operation: string) {
     if (!this.db.inTransaction) throw Error("Seed removal must be atomic");
-    if (acquisition === null) {
-      this.retractSeed(transfer,operation);
-      this.db.run("DELETE FROM lifecycle_transfers WHERE id=? AND registration_id=?", [transfer,registration]);
-      return;
-    }
-    this.writable(transfer);
-    if (!this.db.run(`DELETE FROM lifecycle_seed_files WHERE operation_id=? AND transfer_id=?
-      AND registration_no=? AND acquisition_id=?`, [operation,transfer,registration,acquisition]).changes)
-      throw Error("Seed files changed");
-    // The transfer and source pair remain evidence of the finished attempt.
-    if (!this.db.run(`UPDATE lifecycle_transfers SET registration_id=NULL,location_json=NULL,offer_key=NULL,observation_json=NULL
-      WHERE id=? AND registration_id=?`, [transfer,registration]).changes)
-      throw Error("Seed registration changed");
+    this.retractSeed(transfer,operation);
+    this.db.run("DELETE FROM lifecycle_transfers WHERE id=? AND registration_id=?", [transfer,registration]);
   }
 
   claim({ id, path, sizeBytes }: { id: string; path: string; sizeBytes: number }) {

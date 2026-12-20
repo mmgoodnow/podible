@@ -54,6 +54,9 @@ test("promotion requires exact verification and the incumbent pinned before I/O"
   for (const invalid of [[],["a"],["a","a"],["a","b","b"],["a","c"]])
     expect(()=>commit(invalid)).toThrow("coverage");
   expect(()=>commit(undefined as never)).toThrow("Missing publisher verification");
+  db.run("UPDATE lifecycle_files SET path='/moved' WHERE id='a'");
+  expect(()=>commit(wanted)).toThrow("Selection changed");
+  db.run("UPDATE lifecycle_files SET path='/a' WHERE id='a'");
   db.transaction(()=>{
     const store = new VersionStore(db);
     store.publish("b","other");

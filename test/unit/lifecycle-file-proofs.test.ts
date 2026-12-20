@@ -1,6 +1,6 @@
 import type { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
-import { LifecycleStore, InventoryStore } from "@podible/lifecycle/store";
+import { AttemptStore, LifecycleStore, InventoryStore } from "@podible/lifecycle/store";
 import { RegistrationJournal } from "@podible/lifecycle/registration";
 import { recordVideoDecision } from "../../src/db/lifecycle/video-attempts";
 import { ContentLossRepo } from "../../src/media/content-loss";
@@ -180,12 +180,15 @@ test("retracting a seed cannot remove a finished reuse obligation", () => {
   seed(db,3,"film");
   const store = new LifecycleStore(db);
   store.request({ id:"wanted", userId:1, workId:"movie:1",family:"movies",items:[{id:"movie:1",format:"movie",policyKey:"p"}] });
-  store.begin({id:"mirror",reason:"reuse",itemIds:["movie:1"]});
+  new AttemptStore(db).start({id:"mirror",reason:"reuse",itemIds:["movie:1"],createdAt:"then"});
   const mirror = {acquisitionId:"mirror",release:{id:"mirror",provider:"test",externalId:"copy"},
     transfer:{id:"torrent:3",clientId:"c",nativeId:"cc"}};
-  store.attach(mirror);
-  expect(()=>store.attach({...mirror,release:{...mirror.release,id:"different"}})).toThrow("Mirror source changed");
-  store.reuse("mirror","torrent:3",["managed:film"],4,"acquisition:mirror");
+  store.reserveSource(mirror);
+  db.transaction(()=>new InventoryStore(db).assign("mirror",{...mirror.transfer,offerKey:"reuse"},"mirror","then"))();
+  expect(()=>store.attach({...mirror,release:{...mirror.release,id:"different"}})).toThrow("Transfer identity conflict");
+  db.transaction(()=>new InventoryStore(db).recordSeed("torrent:3",4,"acquisition:mirror",new Date().toISOString(),
+    [{key:"file:managed:film",id:"managed:film",mayArriveLater:false}],"mirror"))();
+  store.exhausted("mirror");
   const record = db.query("SELECT operation_id,seeded_at,registration_no FROM lifecycle_seed_files WHERE acquisition_id='mirror'").get();
   expect(record).toEqual({operation_id:"acquisition:mirror",seeded_at:expect.any(String),registration_no:4});
   expect(() => db.transaction(() => new InventoryStore(db).recordSeed("torrent:3",4,"acquisition:mirror",null,

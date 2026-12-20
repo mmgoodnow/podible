@@ -17,6 +17,7 @@ import { PublicationReviews, publicationReviewSchema } from "@podible/lifecycle/
 import { intentSchema, repairSchema } from "../../library/quality-intent";
 
 import { migrateSelectionIdentities } from "@podible/lifecycle/selections";
+import { migrateScreenPublications } from "./publication-upgrade";
 export const revision = 56;
 
 function migrateOutputs(db:Database) {
@@ -100,6 +101,7 @@ function upgradeInventory(db: Database, prior: number) {
   if (prior < 53) migrateRegistrationCheckpoints(db);
   if (prior < 56) {
     migrateSelectionIdentities(db);
+    if (prior === 38) migrateScreenPublications(db);
     new LifecycleStore(db).migratePublicationPins();
   }
   if (db.query("PRAGMA foreign_key_check").get()) throw new Error("Broken inventory reference");

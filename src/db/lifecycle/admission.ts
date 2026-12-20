@@ -22,7 +22,7 @@ export type VideoInput = {reason:Reason;decision?:object} & (
   | {kind:"tv";requestId:number;episodes?:number[];seasons?:boolean}
 );
 export type AdmissionCommand = {commandId?:string} & (VideoInput |
-  {kind:"items";requestId:string;userId:number;reason:"initial"|"upgrade"|"reuse"} |
+  {kind:"items";requestId:string;userId:number;reason:"initial"|"upgrade"} |
   {kind:"book";bookId:number;formats:readonly BookFormat[];options?:AutoAcquireOptions;
     performance?:{policy:string;edition:string;existing:number|null;required:boolean;decision:object};
     publication?:{edition:number;release:number};
@@ -69,7 +69,7 @@ function coverage(db:Database, command:AdmissionCommand) {
 
 type Book = Extract<AdmissionCommand,{kind:"book"}>;
 type Facts = {
-  reason:Reason|"reuse";
+  reason:Reason;
   lookup:Lookup;
   groups:Map<string,string>;
   satisfied:Set<string>;
@@ -110,7 +110,7 @@ function facts(db:Database,jobs:JobStore,command:AdmissionCommand,
     const {reason} = command;
     if (reason==="initial") for (const id of ids) if (store.item(id).active) satisfied.add(id);
     return {groups,satisfied,deferred,reason,task:{kind:"items",workId:workId!},
-      lookup:{reuse:reason==="reuse",reason:reason==="initial" ? undefined : reason}};
+      lookup:{reason:reason==="initial" ? undefined : reason}};
   }
   if (command.kind==="book") {
     const {performance} = command;
@@ -158,7 +158,7 @@ type Binding = {
 function bind(db:Database,{task,reason}:Facts,items:string[],now:string):Binding {
   if (task.kind==="items") {
     const id = crypto.randomUUID();
-    return {id,reason,input:{type:reason==="reuse" ? "torrent_reuse" : "item_lifecycle",
+    return {id,reason,input:{type:"item_lifecycle",
       payload:{v:1,id,workId:task.workId,action:reason},idempotencyKey:"item-job:"+id}};
   }
   if (task.kind==="book") {

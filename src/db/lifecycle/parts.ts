@@ -134,7 +134,7 @@ export class AcquisitionParts extends ChoiceStore {
       SELECT 1
       FROM lifecycle_versions v JOIN jobs j ON j.id=?2
       WHERE v.id=?1
-        AND ((j.acquisition_id=v.acquisition_id AND (j.type IN ('item_lifecycle','torrent_reuse')
+        AND ((j.acquisition_id=v.acquisition_id AND (j.type='item_lifecycle'
           OR (j.type IN ('download','import') AND 'book:'||j.release_id=?3)))
           OR (j.type='acquire' AND j.acquisition_id=v.coordinator_id
           AND EXISTS (SELECT 1 FROM lifecycle_contributions d WHERE d.version_id=v.id AND d.job_id=j.id
@@ -173,7 +173,7 @@ export class AcquisitionParts extends ChoiceStore {
   proof(version:string, outputs:readonly PartOutput[]) {
     if (!outputs.length || outputs.some(output => this.cancelled(output.writer))) return null;
     const rows = this.db.query<{choiceId:string|null;file:string;release:string;transfer:string;nativeId:string;clientId:string},[string]>(`
-      SELECT o.choice_id AS choiceId,o.file_id AS file,o.release_id AS release,o.transfer_id AS transfer,
+      SELECT DISTINCT o.choice_id AS choiceId,o.file_id AS file,o.release_id AS release,o.transfer_id AS transfer,
         o.native_id AS nativeId,o.client_id AS clientId
       FROM (${provenFiles}) o
       WHERE o.version_id=? AND (o.choice_id IS NOT NULL OR o.acquisition_id=o.version_acquisition_id)

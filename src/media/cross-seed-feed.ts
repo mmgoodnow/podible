@@ -23,7 +23,7 @@ export async function discoverCrossSeeds(ctx: Context, job: JobRow): Promise<"do
     const batch = itemFeed.parse(raw);
     familyFor(ctx.itemServices?.families,batch.family);
     assertWorkerActive(ctx);
-    admitItemCopies(ctx.repo,batch);
+    admitItemCopies(ctx.repo,batch,ctx.itemServices);
     return "done";
   }
   const input = payload.parse(raw);

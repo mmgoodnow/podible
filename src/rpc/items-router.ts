@@ -1,3 +1,4 @@
+import { discoverSeed } from "../media/reuse-items";
 import { z } from "zod";
 import { catalogWork, familyFor } from "../media/item-family";
 import { defineMethod, defineRouter } from "./framework";
@@ -11,6 +12,7 @@ function change(action: "upgrade" | "reuse" | "withdraw", summary: string) {
       const user = ctx.session!.user_id;
       const { workId } = jobs.owned(requestId,user);
       familyFor(ctx.itemServices?.families,jobs.family(workId));
+      if (action==="reuse") return discoverSeed(ctx.repo,ctx.itemServices!,requestId,user);
       return jobs.change(requestId,user,action);
     },
   });

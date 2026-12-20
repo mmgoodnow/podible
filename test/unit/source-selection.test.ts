@@ -99,7 +99,9 @@ test("item indexes refer to the screened batch and cannot restore an excluded pa
     transfer:{id:key,clientId:"fixture",nativeId:infoHash},
   }));
   const rank = (index:number) => rankOffers({workId:"work",action:"initial",items:[]},{
-    rank(_,offers) {
+    sources:{listings:offers=>offers.map(row=>row.id)},
+    rank(_,offers,evidence) {
+      expect(evidence).toEqual(["backup"]);
       expect(offers.map(row => row.id)).toEqual(["backup"]);
       return [[index]];
     },

@@ -5,7 +5,7 @@ import { expect, test } from "bun:test";
 import { assertNoRetirement, RetirementStore } from "@podible/lifecycle/retirement";
 import { RegistrationJournal } from "@podible/lifecycle/registration";
 import { damageOrigin } from "../fixtures/origin-damage";
-import { AttemptStore, DemandStore, LifecycleStore, VersionStore } from "@podible/lifecycle/store";
+import { InventoryStore, AttemptStore, DemandStore, LifecycleStore, VersionStore } from "@podible/lifecycle/store";
 
 const workId = "work";
 const authorize = () => ({registration:"a".repeat(64),trackers:"b".repeat(64),seedSeconds:30*86400,announcedAt:[100]});
@@ -40,9 +40,11 @@ function fixture(reuse = false) {
     items: itemIds.map(itemId => ({ itemId,files: [{ id: itemId,path: itemId,sizeBytes: 1 }] })) });
   store.activate("pack",itemIds);
   if (reuse) {
-    store.begin({ id: "reuse",reason: "reuse",itemIds });
+    new AttemptStore(db).start({ id: "reuse",reason: "reuse",itemIds,createdAt:"then" });
     store.attach(attachment("reuse","seed"));
-    store.reuse("reuse","seed",itemIds,1,"acquisition:reuse");
+    db.transaction(()=>new InventoryStore(db).recordSeed("seed",1,"acquisition:reuse",new Date().toISOString(),
+      itemIds.map(id=>({key:"file:"+id,id,mayArriveLater:false})),"reuse"))();
+    store.exhausted("reuse");
   }
   store.withdraw(request.id,request.userId);
   return db;

@@ -48,7 +48,7 @@ export function orderedInputs(turn:Scope) {
   if (command.action === "retire") return {intent:"retire" as const,command,active};
   const demand = jobs.scope(command,phase === "publication" ? "reconcile" : "acquire",family.position);
   const store = jobs.store;
-  const subject = acquisitionSubject(family,command.workId,demand,demand,() => {
+  const subject = acquisitionSubject(family,command.workId,family.sources.snapshot(demand),demand,() => {
     active();
     if (phase !== "publication" && store.status(command.id) !== "open") throw Error("Acquisition closed");
   });

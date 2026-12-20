@@ -52,8 +52,7 @@ Remove old entry points and state readers in the same slices as their callers.
 
 Run `bun run acceptance` on the staged tree. It records the existing behavioral
 gate and the separate architecture matrix. `python3 -B scripts/history/consolidation.py`
-returns nonzero until all architecture checks pass. See History at
-http://127.0.0.1:8765/#acceptance. The baseline is 6/22; 51/51 behavioral
+returns nonzero until all architecture checks pass. The baseline was 6/22; 51/51 behavioral
 checks were green on that revision. Neither number alone proves completion.
 
 | Check | What would fail it |
@@ -62,7 +61,8 @@ checks were green on that revision. Neither number alone proves completion.
 | BD01-08 | Missing packages, incomplete independent typechecking, forbidden dependencies or engine family dispatch. |
 | WR01-06 | Missing authority, competing writers, parallel state or unresolved writes. |
 | EX01-04 | Album publication fails or real request handlers instantiate a different acquisition program. |
-| CT (five checks) | Stalled recovery with saved or late alternatives uses a different controller or changes the order of effects. |
+| CT01–05 | Stalled recovery with saved or late alternatives uses a different controller or changes the order of effects. |
+| CT06–08 | Competing writers commit admission (reservation, job link, receipt), transfer registration, assignment and release pairing, or verified item activation. |
 
 The runtime comparison checks program identity at entry. It does not rule out
 delegation after entry. Review downstream effects, not just the entry point.
@@ -71,13 +71,14 @@ Check the ledger against the diff and the independent review.
 
 ## Verified file deletions
 
-Git deletion history from baseline through `fd606443`:
+Selected deletions from baseline through `b8046a91`:
 
 - `aaae8707`: movie version-target module.
 - `0c8529ef`: movie and TV acquisition search, ports, transfer, import and publication modules (ten files).
 - `83b17483`: standalone worker downloads runner.
 - `dc316117`: worker transfer-group module.
 - `b264c38e`: worker item-selection and item-publication modules.
+- By `b8046a91`: `worker/item-operation` module.
 
 File removal alone does not prove control flow was retired. The ledger records
 historical changes and limitations at each revision, not current guarantees.
@@ -268,7 +269,7 @@ Counts held at 609 acquisitions, 486 transfers, 2,616 files, 379 versions,
 1,966 publications, 140 requests, 2,616 version-file links and 550 source
 pairs. After restoring the pristine copy, the old build reopened it at 38.
 
-## Committed checkpoint: `9d2870b3` (tree `96b04c0c59b7`)
+## Earlier checkpoint: `9d2870b3` (tree `96b04c0c59b7`)
 
 Across `f005bc1c`, `fd606443` and `ba7143ab`, runtime dependency links
 numbered 1,047, 1,028 and 1,031 respectively. Links into the worker fell
@@ -282,12 +283,32 @@ and 27 architecture checks.
 Normal CI run `50555286707` passed all six validations. Receiver DNS failure
 (`gaierror`) prevented publishing. Cyprus: `f005bc1c`, 0/12 journeys.
 
-## Next evidence (uncommitted)
-
-CT06–08 trace which code commits each SQL effect. These probes and their
-negative controls have not yet passed on the new tree. Remeasuring archived
+Remeasuring archived
 `9d2870b3` separately: CT06 (admission) passed; CT07 (registration, assignment
 and release pairing) and CT08 (verified item activation) failed.
+
+## Committed checkpoint: `b8046a91` (tree `d6c8e56e742c`)
+
+One writer activates verified versions. Admission, multipart handling,
+eviction and recovery from content loss use common paths.
+
+Local typecheck and `check:db-types` passed. The full suite had 3,412 passes
+and zero failures. All 214 checks covering 51/51 requirements, 49 applicable
+journeys and 30 architecture checks (including CT06–08) passed.
+
+The runtime graph had 1,066 links, 22 into the worker and no cycles.
+Application code reached 85,387 lines, 1,966 above the 83,421 baseline;
+tests reached 91,139 lines. The size reduction target remains unmet.
+
+The isolated Cyprus rehearsal passed: the copy upgraded from revision 38
+to 56 and reopened. Counts matched the `ba7143ab` rehearsal above. Selected
+choices, alternatives and coverage matched the source. Rollback restored
+a byte-identical revision 38 database.
+
+CI still needs a fix for the separate historical crash fixture at Plex.
+`e7c2616b` fixed the Tailscale join in ordinary CD preflight. Neither the
+preflight fix nor the isolated rehearsal proves deployment. Live Cyprus
+remained at `f005bc1c`, with 0/12 production journeys verified.
 
 ## Production evidence required after rollout
 

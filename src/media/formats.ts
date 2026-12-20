@@ -2,29 +2,24 @@ import type { AppSettings, JobType } from "../app-types";
 import { bookFamily as book } from "@podible/books/family";
 import { movieFamily as movie } from "@podible/movies/family";
 import { tvFamily as tv } from "@podible/tv/family";
-import type { CatalogClients, CatalogPolicy } from "./item-family";
+import type { CatalogClients, ItemFamily } from "./item-family";
+import type { ItemPolicy, PolicyEvidence } from "@podible/engine/item";
 
-const localCatalogs = [book,movie,tv] as const;
+const builtins = [book,movie,tv] as const satisfies readonly ItemPolicy<PolicyEvidence>[];
 
-// Both processes import the same statically linked policies. No descriptor
-// owns an external client or loads code based on a request or setting.
-export function linkFamilies(clients?:CatalogClients,...catalogs:CatalogPolicy[]) {
+export function linkFamilies(clients?:CatalogClients,...catalogs:ItemFamily[]) {
   if (!!clients !== !!catalogs.length) throw Error("Catalog policies and clients must be linked together");
-  const policies = [...localCatalogs,...catalogs] as const;
+  const descriptors = [...builtins,...catalogs] as const;
   const names = new Set<string>();
-  for (const {family} of policies) {
+  for (const {family} of descriptors) {
     if (!family.trim() || names.has(family)) throw Error("Unsupported or ambiguous media family");
     names.add(family);
   }
-  return {policies,clients};
+  return {descriptors,clients};
 }
 
 export const linkedFamilies = linkFamilies();
-export const [bookFamily,movieFamily,tvFamily] = linkedFamilies.policies;
-
-export function usesExternalCatalog(policy:typeof linkedFamilies.policies[number]):policy is CatalogPolicy {
-  return !localCatalogs.some(local => local === policy);
-}
+export const [bookFamily,movieFamily,tvFamily] = linkedFamilies.descriptors;
 
 type Inventory = {
   catalog: { hasBooks(): boolean };

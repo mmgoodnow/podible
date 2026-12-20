@@ -86,11 +86,12 @@ function readRequest(scope:Scope, afterBatch?:TvInspectionStore["afterBatch"]) {
         afterBatch,
       }));
     }
-    case "torrent_reuse":
+    case "torrent_reuse": {
+      const admission = seedAdmission(repo,job);
+      if (!admission) throw Error("Unknown reuse execution: Seed selection changed");
+      return {intent:"reuse" as const,receipt:admission.receipt};
+    }
     case "item_lifecycle": {
-      const admission = job.type === "torrent_reuse" ? seedAdmission(repo,job) : undefined;
-      if (admission === null) throw Error("Unknown reuse execution");
-      if (admission?.receipt) return {intent:"reuse" as const,receipt:admission.receipt};
       return settling ? settle(orderedSettlement(scope)) : orderedInputs(scope);
     }
     default: throw Error("Unsupported acquisition request");

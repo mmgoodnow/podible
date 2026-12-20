@@ -27,13 +27,14 @@ export function blockedChoice({turn:{ctx:{repo}}}:OrderedInput,choice:ReleaseCho
 export function assessChoice(input:OrderedInput,choice:ReleaseChoice,coverage?:Coverage) {
   const {scope,subject} = input;
   const failure = blockedChoice(input,choice);
-  if (failure || scope.action === "reuse") return failure;
+  if (failure) return failure;
   const listings = choice.parts.map(({release}) => Object.freeze(release));
   for (const item of scope.items) {
     const evidence = coverage
       ? { phase:"imported" as const,files:coverage.find(row => row.itemId === item.id)!.files }
       : { phase:"release" as const };
-    const reason = candidateRejection(evidence.phase,scope.action === "upgrade",subject.assess(item.id,listings,evidence,undefined));
+    const reason = candidateRejection(evidence.phase,scope.action === "upgrade",
+      subject.assess(item.id,listings,evidence,input.family.sources.probe(item.files,listings,evidence)));
     if (reason) return new RejectedRelease(reason,choice.parts[0].release.id);
   }
 }

@@ -64,14 +64,14 @@ function selectedKeys(repo: DispatchRepo, { scope, acquisitionId, selectedKey }:
   return repo.selections.keys(scope.media,acquisitionId);
 }
 
-export function runCopyDispatch(repo: DispatchRepo, id?: string) {
+export function runCopyDispatch(repo: DispatchRepo, id?: string, services?:import("./item-family").ItemServices) {
   const { operations } = repo;
   const claim = operations.claimIndependent(dispatch, id);
   if (!claim) return false;
   try {
     operations.advance(claim, () => {
       const selection = input.parse(JSON.parse(claim.input_json));
-      if ("workId" in selection) admitItemCopies(repo,selection);
+      if ("workId" in selection) admitItemCopies(repo,selection,services);
       else for (const key of new Set(selectedKeys(repo, selection))) {
         queueSelectedCrossSeeds(repo, selection.scope, selection.acquisitionId, key);
       }

@@ -1,19 +1,17 @@
 import { join } from "node:path";
 import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { z } from "zod";
-import { usesExternalCatalog, type linkedFamilies } from "../media/formats";
+import type { linkedFamilies } from "../media/formats";
 import { selection, type ItemFamily, type ItemServices } from "../media/item-family";
 import { transmissionRetirementDaemon } from "../media/torrent-retirement-transmission";
 
-// Local catalog policies have typed evidence supplied by their own request
-// handlers. External catalogs resolve Work data before the same policy call.
-export function bindCatalogs({policies,clients}:typeof linkedFamilies) {
-  const families = clients ? policies.filter(usesExternalCatalog).map(policy => {
-    const family:ItemFamily = {...policy,resolve:async id =>
-      family.catalog(id,await clients.resolve(policy.family,id))};
-    return family;
-  }) : [];
-  return {families,storage:clients && itemStorage(clients.root)};
+export function bindCatalogs({descriptors,clients}:typeof linkedFamilies) {
+  const families = descriptors.filter((entry):entry is ItemFamily => "sources" in entry);
+  const discover:ItemServices["discover"] = async scope => {
+    if (!clients) throw Error("Missing catalog clients");
+    return selection.array().parse(await clients.indexer.search(scope));
+  };
+  return {families,discover,client:clients && {id:clients.client.id},storage:clients && itemStorage(clients.root)};
 }
 
 export function itemStorage(root:string) {
@@ -23,7 +21,7 @@ export function itemStorage(root:string) {
 
 export function bindItemServices(linked:typeof linkedFamilies):ItemServices|undefined {
   if (!linked.clients) return;
-  const {families} = bindCatalogs(linked);
+  const {families,discover} = bindCatalogs(linked);
   const {root,client,transmission,indexer,publisher} = linked.clients;
   const storage = itemStorage(root);
   const marker = join(storage.contentRoot,".podible-content.json");
@@ -36,9 +34,7 @@ export function bindItemServices(linked:typeof linkedFamilies):ItemServices|unde
   return {
     families,storage,client,ownershipTag:"Podible Items",
     retirement:transmissionRetirementDaemon(client.id,transmission),
-    async discover(scope) {
-      return selection.array().parse(await indexer.search(scope));
-    },
+    discover,
     metainfo:part => indexer.fetch(part),
     recent:indexer.recent && (family=>indexer.recent!(family)),
     publish:(version,rows) => publisher.publish(version,rows),

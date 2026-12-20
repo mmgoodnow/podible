@@ -48,7 +48,11 @@ export function createPodibleFetchHandler(
   } = {},
 ): (request: Request) => Promise<Response> {
   const app = new Hono<HttpEnv>();
-  if (!dependencies.itemServices) dependencies = {...dependencies,itemServices:bindCatalogs(linkedFamilies)};
+  if (!dependencies.itemServices) {
+    const {clients} = linkedFamilies;
+    dependencies = {...dependencies,itemServices:{...bindCatalogs(linkedFamilies),
+      ...clients && {client:{id:clients.client.id},discover:clients.indexer.search.bind(clients.indexer)}}};
+  }
 
   app.use("*", createRequestContextMiddleware(repo));
   const acquisitionEvents = dependencies.acquisitionEvents ?? new AcquisitionEvents();

@@ -571,7 +571,9 @@ test("an interrupted seed cannot replace its approved registration on restart", 
   const job = (await f.app.command("first","reuse",{requestId:first.requestId})).jobId!;
   f.services.metainfo = async () => { throw Error("Offline before registration"); };
   await expect(f.app.step(job)).rejects.toThrow("Offline before registration");
-  const receipt = f.app.repo.crossSeed.selectedReceipt(job,offer("mirror-a").transfer.id)!;
+  const receipt = f.app.repo.crossSeed.seedReceipt(JSON.parse(f.app.repo.getJob(job)!.payload_json!).operationId)!;
+  expect(receipt.jobId).toBe(job);
+  expect(receipt.command).toMatchObject({offer:{transfer:{id:"transfer:mirror-a",nativeId:receipt.advertisedHash}}});
   expect(receipt.command.policy).toEqual({version:2,minimumReuseRatio:1,maximumExtraBytes:0});
   expect(() => f.app.repo.crossSeed.saveReceipt({...receipt,jobId:job+1})).toThrow("another command");
   expect(f.app.db.run("DELETE FROM lifecycle_reuse_operations WHERE job_id=?",[job]).changes).toBe(1);
@@ -653,7 +655,7 @@ test.each(["saved","feed"] as const)("registered %s offer seeds the approved fil
     const [feed] = app.repo.listJobsByType("torrent_reuse_feed");
     await app.run(feed!.id);
   } else {
-    expect(runCopyDispatch(app.repo)).toBe(true);
+    expect(runCopyDispatch(app.repo,undefined,f.services)).toBe(true);
     expect(app.db.query("SELECT DISTINCT target_id FROM lifecycle_selected_copies").values()).toEqual([[workId]]);
   }
   const [job] = app.repo.listJobsByType("torrent_reuse");
@@ -666,9 +668,11 @@ test.each(["saved","feed"] as const)("registered %s offer seeds the approved fil
   f.services.metainfo = async ()=>{throw Error("Provider offline");};
   const resumed = f.restart();
   await resumed.run(job!.id);
-  const receipt = resumed.repo.crossSeed.selectedReceipt(job!.id,"transfer:mirror-a")!;
+  const receipt = resumed.repo.crossSeed.seedReceipt(JSON.parse(job!.payload_json!).operationId)!;
+  expect(receipt.jobId).toBe(job!.id);
+  expect(receipt.command).toMatchObject({offer:{transfer:{id:"transfer:mirror-a",nativeId:f.records.get("transfer:mirror-a")!.ref.nativeId}}});
   expect(receipt.origin).toBe(origin==="feed"?"rss":"acquisition-search");
-  expect(receipt.command.source).toBeDefined();
+  expect("source" in receipt.command ? receipt.command.source : undefined).toBeDefined();
   expect(receipt.outcome?.kind).toBe("seeding");
   expect(f.registrations).toEqual(["original","mirror-a"]);
   expect(resumed.db.query("SELECT transfer_id,file_id,seeded_at IS NOT NULL FROM lifecycle_seed_files").values())
@@ -697,14 +701,47 @@ test.each(["decision","feed","policy","foreign"] as const)("registered reuse rej
   await run(feed.id);
   const [job] = repo.listJobsByType("torrent_reuse");
   f.services.discover = async ()=>{throw Error("Unexpected rediscovery");};
-  if (fault==="decision") db.run("UPDATE lifecycle_acquisitions SET decision_json=NULL WHERE reason='reuse'");
+  if (fault==="decision") db.run("UPDATE lifecycle_reuse_operations SET value_json=json_set(value_json,'$.command.grant.version','other')");
   if (fault==="feed") db.run("UPDATE release_inbox SET payload_json='{}'");
   if (fault==="policy") f.state.mirror = "not-an-offer";
   const resumed = f.restart();
   if (fault==="policy") await resumed.run(job!.id);
-  else await expect(resumed.run(job!.id)).rejects.toThrow(fault==="decision"?"Changed seed admission":"Missing retained item offer");
+  else await expect(resumed.run(job!.id)).rejects.toThrow(fault==="decision"?"Seed selection changed":"Missing retained item offer");
   expect(f.registrations).toEqual(["original"]);
   expect(resumed.db.query("SELECT * FROM lifecycle_seed_files").all()).toEqual([]);
+});
+
+test("RPC and feed share one pinned seed job, even across a lost reply and policy change",async ()=>{
+  using f = fixture("fresh");
+  const {command,run,repo,db,step} = f.app;
+  const first = await command("first");
+  await run(first.jobId!);
+  let mirror:ReturnType<typeof offer> | undefined;
+  const discover = f.services.discover;
+  f.services.discover = async scope=>{
+    const rows = await discover(scope);
+    mirror = rows.find(row=>row.release.externalId==="mirror-a");
+    return rows;
+  };
+  const job = (await command("first","reuse",{requestId:first.requestId})).jobId!;
+  const {operationId} = JSON.parse(repo.getJob(job)!.payload_json!);
+  expect(db.query("SELECT acquisition_id IS NULL FROM jobs WHERE id=?").values(job)).toEqual([[1]]);
+  expect(db.query("SELECT id FROM lifecycle_acquisitions WHERE reason='reuse'").all()).toEqual([]);
+  f.state.interrupt = true;
+  await expect(step(job)).rejects.toThrow("Lost register response");
+  const {clientId,nativeId} = mirror!.transfer;
+  expect(repo.registrations.state({clientId,infoHash:nativeId}).users).toMatchObject([{operationId}]);
+  await run(ingestItemFeed(repo,f.services,workId,[mirror!]).id);
+  expect(repo.listJobsByType("torrent_reuse").map(row=>row.id)).toEqual([job]);
+  expect(repo.crossSeed.seedReceipt(operationId)?.origins).toEqual(["acquisition-search","rss"]);
+  f.state.mirror = "mirror-b";
+  f.services.discover = async ()=>{throw Error("No replacement search");};
+  const resumed = f.restart();
+  await resumed.run(job);
+  expect(resumed.repo.registrations.state({clientId,infoHash:nativeId}).users).toEqual([]);
+  expect(f.registrations).toEqual(["original","mirror-a"]);
+  expect(resumed.db.query("SELECT operation_id,transfer_id,acquisition_id FROM lifecycle_seed_files").values())
+    .toEqual([[operationId,mirror!.transfer.id,null]]);
 });
 
 test("scheduled seed monitoring uses the approved file origin after restart", async () => {
@@ -930,8 +967,8 @@ async function startMultipart(f: ReturnType<typeof fixture>, second: "lost" | "w
   f.services.discover = async () => [...parts, "replacement"].map(offer);
   family.rank = () => [[0,1],[2]];
   const single = family.coverage;
-  family.coverage = (scope, files) => {
-    if (files[0]?.id === f.disc("replacement").id) return single(scope, files);
+  family.coverage = (scope, files, facts) => {
+    if (files[0]?.id === f.disc("replacement").id) return single(scope, files, facts);
     expect(files.map(file => file.id).sort()).toEqual(parts.map(name => f.disc(name).id).sort());
     return tracks.map((track, i) => ({ itemId: track.id, fileIds: [f.disc(parts[i]!).id] }));
   };
@@ -1733,6 +1770,42 @@ test.each(["fresh","converted"] as const)("an upgrade resumes its ranked choices
   expect(resumed.db.query("PRAGMA foreign_key_check").all()).toEqual([]);
 });
 
+test.each(["cues","formats"])("missing external %s prevents staging a shared recording", async fault => {
+  using f = fixture("fresh");
+  if (fault === "cues") f.state.cues = 1;
+  else f.state.formats = [];
+  const {jobId} = await f.app.command("first");
+  await expect(f.app.run(jobId!)).rejects.toThrow(fault === "cues"
+    ? "Incomplete or ambiguous item coverage" : "Unsupported album track");
+  expect(f.registrations).toEqual(["original"]);
+  expect(f.published.size).toBe(0);
+  expect(f.app.db.query("SELECT id FROM lifecycle_versions").values()).toEqual([]);
+  f.app.expectTracks(1,null);
+});
+
+test.each(["recording","publisher"])("external %s evidence prevents a listed upgrade from replacing either track", async fault => {
+  using f = fixture();
+  const first = await f.app.command("first");
+  await f.app.run(first.jobId!);
+  const [original] = f.published.keys();
+  const upgrade = await f.app.command("first","upgrade",{requestId:first.requestId});
+  if (fault === "recording") {
+    f.state.remasterTag = "original";
+    await f.app.run(upgrade.jobId!);
+    expect(f.app.db.query(`SELECT DISTINCT reference ->> '$.reason' FROM lifecycle_events
+      WHERE event='candidate-rejected' AND reference ->> '$.releaseId'='release:remaster'`).values())
+      .toEqual([["not-improved"]]);
+  } else {
+    f.state.formats = [];
+    await expect(f.app.run(upgrade.jobId!)).rejects.toThrow("Unsupported album track");
+  }
+  expect(f.registrations).toEqual(["original","remaster"]);
+  expect([...f.published.keys()]).toEqual([original!]);
+  const restarted = f.restart();
+  restarted.expectTracks(1,original!);
+  expect(restarted.db.query("SELECT id FROM lifecycle_versions").values()).toEqual([[original!]]);
+});
+
 test("an unverified upgrade finishes without publishing, leaving room for a future attempt", async () => {
   using f = fixture();
   const {command, run, expectTracks, db} = f.app;
@@ -2459,12 +2532,12 @@ test("restart halfway through upgrade assessment keeps both tracks live and reus
   const family = f.services.families[0]!;
   const assess = family.assess;
   const inspected = new Set<string>();
-  family.assess = (item, choice, evidence) => {
+  family.assess = (item, choice, evidence, facts) => {
     if (evidence.phase === "imported") {
       inspected.add(item.id);
       if (inspected.size === 2) throw new Error("Interrupted inspection");
     }
-    return assess(item, choice, evidence);
+    return assess(item, choice, evidence, facts);
   };
   await expect(f.app.run(upgrade.jobId!)).rejects.toThrow("Interrupted inspection");
   f.app.expectTracks(1, original!);
@@ -2485,7 +2558,7 @@ test("partial disc coverage is rejected before staging or publication and can be
   using f = fixture();
   const family = f.services.families[0]!;
   const complete = family.coverage;
-  family.coverage = (scope, files) => complete(scope, files).slice(0, 1);
+  family.coverage = (scope, files, facts) => complete(scope, files, facts).slice(0, 1);
   const { jobId } = await f.app.command("first");
   await expect(f.app.run(jobId!)).rejects.toThrow("Incomplete or ambiguous item coverage");
   f.app.expectTracks(1, null);

@@ -48,7 +48,7 @@ export function jobResources(repo: BooksRepo, job: JobRow): Resources {
   if (resource === "reuse") return { keys: [seedAdmission(repo,job)?.key ?? GLOBAL_LOCK_KEY] };
   if (resource === "work") {
     const parsed = itemCommand.safeParse(parseJson(job.payload_json));
-    return { keys: parsed.success && parsed.data.action !== "reuse"
+    return { keys: parsed.success
       ? ["work:" + parsed.data.workId] : [GLOBAL_LOCK_KEY] };
   }
   if (resource === "tv" || resource === "movie") {

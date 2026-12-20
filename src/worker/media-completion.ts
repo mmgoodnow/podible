@@ -66,8 +66,14 @@ const projection = z.strictObject({
   promotion: z.string().length(64).optional(),
 });
 
-export function pendingProjection(ctx: Pick<WorkerContext, "publicationWait">) {
-  return projection.optional().parse(ctx.publicationWait?.pending);
+export function pendingProjection(ctx: WorkerContext, media:"movie"|"tv", target:number, owner:number) {
+  const verifying = projection.optional().parse(ctx.publicationWait?.pending);
+  const version = ctx.repo.itemJobs.store.publication(media+":"+owner,media+":"+target);
+  const recordedVersion = version ? Number(version.slice(media.length+1)) : undefined;
+  if (version && (!Number.isSafeInteger(recordedVersion) || version!==media+":"+recordedVersion) ||
+      verifying && (verifying.acquisitionId!==owner || verifying.versionId!==recordedVersion))
+    throw Error("Pending publication changed identity");
+  return {verifying,recordedVersion};
 }
 
 export function plexSubscription(ctx: Pick<WorkerContext,"connectPublisher"|"onPlexChange">,

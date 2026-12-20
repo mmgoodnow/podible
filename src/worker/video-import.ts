@@ -96,8 +96,7 @@ async function inspectVideo<P, M extends {facts:TvImportPlan['files'][number]['f
 }
 
 
-async function claimVideo<M, F, C, V>(run: MovieRun | TvRun, inspection: { source: Source; eligible: {file:Candidate;mapping:M}[] }, version: {
-  publication: V;
+async function claimVideo<M, F, C>(run: MovieRun | TvRun, inspection: { source: Source; eligible: {file:Candidate;mapping:M}[] }, version: {
   repo: { recordVersion(id: number, facts: F, files: C[]): number };
   facts: F; fileIds: Record<string,string>; batched?: boolean;
   content(file: Stored, mapping: M): C;
@@ -123,7 +122,7 @@ async function claimVideo<M, F, C, V>(run: MovieRun | TvRun, inspection: { sourc
     version.recorded?.(id, stored);
     return id;
   });
-  return { ...version.publication, ref, versionId };
+  return { versionId };
 }
 
 export function movieImport(run: MovieRun, inspections: MovieProgress) {
@@ -164,7 +163,7 @@ export function movieImport(run: MovieRun, inspections: MovieProgress) {
     const { receipt: { downloadId, fileId }, source: { attempt, offerKey } } = inspection;
     const chosen = inspection.eligible[0]!;
     return claimVideo(run, inspection, {
-      repo, publication: { attempt, offerKey }, facts: chosen.facts, fileIds: { [chosen.file.index]: fileId }, content: file => file,
+      repo, facts: chosen.facts, fileIds: { [chosen.file.index]: fileId }, content: file => file,
       before: run.assertChoice,
       recorded(versionId, [content]) {
         if (!content || !repo.version(versionId)?.files.some(file => file.id === content.id))
@@ -245,7 +244,7 @@ export function tvImport(run: TvRun) {
   function claim(inspection: Evidence<typeof inspect>) {
     const { plan, state, offer } = inspection;
     return claimVideo(run, inspection, {
-      repo, publication: { prefix:state.prefix }, batched:snapshot.batchAdoption, fileIds:state.fileIds,
+      repo, batched:snapshot.batchAdoption, fileIds:state.fileIds,
       facts: { identityVerified:true, plan, provider:offer.provider, releaseTitle:offer.title,
         selectedOfferKey:offer.key, source:state.source, attemptKey:state.prefix },
       content: (file, mapping) => ({ ...file, episodeIds:mapping.episodeIds }),

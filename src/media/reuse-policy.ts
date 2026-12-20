@@ -1,5 +1,4 @@
 import type { BooksRepo } from "../repo";
-import { itemCommand } from "./item-family";
 import { z } from "zod";
 import type { BookFormat, LibraryFormat } from "./formats";
 import type { CrossSeedScope } from "./cross-seed-state";
@@ -70,22 +69,17 @@ export const reusePolicy = {
   tv: video("tv"),
 } satisfies Record<LibraryFormat, ReusePolicy>;
 
-const request = z.union([itemCommand,z.strictObject({operationId:z.string().uuid()})]);
+export const seedJobPayload = z.strictObject({operationId:z.string().uuid()});
 
-// A job either owns a ranking reservation or already has a retained offer.
-// Never infer which from the presence of receipts minted during selection.
-export function seedAdmission(repo:BooksRepo, job:Parameters<BooksRepo["reuseBinding"]>[0]) {
-  const binding = repo.reuseBinding(job);
-  if (!binding) return null;
+export function seedAdmission(repo:BooksRepo, job:import("../app-types").JobRow) {
   let payload:unknown;
   try { payload = JSON.parse(job.payload_json ?? "null"); } catch { return null; }
-  const {data} = request.safeParse(payload);
-  if (!data) return null;
-  if ("action" in data) return data.action==="reuse" && data.id===binding.attempt && data.workId===binding.workId
-    ? {key:"work:"+data.workId,receipt:null} : null;
-  if (binding.attempt !== null) return null;
-  const receipt = repo.crossSeed.receipt(data.operationId);
+  const {data} = seedJobPayload.safeParse(payload);
+  if (!data || !repo.ownsSeed(job)) return null;
+  const receipt = repo.crossSeed.seedReceipt(data.operationId);
   if (receipt?.jobId !== job.id) return null;
-  const {media,targetId} = receipt.command.scope;
-  return {key:reusePolicy[media].lockKey(targetId),receipt};
+  const {command} = receipt;
+  const key = "scope" in command ? reusePolicy[command.scope.media].lockKey(command.scope.targetId)
+    : "work:"+command.grant.workId;
+  return {key,receipt};
 }

@@ -34,7 +34,7 @@ function versionQuality(version: TvVersion, episodeId: number, policy: VideoQual
     ? quality(policy, files[0]!.probe, mappings[0]!.facts) : null;
 }
 
-export function captureTvSeasonScope(repo: BooksRepo, target: TvTarget, entry: TvEntry, demand: TvFeedDemand,
+export function captureTvSeasonScope(repo: Pick<BooksRepo,"retention">, target: TvTarget, entry: TvEntry, demand: TvFeedDemand,
   activeByEpisode: ReadonlyMap<number, TvActiveEpisode>, season: number,
   targetIntent: {desiredPresence:"present" | "evicted"; revision:number} | null): TvSeasonScope | null {
   if (season <= 0 || !entry.tmdbId || !entry.tvdbId || entry.episodes.length > 5000 || targetIntent?.desiredPresence === "evicted") return null;
@@ -56,7 +56,7 @@ export function captureTvSeasonScope(repo: BooksRepo, target: TvTarget, entry: T
     intent: { season, revision: target.revision, fingerprint, episodeIds } };
 }
 
-export function readTvSeasonPromotion(repo: BooksRepo, targetId: number, requestId: number, season: number) {
+export function readTvSeasonPromotion(repo: Pick<BooksRepo,"tv" | "retention">, targetId: number, requestId: number, season: number) {
   const target = repo.tv.target(targetId), request = repo.tv.requestById(requestId);
   if (!target || !request || request.target_id !== targetId || request.withdrawn_at) return null;
   const entry = repo.tv.entry(target.entry_id);

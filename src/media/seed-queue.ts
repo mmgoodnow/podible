@@ -1,11 +1,11 @@
 import type { z } from "zod";
 import type { BooksRepo } from "../repo";
 import { reusePolicy, type ReuseDemand } from "./reuse-policy";
-import { selectedCopyOffer } from "./selected-copies";
+import { selectedCopyOffer, selectedCopyId } from "./selected-copies";
 import { releaseOfferFromResult } from "./release-offer";
 import {
-  crossSeedCommandSchema, seedCommandHash, selectedSeedCommandSchema,
-  type CrossSeedScope, type CrossSeedCommand, type CrossSeedOrigin, type CrossSeedReceipt, type SeedCommand, type SeedReceipt, type SelectedSeedReceipt,
+  crossSeedCommandSchema, seedCommandHash,
+  type CrossSeedScope, type CrossSeedCommand, type CrossSeedOrigin, type CrossSeedReceipt, type SeedCommand, type SeedReceipt,
 } from "./cross-seed-state";
 
 type ReuseOffers = Pick<BooksRepo, "selections"> & {
@@ -28,11 +28,42 @@ export function crossSeedOffer(repo: ReuseOffers, command: Pick<CrossSeedCommand
   return releaseOfferFromResult(entry.result);
 }
 
-// Both entry points hold the transaction across lookup, admission and persistence.
-function enqueue<C extends SeedCommand>(
-  repo: Pick<ReuseQueue, "crossSeed">, command: C, previous: SeedReceipt<C> | null,
-  admit: () => Omit<SeedReceipt, "command" | "commandHash" | "createdAt">,
-): SeedReceipt<C> {
+// Discovery supplies evidence, not a new right to register the same offer.
+export function matchOffer<R extends SeedReceipt>(repo:Pick<ReuseQueue,"getJobStatus"|"crossSeed">,
+  attempts:R[], target:[string,string|number], key:string, revision:string, origin:CrossSeedOrigin,
+  releaseId:number|null|undefined, rescan:string|null, create:(id:string)=>R) {
+  const id = selectedCopyId(JSON.stringify([...target,key,revision,rescan]));
+  const previous = attempts.find(row=>{
+    const registration = repo.crossSeed.optimisticRegistration(row.command.operationId);
+    return (registration && registration.status!=="removed") || repo.crossSeed.hasRegistration(row) ||
+      ["queued","running"].includes(repo.getJobStatus(row.jobId) ?? "");
+  }) ?? attempts.find(row=>row.command.operationId===id || (!rescan && row.inventoryRevision===revision));
+  if (!previous) return {receipt:create(id),queued:true};
+  const origins = previous.origins ?? (previous.origin ? [previous.origin] : []);
+  const link = releaseId && !previous.feedReleaseId && previous.origin==="acquisition-search";
+  if (link || !origins.includes(origin)) {
+    const receipt = {...previous,...link && {feedReleaseId:releaseId},origins:[...new Set([...origins,origin])]};
+    repo.crossSeed.saveReceipt(receipt);
+    return {receipt,queued:false};
+  }
+  return {receipt:previous,queued:false};
+}
+
+export function queueCrossSeed(repo: ReuseQueue, raw: z.input<typeof crossSeedCommandSchema>,
+  origin?: CrossSeedOrigin, inventoryRevision?: string): CrossSeedReceipt {
+  const command = crossSeedCommandSchema.parse(raw);
+  return repo.transaction(() => enqueueSeed(repo,command,repo.crossSeed.receipt(command.operationId),()=>{
+    assertCrossSeedDemand(repo,command.scope);
+    const offer = crossSeedOffer(repo,command);
+    return {offerKey:offer.key,infoHash:offer.infoHash,inventoryRevision,feedReleaseId:offer.inboxId ?? undefined,
+      origin:origin ?? (command.selectionCopyId ? "acquisition-search" : "manual")};
+  }));
+}
+
+export function enqueueSeed<C extends SeedCommand>(
+  repo: Pick<ReuseQueue,"crossSeed"|"createJob">, command:C, previous:SeedReceipt<C>|null,
+  resolve:()=>{offerKey:string;infoHash?:string|null;inventoryRevision?:string;feedReleaseId?:number;origin:CrossSeedOrigin},
+):SeedReceipt<C> {
   const commandHash = seedCommandHash(command);
   if (previous) {
     // A lost enqueue acknowledgement may replay after retirement of the v1 total-size cap.
@@ -45,45 +76,11 @@ function enqueue<C extends SeedCommand>(
       throw new Error("Reuse operation UUID belongs to another command");
     return previous;
   }
-  const receipt = { ...admit(), command, commandHash, createdAt: new Date().toISOString() };
+  const {infoHash,...facts} = resolve();
+  const advertisedHash = infoHash && /^[a-f0-9]{40}$/i.test(infoHash) ? infoHash.toLowerCase() : undefined;
+  const {operationId} = command;
+  const job = repo.createJob({type:"torrent_reuse",payload:{operationId},idempotencyKey:"torrent-reuse:"+operationId,maxAttempts:3});
+  const receipt = {...facts,advertisedHash,jobId:job.id,command,commandHash,createdAt:new Date().toISOString()};
   repo.crossSeed.saveReceipt(receipt);
   return receipt;
-}
-
-export function queueCrossSeed(repo: ReuseQueue, raw: z.input<typeof crossSeedCommandSchema>,
-  origin?: CrossSeedOrigin, inventoryRevision?: string): CrossSeedReceipt {
-  const command = crossSeedCommandSchema.parse(raw);
-  return repo.transaction(() => enqueue(repo, command, repo.crossSeed.receipt(command.operationId), () => {
-    assertCrossSeedDemand(repo, command.scope);
-    const offer = crossSeedOffer(repo, command);
-    const job = repo.createJob({ type: "torrent_reuse", payload: { operationId: command.operationId },
-      idempotencyKey: `torrent-reuse:${command.operationId}`, maxAttempts: 3 });
-    const advertisedHash = offer.infoHash && /^[a-f0-9]{40}$/i.test(offer.infoHash) ? offer.infoHash.toLowerCase() : undefined;
-    return { jobId: job.id, offerKey: offer.key, inventoryRevision, advertisedHash,
-      ...(offer.inboxId ? { feedReleaseId: offer.inboxId } : {}),
-      origin: origin ?? (command.selectionCopyId ? "acquisition-search" : "manual") };
-  }));
-}
-
-export function queueSelectedSeed(repo: BooksRepo, jobId: number, acquisitionId: string, rankingId:string,
-  selected:import("./item-family").Selection,
-  retained?:ReturnType<typeof import("./reuse-items").itemSeedEvidence>): SelectedSeedReceipt {
-  return repo.transaction(() => {
-    const {release:{id:offerKey},transfer:{id:transferId,nativeId:advertisedHash}} = selected;
-    const matches = retained?.filter(({offer})=>Bun.deepEquals(offer,selected,true));
-    if (matches && matches.length!==1) throw Error("Unknown or ambiguous seed source");
-    const source = matches?.[0]?.source;
-    const previous = repo.crossSeed.selectedReceipt(jobId, transferId);
-    const pinned = selectedSeedCommandSchema.parse({
-      operationId: previous?.command.operationId ?? crypto.randomUUID(), acquisitionId, transferId, offerKey, advertisedHash,
-      source,
-      policy: {version:2,minimumReuseRatio:1,maximumExtraBytes:0},
-    });
-    const receipt = enqueue(repo, pinned, previous, () => {
-      repo.crossSeed.assertSelectedReservation(jobId,acquisitionId,rankingId,transferId,advertisedHash);
-      const feedReleaseId = source && "releaseId" in source ? source.releaseId : undefined;
-      return {jobId,offerKey,advertisedHash,feedReleaseId,origin:feedReleaseId ? "rss" : "acquisition-search"};
-    });
-    return { ...receipt, offerKey, advertisedHash };
-  });
 }

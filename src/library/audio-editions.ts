@@ -109,58 +109,50 @@ export function audioEditionPart(repo: BooksRepo, jobId: number, id: number | nu
 }
 
 export async function finalizeAudioEdition(repo: BooksRepo, jobId: number, manifestationId: number, assertWanted?: () => void) {
-  function read() {
-    const request = getRequest(repo, jobId);
-    const candidate = request.candidate;
-    const manifestation = repo.assets.getManifestation(manifestationId);
-    if (!candidate || candidate.id !== manifestationId || manifestation?.book_id !== request.bookId || manifestation.kind !== "audio")
-      throw new Error("Audiobook edition changed identity before publication");
-    if (candidate.ready || repo.latestDiscovery(request.bookId,policy(request.edition,request.spec ?? {})) !== jobId ||
-        repo.assets.isManifestationBlocked(manifestationId)) return;
-    const assets = repo.assets.listAssetsByManifestation(manifestationId);
-    if (assets.length < candidate.count) return;
-    const parts = bookPartWriters(repo, {bookId:request.bookId, candidateId:manifestationId, parts:candidate.count,
-      audioEditionRequestId:jobId}, assets);
-    const files = assets.map(asset => repo.assets.getAssetFiles(asset.id));
-    const assigned = repo.acquisitionParts.requestedParts(jobId,candidate.id);
-    if (parts.kind === "mismatch" || assets.length !== candidate.count || assets.some((asset, index) => {
-      const expected = assigned[index];
-      return !expected || asset.sequence_in_manifestation !== index || asset.source_release_id !== expected.releaseId ||
-        (parts.kind === "mapped" && parts.writers[index]!.id !== expected.writer) ||
-        !asset.mime.startsWith("audio/") || !files[index]!.length ||
-        files[index]!.some(file => file.size <= 0 || file.duration_ms <= 0);
-    })) throw new Error("Requested audiobook does not contain playable audio for all ordered parts");
-    if (assets.some(asset => repo.bookReleases.get(asset.source_release_id!)?.status !== "imported")) return;
-    return {request, candidate, files:files.flat(), publisher:parts.kind === "mapped" ? parts.choice.publisher : null, identity:JSON.stringify([
-      request, assigned, parts.kind === "mapped" ? parts.choice : null, assets.map(asset => asset.id),
-      files.map(group => group.map(file => [file.id,file.path,file.size,file.duration_ms])),
-    ])};
-  }
-
+  const version = repo.assets.getManifestation(manifestationId);
+  if (!version) throw Error("Missing verified audiobook performance");
   await activateSelection({
-    transaction:commit => repo.transaction(commit),
-    assertActive:assertWanted,
+    transaction:commit => repo.transaction(commit), assertActive:assertWanted,
+    ledger:repo.assets, version, incumbent:null, initial:true,
     read() {
-      const current = read();
-      if (!current) return;
-      const {bookId, edition, spec} = current.request;
+      const request = getRequest(repo, jobId);
+      const candidate = request.candidate;
+      const manifestation = repo.assets.getManifestation(manifestationId);
+      if (!candidate || candidate.id !== manifestationId || manifestation?.book_id !== request.bookId || manifestation.kind !== "audio")
+        throw new Error("Audiobook edition changed identity before publication");
+      if (candidate.ready || repo.latestDiscovery(request.bookId,policy(request.edition,request.spec ?? {})) !== jobId ||
+          repo.assets.isManifestationBlocked(manifestationId)) return;
+      const assets = repo.assets.listAssetsByManifestation(manifestationId);
+      if (assets.length < candidate.count) return;
+      const parts = bookPartWriters(repo, {bookId:request.bookId, candidateId:manifestationId, parts:candidate.count,
+        audioEditionRequestId:jobId}, assets);
+      const files = assets.map(asset => repo.assets.getAssetFiles(asset.id));
+      const assigned = repo.acquisitionParts.requestedParts(jobId,candidate.id);
+      if (parts.kind === "mismatch" || assets.some((asset, index) => {
+        const expected = assigned[index];
+        return !expected || asset.source_release_id !== expected.releaseId || parts.writers[index]!.id !== expected.writer ||
+          !asset.mime.startsWith("audio/") || !files[index]!.length ||
+          files[index]!.some(file => file.size <= 0 || file.duration_ms <= 0);
+      })) throw new Error("Requested audiobook does not contain playable audio for all ordered parts");
+      if (assets.some(asset => repo.bookReleases.get(asset.source_release_id!)?.status !== "imported")) return;
+      const {publisher} = parts.choice;
+      if (!publisher) throw Error("Missing verified audiobook performance");
+      const identity = JSON.stringify([request,assigned,parts.choice,assets.map(asset=>asset.id),
+        files.map(group => group.map(file => [file.id,file.path,file.size,file.duration_ms]))]);
+      const {bookId, edition, spec} = request;
       const item = "audio:" + bookId;
-      const performance = spec && {
+      const destination = spec && {
         key:policy(edition,spec), includeDefault:!repo.assets.editions(bookId).audio,
         label:[audioEditionLabels[edition],spec.language,spec.narrator].filter(Boolean).join(", "),
       };
-      const bindings = !performance || performance.includeDefault ? [{itemId:item,identity:current.identity}] : [];
-      if (performance) bindings.push({itemId:item+":"+performance.key,identity:current.identity});
-      return {bindings,evidence:{...current,performance}};
+      const bindings = !destination || destination.includeDefault ? [{itemId:item,identity}] : [];
+      if (destination) bindings.push({itemId:item+":"+destination.key,identity});
+      return {bindings,publisher,destination,evidence:{request,candidate,files:files.flat()}};
     },
-    verify:async selected => await physicalFileProof(selected.files) !== null,
-    changed() { throw new Error("Publication changed during verification"); },
-    unverified() { throw new Error("Requested audiobook files could not be verified"); },
-    promote(selected,verified) {
-      const editionRow = repo.assets.getManifestation(manifestationId);
-      if (!editionRow || !selected.publisher) throw Error("Missing verified audiobook performance");
-      if (!repo.assets.promoteEdition(editionRow,selected.publisher,verified,null,"initial",selected.performance))
-        repo.assets.setManifestationPreference(manifestationId,-1);
+    verify:async selected => await physicalFileProof(selected.files) !== null ? null : "Requested audiobook files could not be verified",
+    changed:"Publication changed during verification",
+    record(status,reason,selected) {
+      if (status!=="active") throw Error(reason ?? "Requested performance changed during verification");
       selected.candidate.ready = true;
       repo.saveDiscoveryDecision(jobId, selected.request);
     },

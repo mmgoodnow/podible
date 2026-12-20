@@ -84,7 +84,7 @@ const qualification = `sources AS (
   ), bindings AS (
     -- Check both sides of a shared file, not just the candidate's attempt.
     SELECT c.id,a.transfer_id,a.acquisition_id FROM candidates c JOIN lifecycle_acquisition_transfers a ON a.transfer_id=c.id
-    UNION SELECT id,transfer_id,acquisition_id FROM seeds
+    UNION SELECT id,transfer_id,acquisition_id FROM seeds WHERE acquisition_id IS NOT NULL
     UNION SELECT v.id,o.transfer_id,o.acquisition_id FROM versions v JOIN lifecycle_version_origins o USING(version_id)
   ), members AS (
     SELECT b.id,i.item_id FROM bindings b JOIN lifecycle_acquisition_items i USING(acquisition_id)
@@ -139,7 +139,25 @@ const qualification = `sources AS (
         WHERE s.transfer_id=b.transfer_id AND s.acquisition_id=b.acquisition_id AND f.item_id=i.item_id)
     )
     UNION ALL
-    SELECT s.id FROM seeds s WHERE NOT EXISTS (
+    -- A standalone seed has no acquisition. Require the confirmed plan,
+    -- current registration and exact file on its granted version instead.
+    SELECT s.id FROM seeds s WHERE s.acquisition_id IS NULL AND NOT EXISTS (
+      SELECT 1 FROM lifecycle_seed_files x JOIN lifecycle_reuse_operations o USING(operation_id)
+      JOIN lifecycle_reuse_plans p USING(operation_id) JOIN lifecycle_transfers t ON t.id=x.transfer_id
+      JOIN lifecycle_version_files v ON v.version_id=o.value_json->>'$.command.grant.version' AND v.file_id=x.file_id
+      WHERE x.transfer_id=s.transfer_id AND x.file_id=s.file_id AND x.seeded_at IS NOT NULL AND o.outcome_kind='seeding'
+        AND t.id=o.value_json->>'$.command.offer.transfer.id' AND t.client_id=o.value_json->>'$.command.offer.transfer.clientId'
+        AND t.native_id=o.advertised_hash AND t.offer_key=o.offer_key AND ${knownRegistration}
+        AND x.registration_no=t.registration_id AND t.registration_id=o.value_json->>'$.outcome.torrentId'
+        AND p.value_json->>'$.status'='monitoring' AND p.value_json->>'$.torrentId'=t.registration_id
+        AND p.value_json->>'$.planId'=o.value_json->>'$.outcome.planId'
+        AND EXISTS (SELECT 1 FROM json_each(p.value_json,'$.plan.files') f WHERE f.value->>'$.source.id'=x.file_id)
+        AND NOT EXISTS (SELECT f.value->>'$.source.id' FROM json_each(p.value_json,'$.plan.files') f
+          WHERE f.value->>'$.role'='content' EXCEPT SELECT file_id FROM lifecycle_seed_files
+          WHERE operation_id=x.operation_id AND transfer_id=x.transfer_id AND registration_no=x.registration_no AND seeded_at IS NOT NULL)
+    )
+    UNION ALL
+    SELECT s.id FROM seeds s WHERE s.acquisition_id IS NOT NULL AND NOT EXISTS (
       SELECT 1 FROM lifecycle_acquisition_items i JOIN lifecycle_version_files f USING(item_id)
       WHERE i.acquisition_id=s.acquisition_id AND f.file_id=s.file_id
     )
@@ -217,6 +235,9 @@ const eligible = `
     FROM lifecycle_items i JOIN lifecycle_acquisition_items ai ON ai.item_id=i.id
     JOIN lifecycle_acquisition_transfers a USING(acquisition_id)
     WHERE i.work_id=?1 AND (?2 IS NULL OR a.transfer_id=?2)
+    UNION SELECT s.transfer_id FROM lifecycle_items i JOIN lifecycle_version_files v ON v.item_id=i.id
+    JOIN lifecycle_seed_files s USING(file_id)
+    WHERE i.work_id=?1 AND (?2 IS NULL OR s.transfer_id=?2)
   ), ${inventory}, exemptions(acquisition_id,replacement,request) AS (
     SELECT NULL,NULL,NULL WHERE 0
   ), ${qualification}

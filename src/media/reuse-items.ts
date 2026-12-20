@@ -1,3 +1,6 @@
+import { resolveReleaseIndexes } from "@podible/engine/rules";
+import { enqueueSeed, matchOffer } from "./seed-queue";
+import type { SeedCommand } from "./cross-seed-state";
 import { z } from "zod";
 import type { BooksRepo } from "../repo";
 import { familyFor, itemOffer, type ItemServices, type ItemScope, type Selection } from "./item-family";
@@ -12,9 +15,8 @@ const locator = itemOffer.superRefine(({release,transfer},ctx)=>{
 const feedEntry = z.strictObject({workId:opaque,offer:locator});
 export const itemFeed = z.strictObject({family:opaque,workId:opaque,releaseIds:z.array(z.number().int().positive()).min(1).max(2000)});
 const source = z.union([itemFeed,itemCopies]);
-const binding = z.strictObject({requestId:z.string(),version:z.string(),source,digest:z.string()});
 type Source = z.infer<typeof source>;
-type Admission = Pick<BooksRepo,"transaction"|"admit"|"itemJobs"|"crossSeed"|"selections"|"releaseInbox">;
+type Admission = Pick<BooksRepo,"transaction"|"getJobStatus"|"createJob"|"itemJobs"|"crossSeed"|"selections"|"releaseInbox">;
 const itemCopyScope = (family:string,workId:string)=>JSON.stringify([family,workId]);
 const retained = (offer:z.infer<typeof locator>) => ({
   key:offer.release.id,provider:offer.release.provider,infoHash:offer.transfer.nativeId,locator:offer,
@@ -37,7 +39,7 @@ export function ingestItemFeed(repo:BooksRepo, services:ItemServices, workId:str
   return repo.transaction(()=>{
     const releaseIds = offers.map(value=>{
       const entry = feedEntry.parse({workId,offer:value});
-      if (entry.offer.transfer.clientId!==services.client.id) throw Error("Foreign seed client");
+      if (entry.offer.transfer.clientId!==services.client?.id) throw Error("Foreign seed client");
       return repo.releaseInbox.retainItemOffer(family,entry.offer.release.provider,entry.offer.release.id,JSON.stringify(entry));
     });
     const payload = itemFeed.parse({family,workId,releaseIds});
@@ -67,30 +69,76 @@ function evidence(repo:Admission, input:Source) {
   });
 }
 
-export function admitItemCopies(repo:Admission,input:Source) {
-  return repo.transaction(()=>{
-    const owner = "releaseIds" in input ? repo.crossSeed.reuseOwner(input.workId)
-      : repo.crossSeed.reuseOwner(input.workId,"version:"+input.acquisitionId,input.selectedKey);
-    if (!owner) return;
-    const {requestId,userId,version} = owner;
-    const rows = evidence(repo,input);
-    const decision = JSON.stringify({requestId,version,source:input,digest:reuseDigest(rows)});
-    const commandId = "seed:"+reuseDigest(decision);
-    const {primary,all} = repo.admit({kind:"items",reason:"reuse",requestId,userId,commandId});
-    if (!primary || all.length!==1 || primary.shared) throw Error("Another writer owns the requested seed inventory");
-    repo.crossSeed.bindDecision(primary.acquisition.id,decision);
-    return primary.acquisition.jobId;
+type Discovery = Pick<ItemServices,"families"> & {client?:{id:string};discover?:ItemServices["discover"]};
+type Grant = Extract<SeedCommand,{grant:unknown}>["grant"];
+
+export function inventory(repo:Admission,services:Discovery,{requestId,userId}:Pick<Grant,"requestId"|"userId">) {
+  const {workId} = repo.itemJobs.owned(requestId,userId);
+  const family = familyFor(services.families,repo.itemJobs.family(workId));
+  const scope = repo.itemJobs.seedScope(requestId,userId,family.position);
+  const grant = {requestId,userId,workId,family:family.family,version:scope.items[0]!.active!,revision:reuseDigest(scope)};
+  return {grant,scope,family};
+}
+
+export function approvedOffers({scope,family}:ReturnType<typeof inventory>,offers:Selection[]) {
+  const listings = Object.freeze(offers.map(row=>Object.freeze(row.release)));
+  const claimed = new Set<number>();
+  return family.rank(scope,listings,family.sources.listings(listings)).map(group=>{
+    const parts = resolveReleaseIndexes(offers,group,claimed);
+    if (parts.length!==1) throw Error("Reuse requires one exact registration");
+    return parts[0]!;
   });
 }
 
-export function itemSeedEvidence(repo:BooksRepo, id:string, scope:ItemScope, clientId:string) {
-  if (scope.action!=="reuse") return;
-  const raw = repo.crossSeed.reuseDecision(id);
-  if (raw===null) return;
-  const saved = binding.parse(JSON.parse(raw));
-  const rows = evidence(repo,saved.source);
-  if (scope.workId!==saved.source.workId || scope.items.some(item=>item.active!==saved.version) ||
-      rows.some(row=>row.offer.transfer.clientId!==clientId) || reuseDigest(rows)!==saved.digest)
-    throw Error("Changed seed source or publication");
-  return rows;
+type Row = {offer:Selection;source?:{releaseId:number}|{selectionCopyId:string}};
+function admit(repo:Admission,services:Discovery,snapshot:ReturnType<typeof inventory>,rows:Row[],limit?:number) {
+  const {grant} = snapshot;
+  const ranked = approvedOffers(snapshot,rows.map(row=>row.offer));
+  return ranked.slice(0,limit).map(offer=>{
+    const {transfer,release} = locator.parse(offer);
+    if (transfer.clientId!==services.client?.id) throw Error("Foreign seed client");
+    const matches = rows.filter(row=>Bun.deepEquals(row.offer,offer,true));
+    if (matches.length!==1) throw Error("Ambiguous seed source");
+    const source = matches[0]!.source;
+    const feedReleaseId = source && "releaseId" in source ? source.releaseId : undefined;
+    const origin = feedReleaseId ? "rss" : "acquisition-search";
+    return matchOffer(repo,repo.crossSeed.attemptsForOffer(grant,release.id,transfer.nativeId),
+      [grant.family,grant.workId],release.id,grant.revision,origin,feedReleaseId,null,operationId=>
+        enqueueSeed(repo,{operationId,grant,offer,source,policy:{version:2,minimumReuseRatio:1,maximumExtraBytes:0}},
+          repo.crossSeed.seedReceipt(operationId),()=>({offerKey:release.id,infoHash:transfer.nativeId,
+            inventoryRevision:grant.revision,feedReleaseId,origin}))).receipt.jobId;
+  });
+}
+
+export function admitItemCopies(repo:Admission,input:Source,services?:ItemServices) {
+  if (!services) throw Error("Missing registered family");
+  const owner = "releaseIds" in input ? repo.crossSeed.reuseOwner(input.workId)
+    : repo.crossSeed.reuseOwner(input.workId,"version:"+input.acquisitionId,input.selectedKey);
+  if (owner) admit(repo,services,inventory(repo,services,owner),evidence(repo,input));
+}
+
+export async function discoverSeed(repo:BooksRepo,services:Discovery,requestId:string,userId:number) {
+  const snapshot = inventory(repo,services,{requestId,userId});
+  if (!services.discover) throw Error("Missing seed discovery");
+  const offers = await services.discover(snapshot.scope);
+  return repo.transaction(()=>{
+    const current = inventory(repo,services,{requestId,userId});
+    if (!Bun.deepEquals(current.grant,snapshot.grant,true)) throw Error("Changed seed inventory");
+    const rows = offers.map(({release,transfer})=>({offer:locator.parse({release,transfer})}));
+    return {requestId,jobId:admit(repo,services,current,rows,1)[0] ?? null};
+  });
+}
+
+export function checkRetained(repo:Admission,{source,grant,offer}:Extract<SeedCommand,{grant:unknown}>) {
+  if (!source) return;
+  const row = "releaseId" in source
+    ? evidence(repo,{workId:grant.workId,family:grant.family,releaseIds:[source.releaseId]})[0]?.offer
+    : repo.selections.copy(source.selectionCopyId);
+  if (row && "scope" in row) {
+    if (!("selectionCopyId" in source) || row.id!==source.selectionCopyId || row.scope.media!==itemCopyScope(grant.family,grant.workId) ||
+        row.scope.targetId!==grant.workId || grant.version!=="version:"+row.acquisitionId ||
+        !Bun.deepEquals(row.offer,retained(offer),true)) throw Error("Changed seed source");
+    return;
+  }
+  if (!Bun.deepEquals(row,offer,true)) throw Error("Changed seed source");
 }

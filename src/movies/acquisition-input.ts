@@ -65,11 +65,10 @@ export async function prepareMovie(
   active();
   // Search inputs may be cached. A later committed effect always supersedes
   // the corresponding state in that initial snapshot.
-  const { manualOffer, feedOffers, ...pinned } = readMovieIntake(acquisition.decision_json) ?? {};
-  const verifying = pendingProjection(ctx);
-  if (verifying && (verifying.acquisitionId !== acquisition.id || verifying.configuration !== configuration ||
-      verifying.items.length !== 1 || verifying.items[0] !== target.id ||
-      verifying.versionId !== (pinned.publication?.versionId ?? pinned.reusedVersionId)))
+  const { manualOffer, feedOffers } = readMovieIntake(acquisition.decision_json) ?? {};
+  const {verifying,recordedVersion} = pendingProjection(ctx,"movie",target.id,acquisition.id);
+  if (verifying && (verifying.configuration !== configuration ||
+      verifying.items.length !== 1 || verifying.items[0] !== target.id))
     throw new Error("Pending movie publication changed identity");
   const manual = { manualOffer, feedOffers };
   const repairs = ctx.repo.contentLoss.retryDownloads({ namespace: "movie-target", id: String(target.id) });
@@ -128,7 +127,7 @@ export async function prepareMovie(
   return {
     subject,
     ctx, job, services, repo, acquisition, target, movie, settings, roots, configuration,
-    active, assertChoice, manual, pinned, initial, policy, current, replacingNukedCurrent, emit,
+    active, assertChoice, manual, recordedVersion, initial, policy, current, replacingNukedCurrent, emit,
     history,
   };
 }

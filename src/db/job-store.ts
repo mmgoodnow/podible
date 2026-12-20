@@ -14,8 +14,8 @@ import { applyWithdrawal, type WithdrawalService } from "./lifecycle/withdrawal"
 import { bookDownloads, reviewProducer } from "./lifecycle/book-attempts";
 import { assertDiscovery, attachedSources, bookSelection, bookScope,
   selectedSources } from "./lifecycle/discovery";
-import { itemCommand } from "../media/item-family";
 import { bookJobs, type BookFormat } from "../media/formats";
+import { seedJobPayload } from "../media/reuse-policy";
 import { candidateHistory } from "./lifecycle/decisions";
 import type { RejectionReason } from "@podible/engine/acquisition";
 import { OperationStore } from "./operations";
@@ -147,8 +147,12 @@ export class JobStore {
     if (input.type === "movie_acquire" || input.type === "tv_acquire")
       throw new Error("Video acquisition jobs require admission");
     if (input.type === "item_lifecycle") throw new Error("Item acquisition jobs require admission");
-    if (input.type === "torrent_reuse" && itemCommand.safeParse(input.payload).success)
-      throw new Error("Selected reuse jobs require admission");
+    if (input.type === "torrent_reuse") {
+      const {data} = seedJobPayload.optional().safeParse(input.payload);
+      if (input.bookId != null || input.releaseId != null || (input.payload !== undefined && !data) ||
+          (input.idempotencyKey !== undefined && (!data || input.idempotencyKey !== "torrent-reuse:"+data.operationId)))
+        throw new Error("Torrent reuse jobs require admission");
+    }
     return this.transaction(() => {
       if (input.type === bookJobs.acquire && input.bookId != null && input.releaseId == null) {
         const formats = bookScope(JSON.stringify(input.payload) ?? null).media;
@@ -410,16 +414,9 @@ export class JobStore {
     return this.jobRows("WHERE j.type = ? AND substr(j.dedupe_key,1,?) = ? AND j.book_id IS NULL AND j.release_id IS NULL AND (j.payload_json IS NULL OR j.payload_json='{}') ORDER BY j.id DESC LIMIT 1",
       [type, prefix.length, prefix])[0] ?? null;
   }
-  reuseBinding(job: JobRow) {
-    return this.db.query<{ attempt: string | null; workId: string | null }, [number,string|null]>(`
-      SELECT j.acquisition_id AS attempt, (
-        SELECT min(i.work_id) FROM lifecycle_acquisitions a
-        JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id
-        JOIN lifecycle_items i ON i.id=m.item_id
-        WHERE a.id=j.acquisition_id AND a.reason='reuse' AND m.reserved=1
-        HAVING count(DISTINCT i.work_id)=1
-      ) AS workId FROM jobs j WHERE j.id=? AND j.type='torrent_reuse' AND j.payload_json=?`)
-      .get(job.id,job.payload_json);
+  ownsSeed(job: JobRow) {
+    return !!this.db.query(`SELECT 1 FROM jobs WHERE id=? AND type='torrent_reuse'
+      AND acquisition_id IS NULL AND payload_json=?`).get(job.id,job.payload_json);
   }
   jobDedupeKey(jobId: number): string | null {
     return (this.db.query("SELECT dedupe_key FROM jobs WHERE id=?").get(jobId) as { dedupe_key: string | null } | null)?.dedupe_key ?? null;

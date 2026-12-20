@@ -7,7 +7,7 @@ import { readFileSync, utimesSync } from "node:fs";
 import assert from "node:assert/strict";
 import { join, relative } from "node:path";
 import { writeFileSync } from "node:fs";
-import type { CatalogClients, CatalogPolicy, Coverage, Selection } from "../../src/media/item-family";
+import { catalogDescriptor, type CatalogClients, type Coverage, type Selection } from "../../src/media/item-family";
 import { bindItemServices, itemStorage } from "../../src/runtime/family-host";
 import { linkFamilies } from "../../src/media/formats";
 import { album, albumPolicy, tracks, workId } from "./album-family";
@@ -43,7 +43,7 @@ export function albumClients(parent:string) {
   return {...disc,services:bindItemServices(linkFamilies(clients,policy))!};
 }
 
-export function albumIntegrations(parent:string,complete=()=>true) {
+export function albumIntegrations(parent:string,complete=()=>true, family=albumPolicy) {
   const {contentRoot:root,downloadRoot} = itemStorage(parent);
   const destinations = new Map<string,string>();
   const ids = new Map<string,string>();
@@ -58,7 +58,7 @@ export function albumIntegrations(parent:string,complete=()=>true) {
   const published = new Map<string, Coverage>();
   const observations: string[] = [];
   const removals: string[] = [];
-  const state = { complete:true, interrupt: false, missingEncore: false, mirror: "mirror-a", paused:false, session:"session-1", seedSeconds: 30 * day - 1, online:true };
+  const state = { cues:tracks.length, remasterTag:"remaster", formats:["album-track"], interrupt: false, missingEncore: false, mirror: "mirror-a", paused:false, session:"session-1", seedSeconds: 30 * day - 1, online:true };
   const resumes:string[] = [];
   const managed = (ref:TorrentRef) => {
     const row = records.get(key(ref));
@@ -129,13 +129,28 @@ export function albumIntegrations(parent:string,complete=()=>true) {
     };
     return success({torrents:[Object.fromEntries(Object.entries(fields).filter(([name]) => args.fields.includes(name)))]});
   }) as typeof fetch;
-  const policy:CatalogPolicy = albumPolicy({ids,get mirror(){return state.mirror},get complete(){return state.complete}});
-  const clients:CatalogClients = {
-    root:parent,
-    async resolve(family,id) {
-      if (family !== album.family || id !== album.catalogId) throw Error("Unknown album");
+  const recording = (path?:string) => {
+    if (!path) return null;
+    const data = readFileSync(path);
+    if (data.equals(Buffer.alloc(4096,"original"))) return "original";
+    return data.equals(Buffer.alloc(4096,"remaster")) ? state.remasterTag : null;
+  };
+  const policy = catalogDescriptor(family,{
+    async lookup(id) {
+      if (id !== album.catalogId) throw Error("Unknown album");
       return {workId,items:tracks};
     },
+    snapshot: ({workId,items}) => ({workId,items}),
+    listings: () => ({mirror:state.mirror}),
+    probe: (current,_parts,inspection) => ({
+      current:recording(current[0]?.path),
+      recording:inspection.phase==="imported" ? recording(inspection.files[0]?.path) : null,
+    }),
+    inventory: () => ({cues:complete() ? state.cues : 1}),
+    destination: () => ({formats:[...state.formats]}),
+  });
+  const clients:CatalogClients = {
+    root:parent,
     transmission:{readIdentity:() => ({username:"fixture",password:"fixture"}),fetcher},
     indexer:{
       async fetch({transfer}) {
@@ -150,7 +165,6 @@ export function albumIntegrations(parent:string,complete=()=>true) {
       capabilities: { pausedAdd:true, recheck:false, derivedLayouts:true, metainfoVersions:[1],
         readOnlySeeding:true, optimisticSeeding:true, canonicalDownloads:true },
       async files(ref) {
-        state.complete = complete();
         const path = downloads.get(ref.nativeId);
         if (!path || !managed(ref)) throw new TorrentNotFoundError();
         return [{index:0,path}];

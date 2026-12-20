@@ -107,7 +107,7 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
   const pending = inspections.attachment;
   const adding = inspections.adding;
   const resumed = resumeInspection ?? pending ?? adding;
-  const verifying = pendingProjection(ctx);
+  const {verifying,recordedVersion} = pendingProjection(ctx,"tv",target.id,acquisition.id);
   // A sibling batch increments the series revision when it publishes. Pin
   // policy and request identity, then recheck the exact episodes below.
   const expected = verifying?.promotion ?? scope();
@@ -116,10 +116,7 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
   const destination = promotion ? createHash("sha256").update(JSON.stringify([
     roots, settings.movies.plexUrl, settings.tv.plexSectionId, services.client.id, target.id, requestId,
   ])).digest("hex") : expected;
-  const recordedVersion = repo.attemptVersionId(acquisition.id);
-  if (verifying && (verifying.acquisitionId !== acquisition.id || verifying.configuration !== destination ||
-      !!verifying.promotion !== !!promotion ||
-      verifying.versionId !== recordedVersion))
+  if (verifying && (verifying.configuration !== destination || !!verifying.promotion !== !!promotion))
     throw new Error("Pending TV publication changed identity");
   if (resumed && (resumed.acquisitionId !== acquisition.id || resumed.configuration !== expected ||
       (promotion && resumed.revision !== target.revision)))
@@ -189,9 +186,8 @@ export async function prepareTv(ctx: WorkerContext, job: JobRow, services: TvSer
         // Promotion can commit before the worker acknowledges the batch.
         // Only this attempt's own selection can satisfy its saved snapshot.
         const selected = repo.activeEpisodes(target.id);
-        const own = repo.attemptVersionId(acquisition.id);
-        if (own) for (const row of selected) {
-          if (row.version_id === own && resumed.episodeIds.includes(row.episode_id))
+        if (recordedVersion) for (const row of selected) {
+          if (row.version_id === recordedVersion && resumed.episodeIds.includes(row.episode_id))
             candidates.push(repo.episode(row.episode_id,entry.id)!);
         }
       }

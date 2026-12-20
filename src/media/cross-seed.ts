@@ -12,7 +12,7 @@ import { canReuse, sourceBlocked } from "./reuse-policy";
 import { storagePaths } from "./managed-storage";
 import { adoptBookContent } from "../library/book-storage";
 import { finalizedCanonicalObject } from "./canonical-download";
-import { queueCrossSeed, assertCrossSeedDemand, crossSeedOffer, type ReuseQueue } from "./seed-queue";
+import { matchOffer, queueCrossSeed, assertCrossSeedDemand, crossSeedOffer, type ReuseQueue } from "./seed-queue";
 export { queueCrossSeed, assertCrossSeedDemand, crossSeedOffer, type ReuseQueue };
 import type { ReleaseOffer } from "./release-offer";
 import { assertVideoStorage } from "../media/video-storage";
@@ -21,7 +21,7 @@ import { isBookCrossSeedScope,
   type CrossSeedCommand, type CrossSeedReceipt, type CrossSeedScope, type CrossSeedPolicy } from "./cross-seed-state";
 import { planContentReuse, type ReuseCandidateManifest, type ReusePlan, type ReuseSourceFile } from "./reuse-plan";
 import { captureReuseFile, captureReuseRoot, materializeReuseLayout, reuseCandidate } from "./reuse-layout";
-import { selectedCopies, selectedCopyId } from "./selected-copies";
+import { selectedCopies } from "./selected-copies";
 import { completedCanonicalReuseSources } from "./reuse-source-inventory";
 import { effectCheckpoint } from "../runtime/execution-effects";
 
@@ -48,13 +48,6 @@ type Match = { selectionCopyId: string; origin: "acquisition-search" }
   | { releaseId: number; origin: "rss" | "autobrr" }
   | { releaseId: number; origin: "backfill-history" | "backfill-search"; backfillId: string };
 
-function stillOwnsReuse(repo: ReuseQueue, receipt: CrossSeedReceipt) {
-  const registration = repo.crossSeed.optimisticRegistration(receipt.command.operationId);
-  return (registration && registration.status !== "removed") || repo.crossSeed.hasRegistration(receipt) ||
-    ["queued", "running"].includes(repo.getJobStatus(receipt.jobId) ?? "");
-}
-
-/** Discovery supplies evidence, not a new right to register the same offer. */
 export function queueMatchedReuse(repo: ReuseQueue, scope: CrossSeedScope, matches: Match[]) {
   return repo.transaction(() => {
     if (!matches.length || !canReuse(repo, scope)) return [];
@@ -63,26 +56,9 @@ export function queueMatchedReuse(repo: ReuseQueue, scope: CrossSeedScope, match
       const source = "releaseId" in match ? { releaseId: match.releaseId } : { selectionCopyId: match.selectionCopyId };
       const offer = crossSeedOffer(repo, { scope, ...source });
       const rescan = "backfillId" in match ? match.backfillId : null;
-      const operationId = selectedCopyId(JSON.stringify([scope.media, scope.targetId, offer.key, revision, rescan]));
-      const releaseId = source.releaseId ?? offer.inboxId;
-      // A new explicit scan can retry a terminal result. An in-flight operation
-      // or a live layout always wins, even when more files have arrived.
-      const attempts = repo.crossSeed.attemptsForOffer(scope, offer.key, advertisedIdentity(offer.infoHash));
-      const previous = attempts.find(row => stillOwnsReuse(repo, row)) ??
-        attempts.find(row => row.command.operationId === operationId || (!rescan && row.inventoryRevision === revision));
-      if (previous) {
-        const origins = previous.origins ?? (previous.origin ? [previous.origin] : []);
-        const link = releaseId && previous.command.selectionCopyId && !previous.feedReleaseId;
-        if (link || !origins.includes(match.origin)) {
-          const linked = { ...previous, ...(link ? { feedReleaseId: releaseId } : {}),
-            origins: [...new Set([...origins, match.origin])] };
-          repo.crossSeed.saveReceipt(linked);
-          return { receipt: linked, queued: false };
-        }
-        return { receipt: previous, queued: false };
-      }
-      const receipt = queueCrossSeed(repo, { operationId, scope, ...source }, match.origin, revision);
-      return { receipt, queued: true };
+      return matchOffer(repo,repo.crossSeed.attemptsForOffer(scope,offer.key,advertisedIdentity(offer.infoHash)),
+        [scope.media,scope.targetId],offer.key,revision,match.origin,source.releaseId ?? offer.inboxId,rescan,
+        operationId=>queueCrossSeed(repo,{operationId,scope,...source},match.origin,revision));
     });
   });
 }

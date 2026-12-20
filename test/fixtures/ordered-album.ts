@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { bindCatalogs } from "../../src/runtime/family-host";
 import { linkFamilies } from "../../src/media/formats";
 import { albumIntegrations,offer } from "./album";
-import { position } from "./album-family";
+import { orderedAlbumPolicy } from "./album-family";
 
 export function orderedAlbum(root:string) {
   return bindCatalogs(orderedInstallation(root));
@@ -11,8 +11,7 @@ export function orderedAlbum(root:string) {
 
 export function orderedInstallation(root:string) {
   const {clients,policy,records,downloads,sealed,manifestNames} =
-    albumIntegrations(root,()=>existsSync(join(root,"complete.cue")));
-  policy.position = position;
+    albumIntegrations(root,()=>existsSync(join(root,"complete.cue")),orderedAlbumPolicy);
   // Simulate an external daemon that outlives its caller. A second seal
   // cannot replace the first daemon receipt.
   const receipt = join(root,"daemon.json");

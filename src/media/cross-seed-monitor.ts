@@ -90,7 +90,7 @@ export async function processOptimisticCrossSeeds(ctx: SeedMonitor, adapters: Cr
         const receipt = ctx.repo.crossSeed.seedReceipt(registration.operationId);
         if (!current || !receipt) return;
         const status = ctx.repo.getJobStatus(receipt.jobId);
-        if (("scope" in receipt.command ? status === "queued" || status === "running" : status !== "succeeded") ||
+        if (status === "queued" || status === "running" ||
           !ctx.repo.crossSeed.ownsOptimisticRegistration(registration.operationId)) return;
         try {
           const services = ctx.itemServices;
@@ -104,8 +104,8 @@ export async function processOptimisticCrossSeeds(ctx: SeedMonitor, adapters: Cr
           const client = "scope" in command
             ? await (adapters.client?.(command.scope) ?? managedClient(formatJobs[command.scope.media].rootId,downloads))
             : services!.client;
-          const item = "transferId" in command ? {
-            transfer:{...current.ref,id:command.transferId},files:ctx.repo.itemJobs.registrationFiles(command.transferId),
+          const item = "offer" in command ? {
+            transfer:{...current.ref,id:command.offer.transfer.id},files:ctx.repo.itemJobs.registrationFiles(command.offer.transfer.id),
           } : undefined;
           await seedControls(client,ctx.repo.crossSeed,current,active,layout,() => {
             const torrent = ctx.repo.reuseTorrent(current.ref);

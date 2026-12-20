@@ -4,7 +4,7 @@ import { exclusivePending } from "./operation-admission";
 import type { WorkerContext } from "./context";
 
 // Drain independent work without occupying a media acquisition slot.
-export function startOperationWorker(ctx: Pick<WorkerContext, "repo" | "shouldStop" | "activeLocks" | "transferMetricsAdapters">,
+export function startOperationWorker(ctx: Pick<WorkerContext, "repo" | "shouldStop" | "activeLocks" | "itemServices" | "transferMetricsAdapters">,
     log: (message: string) => void, draining?: () => boolean) {
   const locks = ctx.activeLocks ??= new Set();
   let observation: Promise<void> | undefined;
@@ -13,7 +13,7 @@ export function startOperationWorker(ctx: Pick<WorkerContext, "repo" | "shouldSt
     if (ctx.shouldStop?.()) return;
     try {
       for (let i = 0; i < 8 && !ctx.shouldStop?.(); i++) {
-        if (!runCopyDispatch(ctx.repo)) break;
+        if (!runCopyDispatch(ctx.repo,undefined,ctx.itemServices)) break;
       }
     } catch {
       log("[operations] Could not dispatch copy checks; uncommitted leases will expire");

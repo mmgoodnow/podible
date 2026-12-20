@@ -67,8 +67,7 @@ export function sharedVideoTransfers(kind: Video) {
 
 // Only the matching reuse attempt itself can be exempted from the consumer veto.
 export function hasOtherOwner(db: Database, torrent: number, operation: string,
-  reuse?: { acquisitionId:string; jobId:number; files:Set<string>; confirmed:boolean }) {
-  const acquisition = reuse?.acquisitionId ?? null;
+  reuse?: { jobId:number; files:Set<string>; confirmed:boolean }) {
   return !db.query(`${intactRegistration}
     AND NOT EXISTS (SELECT 1 FROM lifecycle_origin_holds h
       WHERE h.client_id IS NULL OR h.native_id IS NULL OR h.expected_transfer=t.id
@@ -76,17 +75,15 @@ export function hasOtherOwner(db: Database, torrent: number, operation: string,
     AND NOT EXISTS (SELECT 1 FROM lifecycle_version_origins v WHERE v.transfer_id=t.id)
     AND NOT EXISTS (SELECT 1 FROM lifecycle_imports i WHERE i.transfer_id=t.id)
     AND NOT EXISTS (SELECT 1 FROM lifecycle_contributions c WHERE c.transfer_id=t.id)
-    AND NOT EXISTS (SELECT 1 FROM lifecycle_acquisition_transfers x WHERE x.transfer_id=t.id AND x.acquisition_id IS NOT ?3)
+    AND NOT EXISTS (SELECT 1 FROM lifecycle_acquisition_transfers x WHERE x.transfer_id=t.id)
     AND NOT EXISTS (SELECT 1 FROM lifecycle_seed_files s WHERE s.transfer_id=t.id
-      AND (s.operation_id IS NOT ?2 OR s.acquisition_id IS NOT ?3 OR s.registration_no IS NOT ?1))
+      AND (s.operation_id IS NOT ?2 OR s.acquisition_id IS NOT NULL OR s.registration_no IS NOT ?1))
     AND (?3 IS NULL OR (
-      EXISTS (SELECT 1 FROM lifecycle_acquisitions a JOIN lifecycle_source_pairs p ON p.acquisition_id=a.id
-        JOIN jobs j ON j.acquisition_id=a.id
-        WHERE a.id=?3 AND a.reason='reuse' AND a.status=CASE WHEN ?6 THEN 'finished' ELSE 'open' END AND p.transfer_id=t.id
-          AND p.release_id=t.offer_key AND j.id=?4 AND j.type='torrent_reuse')
-      AND json_array_length(?5)>0
-      AND (SELECT count(*) FROM lifecycle_seed_files WHERE transfer_id=t.id)=json_array_length(?5)
-      AND NOT EXISTS (SELECT value FROM json_each(?5) EXCEPT
-        SELECT file_id FROM lifecycle_seed_files WHERE transfer_id=t.id AND (seeded_at IS NOT NULL)=?6)
-    ))`).get(torrent,operation,acquisition,reuse?.jobId ?? null,JSON.stringify(reuse ? [...reuse.files] : []),Number(!!reuse?.confirmed));
+      EXISTS (SELECT 1 FROM jobs j JOIN lifecycle_reuse_operations o ON o.job_id=j.id
+        WHERE o.operation_id=?2 AND j.id=?3 AND j.type='torrent_reuse' AND j.acquisition_id IS NULL)
+      AND json_array_length(?4)>0
+      AND (SELECT count(*) FROM lifecycle_seed_files WHERE transfer_id=t.id)=json_array_length(?4)
+      AND NOT EXISTS (SELECT value FROM json_each(?4) EXCEPT
+        SELECT file_id FROM lifecycle_seed_files WHERE transfer_id=t.id AND (seeded_at IS NOT NULL)=?5)
+    ))`).get(torrent,operation,reuse?.jobId ?? null,JSON.stringify(reuse ? [...reuse.files] : []),Number(!!reuse?.confirmed));
 }

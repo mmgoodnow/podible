@@ -5,7 +5,6 @@ import { assertNoPendingTorrentRetirements } from "../media/torrent-retirement-a
 import { parseSettings, defaultSettings } from "../settings";
 import type { AppSettings } from "../app-types";
 import { immediateTransaction, type SyncTransactionCallback } from "../db-transaction";
-import { nowIso } from "../db";
 import { dbSql, typedGet, typedRun } from "./typed";
 
 function stringifySettings(value: AppSettings): string {
@@ -47,7 +46,7 @@ export class SettingsStore {
   setJsonState(key: string, value: unknown) {
     this.beforeWrite();
     typedRun(this.db, dbSql.insertInto("app_state").values({
-      key, value_json: JSON.stringify(value), updated_at: nowIso(),
+      key, value_json: JSON.stringify(value), updated_at: new Date().toISOString(),
     }).onConflict(c => c.column("key").doUpdateSet(e => ({
       value_json: e.ref("excluded.value_json"), updated_at: e.ref("excluded.updated_at"),
     }))));

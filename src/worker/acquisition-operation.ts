@@ -23,7 +23,7 @@ export type Scope = {
 
 export type Intent =
   | {intent:"settle"; check:RegistrationCheck}
-  | {intent:"reuse"; receipt:import("../media/cross-seed-state").CrossSeedReceipt}
+  | {intent:"reuse"; receipt:import("../media/cross-seed-state").SeedReceipt}
   | {intent:"retire"; command:{id:string;workId:string}; active():void}
   | (AcquisitionPlan & {
       requiresCommit?:boolean;
@@ -51,8 +51,8 @@ export async function* acquisitionProgram(turn:Turn, read:Controller["read"]):Pr
     case "settle": return reconcileRegistration(ctx.repo,input.check,claim);
     case "retire": return resumeRetirement(ctx,input.command,input.active);
     case "reuse":
-      await executeSeed({ctx,waits,receipt:input.receipt,stage:claim.stage,state:JSON.parse(scope.journal.cursor.state_json ?? "null")});
-      return {to:"done"};
+      await executeSeed({ctx,waits,journal:scope.journal,receipt:input.receipt,stage:claim.stage,state:JSON.parse(scope.journal.cursor.state_json ?? "null")});
+      return {to:claim.stage==="settle-add"?"cancelled":"done"};
     default:
       yield* fulfill(input);
   }

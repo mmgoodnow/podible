@@ -7,11 +7,11 @@ import type { RetentionRepo } from "../../media/retention-repo";
 import type { FileRecord, ItemCommand, ItemScope, Selection, Work } from "../../media/item-family";
 import { itemCommand } from "../../media/item-family";
 
-type Jobs = Pick<JobStore,"transaction" | "createJob" | "withdrawWork" | "admit" | "acquisitionParts">;
+type Jobs = Pick<JobStore,"transaction" | "createJob" | "withdrawWork" | "cancelAcquisition" | "admit" | "acquisitionParts">;
 type OrderedChoice = {id:string; writer:number};
 type Action = ItemCommand["action"];
 const jobKey = (id: string) => "item-job:" + id;
-const jobType = (reason: string) => reason === "reuse" ? "torrent_reuse" : "item_lifecycle";
+const jobType = () => "item_lifecycle" as const;
 
 /** Job identity and request membership are committed with the lifecycle
  * command. A caller cannot supply a user, file, transfer or attempt ID. */
@@ -63,7 +63,7 @@ export class ItemJobs {
     });
   }
 
-  change(requestId: string, userId: number, action: "upgrade" | "reuse" | "withdraw") {
+  change(requestId: string, userId: number, action: "upgrade" | "withdraw") {
     return this.jobs.transaction(() => {
       const { workId } = this.owned(requestId,userId);
       if (action !== "withdraw") {
@@ -71,6 +71,9 @@ export class ItemJobs {
         return { requestId,jobId };
       }
       const plan = this.store.withdraw(requestId,userId);
+      for (const {job_id} of this.db.query<{job_id:number},[string]>(`SELECT job_id FROM lifecycle_reuse_operations
+        WHERE outcome_kind IS NULL AND value_json->>'$.command.grant.requestId'=?`).all(requestId))
+        this.jobs.cancelAcquisition(job_id);
       const jobId = this.jobs.withdrawWork(plan,{
         ownership: {
           job: jobType,
@@ -110,7 +113,7 @@ export class ItemJobs {
       active();
       if (!this.db.query(`SELECT 1 FROM jobs WHERE id=? AND type=?
         AND acquisition_id IS ? AND payload_json=? AND dedupe_key=?`)
-        .get(jobId,jobType(command.action),attempt,payload,jobKey(command.id))) throw new Error("Mismatched job acquisition");
+        .get(jobId,jobType(),attempt,payload,jobKey(command.id))) throw new Error("Mismatched job acquisition");
     };
     guard();
     return {command,active:guard};
@@ -173,13 +176,28 @@ export class ItemJobs {
     const settling = phase === "settle-add";
     if (action === "retire") throw Error("Missing or mismatched acquisition coverage");
     const items = new AttemptStore(this.db).scope(id,{workId,reason:action,settling});
-    const reuse = action === "reuse" && phase === "acquire"
-      ? this.store.reuseFiles(items.map(item => item.id)) : null;
     const members = items.map(({ id,format,policyKey,active,wanted }) => {
-      const files = reuse?.get(id) ?? (active ? this.files(active,id) : []);
+      const files = active ? this.files(active,id) : [];
       return { id,format,policyKey,wanted:!!wanted,active,files };
     });
     if (phase === "acquire" && !members.some(item => item.wanted)) throw new Error("Item demand changed");
+    return this.ordered({workId,action,items:members},position);
+  }
+
+  seedScope(requestId:string,userId:number,position?: (id:string)=>number) {
+    const {workId,itemIds} = this.owned(requestId,userId);
+    const files = this.store.reuseFiles(itemIds);
+    const items = this.db.query<{id:string;format:string;policyKey:string;active:string},[string]>(`
+      SELECT i.id,i.format,i.policy_key policyKey,p.version_id active FROM lifecycle_items i
+      JOIN lifecycle_publications p ON p.item_id=i.id AND p.status='active'
+      WHERE i.id IN (SELECT value FROM json_each(?)) AND NOT EXISTS
+        (SELECT 1 FROM lifecycle_suspensions WHERE item_id=i.id) ORDER BY i.id`).all(JSON.stringify(itemIds));
+    if (items.length!==itemIds.length || new Set(items.map(item=>item.active)).size!==1)
+      throw Error("Missing active files or origins");
+    return this.ordered({workId,action:"reuse",items:items.map(item=>({...item,wanted:true,files:files.get(item.id)!}))},position);
+  }
+
+  private ordered({workId,action,items:members}:ItemScope,position?:(id:string)=>number):ItemScope {
     if (position) {
       const ordered = members.map(item=>({item,index:position(item.id)}));
       if (ordered.some(row=>!Number.isSafeInteger(row.index) || row.index<0) ||

@@ -13,7 +13,8 @@ import type { TorrentRef } from "./torrent-client";
 import type { TorrentRecord } from "./torrent-records-schema";
 import type { DownloadLocation } from "./torrent-client";
 import { immediateTransaction } from "../db-transaction";
-import { AttemptStore, LifecycleStore, InventoryStore, unprovenSources } from "@podible/lifecycle/store";
+import { itemOffer } from "./item-family";
+import { InventoryStore, unprovenSources } from "@podible/lifecycle/store";
 import { RegistrationJournal } from "@podible/lifecycle/registration";
 import { torrentRecords } from "../db/lifecycle/transfers";
 import { TorrentRecordsRepo } from "./torrent-records";
@@ -46,14 +47,12 @@ export const crossSeedCommandSchema = z.object({
   "Provide exactly one retained release or server-owned selected copy");
 export type CrossSeedCommand = z.infer<typeof crossSeedCommandSchema>;
 const hashSchema = z.string().regex(/^[a-f0-9]{40}$/), planIdSchema = z.string().regex(/^[a-f0-9]{64}$/);
-export const selectedSeedCommandSchema = z.strictObject({
-  operationId: z.string().uuid(), acquisitionId: z.string().uuid(), transferId: z.string().min(1).max(512),
-  offerKey: z.string().min(1).max(512), advertisedHash: hashSchema,
+export const seedCommandSchema = z.union([crossSeedCommandSchema,z.strictObject({
+  operationId:z.string().uuid(), offer:itemOffer,
+  grant:z.strictObject({requestId:z.string().uuid(),userId:id,workId:z.string(),family:z.string(),version:z.string(),revision:planIdSchema}),
   source:z.union([z.strictObject({releaseId:id}),z.strictObject({selectionCopyId:z.string().uuid()})]).optional(),
   policy:z.strictObject({version:z.literal(2),minimumReuseRatio:z.literal(1),maximumExtraBytes:z.literal(0)}),
-});
-export type SelectedSeedCommand = z.infer<typeof selectedSeedCommandSchema>;
-export const seedCommandSchema = z.union([crossSeedCommandSchema, selectedSeedCommandSchema]);
+})]);
 export type SeedCommand = z.infer<typeof seedCommandSchema>;
 const outcomeSchema = z.object({
   kind: z.enum(["seeding","skipped","unsupported","stalled","incompatible"]), reason: z.string(), at: z.string(),
@@ -72,7 +71,6 @@ export type SeedReceipt<C extends SeedCommand = SeedCommand> = {
   advertisedHash?: string; origins?: CrossSeedOrigin[];
   origin?: CrossSeedOrigin; feedReleaseId?: number; outcome?: CrossSeedOutcome };
 export type CrossSeedReceipt = SeedReceipt<CrossSeedCommand>;
-export type SelectedSeedReceipt = SeedReceipt<SelectedSeedCommand> & { offerKey: string; advertisedHash: string };
 export function crossSeedOrigin(receipt: CrossSeedReceipt): CrossSeedOrigin | "unknown" {
   const origin = crossSeedOriginSchema.safeParse(receipt.origin);
   return origin.success ? origin.data : receipt.command.selectionCopyId ? "acquisition-search" : "unknown";
@@ -95,10 +93,10 @@ const receiptSchema = z.looseObject({
   origin: crossSeedOriginSchema.optional(), origins: crossSeedOriginSchema.array().optional(), feedReleaseId: id.optional(),
   outcome: outcomeSchema.optional(),
 }).refine(({command,commandHash,offerKey,advertisedHash,origin,feedReleaseId}) => commandHash === seedCommandHash(command) &&
-  ("scope" in command || (command.offerKey === offerKey && command.advertisedHash === advertisedHash &&
+  ("scope" in command || (command.offer.release.id === offerKey && command.offer.transfer.nativeId === advertisedHash &&
     (!command.source || ("releaseId" in command.source
       ? origin==="rss" && feedReleaseId===command.source.releaseId
-      : origin==="acquisition-search" && feedReleaseId===undefined)))),
+      : origin==="acquisition-search")))),
   "Seed selection changed");
 
 function scopedReceipt(receipt: SeedReceipt): receipt is CrossSeedReceipt {
@@ -115,7 +113,8 @@ export type TvLayoutCoverageCandidate = { operationId: string; torrentId: number
 const seedRef = (ref: TorrentRef) => ({clientId:ref.clientId,infoHash:ref.nativeId});
 const sourceFiles = (plan: ReusePlan) =>
   new Set(plan.files.flatMap(file => file.role === "content" && file.source ? [file.source.id] : []));
-const seedFiles = (ids: Iterable<string>) => Array.from(ids,key => key.startsWith("book-file:")
+const seedFiles = (ids: Iterable<string>,command:SeedCommand) => Array.from(ids,key => "grant" in command
+  ? {key:"file:"+key,id:key,mayArriveLater:false} : key.startsWith("book-file:")
   ? {key,id:"asset:" + key.slice("book-file:".length),mayArriveLater:false}
   : {key,id:"managed:" + key,mayArriveLater:true});
 
@@ -137,41 +136,6 @@ export class CrossSeedRepo {
           WHERE o.version_id=?2 AND o.release_id=?3))
       ORDER BY d.id LIMIT 1`).get(work,version ?? null,release ?? null);
   }
-  reuseDecision(id:string) {
-    const row = this.db.query<{decision_json:string|null},[string]>(
-      "SELECT decision_json FROM lifecycle_acquisitions WHERE id=? AND reason='reuse'").get(id);
-    if (!row) throw Error("Unknown reuse acquisition");
-    // A supplied source cannot silently become a fresh provider search.
-    const receipts = this.db.query<{event:string},[string]>(`SELECT e.event FROM lifecycle_acquisition_items a
-      JOIN lifecycle_events e ON e.item_id=a.item_id AND e.event GLOB 'admission:seed:*'
-      WHERE a.acquisition_id=?1 AND CASE WHEN e.event GLOB 'admission:seed:*'
-        THEN e.reference->>'$.receipt.primary.acquisition.id' END=?1 LIMIT 2`).all(id);
-    if (row.decision_json===null ? receipts.length : receipts.length!==1 ||
-        receipts[0]!.event!=="admission:seed:"+reuseDigest(row.decision_json)) throw Error("Changed seed admission");
-    return row.decision_json;
-  }
-  bindDecision(id:string, json:string) {
-    if (!this.db.query("SELECT 1 FROM lifecycle_acquisitions WHERE id=? AND decision_json IS NOT NULL").get(id))
-      new AttemptStore(this.db).saveDecision(id,json);
-    if (this.reuseDecision(id)!==json) throw Error("Reuse acquisition already has a source");
-  }
-  assertSelectedReservation(jobId:number, acquisitionId:string, ranking:string, transfer:string, hash:string) {
-    if (!this.db.query(`SELECT 1 FROM jobs j JOIN job_executions e ON e.job_id=j.id
-      JOIN operations o ON o.id=e.run_id AND o.kind=j.type
-      JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
-      JOIN lifecycle_transfers t ON t.id=? AND t.native_id=?
-      WHERE j.id=? AND a.id=? AND j.type='torrent_reuse' AND a.reason='reuse' AND a.status='open'
-        AND o.stage='register' AND o.state_json->>'$.rankingId'=?`)
-      .get(transfer,hash,jobId,acquisitionId,ranking)) throw Error("Missing seed reservation");
-  }
-  selectedReceipt(jobId:number, transferId:string): SelectedSeedReceipt | null {
-    const rows = this.db.query<{value_json:string},[number,string]>(`SELECT value_json FROM lifecycle_reuse_operations
-      WHERE media IS NULL AND job_id=? AND value_json->>'$.command.transferId'=? LIMIT 2`).all(jobId,transferId);
-    if (!rows.length) return null;
-    const receipt = receiptSchema.parse(JSON.parse(rows[0]!.value_json));
-    if (rows.length !== 1 || !("transferId" in receipt.command)) throw Error("Seed selection changed");
-    return {...receipt, command:receipt.command, offerKey:receipt.command.offerKey, advertisedHash:receipt.command.advertisedHash};
-  }
   saveReceipt(receipt:SeedReceipt) {
     this.writes.receipt(receiptSchema.parse(receipt));
   }
@@ -192,10 +156,7 @@ export class CrossSeedRepo {
             throw new Error("Seed operation changed its registration or files");
         }
         const transfer = new TorrentRecordsRepo(this.db).byId(outcome.torrentId)!;
-        if ("transferId" in receipt.command) {
-          if (transfer.transfer_id !== receipt.command.transferId || !registration) throw Error("Seed registration changed");
-          new LifecycleStore(this.db).reuse(receipt.command.acquisitionId,transfer.transfer_id,sourceIds,outcome.torrentId,operation);
-        } else new InventoryStore(this.db).recordSeed(transfer.transfer_id,outcome.torrentId,operation,outcome.at,seedFiles(sourceIds));
+        new InventoryStore(this.db).recordSeed(transfer.transfer_id,outcome.torrentId,operation,outcome.at,seedFiles(sourceIds,receipt.command));
       }
       // A feed may have identified a saved search copy while the worker was busy.
       const current = this.seedReceipt(receipt.command.operationId);
@@ -251,14 +212,6 @@ export class CrossSeedRepo {
       !optimisticRegistrationFits(input)) throw new Error("Optimistic registration needs a bounded fully mapped plan");
     immediateTransaction(this.db, this.beforeWrite, () => {
       const receipt = this.seedReceipt(operationId);
-      if (receipt && "transferId" in receipt.command) {
-        const owner = this.registrationOwner(input.ref);
-        if ((owner && owner !== operationId) || receipt.advertisedHash !== input.ref.nativeId || !receipt.offerKey)
-          throw Error("Seed selection changed");
-        new InventoryStore(this.db).registerReservedTransfer(receipt.command.transferId,input.ref.clientId,
-          input.ref.nativeId,JSON.stringify(input.location),receipt.offerKey);
-        this.bind(input.ref,operationId);
-      }
       const record = new TorrentRecordsRepo(this.db).get(input.ref.clientId, input.ref.nativeId);
       if (!receipt || !record || this.registrationOwner(input.ref) !== operationId || ("scope" in receipt.command && this.owns(receipt.command.scope, input.ref.clientId, input.ref.nativeId)) ||
         reuseDigest(JSON.parse(record.location_json)) !== reuseDigest(input.location)) throw new Error("Optimistic registration is not exclusively owned");
@@ -272,8 +225,7 @@ export class CrossSeedRepo {
       // Protect adopted bytes during the wait for the first client observation.
       const inventory = new InventoryStore(this.db);
       const sources = sourceFiles(input.plan);
-      if ("scope" in receipt.command) inventory.recordSeed(record.transfer_id,record.id,operationId,null,seedFiles(sources));
-      else inventory.recordSelectedSeed(record.transfer_id,record.id,operationId,null,sources,receipt.command.acquisitionId);
+      inventory.recordSeed(record.transfer_id,record.id,operationId,null,seedFiles(sources,receipt.command));
       this.writes.plan(operationId, { ...input, operationId, torrentId: record.id,
         status: this.isIncompatible(input.ref.nativeId, input.planId) ? "removing" : "monitoring", recordedAt: new Date().toISOString() });
     });
@@ -313,11 +265,11 @@ export class CrossSeedRepo {
       return location.rootId === rootId && row.backend === "transmission" && row.ownership_tag === managedRoots[rootId].label &&
         !hasOtherOwner(this.db,row.id,operationId);
     }
-    return !!command.acquisitionId && command.transferId === row.transfer_id && location.rootId === "items" &&
+    return command.offer.transfer.id === row.transfer_id && location.rootId === "items" &&
       row.backend === null && row.ownership_tag === null && row.offer_key === receipt.offerKey &&
       receipt.advertisedHash === row.native_id &&
       !hasOtherOwner(this.db,row.id,operationId,{
-        acquisitionId:command.acquisitionId, jobId:receipt.jobId, files:sourceFiles(plan),
+        jobId:receipt.jobId, files:sourceFiles(plan),
         confirmed:outcome?.kind !== "stalled" && !!outcome && !registration.removedBeforeConfirmation,
       });
   }
@@ -334,8 +286,7 @@ export class CrossSeedRepo {
       if (!receipt || !this.exclusiveSeed(registration,row,receipt))
         throw new Error("Primary torrent cannot be removed by optimistic monitoring");
       new RegistrationJournal(this.db).finishSeedRemoval(seedRef(registration.ref),operationId);
-      new InventoryStore(this.db).retractRegistration(row.transfer_id,row.id,operationId,
-        "acquisitionId" in receipt.command ? receipt.command.acquisitionId : null);
+      new InventoryStore(this.db).retractRegistration(row.transfer_id,row.id,operationId);
       this.writes.release(digest(registration.ref),operationId);
       this.writes.plan(operationId, { ...registration, status: "removed" });
     });
@@ -351,10 +302,14 @@ export class CrossSeedRepo {
     const row = this.db.query("SELECT value_json FROM lifecycle_reuse_operations WHERE operation_id=?").get(z.string().uuid().parse(operationId)) as { value_json: string } | null;
     return row ? receiptSchema.parse(JSON.parse(row.value_json)) : null;
   }
-  attemptsForOffer(scope: CrossSeedScope, offerKey: string, hash?: string): CrossSeedReceipt[] {
-    return this.db.query<{ value_json:string },[string,string|null,string,number]>(`SELECT value_json FROM lifecycle_reuse_operations
-      WHERE (offer_key=? OR advertised_hash=?) AND media=? AND scope_id=? ORDER BY job_id DESC`).all(offerKey, hash ?? null, scope.media, scope.targetId)
-      .map(readScoped);
+  attemptsForOffer(scope: CrossSeedScope, offerKey: string, hash?: string): CrossSeedReceipt[];
+  attemptsForOffer(scope: {workId:string}, offerKey: string, hash?: string): SeedReceipt[];
+  attemptsForOffer(scope: CrossSeedScope | {workId:string}, offerKey: string, hash?: string): SeedReceipt[] {
+    const target = "media" in scope ? "media=? AND scope_id=?" : "media IS NULL AND value_json->>'$.command.grant.workId'=?";
+    return this.db.query<{value_json:string},(string|number|null)[]>(`SELECT value_json FROM lifecycle_reuse_operations
+      WHERE (offer_key=? OR advertised_hash=?) AND ${target} ORDER BY job_id DESC`)
+      .all(offerKey,hash ?? null,...("media" in scope ? [scope.media,scope.targetId] : [scope.workId]))
+      .map(row=>receiptSchema.parse(JSON.parse(row.value_json)));
   }
   hasRegistration(receipt: SeedReceipt): boolean {
     if (receipt.outcome?.torrentId === undefined) return false;

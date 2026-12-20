@@ -52,7 +52,7 @@ export { assertVersionMembership, fileManifest, lostVersionFiles, publicationFil
 
 type Request = Omit<ClaimInput,"source"> & { userId:number };
 type Attempt = {
-  id: string; reason: "initial" | "upgrade" | "recovery" | "reuse"; itemIds: readonly string[];
+  id: string; reason: "initial" | "upgrade" | "recovery"; itemIds: readonly string[];
 };
 type Attachment = {
   acquisitionId: string;
@@ -171,19 +171,31 @@ export class LifecycleStore {
       } else versions.requireRecoverablePublication(scope,version);
     }
   }
-  assertStaged(id: string, versionId: string) {
+  // A checkpoint can attest to publisher I/O, never choose the version.
+  // Before a projection is reserved, an interrupted import has only the
+  // version recorded by this exact acquisition. Never adopt a peer's batch.
+  publication(owner:string,scope:string) {
+    const batch = VersionStore.batch(this.db,scope);
+    if (batch?.publisher===owner) return batch.version;
+    const rows = this.db.query<{id:string},[string]>(
+      "SELECT id FROM lifecycle_versions WHERE acquisition_id=? LIMIT 2").all(owner);
+    if (rows.length>1 || (batch && rows[0]?.id===batch.version)) throw Error("Ambiguous publication owner");
+    return rows[0]?.id;
+  }
+
+  assertStaged(id: string, expected?: string) {
+    const batch = VersionStore.batch(this.db,attemptScope(id),expected);
+    if (!batch || batch.publisher !== id || batch.revision !== 0) throw new Error("Publication no longer staged");
+    const versionId = batch.version;
     if (this.status(id) !== "open" ||
         !this.row("SELECT 1 FROM lifecycle_versions WHERE id=? AND acquisition_id=?",versionId,id) ||
         this.row("SELECT 1 FROM lifecycle_publications WHERE version_id=? AND status='active'",versionId))
       throw new Error("Publication no longer staged");
-    const batch = VersionStore.batch(this.db,attemptScope(id),versionId);
-    if (!batch || batch.publisher !== id || batch.revision !== 0) throw new Error("Publication no longer staged");
     if (!this.row("SELECT 1 FROM lifecycle_publication_scopes WHERE id=? AND revision=?",attemptScope(id),batch.revision))
       throw new Error("Scope changed during publication");
     const scope = new AttemptStore(this.db).scope(id);
-    const members = scope.map(item => item.id);
-    equalCoverage(members,batch.items);
-    return {members,wanted:scope.filter(item => item.wanted).map(item => item.id)};
+    equalCoverage(scope.map(item => item.id),batch.items);
+    return {version:versionId,wanted:scope.filter(item => item.wanted).map(item => item.id)};
   }
   cancelStaged(id: string, versionId: string) {
     this.transaction(at => {
@@ -191,7 +203,7 @@ export class LifecycleStore {
       this.assertStaged(id,versionId);
       if (reservationAction(attempts.reservation(id)) !== "settle")
         throw new Error("Publication cancellation no longer authorized");
-      new VersionStore(this.db).closeAttempt(id,versionId);
+      new VersionStore(this.db).close(attemptScope(id),versionId);
       attempts.finish(id,at,"cancelled");
     });
   }
@@ -207,15 +219,15 @@ export class LifecycleStore {
   qualify(input:Omit<Attempt,"id">, facts?:{independent:boolean;exclusive:boolean;availability:"any"|"present"|"missing"}) {
     equalCoverage(input.itemIds,input.itemIds);
     const availability = facts?.availability ?? (input.reason==="initial" ? "missing" :
-      input.reason==="upgrade" || input.reason==="reuse" ? "present" : "any");
+      input.reason==="upgrade" ? "present" : "any");
     for (const id of input.itemIds) {
       const item = this.item(id);
       if ((!facts?.independent && (!item.claims || item.evicted)) ||
           (availability==="missing" && item.active) || (availability==="present" && !item.active))
         throw new Error("Acquisition conflicts with current demand or availability");
-      if ((facts?.exclusive ?? input.reason!=="reuse") && this.row(`SELECT 1 FROM lifecycle_acquisition_items ai
+      if (facts?.exclusive !== false && this.row(`SELECT 1 FROM lifecycle_acquisition_items ai
         JOIN lifecycle_acquisitions a ON ai.acquisition_id=a.id
-        WHERE ai.reserved=1 AND ai.item_id=? AND a.status='open' AND a.reason!='reuse'`,id))
+        WHERE ai.reserved=1 AND ai.item_id=? AND a.status='open'`,id))
         throw new Error("An acquisition already owns this item");
     }
   }
@@ -244,17 +256,7 @@ export class LifecycleStore {
         WHERE a.id=? AND a.status='cancelled' AND r.id=? AND r.provider=? AND r.external_id IS ?`,
         acquisitionId,release.id,release.provider,release.externalId))
         throw new Error("Expected cancelled registration");
-      // A mirror contributes a new release to an already confirmed seed.
-      // Its source is not the offer that originally registered the transfer.
-      const seed = this.row(`SELECT t.offer_key FROM lifecycle_transfers t
-        JOIN lifecycle_seed_files s ON s.transfer_id=t.id AND s.seeded_at IS NOT NULL AND s.file_id IS NOT NULL
-        JOIN lifecycle_acquisitions a ON a.id=? AND a.reason='reuse' AND a.status='open'
-        WHERE t.id=? AND t.registration_id IS NOT NULL`,acquisitionId,transfer.id);
-      if (seed && this.row(`SELECT 1 FROM lifecycle_source_pairs
-        WHERE acquisition_id=? AND transfer_id=? AND release_id<>?`,acquisitionId,transfer.id,release.id))
-        throw Error("Mirror source changed");
-      const offerKey = seed ? String(seed.offer_key) : release.id;
-      new InventoryStore(this.db).assign(acquisitionId,{...transfer,offerKey},release.id,at);
+      new InventoryStore(this.db).assign(acquisitionId,{...transfer,offerKey:release.id},release.id,at);
     });
   }
 
@@ -267,8 +269,6 @@ export class LifecycleStore {
   stage({ acquisitionId, transferId, releaseId, versionId, items, sources }: Stage) {
     this.transaction(at => {
       const members = this.open(acquisitionId,transferId);
-      if (this.row("SELECT 1 FROM lifecycle_acquisitions WHERE id=? AND reason='reuse'",acquisitionId))
-        throw new Error("Reuse cannot publish");
       equalCoverage(members,items.map(item => item.itemId));
       const inventory = new InventoryStore(this.db);
       const versions = new VersionStore(this.db);
@@ -317,8 +317,7 @@ export class LifecycleStore {
     return this.transaction(at => {
       const id = this.row("SELECT acquisition_id FROM lifecycle_versions WHERE id=?",versionId)?.acquisition_id;
       if (typeof id !== "string") throw new Error("Unknown acquisition version");
-      const {members,wanted} = this.assertStaged(id,versionId);
-      if (baseline) equalCoverage(members,baseline.map(item=>item.id));
+      const {wanted} = this.assertStaged(id,versionId);
       for (const {source} of this.versionSources(versionId,id)) assertEligible(this.db,source.key,source.infoHash);
       const first = new VersionStore(this.db).promote({
         version:versionId,expected:baseline,wanted,verified:verifiedItems,partial:true,
@@ -355,16 +354,4 @@ export class LifecycleStore {
     return files;
   }
 
-  reuse(acquisitionId: string, transferId: string, fileIds: readonly string[], registration:number, operation:string) {
-    this.transaction(at => {
-      const members = this.open(acquisitionId,transferId);
-      if (!this.row("SELECT 1 FROM lifecycle_acquisitions WHERE id=? AND reason='reuse'",acquisitionId))
-        throw new Error("Not a reuse operation");
-      const files = new Set([...this.reuseFiles(members).values()].flat().map(file => file.id));
-      equalCoverage([...files],fileIds);
-      new InventoryStore(this.db).recordSelectedSeed(transferId,registration,operation,at,files,acquisitionId);
-      new AttemptStore(this.db).finish(acquisitionId,at);
-      this.record(members,"reused",transferId,at);
-    });
-  }
 }

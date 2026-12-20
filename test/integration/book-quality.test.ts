@@ -466,6 +466,32 @@ test("visual ebook PDF can beat EPUB, but only a verified compatible judgment pr
   } finally { await f.close(); }
 });
 
+test("review interruption preserves the exact staged grant across reopen", async () => {
+  const f = await fixture("audio",true);
+  try {
+    const old = f.manifestation(); await f.add(old.id,"audio/mpeg");
+    const candidate = await f.stage(); await f.add(candidate.id,"audio/mp4",0,{});
+    const version = "book:"+candidate.id;
+    const pins = () => f.db.query("SELECT sequence,reference FROM lifecycle_events WHERE event=?")
+      .values("promotion:selection:"+version);
+    const staged = () => f.db.query("SELECT version_id FROM lifecycle_publication_intents").values();
+    let expired = false;
+    const review = model(()=>{ expired=true; return good; });
+    await expect(finalizeBookUpgrade(f.repo,f.settings,candidate.id,review.provider,()=>{
+      if (expired) throw Error("lease expired");
+    })).rejects.toThrow("lease expired");
+    const grant = pins();
+    expect(grant).toHaveLength(1);
+    f.reopen();
+    expect(staged()).toEqual([[version]]);
+    expect(f.chosen()).toBe(old.id);
+    expect(await finalizeBookUpgrade(f.repo,f.settings,candidate.id,model([good]).provider)).toBe("active");
+    expect(pins()).toEqual(grant);
+    expect(staged()).toEqual([]);
+    expect(f.chosen()).toBe(candidate.id);
+  } finally { await f.close(); }
+});
+
 test("manual choices and concurrent incumbent changes fence both staging and promotion", async () => {
   const f = await fixture();
   try {

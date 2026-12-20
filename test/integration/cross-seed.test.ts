@@ -87,6 +87,7 @@ test("a crash saving seed file ownership cannot expose a half-bound transfer or 
     expect(f.counts().adds).toBe(1);
     expect(f.repo.crossSeed.receipt(other)?.outcome?.kind).toBe("skipped");
     expect(f.repo.crossSeed.pendingAdd(operationId)?.ref).toEqual(ref);
+    expect(f.db.run("DELETE FROM release_inbox WHERE id=?",[f.command.releaseId!]).changes).toBe(1);
     f.db.run("UPDATE operations SET due_ms=0 WHERE id=?",[run]);
     await tick();
     expect(f.counts().adds).toBe(1);
