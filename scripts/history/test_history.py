@@ -163,8 +163,12 @@ class ArchitectureTest(unittest.TestCase):
                 kysely = root / "packages/database/node_modules/kysely"
                 (modules / "kysely").symlink_to(kysely.resolve(strict=True))
             (modules / "@podible").symlink_to(archived / "packages")
+            # Keep the mutation controls on the probe suite from the application
+            # baseline. Later probes require fixtures these workers never had.
+            probes = "520b5ff3fca4a65389c847bd66e785545f199426"
             for name in ("journeys.test.ts", "trace-preload.ts", "execution.ts", "upgrade.ts"):
-                probe = (consolidation.ARCH / name).read_text()
+                probe = subprocess.check_output(["git", "show", f"{probes}:test/architecture/{name}"],
+                                                cwd=root, text=True)
                 # These controls predate the formats extraction. Bind the probe
                 # to the job names from the archived tree, never the checkout.
                 if not (archived / "packages/application/package.json").exists():

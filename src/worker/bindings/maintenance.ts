@@ -10,7 +10,8 @@ import { z } from "zod";
 import type { AppSettings } from "@podible/application/settings-schema";
 import type { JobStore } from "../../db/job-store";
 import type { RegistrationJournal } from "@podible/lifecycle/registration";
-import { formatJobs } from "@podible/application/formats";
+import { familyIdentity, formatJobs } from "@podible/application/formats";
+import { familyByStorage, linkedFamilies } from "../../media/formats";
 import { managedClient, readTransmissionIdentity } from "../../media/managed-transmission";
 import { TransmissionRpc } from "../../media/transmission-client";
 import { storageRoots } from "../../media/managed-roots";
@@ -76,7 +77,6 @@ function inspection(turn: CleanupTurn, adapters: Omit<RetentionAdapters, "watchH
 function publisher(turn: CleanupTurn, services: ItemServices): NonNullable<Cleanup["holdings"]["publisher"]> {
   const { client, retirement, storage } = services;
   return {
-    families: services.families.map(f => f.family),
     storage: { contentRoot: storage.contentRoot, downloadRoot: storage.downloadRoot },
     ownershipTag: services.ownershipTag,
     client: { id: client.id, files: provider(turn, ref => client.files(ref)) },
@@ -133,8 +133,10 @@ function cleanup(db: Database, jobs: JobStore, providers: Providers, turn: Clean
       }),
     };
   };
+  const registrations = providers.itemServices?.registrations ?? linkedFamilies.descriptors;
   const cursorKey = (family?: string) => family ? "pressure-family:" + family : "book-pressure-cursor";
   return {
+    registrations: registrations.map(entry => familyIdentity(familyByStorage(entry.storageFamily,registrations))),
     movies: inspection(turn, movies),
     tv: {
       ...inspection(turn, tv), maxHashBytes: tv.maxHashBytes, timeoutMs: tv.timeoutMs,

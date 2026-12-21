@@ -25,6 +25,10 @@ export function methods(...names: string[]) {
   return Object.fromEntries(names.map(name => [name, fn]));
 }
 
+export function policy(family: string) {
+  return {family, ...methods("catalog", "rank", "assess", "coverage", "publication")};
+}
+
 export function fixture() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "worker-grants-")));
   const db = openDatabase(join(root, "app.sqlite"));

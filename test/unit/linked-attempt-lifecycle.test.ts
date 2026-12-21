@@ -27,7 +27,7 @@ function request(repo:TestStores, family:string) {
     return {admit:()=>queueTvAcquisition(forTvAdmission(repo),tv.requestId,"initial",family==="tv" ? tv.episodeIds : undefined).acquisition.job_id!,
       withdraw:()=>withdrawMediaRequest(forScreenWithdrawal(repo),"tv",tv.requestId)};
   }
-  const work = {workId:"album:1",items:[{id:"track",format:"audio",policyKey:"standard"}]};
+  const work = {workId:"album:1",items:[{id:"track",format:"album-track",policyKey:"standard"}]};
   let requestId:string;
   return {
     admit() {

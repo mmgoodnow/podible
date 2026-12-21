@@ -2,6 +2,7 @@ import { withdrawal } from "./video-inputs";
 import type { JobStore } from "../../db/job-store";
 import { readTvClaims } from "../../db/lifecycle/publication-reads";
 import type { Database } from "bun:sqlite";
+import type { FamilyIdentity } from "@podible/application/formats";
 import { settings as configuration } from "../persistence/accounts";
 import { testRequests } from "../persistence/books";
 import { retention, tvRetention } from "../persistence/lifecycle";
@@ -20,7 +21,8 @@ import { episodeStates, tvRequestProgress } from "../../tv/request-progress";
 import { nativeTvRequestScope, nativeTvRequestSeasonNumbers, requestTvSelection, withdrawTvRequest } from "../../tv/service";
 import { tvSeerrFeedKey } from "../../tv/sync";
 import { tvCatalogEntrySchema, type TvRequest } from "../../tv/types";
-import { bind, bindPrivate } from "./binding";
+import { bind, bindPrivate, type RpcServices } from "./binding";
+import { viewerIdentity } from "./viewer";
 
 async function catalogResult<T>(read: () => Promise<T>) {
   try { return { value: await read() } as const; }
@@ -37,7 +39,7 @@ function syncConfigured({ movies, tv }: AppSettings) {
 
 // Progress reads can touch private job diagnostics and torrent bindings. Only the
 // scoped projection crosses the boundary; raw decisions stay in the admin presenter.
-function progressReads(db: Database, jobs: JobStore) {
+function progressReads(db: Database, jobs: JobStore, binding: FamilyIdentity<"tv">) {
   const tv = shows(db);
   const presence = retention(db);
   return {
@@ -46,7 +48,7 @@ function progressReads(db: Database, jobs: JobStore) {
     tv: {
       target: tv.target.bind(tv),
       entry: tv.entry.bind(tv),
-      claim: (requestId: number) => readTvClaims(db, { requestId }).get(requestId) ?? [],
+      claims: (requests: TvRequest[]) => readTvClaims(db, { requestIds: requests.map(r => r.id) }, binding),
       acquisitions: tv.acquisitions.bind(tv),
       requestHistory: tv.requestHistory.bind(tv),
       events: tv.events.bind(tv),
@@ -57,12 +59,13 @@ function progressReads(db: Database, jobs: JobStore) {
   };
 }
 
-function requestFacts(source: ReturnType<typeof progressReads>, request: TvRequest, detail: boolean, decisions?: Map<number, unknown>): operations.RequestFacts {
+function requestFacts(source: ReturnType<typeof progressReads>, request: TvRequest, detail: boolean,
+  decisions?: Map<number, unknown>, claims = source.tv.claims([request])): operations.RequestFacts {
   const { tv } = source;
   const requestId = request.id;
   const target = tv.target(request.target_id)!;
   const entry = tv.entry(target.entry_id)!;
-  const items = tv.claim(requestId);
+  const items = claims.get(requestId) ?? [];
   const requested = new Set(items.map(item => item.episode_id));
   const episodes = entry.episodes.filter(episode => requested.has(episode.id));
   const available = new Set(items.flatMap(i => i.version_id === null ? [] : [i.episode_id]));
@@ -106,13 +109,17 @@ function adminEvidence(source: ReturnType<typeof progressReads>) {
   const decisions = new Map<number, unknown>();
   return {
     read: (request: TvRequest) => requestFacts(source, request, false, decisions),
+    page(requests: TvRequest[]) {
+      const claims = source.tv.claims(requests);
+      return requests.map(request => requestFacts(source, request, false, decisions, claims));
+    },
     present: (view: operations.RequestView) => ({
       ...view, acquisitions: view.acquisitions.map(a => ({ ...a, decision: decisions.get(a.id) ?? null })),
     }),
   };
 }
 
-export function bindings(db: Database, jobs: JobStore, options: { catalog?: TvCatalog } = {}) {
+export function bindings(db: Database, jobs: JobStore, options: { catalog?: TvCatalog } = {}, itemServices?: RpcServices["itemServices"]) {
   const beforeWrite = jobs.writeFence(db);
   const tv = shows(db, beforeWrite);
   const config = configuration(db, beforeWrite);
@@ -120,19 +127,19 @@ export function bindings(db: Database, jobs: JobStore, options: { catalog?: TvCa
   const seasons = tvRetention(db, beforeWrite);
   const tests = testRequests(db, jobs);
   const removal = withdrawal(db, jobs);
-  const reads = progressReads(db, jobs);
+  const progress = () => progressReads(db, jobs, viewerIdentity(itemServices, "tv"));
   const intent = {
     transaction: jobs.transaction.bind(jobs),
     retention: { get: presence.get.bind(presence), request: presence.request.bind(presence) },
   };
-  const selection = {
+  const selection = (binding: FamilyIdentity<"tv">) => ({
     ...intent, admit: jobs.admit.bind(jobs),
     tvRetention: { restoreDemand: seasons.restoreDemand.bind(seasons) },
     getSettings: config.ensureSettings.bind(config),
     testRequests: { mark: tests.mark.bind(tests), adopt: tests.adopt.bind(tests) },
     tv: {
       entries: tv.entries.bind(tv),
-      publishedEpisodeKeys: tv.publishedEpisodeKeys.bind(tv),
+      publishedEpisodeKeys: (keys: Iterable<string>) => tv.publishedEpisodeKeys(keys, binding),
       requestedEpisodeKeys: tv.requestedEpisodeKeys.bind(tv),
       requests: tv.requests.bind(tv),
       requestById: tv.requestById.bind(tv),
@@ -144,7 +151,7 @@ export function bindings(db: Database, jobs: JobStore, options: { catalog?: TvCa
       claimGeneration: tv.claimGeneration.bind(tv),
       missingEpisodes: tv.missingEpisodes.bind(tv),
     },
-  };
+  });
   const { routes } = tvRouter;
   const settings = () => config.readSettings() ?? defaultSettings();
   function discovery() {
@@ -170,10 +177,10 @@ export function bindings(db: Database, jobs: JobStore, options: { catalog?: TvCa
     configured: () => syncConfigured(config.ensureSettings()),
     enqueue: (idempotencyKey: string) => jobs.createJob({ type: "tv_sync", payload, idempotencyKey, maxAttempts: 3 }).id,
   });
-  function mine<T>(userId: number, project: (request: TvRequest) => T) {
+  function mine<T>(userId: number, project: (request: TvRequest, reads: ReturnType<typeof progress>) => T) {
     return (id: number) => {
       const request = tv.requestById(id);
-      return request?.user_id === userId ? project(request) : null;
+      return request?.user_id === userId ? project(request, progress()) : null;
     };
   }
 
@@ -183,10 +190,11 @@ export function bindings(db: Database, jobs: JobStore, options: { catalog?: TvCa
       return { configured, search: query => catalogResult(async () => tvSearchResultSchema.array().parse(await catalog().search(query))) };
     }),
     bind(routes.details, operations.tvDetails, ({ userId }) => {
+      const binding = viewerIdentity(itemServices, "tv");
       const { catalog, configured } = discovery();
       return {
         configured,
-        visibleShowId: id => tv.visibleShowId(id, userId),
+        visibleShowId: id => tv.visibleShowId(id, userId, binding),
         details: id => catalogResult(async () => {
           const details = await catalog().details(id);
           return {
@@ -195,22 +203,28 @@ export function bindings(db: Database, jobs: JobStore, options: { catalog?: TvCa
             episodeKeysBySeason: new Map(Array.from(details.episodeKeysBySeason ?? [], ([n, keys]) => [n, [...keys]])),
           };
         }),
-        published: keys => tv.publishedEpisodeKeys(keys),
+        published: keys => tv.publishedEpisodeKeys(keys, binding),
         requested: keys => tv.requestedEpisodeKeys(keys),
       };
     }),
     bind(routes.request, operations.requestTv, ({ userId }) => ({
       requestSelection: input => catalogResult(async () => {
-        const { requestId } = await requestTvSelection(selection, discovery().catalog(), userId, input);
-        return requestFacts(reads, tv.requestById(requestId)!, false);
+        const binding = viewerIdentity(itemServices, "tv");
+        const { requestId } = await requestTvSelection(selection(binding), discovery().catalog(), userId, input);
+        return requestFacts(progressReads(db, jobs, binding), tv.requestById(requestId)!, false);
       }),
     })),
     bind(routes.myRequests, operations.myTvRequests, ({ userId }) => ({
-      mine: () => tv.requests(userId).map(request => requestFacts(reads, request, false)),
+      mine: () => {
+        const reads = progress();
+        const requests = tv.requests(userId);
+        const claims = reads.tv.claims(requests);
+        return requests.map(request => requestFacts(reads, request, false, undefined, claims));
+      },
     })),
     bind(routes.requestCards, operations.myTvRequestCards, ({ userId }) => ({
       cards: () => {
-        const cards = tv.requestCards(userId);
+        const cards = tv.requestCards(userId, viewerIdentity(itemServices, "tv"));
         const statuses = jobs.getJobStatuses([...new Set(cards.flatMap(c =>
           [c.latestJobId, ...c.items.map(item => item.job_id)].filter((id): id is number => id !== null)))]);
         return cards.map(({ latestJobId, evicted, seasons, items, ...card }) => ({
@@ -221,17 +235,17 @@ export function bindings(db: Database, jobs: JobStore, options: { catalog?: TvCa
       },
     })),
     bind(routes.myRequest, operations.myTvRequest, ({ userId }) => ({
-      mine: mine(userId, request => requestFacts(reads, request, true)),
+      mine: mine(userId, (request, reads) => requestFacts(reads, request, true)),
     })),
     bind(routes.withdraw, operations.withdrawTv, ({ userId }) => ({
-      mine: mine(userId, ({ id }) => ({
+      mine: mine(userId, ({ id }, reads) => ({
         withdraw: () => { withdrawTvRequest(removal, id); },
         read: () => requestFacts(reads, tv.requestById(id)!, false),
       })),
     })),
     bind(routes.retryMyRequest, operations.retryMyTvRequest, ({ userId }, { episodeId }) => ({
       transaction: run => jobs.transaction(run),
-      mine: mine(userId, request => ({
+      mine: mine(userId, (request, reads) => ({
         ...recovery(request, episodeId),
         read: () => requestFacts(reads, tv.requestById(request.id)!, true),
       })),
@@ -249,14 +263,14 @@ export function bindings(db: Database, jobs: JobStore, options: { catalog?: TvCa
       },
     })),
     bindPrivate(routes.list, operations.listTvRequests, (_, input) => {
-      const evidence = adminEvidence(reads);
+      const evidence = adminEvidence(progress());
       return {
-        input, dependencies: { requests: limit => tv.requests().slice(0, limit).map(evidence.read) },
+        input, dependencies: { requests: limit => evidence.page(tv.requests().slice(0, limit)) },
         present: result => ({ items: result.items.map(evidence.present) }),
       };
     }),
     bindPrivate(routes.get, operations.getTvRequest, (_, input) => {
-      const evidence = adminEvidence(reads);
+      const evidence = adminEvidence(progress());
       return {
         input, dependencies: { read: id => {
           const request = tv.requestById(id);

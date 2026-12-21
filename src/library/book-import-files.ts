@@ -1,4 +1,4 @@
-import { bookFamily } from "@podible/books/family";
+import { books } from "../media/book-registration";
 import { fileClaims } from "@podible/engine/rules";
 import { physicalFileProof } from "../media/file-inventory";
 import { promises as fs } from "node:fs";
@@ -102,7 +102,7 @@ export async function prepareBookFiles(book: Pick<BookRow, "id" | "title" | "aut
   const discovered = release.id === null ? release.files : local?.files ??
     await collectFiles(basePath, await prepareBookStorage(libraryRoot));
   const selectionRoot = baseStat.isFile() ? path.dirname(basePath) : basePath;
-  const scope = bookFamily.catalog(book.id,[release.media_type]);
+  const scope = books.policy.catalog(book.id,[release.media_type]);
   const item = scope.items[0]!.id;
   const key = (file: FileInfo) => path.resolve(file.sourcePath);
   const claim = fileClaims([item], discovered, key, { multipart: release.media_type === "audio" });
@@ -112,7 +112,7 @@ export async function prepareBookFiles(book: Pick<BookRow, "id" | "title" | "aut
     if (!file) throw new Error(`Selected path not found in source set: ${name}`);
     return file;
   }) : discovered;
-  const assignments = bookFamily.coverage(scope,candidates.map(file=>({
+  const assignments = books.policy.coverage(scope,candidates.map(file=>({
     id:key(file),path:file.sourcePath,sizeBytes:file.size,
   })),{explicit:!!options.selectedPaths?.length && options.selection!=="inventory"});
   const [claimed] = claim.complete(assignments);

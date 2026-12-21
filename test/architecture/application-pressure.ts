@@ -4,7 +4,7 @@ import { join } from "node:path";
 import * as pressure from "@podible/engine/retention";
 import { LifecycleStore } from "@podible/lifecycle/store";
 import { createPodibleFetchHandler } from "../../src/http";
-import { linkFamilies } from "../../src/media/formats";
+import { linkFamilies, orderedRegistration, productionFamilies } from "../../src/media/formats";
 import { observeRetentionDisk } from "../../src/media/retention-filesystem";
 import { bindWorkerFamilies } from "../../src/runtime/family-host";
 import { workerInvoker } from "../../src/worker/invoker";
@@ -28,7 +28,7 @@ function history(f: Host) {
 
 async function library(f: Host) {
   const disc = albumIntegrations(f.root);
-  const families = linkFamilies(disc.clients, disc.policy);
+  const families = linkFamilies([...productionFamilies, orderedRegistration(disc.policy)], disc.clients);
   const serve = createPodibleFetchHandler(f.db, Date.now(), null, {families});
   const authorization = "Bearer " + rpcToken(f.repo, f.user.id);
   const request = async () => {
@@ -126,13 +126,16 @@ export async function rankFamilies() {
     return r.value;
   }))).flat();
   const episodes = season.request.episodeIds.map(id => "tv:" + season.scope.targetId + ":" + id);
-  expect(options.map(o => [o.items ?? [o.key], o.eligible, o.requests, o.history.map(h => h.playCount),
-    o.reclaimableBytes])).toEqual([
+  // Registration order controls enumeration, not which removal wins.
+  const byItems = <T extends readonly [readonly string[], ...unknown[]]>(rows:T[]) =>
+    rows.sort(([a],[b]) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+  expect(byItems(options.map(o => [o.items ?? [o.key], o.eligible, o.requests, o.history.map(h => h.playCount),
+    o.reclaimableBytes] as const))).toEqual(byItems([
     [episodes, true, 1, [1,1,1], plannedBytes.slice(3).reduce((a,b) => a+b)],
     [["movie:" + movie.requested.targetId], true, 1, [4], plannedBytes[1]],
     [[book.item], true, 1, [2], plannedBytes[0]],
     [itemIds, true, 1, [1,1], plannedBytes[2]],
-  ]);
+  ]));
   // One older play per episode ties one play per track, not three vs two.
   expect(receipt(first).result.absent.sort()).toEqual(season.files.map(file => file.id).sort());
   expect(paths.map(path => existsSync(path))).toEqual([true,true,true,false,false,false]);

@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 import subprocess
 import unittest
 from contextlib import redirect_stdout
@@ -16,7 +17,24 @@ import consolidation
 
 
 class ContractTest(unittest.TestCase):
-    def test_pinned_ids_and_two_distinct_dedicated_proofs(self):
+    def test_a4_keeps_both_suites_and_rejects_substitutions(self):
+        data = application.contract()
+        checks = data["phases"][3]["checks"]
+        with patch.object(application, "CONTRACT") as file:
+            for check in checks:
+                keys = check["proof"]
+                self.assertCountEqual([key.partition("#")[0] for key in keys],
+                                      ["architecture/application-families.test.ts"] * 2 +
+                                      ["architecture/application-integration.test.ts"] * 2)
+                other = f"architecture/other.test.ts#{check['id']} unrelated"
+                for bad in (keys[:2], keys[2:], keys[:-1], keys[:-1] + [other], keys[:-1] + [keys[-2]]):
+                    with self.subTest(bad=bad), self.assertRaises(ValueError):
+                        check["proof"] = bad
+                        file.read_text.return_value = json.dumps(data)
+                        application.contract()
+                check["proof"] = keys
+
+    def test_pinned_ids_and_distinct_dedicated_proof_pairs(self):
         data = application.contract()
         phase = data["phases"][0]
         first, second = phase["checks"][0]["proof"]
@@ -64,9 +82,12 @@ class ProofTest(unittest.TestCase):
         keys = ["architecture/one.test.ts#A1.1 first", "architecture/two.test.ts#A1.1 second"]
         check = dict(id="A1.1", label="one", detail="proof", proof=keys)
         phases = [dict(checks=[check])]
-        with TemporaryDirectory() as tmp, patch.object(acceptance, "ROOT", Path(tmp)), \
+        # The fixture is its own checkout. Keep Bun's CI-relative JUnit paths
+        # rooted there, not in the parent Actions workspace outside the fixture.
+        with TemporaryDirectory() as tmp, patch.object(acceptance, "ROOT", Path(tmp).resolve()), \
+             patch.dict(os.environ, CI="true", GITHUB_ACTIONS="true", GITHUB_WORKSPACE=str(acceptance.ROOT)), \
              patch.object(subprocess, "run", partial(subprocess.run, capture_output=True)):
-            root = Path(tmp) / "test"
+            root = acceptance.ROOT / "test"
             (root / "architecture").mkdir(parents=True)
             header = 'import {test, expect} from "bun:test";\n'
             (root / guard_file).write_text(header + f'test("{guard_name}", () => expect(1).toBe(1));')
@@ -91,7 +112,8 @@ class ProofTest(unittest.TestCase):
 
     def test_malformed_or_ambiguous_junit_cannot_pass(self):
         case = '<testcase file="test/architecture/a.test.ts" name="A1.1 first" assertions="1"/>'
-        for cases in (case + case, case.replace('"1"', '"-1"'), "<testcase/>", "<error/>"):
+        for cases in (case + case, case.replace('"1"', '"-1"'), case.replace('file="test/', 'file="../test/'),
+                      "<testcase/>", "<error/>"):
             with self.assertRaises(ValueError):
                 application.outcomes(io.StringIO(f"<testsuites><testsuite>{cases}</testsuite></testsuites>"))
 
@@ -118,6 +140,24 @@ class GateTest(unittest.TestCase):
         self.assertFalse(self.measure(strict=True)[1])
         self.values["runtimeCyclicModules"] = 1
         self.assertFalse(self.measure()[1])
+
+    def test_each_a4_proof_is_required_and_reported(self):
+        self.results.update({key: "passed" for c in self.checks for key in c["proof"]})
+        for i, check in enumerate(self.data["phases"][3]["checks"]):
+            for key in check["proof"]:
+                with self.subTest(key=key):
+                    del self.results[key]
+                    audit, ok = self.measure(strict=True)
+                    self.assertFalse(ok)
+                    row = audit["phases"][3]["checks"][i]
+                    self.assertEqual(row["state"], "open")
+                    self.assertEqual(row["proofs"], {k: "missing" if k == key else "passed" for k in check["proof"]})
+                    self.results[key] = "failed"
+                    audit, ok = self.measure()
+                    self.assertFalse(ok)
+                    self.assertEqual(audit["phases"][3]["checks"][i]["state"], "failed")
+                    self.results[key] = "passed"
+        self.assertTrue(self.measure(strict=True)[1])
 
     def test_failures_block_normal_and_unmet_zero_blocks_strict(self):
         self.results[self.checks[0]["proof"][0]] = "failed"

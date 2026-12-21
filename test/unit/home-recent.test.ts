@@ -42,6 +42,33 @@ test("recent rails use real publication dates, bounded SQL and no private pendin
   expect(() => readHomeRecent(db, { limit: 21 })).toThrow();
 });
 
+test("recent books count only intact published editions, including for the first publication date", () => {
+  using db = new Database(":memory:"); initializeApplication(db);
+  const repo = testStores(db);
+  const book = repo.catalog.createBook({ title: "Collected", author: "Author" });
+  const recent = () => readHomeRecent(db, { now: "2026-11-04T00:00:00Z" }).books;
+  function add(kind: "audio" | "ebook", preferredScore: number, date: string) {
+    const edition = repo.assets.addManifestation({ bookId: book.id, kind, preferredScore });
+    const asset = repo.assets.addAsset({
+      bookId: book.id, manifestationId: edition.id, kind: "single", totalSize: 10,
+      mime: kind === "ebook" ? "application/pdf" : "audio/mpeg",
+      files: [{ path: "/fixture/" + edition.id, size: 10, start: 0, end: 9, durationMs: 50 }],
+    });
+    db.run("UPDATE assets SET created_at=? WHERE id=?", [date, asset.id]);
+    return "book:" + edition.id;
+  }
+  add("ebook", -1, "2026-10-01");
+  expect(recent()).toEqual([]);
+  const pdf = add("ebook", 1, "2026-10-25");
+  const audio = add("audio", 1, "2026-11-01");
+  expect(recent()).toMatchObject([{ id: book.id, publishedAt: "2026-10-25" }]);
+  db.run(`INSERT INTO lifecycle_events(item_id,event,reference,occurred_at)
+    SELECT item_id,'content-lost',file_id,'2026-11-02' FROM lifecycle_version_files WHERE version_id=?`, [pdf]);
+  expect(recent()).toMatchObject([{ id: book.id, publishedAt: "2026-11-01" }]);
+  db.run("UPDATE lifecycle_versions SET file_manifest=NULL WHERE id=?", [audio]);
+  expect(recent()).toEqual([]);
+});
+
 test("aired rail requires recent real dates and exact healthy selected episode coverage", () => {
   using db = new Database(":memory:"); initializeApplication(db); const repo = testStores(db); repo.settings.ensureSettings();
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "tv-rails", username: "Reader", isAdmin: false });

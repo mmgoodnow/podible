@@ -227,7 +227,7 @@ export class TransferMetricsRepo {
   }
   publishedCounts() {
     const { movies, episodes } = publicationSql();
-    return typedGet(this.db, sql<Record<string, number>>`WITH published_books AS (${sql.raw(publishedBooks(this.db))}),
+    return typedGet(this.db, sql<Record<string, number>>`WITH published_books AS (${publishedBooks(this.db)}),
     published_episodes AS (SELECT entry_id,episode_id FROM ${sql.raw(episodes)})
     SELECT (SELECT count(DISTINCT book_id) FROM published_books) AS books,
       (SELECT count(*) FROM published_books WHERE kind='ebook') AS ebooks,

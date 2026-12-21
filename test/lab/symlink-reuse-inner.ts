@@ -20,7 +20,7 @@ import { adoptBookContent, reconcileBookView } from "../../src/library/book-stor
 import type { CrossSeedScope } from "../../src/media/cross-seed-state";
 import { TransmissionRpc } from "../../src/media/transmission-client";
 import { rememberSelectedCopies } from "../../src/media/selected-copies";
-import { queueSelectedCrossSeeds } from "../../src/media/cross-seed";
+import { queueSelectedCrossSeeds } from "../fixtures/selected-cross-seeds";
 import { testWorker } from "../fixtures/native-worker";
 import { fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
 import { inspectMetainfo } from "../../src/media/metainfo";

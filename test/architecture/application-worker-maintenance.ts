@@ -51,10 +51,21 @@ export async function maintenance(sweep: Sweep) {
   const id = repo.jobs.createJob({ type: "retention_cleanup" }).id;
   await sweep.run(f, {
     kind: "retention_cleanup", id, operation: runRetentionCleanup, input: { id },
-    grants: { ...retention, holdings: { ...retention.holdings, publisher: {
-      families: services.families.map(row => row.family), storage: { ...services.storage }, ownershipTag: "Podible Items",
-      client: { id: "fixture", files: fn }, retirement: { read: fn }, ...methods("submitted", "publish", "verify", "retract"),
-    } } },
+    grants: {
+      ...retention,
+      registrations: services.registrations.map(({adapter, family, storageFamily, formats, jobs}) => ({
+        adapter, family, storageFamily, formats: [...formats],
+        jobs: {
+          acquire: jobs.acquire, feed: jobs.feed,
+          ...("rootId" in jobs && { rootId: jobs.rootId }),
+          ...("import" in jobs && { import: jobs.import }),
+        },
+      })),
+      holdings: { ...retention.holdings, publisher: {
+        storage: { ...services.storage }, ownershipTag: "Podible Items",
+        client: { id: "fixture", files: fn }, retirement: { read: fn }, ...methods("submitted", "publish", "verify", "retract"),
+      } },
+    },
     inspect(d, check, hostile) {
       const digest = recoveryDigest(f.settings);
       check(d.journal.pressure(), { minimumFreeBytes, unchanged: fn }, "cleanup guard");

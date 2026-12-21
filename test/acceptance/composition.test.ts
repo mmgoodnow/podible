@@ -11,19 +11,21 @@ import { createPodibleFetchHandler } from "../../src/http";
 import { album,tracks,offer } from "../fixtures/album";
 import { finalizedCanonicalObject } from "../../src/media/canonical-download";
 import { orderedInstallation } from "../fixtures/ordered-album";
-import { bindCatalogs } from "../../src/runtime/family-host";
+import { familyById } from "../../src/media/formats";
 
 test("HTTP and the background worker hold an incomplete disc then publish both tracks in catalog order",async()=>{
   const root=await realpath(await mkdtemp(join(tmpdir(),"composition-")));
   const databasePath=join(root,"app.sqlite");
   const db=openDatabase(databasePath);
   const repo=testStores(db);
-  repo.settings.ensureSettings();
+  const settings=repo.settings.ensureSettings();
+  settings.retention.minimumFreeBytes=1024**3;
+  repo.settings.updateSettings(settings);
   const user=repo.identity.upsertUser({provider:"local",providerUserId:"listener",username:"listener",isAdmin:false});
   repo.identity.createSession(user.id,hashSessionToken("listener"),null,"browser");
   const worker=new BackgroundWorker({databasePath,entrypoint:new URL("../fixtures/ordered-worker.ts",import.meta.url)});
   const families=orderedInstallation(root);
-  using catalog=spyOn(bindCatalogs(families).families[0]!,"catalog");
+  using catalog=spyOn(familyById(album.family,families.descriptors).policy,"catalog");
   const server=Bun.serve({hostname:"127.0.0.1",port:0,
     fetch:createPodibleFetchHandler(repo.db,Date.now(),null,{families})});
   const published=join(root,"published.json");

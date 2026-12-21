@@ -5,7 +5,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createPodibleFetchHandler } from "../../src/http";
 import * as openLibrary from "../../src/library/openlibrary";
-import { linkFamilies } from "../../src/media/formats";
+import { linkFamilies, orderedRegistration, productionFamilies } from "../../src/media/formats";
 import { indexerGateway } from "../../src/media/indexer-gateway";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { unknownTvRetentionWatch } from "../../src/media/tv-retention-plex";
@@ -67,7 +67,7 @@ function providers(f: Awaited<ReturnType<typeof fixture>>) {
     },
     start() {
       const { db, repo } = f;
-      const families = linkFamilies(disc.clients, disc.policy);
+      const families = linkFamilies([...productionFamilies, orderedRegistration(disc.policy)], disc.clients);
       const handler = createPodibleFetchHandler(db, Date.now(), null, {
         families, movieServices: movie.services, rpcProviders: { tv: catalog },
       });

@@ -49,7 +49,7 @@ test("raw item and selected reuse jobs cannot replace admission, even with a pla
   expect(db.query("SELECT * FROM jobs").all()).toEqual([]);
   expect(db.query("SELECT * FROM job_executions").all()).toEqual([]);
 
-  const request = repo.itemJobs.request(1,"album",{workId,items:[{id:"track",format:"audio",policyKey:"standard"}]});
+  const request = repo.itemJobs.request(1,"album",{workId,items:[{id:"track",format:"album-track",policyKey:"standard"}]});
   const before = Date.now();
   const review = repo.itemJobs.change(request.requestId,1,"withdraw");
   const job = repo.jobs.getJob(review.jobId!)!;

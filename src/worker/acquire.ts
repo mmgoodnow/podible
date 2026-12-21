@@ -7,7 +7,7 @@ import { acquisitionInput } from "./acquisition-input";
 import { bookImportStages } from "./imports";
 import type { readBookSelection } from "../media/book-selection";
 import { feedInventory } from "../media/feed-offers";
-import { bookFamily } from "../media/formats";
+import type { PolicyFor } from "./family-policy";
 import { bookFormats } from "@podible/application/formats";
 import { bookRankings, editionIdentity, bookCandidate } from "../media/book-ranking";
 import { acquisitionSubject, reviewedPage, RejectedRelease, type Evidence, type ReviewOrigin, type RegistrationProof, type Terminal } from "@podible/engine/acquisition";
@@ -81,6 +81,7 @@ type Request = {id:number;book_id:number;media:MediaType;payload:AcquirePayload}
 type Register = Parameters<typeof planSnatchGroup>[3];
 type Finish = (id:number, wanted?:()=>void)=>ReturnType<typeof finalizeBookUpgrade>;
 export type PublicationTask = {
+  family:PolicyFor<"book">;
   active():void;
   selected():number|undefined;
   pending():boolean;
@@ -93,7 +94,7 @@ export function publishSelected(ctx:PublicationTask, job:Request) {
   if (!payload.oneShot || payload.media?.length !== 1 || payload.bookId !== job.book_id ||
       payload.fixedSelection !== undefined || payload.audioEdition || payload.feedCandidateIds)
     throw new Error("Invalid book publication request");
-  const {items,assertActive} = acquisitionSubject(bookFamily,job.book_id,[media],"initial",ctx.active);
+  const {items,assertActive} = acquisitionSubject(ctx.family,job.book_id,[media],"initial",ctx.active);
   return {intent:"offers" as const,inventory:{
     items,assertActive,stagedVersion:async()=>chosen,
     async publish() {
@@ -111,6 +112,7 @@ type Search = Parameters<typeof selectWithIndexerRecovery>[0] & {
     fresh:boolean):ReturnType<typeof selectSearchCandidates>;
 };
 type AcquireTask = Parameters<typeof reconcileBookRegistration>[0] & Parameters<typeof sourcePolicy>[0] & {
+  family:PolicyFor<"book">;
   files:Parameters<typeof bookImportStages>[0];
   book():Pick<BookRow,"id"|"title"|"author"|"description">|null;
   generation:number;
@@ -162,7 +164,7 @@ export function bookInputs(ctx: AcquireTask, job: Request, progress: BookProgres
   const book = payload.bookId && ctx.book();
   if (!book) return null;
   const {media} = progress;
-  const subject = acquisitionSubject(bookFamily,book.id,[media],payload.considerUpgrade ? "upgrade" : "initial",
+  const subject = acquisitionSubject(ctx.family,book.id,[media],payload.considerUpgrade ? "upgrade" : "initial",
     ctx.active);
   const {items,assertActive} = subject;
   let skipped = false;

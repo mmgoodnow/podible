@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { CandidateHistory, discover } from "@podible/engine/choices";
 import { reviewedPage, resume, drive, fulfill, prepared, ReconciledRejection, RejectedRelease, NoMatch } from "@podible/engine/acquisition";
-import { acquisitionRoot, managedRoots } from "../../src/media/formats";
+import { acquisitionRoot, familyByStorage, managedRoots } from "../../src/media/formats";
 import { formatJobs, libraryFormats, type LibraryFormat } from "@podible/application/formats";
 import { isMachineJob } from "../../src/job-types";
 import { managedPaths } from "../../src/media/managed-storage";
@@ -119,8 +119,9 @@ test("a failed decision write cannot reach the client or advance to another offe
 for (const media of libraryFormats) {
   test(media + ": only a successful inspection can advance to a version", async () => {
     expect(isMachineJob(formatJobs[media].acquire)).toBe(true);
-    expect(acquisitionRoot(formatJobs[media].acquire)).toBe(managedRoots[formatJobs[media].rootId].storageRoot);
-    expect(acquisitionRoot(formatJobs[media].feed)).toBeUndefined();
+    const registration = familyByStorage(formatJobs[media].rootId);
+    expect(acquisitionRoot(formatJobs[media].acquire,registration)).toBe(managedRoots[formatJobs[media].rootId].storageRoot);
+    expect(acquisitionRoot(formatJobs[media].feed,registration)).toBeUndefined();
     const events: string[] = [];
     const adapter = example(media, events);
     const stages: string[] = [];

@@ -1,7 +1,7 @@
-import { forIngestItemFeed, forRunCopyDispatch } from "../fixtures/inputs";
+import { forItemMatches, forRunCopyDispatch } from "../fixtures/inputs";
 import { ProviderFailure } from "@podible/application/providers";
 import { tickJob } from "../fixtures/native-worker";
-import { ingestItemFeed } from "../../src/media/reuse-items";
+import { enqueueItemMatches } from "../../src/media/reuse-items";
 import { runCopyDispatch } from "../../src/media/reuse-dispatch";
 import { RegistrationJournal } from "@podible/lifecycle/registration";
 import { configureDelivery, drainDeliveries, addressFor } from "../fixtures/notifications";
@@ -89,6 +89,8 @@ function fixture(storage: "fresh" | "converted" = "converted") {
   const root = mkdtempSync(join(tmpdir(), "album-lifecycle-"));
   const path = join(root, "app.sqlite");
   const clients = albumClients(root);
+  const registration = clients.services.registrations.find(entry => entry.family === album.family);
+  if (registration?.adapter !== "ordered") throw Error("Missing album registration");
   let db = application(path, storage);
   const app = host(db, clients);
   for (const username of ["first", "second"]) {
@@ -96,7 +98,7 @@ function fixture(storage: "fresh" | "converted" = "converted") {
     app.repo.identity.createSession(user.id, hashSessionToken(username), null, "browser");
   }
   return {
-    ...clients, app,
+    ...clients, app, policy:registration.policy,
     restart() {
       db.close();
       db = openDatabase(path);
@@ -644,16 +646,80 @@ test("registered recent offers publish missing demand after an empty search with
   expect(repo.jobs.listJobsByType("item_lifecycle")).toHaveLength(1);
   f.services.recent = async ()=>[{workId,offers:[offer("original"),offer("original")]}];
   await sync();
+  expect(repo.jobs.listJobsByType("item_lifecycle")).toHaveLength(1);
+  const [match] = repo.jobs.listJobsByType("torrent_reuse_feed");
+  expect(match).toBeDefined();
+  await run(match!.id);
   const jobs = repo.jobs.listJobsByType("item_lifecycle");
   expect(jobs).toHaveLength(2);
-  expect(repo.jobs.listJobsByType("torrent_reuse_feed")).toHaveLength(0);
+  expect(repo.jobs.listJobsByType("torrent_reuse_feed")).toHaveLength(1);
   const next = jobs.find(job=>job.id!==request.jobId)!;
+  expect(repo.db.query("SELECT source_job_id,job_id FROM release_considerations").values())
+    .toEqual(itemIds.map(()=>[match!.id,next.id]));
   const resumed = f.restart();
   await resumed.run(next.id);
   await resumed.run(resumed.repo.jobs.createJob({type:"indexer_feed_sync"}).id);
   expect(resumed.repo.jobs.listJobsByType("item_lifecycle")).toHaveLength(2);
   resumed.expectTracks(1,"version:"+JSON.parse(next.payload_json!).id);
   expect(f.registrations).toEqual(["original"]);
+});
+
+test("registered recent commits free items once, then resumes the busy sibling without another poll",async ()=>{
+  using f = fixture("fresh");
+  const {repo,command,run,db,step,operation} = f.app;
+  f.services.discover = async ()=>[];
+  const first = await command("first");
+  await run(first.jobId!);
+  f.services.families[0]!.resolve = async ()=>({workId,items:[tracks[0]!]});
+  const busy = (await command("second")).jobId!;
+  db.run("UPDATE operations SET due_ms=? WHERE id=?",[Date.now()+60_000,operation(busy).id]);
+  f.services.recent = async ()=>[{workId,offers:[offer("original")]}];
+  await run(repo.jobs.createJob({type:"indexer_feed_sync"}).id);
+  const match = repo.jobs.latestJobByType("torrent_reuse_feed")!;
+  await step(match.id);
+  expect(operation(match.id).status).toBe("waiting");
+  const free = repo.jobs.latestJobByType("item_lifecycle")!;
+  expect(db.query("SELECT item_id FROM lifecycle_acquisition_items WHERE acquisition_id=?")
+    .values(JSON.parse(free.payload_json!).id)).toEqual([[tracks[1]!.id]]);
+  expect(db.query("SELECT source_job_id,job_id FROM release_considerations").values()).toEqual([[match.id,free.id]]);
+  await step(match.id);
+  expect(operation(match.id).status).toBe("waiting");
+  expect(repo.jobs.listJobsByType("item_lifecycle")).toHaveLength(3);
+  await run(busy);
+  f.services.discover = async ()=>{throw Error("Unexpected title search");};
+  f.services.recent = async ()=>{throw Error("Unexpected repoll");};
+  const resumed = f.restart();
+  await resumed.run(match.id);
+  const sibling = resumed.repo.jobs.latestJobByType("item_lifecycle")!;
+  expect(resumed.repo.jobs.listJobsByType("item_lifecycle")).toHaveLength(4);
+  expect(resumed.db.query("SELECT item_id FROM lifecycle_acquisition_items WHERE acquisition_id=?")
+    .values(JSON.parse(sibling.payload_json!).id)).toEqual([[tracks[0]!.id]]);
+  expect(resumed.db.query("SELECT source_job_id,job_id FROM release_considerations ORDER BY job_id").values())
+    .toEqual([[match.id,free.id],[match.id,sibling.id]]);
+  expect(JSON.parse(sibling.payload_json!).feed).toEqual(JSON.parse(free.payload_json!).feed);
+});
+
+test("registered recent rolls back the acquisition if consideration fails and deduplicates lost acknowledgement",async ()=>{
+  using f = fixture("fresh");
+  const {repo,command,run,db,step,operation} = f.app;
+  f.services.discover = async ()=>[];
+  await run((await command("first")).jobId!);
+  const match = enqueueItemMatches(forItemMatches(repo),f.services,workId,[offer("original")])!;
+  db.run("CREATE TEMP TRIGGER reject_match BEFORE INSERT ON release_considerations BEGIN SELECT RAISE(ABORT,'receipt lost'); END");
+  await expect(step(match.id)).rejects.toThrow("receipt lost");
+  expect(repo.jobs.listJobsByType("item_lifecycle")).toHaveLength(1);
+  expect(db.query("SELECT * FROM release_considerations").values()).toEqual([]);
+  db.run("DROP TRIGGER reject_match");
+  await run(match.id);
+  const next = repo.jobs.latestJobByType("item_lifecycle")!;
+  db.run("UPDATE operations SET status='ready',due_ms=0 WHERE id=?",[operation(match.id).id]);
+  db.run("UPDATE operations SET due_ms=? WHERE id=?",[Date.now()+60_000,operation(next.id).id]);
+  const resumed = f.restart();
+  await resumed.step(match.id);
+  expect(resumed.operation(match.id).status).toBe("done");
+  expect(resumed.repo.jobs.listJobsByType("item_lifecycle")).toHaveLength(2);
+  expect(resumed.db.query("SELECT source_job_id,job_id FROM release_considerations").values())
+    .toEqual(itemIds.map(()=>[match.id,next.id]));
 });
 
 test("registered recent retry follows the surviving shared item after requester withdrawal and restart",async ()=>{
@@ -676,7 +742,7 @@ test("registered recent retry follows the surviving shared item after requester 
   const resumed = f.restart();
   await resumed.run(pending!.id);
   expect(JSON.parse(pending!.payload_json!)).toEqual({
-    family:album.family,workId,pending:itemIds,releaseIds:[expect.any(Number)],
+    family:album.family,workId,itemIds,releaseIds:[expect.any(Number)],
   });
   const jobs = resumed.repo.jobs.listJobsByType("item_lifecycle");
   expect(jobs).toHaveLength(2);
@@ -696,7 +762,7 @@ test("registered recent miss never widens discovery or displaces a busy writer",
   const rows = [offer("remaster")];
   const second = await command("second");
   expect(second.jobId).toBe(first.jobId);
-  ingestItemFeed(forIngestItemFeed(repo),f.services,workId,rows);
+  enqueueItemMatches(forItemMatches(repo),f.services,workId,rows);
   expect(repo.jobs.listJobsByType("item_lifecycle")).toHaveLength(1);
   const [pending] = repo.jobs.listJobsByType("torrent_reuse_feed");
   expect(pending).toBeDefined();
@@ -714,7 +780,7 @@ test("registered recent miss never widens discovery or displaces a busy writer",
   const [user,requestId] = first.requestId<second.requestId
     ? ["first",first.requestId] as const : ["second",second.requestId] as const;
   await command(user,"withdraw",{requestId});
-  ingestItemFeed(forIngestItemFeed(repo),f.services,workId,rows);
+  expect(enqueueItemMatches(forItemMatches(repo),f.services,workId,rows)?.id).toBe(pending!.id);
   expect(repo.jobs.listJobsByType("item_lifecycle")).toHaveLength(2);
   expect(f.registrations).toEqual([]);
   f.app.expectTracks(1,null);
@@ -727,13 +793,15 @@ test("registered recent admission excludes suspended items and respects late wit
   const first = await command("first");
   await run(first.jobId!);
   repo.retention.evict({namespace:"item",id:itemIds[0]!},{expectedRevision:0,reason:"Storage pressure"});
-  ingestItemFeed(forIngestItemFeed(repo),f.services,workId,[offer("original")]);
+  const match = enqueueItemMatches(forItemMatches(repo),f.services,workId,[offer("original")]);
+  expect(repo.jobs.listJobsByType("item_lifecycle")).toHaveLength(1);
+  await run(match!.id);
   const job = repo.jobs.listJobsByType("item_lifecycle").find(job=>job.id!==first.jobId)!;
   expect(db.query("SELECT item_id FROM lifecycle_acquisition_items WHERE acquisition_id=?")
     .values(JSON.parse(job.payload_json!).id)).toEqual([[itemIds[1]!]]);
   await command("first","withdraw",{requestId:first.requestId});
   expect(repo.jobs.getJobStatus(job.id)).toBe("cancelled");
-  ingestItemFeed(forIngestItemFeed(repo),f.services,workId,[offer("replacement")]);
+  expect(enqueueItemMatches(forItemMatches(repo),f.services,workId,[offer("replacement")])).toBeUndefined();
   expect(repo.jobs.listJobsByType("item_lifecycle")).toHaveLength(2);
   expect(f.registrations).toEqual([]);
 });
@@ -744,7 +812,8 @@ test.each(["payload","inbox"])("registered recent rejects changed %s before sele
   f.services.discover = async ()=>[];
   const first = await command("first");
   await run(first.jobId!);
-  ingestItemFeed(forIngestItemFeed(repo),f.services,workId,[offer("original")]);
+  const match = enqueueItemMatches(forItemMatches(repo),f.services,workId,[offer("original")]);
+  await run(match!.id);
   const job = repo.jobs.listJobsByType("item_lifecycle").find(job=>job.id!==first.jobId)!;
   if (fault==="payload") db.run("UPDATE jobs SET payload_json=json_remove(payload_json,'$.feed') WHERE id=?",[job.id]);
   else db.run("UPDATE release_inbox SET payload_json='{}'");
@@ -772,7 +841,7 @@ test.each(["saved","feed"] as const)("registered %s offer seeds the approved fil
   f.services.discover = async ()=>{throw Error("Unexpected rediscovery");};
   if (origin==="feed") {
     const mirrors = rows.filter(row=>row.release.externalId.startsWith("mirror-")).reverse();
-    expect(()=>ingestItemFeed(forIngestItemFeed(app.repo),f.services,workId,[{...mirrors[0]!,
+    expect(()=>enqueueItemMatches(forItemMatches(app.repo),f.services,workId,[{...mirrors[0]!,
       release:{...mirrors[0]!.release,externalId:"https://private.invalid/token"}}])).toThrow();
     f.services.recent = async family=>{
       expect(family).toBe(album.family);
@@ -821,12 +890,12 @@ test.each(["decision","feed","policy","foreign"] as const)("registered reuse rej
   await run((await command("first")).jobId!);
   if (fault==="foreign") {
     const mirror = mirrors[0]!;
-    expect(()=>ingestItemFeed(forIngestItemFeed(repo),f.services,workId,[{...mirror,transfer:{...mirror.transfer,clientId:"foreign"}}]))
+    expect(()=>enqueueItemMatches(forItemMatches(repo),f.services,workId,[{...mirror,transfer:{...mirror.transfer,clientId:"foreign"}}]))
       .toThrow("Foreign seed client");
     expect(repo.jobs.listJobsByType("torrent_reuse_feed")).toHaveLength(0);
     return;
   }
-  const feed = ingestItemFeed(forIngestItemFeed(repo),f.services,workId,mirrors);
+  const feed = enqueueItemMatches(forItemMatches(repo),f.services,workId,mirrors);
   expect(feed).toBeDefined();
   await run(feed!.id);
   const [job] = repo.jobs.listJobsByType("torrent_reuse");
@@ -862,7 +931,7 @@ test("RPC and feed share one pinned seed job, even across a lost reply and polic
   await expect(step(job)).rejects.toThrow("Lost register response");
   const {clientId,nativeId} = mirror!.transfer;
   expect(repo.registrations.state({clientId,infoHash:nativeId}).users).toMatchObject([{operationId}]);
-  const feed = ingestItemFeed(forIngestItemFeed(repo),f.services,workId,[mirror!]);
+  const feed = enqueueItemMatches(forItemMatches(repo),f.services,workId,[mirror!]);
   expect(feed).toBeDefined();
   await run(feed!.id);
   expect(repo.jobs.listJobsByType("torrent_reuse").map(row=>row.id)).toEqual([job]);
@@ -1296,7 +1365,7 @@ test("multipart album reconciles the second add after restart and retires only i
 
 function unrelatedWriter(repo: TestStores) {
   return repo.itemJobs.request(1,"album",{
-    workId:"album:other",items:[{id:"album:other:track",format:"audio",policyKey:"standard"}],
+    workId:"album:other",items:[{id:"album:other:track",format:"album-track",policyKey:"standard"}],
   }).jobId!;
 }
 
@@ -1663,7 +1732,7 @@ test.each(["intact", "rewound"])("multipart album withdrawal settles only the pe
 
 test("a ranking cannot supply a transfer outside discovery", async () => {
   using f = fixture("fresh");
-  f.services.families[0]!.rank = (_,offers) => {
+  f.policy.rank = (_,offers) => {
     expect(offers.every(row => !("transfer" in row) && Object.isFrozen(row))).toBe(true);
     return [[0,offers.length]];
   };
@@ -1675,7 +1744,7 @@ test("a ranking cannot supply a transfer outside discovery", async () => {
 test.each(["waiting","absent","conflict"] as const)("a blocked album resumes only from its original checkpoint (%s)", async scenario => {
   using f = fixture("fresh");
   f.services.discover = async () => ["original","remaster"].map(offer);
-  f.services.families[0]!.rank = (_,offers) => offers.map((_,i) => [i]);
+  f.policy.rank = (_,offers) => offers.map((_,i) => [i]);
   const job = (await f.app.command("first")).jobId!;
   if (scenario === "absent") {
     f.state.interrupt = true;
@@ -1843,7 +1912,6 @@ test.each(["fresh","converted"] as const)("an upgrade resumes its ranked choices
   const { jobId, requestId } = await f.app.command("first");
   await f.app.run(jobId!);
   const [original] = f.published.keys();
-  const family = f.services.families[0]!;
   const keys: string[] = [];
   const { ensureAdded } = f.services.client;
   f.services.client.ensureAdded = async input => {
@@ -1855,9 +1923,9 @@ test.each(["fresh","converted"] as const)("an upgrade resumes its ranked choices
     if (name === "alias") entry.transfer = offer("inferior").transfer;
     return entry;
   });
-  family.rank = (_,offers) => offers.map((_,i) => [i]);
+  f.policy.rank = (_,offers) => offers.map((_,i) => [i]);
   let interrupt = true;
-  family.assess = (item, choice, evidence) => {
+  f.policy.assess = (item, choice, evidence) => {
     expect(item.active).toBe(original!);
     const name = choice[0]!.externalId;
     if (name === "equal") return {eligibility:"eligible",improvement:"equal"};
@@ -1941,16 +2009,15 @@ test("an unverified upgrade finishes without publishing, leaving room for a futu
   const first = await command("first");
   await run(first.jobId!);
   const [original] = f.published.keys();
-  const family = f.services.families[0]!;
-  const assess = family.assess;
-  family.assess = () => ({eligibility:"needs-verification",improvement:"better"});
+  const assess = f.policy.assess;
+  f.policy.assess = () => ({eligibility:"needs-verification",improvement:"better"});
   const params = { requestId:first.requestId };
   const upgrade = (await command("first","upgrade",params)).jobId!;
   await run(upgrade);
   expectTracks(1,original!);
   expect(f.published.size).toBe(1);
   expect(db.query("SELECT status FROM lifecycle_acquisitions WHERE reason='upgrade'").values()).toEqual([["finished"]]);
-  family.assess = assess;
+  f.policy.assess = assess;
   const next = (await command("first","upgrade",params)).jobId!;
   expect(next).not.toBe(upgrade);
   await run(next);
@@ -2352,7 +2419,7 @@ test.each(["still wanted", "opening returns", "encore withdrawn later"])(
     const { command, run, operation, db, repo } = f.app;
     const family = f.services.families[0]!;
     family.resolve = async catalogId => ({ workId, items: tracks.filter(track => track.id === workId + ":track:" + catalogId) });
-    family.rank = (scope, offers) => offers.flatMap((candidate,i) =>
+    f.policy.rank = (scope, offers) => offers.flatMap((candidate,i) =>
       candidate.externalId === (scope.items[0]!.id === tracks[0]!.id ? "original" : "remaster") ? [[i]] : []);
     const opening = { ...album, catalogId: "opening" };
     const first = await command("first", "request", opening);
@@ -2658,10 +2725,9 @@ test("restart halfway through upgrade assessment keeps both tracks live and reus
   await f.app.run(first.jobId!);
   const [original] = f.published.keys();
   const upgrade = await f.app.command("first", "upgrade", { requestId: first.requestId });
-  const family = f.services.families[0]!;
-  const assess = family.assess;
+  const assess = f.policy.assess;
   const inspected = new Set<string>();
-  family.assess = (item, choice, evidence, facts) => {
+  f.policy.assess = (item, choice, evidence, facts) => {
     if (evidence.phase === "imported") {
       inspected.add(item.id);
       if (inspected.size === 2) throw new Error("Interrupted inspection");
@@ -2673,7 +2739,7 @@ test("restart halfway through upgrade assessment keeps both tracks live and reus
   expect(f.published.size).toBe(1);
   expect(f.registrations).toEqual(["original", "remaster"]);
 
-  family.assess = assess;
+  f.policy.assess = assess;
   f.services.discover = async () => { throw new Error("Unexpected second search"); };
   const app = f.restart();
   await app.run(upgrade.jobId!);

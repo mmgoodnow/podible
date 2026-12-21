@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { z } from "zod";
-import { validateFamilies, type linkedFamilies } from "../media/formats";
+import { linkedFamilies, validateFamilies, type FamilyRegistration } from "../media/formats";
 import { selection } from "@podible/application/item-command";
 import type { CatalogDisplay, ItemServices } from "../media/item-family";
 import { transmissionRetirementDaemon } from "../media/torrent-retirement-transmission";
@@ -10,6 +10,7 @@ import { transmissionRetirementDaemon } from "../media/torrent-retirement-transm
 // sets establish provenance only; no services can be retrieved from them.
 const catalogHosts = new WeakSet<object>();
 const workerHosts = new WeakSet<object>();
+const standalone = new WeakSet<object>([linkedFamilies.descriptors]);
 
 export function requireCatalogHost(host: object | undefined) {
   if (host !== undefined && !catalogHosts.has(host)) throw Error("Unregistered catalog host");
@@ -21,9 +22,25 @@ export function requireWorkerHost(host: ItemServices | undefined) {
     throw Error("Unregistered or mismatched worker host");
 }
 
+export function workerRegistrations(host: {
+  registrations?: readonly FamilyRegistration[];
+  itemServices?: ItemServices;
+}): readonly FamilyRegistration[] {
+  requireWorkerHost(host.itemServices);
+  const registrations = host.registrations ?? host.itemServices?.registrations ?? linkedFamilies.descriptors;
+  if (host.itemServices ? host.itemServices.registrations !== registrations : !standalone.has(registrations))
+    throw Error("Unregistered or mismatched worker registrations");
+  return registrations;
+}
+
 export function bindCatalogs(linked: typeof linkedFamilies) {
-  const families = validateFamilies(linked);
+  const registrations: readonly FamilyRegistration[] = validateFamilies(linked);
   const {clients} = linked;
+  const families = Object.freeze(clients?.indexer.families.map(name => {
+    const provider = linked.evidence.get(name);
+    if (!provider) throw Error("Missing catalog binding");
+    return provider;
+  }) ?? []);
   const displays = Object.freeze(families.map(({family, sources}): CatalogDisplay => Object.freeze({
     family,
     display(workId: string, itemId: string) {
@@ -35,7 +52,7 @@ export function bindCatalogs(linked: typeof linkedFamilies) {
     if (!clients) throw Error("Missing catalog clients");
     return selection.array().parse(await clients.indexer.search(scope));
   };
-  const host = Object.freeze({families, displays, discover,
+  const host = Object.freeze({registrations, families, displays, discover,
     client: clients && {id:clients.client.id}, storage: clients && itemStorage(clients.root)});
   catalogHosts.add(host);
   return host;
@@ -47,8 +64,11 @@ export function itemStorage(root:string) {
 }
 
 export function bindWorkerFamilies(linked: typeof linkedFamilies) {
-  const {families, displays, discover, storage} = bindCatalogs(linked);
-  if (!linked.clients || !storage) return {itemServices: undefined};
+  const {registrations, families, displays, discover, storage} = bindCatalogs(linked);
+  if (!linked.clients || !storage) {
+    standalone.add(registrations);
+    return {registrations, itemServices: undefined};
+  }
   const {client,transmission,indexer,publisher} = linked.clients;
   const marker = join(storage.contentRoot,".podible-content.json");
   mkdirSync(storage.contentRoot,{recursive:true});
@@ -58,7 +78,7 @@ export function bindWorkerFamilies(linked: typeof linkedFamilies) {
   if (!lstatSync(marker).isFile()) throw Error("Invalid item storage marker");
   z.object({id:z.string().uuid()}).parse(JSON.parse(readFileSync(marker,"utf8")));
   const itemServices: ItemServices = {
-    families,displays,storage,client,ownershipTag:"Podible Items",
+    registrations,families,displays,storage,client,ownershipTag:"Podible Items",
     retirement:transmissionRetirementDaemon(client.id,transmission),
     discover,
     metainfo:part => indexer.fetch(part),
@@ -68,8 +88,9 @@ export function bindWorkerFamilies(linked: typeof linkedFamilies) {
     verify:(version,rows) => publisher.verify(version,rows),
     retract:(version,items) => publisher.retract(version,items),
   };
-  Object.defineProperty(itemServices, "families", { writable: false, configurable: false });
+  for (const name of ["registrations", "families"])
+    Object.defineProperty(itemServices, name, { writable: false, configurable: false });
   workerHosts.add(itemServices);
   catalogHosts.add(itemServices);
-  return {itemServices};
+  return {registrations, itemServices};
 }

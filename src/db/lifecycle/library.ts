@@ -1,8 +1,8 @@
 import type { Database } from "bun:sqlite";
 import { sql, typedAll, type RawBuilder } from "@podible/database";
-import { verifiedItems } from "./availability";
-import { publishedBooks, readBookEditions } from "./book-editions";
-import { availableEpisodes, movieAvailability } from "./publication-reads";
+import type { FamilyIdentity } from "@podible/application/formats";
+import { verifiedSelection } from "./availability";
+import { eligibleBooks, verifiedBookEditions } from "./book-editions";
 import { requestReads } from "./request-reads";
 
 type Selection = { limit?: number; cursor?: number } | { workId: string; itemId?: string };
@@ -13,68 +13,71 @@ type Row = {
 
 // Book eligibility (complete containers, playable MIME and edition selection)
 // is additional to the same sealed publication evidence used by every family.
-const bookSelections = sql`(SELECT p.item_id,p.version_id,k.book_id,k.kind,k.id FROM ${sql.raw(verifiedItems)} p
-  JOIN manifestation_keys k ON k.version_id=p.version_id
-  JOIN lifecycle_items i ON i.id=p.item_id AND i.work_id='book:' || k.book_id AND i.format=k.kind
-  WHERE i.id=k.kind || ':' || k.book_id OR i.id=k.kind || ':' || k.book_id || ':' || i.policy_key)`;
+export function publishedBookEditions(db: Database, binding: FamilyIdentity<"book">) {
+  return eligibleBooks(verifiedSelection(db, binding));
+}
 
-export function playbackEditions(db: Database, bookId: number) {
-  const { audio, ebookAsset, options } = readBookEditions(db, bookId);
-  if (!options.length) return { audio, ebookAsset, options };
-  // Explicit alternate editions need intact files but not the default slot.
-  const sealed = typedAll(db, sql<{ id: number; selected: number }>`
-    SELECT k.id,EXISTS (SELECT 1 FROM ${bookSelections} p
-      WHERE p.id=k.id AND p.item_id=k.kind || ':' || k.book_id) AS selected
-    FROM manifestation_keys k
-    JOIN lifecycle_versions v ON v.id=k.version_id AND v.file_manifest IS NOT NULL
-    WHERE k.book_id=${bookId}`);
+export function playbackEditions(db: Database, binding: FamilyIdentity<"book">, ids: readonly number[]) {
+  const books = verifiedBookEditions(db, binding, ids);
+  const audio = [...books.values()].flatMap(({ options }) => options
+    .filter(option => option.manifestation.kind === "audio").map(option => option.manifestation.id));
+  const transcripts = new Map(typedAll(db, sql<{ id: number; transcript_path: string | null }>`
+    SELECT manifestation_id AS id,transcript_path FROM manifestation_transcripts
+    WHERE status='succeeded' AND manifestation_id IN (SELECT value FROM json_each(${JSON.stringify(audio)}))`)
+    .map(row => [row.id, { status: "succeeded", transcript_path: row.transcript_path }]));
   return {
-    audio: sealed.some(row => row.selected && row.id === audio?.manifestation.id) ? audio : null,
-    ebookAsset: sealed.some(row => row.selected && row.id === ebookAsset?.manifestation_id) ? ebookAsset : null,
-    options: options.filter(option => sealed.some(row => row.id === option.manifestation.id)),
+    assets: { editions: (bookId: number) => books.get(bookId)! },
+    chapters: { transcript: (id: number) => transcripts.get(id) ?? null },
   };
 }
 
-export function librarySelections(db: Database) {
-  function select(stored: string, columns: RawBuilder<unknown>, joins: RawBuilder<unknown>, claim = sql``) {
-    return (user: number, input: Selection, mine: boolean) => read(db, sql`
-      SELECT i.work_id AS workId,i.id AS itemId,${columns},
-        (SELECT json_group_array(d.id ORDER BY d.id) FROM lifecycle_demands d ${claim}
-          WHERE d.item_id=i.id AND d.user_id=${user} AND d.withdrawn_at IS NULL) AS claims
-      FROM lifecycle_works w JOIN lifecycle_items i ON w.id=i.work_id ${joins}
-      WHERE w.family=${stored} ${"workId" in input ? sql`AND i.work_id=${input.workId}` : sql``}`, input, mine);
-  }
-  return {
-    books: select("books",
-      sql`b.title,i.format AS itemTitle,(i.format='ebook') AS position,p.version_id`,
-      sql`JOIN books b ON i.work_id='book:' || b.id
-        LEFT JOIN (${bookSelections} p JOIN (${sql.raw(publishedBooks(db))}) pub
-          ON pub.book_id=p.book_id AND pub.kind=p.kind) ON p.item_id=i.id`,
-      sql`JOIN ${sql.raw(requestReads.book)} r ON 'book:' || r.id=d.id AND r.book_id=b.id AND r.user_id=d.user_id`),
-    movies: select("movies",
-      sql`m.metadata_json ->> '$.title' AS title,coalesce(p.facts_json ->> '$.height' || 'p','Movie') AS itemTitle,
-        0 AS position,'movie:' || p.active_version_id AS version_id`,
-      sql`JOIN ${sql.raw(movieAvailability(db))} p ON i.id='movie:' || p.id
-        JOIN movies m ON m.id=p.movie_id AND i.work_id='movie:' || m.id`,
-      sql`JOIN ${sql.raw(requestReads.movieClaims)} r ON 'movie:' || r.id=d.id AND r.target_id=p.id AND r.user_id=d.user_id`),
-    tv: select("tv",
-      sql`e.metadata_json ->> '$.title' AS title,ep.metadata_json ->> '$.title' AS itemTitle,
-        dense_rank() OVER (PARTITION BY e.id ORDER BY n.season,n.episode,ep.id)-1 AS position,
-        'tv:' || p.version_id AS version_id`,
-      sql`JOIN lifecycle_tv_items t ON t.item_id=i.id
-        JOIN tv_entries e ON e.id=t.entry_id AND i.work_id='tv:' || e.id
-        JOIN tv_episodes ep ON ep.id=t.episode_id
-        LEFT JOIN tv_episode_numbering n ON n.entry_id=e.id AND n.episode_id=ep.id AND n.scheme='tvdb:aired'
-        LEFT JOIN ${sql.raw(availableEpisodes(db))} p ON p.target_id=t.target_id AND p.episode_id=t.episode_id AND p.entry_id=e.id`,
-      sql`JOIN ${sql.raw(requestReads.tvClaims)} r ON 'tv:' || r.id=d.id AND r.target_id=t.target_id AND r.user_id=d.user_id
-        JOIN ${sql.raw(requestReads.wanted)} a ON a.request_id=r.id AND a.episode_id=t.episode_id`),
-    ordered: (family: string) => select(family,
-      sql`NULL AS title,NULL AS itemTitle,NULL AS position,p.version_id`,
-      sql`LEFT JOIN ${sql.raw(verifiedItems)} p ON p.item_id=i.id`),
-  };
-}
+type Evidence = {
+  metadata: RawBuilder<unknown>;
+  labels: RawBuilder<unknown>;
+  claims: RawBuilder<unknown>;
+  publications: RawBuilder<unknown>;
+};
 
-function read(db: Database, items: RawBuilder<unknown>, input: Selection, mine: boolean) {
+// No adapter chooses a viewer, a page, a request scope or the files to disclose.
+const evidence: Record<FamilyIdentity["adapter"], (publications: RawBuilder<unknown>) => Evidence> = {
+  book: publications => ({
+    metadata: sql`JOIN books b ON i.work_id='book:' || b.id`,
+    labels: sql`b.title,i.format AS itemTitle,(i.format='ebook') AS position`,
+    claims: sql`JOIN ${sql.raw(requestReads.book)} r ON 'book:' || r.id=d.id AND r.book_id=b.id AND r.user_id=d.user_id`,
+    publications: eligibleBooks(publications),
+  }),
+  movie: publications => ({
+    metadata: sql`JOIN movie_target_keys t ON t.scope=i.id AND t.policy_key=i.policy_key AND i.format='movie'
+      JOIN movies m ON m.id=t.movie_id AND i.work_id='movie:' || m.id`,
+    labels: sql`m.metadata_json ->> '$.title' AS title,
+      coalesce((p.facts_json ->> '$.height') || 'p','Movie') AS itemTitle,0 AS position`,
+    claims: sql`JOIN ${sql.raw(requestReads.movieClaims)} r ON 'movie:' || r.id=d.id AND r.target_id=t.id AND r.user_id=d.user_id`,
+    publications,
+  }),
+  tv: publications => ({
+    metadata: sql`JOIN lifecycle_tv_items t ON t.item_id=i.id
+      JOIN tv_target_keys k ON k.id=t.target_id AND k.entry_id=t.entry_id AND k.policy_key=i.policy_key
+        AND i.format='tv' AND i.id=k.scope || ':' || t.episode_id
+      JOIN tv_entries e ON e.id=t.entry_id AND i.work_id='tv:' || e.id
+      JOIN tv_episodes ep ON ep.id=t.episode_id
+      LEFT JOIN tv_episode_numbering n ON n.entry_id=e.id AND n.episode_id=ep.id AND n.scheme='tvdb:aired'`,
+    labels: sql`e.metadata_json ->> '$.title' AS title,ep.metadata_json ->> '$.title' AS itemTitle,
+      dense_rank() OVER (PARTITION BY e.id ORDER BY n.season,n.episode,ep.id)-1 AS position`,
+    claims: sql`JOIN ${sql.raw(requestReads.tvClaims)} r ON 'tv:' || r.id=d.id AND r.target_id=t.target_id AND r.user_id=d.user_id
+      JOIN ${sql.raw(requestReads.wanted)} a ON a.request_id=r.id AND a.episode_id=t.episode_id`,
+    publications,
+  }),
+  ordered: publications => ({
+    metadata: sql``,
+    labels: sql`NULL AS title,NULL AS itemTitle,NULL AS position`,
+    claims: sql``,
+    publications,
+  }),
+};
+
+export function librarySelections(db: Database, binding: FamilyIdentity, user: number, input: Selection, mine: boolean) {
+  const publications = verifiedSelection(db, binding);
+  const source = evidence[binding.adapter](publications);
   const detail = "workId" in input;
   const offset = detail ? 0 : input.cursor ?? 0;
   const end = offset + (detail ? 1 : input.limit ?? 50);
@@ -83,7 +86,15 @@ function read(db: Database, items: RawBuilder<unknown>, input: Selection, mine: 
   // Page whole works. Scope disclosure before calling a linked catalog: any
   // viewer can see published items, only the requester sees pending ones.
   const rows = typedAll(db, sql<Row>`
-    WITH items AS (${items}), visible AS (
+    WITH items AS (
+      SELECT i.work_id AS workId,i.id AS itemId,${source.labels},p.version_id,
+        (SELECT json_group_array(d.id ORDER BY d.id) FROM lifecycle_demands d ${source.claims}
+          WHERE d.item_id=i.id AND d.user_id=${user} AND d.withdrawn_at IS NULL) AS claims
+      FROM lifecycle_works w JOIN lifecycle_items i ON w.id=i.work_id ${source.metadata}
+      LEFT JOIN ${source.publications} p ON p.item_id=i.id
+      WHERE w.family=${binding.storageFamily} AND i.format IN (SELECT value FROM json_each(${JSON.stringify(binding.formats)}))
+        ${detail ? sql`AND i.work_id=${input.workId}` : sql``}
+    ), visible AS (
       SELECT *,dense_rank() OVER (ORDER BY workId) AS page FROM items
       WHERE (${visible}) ${item}
     )

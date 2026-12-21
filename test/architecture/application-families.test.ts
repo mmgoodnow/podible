@@ -3,7 +3,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { createPodibleFetchHandler } from "../../src/http";
 import * as openLibrary from "../../src/library/openlibrary";
-import { linkFamilies, linkedFamilies } from "../../src/media/formats";
+import { linkFamilies, linkedFamilies, orderedRegistration, productionFamilies } from "../../src/media/formats";
 import { indexerGateway } from "../../src/media/indexer-gateway";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
@@ -87,7 +87,7 @@ test("A4.1 drive four registered families from ingress and discovery through hos
   const disc = albumIntegrations(root, () => true, orderedAlbumPolicy);
   using search = spyOn(disc.clients.indexer, "search").mockResolvedValueOnce([]);
   using recent = spyOn(disc.clients.indexer, "recent").mockResolvedValue([{workId, offers: [offer("original")]}]);
-  const families = linkFamilies(disc.clients, disc.policy);
+  const families = linkFamilies([...productionFamilies, orderedRegistration(disc.policy)], disc.clients);
   const [books, movies, series, catalog] = families.descriptors;
   using editions = spyOn(books.policy, "catalog");
   using targets = spyOn(movies.policy, "catalog");
@@ -157,10 +157,23 @@ test("A4.1 drive four registered families from ingress and discovery through hos
   expect(disc.registrations).toEqual([]);
   await expect(rpc("indexerFeeds.sync", {})).rejects.toThrow("-32003");
   expect(repo.jobs.listJobsByType("indexer_feed_sync")).toEqual([]);
+  const writers = () => families.descriptors.flatMap(({jobs}) => repo.jobs.listJobsByType(jobs.acquire).map(job => job.id));
+  const beforeSync = writers();
   const sync = await admin<{jobId: number}>("indexerFeeds.sync", {});
-  await drain();
+  expect(await tick()).toBe(true);
   expect(repo.jobs.getJobStatus(sync.jobId)).toBe("succeeded");
   expect(polled).toEqual(["movie", "tv", "audio", "ebook"]);
+  expect(writers()).toEqual(beforeSync);
+  for (const {jobs} of families.descriptors) {
+    const matches = repo.jobs.listJobsByType(jobs.feed).filter(job => job.id > sync.jobId);
+    expect(matches.length).toBeGreaterThan(0);
+    for (const match of matches) expect(match.status).toBe("queued");
+  }
+  const workMatch = repo.jobs.latestJobByType(catalog.jobs.feed)!;
+  const { releaseIds } = JSON.parse(workMatch.payload_json!);
+  expect(JSON.parse(workMatch.payload_json!)).toEqual({ family: album.family, workId, itemIds, releaseIds: [expect.any(Number)] });
+  expect(disc.registrations).toEqual([]);
+  await drain();
   for (const kind of ["movie_feed_match", "tv_feed_match", "book_feed_match"] as const) {
     const rows = repo.jobs.listJobsByType(kind).flatMap(job => {
       expect(job.status).toBe("succeeded");
@@ -172,7 +185,10 @@ test("A4.1 drive four registered families from ingress and discovery through hos
   expect(search).toHaveBeenCalledTimes(1);
   expect(disc.registrations).toEqual(["original"]);
   const resumed = repo.jobs.latestJobByType("item_lifecycle")!;
-  expect(JSON.parse(resumed.payload_json!)).toMatchObject({workId, feed: {family: album.family}});
+  expect(JSON.parse(resumed.payload_json!)).toMatchObject({workId, feed: {family: album.family, releaseIds}});
+  expect(repo.jobs.getJobStatus(workMatch.id)).toBe("succeeded");
+  expect(db.query("SELECT release_id,job_id FROM release_considerations WHERE source_job_id=?").values(workMatch.id))
+    .toEqual(itemIds.map(() => [releaseIds[0], resumed.id]));
   const reuse = await rpc<{jobId: number}>("items.reuse", {requestId: ordered.requestId});
   await drain();
   expect(search.mock.calls.map(([scope]) => [scope.workId, scope.action])).toEqual([
@@ -182,7 +198,7 @@ test("A4.1 drive four registered families from ingress and discovery through hos
   expect(disc.registrations).toEqual(["original", "mirror-a"]);
   expect(dispatch.mock.calls.map(([kind]) => kind)).toEqual(expect.arrayContaining([
     "acquire", "movie_acquire", "tv_acquire", "item_lifecycle", "indexer_feed_sync",
-    "movie_feed_match", "tv_feed_match", "book_feed_match", "torrent_reuse",
+    "movie_feed_match", "tv_feed_match", "book_feed_match", "torrent_reuse_feed", "torrent_reuse",
   ]));
   await f.reopen();
   expect(f.db.query("SELECT transfer_id, file_id FROM lifecycle_seed_files WHERE seeded_at IS NOT NULL").values())
@@ -199,7 +215,7 @@ test("A4.1 reject absent duplicate and mismatched family bindings before effects
   using search = spyOn(clients.indexer, "search");
   using recent = spyOn(clients.indexer, "recent");
   using identity = spyOn(clients.transmission, "readIdentity");
-  const valid = linkFamilies(clients, policy);
+  const valid = linkFamilies([...productionFamilies, orderedRegistration(policy)], clients);
   const changes = () => db.query("SELECT total_changes()").values();
   const before = changes();
   for (const [families, reason] of [

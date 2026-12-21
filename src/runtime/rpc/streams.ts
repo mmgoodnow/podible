@@ -11,6 +11,7 @@ import { canWatchTransfer, transferSamples } from "../acquisition-transfer";
 import { transferScope, type AcquisitionTransferScope } from "../acquisition-transfer-contracts";
 import type { RpcServices } from "./binding";
 import { rpcInvoker } from "./invoker";
+import { viewerIdentity } from "./viewer";
 
 type WatchReads = Parameters<typeof canWatchTransfer>[0];
 export function bindWatchReads(db: Database, jobs: JobStore): WatchReads {
@@ -43,7 +44,8 @@ function bindSampleReads(db: Database, jobs: JobStore): SampleReads {
 }
 
 export function bindStreams(db: Database, jobs: JobStore, acquisitionEvents?: RpcServices["acquisitionEvents"],
-  acquisitionTransmission?: RpcServices["acquisitionTransmission"], bookTorrentClient?: RpcServices["bookTorrentClient"]) {
+  acquisitionTransmission?: RpcServices["acquisitionTransmission"], bookTorrentClient?: RpcServices["bookTorrentClient"],
+  itemServices?: RpcServices["itemServices"]) {
   const grants = bindWatchReads(db, jobs);
   const reads = bindSampleReads(db, jobs);
   const identity = accounts(db);
@@ -78,7 +80,7 @@ export function bindStreams(db: Database, jobs: JobStore, acquisitionEvents?: Rp
           ...reads.tv,
           showDownloadingAcquisitions(entryId: number) {
             const mine = new Set<number>();
-            for (const items of readTvClaims(db, { entryId, userId }).values())
+            for (const items of readTvClaims(db, { entryId, userId }, viewerIdentity(itemServices, "tv")).values())
               for (const item of items)
                 if (item.version_id === null && item.attempt_id !== null) mine.add(item.attempt_id);
             return reads.tv.showDownloadingAcquisitions(entryId).filter(row => mine.has(row.id));

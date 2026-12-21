@@ -22,7 +22,8 @@ import { IndexerError, indexerFailure, type IndexerFailure } from "@podible/appl
 import { fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
 import { hashSessionToken } from "../../src/auth";
 import { createPodibleFetchHandler } from "../../src/http";
-import { queueCrossSeed, queueSelectedCrossSeeds } from "../../src/media/cross-seed";
+import { queueCrossSeed } from "../../src/media/cross-seed";
+import { queueSelectedCrossSeeds } from "../fixtures/selected-cross-seeds";
 import { discoveryTick, feedTask } from "../fixtures/feed-worker";
 import { releaseOfferFromResult } from "../../src/media/release-offer";
 import { rememberSelectedCopies } from "../../src/media/selected-copies";

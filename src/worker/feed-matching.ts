@@ -47,14 +47,22 @@ export async function matchFeedItems<R, T, M extends FeedMatch, S extends { revi
   ctx: FeedDispatch,
   input: FeedRouting<R,T,M,S,B> & Intake<R, S, B> & {
     kind: (item: T) => string;
+    receiptTargets?(item: T, revision: string): {id: number; revision: string}[];
     entries: FeedEntry[];
   },
 ) {
   const { entries, adapter } = input;
   const { reference } = adapter;
+  // A grouped match can cover several independently reserved members.
+  // Read and commit the same receipt identities under the dispatcher lock.
+  function targets(item: T, revision: string) {
+    const rows = input.receiptTargets?.(item, revision) ?? [{id: reference(item).id, revision}];
+    if (!rows.length) throw Error("Missing feed consideration target");
+    return rows;
+  }
   function considered(item: T, revision: string, index: number) {
-    const release = entries[index]!.id, kind = input.kind(item), { id } = reference(item);
-    return ctx.considered(release, kind, id, revision);
+    const release = entries[index]!.id, kind = input.kind(item);
+    return targets(item, revision).every(row => ctx.considered(release, kind, row.id, row.revision));
   }
   return discoverFeed<T, M, R, S, B>({
     ...input, reference, considered,
@@ -78,7 +86,8 @@ export async function matchFeedItems<R, T, M extends FeedMatch, S extends { revi
         input.evidence?.(batch, current, indexes, reasons));
     },
     record(item, revision, index, job, note) {
-      ctx.consider(entries[index]!.id, input.kind(item), reference(item).id, revision, job, note);
+      for (const row of targets(item, revision))
+        ctx.consider(entries[index]!.id, input.kind(item), row.id, row.revision, job, note);
     },
     defer: () => ctx.retry(),
   });
@@ -112,10 +121,6 @@ export function matchTvFeed(ctx: FeedDispatch & {
 export async function discoverCrossSeeds(ctx: ReuseFeed, input: { entries: Listing[]; identity?: IdentityReceipt } | undefined) {
   if ("copies" in ctx) {
     ctx.copies();
-    return "done" as const;
-  }
-  if ("pending" in ctx) {
-    if (ctx.pending()) ctx.retry();
     return "done" as const;
   }
   if (!input) throw new Error("Missing retained feed batch");

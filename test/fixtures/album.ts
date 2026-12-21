@@ -7,11 +7,11 @@ import { readFileSync, utimesSync } from "node:fs";
 import assert from "node:assert/strict";
 import { join, relative } from "node:path";
 import { writeFileSync } from "node:fs";
-import { catalogDescriptor, type CatalogClients } from "../../src/media/item-family";
+import { orderedEvidence, type CatalogClients } from "../../src/media/item-family";
 import { type Coverage } from "@podible/engine/item";
 import { type Selection } from "@podible/application/item-command";
 import { bindWorkerFamilies, itemStorage } from "../../src/runtime/family-host";
-import { linkFamilies } from "../../src/media/formats";
+import { linkFamilies, orderedRegistration, productionFamilies } from "../../src/media/formats";
 import type { FileRecord, Listing } from "@podible/engine/item";
 import { album, albumPolicy, tracks, workId, type Disc } from "./album-family";
 
@@ -57,7 +57,7 @@ function readTag(file:FileRecord) {
 
 export function albumClients(parent:string) {
   const {clients,policy,...disc} = albumIntegrations(parent);
-  const families = linkFamilies(clients,policy);
+  const families = linkFamilies([...productionFamilies, orderedRegistration(policy)], clients);
   return {...disc,families,services:bindWorkerFamilies(families).itemServices!};
 }
 
@@ -154,7 +154,7 @@ export function albumIntegrations(parent:string,complete=()=>true, family=albumP
     return data.equals(Buffer.alloc(4096,"remaster")) ? state.remasterTag : null;
   };
   const probes:{inventory?(files:readonly FileRecord[]):void; recording?(choice:readonly Listing[]):void} = {};
-  const policy = catalogDescriptor(family,{
+  const policy = orderedEvidence(family, ["album-track"], {
     family: album.family,
     display(work, id) {
       const position = tracks.findIndex(track => track.id === id);

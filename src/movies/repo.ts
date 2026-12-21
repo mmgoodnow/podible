@@ -1,4 +1,5 @@
 import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
+import type { FamilyIdentity } from "@podible/application/formats";
 import { assertPublicationLinks, availableMovies, checkSharedLinks, movieAvailability, publicationSql } from "../db/lifecycle/publication-reads";
 import { videoFiles, verifyRecordedVersion } from "../db/lifecycle/video-members";
 import { claimColumns, requestReads } from "../db/lifecycle/request-reads";
@@ -31,7 +32,7 @@ import {
 } from "@podible/video/quality";
 import { assessVideoUpgrade, evaluateVideoQuality } from "@podible/video/quality";
 import { RetentionRepo } from "../media/retention-repo";
-import { assertVersionContentAvailable } from "../media/content-loss";
+import { assertVersionContentAvailable } from "../media/version-content";
 import { canReplaceConfirmedNuke } from "../media/release-health";
 import { NotificationsRepo } from "../notifications/repo";
 
@@ -42,6 +43,7 @@ export type MovieTarget = {
   active_version_id: number | null;
   revision: number;
 };
+export type MovieAvailability = Pick<MovieTarget, "id" | "movie_id" | "policy_json"> & { facts_json: string | null };
 export type MovieAcquisition = VideoAttempt<"movie">;
 export class MovieRepo extends VideoRepo<"movie", MovieStage> {
   constructor(db: Database, beforeWrite: () => void) {
@@ -70,14 +72,14 @@ export class MovieRepo extends VideoRepo<"movie", MovieStage> {
         }
       : null;
   }
-  availableByTmdb(tmdbId: number) {
+  availableByTmdb(tmdbId: number, binding?: FamilyIdentity<"movie">) {
     const row = typedGet(this.db, sql<{ copies: string }>`SELECT t.copies FROM movies m
-      JOIN ${sql.raw(availableMovies(this.db))} t ON t.movie_id=m.id WHERE m.tmdb_id=${tmdbId}`);
+      JOIN ${availableMovies(this.db, binding)} t ON t.movie_id=m.id WHERE m.tmdb_id=${tmdbId}`);
     return row ? movieCopies.parse(JSON.parse(row.copies)) : [];
   }
-  availableCatalog(query: string, limit: number) {
+  availableCatalog(query: string, limit: number, binding?: FamilyIdentity<"movie">) {
     return (typedAll(this.db, sql<{ metadata_json: string; copies: string }>`SELECT m.metadata_json,t.copies FROM movies m
-      JOIN ${sql.raw(availableMovies(this.db))} t ON t.movie_id=m.id
+      JOIN ${availableMovies(this.db, binding)} t ON t.movie_id=m.id
       WHERE (instr(lower(json_extract(m.metadata_json,'$.title')),lower(${query})) > 0
         OR instr(lower(json_extract(m.metadata_json,'$.originalTitle')),lower(${query})) > 0)
       ORDER BY m.id DESC LIMIT ${limit}`))
@@ -87,11 +89,18 @@ export class MovieRepo extends VideoRepo<"movie", MovieStage> {
     const row = typedGet(this.db, dbSql.selectFrom("movies").select("id").where("tmdb_id", "=", tmdbId));
     return row ? this.movie(row.id) : null;
   }
-  target(id: number, read: "availability"): Pick<MovieTarget, "id" | "movie_id" | "policy_json"> & { facts_json: string | null } | null;
+  availabilityForRequests(ids: number[], binding: FamilyIdentity<"movie">) {
+    const rows = typedAll(this.db, sql<MovieAvailability>`SELECT id,movie_id,policy_json,facts_json
+      FROM ${movieAvailability(this.db, binding)}
+      WHERE id IN (SELECT target_id FROM ${sql.raw(requestReads.movie)}
+        WHERE id IN (SELECT value FROM json_each(${JSON.stringify(ids)})))`);
+    return new Map(rows.map(row => [row.id, row]));
+  }
+  target(id: number, read: "availability"): MovieAvailability | null;
   target(id: number): MovieTarget | null;
   target(id: number, read?: "availability") {
-    if (read) return typedGet(this.db, sql<{ id: number; movie_id: number; policy_json: string; facts_json: string | null }>`
-      SELECT id,movie_id,policy_json,facts_json FROM ${sql.raw(movieAvailability(this.db))} WHERE id=${id}`);
+    if (read) return typedGet(this.db, sql<MovieAvailability>`
+      SELECT id,movie_id,policy_json,facts_json FROM ${movieAvailability(this.db)} WHERE id=${id}`);
     return typedGet(this.db, sql<MovieTarget>`SELECT * FROM ${sql.raw(publicationSql().movies)} WHERE id=${id}`);
   }
   targets(options?: { forPublication: true }): MovieTarget[] {
@@ -104,7 +113,7 @@ export class MovieRepo extends VideoRepo<"movie", MovieStage> {
   }
   publishedVersionsForMovie(movieId: number): { id: number; facts: VideoFacts }[] {
     return (typedAll(this.db, sql<{ id: number; facts_json: string }>`SELECT DISTINCT active_version_id AS id,facts_json
-      FROM ${sql.raw(movieAvailability(this.db))} WHERE movie_id=${movieId} AND active_version_id IS NOT NULL
+      FROM ${movieAvailability(this.db)} WHERE movie_id=${movieId} AND active_version_id IS NOT NULL
       ORDER BY active_version_id`))
       .map(row => ({ id: row.id, facts: videoFactsSchema.parse(JSON.parse(row.facts_json)) }));
   }

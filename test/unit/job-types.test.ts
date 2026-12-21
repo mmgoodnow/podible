@@ -1,6 +1,9 @@
 import { forBookAdmission, forMovieAdmission, forTvAdmission } from "../fixtures/inputs";
 import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { Database } from "bun:sqlite";
+import { mkdtempDisposableSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, spyOn, test } from "bun:test";
 import { initializeApplication } from "../../src/db";
 import { testStores } from "../fixtures/stores";
@@ -9,6 +12,8 @@ import { queueMovieAcquisition } from "../../src/movies/service";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { fixtureMovie } from "../fixtures/movie-services";
 import { fixtureTvEntry } from "../fixtures/tv-catalog";
+import { albumClients } from "../fixtures/album";
+import { linkedFamilies } from "../../src/media/formats";
 import * as binding from "../../src/worker/binding";
 import { isMachineJob, JOB_TYPES, jobPolicy } from "../../src/job-types";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
@@ -26,7 +31,7 @@ test("every execution job type is accepted and visible through the admin jobs AP
     expect(jobTypeSchema.parse(type)).toBe(type);
     if (type === "item_lifecycle") {
       repo.itemJobs.request(admin.id, "album", {
-        workId: "album:1", items: [{ id: "track:1", format: "audio", policyKey: "standard" }],
+        workId: "album:1", items: [{ id: "track:1", format: "album-track", policyKey: "standard" }],
       });
     } else if (type === "movie_acquire") {
       const movie = repo.movies.request(admin.id, fixtureMovie, repo.settings.ensureSettings().movies.qualityPolicy);
@@ -54,21 +59,43 @@ test("job definitions have handlers, real limits and unambiguous periodic keys",
   using db = new Database(":memory:");
   initializeApplication(db);
   const repo = testStores(db);
+  using root = mkdtempDisposableSync(join(tmpdir(), "worker-bindings-"));
+  const { services } = albumClients(root.path);
   using registrations = spyOn(binding, "bind");
+  using selected = spyOn(binding, "bindSelected");
+  const host = { db: repo.db, getSettings: () => repo.settings.ensureSettings() };
+  const installed = () => selected.mock.results.map(result => {
+    if (result.type !== "return") throw Error("Worker binding failed");
+    expect(typeof result.value.select).toBe("function");
+    return result.value.kind;
+  });
+  operationDispatcher(host);
+  const production = installed();
+  for (const { jobs } of linkedFamilies.descriptors)
+    expect(production).toEqual(expect.arrayContaining([jobs.acquire, jobs.feed]));
+  for (const { jobs } of services.registrations)
+    if (!linkedFamilies.descriptors.some(entry => entry.jobs.acquire === jobs.acquire))
+      expect(production).not.toContain(jobs.acquire);
+  registrations.mockClear();
+  selected.mockClear();
   const job = repo.jobs.createJob({ type: "metadata_hydration" });
-  expect(await operationDispatcher({ db: repo.db, getSettings: () => repo.settings.ensureSettings() })()).toBe(true);
+  expect(await operationDispatcher({ ...host, itemServices: services })()).toBe(true);
   expect(repo.jobs.getJobStatus(job.id)).toBe("succeeded");
-  const entries = registrations.mock.calls;
-  const kinds = entries.map(([kind]) => kind);
+  const kinds = installed();
   expect(kinds.sort()).toEqual([...JOB_TYPES].sort());
+  const direct = new Set(registrations.mock.calls.map(([kind]) => kind));
+  const dynamic = kinds.filter(kind => !direct.has(kind));
+  expect(dynamic.sort()).toEqual([...new Set(services.registrations.flatMap(({ jobs }) => [jobs.acquire, jobs.feed]))].sort());
+  for (const [, select] of selected.mock.calls) expect(typeof select).toBe("function");
+  for (const [, operation, select] of registrations.mock.calls) {
+    expect(typeof operation).toBe("function");
+    expect(typeof select).toBe("function");
+  }
   expect(kinds.filter(isMachineJob)).toEqual(["acquire", "chapter_analysis", "import", "item_lifecycle",
     "movie_acquire", "torrent_reuse", "torrent_reuse_backfill", "tv_acquire"]);
   const periodic = new Set<string>();
   for (const type of JOB_TYPES) {
     const policy = jobPolicy[type];
-    const entry = entries.find(([kind]) => kind === type)!;
-    expect(typeof entry[1]).toBe("function");
-    expect(typeof entry[2]).toBe("function");
     expect(policy.stage).toMatch(/^[a-z-]+$/);
     if (policy.expireRoutineSuccess) {
       expect(policy.periodic?.length).toBeGreaterThan(0);

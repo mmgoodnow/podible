@@ -6,7 +6,7 @@ test("a rejected assignment preserves only the original reservation and cannot r
   using db = openDatabase(":memory:");
   const repo = testStores(db);
   const jobs = repo.itemJobs;
-  const {jobId} = jobs.request(1,"album",{workId:"disc",items:[{id:"track",format:"audio",policyKey:"standard"}]});
+  const {jobId} = jobs.request(1,"album",{workId:"disc",items:[{id:"track",format:"album-track",policyKey:"standard"}]});
   const {id} = jobs.authorize(jobId!,repo.jobs.getJob(jobId!)!.payload_json,()=>{}).command;
   const transfer = {id:"opaque",clientId:"fixture",nativeId:"record"};
   const part = {transfer,release:{id:"selected",provider:"fixture",externalId:"disc"}};

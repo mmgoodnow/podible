@@ -18,7 +18,8 @@ import { TransmissionAdapter, TransmissionRpc } from "../../src/media/transmissi
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { testWorker } from "../fixtures/native-worker";
-import { queueCrossSeed, queueSelectedCrossSeeds } from "../../src/media/cross-seed";
+import { queueCrossSeed } from "../../src/media/cross-seed";
+import { queueSelectedCrossSeeds } from "../fixtures/selected-cross-seeds";
 import { rememberSelectedCopies } from "../../src/media/selected-copies";
 import { fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
 import { reconcileLibraryView } from "../../src/media/library-view";

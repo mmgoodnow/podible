@@ -1,20 +1,107 @@
 import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { expect, spyOn, test } from "bun:test";
-import { bookFamily } from "@podible/books/family";
-import { movieFamily } from "@podible/movies/family";
-import { tvFamily } from "@podible/tv/family";
-import type { ItemPolicy, PolicyEvidence } from "@podible/engine/item";
+import { familyIdentity, requireFamilyIdentity } from "@podible/application/formats";
+import type { ItemPolicy, PolicyEvidence, Work } from "@podible/engine/item";
 import * as activation from "@podible/engine/activation";
+import { bindFamily, familyById, familyByStorage, linkedFamilies, linkFamilies, orderedRegistration, productionFamilies, type FamilyProviders } from "../../src/media/formats";
+import { bindCatalogs, bindWorkerFamilies, workerRegistrations } from "../../src/runtime/family-host";
 import { currentEffects } from "../../src/runtime/execution-effects";
 import { itemsRouter } from "../../src/rpc/items-router";
 import { dispatchUntil, prepareUpgrade, type Family } from "../architecture/upgrade";
-import { album, albumClients, itemIds, offer } from "../fixtures/album";
+import { album, albumClients, albumIntegrations, itemIds, offer, tracks, workId } from "../fixtures/album";
 import { bookJourney, journeyClient, movieJourney, tvJourney } from "../fixtures/journeys";
 import { fixture } from "../fixtures/pressure";
 
 type Host = Awaited<ReturnType<typeof fixture>>;
-const shipped = { book: bookFamily, movie: movieFamily, "TV pack": tvFamily };
+const shipped = {
+  book: familyById("book").policy, movie: familyById("movie").policy, "TV pack": familyById("tv").policy,
+};
 const methods = ["catalog", "rank", "assess", "coverage", "publication"] as const;
+
+test("the same typed registrations resolve catalog evidence in both hosts without granting provider access", async () => {
+  const production = bindWorkerFamilies(linkedFamilies);
+  expect(production.itemServices).toBeUndefined();
+  expect(workerRegistrations(production)).toBe(linkedFamilies.descriptors);
+  expect(bindCatalogs(linkedFamilies).registrations).toBe(production.registrations);
+  expect(production.registrations.map(entry => entry.family)).toEqual(["book", "movie", "tv"]);
+  expect(() => familyById(album.family)).toThrow("Unsupported");
+
+  await using f = await fixture();
+  const { clients, policy } = albumIntegrations(f.root);
+  const installation = linkFamilies([...productionFamilies, orderedRegistration(policy)], clients);
+  const worker = bindWorkerFamilies(installation);
+  const registrations = workerRegistrations(worker);
+  expect(registrations).toBe(installation.descriptors);
+  expect(bindCatalogs(installation).registrations).toBe(registrations);
+  expect(worker.itemServices!.registrations).toBe(registrations);
+  const catalogs: FamilyProviders<Work> = {
+    book: entry => entry.policy.catalog(1, entry.formats),
+    movie: entry => entry.policy.catalog(2, 3),
+    tv: entry => entry.policy.catalog(4, { targetId: 5, episodeIds: [6, 7] }),
+    ordered: entry => entry.policy.catalog(album.catalogId, { workId, items: tracks }),
+  };
+  for (const entry of registrations) {
+    expect(familyById(entry.family, registrations)).toBe(entry);
+    expect(familyByStorage(entry.storageFamily, registrations)).toBe(entry);
+    expect(Object.isFrozen(entry)).toBe(true);
+    expect("sources" in entry.policy || "resolve" in entry.policy).toBe(false);
+    const identity = familyIdentity(entry);
+    expect(requireFamilyIdentity(identity)).toBe(identity);
+    expect(structuredClone(identity)).toEqual(identity);
+    expect(() => requireFamilyIdentity({ ...identity })).toThrow("Unsupported");
+  }
+  expect(registrations.map(entry => {
+    const work = bindFamily(entry, catalogs);
+    return [entry.storageFamily, entry.jobs.acquire, entry.jobs.feed, work.items.map(item => item.id)];
+  })).toEqual([
+    ["books", "acquire", "book_feed_match", ["audio:1", "ebook:1"]],
+    ["movies", "movie_acquire", "movie_feed_match", ["movie:3"]],
+    ["tv", "tv_acquire", "tv_feed_match", ["tv:5:6", "tv:5:7"]],
+    [album.family, "item_lifecycle", "torrent_reuse_feed", tracks.map(track => track.id)],
+  ]);
+});
+
+test("linking preserves input order, checks every registration and rejects cross-wired providers", async () => {
+  await using f = await fixture();
+  const { clients, policy } = albumIntegrations(f.root);
+  const [book, movie, tv] = productionFamilies;
+  const recording = orderedRegistration(policy);
+  const shuffled = linkFamilies([tv, recording, book, movie], clients);
+  const host = bindCatalogs(shuffled);
+  expect(host.registrations.map(entry => entry.family)).toEqual(["tv", album.family, "book", "movie"]);
+  expect(familyByStorage("tv", host.registrations)).toBe(familyById("tv"));
+  expect(familyByStorage(album.family, host.registrations)).toBe(recording.descriptor);
+  expect(() => linkFamilies([book, recording, tv], clients)).toThrow("built-in");
+  expect(() => linkFamilies([...productionFamilies, recording, recording], clients)).toThrow("ambiguous");
+  expect(() => linkFamilies([...productionFamilies, recording])).toThrow("linked together");
+  expect(() => linkFamilies(productionFamilies, clients)).toThrow("linked together");
+  const other = orderedRegistration(albumIntegrations(f.root).policy);
+  expect(() => linkFamilies([...productionFamilies, { ...recording, evidence: other.evidence }], clients))
+    .toThrow("Unregistered");
+  expect(() => linkFamilies([{ ...book }, movie, tv])).toThrow("Unregistered");
+});
+
+test("identity namespaces reject aliases, ambiguous names and forged worker installations", async () => {
+  await using f = await fixture();
+  const { clients, policy } = albumIntegrations(f.root);
+  for (const family of ["book", "books", "movie", "movies", "tv"]) {
+    const provider = { ...policy, family, sources: { ...policy.sources, family } };
+    const indexer = { ...clients.indexer, families: [family] };
+    expect(() => linkFamilies([...productionFamilies, orderedRegistration(provider)], { ...clients, indexer })).toThrow("ambiguous");
+  }
+  for (const alias of ["book", "movie", "Books", "tv ", "audio", "ebook"])
+    expect(() => familyByStorage(alias)).toThrow("Unsupported");
+  for (const alias of ["books", "movies", "TV", "movie ", "audio", "ebook"])
+    expect(() => familyById(alias)).toThrow("Unsupported");
+  const book = familyById("book");
+  expect(() => familyByStorage("books", [book, book])).toThrow("ambiguous");
+  expect(() => familyById("book", [{ ...book }])).toThrow("Unsupported");
+  expect(() => linkFamilies([...productionFamilies, orderedRegistration({ ...policy, formats: ["movie"] })], clients)).toThrow("ambiguous");
+  const worker = bindWorkerFamilies(linkFamilies([...productionFamilies, orderedRegistration(policy)], clients));
+  expect(() => workerRegistrations({ registrations: worker.registrations })).toThrow("Unregistered");
+  expect(() => workerRegistrations({ ...worker, registrations: [...worker.registrations] })).toThrow("Unregistered");
+  expect(() => workerRegistrations({ ...worker, registrations: linkedFamilies.descriptors })).toThrow("Unregistered");
+});
 
 function observe(policy: ItemPolicy<PolicyEvidence>) {
   const spies = methods.map(name => spyOn(policy, name));
@@ -36,7 +123,7 @@ function journey(f: Host, family: Family) {
   const disc = albumClients(f.root);
   const services = { itemServices: disc.services };
   return {
-    policy: services.itemServices.families[0]!,
+    policy: familyById(album.family, services.itemServices.registrations).policy,
     async start() {
       const token = rpcToken(f.repo, f.user.id);
       const ctx = () => rpcContext(f.repo, token, services);

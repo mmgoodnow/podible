@@ -1,7 +1,7 @@
 import { failureMessage, jobActive } from "../job-outcome";
 import { movieDownload, movieProgress } from "./acquisition-state";
 import type { JobStore } from "../db/job-store";
-import type { MovieAcquisition, MovieRepo } from "./repo";
+import type { MovieAcquisition, MovieAvailability, MovieRepo } from "./repo";
 import type { ReleaseOffer } from "../media/offers";
 import { evaluateVideoQuality, videoQualityPolicySchema } from "@podible/video/quality";
 import { movieVersionLabel } from "@podible/movies/versions";
@@ -19,7 +19,9 @@ export function queueMovieAcquisition(
   return {shared,acquisition:repo.movies.acquisition(acquisition.key!)!};
 }
 type RequestReads = Pick<JobStore, "getJob"> & {
-  movies: Pick<MovieRepo, "requestById" | "target" | "movie" | "acquisitions" | "events" | "downloads">;
+  movies: Pick<MovieRepo, "requestById" | "movie" | "acquisitions" | "events" | "downloads"> & {
+    target(id: number, read: "availability"): MovieAvailability | null;
+  };
 };
 
 // Raw event text can contain a provider exception or a private filename.

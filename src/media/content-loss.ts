@@ -5,36 +5,35 @@ import { fileManifest, publicationFileUse, VersionStore } from "@podible/lifecyc
 import { lostFileDownloads } from "../db/lifecycle/origins";
 import { assertPublicationLinks } from "../db/lifecycle/publication-reads";
 import { videoHistory } from "../db/lifecycle/video-attempts";
-import { videoMembers } from "../db/lifecycle/video-members";
 import { z } from "zod";
 import type { JobRow } from "../app-types";
+import { familyByStorage, linkedFamilies, type FamilyRegistration } from "./formats";
+import { recoveryPolicies, type LossInventory, type Member } from "./recovery-policy";
 import type { RecoveryKey, RecoveryTarget } from "./recovery-types";
 import { RetentionRepo } from "./retention-repo";
 
-type Member = {
-  item:string; work:string; family:string; format:string; policy:string; version:string|null;
-  pending:number; busy:number; suspended:number; intact:number; episode:number|null; air:string|null;
+export type { LossInventory } from "./recovery-policy";
+
+// Resolve the wire address to selections, never to every item in a request.
+// A co-owner in another version is deliberately outside this scope: the
+// global publicationFileUse proof will require joint invalidation instead.
+const selectionScope = {
+  "tv-target": (id:string) => sql`SELECT item_id FROM lifecycle_tv_items WHERE target_id=${id}`,
+  "movie-target": (id:string) => sql`SELECT 'movie:' || ${id}`,
+  item: (id:string) => sql`SELECT ${id} UNION ALL
+    SELECT sibling.item_id FROM lifecycle_publications p
+    JOIN lifecycle_version_files f USING(item_id,version_id)
+    JOIN lifecycle_version_files sibling USING(version_id,file_id)
+    JOIN lifecycle_publications s ON s.item_id=sibling.item_id AND s.version_id=sibling.version_id
+    WHERE p.item_id=${id} AND p.status='active' AND s.status='active'`,
 };
-type Claim = {item:string; id:string; user:number|null; created:string};
-export type LossInventory = ReturnType<ContentLossRepo["inventory"]>;
 
 export class ContentLossRepo {
   constructor(private db: Database, private beforeWrite: () => void,
     private getJob: (id: number) => Pick<JobRow, "status"> | null) {}
 
-  inventory(key:RecoveryTarget) {
-    // A registered request may cover several items sharing the same object.
-    // A format-specific request must never authorize discovery of a sibling format.
-    const scope = key.namespace==="tv-target" ? sql`SELECT item_id FROM lifecycle_tv_items WHERE target_id=${key.id}`
-      : key.namespace==="movie-target" ? sql`SELECT 'movie:' || ${key.id}`
-      : sql`SELECT ${key.id} UNION ALL SELECT sibling.item_id FROM lifecycle_publications p
-          JOIN lifecycle_publications sibling USING(version_id,status)
-          JOIN lifecycle_items i ON i.id=p.item_id JOIN lifecycle_works w ON w.id=i.work_id
-          WHERE p.item_id=${key.id} AND p.status='active' AND w.family='books'
-          UNION ALL SELECT item_id FROM lifecycle_request_items WHERE id=(
-          SELECT d.id FROM lifecycle_demands d JOIN lifecycle_items i ON i.id=d.item_id
-          JOIN lifecycle_works w ON w.id=i.work_id
-          WHERE d.item_id=${key.id} AND d.withdrawn_at IS NULL AND w.family<>'books' ORDER BY d.id LIMIT 1)`;
+  inventory(key:RecoveryTarget, registrations:readonly FamilyRegistration[] = linkedFamilies.descriptors):LossInventory {
+    const scope = selectionScope[key.namespace](key.id);
     const members = typedAll(this.db, sql<Member>`
       SELECT i.id item,i.work_id work,w.family,i.format,i.policy_key policy,p.version_id version,
         EXISTS(SELECT 1 FROM lifecycle_suspensions WHERE item_id=i.id) suspended,
@@ -47,10 +46,16 @@ export class ContentLossRepo {
       LEFT JOIN lifecycle_versions v ON v.id=p.version_id
       LEFT JOIN lifecycle_tv_items t ON t.item_id=i.id LEFT JOIN tv_episodes e ON e.id=t.episode_id
       WHERE i.id IN (${scope}) ORDER BY i.id LIMIT 501`);
-    if (key.namespace==="item" && members.some(m=>m.family==="movies" || m.family==="tv"))
-      throw Error("Catalog selection requires its revisioned target");
+    const first = members[0];
+    if (!first) throw Error("Missing recovery membership");
+    const {adapter, family, formats} = familyByStorage(first.family, registrations);
+    const policy = recoveryPolicies[adapter];
+    if (key.namespace !== (policy.projection?.namespace ?? "item") ||
+        members.some(m => m.family !== first.family || m.work !== first.work ||
+          !formats.some(format => format === m.format) || !policy.matches(key,m)))
+      throw Error("Mismatched recovery membership");
     const ids = JSON.stringify(members.map(m=>m.item));
-    const claims = typedAll(this.db, sql<Claim>`
+    const claims = typedAll(this.db, sql<LossInventory["claims"][number]>`
       SELECT item_id item,id,user_id user,created_at created FROM lifecycle_demands
       WHERE item_id IN (SELECT value FROM json_each(${ids})) AND withdrawn_at IS NULL ORDER BY id,item_id LIMIT 501`);
     const files = typedAll(this.db, dbSql.selectFrom("lifecycle_publications as p")
@@ -58,23 +63,27 @@ export class ContentLossRepo {
       .innerJoin("lifecycle_files as f", "f.id", "m.file_id")
       .select(["p.item_id as item", "p.version_id as version", "f.id", "f.path", "f.size_bytes as sizeBytes"])
       .where("p.item_id", "in", sql<string>`(SELECT value FROM json_each(${ids}))`)
+      .$if(key.namespace==="item", q => q.where(eb => eb("f.id", "in",
+        eb.selectFrom("lifecycle_version_files as own").select("own.file_id")
+          .where("own.item_id", "=", key.id).whereRef("own.version_id", "=", "p.version_id"))))
       .where("p.status", "=", "active").orderBy("p.item_id").orderBy("m.sequence").orderBy("f.id").limit(501));
     if ([members,claims,files].some(rows=>rows.length>500) ||
         members.some(m=>m.version!==null && (!m.intact || !files.some(f=>f.item===m.item))))
       throw Error("Incomplete or oversized selection");
-    return {members,claims,files};
+    return {adapter,family,members,claims,files};
   }
 
-  plan(key:RecoveryTarget, inventory:LossInventory, missing:string[]) {
+  plan(inventory:LossInventory, missing:string[]) {
     const {members,claims,files} = inventory;
-    const lost = missing.map(id=>key.namespace==="item" ? id : "managed:"+id);
+    const policy = recoveryPolicies[inventory.adapter];
+    const lost = missing.map(policy.inventoryId);
     const affected = files.filter(f=>lost.includes(f.id));
     const selections = [...new Map(affected.map(({item,version})=>[item,{item,version}])).values()];
     if (lost.length && publicationFileUse(this.db,lost,selections)!=="exclusive")
       throw Error("Lost file is unselected or shared; joint invalidation is required");
     if (members.some(m=>m.pending || m.busy)) throw Error("Acquisition or publication in progress");
     const needed = members.filter(m=>(!m.version || selections.some(s=>s.item===m.item)) && !m.suspended &&
-      claims.some(c=>c.item===m.item) && (m.episode===null || (m.air && Date.parse(m.air)<=Date.now())));
+      claims.some(c=>c.item===m.item) && policy.eligible(m));
     // One object can cover withdrawn and still-wanted items. Invalidate its
     // whole selection, but authorize each lost object by a live claim on it.
     if (lost.some(id=>!affected.some(f=>f.id===id && needed.some(m=>m.item===f.item))))
@@ -82,17 +91,20 @@ export class ContentLossRepo {
     return {lost,selections,needed};
   }
 
-  invalidate(key: RecoveryTarget, expectedRevision: number|null, fileIds: string[], operationId: string) {
+  invalidate(key: RecoveryTarget, expectedRevision: number|null, fileIds: string[], operationId: string,
+    registrations: readonly FamilyRegistration[] = linkedFamilies.descriptors) {
     z.string().uuid().parse(operationId);
     z.array(z.string().min(1)).min(1).max(20).parse(fileIds);
     if (new Set(fileIds).size !== fileIds.length) throw Error("Duplicate lost file");
     return immediateTransaction(this.db, this.beforeWrite, () => {
-      const inventory = this.inventory(key);
-      const {lost,selections} = this.plan(key,inventory,fileIds);
+      const inventory = this.inventory(key, registrations);
+      const {lost,selections} = this.plan(inventory,fileIds);
       const store = new VersionStore(this.db);
       const now = new Date().toISOString();
-      if (key.namespace!=="item") {
-        const id = Number(key.id), prefix = key.namespace==="movie-target" ? "movie" : "tv";
+      const projection = recoveryPolicies[inventory.adapter].projection;
+      if (projection) {
+        const target = {namespace:projection.namespace, id:key.id};
+        const id = Number(key.id), prefix = projection.kind;
         if (selections.some(s=>!s.version.startsWith(prefix+":"))) throw Error("Foreign selection requires joint invalidation");
         assertPublicationLinks(this.db,prefix,id);
         // A discovery writer can predate its first item reservation.
@@ -104,13 +116,13 @@ export class ContentLossRepo {
         const scope = prefix+":"+key.id;
         if (expectedRevision===null || typedGet(this.db, dbSql.selectFrom("lifecycle_publication_intents").select("scope").where("scope", "=", scope)) ||
             !store.advance(scope,expectedRevision).changes) throw Error("Selection changed");
-        const retention = new RetentionRepo(this.db,this.beforeWrite), intent = retention.get(key);
+        const retention = new RetentionRepo(this.db,this.beforeWrite), intent = retention.get(target);
         if (intent?.desiredPresence!=="present") throw Error("Loss recovery requires retained present intent");
         for (const file of fileIds) typedRun(this.db, dbSql.insertInto("media_content_losses").values({
-          file_id: z.string().uuid().parse(file), namespace: key.namespace, target_id: id, operation_id: operationId, observed_at: now,
+          file_id: z.string().uuid().parse(file), namespace: target.namespace, target_id: id, operation_id: operationId, observed_at: now,
         }));
         const remaining = inventory.members.some(m=>m.version && !selections.some(s=>s.item===m.item));
-        retention.observe(key,{expectedRevision:intent.revision,actualPresence:remaining ? "unknown" : "missing",
+        retention.observe(target,{expectedRevision:intent.revision,actualPresence:remaining ? "unknown" : "missing",
           reason:"Confirmed canonical loss; original demand retained and only affected selections invalidated"});
       }
       store.invalidate(selections,lost,now);
@@ -126,9 +138,4 @@ export class ContentLossRepo {
     if (key.namespace !== "movie-target" && key.namespace !== "tv-target") return [];
     return lostFileDownloads(this.db,key.namespace,Number(key.id));
   }
-}
-
-export function assertVersionContentAvailable(db: Database, kind: "movie" | "tv", versionId: number) {
-  if (typedGet(db, sql`SELECT 1 FROM ${sql.raw(videoMembers(db,kind))} f JOIN media_content_losses l ON l.file_id=f.file_id WHERE f.version_id=${versionId} LIMIT 1`))
-    throw new Error("Version contains confirmed missing content; reacquire into new canonical identities");
 }

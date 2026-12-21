@@ -7,8 +7,19 @@ import { videoTarget } from "../fixtures/current-inventory";
 
 const work = {
   workId:"album:1",
-  items:["one","two"].map(id => ({id,format:"track",policyKey:"original"})),
+  items:["one","two"].map(id => ({id,format:"album-track",policyKey:"original"})),
 };
+
+test("direct store requests cannot admit book or unregistered formats as album tracks", () => {
+  using db = openDatabase(":memory:");
+  const jobs = testStores(db).itemJobs;
+  const before = snapshot(db);
+  for (const format of ["audio","ebook","track"]) {
+    const items = [work.items[0]!,{...work.items[1]!,format}];
+    expect(()=>jobs.request(1,"album",{...work,items})).toThrow("Unregistered item format");
+    expect(snapshot(db)).toEqual(before);
+  }
+});
 
 test("exact submission shares a writer, not ownership, and retries do not add demand events", () => {
   using db = openDatabase(":memory:");
@@ -16,7 +27,9 @@ test("exact submission shares a writer, not ownership, and retries do not add de
   const first = jobs.request(1,"album",work);
   expect(first.jobId).not.toBeNull();
   expect(jobs.request(1,"album",{...work,items:[...work.items].reverse()})).toEqual(first);
-  expect(() => jobs.request(1,"other",work)).toThrow("Conflicting work identity");
+  expect(() => jobs.request(1,"other",work)).toThrow("Unsupported or ambiguous media family");
+  const conflicting = {...work,items:work.items.map(item=>({...item,format:"track"}))};
+  expect(() => jobs.request(1,"test",conflicting)).toThrow("Conflicting work identity");
   expect(() => jobs.request(1,"album",{...work,workId:"other"})).toThrow("Conflicting work identity");
   expect(() => jobs.change(first.requestId,2,"withdraw")).toThrow("Active request not found");
   const other = jobs.request(2,"album",work);

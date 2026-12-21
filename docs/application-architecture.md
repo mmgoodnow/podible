@@ -16,7 +16,7 @@ on failure. A phase is complete only when all three checks pass together.
 | A1 Application ownership | Do clients, webhooks, live streams and scheduled work use the same decisions, even when Seerr and a viewer ask twice? |
 | A2 Dependency inversion | What can each RPC and job actually do with the values it receives? Narrow types alone are insufficient. This is not a sandbox for arbitrary code. |
 | A3 Persistence and recovery | Can another edit, a lost lease or an uncertain external result survive a restart without overwriting data or repeating work? |
-| A4 Media families | Can a fourth, test-only family join books, movies and TV from discovery through cleanup by static registration alone, without shipping music? |
+| A4 Media families | Do audio and ebooks, movies, TV and a test-only album use one registered integration from admission through cleanup, without shipping music? |
 | A5 Read models | Can every page use the same verified availability while keeping each account's requests, progress and permitted actions separate? |
 | A6 Retirement and enforcement | Can the service start, run mixed work and recover with the old paths deleted, and will a disguised bypass fail review checks? |
 
@@ -56,9 +56,9 @@ JSON-RPC / tRPC / HTTP       Seerr sync / scheduled work
 - The worker dispatcher owns lease issuance and renewal. An operation can
   use its own guarded writes but cannot claim other work. A lost reply is
   settled by inspecting the original effect before making another decision.
-- A family supplies the facts specific to its media. Registration must cover
-  both the write path and the read path, including usage for cleanup. The
-  test family is linked only in tests.
+- A family supplies its evidence, codecs and provider effects. The shared
+  engine decides when to admit, discover, execute, verify, publish, recover,
+  reuse and clean up. The same registration governs reads and writes.
 
 ## How to follow a request
 
@@ -77,11 +77,10 @@ JSON-RPC / tRPC / HTTP       Seerr sync / scheduled work
    [viewer-specific requests](../src/db/lifecycle/publication-reads.ts).
    A verified 1080p movie is playable while its 4K copy is pending. Two
    people can watch the same episode without seeing each other's requests.
-4. For a new media family, start with [static registration](../src/media/formats.ts)
+4. To [add a media family](adding-a-format.md), start with [static registration](../src/media/formats.ts)
    and the [server and worker bindings](../src/runtime/family-host.ts).
    [The four-family example](../test/architecture/application-families.test.ts)
-   adds a catalog to the same build in tests only. The normal build serves
-   books, movies and TV.
+   links an album only in tests. The normal build serves books, movies and TV.
 
 The new code spends lines on explicit per-operation bindings and on
 distinguishing playable items from pending requests. The old repository,
@@ -97,10 +96,46 @@ boundary. Assert responses, durable state and forbidden effects; use runtime
 probes to check who made the decision. Break the relevant assumption in
 each negative case. A helper-only test, rename or smaller graph is not proof.
 
-Each check needs **both** named cases from its phase file under
-`test/architecture/` and every listed `zero` metric at zero. Missing, skipped
+Each check needs **every** named case under `test/architecture/` and every
+listed `zero` metric at zero. Missing, skipped
 or assertion-free proof or an unmet zero target leaves it **open**. A failed
 case makes it **failed**. The planned names are not passing tests.
+
+### A4 completion bar
+
+Each A4 check keeps its two original family cases and adds a positive and
+negative [integration case](../test/architecture/application-integration.test.ts).
+All four are required. The other checks still require two cases each.
+
+Trace each production family, including **both** book formats, and the test
+album through the same operation at each stage. Check the actual evidence
+consumed and effects produced, not just membership in a registry. Adding
+the album must require no central edits. Delete the indexed/catalog split:
+no separate built-in and extension paths, no adapter that calls an old
+workflow and no fallback by family or job kind. Persisted job names remain
+wire identifiers, not a second authority for choosing an implementation.
+
+- **A4.1 Admission to publication.** Follow normal server requests, search
+  and feed results into dispatched work, provider calls and verified publications.
+  With search empty, restart between polling and matching. For every family
+  trace the retained release through admission to the published transfer hash.
+  Replay the feed without another acquisition. Preserve book edition and format,
+  movie copy, TV episode coverage and track order. Remove, duplicate or mismatch
+  a registration and try bypassing dispatch, including on a queued feed match.
+  No request, work or provider effect may slip through.
+- **A4.2 Verified reads.** Follow library, detail and request responses back
+  to the publishing integration. Exercise the web client's normal tRPC inputs
+  **without** a family parameter as well as explicit family queries. Break
+  publication evidence and verify that only the affected items lose readiness:
+  audio and ebook are independent, but tracks may share a file. A
+  missing or wrong registration must not disclose even a previously verified
+  item. The ordinary build must expose no music catalog, player or workflow.
+- **A4.3 Identity through cleanup.** Follow the same items and transfers
+  through restart and reuse without repeating effects. Compare observed use
+  on one device, count reclaimed bytes once and preserve history. Recheck
+  renewed demand, shared files and seed obligations; eviction alone cannot
+  start acquisition. Remove a family with persisted work outstanding and
+  prove there is no alternate route to recovery, reuse or deletion.
 
 Keep the [51 lifecycle outcomes](lifecycle-requirements.md), 42 architecture
 checks and 49 applicable journeys green. These are safeguards, not A1-A6
@@ -146,6 +181,8 @@ all 18 checks must pass **in addition** to the existing safeguards.
 
 Each measured tree's `architecture.json` keeps its rows, journeys and sizes.
 The added `application` field records the contract version hash, pinned
-baseline, current metrics and check results. Compare like versions. A tree
+baseline, current metrics and check results. The expanded A4 proof list
+changes the hash. Earlier two-proof A4 results describe their own contract
+only; they neither satisfy nor fail the new checks. Compare like versions. A tree
 without application evidence is **unmeasured**, not 0/18. Never grade old
 trees retroactively.

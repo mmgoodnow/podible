@@ -109,6 +109,8 @@ function seriesPositionSortKey(
   return Number.isFinite(numeric) ? numeric : Number.POSITIVE_INFINITY;
 }
 
+type LoadEditions = (ids: number[]) => Pick<BookAssets, "editions">;
+
 export class BookCatalog {
   constructor(private readonly db: Database, private readonly beforeWrite: () => void,
     private readonly bookReleases: Pick<BookReleases, "forBook">,
@@ -263,13 +265,13 @@ export class BookCatalog {
     return typedGet(this.db, dbSql.selectFrom("books").selectAll().where("id", "=", bookId));
   }
 
-  getBook(bookId: number): LibraryBook | null {
+  getBook(bookId: number, load?: LoadEditions): LibraryBook | null {
     const row = this.getBookRow(bookId);
     if (!row) return null;
-    return this.toLibraryBook(row);
+    return this.toLibraryBook(row, load ? load([bookId]) : this.assets);
   }
 
-  listBooks(limit: number, cursor?: number, q?: string): { items: LibraryBook[]; nextCursor?: number } {
+  listBooks(limit: number, cursor?: number, q?: string, load?: LoadEditions): { items: LibraryBook[]; nextCursor?: number } {
     const safeLimit = Math.max(1, Math.min(200, Math.trunc(limit || 50)));
     let query = dbSql.selectFrom("books").selectAll();
     if (typeof cursor === "number" && cursor > 0) query = query.where("id", "<", cursor);
@@ -278,7 +280,7 @@ export class BookCatalog {
       query = query.where(eb => eb.or([eb("title", "like", like), eb("author", "like", like)]));
     }
     const rows = typedAll(this.db, query.orderBy("id", "desc").limit(safeLimit));
-    const items = rows.map((row) => this.toLibraryBook(row));
+    const items = this.project(rows, load);
     const nextCursor = rows.length === safeLimit ? rows[rows.length - 1]?.id : undefined;
     return { items, nextCursor };
   }
@@ -287,19 +289,18 @@ export class BookCatalog {
     return Boolean(typedGet(this.db, dbSql.selectFrom("books").select("id").limit(1)));
   }
 
-  listAllBooks(): LibraryBook[] {
+  listAllBooks(load?: LoadEditions): LibraryBook[] {
     const rows = typedAll(this.db, dbSql.selectFrom("books").selectAll().orderBy("added_at", "desc").orderBy("id", "desc"));
-    return rows.map((row) => this.toLibraryBook(row));
+    return this.project(rows, load);
   }
 
   listBooksWithStaleOpenLibraryMetadata(currentVersion: number): BookRow[] {
     return typedAll(this.db, dbSql.selectFrom("books").selectAll().where("openlibrary_metadata_version", "<", currentVersion).orderBy("id"));
   }
 
-  listBooksBySeries(target: { seriesKey?: string | null; seriesName?: string | null }): LibraryBook[] {
+  listBooksBySeries(target: { seriesKey?: string | null; seriesName?: string | null }, load?: LoadEditions): LibraryBook[] {
     const rows = typedAll(this.db, dbSql.selectFrom("books").selectAll().where("series_json", "is not", null).orderBy("title").orderBy("id"));
-    return rows
-      .map((row) => this.toLibraryBook(row))
+    return this.project(rows, load)
       .filter((book) => seriesMatches(book.series, target))
       .sort((a, b) => {
         const positionDelta = seriesPositionSortKey(a, target) - seriesPositionSortKey(b, target);
@@ -308,19 +309,19 @@ export class BookCatalog {
       });
   }
 
-  listBooksByAuthor(authorName: string): LibraryBook[] {
+  listBooksByAuthor(authorName: string, load?: LoadEditions): LibraryBook[] {
     const rows = typedAll(this.db, dbSql.selectFrom("books").selectAll()
       .where(sql<boolean>`author = ${authorName.trim()} COLLATE NOCASE`).orderBy("title").orderBy("id"));
-    return rows.map((row) => this.toLibraryBook(row));
+    return this.project(rows, load);
   }
 
-  listInProgressBooks(bookIds?: number[]): LibraryBook[] {
-    const candidates =
-      Array.isArray(bookIds) && bookIds.length > 0
-        ? Array.from(new Set(bookIds))
-            .map((bookId) => this.getBook(bookId))
-            .filter((book): book is LibraryBook => Boolean(book))
-        : this.listAllBooks();
+  listInProgressBooks(bookIds?: number[], load?: LoadEditions): LibraryBook[] {
+    const ids = [...new Set(bookIds)];
+    for (const id of ids) assertPositiveInt(id);
+    const candidates = ids.length
+      ? this.project(typedAll(this.db, sql<BookRow>`SELECT b.* FROM json_each(${JSON.stringify(ids)}) i
+          JOIN books b ON b.id=i.value ORDER BY i.key`), load)
+      : this.listAllBooks(load);
     return candidates.filter((book) => {
       if (book.status === "imported") return false;
       if (book.status !== "error") return true;
@@ -386,14 +387,19 @@ export class BookCatalog {
     });
   }
 
-  private toLibraryBook(row: BookRow): LibraryBook {
+  private project(rows: BookRow[], load?: LoadEditions) {
+    const assets = load ? load(rows.map(row => row.id)) : this.assets;
+    return rows.map(row => this.toLibraryBook(row, assets));
+  }
+
+  private toLibraryBook(row: BookRow, assets: Pick<BookAssets, "editions">): LibraryBook {
     const releases = this.bookReleases.forBook(row.id).filter(release => release.status !== "cancelled");
     const addedByUser = row.added_by_user_id ? this.identity.getUserById(row.added_by_user_id) : null;
 
     const audioStatuses = releases.filter((release) => release.media_type === "audio").map((release) => release.status);
     const ebookStatuses = releases.filter((release) => release.media_type === "ebook").map((release) => release.status);
 
-    const { audio, ebookAsset } = this.assets.editions(row.id);
+    const { audio, ebookAsset } = assets.editions(row.id);
 
     const audioStatus = deriveMediaStatus({
       mediaType: "audio",

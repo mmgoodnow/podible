@@ -7,19 +7,19 @@ import { crossSeed, registrationCache, releaseHealth, releaseInbox, reuse, track
 import { movies, tv } from "../../runtime/persistence/video";
 import { acquisitionSubject } from "@podible/engine/acquisition";
 import type { AppSettings } from "@podible/application/settings-schema";
-import { itemCommand, type ItemCommand, type Selection } from "@podible/application/item-command";
+import type { ItemCommand, Selection } from "@podible/application/item-command";
 import type { JobStore } from "../../db/job-store";
 import path from "node:path";
-import { formatJobs } from "@podible/application/formats";
-import { catalogJobs } from "../../media/formats";
+import { familyIdentity, formatJobs } from "@podible/application/formats";
+import { bindFamily, familyById, familyByStorage, type FamilyRegistration } from "../../media/formats";
 import { reuseDigest } from "@podible/application/reuse-digest";
 import { inspectIfPresent, type TorrentClient, type TorrentRef } from "../../media/torrent-client";
-import { isBookCrossSeedScope } from "../../media/cross-seed-state";
+import type { SeedCommand } from "../../media/cross-seed-state";
 import { configuration, configuredClient, storageRoots, qualifySeed, type CrossSeedAdapters } from "../../media/cross-seed";
 import { storageRoots as managedRoots } from "../../media/managed-roots";
 import { assertVideoStorage } from "../../media/video-storage";
 import { seedAdmission, seedBlocked } from "../../media/reuse-policy";
-import { assertCrossSeedDemand, crossSeedOffer } from "../../media/seed-queue";
+import { assertCrossSeedDemand, crossSeedOffer, scopeRegistration } from "../../media/seed-queue";
 import { validateSeedLayout, verifySeedLayout } from "../../media/seed-layout-evidence";
 import { recordIndexerTraffic } from "../../media/indexer-traffic";
 import { commitRegistration, observePinnedTransfer, scopedDownloadClient } from "../../media/transfer-manager";
@@ -31,20 +31,19 @@ import { executeSeed, type SeedExecution } from "../../media/seed-execution";
 import { familyFor, type ItemFamily, type ItemServices } from "../../media/item-family";
 import { downloadLocation, scopedDownloadControls, scopedSeedClient, seedControls } from "../../media/transfer-controls";
 import { approvedCopies } from "../../media/reuse-dispatch";
-import { approvedItemSource, approvedOffers, checkRetained, feedOffers, inventory, saveItemCopies } from "../../media/reuse-items";
+import { approvedItemSource, approvedOffers, checkRetained, feedOffers, registeredInventory, saveItemCopies, seedListings } from "../../media/reuse-items";
 import { orderedInputs, type Acquisition } from "../acquisition-input";
 import { registerGroup } from "../download-plan";
 import { orderedTransfer, type Downloads, type Settlement } from "../ordered-transfer";
 import { publicationSnapshot, type Publication } from "../publish-versions";
 import { restorePlan, type Candidates } from "../selection";
-import { bind, provider } from "../binding";
-import { workerJobs } from "../job-connection";
+import { bind, evidence, provider } from "../binding";
+import type { PolicyFor } from "../family-policy";
 import type { Turn } from "../turn";
 import { bindItemRetirement } from "./maintenance";
-import { requireWorkerHost } from "../../runtime/family-host";
 
 type VideoProvider = {client:TorrentClient;fetchMetainfo:MetainfoFetcher};
-type Providers = {
+export type OrderedProviders = {
   getSettings():AppSettings;
   itemServices?:ItemServices;
   downloadNetworkAvailable?():Promise<boolean>;
@@ -52,6 +51,7 @@ type Providers = {
   movieServices?:VideoProvider;
   tvServices?:VideoProvider;
 };
+type Providers = OrderedProviders;
 
 function itemCommands(db: Database, jobs: JobStore) {
   const guard = jobs.writeFence(db);
@@ -117,10 +117,11 @@ function itemCommands(db: Database, jobs: JobStore) {
 type ItemCommands = ReturnType<typeof itemCommands>;
 
 type ItemTurn = Turn<"item_lifecycle">;
+type OrderedSources = Pick<ItemFamily,"sources"> & Pick<FamilyRegistration<"ordered">["policy"],"position">;
 type Owner = {
   command:ItemCommand;
   active():void;
-  family:ItemFamily;
+  family:PolicyFor<"ordered"> & OrderedSources;
   services:ItemServices;
 };
 
@@ -389,7 +390,8 @@ function retirement(retire: ReturnType<typeof bindItemRetirement>, {command:{wor
   };
 }
 
-function item(db: Database, scoped: JobStore, providers:Providers, turn:ItemTurn):{
+function item(db: Database, scoped: JobStore, providers:Providers, turn:ItemTurn,
+  policy:PolicyFor<"ordered">, {position,sources}:OrderedSources):{
   dependencies:Parameters<typeof orderedInputs>[0]; input:Parameters<typeof orderedInputs>[1];
 } {
   const services = providers.itemServices;
@@ -398,7 +400,9 @@ function item(db: Database, scoped: JobStore, providers:Providers, turn:ItemTurn
   const jobs = source.itemJobs;
   const {command,active} = jobs.authorize(turn.job.id,turn.job.payload_json,turn.active);
   const {id,workId} = command, input = {id,workId};
-  const family = familyFor(services.families,jobs.family(workId));
+  const family = {...policy, position, sources};
+  if (jobs.family(workId) !== family.family || (command.feed && command.feed.family !== family.family))
+    throw Error("Mismatched acquisition family");
   const owner = {command,active,services,family};
   if (turn.stage === "settle-add") return {input,dependencies:{settle:settlement(source,turn,owner)}};
   if (command.action === "retire")
@@ -424,11 +428,7 @@ function item(db: Database, scoped: JobStore, providers:Providers, turn:ItemTurn
   const dependencies:Acquisition = {
     phase,transaction:turn.transaction,releaseHealth,assertOpen,
     family:{
-      family:family.family,catalog: family.catalog.bind(family),
-      rank: family.rank.bind(family),
-      assess: family.assess.bind(family),
-      coverage: family.coverage.bind(family),
-      publication: family.publication.bind(family),
+      ...policy,
       sources:{
         snapshot: family.sources.snapshot.bind(family.sources),
         listings: family.sources.listings.bind(family.sources),
@@ -467,7 +467,68 @@ type SeedTurn = Turn<"torrent_reuse">;
 type Live = NonNullable<SeedExecution["live"]>;
 type Pending = NonNullable<SeedExecution["pending"]>;
 
-function seed(db: Database, jobs: JobStore, providers:Providers, turn:SeedTurn):{
+async function checkContentRoot(_: Parameters<typeof assertVideoStorage>[0], rootPath: string) {
+  await captureReuseRoot({rootPath,markerName:".podible-content.json"});
+}
+
+// Resolve the persisted address on every turn, including settlement. A pending
+// add needs the original provider, but not a still-live request or offer.
+function seedSource(installed: readonly FamilyRegistration[], identities: JobStore["familyIdentities"],
+  providers: Providers, items: Parameters<typeof registeredInventory>[0]["itemJobs"], command: SeedCommand) {
+  const entry = "scope" in command
+    ? scopeRegistration(command.scope, installed)
+    : familyByStorage(items.family(command.grant.workId), installed);
+  const family = "scope" in command ? entry.family : command.grant.family;
+  if (familyById(family, installed) !== entry || !identities.includes(familyIdentity(entry)))
+    throw Error("Mismatched seed registration");
+
+  function scoped(binding: FamilyRegistration<"book" | "movie" | "tv">,
+    checkRoot: typeof assertVideoStorage, video?: VideoProvider) {
+    if (!("scope" in command) || binding.jobs !== formatJobs[command.scope.media])
+      throw Error("Mismatched seed registration");
+    const { scope } = command;
+    const roots = managedRoots(providers.getSettings());
+    const adapters = providers.crossSeedAdapters;
+    return {
+      command, scope, roots, rootId:binding.jobs.rootId, checkRoot,
+      configuration:()=>configuration(providers.getSettings(),scope),
+      storage:()=>storageRoots(roots,scope),
+      client:()=>adapters?.client?.(scope) ?? video?.client ?? configuredClient(roots,scope),
+      fetch:(offer:ReturnType<typeof crossSeedOffer>, cached:MetainfoFetcher)=>
+        adapters?.fetchMetainfo?.(offer) ?? video?.fetchMetainfo(offer,"reuse") ?? cached(offer),
+    };
+  }
+  function pinned(binding: FamilyRegistration<"ordered">) {
+    const services = providers.itemServices;
+    if (!("grant" in command) || !services || services.registrations !== installed || binding.family !== command.grant.family)
+      throw Error("Mismatched seed registration");
+    const pin = command;
+    if (services.client.id !== pin.offer.transfer.clientId) throw Error("Foreign seed client");
+    const { sources } = familyFor(services.families,binding.family);
+    if (sources.family !== binding.family) throw Error("Mismatched catalog binding");
+    const evidence = {registrations:[binding],sources:seedListings(sources),client:{id:services.client.id}};
+    return {
+      pin, rootId:"items", checkRoot:checkContentRoot,
+      configuration:()=>reuseDigest(services.storage),
+      storage:()=>services.storage,
+      client:()=>services.client,
+      fetch:()=>services.metainfo(pin.offer),
+      snapshot() {
+        const data = registeredInventory({itemJobs:items},evidence,pin.grant);
+        if (!Bun.deepEquals(data.grant,pin.grant,true)) throw Error("Changed seed inventory");
+        return data;
+      },
+    };
+  }
+  return bindFamily<ReturnType<typeof scoped> | ReturnType<typeof pinned>>(entry, {
+    book:binding=>scoped(binding,checkContentRoot),
+    movie:binding=>scoped(binding,assertVideoStorage,providers.movieServices),
+    tv:binding=>scoped(binding,assertVideoStorage,providers.tvServices),
+    ordered:pinned,
+  });
+}
+
+function seed(db: Database, jobs: JobStore, providers:Providers, turn:SeedTurn, installed:readonly FamilyRegistration[]):{
   dependencies:Parameters<typeof executeSeed>[0]; input:Parameters<typeof executeSeed>[1];
 } {
   const guard = jobs.writeFence(db);
@@ -480,31 +541,32 @@ function seed(db: Database, jobs: JobStore, providers:Providers, turn:SeedTurn):
   if (receipt.outcome && receipt.outcome.kind !== "incompatible")
     return {dependencies:{finished:true},input:{stage}};
   const {operationId,policy} = receipt.command;
-  const command = "scope" in receipt.command ? receipt.command : undefined;
-  const pin = "offer" in receipt.command ? receipt.command : undefined;
-  const {itemServices:services,crossSeedAdapters:adapters} = providers;
-  if (pin && (!services || services.client.id !== pin.offer.transfer.clientId)) throw Error("Foreign seed client");
-  const registered = pin && familyFor(services?.families, pin.grant.family);
-  const scope = command?.scope;
-  const video = scope?.media === "movie" ? providers.movieServices : scope?.media === "tv" ? providers.tvServices : undefined;
+  const items = itemJobs(db, jobs);
+  const source = seedSource(installed,jobs.familyIdentities,providers,{
+    family:items.family.bind(items), owned:items.owned.bind(items), seedScope:items.seedScope.bind(items),
+  },receipt.command);
+  const {rootId,storage,configuration:configurationId} = source;
+  const pin = "pin" in source ? source.pin : undefined;
+  const scope = "scope" in source ? source.scope : undefined;
+  const adapters = providers.crossSeedAdapters;
   const selected = selections(db, guard), inbox = releaseInbox(db, guard);
   const holds = registrations(db, guard);
   const { reuseTorrent, reserveReuseTorrent } = reuse(db, jobs);
-  const roots = scope && managedRoots(providers.getSettings());
-  const storage = () => scope ? storageRoots(roots!,scope) : services!.storage;
-  const configurationId = () => scope ? configuration(providers.getSettings(),scope) : reuseDigest(services!.storage);
   const expected = configurationId();
   const owned = () => {
     turn.active();
     if (expected !== configurationId()) throw Error("Reuse configuration changed");
   };
   const offers = {selections:{ copy: selected.copy.bind(selected) },releaseInbox:{ entries: inbox.entries.bind(inbox) }};
-  const {key,infoHash:hash} = receipt.offerKey ? {key:receipt.offerKey,infoHash:receipt.advertisedHash} :
-    crossSeedOffer(offers,command!);
+  function readOffer() {
+    if (!("command" in source)) throw Error("Missing retained seed offer");
+    return crossSeedOffer(offers,source.command);
+  }
+  const {key,infoHash:hash} = receipt.offerKey ? {key:receipt.offerKey,infoHash:receipt.advertisedHash} : readOffer();
   const input = {stage,state:JSON.parse(turn.journal.cursor.state_json ?? "null"),key,hash,
     commandHash:receipt.commandHash,transfer:pin?.offer.transfer};
   function retained() {
-    const offer = crossSeedOffer(offers,command!);
+    const offer = readOffer();
     if (offer.key !== key) throw Error("Release changed identity");
     return offer;
   }
@@ -521,14 +583,14 @@ function seed(db: Database, jobs: JobStore, providers:Providers, turn:SeedTurn):
   };
   function bindSeed(intent:Pending["intent"]) {
     if (!reuseTorrent(intent.ref))
-      reserveReuseTorrent(intent.ref,intent.location,key,scope ?? pin!.offer,operationId);
+      reserveReuseTorrent(intent.ref,intent.location,key,"scope" in source ? source.scope : source.pin.offer,operationId);
     seedStore.recordOptimistic(operationId,intent);
   }
   const pending = seedStore.pendingAdd(operationId);
   const dependencies:SeedExecution = {
     active:turn.active,configuration:configurationId,
     clientId:provider(turn,async ()=>{
-      client ??= scope ? adapters?.client?.(scope) ?? video?.client ?? await configuredClient(roots!,scope) : services!.client;
+      client ??= await source.client();
       return client.id;
     }),
   };
@@ -539,8 +601,7 @@ function seed(db: Database, jobs: JobStore, providers:Providers, turn:SeedTurn):
       observe:()=>observePinnedTransfer({id:client.id,inspect:provider(turn,(_,files)=>client.inspect(ref,files))},
         ref,location,owned,plan.candidate.files),
       ...(stage === "settle-add" && {verify:provider(turn,async ()=>{
-        await verifySeedLayout({assertOperationActive:owned},pending,scope ? formatJobs[scope.media].rootId : "items",
-          (await storage()).downloadRoot);
+        await verifySeedLayout({assertOperationActive:owned},pending,rootId,(await storage()).downloadRoot);
       })}),
       settle(seen) {
         settleRegistration(journal,{clientId:ref.clientId,infoHash:ref.nativeId},seen,{
@@ -558,7 +619,7 @@ function seed(db: Database, jobs: JobStore, providers:Providers, turn:SeedTurn):
   if (stage === "settle-add") return {dependencies,input};
 
   const books = catalog(db, jobs), films = movies(db, guard), series = tv(db, guard);
-  const policyStore = retention(db, guard), checks = releaseHealth(db, guard), items = itemJobs(db, jobs);
+  const policyStore = retention(db, guard), checks = releaseHealth(db, guard);
   const demand = {
     catalog:{ getBookRow: books.getBookRow.bind(books) },movies:{ target: films.target.bind(films) },
     tv:{ target: series.target.bind(series) },retention:{ get: policyStore.get.bind(policyStore) },
@@ -569,24 +630,10 @@ function seed(db: Database, jobs: JobStore, providers:Providers, turn:SeedTurn):
     isLibraryFileBlocked: checks.isLibraryFileBlocked.bind(checks),
   };
   const blocked:Live["blocked"] = plan=>seedBlocked({releaseHealth:health},!!scope,key,plan);
-  function snapshot() {
-    if (!registered) throw Error("Missing registered family");
-    const family = registered;
-    const data = inventory({itemJobs:{
-      family: items.family.bind(items),
-      owned: items.owned.bind(items),
-      seedScope: items.seedScope.bind(items),
-    }},{
-      families:[{family:family.family,position:family.position && (id=>family.position!(id)),
-        rank: family.rank.bind(family),sources:{ listings: family.sources.listings.bind(family.sources) }}],
-    },pin!.grant);
-    if (!Bun.deepEquals(data.grant,pin!.grant,true)) throw Error("Changed seed inventory");
-    return data;
-  }
   function current() {
     owned();
-    if (scope) { assertCrossSeedDemand(demand,scope); return; }
-    return [...new Map(snapshot().scope.items.flatMap(row=>row.files).map(file=>[file.id,file])).values()];
+    if ("scope" in source) { assertCrossSeedDemand(demand,source.scope); return; }
+    return [...new Map(source.snapshot().scope.items.flatMap(row=>row.files).map(file=>[file.id,file])).values()];
   }
   const saved = ()=>seedStore.optimisticRegistration(operationId);
   const requireSaved = () => {
@@ -597,7 +644,7 @@ function seed(db: Database, jobs: JobStore, providers:Providers, turn:SeedTurn):
   };
   const layout = provider(turn,async ()=>{
     const row = requireSaved();
-    if (pin) await verifySeedLayout({assertOperationActive:turn.active},row,"items",services!.storage.downloadRoot);
+    if ("pin" in source) await verifySeedLayout({assertOperationActive:turn.active},row,rootId,source.storage().downloadRoot);
     else await validateSeedLayout({
       assertOperationActive:turn.active,getSettings:()=>managedRoots(providers.getSettings()),
       repo:{crossSeed:{receipt:()=>seedStore.receipt(operationId)}},
@@ -652,35 +699,31 @@ function seed(db: Database, jobs: JobStore, providers:Providers, turn:SeedTurn):
     },
     optimistic:()=>!!(client.capabilities.optimisticSeeding && client.capabilities.readOnlySeeding && client.resumeSeedOnly),
     prefiltered:()=>recordIndexerTraffic(traffic,"reuse","metainfo_prefiltered"),
-    ...(pin && {
+    ...("pin" in source && {
       approved() {
         checkRetained({
           itemJobs:{ family: items.family.bind(items) },selections:offers.selections,
           releaseInbox:{ itemOffer: inbox.itemOffer.bind(inbox) },
-        },pin);
-        return !!approvedOffers(snapshot(),[pin.offer]).length;
+        },source.pin);
+        return !!approvedOffers(source.snapshot(),[source.pin.offer]).length;
       },
-      inUse:provider(turn,async ()=>!!await inspectIfPresent({id:client.id,inspect:()=>client.inspect(pin.offer.transfer)},pin.offer.transfer)),
+      inUse:provider(turn,async ()=>!!await inspectIfPresent({id:client.id,inspect:()=>client.inspect(source.pin.offer.transfer)},source.pin.offer.transfer)),
     }),
     ...(scope && {owns:(ref:TorrentRef)=>seedStore.owns(scope,client.id,ref.nativeId)}),
     excluded:hash=>health.isOfferBlocked({key,infoHash:hash ?? null}),
     claimed:ref=>holds.state({clientId:ref.clientId,infoHash:ref.nativeId}).users.some(user=>user.operationId!==operationId) ||
       (!!reuseTorrent(ref) && seedStore.registrationOwner(ref)!==operationId),
     fetch:provider(turn,async ()=>{
-      if (pin) bytes = await services!.metainfo(pin.offer);
-      else {
-        const offer = retained();
-        bytes = await (adapters?.fetchMetainfo?.(offer) ?? video?.fetchMetainfo(offer,"reuse") ??
-          cachedReleaseMetainfo({...traffic,registrationCache:{namespace:cache.namespace,
-            get: cache.get.bind(cache),
-            put: cache.put.bind(cache),
-            blockedUntil: cache.blockedUntil.bind(cache),
-            defer: cache.defer.bind(cache)}},offer,"reuse"));
-      }
+      bytes = "pin" in source ? await source.fetch() : await source.fetch(retained(),offer=>
+        cachedReleaseMetainfo({...traffic,registrationCache:{namespace:cache.namespace,
+          get: cache.get.bind(cache),
+          put: cache.put.bind(cache),
+          blockedUntil: cache.blockedUntil.bind(cache),
+          defer: cache.defer.bind(cache)}},offer,"reuse"));
     }),
     candidate:expected=>reuseCandidate(bytes,expected),
-    qualify:provider(turn,(candidate,files)=>qualifySeed(scope ? {
-      scope,settings:roots!,repo:{
+    qualify:provider(turn,(candidate,files)=>qualifySeed("scope" in source ? {
+      scope:source.scope,settings:source.roots,repo:{
         ...demand,getJsonState: config.getJsonState.bind(config),releaseHealth:{
           isOfferBlocked: checks.isOfferBlocked.bind(checks),
           isContentFileBlocked: checks.isContentFileBlocked.bind(checks),
@@ -691,18 +734,16 @@ function seed(db: Database, jobs: JobStore, providers:Providers, turn:SeedTurn):
           sourceProofs: seedStore.sourceProofs.bind(seedStore),
         },
       },
-    } : {contentRoot:services!.storage.contentRoot,files:files!,checkCurrent:current,blocked:health.isLibraryFileBlocked},
+    } : {contentRoot:source.storage().contentRoot,files:files!,checkCurrent:current,blocked:health.isLibraryFileBlocked},
     candidate,policy,error=>ReuseStepFailure.fail("inventory",error))),
     stage:provider(turn,async plan=>{
       const {downloadRoot,contentRoot} = await storage();
       current();
-      if (scope && !isBookCrossSeedScope(scope)) await assertVideoStorage({ getJsonState: config.getJsonState.bind(config) },contentRoot);
-      else await captureReuseRoot({rootPath:contentRoot,markerName:".podible-content.json"});
+      await source.checkRoot({ getJsonState: config.getJsonState.bind(config) },contentRoot);
       current();
       const staged = await stageSeedLayout(plan,downloadRoot,client.id,current,adapters?.materialize &&
         provider(turn,input=>adapters.materialize!(input)));
       if (staged.kind !== "ready") return staged;
-      const rootId = scope ? formatJobs[scope.media].rootId : "items";
       return {kind:"ready" as const,location:{rootId,relativePath:path.relative(downloadRoot,staged.dataPath)},wait:staged.wait};
     }),
     register:provider(turn,async intent=>{
@@ -722,21 +763,11 @@ function seed(db: Database, jobs: JobStore, providers:Providers, turn:SeedTurn):
   return {dependencies,input};
 }
 
-export function bindings(db: Database, providers:Providers) {
-  requireWorkerHost(providers.itemServices);
-  // A restarted worker must not spend a retry to learn that its installation
-  // cannot serve a pending catalog. Execution still authorizes each claim.
-  const queue = workerJobs(db);
-  const pending = queue.pendingJobs().filter(job => job.type === catalogJobs.acquire);
-  if (pending.length) {
-    const items = itemJobs(db, queue);
-    for (const job of pending) {
-      const command = itemCommand.parse(JSON.parse(job.payload_json!));
-      familyFor(providers.itemServices?.families, items.family(command.workId));
-    }
-  }
-  return [
-    bind(catalogJobs.acquire,orderedInputs,(turn, jobs) => item(db, jobs, providers, turn)),
-    bind("torrent_reuse",executeSeed,(turn, jobs) => seed(db, jobs, providers, turn)),
-  ] as const;
+export function orderedEvidence(db: Database, providers:Providers, policy:PolicyFor<"ordered">,
+  family:OrderedSources, turn:ItemTurn, jobs:JobStore) {
+  return evidence(orderedInputs, item(db, jobs, providers, turn, policy, family));
+}
+
+export function seedBinding(db: Database, providers:Providers, installed:readonly FamilyRegistration[]) {
+  return bind("torrent_reuse",executeSeed,(turn, jobs) => seed(db, jobs, providers, turn, installed));
 }

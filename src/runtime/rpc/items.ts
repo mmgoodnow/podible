@@ -5,20 +5,23 @@ import { requireCatalogHost } from "../family-host";
 import { crossSeed } from "../persistence/transfers";
 import { requestItems, reuseItems, upgradeItems, withdrawItems } from "../../application/items";
 import { familyFor } from "../../media/item-family";
-import { discoverSeed } from "../../media/reuse-items";
+import { familyById, familyByStorage, linkedFamilies, type FamilyRegistration } from "../../media/formats";
+import { discoverSeed, seedListings } from "../../media/reuse-items";
 import { itemsRouter } from "../../rpc/items-router";
 import { bind, type RpcServices } from "./binding";
 
 export function bindings(db: Database, queue: JobStore, itemServices?: RpcServices["itemServices"]) {
   requireCatalogHost(itemServices);
-  const catalogs = itemServices?.families.map(entry => ({
-    family: entry.family,
-    resolve: (id: string) => entry.resolve(id),
-    rank: entry.rank.bind(entry),
-    position: entry.position?.bind(entry),
-    sources: {listings: entry.sources.listings.bind(entry.sources)},
-  })) ?? [];
+  const registrations = itemServices?.registrations ?? linkedFamilies.descriptors;
   const jobs = itemJobs(db, queue);
+  // Only this codec accepts an opaque catalog ID. Product requests require
+  // their own validated inputs and cannot enter via items.request.
+  function provider(binding: FamilyRegistration) {
+    if (binding.adapter !== "ordered") throw Error("Unsupported or ambiguous media family");
+    const entry = familyFor(itemServices?.families, binding.family);
+    if (entry.sources.family !== binding.family) throw Error("Mismatched catalog binding");
+    return entry;
+  }
   const seeds = crossSeed(db, queue.writeFence(db));
   const discovery = {
     transaction: queue.transaction.bind(queue),
@@ -34,20 +37,25 @@ export function bindings(db: Database, queue: JobStore, itemServices?: RpcServic
     },
   };
   const { routes } = itemsRouter;
-  const requireRegisteredFamily = (userId: number) => (id: string) => {
+  const ownedProvider = (userId: number) => (id: string) => {
     const { workId } = jobs.owned(id, userId);
-    familyFor(catalogs, jobs.family(workId));
+    return provider(familyByStorage(jobs.family(workId), registrations));
   };
+  const requireRegisteredFamily = (userId: number) => (id: string) => { ownedProvider(userId)(id); };
   return [
     bind(routes.request, requestItems, ({ userId }, { family }) => {
-      const catalog = catalogs.find(entry => entry.family === family);
       function registered() {
-        if (!catalog) throw Error("Unsupported or ambiguous media family");
-        return catalog;
+        const binding = familyById(family, registrations);
+        return { binding, catalog: provider(binding) };
       }
       return {
-        resolve: id => registered().resolve(id),
-        requestMine: work => jobs.request(userId, registered().family, work),
+        resolve: id => registered().catalog.resolve(id),
+        requestMine(work) {
+          const { binding } = registered();
+          if (work.items.some(item => !binding.formats.some(format => format === item.format)))
+            throw Error("Mismatched catalog item format");
+          return jobs.request(userId, binding.storageFamily, work);
+        },
       };
     }),
     bind(routes.upgrade, upgradeItems, ({ userId }) => ({
@@ -56,9 +64,13 @@ export function bindings(db: Database, queue: JobStore, itemServices?: RpcServic
     })),
     bind(routes.reuse, reuseItems, ({ userId }) => ({
       requireRegisteredFamily: requireRegisteredFamily(userId),
-      discoverMine: id => discoverSeed(discovery, {
-        families: catalogs, client: itemServices?.client && {id: itemServices.client.id}, discover: itemServices?.discover,
-      }, id, userId),
+      discoverMine(id) {
+        const entry = ownedProvider(userId)(id);
+        return discoverSeed(discovery, {
+          registrations, sources: seedListings(entry.sources),
+          client: itemServices?.client && { id: itemServices.client.id }, discover: itemServices?.discover,
+        }, id, userId);
+      },
     })),
     bind(routes.withdraw, withdrawItems, ({ userId }) => ({
       requireRegisteredFamily: requireRegisteredFamily(userId),

@@ -77,7 +77,7 @@ async function indexerAndMovie(sweep: Sweep) {
   let checkInventory!: () => Promise<void>;
   await sweep.run(f, {
     kind: "indexer_feed_sync", id: repo.jobs.createJob({ type: "indexer_feed_sync" }).id, operation: syncIndexerFeeds,
-    grants: { inventories: [fn], catalogs: [] },
+    grants: { inventories: [fn] },
     inspect(d, check) {
       const read = d.inventories[0]!;
       const inventory = read();

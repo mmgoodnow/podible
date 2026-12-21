@@ -4,7 +4,7 @@ import type { RankingStore } from "@podible/lifecycle/rankings";
 import type { VideoProbe } from "@podible/video/facts";
 import { videoQualityPolicySchema } from "@podible/video/quality";
 import type { VideoAttempt } from "@podible/application/video-attempt";
-import { movieFamily, tvFamily } from "../media/formats";
+import type { PolicyFor } from "./family-policy";
 import type { PublicationGuard, PublicationRequest, ViewRoots } from "../media/publication";
 import type { ReleaseOffer, ReleaseSearch } from "../media/offers";
 import type { ReleaseHealthRepo } from "../media/release-health";
@@ -80,6 +80,7 @@ export type Review = {
 };
 
 export interface MovieTask extends Review {
+  family:PolicyFor<"movie">;
   catalog: Pick<MovieRepo, "target" | "movie" | "demand" | "version" | "downloads" |
     "acquisition" | "decision" | "event" | "finishAcquisition" | "recordVersion" | "importedVersion" |
     "torrent" | "observeDownload" | "bindDownload" | "canInterruptDownload" | "versionDownloads" |
@@ -97,6 +98,7 @@ export interface MovieTask extends Review {
 type SearchPage = {fingerprint:string; capturedAt:number; value:ReleaseSearch};
 
 export interface TvTask extends Review {
+  family:PolicyFor<"tv">;
   catalog: Pick<TvRepo, "target" | "entry" | "episode" | "requestById" | "version" | "downloads" |
     "missingEpisodes" | "activeEpisodes" | "batchDemand" | "requestedEpisodeIds" | "episodeRejections" |
     "acquisition" | "decision" | "event" | "finishAcquisition" | "recordVersion" | "recordEpisodeRejection" |
@@ -174,7 +176,7 @@ export async function prepareMovie(ctx:MovieTask, job:VideoJob) {
     candidates.assertChoice();
   };
   const policy = videoQualityPolicySchema.parse(initial.policy);
-  const subject = acquisitionSubject(movieFamily,movie.id,target.id,current ? "upgrade" : "initial",active);
+  const subject = acquisitionSubject(ctx.family,movie.id,target.id,current ? "upgrade" : "initial",active);
   if (initial.currentVersionId !== null) subject.scope.items[0]!.active = String(initial.currentVersionId);
   const history = await startReview(initial, manual.manualOffer?.key);
   return {
@@ -263,7 +265,7 @@ export async function prepareTv(ctx:TvTask, job:VideoJob) {
   let retained:string|undefined;
   return {
     episodeKey:(id:number)=>`tv:${target.id}:${id}`,
-    subject:acquisitionSubject(tvFamily,entry.id,{targetId:target.id,episodeIds:snapshot.episodeIds},promotion ? "upgrade" : "initial",active),
+    subject:acquisitionSubject(ctx.family,entry.id,{targetId:target.id,episodeIds:snapshot.episodeIds},promotion ? "upgrade" : "initial",active),
     ctx, job, services, inspections, acquisition, repo, target, entry, requestId, intake,
     promotion, settings, roots, expected, registration, destination, resumeInspection, pending, adding, resumed, active,
     emit, promotionAllowed, promotionScope, promotionSelection, verifyRoster,

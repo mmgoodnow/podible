@@ -8,26 +8,39 @@ import type { AcquisitionKind, BaseTurn, JobResult, Turn } from "./turn";
 type Result<K extends JobName> = K extends AcquisitionKind ? Intent | null : JobResult;
 type Task<D, I, R> = (dependencies: D, input: I) => R | Promise<R>;
 
-// Erase the heterogeneous argument pair only after checking the selector
-// against its task. Neither the selector nor the registry reaches the task.
+// Keep the evidence reader paired with its exact argument types, even when
+// multiple registrations share a persisted job name.
+export type Evidence<R> = <T>(
+  use: <D extends object, I>(operation: Task<D, I, R>, dependencies: D, input: I) => T
+) => T;
+
+export function evidence<D extends object, I, R>(
+  operation: Task<D, I, R>, { dependencies, input }: { dependencies: NoInfer<D>; input: NoInfer<I> },
+): Evidence<R> {
+  return use => use(operation, dependencies, input);
+}
+
 export type Binding<K extends JobName> = {
   readonly kind: K;
-  readonly select: (admission: Admission, turn: Turn<K>, scoped: JobStore) => {
-    operation: Task<any, any, Result<K>>; dependencies: object; input: unknown;
-  };
+  readonly select: (admission: Admission, turn: Turn<K>, scoped: JobStore) => Evidence<Result<K>>;
 };
 
 export function bind<K extends JobName, D extends object, I>(
   kind: K, operation: Task<D, I, Result<K>>,
   select: (turn: Turn<K>, scoped: JobStore) => { dependencies: NoInfer<D>; input: NoInfer<I> },
 ): Binding<K> {
+  return bindSelected(kind, (turn, scoped) => evidence(operation, select(turn, scoped)));
+}
+
+export function bindSelected<K extends JobName>(
+  kind: K, select: (turn: Turn<K>, scoped: JobStore) => Evidence<Result<K>>,
+): Binding<K> {
   return Object.freeze({
     kind,
     select(admission: Admission, turn: Turn<K>, scoped: JobStore) {
       consumeSelection(admission, kind, turn.job);
       turn.check();
-      const { dependencies, input } = select(turn, scoped);
-      return { operation, dependencies, input };
+      return select(turn, scoped);
     },
   });
 }

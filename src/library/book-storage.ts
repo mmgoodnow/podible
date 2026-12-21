@@ -1,4 +1,4 @@
-import { bookFamily, segment } from "@podible/books/family";
+import { books, segment } from "../media/book-registration";
 import { createHash, randomUUID } from "node:crypto";
 import { constants, promises as fs, type BigIntStats } from "node:fs";
 import path from "node:path";
@@ -235,7 +235,7 @@ export async function adoptBookContent(libraryRoot: string, sourcePath: string, 
 }
 
 export function bookViewDirectory(book: { id: number; title: string; author: string }): string {
-  return bookFamily.publication("book:"+book.id, String(book.id), book);
+  return books.policy.publication("book:"+book.id, String(book.id), book);
 }
 
 function canonicalFile(file: ViewFile, contentRoot: string): boolean {

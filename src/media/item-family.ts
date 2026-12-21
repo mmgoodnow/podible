@@ -1,16 +1,39 @@
 import type { DaemonBinding, RetirementDaemon, transmissionRetirementDaemon } from "./torrent-retirement-transmission";
 import type { Selection } from "@podible/application/item-command";
 import type { TorrentClient } from "./torrent-client";
+import type { FamilyAdapter, FamilyIdentity } from "@podible/application/formats";
+import type { books } from "./book-registration";
+import type { movies } from "./movie-registration";
+import type { series } from "./tv-registration";
+import type { Inventory } from "./registration";
 import type { Coverage, FileRecord, Inspection, ItemPolicy, PolicyEvidence, ItemScope, Listing, Work } from "@podible/engine/item";
+
+type Policies = {
+  book: typeof books.policy;
+  movie: typeof movies.policy;
+  tv: typeof series.policy;
+  ordered: ItemPolicy<PolicyEvidence>;
+};
+
+// Narrowing the adapter narrows the policy evidence, formats and job codecs
+// together. No provider authority lives on a registration.
+export type FamilyRegistration<A extends FamilyAdapter = FamilyAdapter> = {
+  [K in A]: FamilyIdentity<K> & {
+    readonly identity: FamilyIdentity<K>;
+    readonly policy: Policies[K];
+    readonly active: (inventory: Inventory) => boolean;
+  }
+}[A];
 
 export type CatalogDisplay = {
   readonly family: string;
   display(workId: string, itemId: string): { title: string; itemTitle: string; position: number } | null;
 };
 
-// Check each integration against its concrete policy before heterogeneous
-// descriptors enter the registry. Only observations cross into the policy.
-export function catalogDescriptor<P extends ItemPolicy<PolicyEvidence>>(policy:P, sources:CatalogDisplay & {
+// Check observations against the concrete rules before linking heterogeneous
+// policies. Lookups, probes and display capabilities stay on the provider.
+export function orderedEvidence<P extends ItemPolicy<PolicyEvidence>, const F extends readonly [string, ...string[]]>(
+  policy: P, formats: F, sources: CatalogDisplay & {
   lookup(id:string):Promise<Parameters<P["catalog"]>[1]>;
   snapshot(work:Work):Parameters<P["catalog"]>[1];
   listings(offers:readonly Listing[]):Parameters<P["rank"]>[2];
@@ -19,16 +42,28 @@ export function catalogDescriptor<P extends ItemPolicy<PolicyEvidence>>(policy:P
   destination(itemId:string):Parameters<P["publication"]>[2];
 }) {
   if (policy.family !== sources.family) throw Error("Mismatched catalog binding");
-  const descriptor = {
-    ...policy, sources,
-    async resolve(id:string):Promise<Work> {
-      return this.catalog(id,await sources.lookup(id));
+  return {
+    ...policy, formats, sources,
+    async resolve(id: string): Promise<Work> {
+      return this.catalog(id, await sources.lookup(id));
     },
   };
-  Object.defineProperty(descriptor, "family", { writable: false, configurable: false });
-  return descriptor;
 }
-export type ItemFamily = ReturnType<typeof catalogDescriptor>;
+export type OrderedEvidence = ReturnType<typeof orderedEvidence>;
+export type ItemFamily = {
+  readonly family: string;
+  sources: OrderedEvidence["sources"];
+  resolve(id: string): Promise<Work>;
+};
+
+export function bindEvidence(policy: FamilyRegistration<"ordered">["policy"], input: OrderedEvidence): ItemFamily {
+  const provider: ItemFamily = {
+    family: policy.family, sources: input.sources,
+    resolve(id) { return input.resolve.call(policy, id); },
+  };
+  Object.defineProperty(provider, "family", { writable: false, configurable: false });
+  return provider;
+}
 export type CatalogClients = {
   root:string;
   client:TorrentClient;
@@ -51,6 +86,7 @@ export function familyFor<T extends { family: string } = ItemFamily>(families: r
 /** Read-before-write reconciliation and a stable effect key are both required:
  * the client may have completed an earlier call without acknowledging it. */
 export type ItemServices = {
+  readonly registrations: readonly FamilyRegistration[];
   families: readonly ItemFamily[];
   displays: readonly CatalogDisplay[];
   storage: {contentRoot:string; downloadRoot:string};

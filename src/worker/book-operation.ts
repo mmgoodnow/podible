@@ -1,4 +1,4 @@
-import { bookFamily } from "../media/formats";
+import type { PolicyFor } from "./family-policy";
 import { acquisitionSubject, resume } from "@podible/engine/acquisition";
 import { bookInputs, type AcquirePayload, type PublicationTask, publishSelected } from "./acquire";
 import type { Intent } from "./acquisition-types";
@@ -24,11 +24,11 @@ export function bookFacts(ctx: AcquisitionTask | Settlement | PublicationTask | 
   throw Error("Book request changed");
 }
 
-export function bookImport(ctx:{rejection:Parameters<typeof bookRecovery>[0];files:Parameters<typeof bookImportStages>[0]},
+export function bookImport(ctx:{family:PolicyFor<"book">;rejection:Parameters<typeof bookRecovery>[0];files:Parameters<typeof bookImportStages>[0]},
   {id,release,payload}:Pick<BookSource,"release"|"payload"> & {id:number}) {
   const {recovery,terminal} = bookRecovery(ctx.rejection,release,payload);
   return resume({release,payload},{
-    ...acquisitionSubject(bookFamily,release.book_id,[release.media_type],"initial",ctx.files.active),
+    ...acquisitionSubject(ctx.family,release.book_id,[release.media_type],"initial",ctx.files.active),
     recovery,
     ...bookImportStages(ctx.files,{id,type:"import"}),
   },terminal);

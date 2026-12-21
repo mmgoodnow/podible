@@ -7,7 +7,7 @@ import { executeSeed } from "../../src/media/seed-execution";
 import { orderedInputs } from "../../src/worker/acquisition-input";
 import { orderedCandidates } from "../../src/worker/selection";
 import { album, albumClients, itemIds, tracks, workId } from "../fixtures/album";
-import { fixture, fn, methods, type workerSweep } from "./application-worker-probe";
+import { fixture, fn, methods, policy, type workerSweep } from "./application-worker-probe";
 
 export async function orderedJobs(sweep: ReturnType<typeof workerSweep>) {
   using f = fixture();
@@ -44,7 +44,7 @@ export async function orderedJobs(sweep: ReturnType<typeof workerSweep>) {
     grants: {
       phase: undefined, transaction: fn, releaseHealth: methods("isOfferBlocked"), assertOpen: fn,
       family: {
-        family: album.family, ...methods("catalog", "rank", "assess", "coverage", "publication"),
+        ...policy(album.family),
         sources: methods("snapshot", "listings", "probe", "inventory", "destination"),
       },
       candidates: {

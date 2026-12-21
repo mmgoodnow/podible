@@ -7,6 +7,7 @@ import re
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
+from collections import Counter
 from pathlib import Path
 
 import acceptance
@@ -37,6 +38,15 @@ def validate_metrics(values, keys):
         raise ValueError(f"Invalid application metrics: {values}")
 
 
+def has_proof_pairs(check_id, keys):
+    if not check_id.startswith("A4."):
+        return len(keys) == 2
+    return Counter(key.partition("#")[0] for key in keys) == {
+        "architecture/application-families.test.ts": 2,
+        "architecture/application-integration.test.ts": 2,
+    }
+
+
 def contract():
     data = json.loads(CONTRACT.read_text(), object_pairs_hook=unique_object)
     if set(data) != {"baseline", "phases"}:
@@ -58,7 +68,7 @@ def contract():
             if (set(check) - {"id", "label", "detail", "proof", "zero"}
                     or check.get("id") != f"A{i}.{j}"
                     or not all(isinstance(check.get(k), str) and check[k].strip() for k in ("label", "detail"))
-                    or not isinstance(check.get("proof"), list) or len(check["proof"]) != 2):
+                    or not isinstance(check.get("proof"), list)):
                 raise ValueError(f"Invalid application criterion A{i}.{j}: {check}")
             zero = check.get("zero", [])
             if not isinstance(zero, list) or len(set(zero)) != len(zero) or not set(zero) <= METRICS:
@@ -69,6 +79,8 @@ def contract():
                                             + re.escape(check["id"]) + r" \S[^\r\n]*", key)):
                     raise ValueError(f"Invalid or duplicate application proof: {key}")
                 proofs.add(key)
+            if not has_proof_pairs(check["id"], check["proof"]):
+                raise ValueError(f"Invalid application proof pairs for {check['id']}")
     return data
 
 
@@ -100,7 +112,9 @@ def outcomes(xml):
             if (case.tag != "testcase" or not path.startswith("test/") or not name
                     or not re.fullmatch("[0-9]+", case.get("assertions", "0"))
                     or any(child.tag not in ("failure", "error", "skipped") for child in case)):
-                raise ValueError("Invalid application JUnit case")
+                raise ValueError(f"Invalid application JUnit case: tag={case.tag!r}, file={path!r}, "
+                                 f"name={name!r}, assertions={case.get('assertions')!r}, "
+                                 f"children={[child.tag for child in case]}")
             key = path.removeprefix("test/") + "#" + name
             if key in results:
                 raise ValueError("Ambiguous test identity: " + key)
@@ -131,7 +145,8 @@ def evaluate(check, results, values):
     state = "open"
     if "failed" in states.values():
         state = "failed"
-    elif len(states) == 2 and all(s == "passed" for s in states.values()) and all(values[k] == 0 for k in zero):
+    elif (has_proof_pairs(check["id"], states) and all(s == "passed" for s in states.values())
+          and all(values[k] == 0 for k in zero)):
         state = "passed"
     detail = [check["detail"], *(f"{key} = {values[key]} (required: 0)" for key in zero)]
     return dict(id=check["id"], label=check["label"], state=state, detail="\n".join(detail), proofs=states)

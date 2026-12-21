@@ -10,6 +10,7 @@ import { resolveReleaseIndexes } from "@podible/engine/rules";
 import { orderedChoice, releaseChoice, selection, type Selection, type ReleaseChoice } from "@podible/application/item-command";
 import { type ItemScope } from "@podible/engine/item";
 import type { ItemFamily } from "../media/item-family";
+import type { PolicyFor } from "./family-policy";
 
 export function admission(repo: {
   transaction<T>(action: SyncTransactionCallback<T>): T;
@@ -140,7 +141,7 @@ export function checkBaseline(scope: ItemScope, expected: Baseline) {
 
 type Checkpoint = {stage:string; state_json:string|null};
 
-export function rankOffers(scope:ItemScope, family:Pick<ItemFamily,"rank"> & {sources:Pick<ItemFamily["sources"],"listings">}, listingsFromProvider:Selection[], history:CandidateHistory,
+export function rankOffers(scope:ItemScope, family:Pick<PolicyFor<"ordered">,"rank"> & {sources:Pick<ItemFamily["sources"],"listings">}, listingsFromProvider:Selection[], history:CandidateHistory,
   first:number, distinct?:Distinct) {
   const offers = selection.array().parse(listingsFromProvider)
     .map(({release,transfer})=>({release,transfer}))

@@ -1,6 +1,7 @@
 import { publishFixtureMovie } from "../fixtures/movie-publication";
 import type { Database } from "bun:sqlite";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import * as database from "@podible/database";
 import { VersionStore } from "@podible/lifecycle/store";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { recoverPublications } from "../../src/media/publication";
@@ -126,17 +127,15 @@ test("recording evidence is required for publication and reuse, not ownership by
 test("single-show availability seeks the entry's policies and then only their episodes", () => {
   using db = fixture();
   const { tv } = start(db);
-  const query = db.query.bind(db);
-  const plans: string[] = [];
-  db.query = ((sql: string) => {
-    if (sql.includes("lifecycle_tv_items")) {
-      const plan = query<{detail:string},[number]>("EXPLAIN QUERY PLAN " + sql).all(7);
-      plans.push(plan.map(row => row.detail).join("\n"));
-    }
-    return query(sql);
-  }) as Database["query"];
+  using get = spyOn(database, "typedGet");
+  using all = spyOn(database, "typedAll");
   expect(tv.availableEpisodeCount(7)).toBe(0);
   expect(tv.publishedEpisodeIds(7)).toEqual([]);
+  const plans = [...get.mock.calls, ...all.mock.calls].flatMap(([connection, query]) => {
+    if (connection !== db || !("isRawBuilder" in query) || !query.compile(database.dbSql).sql.includes("lifecycle_tv_items")) return [];
+    const plan = database.typedAll(db, database.sql<{ detail: string }>`EXPLAIN QUERY PLAN ${query}`);
+    return [plan.map(row => row.detail).join("\n")];
+  });
   expect(plans).toHaveLength(2);
   for (const plan of plans) {
     expect(plan).toContain("(entry_id=?)");

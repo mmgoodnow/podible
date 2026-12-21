@@ -554,7 +554,7 @@ test("two SQLite workers serialize the same item and share writer slots across a
     queueTvAcquisition(forTvAdmission(a), tv.requestId, "initial", tv.episodeIds);
     const itemId = "album:1:track";
     const initial = b.itemJobs.request(user.id, "album", {
-      workId: "album:1", items: [{ id: itemId, format: "audio", policyKey: "standard" }],
+      workId: "album:1", items: [{ id: itemId, format: "album-track", policyKey: "standard" }],
     });
     const { id: acquisitionId } = JSON.parse(b.jobs.getJob(initial.jobId!)!.payload_json!);
     const store = b.itemJobs.store;

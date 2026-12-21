@@ -1,5 +1,6 @@
 import type { RetentionRepo } from "./retention-repo";
 import type { TvRetentionAdapters } from "./tv-retention";
+import type { FamilyAdapter, FamilyIdentity } from "@podible/application/formats";
 import { verifiedUsage } from "@podible/engine/retention";
 import path from "node:path";
 import { movieProjection, reconcileMovieView } from "../movies/publication";
@@ -8,7 +9,7 @@ import { executeFileEviction, videoMount, type EvictionPolicy } from "./eviction
 import { retentionAdapters, retentionConfiguration, type RetentionAdapters } from "./retention-policy";
 import { films, freshWatch, seasons } from "./library-pressure";
 import { seasonPolicy } from "./season-policy";
-import { holdings, holdingPolicy } from "./book-pressure";
+import { editionEvidence, holdings, holdingPolicy, orderedEvidence, type HoldingEvidence } from "./book-pressure";
 
 type Film = Parameters<typeof films>[0];
 type MoviePolicy = Film["repo"] & {
@@ -55,6 +56,7 @@ function moviePolicy(repo: MoviePolicy, id: string, adapters: RetentionAdapters)
 }
 
 type Cleanup = {
+  registrations: readonly FamilyIdentity[];
   journal: Parameters<typeof executeFileEviction>[0];
   seasons: Parameters<typeof seasons>[0];
   films: Film & { repo: MoviePolicy };
@@ -65,24 +67,34 @@ type Cleanup = {
 
 export function runRetentionCleanup(work: Cleanup, job: Parameters<typeof executeFileEviction>[1]) {
   const { journal: ctx, movies: adapters } = work;
-  return executeFileEviction(ctx, job, {
-    afterCheckpoint: adapters.afterCheckpoint,
-    sources: [
-      {
-        namespaces: ["tv-season", "tv-target"],
-        pressure: () => seasons(work.seasons, job.id, work.tv),
-        load: id => seasonPolicy(work.seasons.repo, id, work.tv),
-      },
-      {
-        namespaces: ["movie-target"],
-        pressure: () => films(work.films, adapters),
-        load: id => moviePolicy(work.films.repo, id, adapters),
-      },
-      {
-        namespaces: ["item"],
-        pressure: () => holdings(work.holdings, adapters),
-        load: id => holdingPolicy(work.holdings, id, adapters),
-      },
-    ],
-  });
+  type Source = Parameters<typeof executeFileEviction>[2]["sources"][number];
+  // Several independent pressure sources can share one persisted namespace.
+  // Resume by the exact family of the reservation, never by collection order.
+  const items = new Map<string,HoldingEvidence>();
+  const itemJournal:Source = {
+    namespaces:["item"],
+    pressure: () => [...items.values()].map(source => holdings(work.holdings,source,adapters)),
+    load: id => holdingPolicy(work.holdings,id,adapters,items),
+  };
+  function bindHolding(source:HoldingEvidence) {
+    if (items.has(source.family)) throw Error("Ambiguous removal family");
+    items.set(source.family,source);
+    return itemJournal;
+  }
+  const policy:Record<FamilyAdapter,(storageFamily:string) => Source> = {
+    book: family => bindHolding(editionEvidence(work.holdings,family)),
+    ordered: family => bindHolding(orderedEvidence(work.holdings,family)),
+    tv: () => ({
+      namespaces: ["tv-season", "tv-target"],
+      pressure: () => seasons(work.seasons, job.id, work.tv),
+      load: id => seasonPolicy(work.seasons.repo, id, work.tv),
+    }),
+    movie: () => ({
+      namespaces: ["movie-target"],
+      pressure: () => films(work.films, adapters),
+      load: id => moviePolicy(work.films.repo, id, adapters),
+    }),
+  };
+  const sources = new Set(work.registrations.map(entry => policy[entry.adapter](entry.storageFamily)));
+  return executeFileEviction(ctx, job, {afterCheckpoint:adapters.afterCheckpoint, sources:[...sources]});
 }

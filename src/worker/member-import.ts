@@ -5,13 +5,14 @@ import { RejectedRelease, type acquisitionSubject } from "@podible/engine/acquis
 import { candidateRejection } from "@podible/engine/rules";
 import type { Coverage, ItemScope } from "@podible/engine/item";
 import type { ItemFamily } from "../media/item-family";
+import type { PolicyFor } from "./family-policy";
 import type { admission } from "./selection";
 import type { ReleaseChoice, Selection } from "@podible/application/item-command";
 import type { TorrentClient } from "../media/torrent-client";
 import { downloadLocation, observedRegistration } from "../media/transfer-controls";
 import { downloadDirectory } from "../media/transfer-manager";
 
-export type Family = Pick<ItemFamily,"family"|"catalog"|"rank"|"assess"|"coverage"|"publication"> & {
+export type Family = PolicyFor<"ordered"> & {
   sources:Pick<ItemFamily["sources"],"snapshot"|"listings"|"probe"|"inventory"|"destination">;
 };
 export type Assessment = {

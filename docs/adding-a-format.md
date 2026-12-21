@@ -1,51 +1,84 @@
 # Adding a media family
 
-Start with [the two-track album](../test/integration/album-lifecycle.test.ts).
-Run `bun test test/integration/album-lifecycle.test.ts`. It uses the application
-HTTP handler, SQLite, a temporary directory and the normal dispatcher.
-The catalog, torrent client and publisher are simulated. Music is not enabled.
+Start by deciding what a person can request or replace independently.
+An audiobook and an ebook are two items under one book. Several ordered
+files can make up one audiobook. Two tracks can share a recording without
+sharing a request. Neither item identity nor file ownership can be inferred
+from a torrent, a filename or a job kind.
 
-## Decide what can change independently
+## Choose the evidence
 
-The album is a work. Each track is an item, even when both use the same
-recording. If only an entire edition can be replaced, use one item with
-ordered files instead. Never infer ownership of a transfer from one item.
+Podible has one [registration contract](../src/media/item-family.ts).
+Production links books (audio and ebook), movies and TV. The
+[album policy](../test/fixtures/album-family/index.ts) and its
+[providers](../test/fixtures/album.ts) are test fixtures. There is no
+production music catalog, player or album workflow.
 
-## Supply rules, not a worker
+| Part | What it supplies |
+| --- | --- |
+| [Identity and codecs](../packages/application/formats.ts) | Stable family ID, stored family name, item formats, evidence adapter and existing acquisition and feed job names. Resolve a public ID with `familyById` and a stored name with `familyByStorage`. For example, `book` and `books` are not interchangeable. |
+| [Policy](../packages/engine/item.ts) | `catalog` defines work and item IDs, `rank` groups and orders alternatives, `assess` checks offers and imported evidence, `coverage` assigns files and `publication` identifies the destination. |
+| [Provider bindings](../src/worker/bindings/families.ts) | Translate the selected registration's inputs into scoped searches, feed pages, file observations and publisher effects. Keep credentials and provider handles out of the stored identity. |
+| [Read projections](../src/db/lifecycle/library.ts) | Combine verified publication evidence with product metadata, claims, order and labels. Titles and display positions never prove availability. |
 
-Implement [ItemFamily](../src/media/item-family.ts) in a statically linked
-private workspace package. No runtime plugins or new lifecycle tables.
+The adapter selects typed evidence, not a lifecycle. The
+[admission operation](../src/db/lifecycle/admission.ts) owns reservations and
+durable job creation. The [worker](../src/worker/acquisition-operation.ts)
+drives the [shared engine](../packages/engine/acquisition.ts), including
+reconciliation, transfer observation and publication. Do not put retries,
+leases, sequencing or a call to another acquisition workflow in a codec.
 
-| Rule | Responsibility |
-|---|---|
-| resolve | Turn a catalog ID into a stable work ID and distinct item IDs, formats and policies. |
-| rank | Order release alternatives. Group parts that must be acquired together into one choice. |
-| assess | Judge eligibility and improvement per item, first from the offer and again from imported files. |
-| coverage | Map every item to its actual files. A shared recording can appear in both mappings. |
+## Link an ordered family
 
-Follow `host` in the example: pass the same family list to
-`createPodibleFetchHandler` as `itemFamilies` and to
-`operationDispatcher` through `itemServices`. Missing or duplicate family
-registrations must fail before any side effect. Use the existing
-`items.request`, `items.upgrade`, `items.reuse` and `items.withdraw` commands.
-Do not add job kinds, retry loops or a parallel request store.
+Use this route when the work has stable ordered members, its offers and
+files fit the existing selection model, and the provider can verify exact
+item coverage. The [test host](../test/architecture/application-integration-host.ts)
+uses the following wiring, with the album deliberately not last:
 
-## Verify the integrations
+```ts
+const [book, ...video] = productionFamilies;
+const families = linkFamilies([book, orderedRegistration(disc.policy), ...video], disc.clients);
+const handler = createPodibleFetchHandler(db, Date.now(), null, { families });
+const tick = operationDispatcher({ ...context, ...bindWorkerFamilies(families) });
+```
 
-The host supplies discovery, transfer and publication through `ItemServices`.
-Exercise the real [item operation](../src/worker/item-operation.ts):
+1. Provide the rules and use `orderedEvidence(policy, formats, sources)` to
+   type-check the catalog lookup, saved snapshot, listings, file probes,
+   inventory, destination and display metadata against those rules.
+2. Supply matching clients for search, recent releases, metainfo, transfer
+   inspection and publication. An interrupted publish must be queryable by
+   version and item. An unknown reply is not permission to publish twice.
+3. Use [one linked installation](../src/media/formats.ts) at both
+   [host boundaries](../src/runtime/family-host.ts). Do not assemble a
+   look-alike object or select a default when a registration is missing.
+   Ordered requests use `items.request`, `items.upgrade`, `items.reuse` and
+   `items.withdraw`. Product-specific requests retain their existing APIs.
 
-1. Have two users request the work. Lose a registration response, reopen
-   the database and verify that the existing transfer is reused.
-2. Interrupt inspection during an upgrade. Keep the original live until all
-   replacements are verified. Reconcile a lost publication response with
-   the publisher before submitting again.
-3. Reuse only proven files in seed-only mode. Check that one withdrawal
-   cannot remove a shared transfer. Test returning demand, insufficient seed
-   time and a changed registration before record-only removal.
+Reusing ordered evidence needs no central dispatch edits. It does **not**
+create a metadata source, web UI, player, provider implementation or new
+storage guarantees. If a new capability cannot express its evidence through
+an existing adapter, extend the typed evidence and its projections explicitly.
+For example, a different publication service must establish how to verify a
+destination after a lost reply before the engine can expose it. Preserve
+persisted job codecs and prove restart behavior; do not add a family switch
+to the engine or assume a new wire identifier is necessary.
 
-This is the contract for new families, not a claim that every built-in
-workflow already uses it. Catalog UI, real provider integrations, feed routing
-and disk-pressure eviction are separate work. Before allowing eviction, test
-[the pressure policy](../test/integration/new-format.test.ts) and prove file
-ownership and reclaimable space again on the same volume at removal time.
+## Prove the behavior
+
+Run the [A4 checks](application-architecture.md#a4-completion-bar) locally:
+
+```sh
+bun test --isolate test/architecture/application-families.test.ts test/architecture/application-integration.test.ts
+```
+
+The [family cases](../test/architecture/application-families.test.ts) cover
+product results and same-device cleanup. The
+[integration cases](../test/architecture/application-integration.test.ts)
+trace registered operations, real SQLite state and local file effects with
+simulated external providers. With title searches empty, they restart after
+polling, check each feed offer against the published transfer hash and replay
+the feed. Removing or mismatching a binding must stop work and reads, even
+with existing jobs and verified files. The
+[album lifecycle tests](../test/integration/album-lifecycle.test.ts) exercise
+lost replies, shared demand, seed-only reuse and interrupted publication.
+These tests do not certify a live provider or ship the fixture.

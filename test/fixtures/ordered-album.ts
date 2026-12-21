@@ -1,7 +1,7 @@
 import { existsSync,readFileSync,writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { bindCatalogs } from "../../src/runtime/family-host";
-import { linkFamilies } from "../../src/media/formats";
+import { linkFamilies, orderedRegistration, productionFamilies } from "../../src/media/formats";
 import { albumIntegrations,offer } from "./album";
 import { orderedAlbumPolicy } from "./album-family";
 
@@ -34,5 +34,5 @@ export function orderedInstallation(root:string) {
     await publish(version,rows);
     writeFileSync(join(root,"published.json"),JSON.stringify(rows),{flag:"wx"});
   };
-  return linkFamilies(clients,policy);
+  return linkFamilies([...productionFamilies, orderedRegistration(policy)], clients);
 }

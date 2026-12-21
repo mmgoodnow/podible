@@ -8,6 +8,8 @@ import { seriesIdentity, type TvFeedMatcher } from "../tv/feed";
 import type { Target } from "./backfill-progress";
 import { matchUnidentified, type FeedMatch, type IdentityAdapter, type IdentityReceipt, type RecentWorkMatches } from "./feed-identity";
 import type { Listing } from "./feed-routing";
+import { bindFamily } from "./formats";
+import { scopeRegistration } from "./seed-queue";
 
 type Memory = {
   decisions?: FeedDecisions;
@@ -30,7 +32,7 @@ function identify<T, M extends FeedMatch>(ctx: Memory, entries: Listing[], items
       : match(structuredClone(pending), structuredClone(entries))));
 }
 
-export function matchRetainedBooks(ctx: Books, media: MediaType, targets: BookFeedTarget[],
+function matchRetainedBooks(ctx: Books, media: MediaType, targets: BookFeedTarget[],
   entries: Listing[], receipt?: IdentityReceipt) {
   return identify(ctx, entries, targets, bookIdentity, receipt, (pending, subset) => {
     const releases = subset.map(({ result }) => {
@@ -41,26 +43,67 @@ export function matchRetainedBooks(ctx: Books, media: MediaType, targets: BookFe
   });
 }
 
-export function matchRetainedMovies(ctx: Films, ids: number[], entries: Listing[], receipt?: IdentityReceipt) {
+function matchRetainedMovies(ctx: Films, ids: number[], entries: Listing[], receipt?: IdentityReceipt) {
   const targets = ids.map(targetId => ({ targetId, movie: ctx.movie(targetId) }));
   return identify(ctx, entries, targets, filmIdentity, receipt, (pending, subset) =>
     ctx.matchMovies({ targets: pending, offers: subset.map(({ result: { title, provider, raw } }) =>
       ({ title, provider, attributes: raw })) }));
 }
 
-export function matchRetainedSeries(ctx: Series, ids: number[], entries: Listing[], receipt?: IdentityReceipt) {
+function matchRetainedSeries(ctx: Series, ids: number[], entries: Listing[], receipt?: IdentityReceipt) {
   const targets = ids.map(targetId => ({ targetId, entry: { ...ctx.series(targetId), episodes: [] }, episodes: [] }));
   return identify(ctx, entries, targets, seriesIdentity, receipt, (pending, subset) =>
     ctx.matchSeries({ targets: pending, offers: subset.map(({ result: { title, provider, sizeBytes, seeders } }) =>
       ({ title, provider, sizeBytes, seeders, attributes: [] })) }));
 }
 
+export type RetainedTargets = (Books & { books(): BookFeedTarget[] })
+  | ((Films | Series) & { targets(): number[] });
+type Matches = {
+  ids: number[];
+  match(ids: number[]): Promise<(FeedMatch & { targetId: number })[]>;
+};
+
+// Preserve each product's exact identity fields through receipt validation.
+// Only the resulting target references are shared by the feed and backfill.
+export function retainedEvidence(ctx: RetainedTargets, media: Target["scope"]["media"],
+  entries: Listing[], receipt?: IdentityReceipt) {
+  if (entries.some(e => e.result.mediaType !== media)) throw new Error("Mixed reuse feed media");
+  return bindFamily<Matches>(scopeRegistration({ media }), {
+    book: () => {
+      if (!("matchBooks" in ctx) || (media !== "audio" && media !== "ebook")) throw Error("Not a book feed batch");
+      const books = new Map(ctx.books().map(book => [book.bookId, book]));
+      if ([...books.values()].some(book => book.media !== media)) throw Error("Mixed reuse feed media");
+      return {
+        ids: [...books.keys()],
+        async match(ids) {
+          const rows = await matchRetainedBooks(ctx, media, ids.map(id => books.get(id)!), entries, receipt);
+          return rows.map(({ bookId, ...row }) => ({ targetId: bookId, ...row }));
+        },
+      };
+    },
+    movie: () => {
+      if (!("matchMovies" in ctx)) throw Error("Missing movie feed evidence");
+      return { ids: ctx.targets(), match: ids => matchRetainedMovies(ctx, ids, entries, receipt) };
+    },
+    tv: () => {
+      if (!("matchSeries" in ctx)) throw Error("Missing TV feed evidence");
+      return { ids: ctx.targets(), match: ids => matchRetainedSeries(ctx, ids, entries, receipt) };
+    },
+    ordered: () => { throw Error("Missing retained work identity"); },
+  });
+}
+
 export async function matchRetainedItem(ctx: ReuseMatching, scope: Target["scope"], entries: Listing[]) {
   if (!entries.length) return [];
   const { media, targetId } = scope;
-  if (entries.some(e => e.result.mediaType !== media)) throw new Error("Mixed reuse feed media");
-  const matches = media === "movie" ? await matchRetainedMovies(ctx, [targetId], entries)
-    : media === "tv" ? await matchRetainedSeries(ctx, [targetId], entries)
-    : await matchRetainedBooks(ctx, media, [{ bookId: targetId, media, ...ctx.book(targetId) }], entries);
+  const batch = retainedEvidence({
+    ...ctx, targets: () => [targetId],
+    books() {
+      if (media !== "audio" && media !== "ebook") throw Error("Not a book feed batch");
+      return [{ bookId: targetId, media, ...ctx.book(targetId) }];
+    },
+  }, media, entries);
+  const matches = await batch.match(batch.ids);
   return [...new Set(matches.flatMap(row => row.releaseIndexes))];
 }

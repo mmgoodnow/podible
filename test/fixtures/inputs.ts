@@ -1,3 +1,5 @@
+import { familyIdentity } from "@podible/application/formats";
+import type { FamilyRegistration } from "../../src/media/formats";
 import type { TestStores } from "./stores";
 
 // Explicit inputs for direct domain tests. Server and worker tests use production dispatch.
@@ -290,13 +292,12 @@ export function forIdleTorrentUseRevision({ registrations }: TestStores) {
   return { registrations: { review: registrations.review.bind(registrations) } };
 }
 
-export function forIngestItemFeed({ jobs, itemJobs, crossSeed, releaseInbox }: TestStores) {
+export function forItemMatches({ jobs, itemJobs, crossSeed, releaseInbox }: TestStores) {
   return {
     transaction: jobs.transaction.bind(jobs),
     itemJobs: {
       family: itemJobs.family.bind(itemJobs),
       feedRequests: itemJobs.feedRequests.bind(itemJobs),
-      admitFeed: itemJobs.admitFeed.bind(itemJobs),
     },
     crossSeed: { reuseOwner: crossSeed.reuseOwner.bind(crossSeed) },
     releaseInbox: { retainItemOffer: releaseInbox.retainItemOffer.bind(releaseInbox) },
@@ -514,8 +515,9 @@ export function forRecordPublicationLatency(s: TestStores) {
 }
 
 export function forRecoveryService({
-  jobs, settings, readRecoveryInventory, recoveryCommands, contentLoss, retention, movies, tv,
-}: TestStores) {
+  jobs: source, settings, readRecoveryInventory, recoveryCommands, contentLoss, retention, movies, tv,
+}: TestStores, services?: {registrations:readonly FamilyRegistration[]}) {
+  const jobs = services ? source.forFamilies(services.registrations.map(familyIdentity)) : source;
   return {
     discoveryDecision: jobs.discoveryDecision.bind(jobs),
     latestDiscovery: jobs.latestDiscovery.bind(jobs),

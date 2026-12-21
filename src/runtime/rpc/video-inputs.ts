@@ -1,23 +1,27 @@
 import type { Database } from "bun:sqlite";
+import type { FamilyIdentity } from "@podible/application/formats";
 import type { JobStore } from "../../db/job-store";
 import { movieRequestView } from "../../movies/service";
 import { retention } from "../persistence/lifecycle";
 import { movies, tv } from "../persistence/video";
 
-export function movieView(db: Database, jobs: JobStore) {
+export function movieViews(db: Database, jobs: JobStore) {
   const film = movies(db);
   const reads = {
     getJob: jobs.getJob.bind(jobs),
     movies: {
       requestById: film.requestById.bind(film),
-      target: film.target.bind(film),
       movie: film.movie.bind(film),
       acquisitions: film.acquisitions.bind(film),
       events: film.events.bind(film),
       downloads: film.downloads.bind(film),
     },
   };
-  return (id: number) => movieRequestView(reads, id);
+  return (binding: FamilyIdentity<"movie">, ids: number[]) => {
+    const available = film.availabilityForRequests(ids, binding);
+    const movies = { ...reads.movies, target: (id: number) => available.get(id) ?? null };
+    return ids.map(id => movieRequestView({ ...reads, movies }, id));
+  };
 }
 
 export function withdrawal(db: Database, jobs: JobStore) {

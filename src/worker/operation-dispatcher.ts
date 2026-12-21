@@ -17,6 +17,7 @@ type Options = Parameters<typeof bindJobRunner>[1] & { leaseMs?: number };
 export function operationDispatcher(host: WorkerStartup, options: Options = {}) {
   if ("processJob" in options) throw new Error("Cannot replace worker dispatch");
   if (options.stallMs !== undefined) validateStallMs(options.stallMs);
+  const runJobOperation = bindJobRunner(host, options);
   const locks = host.activeLocks ??= new Set();
   const { db, onLog, shouldStop, onAcquisitionChange } = host;
   const jobs = workerJobs(db);
@@ -27,7 +28,6 @@ export function operationDispatcher(host: WorkerStartup, options: Options = {}) 
     getJsonState: config.getJsonState.bind(config),
     setJsonState: config.setJsonState.bind(config),
   };
-  const runJobOperation = bindJobRunner(host, options);
   const dispatchCopy = bindCopyDispatch(db, host.itemServices);
   const nextJob = createAdmission(db, locks, options.leaseMs);
   return async () => {

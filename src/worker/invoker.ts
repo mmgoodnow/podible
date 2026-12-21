@@ -1,4 +1,5 @@
 import { underPressure } from "@podible/engine/retention";
+import { familyIdentity } from "@podible/application/formats";
 import type { AppSettings } from "@podible/application/settings-schema";
 import type { Database } from "bun:sqlite";
 import type { JobStore } from "../db/job-store";
@@ -6,7 +7,8 @@ import { catalog } from "../runtime/persistence/books";
 import { operations } from "../runtime/persistence/jobs";
 import { registrations } from "../runtime/persistence/lifecycle";
 import { workerJobs } from "./job-connection";
-import { acquisitionRoot } from "../media/formats";
+import type { FamilyRegistration } from "../media/formats";
+import { workerRegistrations } from "../runtime/family-host";
 import type { observeRetentionDisk } from "../media/retention-filesystem";
 import { sendPushoverNotification } from "../notify";
 import { isExecutionInterruption } from "../runtime/execution-control";
@@ -20,19 +22,15 @@ import type { Admission } from "./operation-admission";
 import { JOB_TYPES, isMachineJob, isOperationJob, jobPolicy, type JobName } from "../job-types";
 import type { Binding } from "./binding";
 import type { BaseTurn, JobResult, MaintenanceKind } from "./turn";
-import { bindings as books } from "./bindings/books";
+import { familyBindings } from "./bindings/families";
 import { bindings as diagnosis } from "./bindings/diagnosis";
-import { bindings as discovery } from "./bindings/discovery";
 import { bindings as library } from "./bindings/library";
 import { bindings as maintenance } from "./bindings/maintenance";
-import { bindings as ordered } from "./bindings/ordered";
 import { bindings as sync } from "./bindings/sync";
-import { bindings as video } from "./bindings/video";
 
-type Discovery = Parameters<typeof discovery>[1];
+type Media = Parameters<typeof familyBindings>[2];
 type Maintenance = Parameters<typeof maintenance>[1];
 type Sync = Parameters<typeof sync>[1];
-type Video = Parameters<typeof video>[1];
 
 // Only the composition root sees these provider overrides. No runtime
 // handler receives the startup arguments, even through a narrower type.
@@ -43,41 +41,52 @@ export type WorkerStartup = {
   activeLocks?: Set<string>;
   shouldStop?(): boolean;
   downloadNetworkAvailable?(): Promise<boolean>;
-  modelProvider?: Discovery["modelProvider"];
+  registrations?: readonly FamilyRegistration[];
+  modelProvider?: Media["modelProvider"];
   itemServices?: Maintenance["itemServices"];
   assessScreenIssue?: Parameters<typeof diagnosis>[1]["assessScreenIssue"];
-  bookTorrentClient?: Parameters<typeof books>[1]["bookTorrentClient"];
+  bookTorrentClient?: Media["bookTorrentClient"];
   chapterDeps?: Parameters<typeof library>[1]["chapterDeps"];
   coverDeps?: Parameters<typeof library>[1]["coverDeps"];
   seerrSource?: Sync["seerrSource"];
   tvSyncServices?: Sync["tvSyncServices"];
   movieShadowServices?: Sync["movieShadowServices"];
   tvShadowServices?: Sync["tvShadowServices"];
-  recentWorkMatches?: Discovery["recentWorkMatches"];
-  bookFeedMatcher?: Discovery["bookFeedMatcher"];
-  movieFeedMatcher?: Discovery["movieFeedMatcher"];
-  tvFeedMatcher?: Discovery["tvFeedMatcher"];
-  indexerFeedSources?: Discovery["indexerFeedSources"];
-  indexerFeedMediaSources?: Discovery["indexerFeedMediaSources"];
-  indexerFeedGateway?: Discovery["indexerFeedGateway"];
-  backfill?: Discovery["backfill"];
+  recentWorkMatches?: Media["recentWorkMatches"];
+  bookFeedMatcher?: Media["bookFeedMatcher"];
+  movieFeedMatcher?: Media["movieFeedMatcher"];
+  tvFeedMatcher?: Media["tvFeedMatcher"];
+  indexerFeedSources?: Media["indexerFeedSources"];
+  indexerFeedMediaSources?: Media["indexerFeedMediaSources"];
+  indexerFeedGateway?: Media["indexerFeedGateway"];
+  backfill?: Media["backfill"];
   transferMetricsAdapters?: Maintenance["transferMetricsAdapters"];
   stewardshipAdapters?: Maintenance["stewardshipAdapters"];
   retentionAdapters?: Maintenance["retentionAdapters"];
   tvRetentionAdapters?: Maintenance["tvRetentionAdapters"];
-  crossSeedAdapters?: Parameters<typeof ordered>[1]["crossSeedAdapters"];
-  movieServices?: Video["movieServices"];
-  tvServices?: Video["tvServices"];
-  afterBatch?: Video["afterBatch"];
-  connectPublisher?: Video["connectPublisher"];
-  onPlexChange?: Video["onPlexChange"];
-  onAcquisitionChange?: Video["onAcquisitionChange"];
+  crossSeedAdapters?: Media["crossSeedAdapters"];
+  movieServices?: Media["movieServices"];
+  tvServices?: Media["tvServices"];
+  afterBatch?: Media["afterBatch"];
+  connectPublisher?: Media["connectPublisher"];
+  onPlexChange?: Media["onPlexChange"];
+  onAcquisitionChange?: Media["onAcquisitionChange"];
 };
-type Registered = { [K in JobName]: Binding<K> }[JobName];
+type Registered = { [K in JobName]: Binding<K> }[JobName] | ReturnType<typeof familyBindings>["bindings"][number];
 
-function jobBindings(host: WorkerStartup, options: Options) {
-  const getSettings = host.getSettings.bind(host);
+function jobBindings(host: WorkerStartup, options: Options, registrations: readonly FamilyRegistration[]) {
   const { db, onLog, modelProvider, itemServices, downloadNetworkAvailable } = host;
+  const getSettings = host.getSettings.bind(host);
+  const media = familyBindings(db, registrations, {
+    getSettings, onLog, modelProvider, itemServices, downloadNetworkAvailable,
+    bookTorrentClient: host.bookTorrentClient, crossSeedAdapters: host.crossSeedAdapters,
+    onAcquisitionChange: host.onAcquisitionChange, recentWorkMatches: host.recentWorkMatches,
+    movieServices: host.movieServices, tvServices: host.tvServices, onPlexChange: host.onPlexChange,
+    connectPublisher: options.connectPublisher ?? host.connectPublisher, afterBatch: options.afterBatch ?? host.afterBatch,
+    bookFeedMatcher: host.bookFeedMatcher, movieFeedMatcher: host.movieFeedMatcher, tvFeedMatcher: host.tvFeedMatcher,
+    indexerFeedSources: host.indexerFeedSources, indexerFeedMediaSources: host.indexerFeedMediaSources,
+    indexerFeedGateway: host.indexerFeedGateway, backfill: options.backfill ?? host.backfill,
+  });
   const entries = [
     ...diagnosis(db, { assessScreenIssue: host.assessScreenIssue }),
     ...library(db, {
@@ -89,33 +98,11 @@ function jobBindings(host: WorkerStartup, options: Options) {
       tvSyncServices: host.tvSyncServices, tvShadowServices: host.tvShadowServices,
       movieShadowServices: host.movieShadowServices,
     }),
-    ...discovery(db, {
-      getSettings, modelProvider, itemServices, recentWorkMatches: host.recentWorkMatches,
-      bookFeedMatcher: host.bookFeedMatcher, movieFeedMatcher: host.movieFeedMatcher, tvFeedMatcher: host.tvFeedMatcher,
-      indexerFeedSources: host.indexerFeedSources, indexerFeedMediaSources: host.indexerFeedMediaSources,
-      indexerFeedGateway: host.indexerFeedGateway, backfill: options.backfill ?? host.backfill,
-    }),
+    ...media.bindings,
     ...maintenance(db, {
       getSettings, onLog, itemServices, transferMetricsAdapters: host.transferMetricsAdapters,
       stewardshipAdapters: host.stewardshipAdapters, retentionAdapters: host.retentionAdapters,
       tvRetentionAdapters: host.tvRetentionAdapters,
-    }),
-    ...books(db, {
-      getSettings, onLog, modelProvider, downloadNetworkAvailable, bookTorrentClient: host.bookTorrentClient,
-    }),
-    ...video(db, {
-      getSettings, modelProvider, downloadNetworkAvailable, onAcquisitionChange: host.onAcquisitionChange,
-      movieServices: host.movieServices, tvServices: host.tvServices, onPlexChange: host.onPlexChange,
-      connectPublisher: options.connectPublisher ?? host.connectPublisher, afterBatch: options.afterBatch ?? host.afterBatch,
-    }),
-    ...ordered(db, {
-      getSettings, itemServices, downloadNetworkAvailable, crossSeedAdapters: host.crossSeedAdapters,
-      movieServices: host.movieServices && {
-        client: host.movieServices.client, fetchMetainfo: host.movieServices.fetchMetainfo.bind(host.movieServices),
-      },
-      tvServices: host.tvServices && {
-        client: host.tvServices.client, fetchMetainfo: host.tvServices.fetchMetainfo.bind(host.tvServices),
-      },
     }),
   ] satisfies Registered[];
   const routes = new Map<JobName, Registered>();
@@ -127,14 +114,15 @@ function jobBindings(host: WorkerStartup, options: Options) {
   }
   for (const kind of JOB_TYPES) {
     const registered: typeof entries[number]["kind"] = kind;
-    if (!routes.has(registered)) throw Error("Missing worker binding: " + kind);
+    if (!routes.has(registered) && !media.inactive(kind)) throw Error("Missing worker binding: " + kind);
   }
-  return function lookup<K extends JobName>(kind: K): Binding<K> {
+  function lookup<K extends JobName>(kind: K): Binding<K> {
     const entry = routes.get(kind);
     if (!entry || entry.kind !== kind) throw Error("Mismatched worker binding");
     // The map cannot express the key / selector correlation checked above.
     return entry as Binding<K>;
-  };
+  }
+  return {lookup, searchRoot:media.searchRoot};
 }
 
 type Options = Pick<WorkerStartup, "backfill" | "chapterDeps" | "coverDeps" | "afterBatch" | "connectPublisher"> & {
@@ -162,14 +150,16 @@ function isMaintenance(kind: JobName): kind is MaintenanceKind {
 }
 
 async function dispatch(db: Database, scoped: JobStore, ops: ReturnType<typeof operations>,
-  lookup: ReturnType<typeof jobBindings>, admission: Admission,
+  lookup: ReturnType<typeof jobBindings>["lookup"], admission: Admission,
   base: BaseTurn, copies: Set<string>) {
   const { kind, claim } = admission;
   function call<K extends JobName>(name: K, turn: Parameters<Binding<K>["select"]>[1]) {
-    const { operation, dependencies, input } = lookup(name).select(admission, turn, scoped);
-    pending.set(dependencies, { kind, operation, input, check: base.check });
-    try { return workerInvoker.invoke(name, operation, dependencies, input); }
-    finally { pending.delete(dependencies); }
+    const selected = lookup(name).select(admission, turn, scoped);
+    return selected((operation, dependencies, input) => {
+      pending.set(dependencies, { kind, operation, input, check: base.check });
+      try { return workerInvoker.invoke(name, operation, dependencies, input); }
+      finally { pending.delete(dependencies); }
+    });
   }
 
   let next: JobResult;
@@ -207,10 +197,12 @@ async function dispatch(db: Database, scoped: JobStore, ops: ReturnType<typeof o
 
 // Only defer an unstarted search. Partial selections, transfers and
 // registrations awaiting acknowledgement must always be reconciled.
-async function deferSearch(admission: Admission, getSettings: () => AppSettings, observe: typeof observeRetentionDisk) {
+async function deferSearch(admission: Admission, resolveRoot: () => ((settings: AppSettings) => string) | undefined,
+  getSettings: () => AppSettings, observe: typeof observeRetentionDisk) {
   const { kind, claim } = admission;
-  const rootFor = acquisitionRoot(kind);
-  if (!rootFor || claim.stage !== jobPolicy[kind].stage || claim.failures || claim.state_json !== null) return false;
+  if (claim.stage !== jobPolicy[kind].stage || claim.failures || claim.state_json !== null) return false;
+  const rootFor = resolveRoot();
+  if (!rootFor) return false;
   const settings = getSettings();
   const root = rootFor(settings);
   if (!root || settings.retention.minimumFreeBytes <= 0) return false;
@@ -224,7 +216,9 @@ async function deferSearch(admission: Admission, getSettings: () => AppSettings,
 }
 
 export function bindJobRunner(host: WorkerStartup, options: Options) {
-  const lookup = jobBindings(host, options);
+  const installed = workerRegistrations(host);
+  const identities = installed.map(familyIdentity);
+  const {lookup,searchRoot} = jobBindings(host, options, installed);
   const { db, onLog } = host;
   const getSettings = host.getSettings.bind(host);
   const jobs = workerJobs(db);
@@ -250,12 +244,12 @@ export function bindJobRunner(host: WorkerStartup, options: Options) {
           if (!committing) effects.progress();
         }
         check();
-        if (observeDisk && await deferSearch(admission, getSettings, observeDisk)) {
+        const scoped = jobs.guarded(check).forFamilies(identities);
+        if (observeDisk && await deferSearch(admission, () => searchRoot(job,scoped), getSettings, observeDisk)) {
           active();
           return { to: "waiting" as const, stage: claim.stage, deadline: Date.now() + 60_000 };
         }
         check();
-        const scoped = jobs.guarded(check);
         const ops = operations(db, scoped.writeFence(db));
         const base: BaseTurn = {
           job, generation, stage: claim.stage, state_json: claim.state_json, active, check,

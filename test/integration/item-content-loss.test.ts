@@ -24,7 +24,7 @@ for (const kind of ["book","registered"] as const) test(kind+": approved shared 
   const journey = disc ?? await bookJourney(f);
   const services = disc?.disc.services;
   const key = {namespace:"item",id:journey.items[0]!} as const;
-  const service = ()=>new RecoveryService(forRecoveryService(f.repo),services);
+  const service = ()=>new RecoveryService(forRecoveryService(f.repo,services),services);
   const preview = ()=>service().preview({targets:[key]}).resources[0]!;
   const active = ()=>f.db.query("SELECT item_id FROM lifecycle_publications WHERE status='active' ORDER BY item_id").values().flat();
   expect(active()).toEqual([...journey.items].sort());

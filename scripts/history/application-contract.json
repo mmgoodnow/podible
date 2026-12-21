@@ -124,29 +124,35 @@
       "checks": [
         {
           "id": "A4.1",
-          "label": "One registration connects request to worker",
-          "detail": "Run books, movies, TV and a test-only album through static registration, server ingress, search and feeds, host binding and normal dispatch. Add the fourth without central edits. Missing, duplicate or mismatched bindings must fail before work or provider effects.",
+          "label": "One integration drives admission through publication",
+          "detail": "Trace books (audio and ebook), movies, TV and a test-only album through the same static registration, server admission, search, feeds, worker dispatch, execution and verified publication. With search empty, match retained feeds after restart, verify published transfer origins and replay without duplicate acquisition. The shared engine sequences real family evidence and provider effects, not wrappers over separate workflows. Add the fourth without central edits. Remove, duplicate, mismatch or bypass a binding: reject before work or provider effects.",
           "proof": [
             "architecture/application-families.test.ts#A4.1 drive four registered families from ingress and discovery through host dispatch",
-            "architecture/application-families.test.ts#A4.1 reject absent duplicate and mismatched family bindings before effects"
+            "architecture/application-families.test.ts#A4.1 reject absent duplicate and mismatched family bindings before effects",
+            "architecture/application-integration.test.ts#A4.1 trace registered admission discovery feeds execution and publication for every family",
+            "architecture/application-integration.test.ts#A4.1 reject removed registrations and dispatch bypasses before effects"
           ]
         },
         {
           "id": "A4.2",
-          "label": "Registered items appear in product reads",
-          "detail": "Read each family's published items through normal library, detail and request surfaces. Show only verified coverage, including ordered tracks sharing a file. Reject unknown items and prove the ordinary build exposes no music catalog, request path or worker for albums.",
+          "label": "Verified reads use the same registration as writes",
+          "detail": "Trace normal web requests without a family parameter and explicit family reads through the same integration that published each item. Verify audiobook and ebook playback independently, movie copies, episode readiness and ordered test tracks sharing a file. Reject unknown items and missing or mismatched registrations without fallback reads. The ordinary build exposes no music catalog, request path or worker for albums.",
           "proof": [
             "architecture/application-families.test.ts#A4.2 read verified items for all four families through product endpoints",
-            "architecture/application-families.test.ts#A4.2 hide unverified items and reject album access in the ordinary build"
+            "architecture/application-families.test.ts#A4.2 hide unverified items and reject album access in the ordinary build",
+            "architecture/application-integration.test.ts#A4.2 trace verified production reads through each registered family",
+            "architecture/application-integration.test.ts#A4.2 reject missing or mismatched registrations without fallback reads"
           ]
         },
         {
           "id": "A4.3",
-          "label": "Cleanup compares real use across families",
-          "detail": "Feed all four families' usage into one same-device pressure decision. Verify which eligible bytes are reclaimed and preserve request history. Renew demand or add a seed obligation before cleanup; protect shared files and never reacquire an evicted copy without a new request.",
+          "label": "Identity survives recovery, reuse and cleanup",
+          "detail": "Trace each family's item and transfer identities through restart, reuse and cleanup, including both book formats. A missing registration must stop work without alternate routing, even for persisted jobs. Compare all four families' observed usage in one same-device pressure decision. Reclaim eligible bytes once and preserve request history. Renew demand or add a seed obligation before cleanup; protect shared files and never reacquire an evicted copy without a new request.",
           "proof": [
             "architecture/application-families.test.ts#A4.3 rank four families by observed usage and reclaim eligible bytes once",
-            "architecture/application-families.test.ts#A4.3 protect returning demand shared files and seeds without automatic reacquisition"
+            "architecture/application-families.test.ts#A4.3 protect returning demand shared files and seeds without automatic reacquisition",
+            "architecture/application-integration.test.ts#A4.3 trace identity recovery reuse and cleanup through each registered family",
+            "architecture/application-integration.test.ts#A4.3 reject missing families without alternate lifecycle routing"
           ]
         }
       ]

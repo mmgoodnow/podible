@@ -1,10 +1,9 @@
 import { pollFeed } from "@podible/engine/feed";
 import { IndexerError, type IndexerFailure } from "@podible/application/providers";
-import type { Selection } from "@podible/application/item-command";
 import { isExecutionInterruption } from "../runtime/execution-control";
 import type { FeedGapDiagnostics } from "../media/feed-gap";
 
-type Poll = {
+export type Poll = {
   previousSuccessAt: string | null;
   previousPollAt: string | null;
   previousPollFailed: boolean;
@@ -13,20 +12,14 @@ type Poll = {
   pagination?: boolean;
   previousFailure?: IndexerFailure;
   page(offset: number, limit: number): Promise<{ results: string[]; count: number; total: number | null }>;
-  fail(failure: IndexerFailure): void;
+  fail?(failure: IndexerFailure): void;
   commit(keys: string[], anchors: string[], now: string, gap: string | null, diagnostics: FeedGapDiagnostics | null): void;
 };
 
-type Sync = {
-  inventories: (() => Promise<{ feeds: (() => Poll | null)[]; failure: IndexerFailure | null }>)[];
-  catalogs: {
-    recent(): Promise<readonly { workId: string; offers: Selection[] }[]>;
-    ingest(grouped: ReadonlyMap<string, Selection[]>): void;
-  }[];
-};
+export type FeedInventory = () => Promise<{ feeds: (() => Poll | null)[]; failure: IndexerFailure | null }>;
 
 /** One category-scoped recent-release feed per provider/media, never scheduled title searches. */
-export async function syncIndexerFeeds(ctx: Sync): Promise<"done"> {
+export async function syncIndexerFeeds(ctx: { inventories: FeedInventory[] }): Promise<"done"> {
   const feeds: (() => Poll | null)[] = [];
   let discoveryError: IndexerFailure | null = null;
   for (const discover of ctx.inventories) {
@@ -43,7 +36,7 @@ export async function syncIndexerFeeds(ctx: Sync): Promise<"done"> {
       if (feed.previousFailure) throw new IndexerError(feed.previousFailure);
       snapshot = await pollFeed(anchors, feed.pagination, key => key, feed.page);
     } catch (error) {
-      if (isExecutionInterruption(error) || !(error instanceof IndexerError)) throw error;
+      if (isExecutionInterruption(error) || !(error instanceof IndexerError) || !feed.fail) throw error;
       feed.fail(error.failure);
       continue;
     }
@@ -57,15 +50,6 @@ export async function syncIndexerFeeds(ctx: Sync): Promise<"done"> {
       previousPollFailed: feed.previousPollFailed,
     } : null;
     feed.commit(snapshot.keys, [...anchors], now, gap, diagnostics);
-  }
-  for (const catalog of ctx.catalogs) {
-    const grouped = new Map<string, Selection[]>();
-    for (const {workId, offers} of await catalog.recent()) {
-      const rows = grouped.get(workId) ?? [];
-      for (const offer of offers) rows.push(offer);
-      grouped.set(workId, rows);
-    }
-    catalog.ingest(grouped);
   }
   if (discoveryError) throw new IndexerError(discoveryError);
   return "done";

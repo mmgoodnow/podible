@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { hashSessionToken } from "../../src/auth";
 import { openDatabase } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
-import { linkFamilies } from "../../src/media/formats";
+import { linkFamilies, orderedRegistration, productionFamilies } from "../../src/media/formats";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { withdrawMediaRequest } from "../../src/media/request-lifecycle";
 import { currentEffects } from "../../src/runtime/execution-effects";
@@ -24,7 +24,7 @@ function fixture() {
   const movie = createFixtureMovieServices(root, "transmission:" + crypto.randomUUID());
   const tv = fixtureServices(root, "transmission:" + crypto.randomUUID());
   const disc = albumIntegrations(root);
-  const families = linkFamilies(disc.clients, disc.policy);
+  const families = linkFamilies([...productionFamilies, orderedRegistration(disc.policy)], disc.clients);
   function open() {
     const db = openDatabase(join(root, "app.sqlite"));
     const repo = testStores(db);

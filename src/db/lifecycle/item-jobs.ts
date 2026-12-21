@@ -1,6 +1,6 @@
 import { dbSql, typedGet, typedAll, sql } from "@podible/database";
 import { orderedRegistration } from "@podible/engine/parts";
-import { dispatchFeed, feedBatches } from "@podible/engine/feed";
+import { feedBatches } from "@podible/engine/feed";
 import type { Database } from "bun:sqlite";
 import { AttemptStore, InventoryStore, DemandStore, LifecycleStore, retainedVersionFiles } from "@podible/lifecycle/store";
 import { RetirementStore } from "@podible/lifecycle/retirement";
@@ -8,14 +8,13 @@ import type { JobStore } from "../job-store";
 import type { RequestRestoration } from "../retention-relations";
 import type { DownloadLocation } from "@podible/engine/observation";
 import type { FileRecord, ItemScope, Work } from "@podible/engine/item";
+import { familyById, familyByStorage, orderedJobs } from "@podible/application/formats";
 import type { ItemCommand, Selection } from "@podible/application/item-command";
 import { itemCommand, itemJobKey } from "@podible/application/item-command";
 import { reservedJobs } from "./job-links";
 
-type Jobs = Pick<JobStore,"transaction" | "createJob" | "withdrawWork" | "cancelAcquisition" | "admit" | "acquisitionParts">;
+type Jobs = Pick<JobStore,"transaction" | "withdrawWork" | "cancelAcquisition" | "admit" | "acquisitionParts" | "familyIdentities">;
 type OrderedChoice = {id:string; writer:number};
-type Action = ItemCommand["action"];
-const jobType = () => "item_lifecycle" as const;
 
 /** Job identity and request membership are committed with the lifecycle
  * command. A caller cannot supply a user, file, transfer or attempt ID. */
@@ -52,6 +51,12 @@ export class ItemJobs {
     return work.family;
   }
 
+  private admission(workId:string) {
+    const registration = familyByStorage(this.family(workId),this.jobs.familyIdentities);
+    if (registration.adapter!=="ordered") throw Error("Mismatched admission command");
+    return {kind:"items",family:registration.family} as const;
+  }
+
   owned(requestId: string, userId: number) {
     return new DemandStore(this.db).owned(requestId,userId);
   }
@@ -81,25 +86,16 @@ export class ItemJobs {
       items=>[items.filter(item=>!item.busy),items.filter(item=>item.busy)].filter(group=>group.length));
   }
 
-  admitFeed(workId:string,requests:ReturnType<ItemJobs["feedRequests"]>,feed:NonNullable<ItemCommand["feed"]>) {
-    const {blocked} = dispatchFeed<typeof requests,typeof requests[number]>({
-      independent:true, batches:rows=>rows, busy:batch=>batch.items[0]!.busy,
-      enqueue:({owner,ids},_,releaseIds)=>{
-        const recent = {workId,ids,feed:{family:feed.family,releaseIds}};
-        const receipt = this.jobs.admit({kind:"items",...owner,reason:"initial",recent});
-        return receipt.primary!.acquisition.jobId;
-      },
-    },requests,feed.releaseIds,[]);
-    return blocked.flatMap(batch=>batch.ids).sort();
-  }
-
   request(userId: number, family: string, work: Work) {
     return this.jobs.transaction(() => {
+      const registration = familyById(family,this.jobs.familyIdentities);
+      if (registration.adapter!=="ordered") throw Error("Mismatched admission command");
+      if (work.items.some(item=>!registration.formats.includes(item.format))) throw Error("Unregistered item format");
       const { requestId,itemIds } = new DemandStore(this.db).submit({
-        ...work, family, userId, source:"direct", mode:"exact",
+        ...work, family:registration.storageFamily, userId, source:"direct", mode:"exact",
       },new Date().toISOString());
       this.retention.restoreRequestedItems(itemIds);
-      const jobId = this.jobs.admit({kind:"items",requestId,userId,reason:"initial"}).primary?.acquisition.jobId ?? null;
+      const jobId = this.jobs.admit({...this.admission(work.workId),requestId,userId,reason:"initial"}).primary?.acquisition.jobId ?? null;
       return { requestId,jobId };
     });
   }
@@ -107,8 +103,9 @@ export class ItemJobs {
   change(requestId: string, userId: number, action: "upgrade" | "withdraw") {
     return this.jobs.transaction(() => {
       const { workId } = this.owned(requestId,userId);
+      const admission = this.admission(workId);
       if (action !== "withdraw") {
-        const jobId = this.jobs.admit({kind:"items",requestId,userId,reason:action}).primary?.acquisition.jobId ?? null;
+        const jobId = this.jobs.admit({...admission,requestId,userId,reason:action}).primary?.acquisition.jobId ?? null;
         return { requestId,jobId };
       }
       const plan = this.store.withdraw(requestId,userId);
@@ -119,7 +116,7 @@ export class ItemJobs {
       }
       const jobId = this.jobs.withdrawWork(plan,{
         ownership: {
-          job: jobType,
+          job: () => orderedJobs.acquire,
           matches(id,payload,reason,key) {
             const command = itemCommand.parse(payload);
             return command.id === id && command.workId === workId && command.action === reason && key === itemJobKey(id,command.feed);
@@ -154,7 +151,7 @@ export class ItemJobs {
     const attempt = command.action === "retire" ? null : command.id;
     const guard = () => {
       active();
-      if (!typedGet(this.db, dbSql.selectFrom("jobs").select("id").where("id", "=", jobId).where("type", "=", jobType())
+      if (!typedGet(this.db, dbSql.selectFrom("jobs").select("id").where("id", "=", jobId).where("type", "=", orderedJobs.acquire)
         .where("acquisition_id", "is", attempt).where("payload_json", "=", payload)
         .where("dedupe_key", "=", itemJobKey(command.id,command.feed)))) throw new Error("Mismatched job acquisition");
     };

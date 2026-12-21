@@ -16,11 +16,13 @@ import { nativeTvRequestScope, nativeTvRequestSeasonNumbers } from "../../tv/ser
 import { tvCatalogEntrySchema } from "../../tv/types";
 import { adminTorrentKey, readAdminTorrents, type AdminTransmissionReader } from "../admin-torrents";
 import { bind, type RpcServices } from "./binding";
+import { viewerIdentity } from "./viewer";
+import type { FamilyIdentity } from "@podible/application/formats";
 
 // Never pass raw torrent locators, offer URLs or client diagnostics to the operation.
 const label = (value: string | null) => value?.replace(/(?:https?:\/\/|magnet:\?)[^\s]+/gi, "").trim().slice(0, 350) || null;
 
-function showProgress(db: Database, jobs: JobStore) {
+function showProgress(db: Database, jobs: JobStore, binding: FamilyIdentity<"tv">) {
   const config = settings(db);
   const shows = tv(db);
   const seeds = crossSeed(db);
@@ -29,12 +31,12 @@ function showProgress(db: Database, jobs: JobStore) {
     getJobStatuses: jobs.getJobStatuses.bind(jobs),
     crossSeed: { showRegistrations: seeds.showRegistrations.bind(seeds) },
     tv: {
-      publishedEpisodeIds: shows.publishedEpisodeIds.bind(shows),
+      publishedEpisodeIds: (entryId: number) => shows.publishedEpisodeIds(entryId, binding),
       showRequests: shows.showRequests.bind(shows),
       entry: shows.entry.bind(shows),
       showAcquisitions: shows.showAcquisitions.bind(shows),
       showProgressEvents: shows.showProgressEvents.bind(shows),
-      claims: (entryId: number, userId: number) => readTvClaims(db, { entryId, userId }),
+      claims: (entryId: number, userId: number) => readTvClaims(db, { entryId, userId }, binding),
       requestDownloadObservations: shows.requestDownloadObservations.bind(shows),
       publishingEpisodeIds: shows.publishingEpisodeIds.bind(shows),
     },
@@ -88,16 +90,20 @@ async function visibleShow(source: ReturnType<typeof showProgress>, userId: numb
   };
 }
 
-export function bindings(db: Database, jobs: JobStore, movieServices?: RpcServices["movieServices"], transmission?: AdminTransmissionReader | null) {
+export function bindings(db: Database, jobs: JobStore, movieServices?: RpcServices["movieServices"], transmission?: AdminTransmissionReader | null,
+  itemServices?: RpcServices["itemServices"]) {
   const film = movies(db);
   const shows = tv(db);
   const config = settings(db);
   const recent = readHomeRecent(db);
-  const progress = showProgress(db, jobs);
   const { routes } = catalogRouter;
   return [
     bind(routes.recent, operations.recentCatalog, ({ userId }) => ({
-      recent: limit => recent({ limit, userId }),
+      recent: limit => recent({ limit, userId }, {
+        book: viewerIdentity(itemServices, "book"),
+        movie: viewerIdentity(itemServices, "movie"),
+        tv: viewerIdentity(itemServices, "tv"),
+      }),
     })),
     bind(routes.discovery, operations.discoverCatalog, () => ({
       trending: async () => homeDiscoverySchema.parse(await homeDiscovery.get(config.readSettings()?.movies.tmdbAccessToken)),
@@ -120,11 +126,11 @@ export function bindings(db: Database, jobs: JobStore, movieServices?: RpcServic
       },
     }),
     bind(routes.available, operations.availableCatalog, () => ({
-      movies: (query, limit) => film.availableCatalog(query, limit),
-      tv: (query, limit) => shows.availableCatalog(query, limit),
+      movies: (query, limit) => film.availableCatalog(query, limit, viewerIdentity(itemServices, "movie")),
+      tv: (query, limit) => shows.availableCatalog(query, limit, viewerIdentity(itemServices, "tv")),
     })),
     bind(routes.tvEntry, operations.catalogTvEntry, ({ userId }) => ({
-      visibleShow: entryId => visibleShow(progress, userId, entryId, transmission),
+      visibleShow: entryId => visibleShow(showProgress(db, jobs, viewerIdentity(itemServices, "tv")), userId, entryId, transmission),
     })),
   ];
 }

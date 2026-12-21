@@ -12,7 +12,7 @@ import { movieInputs, tvInputs } from "../../src/worker/video-plan";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 import { tickJob } from "../fixtures/native-worker";
 import { catalog, fixtureServices } from "../fixtures/tv-services";
-import { emptyGetter, fixture, fn, methods, type Inspect, type workerSweep } from "./application-worker-probe";
+import { emptyGetter, fixture, fn, methods, policy, type Inspect, type workerSweep } from "./application-worker-probe";
 
 const review = {
   generation: 0,
@@ -118,7 +118,7 @@ export async function videoJobs(sweep: ReturnType<typeof workerSweep>) {
       kind: "movie_acquire", id, operation: movieInputs, input: { id, acquisitionId: acquisition.id },
       status: "waiting", stage: "observe-transfer",
       grants: {
-        ...review, settings: movieSettings, roots, inspections: progress,
+        ...review, family: policy("movie"), settings: movieSettings, roots, inspections: progress,
         catalog: { ...records, ...methods("movie", "demand", "publishedVersionsForMovie", "importedVersion") },
         providers: {
           ...providers, client: { ...client, id: "fixture-movies", sealDownload: undefined },
@@ -172,7 +172,7 @@ export async function videoJobs(sweep: ReturnType<typeof workerSweep>) {
       kind: "tv_acquire", id, operation: tvInputs, input: { id, acquisitionId: acquisition.id },
       status: "waiting", stage: "observe-transfer",
       grants: {
-        ...review, settings: tvSettings, roots, inspections: { ...progress, prefill: fn, afterBatch: undefined },
+        ...review, family: policy("tv"), settings: tvSettings, roots, inspections: { ...progress, prefill: fn, afterBatch: undefined },
         catalog: {
           ...records, ...methods("transaction", "entry", "requestById", "episode", "activeEpisodes",
             "missingEpisodes", "requestedEpisodeIds", "batchDemand", "episodeRejections", "acquisitionDownloads",

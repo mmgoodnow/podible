@@ -47,7 +47,7 @@ export class ActivityReads {
     if (!jobIds.length) return new Map();
     const rows = typedAll(this.db, sql<{
       job_id: number; stage: string | null; title: string | null; media_type: string | null; audio_ready: number; ebook_ready: number;
-    }>`WITH published AS (${sql.raw(publishedBooks(this.db))})
+    }>`WITH published AS (${publishedBooks(this.db)})
       SELECT j.id AS job_id,o.stage,b.title,r.media_type,
       EXISTS(SELECT 1 FROM published WHERE book_id=b.id AND kind='audio') AS audio_ready,
       EXISTS(SELECT 1 FROM published WHERE book_id=b.id AND kind='ebook') AS ebook_ready
@@ -66,7 +66,7 @@ export class ActivityReads {
       EXISTS(SELECT 1 FROM ${sql.raw(history.movie)} r WHERE r.target_id=t.id AND r.withdrawn_at IS NULL) AS active_request,
       COALESCE(rr.desired_presence='evicted',0) AS evicted,
       (SELECT e.stage FROM movie_events e WHERE e.target_id=t.id AND e.acquisition_id=a.id ORDER BY e.id DESC LIMIT 1) AS stage
-      FROM ${sql.raw(movieAvailability(this.db))} t JOIN ${sql.raw(keys)} latest ON latest.id=(
+      FROM ${movieAvailability(this.db)} t JOIN ${sql.raw(keys)} latest ON latest.id=(
         SELECT id FROM ${sql.raw(keys)} WHERE target_id=t.id ORDER BY id DESC LIMIT 1
       )
       JOIN ${sql.raw(attempts)} a ON a.target_id=t.id
@@ -82,12 +82,12 @@ export class ActivityReads {
     const episodes = availableEpisodes(this.db);
     const {attempts,keys} = videoHistory(this.db,"tv");
     return typedAll(this.db, sql<TvActivity>`WITH pending AS (
-      SELECT target_id,attempt_id,request_id,air_date FROM ${sql.raw(tvClaimItems(this.db))}
+      SELECT target_id,attempt_id,request_id,air_date FROM ${tvClaimItems(this.db)}
       WHERE withdrawn_at IS NULL AND version_id IS NULL
     )
     SELECT a.id,a.job_id,a.target_id,a.finished_at,a.decision_json,a.id=latest.id AS latest,
       json_extract(e.metadata_json,'$.title') AS title, t.entry_id, r.user_id AS request_user_id, r.id AS request_id,
-      EXISTS(SELECT 1 FROM ${sql.raw(episodes)} active WHERE active.entry_id=t.entry_id) AS available,
+      EXISTS(SELECT 1 FROM ${episodes} active WHERE active.entry_id=t.entry_id) AS available,
       COALESCE(rr.desired_presence='evicted',0) AS evicted, h.acquisition_id AS publishing_acquisition,
       (SELECT evt.stage FROM tv_events evt WHERE evt.target_id=t.id AND evt.acquisition_id=a.id ORDER BY evt.id DESC LIMIT 1) AS stage,
       (SELECT json_group_array(DISTINCT air_date) FROM pending d

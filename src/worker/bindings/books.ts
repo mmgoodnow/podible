@@ -35,7 +35,8 @@ import { bookFacts, bookImport } from "../book-operation";
 import { bookCheckpoint, observeBook, restoreBookPlan, type ProgressTask } from "../book-progress";
 import { rejectImport, recoveryRequest } from "../book-recovery";
 import { bookRegistration, pendingBookRegistration, bookSettlement } from "../book-registration";
-import { bind, provider, write } from "../binding";
+import { bind, evidence, provider, write } from "../binding";
+import type { PolicyFor } from "../family-policy";
 import type { Turn } from "../turn";
 import { registerGroup } from "../download-plan";
 import { importRelease, type ImportTask, type ImportJobPayload } from "../imports";
@@ -153,13 +154,14 @@ function bookCommands(db: Database, jobs: JobStore) {
 }
 type BookCommands = ReturnType<typeof bookCommands>;
 
-type Providers = {
+export type BookProviders = {
   getSettings():AppSettings;
   onLog?(message:string):void;
   modelProvider?:ModelProvider;
   downloadNetworkAvailable?():Promise<boolean>;
   bookTorrentClient?:TorrentClient;
 };
+type Providers = BookProviders;
 type BookTurn = Turn<"acquire"|"import">;
 type Acquire = Parameters<typeof bookInputs>[0];
 type Slot = {bookId:number;media:MediaType};
@@ -711,7 +713,7 @@ const acquisition = bookSearchOptions.extend({
   audioEdition:audioEditionSchema.optional(),
 });
 
-function acquire(source:BookCommands,providers:Providers,turn:Turn<"acquire">):
+function acquire(source:BookCommands,providers:Providers,turn:Turn<"acquire">,family:PolicyFor<"book">):
   {dependencies:Parameters<typeof bookFacts>[0];input:Parameters<typeof bookFacts>[1]} {
   const {job,journal,active} = turn;
   const state = bookCheckpoint(job,journal.cursor.state_json);
@@ -738,7 +740,7 @@ function acquire(source:BookCommands,providers:Providers,turn:Turn<"acquire">):
   if (selected) {
     if (state.selection || state.attached) throw Error("Cannot replace a pending acquisition");
     return {input,dependencies:{
-      active,finish:finish(source,turn,providers,slot,selected.edition),
+      family,active,finish:finish(source,turn,providers,slot,selected.edition),
       selected:()=>candidates(source,slot,selected).next().value ?? undefined,
       pending:()=>!!pendingBookReview({assets:{reviews:{ get: source.assets.reviews.get }}},bookId,media,selected.edition),
     }};
@@ -756,7 +758,7 @@ function acquire(source:BookCommands,providers:Providers,turn:Turn<"acquire">):
   },
     bookReleases:{ get: source.bookReleases.get }};
   return {input:{...input,phase,state},dependencies:{
-    ...progress(source,turn,providers,slot,state),
+    family,...progress(source,turn,providers,slot,state),
     active,transaction:turn.transaction,requiresDemand,
     generation:turn.generation,customModel:!!providers.modelProvider,
     log:message=>providers.onLog?.(message),
@@ -830,26 +832,28 @@ const localSelection = z.object({
   selectedPaths:z.array(z.string()).optional(),rejectedSourcePaths:z.array(z.string()).optional(),
 });
 
-export function bindings(db: Database, providers: Providers) {
-  return [
-    bind("acquire",bookFacts,(turn, jobs) => acquire(bookCommands(db, jobs), providers, turn)),
-    bind("import",bookImport, (turn, jobs) => {
-      const source = bookCommands(db, jobs);
-      const {job} = turn;
-      const release = job.release_id && source.bookReleases.get(job.release_id);
-      if (!release || release.book_id !== job.book_id) throw Error("Missing book import source");
-      const slot = {bookId:release.book_id,media:release.media_type};
-      const {manifestationId,sequenceInManifestation,audioEditionRequestId,repairReviewJobId,userReportedIssue,preferAgentFirst} =
-        source.acquisitionParts.requireDestination(job);
-      const payload = {...localSelection.parse(JSON.parse(job.payload_json ?? "{}")),
-        manifestationId,sequenceInManifestation,audioEditionRequestId,repairReviewJobId,userReportedIssue,preferAgentFirst};
-      return {
-        dependencies:{
-          rejection:recovery(source,turn,slot,release,payload),
-          files:importFiles(source,turn,providers,slot,payload),
-        },
-        input:{id:job.id,release:importRelease(release),payload},
-      };
-    }),
-  ] as const;
+export function bookEvidence(db: Database, providers: Providers, family: PolicyFor<"book">, turn: Turn<"acquire">, jobs: JobStore) {
+  return evidence(bookFacts, acquire(bookCommands(db, jobs), providers, turn, family));
+}
+
+export function importBinding(db: Database, providers: Providers, policy: () => PolicyFor<"book">) {
+  return bind("import",bookImport, (turn, jobs) => {
+    const source = bookCommands(db, jobs);
+    const {job} = turn;
+    const release = job.release_id && source.bookReleases.get(job.release_id);
+    if (!release || release.book_id !== job.book_id) throw Error("Missing book import source");
+    const slot = {bookId:release.book_id,media:release.media_type};
+    const {manifestationId,sequenceInManifestation,audioEditionRequestId,repairReviewJobId,userReportedIssue,preferAgentFirst} =
+      source.acquisitionParts.requireDestination(job);
+    const payload = {...localSelection.parse(JSON.parse(job.payload_json ?? "{}")),
+      manifestationId,sequenceInManifestation,audioEditionRequestId,repairReviewJobId,userReportedIssue,preferAgentFirst};
+    return {
+      dependencies:{
+        family:policy(),
+        rejection:recovery(source,turn,slot,release,payload),
+        files:importFiles(source,turn,providers,slot,payload),
+      },
+      input:{id:job.id,release:importRelease(release),payload},
+    };
+  });
 }

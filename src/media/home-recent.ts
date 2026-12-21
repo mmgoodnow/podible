@@ -1,4 +1,6 @@
 import { sql, typedAll } from "@podible/database";
+import { builtinIdentities, type FamilyIdentity } from "@podible/application/formats";
+import { publishedBookEditions } from "../db/lifecycle/library";
 import { availableEpisodes, availableMovies, movieAvailability } from "../db/lifecycle/publication-reads";
 import { movieCopies } from "../movies/types";
 import { requestReads } from "../db/lifecycle/request-reads";
@@ -23,20 +25,26 @@ export const homeRecentSchema = z.object({
 export type HomeRecentInput = { limit?: number; now?: string; userId?: number };
 
 /** Bounded projections, plus one personalized rail. Publication time never comes from row IDs or metadata updates. */
-export function readHomeRecent(db: Database, input: HomeRecentInput = {}): z.infer<typeof homeRecentSchema> {
+export function readHomeRecent(db: Database, input: HomeRecentInput = {},
+  bindings: { book: FamilyIdentity<"book">; movie: FamilyIdentity<"movie">; tv: FamilyIdentity<"tv"> } = {
+    book: builtinIdentities[0], movie: builtinIdentities[1], tv: builtinIdentities[2],
+  }): z.infer<typeof homeRecentSchema> {
   const limit = z.number().int().min(1).max(20).parse(input.limit ?? 12);
   const now = z.iso.datetime().parse(input.now ?? new Date().toISOString());
   const books = typedAll(db, sql`SELECT b.id,b.title,b.author,
       CASE WHEN b.cover_path IS NOT NULL THEN '/covers/'||b.id||'.jpg?v='||b.updated_at END AS posterUrl,
       MIN(a.created_at) AS publishedAt
-    FROM books b JOIN assets a ON a.book_id=b.id
+    FROM books b JOIN ${publishedBookEditions(db, bindings.book)} p ON p.book_id=b.id AND p.item_id=p.kind || ':' || b.id
+    JOIN lifecycle_version_files f ON f.version_id=p.version_id AND f.item_id=p.item_id
+    JOIN asset_file_keys k ON k.inventory_id=f.file_id
+    JOIN assets a ON a.id=k.asset_id AND a.book_id=b.id AND a.manifestation_id=p.id
     WHERE julianday(a.created_at)<=julianday(${now}) GROUP BY b.id
     ORDER BY julianday(publishedAt) DESC,b.id DESC LIMIT ${limit}`);
-  const ready = sql.raw(availableEpisodes(db));
+  const ready = availableEpisodes(db, bindings.tv);
   const movies = typedAll(db, sql<{ copies: string }>`SELECT m.tmdb_id AS tmdbId,json_extract(m.metadata_json,'$.title') AS title,
       json_extract(m.metadata_json,'$.year') AS year,json_extract(m.metadata_json,'$.posterUrl') AS posterUrl,
       MIN(e.created_at) AS publishedAt,a.copies
-    FROM movies m JOIN ${sql.raw(availableMovies(db))} a ON a.movie_id=m.id
+    FROM movies m JOIN ${availableMovies(db, bindings.movie)} a ON a.movie_id=m.id
     JOIN movie_target_keys t ON t.movie_id=m.id JOIN movie_events e ON e.target_id=t.id
     WHERE e.stage='available'
       AND e.event_key LIKE 'published:'||t.id||':%' AND julianday(e.created_at)<=julianday(${now})
@@ -72,7 +80,7 @@ export function readHomeRecent(db: Database, input: HomeRecentInput = {}): z.inf
     UNION ALL
     SELECT DISTINCT 'movie',NULL,NULL,m.tmdb_id,json_extract(m.metadata_json,'$.title'),NULL,
       json_extract(m.metadata_json,'$.posterUrl'),json_extract(m.metadata_json,'$.releaseDate')
-    FROM ${sql.raw(history.movie)} r JOIN ${sql.raw(movieAvailability(db))} t ON t.id=r.target_id JOIN movies m ON m.id=t.movie_id
+    FROM ${sql.raw(history.movie)} r JOIN ${movieAvailability(db, bindings.movie)} t ON t.id=r.target_id JOIN movies m ON m.id=t.movie_id
     WHERE r.user_id=${input.userId} AND r.withdrawn_at IS NULL AND t.active_version_id IS NULL
   ) SELECT * FROM upcoming WHERE date(date,'+0 days')=date AND date>date(${now}) AND date<=date(${now},'+14 days')
     ORDER BY date,title,entryId,episodeId,tmdbId LIMIT ${limit}`);

@@ -10,13 +10,15 @@ import { managedRoots, type StorageRoots } from "./managed-roots";
 import { storagePaths } from "./managed-storage";
 import { adoptBookContent } from "../library/book-storage";
 import { finalizedCanonicalObject } from "./canonical-download";
-import { queueMatchedReuse, queueCrossSeed, assertCrossSeedDemand, crossSeedOffer, type ReuseQueue } from "./seed-queue";
+import { scopeSeedEvidence,
+  queueMatchedReuse, queueCrossSeed, assertCrossSeedDemand, crossSeedOffer, type ReuseQueue } from "./seed-queue";
+import type { FamilyRegistration } from "./formats";
 export { queueMatchedReuse, queueCrossSeed, assertCrossSeedDemand, crossSeedOffer, type ReuseQueue };
 import type { ReleaseOffer } from "./release-offer";
 import { assertVideoStorage } from "../media/video-storage";
 import type { TorrentClient } from "./torrent-client";
 import { isBookCrossSeedScope,
-  type CrossSeedCommand, type CrossSeedReceipt, type CrossSeedScope, type CrossSeedPolicy } from "./cross-seed-state";
+  type CrossSeedCommand, type CrossSeedScope, type CrossSeedPolicy } from "./cross-seed-state";
 import { planContentReuse, type ReuseCandidateManifest, type ReusePlan, type ReuseSourceFile } from "./reuse-plan";
 import { captureReuseFile, captureReuseRoot, materializeReuseLayout, reuseCandidate } from "./reuse-layout";
 import { selectedCopies } from "./selected-copies";
@@ -40,11 +42,12 @@ export const configuredClient = async (settings: StorageRoots, scope: CrossSeedS
 export const configuration = (settings: AppSettings, scope: CrossSeedScope) => createHash("sha256")
   .update(JSON.stringify([root(settings, scope), settings.prowlarr, settings.torznab])).digest("hex");
 
-/** Called after canonical import, before Plex verification; each copy is independently recoverable. */
-export function queueSelectedCrossSeeds(repo: Parameters<typeof queueMatchedReuse>[0] & Parameters<typeof selectedCopies>[0],
-  scope: CrossSeedScope, acquisitionId: number, selectedKey: string) {
-  return repo.transaction(() => queueMatchedReuse(repo, scope, selectedCopies(repo, scope, acquisitionId, selectedKey)
-    .map(copy => ({ selectionCopyId: copy.id, origin: "acquisition-search" }))).map(row => row.receipt));
+export function selectedSeedEvidence(repo: Parameters<typeof scopeSeedEvidence>[0] & Parameters<typeof selectedCopies>[0],
+  binding: FamilyRegistration, scope: CrossSeedScope, acquisitionId: number, keys: string[]) {
+  const copies = [...new Set(keys)].flatMap(key => selectedCopies(repo, scope, acquisitionId, key));
+  return scopeSeedEvidence(repo, binding, scope, copies.map(copy => ({
+    selectionCopyId: copy.id, origin: "acquisition-search",
+  })));
 }
 
 export { reuseCandidate } from "./reuse-layout";

@@ -12,7 +12,7 @@ import { testStores, type TestStores } from "../fixtures/stores";
 import { publicationSnapshot } from "../../src/worker/publish-versions";
 import { incumbents } from "../../src/worker/selection";
 import { albumIntegrations } from "../fixtures/album";
-import { linkFamilies } from "../../src/media/formats";
+import { linkFamilies, orderedRegistration, productionFamilies } from "../../src/media/formats";
 import { bindWorkerFamilies } from "../../src/runtime/family-host";
 import { tickJob } from "../fixtures/native-worker";
 import { fingerprint } from "../../src/media/ranking";
@@ -63,7 +63,7 @@ function fixture(through = 1, tracks = ["track"]) {
   const db = openDatabase(":memory:");
   const store = testStores(db).itemJobs.store;
   store.request({id:"request",userId:1,workId:"album",family:"album",
-    items:tracks.map(id => ({id,format:"audio",policyKey:"standard"}))});
+    items:tracks.map(id => ({id,format:"album-track",policyKey:"standard"}))});
   store.begin({id:acquisitionId,reason:"initial",itemIds:tracks});
   for (const part of parts.slice(0,through+1)) store.attach({acquisitionId,...part});
   return db;
@@ -189,7 +189,7 @@ type Publisher = Partial<Pick<ItemServices,"submitted"|"publish"|"retract"|"veri
 function stagedJob(db:Database, multipart = true) {
   const repo = testStores(db);
   const {jobId,requestId} = repo.itemJobs.request(1,"album",{
-    workId:"album",items:[{id:"track",format:"audio",policyKey:"standard"}],
+    workId:"album",items:[{id:"track",format:"album-track",policyKey:"standard"}],
   });
   expect(jobId).toBe(writer);
   const command = itemCommand.parse(JSON.parse(repo.jobs.getJob(writer)!.payload_json!));
@@ -219,12 +219,12 @@ async function resume(repo:TestStores, publisher:Publisher) {
     const {clients,policy} = albumIntegrations(root);
     // This fixture models a single track rather than the full concert catalog.
     const family = {...policy,catalog:()=>({
-      workId:"album",items:[{id:"track",format:"audio",policyKey:"standard"}],
+      workId:"album",items:[{id:"track",format:"album-track",policyKey:"standard"}],
     })};
     const unexpected = async ():Promise<never>=>{ throw Error("Unexpected publisher request"); };
     Object.assign(clients.publisher, {submitted:unexpected,publish:unexpected,verify:unexpected,retract:unexpected,...publisher});
     return await tickJob({db: repo.db,getSettings:()=>repo.settings.ensureSettings(),
-      ...bindWorkerFamilies(linkFamilies(clients,family))},writer);
+      ...bindWorkerFamilies(linkFamilies([...productionFamilies, orderedRegistration(family)], clients))},writer);
   } finally { rmSync(root,{recursive:true,force:true}); }
 }
 
@@ -340,7 +340,7 @@ test.each([
   jobs.store.activate(versionId,["track"]);
   expect(jobs.store.reuseFiles(["track"]).get("track")).toHaveLength(3);
   const params = sql.includes("?")
-    ? [jobs.request(1,"album",{workId:"unrelated",items:[{id:"foreign",format:"audio",policyKey:"standard"}]}).jobId!] : [];
+    ? [jobs.request(1,"album",{workId:"unrelated",items:[{id:"foreign",format:"album-track",policyKey:"standard"}]}).jobId!] : [];
   if (sql.startsWith("DELETE FROM lifecycle_source_pairs")) damageOrigin(db,sql);
   else expect(db.run(sql,params).changes).toBe(1);
   expect(() => jobs.store.reuseFiles(["track"])).toThrow("Missing active files or origins");
@@ -455,7 +455,7 @@ test("a multipart writer cannot claim a second item with no matching files even 
   const store = repo.itemJobs.store;
   stageChoice(db);
   store.request({id:"another",userId:1,workId:"album",family:"album",
-    items:[{id:"other",format:"audio",policyKey:"standard"}]});
+    items:[{id:"other",format:"album-track",policyKey:"standard"}]});
   new AttemptStore(db).reserve(acquisitionId,["track","other"]);
   expect(() => snapshot(repo)).toThrow("staged source");
 });

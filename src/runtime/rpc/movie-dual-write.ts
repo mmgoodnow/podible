@@ -5,14 +5,15 @@ import { movieSeerr } from "../persistence/video";
 import { defaultSettings } from "@podible/application/settings";
 import { backfillMovieFeed, listMovieFeed, movieFeedStatus, syncMovieFeed } from "../../application/movie-dual-write";
 import { seerrInstance } from "../../media/seerr";
-import { movieView } from "./video-inputs";
+import { movieViews } from "./video-inputs";
+import { viewerIdentity } from "./viewer";
 import { movieDualWriteRouter } from "../../rpc/movie-dual-write-router";
-import { bind } from "./binding";
+import { bind, type RpcServices } from "./binding";
 
-export function bindings(db: Database, jobs: JobStore) {
+export function bindings(db: Database, jobs: JobStore, itemServices?: RpcServices["itemServices"]) {
   const config = settings(db, jobs.writeFence(db));
   const seerrFeed = movieSeerr(db);
-  const view = movieView(db, jobs);
+  const views = movieViews(db, jobs);
   const { routes } = movieDualWriteRouter;
   const sync = (payload: { backfillRequestIds?: number[] }) => ({
     configured: () => {
@@ -41,11 +42,13 @@ export function bindings(db: Database, jobs: JobStore) {
       origins: limit => {
         const { url } = (config.readSettings() ?? defaultSettings()).movies.seerr;
         if (!url) return [];
-        return seerrFeed.list(limit, seerrInstance(url)).map(row => {
+        const origins = seerrFeed.list(limit, seerrInstance(url));
+        const requests = views(viewerIdentity(itemServices, "movie"), origins.map(row => row.requestId));
+        return origins.map((row, index) => {
           const { id, displayName, username } = row.source.requestedBy;
           return {
             externalRequestId: row.externalRequestId, createdAt: row.createdAt,
-            requestedBy: { id, displayName, username }, request: view(row.requestId),
+            requestedBy: { id, displayName, username }, request: requests[index]!,
           };
         });
       },

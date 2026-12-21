@@ -14,9 +14,10 @@ import { applyWithdrawal, type WithdrawalService } from "./lifecycle/withdrawal"
 import { bookDownloads, reviewProducer } from "./lifecycle/book-attempts";
 import { assertDiscovery, attachedSources, bookSelection, bookScope,
   selectedSources } from "./lifecycle/discovery";
-import { bookJobs, type BookFormat } from "@podible/application/formats";
+import { bookJobs, familyByStorage, requireFamilyIdentity, type BookFormat, type FamilyIdentity } from "@podible/application/formats";
 import { seedJobPayload } from "@podible/application/reuse-command";
 import { candidateHistory } from "./lifecycle/decisions";
+import { acquisitionFamily } from "./lifecycle/admission-scope";
 import type { RejectionReason } from "@podible/engine/acquisition";
 import { OperationStore } from "./operations";
 import type { JobWait } from "./job-status";
@@ -51,17 +52,40 @@ export function initializeJobs(db: Database, extra?: Parameters<typeof operation
 }
 
 export class JobStore {
+  readonly #families: readonly FamilyIdentity[];
+
   get acquisitionParts() {
     return new AcquisitionParts(this.db,this.beforeWrite);
   }
 
   constructor(private readonly db: Database, private readonly beforeWrite: () => void,
-    private readonly lifecycle = initializeJobs(db)) {}
+    families: readonly FamilyIdentity[], private readonly lifecycle = initializeJobs(db)) {
+    const names = new Set<string>(), formats = new Set<string>();
+    this.#families = Object.freeze(families.map(identity => {
+      const entry = requireFamilyIdentity(identity);
+      if (names.has(entry.family) || names.has(entry.storageFamily) || entry.formats.some(format => formats.has(format)))
+        throw Error("Unsupported or ambiguous media family");
+      names.add(entry.family);
+      names.add(entry.storageFamily);
+      for (const format of entry.formats) formats.add(format);
+      return entry;
+    }));
+  }
+
+  get familyIdentities() { return this.#families; }
+
+  acquisitionFamily(job: JobRow) {
+    return acquisitionFamily(this.db, job, this.#families);
+  }
+
+  forFamilies(families: readonly FamilyIdentity[]): JobStore {
+    return new JobStore(this.db, this.beforeWrite, families, this.lifecycle);
+  }
 
   // A lease changes write authority, not the execution reader or startup verdict.
   guarded(check: () => void): JobStore {
     const parent = this.beforeWrite;
-    return new JobStore(this.db, () => { parent(); check(); }, this.lifecycle);
+    return new JobStore(this.db, () => { parent(); check(); }, this.#families, this.lifecycle);
   }
 
   writeFence(db: Database): () => void {
@@ -173,6 +197,8 @@ export class JobStore {
           commandId:input.idempotencyKey && "book-job:"+input.idempotencyKey},this);
         return this.getJob(receipt.primary!.acquisition.jobId)!;
       }
+      // Legacy jobs without a demand still need an installed scheduler binding.
+      if (input.type === bookJobs.acquire) familyByStorage(bookJobs.rootId, this.#families);
       const now = nowIso();
       const destination = input.releaseId && input.type === bookJobs.import ? splitDestination(input.payload) : null;
       const payload = destination?.options ?? input.payload;

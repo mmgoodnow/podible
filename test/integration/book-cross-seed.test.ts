@@ -15,7 +15,8 @@ import { stewardshipBindingPage, TorrentStewardship, verifyStewardshipDirectory 
 import { adoptBookContent, bookContentRoot } from "../../src/library/book-storage";
 import { prepareCanonicalDownload, sealCanonicalDownload, finalizeCanonicalDownloadFile } from "../../src/media/canonical-download";
 import { crossSeedCommandSchema } from "../../src/media/cross-seed-state";
-import { assertCrossSeedDemand, crossSeedOffer, crossSeedPlan, queueCrossSeed, queueSelectedCrossSeeds } from "../../src/media/cross-seed";
+import { assertCrossSeedDemand, crossSeedOffer, crossSeedPlan, queueCrossSeed } from "../../src/media/cross-seed";
+import { queueSelectedCrossSeeds } from "../fixtures/selected-cross-seeds";
 import { rememberSelectedCopies, selectedCopyOffer } from "../../src/media/selected-copies";
 import { releaseOfferFromResult } from "../../src/media/release-offer";
 import { materializeReuseLayout } from "../../src/media/reuse-layout";

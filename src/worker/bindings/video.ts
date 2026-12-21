@@ -43,7 +43,8 @@ import { configuredTvServices, type TvServices } from "../../tv/runtime";
 import { readTvSeasonPromotion } from "../../tv/season-promotion";
 import { tvSeasonPackPromotionTargets } from "../../tv/season-promotion-pilot";
 import { reusableTvSources } from "../../tv/source-reuse";
-import { bind, provider, write } from "../binding";
+import { bind, evidence, provider, write } from "../binding";
+import type { PolicyFor } from "../family-policy";
 import type { BaseTurn, Turn } from "../turn";
 import { registerGroup } from "../download-plan";
 import type { CompletedVideo } from "../media-completion";
@@ -128,7 +129,7 @@ function videoCommands(db: Database, jobs: JobStore) {
 type VideoCommands = ReturnType<typeof videoCommands>;
 type ViewState = ReturnType<typeof viewState>;
 
-type Providers = {
+export type VideoProviders = {
   getSettings():AppSettings;
   movieServices?:MovieServices;
   tvServices?:TvServices;
@@ -139,6 +140,7 @@ type Providers = {
   onAcquisitionChange?():void;
   downloadNetworkAvailable?():Promise<boolean>;
 };
+type Providers = VideoProviders;
 type VideoTurn = Turn<"movie_acquire" | "tv_acquire">;
 type Media = "movie" | "tv";
 
@@ -479,7 +481,8 @@ function records(turn:VideoTurn, repo:MovieRepo | TvRepo, acquisition:VideoAttem
 }
 type ParametersAfterId<F> = F extends (id:number, ...args:infer A)=>unknown ? A : never;
 
-function movieTask(db: Database, jobs: JobStore, providers:Providers, turn:Turn<"movie_acquire">, job:ReturnType<typeof input>):Parameters<typeof movieInputs>[0] {
+function movieTask(db: Database, jobs: JobStore, providers:Providers, turn:Turn<"movie_acquire">,
+  job:ReturnType<typeof input>, family:PolicyFor<"movie">):Parameters<typeof movieInputs>[0] {
   const source = videoCommands(db, jobs);
   const repo = movies(db, jobs.writeFence(db));
   const settings = providers.getSettings();
@@ -508,7 +511,7 @@ function movieTask(db: Database, jobs: JobStore, providers:Providers, turn:Turn<
   return {
     ...review(source, () => repo.publications().find(row => row.target_id === target)?.version_id,
       providers,turn,"movie",acquisition,roots(),settings.movies,common.client),
-    configuration,
+    family,configuration,
     publish:({versionId,batch,assertActive,verification,onWithdrawn,onReconcile})=>publishMovieVersion({
       targetId:target, publisherId:id, roots:roots(), pendingIsExpected:true,
       versionId,batch,assertActive,verification,onWithdrawn,onReconcile,
@@ -564,7 +567,8 @@ function tvProgress(turn:VideoTurn, providers:Providers):TvInspectionStore {
   });
 }
 
-function tvTask(db: Database, jobs: JobStore, providers:Providers, turn:Turn<"tv_acquire">, job:ReturnType<typeof input>):Parameters<typeof tvInputs>[0] {
+function tvTask(db: Database, jobs: JobStore, providers:Providers, turn:Turn<"tv_acquire">,
+  job:ReturnType<typeof input>, family:PolicyFor<"tv">):Parameters<typeof tvInputs>[0] {
   const source = videoCommands(db, jobs);
   const repo = tv(db, jobs.writeFence(db));
   const settings = providers.getSettings();
@@ -602,7 +606,7 @@ function tvTask(db: Database, jobs: JobStore, providers:Providers, turn:Turn<"tv
   return {
     ...review(source, () => repo.publications().find(row => row.target_id === target)?.version_id,
       providers,turn,"tv",acquisition,roots(),settings.tv,common.client),
-    configuration,
+    family,configuration,
     destination:()=>createHash("sha256").update(JSON.stringify([
       roots(),settings.movies.plexUrl,plexSectionId,services.client.id,target,requestId,
     ])).digest("hex"),
@@ -708,16 +712,18 @@ function tvTask(db: Database, jobs: JobStore, providers:Providers, turn:Turn<"tv
   };
 }
 
-export function bindings(db: Database, providers:Providers) {
+export function movieEvidence(db:Database, providers:Providers, family:PolicyFor<"movie">, turn:VideoTurn, jobs:JobStore) {
+  const job = input(turn);
+  return evidence(movieInputs, {dependencies:movieTask(db,jobs,providers,turn,job,family),input:job});
+}
+
+export function tvEvidence(db:Database, providers:Providers, family:PolicyFor<"tv">, turn:VideoTurn, jobs:JobStore) {
+  const job = input(turn);
+  return evidence(tvInputs, {dependencies:tvTask(db,jobs,providers,turn,job,family),input:job});
+}
+
+export function reconciliationBindings(db: Database, providers:Providers) {
   return [
-    bind("movie_acquire",movieInputs, (turn, jobs) => {
-      const job = input(turn);
-      return {dependencies:movieTask(db,jobs,providers,turn,job),input:job};
-    }),
-    bind("tv_acquire",tvInputs, (turn, jobs) => {
-      const job = input(turn);
-      return {dependencies:tvTask(db,jobs,providers,turn,job),input:job};
-    }),
     bind("movie_reconcile",reconcileMovies, (turn, jobs) => ({dependencies:movieRecovery(db,jobs,providers,turn),input:undefined})),
     bind("tv_reconcile",reconcileTv, (turn, jobs) => ({dependencies:tvRecovery(db,jobs,providers,turn),input:undefined})),
   ] as const;

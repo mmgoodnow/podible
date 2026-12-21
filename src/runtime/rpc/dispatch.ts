@@ -1,4 +1,6 @@
 import type { Database } from "bun:sqlite";
+import { familyIdentity } from "@podible/application/formats";
+import { requireCatalogHost } from "../family-host";
 import type { JobStore } from "../../db/job-store";
 import { identity } from "../persistence/accounts";
 import { startJobs } from "../persistence/jobs";
@@ -62,7 +64,6 @@ const help = Object.freeze(Object.keys(jsonMethods).sort().map(name => {
 
 function registry(db: Database, jobs: JobStore, services: RpcServices, providers: RpcProviders) {
   const { bookTorrentClient, itemServices, movieServices, startTime } = services;
-  const displays = itemServices?.displays ?? [];
   const bindings = [
     ...auth(db, jobs, help),
     ...agent(db, jobs),
@@ -74,10 +75,10 @@ function registry(db: Database, jobs: JobStore, services: RpcServices, providers
     ...issues(db, jobs),
     ...items(db, jobs, itemServices),
     ...jobRoutes(db, jobs),
-    ...library(db, jobs, bookTorrentClient, displays),
-    ...movieDualWrite(db, jobs),
+    ...library(db, jobs, bookTorrentClient, itemServices),
+    ...movieDualWrite(db, jobs, itemServices),
     ...movieShadow(db, jobs),
-    ...movies(db, jobs, movieServices, displays),
+    ...movies(db, jobs, movieServices, itemServices),
     ...notifications(db, jobs),
     ...openlibrary(db, jobs),
     ...recovery(db, jobs, itemServices),
@@ -87,11 +88,11 @@ function registry(db: Database, jobs: JobStore, services: RpcServices, providers
     ...transferMetrics(db, jobs),
     ...tvShadow(db, jobs),
     ...adminWeb(db, jobs, bookTorrentClient, providers["admin-web"]),
-    ...catalog(db, jobs, movieServices, providers.catalog),
+    ...catalog(db, jobs, movieServices, providers.catalog, itemServices),
     ...retention(db, jobs, providers.retention),
     ...stewardship(db, jobs, providers.stewardship),
     ...torrentRetirement(db, jobs, providers["torrent-retirement"]),
-    ...tv(db, jobs, providers.tv),
+    ...tv(db, jobs, providers.tv, itemServices),
     ...tvRetention(db, jobs, providers["tv-retention"]),
   ];
   const byMethod = new Map<RpcMethodDefinition, Binding>();
@@ -138,9 +139,12 @@ function actorFor(request: Request, session: SessionWithUserRow | null): Dispatc
 
 // HTTP shares its already-started job lifecycle. Standalone RPC starts one here.
 export function createRpcDispatcher(db: Database, services: RpcServices, providers: RpcProviders = {},
-  jobs = startJobs(db)): RpcDispatcher {
+  started = startJobs(db)): RpcDispatcher {
+  requireCatalogHost(services.itemServices);
+  const jobs = services.itemServices ? started.forFamilies(services.itemServices.registrations.map(familyIdentity)) : started;
   const entries = registry(db, jobs, services, providers);
-  const streams = bindStreams(db, jobs, services.acquisitionEvents, services.acquisitionTransmission, services.bookTorrentClient);
+  const streams = bindStreams(db, jobs, services.acquisitionEvents, services.acquisitionTransmission,
+    services.bookTorrentClient, services.itemServices);
   const accounts = identity(db);
   const findSession = accounts.getSessionByTokenHash.bind(accounts);
   return function forRequest(request: Request) {

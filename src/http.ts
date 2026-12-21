@@ -4,6 +4,7 @@ import { bindLibraryRefresh } from "./application/library-refresh";
 import { bindPlexSelection } from "./application/plex-selection";
 import { receiveRelease, type ReleaseIntake } from "./application/release-intake";
 import { identity, settings } from "./runtime/persistence/accounts";
+import { bookDelivery } from "./runtime/persistence/book-delivery";
 import { assets, catalog, chapters } from "./runtime/persistence/books";
 import { itemJobs, operations, startJobs } from "./runtime/persistence/jobs";
 import { activityReads } from "./runtime/persistence/queries";
@@ -43,9 +44,11 @@ import { createAutobrrRoutes } from "./http/autobrr-routes";
 import { AUTOBRR_WEBHOOK_PATH, parseAutobrrRelease, type AutobrrConfig } from "./media/autobrr";
 import { enqueueReleaseMatches } from "./media/enqueue-release-matches";
 import { createRpcDispatcher, type RpcProviders } from "./runtime/rpc/dispatch";
+import { viewerIdentity } from "./runtime/rpc/viewer";
 import type { RpcServices } from "./runtime/rpc/binding";
 import { AcquisitionEvents } from "./runtime/acquisition-events";
 import { linkedFamilies } from "./media/formats";
+import { familyIdentity } from "@podible/application/formats";
 import { bindCatalogs } from "./runtime/family-host";
 
 export function createPodibleFetchHandler(
@@ -64,7 +67,7 @@ export function createPodibleFetchHandler(
   const itemServices = bindCatalogs(families);
   const app = new Hono<HttpEnv>();
 
-  const jobs = startJobs(db);
+  const jobs = startJobs(db, undefined, itemServices.registrations.map(familyIdentity));
   const accounts = identity(db);
   const config = settings(db);
   const transaction = jobs.transaction.bind(jobs);
@@ -159,32 +162,35 @@ export function createPodibleFetchHandler(
   }
 
   const books = catalog(db, jobs);
-  const files = assets(db, jobs);
+  const delivery = bookDelivery(db, assets(db, jobs), () => viewerIdentity(itemServices, "book"));
   const analysis = chapters(db);
   const usage = itemJobs(db, jobs).store;
   const accessed = usage.accessed.bind(usage);
   const getBookRow = books.getBookRow.bind(books);
-  const getAssetFiles = files.getAssetFiles.bind(files);
-  const editions = files.editions.bind(files);
+  const { getAssetFiles, listAssetsByBook } = delivery;
   const playback = {
-    assets: { getManifestationWithContainers: files.getManifestationWithContainers.bind(files) },
+    assets: { getManifestationWithContainers: delivery.recording },
     chapters: { transcript: analysis.transcript.bind(analysis), analysis: analysis.analysis.bind(analysis) },
   };
   app.route("/app", spa);
   app.route("/web-assets", spa);
-  app.route("/assets", createAssetsIndexRoutes(bindAssetIndex({
-    assets: { listAssetsByBook: files.listAssetsByBook.bind(files), getAssetFiles },
-  })));
+  app.route("/assets", createAssetsIndexRoutes(bindAssetIndex({ assets: { listAssetsByBook, getAssetFiles } })));
   app.route("/stream", createStreamRoutes(bindStream(playback, getBookRow, accessed)));
   app.route("/chapters", createChaptersRoutes(bindChapters(playback)));
   app.route("/transcripts", createTranscriptsRoutes(bindTranscript(playback)));
   app.route("/covers", createCoverRoutes({ catalog: { getBookRow } }));
-  app.route("/ebook", createEbookRoutes(bindEbook({
-    getAssetWithFiles: files.getAssetWithFiles.bind(files), editions,
-  }, accessed)));
-  app.route("/", createFeedRoutes(bindFeed({
-    catalog: { getBookRow, listAllBooks: books.listAllBooks.bind(books) },
-    assets: { editions, getAssetFiles },
+  app.route("/ebook", createEbookRoutes(bindEbook(delivery.ebook, accessed)));
+  app.route("/", createFeedRoutes(bindFeed(() => {
+    let batch: ReturnType<typeof delivery.editions>;
+    const editions = (id: number) => batch.get(id)!;
+    const rows = books.listAllBooks(ids => {
+      batch = delivery.editions(ids);
+      return { editions };
+    });
+    return {
+      catalog: { getBookRow, listAllBooks: () => rows },
+      assets: { editions, getAssetFiles },
+    };
   }, () => {
     const { title, author } = (config.readSettings() ?? defaultSettings()).feed;
     return { title, author };

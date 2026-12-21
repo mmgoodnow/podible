@@ -1,4 +1,4 @@
-import { movieFamily } from "@podible/movies/family";
+import { movies } from "../media/movie-registration";
 import type { MovieRepo } from "./repo";
 import type { Movie } from "./types";
 import { contentFile, plexEvidence, publishToPlex, reconcileView, type PublicationRequest, type ViewRoots } from "../media/publication";
@@ -20,7 +20,7 @@ export function movieProjection(repo: MovieView, roots: MovieViewRoots, targetId
   const entries = files.map((file, index) => {
     const {extension,contentPath} = contentFile(roots.contentRoot,file.relativePath);
     return {
-      relativePath:movieFamily.publication("movie:"+targetId,String(versionId),{movie,index,extension}),
+      relativePath:movies.policy.publication("movie:"+targetId,String(versionId),{movie,index,extension}),
       contentPath,sizeBytes:file.sizeBytes,
     };
   });

@@ -43,14 +43,12 @@ export function bindTranscript({ assets, chapters }: Parameters<typeof currentTr
   return (id: number) => currentTranscriptPath(reads, id);
 }
 
-export function bindEbook(assets: Pick<BookAssets, "getAssetWithFiles" | "editions">, accessed: Accessed) {
+export function bindEbook(readEbook: BookAssets["getAssetWithFiles"], accessed: Accessed) {
   return async (id: number, download: boolean) => {
-    const target = assets.getAssetWithFiles(id);
+    const target = readEbook(id);
     if (!target) return null;
     const { asset: { book_id, manifestation_id, mime }, files: [first] } = target;
-    if ((mime !== "application/epub+zip" && mime !== "application/pdf") ||
-        !assets.editions(book_id).options.some(option => option.manifestation.kind === "ebook" &&
-          option.containers.some(asset => asset.id === id)) || !first) return null;
+    if ((mime !== "application/epub+zip" && mime !== "application/pdf") || !first) return null;
     const file = Bun.file(first.path);
     if (!(await file.exists())) return null;
     if (download && manifestation_id && file.size) accessed("ebook:" + book_id, "book:" + manifestation_id);

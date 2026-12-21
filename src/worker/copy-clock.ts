@@ -1,5 +1,8 @@
 import type { Database } from "bun:sqlite";
+import { familyIdentity } from "@podible/application/formats";
+import { workerRegistrations } from "../runtime/family-host";
 import { runCopyDispatch } from "../media/reuse-dispatch";
+import type { SeedAdmission } from "../media/seed-queue";
 import { assets, catalog } from "../runtime/persistence/books";
 import { operations, itemJobs } from "../runtime/persistence/jobs";
 import { retention, selections } from "../runtime/persistence/lifecycle";
@@ -10,16 +13,19 @@ import { workerJobs } from "./job-connection";
 // A publication kick and the independent clock use the same durable intent.
 // runCopyDispatch admits copies only inside advance on that intent's claim.
 export function bindCopyDispatch(db: Database, services?: Parameters<typeof runCopyDispatch>[2]) {
-  const jobs = workerJobs(db);
+  const jobs = workerJobs(db).forFamilies(workerRegistrations({itemServices:services}).map(familyIdentity));
   const ops = operations(db);
-  const books = catalog(db, jobs), files = assets(db, jobs), items = itemJobs(db, jobs);
+  const books = catalog(db, jobs), files = assets(db, jobs);
+  const items = itemJobs(db, jobs);
   const seeds = crossSeed(db), inbox = releaseInbox(db), selected = selections(db);
   const films = movies(db), series = tv(db), policy = retention(db);
   const commands = {
     operations: { claimIndependent: ops.claimIndependent.bind(ops), advance: ops.advance.bind(ops) },
-    transaction: jobs.transaction.bind(jobs),
     getJobStatus: jobs.getJobStatus.bind(jobs),
-    createJob: jobs.createJob.bind(jobs),
+    createJob({ payload, idempotencyKey, maxAttempts }: Parameters<SeedAdmission["createJob"]>[0]) {
+      const { id } = jobs.createJob({ type: "torrent_reuse", payload, idempotencyKey, maxAttempts });
+      return { id };
+    },
     assets: { listAssetsByBook: files.listAssetsByBook.bind(files) },
     catalog: { getBookRow: books.getBookRow.bind(books) },
     movies: { target: films.target.bind(films) },

@@ -22,9 +22,10 @@ import { MetainfoHttpError } from "../../src/media/offers";
 import { createFixtureMovieServices, fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
 import { testWorker, type WorkerHost } from "../fixtures/native-worker";
 import { crossSeedCommandSchema, crossSeedCommandHash } from "../../src/media/cross-seed-state";
-import { queueCrossSeed, crossSeedPlan, crossSeedOffer, queueSelectedCrossSeeds, reuseCandidate } from "../../src/media/cross-seed";
+import { queueCrossSeed, crossSeedPlan, crossSeedOffer, queueMatchedReuse, reuseCandidate } from "../../src/media/cross-seed";
+import { queueSelectedCrossSeeds } from "../fixtures/selected-cross-seeds";
 import { indexerTrafficPrometheus } from "../../src/media/indexer-traffic";
-import { rememberSelectedCopies, selectedCopyOffer } from "../../src/media/selected-copies";
+import { rememberSelectedCopies, selectedCopyId, selectedCopyOffer } from "../../src/media/selected-copies";
 import { discoveryTick, feedTask } from "../fixtures/feed-worker";
 import { canReuse } from "../../src/media/reuse-policy";
 import { assertCrossSeedDemand } from "../../src/media/cross-seed";
@@ -305,6 +306,30 @@ test("tail differences do not trigger an up-front hash or repair of shared files
     expect((await execute(f)).outcome).toMatchObject({ kind: "seeding", verification: "assumed" });
     expect(f.counts().adds).toBe(1);
     expect(await fs.readFile(f.canonical, "utf8")).toBe("abcdefgX");
+  } finally { await f.cleanup(); }
+});
+
+test("one admission batch preserves the selected operation when an RSS alias has the same hash", async () => {
+  const f = await fixture();
+  try {
+    const { scope, releaseId } = f.command;
+    const alias = { ...crossSeedOffer(forCrossSeedOffer(f.repo), f.command), key: "retained-alias" };
+    const primary = { ...alias, key: "primary", provider: "Primary", infoHash: null };
+    const group = rememberSelectedCopies(forRememberSelectedCopies(f.repo), scope, 1, primary, [alias]);
+    const selectionCopyId = group.copies[0]!.id;
+    const revision = f.repo.crossSeed.contentRevision(scope);
+    const operationId = selectedCopyId(JSON.stringify([scope.media, scope.targetId, alias.key, revision, null]));
+    const results = queueMatchedReuse(forQueueCrossSeed(f.repo), scope, [
+      { selectionCopyId, origin: "acquisition-search" }, { releaseId: releaseId!, origin: "rss" },
+    ]);
+    expect(results.map(r => r.queued)).toEqual([true, false]);
+    expect(results[1]!.receipt.jobId).toBe(results[0]!.receipt.jobId);
+    expect(f.repo.crossSeed.receipts()).toMatchObject([{
+      command: { operationId, selectionCopyId, scope }, feedReleaseId: releaseId,
+      origins: ["acquisition-search", "rss"], inventoryRevision: revision,
+    }]);
+    expect(f.repo.jobs.listJobsByType("torrent_reuse")).toHaveLength(1);
+    expect(f.counts()).toEqual({ adds: 0, resumes: 0, stops: 0 });
   } finally { await f.cleanup(); }
 });
 
