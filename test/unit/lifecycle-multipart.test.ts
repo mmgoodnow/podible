@@ -11,7 +11,9 @@ import { historicalWriter } from "../fixtures/jobs";
 import { testStores, type TestStores } from "../fixtures/stores";
 import { publicationSnapshot } from "../../src/worker/publish-versions";
 import { incumbents } from "../../src/worker/selection";
-import { albumClients } from "../fixtures/album";
+import { albumIntegrations } from "../fixtures/album";
+import { linkFamilies } from "../../src/media/formats";
+import { bindWorkerFamilies } from "../../src/runtime/family-host";
 import { tickJob } from "../fixtures/native-worker";
 import { fingerprint } from "../../src/media/ranking";
 import { damageOrigin } from "../fixtures/origin-damage";
@@ -214,15 +216,15 @@ function stagedJob(db:Database, multipart = true) {
 async function resume(repo:TestStores, publisher:Publisher) {
   const root = mkdtempSync(join(tmpdir(),"multipart-"));
   try {
-    const {services} = albumClients(root);
+    const {clients,policy} = albumIntegrations(root);
     // This fixture models a single track rather than the full concert catalog.
-    const families = services.families.map(family=>({...family,catalog:()=>({
+    const family = {...policy,catalog:()=>({
       workId:"album",items:[{id:"track",format:"audio",policyKey:"standard"}],
-    })}));
+    })};
     const unexpected = async ():Promise<never>=>{ throw Error("Unexpected publisher request"); };
-    return await tickJob({db: repo.db,getSettings:()=>repo.settings.ensureSettings(),itemServices:{
-      ...services,families,submitted:unexpected,publish:unexpected,verify:unexpected,retract:unexpected,...publisher,
-    }},writer);
+    Object.assign(clients.publisher, {submitted:unexpected,publish:unexpected,verify:unexpected,retract:unexpected,...publisher});
+    return await tickJob({db: repo.db,getSettings:()=>repo.settings.ensureSettings(),
+      ...bindWorkerFamilies(linkFamilies(clients,family))},writer);
   } finally { rmSync(root,{recursive:true,force:true}); }
 }
 

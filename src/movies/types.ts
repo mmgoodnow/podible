@@ -16,6 +16,11 @@ export const movieSchema = z.object({
   releaseDate: z.iso.date().optional(),
 });
 export const catalogMovieSchema = movieSchema.omit({ id: true });
+export const movieCopies = z.array(z.object({
+  width: z.number().int().positive(), height: z.number().int().positive(),
+}));
+export const availableMovieSchema = catalogMovieSchema.extend({ availableCopies: movieCopies });
+export type AvailableMovie = z.infer<typeof availableMovieSchema>;
 export type CatalogMovie = z.infer<typeof catalogMovieSchema>;
 export type Movie = z.infer<typeof movieSchema>;
 

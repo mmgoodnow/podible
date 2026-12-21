@@ -2,8 +2,11 @@ import { randomUUID } from "node:crypto";
 
 import type { AssetRow, LibraryBook, MediaType } from "../app-types";
 import type { OpenLibraryCandidate } from "../library/openlibrary";
+import { pseudoProgressForBook } from "../library/progress";
+import { deriveBookStatus } from "../library/status";
 import { ApplicationError } from "./error";
 import { refreshLibrary } from "./library-refresh";
+import { listMovieRequests } from "./movies";
 import type { LibraryPlayback } from "./playback";
 import type { CurrentProfile } from "./profile";
 import { enrichLibraryBookProgress } from "./progress";
@@ -25,16 +28,52 @@ type Page = Playback & {
 };
 
 function withPlayback(d: Playback, book: LibraryBook) {
-  return { ...book, playback: d.playback(book.id) };
+  const playback = d.playback(book.id);
+  const audioStatus = book.audioStatus === "imported" && !playback.audio ? "wanted" : book.audioStatus;
+  const ebookStatus = book.ebookStatus === "imported" && !playback.ebook ? "wanted" : book.ebookStatus;
+  if (audioStatus === book.audioStatus && ebookStatus === book.ebookStatus) return { ...book, playback };
+  return { ...book, playback, audioStatus, ebookStatus, status: deriveBookStatus(audioStatus, ebookStatus),
+    fullPseudoProgress: pseudoProgressForBook(audioStatus, ebookStatus) };
 }
 
-export function readLibraryPage(d: Page, input: List) {
+function bookPage(d: Page, input: List) {
   const page = d.list(input.limit ?? 50, input.cursor, input.q);
   return { ...page, items: page.items.map(book => withPlayback(d, book)) };
 }
 
+export type CatalogSelection = { family: string; limit?: number; cursor?: number };
+export type CatalogDetail = { family: string; workId: string; itemId?: string };
+
+type Entry = {
+  workId: string; itemId: string; title: string; itemTitle: string; position: number;
+  requestIds: string[]; files: number[];
+};
+type Catalog = { catalog(): { entries: Entry[]; nextCursor?: number } | null };
+
+function readCatalog(d: Catalog, input: CatalogSelection | CatalogDetail) {
+  const page = d.catalog();
+  if (!page || ("workId" in input && !page.entries.length))
+    throw new ApplicationError(-32000, "Library item not found", { error: "not_found" });
+  const catalog = page.entries.map(entry => ({
+    ...entry, ready: entry.files.length > 0, requestedByMe: entry.requestIds.length > 0,
+  }));
+  return { family: input.family, catalog, ...(page.nextCursor && { nextCursor: page.nextCursor }) };
+}
+
+export function readLibraryPage(d: Page | Catalog, input: List | CatalogSelection) {
+  if ("catalog" in d && "family" in input) return { items: [], ...readCatalog(d, input) };
+  if ("list" in d && !("family" in input)) return bookPage(d, input);
+  throw new ApplicationError(-32602, "Invalid library selection");
+}
+
+export function listRequests(d: Parameters<typeof listMovieRequests>[0] | Catalog, input: {} | CatalogSelection) {
+  if ("catalog" in d && "family" in input) return { requests: [], ...readCatalog(d, input) };
+  if ("myRequests" in d && !("family" in input)) return listMovieRequests(d);
+  throw new ApplicationError(-32602, "Invalid request selection");
+}
+
 export function bootstrapLibrary(d: Page & { profile(): CurrentProfile }, input: Omit<List, "cursor">) {
-  return { ...d.profile(), q: input.q ?? "", library: readLibraryPage({ list: d.list, playback: d.playback }, input) };
+  return { ...d.profile(), q: input.q ?? "", library: bookPage(d, input) };
 }
 
 // Signed release locations remain in the response adapter.
@@ -51,7 +90,10 @@ type Detail = Playback & Progress & Releases & {
     "source_release_id" | "created_at" | "updated_at">[];
 };
 
-export async function bookDetail(d: Detail, { bookId }: BookInput) {
+export async function bookDetail(d: Detail | Catalog, input: BookInput | CatalogDetail) {
+  if ("catalog" in d && "family" in input) return readCatalog(d, input);
+  if (!("book" in d) || !("bookId" in input)) throw new ApplicationError(-32602, "Invalid library selection");
+  const { bookId } = input;
   const book = d.book();
   requireBook(bookId, book);
   const enriched = await enrichLibraryBookProgress(book, d.readTransfers);

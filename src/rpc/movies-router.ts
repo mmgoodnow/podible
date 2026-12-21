@@ -1,9 +1,10 @@
 import { z } from "zod";
 import { defineMethod, defineRouter } from "./framework";
 import { positiveIntSchema, emptyParamsSchema } from "./schemas";
-import { catalogMovieSchema, moviePageExtrasSchema } from "../movies/types";
+import { catalogMovieSchema, movieCopies, moviePageExtrasSchema } from "../movies/types";
 import { movieRequestViewSchema } from "../movies/contracts";
 import { movieVersionSpecSchema } from "@podible/movies/versions";
+import { catalogPage, catalogSelection } from "./library-router";
 
 const requestParams = z.object({ requestId: positiveIntSchema });
 const requestResult = z.object({ request: movieRequestViewSchema });
@@ -36,6 +37,7 @@ export const moviesRouter = defineRouter({
       movie: catalogMovieSchema,
       requests: z.array(movieRequestViewSchema),
       availableInLibrary: z.boolean(),
+      availableCopies: movieCopies,
     }),
   }),
   pageExtras: defineMethod({
@@ -55,9 +57,12 @@ export const movieRequestsRouter = defineRouter({
   list: defineMethod({
     auth: "user",
     readOnly: true,
-    summary: "List the user's movie requests and progress.",
-    paramsSchema: emptyParamsSchema,
-    resultSchema: z.object({ requests: z.array(movieRequestViewSchema) }),
+    summary: "List my movie requests and progress or my requests for a registered family.",
+    paramsSchema: z.union([z.strictObject({}), catalogSelection]),
+    resultSchema: z.union([
+      z.strictObject({ requests: z.array(movieRequestViewSchema) }),
+      catalogPage.extend({ requests: z.array(movieRequestViewSchema).length(0) }),
+    ]),
   }),
   get: defineMethod({
     auth: "user",

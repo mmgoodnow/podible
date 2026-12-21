@@ -38,7 +38,7 @@ async function probe(kind: Kind, root: string) {
   const repo = testStores(db);
   const settings = repo.settings.ensureSettings();
   const user = repo.identity.upsertUser({provider:"local",providerUserId:"probe",username:"probe",isAdmin:false});
-  const { services, published } = albumClients(root);
+  const { services, published, families } = albumClients(root);
   const cooldown = async (): Promise<never> => { throw new ProviderFailure("Fixture cooldown", 60_000, true); };
   settings.libraryRoot = root;
   settings.movies.managedRoot = root;
@@ -59,7 +59,7 @@ async function probe(kind: Kind, root: string) {
   const bookJobsToCheck = new Set<number>();
   if (kind === "item_lifecycle") {
     repo.identity.createSession(user.id, hashSessionToken("probe"), null, "browser");
-    const fetch = createPodibleFetchHandler(repo.db, Date.now(), null, {itemServices:services});
+    const fetch = createPodibleFetchHandler(repo.db, Date.now(), null, {families});
     const response = await fetch(new Request("http://localhost/rpc", {
       method:"POST", headers:{cookie:"podible_session=probe","Content-Type":"application/json"},
       body:JSON.stringify({jsonrpc:"2.0",id:1,method:"items.request",params:album}),

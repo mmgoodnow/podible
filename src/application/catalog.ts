@@ -1,7 +1,7 @@
 import type { z } from "zod";
 import type { homeDiscoverySchema } from "../media/home-discovery";
 import type { homeRecentSchema } from "../media/home-recent";
-import type { CatalogMovie } from "../movies/types";
+import type { AvailableMovie } from "../movies/types";
 import type { tvRequestProgressSchema } from "../tv/request-progress";
 import type { tvCatalogEntrySchema } from "../tv/types";
 import { ApplicationError } from "./error";
@@ -30,7 +30,7 @@ export async function catalogBackdrop(d: Artwork, { tmdbId }: { kind: "movie" | 
 }
 
 export function availableCatalog(d: {
-  movies(query: string, limit: number): CatalogMovie[];
+  movies(query: string, limit: number): AvailableMovie[];
   tv(query: string, limit: number): TvCard[];
 }, { query, limit }: { query: string; limit: number }) {
   const movies = d.movies(query, limit + 1), tv = d.tv(query, limit + 1);

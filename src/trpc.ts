@@ -4,11 +4,12 @@ import {
 import { z } from "zod";
 import { authRouter } from "./rpc/auth-router";
 import type { RpcMethodDefinition } from "./rpc/framework";
-import { libraryRouter } from "./rpc/library-router";
+import { catalogSelection, libraryRouter } from "./rpc/library-router";
 import { bookWebRouter } from "./rpc/book-web-router";
 import { openLibraryRouter } from "./rpc/openlibrary-router";
 import { importRouter } from "./rpc/import-router";
 import { RpcError } from "./rpc/shared";
+import { publicFailureMessage } from "./rpc/public-error";
 import type { RpcContext } from "./http/rpc-context";
 import { moviesRouter, movieRequestsRouter } from "./rpc/movies-router";
 import { issuesRouter } from "./rpc/issues-router";
@@ -33,9 +34,24 @@ import { notificationsRouter } from "./rpc/notifications-router";
 import { transferScope } from "./runtime/acquisition-transfer-contracts";
 
 const t = initTRPC.context<RpcContext>().create({
+  isDev: false,
+  errorFormatter({ shape, error }) {
+    return shape.data.code === "INTERNAL_SERVER_ERROR"
+      ? { ...shape, message: publicFailureMessage(error) }
+      : shape;
+  },
   sse: { ping: { enabled: true, intervalMs: 20_000 }, client: { reconnectAfterInactivityMs: 50_000 } },
 });
 const id = z.number().int().positive();
+const page = { limit: id.max(200).optional(), cursor: id.optional() };
+const familyPage = catalogSelection.extend(page);
+const libraryPage = z.union([z.strictObject({ ...page, q: z.string().optional() }), familyPage]);
+// Infinite queries add transport metadata. Keep every selector for strict validation.
+const libraryPageInput = z.preprocess((input: z.input<typeof libraryPage>) => {
+  if (!input || typeof input !== "object" || Array.isArray(input) || !("direction" in input)) return input;
+  const { direction, ...params } = input;
+  return direction === "forward" || direction === "backward" ? params : input;
+}, libraryPage);
 const bookInput = z.object({ bookId: id });
 const media = z.enum(["audio", "ebook"]);
 function freshArtwork<T extends { coverUrl: string | null; updatedAt: string }>(book: T): T {
@@ -63,10 +79,7 @@ const procedure = t.procedure.use(async ({ next }) => {
               : notFound
                 ? "NOT_FOUND"
                 : "INTERNAL_SERVER_ERROR",
-      message:
-        cause.code === -32000 && !notFound
-          ? "The operation could not be completed"
-          : cause.message,
+      message: cause.message,
       cause,
     });
   }
@@ -284,7 +297,7 @@ export const appRouter = t.router({
     request: forward(moviesRouter.routes.request),
   }),
   requests: t.router({
-    list: forward(movieRequestsRouter.routes.list),
+    list: forward(movieRequestsRouter.routes.list, { input: z.union([z.strictObject({}), familyPage]) }),
     get: forward(movieRequestsRouter.routes.get),
     retry: forward(movieRequestsRouter.routes.retry),
     checkUpgrade: forward(movieRequestsRouter.routes.checkUpgrade),
@@ -327,15 +340,11 @@ export const appRouter = t.router({
     withdraw: forward(libraryRouter.routes.withdraw),
     delete: forward(libraryRouter.routes.delete),
     list: forward(libraryRouter.routes.list, {
-      input: z.object({
-        limit: z.number().int().positive().max(200).optional(),
-        q: z.string().optional(),
-        cursor: id.optional(),
-      }),
+      input: libraryPageInput,
       map: result => ({ ...result, items: result.items.map(freshArtwork) }),
     }),
     get: forward(libraryRouter.routes.get, {
-      map: result => ({ ...result, book: freshArtwork(result.book) }),
+      map: result => "book" in result ? { ...result, book: freshArtwork(result.book) } : result,
     }),
   }),
 });

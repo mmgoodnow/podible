@@ -62,6 +62,7 @@ const help = Object.freeze(Object.keys(jsonMethods).sort().map(name => {
 
 function registry(db: Database, jobs: JobStore, services: RpcServices, providers: RpcProviders) {
   const { bookTorrentClient, itemServices, movieServices, startTime } = services;
+  const displays = itemServices?.displays ?? [];
   const bindings = [
     ...auth(db, jobs, help),
     ...agent(db, jobs),
@@ -73,10 +74,10 @@ function registry(db: Database, jobs: JobStore, services: RpcServices, providers
     ...issues(db, jobs),
     ...items(db, jobs, itemServices),
     ...jobRoutes(db, jobs),
-    ...library(db, jobs, bookTorrentClient),
+    ...library(db, jobs, bookTorrentClient, displays),
     ...movieDualWrite(db, jobs),
     ...movieShadow(db, jobs),
-    ...movies(db, jobs, movieServices),
+    ...movies(db, jobs, movieServices, displays),
     ...notifications(db, jobs),
     ...openlibrary(db, jobs),
     ...recovery(db, jobs, itemServices),
@@ -161,6 +162,13 @@ export function createRpcDispatcher(db: Database, services: RpcServices, provide
       const { operation, select } = entry.binding;
       const { dependencies, input, present } = select(actor, parsed);
       const result = await rpcInvoker.invoke(entry.name, operation, dependencies, input, actor.userId);
+      // A provider read may outlive the session that authorized its projection.
+      if (method.readOnly && method.auth !== "public" && session) {
+        const current = authenticate();
+        if (!current || current.id !== session.id || current.user_id !== session.user_id ||
+            current.kind !== session.kind || current.is_admin !== session.is_admin)
+          throw new RpcError(-32001, "Unauthorized");
+      }
       return parseMethodResult(method, present ? present(result) : result);
     }
 

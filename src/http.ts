@@ -52,13 +52,18 @@ export function createPodibleFetchHandler(
   db: Database,
   startTime: number,
   buildInfo: BuildInfo | null = BUILD_INFO,
-  dependencies: Omit<RpcServices, "startTime"> & {
+  dependencies: Omit<RpcServices, "startTime" | "itemServices"> & {
+    families?: typeof linkedFamilies;
     metricsTokenDigestPath?: string;
     autobrr?: AutobrrConfig;
     rpcProviders?: RpcProviders;
   } = {},
 ): (request: Request) => Promise<Response> {
+  if ("itemServices" in dependencies) throw Error("Expected a static family registration");
+  const { families = linkedFamilies } = dependencies;
+  const itemServices = bindCatalogs(families);
   const app = new Hono<HttpEnv>();
+
   const jobs = startJobs(db);
   const accounts = identity(db);
   const config = settings(db);
@@ -77,7 +82,6 @@ export function createPodibleFetchHandler(
     touchSessionWithoutWaiting: accounts.touchSessionWithoutWaiting.bind(accounts),
   } }));
   const { movieServices, bookTorrentClient, acquisitionTransmission, rpcProviders } = dependencies;
-  const itemServices = dependencies.itemServices ?? bindCatalogs(linkedFamilies);
   const forRequest = createRpcDispatcher(db, {
     startTime, itemServices, movieServices, bookTorrentClient, acquisitionTransmission,
     acquisitionEvents: dependencies.acquisitionEvents ?? new AcquisitionEvents(),

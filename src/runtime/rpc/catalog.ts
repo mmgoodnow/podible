@@ -1,4 +1,5 @@
 import type { JobStore } from "../../db/job-store";
+import { readTvClaims } from "../../db/lifecycle/publication-reads";
 import type { Database } from "bun:sqlite";
 import { settings } from "../persistence/accounts";
 import { readHomeRecent } from "../persistence/queries";
@@ -33,10 +34,9 @@ function showProgress(db: Database, jobs: JobStore) {
       entry: shows.entry.bind(shows),
       showAcquisitions: shows.showAcquisitions.bind(shows),
       showProgressEvents: shows.showProgressEvents.bind(shows),
-      showRequestedEpisodeIds: shows.showRequestedEpisodeIds.bind(shows),
+      claims: (entryId: number, userId: number) => readTvClaims(db, { entryId, userId }),
       requestDownloadObservations: shows.requestDownloadObservations.bind(shows),
       publishingEpisodeIds: shows.publishingEpisodeIds.bind(shows),
-      requestHistory: shows.requestHistory.bind(shows),
     },
   };
 }
@@ -47,17 +47,20 @@ async function visibleShow(source: ReturnType<typeof showProgress>, userId: numb
   const requests = tv.showRequests(entryId, userId);
   const entry = available.size || requests.length ? tv.entry(entryId) : null;
   if (!entry) return null;
-  const acquisitions = tv.showAcquisitions(entry.id), events = tv.showProgressEvents(entry.id);
+  const requested = tv.claims(entry.id, userId);
+  const byEpisode = new Map([...requested.values()].flat().map(item => [item.episode_id, item] as const));
+  const items = [...byEpisode.values()];
+  const relevant = new Set(items.map(item => item.attempt_id));
+  const acquisitions = tv.showAcquisitions(entry.id).filter(a => relevant.has(a.id));
+  const events = tv.showProgressEvents(entry.id);
   const seeds = source.crossSeed.showRegistrations(entry.id);
   const jobStatuses = source.getJobStatuses([
     ...acquisitions.flatMap(a => a.job_id === null ? [] : [a.job_id]),
     ...seeds.flatMap(s => s.registered ? [] : [s.jobId]),
   ]);
-  const requested = tv.showRequestedEpisodeIds(entry.id, userId);
-  const requestByEpisode = new Map<number, number>();
-  for (const [id, episodes] of requested) for (const episodeId of episodes) requestByEpisode.set(episodeId, id);
+  const requestByEpisode = new Map(items.map(item => [item.episode_id, item.request_id]));
   const prepared = prepareTvRequestProgress({
-    episodes: entry.episodes, available, events, acquisitions, jobStatuses, requestByEpisode,
+    episodes: entry.episodes, items, available, events, acquisitions, jobStatuses, requestByEpisode,
     readTransfers: ids => tv.requestDownloadObservations(ids),
     readPublishingEpisodes: ids => tv.publishingEpisodeIds(ids),
   });
@@ -71,9 +74,10 @@ async function visibleShow(source: ReturnType<typeof showProgress>, userId: numb
   return {
     entry: tvCatalogEntrySchema.parse({ ...entry, episodes: [] }), availableEpisodes: available.size, progress,
     requests: requests.filter(r => r.withdrawn_at === null).map(r => {
-      const scope = new Set(requested.get(r.id) ?? []);
+      const items = requested.get(r.id) ?? [];
+      const scope = new Set(items.map(i => i.episode_id));
       const episodes = entry.episodes.filter(ep => scope.has(ep.id));
-      const own = tvRequestProgress({ episodes, available, events, acquisitions: tv.requestHistory(acquisitions, r), jobStatuses });
+      const own = tvRequestProgress({ episodes, items, available, events, acquisitions, jobStatuses });
       return { id: r.id, selectedSeasons: nativeTvRequestSeasonNumbers(nativeTvRequestScope(r)),
         seasons: own.seasons.map(s => s.seasonNumber), searchableAiredEpisodes: own.searchableAiredEpisodes };
     }),

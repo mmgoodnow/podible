@@ -13,7 +13,7 @@ type BookTransferReads = Pick<JobStore, "activeBookDownloads"> & Parameters<type
 type TransferAuthorization = {
   readonly catalog: Pick<BookCatalog, "getBookRow" | "claims">;
   readonly movies: Pick<MovieRepo, "requestById">;
-  readonly tv: Pick<TvRepo, "publishedEpisodeIds" | "showRequests">;
+  readonly tv: Pick<TvRepo, "showRequests">;
 };
 type TransferReads = BookTransferReads & Parameters<typeof bookDownloadClient>[0]
   & Pick<JobStore, "getJobStatus" | "getJobStatuses"> & {
@@ -31,7 +31,7 @@ export function canWatchTransfer(repo: TransferAuthorization, userId: number, sc
     const request = repo.movies.requestById(scope.id);
     return request?.user_id === userId && request.withdrawn_at === null;
   }
-  return Boolean(repo.tv.publishedEpisodeIds(scope.id).length || repo.tv.showRequests(scope.id, userId).some(r => r.withdrawn_at === null));
+  return repo.tv.showRequests(scope.id, userId).some(r => r.withdrawn_at === null);
 }
 
 type Reading = {bytesDone:number|null; sizeBytes:number|null; bytesPerSecond:number|null};
@@ -89,6 +89,7 @@ export async function readTransfer(repo: TransferReads, scope: Scope, transmissi
     return parts && aggregate(distinctReadings(parts));
   }
   let sources: AdminTorrentSource[];
+  let stillCurrent: (() => boolean) | undefined;
   if (scope.media === "movie") {
     const request = repo.movies.requestById(scope.id);
     if (!request || request.withdrawn_at !== null) return null;
@@ -102,15 +103,21 @@ export async function readTransfer(repo: TransferReads, scope: Scope, transmissi
     const binding = matching.length === 1 ? matching[0] : undefined;
     sources = binding ? [{ media: "movie", binding }] : [];
   } else {
-    const active = repo.tv.showDownloadingAcquisitions(scope.id);
-    const statuses = repo.getJobStatuses(active.map(a => a.job_id));
-    const ids = active.filter(a => ["queued", "running"].includes(statuses.get(a.job_id) ?? "")).map(a => a.id);
+    const current = () => {
+      const active = repo.tv.showDownloadingAcquisitions(scope.id);
+      const statuses = repo.getJobStatuses(active.map(a => a.job_id));
+      return active.filter(a => ["queued", "running"].includes(statuses.get(a.job_id) ?? "")).map(a => a.id);
+    };
+    const ids = current();
+    // One claim can disappear while another still grants access to the show.
+    stillCurrent = () => JSON.stringify(current()) === JSON.stringify(ids);
     sources = ids.length ? repo.tv.downloadBindings(ids)
       .map(row => ({ media: "tv", binding: { ...row, id: row.torrentId } })) : [];
   }
   const settings = sources.length ? repo.readSettings() : null;
   if (!settings) return null;
   const { observations } = await readAdminTorrents(sources, settings, Date.now(), transmission);
+  if (stillCurrent && !stillCurrent()) return null;
   if (new Set(sources.map(adminTorrentKey)).size !== observations.size) return null;
   const active = [...observations.values()].filter(row => row.active && !row.seedOnly &&
     ["downloading", "download-queued"].includes(row.state) && row.bytesDone < row.sizeBytes);

@@ -1,5 +1,5 @@
 import { dbSql, typedGet, typedAll, typedRun, sql } from "@podible/database";
-import { assertPublicationLinks, checkSharedLinks, publicationSql } from "../db/lifecycle/publication-reads";
+import { assertPublicationLinks, availableEpisodes, checkSharedLinks, publicationSql, readTvClaims } from "../db/lifecycle/publication-reads";
 import { videoFileMembers, videoMembership, videoMembers, videoFiles, verifyRecordedVersion } from "../db/lifecycle/video-members";
 import { sharedVideoTransfers } from "../db/lifecycle/transfer-links";
 import { torrentRecords } from "../db/lifecycle/transfers";
@@ -210,7 +210,7 @@ export class TvRepo extends VideoRepo<"tv", TvStage> {
 
   availableCatalog(query: string, limit: number) {
     return (typedAll(this.db, sql<{ id: number; catalog_key: string; metadata_json: string; availableEpisodes: number }>`SELECT e.id,e.catalog_key,e.metadata_json,COUNT(DISTINCT a.episode_id) AS availableEpisodes
-      FROM tv_entries e JOIN ${sql.raw(publicationSql().episodes)} a ON a.entry_id=e.id
+      FROM tv_entries e JOIN ${sql.raw(availableEpisodes(this.db))} a ON a.entry_id=e.id
       WHERE instr(lower(json_extract(e.metadata_json,'$.title')),lower(${query})) > 0
         OR EXISTS(SELECT 1 FROM json_each(e.metadata_json,'$.aliases') alias WHERE instr(lower(alias.value),lower(${query})) > 0)
       GROUP BY e.id ORDER BY e.id DESC LIMIT ${limit}`))
@@ -220,20 +220,18 @@ export class TvRepo extends VideoRepo<"tv", TvStage> {
       });
   }
   availableEpisodeCount(entryId: number): number {
-    const {tvPolicies,episodes} = publicationSql();
     return typedGet(this.db, sql<{n:number}>`SELECT COUNT(DISTINCT a.episode_id) AS n
-      FROM ${sql.raw(tvPolicies)} t JOIN ${sql.raw(episodes)} a ON a.target_id=t.id WHERE t.entry_id=${entryId}`)!.n;
+      FROM ${sql.raw(availableEpisodes(this.db))} a WHERE a.entry_id=${entryId}`)!.n;
   }
   publishedEpisodeIds(entryId: number): number[] {
-    const {tvPolicies,episodes} = publicationSql();
     return typedAll(this.db, sql<{ id: number }>`SELECT DISTINCT a.episode_id AS id
-      FROM ${sql.raw(tvPolicies)} t JOIN ${sql.raw(episodes)} a ON a.target_id=t.id WHERE t.entry_id=${entryId}`).map(row => row.id);
+      FROM ${sql.raw(availableEpisodes(this.db))} a WHERE a.entry_id=${entryId}`).map(row => row.id);
   }
 
   publishedEpisodeKeys(keys: Iterable<string>): Set<string> {
     return new Set(typedAll(this.db, sql<{ key: string }>`SELECT e.episode_key AS key
       FROM json_each(${JSON.stringify([...keys])}) keys JOIN tv_episodes e ON e.episode_key=keys.value
-      WHERE EXISTS (SELECT 1 FROM ${sql.raw(publicationSql().episodes)} a WHERE a.episode_id=e.id)`).map(row => row.key));
+      WHERE EXISTS (SELECT 1 FROM ${sql.raw(availableEpisodes(this.db))} a WHERE a.episode_id=e.id)`).map(row => row.key));
   }
 
   requestedEpisodeKeys(keys: Iterable<string>, excludingRequestId?: number): Set<string> {
@@ -251,27 +249,13 @@ export class TvRepo extends VideoRepo<"tv", TvStage> {
       ORDER BY r.id DESC`);
   }
 
-  showRequestedEpisodeIds(entryId: number, userId: number): Map<number, number[]> {
-    const history = requestReads;
-    const rows = typedAll(this.db, sql<{ requestId: number; episodeId: number }>`SELECT r.id AS requestId,
-      m.episode_id AS episodeId FROM ${sql.raw(publicationSql().tvPolicies)} t JOIN ${sql.raw(history.tv)} r ON r.target_id=t.id
-      JOIN ${sql.raw(history.wanted)} m ON m.request_id=r.id WHERE t.entry_id=${entryId} AND r.user_id=${userId} AND r.withdrawn_at IS NULL`);
-    const result = new Map<number, number[]>();
-    for (const row of rows) {
-      const ids = result.get(row.requestId) ?? [];
-      ids.push(row.episodeId);
-      result.set(row.requestId, ids);
-    }
-    return result;
-  }
-
   visibleShowId(tmdbId: number, userId: number): number | null {
     const history = requestReads;
     const publications = publicationSql();
     const rows = typedAll(this.db, sql<{ id: number }>`SELECT e.id FROM tv_entries e
       WHERE json_extract(e.metadata_json,'$.tmdbId')=${tmdbId} AND EXISTS (
         SELECT 1 FROM ${sql.raw(publications.tvPolicies)} t WHERE t.entry_id=e.id AND (
-          EXISTS (SELECT 1 FROM ${sql.raw(publications.episodes)} a WHERE a.target_id=t.id)
+          EXISTS (SELECT 1 FROM ${sql.raw(availableEpisodes(this.db))} a WHERE a.target_id=t.id)
           OR EXISTS (SELECT 1 FROM ${sql.raw(history.tv)} r WHERE r.target_id=t.id AND r.user_id=${userId})))
       LIMIT 2`);
     return rows.length === 1 ? rows[0]!.id : null;
@@ -603,27 +587,25 @@ export class TvRepo extends VideoRepo<"tv", TvStage> {
 
   requestCards(userId: number) {
     const history = requestReads;
-    const publications = publicationSql();
+    const claims = readTvClaims(this.db, { userId });
     return typedAll(this.db, sql<{
       entryId: number; requestId: number; key: string; title: string; year: number | null; posterUrl: string | null; tmdbId: number | null;
-      requestedEpisodes: number; availableEpisodes: number; futureEpisodes: number; evicted: 0 | 1; latestJobId: number | null;
+      evicted: 0 | 1; latestJobId: number | null;
       seasons: string;
     }>`SELECT t.entry_id AS entryId,r.id AS requestId,e.catalog_key AS key,
       json_extract(e.metadata_json,'$.title') AS title,json_extract(e.metadata_json,'$.year') AS year,
       json_extract(e.metadata_json,'$.posterUrl') AS posterUrl,json_extract(e.metadata_json,'$.tmdbId') AS tmdbId,
-      COUNT(m.episode_id) AS requestedEpisodes,COUNT(a.episode_id) AS availableEpisodes,
-      SUM(CASE WHEN m.episode_id IS NOT NULL AND a.episode_id IS NULL
-        AND COALESCE(unixepoch(json_extract(ep.metadata_json,'$.airDate')) > ${Math.floor(Date.now() / 1000)},1) THEN 1 ELSE 0 END) AS futureEpisodes,
       COALESCE(p.desired_presence='evicted',0) OR COUNT(m.episode_id)=0 AS evicted,
       ${sql.raw(latestTvJob(this.db))} AS latestJobId,
       json_group_array(DISTINCT n.season) AS seasons
-      FROM ${sql.raw(history.tv)} r JOIN ${sql.raw(publications.tvPolicies)} t ON t.id=r.target_id JOIN tv_entries e ON e.id=t.entry_id
+      FROM ${sql.raw(history.tv)} r JOIN tv_target_keys t ON t.id=r.target_id JOIN tv_entries e ON e.id=t.entry_id
       LEFT JOIN ${sql.raw(history.wanted)} m ON m.request_id=r.id
-      LEFT JOIN tv_episodes ep ON ep.id=m.episode_id
-      LEFT JOIN ${sql.raw(publications.episodes)} a ON a.target_id=t.id AND a.episode_id=m.episode_id
       LEFT JOIN tv_episode_numbering n ON n.entry_id=t.entry_id AND n.episode_id=m.episode_id AND n.scheme='tvdb:aired'
       LEFT JOIN retention_resources p ON p.namespace='tv-target' AND p.resource_id=CAST(t.id AS TEXT)
-      WHERE r.user_id=${userId} AND r.withdrawn_at IS NULL GROUP BY r.id ORDER BY r.id DESC`);
+      WHERE r.user_id=${userId} AND r.withdrawn_at IS NULL GROUP BY r.id ORDER BY r.id DESC`).map(card => {
+      const items = claims.get(card.requestId) ?? [];
+      return { ...card, items, requestedEpisodes: items.length, availableEpisodes: items.filter(i => i.version_id !== null).length };
+    });
   }
 
   canAccessTarget(userId: number, targetId: number): boolean {

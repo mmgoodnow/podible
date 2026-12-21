@@ -10,7 +10,7 @@ import { writeFileSync } from "node:fs";
 import { catalogDescriptor, type CatalogClients } from "../../src/media/item-family";
 import { type Coverage } from "@podible/engine/item";
 import { type Selection } from "@podible/application/item-command";
-import { bindItemServices, itemStorage } from "../../src/runtime/family-host";
+import { bindWorkerFamilies, itemStorage } from "../../src/runtime/family-host";
 import { linkFamilies } from "../../src/media/formats";
 import type { FileRecord, Listing } from "@podible/engine/item";
 import { album, albumPolicy, tracks, workId, type Disc } from "./album-family";
@@ -57,7 +57,8 @@ function readTag(file:FileRecord) {
 
 export function albumClients(parent:string) {
   const {clients,policy,...disc} = albumIntegrations(parent);
-  return {...disc,services:bindItemServices(linkFamilies(clients,policy))!};
+  const families = linkFamilies(clients,policy);
+  return {...disc,families,services:bindWorkerFamilies(families).itemServices!};
 }
 
 export function albumIntegrations(parent:string,complete=()=>true, family=albumPolicy) {
@@ -154,6 +155,12 @@ export function albumIntegrations(parent:string,complete=()=>true, family=albumP
   };
   const probes:{inventory?(files:readonly FileRecord[]):void; recording?(choice:readonly Listing[]):void} = {};
   const policy = catalogDescriptor(family,{
+    family: album.family,
+    display(work, id) {
+      const position = tracks.findIndex(track => track.id === id);
+      if (work !== workId || position < 0) return null;
+      return { title: "Live Set", itemTitle: ["Opening", "Encore"][position]!, position };
+    },
     async lookup(id) {
       if (id !== album.catalogId) throw Error("Unknown album");
       return {workId,items:tracks};
@@ -179,6 +186,8 @@ export function albumIntegrations(parent:string,complete=()=>true, family=albumP
     root:parent,
     transmission:{readIdentity:() => ({username:"fixture",password:"fixture"}),fetcher},
     indexer:{
+      families: [album.family],
+      async recent() { return []; },
       async fetch({transfer}) {
         return torrent(display(transfer.id),records.has("transfer:remaster") ? "remaster" : "original");
       },

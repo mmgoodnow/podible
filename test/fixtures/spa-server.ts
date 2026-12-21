@@ -1,4 +1,6 @@
-import { forMovieAdmission, forTorrentCache, forTvAdmission } from "./inputs";
+import { forMovieAdmission, forScheduleBookCopies, forTorrentCache, forTvAdmission } from "./inputs";
+import { dispatch } from "@podible/application/reuse-command";
+import { scheduleBookCopies } from "../../src/media/reuse-dispatch";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { seedJob, admittedJob } from "./jobs";
 import { manualSnatch } from "./snatch";
@@ -99,10 +101,8 @@ if (process.env.ADMIN_FIXTURE) {
   await getOrFetchCachedTorrentBytes(forTorrentCache(repo), part, { fetchBytes: async () => bookTorrentMetainfo("fixture.mp3") });
   const { release } = await manualSnatch(repo, settings, { ...part, bookId: downloadBook.id, mediaType: "audio" },
     { bookTorrentClient: new MockBookTorrentClient(path.join(settings.libraryRoot, ".podible", "downloads")) });
-  const dispatch = "dispatch-selected-copies";
-  repo.operations.enqueue(dispatch + ":" + "a".repeat(64), dispatch, "enqueue",
-    { scope: { media: "audio", targetId: downloadBook.id }, acquisitionId: release.id });
-  const claim = repo.operations.claim(dispatch, { leaseMs: 30000, concurrency: 1 })!;
+  const copyId = scheduleBookCopies(forScheduleBookCopies(repo), release);
+  const claim = repo.operations.claimIndependent(dispatch, copyId)!;
   repo.operations.advance(claim, () => ({ to: "retry", at: Date.now(), reason: "reuse-enqueue-failed", limit: 1 }));
   const failedBook = repo.catalog.createBook({ title: "Fixture Import Failure", author: "Operational author" });
   const failed = seedJob(repo.jobs, { type: "import", bookId: failedBook.id, status: "failed", maxAttempts: 1 });

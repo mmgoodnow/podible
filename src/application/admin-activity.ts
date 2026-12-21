@@ -42,10 +42,10 @@ export type Storage = {
   totalBytes: number | null; availableBytes: number | null; reason: string;
 };
 type Acquisition = {
-  id: number; job_id: number; target_id: number; title: string | null; latest: boolean;
-  active_request: boolean; evicted: boolean;
+  id: number; job_id: number; target_id: number; title: string | null; evicted: boolean;
 };
 type Movie = Acquisition & {
+  latest: boolean; active_request: boolean;
   tmdb_id: number | null; available: boolean; stage: string; waiting: boolean; acceptsDownload(id: number): boolean;
 };
 type Tv = Acquisition & {
@@ -146,7 +146,7 @@ export async function operationalView(reads: Activity, { includeJobs }: { includ
     for (const row of reads.tvAcquisitions(relevantIds)) {
       const { pending } = row;
       const nothingAiredMissing = pending.every(airDate => !airDate || Date.parse(airDate) > now);
-      if (row.latest && row.finished && !row.evicted && pending.length &&
+      if (row.finished && !row.evicted && pending.length &&
           !row.stopped && (nothingAiredMissing || row.noOffer)) waitIds.add(row.job_id);
       if (!byId.has(row.job_id)) continue;
       if (row.batchEpisodeIds?.length)
@@ -158,7 +158,7 @@ export async function operationalView(reads: Activity, { includeJobs }: { includ
         stage: row.waitingForSources ? "pack-pending" : stage,
         ...(row.waitingForSources && row.waitingPack
           ? { waitingPack: row.waitingPack } : {}),
-        suppressIncident: !row.latest || !row.active_request || nothingAiredMissing || Boolean(row.evicted),
+        suppressIncident: nothingAiredMissing || row.evicted,
       });
     }
     for (const [jobId, scope] of reads.tvBatchScopes(batches)) contexts.get(jobId)!.scope = scope;

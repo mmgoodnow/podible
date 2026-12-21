@@ -58,11 +58,17 @@ export async function seedWitness(services:SeedEvidence, holding:Holding, files:
     }
     const binding = {clientId,hash:nativeId,directory:root,owner:services.ownershipTag,
       bindingDigest:retirementDigest([clientId,nativeId,root,registration])};
-    const record = completeDaemonRecord(binding,await services.retirement.read(binding,true));
-    if (record.id!==registration || record.files?.length!==plan.files.length ||
+    // The local registration sequence spans clients. A daemon's numeric ID
+    // is meaningful only in its own session, never as the SQLite key.
+    const snapshot = await services.retirement.read(binding,true);
+    const record = completeDaemonRecord(binding,snapshot);
+    if (!record.labels.includes("Podible Seed Only") || record.files?.length!==plan.files.length ||
+        record.fileStats?.length!==plan.files.length ||
+        record.files.reduce((size,f)=>size+f.length,0)!==record.totalSize ||
         record.files.some((f,i)=>f.name!==plan.files[i]!.path || f.length!==plan.files[i]!.size ||
           f.bytesCompleted!==f.length || record.fileStats?.[i]?.wanted!==false)) throw Error("Client seed not verified");
-    obligations.push({id:binding.bindingDigest,remainingSeedableCopies:1,verifiedSecondsSeeded:record.secondsSeeding,
+    const id = retirementDigest([binding.bindingDigest,snapshot.identityDigest,snapshot.sessionDigest,record.id]);
+    obligations.push({id,remainingSeedableCopies:1,verifiedSecondsSeeded:record.secondsSeeding,
       requiredSecondsSeeded:null,otherRequirements:"unknown"});
   }
   if (!files.length || files.some(f=>!covered.has(f.id))) throw Error("Incomplete seed coverage");

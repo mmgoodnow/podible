@@ -17,9 +17,11 @@ export async function libraryTask(db: Database, repo: TestStores, job: JobRow,
     "SELECT id, due_ms FROM operations WHERE status = 'ready' AND id <> ?",
   ).all(run);
   const due = db.query("UPDATE operations SET due_ms = ? WHERE id = ? AND status = 'ready'");
-  for (const row of other) due.run(Number.MAX_SAFE_INTEGER, row.id);
-  due.run(0, run);
+  // Dispatcher startup reads queued siblings' deadlines as ISO dates.
+  const later = Date.now() + 3_600_000;
   try {
+    for (const row of other) due.run(Math.max(later, row.due_ms), row.id);
+    due.run(0, run);
     const tick = operationDispatcher({ db: repo.db, getSettings: () => repo.settings.ensureSettings(), onLog, ...options });
     expect(await tick()).toBe(true);
   } finally {

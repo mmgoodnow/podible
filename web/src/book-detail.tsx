@@ -32,7 +32,7 @@ function Artwork({ bookId }: { bookId: number }) {
   const apply = useMutation(
     trpc.openlibrary.setCover.mutationOptions({
       onSuccess: async (result) => {
-        cache.setQueryData(trpc.library.get.queryKey({ bookId }), (current) => current ? {
+        cache.setQueryData(trpc.library.get.queryKey({ bookId }), (current) => current && "book" in current ? {
           ...current, book: { ...current.book, coverUrl: result.book.coverUrl },
         } : current);
         await cache.invalidateQueries({ queryKey: trpc.library.pathKey() });
@@ -324,7 +324,13 @@ export function BookDetail({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const player = useRef<HTMLAudioElement>(null);
   const detail = useQuery(
-    trpc.library.get.queryOptions({ bookId }, { refetchInterval: 6_000 }),
+    trpc.library.get.queryOptions({ bookId }, {
+      refetchInterval: 6_000,
+      select(result) {
+        if (!("book" in result)) throw new Error("Book details unavailable");
+        return result;
+      },
+    }),
   );
   const editions = useQuery(
     trpc.book.editions.queryOptions({ bookId }, { refetchInterval: 6_000 }),

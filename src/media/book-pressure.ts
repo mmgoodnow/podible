@@ -1,6 +1,7 @@
 import type { ItemJobs } from "../db/lifecycle/item-jobs";
 import type { RetentionRepo } from "./retention-repo";
 import { createHash, randomUUID } from "node:crypto";
+import { lstatSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import type { ItemServices } from "./item-family";
@@ -8,11 +9,11 @@ import {finalizedCanonicalObject} from "./canonical-download";
 import {seedWitness} from "./pressure-seeds";
 import {originalProof,refreshFinalization} from "./eviction-files";
 import { assessRemoval } from "./retention";
-import { auditPressurePage, holdingUsage, type PressureSource } from "@podible/engine/retention";
+import { auditPressurePage, holdingUsage, pastRequestGrace, type PressureSource } from "@podible/engine/retention";
 import { bookContentRoot, type bookViewEntries } from "../library/book-storage";
 import { adoptedFilePath, adoptedRecordName, adoptedRecordSchema, matchesIdentity } from "./storage-paths";
 import { observeRecoveryView, recoveryDirectory, recoveryJson, type RecoveryMount } from "./recovery-filesystem";
-import { freezeRemoval, observeObject, observeRetentionDisk, retentionDigest, unknownAllocation, verifiedAllocation } from "./retention-filesystem";
+import { freezeRemoval, matchesRetentionFile, observeObject, observeRetentionDisk, retentionDigest, unknownAllocation, verifiedAllocation } from "./retention-filesystem";
 import { physicalRemovalFile, type ObservedFile } from "./retention-policy-types";
 import type { RetentionAdapters } from "./retention-policy";
 import { type EvictionPolicy, retireLinks } from "./eviction";
@@ -151,8 +152,10 @@ export function holdingPolicy(ctx:Context,id:string,adapters:RetentionAdapters):
       async seeds(objects) {
         const holding = assertCurrent();
         if (!holding) throw Error("Missing inventory");
-        witness = await seedWitness(services,holding,plan.files,new Map(objects.map(f=>[f.id,f.sha256!])));
-
+        const fresh = await seedWitness(services,holding,plan.files,new Map(objects.map(f=>[f.id,f.sha256!])));
+        if (witness && fresh.obligations.some((o,i)=>o.id!==witness!.obligations[i]?.id))
+          throw Error("Seed registration changed during removal");
+        witness = fresh;
         return {state:"verified-independent-seed-store"};
       },
       async playback(){ return !(await services.submitted(plan.version,ids)).length; },
@@ -216,6 +219,13 @@ export function holdings(ctx:Context,adapters:RetentionAdapters):PressureSource[
           const now = adapters.now?.() ?? Date.now();
           const usage = holdingUsage(created,claims,items.map(item=>({item,...ctx.usage(item,version)})),now);
           if (!usage) return;
+          // A shared version is one candidate only while every member still
+          // selects it. A restored request can reuse the original claim date.
+          const selections = items.map(item=>({
+            item, selected:journal.selection(item), intent:ctx.retention.get(key({item})),
+          }));
+          if (selections.some(({selected,intent})=>selected?.version!==version ||
+              (intent && (intent.desiredPresence!=="present" || !pastRequestGrace([intent.updatedAt],now))))) return;
           const observed:ObservedFile[] = [];
           for (const member of inventory) {
             const relativePath = path.relative(contentRoot,member.path);
@@ -229,9 +239,9 @@ export function holdings(ctx:Context,adapters:RetentionAdapters):PressureSource[
             observed.push(file);
           }
           const files = await freezeRemoval(contentRoot,observed,device);
-          const rows = items.map((item,index)=>({
-            item,publisher:journal.selection(item)?.publisher ?? null,latest:usage.history[index]!.lastViewedAt!,
-            intentRevision:(ctx.retention.get({namespace:"item",id:item})?.revision ?? 0)+1,
+          const rows = selections.map(({item,selected,intent},index)=>({
+            item,publisher:selected!.publisher,latest:usage.history[index]!.lastViewedAt!,
+            intentRevision:(intent?.revision ?? 0)+1,
             ids:book ? files.map(f=>f.id) : holding.rows.filter(r=>r.item===item).map(r=>r.id),
           }));
           const {item,intentRevision} = rows[0]!;
@@ -257,7 +267,6 @@ export function holdings(ctx:Context,adapters:RetentionAdapters):PressureSource[
               const visible = await services.verify(version,ctx.versionFiles(version,items));
               if (visible==="pending" || visible.length!==items.length || items.some(id=>!visible.includes(id))) return;
               witness = await seedWitness(services,holding,files,proofs);
-
             } catch { return; }
             plan = schema.parse({...base,reason:"Free disk space after use",family,members:rows,fingerprint:snapshot});
           } else return;
@@ -277,6 +286,11 @@ export function holdings(ctx:Context,adapters:RetentionAdapters):PressureSource[
                 if (mount(ctx,family).contentId!==contentId) throw Error("Mount changed");
                 current(ctx,plan,contentRoot,snapshot);
                 witness?.verify();
+                for (const file of files) {
+                  const name = path.join(contentRoot,file.relativePath);
+                  if (realpathSync(name)!==name || !matchesRetentionFile(lstatSync(name,{bigint:true}),file))
+                    throw Error("Retention object changed before reservation");
+                }
               });
             },
           };

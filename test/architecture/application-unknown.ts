@@ -10,7 +10,7 @@ import { linkFamilies } from "../../src/media/formats";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { withdrawMediaRequest } from "../../src/media/request-lifecycle";
 import { currentEffects } from "../../src/runtime/execution-effects";
-import { bindItemServices } from "../../src/runtime/family-host";
+import { bindWorkerFamilies } from "../../src/runtime/family-host";
 import { LostLease } from "../../src/runtime/lease";
 import { testStores } from "../fixtures/stores";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
@@ -24,15 +24,16 @@ function fixture() {
   const movie = createFixtureMovieServices(root, "transmission:" + crypto.randomUUID());
   const tv = fixtureServices(root, "transmission:" + crypto.randomUUID());
   const disc = albumIntegrations(root);
+  const families = linkFamilies(disc.clients, disc.policy);
   function open() {
     const db = openDatabase(join(root, "app.sqlite"));
     const repo = testStores(db);
     const services = {
       movieServices: movie.services,
       tvServices: tv.services,
-      itemServices: bindItemServices(linkFamilies(disc.clients, disc.policy))!,
+      ...bindWorkerFamilies(families),
     };
-    const handler = createPodibleFetchHandler(repo.db, Date.now(), null, services);
+    const handler = createPodibleFetchHandler(repo.db, Date.now(), null, {families, movieServices: movie.services});
     const tick = operationDispatcher({ db: repo.db, getSettings: () => repo.settings.ensureSettings(), ...services,
       downloadNetworkAvailable: async () => true, stewardshipAdapters: { retirement: { daemon: null } } });
     async function rpc<T>(method: string, params: object, user = "first") {
@@ -48,6 +49,7 @@ function fixture() {
     function due(job: number) {
       expect(db.run("UPDATE operations SET due_ms=0 WHERE id=?", [operation(job).id]).changes).toBe(1);
     }
+    if (!services.itemServices) throw Error("Missing registered worker services");
     return { db, repo, rpc, tick, operation, due, retirement: services.itemServices.retirement };
   }
   let app = open();

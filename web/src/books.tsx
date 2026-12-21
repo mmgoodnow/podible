@@ -12,7 +12,7 @@ import { Link, navigate, useLocation } from "./router";
 import { BookJacket } from "./content-rail";
 import "./book-catalog.css";
 
-export type Book = inferRouterOutputs<AppRouter>["library"]["get"]["book"];
+export type Book = Extract<inferRouterOutputs<AppRouter>["library"]["get"], { book: unknown }>["book"];
 export function bytes(value: number) {
   return value >= 1_000_000_000
     ? `${(value / 1_000_000_000).toFixed(1)} GB`

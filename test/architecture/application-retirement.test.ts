@@ -5,6 +5,15 @@ import { join } from "node:path";
 import { applicationGraph, applicationViolations, cyclicFiles, reachable } from "../../scripts/history/application-boundaries";
 import { isolatedApplication, writeModules } from "./application-imports";
 import { denyAlternativeDispatch, dispatchAndRecover } from "./application-dispatch";
+import { serveMixed, restartMixed } from "./application-mixed";
+
+test("A6.3 serve mixed family work through the normal application together", async () => {
+  await serveMixed();
+}, 30_000);
+
+test("A6.3 restart mixed work during withdrawal and cleanup without loss duplication or leaks", async () => {
+  await restartMixed();
+}, 30_000);
 
 test("A6.1 dispatch and recover without repository access shims or the worker proxy", async () => {
   await dispatchAndRecover();

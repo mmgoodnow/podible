@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { ModelProvider } from "@openai/agents-core";
 import type { AppSettings } from "@podible/application/settings-schema";
-import { bookFormats, bookJobs, libraryFormats, type LibraryFormat } from "@podible/application/formats";
+import { bookFormats, type LibraryFormat } from "@podible/application/formats";
 import { IndexerError, indexerFailure } from "@podible/application/providers";
 import { bookCandidates, bookFeedScope, bookFeedTarget } from "@podible/books/feed";
 import type { JobStore } from "../../db/job-store";
@@ -20,7 +20,7 @@ import { createTvFeedMatcher } from "../../tv/feed-agent";
 import { captureTvSeasonScope } from "../../tv/season-promotion";
 import { tvSeasonPackPromotionTargets } from "../../tv/season-promotion-pilot";
 import type { ItemServices } from "../../media/item-family";
-import { activeFormats } from "../../media/formats";
+import { activeFormats, books as bookFormat, movies as filmFormat, series as television, indexedFormats, catalogJobs } from "../../media/formats";
 import { enqueueReleaseMatches } from "../../media/enqueue-release-matches";
 import { sourceInventory } from "../../media/indexer-discovery";
 import { indexerGateway, type IndexerGateway, type SearchResult } from "../../media/indexer-gateway";
@@ -128,8 +128,8 @@ function indexers(db: Database, jobs: JobStore, providers: Providers, turn: Turn
     if (configuration !== current()) throw new Error("Indexer configuration changed; start a new feed sync");
   }
   // The no-argument injection historically supplied a movie-only inventory.
-  const formats: readonly LibraryFormat[] = providers.indexerFeedMediaSources ? libraryFormats
-    : providers.indexerFeedSources ? ["movie"] : activeFormats({
+  const formats: readonly LibraryFormat[] = providers.indexerFeedMediaSources ? indexedFormats
+    : providers.indexerFeedSources ? filmFormat.formats : activeFormats({
       catalog: { hasBooks: () => catalog(db, jobs).hasBooks() },
       movies: { hasTargets: () => movies(db, guard).hasTargets() }, tv: { hasTargets: () => tv(db, guard).hasTargets() },
     });
@@ -184,8 +184,8 @@ function indexers(db: Database, jobs: JobStore, providers: Providers, turn: Turn
         };
       }) };
     })),
-    catalogs: services?.recent ? services.families.map(({family}) => ({
-      recent: provider({active}, () => services.recent!(family)),
+    catalogs: services ? services.families.map(({family}) => ({
+      recent: provider({active}, () => services.recent(family)),
       ingest(grouped) {
         turn.transaction(() => {
           active();
@@ -200,7 +200,7 @@ function indexers(db: Database, jobs: JobStore, providers: Providers, turn: Turn
             releaseInbox: { retainItemOffer: inbox.retainItemOffer.bind(inbox) },
             createJob: jobs.createJob.bind(jobs),
           };
-          const client = {families: services.families.map(({family}) => ({family})), client: {id: services.client.id}};
+          const client = {families: [{family}], client: {id: services.client.id}};
           for (const [workId, offers] of grouped) ingestItemFeed(intake, client, workId, offers, family);
         });
       },
@@ -606,7 +606,7 @@ export function bindings(db: Database, providers: Providers) {
     bind("indexer_feed_sync", syncIndexerFeeds, (turn, jobs) => ({
       dependencies: indexers(db, jobs, providers, turn), input: undefined,
     })),
-    bind("book_feed_match", matchBookFeed, (turn, jobs) => {
+    bind(bookFormat.jobs.feed, matchBookFeed, (turn, jobs) => {
       const guard = jobs.writeFence(db), inbox = releaseInbox(db, guard);
       const history = bookReleases(db, guard);
       const { dispatch, rows, checkRelease } = readFeed(inbox, jobs.createJob.bind(jobs), turn, "book");
@@ -619,14 +619,14 @@ export function bindings(db: Database, providers: Providers) {
           const prior = inbox.consideredEntries(kind, bookId);
           const releases = history.forBook(bookId).filter(row => row.media_type === media);
           return jobs.createJob({
-            type: bookJobs.acquire, bookId,
+            type: bookFormat.jobs.acquire, bookId,
             payload: { bookId, media: [media], ...bookCandidates(ids, prior, releases), feedRoutingNote, considerUpgrade, forceAgent: true },
             idempotencyKey: `rss-book-acquire:${turn.job.id}:${bookId}:${media}`,
           }).id;
         }),
       }};
     }),
-    bind("movie_feed_match", matchMovieFeed, (turn, jobs) => {
+    bind(filmFormat.jobs.feed, matchMovieFeed, (turn, jobs) => {
       const guard = jobs.writeFence(db), inbox = releaseInbox(db, guard);
       const films = movies(db, guard), health = releaseHealth(db, guard);
       const { dispatch, rows } = readFeed(inbox, jobs.createJob.bind(jobs), turn, "movie");
@@ -646,7 +646,7 @@ export function bindings(db: Database, providers: Providers) {
         },
       }};
     }),
-    bind("tv_feed_match", matchTvFeed, (turn, jobs) => {
+    bind(television.jobs.feed, matchTvFeed, (turn, jobs) => {
       const guard = jobs.writeFence(db), inbox = releaseInbox(db, guard);
       const shows = tv(db, guard), policy = retention(db, guard), config = settings(db, guard);
       const { dispatch, rows } = readFeed(inbox, jobs.createJob.bind(jobs), turn, "tv");
@@ -669,7 +669,7 @@ export function bindings(db: Database, providers: Providers) {
         },
       }};
     }),
-    bind("torrent_reuse_feed", discoverCrossSeeds, (turn, jobs) => retained(reuseCommands(db, jobs), providers, turn)),
+    bind(catalogJobs.feed, discoverCrossSeeds, (turn, jobs) => retained(reuseCommands(db, jobs), providers, turn)),
     bind("torrent_reuse_backfill", advanceBackfill, (turn, jobs) => backfill(reuseCommands(db, jobs), providers, turn)),
   ] as const;
 }

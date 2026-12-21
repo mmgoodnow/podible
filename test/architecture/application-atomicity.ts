@@ -28,7 +28,7 @@ export async function commitAtomically() {
   const disc = albumClients(f.root);
   const services = { itemServices: disc.services };
   const request = () => rpc<{ requestId: string; jobId: number }>(
-    createPodibleFetchHandler(f.repo.db, Date.now(), null, services), "items.request", album);
+    createPodibleFetchHandler(f.repo.db, Date.now(), null, {families: disc.families}), "items.request", album);
   const rows = (query: string): unknown[][] => f.db.query(query).values();
   const empty = (...tables: string[]) => {
     for (const table of tables) expect(rows("SELECT * FROM " + table)).toEqual([]);

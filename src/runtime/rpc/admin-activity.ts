@@ -154,8 +154,7 @@ export function bindActivity(db: Database, jobs: JobStore, transmission?: AdminT
         const decision = tvDecisionProgress(row.decision_json, row.stage);
         return {
           id: row.id, job_id: row.job_id, target_id: row.target_id, title: row.title && label(row.title),
-          latest: !!row.latest, active_request: !!row.active_request, evicted: !!row.evicted,
-          entry_id: row.entry_id, mine: row.request_user_id === userId, available: !!row.available,
+          evicted: !!row.evicted, entry_id: row.entry_id, mine: row.request_user_id === userId, available: !!row.available,
           pending: dates.parse(JSON.parse(row.missing_dates)), finished: !!row.finished_at,
           publishing_acquisition: row.publishing_acquisition, stage: row.stage,
           batchEpisodeIds: decision.batchEpisodeIds, waitingForSources: decision.waitingForSources,

@@ -51,23 +51,29 @@ export type RequestFacts = {
   requestId: number; targetId: number; entryId: number; entry: Entry;
   withdrawn: boolean; evicted: boolean; hasDemand: boolean;
   seasonNumbers?: number[]; specialEpisodeKeys?: string[];
-  episodes: { available: boolean; airDate: string | null; seasons: number[] }[];
+  seasons: number[];
   progress: z.output<typeof tvRequestProgressSchema>;
   acquisitions: { id: number; jobId: number | null; status: string; error: string | null; reason: string }[];
   events: { stage: string; createdAt: string; message?: string }[];
   externalRequestId?: number | null;
 };
 
+function coverage(items: RequestFacts["progress"]["episodeStates"]) {
+  return {
+    requestedEpisodes: items.length,
+    availableEpisodes: items.filter(item => item.state === "ready").length,
+    futureEpisodes: items.filter(item => item.state === "upcoming").length,
+  };
+}
+
 function requestView(facts: RequestFacts) {
-  const { episodes, hasDemand, evicted, acquisitions, events, ...request } = facts;
+  const { seasons, hasDemand, evicted, acquisitions, events, ...request } = facts;
   return {
     ...request,
     externalRequestId: facts.externalRequestId ?? null,
-    requestedEpisodes: episodes.length,
-    availableEpisodes: episodes.filter(episode => episode.available).length,
-    futureEpisodes: episodes.filter(episode => !episode.airDate || Date.parse(episode.airDate) > Date.now()).length,
+    ...coverage(request.progress.episodeStates),
     intentionallyAbsent: !hasDemand || evicted,
-    seasonNumbers: facts.seasonNumbers ?? [...new Set(episodes.flatMap(ep => ep.seasons))].sort((a, b) => a - b),
+    seasonNumbers: facts.seasonNumbers ?? seasons,
     specialEpisodeKeys: facts.specialEpisodeKeys ?? [],
     acquisitions: acquisitions.map(row => ({ ...row, decision: null })),
     events: events.map(({ stage, createdAt, message }) => ({ stage, createdAt, message: message ?? `TV acquisition: ${stage}` })),
@@ -89,14 +95,14 @@ export function myTvRequests(d: { mine(): RequestFacts[] }) {
 }
 
 type Card = Pick<Entry, "key" | "title" | "year" | "posterUrl" | "tmdbId"> & {
-  requestId: number; entryId: number; requestedEpisodes: number; availableEpisodes: number; futureEpisodes: number;
+  requestId: number; entryId: number; episodeStates: RequestFacts["progress"]["episodeStates"];
   evicted: boolean; seasons: (number | null)[]; latestStatus: string | null;
 };
 export function myTvRequestCards(d: { cards(): Card[] }) {
   return { requests: d.cards().map(c => ({
     requestId: c.requestId, entryId: c.entryId,
     entry: { key: c.key, title: c.title, year: c.year, posterUrl: c.posterUrl, tmdbId: c.tmdbId },
-    requestedEpisodes: c.requestedEpisodes, availableEpisodes: c.availableEpisodes, futureEpisodes: c.futureEpisodes,
+    episodeStates: c.episodeStates, ...coverage(c.episodeStates),
     intentionallyAbsent: c.evicted, seasonNumbers: c.seasons.filter((n): n is number => n !== null).sort((a,b) => a-b),
     acquisitions: c.latestStatus === null ? [] : [{ status: c.latestStatus }],
   })) };

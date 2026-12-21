@@ -5,8 +5,12 @@ import { assets as bookFiles, catalog as books, chapters, bookReleases, testRequ
 import { selectionWrites, downloadBindings } from "./book-inputs";
 import type { LibraryBook, ReleaseRow } from "../../app-types";
 import type { JobStore } from "../../db/job-store";
+import { librarySelections, playbackEditions } from "../../db/lifecycle/library";
+import { books as volumes, movies, series } from "../../media/formats";
+import type { CatalogDisplay } from "../../media/item-family";
 import {
   acquireBook, authorBooks, bookDetail, bootstrapLibrary, chooseBookReleases, createBook, deleteBook,
+  type CatalogDetail, type CatalogSelection,
   inProgressBooks, listReleases, queueRefresh, readLibraryPage, rehydrateBooks, reportImportIssue,
   requestTranscription, searchBookReleases, seriesBooks, transcriptStatus, withdrawBook,
 } from "../../application/library";
@@ -48,7 +52,7 @@ function releaseResponse(forBook: BookReleases["forBook"], bookId: number) {
   return {
     releaseIds() {
       return forBook(bookId).map(row => {
-        rows.set(row.id, row);
+        rows.set(row.id, { ...row, url: "", provider_guid: null, error: null, info_hash: "" });
         return row.id;
       });
     },
@@ -56,8 +60,36 @@ function releaseResponse(forBook: BookReleases["forBook"], bookId: number) {
   };
 }
 
-export function bindings(db: Database, jobs: JobStore, bookTorrentClient?: RpcServices["bookTorrentClient"]) {
+export function registeredLibrary(db: Database, displays: readonly CatalogDisplay[]) {
+  const select = librarySelections(db);
+  const sources = new Map<string, { read: typeof select.books; display?: CatalogDisplay["display"] }>([
+    [volumes.family, { read: select.books }],
+    [movies.family, { read: select.movies }],
+    [series.family, { read: select.tv }],
+  ]);
+  for (const { family, display } of displays) sources.set(family, { read: select.ordered(family), display });
+
+  return (userId: number, { family, ...scope }: CatalogDetail | CatalogSelection, mine = false) => {
+    const source = sources.get(family);
+    return {
+      catalog() {
+        if (!source) return null;
+        const page = source.read(userId, scope, mine);
+        const entries = page.entries.flatMap(({ label, ...row }) => {
+          const display = source.display ? source.display(row.workId, row.itemId) : label;
+          return display ? [{ ...row, ...display }] : [];
+        });
+        entries.sort((a, b) => a.workId.localeCompare(b.workId) || a.position - b.position);
+        return { entries, nextCursor: page.nextCursor };
+      },
+    };
+  };
+}
+
+export function bindings(db: Database, jobs: JobStore, bookTorrentClient?: RpcServices["bookTorrentClient"],
+  displays: readonly CatalogDisplay[] = []) {
   const { routes } = libraryRouter;
+  const registered = registeredLibrary(db, displays);
   const config = settings(db, jobs.writeFence(db));
   const catalog = books(db, jobs);
   const assets = bookFiles(db, jobs);
@@ -99,12 +131,7 @@ export function bindings(db: Database, jobs: JobStore, bookTorrentClient?: RpcSe
     },
   };
   const playback = (origin: string) => (id: number) => buildLibraryPlayback({
-    assets: {
-      editions(bookId) {
-        const { audio, options, ebookAsset } = assets.editions(bookId);
-        return { audio, options, ebookAsset };
-      },
-    },
+    assets: { editions: bookId => playbackEditions(db, bookId) },
     chapters: {
       transcript(manifestationId) {
         const row = analysis.transcript(manifestationId);
@@ -112,9 +139,18 @@ export function bindings(db: Database, jobs: JobStore, bookTorrentClient?: RpcSe
       },
     },
   }, origin, id);
-  const page = (origin: string) => ({
+  const forViewer = (userId: number) => (book: LibraryBook) =>
+    book.addedByUserId === userId ? book : { ...book, addedByUserId: null, addedByUser: null };
+  const readBook = (userId: number, bookId: number) => {
+    const book = catalog.getBook(bookId);
+    return book && forViewer(userId)(book);
+  };
+  const page = (origin: string, userId: number) => ({
     playback: playback(origin),
-    list: (limit: number, cursor?: number, q?: string) => catalog.listBooks(limit, cursor, q),
+    list(limit: number, cursor?: number, q?: string) {
+      const result = catalog.listBooks(limit, cursor, q);
+      return { ...result, items: result.items.map(forViewer(userId)) };
+    },
   });
   const lookup = (bookId: number, manifestationId?: number) => ({
     bookExists: () => Boolean(catalog.getBookRow(bookId)),
@@ -128,19 +164,26 @@ export function bindings(db: Database, jobs: JobStore, bookTorrentClient?: RpcSe
   });
 
   return [
-    bind(routes.bootstrap, bootstrapLibrary, ({ origin, profile }) => ({ ...page(origin), profile: () => profile() })),
-    bindPrivate(routes.list, readLibraryPage, ({ origin }, { limit, cursor, q }) => ({
-      input: { limit, cursor, q },
-      dependencies: page(origin),
-      present: result => result,
-    })),
+    bind(routes.bootstrap, bootstrapLibrary, ({ origin, profile, userId }) => ({ ...page(origin, userId), profile: () => profile() })),
+    bindPrivate(routes.list, readLibraryPage, ({ origin, userId }, input) => {
+      if ("family" in input) return { input, dependencies: registered(userId, input), present: result => result };
+      const { limit, cursor, q } = input;
+      return { input: { limit, cursor, q }, dependencies: page(origin, userId), present: result => result };
+    }),
     bindPrivate(routes.get, bookDetail, ({ userId, origin }, input) => {
+      if ("family" in input) return {
+        input, dependencies: registered(userId, input),
+        present(result) {
+          if (!("catalog" in result)) throw Error("Expected catalog detail");
+          return result;
+        },
+      };
       const { bookId } = input;
       const releases = releaseResponse(forBook, bookId);
       return {
         input: { bookId },
         dependencies: {
-          book: () => catalog.getBook(bookId),
+          book: () => readBook(userId, bookId),
           readTransfers: readProgress(transfers, inspection, bookTorrentClient),
           playback: playback(origin),
           requestedByMe: addedAt => catalog.claims({ id: bookId, addedAt }).some(claim => claim.userId === userId),
@@ -149,33 +192,37 @@ export function bindings(db: Database, jobs: JobStore, bookTorrentClient?: RpcSe
             id, book_id, kind, mime, total_size, duration_ms, source_release_id, created_at, updated_at,
           }) => ({ id, book_id, kind, mime, total_size, duration_ms, source_release_id, created_at, updated_at })),
         },
-        present: ({ releaseIds, ...result }) => ({ ...result, releases: releases.present(releaseIds) }),
+        present(detail) {
+          if ("catalog" in detail) return detail;
+          const { releaseIds, ...result } = detail;
+          return { ...result, releases: releases.present(releaseIds) };
+        },
       };
     }),
-    bindPrivate(routes.series, seriesBooks, ({ origin }, { seriesKey, seriesName, limit }) => ({
+    bindPrivate(routes.series, seriesBooks, ({ origin, userId }, { seriesKey, seriesName, limit }) => ({
       input: { seriesKey, seriesName, limit },
       dependencies: {
         playback: playback(origin),
-        local: target => catalog.listBooksBySeries(target),
+        local: target => catalog.listBooksBySeries(target).map(forViewer(userId)),
         search: (target, limit) => searchOpenLibrarySeries(target, limit),
       },
       present: result => result,
     })),
-    bindPrivate(routes.author, authorBooks, ({ origin }, { authorName, limit }) => ({
+    bindPrivate(routes.author, authorBooks, ({ origin, userId }, { authorName, limit }) => ({
       input: { authorName, limit },
       dependencies: {
         playback: playback(origin),
-        local: author => catalog.listBooksByAuthor(author),
+        local: author => catalog.listBooksByAuthor(author).map(forViewer(userId)),
         search: (author, limit) => searchOpenLibraryAuthor(author, limit),
       },
       present: result => result,
     })),
-    bindPrivate(routes.inProgress, inProgressBooks, ({ origin }, { bookIds }) => ({
+    bindPrivate(routes.inProgress, inProgressBooks, ({ origin, userId }, { bookIds }) => ({
       input: { bookIds },
       dependencies: {
         playback: playback(origin),
         readTransfers: readProgress(transfers, inspection, bookTorrentClient),
-        inProgress: ids => catalog.listInProgressBooks(ids),
+        inProgress: ids => catalog.listInProgressBooks(ids).map(forViewer(userId)),
       },
       present: result => result,
     })),
@@ -184,7 +231,7 @@ export function bindings(db: Database, jobs: JobStore, bookTorrentClient?: RpcSe
       dependencies: {
         playback: playback(origin),
         createOrReuse: key => createOrReuseBookFromOpenLibrary(creation, key, { addedByUserId: userId }),
-        book: id => catalog.getBook(id),
+        book: id => readBook(userId, id),
       },
       present: result => result,
     })),

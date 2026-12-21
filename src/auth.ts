@@ -44,7 +44,7 @@ function resolveSessionFromToken(
   if (!trimmed) return null;
   const session = resolveSession(hashSessionToken(trimmed));
   if (!session) return null;
-  if (session.expires_at !== null && new Date(session.expires_at).getTime() <= Date.now()) {
+  if (session.expires_at !== null && !(Date.parse(session.expires_at) > Date.now())) {
     return null;
   }
   return session;
@@ -74,7 +74,10 @@ export function resolveSessionFromRequest(
   request: Request,
   resolveSession?: (tokenHash: string) => SessionWithUserRow | null
 ): SessionWithUserRow | null {
-  return resolveBearerSessionFromRequest(request, resolveSession) ?? resolveBrowserSessionFromRequest(request, resolveSession);
+  // A failed app credential must not silently switch to a browser account.
+  return /^bearer(?:\s|$)/i.test(request.headers.get("authorization") ?? "")
+    ? resolveBearerSessionFromRequest(request, resolveSession)
+    : resolveBrowserSessionFromRequest(request, resolveSession);
 }
 
 export function buildSessionCookie(token: string, request: Request): string {

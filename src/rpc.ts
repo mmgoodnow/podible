@@ -1,4 +1,5 @@
 import { jsonMethods } from "./rpc/contracts";
+import { publicFailureMessage } from "./rpc/public-error";
 import { RpcError, parseRequest, type RpcDispatchOptions, type RpcFailure, type RpcId, type RpcSuccess } from "./rpc/shared";
 import type { RpcContext } from "./http/rpc-context";
 
@@ -46,8 +47,7 @@ async function dispatchRpcMethod(
     if (error instanceof RpcError) {
       return failure(id, error.code, error.message, error.data);
     }
-    const message = (error as Error).message;
-    return failure(id, -32000, message || "Application error", { message });
+    return failure(id, -32000, publicFailureMessage(error));
   }
 }
 

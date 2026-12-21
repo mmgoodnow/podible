@@ -1,18 +1,44 @@
 import { join } from "node:path";
 import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { z } from "zod";
-import type { linkedFamilies } from "../media/formats";
+import { validateFamilies, type linkedFamilies } from "../media/formats";
 import { selection } from "@podible/application/item-command";
-import { type ItemFamily, type ItemServices } from "../media/item-family";
+import type { CatalogDisplay, ItemServices } from "../media/item-family";
 import { transmissionRetirementDaemon } from "../media/torrent-retirement-transmission";
 
-export function bindCatalogs({descriptors,clients}:typeof linkedFamilies) {
-  const families = descriptors.filter((entry):entry is ItemFamily => "sources" in entry);
+// Do not accept a structural look-alike at either dispatch boundary. These
+// sets establish provenance only; no services can be retrieved from them.
+const catalogHosts = new WeakSet<object>();
+const workerHosts = new WeakSet<object>();
+
+export function requireCatalogHost(host: object | undefined) {
+  if (host !== undefined && !catalogHosts.has(host)) throw Error("Unregistered catalog host");
+}
+
+export function requireWorkerHost(host: ItemServices | undefined) {
+  if (host === undefined) return;
+  if (!workerHosts.has(host) || host.retirement.clientId !== host.client.id)
+    throw Error("Unregistered or mismatched worker host");
+}
+
+export function bindCatalogs(linked: typeof linkedFamilies) {
+  const families = validateFamilies(linked);
+  const {clients} = linked;
+  const displays = Object.freeze(families.map(({family, sources}): CatalogDisplay => Object.freeze({
+    family,
+    display(workId: string, itemId: string) {
+      const row = sources.display(workId, itemId);
+      return row && { title: row.title, itemTitle: row.itemTitle, position: row.position };
+    },
+  })));
   const discover:ItemServices["discover"] = async scope => {
     if (!clients) throw Error("Missing catalog clients");
     return selection.array().parse(await clients.indexer.search(scope));
   };
-  return {families,discover,client:clients && {id:clients.client.id},storage:clients && itemStorage(clients.root)};
+  const host = Object.freeze({families, displays, discover,
+    client: clients && {id:clients.client.id}, storage: clients && itemStorage(clients.root)});
+  catalogHosts.add(host);
+  return host;
 }
 
 export function itemStorage(root:string) {
@@ -20,11 +46,10 @@ export function itemStorage(root:string) {
   return {contentRoot:join(base,"item-content"),downloadRoot:join(base,"downloads")};
 }
 
-export function bindItemServices(linked:typeof linkedFamilies):ItemServices|undefined {
-  if (!linked.clients) return;
-  const {families,discover} = bindCatalogs(linked);
-  const {root,client,transmission,indexer,publisher} = linked.clients;
-  const storage = itemStorage(root);
+export function bindWorkerFamilies(linked: typeof linkedFamilies) {
+  const {families, displays, discover, storage} = bindCatalogs(linked);
+  if (!linked.clients || !storage) return {itemServices: undefined};
+  const {client,transmission,indexer,publisher} = linked.clients;
   const marker = join(storage.contentRoot,".podible-content.json");
   mkdirSync(storage.contentRoot,{recursive:true});
   if (realpathSync(storage.contentRoot) !== storage.contentRoot) throw Error("Redirected item storage");
@@ -32,15 +57,19 @@ export function bindItemServices(linked:typeof linkedFamilies):ItemServices|unde
     writeFileSync(marker,JSON.stringify({id:crypto.randomUUID()}),{flag:"wx"});
   if (!lstatSync(marker).isFile()) throw Error("Invalid item storage marker");
   z.object({id:z.string().uuid()}).parse(JSON.parse(readFileSync(marker,"utf8")));
-  return {
-    families,storage,client,ownershipTag:"Podible Items",
+  const itemServices: ItemServices = {
+    families,displays,storage,client,ownershipTag:"Podible Items",
     retirement:transmissionRetirementDaemon(client.id,transmission),
     discover,
     metainfo:part => indexer.fetch(part),
-    recent:indexer.recent && (family=>indexer.recent!(family)),
+    recent:family=>indexer.recent(family),
     publish:(version,rows) => publisher.publish(version,rows),
     submitted:(version,items) => publisher.submitted(version,items),
     verify:(version,rows) => publisher.verify(version,rows),
     retract:(version,items) => publisher.retract(version,items),
   };
+  Object.defineProperty(itemServices, "families", { writable: false, configurable: false });
+  workerHosts.add(itemServices);
+  catalogHosts.add(itemServices);
+  return {itemServices};
 }

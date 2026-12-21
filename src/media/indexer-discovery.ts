@@ -53,6 +53,7 @@ export async function indexerDiscoveryStatus(settings: AppSettings, sourcesFor =
 
 export async function sourceInventory(settings: AppSettings, media: IndexerMedia, mode: "search" | "rss" = "search",
   discover = prowlarrSources) {
+  if (!libraryFormats.includes(media)) throw Error("Unregistered indexer format");
   let discovered: DiscoveredIndexer[] = [];
   let failure: IndexerFailure | null = null;
   try {

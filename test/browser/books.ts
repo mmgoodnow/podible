@@ -127,7 +127,12 @@ try {
   await page
     .getByRole("button", { name: "Alternate narration: The House" })
     .waitFor();
-  const detail = await client.library.get.query({ bookId: fixture.bookId });
+  async function bookDetail() {
+    const result = await client.library.get.query({ bookId: fixture.bookId });
+    assert.ok("book" in result);
+    return result;
+  }
+  const detail = await bookDetail();
   const selectedAudio = detail.book.playback.audioOptions.find(
     (audio) => audio.manifestationId === fixture.manifestationIds[1],
   )!;
@@ -231,7 +236,7 @@ try {
     .click();
   await reportResponse;
   assert.equal(
-    (await client.library.get.query({ bookId: fixture.bookId })).assets.length,
+    (await bookDetail()).assets.length,
     4,
     "Reporting must preserve current media",
   );
@@ -270,8 +275,7 @@ try {
     .getByRole("status")
     .filter({ hasText: "Cover updated." })
     .waitFor();
-  const cover = (await client.library.get.query({ bookId: fixture.bookId }))
-    .book.coverUrl;
+  const cover = (await bookDetail()).book.coverUrl;
   assert.ok(cover);
   await page.reload();
   assert.equal(
@@ -308,9 +312,7 @@ try {
     .getByRole("status")
     .filter({ hasText: "Cover updated." })
     .waitFor();
-  const replacementCover = (
-    await client.library.get.query({ bookId: fixture.bookId })
-  ).book.coverUrl;
+  const replacementCover = (await bookDetail()).book.coverUrl;
   assert.notEqual(
     replacementCover,
     cover,

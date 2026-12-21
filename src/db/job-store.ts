@@ -134,9 +134,13 @@ export class JobStore {
   getJobStatuses(ids: number[]): Map<number, JobStatus> {
     if (!ids.length) return new Map();
     const encoded = JSON.stringify(ids);
-    const reader = this.lifecycle.reader;
     const rows = typedAll(this.db, sql<{ id: number; run_id: string | null }>`SELECT j.id,e.run_id
       FROM json_each(${encoded}) ids JOIN jobs j ON j.id=ids.value LEFT JOIN job_executions e ON e.job_id=j.id`);
+    return this.executionStatuses(rows);
+  }
+  private executionStatuses(rows: { id: number; run_id: string | null }[]): Map<number, JobStatus> {
+    if (!rows.length) return new Map();
+    const reader = this.lifecycle.reader;
     const runs = rows.flatMap(row => row.run_id ? [row.run_id] : []);
     const statuses = reader.readStatuses?.(runs) ?? new Map([...reader.read(runs)].map(([run, job]) => [run, job.status]));
     return new Map(rows.map(row => {
@@ -312,10 +316,11 @@ export class JobStore {
     return this.jobRows(this.jobQuery().where("j.type", "=", type).orderBy("j.id", "desc"));
   }
   private activeBookJobs(scope: number | number[]) {
-    const jobs = typedAll(this.db, dbSql.selectFrom("jobs").select("id").where("type", "=", "acquire")
-      .where(eb => typeof scope === "number" ? eb("book_id", "=", scope)
-        : sql<boolean>`id IN (SELECT value FROM json_each(${JSON.stringify(scope)}))`));
-    const statuses = this.getJobStatuses(jobs.map(row => row.id));
+    const jobs = typedAll(this.db, dbSql.selectFrom("jobs as j").leftJoin("job_executions as e", "e.job_id", "j.id")
+      .select(["j.id", "e.run_id"]).where("j.type", "=", "acquire")
+      .where(eb => typeof scope === "number" ? eb("j.book_id", "=", scope)
+        : sql<boolean>`j.id IN (SELECT value FROM json_each(${JSON.stringify(scope)}))`));
+    const statuses = this.executionStatuses(jobs);
     return jobs.filter(row => ["queued","running"].includes(statuses.get(row.id) ?? ""));
   }
   activeBookDownloads(scope: number | number[]) {

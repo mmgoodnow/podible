@@ -19,27 +19,35 @@ export function queueMovieAcquisition(
   return {shared,acquisition:repo.movies.acquisition(acquisition.key!)!};
 }
 type RequestReads = Pick<JobStore, "getJob"> & {
-  movies: Pick<MovieRepo, "requestById" | "target" | "movie" | "version" | "acquisitions" | "events" | "downloads">;
+  movies: Pick<MovieRepo, "requestById" | "target" | "movie" | "acquisitions" | "events" | "downloads">;
 };
+
+// Raw event text can contain a provider exception or a private filename.
+const stageText = {
+  requested: "Movie requested", searching: "Looking for a release", selecting: "Checking release quality",
+  downloading: "Downloading the selected release", verifying: "Checking the downloaded movie",
+  publishing: "Waiting for Plex verification", available: "Verified in Plex and ready to watch",
+  blocked: "Acquisition stopped", waiting: "Watching for a matching release",
+  replacing: "Trying another release", retained: "Keeping the existing copy",
+};
+
+function verifiedNote(note: string | undefined) {
+  if (!note || !/^(?:verified|confirmed|matched) [a-z0-9 ,.-]{1,160}$/i.test(note) ||
+      /error|failed|private|secret|token|passkey|api[ -]?key|[a-z0-9]{24}/i.test(note)) return null;
+  return note;
+}
 
 export function movieRequestView(repo: RequestReads, requestId: number) {
   const request = repo.movies.requestById(requestId);
   if (!request) throw new Error("Unknown movie request");
-  const target = repo.movies.target(request.target_id)!;
+  const target = repo.movies.target(request.target_id, "availability")!;
   const movie = repo.movies.movie(target.movie_id)!;
-  const version = target.active_version_id
-    ? repo.movies.version(target.active_version_id)
-    : null;
-  const quality = version
-    ? evaluateVideoQuality(
-        videoQualityPolicySchema.parse(JSON.parse(target.policy_json)),
-        version.facts,
-      )
-    : null;
-  const available = quality?.eligibility === "eligible";
+  const policy = videoQualityPolicySchema.parse(JSON.parse(target.policy_json));
+  const quality = target.facts_json ? evaluateVideoQuality(policy, JSON.parse(target.facts_json)) : null;
+  const available = quality !== null;
   const acquisition = repo.movies.acquisitions(target.id)[0];
   const job = acquisition?.job_id ? repo.getJob(acquisition.job_id) : null;
-  const events = repo.movies.events(target.id);
+  const events = repo.movies.events(target.id).filter(event => event.stage !== "available" || available);
   const latest = acquisition
     ? [...events].reverse().find(event => event.acquisitionId === acquisition.id ||
         (event.acquisitionId === null && event.stage === "available" && available))
@@ -72,7 +80,7 @@ export function movieRequestView(repo: RequestReads, requestId: number) {
   return {
     id: request.id,
     targetId: target.id,
-    versionLabel: movieVersionLabel(videoQualityPolicySchema.parse(JSON.parse(target.policy_json))),
+    versionLabel: movieVersionLabel(policy),
     movie,
     createdAt: request.created_at,
     state,
@@ -100,9 +108,8 @@ export function movieRequestView(repo: RequestReads, requestId: number) {
         }
       : null,
     quality,
-    events,
-    decisionNote:
-      decision?.importDecision?.reason ?? decision?.selection?.reason ?? null,
+    events: events.map(({ id, stage, createdAt }) => ({ id, stage, createdAt, message: stageText[stage] })),
+    decisionNote: available ? verifiedNote(decision?.importDecision?.reason) : null,
     download: movieDownload(binding?.observation_json),
   };
 }

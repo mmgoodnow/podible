@@ -1,7 +1,7 @@
 import { policyForMovieVersion } from "@podible/movies/versions";
 import type { VideoQualityPolicy } from "@podible/video/quality";
 import type { MovieRequestView } from "../movies/contracts";
-import type { CatalogMovie, MoviePageExtras } from "../movies/types";
+import type { AvailableMovie, CatalogMovie, MoviePageExtras } from "../movies/types";
 import { ApplicationError } from "./error";
 
 type MovieId = { tmdbId: number };
@@ -29,10 +29,11 @@ export async function searchMovies(d: { search(query: string): Promise<CatalogMo
 
 export async function getMovie(d: Lookup & {
   myRequests(tmdbId: number): MovieRequestView[];
-  available(tmdbId: number): boolean;
+  available(tmdbId: number): AvailableMovie["availableCopies"];
 }, { tmdbId }: MovieId) {
   const movie = d.saved(tmdbId) ?? await d.fetchMovie(tmdbId);
-  return { movie, requests: d.myRequests(tmdbId), availableInLibrary: d.available(tmdbId) };
+  const availableCopies = d.available(tmdbId);
+  return { movie, requests: d.myRequests(tmdbId), availableInLibrary: availableCopies.length > 0, availableCopies };
 }
 
 export function moviePageExtras(d: { extras(tmdbId: number): Promise<MoviePageExtras | null> }, { tmdbId }: MovieId) {

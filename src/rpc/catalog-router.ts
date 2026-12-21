@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { defineMethod, defineRouter } from "./framework";
-import { catalogMovieSchema } from "../movies/types";
+import { availableMovieSchema } from "../movies/types";
 import { tvCatalogEntrySchema } from "../tv/types";
 import { homeRecentSchema } from "../media/home-recent";
 import { homeDiscoverySchema } from "../media/home-discovery";
@@ -26,7 +26,7 @@ export const catalogRouter = defineRouter({
   available: defineMethod({ auth: "user", readOnly: true,
     summary: "Search already-published shared movies/TV without waiting on remote catalogs or exposing anyone's requests.",
     paramsSchema: z.object({ query: z.string().trim().max(200).default(""), limit: z.number().int().min(1).max(100).default(50) }).strict(),
-    resultSchema: z.object({ movies: z.array(catalogMovieSchema), tv: z.array(tvCatalogEntrySchema.pick({ key: true, title: true,
+    resultSchema: z.object({ movies: z.array(availableMovieSchema), tv: z.array(tvCatalogEntrySchema.pick({ key: true, title: true,
       year: true, tmdbId: true, posterUrl: true, backdropUrl: true }).extend({ entryId: id, availableEpisodes: z.number().int().nonnegative() })),
       movieTruncated: z.boolean(), tvTruncated: z.boolean() }),
   }),

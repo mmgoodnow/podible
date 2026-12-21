@@ -30,10 +30,10 @@ import { album, albumClients, workId, tracks, itemIds, day, offer } from "../fix
 
 type Result = { requestId: string; jobId: number | null };
 
-function host(db: Database, {services,state}: ReturnType<typeof albumClients>) {
+function host(db: Database, {services,state,families}: ReturnType<typeof albumClients>) {
   expect(db.query("PRAGMA foreign_keys").values()).toEqual([[1]]);
   const repo = testStores(db);
-  const handler = createPodibleFetchHandler(repo.db, Date.now(), null, { itemServices: services });
+  const handler = createPodibleFetchHandler(repo.db, Date.now(), null, { families });
   const tick = operationDispatcher({ db: repo.db, getSettings: () => repo.settings.ensureSettings(), itemServices: services,
     downloadNetworkAvailable:async () => state.online });
 
@@ -847,8 +847,9 @@ test("RPC and feed share one pinned seed job, even across a lost reply and polic
   const first = await command("first");
   await run(first.jobId!);
   let mirror:ReturnType<typeof offer> | undefined;
-  const discover = f.services.discover;
-  f.services.discover = async scope=>{
+  const indexer = f.families.clients!.indexer;
+  const discover = indexer.search;
+  indexer.search = async scope=>{
     const rows = await discover(scope);
     mirror = rows.find(row=>row.release.externalId==="mirror-a");
     return rows;
@@ -867,7 +868,7 @@ test("RPC and feed share one pinned seed job, even across a lost reply and polic
   expect(repo.jobs.listJobsByType("torrent_reuse").map(row=>row.id)).toEqual([job]);
   expect(repo.crossSeed.seedReceipt(operationId)?.origins).toEqual(["acquisition-search","rss"]);
   f.state.mirror = "mirror-b";
-  f.services.discover = async ()=>{throw Error("No replacement search");};
+  indexer.search = async ()=>{throw Error("No replacement search");};
   const resumed = f.restart();
   await resumed.run(job);
   expect(resumed.repo.registrations.state({clientId,infoHash:nativeId}).users).toEqual([]);

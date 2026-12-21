@@ -29,6 +29,15 @@ const libraryListParamsSchema = emptyParamsSchema.extend({
 const libraryPageSchema = z.object({
   items: z.array(libraryBookWithPlaybackSchema), nextCursor: positiveIntSchema.optional(),
 });
+const family = z.string().regex(/^[a-zA-Z0-9_.:-]{1,64}$/);
+const identity = z.string().min(1).max(512);
+export const catalogSelection = z.strictObject({ family, limit: limitSchema.optional(), cursor: optionalPositiveIntSchema });
+const catalogItem = z.strictObject({
+  workId: identity, itemId: identity, title: z.string(), itemTitle: z.string(), position: z.number().int().nonnegative(),
+  requestedByMe: z.boolean(), requestIds: z.array(identity), ready: z.boolean(), files: z.array(z.number().int().positive()),
+});
+const catalogDetail = z.strictObject({ family, catalog: z.array(catalogItem) });
+export const catalogPage = catalogDetail.extend({ nextCursor: positiveIntSchema.optional() });
 
 const releaseSearchResultSchema = z.object({
   index: z.number().int().nonnegative(),
@@ -54,24 +63,25 @@ export const libraryRouter = defineRouter({
   list: defineMethod({
     auth: "user",
     readOnly: true,
-    summary: "List books in the library.",
-    paramsSchema: libraryListParamsSchema,
-    resultSchema: libraryPageSchema,
+    summary: "List books or browse a registered family's published items.",
+    paramsSchema: z.union([libraryListParamsSchema.strict(), catalogSelection]),
+    resultSchema: z.union([libraryPageSchema.strict(), catalogPage.extend({ items: libraryPageSchema.shape.items.length(0) })]),
   }),
 
   get: defineMethod({
     auth: "user",
     readOnly: true,
-    summary: "Get one book with releases and assets.",
-    paramsSchema: emptyParamsSchema.extend({
-      bookId: positiveIntSchema,
-    }),
-    resultSchema: z.object({
+    summary: "Get a book with releases and assets, or a registered work or item.",
+    paramsSchema: z.union([
+      z.strictObject({ bookId: positiveIntSchema }),
+      z.strictObject({ family, workId: identity, itemId: identity.optional() }),
+    ]),
+    resultSchema: z.union([z.object({
       book: libraryBookWithPlaybackSchema,
       requestedByMe: z.boolean(),
       releases: z.array(releaseRowSchema),
       assets: z.array(assetRowSchema),
-    }),
+    }), catalogDetail]),
   }),
 
   series: defineMethod({

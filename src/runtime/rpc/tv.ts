@@ -1,5 +1,6 @@
 import { withdrawal } from "./video-inputs";
 import type { JobStore } from "../../db/job-store";
+import { readTvClaims } from "../../db/lifecycle/publication-reads";
 import type { Database } from "bun:sqlite";
 import { settings as configuration } from "../persistence/accounts";
 import { testRequests } from "../persistence/books";
@@ -15,7 +16,7 @@ import { seerrInstance } from "../../media/seerr";
 import { tvRouter } from "../../rpc/tv-router";
 import { configuredTvCatalog, TvCatalogError, tvSearchResultSchema, tvSeriesDetailsSchema,
   tvSpecialSchema, type TvCatalog } from "../../tv/catalog";
-import { tvRequestProgress } from "../../tv/request-progress";
+import { episodeStates, tvRequestProgress } from "../../tv/request-progress";
 import { nativeTvRequestScope, nativeTvRequestSeasonNumbers, requestTvSelection, withdrawTvRequest } from "../../tv/service";
 import { tvSeerrFeedKey } from "../../tv/sync";
 import { tvCatalogEntrySchema, type TvRequest } from "../../tv/types";
@@ -45,8 +46,7 @@ function progressReads(db: Database, jobs: JobStore) {
     tv: {
       target: tv.target.bind(tv),
       entry: tv.entry.bind(tv),
-      wantedEpisodeIds: tv.wantedEpisodeIds.bind(tv),
-      activeEpisodes: tv.activeEpisodes.bind(tv),
+      claim: (requestId: number) => readTvClaims(db, { requestId }).get(requestId) ?? [],
       acquisitions: tv.acquisitions.bind(tv),
       requestHistory: tv.requestHistory.bind(tv),
       events: tv.events.bind(tv),
@@ -62,29 +62,30 @@ function requestFacts(source: ReturnType<typeof progressReads>, request: TvReque
   const requestId = request.id;
   const target = tv.target(request.target_id)!;
   const entry = tv.entry(target.entry_id)!;
-  const requested = new Set(tv.wantedEpisodeIds(requestId));
+  const items = tv.claim(requestId);
+  const requested = new Set(items.map(item => item.episode_id));
   const episodes = entry.episodes.filter(episode => requested.has(episode.id));
-  const available = new Set(tv.activeEpisodes(target.id).map(episode => episode.episode_id));
+  const available = new Set(items.flatMap(i => i.version_id === null ? [] : [i.episode_id]));
   const all = tv.acquisitions(target.id);
   const own = tv.requestHistory(all, request);
   const acquisitions = decisions ? all : own;
-  const jobs = source.getJobs(acquisitions.flatMap(a => a.job_id ? [a.job_id] : []));
+  const relevant = new Set(items.map(i => i.attempt_id));
+  const work = all.filter(a => relevant.has(a.id));
+  const jobs = source.getJobs([...new Set([...acquisitions, ...work].flatMap(a => a.job_id ? [a.job_id] : []))]);
   const jobStatuses = new Map([...jobs].map(([id, job]) => [id, job.status] as const));
   const ids = new Set(acquisitions.map(a => a.id));
   const events = tv.events(target.id);
   const scope = nativeTvRequestScope(request);
   return {
-    requestId, targetId: target.id, entryId: entry.id, entry: tvCatalogEntrySchema.parse(entry),
+    requestId, targetId: target.id, entryId: entry.id, entry: tvCatalogEntrySchema.parse({ ...entry, episodes }),
     externalRequestId: decisions ? tv.origins().find(origin => origin.requestId === requestId)?.externalRequestId : undefined,
     withdrawn: request.withdrawn_at !== null, hasDemand: requested.size > 0,
     evicted: requested.size > 0 && source.retention.get({ namespace: "tv-target", id: String(target.id) })?.desiredPresence === "evicted",
     seasonNumbers: nativeTvRequestSeasonNumbers(scope), specialEpisodeKeys: scope?.specialEpisodeKeys,
-    episodes: episodes.map(ep => ({
-      available: available.has(ep.id), airDate: ep.airDate,
-      seasons: ep.numbering.flatMap(n => n.scheme === "tvdb:aired" && n.season !== null ? [n.season] : []),
-    })),
+    seasons: [...new Set(episodes.flatMap(ep => ep.numbering.flatMap(n =>
+      n.scheme === "tvdb:aired" && n.season !== null ? [n.season] : [])))].sort((a,b) => a-b),
     progress: tvRequestProgress({
-      episodes, available, events, jobStatuses, acquisitions: own,
+      episodes, items, available, events, jobStatuses, acquisitions: work,
       readTransfers: detail ? ids => tv.requestDownloadObservations(ids) : undefined,
       readPublishingEpisodes: detail ? ids => tv.publishingEpisodeIds(ids) : undefined,
     }),
@@ -210,9 +211,11 @@ export function bindings(db: Database, jobs: JobStore, options: { catalog?: TvCa
     bind(routes.requestCards, operations.myTvRequestCards, ({ userId }) => ({
       cards: () => {
         const cards = tv.requestCards(userId);
-        const statuses = jobs.getJobStatuses(cards.flatMap(c => c.latestJobId === null ? [] : [c.latestJobId]));
-        return cards.map(({ latestJobId, evicted, seasons, ...card }) => ({
-          ...card, evicted: Boolean(evicted), seasons: z.array(z.number().nullable()).parse(JSON.parse(seasons)),
+        const statuses = jobs.getJobStatuses([...new Set(cards.flatMap(c =>
+          [c.latestJobId, ...c.items.map(item => item.job_id)].filter((id): id is number => id !== null)))]);
+        return cards.map(({ latestJobId, evicted, seasons, items, ...card }) => ({
+          ...card, episodeStates: episodeStates(items, statuses),
+          evicted: Boolean(evicted), seasons: z.array(z.number().nullable()).parse(JSON.parse(seasons)),
           latestStatus: latestJobId === null ? null : statuses.get(latestJobId) ?? "unknown",
         }));
       },

@@ -5,7 +5,6 @@ import { openDatabase } from "./src/db";
 import { bindProbeCache } from "./src/media/probe-cache";
 import { createPodibleFetchHandler } from "./src/http";
 import { linkedFamilies } from "./src/media/formats";
-import { bindCatalogs } from "./src/runtime/family-host";
 import { decodePlexTokenExpiry, pingPlexOwnerToken } from "./src/plex";
 import { renewPlexOwnerToken } from "./src/plex-owner";
 import { settings } from "./src/runtime/persistence/accounts";
@@ -72,7 +71,7 @@ export async function startServer(frontend?: HTMLBundle) {
       console.warn("[autobrr] " + (error as Error).message + "; RSS remains enabled");
     }
     const fetchHandler = createPodibleFetchHandler(db, startTime, undefined, {
-      autobrr, acquisitionEvents, itemServices: bindCatalogs(linkedFamilies),
+      autobrr, acquisitionEvents, families: linkedFamilies,
     });
     const config = settings(db);
     const current = config.ensureSettings();

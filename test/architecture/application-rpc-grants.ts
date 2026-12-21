@@ -160,7 +160,7 @@ export function grants(wire: ApplicationWire, protocol: WireCall["protocol"]): R
     "releases.list": [library.listReleases, methods("releaseIds")],
     "requests.checkUpgrade": [movies.checkMovieUpgrade, methods("mine")],
     "requests.get": [movies.getMovieRequest, methods("mine")],
-    "requests.list": [movies.listMovieRequests, methods("myRequests")],
+    "requests.list": [library.listRequests, methods("myRequests")],
     "requests.retry": [movies.retryMovieRequest, methods("mine")],
     "requests.searchReleases": [movies.searchMovieReleases, methods("mine")],
     "requests.selectRelease": [movies.selectMovieRelease, methods("transaction mine")],

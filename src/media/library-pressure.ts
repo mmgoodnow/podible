@@ -85,12 +85,14 @@ export function films(ctx: FilmPressure, adapters: RetentionAdapters): PressureS
         const {candidate:row} = await inspectRetentionCandidate(repo,target.id,adapters);
         const revision = row.expectedRevision;
         if (revision === null) return;
-        return { ...movieRemoval(repo, device, row),
+        const ranked = movieRemoval(repo, device, row);
+        return { ...ranked,
           async commit(stillNeeded) {
             const plan = await prepareMovieEviction(repo, { targetId: row.targetId, expectedRevision: revision,
-              reason: "Free disk space by removing a watched movie", mode: "pressure" }, adapters);
+              reason: "Free disk space by removing a watched movie", mode: "pressure", ranked: row }, adapters);
             if (!await stillNeeded(plan.device)) return;
             ctx.active();
+            if (ctx.testing(row.targetId) || repo.movies.activeRequestCount(row.targetId) !== ranked.requests) return;
             ctx.reserveFilm(plan);
           },
         };

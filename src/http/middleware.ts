@@ -41,7 +41,9 @@ function sessionActivity(touch: IdentityStore["touchSessionWithoutWaiting"]) {
       // Expiry/revocation were checked above. Activity bookkeeping is best-effort,
       // not a reason to fail an otherwise authenticated read during worker writes.
       try {
-        session = touch(session.id) ?? session;
+        const current = touch(session.id);
+        if (!current || current.token_hash !== session.token_hash || current.user_id !== session.user_id) return null;
+        session = current;
       } catch (error) {
         if (!isWriteContention(error)) throw error;
       }
@@ -65,9 +67,11 @@ export function createRequestContextMiddleware({ identity }: {
 
     await next();
 
-    const browserToken = session?.kind === "browser" ? browserSessionTokenFromRequest(c.req.raw) : null;
-    if (browserToken && !c.res.headers.has("set-cookie")) {
-      c.header("Set-Cookie", buildSessionCookie(browserToken, c.req.raw));
+    if (session?.kind === "browser" && !c.req.header("authorization") && !c.res.headers.has("set-cookie")) {
+      const current = resolveSessionFromRequest(c.req.raw, find);
+      if (current?.id === session.id && current.user_id === session.user_id && current.kind === "browser") {
+        c.header("Set-Cookie", buildSessionCookie(browserSessionTokenFromRequest(c.req.raw)!, c.req.raw));
+      }
     }
 
     const elapsedMs = Date.now() - startedAt;

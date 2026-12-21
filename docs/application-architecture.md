@@ -1,8 +1,8 @@
 # Application architecture: acceptance contract
 
-**In progress.** Keep one service and one SQLite database. Move decisions
-out of transports and broad repositories without changing what people can
-request, play or safely remove. [History](http://127.0.0.1:8765/#application)
+Podible runs as one service with one SQLite database. Application operations
+decide what people can request, play or safely remove. The endpoints and
+background jobs call those operations. [History](http://127.0.0.1:8765/#application)
 tracks the measured state of each commit. Production rollout is separate.
 
 The [contract](../scripts/history/application-contract.json) is the source of
@@ -60,12 +60,34 @@ JSON-RPC / tRPC / HTTP       Seerr sync / scheduled work
   both the write path and the read path, including usage for cleanup. The
   test family is linked only in tests.
 
-Integrate in working slices: establish admission and recovery under competing
-writers, move all entry points across the operation boundary, then remove
-the old assembly. Use the resulting interfaces for family registration and
-shared reads. Finish by trying to bypass those boundaries and by interrupting
-mixed work. Delete superseded implementations as their callers move; the
-final pass is a check, not a second migration.
+## How to follow a request
+
+1. Start in [RPC dispatch](../src/runtime/rpc/dispatch.ts). The binding
+   selects an [operation](../src/application/) and the functions it can
+   call for this request. [Persistence modules](../src/runtime/persistence/)
+   build those functions at startup. There is no shared `BooksRepo` to pass
+   down, even behind a narrower type.
+2. For background work, follow [dispatch](../src/worker/operation-dispatcher.ts)
+   into the [job bindings](../src/worker/bindings/). A delayed result from a
+   worker that lost its lease must not overwrite the new worker's decision.
+   The [recovery checks](../test/architecture/application-persistence.test.ts)
+   also exercise a crash after an external service succeeds but before
+   Podible records the reply.
+3. Check [verified items](../src/db/lifecycle/availability.ts) before
+   [viewer-specific requests](../src/db/lifecycle/publication-reads.ts).
+   A verified 1080p movie is playable while its 4K copy is pending. Two
+   people can watch the same episode without seeing each other's requests.
+4. For a new media family, start with [static registration](../src/media/formats.ts)
+   and the [server and worker bindings](../src/runtime/family-host.ts).
+   [The four-family example](../test/architecture/application-families.test.ts)
+   adds a catalog to the same build in tests only. The normal build serves
+   books, movies and TV.
+
+The new code spends lines on explicit per-operation bindings and on
+distinguishing playable items from pending requests. The old repository,
+shared worker proxy and alternate dispatch paths are gone. The graph checks
+cover both runtime and type-only edges; zero runtime cycles does not mean
+all type dependencies are acyclic.
 
 ## What counts
 

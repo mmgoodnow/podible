@@ -1,6 +1,6 @@
 import type { output } from "zod";
 import type { CurrentProfile, ProfileFields } from "../../application/profile";
-import type { ItemServices } from "../../media/item-family";
+import type { bindCatalogs } from "../family-host";
 import type { TorrentClient } from "../../media/torrent-client";
 import type { MovieServices } from "../../movies/operations";
 import type { RpcMethodDefinition } from "../../rpc/framework";
@@ -10,7 +10,7 @@ import type { AdminTransmissionReader } from "../admin-torrents";
 // Startup inputs for trusted adapters, never application arguments.
 export type RpcServices = {
   startTime: number;
-  itemServices?: Pick<ItemServices, "families"> & Partial<Pick<ItemServices, "storage" | "discover">> & { client?: { id: string } };
+  itemServices?: ReturnType<typeof bindCatalogs>;
   movieServices?: MovieServices;
   bookTorrentClient?: TorrentClient;
   acquisitionTransmission?: AdminTransmissionReader;

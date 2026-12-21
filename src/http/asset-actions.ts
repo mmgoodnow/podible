@@ -9,7 +9,12 @@ type Accessed = LifecycleStore["accessed"];
 
 export function bindAssetIndex({ assets }: { assets: Pick<BookAssets, "listAssetsByBook" | "getAssetFiles"> }) {
   return (bookId: number) => assets.listAssetsByBook(bookId).map(asset => ({
-    ...asset, files: assets.getAssetFiles(asset.id), stream_ext: streamExtension(asset),
+    id: asset.id, book_id: asset.book_id, kind: asset.kind, mime: asset.mime,
+    total_size: asset.total_size, duration_ms: asset.duration_ms, stream_ext: streamExtension(asset),
+    source_release_id: asset.source_release_id, manifestation_id: asset.manifestation_id,
+    sequence_in_manifestation: asset.sequence_in_manifestation, created_at: asset.created_at, updated_at: asset.updated_at,
+    files: assets.getAssetFiles(asset.id).map(({ id, asset_id, size, start, end, duration_ms, title, updated_at }) =>
+      ({ id, asset_id, size, start, end, duration_ms, title, updated_at })),
   }));
 }
 

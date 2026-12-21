@@ -12,7 +12,6 @@ export function movieView(db: Database, jobs: JobStore) {
       requestById: film.requestById.bind(film),
       target: film.target.bind(film),
       movie: film.movie.bind(film),
-      version: film.version.bind(film),
       acquisitions: film.acquisitions.bind(film),
       events: film.events.bind(film),
       downloads: film.downloads.bind(film),

@@ -82,13 +82,20 @@ export async function movieRetentionPage(repo: MovieInspection, adapters: Retent
     nextAfterTargetId: targets.at(-1)?.id ?? null };
 }
 
-export async function prepareMovieEviction(repo: MovieInspection, input: { targetId: number; expectedRevision: number; reason: string; mode: "operator" | "pressure" },
+type MovieEvictionInput = { targetId: number; expectedRevision: number; reason: string } &
+  ({ mode: "operator" } | { mode: "pressure"; ranked: RetentionCandidate });
+
+export async function prepareMovieEviction(repo: MovieInspection, input: MovieEvictionInput,
   adapters: RetentionAdapters = {}): Promise<RetentionEvictionPlan> {
   const configuration = retentionConfiguration(repo);
   const { candidate, detail } = await inspectRetentionCandidate(repo, input.targetId,
     { ...adapters, watchHistory: adapters.watchHistory ?? freshWatch }, true);
   if (!candidate.eligible || !detail) throw new Error(`Movie eviction blocked: ${candidate.blockers.join(", ")}`);
   if (candidate.expectedRevision !== input.expectedRevision) throw new Error("Retention revision changed; refresh the preview");
+  // Fresh history can still be eligible but no longer win against other families.
+  if (input.mode === "pressure" && (input.ranked.expectedTargetRevision !== candidate.expectedTargetRevision ||
+      input.ranked.playCount !== candidate.playCount || input.ranked.lastViewedAt !== candidate.lastViewedAt ||
+      input.ranked.reclaimableBytes !== candidate.reclaimableBytes)) throw Error("Movie pressure evidence changed");
   const root = path.join(configuration.movies.managedRoot, "objects");
   const marker = JSON.parse(await fs.readFile(path.join(root, ".podible-content.json"), "utf8"));
   const disk = await (adapters.observeDisk ?? observeRetentionDisk)(root);

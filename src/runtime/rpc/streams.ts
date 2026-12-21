@@ -2,6 +2,7 @@ import { acquisitionStreams } from "../../application/acquisition-streams";
 import type { SessionWithUserRow } from "../../app-types";
 import type { Database } from "bun:sqlite";
 import type { JobStore } from "../../db/job-store";
+import { readTvClaims } from "../../db/lifecycle/publication-reads";
 import { identity as accounts, settings } from "../persistence/accounts";
 import { catalog as books } from "../persistence/books";
 import { movies as film, tv as shows } from "../persistence/video";
@@ -19,7 +20,7 @@ export function bindWatchReads(db: Database, jobs: JobStore): WatchReads {
   return {
     catalog: { getBookRow: catalog.getBookRow.bind(catalog), claims: catalog.claims.bind(catalog) },
     movies: { requestById: movies.requestById.bind(movies) },
-    tv: { publishedEpisodeIds: tv.publishedEpisodeIds.bind(tv), showRequests: tv.showRequests.bind(tv) },
+    tv: { showRequests: tv.showRequests.bind(tv) },
   };
 }
 
@@ -48,10 +49,10 @@ export function bindStreams(db: Database, jobs: JobStore, acquisitionEvents?: Rp
   const identity = accounts(db);
 
   // Pin the original identity, never the request or a renewable session row.
-  function watchSession({ id, user_id, token_hash }: SessionWithUserRow) {
+  function watchSession({ id, user_id, token_hash, kind, is_admin }: SessionWithUserRow) {
     return () => {
       const row = identity.getSessionByTokenHash(token_hash);
-      return !!row && row.id === id && row.user_id === user_id &&
+      return !!row && row.id === id && row.user_id === user_id && row.kind === kind && row.is_admin === is_admin &&
         (row.expires_at === null || Date.parse(row.expires_at) > Date.now());
     };
   }
@@ -69,11 +70,26 @@ export function bindStreams(db: Database, jobs: JobStore, acquisitionEvents?: Rp
       const signedIn = watchSession(session);
       const userId = session.user_id;
       const canWatch = () => canWatchTransfer(grants, userId, scope);
+      // A TV scope is a show, not a request. Never reuse another viewer's
+      // cached aggregate, even when both have a grant for this show.
+      const scoped = scope.media !== "tv" ? reads : {
+        ...reads,
+        tv: {
+          ...reads.tv,
+          showDownloadingAcquisitions(entryId: number) {
+            const mine = new Set<number>();
+            for (const items of readTvClaims(db, { entryId, userId }).values())
+              for (const item of items)
+                if (item.version_id === null && item.attempt_id !== null) mine.add(item.attempt_id);
+            return reads.tv.showDownloadingAcquisitions(entryId).filter(row => mine.has(row.id));
+          },
+        },
+      };
       // An operation cannot replace the sampler's checks before and after shared IO.
       const authorized = () => signedIn() && canWatch();
       return rpcInvoker.invoke("acquisition.transfer", acquisitionStreams.transfer, {
         signedIn, canWatch,
-        samples: () => transferSamples(reads, scope, authorized, signal, acquisitionTransmission, bookTorrentClient),
+        samples: () => transferSamples(scoped, scope, authorized, signal, acquisitionTransmission, bookTorrentClient),
       }, scope, userId);
     },
   };

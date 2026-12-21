@@ -3,7 +3,7 @@ import { defineMethod, defineRouter } from "./framework";
 import { tvCatalogEntrySchema } from "../tv/types";
 import { tvSearchResultSchema, tvSeriesDetailsSchema, tvSpecialEpisodeKeySchema, tvSpecialSchema } from "../tv/catalog";
 import { tvRequestSelectionSchema } from "../tv/service";
-import { tvRequestProgressSchema } from "../tv/request-progress";
+import { episodeStatesSchema, tvRequestProgressSchema } from "../tv/request-progress";
 
 const id = z.number().int().positive();
 const empty = z.object({}).strict();
@@ -42,6 +42,7 @@ export const tvRouter = defineRouter({
       requestId: id, entryId: id, entry: tvCatalogEntrySchema.pick({ key: true, title: true, year: true, posterUrl: true, tmdbId: true }),
       requestedEpisodes: z.number(), availableEpisodes: z.number(), futureEpisodes: z.number(),
       intentionallyAbsent: z.boolean(), seasonNumbers: z.array(z.number()),
+      episodeStates: episodeStatesSchema,
       acquisitions: z.array(z.object({ status: z.string() })),
     })) }),
   }),

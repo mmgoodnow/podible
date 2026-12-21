@@ -1,7 +1,7 @@
 import { dbSql, typedGet, typedAll, sql } from "@podible/database";
 import { pendingPublications } from "./db/lifecycle/publications";
 import { decisionCounts, jobDecisions, recentStopIds } from "./db/lifecycle/decisions";
-import { publicationSql } from "./db/lifecycle/publication-reads";
+import { availableEpisodes, movieAvailability, tvClaimItems } from "./db/lifecycle/publication-reads";
 import { publishedBooks } from "./db/lifecycle/book-editions";
 import { sharedVideoTransfers } from "./db/lifecycle/transfer-links";
 import { requestReads } from "./db/lifecycle/request-reads";
@@ -12,10 +12,11 @@ import type { Database } from "bun:sqlite";
 
 type AcquisitionRow = {
   id: number; job_id: number; target_id: number; title: string | null;
-  latest: number; finished_at: string | null; stage: string | null;
-  active_request: number; evicted: number; decision_json: string | null;
+  finished_at: string | null; stage: string | null; evicted: number; decision_json: string | null; latest: number;
 };
-type MovieActivity = AcquisitionRow & { tmdb_id: number | null; available: number; stage: MovieStage | null };
+type MovieActivity = AcquisitionRow & {
+  tmdb_id: number | null; available: number; stage: MovieStage | null; active_request: number;
+};
 type TvActivity = AcquisitionRow & {
   entry_id: number; request_user_id: number | null; request_id: number | null; available: number;
   missing_dates: string; publishing_acquisition: number | null;
@@ -65,7 +66,7 @@ export class ActivityReads {
       EXISTS(SELECT 1 FROM ${sql.raw(history.movie)} r WHERE r.target_id=t.id AND r.withdrawn_at IS NULL) AS active_request,
       COALESCE(rr.desired_presence='evicted',0) AS evicted,
       (SELECT e.stage FROM movie_events e WHERE e.target_id=t.id AND e.acquisition_id=a.id ORDER BY e.id DESC LIMIT 1) AS stage
-      FROM ${sql.raw(publicationSql().movies)} t JOIN ${sql.raw(keys)} latest ON latest.id=(
+      FROM ${sql.raw(movieAvailability(this.db))} t JOIN ${sql.raw(keys)} latest ON latest.id=(
         SELECT id FROM ${sql.raw(keys)} WHERE target_id=t.id ORDER BY id DESC LIMIT 1
       )
       JOIN ${sql.raw(attempts)} a ON a.target_id=t.id
@@ -78,21 +79,23 @@ export class ActivityReads {
 
   tvAcquisitions(jobIds: number[]) {
     const history = requestReads;
-    const { tvPolicies, episodes } = publicationSql();
+    const episodes = availableEpisodes(this.db);
     const {attempts,keys} = videoHistory(this.db,"tv");
-    return typedAll(this.db, sql<TvActivity>`SELECT a.id,a.job_id,a.target_id,a.finished_at,a.decision_json,
+    return typedAll(this.db, sql<TvActivity>`WITH pending AS (
+      SELECT target_id,attempt_id,request_id,air_date FROM ${sql.raw(tvClaimItems(this.db))}
+      WHERE withdrawn_at IS NULL AND version_id IS NULL
+    )
+    SELECT a.id,a.job_id,a.target_id,a.finished_at,a.decision_json,a.id=latest.id AS latest,
       json_extract(e.metadata_json,'$.title') AS title, t.entry_id, r.user_id AS request_user_id, r.id AS request_id,
-      a.id=latest.id AS latest,
-      EXISTS(SELECT 1 FROM ${sql.raw(history.tv)} live WHERE live.target_id=t.id AND live.withdrawn_at IS NULL) AS active_request,
       EXISTS(SELECT 1 FROM ${sql.raw(episodes)} active WHERE active.entry_id=t.entry_id) AS available,
       COALESCE(rr.desired_presence='evicted',0) AS evicted, h.acquisition_id AS publishing_acquisition,
       (SELECT evt.stage FROM tv_events evt WHERE evt.target_id=t.id AND evt.acquisition_id=a.id ORDER BY evt.id DESC LIMIT 1) AS stage,
-      (SELECT json_group_array(DISTINCT json_extract(ep.metadata_json,'$.airDate'))
-        FROM ${sql.raw(history.tv)} live JOIN ${sql.raw(history.wanted)} re ON re.request_id=live.id JOIN tv_episodes ep ON ep.id=re.episode_id
-        WHERE live.target_id=t.id AND live.withdrawn_at IS NULL AND NOT EXISTS (
-          SELECT 1 FROM ${sql.raw(episodes)} active WHERE active.target_id=t.id AND active.episode_id=re.episode_id
-        )) AS missing_dates
-      FROM ${sql.raw(tvPolicies)} t JOIN ${sql.raw(keys)} latest ON latest.id=(
+      (SELECT json_group_array(DISTINCT air_date) FROM pending d
+        WHERE d.target_id=t.id AND (d.attempt_id=a.id OR
+          (d.attempt_id IS NULL AND a.id=latest.id AND d.request_id=a.request_id
+            AND NOT EXISTS (SELECT 1 FROM lifecycle_acquisition_items m
+              WHERE m.acquisition_id='tv:' || a.id AND m.reserved=1)))) AS missing_dates
+      FROM tv_target_keys t JOIN ${sql.raw(keys)} latest ON latest.id=(
         SELECT id FROM ${sql.raw(keys)} WHERE target_id=t.id ORDER BY id DESC LIMIT 1
       )
       JOIN ${sql.raw(attempts)} a ON a.target_id=t.id
@@ -103,7 +106,8 @@ export class ActivityReads {
       LEFT JOIN retention_resources rr ON rr.namespace='tv-target' AND rr.resource_id=CAST(t.id AS TEXT)
       WHERE EXISTS (SELECT 1 FROM ${sql.raw(history.tv)} WHERE target_id=t.id)
         AND (a.job_id IN (SELECT value FROM json_each(${JSON.stringify(jobIds)}))
-          OR (a.id=latest.id AND a.job_id IS NOT NULL AND a.finished_at IS NOT NULL))
+          OR (a.job_id IS NOT NULL AND a.finished_at IS NOT NULL AND
+            (a.id=latest.id OR a.id IN (SELECT attempt_id FROM pending))))
       ORDER BY t.id,a.id DESC`);
   }
 

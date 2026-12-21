@@ -5,6 +5,9 @@ import { movies as films } from "../persistence/video";
 import { defaultSettings } from "@podible/application/settings";
 import { videoQualityPolicySchema } from "@podible/video/quality";
 import * as operations from "../../application/movies";
+import { listRequests } from "../../application/library";
+import { registeredLibrary } from "./library";
+import type { CatalogDisplay } from "../../media/item-family";
 import { withdrawMediaRequest } from "../../media/request-lifecycle";
 import { movieCatalog, searchMovieReleases } from "../../movies/runtime";
 import { movieView, withdrawal } from "./video-inputs";
@@ -14,7 +17,9 @@ import { bind, type RpcServices } from "./binding";
 
 type Claim = { id: number; target_id: number; withdrawn_at: string | null };
 
-export function bindings(db: Database, jobs: JobStore, movieServices?: RpcServices["movieServices"]) {
+export function bindings(db: Database, jobs: JobStore, movieServices?: RpcServices["movieServices"],
+  displays: readonly CatalogDisplay[] = []) {
+  const registered = registeredLibrary(db, displays);
   const beforeWrite = jobs.writeFence(db);
   const config = settings(db, beforeWrite);
   const movies = films(db, beforeWrite);
@@ -84,9 +89,9 @@ export function bindings(db: Database, jobs: JobStore, movieServices?: RpcServic
         };
       },
     })),
-    bind(requests.list, operations.listMovieRequests, ({ userId }) => ({
-      myRequests: () => movies.requests(userId).map(row => view(row.id)),
-    })),
+    bind(requests.list, listRequests, ({ userId }, { family, limit, cursor }) => family
+      ? registered(userId, { family, limit, cursor }, true)
+      : { myRequests: () => movies.requests(userId).map(row => view(row.id)) }),
     bind(requests.get, operations.getMovieRequest, ({ userId }) => ({
       mine: mine(userId, ({ id }) => ({ view: () => view(id) })),
     })),

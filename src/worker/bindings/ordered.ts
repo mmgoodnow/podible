@@ -7,10 +7,11 @@ import { crossSeed, registrationCache, releaseHealth, releaseInbox, reuse, track
 import { movies, tv } from "../../runtime/persistence/video";
 import { acquisitionSubject } from "@podible/engine/acquisition";
 import type { AppSettings } from "@podible/application/settings-schema";
-import type { ItemCommand, Selection } from "@podible/application/item-command";
+import { itemCommand, type ItemCommand, type Selection } from "@podible/application/item-command";
 import type { JobStore } from "../../db/job-store";
 import path from "node:path";
 import { formatJobs } from "@podible/application/formats";
+import { catalogJobs } from "../../media/formats";
 import { reuseDigest } from "@podible/application/reuse-digest";
 import { inspectIfPresent, type TorrentClient, type TorrentRef } from "../../media/torrent-client";
 import { isBookCrossSeedScope } from "../../media/cross-seed-state";
@@ -37,8 +38,10 @@ import { orderedTransfer, type Downloads, type Settlement } from "../ordered-tra
 import { publicationSnapshot, type Publication } from "../publish-versions";
 import { restorePlan, type Candidates } from "../selection";
 import { bind, provider } from "../binding";
+import { workerJobs } from "../job-connection";
 import type { Turn } from "../turn";
 import { bindItemRetirement } from "./maintenance";
+import { requireWorkerHost } from "../../runtime/family-host";
 
 type VideoProvider = {client:TorrentClient;fetchMetainfo:MetainfoFetcher};
 type Providers = {
@@ -348,7 +351,10 @@ function candidates(source:ItemCommands, turn:ItemTurn, owner:Owner):Candidates 
       feed:()=>feedOffers({itemJobs,releaseInbox:{ itemOffer: source.releaseInbox.itemOffer }},
         {client:{id:services.client.id}},{workId,...feed}),
     } : {
-      discover:provider(owner,scope=>services.discover(scope)),
+      discover:provider(owner,scope=>{
+        if (scope.workId !== workId) throw Error("Changed discovery target");
+        return services.discover(scope);
+      }),
       remember:(scope,part,copies)=>turn.transaction(()=>{
         if (scope.workId !== workId) throw Error("Changed copy target");
         saveItemCopies({itemJobs,selections:{ remember: source.selections.remember }},scope,id,part,copies);
@@ -478,6 +484,7 @@ function seed(db: Database, jobs: JobStore, providers:Providers, turn:SeedTurn):
   const pin = "offer" in receipt.command ? receipt.command : undefined;
   const {itemServices:services,crossSeedAdapters:adapters} = providers;
   if (pin && (!services || services.client.id !== pin.offer.transfer.clientId)) throw Error("Foreign seed client");
+  const registered = pin && familyFor(services?.families, pin.grant.family);
   const scope = command?.scope;
   const video = scope?.media === "movie" ? providers.movieServices : scope?.media === "tv" ? providers.tvServices : undefined;
   const selected = selections(db, guard), inbox = releaseInbox(db, guard);
@@ -563,7 +570,8 @@ function seed(db: Database, jobs: JobStore, providers:Providers, turn:SeedTurn):
   };
   const blocked:Live["blocked"] = plan=>seedBlocked({releaseHealth:health},!!scope,key,plan);
   function snapshot() {
-    const family = familyFor(services!.families,pin!.grant.family);
+    if (!registered) throw Error("Missing registered family");
+    const family = registered;
     const data = inventory({itemJobs:{
       family: items.family.bind(items),
       owned: items.owned.bind(items),
@@ -715,8 +723,20 @@ function seed(db: Database, jobs: JobStore, providers:Providers, turn:SeedTurn):
 }
 
 export function bindings(db: Database, providers:Providers) {
+  requireWorkerHost(providers.itemServices);
+  // A restarted worker must not spend a retry to learn that its installation
+  // cannot serve a pending catalog. Execution still authorizes each claim.
+  const queue = workerJobs(db);
+  const pending = queue.pendingJobs().filter(job => job.type === catalogJobs.acquire);
+  if (pending.length) {
+    const items = itemJobs(db, queue);
+    for (const job of pending) {
+      const command = itemCommand.parse(JSON.parse(job.payload_json!));
+      familyFor(providers.itemServices?.families, items.family(command.workId));
+    }
+  }
   return [
-    bind("item_lifecycle",orderedInputs,(turn, jobs) => item(db, jobs, providers, turn)),
+    bind(catalogJobs.acquire,orderedInputs,(turn, jobs) => item(db, jobs, providers, turn)),
     bind("torrent_reuse",executeSeed,(turn, jobs) => seed(db, jobs, providers, turn)),
   ] as const;
 }

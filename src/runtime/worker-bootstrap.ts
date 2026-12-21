@@ -17,7 +17,7 @@ import { queuePendingCurationJobs } from "../library/chapter-analysis";
 import type { BackgroundWorkerInput, BackgroundWorkerMessage } from "./background-protocol";
 import { transmissionCompletionDirectory } from "../media/managed-transmission";
 import { linkedFamilies } from "../media/formats";
-import { bindItemServices } from "./family-host";
+import { bindWorkerFamilies } from "./family-host";
 
 async function startupMaintenance(db: Database, stopping: () => boolean) {
   const jobs = workerJobs(db);
@@ -68,6 +68,8 @@ export async function bootBackgroundWorker(options: {
   let heartbeat: ReturnType<typeof setInterval> | undefined;
   let acquisitionUpdate: ReturnType<typeof setTimeout> | undefined;
   try {
+    const { families = linkedFamilies } = options;
+    const host = bindWorkerFamilies(families);
     db = openDatabase(data.databasePath);
     workerJobs(db);
     const config = settings(db);
@@ -75,7 +77,7 @@ export async function bootBackgroundWorker(options: {
     config.ensureSettings();
     const context = {
       db,
-      itemServices: bindItemServices(options.families ?? linkedFamilies),
+      ...host,
       recentWorkMatches: new RecentWorkMatches(),
       getSettings() {
         const settings = config.readSettings();
