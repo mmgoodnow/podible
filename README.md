@@ -49,10 +49,20 @@ The first run needs Git, Go, a C compiler, and uv. It builds a pinned copy of
 [Hercules](https://github.com/src-d/hercules) in `~/.cache/podible-history`
 and uses uv to isolate the matching Labours analysis dependencies.
 
-The dashboard shows current [application architecture](docs/application-architecture.md)
-progress first. Each phase requires proof that its checks pass; commits and
-metric reductions alone don't count. Unscored commits stay unmeasured. From a full
-checkout, verify the baseline with `python3 -B scripts/history/application.py --verify-baseline`.
+The [application architecture](docs/application-architecture.md) overview shows
+progress and all eleven structural metrics. Switch between evenly spaced commits
+and elapsed time, or narrow the range to **Since baseline**. Select a metric to
+inspect its trend, then select a point to see that commit's scorecard. A phase
+requires all its checks to pass. Commits without a report have no score, even
+when structural measurements are available.
+
+For earlier measurements, optionally run `python3 -B scripts/history/application_series.py`
+once before starting the dashboard. It caches structural metrics from `bd135b2b`
+through the baseline `520b5ff3`, inclusive. A running server picks up the cache
+on the next change to local `main`. Run `bun scripts/history/test-series-ui.ts`
+for the Playwright check with fixture data, no server or cache required.
+
+From a full checkout, verify the baseline with `python3 -B scripts/history/application.py --verify-baseline`.
 Run `bun run acceptance` to record progress or `bun run acceptance --require-application`
 to also require every application check to pass.
 

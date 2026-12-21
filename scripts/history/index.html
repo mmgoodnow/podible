@@ -59,27 +59,46 @@ hr { border:none; border-top:1px solid #e4e8e6; margin:23px 0 16px }
 footer { text-align:center }
 #arch-link,#app-link { color:#14665d; font-weight:600 }
 #application { --rule:#e1e8e5; --muted:#526466; --green:#106653; --red:#9c3428; --gold:#805000; font-size:14px; scroll-margin:12px }
-#application :is(button,summary):focus-visible { outline:2px solid #154e4c; outline-offset:2px }
+#application :is(button,summary,#app-chart):focus-visible { outline:2px solid #154e4c; outline-offset:2px }
 #application .row { gap:6px 12px }
 #application button { background:#eef4f1; color:#175d56 }
 #application button:hover { background:#dceee9 }
-#app-summary { display:flex; align-items:baseline; flex-wrap:wrap; gap:4px 16px; margin:14px 0; color:var(--muted) }
-#app-summary strong { font:normal 24px Georgia,serif; color:var(--green) }
-#app-summary b { font-weight:600 }
-#app-summary .guard-warning { background:#fae5de; color:var(--red); border-radius:5px; padding:3px 8px }
-#app-body { display:grid; grid-template-columns:1.18fr 1fr; align-items:start; gap:28px }
-#app-body > * { min-width:0 }
 #application h3,#app-table caption { margin:0; font-weight:650; font-size:14px; text-align:left }
 #application small { color:var(--muted); font-size:12px }
+#app-history { margin:14px 0 16px; padding:12px 0; border-block:1px solid var(--rule) }
+#app-history [role=group] { display:flex; padding:3px; background:#eef4f1; border-radius:8px }
+#app-history button[aria-pressed=true] { background:#204b4a; color:white }
+#app-trend { display:flex; flex-wrap:wrap; gap:0 18px }
+#app-trend span { display:flex; align-items:center; gap:6px; color:var(--ink) }
+#app-trend span::before { content:""; width:16px; border-top:3px solid; border-radius:2px }
+#app-trend strong { font:normal 23px Georgia,serif }
+#app-chart { margin:6px 0; border-radius:4px }
+#app-chart svg { pointer-events:none }
+#app-readout { display:flex; flex-wrap:wrap; align-items:baseline; gap:2px 10px; font-size:13px; overflow-wrap:anywhere }
+#app-readout code { color:#184d4a; font-weight:600 }
+#app-history .foot { margin-top:4px }
+#app-body { display:grid; grid-template-columns:1.08fr 1fr; align-items:start; gap:24px }
+#app-body > * { min-width:0 }
+#app-summary { display:flex; align-items:baseline; flex-wrap:wrap; gap:4px 12px; margin:8px 0; color:var(--muted); font-size:13px }
+#app-summary .guard-warning { background:#fae5de; color:var(--red); border-radius:5px; padding:3px 8px }
+#app-scores { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:7px }
+#app-scores strong { display:block; font:normal 21px Georgia,serif }
+#application [data-app-series] { display:grid; grid-template-columns:1fr 35%; align-items:center; gap:4px; width:100%; text-align:left }
+#application [data-app-series] svg { width:100%; height:26px; display:block }
+#application [data-app-series][aria-pressed=true] { color:#154e4c; background:#e0f2ed; box-shadow:inset 3px 0 #127569 }
+#app-phases { --spark:clamp(66px,19%,116px) }
 #app-phases { margin:7px 0; border-top:1px solid var(--rule) }
-#app-phases details { border-bottom:1px solid var(--rule); overflow-wrap:anywhere }
+#app-phases .phase { position:relative; border-bottom:1px solid var(--rule); overflow-wrap:anywhere }
+#app-phases .phase > button { position:absolute; top:6px; right:0; display:block; width:var(--spark); padding:5px; background:transparent }
 #app-phases summary { cursor:pointer }
-#app-phases > details > summary { display:grid; align-items:center; grid-template-columns:auto 1fr auto auto; gap:10px; padding:10px 2px; list-style:none }
-#app-phases > details > summary::-webkit-details-marker { display:none }
+#app-phases .heading { display:flex; align-items:center; gap:8px; margin-right:calc(var(--spark) + 5px); padding:6px 2px; min-height:48px; list-style:none }
+#app-phases .heading b { flex:1 }
+#app-phases .heading small { white-space:nowrap }
+#app-phases .heading::-webkit-details-marker { display:none }
 #app-phases summary:hover,#app-phases details[open] { background:#f7f9f8 }
-#app-phases > details > summary::before { content:""; width:6px; height:6px; margin:0 3px; border:solid var(--muted); border-width:0 1.5px 1.5px 0; transform:rotate(-45deg) }
-#app-phases > details[open] > summary::before { transform:rotate(45deg) }
-#app-phases summary code { margin-right:8px }
+#app-phases summary.heading::before { content:""; width:6px; height:6px; margin:0 3px; border:solid var(--muted); border-width:0 1.5px 1.5px 0; transform:rotate(-45deg) }
+#app-phases details[open] > summary.heading::before { transform:rotate(45deg) }
+#app-phases .heading code { margin-right:6px }
 #app-phases span { font-size:12px; font-weight:600; padding:3px 7px; border-radius:5px; text-align:center }
 #app-phases .passed { color:var(--green); background:#def2ea }
 #app-phases .open { color:var(--gold); background:#fff2d8 }
@@ -99,23 +118,23 @@ footer { text-align:center }
 #app-table .current { font-weight:650; background:#edf7f4; color:#154e4c }
 #app-table .unchanged { color:#647373 }
 #app-table td { white-space:nowrap }
-#app-history { margin-top:16px; border-top:1px solid var(--rule); padding-top:12px }
-#app-runs { display:flex; align-items:stretch; gap:5px; overflow-x:auto; position:relative; padding:5px; margin:3px -5px -5px }
-#app-runs > * { flex:none; text-align:center; font-size:12px; display:flex; flex-direction:column; justify-content:center; gap:2px; padding:5px 10px }
-#app-runs [aria-pressed=true],#app-runs [aria-current=true] { box-shadow:inset 0 0 0 2px #14665d; border-radius:6px }
-#app-runs code { font-size:11px }
-#app-runs i { display:block; height:22px; background:linear-gradient(to top,#188473 var(--progress),#d7e3df var(--progress)); border-radius:2px }
-#app-runs .gap { color:var(--muted); background:repeating-linear-gradient(-45deg,#f3f6f5 0 2px,transparent 2px 6px); border-radius:6px }
-#app-runs .boundary { color:var(--muted); border-left:1px dashed #95aaa4 }
-@media(max-width:960px) {
+#app-table [data-app-series] { padding:2px 6px; background:transparent; font:inherit; color:#174e4a }
+#app-table [data-app-series]:hover,#app-phases .phase > button:hover { background:#eef6f3 }
+#app-comparison { display:block; margin-top:6px }
+@media(max-width:1000px) {
  #app-body { grid-template-columns:1fr; gap:16px }
 }
 @media(max-width:550px) {
- #app-phases > details > summary { gap:6px; font-size:13px }
- #app-phases summary code { margin-right:5px }
+ #app-history .row { gap:6px }
+ #app-history button { padding:7px }
+ #app-phases .heading { gap:4px; font-size:13px }
+ #app-phases .heading span { padding:3px 4px }
  #app-phases ul { padding:0 6px }
  #app-table { font-size:12px }
- #app-table :is(th,td) { padding:3px 2px }
+ #app-table :is(th,td) { padding:2px }
+ #app-table [data-app-series] { grid-template-columns:1fr; gap:0; padding:3px 5px }
+ #app-table [data-app-series] svg { height:20px }
+ #app-scores [data-app-series] { padding:6px; grid-template-columns:1fr 30% }
 }
 #acceptance { border-block:1px solid #d7ddd9; margin:22px 0 0; padding:20px 0; font-size:14px }
 #acceptance select { font:inherit; color:inherit; max-width:100%; padding:5px; border:1px solid #ccd6d4; border-radius:5px; background:white }
@@ -208,25 +227,41 @@ footer { text-align:center }
       <h2 id="app-title">Application progress</h2>
       <div class="row">
         <code id="app-revision"></code>
+        <button id="app-baseline" hidden></button>
         <button id="app-recent" hidden></button>
         <button id="app-tip" hidden>Latest commit</button>
       </div>
     </div>
-    <div id="app-summary" role="status"></div>
-    <div id="app-body">
-      <div id="app-proof">
-        <div class="row"><h3>Proof by phase</h3><small>Expand for criteria and evidence</small></div>
-        <div id="app-phases"></div>
-        <small>A phase is proven only when every check passes. Code reductions alone earn no credit.</small>
+    <div id="app-history">
+      <div class="row">
+        <h3 id="app-trend"></h3>
+        <div class="row">
+          <div role="group" aria-label="Trend range">
+            <button data-app-range="all">All history</button>
+            <button data-app-range="baseline">Since baseline</button>
+          </div>
+          <div role="group" aria-label="Trend spacing">
+            <button data-app-axis="commit">Commit</button>
+            <button data-app-axis="time">Time</button>
+          </div>
+        </div>
       </div>
+      <div id="app-chart" class="plot" role="slider" tabindex="0" aria-label="Explore application history" aria-describedby="app-help"></div>
+      <div id="app-readout"></div>
+      <div class="row foot"><small id="app-coverage"></small><small id="app-help">Arrows to preview · Enter or tap to select</small></div>
+    </div>
+    <div id="app-body">
       <div>
         <table id="app-table"></table>
         <small id="app-comparison"></small>
       </div>
-    </div>
-    <div id="app-history">
-      <div class="row"><h3 id="app-trend">Checks passed by commit</h3><small id="app-contract"></small></div>
-      <div id="app-runs" role="group" aria-labelledby="app-trend"></div>
+      <div id="app-proof">
+        <div class="row"><h3>Proof by phase</h3><small id="app-contract"></small></div>
+        <div id="app-scores"></div>
+        <div id="app-summary" role="status"></div>
+        <div id="app-phases"></div>
+        <small>A phase is proven only when every check passes. Code reductions alone earn no credit.</small>
+      </div>
     </div>
   </section>
   <section id="architecture" hidden>

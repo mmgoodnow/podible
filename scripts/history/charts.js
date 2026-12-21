@@ -343,7 +343,8 @@ window.onhashchange = () => {
   $("#scope").scrollIntoView();
 };
 $("#releases").onchange = timeline;
-window.onresize = () => { if (report) render(); };
+let resizeApplication;
+window.onresize = () => { if (report) { render(); resizeApplication?.(); } };
 
 const applicationMetrics = {
   rpcMethods: "RPC declarations", rpcRepoRefs: "RPC ctx.repo uses", workerKinds: "Worker job kinds",
@@ -352,10 +353,14 @@ const applicationMetrics = {
   cyclicModules: "Modules in cycles", runtimeCyclicModules: "Modules in runtime cycles",
   appLines: "App lines", testLines: "Test lines",
 };
+const appTrend = {series:"repoConsumers",axis:"commit",range:"all",expanded:new Set()};
+const short = p => p.sha.slice(0,8);
+const ink = key => key === "storeConsumers" ? "#b4551c" : "#10796c";
 
 function applicationHistory(data, audits) {
-  const points = data.map(({commit:[sha,day,title,tree]}, i) =>
-    ({i,sha,day,title,tree,score:audits[tree]?.application}));
+  const points = data.map(({commit:[sha,day,title,tree],committedAt,structural}, i) =>
+    ({i,sha,day,title,tree,structural,score:audits[tree]?.application,
+      committedAt,time:Number.isFinite(committedAt) ? committedAt*1000 : Date.parse(day)}));
   const byCommit = new Map(points.map(p => [p.sha,p]));
   let latest;
   for (const point of points) {
@@ -383,72 +388,233 @@ function applicationHistory(data, audits) {
     point.failed = sum("failed");
     point.total = sum("total");
   }
-  return {points,latest};
+  for (const p of points) p.metrics = p.score?.metrics ?? p.reference?.score.baseline.metrics ?? p.structural;
+  const base = latest?.score.baseline;
+  const baseline = byCommit.get(base?.commit);
+  return {points,latest,baseline:baseline?.tree === base?.tree ? baseline : undefined};
+}
+
+function appValue(point, key) {
+  if (key.startsWith("phase:")) return point.phases?.find(p => p.id === key.slice(6))?.passed;
+  return key in applicationMetrics ? point.metrics?.[key] : point[key];
+}
+
+// Both chart sizes use the same observations. Never carry a value across a missing measurement.
+function applicationPlot(points, keys, selected, width, mini = false) {
+  const time = appTrend.axis === "time";
+  const position = p => time ? p.time : p.i;
+  const positions = points.map(position);
+  const start = Math.min(...positions), end = Math.max(...positions);
+  const values = keys.flatMap(k => points.map(p => appValue(p,k))).filter(Number.isFinite);
+  const low = values.length ? Math.min(...values) : 0, high = values.length ? Math.max(...values) : 0;
+  const step = Math.max(1,Math.ceil((high-low)/4));
+  const ticks = Math.ceil((high-low)/step);
+  const left = mini ? 4 : 12 + 7*number(low+ticks*step).length, right = width-(mini ? 4 : 10);
+  const top = mini ? 4 : 20, bottom = mini ? 22 : 138;
+  const fraction = n => start === end ? 0.5 : (n-start)/(end-start);
+  const x = p => +(left+(right-left)*fraction(position(p))).toFixed(2);
+  const y = v => +(bottom-(bottom-top)*(ticks ? (v-low)/(ticks*step) : 0.5)).toFixed(2);
+  const parts = [];
+  if (!mini) {
+    for (let i = 0; values.length && i <= ticks; i++) {
+      const value = low+i*step;
+      parts.push(`<path stroke="#e1e8e6" d="M${left} ${y(value)}H${right}"/>
+        <text x="${left-7}" y="${y(value)+4}" text-anchor="end">${number(value)}</text>`);
+    }
+    const duration = end-start;
+    const unit = !time ? 1 : duration >= 86400000 ? 86400000 : duration >= 60000 ? 60000 : 1000;
+    const count = Math.min(Math.floor(duration/unit),Math.max(1,Math.floor((right-left)/96)));
+    for (let i = 0; i <= count; i++) {
+      const stamp = start+(end-start)*i/(count || 1);
+      const n = time ? stamp : Math.round(stamp);
+      const label = !time ? "#"+number(n+1) :
+        unit === 86400000 || !count ? date(n) : new Date(n).toISOString().slice(11,unit === 1000 ? 19 : 16);
+      const anchor = !count ? "middle" : i === 0 ? "start" : i === count ? "end" : "middle";
+      parts.push(`<text x="${left+fraction(n)*(right-left)}" y="${bottom+21}" text-anchor="${anchor}">${label}</text>`);
+    }
+    for (const p of points) {
+      if (!p.boundary && !p.reference) continue;
+      const pos = x(p);
+      parts.push(`<path stroke="#9d783d" stroke-dasharray="3 3" d="M${pos} ${top-3}V${bottom+4}"/>`);
+      if (!p.boundary) parts.push(`<text x="${pos}" y="11" text-anchor="${pos > width/2 ? "end" : "start"}" fill="#805000">Baseline</text>`);
+    }
+    if (!values.length) parts.push(`<text x="${width/2}" y="80" text-anchor="middle">Not measured</text>`);
+  }
+  if (points.includes(selected)) parts.push(`<path stroke="#8da39f" d="M${x(selected)} ${top}V${bottom}"/>`);
+  for (const key of keys) {
+    let path = "", connected = false, last;
+    for (const point of points) {
+      const v = appValue(point,key);
+      if (!Number.isFinite(v)) { connected = false; continue; }
+      last = point;
+      path += connected && !point.boundary ? `H${x(point)}V${y(v)}` : `M${x(point)} ${y(v)}h0`;
+      connected = true;
+    }
+    if (!last) continue;
+    parts.push(`<path d="${path}" fill="none" stroke="${ink(key)}" stroke-width="${mini ? 1.6 : 2.4}"
+      stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
+      <circle cx="${x(last)}" cy="${y(appValue(last,key))}" r="${mini ? 2.6 : 4}" fill="${ink(key)}"/>`);
+  }
+  const height = mini ? 26 : bottom+26;
+  const svg = `<svg viewBox="0 0 ${width} ${height}" preserveAspectRatio="none" aria-hidden="true">
+    ${parts.join("")}<g class="cursor"></g></svg>`;
+  return {svg,x,y,top,bottom};
 }
 
 function applicationView(data, audits, select, el) {
-  const {points,latest} = applicationHistory(data, audits);
-  const short = p => p.sha.slice(0,8);
+  const {points,latest,baseline} = applicationHistory(data, audits);
   const signed = n => (n > 0 ? "+" : "") + number(n);
-  const strip = $("#app-runs"), recent = $("#app-recent"), tip = $("#app-tip");
-  $("#app-history").hidden = !latest;
-  tip.onclick = () => select(points.length - 1);
-  strip.replaceChildren();
-  const markers = [];
-  if (latest) {
-    recent.textContent = "Latest report · " + short(latest);
-    recent.onclick = () => select(latest.i);
-    const first = points.findIndex(p => p.reference || p.score);
-    for (let i = first; i < points.length; i++) {
-      const p = points[i];
-      if (!p.score && !p.reference) {
-        const start = i;
-        while (i+1 < points.length && !points[i+1].score && !points[i+1].reference) i++;
-        const gap = el("span",number(i-start+1)+" unmeasured");
-        gap.className = "gap";
-        gap.title = short(p)+" to "+short(points[i]);
-        strip.append(gap);
-        markers.push({node:gap,start,end:i});
-        continue;
-      }
-      if (p.boundary) {
-        const label = el("span","Contract change");
-        label.className = "boundary";
-        label.append(el("code",p.score.version));
-        strip.append(label);
-      }
-      const label = p.score ? p.passed+"/"+p.total+" passed" : "Baseline";
-      const button = el("button",label);
-      if (p.score) {
-        const bar = el("i","");
-        bar.style.setProperty("--progress",percent(p.passed / (p.total || 1)));
-        button.prepend(bar);
-      }
-      button.append(el("code",short(p)));
-      button.title = p.day+" · "+p.title;
-      button.setAttribute("aria-label",short(p)+" · "+(p.score ? label : "Baseline, unmeasured")+" · "+button.title);
-      button.onclick = () => select(p.i);
-      strip.append(button);
-      markers.push({node:button,start:i,end:i});
-    }
+  const recent = $("#app-recent"), tip = $("#app-tip"), base = $("#app-baseline");
+  const chart = $("#app-chart"), labels = {...applicationMetrics,passed:"Checks passed",proven:"Phases proven"};
+  for (const p of points) for (const phase of p.phases || []) labels["phase:"+phase.id] = phase.id+" · "+phase.title+" passed";
+  if (!(appTrend.series in labels)) appTrend.series = "repoConsumers";
+  base.hidden = !baseline;
+  if (baseline) {
+    base.textContent = "Baseline · "+short(baseline);
+    base.onclick = () => select(baseline.i);
   }
+  recent.hidden = !latest;
+  if (latest) {
+    recent.textContent = "Latest report · "+short(latest);
+    recent.onclick = () => select(latest.i);
+  }
+  tip.hidden = latest === points.at(-1);
+  tip.onclick = () => select(points.length-1);
+
+  let selected;
+  function seriesButton(key) {
+    const button = el("button","");
+    button.dataset.appSeries = key;
+    button.setAttribute("aria-label","Show trend: "+labels[key]);
+    button.title = "Show trend: "+labels[key];
+    button.onclick = () => { appTrend.series = key; trends(); };
+    return button;
+  }
+  const axes = document.querySelectorAll("[data-app-axis]"), ranges = document.querySelectorAll("[data-app-range]");
+  for (const b of axes) b.onclick = () => { appTrend.axis = b.dataset.appAxis; trends(); };
+  for (const b of ranges) b.onclick = () => { appTrend.range = b.dataset.appRange; trends(); };
+
+  function trends() {
+    const {series,axis} = appTrend;
+    const range = baseline ? appTrend.range : "all";
+    for (const b of axes) b.setAttribute("aria-pressed",String(b.dataset.appAxis === axis));
+    for (const b of ranges) {
+      b.setAttribute("aria-pressed",String(b.dataset.appRange === range));
+      b.disabled = !baseline && b.dataset.appRange === "baseline";
+    }
+    const history = range === "baseline" ? points.slice(baseline.i) : points;
+    const structure = history.slice(history.findIndex(p => p.metrics));
+    // Proof has its own extent: source-only commits are not zeroes or failed checks.
+    const reports = history.slice(history.findIndex(p => p.score),history.findLastIndex(p => p.score)+1);
+    const domain = k => k in applicationMetrics ? structure : reports.length ? reports : history.slice(-1);
+    for (const button of document.querySelectorAll("[data-app-series]")) {
+      const key = button.dataset.appSeries;
+      button.setAttribute("aria-pressed",String(series === key));
+      button.querySelector("svg")?.remove();
+      button.insertAdjacentHTML("beforeend",applicationPlot(domain(key),[key],selected,100,true).svg);
+    }
+
+    const keys = series === "repoConsumers" ? [series,"storeConsumers"] : [series];
+    const visible = domain(series), first = visible[0], last = visible.at(-1);
+    const {svg,x,y,top,bottom} = applicationPlot(visible,keys,selected,chart.clientWidth);
+    chart.innerHTML = svg;
+    chart.setAttribute("aria-valuemin",first.i);
+    chart.setAttribute("aria-valuemax",last.i);
+    const gaps = visible.filter(p => !Number.isFinite(appValue(p,series))).length;
+    const coverage = [number(visible.length)+" commit"+(visible.length === 1 ? "" : "s"),
+      series in applicationMetrics ? "Git source history · structure only" : "Graded reports only"];
+    if (gaps) coverage.push(number(gaps)+" unmeasured");
+    if (visible.some(p => p.boundary)) coverage.push("Dashed line at contract change");
+    $("#app-coverage").textContent = coverage.join(" · ");
+
+    const cursor = chart.querySelector(".cursor"), heading = $("#app-trend"), readout = $("#app-readout");
+    const legends = keys.map(key => {
+      const label = el("span",labels[key]);
+      label.style.setProperty("--ink",ink(key));
+      label.append(el("strong",""));
+      return label;
+    });
+    heading.replaceChildren(...legends);
+    let preview;
+    function inspect(p) {
+      preview = p;
+      const pos = x(p);
+      let marker = `<path stroke="#506c68" stroke-dasharray="2 2" d="M${pos} ${top}V${bottom}"/>`;
+      const values = keys.map((key,i) => {
+        const value = appValue(p,key);
+        const text = Number.isFinite(value) ? number(value) : "Unmeasured";
+        legends[i].lastChild.textContent = text;
+        if (Number.isFinite(value)) marker += `<circle cx="${pos}" cy="${y(value)}" r="4.5" fill="${ink(key)}" stroke="white" stroke-width="1.5"/>`;
+        return labels[key]+": "+text;
+      });
+      cursor.innerHTML = marker;
+      const source = p.score ? "Graded · "+p.score.version : p.reference ? "Baseline · no checks" :
+        p.structural ? "Git source only · no checks" : "Unmeasured";
+      const when = axis === "time" && Number.isFinite(p.committedAt) ?
+        new Date(p.time).toISOString().slice(0,19).replace("T"," ")+" UTC" : p.day;
+      readout.replaceChildren(el("code",(p === selected ? "" : "Preview · ")+short(p)),
+        el("small",when),el("b",source),el("span",p.title));
+      chart.setAttribute("aria-valuenow",p.i);
+      chart.setAttribute("aria-valuetext",[...values,short(p),when,source,p.title].join(" · "));
+    }
+    const reset = () => inspect(visible.includes(selected) ? selected : last);
+    const nearest = e => {
+      const pos = e.clientX-chart.getBoundingClientRect().left;
+      return visible.reduce((a,b) => Math.abs(x(b)-pos) <= Math.abs(x(a)-pos) ? b : a);
+    };
+    chart.onpointermove = chart.onpointerdown = e => inspect(nearest(e));
+    chart.onpointerleave = chart.onpointercancel = chart.onblur = reset;
+    chart.onclick = e => select((e.detail ? nearest(e) : preview).i);
+    chart.onkeydown = e => {
+      const n = preview.i;
+      if (e.key === "Enter" || e.key === " ") select(n);
+      else if (e.key === "Home") inspect(first);
+      else if (e.key === "End") inspect(last);
+      else if (e.key === "ArrowRight" || e.key === "ArrowUp") inspect(points[Math.min(n+1,last.i)]);
+      else if (e.key === "ArrowLeft" || e.key === "ArrowDown") inspect(points[Math.max(n-1,first.i)]);
+      else if (e.key === "Escape") reset();
+      else return;
+      e.preventDefault();
+    };
+    reset();
+  }
+  resizeApplication = trends;
 
   function showPhases(point) {
     const host = $("#app-phases");
-    const expanded = new Set([...host.querySelectorAll("details[open]")].map(n => n.dataset.id));
+    if (host.querySelector("details")) appTrend.expanded = new Set([...host.querySelectorAll("details[open]")].map(n => n.dataset.id));
     const prior = new Map(point.previous?.phases.flatMap(p => p.checks.map(c => [c.id,c.state])));
+    const totals = $("#app-scores");
+    totals.replaceChildren();
+    for (const key of ["passed","proven"]) {
+      const button = seriesButton(key), name = el("div",labels[key]);
+      const total = key === "passed" ? point.total : point.phases?.length;
+      name.prepend(el("strong",point.score ? point[key]+"/"+total : "—"));
+      button.append(name);
+      totals.append(button);
+    }
     host.replaceChildren();
-    for (const phase of point.phases) {
-      const item = el("details","");
-      item.dataset.id = phase.id;
-      item.open = expanded.has(phase.id);
-      const heading = el("summary","");
+    for (const phase of point.phases || latest?.phases || []) {
+      const group = el("div","");
+      group.className = "phase";
+      host.append(group);
+      const button = seriesButton("phase:"+phase.id);
+      const heading = el(point.score ? "summary" : "div","");
+      heading.className = "heading";
       const name = el("b",phase.title);
       name.prepend(el("code",phase.id));
+      heading.append(name);
+      if (!point.score) {
+        group.append(heading,button);
+        continue;
+      }
+      const item = el("details","");
+      item.dataset.id = phase.id;
+      item.open = appTrend.expanded.has(phase.id);
       const state = el("span",phase.state === "passed" ? "Proven" :
         phase.failed ? phase.failed+" failed" : (phase.total-phase.passed)+" open");
       state.className = phase.state;
-      heading.append(name,el("small",phase.passed+"/"+phase.total+" passed"),state);
+      heading.append(el("small",phase.passed+"/"+phase.total),state);
       const checks = el("ul","");
       for (const check of phase.checks) {
         const row = el("li","");
@@ -460,7 +626,7 @@ function applicationView(data, audits, select, el) {
         if (proofs.length) {
           const evidence = el("details","");
           evidence.dataset.id = check.id;
-          evidence.open = expanded.has(check.id);
+          evidence.open = appTrend.expanded.has(check.id);
           const passed = proofs.filter(([,state]) => state === "passed").length;
           evidence.append(el("summary",passed+"/"+proofs.length+" proofs passed"));
           for (const [key,result] of proofs) evidence.append(el("code",result+" · "+key));
@@ -469,17 +635,18 @@ function applicationView(data, audits, select, el) {
         checks.append(row);
       }
       item.append(heading,checks);
-      host.append(item);
+      group.append(item,button);
     }
   }
 
-  function showMetrics({score,previous,reference}) {
-    const {baseline} = score || reference.score;
+  function showMetrics({score,previous,reference,metrics,structural}) {
+    const baseline = (score || reference?.score || latest?.score)?.baseline;
     const table = $("#app-table"), note = $("#app-comparison");
     table.replaceChildren();
-    table.createCaption().textContent = score ? "Structure · baseline "+baseline.commit.slice(0,8) : "Baseline reference only";
+    table.createCaption().textContent = "Structure · "+(score ? "baseline "+baseline.commit.slice(0,8) :
+      reference ? "Pinned baseline" : structural ? "Git source only" : "Unmeasured");
     const header = table.createTHead().insertRow();
-    const columns = score ? ["Metric","Base","Selected","vs base"] : ["Metric","Baseline"];
+    const columns = baseline ? ["Metric & trend","Base","Selected","vs base"] : ["Metric & trend","Selected"];
     if (previous) columns.push("vs prev");
     for (const name of columns) {
       const th = el("th",name);
@@ -488,52 +655,47 @@ function applicationView(data, audits, select, el) {
     }
     const body = table.createTBody();
     for (const [key,label] of Object.entries(applicationMetrics)) {
-      const row = body.insertRow(), name = el("th",label);
+      const row = body.insertRow(), name = el("th","");
       name.scope = "row";
+      const button = seriesButton(key);
+      button.append(el("span",label));
+      name.append(button);
       row.append(name);
-      row.insertCell().textContent = number(baseline.metrics[key]);
-      if (!score) continue;
+      const format = n => Number.isFinite(n) ? number(n) : "—";
+      if (baseline) row.insertCell().textContent = format(baseline.metrics[key]);
       const current = row.insertCell();
       current.className = "current";
-      current.textContent = number(score.metrics[key]);
-      for (const ref of previous ? [baseline,previous.score] : [baseline]) {
-        const delta = score.metrics[key]-ref.metrics[key];
+      current.textContent = format(metrics?.[key]);
+      for (const ref of [baseline,previous?.score].filter(Boolean)) {
+        const delta = Number.isFinite(metrics?.[key]) && Number.isFinite(ref.metrics[key]) ? metrics[key]-ref.metrics[key] : NaN;
         const cell = row.insertCell();
-        cell.textContent = signed(delta);
+        cell.textContent = Number.isFinite(delta) ? signed(delta) : "—";
         if (!delta) cell.className = "unchanged";
       }
     }
-    note.textContent = reference ? "Recorded by "+short(reference)+". No checks were graded here." :
+    note.textContent = reference ? "Baseline recorded by "+short(reference)+". No checks were graded here." :
+      !score ? (structural ? "Computed from Git source only. No checks were graded here." : "No measurements for this commit.") :
       previous ? "Previous report: "+short(previous)+" · same contract and baseline." :
       "First report for this contract and baseline.";
   }
 
   return i => {
-    const point = points[i], {score,reference,previous} = point;
+    const point = selected = points[i], {score,previous} = point;
     const revision = $("#app-revision"), summary = $("#app-summary");
-    revision.textContent = (point === latest ? "Latest report" : i === points.length-1 ? "Latest commit" : "Selected")+
-      " · "+short(point)+" · "+date(point.day);
+    revision.textContent = "Selected · "+short(point)+" · "+date(point.day);
     revision.title = point.title;
-    recent.hidden = !latest || point === latest;
-    tip.hidden = i === points.length-1 || latest === points.at(-1);
-    if (i < markers[0]?.start) strip.scrollLeft = 0;
-    for (const {node,start,end} of markers) {
-      const active = start <= i && i <= end;
-      node.setAttribute(node.className === "gap" ? "aria-current" : "aria-pressed",String(active));
-      if (active) strip.scrollLeft = node.offsetLeft - (strip.clientWidth-node.offsetWidth)/2;
-    }
-    $("#app-contract").textContent = score ? "Contract "+score.version : "";
-    $("#app-body").hidden = !score && !reference;
-    $("#app-proof").hidden = !score;
-    if (score || reference) showMetrics(point);
+    base.disabled = point === baseline;
+    recent.disabled = point === latest;
+    tip.disabled = point === points.at(-1);
+    $("#app-contract").textContent = score ? "Contract "+score.version : "Not graded";
+    showMetrics(point);
+    showPhases(point);
+    trends();
     if (!score) {
-      summary.textContent = "Unmeasured. "+(reference ? "This commit is the baseline, not a scored report." :
-        latest ? "Select a report below to inspect its proof." : "No application reports in this history yet.");
+      summary.textContent = latest ? "No checks graded here. Trends show graded reports only." : "No application reports yet.";
       return;
     }
-    const phases = el("b"," phases proven · "+(point.phases.length-point.proven)+" remaining");
-    phases.prepend(el("strong",point.proven+"/"+point.phases.length));
-    summary.replaceChildren(phases,el("span",point.passed+"/"+point.total+" checks passed · "+
+    summary.replaceChildren(el("span",(point.phases.length-point.proven)+" phases remaining · "+
       (point.total-point.passed-point.failed)+" open · "+point.failed+" failed"));
     if (previous) summary.append(el("small",signed(point.passed-previous.passed)+" passed vs "+short(previous)));
     if (score.scopeGuard !== "passed") {
@@ -541,7 +703,6 @@ function applicationView(data, audits, select, el) {
       warning.className = "guard-warning";
       summary.append(warning);
     }
-    showPhases(point);
   };
 }
 
