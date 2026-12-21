@@ -1,3 +1,4 @@
+import { rpcContext } from "../fixtures/rpc";
 import type { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { promises as fs } from "node:fs";
@@ -8,8 +9,7 @@ import { openDatabase } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
 import { BooksRepo } from "../../src/repo";
 import { movieRequestViewSchema } from "../../src/movies/contracts";
-import { executeMethod } from "../../src/rpc/framework";
-import { createTvRouter } from "../../src/rpc/tv-router";
+import { tvRouter } from "../../src/rpc/tv-router";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 import { fixtureTvCatalog } from "../fixtures/tv-catalog";
@@ -26,12 +26,9 @@ function setup(db: Database, root: string) {
   const user = repo.identity.upsertUser({ provider: "local", providerUserId: "viewer", username: "viewer", isAdmin: false });
   const token = hashSessionToken("viewer");
   repo.identity.createSession(user.id, token, null, "browser");
-  const ctx = { repo, startTime: Date.now(), request: new Request("http://localhost/rpc"),
-    session: repo.identity.getSessionByTokenHash(token) };
   const fixture = fixtureTvCatalog();
-  const { routes } = createTvRouter({ catalog: fixture.catalog });
-  const requestSeason = (viewer = "viewer") => executeMethod(routes.request,
-    { ...ctx, session: repo.identity.getSessionByTokenHash(hashSessionToken(viewer)) }, { tmdbId: 70, seasonNumbers: [1] });
+  const requestSeason = (viewer = "viewer") => rpcContext(repo, viewer, { providers: { tv: fixture } })
+    .execute(tvRouter.routes.request, { tmdbId: 70, seasonNumbers: [1] });
   const handler = createPodibleFetchHandler(repo, Date.now(), null);
   async function rpc(method: "myRequest" | "withdraw", requestId: number, viewer = "viewer") {
     const response = await handler(new Request("http://localhost/rpc", {

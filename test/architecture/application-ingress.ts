@@ -1,4 +1,4 @@
-import { expect, spyOn } from "bun:test";
+import { expect, spyOn, type Mock } from "bun:test";
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -124,10 +124,9 @@ async function read(reader: Pick<ReadableStreamDefaultReader<Uint8Array>, "read"
   return body;
 }
 
-async function traceActions({ repo, post, rpc, deliver }: Fixture, calls: string[]) {
-  using refreshes = spyOn(refresh, "refreshLibrary");
-  using selections = spyOn(plex, "selectPlexServer");
-  using receipts = spyOn(releases, "receiveRelease");
+async function traceActions({ repo, post, rpc, deliver }: Fixture, calls: string[],
+  refreshes: Mock<typeof refresh.refreshLibrary>, selections: Mock<typeof plex.selectPlexServer>,
+  receipts: Mock<typeof releases.receiveRelease>) {
   for (const form of forms) {
     const response = await post(form);
     expect(response.status).toBe(303);
@@ -167,14 +166,19 @@ async function traceActions({ repo, post, rpc, deliver }: Fixture, calls: string
   const [next] = repo.listJobsByType("full_library_refresh");
   expect(next.id).not.toBe(jobId);
   expect(renewed).toMatchObject({ result: { jobId: next.id, shared: false } });
+  expect(refreshes).toHaveBeenCalledTimes(6);
   expect(calls).toEqual(["https://plex.tv/api/resources"]);
 }
 
 export async function traceIngress() {
+  // The registry retains operation references when the server is constructed.
+  using refreshes = spyOn(refresh, "refreshLibrary");
+  using selections = spyOn(plex, "selectPlexServer");
+  using receipts = spyOn(releases, "receiveRelease");
+  using changes = spyOn(acquisitionStreams, "changes");
+  using transfer = spyOn(acquisitionStreams, "transfer");
   await withServer(async (f, calls) => {
-    await traceActions(f, calls);
-    using changes = spyOn(acquisitionStreams, "changes");
-    using transfer = spyOn(acquisitionStreams, "transfer");
+    await traceActions(f, calls, refreshes, selections, receipts);
     const response = await f.stream(acquisitionEventsPath);
     expect(response.headers.get("Content-Type")).toStartWith("text/event-stream");
     const reader = response.body!.getReader();

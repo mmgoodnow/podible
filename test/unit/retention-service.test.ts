@@ -1,3 +1,4 @@
+import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { describe, expect, test } from "bun:test";
@@ -15,9 +16,7 @@ import {
   retentionResourceDetailSchema, type RetentionServiceAdapters,
 } from "../../src/media/retention-service";
 import { movieSeeds, observeIndependentSeeds } from "../../src/media/retention-seeds";
-import { createRetentionRouter } from "../../src/rpc/retention-router";
-import { executeMethod } from "../../src/rpc/framework";
-import type { RpcContext } from "../../src/rpc/shared";
+import { retentionRouter } from "../../src/rpc/retention-router";
 
 const clientId = "transmission:9b0c9c0a-0bbb-4adc-8e74-4fe8bca6c66e";
 const hash = "a".repeat(40);
@@ -469,29 +468,30 @@ describe("retention service conservative storage evidence", () => {
 describe("retention administrator router", () => {
   test("read-only observations reject file paths, seed claims and intent writes; mutations require an admin", async () => {
     await using f = await fixture();
-    const router = createRetentionRouter(f.adapters);
-    const ctx: RpcContext = { repo: f.repo, startTime: 0, request: new Request("https://podible.invalid/rpc"), session: null };
+    const router = retentionRouter;
+    let token: string | undefined;
+    const ctx = () => rpcContext(f.repo, token, { startTime: 0, providers: { "retention": f.adapters } });
     expect(Object.keys(router.routes)).toEqual(["status", "audit", "preview", "evict"]);
     expect(router.routes.status.readOnly).toBe(true);
     expect(router.routes.audit.readOnly).toBe(true);
     expect(router.routes.preview.readOnly).toBe(true);
     expect(router.routes.evict.readOnly).toBe(false);
     for (const method of Object.values(router.routes))
-      await expect(executeMethod<any, any>(method, ctx, {})).rejects.toMatchObject({ code: -32001 });
-    await expect(executeMethod(router.routes.status, ctx, {})).rejects.toMatchObject({ code: -32001 });
-    ctx.session = { user_id: f.user.id, is_admin: 0 } as RpcContext["session"];
+      await expect(ctx().execute<unknown, unknown>(method, {})).rejects.toMatchObject({ code: -32001 });
+    await expect(ctx().execute(router.routes.status, {})).rejects.toMatchObject({ code: -32001 });
+    token = rpcToken(f.repo, "reader");
     for (const method of Object.values(router.routes))
-      await expect(executeMethod<any, any>(method, ctx, {})).rejects.toMatchObject({ code: -32003 });
-    await expect(executeMethod(router.routes.audit, ctx, f.key)).rejects.toMatchObject({ code: -32003 });
-    ctx.session = { user_id: f.user.id, is_admin: 1 } as RpcContext["session"];
+      await expect(ctx().execute<unknown, unknown>(method, {})).rejects.toMatchObject({ code: -32003 });
+    await expect(ctx().execute(router.routes.audit, f.key)).rejects.toMatchObject({ code: -32003 });
+    token = rpcToken(f.repo, f.user.id);
     for (const extra of [{ filePath: f.objectPath }, { secondsSeeded: 9_000_000 }, { desiredPresence: "evicted" }])
-      await expect(executeMethod(router.routes.audit, ctx, { ...f.key, ...extra })).rejects.toMatchObject({ code: -32602 });
-    await expect(executeMethod(router.routes.audit, ctx, { namespace: "tv-request", id: "1" })).rejects.toMatchObject({ code: -32602 });
-    await expect(executeMethod(router.routes.audit, ctx, { namespace: "movie-target", id: "999999999999999999999" })).rejects.toMatchObject({ code: -32602 });
-    await expect(executeMethod(router.routes.audit, ctx, { namespace: "movie-target", id: "999999" })).rejects.toMatchObject({ code: -32602 });
+      await expect(ctx().execute(router.routes.audit, { ...f.key, ...extra })).rejects.toMatchObject({ code: -32602 });
+    await expect(ctx().execute(router.routes.audit, { namespace: "tv-request", id: "1" })).rejects.toMatchObject({ code: -32602 });
+    await expect(ctx().execute(router.routes.audit, { namespace: "movie-target", id: "999999999999999999999" })).rejects.toMatchObject({ code: -32602 });
+    await expect(ctx().execute(router.routes.audit, { namespace: "movie-target", id: "999999" })).rejects.toMatchObject({ code: -32602 });
     const before = f.db.query("SELECT total_changes() AS n").get();
     const beforeEvents = f.repo.retention.events(f.key);
-    const result = await executeMethod(router.routes.status, ctx, { limit: 1 });
+    const result = await ctx().execute(router.routes.status, { limit: 1 });
     expect(result).toMatchObject({ mode: "audit-only", deletionSupported: false, supportedNamespaces: ["movie-target"], unsupportedNamespaces: ["tv-request", "book-manifestation"] });
     expect(result.resources).toHaveLength(1);
     expect(f.db.query("SELECT total_changes() AS n").get()).toEqual(before);
@@ -500,20 +500,20 @@ describe("retention administrator router", () => {
 
   test("pressure preview is bounded and nonmutating; callers cannot supply deletion evidence", async () => {
     await using f = await fixture();
-    const router = createRetentionRouter({ ...f.adapters, observeDisk: async () => ({
+    const router = retentionRouter;
+    const token = rpcToken(f.repo, f.user.id);
+    const ctx = () => rpcContext(f.repo, token, { startTime: 0, providers: { retention: { ...f.adapters, observeDisk: async () => ({
       state: "known", filesystem: "test", device: "1", totalBytes: 100 * 1024 ** 3,
       availableBytes: 90 * 1024 ** 3, observedAt: new Date().toISOString(), reason: "Fixture disk",
-    }) });
-    const ctx: RpcContext = { repo: f.repo, startTime: 0, request: new Request("https://podible.invalid/rpc"),
-      session: { user_id: f.user.id, is_admin: 1 } as RpcContext["session"] };
+    }) } } });
     const before = f.db.query("SELECT total_changes() AS n").get();
-    expect(await executeMethod(router.routes.preview, ctx, {})).toMatchObject({ pressure: false, candidates: [] });
+    expect(await ctx().execute(router.routes.preview, {})).toMatchObject({ pressure: false, candidates: [] });
     for (const params of [{ limit: 101 }, { targetId: 0 }, { filePath: f.objectPath }, { force: true }, { watchHistory: "watched" }])
-      await expect(executeMethod(router.routes.preview, ctx, params)).rejects.toMatchObject({ code: -32602 });
+      await expect(ctx().execute(router.routes.preview, params)).rejects.toMatchObject({ code: -32602 });
     for (const extra of [{ filePath: f.objectPath }, { force: true }, { secondsSeeded: 9_000_000 }])
-      await expect(executeMethod(router.routes.evict, ctx, { targetId: f.requested.targetId, expectedRevision: 1, reason: "Fixture", ...extra }))
+      await expect(ctx().execute(router.routes.evict, { targetId: f.requested.targetId, expectedRevision: 1, reason: "Fixture", ...extra }))
         .rejects.toMatchObject({ code: -32602 });
-    await expect(executeMethod(router.routes.evict, ctx, { targetId: f.requested.targetId, expectedRevision: 1, reason: "Fixture" }))
+    await expect(ctx().execute(router.routes.evict, { targetId: f.requested.targetId, expectedRevision: 1, reason: "Fixture" }))
       .rejects.toThrow("fresh-or-unknown-request");
     expect(f.db.query("SELECT total_changes() AS n").get()).toEqual(before);
   });

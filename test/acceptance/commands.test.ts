@@ -1,3 +1,4 @@
+import { rpcContext } from "../fixtures/rpc";
 import { expect, spyOn, test } from "bun:test";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -6,9 +7,8 @@ import { application } from "../fixtures/application";
 import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { hashSessionToken } from "../../src/auth";
-import { executeMethod } from "../../src/rpc/framework";
 import { moviesRouter } from "../../src/rpc/movies-router";
-import { createTvRouter } from "../../src/rpc/tv-router";
+import { tvRouter } from "../../src/rpc/tv-router";
 import { libraryRouter } from "../../src/rpc/library-router";
 import { itemsRouter } from "../../src/rpc/items-router";
 import * as openlibrary from "../../src/library/openlibrary";
@@ -37,9 +37,10 @@ test("fresh and converted libraries roll back unscheduled requests and replay co
       const key=hashSessionToken("reader");
       const user=repo.identity.upsertUser({provider:"local",providerUserId:"reader",username:"reader",isAdmin:false});
       repo.identity.createSession(user.id,key);
-      const ctx=()=>({repo,startTime:Date.now(),session:repo.identity.getSessionByTokenHash(key),
-        request:new Request("https://library.invalid/rpc"),movieServices:createFixtureMovieServices(root).services,
-        itemServices:orderedAlbum(root)});
+      const catalog = fixtureTvCatalog();
+      const ctx = () => rpcContext(repo, "reader", {
+        movieServices: createFixtureMovieServices(root).services, itemServices: orderedAlbum(root), providers: { tv: catalog },
+      });
       const restart=()=>{
         db.close();
         db=openDatabase(path);
@@ -47,12 +48,12 @@ test("fresh and converted libraries roll back unscheduled requests and replay co
       };
       const snapshot=()=>["lifecycle_requests","lifecycle_request_items","lifecycle_acquisitions","jobs","job_executions","operations"]
         .map(table=>db.query("SELECT count(*) FROM "+table).values()[0]![0]);
-      const tv=createTvRouter(fixtureTvCatalog()).routes.request;
+      const tv = tvRouter.routes.request;
       const commands=[
-        async()=>{const r=await executeMethod(libraryRouter.routes.create,ctx(),{openLibraryKey});expect(new Set(r.acquisition_job_ids).size).toBe(2);expect(r.acquisition_job_ids).toContain(r.acquisition_job_id);return [r.book!.id,...r.acquisition_job_ids.sort()];},
-        async()=>{const {request:r}=await executeMethod(moviesRouter.routes.request,ctx(),{tmdbId:fixtureMovie.tmdbId});return [r.id,r.job!.id];},
-        async()=>{const {request:r}=await executeMethod(tv,ctx(),{tmdbId:70,seasonNumbers:[1]});return [r.requestId];},
-        async()=>{const r=await executeMethod(itemsRouter.routes.request,ctx(),album);return [r.requestId,r.jobId];},
+        async()=>{const r=await ctx().execute(libraryRouter.routes.create, {openLibraryKey});expect(new Set(r.acquisition_job_ids).size).toBe(2);expect(r.acquisition_job_ids).toContain(r.acquisition_job_id);return [r.book!.id,...r.acquisition_job_ids.sort()];},
+        async()=>{const {request:r}=await ctx().execute(moviesRouter.routes.request, {tmdbId:fixtureMovie.tmdbId});return [r.id,r.job!.id];},
+        async()=>{const {request:r}=await ctx().execute(tv, {tmdbId:70,seasonNumbers:[1]});return [r.requestId];},
+        async()=>{const r=await ctx().execute(itemsRouter.routes.request, album);return [r.requestId,r.jobId];},
       ];
       for(const command of commands){
         const before=snapshot();

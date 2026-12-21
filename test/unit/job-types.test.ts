@@ -1,3 +1,4 @@
+import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { initializeApplication } from "../../src/db";
@@ -12,15 +13,14 @@ import { isMachineJob, JOB_TYPES, jobPolicy } from "../../src/job-types";
 import { machineHandlers } from "../../src/worker/operation-dispatcher";
 import { jobTypeSchema } from "../../src/rpc/schemas";
 import { jobsRouter } from "../../src/rpc/jobs-router";
-import { executeMethod } from "../../src/rpc/framework";
 
 test("every execution job type is accepted and visible through the admin jobs API", async () => {
   using db = new Database(":memory:");
   initializeApplication(db);
   const repo = new BooksRepo(db);
   const admin = repo.identity.upsertUser({ provider: "local", providerUserId: "job-types", username: "admin", isAdmin: true });
-  const session = repo.identity.createSession(admin.id, "job-types-session");
-  const ctx = { repo, session, startTime: Date.now(), request: new Request("http://localhost/rpc") };
+  const token = rpcToken(repo, admin.id);
+  const ctx = () => rpcContext(repo, token);
   for (const type of JOB_TYPES) {
     expect(jobTypeSchema.parse(type)).toBe(type);
     if (type === "item_lifecycle") {
@@ -40,10 +40,10 @@ test("every execution job type is accepted and visible through the admin jobs AP
       repo.createJob({ type });
     }
   }
-  const all = await executeMethod(jobsRouter.routes.list, ctx, { limit: 100 });
+  const all = await ctx().execute(jobsRouter.routes.list, { limit: 100 });
   expect(all.jobs.map((job) => job.type).sort()).toEqual([...JOB_TYPES].sort());
   for (const type of JOB_TYPES) {
-    const result = await executeMethod(jobsRouter.routes.list, ctx, { type });
+    const result = await ctx().execute(jobsRouter.routes.list, { type });
     expect(result.jobs).toHaveLength(1);
     expect(result.jobs[0]!.type).toBe(type);
   }

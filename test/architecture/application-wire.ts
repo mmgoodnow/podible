@@ -1,14 +1,16 @@
 import { defaultSettings } from "@podible/application/settings";
 import { Database } from "bun:sqlite";
-import { expect } from "bun:test";
+import { expect, spyOn } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
+import { ApplicationError } from "../../src/application/error";
 import { createSessionToken, hashSessionToken, SESSION_COOKIE_NAME } from "../../src/auth";
 import { openDatabase } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
 import { BooksRepo } from "../../src/repo";
+import { rpcInvoker } from "../../src/runtime/rpc/invoker";
 import surface from "./application-surface.json";
 
 const origin = "https://podible.test";
@@ -31,7 +33,7 @@ function wireCalls(bookId: number, root: string, code: string): WireCall[] {
   const book = { bookId };
   const audio = { bookId, mediaType: "audio" };
   const path = join(root, "sample.m4b");
-  const release = { provider: "fixture", title: "Sample", mediaType: "audio", url: "https://fixture.invalid/sample" };
+  const release = { provider: "fixture", title: "Sample", mediaType: "audio", url: "https://fixture.invalid/sample?key=private-download" };
   const manifestation = { label: "Narrated", editionNote: null };
   const request = { requestId: 17 };
   const movie = { tmdbId: 42 };
@@ -56,7 +58,7 @@ function wireCalls(bookId: number, root: string, code: string): WireCall[] {
     "adminWeb.selectPlexServer": { machineId: "test-server" },
     "adminWeb.users": {},
     "agent.import.plan": { path, mediaType: "audio" },
-    "agent.search.plan": { query: "Sample", media: "audio" },
+    "agent.search.plan": { query: "Sample", media: "audio", rejectedUrls: [release.url] },
     "auth.beginAppLogin": { redirectUri },
     "auth.exchange": { code },
     "auth.logout": {},
@@ -101,7 +103,7 @@ function wireCalls(bookId: number, root: string, code: string): WireCall[] {
     "jobs.get": { jobId: 17 },
     "jobs.list": {},
     "jobs.retry": { jobId: 17 },
-    "library.acquire": { bookId, media: ["audio"], forceAgent: false },
+    "library.acquire": { bookId, media: ["audio"], forceAgent: false, rejectedUrls: [release.url] },
     "library.author": { authorName: "Reader" },
     "library.bootstrap": {},
     "library.create": { openLibraryKey: "/works/OL42W" },
@@ -157,7 +159,8 @@ function wireCalls(bookId: number, root: string, code: string): WireCall[] {
     "search.run": { query: "Sample", media: "audio" },
     "settings.get": {},
     "settings.indexers": {},
-    "settings.update": { settings: defaultSettings({ storageRoot: root, feed: { title: "Updated" } }) },
+    "settings.update": { settings: defaultSettings({ storageRoot: root, feed: { title: "Updated" },
+      agents: { apiKey: "replacement-private-key" } }) },
     "snatch.create": { bookId, ...release },
     "snatch.createGroup": { ...audio, manifestation, releases: [{ ...release, sizeBytes: 128, guid: id,
       infoHash: "c".repeat(40), seeders: 1, leechers: 0, raw: {} }] },
@@ -196,7 +199,7 @@ function wireCalls(bookId: number, root: string, code: string): WireCall[] {
   // Native clients can use scalar/string coercions; the web inputs are narrower.
   const native: Record<string, Input> = {
     "library.list": { limit: "7" },
-    "library.acquire": { bookId: String(bookId), media: "audio", forceAgent: "false" },
+    "library.acquire": { bookId: String(bookId), media: "audio", forceAgent: "false", rejectedUrls: [release.url] },
     "library.reportImportIssue": { ...audio, bookId: String(bookId) },
     "import.manual": { ...audio, bookId: String(bookId), path },
   };
@@ -264,7 +267,8 @@ export function applicationWire(dependencies?: Parameters<typeof createPodibleFe
   }
   try {
     const repo = new BooksRepo(db);
-    repo.updateSettings(defaultSettings({ storageRoot: root, auth: { appRedirectURIs: [redirectUri] } }));
+    repo.updateSettings(defaultSettings({ storageRoot: root, auth: { appRedirectURIs: [redirectUri] },
+      agents: { apiKey: "stored-private-key" } }));
     const user = identity(repo, "reader", false);
     const admin = identity(repo, "librarian", true);
     const { id: bookId } = repo.catalog.createBook({ title: "Sample", author: "Reader", addedByUserId: user.id });
@@ -272,7 +276,8 @@ export function applicationWire(dependencies?: Parameters<typeof createPodibleFe
     const expiresAt = new Date(Date.now() + 300_000).toISOString();
     const attempt = repo.identity.createAppLoginAttempt({ id: "fixture", redirectUri, state: "fixture", expiresAt });
     repo.identity.createAuthCode({ codeHash: hashSessionToken(code), userId: user.id, attemptId: attempt.id, expiresAt });
-    const fetch = createPodibleFetchHandler(repo, Date.now(), null, dependencies);
+    const startTime = Date.now();
+    const fetch = createPodibleFetchHandler(repo, startTime, null, dependencies);
     const calls = wireCalls(bookId, root, code);
     function request(call: WireCall, signal?: AbortSignal) {
       const actor = call.auth === "public" ? null : call.auth === "user" ? user : admin;
@@ -283,7 +288,7 @@ export function applicationWire(dependencies?: Parameters<typeof createPodibleFe
         origin, ...(actor && { cookie: actor.cookie }),
       }, signal);
     }
-    return { repo, db, file, user, admin, bookId, calls, request, fetch, [Symbol.dispose]: close };
+    return { repo, db, file, root, user, admin, bookId, calls, request, fetch, startTime, origin, [Symbol.dispose]: close };
   } catch (error) {
     close();
     throw error;
@@ -330,7 +335,49 @@ async function subscription(wire: ApplicationWire, call: WireCall) {
   }
 }
 
-export type Visit = { name: string; operation: object; userId: number | null; input?: unknown };
+export type Visit = { name: string; operation: object; userId: number | null; input: unknown };
+export type InspectInvocation = (call: WireCall, visit: Visit, dependencies: unknown) => void;
+
+// Exercise the real call site (including its receiver and argument list).
+export async function observeInvocation<T>(
+  call: WireCall, send: () => Promise<T>, mode: "stop" | "run", inspect?: InspectInvocation,
+) {
+  const invoke = rpcInvoker.invoke;
+  const visits: Visit[] = [];
+  const failures: unknown[] = [];
+  using probe = spyOn(rpcInvoker, "invoke").mockImplementation((name, operation, dependencies, input, userId) =>
+    invoke(name, function (this: unknown, ...args) {
+      const visit = { name, operation, userId, input: args[1] };
+      visits.push(visit);
+      try {
+        expect(this === undefined, name + " received a context receiver").toBe(true);
+        expect(args.length, name).toBe(2);
+        inspect?.(call, visit, args[0]);
+      } catch (error) {
+        // The server translates exceptions to wire errors. Surface them to Bun too.
+        failures.push(error);
+        throw error;
+      }
+      if (mode === "run") return operation(...args);
+      throw new ApplicationError(-32000, "Stopped at the application boundary");
+    }, dependencies, input, userId),
+  );
+  try {
+    return { result: await send(), visits };
+  } finally {
+    if (failures.length) throw failures[0];
+  }
+}
+
+export async function traceApplicationWire(wire: ApplicationWire, inspect?: InspectInvocation) {
+  const routes = new Set<string>();
+  await driveApplicationWire(wire, async (call, send) => {
+    const { visits } = await observeInvocation(call, send, call.type === "subscription" ? "run" : "stop", inspect);
+    routes.add(call.protocol + " " + call.name);
+    return visits;
+  });
+  expect(routes.size).toBe(144 + 129);
+}
 
 // The caller owns the actual dispatch probe. Record *after* parsing and
 // authorization, stopping ordinary calls before invocation. Let streams run.
@@ -356,7 +403,7 @@ export async function driveApplicationWire(
     expect(visits, label).toHaveLength(1);
     const [visit] = visits;
     expect(visit.name, label).toBe(call.name);
-    expect(visit.operation !== null && ["function", "object"].includes(typeof visit.operation), label).toBe(true);
+    expect(typeof visit.operation, label).toBe("function");
     expect(visit.userId, label).toBe(call.auth === "public" ? null : wire[call.auth].id);
     if (call.type !== "subscription") {
       expect(visit.input, label).toBeDefined();
@@ -452,6 +499,7 @@ export async function rejectInvalidWire() {
   const name = "library.delete";
   for (const protocol of ["rpc", "trpc"] as const) {
     using wire = applicationWire();
+    using invocations = spyOn(rpcInvoker, "invoke");
     const { bookId, admin, user } = wire;
     using persisted = new Database(wire.file, { readonly: true });
     // data_version on a separate connection detects *any* commit, even
@@ -460,8 +508,9 @@ export async function rejectInvalidWire() {
     const before = version.get();
     const books = persisted.query("SELECT id FROM books");
     const jobs = persisted.query("SELECT type FROM jobs");
-    const rejected = async (request: Request, status = 200) => {
+    const rejected = async (request: Request, status = 200, decisions = 0) => {
       const payload = await json(wire, request, status);
+      expect(invocations, request.url).toHaveBeenCalledTimes(decisions);
       expect(version.get(), request.url).toEqual(before);
       expect(books.all()).toEqual([{ id: bookId }]);
       expect(jobs.all()).toEqual([]);
@@ -482,12 +531,12 @@ export async function rejectInvalidWire() {
       expect(await rejected(rpcRequest(name, { bookId }, other))).toEqual(failure(name, -32003, "Cross-origin mutation rejected"));
       expect(await rejected(new Request(origin + "/rpc/library/delete?bookId=" + bookId, { headers })))
         .toEqual(failure(null, -32601, "Method not found"));
-      expect(await rejected(rpcRequest(name, { bookId: bookId + 1 }, headers))).toEqual(
+      expect(await rejected(rpcRequest(name, { bookId: bookId + 1 }, headers), 200, 1)).toEqual(
         failure(name, -32000, "Book not found", { error: "not_found", bookId: bookId + 1 }),
       );
     } else {
       const error = async (request: Request, httpStatus: number, code: number, symbol: string, message: unknown) => {
-        const payload = await rejected(request, httpStatus);
+        const payload = await rejected(request, httpStatus, symbol === "NOT_FOUND" ? 1 : 0);
         expect(payload).not.toHaveProperty("result");
         expect(payload).toMatchObject({ error: { message, code, data: { code: symbol, httpStatus, path: name } } });
       };
@@ -508,6 +557,7 @@ export async function rejectInvalidWire() {
       expect(await json(wire, trpcRequest(name, { bookId }, true, headers))).toEqual({ result: { data: result } });
     }
     expect(version.get()).not.toEqual(before);
+    expect(invocations).toHaveBeenCalledTimes(2);
     expect(books.all()).toEqual([]);
     expect(jobs.all()).toEqual([{ type: "reconcile" }]);
   }

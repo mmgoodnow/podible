@@ -1,6 +1,5 @@
-import { runSearch } from "../library/service";
-import { queueBookSelection, queuedSelection } from "../media/book-selection";
 import { z } from "zod";
+import { queuedSelection } from "../media/book-selection";
 
 import { defineMethod, defineRouter } from "./framework";
 import {
@@ -11,11 +10,6 @@ import {
   positiveIntSchema,
   torznabResultSchema,
 } from "./schemas";
-import type { RpcContext } from "./shared";
-import type { Access } from "../runtime/store-ports";
-
-export type SearchStores = Access<"getSettings">
-  & Parameters<typeof queueBookSelection>[0];
 
 export const searchRouter = defineRouter({
   run: defineMethod({
@@ -29,13 +23,6 @@ export const searchRouter = defineRouter({
     resultSchema: z.object({
       results: z.array(torznabResultSchema),
     }),
-    async handler(ctx: RpcContext<SearchStores>, params) {
-      const results = await runSearch(ctx.repo.getSettings(), {
-        query: params.query.trim(),
-        media: params.media,
-      });
-      return { results };
-    },
   }),
 });
 
@@ -68,9 +55,6 @@ export const snatchRouter = defineRouter({
       }, z.number().int().nonnegative().nullable()),
     }),
     resultSchema: queuedSelection,
-    async handler(ctx: RpcContext<SearchStores>, params) {
-      return queueBookSelection(ctx.repo,{...params,parts:[params]});
-    },
   }),
 
   createGroup: defineMethod({
@@ -86,8 +70,5 @@ export const snatchRouter = defineRouter({
       releases: z.array(torznabResultSchema).min(1),
     }),
     resultSchema: queuedSelection,
-    async handler(ctx: RpcContext<SearchStores>, params) {
-      return queueBookSelection(ctx.repo,{...params,parts:params.releases});
-    },
   }),
 });

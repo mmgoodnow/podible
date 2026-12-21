@@ -5,31 +5,14 @@ import { publicationSql } from "../db/lifecycle/publication-reads";
 import { stat, statfs } from "node:fs/promises";
 import type { AppSettings } from "@podible/application/settings-schema";
 
-export const migrationSourceSchema = z.enum(["radarr", "sonarr"]);
+import {
+  migrationPreviewParams, migrationPlanParams, planLibraryMigration as plan, previewLibraryMigration as preview,
+  type PreviewReads, type PlanReads, type MigrationPlan, type InventoryRow, type Source,
+} from "../application/admin-migration";
+export type { MigrationPlan, MigrationPreview } from "../application/admin-migration";
+
 const count = z.number().int().nonnegative().safe();
 const externalId = z.number().int().positive().safe();
-const inventoryItem = z.object({
-  sourceId: externalId, title: z.string(), year: z.number().int().nullable(),
-  catalogId: externalId.nullable(), catalog: z.enum(["tmdb", "tvdb"]),
-  monitored: z.boolean().nullable(), filesReported: z.boolean().nullable(), episodeFiles: count.nullable(),
-});
-export const migrationPreviewSchema = z.object({
-  source: migrationSourceSchema,
-  observedAt: z.string(),
-  total: count,
-  monitored: count,
-  withFiles: count,
-  withoutIdentity: count,
-  offset: count,
-  nextOffset: count.nullable(),
-  items: z.array(inventoryItem),
-});
-export type MigrationPreview = z.infer<typeof migrationPreviewSchema>;
-export const migrationPreviewParams = z.object({
-  source: migrationSourceSchema,
-  offset: count.default(0),
-  limit: z.number().int().min(1).max(100).default(50),
-}).strict();
 const upstreamRow = z.object({
   id: externalId, title: z.string(), year: z.number().int().optional(),
   tmdbId: z.number().int().optional(), tvdbId: z.number().int().optional(),
@@ -37,25 +20,6 @@ const upstreamRow = z.object({
   statistics: z.object({ episodeFileCount: count.optional() }).optional(),
 });
 type ScanOptions = { fetcher?: typeof fetch; now?: () => number; label?: (value: string) => string };
-type Source = z.infer<typeof migrationSourceSchema>;
-type InventoryRow = z.infer<typeof inventoryItem>;
-const providerName = (source: Source) => source === "radarr" ? "Radarr" : "Sonarr";
-
-/** Inventory only: no filesystem, command, import, request or torrent capabilities. */
-export async function previewLibraryMigration(
-  settings: AppSettings,
-  input: z.input<typeof migrationPreviewParams>,
-  options: ScanOptions = {},
-): Promise<MigrationPreview> {
-  const { source, offset, limit } = migrationPreviewParams.parse(input);
-  const items = await readSource(settings, source, options);
-  return { source, observedAt: new Date((options.now ?? Date.now)()).toISOString(), total: items.length,
-    monitored: items.filter(row => row.monitored === true).length,
-    withFiles: items.filter(row => row.filesReported === true).length,
-    withoutIdentity: items.filter(row => row.catalogId === null).length,
-    offset, nextOffset: offset + limit < items.length ? offset + limit : null, items: items.slice(offset, offset + limit) };
-}
-
 function connection(settings: AppSettings, source: Source) {
   const url = source === "radarr" ? settings.movies.shadow.radarrUrl : settings.tv.sonarrUrl;
   const key = source === "radarr" ? settings.movies.shadow.radarrApiKey : settings.tv.sonarrApiKey;
@@ -118,23 +82,6 @@ export async function readMigrationInventory<T>(settings: AppSettings, source: S
   }
 }
 
-const reviewReason = z.enum(["missing-identity", "ambiguous-identity", "unknown-source-status", "check-files", "carry-wanted", "unmonitored"]);
-const reviewItem = inventoryItem.extend({ reason: reviewReason, recordedFiles: count.nullable() });
-export const migrationPlanParams = z.object({
-  sources: z.array(migrationSourceSchema).min(1).max(2).refine(sources => new Set(sources).size === sources.length),
-}).strict();
-const sourcePlan = z.discriminatedUnion("state", [
-  z.object({ source: migrationSourceSchema, state: z.literal("scanned"), total: count, withFiles: count,
-    withRecordedMedia: count, monitored: count, wantedWithoutFiles: count, identityReview: count, unknownStatus: count,
-    fileChecks: count, reviewCount: count, review: z.array(reviewItem), stageCandidates: z.array(inventoryItem) }),
-  z.object({ source: migrationSourceSchema, state: z.enum(["not-configured", "unavailable"]), message: z.string() }),
-]);
-export const migrationPlanSchema = z.object({
-  observedAt: z.string(), sources: z.array(sourcePlan),
-  destination: z.object({ state: z.enum(["known", "unavailable", "not-configured"]), root: z.string().nullable(), freeBytes: count.nullable() }),
-  mode: z.literal("preview-only"),
-});
-export type MigrationPlan = z.infer<typeof migrationPlanSchema>;
 type LocalCoverage = { catalogId: number; candidates: number; recordedFiles: number };
 
 // Compare exact catalog identities only. A recorded active version is not an independent file or Plex check.
@@ -166,46 +113,33 @@ async function destinationCapacity(root: string, label: (value: string) => strin
   } catch { return { state: "unavailable", root: shownRoot, freeBytes: null }; }
 }
 
-/** Each source is fetched once. A partial result never substitutes an empty library for an error. */
+
+export function previewReads(settings: () => AppSettings, source: Source, options: ScanOptions): PreviewReads {
+  return {
+    inventory: () => readSource(settings(), source, options),
+    now: () => (options.now ?? Date.now)(),
+  };
+}
+
+export function planReads(settings: () => AppSettings, coverage: PlanReads["coverage"], options: ScanOptions): PlanReads {
+  return {
+    async inventory(source) {
+      const current = settings();
+      const { url, key } = connection(current, source);
+      return url.trim() && key.trim() ? readSource(current, source, options) : null;
+    },
+    coverage,
+    destination: () => destinationCapacity(settings().storageRoot ?? "", options.label ?? (value => value)),
+    now: () => (options.now ?? Date.now)(),
+  };
+}
+
+export async function previewLibraryMigration(settings: AppSettings, input: z.input<typeof migrationPreviewParams>, options: ScanOptions = {}) {
+  const parsed = migrationPreviewParams.parse(input);
+  return preview(previewReads(() => settings, parsed.source, options), parsed);
+}
+
 export async function planLibraryMigration(settings: AppSettings, input: z.input<typeof migrationPlanParams>,
-  coverage: (source: Source, ids: number[]) => LocalCoverage[], options: ScanOptions = {},
-): Promise<MigrationPlan> {
-  const { sources } = migrationPlanParams.parse(input);
-  const [results, destination] = await Promise.all([Promise.all(sources.map(async (source): Promise<z.infer<typeof sourcePlan>> => {
-    const { url, key } = connection(settings, source);
-    const name = providerName(source);
-    if (!url.trim() || !key.trim()) return { source, state: "not-configured", message: `Save a ${name} URL and API key in Integrations first.` };
-    let items: InventoryRow[];
-    try { items = await readSource(settings, source, options); }
-    catch { return { source, state: "unavailable", message: `${name} did not return a usable inventory. Check its connection and try again.` }; }
-    const candidates = new Map<number, number>();
-    for (const { catalogId } of items) if (catalogId !== null) candidates.set(catalogId, (candidates.get(catalogId) ?? 0) + 1);
-    const local = new Map(coverage(source, [...candidates.keys()]).map(row => [row.catalogId, row]));
-    const counts = { total: items.length, withFiles: 0, withRecordedMedia: 0, monitored: 0, wantedWithoutFiles: 0,
-      identityReview: 0, unknownStatus: 0, fileChecks: 0, reviewCount: 0 };
-    const prioritized: Map<z.infer<typeof reviewReason>, z.infer<typeof reviewItem>[]> = new Map([
-      ["missing-identity", []], ["ambiguous-identity", []], ["unknown-source-status", []], ["check-files", []], ["carry-wanted", []],
-    ]);
-    const stageCandidates: InventoryRow[] = [];
-    for (const item of items) {
-      const recorded = item.catalogId === null ? undefined : local.get(item.catalogId);
-      const ambiguous = item.catalogId !== null && ((candidates.get(item.catalogId) ?? 0) > 1 || (recorded?.candidates ?? 0) > 1);
-      if (item.filesReported === true) counts.withFiles++;
-      if (item.monitored === true) counts.monitored++;
-      if (item.monitored === true && item.filesReported === false) counts.wantedWithoutFiles++;
-      if (!ambiguous && recorded?.recordedFiles) counts.withRecordedMedia++;
-      if (item.monitored === null || item.filesReported === null) counts.unknownStatus++;
-      if (item.filesReported === true) counts.fileChecks++;
-      const reason = item.catalogId === null ? "missing-identity" : ambiguous ? "ambiguous-identity"
-        : item.monitored === null || item.filesReported === null ? "unknown-source-status" : item.filesReported ? "check-files"
-        : item.monitored ? "carry-wanted" : "unmonitored";
-      if (reason === "missing-identity" || reason === "ambiguous-identity") counts.identityReview++;
-      if (reason !== "unmonitored") counts.reviewCount++;
-      if (reason === "check-files" && stageCandidates.length < 12) stageCandidates.push(item);
-      const group = prioritized.get(reason);
-      if (group && group.length < 30) group.push({ ...item, reason, recordedFiles: ambiguous || item.catalogId === null ? null : recorded?.recordedFiles ?? 0 });
-    }
-    return { source, state: "scanned", ...counts, stageCandidates, review: [...prioritized.values()].flat().slice(0, 30) };
-  })), destinationCapacity(settings.storageRoot ?? "", options.label ?? (value => value))]);
-  return { mode: "preview-only", observedAt: new Date((options.now ?? Date.now)()).toISOString(), sources: results, destination };
+  coverage: PlanReads["coverage"], options: ScanOptions = {}) {
+  return plan(planReads(() => settings, coverage, options), migrationPlanParams.parse(input));
 }

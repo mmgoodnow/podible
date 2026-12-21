@@ -1,3 +1,4 @@
+import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { admittedJob } from "../fixtures/jobs";
 import { queueMovieAcquisition } from "../../src/movies/service";
@@ -25,10 +26,8 @@ import { MovieRepo } from "../../src/movies/repo";
 import { reconcileTvView, tvRoots, tvViewEntries } from "../../src/tv/publication";
 import { TvRepo } from "../../src/tv/repo";
 import { recoveryRouter } from "../../src/rpc/recovery-router";
-import { executeMethod } from "../../src/rpc/framework";
 import { handleRpcMethod } from "../../src/rpc";
 import { appRouter } from "../../src/trpc";
-import type { RpcContext } from "../../src/rpc/shared";
 
 const movie = { tmdbId: 7, title: "Owned movie", originalTitle: "Owned movie", year: 2024, overview: "Fixture",
   originalLanguage: "en", posterUrl: null, imdbId: null };
@@ -661,25 +660,26 @@ test("evidence changing during preview cannot be blessed by the final fresh fenc
 
 test("standalone router is admin-only, bounded, strict, and preview stays read-only", async () => {
   await using f = await fixture();
-  const ctx: RpcContext = { repo: f.repo, startTime: 0, request: new Request("https://podible.invalid/rpc"), session: null };
+  let token: string | undefined;
+  const ctx = () => rpcContext(f.repo, token, { startTime: 0 });
   for (const method of Object.values(recoveryRouter.routes))
-    await expect(executeMethod<any, any>(method, ctx, {})).rejects.toMatchObject({ code: -32001 });
-  ctx.session = { is_admin: 0, user_id: f.user.id } as RpcContext["session"];
-  await expect(executeMethod(recoveryRouter.routes.preview, ctx, { targets: f.keys })).rejects.toMatchObject({ code: -32003 });
-  await expect(appRouter.createCaller(ctx).recovery.operation({})).rejects.toMatchObject({ code: "FORBIDDEN" });
-  ctx.session = { is_admin: 1, user_id: f.user.id } as RpcContext["session"];
+    await expect(ctx().execute<unknown, unknown>(method, {})).rejects.toMatchObject({ code: -32001 });
+  token = rpcToken(f.repo, "reader");
+  await expect(ctx().execute(recoveryRouter.routes.preview, { targets: f.keys })).rejects.toMatchObject({ code: -32003 });
+  await expect(appRouter.createCaller(ctx()).recovery.operation({})).rejects.toMatchObject({ code: "FORBIDDEN" });
+  token = rpcToken(f.repo, f.user.id);
   expect(recoveryRouter.routes.inventory.readOnly).toBe(true); expect(recoveryRouter.routes.preview.readOnly).toBe(true);
   expect(recoveryRouter.routes.recover.readOnly).toBe(false);
   expect(recoveryRouter.routes.operation.readOnly).toBe(true);
   for (const input of [{ operationId: "bad" }, { force: true }])
-    await expect(executeMethod(recoveryRouter.routes.operation, ctx, input)).rejects.toMatchObject({ code: -32602 });
+    await expect(ctx().execute(recoveryRouter.routes.operation, input)).rejects.toMatchObject({ code: -32602 });
   for (const params of [{ namespace: "movie-target", limit: 21 }, { namespace: "movie-request" }, { namespace: "tv-target", path: "/tmp" }])
-    await expect(executeMethod(recoveryRouter.routes.inventory, ctx, params)).rejects.toMatchObject({ code: -32602 });
+    await expect(ctx().execute(recoveryRouter.routes.inventory, params)).rejects.toMatchObject({ code: -32602 });
   const before = f.db.query("SELECT total_changes() AS n").get();
-  expect((await executeMethod(recoveryRouter.routes.preview, ctx, { targets: f.keys })).resources).toHaveLength(2);
+  expect((await ctx().execute(recoveryRouter.routes.preview, { targets: f.keys })).resources).toHaveLength(2);
   const operationId = randomUUID(), empty = { status: "not-found", operationId } as const;
-  expect(await appRouter.createCaller(ctx).recovery.operation({ operationId })).toEqual(empty);
-  expect(await (await handleRpcMethod("recovery.operation", { operationId }, ctx, { readOnly: true })).json())
+  expect(await appRouter.createCaller(ctx()).recovery.operation({ operationId })).toEqual(empty);
+  expect(await (await handleRpcMethod("recovery.operation", { operationId }, ctx(), { readOnly: true })).json())
     .toMatchObject({ result: empty });
   expect(f.db.query("SELECT total_changes() AS n").get()).toEqual(before);
 });

@@ -1,11 +1,10 @@
+import { rpcContext, rpcToken, type RpcOptions } from "../fixtures/rpc";
 import { test,expect } from "bun:test";
 import { copyFile,link,mkdir,writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fixture,addEdition,clientId } from "../fixtures/pressure";
 import { fixture as addSeason } from "../fixtures/whole-season";
-import { createAdminWebRouter } from "../../src/rpc/admin-web-router";
-import { executeMethod } from "../../src/rpc/framework";
-import type { RpcContext } from "../../src/rpc/shared";
+import { adminWebRouter } from "../../src/rpc/admin-web-router";
 import { maintenanceCandidate } from "@podible/lifecycle/retirement";
 
 test("import links existing library files and cross-seeds, protects uncertain seeds and keeps confirmations across restart",async()=>{
@@ -23,17 +22,18 @@ test("import links existing library files and cross-seeds, protects uncertain se
     await (i===3 ? copyFile : link)(movie.canonical,join(f.root,name));
     torrents.push({name,hashString:String(i).repeat(40),downloadDir:f.root,files:[{name,length:5000,bytesCompleted:5000}]});
   }
-  const routes=createAdminWebRouter({inventoryConnection:{clientId,
+  const routes = adminWebRouter.routes;
+  const options: RpcOptions = { providers: { "admin-web": { inventoryConnection: { clientId,
     async listHashes(){return {torrents};},
     async get(ids,fields){
       expect(ids).toEqual(torrents.map(t=>t.hashString));
       expect(fields).toEqual(["hashString","name","downloadDir","files"]);
       return {torrents};
-    }}}).routes;
-  const ctx=():RpcContext=>({repo:f.repo,startTime:Date.now(),request:new Request("https://library.invalid/rpc"),
-    session:{user_id:f.user.id,is_admin:1} as RpcContext["session"]});
-  const scan=()=>executeMethod(routes.importInventory,ctx(),{directory,transmission:true});
-  const review=()=>executeMethod(routes.importReview,ctx(),{query:"owned"});
+    } } } } };
+  const token = rpcToken(f.repo, f.user.id);
+  const ctx = () => rpcContext(f.repo, token, options);
+  const scan=()=>ctx().execute(routes.importInventory, {directory,transmission:true});
+  const review=()=>ctx().execute(routes.importReview, {query:"owned"});
   const before=()=>f.db.query("SELECT id FROM jobs ORDER BY id").values();
   const jobs=before();
   const usage=f.repo.itemJobs.store.usage(book.item,book.version);
@@ -46,7 +46,7 @@ test("import links existing library files and cross-seeds, protects uncertain se
   for(const t of torrents) expect(maintenanceCandidate(f.db,{clientId,infoHash:t.hashString})).toBeNull();
   const {id,evidence}=result.review[0]!;
   const item=result.items[0]!.id;
-  const confirm=()=>executeMethod(routes.confirmImport,ctx(),{id,evidence,item});
+  const confirm=()=>ctx().execute(routes.confirmImport, {id,evidence,item});
   expect((await confirm()).unresolved).toBe(0);
   await f.reopen();
   expect(await scan()).toMatchObject({files:5,transfers:3,unresolved:0});
@@ -59,7 +59,7 @@ test("import links existing library files and cross-seeds, protects uncertain se
   const changed=(await scan()).review[0]!;
   expect(changed.evidence).not.toBe(evidence);
   await writeFile(join(f.root,"copy3.mkv"),Buffer.alloc(5000,3));
-  await expect(executeMethod(routes.confirmImport,ctx(),{id,evidence:changed.evidence,item})).rejects.toThrow();
+  await expect(ctx().execute(routes.confirmImport, {id,evidence:changed.evidence,item})).rejects.toThrow();
   await expect(confirm()).rejects.toThrow();
   expect(f.db.query("PRAGMA foreign_key_check").values()).toEqual([]);
 });

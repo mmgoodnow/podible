@@ -1,3 +1,4 @@
+import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { admittedJob } from "../fixtures/jobs";
 import { expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
@@ -10,7 +11,7 @@ import { RejectedRelease } from "@podible/engine/acquisition";
 import { selectionCheckpoint } from "../../src/worker/selection";
 import { prepareTv } from "../../src/worker/video-attempt";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
-import { createAdminWebRouter } from "../../src/rpc/admin-web-router";
+import { adminWebRouter } from "../../src/rpc/admin-web-router";
 import { openDatabase } from "../../src/db";
 import { OperationStore } from "../../src/db/operations";
 import { LostLease } from "../../src/runtime/lease";
@@ -2764,9 +2765,8 @@ test.each(["capacity","invalid-files"])("a restart after a stalled batch preserv
     if (capacity) {
       expect(JSON.parse(s.repo.tv.acquisition(parent.id)!.decision_json!).blockedCode).toBe("stopped");
       expect(s.repo.tv.events(s.request.targetId).at(-1)?.message).toContain("disk space");
-      const overview = await createAdminWebRouter({transmission:null}).routes.ops.handler({
-        repo:s.repo,startTime:Date.now(),request:new Request("http://localhost/ops"),session:{user_id:1} as never,
-      },{includeJobs:false});
+      const overview = await rpcContext(s.repo, rpcToken(s.repo, "admin"), { providers: { "admin-web": { transmission: null } } })
+        .execute(adminWebRouter.routes.ops, { includeJobs: false });
       expect(overview.summary.waiting).toBe(0);
     }
     for (const child of children)

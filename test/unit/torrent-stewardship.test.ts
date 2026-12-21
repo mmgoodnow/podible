@@ -1,3 +1,4 @@
+import { rpcContext } from "../fixtures/rpc";
 import { expect, test } from "bun:test";
 import { promises as fs } from "node:fs";
 import os from "node:os";
@@ -8,9 +9,7 @@ import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { hasTorrentStewardshipBindings, TorrentStewardship, type StewardshipConnection } from "../../src/media/torrent-stewardship";
 import { MINIMUM_SEED_SECONDS, STEWARDSHIP_INTERVAL_MS } from "../../src/media/torrent-stewardship-types";
-import { createStewardshipRouter } from "../../src/rpc/stewardship-router";
-import { executeMethod } from "../../src/rpc/framework";
-import type { RpcContext } from "../../src/rpc/shared";
+import { stewardshipRouter } from "../../src/rpc/stewardship-router";
 import { hashSessionToken } from "../../src/auth";
 import { testWorker } from "../fixtures/native-worker";
 import { processStewardshipCollection } from "../../src/media/torrent-stewardship-worker";
@@ -248,20 +247,21 @@ test("ADMIN API enforces auth before all I/O, exposes read-only status and expli
       const user = s.repo.identity.upsertUser({ provider: "local", providerUserId: name, username: name, isAdmin: name === "admin" });
       s.repo.identity.createSession(user.id, hashSessionToken(name), null, "browser");
     }
-    const ctx = (token: string): RpcContext => ({ repo: s.repo, startTime: 0, request: new Request("http://localhost/rpc"),
-      session: s.repo.identity.getSessionByTokenHash(hashSessionToken(token)) });
-    const router = createStewardshipRouter({ connection: s.engine, now: s.now });
+    const ctx = (token: string) => rpcContext(s.repo, token, {
+      startTime: 0, providers: { stewardship: { connection: s.engine, now: s.now } },
+    });
+    const router = stewardshipRouter;
     expect(Object.keys(router.routes)).toEqual(["status", "collect"]);
     expect(router.routes.status.readOnly).toBe(true); expect(router.routes.collect.readOnly).toBe(false);
     for (const token of ["user", "invalid"]) {
-      await expect(executeMethod(router.routes.status, ctx(token), {})).rejects.toMatchObject({ code: token === "user" ? -32003 : -32001 });
-      await expect(executeMethod(router.routes.collect, ctx(token), { operationId: randomUUID() })).rejects.toMatchObject({ code: token === "user" ? -32003 : -32001 });
+      await expect(ctx(token).execute(router.routes.status, {})).rejects.toMatchObject({ code: token === "user" ? -32003 : -32001 });
+      await expect(ctx(token).execute(router.routes.collect, { operationId: randomUUID() })).rejects.toMatchObject({ code: token === "user" ? -32003 : -32001 });
     }
     expect(s.calls).toEqual([]);
     for (const input of [{ operationId: randomUUID(), deleteLocalData: true }, { operationId: randomUUID(), ids: [hashes.books] }, { operationId: randomUUID(), url: "http://other.invalid" }])
-      await expect(executeMethod(router.routes.collect, ctx("admin"), input)).rejects.toMatchObject({ code: -32602 });
-    expect(await executeMethod(router.routes.collect, ctx("admin"), { operationId: randomUUID() })).toMatchObject({ observedCount: 1 });
-    const result = await executeMethod(router.routes.status, ctx("admin"), { source: "books", limit: 1 });
+      await expect(ctx("admin").execute(router.routes.collect, input)).rejects.toMatchObject({ code: -32602 });
+    expect(await ctx("admin").execute(router.routes.collect, { operationId: randomUUID() })).toMatchObject({ observedCount: 1 });
+    const result = await ctx("admin").execute(router.routes.status, { source: "books", limit: 1 });
     expect(JSON.stringify(result)).not.toContain(secret); expect(result.destructiveActionsEnabled).toBe(false);
   } finally { await s.close(); }
 });

@@ -5,7 +5,7 @@ import { randomBytes } from "node:crypto";
 
 import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { buildLibraryPlayback } from "../../src/rpc/shared";
+import { buildLibraryPlayback } from "../../src/application/playback";
 
 function setupRepo(): { db: Database; repo: BooksRepo } {
   const db = new Database(":memory:");
@@ -230,10 +230,13 @@ describe("books repo", () => {
       const book = repo.catalog.createBook({ title: "Pending book", author: "Author" });
       const audio = repo.assets.addManifestation({ bookId: book.id, kind: "audio" });
       const ebook = repo.assets.addManifestation({ bookId: book.id, kind: "ebook" });
-      const request = new Request("http://localhost/rpc");
+      const reads = {
+        assets: { editions: (id: number) => repo.assets.editions(id) },
+        chapters: { transcript: (id: number) => repo.chapters.transcript(id) },
+      };
       expect(repo.catalog.getBook(book.id)?.audioStatus).toBe("wanted");
       expect(repo.catalog.getBook(book.id)?.ebookStatus).toBe("wanted");
-      expect(buildLibraryPlayback(repo, request, book.id)).toEqual({
+      expect(buildLibraryPlayback(reads, "http://localhost", book.id)).toEqual({
         audio: null,
         audioOptions: [],
         ebook: null,
@@ -249,7 +252,7 @@ describe("books repo", () => {
       });
       expect(repo.catalog.getBook(book.id)?.ebookStatus).toBe("imported");
       expect(repo.catalog.getBook(book.id)?.audioStatus).toBe("wanted");
-      expect(buildLibraryPlayback(repo, request, book.id)).toEqual({
+      expect(buildLibraryPlayback(reads, "http://localhost", book.id)).toEqual({
         audio: null,
         audioOptions: [],
         ebook: {
@@ -271,7 +274,7 @@ describe("books repo", () => {
       });
       expect(repo.catalog.getBook(book.id)?.audioStatus).toBe("imported");
       expect(repo.catalog.getBook(book.id)?.status).toBe("imported");
-      const playback = buildLibraryPlayback(repo, request, book.id);
+      const playback = buildLibraryPlayback(reads, "http://localhost", book.id);
       expect(playback.audio).toMatchObject({
         manifestationId: audio.id,
         streamUrl: `http://localhost/stream/m/${audio.id}.mp3`,

@@ -317,6 +317,8 @@ export const sessionSummarySchema = z.object({
   expiresAt: z.string().nullable(),
 });
 
+export const profileSchema = z.object({ user: userProfileSchema, session: sessionSummarySchema });
+
 export const downloadProgressSchema = z.object({
   bytesDone: z.number().int().nullable(),
   sizeBytes: z.number().int().nullable(),

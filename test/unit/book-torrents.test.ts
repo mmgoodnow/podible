@@ -36,7 +36,8 @@ import { readCanonicalDownload } from "../../src/media/canonical-download";
 import {
   enrichDownload,
   enrichLibraryBookProgress,
-} from "../../src/rpc/shared";
+} from "../../src/application/progress";
+import { readBookTransfers } from "../../src/runtime/acquisition-transfer";
 
 const metainfo = (name = "book.mp3") =>
   bencode.encode({
@@ -705,7 +706,7 @@ test("managed progress reaches both download and library views", async () => {
       downloadBytesPerSecond: 2,
     });
     const client = bookDownloadClient(f.repo, f.client);
-    const download = await enrichDownload(f.repo.getDownload(jobId)!, client);
+    const download = await enrichDownload(f.repo.getDownload(jobId)!, hash => client.inspect(hash));
     expect(download.downloadProgress).toMatchObject({
       bytesDone: 4,
       sizeBytes: 10,
@@ -714,7 +715,7 @@ test("managed progress reaches both download and library views", async () => {
       percent: 40,
     });
     const book = f.repo.catalog.getBook(f.book.id)!;
-    const enriched = await enrichLibraryBookProgress(f.repo, book, client);
+    const enriched = await enrichLibraryBookProgress(book, id => readBookTransfers(f.repo, id, () => client));
     expect(enriched.fullPseudoProgress).toBeGreaterThan(
       book.fullPseudoProgress,
     );

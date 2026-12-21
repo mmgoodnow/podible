@@ -1,9 +1,9 @@
+import { rpcContext } from "../fixtures/rpc";
 import { setJob, seedJob } from "../fixtures/jobs";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { expect, spyOn, test } from "bun:test";
 import { createPodibleFetchHandler } from "../../src/http";
 import { appRouter } from "../../src/trpc";
-import { hashSessionToken } from "../../src/auth";
 import { createBookSpaData } from "../fixtures/book-spa-data";
 import { FakeBookTorrentClient, bookTorrentMetainfo, silentMp3 } from "../mocks/book-torrent";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
@@ -160,10 +160,7 @@ test("typed book RPC creates ordered manual editions through the private client 
       contents: { [hashes[0]!]: { "b.mp3": b }, [hashes[1]!]: { "a.mp3": a } },
       completeAfterPolls: 1,
     });
-    const client = appRouter.createCaller({
-      repo: data.repo, request: new Request("http://localhost/"), startTime: Date.now(), bookTorrentClient,
-      session: data.repo.identity.getSessionByTokenHash(hashSessionToken("book-spa-reader")),
-    });
+    const client = appRouter.createCaller(rpcContext(data.repo, "book-spa-reader", { bookTorrentClient }));
     const search = await client.library.searchReleases({ bookId: data.book.id, mediaType: "audio", query: "" });
     expect(search.results).toHaveLength(2);
     expect(JSON.stringify(search)).not.toContain(torznab.baseUrl);
@@ -243,15 +240,9 @@ test("typed book RPC creates ordered manual editions through the private client 
 test("book adapters keep media URLs opaque, editions scoped, failures safe, and admin actions protected", async () => {
   const data = await createBookSpaData();
   try {
-    const ctx = {
-      repo: data.repo,
-      request: new Request("http://localhost/book/1"),
-      startTime: Date.now(),
-      session: data.repo.identity.getSessionByTokenHash(
-        hashSessionToken("book-spa-reader"),
-      ),
-    };
-    const client = appRouter.createCaller(ctx);
+    const client = appRouter.createCaller(rpcContext(data.repo, "book-spa-reader", {
+      request: new Request("http://localhost/", { method: "POST" }),
+    }));
     const editions = await client.book.editions({ bookId: data.book.id });
     expect(editions.audio).toHaveLength(2);
     expect(editions.ebooks).toHaveLength(2);
@@ -281,7 +272,7 @@ test("book adapters keep media URLs opaque, editions scoped, failures safe, and 
     await expect(
       client.library.rehydrate({ bookId: data.book.id }),
     ).rejects.toMatchObject({ code: "FORBIDDEN" });
-    const anonymous = appRouter.createCaller({ ...ctx, session: null });
+    const anonymous = appRouter.createCaller(rpcContext(data.repo));
     await expect(
       anonymous.book.activity({ bookId: data.book.id }),
     ).rejects.toMatchObject({ code: "UNAUTHORIZED" });
@@ -379,13 +370,7 @@ test("SPA routes replace classic without catching auth, RPC, media, or missing a
 test("manifestation diagnostics preserve the admin tree and bound curation debug without exposing source credentials", async () => {
   const data = await createBookSpaData();
   try {
-    const context = {
-      repo: data.repo,
-      request: new Request("http://localhost/book/1"),
-      startTime: Date.now(),
-      session: data.repo.identity.getSessionByTokenHash(hashSessionToken("book-spa-admin")),
-    };
-    const client = appRouter.createCaller(context);
+    const client = appRouter.createCaller(rpcContext(data.repo, "book-spa-admin"));
     const manifestation = data.manifestations[1]!;
     data.repo.chapters.saveAnalysis({
       manifestationId: manifestation.id, status: "succeeded", source: "fixture", algorithmVersion: "fixture",
@@ -415,9 +400,9 @@ test("manifestation diagnostics preserve the admin tree and bound curation debug
     expect(JSON.stringify(result)).not.toContain("NEVER-EXPOSE-DEBUG");
     expect(JSON.stringify(result)).not.toContain("https://fixture.invalid");
     await expect(client.book.diagnostics({ bookId: 999999 })).rejects.toMatchObject({ code: "NOT_FOUND" });
-    const reader = appRouter.createCaller({ ...context, session: data.repo.identity.getSessionByTokenHash(hashSessionToken("book-spa-reader")) });
+    const reader = appRouter.createCaller(rpcContext(data.repo, "book-spa-reader"));
     await expect(reader.book.diagnostics({ bookId: data.book.id })).rejects.toMatchObject({ code: "FORBIDDEN" });
-    await expect(appRouter.createCaller({ ...context, session: null }).book.diagnostics({ bookId: data.book.id })).rejects.toMatchObject({ code: "UNAUTHORIZED" });
+    await expect(appRouter.createCaller(rpcContext(data.repo)).book.diagnostics({ bookId: data.book.id })).rejects.toMatchObject({ code: "UNAUTHORIZED" });
     data.db.query("UPDATE chapter_analysis SET debug_json=? WHERE manifestation_id=?").run("{unfinished", manifestation.id);
     expect((await client.book.diagnostics({ bookId: data.book.id })).manifestations.find((item) => item.id === manifestation.id)?.analysis?.unresolvedNodes).toEqual([]);
   } finally {
@@ -431,14 +416,7 @@ test("a sleeping acquisition exposes its next attempt instead of looking stuck o
     const job = data.repo.createJob({ type: "acquire", bookId: data.book.id });
     const nextRunAt = new Date(Date.now() + 60_000).toISOString();
     setJob(data.repo, job.id, {status: "queued", attempt_count: 1, next_run_at: nextRunAt});
-    const client = appRouter.createCaller({
-      repo: data.repo,
-      request: new Request("http://localhost/"),
-      startTime: Date.now(),
-      session: data.repo.identity.getSessionByTokenHash(
-        hashSessionToken("book-spa-reader"),
-      ),
-    });
+    const client = appRouter.createCaller(rpcContext(data.repo, "book-spa-reader"));
     const activity = await client.book.activity({ bookId: data.book.id });
     expect(activity.activeAcquisition).toBe(true);
     expect(activity.jobs[0]?.state).toBe("scheduled");

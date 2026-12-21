@@ -29,6 +29,8 @@ import { createActivityRoutes } from "./http/activity-routes";
 import { createMetricsRoutes } from "./http/metrics-routes";
 import { createAutobrrRoutes } from "./http/autobrr-routes";
 import { AUTOBRR_WEBHOOK_PATH, type AutobrrConfig } from "./media/autobrr";
+import { createRpcDispatcher, type RpcProviders } from "./runtime/rpc/dispatch";
+import type { RpcServices } from "./runtime/rpc/binding";
 import { AcquisitionEvents } from "./runtime/acquisition-events";
 import { linkedFamilies } from "./media/formats";
 import { bindCatalogs } from "./runtime/family-host";
@@ -39,8 +41,7 @@ type HttpStores = Parameters<typeof createRequestContextMiddleware>[0]
   & Parameters<typeof createAppAuthRoutes>[0]
   & Parameters<typeof createActivityRoutes>[0]
   & Parameters<typeof createAdminRoutes>[0]
-  & Parameters<typeof createRpcRoutes>[0]
-  & Parameters<typeof createTrpcRoutes>[0]
+  & Parameters<typeof createRpcDispatcher>[0]
   & Parameters<typeof createMetricsRoutes>[0]
   & Parameters<typeof createAutobrrRoutes>[0]
   & Parameters<typeof createAssetsIndexRoutes>[0]
@@ -55,14 +56,10 @@ export function createPodibleFetchHandler(
   repo: HttpStores,
   startTime: number,
   buildInfo: BuildInfo | null = BUILD_INFO,
-  dependencies: {
-    itemServices?: Pick<import("./media/item-family").ItemServices,"families">;
-    movieServices?: import("./movies/operations").MovieServices;
-    bookTorrentClient?: import("./media/torrent-client").TorrentClient;
+  dependencies: Omit<RpcServices, "startTime"> & {
     metricsTokenDigestPath?: string;
     autobrr?: AutobrrConfig;
-    acquisitionEvents?: AcquisitionEvents;
-    acquisitionTransmission?: import("./rpc/admin-torrents").AdminTransmissionReader;
+    rpcProviders?: RpcProviders;
   } = {},
 ): (request: Request) => Promise<Response> {
   const app = new Hono<HttpEnv>();
@@ -73,7 +70,11 @@ export function createPodibleFetchHandler(
   }
 
   app.use("*", createRequestContextMiddleware(repo));
-  const acquisitionEvents = dependencies.acquisitionEvents ?? new AcquisitionEvents();
+  const { itemServices, movieServices, bookTorrentClient, acquisitionTransmission, rpcProviders } = dependencies;
+  const forRequest = createRpcDispatcher(repo, {
+    startTime, itemServices, movieServices, bookTorrentClient, acquisitionTransmission,
+    acquisitionEvents: dependencies.acquisitionEvents ?? new AcquisitionEvents(),
+  }, rpcProviders);
 
   const spa = createSpaRoutes();
   for (const route of [
@@ -114,8 +115,8 @@ export function createPodibleFetchHandler(
   app.route("/auth/app", createAppAuthRoutes(repo));
   app.route("/activity", createActivityRoutes(repo));
   app.route("/admin", createAdminRoutes(repo, startTime, buildInfo));
-  app.route("/rpc", createRpcRoutes(repo, startTime, dependencies));
-  app.route("/api/trpc", createTrpcRoutes(repo, startTime, { ...dependencies, acquisitionEvents }));
+  app.route("/rpc", createRpcRoutes(forRequest));
+  app.route("/api/trpc", createTrpcRoutes(forRequest));
   app.route("/metrics", createMetricsRoutes(repo, dependencies.metricsTokenDigestPath));
   if (dependencies.autobrr)
     app.route(AUTOBRR_WEBHOOK_PATH, createAutobrrRoutes(repo, dependencies.autobrr));

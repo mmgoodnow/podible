@@ -1,8 +1,9 @@
+import { rpcContext } from "../fixtures/rpc";
 import {expect,test} from "bun:test";
 import {join} from "node:path";
 import {hashSessionToken} from "../../src/auth";
 import {createPodibleFetchHandler} from "../../src/http";
-import {createAdminWebRouter} from "../../src/rpc/admin-web-router";
+import {adminWebRouter} from "../../src/rpc/admin-web-router";
 import {queueTvAcquisition} from "../../src/tv/acquisition-input";
 import {operationDispatcher} from "../../src/worker/operation-dispatcher";
 import {releaseOfferFromResult} from "../../src/media/release-offer";
@@ -75,9 +76,8 @@ test("a picked feed pack names the series and records one decision across Activi
     status:"picked",purpose:"recovery"}]);
   const token=hashSessionToken("fixture");
   repo.identity.createSession(user.id,token,null,"app");
-  const overview=await createAdminWebRouter({transmission:null}).routes.ops.handler({
-    repo,startTime:Date.now(),request:new Request("https://fixture.invalid/ops"),session:repo.identity.getSessionByTokenHash(token),
-  },{includeJobs:true});
+  const overview = await rpcContext(repo, "fixture", { providers: { "admin-web": { transmission: null } } })
+    .execute(adminWebRouter.routes.ops, { includeJobs: true });
   const job=acquisition.job_id!;
   const active=[...overview.activeAcquisitions,...overview.downloads].find(row=>row.job.id===job);
   expect(active?.title,String(repo.getJobStatus(job))).toContain(entry.title);

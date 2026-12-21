@@ -1,3 +1,4 @@
+import { rpcContext, rpcToken, type RpcOptions } from "../fixtures/rpc";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
 import { manualSnatch } from "../fixtures/snatch";
@@ -16,10 +17,10 @@ import path from "node:path";
 import os from "node:os";
 import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { createAdminWebRouter, normalizedAdminError } from "../../src/rpc/admin-web-router";
-import type { AdminTransmissionReader } from "../../src/rpc/admin-torrents";
-import { executeMethod, flattenRouter } from "../../src/rpc/framework";
-import type { RpcContext } from "../../src/rpc/shared";
+import { adminWebRouter } from "../../src/rpc/admin-web-router";
+import { explainFailure } from "../../src/job-outcome";
+import type { AdminTransmissionReader } from "../../src/runtime/admin-torrents";
+import { flattenRouter } from "../../src/rpc/framework";
 import type { JobLifecycle } from "../../src/db/job-status";
 import type { PlexServerDevice } from "../../src/plex";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
@@ -45,7 +46,7 @@ async function fixture() {
   const repo = new BooksRepo(db);
   const lifecycle = new Map<string, JobLifecycle>();
   const user = repo.identity.upsertUser({ provider: "plex", providerUserId: "private-provider-user-id", username: "admin", displayName: "Administrator", isAdmin: true });
-  repo.identity.createSession(user.id, "private-session-hash", null, "browser");
+  const token = rpcToken(repo, user.id);
   const settings = repo.getSettings();
   settings.retention.minimumFreeBytes = 0;
   settings.auth.plex.ownerToken = ownerToken;
@@ -57,12 +58,14 @@ async function fixture() {
   await fs.mkdir(settings.libraryRoot);
   repo.updateSettings(settings);
   await prepareVideoStorage(repo, path.join(settings.movies.managedRoot, "objects"));
-  const ctx: RpcContext = { repo, startTime: NOW, request: new Request("https://podible.invalid/rpc"),
-    session: { user_id: user.id, is_admin: 1 } as RpcContext["session"] };
   let now = NOW;
   let fetches = 0;
   let fetcher: (input: typeof settings) => Promise<PlexServerDevice[]> = async () => [server(), server("server-b", { owned: false, sourceTitle: "Shared owner" })];
-  const router = createAdminWebRouter({ now: () => now, transmission: null, fetchPlexServers: async (input) => { fetches++; return fetcher(input); } });
+  const router = adminWebRouter;
+  const providers: RpcOptions["providers"] = {
+    "admin-web": { now: () => now, transmission: null, fetchPlexServers: async input => { fetches++; return fetcher(input); } },
+  };
+  const ctx = (options: RpcOptions = {}, store = repo) => rpcContext(store, token, { startTime: NOW, providers, ...options });
   const setLifecycle = (jobId: number, patch: Partial<JobLifecycle>) => {
     const key = repo.getJobExecution(jobId)?.run_id ?? `fixture:${jobId}`;
     const value = { status: "queued" as const, error: null, attempt_count: 0, next_run_at: null, updated_at: new Date(now).toISOString(), ...lifecycle.get(key), ...patch };
@@ -75,7 +78,7 @@ async function fixture() {
   const cache = (ageMs = 0, token = ownerToken, devices = [server()]) => repo.setJsonState("plex_server_devices", {
     ownerTokenHash: createHash("sha256").update(token).digest("hex"), fetchedAtMs: now - ageMs, servers: devices,
   });
-  return { root, db, repo, settings, user, ctx, router, job, setLifecycle, cache, lifecycle,
+  return { root, db, repo, settings, user, ctx, router, providers, job, setLifecycle, cache, lifecycle,
     fetches: () => fetches, setFetcher: (next: typeof fetcher) => { fetcher = next; }, setNow: (value: number) => { now = value; },
     async [Symbol.asyncDispose]() { db.close(); await fs.rm(root, { recursive: true, force: true }); },
   };
@@ -126,8 +129,9 @@ function liveInventory(f: Fixture, rows: unknown[], clientId = privateClientId) 
     calls.push({ method, args });
     return { torrents: rows };
   } } };
-  const router = createAdminWebRouter({ now: () => NOW, transmission: reader });
-  return { calls, read: () => executeMethod(router.routes.ops, f.ctx, {}) };
+  const read = () => f.ctx({ providers: { "admin-web": { now: () => NOW, transmission: reader } } })
+    .execute(adminWebRouter.routes.ops, {});
+  return { calls, read };
 }
 
 describe("admin web authorization and metadata", () => {
@@ -135,10 +139,11 @@ describe("admin web authorization and metadata", () => {
     await using f = await fixture();
     expect(Object.keys(f.router.routes)).toEqual(["migrationPlan", "migrationPreview", "migrationRehearsal", "prepareMigrationRehearsal",
       "advanceMigrationRehearsal", "importReview", "importInventory", "confirmImport", "users", "plexServers", "selectPlexServer", "ops", "retryCopyDispatch", "refresh"]);
+    const reader = rpcToken(f.repo, "reader");
     for (const [name, method] of Object.entries(flattenRouter(f.router))) {
       const input = name === "selectPlexServer" ? { machineId: "server-a" } : {};
-      await expect(executeMethod(method, { ...f.ctx, session: null }, input)).rejects.toMatchObject({ code: -32001 });
-      await expect(executeMethod(method, { ...f.ctx, session: { user_id: f.user.id, is_admin: 0 } as RpcContext["session"] }, input)).rejects.toMatchObject({ code: -32003 });
+      await expect(rpcContext(f.repo, undefined, { providers: f.providers }).execute(method, input)).rejects.toMatchObject({ code: -32001 });
+      await expect(rpcContext(f.repo, reader, { providers: f.providers }).execute(method, input)).rejects.toMatchObject({ code: -32003 });
     }
     expect(f.fetches()).toBe(0);
     expect(f.repo.listExecutionJobs().every(job => f.repo.getJobExecution(job.id) !== null)).toBe(true);
@@ -148,14 +153,14 @@ describe("admin web authorization and metadata", () => {
     expect(f.router.routes.ops.readOnly).toBe(true);
     expect(f.router.routes.refresh.readOnly).toBe(false);
     expect(f.router.routes.selectPlexServer.readOnly).toBe(false);
-    await expect(executeMethod(f.router.routes.ops, f.ctx, { table: "users" })).rejects.toMatchObject({ code: -32602 });
-    await expect(executeMethod(f.router.routes.refresh, f.ctx, { type: "acquire", maxAttempts: 999 })).rejects.toMatchObject({ code: -32602 });
+    await expect(f.ctx().execute(f.router.routes.ops, { table: "users" })).rejects.toMatchObject({ code: -32602 });
+    await expect(f.ctx().execute(f.router.routes.refresh, { type: "acquire", maxAttempts: 999 })).rejects.toMatchObject({ code: -32602 });
   });
 
   test("users returns explicit metadata only, with no account IDs, sessions, settings, or writes", async () => {
     await using f = await fixture();
     const before = f.db.query("SELECT total_changes() AS n").get();
-    const result = await executeMethod(f.router.routes.users, f.ctx, {});
+    const result = await f.ctx().execute(f.router.routes.users, {});
     expect(result.users).toHaveLength(1);
     expect(result.users[0]).toMatchObject({ id: f.user.id, provider: "plex", username: "admin", displayName: "Administrator", isAdmin: true });
     expect(Object.keys(result.users[0]!).sort()).toEqual(["createdAt", "displayName", "id", "isAdmin", "provider", "updatedAt", "username"]);
@@ -168,7 +173,7 @@ describe("Plex discovery and exact selection", () => {
   test("current owner cache is reused, strips old cached access tokens, and preserves selected server", async () => {
     await using f = await fixture();
     f.cache();
-    const result = await executeMethod(f.router.routes.plexServers, f.ctx, {});
+    const result = await f.ctx().execute(f.router.routes.plexServers, {});
     expect(result).toMatchObject({ ownerTokenConfigured: true, ownerTokenExpired: null, selectedMachineId: "server-a", source: "cache", error: null });
     expect(result.servers[0]).toEqual({ machineId: "server-a", name: "Plex server-a", product: "Plex Media Server", owned: true, sourceTitle: null });
     expect(f.fetches()).toBe(0);
@@ -181,7 +186,7 @@ describe("Plex discovery and exact selection", () => {
       expect(settings.auth.plex.ownerToken).toBe(ownerToken);
       return [server(), server("client", { provides: ["player"] }), server("server-b", { name: `Name ${secretUrl}`, sourceTitle: ownerToken })];
     });
-    const result = await executeMethod(f.router.routes.plexServers, f.ctx, {});
+    const result = await f.ctx().execute(f.router.routes.plexServers, {});
     expect(result.source).toBe("fresh");
     expect(result.servers).toHaveLength(2);
     expect(result.selectedMachineId).toBe("server-a");
@@ -197,12 +202,12 @@ describe("Plex discovery and exact selection", () => {
     await using f = await fixture();
     f.cache(6 * 60_000);
     f.setFetcher(async () => { throw new Error(`HTTP 503 ${secretUrl} ${ownerToken}`); });
-    let result = await executeMethod(f.router.routes.plexServers, f.ctx, {});
+    let result = await f.ctx().execute(f.router.routes.plexServers, {});
     expect(result.source).toBe("stale-cache");
     expect(result.error).toContain("discovery failed");
     expect(result.servers).toHaveLength(1);
     const settings = f.repo.getSettings(); settings.auth.plex.ownerToken = "rotated-owner"; f.repo.updateSettings(settings);
-    result = await executeMethod(f.router.routes.plexServers, f.ctx, {});
+    result = await f.ctx().execute(f.router.routes.plexServers, {});
     expect(result.source).toBe("unavailable");
     expect(result.servers).toEqual([]);
     expect(JSON.stringify(result)).not.toContain(providerKey);
@@ -212,12 +217,12 @@ describe("Plex discovery and exact selection", () => {
   test("absent token performs no lookup; token expiry is metadata, not an exposed credential", async () => {
     await using f = await fixture();
     let settings = f.repo.getSettings(); settings.auth.plex.ownerToken = ""; f.repo.updateSettings(settings);
-    expect(await executeMethod(f.router.routes.plexServers, f.ctx, {})).toMatchObject({ source: "not-configured", ownerTokenConfigured: false, ownerTokenExpired: null });
+    expect(await f.ctx().execute(f.router.routes.plexServers, {})).toMatchObject({ source: "not-configured", ownerTokenConfigured: false, ownerTokenExpired: null });
     expect(f.fetches()).toBe(0);
     settings = f.repo.getSettings();
     settings.auth.plex.ownerToken = `e30.${Buffer.from(JSON.stringify({ exp: 1 })).toString("base64url")}.signature`;
     f.repo.updateSettings(settings);
-    expect((await executeMethod(f.router.routes.plexServers, f.ctx, {})).ownerTokenExpired).toBe(true);
+    expect((await f.ctx().execute(f.router.routes.plexServers, {})).ownerTokenExpired).toBe(true);
   });
 
   test("selection validates fresh exact server IDs, not arbitrary or cache-only IDs", async () => {
@@ -225,11 +230,11 @@ describe("Plex discovery and exact selection", () => {
     f.cache(0, ownerToken, [server("cache-only")]);
     f.setFetcher(async () => [server(), server("client-only", { provides: ["player"] })]);
     for (const machineId of ["cache-only", "client-only", "unknown", "server-a ", secretUrl])
-      await expect(executeMethod(f.router.routes.selectPlexServer, f.ctx, { machineId })).rejects.toMatchObject({ code: -32602 });
+      await expect(f.ctx().execute(f.router.routes.selectPlexServer, { machineId })).rejects.toMatchObject({ code: -32602 });
     expect(f.repo.getSettings().auth.plex.machineId).toBe("server-a");
-    await expect(executeMethod(f.router.routes.selectPlexServer, f.ctx, { machineId: "server-a", settings: {} })).rejects.toMatchObject({ code: -32602 });
+    await expect(f.ctx().execute(f.router.routes.selectPlexServer, { machineId: "server-a", settings: {} })).rejects.toMatchObject({ code: -32602 });
     f.setFetcher(async () => [server(), server()]);
-    await expect(executeMethod(f.router.routes.selectPlexServer, f.ctx, { machineId: "server-a" })).rejects.toMatchObject({ code: -32602 });
+    await expect(f.ctx().execute(f.router.routes.selectPlexServer, { machineId: "server-a" })).rejects.toMatchObject({ code: -32602 });
   });
 
   test("selection preserves unrelated concurrent settings edits and returns only selected ID", async () => {
@@ -239,7 +244,7 @@ describe("Plex discovery and exact selection", () => {
       current.movies.plexToken = "shared-movie-plex-credential"; f.repo.updateSettings(current);
       return [server("server-b", { owned: false, sourceTitle: "Shared account" })];
     });
-    expect(await executeMethod(f.router.routes.selectPlexServer, f.ctx, { machineId: "server-b" })).toEqual({ selectedMachineId: "server-b" });
+    expect(await f.ctx().execute(f.router.routes.selectPlexServer, { machineId: "server-b" })).toEqual({ selectedMachineId: "server-b" });
     const settings = f.repo.getSettings();
     expect(settings.feed.title).toBe("Concurrent title");
     expect(settings.movies.plexToken).toBe("shared-movie-plex-credential");
@@ -254,13 +259,13 @@ describe("Plex discovery and exact selection", () => {
       const settings = f.repo.getSettings(); settings.auth.plex.ownerToken = "rotated-owner"; f.repo.updateSettings(settings);
       return [server("server-b")];
     });
-    await expect(executeMethod(f.router.routes.selectPlexServer, f.ctx, { machineId: "server-b" })).rejects.toMatchObject({ code: -32000 });
+    await expect(f.ctx().execute(f.router.routes.selectPlexServer, { machineId: "server-b" })).rejects.toMatchObject({ code: -32000 });
     expect(f.repo.getSettings().auth.plex.machineId).toBe("server-a");
     expect(f.repo.getJsonState("plex_server_devices")).toBeNull();
     f.setFetcher(async () => [server("server-b")]);
     f.db.exec(`CREATE TRIGGER block_plex_cache BEFORE INSERT ON app_state WHEN NEW.key='plex_server_devices'
       BEGIN SELECT RAISE(ABORT, 'cache unavailable'); END`);
-    await expect(executeMethod(f.router.routes.selectPlexServer, f.ctx, { machineId: "server-b" })).rejects.toThrow("cache unavailable");
+    await expect(f.ctx().execute(f.router.routes.selectPlexServer, { machineId: "server-b" })).rejects.toThrow("cache unavailable");
     expect(f.repo.getSettings().auth.plex.machineId).toBe("server-a");
   });
 });
@@ -275,7 +280,7 @@ describe("operational facts from the execution authority", () => {
       firstSeenAt: new Date(NOW).toISOString(), lastAttemptAt: new Date(NOW).toISOString() }]);
     f.job({ type: "tv_sync" }, { status: "succeeded" });
     const before = f.db.query("SELECT total_changes() AS n").get();
-    const result = await executeMethod(f.router.routes.ops, f.ctx, {});
+    const result = await f.ctx().execute(f.router.routes.ops, {});
     const issue = result.incidents.find(item => item.title === "Tom and Jerry");
     expect(issue).toMatchObject({ code: "tv-season-mapping", jobId: null, href: "/tv/340782", recovery: "unknown" });
     expect(issue!.detail).toContain("1940, 1950, 1960");
@@ -283,14 +288,14 @@ describe("operational facts from the execution authority", () => {
     expect(JSON.stringify(result)).not.toContain(secretUrl);
     expect(f.db.query("SELECT total_changes() AS n").get()).toEqual(before);
     f.repo.setJsonState(key, []);
-    expect((await executeMethod(f.router.routes.ops, f.ctx, {})).incidents.some(item => item.code === "tv-season-mapping")).toBe(false);
+    expect((await f.ctx().execute(f.router.routes.ops, {})).incidents.some(item => item.code === "tv-season-mapping")).toBe(false);
   });
   test("TV sync season-numbering failures explain the cause without exposing raw diagnostics", async () => {
     await using f = await fixture();
     const job = f.job({ type: "tv_sync" }, { status: "failed",
       error: `Seerr request 734 has no explicitly mapped episodes in its approved seasons ${secretUrl} ${ownerToken}` });
     const before = f.db.query("SELECT total_changes() AS n").get();
-    const result = await executeMethod(f.router.routes.ops, f.ctx, { includeJobs: true });
+    const result = await f.ctx().execute(f.router.routes.ops, { includeJobs: true });
     expect(result.incidents).toContainEqual(expect.objectContaining({ jobId: job.id, title: "TV request sync",
       code: "tv-season-mapping", detail: expect.stringContaining("do not match Sonarr's episode numbering"), recovery: "manual-retry" }));
     expect(result.incidents.find(item => item.jobId === job.id)!.detail).toContain("Existing downloads and Plex content are unchanged");
@@ -307,11 +312,11 @@ describe("operational facts from the execution authority", () => {
     const error = "Seerr request 734 has no explicitly mapped episodes in its approved seasons";
     const historical = f.job({ type: "tv_sync" }, { status: "failed", error });
     const latest = f.job({ type: "tv_sync" }, { status: "failed", error });
-    let result = await executeMethod(f.router.routes.ops, f.ctx, {});
+    let result = await f.ctx().execute(f.router.routes.ops, {});
     expect(result.incidents.filter(item => item.code === "tv-season-mapping").map(item => item.jobId)).toEqual([latest.id]);
     expect(result.incidents.some(item => item.jobId === historical.id)).toBe(false);
     f.job({ type: "tv_sync" }, { status: "succeeded" });
-    result = await executeMethod(f.router.routes.ops, f.ctx, {});
+    result = await f.ctx().execute(f.router.routes.ops, {});
     expect(result.incidents.some(item => item.code === "tv-season-mapping")).toBe(false);
   });
 
@@ -329,7 +334,7 @@ describe("operational facts from the execution authority", () => {
     f.repo.releaseInbox.ensureFeed("feed", `Provider ${secretUrl}`, "movie", new Date(NOW).toISOString());
     f.repo.releaseInbox.fail("feed", { provider: "Provider", kind: "unavailable", status: 429, retryAt: NOW + 120_000, message: `HTTP 429 ${secretUrl}` }, new Date(NOW).toISOString());
     const before = f.db.query("SELECT total_changes() AS n").get();
-    const result = await executeMethod(f.router.routes.ops, f.ctx, {});
+    const result = await f.ctx().execute(f.router.routes.ops, {});
     expect(result.activeAcquisitions.map((item) => item.title)).toContain("Book in flight");
     expect(result.activeAcquisitions.map((item) => item.media)).toContain("movie");
     expect(result.downloads.find((item) => item.job.id === download.jobId)).toMatchObject({ telemetry: "unknown", bytesDone: null });
@@ -361,7 +366,7 @@ describe("operational facts from the execution authority", () => {
     const files = client.files.bind(client);
     client.files = async ref => {
       if (f.repo.operations.get(run)?.stage === "inspect")
-        views.push(await executeMethod(f.router.routes.ops, { ...f.ctx, bookTorrentClient: client }, {}));
+        views.push(await f.ctx({ bookTorrentClient: client }).execute(f.router.routes.ops, {}));
       return files(ref);
     };
     const tick = operationDispatcher({ repo: f.repo, getSettings: () => f.settings, bookTorrentClient: client });
@@ -383,7 +388,7 @@ describe("operational facts from the execution authority", () => {
     expect(request.targetId).toBe(first.targetId);
     for (const id of [first.requestId, request.requestId])
       expect(movieRequestView(f.repo, id)).toMatchObject({ state: "running", stage: "downloading" });
-    expect((await executeMethod(f.router.routes.ops, f.ctx, {})).activeAcquisitions[0]?.stage).toBe("downloading");
+    expect((await f.ctx().execute(f.router.routes.ops, {})).activeAcquisitions[0]?.stage).toBe("downloading");
   });
 
   test("a missing selection cannot hide a capacity block in the library or inflate Activity waits", async () => {
@@ -393,7 +398,7 @@ describe("operational facts from the execution authority", () => {
     f.repo.movies.event(blocked.targetId, blocked.acquisition.id, "capacity", "blocked", "Not enough space");
     f.repo.movies.finishAcquisition(blocked.acquisition.id);
     expect(movieRequestView(f.repo, blocked.requestId)).toMatchObject({ state: "blocked", stage: "blocked", download: null });
-    expect((await executeMethod(f.router.routes.ops, f.ctx, {})).summary.waiting).toBe(0);
+    expect((await f.ctx().execute(f.router.routes.ops, {})).summary.waiting).toBe(0);
   });
 
   test("available movies, completed no-match waits, withdrawals and superseded failures are not incidents", async () => {
@@ -412,7 +417,7 @@ describe("operational facts from the execution authority", () => {
     f.repo.movies.withdrawRequest(withdrawn.requestId);
     const superseded = f.job({ type: "full_library_refresh" }, { status: "failed", error: "old refresh failure" });
     f.job({ type: "full_library_refresh" }, { status: "succeeded" });
-    const result = await executeMethod(f.router.routes.ops, f.ctx, {});
+    const result = await f.ctx().execute(f.router.routes.ops, {});
     expect(result.summary.waiting).toBe(1);
     expect(result.incidents).toEqual([]);
     expect(result.activeAcquisitions).toEqual([]);
@@ -503,9 +508,9 @@ describe("operational facts from the execution authority", () => {
       calls++; throw new Error(`HTTP 503 ${secretUrl} private-transmission-password`);
     } } };
     for (const transmission of [null, unavailable]) {
-      const router = createAdminWebRouter({ now: () => NOW, transmission });
       const before = f.db.serialize();
-      const result = await executeMethod(router.routes.ops, f.ctx, {});
+      const result = await f.ctx({ providers: { "admin-web": { now: () => NOW, transmission } } })
+        .execute(adminWebRouter.routes.ops, {});
       expect(result.downloads).toEqual([]);
       expect(result.incidents).toEqual([]);
       expect(result.activeAcquisitions).toHaveLength(1);
@@ -640,17 +645,17 @@ describe("operational facts from the execution authority", () => {
         href: owner || published ? `/tv/library/${request.entryId}` : null });
     }
     const before = f.db.query("SELECT total_changes() AS n").get();
-    const result = await executeMethod(f.router.routes.ops, f.ctx, {});
+    const result = await f.ctx().execute(f.router.routes.ops, {});
     for (const entry of cases) {
       expect(result.activeAcquisitions.find(work => work.job.id === entry.jobId)?.href).toBe(entry.href);
-      if (entry.owner) expect((await executeMethod(tvRouter.routes.myRequest, f.ctx, { requestId: entry.requestId })).request.requestId).toBe(entry.requestId);
-      else await expect(executeMethod(tvRouter.routes.myRequest, f.ctx, { requestId: entry.requestId })).rejects.toMatchObject({ code: -32003 });
-      if (entry.owner || entry.published) expect((await executeMethod(catalogRouter.routes.tvEntry, f.ctx, { entryId: entry.entryId })).availableEpisodes).toBe(entry.published ? 1 : 0);
-      else await expect(executeMethod(catalogRouter.routes.tvEntry, f.ctx, { entryId: entry.entryId })).rejects.toMatchObject({ code: -32602 });
+      if (entry.owner) expect((await f.ctx().execute(tvRouter.routes.myRequest, { requestId: entry.requestId })).request.requestId).toBe(entry.requestId);
+      else await expect(f.ctx().execute(tvRouter.routes.myRequest, { requestId: entry.requestId })).rejects.toMatchObject({ code: -32003 });
+      if (entry.owner || entry.published) expect((await f.ctx().execute(catalogRouter.routes.tvEntry, { entryId: entry.entryId })).availableEpisodes).toBe(entry.published ? 1 : 0);
+      else await expect(f.ctx().execute(catalogRouter.routes.tvEntry, { entryId: entry.entryId })).rejects.toMatchObject({ code: -32602 });
       f.setLifecycle(entry.jobId, { status: "failed", error: "TV source unavailable" });
     }
     const afterFixtureWrites = f.db.query("SELECT total_changes() AS n").get();
-    const failed = await executeMethod(f.router.routes.ops, f.ctx, {});
+    const failed = await f.ctx().execute(f.router.routes.ops, {});
     for (const entry of cases) expect(failed.incidents.find(incident => incident.jobId === entry.jobId)?.href).toBe(entry.href);
     expect(f.db.query("SELECT total_changes() AS n").get()).toEqual(afterFixtureWrites);
   });
@@ -678,7 +683,7 @@ describe("operational facts from the execution authority", () => {
         return query.apply(this, args);
       } as typeof query;
       try {
-        const result = await executeMethod(f.router.routes.ops, f.ctx, {});
+        const result = await f.ctx().execute(f.router.routes.ops, {});
         expect(result.diagnostics.warnings).toEqual([]);
         return { result, calls };
       } finally { f.db.query = query; }
@@ -698,7 +703,7 @@ describe("operational facts from the execution authority", () => {
     await using f = await fixture();
     const job = f.job({ type: "acquire" }, { next_run_at: new Date(NOW + 60_000).toISOString(), error: "Old retry error" });
     f.repo.markJobCancelled(job.id, "Operator cancelled");
-    const result = await executeMethod(f.router.routes.ops, f.ctx, { includeJobs: true });
+    const result = await f.ctx().execute(f.router.routes.ops, { includeJobs: true });
     expect(result.diagnostics.recentJobs.find(item => item.id === job.id)).toMatchObject({
       status: "cancelled", recovery: "cancelled", error: null, nextWakeAt: null,
     });
@@ -711,7 +716,7 @@ describe("operational facts from the execution authority", () => {
     await using f = await fixture();
     f.settings.retention.minimumFreeBytes = Number.MAX_SAFE_INTEGER;
     f.repo.updateSettings(f.settings);
-    const warnings = (await executeMethod(f.router.routes.ops, f.ctx, {})).incidents.filter(i => i.code === "storage-capacity");
+    const warnings = (await f.ctx().execute(f.router.routes.ops, {})).incidents.filter(i => i.code === "storage-capacity");
     expect(warnings).toHaveLength(1);
     expect(warnings[0]!.detail).toContain("books, movies");
     expect(warnings[0]!.detail).not.toContain("TV");
@@ -719,12 +724,12 @@ describe("operational facts from the execution authority", () => {
 
   test("storage separates capacity from mount identity, unknown/missing paths never become success", async () => {
     await using f = await fixture();
-    let result = await executeMethod(f.router.routes.ops, f.ctx, {});
+    let result = await f.ctx().execute(f.router.routes.ops, {});
     expect(result.storage.find((store) => store.media === "book")).toMatchObject({ capacityState: "known", identityState: "unknown" });
     expect(result.storage.find((store) => store.media === "movie")).toMatchObject({ capacityState: "known", identityState: "verified" });
     expect(result.storage.find((store) => store.media === "tv")).toMatchObject({ capacityState: "unknown", identityState: "unknown", totalBytes: null, availableBytes: null });
     await fs.writeFile(path.join(f.settings.movies.managedRoot, "objects", ".podible-content.json"), JSON.stringify({ id: randomUUID() }));
-    result = await executeMethod(f.router.routes.ops, f.ctx, {});
+    result = await f.ctx().execute(f.router.routes.ops, {});
     expect(result.storage.find((store) => store.media === "movie")).toMatchObject({ capacityState: "known", identityState: "mismatch" });
     expect(result.incidents.some((item) => item.code === "storage-identity")).toBe(true);
   });
@@ -736,9 +741,9 @@ describe("operational facts from the execution authority", () => {
     let reads = 0;
     const original = f.repo.listRecentJobs.bind(f.repo);
     f.repo.listRecentJobs = (limit) => { reads++; return original(limit); };
-    expect((await executeMethod(f.router.routes.ops, f.ctx, {})).diagnostics.recentJobs).toEqual([]);
+    expect((await f.ctx().execute(f.router.routes.ops, {})).diagnostics.recentJobs).toEqual([]);
     expect(reads).toBe(0);
-    const result = await executeMethod(f.router.routes.ops, f.ctx, { includeJobs: true });
+    const result = await f.ctx().execute(f.router.routes.ops, { includeJobs: true });
     expect(reads).toBe(1);
     expect(result.diagnostics.recentJobs).toHaveLength(30);
     expect(result.diagnostics.recentJobs[0]!.type).toBe("tv_shadow_sync");
@@ -761,7 +766,7 @@ describe("operational facts from the execution authority", () => {
     const job = f.job({ type: "tv_shadow_evaluate", payload: { caseId } }, { status: "failed", error: `Invalid mapping ${secretUrl}` });
     f.repo.tvShadow.attachJob(caseId, job.id);
     const before = f.db.query("SELECT total_changes() AS n").get();
-    const result = await executeMethod(f.router.routes.ops, f.ctx, {});
+    const result = await f.ctx().execute(f.router.routes.ops, {});
     expect(result.incidents).toContainEqual(expect.objectContaining({ title: "The Daily Show: Sonarr comparison",
       code: "comparison-failed", detail: expect.stringContaining("does not change downloads or your Plex library") }));
     expect(JSON.stringify(result)).not.toContain(secretUrl);
@@ -774,11 +779,11 @@ describe("operational facts from the execution authority", () => {
     const book = f.repo.catalog.createBook({ title: "Salt, Fat, Acid, Heat", author: "Samin Nosrat" });
     const job = f.job({ type: "acquire", bookId: book.id, payload: { bookId: book.id, media: ["audio"] } },
       { next_run_at: new Date(NOW + 60_000).toISOString() });
-    let result = await executeMethod(f.router.routes.ops, f.ctx, {});
+    let result = await f.ctx().execute(f.router.routes.ops, {});
     expect(result.activeAcquisitions[0]).toMatchObject({ title: book.title, stage: "Finding audiobook editions" });
     const runId = f.repo.getJobExecution(job.id)!.run_id;
     f.db.query("UPDATE operations SET status='waiting',stage='wait-provider',state_json=? WHERE id=?").run(JSON.stringify({v:1,book:book.id}),runId);
-    result = await executeMethod(f.router.routes.ops, f.ctx, {});
+    result = await f.ctx().execute(f.router.routes.ops, {});
     expect(result.activeAcquisitions[0]).toMatchObject({ stage: "Waiting for providers before retrying the audiobook search.",
       job: { recovery: "scheduled-wake" } });
   });
@@ -788,16 +793,16 @@ describe("operational facts from the execution authority", () => {
     f.job({ type: "acquire" });
     const original = f.repo.listActivityJobs;
     f.repo.listActivityJobs = () => { throw new Error(secretUrl); };
-    const result = await executeMethod(f.router.routes.ops, f.ctx, {});
+    const result = await f.ctx().execute(f.router.routes.ops, {});
     expect(result.incidents).toContainEqual(expect.objectContaining({ code: "execution-state-unknown", recovery: "unknown" }));
     expect(result.diagnostics.warnings.join(" ")).toContain("incomplete");
     expect(JSON.stringify(result)).not.toContain(providerKey);
     f.repo.listActivityJobs = original;
     f.db.exec("DELETE FROM settings");
     const before = f.db.query("SELECT total_changes() AS n").get();
-    await executeMethod(f.router.routes.users, f.ctx, {});
-    await executeMethod(f.router.routes.ops, f.ctx, {});
-    await executeMethod(f.router.routes.plexServers, f.ctx, {});
+    await f.ctx().execute(f.router.routes.users, {});
+    await f.ctx().execute(f.router.routes.ops, {});
+    await f.ctx().execute(f.router.routes.plexServers, {});
     expect(f.db.query("SELECT total_changes() AS n").get()).toEqual(before);
     expect(f.db.query("SELECT * FROM settings").all()).toEqual([]);
   });
@@ -806,14 +811,14 @@ describe("operational facts from the execution authority", () => {
 describe("bounded transactional full-library refresh", () => {
   test("repeated requests share one bounded job and one enqueue intent, while completion allows a new refresh", async () => {
     await using f = await fixture();
-    const results = await Promise.all(Array.from({ length: 8 }, () => executeMethod(f.router.routes.refresh, f.ctx, {})));
+    const results = await Promise.all(Array.from({ length: 8 }, () => f.ctx().execute(f.router.routes.refresh, {})));
     expect(new Set(results.map((result) => result.jobId)).size).toBe(1);
     expect(results.filter((result) => !result.shared)).toHaveLength(1);
     const first = results[0]!.jobId;
     expect(f.repo.getJob(first)!.max_attempts).toBe(2);
     expect(f.repo.pendingJobs()).toHaveLength(1);
     f.setLifecycle(first, { status: "succeeded" });
-    const next = await executeMethod(f.router.routes.refresh, f.ctx, {});
+    const next = await f.ctx().execute(f.router.routes.refresh, {});
     expect(next.shared).toBe(false);
     expect(next.jobId).not.toBe(first);
   });
@@ -822,30 +827,30 @@ describe("bounded transactional full-library refresh", () => {
     await using f = await fixture();
     const job = f.job({ type: "full_library_refresh" }, { status: "failed", error: "Failed refresh" });
     f.repo.retryJob(job.id);
-    expect(await executeMethod(f.router.routes.refresh, f.ctx, {})).toEqual({ jobId: job.id, shared: true });
-    const ops = await executeMethod(f.router.routes.ops, f.ctx, { includeJobs: true });
+    expect(await f.ctx().execute(f.router.routes.refresh, {})).toEqual({ jobId: job.id, shared: true });
+    const ops = await f.ctx().execute(f.router.routes.ops, { includeJobs: true });
     expect(ops.diagnostics.recentJobs.find((item) => item.id === job.id)?.recovery).toBe("queued");
   });
 
   test("outbox failure rolls back the refresh job and a write guard prevents every refresh effect", async () => {
     await using f = await fixture();
     f.db.exec("CREATE TRIGGER block_enqueue BEFORE INSERT ON job_executions BEGIN SELECT RAISE(ABORT, 'outbox unavailable'); END");
-    await expect(executeMethod(f.router.routes.refresh, f.ctx, {})).rejects.toThrow("outbox unavailable");
+    await expect(f.ctx().execute(f.router.routes.refresh, {})).rejects.toThrow("outbox unavailable");
     expect(f.repo.listJobsByType("full_library_refresh")).toEqual([]);
     expect(f.repo.listExecutionJobs().every(job => f.repo.getJobExecution(job.id) !== null)).toBe(true);
     const fenced = new BooksRepo(f.db, () => { throw new Error("stale execution"); });
-    await expect(executeMethod(f.router.routes.refresh, { ...f.ctx, repo: fenced }, {})).rejects.toThrow("stale execution");
+    await expect(f.ctx({}, fenced).execute(f.router.routes.refresh, {})).rejects.toThrow("stale execution");
   });
 });
 
 test("normalized errors never return raw messages or misclassify credential-bearing outage URLs", () => {
-  expect(normalizedAdminError(`HTTP 503 ${secretUrl}`)?.code).toBe("provider-unavailable");
-  expect(normalizedAdminError(`HTTP 429 ${secretUrl}; check credentials`)?.code).toBe("provider-cooldown");
-  expect(normalizedAdminError(`HTTP 401 ${secretUrl}`)?.code).toBe("provider-configuration");
-  expect(normalizedAdminError("Your client is not on the whitelist")?.code).toBe("tracker-client-not-allowed");
+  expect(explainFailure(`HTTP 503 ${secretUrl}`)?.code).toBe("provider-unavailable");
+  expect(explainFailure(`HTTP 429 ${secretUrl}; check credentials`)?.code).toBe("provider-cooldown");
+  expect(explainFailure(`HTTP 401 ${secretUrl}`)?.code).toBe("provider-configuration");
+  expect(explainFailure("Your client is not on the whitelist")?.code).toBe("tracker-client-not-allowed");
   for (const raw of [secretUrl, `Bearer ${ownerToken}`, `apiKey=${providerKey}`, "ENOSPC", "mount identity changed"])
-    expect(JSON.stringify(normalizedAdminError(raw))).not.toContain(providerKey);
-  expect(normalizedAdminError(null)).toBeNull();
+    expect(JSON.stringify(explainFailure(raw))).not.toContain(providerKey);
+  expect(explainFailure(null)).toBeNull();
 });
 
 test("Activity retries only the failed copy dispatch, never the original import or unrelated operations", async () => {
@@ -861,13 +866,13 @@ test("Activity retries only the failed copy dispatch, never the original import 
   stop(id, kind);
   const other = kind + ":" + "b".repeat(64);
   stop(other, "other");
-  const read = async () => (await executeMethod(f.router.routes.ops, f.ctx, {})).incidents.filter(i => i.copyDispatchId);
+  const read = async () => (await f.ctx().execute(f.router.routes.ops, {})).incidents.filter(i => i.copyDispatchId);
   const incidents = await read();
   expect(incidents).toHaveLength(1);
   expect(incidents[0]).toMatchObject({ title: "Example: cross-seeding", href: "/book/" + book.id,
     copyDispatchId: id, jobId: null, recovery: "manual-retry" });
   expect(JSON.stringify(incidents)).not.toContain(providerKey);
-  const retry = (id: string) => executeMethod(f.router.routes.retryCopyDispatch, f.ctx, { id });
+  const retry = (id: string) => f.ctx().execute(f.router.routes.retryCopyDispatch, { id });
   await expect(retry(other)).rejects.toMatchObject({ code: -32602 });
   expect(await retry(id)).toEqual({ queued: true });
   await expect(retry(id)).rejects.toMatchObject({ code: -32602 });

@@ -1,3 +1,4 @@
+import { rpcContext } from "./rpc";
 import { Usage, type ModelProvider, type ModelRequest } from "@openai/agents-core";
 import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -61,9 +62,9 @@ export async function fixture(reply: (prompt: string) => unknown, options: { sta
   const book = repo.catalog.createBook({ title: "Piranesi", author: "Susanna Clarke" });
   const reader = repo.identity.upsertUser({ provider: "local", providerUserId: "edition-reader", username: "edition-reader", isAdmin: false });
   repo.identity.createSession(reader.id, hashSessionToken("edition-reader"), null, "browser");
-  const context = { repo, request: new Request("http://localhost/"), startTime: Date.now(), bookTorrentClient: torrentClient };
-  const caller = appRouter.createCaller({ ...context, session: repo.identity.getSessionByTokenHash(hashSessionToken("edition-reader")) });
-  const anonymous = appRouter.createCaller({ ...context, session: null });
+  const context = { repo, startTime: Date.now(), bookTorrentClient: torrentClient };
+  const caller = appRouter.createCaller(rpcContext(repo, "edition-reader", { bookTorrentClient: torrentClient }));
+  const anonymous = appRouter.createCaller(rpcContext(repo, undefined, { bookTorrentClient: torrentClient }));
   const logs: string[] = [];
   const runtime = await testWorker({ ...context, getSettings: () => repo.getSettings(), modelProvider, onLog: (line) => logs.push(line),
     crossSeedAdapters: { client: () => torrentClient, fetchMetainfo: async offer => torrents[offers.find(o => o.title === offer.title)!.id]! } });

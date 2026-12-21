@@ -1,10 +1,10 @@
+import { rpcContext, type RpcOptions } from "../fixtures/rpc";
 import { expect, spyOn, test } from "bun:test";
 import { join } from "node:path";
 import { hashSessionToken } from "../../src/auth";
 import type { BooksRepo } from "../../src/repo";
-import { executeMethod } from "../../src/rpc/framework";
 import { moviesRouter } from "../../src/rpc/movies-router";
-import { createTvRouter } from "../../src/rpc/tv-router";
+import { tvRouter } from "../../src/rpc/tv-router";
 import { bookWebRouter } from "../../src/rpc/book-web-router";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { fixture } from "../fixtures/pressure";
@@ -26,8 +26,7 @@ function viewers(repo:BooksRepo) {
   const callers=users.map(user=>{
     const key=hashSessionToken(user.username);
     repo.identity.createSession(user.id,key,null,"browser");
-    return {repo,request:new Request("https://fixture.invalid/rpc"),startTime:Date.now(),
-      session:repo.identity.getSessionByTokenHash(key)};
+    return (options?: RpcOptions) => rpcContext(repo, user.username, options);
   });
   return {requests:[...callers,callers[0]!],async verify(store:BooksRepo){
     const {emails}=await drainDeliveries(store,2);
@@ -39,8 +38,8 @@ test("two readers and a simultaneous repeat share one recording and receive one 
   const f=await audio(prompt=>matching(prompt,"narrated",[releases[2]!.title]));
   try {
     const {requests,verify}=viewers(f.repo);
-    const result=await Promise.all(requests.map(ctx=>executeMethod(bookWebRouter.routes.requestAudioEdition,
-      ctx,{...f.params,edition:"narrated"})));
+    const result=await Promise.all(requests.map(ctx=>ctx().execute(bookWebRouter.routes.requestAudioEdition,
+      {...f.params,edition:"narrated"})));
     expect(new Set(result.map(r=>r.jobId)).size).toBe(1);
     await f.observing(result[0]!.jobId!);
     await f.complete("reading");
@@ -91,11 +90,11 @@ for (const media of ["movie","tv"] as const) test(media+" viewers share a downlo
   f.repo.updateSettings(f.settings);
   const {requests,verify}=viewers(f.repo);
   const tv=fixtureServices(root),movie=createFixtureMovieServices(f.settings.movies.managedRoot);
-  const route=createTvRouter(fixtureTvCatalog()).routes.request;
+  const catalog = fixtureTvCatalog();
   const hash=media==="movie"?movie.addOffer("film",1920).infoHash:tv.addRelease("pilot",["tvdb:7001"]).infoHash;
   const ids=await Promise.all(requests.map(async ctx=>media==="movie"
-    ? (await executeMethod(moviesRouter.routes.request,{...ctx,movieServices:movie.services},{tmdbId:fixtureMovie.tmdbId})).request.id
-    : (await executeMethod(route,ctx,{tmdbId:70,seasonNumbers:[1]})).request.requestId));
+    ? (await ctx({ movieServices: movie.services }).execute(moviesRouter.routes.request, {tmdbId:fixtureMovie.tmdbId})).request.id
+    : (await ctx({ providers: { tv: catalog } }).execute(tvRouter.routes.request, {tmdbId:70,seasonNumbers:[1]})).request.requestId));
   expect(new Set(ids).size).toBe(2);
   expect(ids[0]).toBe(ids[2]);
   const jobs=f.repo.listJobsByType(media==="movie"?"movie_acquire":"tv_acquire");

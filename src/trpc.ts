@@ -3,12 +3,13 @@ import {
 } from "@trpc/server";
 import { z } from "zod";
 import { authRouter } from "./rpc/auth-router";
-import { executeMethod, type RpcMethodDefinition } from "./rpc/framework";
+import type { RpcMethodDefinition } from "./rpc/framework";
 import { libraryRouter } from "./rpc/library-router";
 import { bookWebRouter } from "./rpc/book-web-router";
 import { openLibraryRouter } from "./rpc/openlibrary-router";
 import { importRouter } from "./rpc/import-router";
-import { RpcError, type RpcContext } from "./rpc/shared";
+import { RpcError } from "./rpc/shared";
+import type { RpcContext } from "./runtime/rpc/dispatch";
 import { moviesRouter, movieRequestsRouter } from "./rpc/movies-router";
 import { issuesRouter } from "./rpc/issues-router";
 import { movieShadowRouter } from "./rpc/movie-shadow-router";
@@ -29,9 +30,7 @@ import { torrentRetirementRouter } from "./rpc/torrent-retirement-router";
 import { transferMetricsRouter } from "./rpc/transfer-metrics-router";
 import { crossSeedRouter } from "./rpc/cross-seed-router";
 import { notificationsRouter } from "./rpc/notifications-router";
-import { canWatchTransfer, transferSamples } from "./runtime/acquisition-transfer";
 import { transferScope } from "./runtime/acquisition-transfer-contracts";
-import { acquisitionStreams } from "./application/acquisition-streams";
 
 const t = initTRPC.context<RpcContext>().create({
   sse: { ping: { enabled: true, intervalMs: 20_000 }, client: { reconnectAfterInactivityMs: 50_000 } },
@@ -88,65 +87,26 @@ type Forwarded<Input, Output> = {
 };
 
 // Only explicitly listed methods are exposed. Even a narrower web input must
-// pass the method's own permission check and validation in executeMethod.
+// pass the method's own permission check and validation in the checked dispatcher.
 function forward<
-  P extends Record<string, unknown>, R, Schema extends z.ZodType<P>,
-  Read extends boolean, WebInput = z.input<Schema>,
+  M extends RpcMethodDefinition<Record<string, unknown>>,
+  WebInput = z.input<M["paramsSchema"]>,
 >(
-  method: RpcMethodDefinition<P, R> & { paramsSchema: Schema; readOnly: Read },
-  options?: WebOptions<P, R, WebInput>,
-): Read extends true ? TRPCQueryProcedure<Forwarded<WebInput, R>> : TRPCMutationProcedure<Forwarded<WebInput, R>>;
+  method: M,
+  options?: WebOptions<z.output<M["paramsSchema"]>, z.output<M["resultSchema"]>, WebInput>,
+): M["readOnly"] extends true
+  ? TRPCQueryProcedure<Forwarded<WebInput, z.output<M["resultSchema"]>>>
+  : TRPCMutationProcedure<Forwarded<WebInput, z.output<M["resultSchema"]>>>;
 function forward<P extends Record<string, unknown>, R>(
   method: RpcMethodDefinition<P, R>,
   options?: WebOptions<P, R, unknown>,
 ) {
   const route = procedure.input(options?.input ?? method.paramsSchema).output(method.resultSchema);
-  const resolve = async ({ ctx, input }: { ctx: RpcContext; input: Record<string, unknown> }) => {
-    const result = await executeMethod(method, ctx, input);
+  const resolve = async ({ ctx, input, path }: { ctx: RpcContext; input: Record<string, unknown>; path: string }) => {
+    const result = await ctx.execute(method, input, path);
     return options?.map ? options.map(result) : result;
   };
   return method.readOnly ? route.query(resolve) : route.mutation(resolve);
-}
-
-function streamViewer({ session, repo }: RpcContext) {
-  if (!session) return null;
-  const { id, user_id: userId, token_hash: token } = session;
-  return { id, userId, current() {
-    const row = repo.identity.getSessionByTokenHash(token);
-    return row && { id: row.id, userId: row.user_id, expiresAt: row.expires_at };
-  } };
-}
-
-type WatchReads = Parameters<typeof canWatchTransfer>[0];
-function bindWatchReads({ catalog, movies, tv }: WatchReads): WatchReads {
-  return {
-    catalog: { getBookRow: catalog.getBookRow.bind(catalog), claims: catalog.claims.bind(catalog) },
-    movies: { requestById: movies.requestById.bind(movies) },
-    tv: { publishedEpisodeIds: tv.publishedEpisodeIds.bind(tv), showRequests: tv.showRequests.bind(tv) },
-  };
-}
-
-// transferSamples coalesces concurrent provider reads by the identity of this binding.
-type SampleReads = Parameters<typeof transferSamples>[0];
-const sampleReads = new WeakMap<SampleReads, SampleReads>();
-function bindSampleReads(store: SampleReads): SampleReads {
-  const existing = sampleReads.get(store);
-  if (existing) return existing;
-  const { bookReleases, bookTorrents, releaseHealth, movies, tv } = store;
-  const reads: SampleReads = {
-    activeBookDownloads: store.activeBookDownloads.bind(store),
-    getJobStatus: store.getJobStatus.bind(store),
-    getJobStatuses: store.getJobStatuses.bind(store),
-    readSettings: store.readSettings.bind(store),
-    bookReleases: { get: bookReleases.get.bind(bookReleases) },
-    bookTorrents: { get: bookTorrents.get.bind(bookTorrents), members: bookTorrents.members.bind(bookTorrents) },
-    releaseHealth: { assertEligible: releaseHealth.assertEligible.bind(releaseHealth) },
-    movies: { requestById: movies.requestById.bind(movies), latestAcquisition: movies.latestAcquisition.bind(movies),
-      latestTransferStage: movies.latestTransferStage.bind(movies), downloads: movies.downloads.bind(movies) },
-    tv: { showDownloadingAcquisitions: tv.showDownloadingAcquisitions.bind(tv), downloadBindings: tv.downloadBindings.bind(tv) },
-  };
-  sampleReads.set(store, reads);
-  return reads;
 }
 
 export const appRouter = t.router({
@@ -156,24 +116,13 @@ export const appRouter = t.router({
   }),
   acquisition: t.router({
     changes: procedure.subscription(({ ctx, signal }) => {
-      const events = ctx.acquisitionEvents;
-      const stream = acquisitionStreams.changes({
-        viewer: streamViewer(ctx),
-        changes: events && (stop => events.changes(stop)),
-      }, signal ?? ctx.request.signal);
+      const stream = ctx.changes(signal);
       if (stream === "signed-out") throw new TRPCError({ code: "UNAUTHORIZED" });
       if (stream === "unavailable") throw new TRPCError({ code: "SERVICE_UNAVAILABLE" });
       return stream;
     }),
     transfer: procedure.input(transferScope).subscription(({ ctx, input, signal }) => {
-      const viewer = streamViewer(ctx);
-      const { repo, acquisitionTransmission, bookTorrentClient } = ctx;
-      const grants = bindWatchReads(repo);
-      const stream = acquisitionStreams.transfer({
-        viewer,
-        canWatch: () => !!viewer && canWatchTransfer(grants, viewer.userId, input),
-        samples: (authorized, stop) => transferSamples(bindSampleReads(repo), input, authorized, stop, acquisitionTransmission, bookTorrentClient),
-      }, signal ?? ctx.request.signal);
+      const stream = ctx.transfer(input, signal);
       if (stream === "signed-out") throw new TRPCError({ code: "UNAUTHORIZED" });
       if (stream === "forbidden") throw new TRPCError({ code: "FORBIDDEN" });
       return stream;

@@ -1,18 +1,20 @@
+import { rpcContext, type RpcOptions } from "../fixtures/rpc";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { expect, test } from "bun:test";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
-import { initTRPC } from "@trpc/server";
+import { appRouter } from "../../src/trpc";
 import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { hashSessionToken } from "../../src/auth";
 import { createPodibleFetchHandler } from "../../src/http";
-import { createTvRouter, tvRouter } from "../../src/rpc/tv-router";
-import { catalogRouter, createCatalogRouter } from "../../src/rpc/catalog-router";
-import { executeMethod, type RpcMethodDefinition } from "../../src/rpc/framework";
-import { RpcError, type RpcContext } from "../../src/rpc/shared";
+import { tvRouter } from "../../src/rpc/tv-router";
+import { catalogRouter } from "../../src/rpc/catalog-router";
+import type { RpcMethodDefinition } from "../../src/rpc/framework";
+import type { AdminTransmissionReader } from "../../src/runtime/admin-torrents";
+import { RpcError } from "../../src/rpc/shared";
 import { TmdbTvCatalog, TvCatalogError } from "../../src/tv/catalog";
 import { nativeTvRequestScope, refreshNativeTvRequests, requestTvSelection } from "../../src/tv/service";
 import { syncTvRequests, type TvSyncServices } from "../../src/tv/sync";
@@ -35,12 +37,10 @@ async function setup() {
     repo.identity.createSession(user.id, hashSessionToken(username), null, "browser");
   }
   const fixture = fixtureTvCatalog();
-  const router = createTvRouter({ catalog: fixture.catalog });
-  function ctx(token = "one"): RpcContext {
-    return { repo, startTime: Date.now(), request: new Request("http://localhost/rpc"), session: repo.identity.getSessionByTokenHash(hashSessionToken(token)) };
-  }
+  const router = tvRouter;
+  const ctx = (token = "one", providers: RpcOptions["providers"] = { tv: fixture }) => rpcContext(repo, token, { providers });
   async function call<K extends keyof typeof router.routes>(method: K, input: Record<string, unknown> = {}, token = "one") {
-    return executeMethod(router.routes[method] as RpcMethodDefinition, ctx(token), input);
+    return ctx(token).execute(router.routes[method] as RpcMethodDefinition, input);
   }
   function count(table: string) { return (db.query(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n; }
   const outbox = () => db.query("SELECT * FROM job_executions").all();
@@ -134,7 +134,7 @@ test("request detail distinguishes stale speed from last reported bytes and excl
     const downloadDir = path.join(settings.tv.managedRoot, "downloads", "private-slot");
     await fs.mkdir(downloadDir, { recursive: true });
     let reads = 0, leftUntilDone = 600, secondLeft = 0, secondRate = 0, offline = false;
-    const liveRouter = createCatalogRouter({ clientId, rpc: { async call(method, args) {
+    const transmission: AdminTransmissionReader = { clientId, rpc: { async call(method, args) {
       reads++;
       expect(method).toBe("torrent-get");
       expect(args?.ids).toEqual(["a".repeat(40), "b".repeat(40)]);
@@ -145,8 +145,8 @@ test("request detail distinguishes stale speed from last reported bytes and excl
         { hashString: "b".repeat(40), downloadDir, labels: ["Podible TV"], status: secondLeft ? 4 : 6,
           leftUntilDone: secondLeft, sizeWhenDone: 1000, rateDownload: secondRate, error: 0, errorString: "" },
       ] };
-    } } });
-    const show = () => executeMethod(liveRouter.routes.tvEntry, s.ctx(), { entryId: request.entryId });
+    } } };
+    const show = () => s.ctx("one", { catalog: transmission }).execute(catalogRouter.routes.tvEntry, { entryId: request.entryId });
     expect((await show()).progress.download).toEqual({ bytesDone: 400, sizeBytes: 1000, bytesPerSecond: 80, etaSeconds: 8 });
     expect(reads).toBe(1);
     leftUntilDone = 500;
@@ -176,7 +176,7 @@ test("a publishing batch only marks the episodes actually in its version", async
       id: randomUUID(), relativePath: "files/episode.mkv", sizeBytes: 5, probe: {}, episodeIds: [first.id],
     }]);
     s.repo.tv.event(request.targetId, batch.id, "publish-partial", "publishing", "Publishing selected file");
-    const show = await executeMethod(catalogRouter.routes.tvEntry, s.ctx(), { entryId: request.entryId });
+    const show = await s.ctx().execute(catalogRouter.routes.tvEntry, { entryId: request.entryId });
     expect(show.progress.seasons.find(season => season.seasonNumber === 1)?.episodes.map(ep => ep.status))
       .toEqual(["publishing", "missing", "upcoming"]);
     expect(show.availableEpisodes).toBe(0);
@@ -197,7 +197,7 @@ test("episode explanations use only exact batch scope and an episode retry stays
     s.repo.tv.event(request.targetId, batch.id, "blocked-example", "blocked", "private upstream diagnostics");
     s.repo.tv.finishAcquisition(batch.id);
 
-    const show = await executeMethod(catalogRouter.routes.tvEntry, s.ctx(), { entryId: request.entryId });
+    const show = await s.ctx().execute(catalogRouter.routes.tvEntry, { entryId: request.entryId });
     const episodes = show.progress.seasons.find(season => season.seasonNumber === 1)!.episodes;
     expect(episodes[0]).toMatchObject({ id: first!.id, lastAttempt: { outcome: "no-match" }, retryRequestId: request.requestId });
     expect(episodes[1]).toMatchObject({ id: future!.id, lastAttempt: null, retryRequestId: null });
@@ -218,7 +218,7 @@ test("one show exposes exact Plex coverage and safe cross-seeds, not another vie
   try {
     const { request } = await s.call("request", { tmdbId: 70, seasonNumbers: [2] }) as any;
     const episodes = s.repo.tv.entry(request.entryId)!.episodes;
-    const show = () => executeMethod(catalogRouter.routes.tvEntry, s.ctx("two"), { entryId: request.entryId });
+    const show = () => s.ctx("two").execute(catalogRouter.routes.tvEntry, { entryId: request.entryId });
     await expect(show()).rejects.toMatchObject({ code: -32602 });
     const details = async () => (await s.call("details", { tmdbId: 70 }, "two")) as any;
     expect((await details()).seasons.find((season: any) => season.number === 2)).toEqual({ number: 2, available: 0, requested: true });
@@ -386,7 +386,7 @@ test("special selection verifies provider identity and queues only selected aire
     await expect(s.call("request", { tmdbId: 70, specialEpisodeKeys: ["tvdb:7000"] }, "two")).rejects.toThrow("already in Plex");
     const single = await s.call("request", { tmdbId: 70, specialEpisodeKeys: ["tvdb:7010"] }, "two") as any;
     expect(single.request).toMatchObject({ seasonNumbers: [0], requestedEpisodes: 1, specialEpisodeKeys: ["tvdb:7010"] });
-    const local = await executeMethod(catalogRouter.routes.tvEntry, s.ctx("two"), { entryId: request.entryId });
+    const local = await s.ctx("two").execute(catalogRouter.routes.tvEntry, { entryId: request.entryId });
     expect(local.requests).toMatchObject([{ id: single.request.requestId, seasons: [0] }]);
   } finally { await s.close(); }
 });
@@ -413,7 +413,7 @@ test("refresh follows a selected special by stable key without adding new specia
 test("legacy season-zero requests remain readable and cover their existing special episodes", async () => {
   const s = await setup();
   try {
-    const legacy = s.repo.tv.requestSeasons(s.ctx().session!.user_id, s.fixture.entry(), s.repo.getSettings().movies.qualityPolicy, [0]);
+    const legacy = s.repo.tv.requestSeasons(s.repo.identity.getSessionByTokenHash(hashSessionToken("one"))!.user_id, s.fixture.entry(), s.repo.getSettings().movies.qualityPolicy, [0]);
     expect(await s.call("myRequest", { requestId: legacy.requestId })).toMatchObject({ request: { seasonNumbers: [0], specialEpisodeKeys: [] } });
     await expect(s.call("request", { tmdbId: 70, specialEpisodeKeys: ["tvdb:7000"] }, "two")).rejects.toThrow("already requested");
     await s.call("withdraw", { requestId: legacy.requestId });
@@ -529,13 +529,7 @@ test("metadata refresh preserves withdrawal and eviction fences and rejects lost
 test("typed tRPC convention consumes exactly the same USER schemas/handlers and never infers anime work structure", async () => {
   const s = await setup();
   try {
-    const t = initTRPC.context<RpcContext>().create(), routes = s.router.routes;
-    const router = t.router({ tv: t.router({
-      details: t.procedure.input(routes.details.paramsSchema).output(routes.details.resultSchema).query(({ ctx, input }) => executeMethod(routes.details, ctx, input)),
-      request: t.procedure.input(routes.request.paramsSchema).output(routes.request.resultSchema).mutation(({ ctx, input }) => executeMethod(routes.request, ctx, input)),
-      myRequest: t.procedure.input(routes.myRequest.paramsSchema).output(routes.myRequest.resultSchema).query(({ ctx, input }) => executeMethod(routes.myRequest, ctx, input)),
-    }) });
-    const client = router.createCaller(s.ctx());
+    const client = appRouter.createCaller(s.ctx());
     const entry = s.fixture.entry(); entry.key = "anilist:800"; entry.anime = false; s.fixture.setEntry(entry);
     const requested = await client.tv.request({ tmdbId: 70, seasonNumbers: [2] });
     expect(requested.request.entry.key).toBe("anilist:800");
@@ -543,8 +537,8 @@ test("typed tRPC convention consumes exactly the same USER schemas/handlers and 
     expect((await client.tv.details({ tmdbId: 70 })).series!.seasons).toHaveLength(3);
     const special = await client.tv.request({ tmdbId: 70, specialEpisodeKeys: ["tvdb:7000"] });
     expect(special.request.specialEpisodeKeys).toEqual(["tvdb:7000"]);
-    await expect(router.createCaller(s.ctx("two")).tv.myRequest({ requestId: requested.request.requestId })).rejects.toThrow("TV request not found");
-    await expect(router.createCaller(s.ctx("invalid")).tv.request({ tmdbId: 70, seasonNumbers: [1] })).rejects.toThrow("Unauthorized");
+    await expect(appRouter.createCaller(s.ctx("two")).tv.myRequest({ requestId: requested.request.requestId })).rejects.toThrow("TV request not found");
+    await expect(appRouter.createCaller(s.ctx("invalid")).tv.request({ tmdbId: 70, seasonNumbers: [1] })).rejects.toThrow("Unauthorized");
     expect(s.repo.tv.origins()).toEqual([]);
   } finally { await s.close(); }
 });
@@ -552,15 +546,15 @@ test("typed tRPC convention consumes exactly the same USER schemas/handlers and 
 test("unconfigured and temporarily unavailable catalogs are not disguised as successful empty discoveries", async () => {
   const s = await setup();
   try {
-    expect(await executeMethod(tvRouter.routes.search, s.ctx(), { query: "show" })).toMatchObject({ configured: false, unavailableReason: expect.stringContaining("movies.tmdbAccessToken"), results: [] });
-    const router = createTvRouter({ catalog: { ...s.fixture.catalog,
+    expect(await s.ctx("one", {}).execute(tvRouter.routes.search, { query: "show" })).toMatchObject({ configured: false, unavailableReason: expect.stringContaining("movies.tmdbAccessToken"), results: [] });
+    const unavailable = () => s.ctx("one", { tv: { catalog: { ...s.fixture.catalog,
       async search() { throw new TvCatalogError("TMDB unavailable; retry later"); },
       async details() { throw new TvCatalogError("TMDB unavailable; retry later"); },
       async resolve() { throw new TvCatalogError("Canonical mapping unavailable; check Sonarr", "unsupported"); },
-    } });
-    expect(await executeMethod(router.routes.search, s.ctx(), { query: "show" })).toMatchObject({ configured: true, unavailableReason: "TMDB unavailable; retry later", results: [] });
-    expect(await executeMethod(router.routes.details, s.ctx(), { tmdbId: 70 })).toMatchObject({ configured: true, unavailableReason: "TMDB unavailable; retry later", series: null });
-    await expect(executeMethod(router.routes.request, s.ctx(), { tmdbId: 70, seasonNumbers: [1] })).rejects.toBeInstanceOf(RpcError);
+    } } });
+    expect(await unavailable().execute(tvRouter.routes.search, { query: "show" })).toMatchObject({ configured: true, unavailableReason: "TMDB unavailable; retry later", results: [] });
+    expect(await unavailable().execute(tvRouter.routes.details, { tmdbId: 70 })).toMatchObject({ configured: true, unavailableReason: "TMDB unavailable; retry later", series: null });
+    await expect(unavailable().execute(tvRouter.routes.request, { tmdbId: 70, seasonNumbers: [1] })).rejects.toBeInstanceOf(RpcError);
     expect(s.count("lifecycle_requests")).toBe(0);
   } finally { await s.close(); }
 });
@@ -576,7 +570,7 @@ test("native season scope is complete beyond fifty episodes and catalog reads oc
     s.fixture.setEntry(entry);
     const result = await requestTvSelection(s.repo, { ...s.fixture.catalog, async resolve(tmdbId) {
       expect(s.db.inTransaction).toBe(false); return s.fixture.catalog.resolve(tmdbId);
-    } }, s.ctx().session!.user_id, { tmdbId: 70, seasonNumbers: [1] });
+    } }, s.repo.identity.getSessionByTokenHash(hashSessionToken("one"))!.user_id, { tmdbId: 70, seasonNumbers: [1] });
     expect(s.repo.tv.requestedEpisodes(result.requestId)).toHaveLength(64);
     expect(s.outbox()).toHaveLength(1);
   } finally { await s.close(); }
@@ -598,10 +592,10 @@ test("a new show not added to Sonarr is requestable via actual SkyHook provider 
       });
       throw new Error("Unexpected provider call");
     } });
-    const router = createTvRouter({ catalog });
-    const details = await executeMethod(router.routes.details, s.ctx(), { tmdbId: 70 });
+    const caller = () => s.ctx("one", { tv: { catalog } });
+    const details = await caller().execute(tvRouter.routes.details, { tmdbId: 70 });
     expect(details.series!.seasons).toMatchObject([{ seasonNumber: 2, requestable: true }]);
-    const requested = await executeMethod(router.routes.request, s.ctx(), { tmdbId: 70, seasonNumbers: [2] });
+    const requested = await caller().execute(tvRouter.routes.request, { tmdbId: 70, seasonNumbers: [2] });
     expect(requested.request.requestedEpisodes).toBe(2); expect(requested.request.futureEpisodes).toBe(1);
     expect(s.repo.tv.requestedEpisodes(requested.request.requestId).map((ep) => ep.key)).toEqual(["tvdb:7001", "tvdb:7002"]);
     expect(s.repo.tv.requestedEpisodes(requested.request.requestId)[0]!.numbering[0]!.source).toBe("skyhook:v1:tvdb:aired:700");

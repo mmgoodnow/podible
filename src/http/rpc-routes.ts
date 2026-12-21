@@ -1,12 +1,10 @@
 import { Hono } from "hono";
 
 import { handleRpcMethod, handleRpcRequest } from "../rpc";
+import type { RpcDispatcher } from "../runtime/rpc/dispatch";
 import { setLogSuffix, type HttpEnv } from "./middleware";
 
-export function createRpcRoutes(repo: Parameters<typeof handleRpcRequest>[1]["repo"], startTime: number, dependencies: {
-  movieServices?: import("../movies/operations").MovieServices;
-  bookTorrentClient?: import("../media/torrent-client").TorrentClient;
-} = {}): Hono<HttpEnv> {
+export function createRpcRoutes(forRequest: RpcDispatcher): Hono<HttpEnv> {
   const app = new Hono<HttpEnv>();
 
   app.post("/", async (c) => {
@@ -19,13 +17,7 @@ export function createRpcRoutes(repo: Parameters<typeof handleRpcRequest>[1]["re
     } catch {
       // ignore parse errors in logging path; handler will return JSON-RPC parse errors.
     }
-    return handleRpcRequest(c.req.raw, {
-      ...dependencies,
-      repo,
-      startTime,
-      request: c.req.raw,
-      session: c.get("session"),
-    });
+    return handleRpcRequest(c.req.raw, forRequest(c.req.raw));
   });
 
   app.get("/:namespace/:method", async (c) => {
@@ -46,13 +38,7 @@ export function createRpcRoutes(repo: Parameters<typeof handleRpcRequest>[1]["re
       }
     }
 
-    return handleRpcMethod(methodName, params, {
-      ...dependencies,
-      repo,
-      startTime,
-      request: c.req.raw,
-      session: c.get("session"),
-    }, { id: null, readOnly: true });
+    return handleRpcMethod(methodName, params, forRequest(c.req.raw), { id: null, readOnly: true });
   });
 
   return app;

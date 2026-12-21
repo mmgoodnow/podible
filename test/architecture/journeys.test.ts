@@ -1,3 +1,4 @@
+import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { dispatchUntil, prepareUpgrade } from "./upgrade";
 import * as discovery from "../../src/worker/provider-step";
 import { expect, spyOn, test } from "bun:test";
@@ -30,8 +31,6 @@ import * as downloads from "../../src/media/download-observation";
 import * as parts from "@podible/engine/parts";
 import { queueAudioEditionRequest } from "../../src/library/audio-editions";
 import { moviesRouter } from "../../src/rpc/movies-router";
-import { executeMethod } from "../../src/rpc/framework";
-import { hashSessionToken } from "../../src/auth";
 import { currentEffects } from "../../src/runtime/execution-effects";
 import { queueTvSeasons } from "../../src/tv/acquisition-input";
 import { album, offer, tracks, workId } from "../fixtures/album";
@@ -90,11 +89,9 @@ for (const {family} of journeys) test(family + ": protect seeding obligations an
   using retire = spyOn(controls,"retireDaemonRecord");
   if (albumRun) {
     const {disc,requestId} = albumRun;
-    const token = hashSessionToken(crypto.randomUUID());
-    repo.identity.createSession(f.user.id,token,null,"browser");
-    const services = {itemServices:disc.services};
-    const {jobId} = await executeMethod(itemsRouter.routes.withdraw,{...services,repo,
-      request:new Request("http://localhost/rpc"),startTime:Date.now(),session:repo.identity.getSessionByTokenHash(token)},{requestId});
+    const services = { itemServices: disc.services };
+    const { jobId } = await rpcContext(repo, rpcToken(repo, f.user.id), services)
+      .execute(itemsRouter.routes.withdraw, { requestId });
     expect(jobId).toBeNumber();
     const expired = new Date(Date.now()-(minimum+86400)*1000).toISOString();
     expect(db.run("UPDATE lifecycle_requests SET withdrawn_at=? WHERE withdrawn_at IS NOT NULL",[expired]).changes).toBe(1);
@@ -409,12 +406,8 @@ async function requestAgain(f: Host, family: typeof journeys[number]["family"], 
       break;
     }
     case "movie": {
-      const token = hashSessionToken(crypto.randomUUID());
-      repo.identity.createSession(userId, token, null, "browser");
-      const { request } = await executeMethod(moviesRouter.routes.request, {
-        repo, request:new Request("http://localhost/rpc"), startTime:Date.now(),
-        session:repo.identity.getSessionByTokenHash(token),
-      }, { tmdbId:fixtureMovie.tmdbId });
+      const { request } = await rpcContext(repo, rpcToken(repo, userId))
+        .execute(moviesRouter.routes.request, { tmdbId:fixtureMovie.tmdbId });
       expect(request.available).toBe(true);
       break;
     }
@@ -629,11 +622,9 @@ for (const { family } of journeys) test(family + ": cross-seed exact published f
   const seed = await (async () => {
     if (family !== "synthetic album") return mirror(f,family === "book" ? "ebook" : family === "movie" ? "movie" : "tv",
       Number(items[0]!.split(":")[1]),replacement,files);
-    const token = hashSessionToken(crypto.randomUUID());
-    f.repo.identity.createSession(f.user.id,token,null,"browser");
-    const request = await executeMethod(itemsRouter.routes.reuse,{ ...services, repo:f.repo,
-      request:new Request("http://localhost/rpc"), startTime:Date.now(), session:f.repo.identity.getSessionByTokenHash(token) },
-      { requestId:upgraded.requestId! });
+    if (!("itemServices" in services) || !services.itemServices) throw new Error("Missing test family services");
+    const request = await rpcContext(f.repo, rpcToken(f.repo, f.user.id), { itemServices: services.itemServices })
+      .execute(itemsRouter.routes.reuse, { requestId: upgraded.requestId! });
     const {transfer} = offer("mirror-a");
     return { services, jobId:request.jobId!, client:journeyClient(services), infoHash:transfer.nativeId,
       damage() { upgraded.records!.get(transfer.id)!.integrityError = "piece-mismatch"; } };

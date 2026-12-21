@@ -1,3 +1,4 @@
+import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -5,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { createAdminWebRouter } from "../../src/rpc/admin-web-router";
+import { adminWebRouter } from "../../src/rpc/admin-web-router";
 
 test("Activity hydrates only relevant operations and still reports broken links", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "activity-reads-"));
@@ -22,6 +23,7 @@ test("Activity hydrates only relevant operations and still reports broken links"
       jobs.set(status, job.id);
       db.query("UPDATE operations SET status=? WHERE id=?").run(status === "completed" ? "done" : status === "sleeping" ? "waiting" : status,repo.getJobExecution(job.id)!.run_id);
     }
+    const token = rpcToken(repo, "admin");
     using readonly = new Database(filename, { readonly: true });
     const reader = new BooksRepo(readonly);
     expect(reader.listActivityJobs().map(job => [job.id, job.status])).toEqual([
@@ -32,10 +34,8 @@ test("Activity hydrates only relevant operations and still reports broken links"
     const broken = repo.createJob({ type: "indexer_feed_sync" });
     db.query("UPDATE operations SET input_json='{}' WHERE id=?").run(repo.getJobExecution(broken.id)!.run_id);
     expect(() => reader.listActivityJobs()).toThrow();
-    const result = await createAdminWebRouter({ transmission: null }).routes.ops.handler(
-      { repo: reader, startTime: now, request: new Request("http://localhost/ops"), session: { user_id: 1 } as never },
-      { includeJobs: false },
-    );
+    const result = await rpcContext(reader, token, { startTime: now, providers: { "admin-web": { transmission: null } } })
+      .execute(adminWebRouter.routes.ops, { includeJobs: false });
     expect(result.incidents.some(item => item.code === "execution-state-unknown")).toBe(true);
   } finally {
     db.close();

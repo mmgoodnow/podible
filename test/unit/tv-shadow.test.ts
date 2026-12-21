@@ -1,3 +1,4 @@
+import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { promises as fs } from "node:fs";
 import os from "node:os";
@@ -9,8 +10,6 @@ import { evaluateTvShadow, projectTvShadowObservation, queueTvShadowCase, syncTv
 import { TvShadowRepo } from "../../src/tv/shadow-repo";
 import { TvRepo } from "../../src/tv/repo";
 import { tvShadowRouter } from "../../src/rpc/tv-shadow-router";
-import { executeMethod, type RpcMethodDefinition } from "../../src/rpc/framework";
-import type { RpcContext } from "../../src/rpc/shared";
 import type { WorkerContext } from "../../src/worker/context";
 import type { SonarrObservation } from "../../src/tv/sonarr";
 import type { TvDecider } from "../../src/tv/agents";
@@ -392,32 +391,25 @@ describe("mapped source boundaries and admin read model", () => {
 
   test("every method is admin-only; mutations accept case IDs, never paths or provider credentials", async () => {
     const f = await setup();
-    const sessions = new Map<boolean, NonNullable<RpcContext["session"]>>();
-    const session = (isAdmin: boolean) => {
-      if (sessions.has(isAdmin)) return sessions.get(isAdmin)!;
-      const user = f.repo.identity.upsertUser({ provider: "local", providerUserId: isAdmin ? "admin" : "reader", username: "Fixture", isAdmin });
-      const value = f.repo.identity.createSession(user.id, isAdmin ? "admin-token-hash" : "reader-token-hash", null);
-      sessions.set(isAdmin, value);
-      return value;
-    };
-    const ctx: RpcContext = { repo: f.repo, request: new Request("http://localhost/rpc"), startTime: Date.now(), session: null };
+    const reader = rpcToken(f.repo, "reader");
     for (const method of Object.values(tvShadowRouter.routes)) {
-      await expect(executeMethod(method as RpcMethodDefinition, ctx, {})).rejects.toMatchObject({ code: -32001 });
-      await expect(executeMethod(method as RpcMethodDefinition, { ...ctx, session: session(false) }, {})).rejects.toMatchObject({ code: -32003 });
+      await expect(rpcContext(f.repo).execute<unknown, unknown>(method, {})).rejects.toMatchObject({ code: -32001 });
+      await expect(rpcContext(f.repo, reader).execute<unknown, unknown>(method, {})).rejects.toMatchObject({ code: -32003 });
     }
-    const admin = { ...ctx, session: session(true) };
-    const status = await executeMethod(tvShadowRouter.routes.status, admin, {});
+    const token = rpcToken(f.repo, "admin");
+    const admin = () => rpcContext(f.repo, token);
+    const status = await admin().execute(tvShadowRouter.routes.status, {});
     expect(status.sonarrConfigured).toBe(true);
     expect(JSON.stringify(status)).not.toContain("opaque-");
     expect(JSON.stringify(status)).not.toContain("sonarr.invalid");
-    await expect(executeMethod(tvShadowRouter.routes.sync, admin, { path: "/etc/passwd" })).rejects.toMatchObject({ code: -32602 });
-    await expect(executeMethod(tvShadowRouter.routes.get, admin, { caseId: 1, sourcePaths: ["/etc/passwd"] })).rejects.toMatchObject({ code: -32602 });
-    const queued = await executeMethod(tvShadowRouter.routes.sync, admin, {});
+    await expect(admin().execute(tvShadowRouter.routes.sync, { path: "/etc/passwd" })).rejects.toMatchObject({ code: -32602 });
+    await expect(admin().execute(tvShadowRouter.routes.get, { caseId: 1, sourcePaths: ["/etc/passwd"] })).rejects.toMatchObject({ code: -32602 });
+    const queued = await admin().execute(tvShadowRouter.routes.sync, {});
     expect(f.repo.getJob(queued.jobId)?.type).toBe("tv_shadow_sync");
     await syncTvShadow(f.ctx);
-    const result = await executeMethod(tvShadowRouter.routes.list, admin, {});
+    const result = await admin().execute(tvShadowRouter.routes.list, {});
     expect(result.items).toHaveLength(1);
-    expect((await executeMethod(tvShadowRouter.routes.get, admin, { caseId: result.items[0]!.id })).case.id).toBe(result.items[0]!.id);
-    await expect(executeMethod(tvShadowRouter.routes.retry, admin, { caseId: result.items[0]!.id })).rejects.toMatchObject({ code: -32602 });
+    expect((await admin().execute(tvShadowRouter.routes.get, { caseId: result.items[0]!.id })).case.id).toBe(result.items[0]!.id);
+    await expect(admin().execute(tvShadowRouter.routes.retry, { caseId: result.items[0]!.id })).rejects.toMatchObject({ code: -32602 });
   });
 });

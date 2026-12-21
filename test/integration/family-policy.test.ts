@@ -1,3 +1,4 @@
+import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { expect, spyOn, test } from "bun:test";
 import { bookFamily } from "@podible/books/family";
 import { movieFamily } from "@podible/movies/family";
@@ -5,8 +6,6 @@ import { tvFamily } from "@podible/tv/family";
 import type { ItemPolicy, PolicyEvidence } from "@podible/engine/item";
 import * as activation from "@podible/engine/activation";
 import { currentEffects } from "../../src/runtime/execution-effects";
-import { hashSessionToken } from "../../src/auth";
-import { executeMethod } from "../../src/rpc/framework";
 import { itemsRouter } from "../../src/rpc/items-router";
 import { dispatchUntil, prepareUpgrade, type Family } from "../architecture/upgrade";
 import { album, albumClients, itemIds, offer } from "../fixtures/album";
@@ -39,13 +38,11 @@ function journey(f: Host, family: Family) {
   return {
     policy: services.itemServices.families[0]!,
     async start() {
-      const token = hashSessionToken(crypto.randomUUID());
-      f.repo.identity.createSession(f.user.id, token, null, "browser");
-      const ctx = { ...services, repo: f.repo, request: new Request("http://localhost/rpc"),
-        startTime: Date.now(), session: f.repo.identity.getSessionByTokenHash(token) };
-      const request = await executeMethod(itemsRouter.routes.request, ctx, album);
+      const token = rpcToken(f.repo, f.user.id);
+      const ctx = () => rpcContext(f.repo, token, services);
+      const request = await ctx().execute(itemsRouter.routes.request, album);
       await dispatchUntil(f, services, () => f.repo.getJobStatus(request.jobId!) === "succeeded");
-      const upgrade = await executeMethod(itemsRouter.routes.upgrade, ctx, { requestId: request.requestId });
+      const upgrade = await ctx().execute(itemsRouter.routes.upgrade, { requestId: request.requestId });
       return { services, items: itemIds, job: upgrade.jobId!, nativeId: offer("remaster").transfer.nativeId };
     },
   };

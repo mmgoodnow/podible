@@ -1,3 +1,4 @@
+import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
@@ -7,7 +8,7 @@ import path from "node:path";
 import { initializeApplication } from "../../src/db";
 import { queueCrossSeed } from "../../src/media/cross-seed";
 import { BooksRepo } from "../../src/repo";
-import { createAdminWebRouter } from "../../src/rpc/admin-web-router";
+import { adminWebRouter } from "../../src/rpc/admin-web-router";
 import { fixtureTvEntry } from "../fixtures/tv-catalog";
 
 test("Activity identifies a reuse metainfo failure without exposing or guessing from raw errors", async () => {
@@ -32,11 +33,12 @@ test("Activity identifies a reuse metainfo failure without exposing or guessing 
       .run(code,repo.getJobExecution(receipt.jobId)!.run_id);
     fail("podible:metainfo-http:429");
 
+    const token = rpcToken(repo, user.id);
     using readOnly = new Database(domain, { readonly: true });
-    const route = createAdminWebRouter({ transmission: null }).routes.ops;
     const read = async () => {
-      const result = await route.handler({ repo: new BooksRepo(readOnly), startTime: now, request: new Request("http://localhost/ops"),
-        session: { user_id: user.id } as never }, { includeJobs: false });
+      const result = await rpcContext(new BooksRepo(readOnly), token, {
+        startTime: now, providers: { "admin-web": { transmission: null } },
+      }).execute(adminWebRouter.routes.ops, { includeJobs: false });
       return result.incidents.find(incident => incident.jobId === receipt.jobId)!;
     };
     const legacy = await read();

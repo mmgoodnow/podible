@@ -1,3 +1,4 @@
+import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { setJob, admittedJob } from "../fixtures/jobs";
 import { AttemptStore } from "@podible/lifecycle/store";
@@ -14,9 +15,7 @@ import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { reconcileTvView, tvViewEntries } from "../../src/tv/publication";
 import { withdrawTvRequest } from "../../src/tv/service";
 import { tvRetentionAuditSchema, tvSeasonKey } from "../../src/media/tv-retention-types";
-import { createTvRetentionRouter } from "../../src/rpc/tv-retention-router";
-import { executeMethod } from "../../src/rpc/framework";
-import type { RpcContext } from "../../src/rpc/shared";
+import { tvRetentionRouter } from "../../src/rpc/tv-retention-router";
 
 import { fixture, catalog, integrationTimeoutMs, jobWaitMs } from "../fixtures/whole-season";
 const codes = (result: { blockers: { code: string }[] }) => result.blockers.map((blocker) => blocker.code);
@@ -607,16 +606,18 @@ test("changed staging ownership after rename blocks unlink rather than adopting 
 }, integrationTimeoutMs);
 
 test("TV retention router is administrator-only, strict and bounded; preview methods remain read-only", async () => {
-  await using f = await fixture(); const router = createTvRetentionRouter(f.adapters);
-  const ctx: RpcContext = { repo: f.repo, startTime: 0, request: new Request("http://podible.invalid/rpc"), session: null };
-  for (const method of Object.values(router.routes)) await expect(executeMethod<any, any>(method, ctx, {})).rejects.toMatchObject({ code: -32001 });
-  ctx.session = { user_id: f.user.id, is_admin: 0 } as RpcContext["session"];
-  await expect(executeMethod(router.routes.audit, ctx, f.scope)).rejects.toMatchObject({ code: -32003 });
-  ctx.session = { user_id: f.user.id, is_admin: 1 } as RpcContext["session"];
+  await using f = await fixture();
+  const router = tvRetentionRouter;
+  let token: string | undefined;
+  const ctx = () => rpcContext(f.repo, token, { startTime: 0, providers: { "tv-retention": f.adapters } });
+  for (const method of Object.values(router.routes)) await expect(ctx().execute<unknown, unknown>(method, {})).rejects.toMatchObject({ code: -32001 });
+  token = rpcToken(f.repo, "reader");
+  await expect(ctx().execute(router.routes.audit, f.scope)).rejects.toMatchObject({ code: -32003 });
+  token = rpcToken(f.repo, f.user.id);
   expect(router.routes.audit.readOnly).toBe(true); expect(router.routes.preview.readOnly).toBe(true); expect(router.routes.evict.readOnly).toBe(false);
   for (const extra of [{ force: true }, { watched: true }, { filePath: "/foreign" }, { seedSeconds: 9_999_999 }])
-    await expect(executeMethod(router.routes.audit, ctx, { ...f.scope, ...extra })).rejects.toMatchObject({ code: -32602 });
-  await expect(executeMethod(router.routes.preview, ctx, { seasons: Array.from({ length: 4 }, (_, i) => ({ ...f.scope, seasonNumber: i })) })).rejects.toMatchObject({ code: -32602 });
+    await expect(ctx().execute(router.routes.audit, { ...f.scope, ...extra })).rejects.toMatchObject({ code: -32602 });
+  await expect(ctx().execute(router.routes.preview, { seasons: Array.from({ length: 4 }, (_, i) => ({ ...f.scope, seasonNumber: i })) })).rejects.toMatchObject({ code: -32602 });
 });
 
 for (const checkpoint of ["file-staged", "file-unlinked"]) {

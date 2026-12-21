@@ -5,7 +5,7 @@ import type { JobStatus } from "../app-types";
 import type { TvRepo } from "./repo";
 import { tvAcquisitionBatch } from "./acquisition-input";
 import type { TvAcquisition, TvEpisode, TvEvent } from "./types";
-import type { AdminTorrentObservation } from "../rpc/admin-torrents";
+import type { AdminTorrentObservation } from "../runtime/admin-torrents";
 
 const stage = z.enum(["ready", "queued", "searching", "downloading", "verifying", "publishing", "pack-pending", "waiting", "failed", "upcoming"]);
 const count = z.number().int().nonnegative().safe();

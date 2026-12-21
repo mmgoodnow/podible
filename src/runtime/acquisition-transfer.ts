@@ -1,8 +1,9 @@
 import { setTimeout as sleep } from "node:timers/promises";
+import { distinctReadings } from "../application/progress";
 import type { Access } from "./store-ports";
 import { bookDownloadClient, bookTransfer, type BookDownloadClient } from "../media/book-torrents";
 import type { TorrentClient } from "../media/torrent-client";
-import { adminTorrentKey, readAdminTorrents, type AdminTorrentSource, type AdminTransmissionReader } from "../rpc/admin-torrents";
+import { adminTorrentKey, readAdminTorrents, type AdminTorrentSource, type AdminTransmissionReader } from "./admin-torrents";
 import { transferEvent, transferIntervalMs, type AcquisitionTransferScope as Scope, type AcquisitionTransferSample as Sample } from "./acquisition-transfer-contracts";
 
 type BookTransferReads = Access<"activeBookDownloads"> & Parameters<typeof bookTransfer>[0];
@@ -75,16 +76,6 @@ export async function readBookTransfers(repo: BookTransferReads, scope: number |
     return {row, snapshot: valid ? snapshot : null};
   }));
   return JSON.stringify(before) === JSON.stringify(current()) ? results : null;
-}
-
-export function distinctReadings(parts: NonNullable<Awaited<ReturnType<typeof readBookTransfers>>>) {
-  const readings = new Map<number,Reading>();
-  for (const {row,snapshot} of parts) {
-    if (!snapshot || row.registration_id === null) return [];
-    readings.set(row.registration_id,{bytesDone:snapshot.bytesDone,sizeBytes:snapshot.sizeBytes,
-      bytesPerSecond:snapshot.downloadBytesPerSecond});
-  }
-  return [...readings.values()];
 }
 
 export async function readTransfer(repo: TransferReads, scope: Scope, transmission?: AdminTransmissionReader | null,

@@ -1,11 +1,10 @@
+import { rpcContext, rpcToken, type RpcOptions } from "../fixtures/rpc";
 import { expect, test } from "bun:test";
 import { join, resolve } from "node:path";
 import { copyFileSync, lstatSync, readFileSync, renameSync, statSync } from "node:fs";
-import { hashSessionToken } from "../../src/auth";
 import { admitBookFormats } from "../../src/library/service";
-import { executeMethod } from "../../src/rpc/framework";
 import { moviesRouter, movieRequestsRouter } from "../../src/rpc/movies-router";
-import { createTvRouter } from "../../src/rpc/tv-router";
+import { tvRouter } from "../../src/rpc/tv-router";
 import { itemsRouter } from "../../src/rpc/items-router";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 import { queueBookSelection } from "../../src/media/book-selection";
@@ -29,11 +28,8 @@ type Host = Awaited<ReturnType<typeof fixture>>;
 type Ports = Partial<WorkerContext>;
 const families = ["book","movie","TV pack","synthetic album"] as const;
 
-function caller(f:Host, user:number) {
-  const token = hashSessionToken(crypto.randomUUID());
-  f.repo.identity.createSession(user,token,null,"browser");
-  return {repo:f.repo,session:f.repo.identity.getSessionByTokenHash(token),
-    startTime:Date.now(),request:new Request("http://localhost/rpc")};
+function caller(f: Host, user: number, options: RpcOptions = {}) {
+  return rpcContext(f.repo, rpcToken(f.repo, user), options);
 }
 
 const active = (f:Host) => f.db.query("SELECT item_id FROM lifecycle_publications WHERE status='active' ORDER BY item_id").values().flat();
@@ -48,9 +44,10 @@ function season(f:Host) {
   const keys = ["tvdb:7001","tvdb:7002"];
   entry.episodes = entry.episodes.filter(e=>keys.includes(e.key)).map(e=>({...e,airDate:"2020-01-01"}));
   catalog.setEntry(entry);
-  const routes = createTvRouter(catalog).routes;
+  const routes = tvRouter.routes;
   const tv = fixtureServices(root);
-  const request = async (user:number) => (await executeMethod(routes.request,caller(f,user),{tmdbId:70,seasonNumbers:[1]})).request;
+  const request = async (user: number) => (await caller(f, user, { providers: { tv: catalog } })
+    .execute(routes.request, { tmdbId: 70, seasonNumbers: [1] })).request;
   return {keys,tv,request,routes,services:{tvServices:tv.services}};
 }
 
@@ -91,11 +88,11 @@ async function start(f:Host,family:Family) {
       const movie = createFixtureMovieServices(f.settings.movies.managedRoot);
       movie.addOffer("film",1920);
       const services = {movieServices:movie.services};
-      const request = async (id:number) => (await executeMethod(moviesRouter.routes.request,
-        {...caller(f,id),...services},{tmdbId:fixtureMovie.tmdbId})).request;
+      const request = async (id: number) => (await caller(f, id, services)
+        .execute(moviesRouter.routes.request, { tmdbId: fixtureMovie.tmdbId })).request;
       const first = await request(user);
       return {job:first.job!.id,services,items:["movie:"+first.targetId],[Symbol.dispose]:noop,
-        join:request,withdraw:()=>executeMethod(movieRequestsRouter.routes.withdraw,caller(f,user),{requestId:first.id})};
+        join:request,withdraw:()=>caller(f, user).execute(movieRequestsRouter.routes.withdraw, {requestId:first.id})};
     }
     case "TV pack": {
       const {tv,keys,request,routes,services} = season(f);
@@ -103,15 +100,15 @@ async function start(f:Host,family:Family) {
       const first = await request(user);
       return {job:first.acquisitions[0]!.jobId!,services,[Symbol.dispose]:noop,
         items:f.repo.tv.wantedEpisodeIds(first.requestId).map(id=>"tv:"+first.targetId+":"+id),
-        join:request,withdraw:()=>executeMethod(routes.withdraw,caller(f,user),{requestId:first.requestId})};
+        join:request,withdraw:()=>caller(f, user).execute(routes.withdraw, {requestId:first.requestId})};
     }
     case "synthetic album": {
       const disc = albumClients(f.root);
       const services = {itemServices:disc.services};
-      const request = (id:number)=>executeMethod(itemsRouter.routes.request,{...caller(f,id),...services},album);
+      const request = (id:number)=>caller(f, id, services).execute(itemsRouter.routes.request, album);
       const first = await request(user);
       return {job:first.jobId!,services,items:itemIds,[Symbol.dispose]:noop,
-        join:request,withdraw:()=>executeMethod(itemsRouter.routes.withdraw,{...caller(f,user),...services},{requestId:first.requestId})};
+        join:request,withdraw:()=>caller(f, user, services).execute(itemsRouter.routes.withdraw, {requestId:first.requestId})};
     }
   }
 }
@@ -261,7 +258,7 @@ async function multipartAlbum(f:Host) {
     expect(files.map(file=>file.id).sort()).toEqual(names.map(name=>disc.disc(name).id).sort());
   };
   const services = {itemServices:disc.services};
-  const {jobId} = await executeMethod(itemsRouter.routes.request,{...caller(f,f.user.id),...services},album);
+  const {jobId} = await caller(f, f.user.id, services).execute(itemsRouter.routes.request, album);
   return {jobId:jobId!,services,items:tracks.map(track=>track.id),root:f.root,
     hashes:names.map(name=>offer(name).transfer.nativeId),bytes:names.map(name=>Buffer.alloc(4096,name))};
 }
@@ -345,7 +342,7 @@ test("TV pack"+partial,async()=>{
   };
   await until(f,services,()=>active(f).length===1);
   await f.reopen();
-  const visible = async ()=> (await executeMethod(routes.myRequest,caller(f,f.user.id),{requestId})).request;
+  const visible = async ()=> (await caller(f, f.user.id).execute(routes.myRequest, {requestId})).request;
   expect(await visible()).toMatchObject({requestedEpisodes:2,availableEpisodes:1});
   expect(f.repo.tv.missingEpisodes(requestId).map(ep=>ep.key)).toEqual([keys[1]!]);
   const retained = f.db.query("SELECT item_id,version_id FROM lifecycle_publications WHERE status='active'").values();
@@ -363,7 +360,7 @@ test("synthetic album"+partial,async()=>{
   const disc = albumClients(f.root);
   const services = {itemServices:disc.services};
   disc.state.missingEncore = true;
-  const {jobId} = await executeMethod(itemsRouter.routes.request,{...caller(f,f.user.id),...services},album);
+  const {jobId} = await caller(f, f.user.id, services).execute(itemsRouter.routes.request, album);
   await expect(until(f,services,()=>false)).rejects.toThrow("Publication not verified");
   await f.reopen();
   expect(active(f)).toEqual([]);
@@ -403,7 +400,7 @@ test("book"+partial,async()=>{
 async function acquiredDisc(f:Host) {
   const disc = albumClients(f.root);
   const services = {itemServices:disc.services,retentionAdapters:f.adapters};
-  const request = await executeMethod(itemsRouter.routes.request,{...caller(f,f.user.id),...services},album);
+  const request = await caller(f, f.user.id, services).execute(itemsRouter.routes.request, album);
   await until(f,services,()=>f.repo.getJobStatus(request.jobId!)==="succeeded");
   const canonical = disc.disc("original").path;
   const {nativeId,clientId} = offer("original").transfer;

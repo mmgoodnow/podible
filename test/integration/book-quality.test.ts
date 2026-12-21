@@ -1,3 +1,4 @@
+import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { expect, spyOn, test } from "bun:test";
 import { model } from "../fixtures/model";
 import { promises as fs } from "node:fs";
@@ -882,9 +883,9 @@ for (const at of ["queued", "search", "add", "lost-reply", "manual-after-lost", 
         return ref;
       };
       if (at === "one-shot") withdraw();
-      let jobId = at === "one-shot" ? (await libraryRouter.routes.acquire.handler({
-        repo,startTime:0,request:new Request("http://fixture.invalid"),session:null,
-      }, { bookId:book.id,media:["ebook"] })).jobId : service.admitBookFormats(repo,book.id,["ebook"]).jobId;
+      let jobId = at === "one-shot" ? (await rpcContext(repo, rpcToken(repo, "admin"))
+        .execute(libraryRouter.routes.acquire, { bookId:book.id,media:["ebook"] })).jobId
+        : service.admitBookFormats(repo,book.id,["ebook"]).jobId;
       if (at === "queued" || at === "renew") withdraw();
       if (at === "pin") {
         f.db.exec(`CREATE TRIGGER reject_pin BEFORE UPDATE OF state_json ON operations
@@ -1976,8 +1977,7 @@ test("user-reported wrong-file repair can replace a held manual edition without 
     f.db.query("UPDATE manifestation_keys SET edition_note='Wrong translator and wrong language' WHERE id=?").run(old.id);
     const hold = { selectedAt: "original-manual-choice" };
     f.repo.setJsonState(bookManualSelectionKey(f.book.id, "ebook"), hold);
-    const report = await libraryRouter.routes.reportImportIssue.handler({ repo: f.repo, startTime: 0,
-      request: new Request("http://fixture.invalid"), session: null }, {
+    const report = await rpcContext(f.repo, rpcToken(f.repo, "admin")).execute(libraryRouter.routes.reportImportIssue, {
       bookId: f.book.id, mediaType: "ebook", releaseId: oldAsset.source_release_id!, manifestationId: old.id,
     });
     const bytes = Buffer.from("%PDF-1.4\nCorrect English edition.");

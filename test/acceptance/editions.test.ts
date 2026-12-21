@@ -1,12 +1,11 @@
+import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { expect,test } from "bun:test";
 import { realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { itemKey } from "@podible/engine/item";
 import { movieRoots } from "../../src/movies/acquisition-input";
 import { movieViewEntries } from "../../src/movies/publication";
-import { executeMethod } from "../../src/rpc/framework";
 import { movieRequestsRouter,moviesRouter } from "../../src/rpc/movies-router";
-import type { RpcContext } from "../../src/rpc/shared";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { fixture } from "../fixtures/pressure";
 import { createFixtureMovieServices,fixtureMovie } from "../fixtures/movie-services";
@@ -16,8 +15,8 @@ test("four movie copies keep their own cut and resolution when one gets a proper
   const {managedRoot,plexViewPath}=f.settings.movies;
   const {services,addOffer,stats}=createFixtureMovieServices(managedRoot);
   const roots=movieRoots(managedRoot,plexViewPath);
-  const ctx=():RpcContext=>({repo:f.repo,startTime:Date.now(),request:new Request("https://podible.invalid/rpc"),
-    session:{user_id:f.user.id,is_admin:1} as RpcContext["session"],movieServices:services});
+  const token = rpcToken(f.repo, f.user.id);
+  const ctx = () => rpcContext(f.repo, token, { movieServices: services });
   const finish=async(id:number)=>{
     const tick=operationDispatcher({...f.context,movieServices:services});
     for(let i=0;i<20 && f.repo.getJobStatus(id)!=="succeeded";i++){
@@ -29,7 +28,7 @@ test("four movie copies keep their own cut and resolution when one gets a proper
   const originals=[];
   for(const cut of ["theatrical","extended"]) for(const resolution of [1080,2160] as const){
     addOffer(cut+resolution,resolution===1080?1920:3840,false,{cut,proper:false});
-    const {request}=await executeMethod(moviesRouter.routes.request,ctx(),{tmdbId:fixtureMovie.tmdbId,version:{cut,resolution}});
+    const {request}=await ctx().execute(moviesRouter.routes.request, {tmdbId:fixtureMovie.tmdbId,version:{cut,resolution}});
     await finish(request.job!.id);
     const target=f.repo.movies.target(request.targetId)!;
     const item=itemKey(f.repo.movies.demand(target).item);
@@ -41,7 +40,7 @@ test("four movie copies keep their own cut and resolution when one gets a proper
   await f.reopen();
   const selected=originals[2]!;
   addOffer("corrected",1920,false,{cut:selected.cut,proper:true});
-  const upgrade=await executeMethod(movieRequestsRouter.routes.checkUpgrade,ctx(),{requestId:selected.request.id});
+  const upgrade=await ctx().execute(movieRequestsRouter.routes.checkUpgrade, {requestId:selected.request.id});
   await finish(upgrade.request.job!.id);
   expect(stats.snatches).toBe(5);
   for(const row of originals){

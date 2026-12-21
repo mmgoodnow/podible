@@ -1,3 +1,4 @@
+import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
@@ -9,16 +10,15 @@ import { createPodibleFetchHandler } from "../../src/http";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { BooksRepo } from "../../src/repo";
-import { type canWatchTransfer, readTransfer, transferSamples } from "../../src/runtime/acquisition-transfer";
+import { type canWatchTransfer, readBookTransfers, readTransfer, transferSamples } from "../../src/runtime/acquisition-transfer";
 import { transferIntervalMs } from "../../src/runtime/acquisition-transfer-contracts";
-import type { AdminTransmissionReader } from "../../src/rpc/admin-torrents";
+import type { AdminTransmissionReader } from "../../src/runtime/admin-torrents";
 import { fixtureMovie } from "../fixtures/movie-services";
 import { threeVolumes } from "../fixtures/three-volumes";
 import { queueBookSelection } from "../../src/media/book-selection";
 import { bookDownloadClient } from "../../src/media/book-torrents";
-import { enrichLibraryBookProgress, type RpcContext } from "../../src/rpc/shared";
-import { createAdminWebRouter } from "../../src/rpc/admin-web-router";
-import { executeMethod } from "../../src/rpc/framework";
+import { enrichLibraryBookProgress } from "../../src/application/progress";
+import { adminWebRouter } from "../../src/rpc/admin-web-router";
 
 // Neither the authorization check nor the subscription may acquire request writers.
 type Watch = Parameters<typeof canWatchTransfer>[0];
@@ -56,10 +56,11 @@ test("one book writer reports distinct registrations and drops a sample if any p
   const sample = () => readTransfer(repo,{media:"book",id:bookId},null,client);
   expect(await sample()).toEqual({bytesDone:15,sizeBytes:60,bytesPerSecond:3,etaSeconds:25});
   const book = repo.catalog.getBook(bookId)!;
-  expect((await enrichLibraryBookProgress(repo,book,bookDownloadClient(repo,client))).fullPseudoProgress).toBe(18.75);
-  const router = createAdminWebRouter({transmission:null});
-  const ops = await executeMethod(router.routes.ops,{repo,bookTorrentClient:client,startTime:Date.now(),
-    request:new Request("https://fixture.invalid"),session:{user_id:f.reader.id,is_admin:1} as RpcContext["session"]},{});
+  const progress = await enrichLibraryBookProgress(book, id => readBookTransfers(repo, id, () => bookDownloadClient(repo, client)));
+  expect(progress.fullPseudoProgress).toBe(18.75);
+  const ops = await rpcContext(repo, rpcToken(repo, "admin"), {
+    bookTorrentClient: client, providers: { "admin-web": { transmission: null } },
+  }).execute(adminWebRouter.routes.ops, {});
   expect(ops.downloads.map(d => [d.job.id,d.telemetry,d.sizeBytes])).toEqual([[writer,"live",10],[writer,"live",20],[writer,"live",30]]);
   const inspect = client.inspect.bind(client);
   let changed = 0;

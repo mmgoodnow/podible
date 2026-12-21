@@ -10,7 +10,7 @@ import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { createPodibleFetchHandler } from "../../src/http";
 import { AcquisitionEvents, acquisitionEventsPath, acquisitionTransferPath } from "../../src/runtime/acquisition-events";
-import type { AdminTransmissionReader } from "../../src/rpc/admin-torrents";
+import type { AdminTransmissionReader } from "../../src/runtime/admin-torrents";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import os from "node:os";

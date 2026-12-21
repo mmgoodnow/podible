@@ -1,3 +1,4 @@
+import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { join } from "node:path";
 import type { WorkerContext } from "../../src/worker/context";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
@@ -10,8 +11,6 @@ import { fixtureServices, fixturePieceBytes, catalog } from "../fixtures/tv-serv
 import { bookTorrentMetainfo, FakeBookTorrentClient } from "../mocks/book-torrent";
 import { model } from "../fixtures/model";
 import { movieRequestsRouter, moviesRouter } from "../../src/rpc/movies-router";
-import { executeMethod } from "../../src/rpc/framework";
-import { hashSessionToken } from "../../src/auth";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { album, albumClients, itemIds, offer } from "../fixtures/album";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
@@ -33,32 +32,29 @@ export async function dispatchUntil(f: Host, services: Partial<WorkerContext>, d
 
 export async function prepareUpgrade(f: Host, family: Family, interruptPublication = true) {
   const { repo, settings } = f;
-  const token = hashSessionToken(crypto.randomUUID());
-  repo.identity.createSession(f.user.id, token, null, "browser");
-  const caller = { repo, request:new Request("http://localhost/rpc"), startTime:Date.now(),
-    session:repo.identity.getSessionByTokenHash(token) };
+  const token = rpcToken(repo, f.user.id);
   const finish = (services: Partial<WorkerContext>, job: number) =>
     dispatchUntil(f, services, () => repo.getJobStatus(job) === "succeeded");
   switch (family) {
     case "synthetic album": {
       const disc = albumClients(f.root);
       const services = { itemServices:disc.services };
-      const ctx = { ...caller, ...services };
-      const request = await executeMethod(itemsRouter.routes.request, ctx, album);
+      const ctx = () => rpcContext(repo, token, services);
+      const request = await ctx().execute(itemsRouter.routes.request, album);
       await finish(services, request.jobId!);
-      const upgrade = await executeMethod(itemsRouter.routes.upgrade, ctx, { requestId:request.requestId });
+      const upgrade = await ctx().execute(itemsRouter.routes.upgrade, { requestId:request.requestId });
       return { services, records:disc.records, requestId:request.requestId, job:upgrade.jobId!, items:itemIds, nativeId:offer("remaster").transfer.nativeId, root:f.root,
         replacement:itemIds.map(() => Buffer.alloc(disc.disc("remaster").sizeBytes,"remaster")) };
     }
     case "movie": {
       const movie = createFixtureMovieServices(settings.movies.managedRoot);
       const services = { movieServices:movie.services };
-      const ctx = { ...caller, ...services };
+      const ctx = () => rpcContext(repo, token, services);
       movie.addOffer("original", 1280);
-      const { request } = await executeMethod(moviesRouter.routes.request, ctx, { tmdbId:fixtureMovie.tmdbId });
+      const { request } = await ctx().execute(moviesRouter.routes.request, { tmdbId:fixtureMovie.tmdbId });
       await finish(services, request.job!.id);
       const nativeId = movie.addOffer("replacement", 1920).infoHash!;
-      const upgrade = await executeMethod(movieRequestsRouter.routes.checkUpgrade, ctx, { requestId:request.id });
+      const upgrade = await ctx().execute(movieRequestsRouter.routes.checkUpgrade, { requestId:request.id });
       return { services, job:upgrade.request.job!.id, items:["movie:" + request.targetId], nativeId, root:f.contentRoot,
         replacement:[Buffer.from("synthetic movie bytes replacement")] };
     }

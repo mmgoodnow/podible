@@ -1,3 +1,4 @@
+import { rpcContext, type RpcOptions } from "./rpc";
 import { expect, spyOn } from "bun:test";
 import { ProviderFailure } from "@podible/application/providers";
 import { readFile } from "node:fs/promises";
@@ -9,10 +10,9 @@ import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
 import type { TorrentClient } from "../../src/media/torrent-client";
 import { bookWebRouter } from "../../src/rpc/book-web-router";
 import { queueBookSelection } from "../../src/media/book-selection";
-import { executeMethod } from "../../src/rpc/framework";
 import { itemsRouter } from "../../src/rpc/items-router";
 import { movieRequestsRouter, moviesRouter } from "../../src/rpc/movies-router";
-import { createTvRouter } from "../../src/rpc/tv-router";
+import { tvRouter } from "../../src/rpc/tv-router";
 import type { WorkerContext } from "../../src/worker/context";
 import { LostLease } from "../../src/runtime/lease";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
@@ -58,7 +58,7 @@ export async function recoveryOffers(f: Host, family: "book" | "movie" | "TV pac
         return {...batch,offers:available(batch.offers)};
       };
       const services = { movieServices:movie.services };
-      const { request } = await executeMethod(moviesRouter.routes.request, { ...caller(f), ...services }, { tmdbId:fixtureMovie.tmdbId });
+      const { request } = await caller(f, services).execute(moviesRouter.routes.request, { tmdbId:fixtureMovie.tmdbId });
       return { services, failed, alternate, items:["movie:" + request.targetId], root:f.contentRoot,
         bytes:[Buffer.from("synthetic movie bytes backup")] };
     }
@@ -80,7 +80,7 @@ export async function recoveryOffers(f: Host, family: "book" | "movie" | "TV pac
         const batch = await search(...args);
         return {...batch,offers:available(batch.offers)};
       };
-      const { request } = await executeMethod(createTvRouter(catalog).routes.request, caller(f), { tmdbId:70, seasonNumbers:[1] });
+      const { request } = await caller(f, { providers: { tv: catalog } }).execute(tvRouter.routes.request, { tmdbId:70, seasonNumbers:[1] });
       const items = repo.tv.wantedEpisodeIds(request.requestId).map(id => "tv:" + request.targetId + ":" + id);
       expect(items).toHaveLength(2);
       return { services:{ tvServices:tv.services }, failed, alternate, items, root:join(root,"objects"), bytes };
@@ -92,7 +92,7 @@ export async function recoveryOffers(f: Host, family: "book" | "movie" | "TV pac
       first.release.provider = "other";
       disc.services.discover = async () => available([first, offer("original")]);
       const services = { itemServices:disc.services };
-      await executeMethod(itemsRouter.routes.request, { ...caller(f), ...services }, album);
+      await caller(f, services).execute(itemsRouter.routes.request, album);
       return { services, failed:first.transfer.nativeId, alternate:offer("original").transfer.nativeId, items:itemIds, root:f.root,
         bytes:itemIds.map(() => Buffer.alloc(disc.disc("original").sizeBytes,"original")) };
     }
@@ -130,12 +130,11 @@ export async function recoveryOffers(f: Host, family: "book" | "movie" | "TV pac
   }
 }
 
-function caller(f: Host) {
+function caller(f: Host, options: RpcOptions = {}) {
   const token = hashSessionToken("journey");
   if (!f.repo.identity.getSessionByTokenHash(token))
     f.repo.identity.createSession(f.user.id, token, null, "browser");
-  return { repo:f.repo, request:new Request("http://localhost/rpc"), startTime:Date.now(),
-    session:f.repo.identity.getSessionByTokenHash(token) };
+  return rpcContext(f.repo, "journey", options);
 }
 
 // Keep the external clients alive, but discard every worker and repository
@@ -203,11 +202,11 @@ export async function bookJourney(f: Host) {
     });
     const bookId = f.repo.catalog.createBook({ title:"Piranesi", author:"Susanna Clarke" }).id;
     const routes = bookWebRouter.routes;
-    const request = await executeMethod(routes.requestAudioEdition, caller(f), { bookId, edition:"narrated" });
+    const request = await caller(f).execute(routes.requestAudioEdition, { bookId, edition:"narrated" });
     const items = ["audio:" + bookId, `audio:${bookId}:narrated`];
     const sent = await recover(f, request.jobId!, { bookTorrentClient:client, modelProvider:provider }, items, client);
     expect(sent).toEqual([nativeId]);
-    const result = await executeMethod(routes.audioEditionRequests, caller(f), { bookId });
+    const result = await caller(f).execute(routes.audioEditionRequests, { bookId });
     const reading = result.requests.find(row => row.edition === "narrated")!;
     expect(reading.status).toBe("ready");
     const ready = f.repo.assets.getManifestationWithContainers(reading.manifestationId!)!;
@@ -254,12 +253,12 @@ export async function movieJourney(f: Host, testClientId?:string) {
   const services = { movieServices:movie.services };
   using scans = spyOn(movie.services.library, "scan");
   using verified = spyOn(movie.services.library, "verify");
-  const { request } = await executeMethod(moviesRouter.routes.request, { ...caller(f), ...services }, { tmdbId:fixtureMovie.tmdbId });
+  const { request } = await caller(f, services).execute(moviesRouter.routes.request, { tmdbId:fixtureMovie.tmdbId });
   if (testClientId) f.repo.transaction(()=>f.repo.testRequests.mark("movie",request.targetId,request.id,f.user.id));
   const items = ["movie:" + request.targetId];
   expect(await recover(f, request.job!.id, services, items, movie.services.client)).toEqual([nativeId]);
   expect(scans).toHaveBeenCalledTimes(1);
-  const result = await executeMethod(movieRequestsRouter.routes.get, caller(f), { requestId:request.id });
+  const result = await caller(f).execute(movieRequestsRouter.routes.get, { requestId:request.id });
   expect(result.request).toMatchObject({ available:true, movie:{ tmdbId:fixtureMovie.tmdbId } });
   const [film, paths] = verified.mock.calls.at(-1)!;
   expect(film.tmdbId).toBe(fixtureMovie.tmdbId);
@@ -277,18 +276,18 @@ export async function tvJourney(f: Host, testClientId?:string) {
   const keys = ["tvdb:7001", "tvdb:7002"];
   entry.episodes = entry.episodes.filter(ep => keys.includes(ep.key)).map(ep => ({ ...ep, airDate:"2020-01-01" }));
   catalog.setEntry(entry);
-  const routes = createTvRouter(catalog).routes;
+  const routes = tvRouter.routes;
   const tv = fixtureServices(root,testClientId);
   const nativeId = tv.addPack("season", keys).infoHash;
   using scans = spyOn(tv.services.library, "scan");
   using verified = spyOn(tv.services.library, "verify");
-  const { request } = await executeMethod(routes.request, caller(f), { tmdbId:70, seasonNumbers:[1] });
+  const { request } = await caller(f, { providers: { tv: catalog } }).execute(routes.request, { tmdbId:70, seasonNumbers:[1] });
   if (testClientId) f.repo.transaction(()=>f.repo.testRequests.mark("tv",request.targetId,request.requestId,f.user.id));
   const items = f.repo.tv.wantedEpisodeIds(request.requestId).map(id => "tv:" + request.targetId + ":" + id);
   expect(items).toHaveLength(2);
   expect(await recover(f, request.acquisitions[0]!.jobId!, { tvServices:tv.services }, items, tv.services.client)).toEqual([nativeId]);
   expect(scans).toHaveBeenCalledTimes(1);
-  const result = await executeMethod(routes.myRequest, caller(f), { requestId:request.requestId });
+  const result = await caller(f).execute(routes.myRequest, { requestId:request.requestId });
   expect(result.request).toMatchObject({ requestedEpisodes:2, availableEpisodes:2 });
   const [, files] = verified.mock.calls.at(-1)!;
   expect(files.flatMap(file => file.episodes.map(ep => ep.key)).sort()).toEqual(keys);
@@ -301,7 +300,7 @@ export async function albumJourney(f: Host) {
   const disc = albumClients(f.root);
   using published = spyOn(disc.services, "publish");
   const services = { itemServices:disc.services };
-  const request = await executeMethod(itemsRouter.routes.request, { ...caller(f), ...services }, album);
+  const request = await caller(f, services).execute(itemsRouter.routes.request, album);
   const sent = await recover(f, request.jobId!, services, itemIds, disc.services.client);
   expect(published).toHaveBeenCalledTimes(1);
   const { nativeId } = offer("original").transfer;

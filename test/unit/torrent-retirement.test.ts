@@ -1,3 +1,4 @@
+import { rpcContext } from "../fixtures/rpc";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { claimMaintenance } from "../fixtures/pressure";
 import { LostLease } from "../../src/runtime/lease";
@@ -11,9 +12,7 @@ import { createOrphanRetirementFence } from "../../src/media/torrent-retirement-
 import { allTrackerRetirementEvidence, qualifiedRetirementEvidence, readRetirementEvidence, recordRetirementEvidence, retirementDigest } from "../../src/media/torrent-retirement-evidence";
 import { daemonRemovalProof, privateRetirementDaemon } from "../../src/media/torrent-retirement-transmission";
 import { testWorker } from "../fixtures/native-worker";
-import { createTorrentRetirementRouter } from "../../src/rpc/torrent-retirement-router";
-import { executeMethod } from "../../src/rpc/framework";
-import type { RpcContext } from "../../src/rpc/shared";
+import { torrentRetirementRouter } from "../../src/rpc/torrent-retirement-router";
 import { readConsumerCount } from "../../src/media/torrent-retirement-query";
 import { stewardshipBinding } from "../../src/media/torrent-stewardship";
 import { hashSessionToken } from "../../src/auth";
@@ -564,10 +563,10 @@ test.each([[undefined, "unregistered"], [0, "unregistered"], [0, "live"], [0, "t
 test("admin retirement inspection is read-only and does not expose a direct HTTP removal mutation", async () => {
   const s = await retirementFixture();
   try {
-    const router = createTorrentRetirementRouter(s.adapters);
+    const router = torrentRetirementRouter;
     expect(Object.keys(router.routes)).toEqual(["preview", "get"]);
-    const context: RpcContext = { repo: s.repo, startTime: 0, request: new Request("http://localhost/rpc"), session: null };
-    await expect(executeMethod(router.routes.preview, context, {})).rejects.toMatchObject({ code: -32001 });
+    const context = (token?: string) => rpcContext(s.repo, token, { startTime: 0, providers: { "torrent-retirement": s.adapters } });
+    await expect(context().execute(router.routes.preview, {})).rejects.toMatchObject({ code: -32001 });
     expect(s.readCount()).toBe(0); expect(s.removeCount()).toBe(0);
     const snapshot = () => ({
       settings: s.db.query("SELECT * FROM app_state ORDER BY key").all(),
@@ -577,9 +576,8 @@ test("admin retirement inspection is read-only and does not expose a direct HTTP
     const before = snapshot();
     const admin = s.repo.identity.upsertUser({ provider: "local", providerUserId: "retirement-admin", username: "admin", isAdmin: true });
     s.repo.identity.createSession(admin.id, hashSessionToken("retirement-admin"), null, "browser");
-    context.session = s.repo.identity.getSessionByTokenHash(hashSessionToken("retirement-admin"));
-    // No injected fence or held maintenance lane: the real RPC factory must install its own read-only fence.
-    expect(await executeMethod(router.routes.preview, context, {})).toMatchObject({
+    // No injected fence or held maintenance lane: production dispatch must install its own read-only fence.
+    expect(await context("retirement-admin").execute(router.routes.preview, {})).toMatchObject({
       automaticConfigured: true, items: [{ evidenceQualified: true, eligible: true }],
     });
     expect(snapshot()).toEqual(before);

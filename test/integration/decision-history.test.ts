@@ -1,3 +1,4 @@
+import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -9,7 +10,7 @@ import { hashSessionToken } from "../../src/auth";
 import { openDatabase } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
 import { BooksRepo } from "../../src/repo";
-import { createAdminWebRouter } from "../../src/rpc/admin-web-router";
+import { adminWebRouter } from "../../src/rpc/admin-web-router";
 import { createPackJob } from "../fixtures/parallel-pilot/pack";
 
 function reservePack(repo: BooksRepo) {
@@ -44,9 +45,9 @@ test.each(["fresh","converted"] as const)("Activity, diagnostics and metrics cou
   ]);
   expect(repo.activityReads.decisionCounts(Date.parse(at)-1)).toEqual([]);
   expect(repo.activityReads.decisionCounts(Date.parse(at)+86_400_000)).toEqual([]);
-  const ops = () => createAdminWebRouter({ transmission:null }).routes.ops.handler({
-    repo,startTime:Date.now(),request:new Request("http://localhost/ops"),session:{user_id:1} as never,
-  },{includeJobs:true});
+  const token = rpcToken(repo, "admin");
+  const ops = () => rpcContext(repo, token, { providers: { "admin-web": { transmission: null } } })
+    .execute(adminWebRouter.routes.ops, { includeJobs: true });
   const overview = await ops();
   expect(overview.activeAcquisitions.find(row => row.job.id === job.id)?.job.decisions).toEqual(history);
   expect(overview.diagnostics.recentJobs.find(row => row.id === job.id)?.decisions).toEqual(history);
@@ -169,9 +170,8 @@ test("a historical handoff carries only the decisions about that item made befor
   expect(repo.listJobsByType("import")).toHaveLength(before);
   repo.markJobCancelled(child.id);
   repo.ensureSettings();
-  const overview = await createAdminWebRouter({transmission:null}).routes.ops.handler({
-    repo,startTime:Date.now(),request:new Request("http://localhost/ops"),session:{user_id:1} as never,
-  },{includeJobs:false});
+  const overview = await rpcContext(repo, rpcToken(repo, "admin"), { providers: { "admin-web": { transmission: null } } })
+    .execute(adminWebRouter.routes.ops, { includeJobs: false });
   expect(overview.diagnostics.recentJobs).toEqual([]);
   expect(overview.recentStops?.map(row => [row.title,row.job.id,row.job.decisions]))
     .toEqual([["Shared title",child.id,history.get(child.id)]]);

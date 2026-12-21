@@ -1,8 +1,6 @@
-import { ZodError, type ZodType, type output } from "zod";
+import { ZodError, type ZodType } from "zod";
 
-import { RpcError, type RpcAuthLevel, type RpcContext } from "./shared";
-
-type MaybePromise<T> = T | Promise<T>;
+import { RpcError, type RpcAuthLevel } from "./shared";
 
 // The proxy must overwrite the protocol and preserve Host. Native clients
 // may omit Origin, but conflicting browser evidence always fails closed.
@@ -15,17 +13,16 @@ export function validMutationOrigin(request: Request) {
   return (origin === null || origin === external.origin) && request.headers.get("sec-fetch-site") !== "cross-site";
 }
 
-type MethodConfig<TParams extends ZodType, TResult, Context = RpcContext> = {
-  auth: RpcAuthLevel;
-  readOnly?: boolean;
+type MethodConfig<P extends ZodType, R extends ZodType, A extends RpcAuthLevel, Read extends boolean> = {
+  auth: A;
+  readOnly?: Read;
   summary: string;
-  paramsSchema: TParams;
-  resultSchema: ZodType<TResult>;
-  handler: (ctx: Context, params: output<TParams>) => MaybePromise<TResult>;
+  paramsSchema: P;
+  resultSchema: R;
 };
 
 export type RpcMethodDefinition<TParams = unknown, TResult = unknown> =
-  MethodConfig<ZodType<TParams>, TResult> & { kind: "method"; readOnly: boolean };
+  Readonly<MethodConfig<ZodType<TParams>, ZodType<TResult>, RpcAuthLevel, boolean> & { kind: "method"; readOnly: boolean }>;
 
 export interface RpcRouterDefinition<
   TRoutes extends Record<string, RpcNode> = Record<string, RpcNode>,
@@ -37,40 +34,21 @@ export interface RpcRouterDefinition<
 export type RpcNode = RpcMethodDefinition<any, any> | RpcRouterDefinition;
 
 // Keep the declared access mode available to typed transports. Omission means a write.
-export function defineMethod<P extends ZodType, R, const Access extends { auth: RpcAuthLevel; readOnly?: boolean }, Context = RpcContext>(
-  config: MethodConfig<P, R, Context> & Access,
-): MethodConfig<P, R, Context> & { kind: "method"; readOnly: Access extends { readOnly: infer Mode } ? Mode : false };
-export function defineMethod<P extends ZodType, R, Context>(config: MethodConfig<P, R, Context>) {
-  return { ...config, kind: "method" as const, readOnly: Boolean(config.readOnly) };
+export function defineMethod<P extends ZodType, R extends ZodType, const A extends RpcAuthLevel, const Read extends boolean = false>(
+  config: MethodConfig<P, R, A, Read>,
+): Readonly<MethodConfig<P, R, A, Read> & { kind: "method"; readOnly: Read }> {
+  const { auth, summary, paramsSchema, resultSchema } = config;
+  if ("handler" in config) throw new Error("RPC declarations cannot contain handlers");
+  return Object.freeze({
+    kind: "method" as const, auth, summary, paramsSchema, resultSchema,
+    readOnly: (config.readOnly ?? false) as Read,
+  });
 }
 
 export function defineRouter<const TRoutes extends Record<string, RpcNode>>(
   routes: TRoutes,
 ): RpcRouterDefinition<TRoutes> {
-  return {
-    kind: "router",
-    routes,
-  };
-}
-
-export async function executeMethod<TParams, TResult>(
-  method: RpcMethodDefinition<TParams, TResult>,
-  ctx: RpcContext,
-  params: Record<string, unknown>,
-): Promise<TResult> {
-  if (
-    method.auth !== "public" &&
-    (!ctx.session || (method.auth === "admin" && ctx.session.is_admin !== 1))
-  ) {
-    throw new RpcError(
-      ctx.session ? -32003 : -32001,
-      ctx.session ? "Forbidden" : "Unauthorized",
-    );
-  }
-  return parseMethodResult(
-    method,
-    await method.handler(ctx, parseMethodParams(method, params)),
-  );
+  return Object.freeze({ kind: "router", routes: Object.freeze(routes) });
 }
 
 export function flattenRouter(
@@ -84,8 +62,9 @@ export function flattenRouter(
     return { [prefix]: node };
   }
 
-  const flat: Record<string, RpcMethodDefinition<any, any>> = {};
+  const flat: Record<string, RpcMethodDefinition<any, any>> = Object.create(null);
   for (const [name, child] of Object.entries(node.routes)) {
+    if (!name || name.includes(".")) throw new Error("Invalid RPC path component: " + name);
     const nextPrefix = prefix ? `${prefix}.${name}` : name;
     Object.assign(flat, flattenRouter(child, nextPrefix));
   }

@@ -5,7 +5,7 @@ import { chapterInputs, queueChapterAnalysisForBook, queueChapterAnalysisForMani
 import { preferredAudioManifestationsForBooks } from "../../src/library/media";
 import { currentBookQualityBaseline } from "../../src/library/quality-state";
 import { BooksRepo } from "../../src/repo";
-import { buildLibraryPlayback } from "../../src/rpc/shared";
+import { buildLibraryPlayback } from "../../src/application/playback";
 
 function fixture(db: Database) {
   const repo = new BooksRepo(db);
@@ -16,7 +16,11 @@ function fixture(db: Database) {
     repo.assets.addAsset({ bookId, manifestationId, sequenceInManifestation, kind: "single", mime,
       totalSize: 10, durationMs: 50, files: [{ path: `part-${manifestationId}-${sequenceInManifestation}`,
         start: 0, end: 10, size: 10, durationMs: 50 }] }).id;
-  const playback = () => buildLibraryPlayback(repo, new Request("https://example.test"), bookId);
+  const reads = {
+    assets: { editions: (id: number) => repo.assets.editions(id) },
+    chapters: { transcript: (id: number) => repo.chapters.transcript(id) },
+  };
+  const playback = () => buildLibraryPlayback(reads, "https://example.test", bookId);
   return { repo, bookId, edition, add, playback };
 }
 

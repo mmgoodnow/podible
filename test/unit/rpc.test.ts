@@ -1,3 +1,4 @@
+import { rpcContext } from "../fixtures/rpc";
 import { setJob, seedJob } from "../fixtures/jobs";
 import { model } from "../fixtures/model";
 import { processImportJob } from "../fixtures/acquisition-plans";
@@ -37,20 +38,14 @@ function createRpcSession(repo: BooksRepo, role: Exclude<RpcCallerAuth, "none">)
     displayName: role,
     isAdmin: role === "admin",
   });
-  return repo.identity.createSession(
-    user.id,
-    hashSessionToken(`rpc-${role}-token-${randomBytes(8).toString("hex")}`),
-    new Date(Date.now() + 60_000).toISOString()
-  );
+  const token = `rpc-${role}-token-${randomBytes(8).toString("hex")}`;
+  const session = repo.identity.createSession(user.id, hashSessionToken(token), new Date(Date.now() + 60_000).toISOString());
+  return { token, userId: session.user_id };
 }
 
-function makeRpcContext(repo: BooksRepo, request: Request, auth: RpcCallerAuth = "admin") {
-  return {
-    repo,
-    startTime: Date.now() - 1000,
-    request,
-    session: auth === "none" ? null : createRpcSession(repo, auth),
-  };
+function makeRpcContext(repo: BooksRepo, request: Request, auth: RpcCallerAuth = "admin", bookTorrentClient?: TorrentClient) {
+  const token = auth === "none" ? undefined : createRpcSession(repo, auth).token;
+  return rpcContext(repo, token, { request, startTime: Date.now() - 1000, bookTorrentClient });
 }
 
 function makeTorrentBytes(name: string): Uint8Array {
@@ -65,7 +60,7 @@ async function callRpc(repo: BooksRepo, body: string | object, auth: RpcCallerAu
     headers: { "Content-Type": "application/json" },
     body: typeof body === "string" ? body : JSON.stringify(body),
   });
-  const response = await handleRpcRequest(request, { ...makeRpcContext(repo, request, auth), bookTorrentClient });
+  const response = await handleRpcRequest(request, makeRpcContext(repo, request, auth, bookTorrentClient));
   expect(response.status).toBe(200);
   return (await response.json()) as any;
 }
@@ -1548,14 +1543,14 @@ describe("json-rpc handler", () => {
     const repo = new BooksRepo(db);
     const caller = createRpcSession(repo, "user");
     const other = createRpcSession(repo, "admin");
-    const book = repo.catalog.createBook({ title: "Shared", author: "Test", addedByUserId: other.user_id });
+    const book = repo.catalog.createBook({ title: "Shared", author: "Test", addedByUserId: other.userId });
     const params = { bookId: book.id };
     const rpc = (method: string) => callRpc(repo, { jsonrpc: "2.0", id: 1, method, params }, "user");
-    repo.catalog.recordRequest(book.id, caller.user_id);
+    repo.catalog.recordRequest(book.id, caller.userId);
     expect((await rpc("library.delete")).error).toBeDefined();
     expect(repo.catalog.claims(repo.catalog.getBook(book.id)!)).toHaveLength(2);
     expect((await rpc("library.withdraw")).result.withdrawn).toBe(true);
-    expect(repo.catalog.claims(repo.catalog.getBook(book.id)!)).toMatchObject([{userId: other.user_id}]);
+    expect(repo.catalog.claims(repo.catalog.getBook(book.id)!)).toMatchObject([{userId: other.userId}]);
   });
 
   test("library.delete removes library records and durably queues view cleanup without unlinking stored files", async () => {
@@ -2005,10 +2000,9 @@ describe("json-rpc handler", () => {
     try {
       initializeApplication(db);
       const repo = new BooksRepo(db);
-      const request = new Request("http://localhost/rpc/settings/update");
-      const ctx = makeRpcContext(repo, request);
+      const token = createRpcSession(repo, "admin").token;
       const update = async (storageRoot: string) =>
-        (await handleRpcMethod("settings.update", { settings: { ...repo.getSettings(), storageRoot } }, ctx)).json() as Promise<any>;
+        (await handleRpcMethod("settings.update", { settings: { ...repo.getSettings(), storageRoot } }, rpcContext(repo, token))).json() as Promise<any>;
       expect((await update("relative")).error.code).toBe(-32602);
       expect((await update("/")).error.code).toBe(-32602);
       expect((await update("/mnt/library/")).result.libraryRoot).toBe("/mnt/library/books");
@@ -2082,7 +2076,7 @@ describe("json-rpc handler", () => {
       })
     );
 
-    const beginRequest = new Request("http://localhost/rpc");
+    const beginRequest = new Request("http://localhost/rpc", { method: "POST" });
     const invalidBegin = await handleRpcMethod(
       "auth.beginAppLogin",
       { redirectUri: "kindling://evil/callback" },
@@ -2114,7 +2108,7 @@ describe("json-rpc handler", () => {
       expiresAt: new Date(Date.now() + 60_000).toISOString(),
     });
 
-    const exchangeRequest = new Request("http://localhost/rpc");
+    const exchangeRequest = new Request("http://localhost/rpc", { method: "POST" });
     const exchange = await handleRpcMethod(
       "auth.exchange",
       { code: "one-time-code" },
@@ -2128,8 +2122,7 @@ describe("json-rpc handler", () => {
     const appRequest = new Request("http://localhost/rpc", {
       headers: { Authorization: `Bearer ${exchangePayload.result.accessToken}` },
     });
-    const appSession = repo.identity.getSessionByTokenHash(hashSessionToken(exchangePayload.result.accessToken));
-    const me = await handleRpcMethod("auth.me", {}, { repo, startTime: Date.now() - 1000, request: appRequest, session: appSession });
+    const me = await handleRpcMethod("auth.me", {}, rpcContext(repo, undefined, { request: appRequest }));
     const mePayload = (await me.json()) as any;
     expect(mePayload.result.session.kind).toBe("app");
     expect(mePayload.result.user.username).toBe("reader");

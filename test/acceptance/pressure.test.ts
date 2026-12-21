@@ -1,10 +1,9 @@
+import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { expect,test } from "bun:test";
 import { link,unlink } from "node:fs/promises";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { addEdition,fixture } from "../fixtures/pressure";
-import { executeMethod } from "../../src/rpc/framework";
 import { moviesRouter } from "../../src/rpc/movies-router";
-import type { RpcContext } from "../../src/rpc/shared";
 import { createFixtureMovieServices } from "../fixtures/movie-services";
 import { movieViewEntries } from "../../src/movies/publication";
 import { withdrawMediaRequest } from "../../src/media/request-lifecycle";
@@ -48,10 +47,9 @@ test("repeated requests through the app restore a staged movie or acquire one mi
     const tick = ()=>operationDispatcher({...f.context,retentionAdapters:f.adapters,movieServices:services.services})();
     let writer:number|undefined;
     async function request() {
-      const rpc = ()=>executeMethod(moviesRouter.routes.request,{
-        repo:f.repo, startTime:Date.now(), request:new Request("https://podible.invalid/rpc"),
-        session:{user_id:f.user.id,is_admin:1} as RpcContext["session"],movieServices:services.services,
-      },{tmdbId:101});
+      const token = rpcToken(f.repo, f.user.id);
+      const rpc = () => rpcContext(f.repo, token, { movieServices: services.services })
+        .execute(moviesRouter.routes.request, { tmdbId: 101 });
       const [a,b] = await Promise.all([rpc(),rpc()]);
       expect(a.request.id).toBe(movie.requested.requestId);
       writer=a.request.job!.id;

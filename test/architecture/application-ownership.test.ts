@@ -15,6 +15,13 @@ import { fixtureTvEntry } from "../fixtures/tv-catalog";
 import { fixtureServices } from "../fixtures/tv-services";
 import { dispatchUntil } from "./upgrade";
 
+test("A1.1 dispatch every RPC and replay Kindling sessions through the server", async () => {
+  const { applicationWire, replayKindling, traceApplicationWire } = await import("./application-wire");
+  using wire = applicationWire();
+  await traceApplicationWire(wire);
+  await replayKindling(wire);
+});
+
 test("A1.1 preserve wire errors and reject invalid or unauthorized writes without effects", async () => {
   const { rejectInvalidWire } = await import("./application-wire");
   await rejectInvalidWire();
