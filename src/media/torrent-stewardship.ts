@@ -14,7 +14,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { readTransmissionIdentity } from "./managed-transmission";
 import { completeTransmissionSeed, TransmissionRpc } from "./transmission-client";
-import { readRetirementEvidence, recordRetirementEvidence } from "./torrent-retirement-evidence";
+import { readRetirementEvidence, recordRetirementEvidence, type EvidenceRead } from "./torrent-retirement-evidence";
 import {
   MINIMUM_SEED_SECONDS, stewardshipCollectParamsSchema, stewardshipCollectResultSchema,
   stewardshipObservationSchema, stewardshipStatusParamsSchema, stewardshipStatusSchema,
@@ -29,7 +29,7 @@ export type { Binding } from "./stewardship-binding";
 type BoundQuery<F> = F extends (db: infer _Db, ...args: infer Args) => infer Result ? (...args: Args) => Result : never;
 type InventoryRead = { readStewardshipInventory: BoundQuery<typeof readStewardshipInventory> };
 type TitleRead = { readStewardshipTitles: BoundQuery<typeof readStewardshipTitles> };
-type SettingsRead = Pick<SettingsStore, "readSettings">;
+type SettingsRead = { readSettings(): import("./managed-roots").StorageRoots | null };
 type BindingRead = SettingsRead & {
   readonly bookTorrents: Pick<BookTorrentsRepo, "get">;
   readonly movies: Pick<MovieRepo, "torrent">;
@@ -225,13 +225,15 @@ function observation(target: Binding, row: z.infer<typeof torrentSchema>, now: n
     consistentUnregisteredAnnouncements: streak, repeatedUnregistered: streak >= 3,
   };
 }
-function saved(repo: Pick<SettingsStore, "getJsonState">, target: Binding) {
+export function savedObservation(repo: Pick<SettingsStore, "getJsonState">, target: Binding) {
   const result = historySchema.safeParse(repo.getJsonState(PREFIX + "observation:" + target.key));
   return result.success && result.data.latest.bindingDigest === target.bindingDigest ? result.data : null;
 }
 
-export function observedSeedFloor(repo: Pick<SettingsStore, "getJsonState">, binding: Binding, evidence = readRetirementEvidence(repo,binding.key)): number {
-  const history = saved(repo, binding);
+type ObservationRead = EvidenceRead & (Pick<SettingsStore, "getJsonState"> |
+  { history(binding: Binding): ReturnType<typeof savedObservation> });
+export function observedSeedFloor(repo: ObservationRead, binding: Binding, evidence = readRetirementEvidence(repo,binding.key)): number {
+  const history = "history" in repo ? repo.history(binding) : savedObservation(repo, binding);
   const floor = evidence?.bindingDigest === binding.bindingDigest ? evidence.actualSeedSeconds ?? 0 : 0;
   if (!history) return floor;
   return Math.max(floor, ...[history.latest, ...history.history].filter(row => row.bindingDigest === binding.bindingDigest &&
@@ -272,7 +274,7 @@ export class TorrentStewardship {
           let value: unknown; try { value = JSON.parse(index?.historyJson ?? "{}").latest; } catch { value = null; }
           const parsed = stewardshipObservationSchema.safeParse(value);
           latest = index?.projectionVerified && parsed.success && parsed.data.bindingDigest === target.bindingDigest ? parsed.data : null;
-        } else latest = saved(this.repo, target)?.latest ?? null;
+        } else latest = savedObservation(this.repo, target)?.latest ?? null;
         const ref = current.titleIds.get(target.key), metadata = ref ? titles.get(`${ref.source}:${ref.id}`) : null;
         return { key: target.key, media: target.media, label: metadata?.titles[0]?.title ?? "Unavailable title",
           titles: metadata?.titles ?? [], titlesTruncated: metadata?.truncated ?? false, technicalLabel: target.label, observation: latest,
@@ -282,82 +284,111 @@ export class TorrentStewardship {
       }) });
   }
   async collect(input: z.input<typeof stewardshipCollectParamsSchema>): Promise<StewardshipCollectResult> {
-    const params = stewardshipCollectParamsSchema.parse(input), receiptKey = PREFIX + "collection:" + params.operationId;
-    const prior = stewardshipCollectResultSchema.safeParse(this.repo.getJsonState(receiptKey));
-    if (prior.success) return prior.data;
-    this.adapters.assertActive?.();
-    const rawCursor = this.repo.getJsonState(cursorKey);
-    const cursor = cursorSchema.safeParse(rawCursor);
-    const currentCursor = cursor.success ? cursor.data : { source: "books" as const, offset: 0 };
-    const engine = stewardshipConnection(this.adapters), now = (this.adapters.now ?? Date.now)();
-    const current = stewardshipBindingPage(this.repo, currentCursor.source, currentCursor.offset, 50, engine?.clientId ?? null);
-    let unavailableReason: string | null = engine ? null : "Private Transmission identity is unavailable; no daemon query was attempted.";
-    let rows: z.infer<typeof torrentSchema>[] = [];
-    if (engine && current.bindings.length) {
-      try {
-        const deadlineMs = z.number().int().min(1).max(15_000).parse(this.adapters.deadlineMs ?? 15_000);
-        const signal = AbortSignal.timeout(deadlineMs);
-        const result = await Promise.race([engine.get([...new Set(current.bindings.map((b) => b.hash))], fields),
-          new Promise<never>((_resolve, reject) => signal.addEventListener("abort", () => reject(new Error("Observation deadline exceeded")), { once: true }))]);
-        rows = z.array(torrentSchema).max(50).parse(result.torrents);
-      } catch { unavailableReason = "Private Transmission telemetry is unavailable or unsupported; existing seed data and records were not changed."; }
-    }
-    this.adapters.assertActive?.();
-    const observations = new Map<string, StewardshipObservation>();
-    for (const target of current.bindings) {
-      let observed = emptyObservation(target, now, "engine-unavailable", unavailableReason ?? "Private engine is unavailable.");
-      if (!unavailableReason) {
-        const matches = rows.filter((row) => row.hashString.toLowerCase() === target.hash);
-        if (!matches.length) observed = emptyObservation(target, now, "missing-record", "The exact owned hash was absent from the daemon response; no replacement was added.");
-        else {
-          const row = matches[0]!;
-          try {
-            if (matches.length !== 1 || row.downloadDir !== target.directory || !row.labels.includes(managedRoots[target.media].label)) throw new Error("Binding mismatch");
-            await verifyStewardshipDirectory(this.repo, target);
-            observed = observation(target, row, now, saved(this.repo, target)?.latest ?? null);
-          } catch { observed = emptyObservation(target, now, "binding-unverified", "Daemon label, exact download layout or filesystem ownership no longer matches the private binding; health is not attributed to this record."); }
-        }
-      }
-      observations.set(target.key, observed);
-    }
-    return this.repo.transaction(() => {
-      this.adapters.assertActive?.();
-      const replay = stewardshipCollectResultSchema.safeParse(this.repo.getJsonState(receiptKey));
-      if (replay.success) return replay.data;
-      const rechecked = stewardshipBindingPage(this.repo, currentCursor.source, currentCursor.offset, 50, engine?.clientId ?? null);
-      const valid = new Map(rechecked.bindings.map((target) => [target.key, target]));
-      const settings = this.repo.readSettings();
-      let observedCount = 0;
-      for (const target of current.bindings) {
-        if (valid.get(target.key)?.bindingDigest !== target.bindingDigest) continue;
-        const candidate = observations.get(target.key)!;
-        const history = saved(this.repo, target);
-        if (history && Date.parse(history.latest.observedAt) > now) continue;
-        this.repo.setJsonState(PREFIX + "observation:" + target.key,
-          { latest: candidate, history: [...(history?.history ?? []), candidate].slice(-8) });
-        const ref = rechecked.rows.get(target.key);
-        const index = ref && settings ? stewardshipStatusIndex(settings, ref.source, ref.row, target, candidate) : null;
-        if (index) {
-          this.repo.setJsonState(index.key, index.value);
-          this.repo.setStewardshipBindingProof(target.clientId, target.hash,
-            { key: target.key, bindingDigest: target.bindingDigest, contextJson: index.value.contextJson });
-        }
-        const row = rows.find(item => item.hashString.toLowerCase() === target.hash);
-        recordRetirementEvidence(this.repo, { bindingKey: target.key, bindingDigest: target.bindingDigest,
-          observedAt: candidate.observedAt, ownershipVerified: candidate.ownership === "verified-private-binding",
-          complete: candidate.complete === true && !!row && completeTransmissionSeed(row),
-          actualSeedSeconds: candidate.actualSeedSeconds, trackerStats: row?.trackerStats });
-        observedCount++;
-      }
-      const result = stewardshipCollectResultSchema.parse({ ...params, collectedAt: new Date(now).toISOString(), ...currentCursor,
-        observedCount, excludedCount: current.excludedCount, unavailableReason });
-      this.repo.setJsonState(receiptKey, result);
-      const last = stewardshipCollectResultSchema.safeParse(this.repo.getJsonState(lastKey));
-      if (!last.success || Date.parse(last.data.collectedAt) <= now) this.repo.setJsonState(lastKey, result);
-      if (engine && !unavailableReason && JSON.stringify(this.repo.getJsonState(cursorKey)) === JSON.stringify(rawCursor))
-        this.repo.setJsonState(cursorKey, current.nextOffset !== null ? { source: currentCursor.source, offset: current.nextOffset }
-          : { source: currentCursor.source === "books" ? "screen" : "books", offset: 0 });
-      return result;
-    });
+    return collectStewardship(collectionJournal(this.repo), this.adapters, input);
   }
+}
+
+// Only these named observations and receipts participate in a collection.
+// Retries re-read both the binding and cursor under the same writer fence.
+export function collectionJournal(store: Omit<StewardshipStore, keyof TitleRead>) {
+  return {
+    transaction: <T>(write: import("../db-transaction").SyncTransactionCallback<T>) => store.transaction(write),
+    cursor: () => store.getJsonState(cursorKey),
+    last: () => store.getJsonState(lastKey),
+    receipt: (id: string) => store.getJsonState(PREFIX + "collection:" + id),
+    history: (target: Binding) => savedObservation(store, target),
+    evidence: (input: Parameters<typeof recordRetirementEvidence>[1]) => recordRetirementEvidence(store, input),
+    advance: (cursor: z.infer<typeof cursorSchema>) => store.setJsonState(cursorKey, cursor),
+    complete: (result: StewardshipCollectResult) => store.setJsonState(PREFIX + "collection:" + result.operationId, result),
+    latest: (result: StewardshipCollectResult) => store.setJsonState(lastKey, result),
+    observe: (key: string, row: z.infer<typeof historySchema>) => store.setJsonState(PREFIX + "observation:" + key, row),
+    page: (source: StewardshipSource, offset: number, clientId: string | null) =>
+      stewardshipBindingPage(store, source, offset, 50, clientId),
+    verify: (target: Binding) => verifyStewardshipDirectory(store, target),
+    index(target: Binding, ref: { source: StewardshipSource; row: Record<string, unknown> }, candidate: StewardshipObservation) {
+      const settings = store.readSettings();
+      const index = settings && stewardshipStatusIndex(settings, ref.source, ref.row, target, candidate);
+      if (index) {
+        store.setJsonState(index.key, index.value);
+        store.setStewardshipBindingProof(target.clientId, target.hash,
+          { key: target.key, bindingDigest: target.bindingDigest, contextJson: index.value.contextJson });
+      }
+    },
+  };
+}
+
+export async function collectStewardship(journal: ReturnType<typeof collectionJournal>,
+  adapters: Pick<StewardshipAdapters, "now" | "deadlineMs" | "connection" | "assertActive">,
+  input: z.input<typeof stewardshipCollectParamsSchema>): Promise<StewardshipCollectResult> {
+  const params = stewardshipCollectParamsSchema.parse(input);
+  const prior = stewardshipCollectResultSchema.safeParse(journal.receipt(params.operationId));
+  if (prior.success) return prior.data;
+  adapters.assertActive?.();
+  const rawCursor = journal.cursor();
+  const cursor = cursorSchema.safeParse(rawCursor);
+  const currentCursor = cursor.success ? cursor.data : { source: "books" as const, offset: 0 };
+  const engine = stewardshipConnection(adapters), now = (adapters.now ?? Date.now)();
+  const current = journal.page(currentCursor.source, currentCursor.offset, engine?.clientId ?? null);
+  let unavailableReason: string | null = engine ? null : "Private Transmission identity is unavailable; no daemon query was attempted.";
+  let rows: z.infer<typeof torrentSchema>[] = [];
+  if (engine && current.bindings.length) {
+    try {
+      const deadlineMs = z.number().int().min(1).max(15_000).parse(adapters.deadlineMs ?? 15_000);
+      const signal = AbortSignal.timeout(deadlineMs);
+      const result = await Promise.race([engine.get([...new Set(current.bindings.map((b) => b.hash))], fields),
+        new Promise<never>((_resolve, reject) => signal.addEventListener("abort", () => reject(new Error("Observation deadline exceeded")), { once: true }))]);
+      rows = z.array(torrentSchema).max(50).parse(result.torrents);
+    } catch { unavailableReason = "Private Transmission telemetry is unavailable or unsupported; existing seed data and records were not changed."; }
+  }
+  adapters.assertActive?.();
+  const observations = new Map<string, StewardshipObservation>();
+  for (const target of current.bindings) {
+    let observed = emptyObservation(target, now, "engine-unavailable", unavailableReason ?? "Private engine is unavailable.");
+    if (!unavailableReason) {
+      const matches = rows.filter((row) => row.hashString.toLowerCase() === target.hash);
+      if (!matches.length) observed = emptyObservation(target, now, "missing-record", "The exact owned hash was absent from the daemon response; no replacement was added.");
+      else {
+        const row = matches[0]!;
+        try {
+          if (matches.length !== 1 || row.downloadDir !== target.directory || !row.labels.includes(managedRoots[target.media].label)) throw new Error("Binding mismatch");
+          await journal.verify(target);
+          observed = observation(target, row, now, journal.history(target)?.latest ?? null);
+        } catch { observed = emptyObservation(target, now, "binding-unverified", "Daemon label, exact download layout or filesystem ownership no longer matches the private binding; health is not attributed to this record."); }
+      }
+    }
+    observations.set(target.key, observed);
+  }
+  return journal.transaction(() => {
+    adapters.assertActive?.();
+    const replay = stewardshipCollectResultSchema.safeParse(journal.receipt(params.operationId));
+    if (replay.success) return replay.data;
+    const rechecked = journal.page(currentCursor.source, currentCursor.offset, engine?.clientId ?? null);
+    const valid = new Map(rechecked.bindings.map((target) => [target.key, target]));
+    let observedCount = 0;
+    for (const target of current.bindings) {
+      if (valid.get(target.key)?.bindingDigest !== target.bindingDigest) continue;
+      const candidate = observations.get(target.key)!;
+      const history = journal.history(target);
+      if (history && Date.parse(history.latest.observedAt) > now) continue;
+      journal.observe(target.key,
+        { latest: candidate, history: [...(history?.history ?? []), candidate].slice(-8) });
+      const ref = rechecked.rows.get(target.key);
+      if (ref) journal.index(target, ref, candidate);
+      const row = rows.find(item => item.hashString.toLowerCase() === target.hash);
+      journal.evidence({ bindingKey: target.key, bindingDigest: target.bindingDigest,
+        observedAt: candidate.observedAt, ownershipVerified: candidate.ownership === "verified-private-binding",
+        complete: candidate.complete === true && !!row && completeTransmissionSeed(row),
+        actualSeedSeconds: candidate.actualSeedSeconds, trackerStats: row?.trackerStats });
+      observedCount++;
+    }
+    const result = stewardshipCollectResultSchema.parse({ ...params, collectedAt: new Date(now).toISOString(), ...currentCursor,
+      observedCount, excludedCount: current.excludedCount, unavailableReason });
+    journal.complete(result);
+    const last = stewardshipCollectResultSchema.safeParse(journal.last());
+    if (!last.success || Date.parse(last.data.collectedAt) <= now) journal.latest(result);
+    if (engine && !unavailableReason && JSON.stringify(journal.cursor()) === JSON.stringify(rawCursor))
+      journal.advance(current.nextOffset !== null ? { source: currentCursor.source, offset: current.nextOffset }
+        : { source: currentCursor.source === "books" ? "screen" : "books", offset: 0 });
+    return result;
+  });
 }

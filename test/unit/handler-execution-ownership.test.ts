@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
@@ -9,23 +9,24 @@ import { processAcquireJob } from "../fixtures/acquisition-plans";
 import { processReconcileJob, processFullLibraryRefreshJob } from "../../src/worker/maintenance";
 import { processMetadataHydrationJob } from "../../src/worker/metadata-hydration";
 import { processCoverGenerationJob } from "../../src/library/cover-generation";
-import { processChapterAnalysisJob } from "../../src/library/chapter-analysis";
-import type { JobType, JobRow } from "../../src/app-types";
-import type { WorkerContext } from "../../src/worker/context";
+import { advanceChapters } from "../../src/worker/chapter-operation";
+import { workerInvoker } from "../../src/worker/invoker";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 
-const handlers: Array<[JobType, (ctx: WorkerContext & Parameters<typeof processChapterAnalysisJob>[0], job: JobRow) => Promise<"done">]> = [
+const handlers = [
   ["reconcile", processReconcileJob],
   ["full_library_refresh", processFullLibraryRefreshJob],
   ["metadata_hydration", processMetadataHydrationJob],
   ["cover_generation", processCoverGenerationJob],
-  ["chapter_analysis", processChapterAnalysisJob],
-];
+  ["chapter_analysis", advanceChapters],
+] as const;
 
 test("an acquisition without a book cannot be acknowledged by the worker", async () => {
   using db = new Database(":memory:");
   initializeApplication(db);
   const repo = new BooksRepo(db);
-  const job = repo.createJob({type:"acquire",maxAttempts:1});
+  // A payload identifies a lane for admission but cannot supply a missing book.
+  const job = repo.createJob({type:"acquire",payload:{bookId:123},maxAttempts:1});
   await expect(processAcquireJob({repo,getSettings:()=>repo.getSettings()},job)).rejects.toThrow();
   expect(repo.getJobStatus(job.id)).toBe("failed");
 });
@@ -36,18 +37,24 @@ test.each(handlers)("%s handler leaves completion to the execution engine", asyn
   initializeApplication(db);
   const repo = new BooksRepo(db);
   repo.updateSettings({ ...repo.getSettings(), libraryRoot: root });
-  const job = repo.createJob({ type });
-  const guarded = new Proxy(repo, {
-    get(target, key) {
-      if (key === "markJobSucceeded" || key === "markJobFailed") {
-        return () => { throw new Error("Domain handler tried to own execution lifecycle"); };
-      }
-      const value = Reflect.get(target, key);
-      return typeof value === "function" ? value.bind(target) : value;
-    },
+  const job = repo.createJob({ type, payload: type === "chapter_analysis" ? { manifestationId: 1 } : {} });
+  const invoke = workerInvoker.invoke;
+  const returned: unknown[] = [];
+  using probe = spyOn(workerInvoker, "invoke").mockImplementation((kind, operation, dependencies, input) => {
+    expect(kind).toBe(type);
+    expect(Object.is(operation, handler)).toBe(true);
+    for (const key of ["repo", "markJobSucceeded", "markJobFailed", "operations"])
+      expect(key in dependencies).toBe(false);
+    const result = invoke(kind, operation, dependencies, input);
+    void Promise.resolve(result).then(value => {
+      returned.push({ value, status: repo.getJobStatus(job.id) });
+    }, () => {});
+    return result;
   });
   try {
-    expect(await handler({ repo: guarded, getSettings: () => repo.getSettings(), onLog() {} }, job)).toBe("done");
+    expect(await operationDispatcher({ repo, getSettings: () => repo.getSettings(), onLog() {} })()).toBe(true);
+    expect(returned).toEqual([{ value: "done", status: "running" }]);
+    expect(repo.getJobStatus(job.id)).toBe("succeeded");
   } finally {
     db.close();
     await rm(root, { recursive: true, force: true });

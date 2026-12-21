@@ -5,7 +5,6 @@ import { parseTorznabSearch, TorznabSearchClient } from "../../src/media/indexer
 import { runSearch, runSearchBatch } from "../../src/library/service";
 import { defaultSettings } from "@podible/application/settings";
 import { selectWithIndexerRecovery } from "../../src/worker/indexer-search";
-import type { WorkerContext } from "../../src/worker/context";
 
 const EMPTY = "<rss><channel></channel></rss>";
 const RSS = `<rss><channel><item><title>Dune [M4B EPUB]</title><enclosure url="https://downloads.example/dune.torrent" length="100" /></item></channel></rss>`;
@@ -293,10 +292,13 @@ describe("book discovery and durable search phases", () => {
     } finally { await server.stop(true); }
   });
 
-  function searchContext(servers:{url:URL}[]) {
+  function searchContext(servers:{url:URL}[]): Parameters<typeof selectWithIndexerRecovery>[0] {
     const torznab = servers.map(({url},i) => ({name:"Source"+i,baseUrl:url.origin}));
-    return {onLog() {},getSettings:() => defaultSettings({torznab}),
-      repo:{catalog:{getBookRow:() => null},transaction:(fn:() => void) => fn(),getJsonState:() => null,setJsonState() {}},
-    } as unknown as WorkerContext;
+    const settings = defaultSettings({torznab});
+    return {
+      assertOperationActive() {},
+      releaseInbox: {entries() { throw Error("Unexpected inbox read"); }},
+      search: query => runSearchBatch(settings, {query, media:"audio"}),
+    };
   }
 });

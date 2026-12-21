@@ -1,3 +1,4 @@
+import { runSearchBatch } from "../../src/library/service";
 import { expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { Usage, type ModelProvider, type ModelResponse } from "@openai/agents-core";
@@ -304,7 +305,8 @@ test("partial indexer results cannot opt into Decisions", async () => {
   const transport = spyOn(globalThis, "fetch").mockImplementation(Object.assign(mockFetch, { preconnect: fetch.preconnect }));
   try {
     const result = await selectWithIndexerRecovery({
-      repo, getSettings: () => defaultSettings({ torznab }), onLog() {},
+      releaseInbox:{entries:ids=>repo.releaseInbox.entries(ids)}, assertOperationActive() {},
+      search:query=>runSearchBatch(defaultSettings({torznab}),{query,media:"ebook"}),
     }, { query: "Dune", media: "ebook", jobId: 1, bookId: book.id }, async (results, completeFreshBatch) => {
       expect(completeFreshBatch).toBe(false);
       return { selections: results };

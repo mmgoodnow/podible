@@ -1,11 +1,13 @@
-import type { WorkerServices } from "./context";
+import type { OperationStore } from "../db/operations";
 import { runCopyDispatch } from "../media/reuse-dispatch";
 import { observeTransfers } from "./metrics-operation";
 import { exclusivePending } from "./operation-admission";
 
 // Drain independent work without occupying a media acquisition slot.
-export function startOperationWorker(ctx: Parameters<typeof observeTransfers>[0]
-    & Pick<WorkerServices, "itemServices"> & { repo: Parameters<typeof runCopyDispatch>[0] },
+export function startOperationWorker(ctx: Parameters<typeof observeTransfers>[0] & {
+    itemServices?: Parameters<typeof runCopyDispatch>[2];
+    repo: Parameters<typeof runCopyDispatch>[0] & { operations: Pick<OperationStore, "prune" | "pruneSyncHistory"> };
+  },
     log: (message: string) => void, draining?: () => boolean) {
   const locks = ctx.activeLocks ??= new Set();
   let observation: Promise<void> | undefined;
@@ -21,7 +23,9 @@ export function startOperationWorker(ctx: Parameters<typeof observeTransfers>[0]
     }
     if (draining?.()) return;
     if (!exclusivePending(locks)) {
-      observation ??= observeTransfers(ctx).then(() => {}, () => {
+      observation ??= observeTransfers({
+        repo: ctx.repo, activeLocks: locks, shouldStop: ctx.shouldStop, transferMetricsAdapters: ctx.transferMetricsAdapters,
+      }).then(() => {}, () => {
         log("[operations] Transfer observation failed; the next observation will retry");
       }).finally(() => { observation = undefined; });
     }

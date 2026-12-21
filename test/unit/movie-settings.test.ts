@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings, parseSettings } from "@podible/application/settings";
-import { reconcileMovies } from "../../src/worker/video-maintenance";
+import { tickJob } from "../fixtures/native-worker";
 
 test("stored movie settings drop retired controls without resetting the quality policy", () => {
   const settings = defaultSettings();
@@ -23,9 +23,9 @@ test("movie maintenance does not require configuration when there are no native 
   const repo = new BooksRepo(db);
   repo.ensureSettings();
   try {
-    expect(
-      await reconcileMovies({ repo, getSettings: () => repo.getSettings() }),
-    ).toBe("done");
+    const job = repo.createJob({ type: "movie_reconcile" });
+    await tickJob({ repo, getSettings: () => repo.getSettings() }, job.id);
+    expect(repo.operations.get(repo.getJobExecution(job.id)!.run_id)?.status).toBe("done");
   } finally {
     db.close();
   }

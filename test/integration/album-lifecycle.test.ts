@@ -1,8 +1,7 @@
 import { ProviderFailure } from "@podible/application/providers";
-import { processOptimisticCrossSeeds } from "../../src/media/cross-seed-monitor";
+import { tickJob } from "../fixtures/native-worker";
 import { ingestItemFeed } from "../../src/media/reuse-items";
 import { runCopyDispatch } from "../../src/media/reuse-dispatch";
-import { claimMaintenance } from "../fixtures/pressure";
 import { RegistrationJournal } from "@podible/lifecycle/registration";
 import { configureDelivery, drainDeliveries, addressFor } from "../fixtures/notifications";
 import type { Database } from "bun:sqlite";
@@ -762,6 +761,11 @@ test.each(["saved","feed"] as const)("registered %s offer seeds the approved fil
     const matchingCopies = rows.filter(row=>row.release.externalId.startsWith("mirror-")).reverse();
     return origin==="saved" ? [{...primary,matchingCopies}] : [primary];
   };
+  // Lose the post-commit kick, not the approval. The independent clock
+  // must still be able to enqueue these copies on a new connection.
+  if (origin==="saved") f.app.db.run(`CREATE TEMP TRIGGER interrupt_copy_kick BEFORE UPDATE ON operations
+    WHEN NEW.kind='dispatch-selected-copies' AND NEW.lease IS NOT NULL
+    BEGIN SELECT RAISE(ABORT,'copy clock unavailable'); END`);
   await f.app.run((await f.app.command("first")).jobId!);
   const app = f.restart();
   f.services.discover = async ()=>{throw Error("Unexpected rediscovery");};
@@ -777,7 +781,9 @@ test.each(["saved","feed"] as const)("registered %s offer seeds the approved fil
     const [feed] = app.repo.listJobsByType("torrent_reuse_feed");
     await app.run(feed!.id);
   } else {
+    expect(app.repo.listJobsByType("torrent_reuse")).toHaveLength(0);
     expect(runCopyDispatch(app.repo,undefined,f.services)).toBe(true);
+    expect(runCopyDispatch(app.repo,undefined,f.services)).toBe(false);
     expect(app.db.query("SELECT DISTINCT target_id FROM lifecycle_selected_copies").values()).toEqual([[workId]]);
   }
   const [job] = app.repo.listJobsByType("torrent_reuse");
@@ -869,6 +875,13 @@ test("RPC and feed share one pinned seed job, even across a lost reply and polic
     .toEqual([[operationId,mirror!.transfer.id,null]]);
 });
 
+async function monitor({repo,services}:ReturnType<typeof host>) {
+  const job = repo.createJob({type:"torrent_stewardship_collect",maxAttempts:1});
+  await tickJob({repo,getSettings:()=>repo.ensureSettings(),itemServices:services,
+    stewardshipAdapters:{connection:null,retirement:{daemon:null}}},job.id);
+  expect(repo.getJobStatus(job.id)).toBe("succeeded");
+}
+
 test("scheduled seed monitoring uses the approved file origin after restart", async () => {
   using f = fixture("fresh");
   const {command,run,repo} = f.app;
@@ -881,9 +894,7 @@ test("scheduled seed monitoring uses the approved file origin after restart", as
   expect(f.records.get(id)?.state).toBe("seeding");
   blockRelease(repo,"remaster");
   const resumed = f.restart();
-  const job = resumed.repo.createJob({type:"torrent_stewardship_collect",maxAttempts:1});
-  const claim = claimMaintenance(resumed.repo,job.id);
-  await processOptimisticCrossSeeds({...claim(resumed.repo),itemServices:f.services});
+  await monitor(resumed);
   expect(f.records.get(id)?.state).toBe("inactive");
   expect(f.records.has(offer("remaster").transfer.id)).toBe(true);
   expect(resumed.repo.crossSeed.optimisticRegistrations()[0]?.status).toBe("monitoring");
@@ -901,9 +912,6 @@ test("scheduled monitoring settles a lost mismatch removal after the acquisition
   const id = offer("mirror-a").transfer.id;
   const original = offer("remaster").transfer.id;
   const plan = repo.crossSeed.optimisticRegistrations()[0]!;
-  const maintenance = repo.createJob({type:"torrent_stewardship_collect",maxAttempts:1});
-  const claim = claimMaintenance(repo,maintenance.id);
-  const monitor = (app:typeof f.app) => processOptimisticCrossSeeds({...claim(app.repo),itemServices:f.services});
   expect(repo.crossSeed.ownsOptimisticRegistration(plan.operationId)).toBe(true);
   await monitor(f.app);
   expect(f.records.has(id)).toBe(true);

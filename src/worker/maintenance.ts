@@ -1,46 +1,36 @@
-import { queueMissingCoverGeneration } from "../library/cover-generation";
-import { scanLibraryRoot } from "../library/scanner";
-import { reconcileBookStorage } from "../library/book-publication";
-import { reconcileBookView } from "../library/book-storage";
-import type { JobRow } from "../app-types";
-import { assertActive, type Lease } from "@podible/application/capabilities";
-import { type Stores, type Settings } from "../runtime/capabilities";
+import { scanLibraryRoot, type LibraryScan } from "../library/scanner";
+import { reconcileBookStorage, type StorageAdoption } from "../library/book-publication";
+import { reconcileBookView, type BookStorageRepo } from "../library/book-storage";
 
-export async function processReconcileJob(ctx: Stores<"bookReleases" | "transaction" | "createJob" | "catalog" | "assets"> & Lease & Settings<"libraryRoot">, job: JobRow): Promise<"done"> {
-  assertActive(ctx);
-  if (JSON.parse(job.payload_json ?? "null")?.bookViewOnly === true) {
-    await reconcileBookView(ctx.repo, ctx.getSettings().libraryRoot, () => assertActive(ctx));
+type Reconcile = { libraryRoot: string; active(): void } & (
+  | { view: BookStorageRepo }
+  | { storage: StorageAdoption; downloadedWithoutAssets(): { enqueueIfEligible(): void }[] }
+);
+
+export async function processReconcileJob(ctx: Reconcile, _input: undefined): Promise<"done"> {
+  ctx.active();
+  if ("view" in ctx) {
+    await reconcileBookView(ctx.view, ctx.libraryRoot, ctx.active);
     return "done";
   }
-  const storage = await reconcileBookStorage(ctx.repo, ctx.getSettings().libraryRoot, () => assertActive(ctx));
+  const storage = await reconcileBookStorage(ctx.storage, ctx.libraryRoot, ctx.active);
+  ctx.active();
   if (storage.failures.length) throw new Error(`Book storage adoption failed: ${JSON.stringify(storage.failures)}`);
-  const releases = ctx.repo.bookReleases.downloadedWithoutAssets();
-  for (const release of releases) {
-    ctx.repo.transaction(() => {
-      assertActive(ctx);
-      const current = ctx.repo.bookReleases.importCandidate(release.id);
-      if (!current) return;
-      ctx.repo.createJob({
-        type: "import",
-        releaseId: release.id,
-        bookId: current.bookId,
-        payload: { reason: "reconcile" },
-      });
-    });
+  for (const candidate of ctx.downloadedWithoutAssets()) {
+    ctx.active();
+    candidate.enqueueIfEligible();
   }
   return "done";
 }
 
-export async function processFullLibraryRefreshJob(ctx: { repo: Parameters<typeof scanLibraryRoot>[0] } & Lease & Settings<"libraryRoot">, job: JobRow): Promise<"done"> {
-  assertActive(ctx);
-  const settings = ctx.getSettings();
-  await scanLibraryRoot(ctx.repo, settings.libraryRoot, ctx);
-  const books = ctx.repo.catalog.listAllBooks().map((book) => book.id);
-  for (const bookId of books) {
-    ctx.repo.transaction(() => {
-      assertActive(ctx);
-      queueMissingCoverGeneration(ctx.repo, bookId);
-    });
+type Refresh = { scan: LibraryScan; coverCandidates(): { enqueueIfMissing(): void }[] };
+
+export async function processFullLibraryRefreshJob(ctx: Refresh, _input: undefined): Promise<"done"> {
+  await scanLibraryRoot(ctx.scan);
+  ctx.scan.active();
+  for (const book of ctx.coverCandidates()) {
+    ctx.scan.active();
+    book.enqueueIfMissing();
   }
   return "done";
 }

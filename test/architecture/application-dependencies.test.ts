@@ -6,6 +6,14 @@ import { fixtureMovie } from "../fixtures/movie-services";
 import { method } from "./application-rpc-grants";
 import { inspectDispatch, inspectValue, probeGrants } from "./application-rpc-probe";
 import { applicationWire, observeInvocation, type ApplicationWire, type WireCall } from "./application-wire";
+import { diagnosis, libraryJobs } from "./application-worker-library";
+import { workerSweep } from "./application-worker-probe";
+import { requestSync, shadows } from "./application-worker-sync";
+import { maintenance } from "./application-worker-maintenance";
+import { discoveryJobs } from "./application-worker-discovery";
+import { bookJobs } from "./application-worker-books";
+import { videoJobs } from "./application-worker-video";
+import { orderedJobs } from "./application-worker-ordered";
 
 // Unlike the exhaustive sweep, execute these decisions and check what the
 // caller receives, as well as what the decision (before presentation) can see.
@@ -111,3 +119,25 @@ test("A2.1 deny unrelated writes and hidden context access from a dispatched rea
   expect(version.get()).not.toEqual(before);
   expect(active.values()).toEqual([[wire.admin.id]]);
 });
+
+async function dispatchWorkers(hostile: boolean) {
+  const sweep = workerSweep(hostile);
+  await libraryJobs(sweep);
+  await diagnosis(sweep);
+  await maintenance(sweep);
+  await requestSync(sweep);
+  await shadows(sweep);
+  await discoveryJobs(sweep);
+  await bookJobs(sweep);
+  await videoJobs(sweep);
+  await orderedJobs(sweep);
+  return sweep;
+}
+
+test("A2.2 probe actual handler values for every dispatched job kind", async () => {
+  (await dispatchWorkers(false)).verify();
+}, 30_000);
+
+test("A2.2 reject extra powers reachable through supplied worker dependencies", async () => {
+  (await dispatchWorkers(true)).verify();
+}, 30_000);

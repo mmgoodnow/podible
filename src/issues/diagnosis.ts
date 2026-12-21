@@ -2,12 +2,17 @@ import OpenAI, { type ClientOptions } from "openai";
 import { zodTextFormat } from "openai/helpers/zod";
 import { TEXT_AGENT_MODEL } from "../ai-models";
 import type { AppSettings } from "@podible/application/settings-schema";
-import type { Access } from "../runtime/store-ports";
 import { currentEffects, effectCheckpoint } from "../runtime/execution-effects";
 import { screenIssueAssessmentSchema, screenIssueCheckForFocus, screenIssueDecisionSchema, screenIssueEvidenceSchema,
   type ScreenIssueAssessment, type ScreenIssueEvidence } from "./contracts";
 
-type Assess = (evidence: ScreenIssueEvidence) => Promise<unknown>;
+export type Assess = (evidence: ScreenIssueEvidence) => Promise<unknown>;
+export type Diagnosis = {
+  readInput(): { saved: ScreenIssueAssessment } | { evidence: ScreenIssueEvidence; checkedAt: string } | null;
+  assess?: Assess;
+  save(assessment: ScreenIssueAssessment): ScreenIssueAssessment | null;
+  assertActive(): void;
+};
 type DiagnosisResult = { status: "assessed"; assessment: ScreenIssueAssessment } | { status: "unavailable" | "failed" };
 
 const instructions = `Choose a focus from currentFinding; use filedFinding for context if it changed. These are publication records, not live Plex/file checks. A show record covers at least one episode, not necessarily the whole show. Historical loss or absent records don't prove current loss. Don't claim a verified cause or repair.
@@ -30,16 +35,12 @@ export function createScreenIssueAssessor(
   };
 }
 
-export async function diagnoseScreenIssue(repo: Access<"screenIssues" | "readSettings">, reportId: number, assess?: Assess): Promise<DiagnosisResult | null> {
-  const issues = repo.screenIssues;
-  const input = issues.diagnosisInput(reportId);
+export async function diagnoseScreenIssue({ readInput, assess, save, assertActive }: Diagnosis): Promise<DiagnosisResult | null> {
+  assertActive();
+  const input = readInput();
   if (!input) return null;
-  if (input.saved) return { status: "assessed", assessment: input.saved };
-  if (!assess) {
-    const settings = repo.readSettings()?.agents;
-    if (!settings?.apiKey.trim()) return { status: "unavailable" };
-    assess = createScreenIssueAssessor(settings);
-  }
+  if ("saved" in input) return { status: "assessed", assessment: input.saved };
+  if (!assess) return { status: "unavailable" };
 
   let assessment;
   try {
@@ -51,6 +52,7 @@ export async function diagnoseScreenIssue(repo: Access<"screenIssues" | "readSet
     // Provider errors and rejected output can contain private request details.
     return { status: "failed" };
   }
-  const saved = issues.saveAssessment(reportId, assessment);
+  assertActive();
+  const saved = save(assessment);
   return saved ? { status: "assessed", assessment: saved } : null;
 }

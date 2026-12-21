@@ -1,10 +1,10 @@
-import { log, type LogSink } from "@podible/application/capabilities";
-import { ownsMaintenance, type Maintenance, type Stores, type Settings } from "../runtime/capabilities";
+import type { JobStore } from "../db/job-store";
+import type { ItemJobs } from "../db/lifecycle/item-jobs";
+import type { TorrentRecordsRepo } from "../db/torrent-records";
+import type { CrossSeedRepo } from "./cross-seed-state";
 import path from "node:path";
 import { promises as fs } from "node:fs";
 import { z } from "zod";
-import { managedClient } from "./managed-transmission";
-import { formatJobs } from "@podible/application/formats";
 import { readLayoutReceipt, validateSeedLayout, verifySeedLayout } from "./seed-layout-evidence";
 import { seedControls } from "./transfer-controls";
 import { seedBlocked } from "./reuse-policy";
@@ -15,8 +15,6 @@ import { assertReusePath } from "./reuse-plan";
 import { reuseDigest } from "@podible/application/reuse-digest";
 import { withRegistrationLock } from "./torrent-use";
 
-const cursorKey = "cross-seed:optimistic-monitor-cursor";
-const coverageCursorKey = "cross-seed:tv-layout-coverage-cursor";
 export type CrossSeedMonitorAdapters = { client?: (scope: CrossSeedScope) => TorrentClient | Promise<TorrentClient> };
 
 /** Recover old layout coverage using metadata and symlinks, never media reads. */
@@ -52,73 +50,94 @@ export async function readTvCrossSeedLayoutCoverage(managedRoot: string, clientI
   return [...paths].sort();
 }
 
-export async function reconcileTvCrossSeedCoverage(ctx: Stores<"crossSeed" | "getJsonState" | "setJsonState"> & Settings<"tv"> & Maintenance) {
-  if (!ownsMaintenance(ctx)) throw new Error("Coverage repair requires durable execution");
-  const active = ctx.assertOperationActive;
-  const cursor = ctx.repo.getJsonState<string>(coverageCursorKey) ?? "";
-  const limit = 10, candidates = ctx.repo.crossSeed.tvLayoutCoverageCandidates(cursor, limit);
+type MonitorCursor = {
+  active(): void;
+  cursor(): string;
+  saveCursor(next: string): void;
+};
+
+export async function reconcileTvCrossSeedCoverage(ctx: MonitorCursor & {
+  tvRoot(): string;
+  crossSeed: Pick<CrossSeedRepo, "tvLayoutCoverageCandidates" | "registrationOwner" | "recordTvLayoutCoverage">;
+}) {
+  const { active } = ctx;
+  active();
+  const cursor = ctx.cursor();
+  const limit = 10, candidates = ctx.crossSeed.tvLayoutCoverageCandidates(cursor, limit);
   for (const candidate of candidates) {
     active();
-    if (ctx.repo.crossSeed.registrationOwner({ clientId: candidate.clientId, nativeId: candidate.nativeId }) !== candidate.operationId) continue;
-    const root = ctx.getSettings().tv.managedRoot;
+    if (ctx.crossSeed.registrationOwner({ clientId: candidate.clientId, nativeId: candidate.nativeId }) !== candidate.operationId) continue;
+    const root = ctx.tvRoot();
     try {
       const paths = await readTvCrossSeedLayoutCoverage(root, candidate.clientId, candidate.locationJson, active);
       active();
-      if (ctx.getSettings().tv.managedRoot === root) ctx.repo.crossSeed.recordTvLayoutCoverage(candidate, paths);
+      if (ctx.tvRoot() === root) ctx.crossSeed.recordTvLayoutCoverage(candidate, paths);
     } catch {
       active(); // Missing or invalid layouts are not evidence.
     }
   }
   const next = candidates.length === limit ? candidates.at(-1)!.operationId : "";
-  if (next !== cursor) { active(); ctx.repo.setJsonState(coverageCursorKey, next); }
+  if (next !== cursor) { active(); ctx.saveCursor(next); }
 }
 
-export type SeedMonitor = Stores<"getJsonState" | "setJsonState" | "crossSeed" | "getJobStatus" |
-  "itemJobs" | "reuseTorrent" | "releaseHealth"> & Settings & LogSink & Maintenance & {
-  itemServices?: Pick<import("./item-family").ItemServices, "client" | "storage">;
+type SeedCheck = {
+  active(): void;
+  log(message: string): void;
+  crossSeed: Pick<CrossSeedRepo, "optimisticRegistration" | "receipt"> & Parameters<typeof seedControls>[1];
+  receipt(): { jobId: number; source: { scope: CrossSeedScope } | { transferId: string } } | null;
+  registrationFiles: ItemJobs["registrationFiles"];
+  reuseTorrent(ref: { clientId: string; nativeId: string }): ReturnType<TorrentRecordsRepo["get"]>;
+  getJobStatus: JobStore["getJobStatus"];
+  releaseHealth: Parameters<typeof seedBlocked>[0]["releaseHealth"];
+  roots: Parameters<typeof validateSeedLayout>[0]["getSettings"];
+  itemDownloads?: string;
+  client(scope: CrossSeedScope | undefined, downloads: string): Promise<Parameters<typeof seedControls>[0]>;
+};
+
+export async function checkOptimisticSeed(ctx: SeedCheck, operationId: string) {
+  const { active, crossSeed } = ctx;
+  active();
+  const current = crossSeed.optimisticRegistration(operationId);
+  const receipt = ctx.receipt();
+  if (!current || !receipt) return;
+  const status = ctx.getJobStatus(receipt.jobId);
+  if (status === "queued" || status === "running" || !crossSeed.ownsOptimisticRegistration(operationId)) return;
+  const { source } = receipt;
+  try {
+    const layout = () => {
+      if ("scope" in source) return validateSeedLayout({ assertOperationActive: active, getSettings: ctx.roots,
+        repo: { crossSeed: { receipt: crossSeed.receipt } } }, current);
+      if (!ctx.itemDownloads) throw Error("Seed client not configured");
+      return verifySeedLayout({ assertOperationActive: active }, current, "items", ctx.itemDownloads);
+    };
+    const downloads = await layout();
+    const client = await ctx.client("scope" in source ? source.scope : undefined, downloads);
+    const item = "transferId" in source ? {
+      transfer: { ...current.ref, id: source.transferId }, files: ctx.registrationFiles(source.transferId),
+    } : undefined;
+    await seedControls(client, crossSeed, current, active, layout, () => {
+      const torrent = ctx.reuseTorrent(current.ref);
+      return !torrent || torrent.native_id !== current.plan.candidate.identity.v1 ||
+        seedBlocked({ releaseHealth: ctx.releaseHealth }, "scope" in source, torrent.offer_key, current.plan);
+    }, item).reconcileMismatch();
+  } catch {
+    active();
+    ctx.log(`[cross-seed-monitor] operation=${operationId} retained for ownership/layout/removal reconciliation`);
+  }
+}
+
+export type SeedMonitor = MonitorCursor & {
+  batch(cursor: string, limit: number): readonly {
+    operationId: string; clientId: string; infoHash: string; check(): Promise<void>;
+  }[];
 };
 
 /** Scheduled stewardship invokes this after completed acquisition jobs have left execution. */
-export async function processOptimisticCrossSeeds(ctx: SeedMonitor, adapters: CrossSeedMonitorAdapters = {}): Promise<void> {
-  if (!ownsMaintenance(ctx)) throw new Error("Optimistic monitoring requires durable execution");
-  const active = ctx.assertOperationActive;
-  const cursor = ctx.repo.getJsonState<string>(cursorKey) ?? "";
-  const batch = ctx.repo.crossSeed.optimisticRegistrations(25, cursor);
-  for (const registration of batch) {
-    await withRegistrationLock(
-      { clientId: registration.ref.clientId, infoHash: registration.ref.nativeId }, async () => {
-        active();
-        const current = ctx.repo.crossSeed.optimisticRegistration(registration.operationId);
-        const receipt = ctx.repo.crossSeed.seedReceipt(registration.operationId);
-        if (!current || !receipt) return;
-        const status = ctx.repo.getJobStatus(receipt.jobId);
-        if (status === "queued" || status === "running" ||
-          !ctx.repo.crossSeed.ownsOptimisticRegistration(registration.operationId)) return;
-        try {
-          const services = ctx.itemServices;
-          const layout = () => {
-            if ("scope" in receipt.command) return validateSeedLayout(ctx,current);
-            if (!services) throw Error("Seed client not configured");
-            return verifySeedLayout(ctx,current,"items",services.storage.downloadRoot);
-          };
-          const downloads = await layout();
-          const {command} = receipt;
-          const client = "scope" in command
-            ? await (adapters.client?.(command.scope) ?? managedClient(formatJobs[command.scope.media].rootId,downloads))
-            : services!.client;
-          const item = "offer" in command ? {
-            transfer:{...current.ref,id:command.offer.transfer.id},files:ctx.repo.itemJobs.registrationFiles(command.offer.transfer.id),
-          } : undefined;
-          await seedControls(client,ctx.repo.crossSeed,current,active,layout,() => {
-            const torrent = ctx.repo.reuseTorrent(current.ref);
-            return !torrent || torrent.native_id !== current.plan.candidate.identity.v1 ||
-              seedBlocked(ctx.repo,"scope" in command,torrent.offer_key,current.plan);
-          },item).reconcileMismatch();
-        } catch {
-          active(); log(ctx, `[cross-seed-monitor] operation=${registration.operationId} retained for ownership/layout/removal reconciliation`);
-        }
-      });
-  }
-  active();
-  ctx.repo.setJsonState(cursorKey, batch.length === 25 ? batch.at(-1)!.operationId : "");
+export async function processOptimisticCrossSeeds(ctx: SeedMonitor): Promise<void> {
+  ctx.active();
+  const limit = 25, batch = ctx.batch(ctx.cursor(), limit);
+  for (const { clientId, infoHash, check } of batch)
+    await withRegistrationLock({ clientId, infoHash }, check);
+  ctx.active();
+  ctx.saveCursor(batch.length === limit ? batch.at(-1)!.operationId : "");
 }

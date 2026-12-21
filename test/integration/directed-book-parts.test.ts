@@ -1,3 +1,4 @@
+import { reviewBookCandidate } from "../../src/library/quality-agent";
 import { expect, spyOn, test } from "bun:test";
 import { join } from "node:path";
 import * as service from "../../src/library/service";
@@ -106,7 +107,7 @@ for (const media of ["audio", "ebook"] as const) {
     } else {
       if (media === "audio")
         await expect(finalizeAudioEdition(f.repo, owner, candidate)).rejects.toThrow("ordered parts");
-      else expect(await finalizeBookUpgrade(f.repo, f.settings, candidate)).toBe("retained");
+      else expect(await finalizeBookUpgrade(f.repo, (book,facts)=>reviewBookCandidate(f.settings,undefined,book,facts), candidate, ()=>{})).toBe("retained");
       expect(d.visible()).toBeUndefined();
     }
     expect(f.repo.assets.listAssetsByManifestation(candidate)).toHaveLength(1);
@@ -130,7 +131,7 @@ for (const media of ["audio", "ebook"] as const) {
       expect(f.repo.getJobStatus(owner)).toBe("cancelled");
       expect(f.signal(1)).toBe(0);
       if (media === "audio") await finalizeAudioEdition(f.repo, owner, candidate);
-      else await finalizeBookUpgrade(f.repo, f.settings, candidate);
+      else await finalizeBookUpgrade(f.repo, (book,facts)=>reviewBookCandidate(f.settings,undefined,book,facts), candidate, ()=>{});
       expect(f.repo.assets.findAssetByProducer(owner, 1)).toBeNull();
       expect(d.visible()).toBeUndefined();
       return;

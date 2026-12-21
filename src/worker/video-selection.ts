@@ -1,19 +1,16 @@
 import { rankReviewed, searchSources, type Discovery, type Member, type SearchInput } from "@podible/engine/choices";
-import { createHash } from "node:crypto";
 import type { MovieRun, TvRun } from "./video-attempt";
 import { acceptCandidate } from "@podible/engine/rules";
 import { videoFactsSchema } from "@podible/video/quality";
-import { completeTvSource, reusableTvSources, tvSourceSchema, type TvSource } from "../tv/source-reuse";
+import { completeTvSource, tvSourceSchema, type TvSource } from "../tv/source-reuse";
 import { assertDownloadObservation, DOWNLOAD_STALL_MS } from "../media/download-lifecycle";
 import { TorrentNotFoundError, type TorrentSnapshot } from "../media/torrent-client";
 import { capacityStop } from "../media/download-capacity";
 import { isExecutionInterruption } from "../runtime/execution-control";
 import { NoMatch, reviewedPage, RejectedRelease, type Terminal } from "@podible/engine/acquisition";
 import { z } from "zod";
-import { refreshFeedOffer, refreshFeedOffers } from "../media/feed-offers";
 import { releaseOfferSchema, type ReleaseOffer } from "../media/release-offer";
 import type { ReleaseSearch } from "../media/offers";
-import { rememberSelectedCopies } from "../media/selected-copies";
 import { nextProviderDelay } from "@podible/application/providers";
 import { rankings } from "../media/ranking";
 import { probeReplacement, searchRanked, selectionCheckpoint, sourceMember, sourcePolicy } from "./selection";
@@ -77,7 +74,7 @@ function videoEvidence<P,T extends {reason:string},R,Local=never>(run: MovieRun 
   function reviewBatch<U>(query:Search<U>, position:number, distinct?:(member:Member)=>boolean) {
     return (offers:ReleaseOffer[],complete:boolean,limited:boolean) => {
       const repair = spec.repair?.() ?? null;
-      return reviewSources(refreshFeedOffers(repo,scope.media,offers),{
+      return reviewSources(ctx.refreshOffers(offers),{
         position,distinct,complete:complete && input.kind === "search" && repair === null,
       },async (pool,allowDecisions) => {
         if (distinct && !pool.offers.length) return {selections:[],pick:undefined};
@@ -105,7 +102,7 @@ function videoEvidence<P,T extends {reason:string},R,Local=never>(run: MovieRun 
   function search<U>(query:Search<U>, position:number, distinct?:(member:Member)=>boolean,
     plan?:ReturnType<typeof sources>) {
     active();
-    return searchRanked(ctx,{sources:plan, probe:!!distinct, ...query, review:reviewBatch(query,position,distinct)});
+    return searchRanked({assertOperationActive:ctx.assertOperationActive,deferProvider:ctx.deferProvider},{sources:plan, probe:!!distinct, ...query, review:reviewBatch(query,position,distinct)});
   }
 
   const includes = (source:ReturnType<typeof sources>[number],offer:ReleaseOffer) =>
@@ -152,7 +149,7 @@ function videoEvidence<P,T extends {reason:string},R,Local=never>(run: MovieRun 
       if (promotion && !promotion.valid()) return new NoMatch(promotion.stale);
       const position = spec.position(plan), pick = choice.pick;
       const {review} = choice;
-      const offer = restored ? refreshFeedOffer(repo,scope.media,choice.offer) : choice.offer;
+      const offer = restored ? ctx.refreshOffers([choice.offer])[0]! : choice.offer;
       const failure = restored && (reason(offer) ?? (!sources().some(s=>includes(s,offer)) ? "coverage" : undefined));
       if (failure === "excluded") return "retry" as const;
       if (failure === "blocked" && spec.repair)
@@ -166,7 +163,7 @@ function videoEvidence<P,T extends {reason:string},R,Local=never>(run: MovieRun 
       return {release:spec.release(plan,offer,review,restored),parts:[offer],pin() {
         active();
         const copies = pick?.matchingOffers ?? [];
-        if (!promotion) rememberSelectedCopies(repo,scope,acquisitionId,offer,copies);
+        if (!promotion) ctx.rememberCopies(offer,copies);
         const attempts = promotion ? [{offer,review:promotion.defer(review,copies)}] : [{offer,review},...remaining];
         const {rankingId:id} = reserve(position,plans.rank(attempts,position),pick?.unreviewed.length ? pick.unreviewed : null);
         if (pick) run.repo.decision(acquisitionId,{...spec.decision(pick,id),attempt:position});
@@ -227,10 +224,10 @@ const movieReview = z.object({facts:videoFactsSchema,reason:z.string()});
 
 export function movieSelection(run:MovieRun) {
   const {ctx,services,target,movie,settings,manual,initial,policy,current,emit} = run;
-  const maximumBytes = settings.movies.maximumReleaseBytes;
+  const maximumBytes = settings.maximumReleaseBytes;
   return videoEvidence(run,{
     media:"movie",schema:movieReview,maximumBytes,
-    rules:[ctx.repo.jobExecutionGeneration(run.job.id),run.configuration,target.revision,initial.currentVersionId,
+    rules:[ctx.generation,run.configuration,target.revision,initial.currentVersionId,
       policy,maximumBytes,manual.manualOffer?.key,manual.feedOffers?.map(o => o.key)],
     discovery:{attempt:(position:number) => position},position:(attempt:number) => attempt,
     input:manual.manualOffer ? {kind:"fixed",offer:manual.manualOffer} :
@@ -282,22 +279,13 @@ type Episode = TvRun["episodes"][number];
 type PackReview = {reason:string; matchingOffers?:ReleaseOffer[]};
 
 function packEvidence(run:TvRun,single:(item:Episode) => Search<PackReview>) {
-  const {repo,ctx,acquisition:{id},target,services,entry,episodes,snapshot,active,intake,history} = run;
+  const {repo,ctx,acquisition:{id},services,entry,episodes,snapshot,active,intake,history} = run;
   const {client} = services;
   const identity = (source:TvSource) => source.ref.clientId+":"+source.ref.nativeId;
   const tried = new Set(snapshot.reuseSources.map(row => identity(row.source)));
   const unused = (source:TvSource) => !tried.has(identity(source)) && !history.excludes(source.offerKey,source.ref.nativeId);
   const blocked = (source:TvSource) => ctx.repo.releaseHealth.isOfferBlocked({key:source.offerKey,infoHash:source.ref.nativeId});
-  const livePacks = () => {
-    const rows = repo.siblingPackEvidence(target.id,id).map(row => ({
-      id:row.torrent_id,evidence:row.source_json,jobs:JSON.parse(row.job_ids_json) as number[],
-    }));
-    const statuses = ctx.repo.getJobStatuses(rows.flatMap(row => row.jobs));
-    return rows.flatMap(row => {
-      const jobs = row.jobs.filter(job => ["queued","running"].includes(statuses.get(job) ?? ""));
-      return jobs.length ? [{...row,jobs}] : [];
-    });
-  };
+  const livePacks = ctx.livePacks;
   // A paused add may still be waiting for its writer to start it.
   const canWaitForPack = (seen:TorrentSnapshot) => !seen.complete && seen.state !== "seeding" &&
     !seen.seedOnly && !seen.integrityError && seen.errorKind !== "storage";
@@ -317,7 +305,7 @@ function packEvidence(run:TvRun,single:(item:Episode) => Search<PackReview>) {
     blocked,livePacks,canWaitForPack,coverPack,stallDeadlineMs:services.timing?.stallMs ?? DOWNLOAD_STALL_MS,
     async available() {
       active();
-      const retained = await reusableTvSources(ctx.repo,target.id,id,snapshot.episodeIds);
+      const retained = await ctx.sources.reusableSources(snapshot.episodeIds);
       const fresh = retained.sources.filter(row => unused(row.source));
       for (const row of fresh) tried.add(identity(row.source));
       return fresh;
@@ -357,17 +345,17 @@ type LocalPack = {kind:"reuse";plan:Attempt;reusable:TvSource} |
 export function tvSelection(run:TvRun) {
   const {ctx,entry,episodes,policy,history,settings,promotion,intake,services,snapshot,packProbes} = run;
   const sharedSearch = async (wave: string, scoped = false, queryEpisodes = episodes) => {
-    const key=intake.searchGroup && !scoped ? `tv-search:${intake.searchGroup}:${wave}` : null;
-    const fingerprint=createHash("sha256").update(JSON.stringify([ctx.getSettings(),entry.key,entry.title])).digest("hex");
-    const saved=key ? ctx.repo.getJsonState<{fingerprint:string;capturedAt:number;value:Awaited<ReturnType<typeof services["search"]>>}>(key) : null;
+    const shared = !!intake.searchGroup && !scoped;
+    const fingerprint = ctx.searchCache.fingerprint(entry);
+    const saved = shared ? ctx.searchCache.read(wave) : null;
     if(saved?.fingerprint===fingerprint && !saved.value.deferred?.length &&
         Date.now()-saved.capturedAt>=0 && Date.now()-saved.capturedAt<30*60_000) return saved.value;
-    const value=await services.search(entry, undefined, key ? undefined : queryEpisodes);
+    const value=await services.search(entry, shared ? undefined : queryEpisodes);
     run.active();
-    if(key && !value.deferred?.length) ctx.repo.setJsonState(key,{fingerprint,capturedAt:Date.now(),value});
+    if(shared && !value.deferred?.length) ctx.searchCache.save(wave,{fingerprint,capturedAt:Date.now(),value});
     return value;
   };
-  const maximumBytes = settings.tv.maximumReleaseBytes;
+  const maximumBytes = settings.maximumReleaseBytes;
   const review = (wanted:Episode[]):Search<PackReview>["review"] => async (offers,{limited,allowDecisions,discovered}) => {
     const facts = {entry,episodes:wanted,policy,offers,excludedHashes:history.excludedTransfers,maximumReleaseBytes:maximumBytes ?? undefined};
     if (!promotion) {
@@ -399,7 +387,7 @@ export function tvSelection(run:TvRun) {
   const choices = videoEvidence(run,{
     media:"tv",maximumBytes,
     schema:z.object({reason:z.string(),matchingOffers:releaseOfferSchema.array().optional()}),
-    rules:[ctx.repo.jobExecutionGeneration(run.job.id),run.expected,snapshot.episodeIds,policy,promotion?.fingerprint,intake.feedOffers?.map(o => o.key)],
+    rules:[ctx.generation,run.expected,snapshot.episodeIds,policy,promotion?.fingerprint,intake.feedOffers?.map(o => o.key)],
     input:intake.feedOffers?.length ? {kind:promotion ? "feed-only" : "feed",offers:intake.feedOffers} : {kind:"search"},
     discovery:{
       retained:snapshot.reuseSources.map(row => reuse(row.source,row.skipFileIndexes)),

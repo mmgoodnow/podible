@@ -18,7 +18,7 @@ export function seasonPolicy(repo: ConstructorParameters<typeof TvRetentionServi
   return {
     reservation: eviction, intentRevision: plan.intentRevision, intent: () => repo.retention.get(tvEvictionKey(plan)),
     demandChanged: () => repository.demandChanged(plan),
-    mount: videoMount(repo,root,"tv"), checkpoint: "tv-retention", directory: ".podible-tv-retention",
+    mount: videoMount(repo,root,"tv",() => repo.readSettings()?.tv.managedRoot), checkpoint: "tv-retention", directory: ".podible-tv-retention",
     afterCheckpoint: adapters.afterCheckpoint, reclaimableAllocation: adapters.reclaimableAllocation, observeDisk: adapters.observeDisk,
     digest: name => retentionDigest(name, budget()),
     checkProof(file, sha256) {
@@ -37,7 +37,8 @@ export function seasonPolicy(repo: ConstructorParameters<typeof TvRetentionServi
       },
       seeds: (objects, file) => observeIndependentSeeds(seasonSeeds, { root, objects,
         downloads: plan.downloads.filter(d => d.fileIds.includes(file.id)).map(d => ({ ...d, fileIds: [file.id] })),
-        memberProofs: plan.seedProofs.filter(proof => proof.fileId === file.id), budget: budget(), transmission: adapters.transmission }),
+        memberProofs: plan.seedProofs.filter(proof => proof.fileId === file.id), budget: budget(),
+        transmission: adapters.transmission, seedObservation: adapters.seedObservation }),
       async playback() {
         const settings = repo.readSettings();
         if (!settings) return false;

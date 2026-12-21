@@ -1,37 +1,47 @@
 import { openDatabase } from "../../src/db";
+import { spyOn } from "bun:test";
+import { BooksRepo } from "../../src/repo";
+import * as openLibrary from "../../src/library/openlibrary";
+import { currentEffects } from "../../src/runtime/execution-effects";
 import { bootBackgroundWorker } from "../../src/runtime/worker-bootstrap";
 import { workerData } from "node:worker_threads";
 
-await bootBackgroundWorker({ startupMaintenance: false, execution: {
-  leaseMs: 4500,
-  async processJob(ctx, job) {
-    const payload = JSON.parse(job.payload_json ?? "{}");
-    const generation = ctx.repo.jobExecutionGeneration(job.id);
-    if (payload.op === "crash" && !ctx.repo.getJsonState(`crashed:${job.id}`)) {
-      ctx.repo.setJsonState(`checkpoint:${job.id}`, true);
-      ctx.repo.setJsonState(`crashed:${job.id}`, true);
-      process.exit(7);
-    }
-    {
-      ctx.repo.setJsonState(`entered:${job.id}`, true);
-      if (payload.op === "cpu" || payload.op === "lock") {
-        const db = openDatabase(workerData.databasePath);
-        try {
-          const work = () => {
-            const end = Date.now() + Number(payload.ms ?? 1000);
-            while (Date.now() < end) { /* Deliberately block only the worker's JS thread. */ }
-          };
-          if (payload.op === "lock") db.transaction(() => {
-            db.query("UPDATE app_state SET updated_at=updated_at WHERE key=?").run(`entered:${job.id}`);
-            work();
-          }).immediate();
-          else work();
-        } finally { db.close(); }
-      } else if (payload.op === "wait") await Bun.sleep(Number(payload.ms ?? 5000));
-      ctx.assertOperationActive!();
-      ctx.repo.setJsonState(`finished:${job.id}:${generation}`, true);
-      ctx.repo.setJsonState(`finished:${job.id}`, true);
-    }
-    return "done";
-  },
-} });
+using db = openDatabase(workerData.databasePath);
+const fixture = new BooksRepo(db);
+if (!fixture.catalog.findBookByTitleAuthor("Worker", "Fixture"))
+  fixture.catalog.createBook({ title: "Worker", author: "Fixture" });
+
+// Observe the actual guarded metadata publication, not the provider returning.
+// Include the generation supplied by that lookup, never the current generation
+// at commit time: a stale callback must not get credit for the new worker.
+db.exec(`CREATE TRIGGER IF NOT EXISTS fixture_hydrated AFTER UPDATE OF description ON books
+  WHEN NEW.description LIKE 'finished:%'
+  BEGIN
+    INSERT OR REPLACE INTO app_state(key,value_json,updated_at) VALUES(NEW.description,'true','fixture');
+    INSERT OR REPLACE INTO app_state(key,value_json,updated_at)
+      VALUES(substr(NEW.description,1,8+instr(substr(NEW.description,10),':')),'true','fixture');
+  END`);
+using lookup = spyOn(openLibrary, "fetchOpenLibraryMetadata").mockImplementation(async () => {
+  const id = currentEffects()!.jobId;
+  const payload = JSON.parse(fixture.getJob(id)!.payload_json ?? "{}");
+  const generation = fixture.jobExecutionGeneration(id);
+  if (payload.op === "crash" && !fixture.getJsonState(`crashed:${id}`)) {
+    fixture.setJsonState(`checkpoint:${id}`, true);
+    fixture.setJsonState(`crashed:${id}`, true);
+    process.exit(7);
+  }
+  fixture.setJsonState(`entered:${id}`, true);
+  if (payload.op === "cpu" || payload.op === "lock") {
+    const work = () => {
+      const end = Date.now() + Number(payload.ms ?? 1000);
+      while (Date.now() < end) { /* Deliberately block only the worker's JS thread. */ }
+    };
+    if (payload.op === "lock") db.transaction(() => {
+      db.query("UPDATE app_state SET updated_at=updated_at WHERE key=?").run(`entered:${id}`);
+      work();
+    }).immediate();
+    else work();
+  } else if (payload.op === "wait") await Bun.sleep(Number(payload.ms ?? 5000));
+  return { description: `finished:${id}:${generation}` };
+});
+await bootBackgroundWorker({ startupMaintenance: false, execution: { leaseMs: 4500 } });

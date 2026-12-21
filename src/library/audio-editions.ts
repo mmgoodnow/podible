@@ -6,12 +6,20 @@ import {
 import { physicalFileProof } from "../media/file-inventory";
 import { bookPartWriters } from "./book-parts";
 import { z } from "zod";
-import type { Access } from "../runtime/store-ports";
+import type { JobStore } from "../db/job-store";
+import type { AcquisitionParts } from "../db/lifecycle/parts";
+import type { BookAssets } from "./book-assets";
+import type { BookCatalog } from "./book-catalog";
 
 export { audioEditionLabels, audioEditionSchema, type AudioEdition };
 export { matchesPerformance, performanceFields } from "@podible/books/performance";
 
-type EditionStatusReads = Access<"latestDiscovery" | "assets" | "getJobStatus" | "acquisitionParts" | "getJobs" | "discoveryDecision">;
+type Decision = Pick<JobStore,"discoveryDecision">;
+type Update = Decision & Pick<JobStore,"saveDiscoveryDecision">;
+type Assignment = { acquisitionParts: Pick<AcquisitionParts,"requestedParts"> };
+type EditionStatusReads = Decision & Assignment & Pick<JobStore,"latestDiscovery" | "getJobStatus" | "getJobs"> & {
+  assets: Pick<BookAssets,"editions">;
+};
 
 const id = z.int().positive();
 const decision = z.strictObject({
@@ -29,13 +37,13 @@ export const audioEditionStatusSchema = z.object({
 });
 type Status = z.infer<typeof audioEditionStatusSchema>;
 
-function getRequest(repo: Access<"discoveryDecision">, jobId: number): EditionRequest {
+function getRequest(repo: Decision, jobId: number): EditionRequest {
   const request = decision.parse(repo.discoveryDecision(jobId));
   if (request.policy !== policy(request.edition,request.spec ?? {})) throw Error("Audiobook policy changed");
   return request;
 }
 
-export function recoveryPerformance(repo:Access<"latestDiscovery" | "discoveryDecision">,bookId:number,key:string) {
+export function recoveryPerformance(repo:Decision & Pick<JobStore,"latestDiscovery">,bookId:number,key:string) {
   const existing = repo.latestDiscovery(bookId,key);
   if (existing===null) throw Error("Missing performance evidence");
   const {edition,spec,policy,bookId:owner} = getRequest(repo,existing);
@@ -64,7 +72,7 @@ export function readAudioEditionStatus(repo: EditionStatusReads, bookId: number,
   return status(!downstream.length && request.noMatch && parent === "succeeded" ? "no_match" : "failed");
 }
 
-export function queueAudioEditionRequest(repo: EditionStatusReads & Access<"transaction" | "catalog" | "admit">, bookId: number, edition: AudioEdition, userId?:number, spec:Constraints={}): Status {
+export function queueAudioEditionRequest(repo: EditionStatusReads & Pick<JobStore,"transaction" | "admit"> & {catalog:Pick<BookCatalog,"recordRequest">}, bookId: number, edition: AudioEdition, userId?:number, spec:Constraints={}): Status {
   return repo.transaction(() => {
     if (userId != null) repo.catalog.recordRequest(bookId,userId,undefined,policy(edition,spec));
     const existing = readAudioEditionStatus(repo, bookId, edition,spec);
@@ -78,7 +86,7 @@ export function queueAudioEditionRequest(repo: EditionStatusReads & Access<"tran
   });
 }
 
-export function requireAudioEditionRequest(repo: Access<"latestDiscovery" | "discoveryDecision">, jobId: number, bookId: number, edition: AudioEdition) {
+export function requireAudioEditionRequest(repo: Decision & Pick<JobStore,"latestDiscovery">, jobId: number, bookId: number, edition: AudioEdition) {
   const request = getRequest(repo, jobId);
   const spec = constraints.parse(request.spec ?? {});
   if (request.bookId !== bookId || request.edition !== edition || repo.latestDiscovery(bookId,policy(edition,spec)) !== jobId)
@@ -86,13 +94,13 @@ export function requireAudioEditionRequest(repo: Access<"latestDiscovery" | "dis
   return spec;
 }
 
-export function markAudioEditionNoMatch(repo: Access<"discoveryDecision" | "saveDiscoveryDecision">, jobId: number): void {
+export function markAudioEditionNoMatch(repo: Update, jobId: number): void {
   const request = getRequest(repo, jobId);
   // A failed import with assigned parts takes precedence over this search outcome.
   repo.saveDiscoveryDecision(jobId, { ...request, noMatch: true });
 }
 
-export function stageAudioEdition(repo: Access<"discoveryDecision" | "saveDiscoveryDecision" | "assets">, jobId: number, id: number, count: number): void {
+export function stageAudioEdition(repo: Update & {assets:Pick<BookAssets,"getManifestation">}, jobId: number, id: number, count: number): void {
   const request = getRequest(repo, jobId);
   const manifestation = repo.assets.getManifestation(id);
   if (manifestation?.book_id !== request.bookId || manifestation.kind !== "audio")
@@ -102,7 +110,7 @@ export function stageAudioEdition(repo: Access<"discoveryDecision" | "saveDiscov
   if (!request.candidate) repo.saveDiscoveryDecision(jobId, { ...request, candidate: { id, count } });
 }
 
-export function audioEditionPart(repo: Access<"discoveryDecision" | "acquisitionParts">, jobId: number, id: number | null, index: number | null) {
+export function audioEditionPart(repo: Decision & Assignment, jobId: number, id: number | null, index: number | null) {
   const request = getRequest(repo, jobId);
   const candidate = request.candidate;
   if (!candidate || candidate.id !== id || index === null || index < 0 || index >= candidate.count)
@@ -112,7 +120,10 @@ export function audioEditionPart(repo: Access<"discoveryDecision" | "acquisition
 
 export async function finalizeAudioEdition(
   repo: Parameters<typeof bookPartWriters>[0] &
-    Access<"assets" | "transaction" | "latestDiscovery" | "saveDiscoveryDecision" | "discoveryDecision">,
+    Update & Assignment & Pick<JobStore,"transaction" | "latestDiscovery"> & {
+      assets: Pick<BookAssets,"getManifestation" | "listAssetsByManifestation" | "isManifestationBlocked" |
+        "editions" | "stageSelection" | "settleSelection">;
+    },
   jobId: number, manifestationId: number, assertWanted?: () => void,
 ) {
   const version = repo.assets.getManifestation(manifestationId);

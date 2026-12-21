@@ -1,4 +1,5 @@
 import type { LibraryBook, ReleaseRow } from "../../app-types";
+import type { JobStore } from "../../db/job-store";
 import {
   acquireBook, authorBooks, bookDetail, bootstrapLibrary, chooseBookReleases, createBook, deleteBook,
   inProgressBooks, listReleases, queueRefresh, readLibraryPage, rehydrateBooks, reportImportIssue,
@@ -6,10 +7,13 @@ import {
 } from "../../application/library";
 import { bindLibraryRefresh, type LibraryRefreshStore } from "../../application/library-refresh";
 import { buildLibraryPlayback, type PlaybackReads } from "../../application/playback";
+import type { BookAssets } from "../../library/book-assets";
+import type { BookCatalog } from "../../library/book-catalog";
 import type { BookReleases } from "../../library/book-releases";
 import { getBookTranscriptStatus, requestBookTranscription } from "../../library/chapter-analysis";
 import { createOrReuseBookFromOpenLibrary } from "../../library/create";
 import { hydrateBookFromOpenLibrary } from "../../library/hydration";
+import { bindHydration } from "../../library/hydration-source";
 import { searchOpenLibraryAuthor, searchOpenLibrarySeries } from "../../library/openlibrary";
 import { admitBookFormats, runSearch } from "../../library/service";
 import { queueBookSelection } from "../../media/book-selection";
@@ -19,13 +23,20 @@ import { torznabResultSchema } from "../../rpc/schemas";
 import { readBookTransfers } from "../acquisition-transfer";
 import { bind, bindPrivate, type RpcServices } from "./binding";
 
-type Sources = PlaybackReads & LibraryRefreshStore
+type Sources = { getSettings(): Parameters<typeof runSearch>[0] } & Pick<JobStore, "createJob">
+  & PlaybackReads & LibraryRefreshStore
   & Parameters<typeof bookDownloadClient>[0]
   & Parameters<typeof readBookTransfers>[0]
   & Parameters<typeof createOrReuseBookFromOpenLibrary>[0]
   & Parameters<typeof queueBookSelection>[0]
   & Parameters<typeof requestBookTranscription>[0]
-  & { bookReleases: Pick<BookReleases, "forBook"> };
+  & {
+    bookReleases: Pick<BookReleases, "forBook">;
+    assets: Pick<BookAssets, "listAssetsByBook">;
+    catalog: Pick<BookCatalog, "listBooks" | "claims" | "listBooksBySeries" | "listBooksByAuthor"
+      | "listInProgressBooks" | "deleteExpiredReleaseSearches" | "createReleaseSearch"
+      | "getReleaseSearch" | "listAllBooks" | "withdrawRequest" | "deleteBook">;
+  };
 
 function readProgress(store: Sources, services: RpcServices) {
   let client: ReturnType<typeof bookDownloadClient>;
@@ -266,7 +277,7 @@ export function bindings(store: Sources, services: RpcServices) {
           hydrate(id) {
             const book = targets.get(id);
             if (!book) throw new Error("Missing hydration target");
-            return hydrateBookFromOpenLibrary(store, book);
+            return hydrateBookFromOpenLibrary(bindHydration(store, book));
           },
         },
         present: result => result,

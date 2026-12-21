@@ -5,7 +5,7 @@ import { expect, spyOn, test } from "bun:test";
 import bencode from "bencode";
 import { createHash } from "node:crypto";
 import { queueCrossSeed } from "../../src/media/cross-seed";
-import { processOptimisticCrossSeeds } from "../../src/media/cross-seed-monitor";
+import * as monitorOperations from "../../src/media/cross-seed-monitor";
 import { storagePaths } from "../../src/media/managed-storage";
 import { formatJobs } from "@podible/application/formats";
 import { TorrentNotFoundError, type DownloadLocation, type TorrentClient } from "../../src/media/torrent-client";
@@ -19,8 +19,10 @@ import * as seedExecution from "../../src/media/seed-execution";
 import { basename, join, resolve } from "node:path";
 import { readFileSync, statSync } from "node:fs";
 import { LostLease } from "../../src/runtime/lease";
-import type { WorkerContext } from "../../src/worker/context";
+import type { WorkerHost } from "../fixtures/native-worker";
+import { tickJob } from "../fixtures/native-worker";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
+import { workerInvoker } from "../../src/worker/invoker";
 import { itemsRouter } from "../../src/rpc/items-router";
 import { infoHashFromTorrentBytes } from "../../src/media/torrent";
 import * as acquisition from "@podible/engine/acquisition";
@@ -38,6 +40,7 @@ import { fixtureMovie } from "../fixtures/movie-services";
 import * as pressure from "../fixtures/pressure";
 import { albumJourney, bookJourney, journeyClient, movieJourney, recoveryOffers, testBookJourney, tvJourney } from "../fixtures/journeys";
 import { maintenanceJourney } from "../fixtures/journey-retirement";
+import { reconcileWithdrawal } from "../fixtures/retirement-sweep";
 import { MINIMUM_SEED_SECONDS as minimum } from "../../src/media/torrent-stewardship-types";
 import * as controls from "../../src/media/transfer-controls";
 import { writeFileSync } from "node:fs";
@@ -90,6 +93,8 @@ for (const {family} of journeys) test(family + ": protect seeding obligations an
   if (albumRun) {
     const {disc,requestId} = albumRun;
     const services = { itemServices: disc.services };
+    using read = spyOn(disc.services.retirement, "read");
+    using remove = spyOn(disc.services.retirement, "removeRecord");
     const { jobId } = await rpcContext(repo, rpcToken(repo, f.user.id), services)
       .execute(itemsRouter.routes.withdraw, { requestId });
     expect(jobId).toBeNumber();
@@ -104,12 +109,19 @@ for (const {family} of journeys) test(family + ": protect seeding obligations an
     expect(disc.rpc.sends).toEqual([]);
     expect(retire).toHaveBeenCalledTimes(1);
     expect(retire.mock.calls[0]![1]).toMatchObject({clientId:client.id,hash:nativeId});
+    expect(read.mock.calls[0]![0]).toBe(retire.mock.calls[0]![1]);
+    expect(remove).not.toHaveBeenCalled();
     expect(disc.records.size).toBe(1);
     expect(files()).toEqual(before);
     retire.mockClear();
+    read.mockClear();
     disc.state.seedSeconds = minimum;
     await dispatchUntil(f,services,()=>repo.getJobStatus(jobId!)==="succeeded");
-    expect(retire.mock.calls[0]![0]).toBe(disc.services.retirement);
+    const binding = retire.mock.calls[0]![1];
+    expect(read.mock.calls[0]![0]).toBe(binding);
+    expect(remove).toHaveBeenCalledTimes(1);
+    expect(remove.mock.calls[0]![0]).toBe(binding);
+    expect(read.mock.calls.at(-1)![0]).toBe(binding);
     expect(disc.removals).toEqual(["original"]);
     expect(disc.records.size).toBe(0);
     expect(disc.rpc.sends).toHaveLength(1);
@@ -118,6 +130,8 @@ for (const {family} of journeys) test(family + ": protect seeding obligations an
   } else {
     const media = family === "book" ? "books" : family === "movie" ? "movies" : "tv";
     const {state,pass,daemon} = await maintenanceJourney(f,client,nativeId,media);
+    using read = spyOn(daemon, "read");
+    using remove = spyOn(daemon, "removeRecord");
     await pass();
     expect(state.reads).toEqual([minimum-1]);
     expect(state.removed).toEqual([]);
@@ -128,10 +142,16 @@ for (const {family} of journeys) test(family + ": protect seeding obligations an
     state.seconds = minimum;
     await pass();
     expect(repo.testRequests.pending().map(test=>test.phase)).toEqual(["withdrawn"]);
+    if (media !== "books") await reconcileWithdrawal(repo, media, client.id);
     expect(state.removed).toEqual([]);
+    expect(remove).not.toHaveBeenCalled();
+    read.mockClear();
     await pass();
     expect(state.removed).toEqual([nativeId]);
-    expect(retire.mock.calls[0]![0]).toBe(daemon);
+    const binding = retire.mock.calls[0]![1];
+    expect(read.mock.calls.filter(([candidate]) => candidate === binding).length).toBeGreaterThanOrEqual(2);
+    expect(remove).toHaveBeenCalledTimes(1);
+    expect(remove.mock.calls[0]![0]).toBe(binding);
     expect(state.absent).toBe(1);
     expect(repo.registrations.review({clientId:client.id,infoHash:nativeId}).status).toBe("retired");
     await pass();
@@ -233,7 +253,7 @@ for (const { family } of journeys) for (const late of [false,true]) test(family 
     }
     return {results:listings,failures:[]};
   }) : undefined;
-  const services: Partial<WorkerContext> = ports;
+  const services: Partial<WorkerHost> = ports;
   const writer = family === "book" ? f.repo.listJobsByType("acquire")[0]!.id : null;
   const client = journeyClient(services);
   // A checkpoint constructed only for restoration is not evidence of selection.
@@ -632,9 +652,17 @@ for (const { family } of journeys) test(family + ": cross-seed exact published f
   const client: Pick<TorrentClient,"ensureAdded"> = seed.client;
   expect(f.repo.getJob(seed.jobId)!.type).toBe("torrent_reuse");
   const executing = new AsyncLocalStorage<string>();
-  const execute = seedExecution.executeSeed;
-  using program = spyOn(seedExecution,"executeSeed").mockImplementation(input =>
-    executing.run(String(input.receipt.jobId),() => execute(input)));
+  const invoke = workerInvoker.invoke;
+  const hashes: string[] = [];
+  using program = spyOn(workerInvoker, "invoke").mockImplementation((kind, operation, dependencies, input) => {
+    const call = () => invoke(kind, operation, dependencies, input);
+    if (kind !== "torrent_reuse") return call();
+    expect(Object.is(operation, seedExecution.executeSeed)).toBe(true);
+    const request = input as Parameters<typeof seedExecution.executeSeed>[1];
+    if (!("commandHash" in request)) throw Error("Missing seed command");
+    hashes.push(request.commandHash);
+    return executing.run(String(currentEffects()!.jobId), call);
+  });
   const plan = reusePlanning.planContentReuse;
   using planning = spyOn(reusePlanning,"planContentReuse").mockImplementation(input => {
     expect(executing.getStore()).toBe(String(seed.jobId));
@@ -698,6 +726,8 @@ for (const { family } of journeys) test(family + ": cross-seed exact published f
   expect(planning).toHaveBeenCalled();
   const operationId = String(intent[0]![0]);
   if ("operationId" in seed) expect(operationId).toBe(seed.operationId);
+  expect(hashes.length).toBeGreaterThanOrEqual(2);
+  expect(new Set(hashes)).toEqual(new Set([f.repo.crossSeed.seedReceipt(operationId)!.commandHash]));
   const size = "size" in seed ? seed.size : [...new Set(files)].reduce((sum,file)=>sum+statSync(file).size,0);
   expect(f.repo.crossSeed.seedReceipt(operationId)).toMatchObject({
     jobId:seed.jobId, commandHash:expect.any(String),
@@ -705,15 +735,22 @@ for (const { family } of journeys) test(family + ": cross-seed exact published f
   });
   // A mismatch can arrive after the job and its lease have gone away.
   await f.reopen();
-  const maintenance = f.repo.createJob({type:"torrent_stewardship_collect",maxAttempts:1});
-  const context = {...pressure.claimMaintenance(f.repo,maintenance.id)(), ...seed.services};
-  const monitor = () => processOptimisticCrossSeeds(context,
-    "operationId" in seed ? {client:()=>seed.client} : {});
+  using checks = spyOn(monitorOperations, "processOptimisticCrossSeeds");
+  const monitor = async () => {
+    const maintenance = f.repo.createJob({type:"torrent_stewardship_collect",maxAttempts:1});
+    await tickJob({ ...f.context, ...seed.services, stewardshipAdapters: {
+      connection: null, retirement: { daemon: null },
+      optimistic: "operationId" in seed ? { client: () => seed.client } : {},
+    } }, maintenance.id);
+    expect(f.repo.getJobStatus(maintenance.id)).toBe("succeeded");
+  };
   const status = () => f.repo.crossSeed.optimisticRegistration(String(intent[0]![0]))?.status;
   await monitor();
+  expect(checks).toHaveBeenCalledTimes(1);
   expect(status()).toBe("monitoring");
   seed.damage();
   await monitor();
+  expect(checks).toHaveBeenCalledTimes(2);
   expect(status()).toBe("removed");
   expect(calls).toEqual([true]);
   expect(inventory(f).files).toEqual(before.files);
@@ -725,7 +762,7 @@ for (const { family } of journeys) test(family + ": resume a partial upgrade acr
   await using f = await pressure.fixture();
   const upgrade = await prepareUpgrade(f, family, false);
   const { job, nativeId, items, root, replacement } = upgrade;
-  const services: Partial<WorkerContext> = upgrade.services;
+  const services: Partial<WorkerHost> = upgrade.services;
   const before = inventory(f);
   const notices = () => f.db.query("SELECT key FROM app_state WHERE key GLOB 'notifications:delivery:v1:event:*' ORDER BY key").values();
   const initialNotices = notices();

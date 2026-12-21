@@ -1,6 +1,6 @@
 import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { join } from "node:path";
-import type { WorkerContext } from "../../src/worker/context";
+import type { WorkerHost } from "../fixtures/native-worker";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { itemsRouter } from "../../src/rpc/items-router";
 import { releaseOfferFromResult } from "../../src/media/offers";
@@ -19,7 +19,7 @@ import * as pressure from "../fixtures/pressure";
 type Host = Awaited<ReturnType<typeof pressure.fixture>>;
 export type Family = "book" | "movie" | "TV pack" | "synthetic album";
 
-export async function dispatchUntil(f: Host, services: Partial<WorkerContext>, done: () => boolean) {
+export async function dispatchUntil(f: Host, services: Partial<WorkerHost>, done: () => boolean) {
   const tick = operationDispatcher({ ...f.context, ...services, downloadNetworkAvailable:async () => true });
   for (let turn = 0; turn < 40; turn++) {
     if (done()) return;
@@ -33,7 +33,7 @@ export async function dispatchUntil(f: Host, services: Partial<WorkerContext>, d
 export async function prepareUpgrade(f: Host, family: Family, interruptPublication = true) {
   const { repo, settings } = f;
   const token = rpcToken(repo, f.user.id);
-  const finish = (services: Partial<WorkerContext>, job: number) =>
+  const finish = (services: Partial<WorkerHost>, job: number) =>
     dispatchUntil(f, services, () => repo.getJobStatus(job) === "succeeded");
   switch (family) {
     case "synthetic album": {
@@ -67,7 +67,7 @@ export async function prepareUpgrade(f: Host, family: Family, interruptPublicati
         numbering:[{ scheme:"tvdb:aired", season:2, episode:i+1, absolute:i+13, source:"explicit-fixture" }] }));
       const request = repo.tv.requestSeasons(f.user.id, entry, settings.movies.qualityPolicy, [2]);
       const tv = fixtureServices(root);
-      const services: Partial<WorkerContext> = { tvServices:tv.services,
+      const services: Partial<WorkerHost> = { tvServices:tv.services,
         tvFeedMatcher:async () => [{ targetId:request.targetId, releaseIndexes:[0], reason:"Whole season" }] };
       const bytes = [Buffer.alloc(2 * fixturePieceBytes, 49), Buffer.alloc(fixturePieceBytes, 50)];
       for (const [i,ep] of entry.episodes.entries()) {

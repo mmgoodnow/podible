@@ -6,6 +6,7 @@ import type { JobStore } from "../../db/job-store";
 import type { SettingsStore } from "../../db/settings-store";
 import { explainFailure } from "../../job-outcome";
 import { queueAudioEditionRequest, readAudioEditionStatus } from "../../library/audio-editions";
+import type { BookAssets } from "../../library/book-assets";
 import type { BookReleases } from "../../library/book-releases";
 import type { ChapterStore } from "../../library/chapter-store";
 import { buildManifestationChapters } from "../../library/media";
@@ -15,11 +16,12 @@ import { bind, type RpcServices } from "./binding";
 
 type Sources = Parameters<typeof queueAudioEditionRequest>[0]
   & Parameters<typeof canWatchTransfer>[0]
-  & Parameters<typeof buildManifestationChapters>[0]
+  & Omit<Parameters<typeof buildManifestationChapters>[0], "chapters">
   & Pick<JobStore, "readBookActivity" | "jobWaits">
   & Pick<SettingsStore, "readSettings">
   & {
-    chapters: Pick<ChapterStore, "analysis">;
+    assets: Pick<BookAssets, "listManifestationsByBook" | "listAssetsByManifestation" | "getAssetFiles">;
+    chapters: Pick<ChapterStore, "analysis" | "transcript">;
     bookReleases: Pick<BookReleases, "get">;
   };
 

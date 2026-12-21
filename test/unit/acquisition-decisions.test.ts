@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { registerBookDownload } from "../fixtures/register-book";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
-import { bestReusableVersion } from "../../src/worker/publish-versions";
+import { bestReusableVersion } from "../../src/worker/video-publication";
 import { recoveryProbes } from "../../src/tv/acquisition-input";
 import { CandidateHistory } from "@podible/engine/choices";
 import { selectionCheckpoint } from "../../src/worker/selection";

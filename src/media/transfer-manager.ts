@@ -14,7 +14,46 @@ import { downloadAddId, type AdmissionStore, reservedAddId, settleRegistration, 
 import { effectCheckpoint } from "../runtime/execution-effects";
 type Client = Pick<TorrentClient, "id" | "ensureAdded">;
 
-export function requireDownloadClient(client:TorrentClient, count:number) {
+type Add = Parameters<Client["ensureAdded"]>[0];
+type Approval = {operationId:string; token:string; ref:TorrentRef; location:DownloadLocation};
+// A durable hold protects a possibly lost reply. It is not permission for a
+// handler to send another add. Only the manager's exact dispatch can use it.
+const dispatches = new WeakMap<Add, {client:Client; approval:Approval}>();
+
+export function scopedDownloadClient(client:Admission["client"], scope:{
+  active():void;
+  approve(dispatch:Approval):void;
+  inspect?(ref:TorrentRef):void;
+}):Admission["client"] {
+  const {id,capabilities:{pausedAdd,recheck,canonicalDownloads}} = client;
+  return {
+    id,capabilities:{pausedAdd,recheck,canonicalDownloads},
+    async inspect({clientId,nativeId},files) {
+      scope.active();
+      if (clientId !== id || client.id !== id) throw Error("Registration client changed");
+      const ref = {clientId,nativeId};
+      scope.inspect?.(ref);
+      try { return await client.inspect(ref,files); }
+      finally { scope.active(); }
+    },
+    ensureAdded:async function ensureAdded(input) {
+      scope.active();
+      const dispatch = dispatches.get(input);
+      if (!dispatch || dispatch.client.ensureAdded !== ensureAdded || input.seedOnly ||
+          dispatch.approval.ref.clientId !== id || client.id !== id)
+        throw Error("Missing approved download dispatch");
+      dispatches.delete(input);
+      const {approval} = dispatch;
+      scope.approve(approval);
+      try { return await client.ensureAdded({location:{...approval.location},metainfo:input.metainfo}); }
+      finally { scope.active(); }
+    },
+  };
+}
+
+export function requireDownloadClient(client:Pick<TorrentClient,"sealDownload" | "inspectGroup"> & {
+  capabilities:Pick<TorrentClient["capabilities"],"canonicalDownloads" | "pausedAdd">;
+}, count:number) {
   if (!client.capabilities.canonicalDownloads || !client.capabilities.pausedAdd ||
       !client.sealDownload || (count > 1 && !client.inspectGroup))
     throw Error("Client cannot safely register this download");
@@ -62,7 +101,9 @@ async function prepareDownloadDirectory(layout: Omit<Layout,"owner">, location: 
 }
 
 type Admission<R = void> = {
-  client: Client & Pick<TorrentClient, "capabilities" | "inspect">;
+  client: Client & Pick<TorrentClient, "inspect"> & {
+    capabilities: Pick<TorrentClient["capabilities"], "canonicalDownloads" | "pausedAdd" | "recheck">;
+  };
   blocked(): boolean;
   pinned?: DownloadLocation;
   records: Records;
@@ -143,7 +184,8 @@ export function assertBoundTransfer(row:TorrentRecord|null, id:number, ref:Torre
   return saved;
 }
 
-export type PinnedDownload = Pick<Admission,"layout"|"client"> & {
+export type PinnedDownload = Pick<Admission,"layout"> & {
+  client: Pick<TorrentClient,"id"|"inspect">;
   records:Pick<Records,"torrent">;
   selection?:SelectionPin;
   location:DownloadLocation;
@@ -205,7 +247,7 @@ function holdRegistration(store:AdmissionStore, key:{clientId:string;infoHash:st
   });
 }
 
-export async function commitRegistration(store:AdmissionStore, input:Omit<Parameters<typeof ensureRegistration>[0],"add"> & {
+type RegistrationCommit = Omit<Parameters<typeof ensureRegistration>[0],"add"> & {
   operationId:string;
   pin?():void;
   requirePriorHold?:boolean;
@@ -215,17 +257,34 @@ export async function commitRegistration(store:AdmissionStore, input:Omit<Parame
   metainfo():Uint8Array;
   verify?(ref:TorrentRef):Promise<void>;
   bind(ref:TorrentRef):void;
-}) {
+};
+
+export function commitRegistration(store:AdmissionStore, input:RegistrationCommit) {
+  return commit(store,input,false);
+}
+
+async function commit(store:AdmissionStore, input:RegistrationCommit, approvedDownload:boolean) {
   const key = {clientId:input.identity.clientId,infoHash:input.identity.nativeId};
   if (input.client.id !== key.clientId) throw Error("Registration client changed");
   let token: string | undefined;
-  const {ref} = await ensureRegistration({...input, add() {
+  const {identity,prior,assertActive} = input;
+  const {ref} = await ensureRegistration({identity,prior,assertActive,async add() {
     const metainfo = input.metainfo();
     if (inspectMetainfo(metainfo).infoHash !== key.infoHash)
       throw new Error("Torrent metadata changed identity before registration");
+    const location = {...input.location};
     token = holdRegistration(store,key,input.operationId,input.pin);
     // Never let a client-owned record mutate the location we verify against.
-    return input.client.ensureAdded({location:{...input.location},metainfo,...(input.mode==="seed-only" && {seedOnly:true})});
+    const request = {location:{...location},metainfo,...(input.mode==="seed-only" && {seedOnly:true})};
+    if (approvedDownload) {
+      const approval = {operationId:input.operationId,token,ref:{clientId:key.clientId,nativeId:key.infoHash},location};
+      dispatches.set(request,{client:input.client,approval});
+    }
+    try { return await input.client.ensureAdded(request); }
+    finally {
+      dispatches.delete(request);
+      input.assertActive();
+    }
   }});
   if (input.verify) await input.verify(ref);
   settleRegistration(store,key,ref,{
@@ -418,7 +477,7 @@ export function registerLibraryDownload(
     const stop = refused();
     if (stop) return stop;
     unchanged();
-    const registered = await commitRegistration(store,{
+    const registered = await commit(store,{
       identity:ref,assertActive,prior,operationId,pin:custody.pinOnDispatch ? pin : undefined,requirePriorHold,
       client,mode:"download",location,metainfo() {
         if ("currentMetainfo" in input) return input.currentMetainfo();
@@ -436,7 +495,7 @@ export function registerLibraryDownload(
           input.recordPick(seen,location,existing.id,true);
         } else bind(seen);
       },
-    });
+    },true);
     return {ref:registered,location,existingId:existing?.id ?? null,...(pinned && {reconciliation:"bound" as const})};
   });
 }

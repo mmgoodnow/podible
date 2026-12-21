@@ -15,10 +15,9 @@ import { rememberSelectedCopies, selectedCopyOffer } from "../../src/media/selec
 import { releaseOfferFromResult } from "../../src/media/release-offer";
 import { materializeReuseLayout } from "../../src/media/reuse-layout";
 import { inspectMetainfo } from "../../src/media/metainfo";
-import { testWorker } from "../fixtures/native-worker";
+import { testWorker, type WorkerHost } from "../fixtures/native-worker";
 import { jobLockKeys, lockSetsConflict } from "../../src/worker/locks";
 import type { DownloadLocation, TorrentClient } from "../../src/media/torrent-client";
-import type { WorkerContext } from "../../src/worker/context";
 
 async function fixture(media: "audio" | "ebook", withRelease = false) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "book-reuse-")));
@@ -62,7 +61,7 @@ async function fixture(media: "audio" | "ebook", withRelease = false) {
     async resumeSeedOnly() { expect(seedOnly).toBe(true); resumes++; running = true; },
     async quiesce() { running = false; }, async removeRecord() { throw new Error("No removal"); },
   };
-  const ctx: WorkerContext = { repo, getSettings: () => settings, crossSeedAdapters: {
+  const ctx: WorkerHost = { repo, getSettings: () => settings, crossSeedAdapters: {
     client: () => client, fetchMetainfo: async () => metainfo, pollMs: 1, maxPolls: 20,
     materialize: async input => input.capabilities.cow === "clone-force"
       ? { status: "unsupported", reason: "Fixture has no CoW" } : materializeReuseLayout(input),

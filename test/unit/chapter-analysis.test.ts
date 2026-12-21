@@ -16,14 +16,26 @@ import {
   mergeChunkSegments,
   normalizeTranscriptionLanguage,
   parseWhisperResponse,
-  processChapterAnalysisJob,
+  type ChapterAnalysisDeps,
   queueChapterAnalysisForBook,
   requestBookTranscription,
   transcriptionLanguageForBook,
 } from "../../src/library/chapter-analysis";
 import { buildChapters } from "../../src/library/media";
 import { BooksRepo } from "../../src/repo";
-import { defaultSettings } from "@podible/application/settings";
+import type { JobRow } from "../../src/app-types";
+import { libraryTask } from "../fixtures/library-worker";
+
+async function analyze(db: Database, repo: BooksRepo, job: JobRow,
+  chapterDeps: Partial<ChapterAnalysisDeps>, onLog?: (message: string) => void) {
+  const settings = repo.getSettings();
+  repo.updateSettings({ ...settings, agents: { ...settings.agents, apiKey: "test-key", timeoutMs: 1000 } });
+  for (let turn = 0; turn < 3; turn++) {
+    await libraryTask(db, repo, job, { chapterDeps }, onLog);
+    if (repo.getJob(job.id)?.status === "succeeded") return;
+  }
+  throw Error("Chapter machine did not complete");
+}
 
 async function createMinimalEpub(filePath: string): Promise<void> {
   const zip = new JSZip();
@@ -339,20 +351,7 @@ describe("chapter analysis", () => {
         payload: { manifestationId: manifestation.id },
       });
 
-      await processChapterAnalysisJob(
-        {
-          repo,
-          getSettings: () =>
-            defaultSettings({
-              agents: {
-                apiKey: "test-key",
-                timeoutMs: 1000,
-              },
-            }),
-          onLog: () => undefined,
-        },
-        job,
-        {
+      await analyze(db, repo, job, {
           extractChunkClip: async () => audioPath,
           transcribeChunk: async () => ({
             words: [
@@ -411,7 +410,7 @@ describe("chapter analysis", () => {
       const logs: string[] = [];
       const deps = {
         extractChunkClip: async (args: { clipName: string }) => path.join(root, `${args.clipName}.mp3`),
-        transcribeChunk: async (_settings: unknown, clipPath: string) => {
+        transcribeChunk: async (_language: string | null, clipPath: string) => {
           const chunkIndex = Number(clipPath.match(/chunk-(\d+)(?:-|\.|$)/u)?.[1] ?? -1);
           transcribedChunks.push(chunkIndex);
           if (chunkIndex === 1 && failSecondChunk) {
@@ -426,29 +425,13 @@ describe("chapter analysis", () => {
       };
 
       await expect(
-        processChapterAnalysisJob(
-          {
-            repo,
-            getSettings: () => defaultSettings({ agents: { apiKey: "test-key", timeoutMs: 1000 } }),
-            onLog: (message) => logs.push(message),
-          },
-          job,
-          deps
-        )
+        analyze(db, repo, job, deps, message => logs.push(message))
       ).rejects.toThrow("simulated chunk failure");
       expect(transcribedChunks).toEqual(expect.arrayContaining([0, 1]));
 
       failSecondChunk = false;
       transcribedChunks.length = 0;
-      await processChapterAnalysisJob(
-        {
-          repo,
-          getSettings: () => defaultSettings({ agents: { apiKey: "test-key", timeoutMs: 1000 } }),
-          onLog: (message) => logs.push(message),
-        },
-        job,
-        deps
-      );
+      await analyze(db, repo, job, deps, message => logs.push(message));
 
       expect(transcribedChunks).toEqual([1]);
       expect(logs.some((message) => message.includes("chunk=1/2 stage=cache_hit"))).toBe(true);
@@ -511,14 +494,7 @@ describe("chapter analysis", () => {
       });
 
       await expect(
-        processChapterAnalysisJob(
-          {
-            repo,
-            getSettings: () => defaultSettings({ agents: { apiKey: "test-key", timeoutMs: 1000 } }),
-            onLog: () => undefined,
-          },
-          job,
-          {
+        analyze(db, repo, job, {
             extractChunkClip: async () => audioPath,
             transcribeChunk: async () => {
               throw new Error("rerun failed");
@@ -621,17 +597,7 @@ describe("chapter analysis", () => {
         { title: "Part Two", startTime: 50 },
       ];
 
-      await processChapterAnalysisJob(
-        {
-          repo,
-          getSettings: () =>
-            defaultSettings({
-              agents: { apiKey: "test-key", timeoutMs: 1000 },
-            }),
-          onLog: () => undefined,
-        },
-        job,
-        {
+      await analyze(db, repo, job, {
           extractChunkClip: async () => audioPath,
           transcribeChunk: async () => ({
             words: [{ startMs: 0, endMs: 500, raw: "The", token: "the" }],
@@ -704,17 +670,7 @@ describe("chapter analysis", () => {
         payload: { manifestationId: audioManifestation.id, ebookAssetId: ebookAsset.id },
       });
 
-      await processChapterAnalysisJob(
-        {
-          repo,
-          getSettings: () =>
-            defaultSettings({
-              agents: { apiKey: "test-key", timeoutMs: 1000 },
-            }),
-          onLog: () => undefined,
-        },
-        job,
-        {
+      await analyze(db, repo, job, {
           extractChunkClip: async () => audioPath,
           transcribeChunk: async () => ({
             words: [{ startMs: 0, endMs: 500, raw: "The", token: "the" }],
@@ -810,14 +766,7 @@ describe("chapter analysis", () => {
       });
 
       let curationCalled = false;
-      await processChapterAnalysisJob(
-        {
-          repo,
-          getSettings: () => defaultSettings({ agents: { apiKey: "test-key", timeoutMs: 1000 } }),
-          onLog: () => undefined,
-        },
-        job,
-        {
+      await analyze(db, repo, job, {
           extractChunkClip: async () => audioPath,
           transcribeChunk: async () => ({
             words: [{ startMs: 0, endMs: 500, raw: "The", token: "the" }],

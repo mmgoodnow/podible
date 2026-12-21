@@ -6,7 +6,8 @@ import { coverUrlFromId, findOpenLibraryCoverCandidates, searchOpenLibrary } fro
 import { openLibraryRouter } from "../../rpc/openlibrary-router";
 import { bindPrivate, type RpcServices } from "./binding";
 
-type Sources = Parameters<typeof downloadCover>[0] & {
+type Sources = {
+  getSettings(): { libraryRoot: string };
   catalog: Pick<BookCatalog, "bookIdsByOpenLibraryKey" | "getBook" | "updateBookMetadata">;
 };
 
@@ -46,7 +47,7 @@ export function bindings(store: Sources, _services: RpcServices) {
           async download() {
             if (!book) throw new Error("Missing cover target");
             const url = coverUrlFromId(coverId);
-            coverPath = await downloadCover(store, book, url);
+            coverPath = await downloadCover(store.getSettings().libraryRoot, book, url);
             return coverPath ? url : null;
           },
           applyDownloaded() {

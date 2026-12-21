@@ -18,7 +18,7 @@ import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { runWorker } from "../../src/worker";
 import { processAcquireJob } from "../fixtures/acquisition-plans";
-import { processImportJob } from "../fixtures/acquisition-plans";
+import { tickJob } from "../fixtures/native-worker";
 import { startMockRtorrent } from "../mocks/rtorrent";
 import { startMockTorznab } from "../mocks/torznab";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
@@ -421,16 +421,18 @@ describe("worker import recovery", () => {
     }) as unknown as typeof fetch;
 
     try {
-      const result = await processImportJob(
+      const run = repo.getJobExecution(importJob.id)!.run_id;
+      const ran = await tickJob(
         {
           repo,
           getSettings: () => repo.getSettings(),
           onLog: () => {}
         },
-        importJob
+        importJob.id
       );
 
-      expect(result).toBe("done");
+      expect(ran).toBe(true);
+      expect(repo.operations.get(run)).toMatchObject({ status: "cancelled", lease: null, failures: 0 });
       expect(repo.getJobStatus(importJob.id)).toBe("cancelled");
 
       const failedRelease = repo.bookReleases.get(release.id);
@@ -448,6 +450,7 @@ describe("worker import recovery", () => {
     } finally {
       globalThis.fetch = originalFetch;
       db.close();
+      await rm(root, { recursive: true, force: true });
     }
   });
 

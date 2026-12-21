@@ -1,7 +1,7 @@
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import type { AppSettings } from "@podible/application/settings-schema";
+import type { StorageRoots } from "./managed-roots";
 import type { StewardshipSource } from "./torrent-stewardship-types";
 import { managedRoots, rootIds, type RootId } from "./managed-roots";
 
@@ -30,7 +30,7 @@ const screenRoot = z.enum(rootIds).refine(id => screenLabels[id] !== null && man
 const screenLocation = z.object({ rootId: screenRoot, relativePath: z.string().refine(safeRelative) }).strict();
 
 /** Preserve the original collector/evidence identities; the status projection is not ownership authority. */
-export function stewardshipBindingFromSettings(settings: AppSettings | null, source: StewardshipSource, row: Record<string, unknown>, privateId: string): Binding | null {
+export function stewardshipBindingFromSettings(settings: StorageRoots | null, source: StewardshipSource, row: Record<string, unknown>, privateId: string): Binding | null {
   if (!settings || !stewardshipPrivateIdSchema.safeParse(privateId).success || row.client_id !== privateId) return null;
   const hash = source === "books" ? row.info_hash : row.native_id;
   if (!hashSchema.safeParse(hash).success) return null;
@@ -67,7 +67,7 @@ export const stewardshipIndexPrefix = "torrent-stewardship:v1:binding-index:";
 export function stewardshipIndexKey(source: StewardshipSource, clientId: string, hash: string) {
   return stewardshipIndexPrefix + source + ":" + clientId + ":" + hash;
 }
-export function stewardshipIndexContext(settings: AppSettings, source: StewardshipSource, row: Record<string, unknown>) {
+export function stewardshipIndexContext(settings: StorageRoots, source: StewardshipSource, row: Record<string, unknown>) {
   if (source === "books") return JSON.stringify([source, row.client_id, row.info_hash, row.book_id, consumerContext(row),
     row.backend, row.root_path, row.root_token, row.root_id, row.relative_path, settings.libraryRoot]);
   const location = screenLocation.safeParse(JSON.parse(String(row.location_json)));

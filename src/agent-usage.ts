@@ -1,7 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { ModelProvider, ModelResponse } from "@openai/agents-core";
 import { feedRoutingDefaults, TEXT_AGENT_MODEL } from "./ai-models";
-import type { Access } from "./runtime/store-ports";
 
 const key = "agent-usage:v1";
 const decisionsKey = "acquisition-decisions:v1";
@@ -13,9 +12,16 @@ const feedDecisionReasons = ["match", "no_match", "low_match_confidence", "low_n
 export type FeedDecisionReason = typeof feedDecisionReasons[number];
 const feedQuestions = ["book_feed", "movie_feed", "tv_feed"] as const;
 type DecisionTotals = Partial<Record<DecisionQuestion, Partial<Record<DecisionOutcome | FeedDecisionReason, number>>>>;
-type UsageAccounting = Access<"transaction" | "getJsonState" | "setJsonState">;
+type UsageAccounting = {
+  transaction(action: () => void): void;
+  getJsonState<T>(name: string): T | null;
+  setJsonState(name: string, value: unknown): void;
+};
 
-const scope = new AsyncLocalStorage<UsageAccounting>();
+const scope = new AsyncLocalStorage<{
+  decisions(update: (totals: DecisionTotals) => void): void;
+  usage(update: (totals: State) => void): void;
+}>();
 const workflows = ["book-selection", "book-import", "book-feed", "book-upgrade", "chapter-curation", "chapter-judge",
   "movie", "tv", "tv-feed", "tv-episode-mapping", "indexer-query", "transcription"] as const;
 type Workflow = typeof workflows[number];
@@ -29,7 +35,17 @@ const count = (value: unknown) => typeof value === "number" && Number.isSafeInte
 const empty = (): Totals => ({ calls: 0, missing: 0, unpriced: 0, input: 0, output: 0, cached: 0, cacheWrite: 0, usd: 0, seconds: 0 });
 
 export function withAgentUsageAccounting<T>(repo: UsageAccounting, work: () => T): T {
-  return scope.run(repo, work);
+  function record<S extends object>(name: string, update: (totals: S) => void) {
+    repo.transaction(() => {
+      const totals = repo.getJsonState<S>(name) ?? {} as S;
+      update(totals);
+      repo.setJsonState(name, totals);
+    });
+  }
+  return scope.run({
+    decisions: update => record(decisionsKey, update),
+    usage: update => record(key, update),
+  }, work);
 }
 
 export function recordAcquisitionDecision(question: DecisionQuestion, outcome: DecisionOutcome): void {
@@ -47,16 +63,12 @@ export function recordFeedDecisions(question: typeof feedQuestions[number], reas
 }
 
 function recordDecisionCounts(question: DecisionQuestion, counts: Partial<Record<DecisionOutcome | FeedDecisionReason, number>>): void {
-  const repo = scope.getStore();
-  if (!repo) return;
   try {
-    repo.transaction(() => {
-      const totals = repo.getJsonState<DecisionTotals>(decisionsKey) ?? {};
+    scope.getStore()?.decisions(totals => {
       const row = totals[question] ??= {};
       for (const event of [...feedDecisionReasons, "accepted", "escalated"] as const) {
         if (counts[event]) row[event] = count(row[event]) + counts[event];
       }
-      repo.setJsonState(decisionsKey, totals);
     });
   } catch { /* A metric must not change acquisition behavior. */ }
 }
@@ -82,11 +94,8 @@ export function recordAgentUsage(workflow: Workflow, api: TextApi, model: string
 
 function recordUsage(workflow: Workflow, api: Api, label: string, elapsedMs: number, available: boolean,
   cost: number | null, tokens?: TokenUsage, audioSeconds?: number): void {
-  const repo = scope.getStore();
-  if (!repo) return;
   try {
-    repo.transaction(() => {
-      const state = repo.getJsonState<State>(key) ?? {};
+    scope.getStore()?.usage(state => {
       const total = state[`${workflow}:${api}:${label}`] ??= empty();
       total.calls++;
       total.missing += Number(!available);
@@ -98,7 +107,6 @@ function recordUsage(workflow: Workflow, api: Api, label: string, elapsedMs: num
       if (audioSeconds !== undefined) total.audioSeconds = (total.audioSeconds ?? 0) + audioSeconds;
       total.usd += cost ?? 0;
       total.seconds += Number.isFinite(elapsedMs) ? Math.max(0, elapsedMs) / 1000 : 0;
-      repo.setJsonState(key, state);
     });
   } catch {
     // A metering failure must never cause a paid call to be retried.
@@ -148,7 +156,7 @@ export function meterAgentProvider(provider: ModelProvider, workflow: Workflow):
   } };
 }
 
-export function agentUsagePrometheus(repo: Access<"getJsonState">): string {
+export function agentUsagePrometheus(repo: Pick<UsageAccounting, "getJsonState">): string {
   const state = repo.getJsonState<State>(key) ?? {};
   // Give Prometheus a zero baseline for each wired API before the first paid call.
   for (const workflow of workflows) {

@@ -1,4 +1,7 @@
-import type { Access } from "../runtime/store-ports";
+import type { RankingStore } from "@podible/lifecycle/rankings";
+import type { JobStore } from "../db/job-store";
+import type { BookCatalog } from "../library/book-catalog";
+import type { BookAssets } from "../library/book-assets";
 import { z } from "zod";
 import { bookCandidate } from "./book-ranking";
 import { fingerprint } from "./ranking";
@@ -14,7 +17,11 @@ const selected = z.strictObject({
   selection:bookCandidate,
 });
 
-export function queueBookSelection(repo: Access<"transaction" | "catalog" | "assets" | "rankings" | "admit">, input: {
+export function queueBookSelection(repo: Pick<JobStore,"transaction"|"admit"> & {
+  catalog:Pick<BookCatalog,"getBookRow">;
+  assets:Pick<BookAssets,"getManifestation">;
+  rankings:Pick<RankingStore,"save">;
+}, input: {
   bookId:number; mediaType:typeof bookFormats[number]; manifestationId?:number|null; sequenceInManifestation?:number|null;
   manifestation?:{label?:string|null; editionNote?:string|null; selectionNote?:string};
   parts: readonly {title:string;provider:string;mediaType:string;url:string;guid?:string|null;infoHash?:string|null;sizeBytes?:number|null}[];
@@ -42,7 +49,7 @@ export function queueBookSelection(repo: Access<"transaction" | "catalog" | "ass
   });
 }
 
-export function readBookSelection(repo: Access<"rankings">, id:string, bookId:number, media:string) {
+export function readBookSelection(repo: {rankings:Pick<RankingStore,"read">}, id:string, bookId:number, media:string) {
   const raw = repo.rankings.read(id);
   const plan = selected.parse(raw);
   if (fingerprint(raw) !== id || plan.bookId !== bookId || plan.mediaType !== media ||

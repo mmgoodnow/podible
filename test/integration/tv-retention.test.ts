@@ -7,7 +7,6 @@ import { randomUUID } from "node:crypto";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
-import { processJob } from "../../src/worker/dispatcher";
 import { observeRetentionDisk } from "../../src/media/retention-filesystem";
 import { publishSharedVersion, requestSharedItem } from "../fixtures/shared-version";
 import { BooksRepo } from "../../src/repo";
@@ -31,7 +30,7 @@ test("a lost TV cleanup enqueue reply cannot spend a second volume's budget on r
   const ctx = {repo:f.repo,getSettings:()=>f.repo.getSettings(),tvRetentionAdapters:f.adapters,onLog(){}};
   const parent = f.repo.createJob({type:"retention_cleanup",maxAttempts:1});
   const interruptedQueue = operationDispatcher({...ctx,retentionAdapters:{
-    async afterCheckpoint(stage) {
+    async afterCheckpoint(stage: string) {
       if (stage === "intent-committed") throw new Error("Lost cleanup enqueue reply");
     },
   }});
@@ -40,12 +39,14 @@ test("a lost TV cleanup enqueue reply cannot spend a second volume's budget on r
   expect(reservation?.namespace).toBe("tv-season");
   expect(f.repo.tvRetention.eviction(reservation!.id)?.finishedAt).toBeNull();
   f.repo.retryJob(parent.id);
-  const interrupted = operationDispatcher(ctx,{async processJob(scope,job) {
-    expect(job.id).toBe(parent.id);
-    await processJob(scope,job);
-    throw new Error("Lost cleanup acknowledgment");
-  }});
+  const runId = f.repo.getJobExecution(parent.id)!.run_id;
+  f.db.exec(`CREATE TRIGGER lose_cleanup_ack BEFORE UPDATE ON operations
+    WHEN NEW.id='${runId}' AND NEW.status='done'
+    BEGIN SELECT RAISE(ABORT,'Lost cleanup acknowledgment'); END`);
+  const interrupted = operationDispatcher(ctx);
   await expect(interrupted()).rejects.toThrow("Lost cleanup acknowledgment");
+  f.db.exec("DROP TRIGGER lose_cleanup_ack");
+  expect(f.repo.getJobStatus(parent.id)).toBe("failed");
   expect(f.repo.retention.removals.forJob(parent.id)).toEqual([reservation!]);
   const tick = operationDispatcher(ctx);
   const eviction = f.repo.tvRetention.eviction(reservation!.id);

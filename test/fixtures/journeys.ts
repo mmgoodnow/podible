@@ -13,7 +13,7 @@ import { queueBookSelection } from "../../src/media/book-selection";
 import { itemsRouter } from "../../src/rpc/items-router";
 import { movieRequestsRouter, moviesRouter } from "../../src/rpc/movies-router";
 import { tvRouter } from "../../src/rpc/tv-router";
-import type { WorkerContext } from "../../src/worker/context";
+import type { WorkerHost } from "./native-worker";
 import { LostLease } from "../../src/runtime/lease";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { bookTorrentMetainfo, FakeBookTorrentClient } from "../mocks/book-torrent";
@@ -28,7 +28,7 @@ import { fixtureServices } from "./tv-services";
 
 type Host = Awaited<ReturnType<typeof fixture>>;
 
-export function journeyClient(services: Partial<WorkerContext>): Pick<TorrentClient,"id" | "inspect" | "ensureAdded"> {
+export function journeyClient(services: Partial<WorkerHost>): Pick<TorrentClient,"id" | "inspect" | "ensureAdded"> {
   const client = services.bookTorrentClient ?? services.movieServices?.client ?? services.tvServices?.client ?? services.itemServices?.client;
   if (!client) throw Error("Missing transfer client");
   return client;
@@ -139,7 +139,7 @@ function caller(f: Host, options: RpcOptions = {}) {
 
 // Keep the external clients alive, but discard every worker and repository
 // reference after the client accepted the add and the reply was lost.
-async function recover(f: Host, job: number, services: Partial<WorkerContext>, items: string[],
+async function recover(f: Host, job: number, services: Partial<WorkerHost>, items: string[],
   client: Pick<TorrentClient, "ensureAdded">) {
   const sent: string[] = [];
   const add = client.ensureAdded.bind(client);

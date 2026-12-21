@@ -1,10 +1,14 @@
-import type { Access } from "../runtime/store-ports";
+import type { BookRow, JobRow } from "../app-types";
+import type { MovieTarget } from "../movies/repo";
+import type { TvTarget } from "../tv/types";
+import type { RetentionResource, ResourceKey } from "./retention";
+import type { ReleaseHealthRepo } from "./release-health";
 import { seedJobPayload } from "@podible/application/reuse-command";
 import type { BookFormat, LibraryFormat } from "@podible/application/formats";
-import type { CrossSeedScope } from "./cross-seed-state";
+import type { CrossSeedScope, SeedReceipt } from "./cross-seed-state";
 import type { ReusePlan } from "./reuse-plan";
 
-type Health = Access<"releaseHealth">;
+type Health = { releaseHealth: Pick<ReleaseHealthRepo, "isContentFileBlocked" | "isLibraryFileBlocked" | "isOfferBlocked"> };
 
 // Registered items already carry lifecycle file IDs. Only legacy inventory
 // keys need translation and the extra, pre-publication torrent proof.
@@ -18,13 +22,13 @@ export function seedBlocked(repo:Health, scoped:boolean, key:string, plan:ReuseP
 }
 
 export type ReuseDemand = {
-  catalog: Pick<Access<"catalog">["catalog"], "getBookRow">;
-  movies: Pick<Access<"movies">["movies"], "target">;
-  tv: Pick<Access<"tv">["tv"], "target">;
-  retention: Pick<Access<"retention">["retention"], "get">;
+  catalog: { getBookRow(id: number): BookRow | null };
+  movies: { target(id: number): MovieTarget | null };
+  tv: { target(id: number): TvTarget | null };
+  retention: { get(key: ResourceKey): RetentionResource | null };
 };
 
-export function canReuse(repo: { crossSeed: Pick<Access<"crossSeed">["crossSeed"], "hasFiles"> } & ReuseDemand, scope: CrossSeedScope) {
+export function canReuse(repo: { crossSeed: { hasFiles(scope: CrossSeedScope): boolean } } & ReuseDemand, scope: CrossSeedScope) {
   return repo.crossSeed.hasFiles(scope) && reusePolicy[scope.media].demandProblem(repo, scope.targetId) === null;
 }
 
@@ -70,7 +74,10 @@ export const reusePolicy = {
 } satisfies Record<LibraryFormat, ReusePolicy>;
 
 
-export function seedAdmission(repo: Access<"ownsSeed" | "crossSeed">, job:import("../app-types").JobRow) {
+export function seedAdmission(repo: {
+  ownsSeed(job: JobRow): boolean;
+  crossSeed: { seedReceipt(id: string): SeedReceipt | null };
+}, job: JobRow) {
   let payload:unknown;
   try { payload = JSON.parse(job.payload_json ?? "null"); } catch { return null; }
   const {data} = seedJobPayload.safeParse(payload);

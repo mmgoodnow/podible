@@ -1,4 +1,10 @@
-import type { Access } from "../runtime/store-ports";
+import type { RetentionRepo } from "./retention-repo";
+import type { MovieRepo } from "../movies/repo";
+import type { ContentLossRepo } from "./content-loss";
+import type { JobStore } from "../db/job-store";
+import type { MountRead } from "./recovery-filesystem";
+import type { retentionInventory } from "../db/retention-inventory";
+import type { AppSettings } from "@podible/application/settings-schema";
 import { observedFile, seedObligation } from "./retention-policy-types";
 import { isVideoExtension } from "@podible/video/containers";
 import { promises as fs } from "node:fs";
@@ -6,7 +12,7 @@ import path from "node:path";
 import { z } from "zod";
 import { assertVideoStorage } from "../media/video-storage";
 import { defaultMovieSettings } from "@podible/application/settings-schema";
-import { observeIndependentSeeds, movieSeeds, type SeedReader } from "./retention-seeds";
+import { observeIndependentSeeds, movieSeeds, type SeedReader, type SeedObservation } from "./retention-seeds";
 export type { PhysicalFile } from "./retention-filesystem";
 import { inspectRetentionFile, observeObject, recheckObjects, unknownAllocation, verifiedAllocation, type PhysicalFile } from "./retention-filesystem";
 import {
@@ -15,7 +21,7 @@ import {
   type RetentionResource,
 } from "./retention";
 
-type IntentRepo = Access<"retention" | "transaction">;
+type IntentRepo = Pick<JobStore, "transaction"> & { retention: Pick<RetentionRepo, "get" | "request"> };
 
 /** Call only for explicit user request/re-request, inside the request/outbox transaction. */
 export function ensurePresentIntent(repo: IntentRepo, key: ResourceKey, reason: string): RetentionResource {
@@ -25,7 +31,7 @@ export function ensurePresentIntent(repo: IntentRepo, key: ResourceKey, reason: 
 }
 
 /** Intent gate only: absence, demand, acquisition deduplication and fencing remain caller duties. */
-export function allowRecovery(repo: Access<"retention">, key: ResourceKey): boolean {
+export function allowRecovery(repo: { retention: Pick<RetentionRepo, "get"> }, key: ResourceKey): boolean {
   return repo.retention.get(key)?.desiredPresence === "present";
 }
 
@@ -80,16 +86,34 @@ export type RetentionServiceAdapters = {
   reclaimableAllocation?: (file: PhysicalFile) => Promise<number | null>;
   /** undefined uses the existing private identity; null explicitly leaves seed telemetry unknown. */
   transmission?: SeedReader | null;
+  seedObservation?: SeedObservation;
 };
 
 const objectRowSchema = z.object({ id: z.string(), relative_path: z.string(), size_bytes: count });
-type Inventory = ReturnType<Access<"retentionInventory">["retentionInventory"]>;
+type Inventory = ReturnType<typeof retentionInventory>;
 const fingerprint = (snapshot: Inventory) => JSON.stringify([
   snapshot.target, snapshot.publicationConflict,
   snapshot.claims, snapshot.ownedVersionIds, snapshot.associations, snapshot.files, snapshot.bookReferences, ...snapshot.tables,
 ]);
 
-function movieSettings(repo: Access<"readSettings">) {
+type Watch = NonNullable<RetentionServiceAdapters["watchHistory"]>;
+export type MovieSnapshot = {
+  digest: string;
+  retention: Pick<AppSettings["retention"], "minimumFreeBytes">;
+  movies: Pick<AppSettings["movies"], "managedRoot" | "plexViewPath"> & {
+    digest: string;
+    history(movie: { tmdbId: number; imdbId: string | null }, fresh: boolean): ReturnType<Watch>;
+  };
+};
+
+export function movieHistory(settings: MovieSnapshot["movies"] | AppSettings["movies"], reader: Watch,
+  movie: { tmdbId: number; imdbId: string | null }, fresh: boolean) {
+  const identity = { tmdbId: movie.tmdbId, imdbId: movie.imdbId };
+  if ("history" in settings) return settings.history(identity, fresh);
+  return reader({ ...identity, plexUrl: settings.plexUrl, plexToken: settings.plexToken, plexSectionId: settings.plexSectionId });
+}
+
+function movieSettings(repo: Pick<MovieAudit, "readSettings">) {
   // getSettings() creates a defaults row; audit reads must never initialize configuration.
   return repo.readSettings()?.movies ?? defaultMovieSettings();
 }
@@ -117,10 +141,16 @@ async function viewReferences(root: string, contentId: string): Promise<Set<stri
 
 export class RetentionResourceNotFoundError extends Error {}
 
-type RetentionAccess = Access<"movies" | "retention" | "retentionInventory" | "contentLoss" | "readSettings" | "getJsonState">;
+type MovieAudit = MountRead & {
+  readSettings(): MovieSnapshot | AppSettings | null;
+  movies: Pick<MovieRepo, "target" | "targets" | "movie">;
+  retention: Pick<RetentionRepo, "get" | "retiredFileIds" | "seedDownloads">;
+  retentionInventory(target: number, root: string): Inventory;
+  contentLoss: Pick<ContentLossRepo, "fileIds">;
+};
 
 export class RetentionService {
-  constructor(private readonly repo: RetentionAccess, private readonly adapters: RetentionServiceAdapters = {}) {}
+  constructor(private readonly repo: MovieAudit, private readonly adapters: RetentionServiceAdapters = {}) {}
 
   async status(input: { afterTargetId?: number; limit?: number } = {}): Promise<z.infer<typeof retentionStatusSchema>> {
     const params = retentionStatusParamsSchema.parse(input);
@@ -135,7 +165,7 @@ export class RetentionService {
     };
   }
 
-  async audit(rawKey: ResourceKey, options: { wholeResource?: boolean; now?: number } = {}): Promise<RetentionResourceDetail> {
+  async audit(rawKey: ResourceKey, options: { wholeResource?: boolean; now?: number; fresh?: boolean } = {}): Promise<RetentionResourceDetail> {
     return this.inspect(rawKey, options, false);
   }
 
@@ -147,7 +177,7 @@ export class RetentionService {
       throw new Error("Retention file or acquisition evidence changed");
   }
 
-  private async inspect(rawKey: ResourceKey, options: { wholeResource?: boolean; now?: number }, inventoryOnly: boolean): Promise<RetentionResourceDetail> {
+  private async inspect(rawKey: ResourceKey, options: { wholeResource?: boolean; now?: number; fresh?: boolean }, inventoryOnly: boolean): Promise<RetentionResourceDetail> {
     validateResourceKey(rawKey);
     const key = retentionAuditParamsSchema.parse(rawKey);
     const targetId = Number(key.id);
@@ -270,8 +300,7 @@ export class RetentionService {
       playCount: null, lastViewedAt: null, activePlayback: "unknown" };
     if (!inventoryOnly && this.adapters.watchHistory) {
       try {
-        const evidence = await this.adapters.watchHistory({ tmdbId: movie.tmdbId, imdbId: movie.imdbId,
-          plexUrl: settings.plexUrl, plexToken: settings.plexToken, plexSectionId: settings.plexSectionId });
+        const evidence = await movieHistory(settings, this.adapters.watchHistory, movie, !!options.fresh);
         if (evidence.coverage === "global-all-users" && ["watched", "unwatched", "unknown"].includes(evidence.state)) {
           watch.state = evidence.state; watch.coverage = "global-all-users";
           watch.playCount = evidence.playCount !== null && evidence.playCount !== undefined && count.safeParse(evidence.playCount).success ? evidence.playCount : null;
@@ -322,13 +351,13 @@ export class RetentionService {
   async seedEvidence(targetId: number, root: string, objects: readonly PhysicalFile[]): Promise<RetentionResourceDetail["seeding"]> {
     const files = objects.map(object => ({ ...object,
       id: object.id ?? path.basename(object.canonicalPath, path.extname(object.canonicalPath)) }));
-    let downloads: ReturnType<Access<"retention">["retention"]["seedDownloads"]> = [];
+    let downloads: ReturnType<RetentionRepo["seedDownloads"]> = [];
     try {
       const ids = z.array(z.string().uuid()).parse(files.map(file => file.id));
       downloads = this.repo.retention.seedDownloads(targetId, ids);
     } catch { /* Unknown inventory cannot establish an independent copy. */ }
     const {state, obligations} = await observeIndependentSeeds(movieSeeds, {
-      root, objects: files, transmission: this.adapters.transmission,
+      root, objects: files, transmission: this.adapters.transmission, seedObservation: this.adapters.seedObservation,
       downloads: downloads.map(seedDownload),
     });
     return {

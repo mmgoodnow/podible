@@ -1,14 +1,20 @@
-import type { Access } from "../runtime/store-ports";
+import type { Claim } from "@podible/engine/demand";
 import { admitItem } from "@podible/engine/rules";
-import { bookAutomaticUpgradeAllowed } from "../library/quality-state";
+import { bookAutomaticUpgradeAllowed } from "../library/quality-intent";
 import type { MediaType, LibraryBook } from "../app-types";
 
-export function requestedForJob(repo: Access<"reservationWanted" | "manuallyJoined">, jobId: number, bookId: number, media: MediaType) {
+export function requestedForJob(repo: {
+  reservationWanted(jobId: number, item: string): boolean;
+  manuallyJoined(jobId: number, bookId: number, media: MediaType): boolean;
+}, jobId: number, bookId: number, media: MediaType) {
   return repo.reservationWanted(jobId, media + ":" + bookId) || repo.manuallyJoined(jobId,bookId,media);
 }
 
-export function bookDemand(repo: Access<"getJsonState"> & {
-  catalog: Pick<Access<"catalog">["catalog"], "claims">; retention: Pick<Access<"retention">["retention"],"suspended"> },
+export function bookDemand(repo: {
+  getJsonState(key: string): unknown;
+  catalog: { claims(book: Pick<LibraryBook, "id" | "addedAt">): Claim[] };
+  retention: { suspended(item: string): boolean };
+},
   book: Pick<LibraryBook, "id" | "audioStatus" | "ebookStatus" | "addedAt">, media: MediaType, canReview: boolean) {
   return admitItem({
     item: { media, id: book.id }, evicted: repo.retention.suspended(media+":"+book.id),

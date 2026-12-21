@@ -1,10 +1,9 @@
-import { globalMaintenanceHeld, ownsMaintenance, type Maintenance } from "../runtime/capabilities";
+import type { RegistrationJournal } from "@podible/lifecycle/registration";
 import { retireDaemonRecord, type Qualification } from "./transfer-controls";
 import { testItemSchema, type TestItem } from "./torrent-retirement-types";
 import { completeDaemonRecord } from "./torrent-retirement-transmission";
 import { unusedRegistration } from "@podible/engine/retirement";
 import { z } from "zod";
-import type { JobRow } from "../app-types";
 import { observedSeedFloor, findBinding, stewardshipBindingPage, stewardshipPageTitles, stewardshipConnection, verifyStewardshipDirectory } from "./torrent-stewardship";
 import { qualifiedRetirementEvidence, readRetirementEvidence, retirementDigest } from "./torrent-retirement-evidence";
 import { eligibleDaemonRecord, privateRetirementDaemon, type RetirementDaemon, type RetirementDaemonSnapshot } from "./torrent-retirement-transmission";
@@ -37,12 +36,15 @@ function assertSameSession(intent: RetirementIntent, snapshot: RetirementDaemonS
   if (intent.daemonSessionDigest !== snapshot.sessionDigest || (snapshot.record && snapshot.record.id !== intent.daemonRecordId))
     throw new Error("Private daemon identity/session/record changed; removal is not replayed");
 }
-type RetirementAccess = Parameters<typeof createOrphanRetirementFence>[0] &
+type RetirementInventory = Parameters<typeof createOrphanRetirementFence>[0] &
   Parameters<typeof inspectTvPackRetirement>[0] & Parameters<typeof verifyTvPackRetirement>[0] &
-  Parameters<typeof stewardshipBindingPage>[0] & Parameters<typeof stewardshipPageTitles>[0];
+  Parameters<typeof observedSeedFloor>[0] & Parameters<typeof stewardshipBindingPage>[0] &
+  Partial<Parameters<typeof stewardshipPageTitles>[0]> & {
+    registrations: Pick<RegistrationJournal, "intent" | "pendingIntents" | "bindingOperation" | "plan" | "advance">;
+  };
 
 export class TorrentRetirement {
-  constructor(private repo: RetirementAccess, private adapters: TorrentRetirementAdapters = {}) {}
+  constructor(private repo: RetirementInventory, private adapters: TorrentRetirementAdapters = {}) {}
   intent(operationId: string) {
     return this.repo.registrations.intent(operationId,maintenanceContract);
   }
@@ -75,7 +77,9 @@ export class TorrentRetirement {
     const params = retirementPreviewParamsSchema.parse(input), now = (this.adapters.now ?? Date.now)();
     const clientId = this.adapters.daemon === null ? null : this.adapters.daemon?.clientId ?? stewardshipConnection({})?.clientId ?? null;
     const current = stewardshipBindingPage(this.repo, params.source, params.offset, params.limit, clientId);
-    const titles = stewardshipPageTitles(this.repo, current);
+    const read = this.repo.readStewardshipTitles;
+    if (!read) throw Error("No title reader for retirement preview");
+    const titles = stewardshipPageTitles({ readStewardshipTitles: input => read.call(this.repo, input) }, current);
     return retirementPreviewSchema.parse({ ...params, nextOffset: current.nextOffset, automaticConfigured: !!clientId,
       sourceRows: current.sourceRows, scannedCount: current.scannedCount, excludedCount: current.excludedCount,
       recordOnly: true, filesDeleted: false, items: current.bindings.map((binding) => {
@@ -92,10 +96,12 @@ export class TorrentRetirement {
       }) });
   }
   /** The concrete default may remove only under owned durable execution and the participating global writer fence. */
-  async execute(ctx: { readonly repo: RetirementAccess } & Maintenance<"key">, job: JobRow, raw: RetirementLocator & { operationId: string; packNomination?: PackRetirementLocator; testItem?: TestItem }) {
+  async execute(ctx: { key: string; active(jobId: number): void }, job: { id: number },
+    raw: RetirementLocator & { operationId: string; packNomination?: PackRetirementLocator; testItem?: TestItem }) {
     const input = locatorSchema.parse(raw);
-    if (!ownsMaintenance(ctx) || ctx.repo !== this.repo) throw new Error("Record retirement requires owned durable execution in the global maintenance lane");
-    const active = ctx.assertOperationActive;
+    if (!ctx.key || !ctx.active) throw new Error("Record retirement requires owned durable execution in the global maintenance lane");
+    const active = () => ctx.active(job.id);
+    active();
     const intent = this.intent(input.operationId);
     const { packNomination, testItem } = input;
     if (intent && retirementDigest(intent.testItem ?? null) !== retirementDigest(testItem ?? null))
@@ -106,7 +112,7 @@ export class TorrentRetirement {
     if (intent?.phase === "retired" || intent?.phase === "aborted") return { status: intent.phase, intent: view(intent), blockers: [] };
     const blocked = (reason:string) => ({status:"blocked" as const,intent:intent ? view(intent) : null,blockers:[reason]});
     if (packNomination && (input.source !== "screen" || (intent && !intent.packProof))) throw new Error("Invalid pack retirement intent");
-    const concreteFence = createOrphanRetirementFence(this.repo, { globalMaintenanceHeld: () => globalMaintenanceHeld(ctx),
+    const concreteFence = createOrphanRetirementFence(this.repo, { globalMaintenanceHeld: () => { active(); return true; },
       readIdentityDigest: this.adapters.readIdentityDigest, testItem,
       ...(packNomination && { retainedTvHistory: (binding: RetirementBinding) => inspectTvPackRetirement(this.repo, packNomination, binding) }) });
     const fence = packNomination || testItem ? concreteFence : this.adapters.fence ?? concreteFence;
@@ -122,7 +128,7 @@ export class TorrentRetirement {
     if (daemon.clientId !== binding.clientId) return blocked("foreign-daemon");
     const now = () => (this.adapters.now ?? Date.now)();
     const inspectConsumers = () => { const snapshot = consumerSchema.parse(fence.inspect(binding)); consumersClear(snapshot, binding); return snapshot; };
-    const originCancelled = (value: RetirementIntent) => this.repo.getJob(value.jobId)?.status === "cancelled";
+    const originCancelled = (value: RetirementIntent) => this.repo.getJobStatus(value.jobId) === "cancelled";
     const assertIntent = (value: RetirementIntent) => {
       active(); const current = findBinding(this.repo, input);
       if (!current || current.bindingDigest !== value.bindingDigest) throw new Error("Retirement binding changed");
@@ -203,7 +209,7 @@ export class TorrentRetirement {
             createdAt: new Date(now()).toISOString(), updatedAt: new Date(now()).toISOString(),
             daemonSessionDigest: snapshot.sessionDigest, daemonIdentityDigest: snapshot.identityDigest, daemonRecordId: row.id,
             proofDigest: retirementDigest([evidence, snapshot, fresh, packProof]), consumerRevision: retirementDigest(fresh.revision), configurationDigest: fresh.configurationDigest,
-            fenceId: claim.id, fenceGeneration: claim.generation, jobId: job.id, executionKey: ctx.maintenance.key,
+            fenceId: claim.id, fenceGeneration: claim.generation, jobId: job.id, executionKey: ctx.key,
             ...(testItem && { testSeedSeconds: row.secondsSeeding }),
             ...(packProof && { packProof }),
             reason: testItem ? "Withdrawn test request met its seed minimum; record only."

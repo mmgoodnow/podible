@@ -1,18 +1,35 @@
-import type { Access } from "../runtime/store-ports";
+import type { SelectionStore } from "@podible/lifecycle/selections";
+import type { JobStatus } from "../app-types";
+import type { SyncTransactionCallback } from "../db-transaction";
+import type { ReleaseInboxRepo } from "./release-inbox";
 import type { z } from "zod";
-import { reusePolicy, type ReuseDemand } from "./reuse-policy";
+import { canReuse, reusePolicy, type ReuseDemand } from "./reuse-policy";
 import { selectedCopyOffer, selectedCopyId } from "./selected-copies";
 import { releaseOfferFromResult } from "./release-offer";
 import {
   crossSeedCommandSchema, seedCommandHash,
-  type CrossSeedScope, type CrossSeedCommand, type CrossSeedOrigin, type CrossSeedReceipt, type SeedCommand, type SeedReceipt,
+  type CrossSeedRepo, type CrossSeedScope, type CrossSeedCommand, type CrossSeedOrigin, type CrossSeedReceipt, type SeedCommand, type SeedReceipt,
 } from "./cross-seed-state";
 
-type ReuseOffers = Access<"selections"> & {
-  releaseInbox: Pick<Access<"releaseInbox">["releaseInbox"], "entries">;
+type ReuseOffers = {
+  selections: Pick<SelectionStore, "copy">;
+  releaseInbox: Pick<ReleaseInboxRepo, "entries">;
 };
-export type ReuseQueue = ReuseDemand & ReuseOffers & Access<"transaction" | "createJob" | "getJobStatus"> & {
-  crossSeed: Pick<Access<"crossSeed">["crossSeed"], "saveReceipt" | "contentRevision" | "receipt" | "hasFiles" | "hasRegistration" | "optimisticRegistration" | "attemptsForOffer">;
+type Attempts = {
+  getJobStatus(id: number): JobStatus | null;
+  crossSeed: Pick<CrossSeedRepo, "optimisticRegistration" | "hasRegistration" | "saveReceipt">;
+};
+type Enqueue = {
+  createJob(input: { type: "torrent_reuse"; payload: { operationId: string }; idempotencyKey: string; maxAttempts: number }): { id: number };
+  crossSeed: Pick<CrossSeedRepo, "saveReceipt">;
+};
+type MatchQueue = ReuseDemand & ReuseOffers & Attempts & Enqueue & {
+  transaction<T>(action: SyncTransactionCallback<T>): T;
+  crossSeed: Pick<CrossSeedRepo, "contentRevision" | "receipt" | "hasFiles" | "attemptsForOffer">;
+};
+
+export type ReuseQueue = MatchQueue & {
+  selections: Pick<SelectionStore, "keys" | "remember" | "forSource">;
 };
 
 export function assertCrossSeedDemand(repo: ReuseDemand, scope: CrossSeedScope) {
@@ -29,7 +46,7 @@ export function crossSeedOffer(repo: ReuseOffers, command: Pick<CrossSeedCommand
 }
 
 // Discovery supplies evidence, not a new right to register the same offer.
-export function matchOffer<R extends SeedReceipt>(repo:Pick<ReuseQueue,"getJobStatus"|"crossSeed">,
+export function matchOffer<R extends SeedReceipt>(repo:Attempts,
   attempts:R[], target:[string,string|number], key:string, revision:string, origin:CrossSeedOrigin,
   releaseId:number|null|undefined, rescan:string|null, create:(id:string)=>R) {
   const id = selectedCopyId(JSON.stringify([...target,key,revision,rescan]));
@@ -49,7 +66,7 @@ export function matchOffer<R extends SeedReceipt>(repo:Pick<ReuseQueue,"getJobSt
   return {receipt:previous,queued:false};
 }
 
-export function queueCrossSeed(repo: ReuseQueue, raw: z.input<typeof crossSeedCommandSchema>,
+export function queueCrossSeed(repo: MatchQueue, raw: z.input<typeof crossSeedCommandSchema>,
   origin?: CrossSeedOrigin, inventoryRevision?: string): CrossSeedReceipt {
   const command = crossSeedCommandSchema.parse(raw);
   return repo.transaction(() => enqueueSeed(repo,command,repo.crossSeed.receipt(command.operationId),()=>{
@@ -61,7 +78,7 @@ export function queueCrossSeed(repo: ReuseQueue, raw: z.input<typeof crossSeedCo
 }
 
 export function enqueueSeed<C extends SeedCommand>(
-  repo: Pick<ReuseQueue,"crossSeed"|"createJob">, command:C, previous:SeedReceipt<C>|null,
+  repo: Enqueue, command:C, previous:SeedReceipt<C>|null,
   resolve:()=>{offerKey:string;infoHash?:string|null;inventoryRevision?:string;feedReleaseId?:number;origin:CrossSeedOrigin},
 ):SeedReceipt<C> {
   const commandHash = seedCommandHash(command);
@@ -83,4 +100,25 @@ export function enqueueSeed<C extends SeedCommand>(
   const receipt = {...facts,advertisedHash,jobId:job.id,command,commandHash,createdAt:new Date().toISOString()};
   repo.crossSeed.saveReceipt(receipt);
   return receipt;
+}
+
+const advertisedIdentity = (hash: string | null) => hash && /^[a-f0-9]{40}$/i.test(hash) ? hash.toLowerCase() : undefined;
+
+type Match = { selectionCopyId: string; origin: "acquisition-search" }
+  | { releaseId: number; origin: "rss" | "autobrr" }
+  | { releaseId: number; origin: "backfill-history" | "backfill-search"; backfillId: string };
+
+export function queueMatchedReuse(repo: MatchQueue, scope: CrossSeedScope, matches: Match[]) {
+  return repo.transaction(() => {
+    if (!matches.length || !canReuse(repo, scope)) return [];
+    const revision = repo.crossSeed.contentRevision(scope);
+    return matches.map(match => {
+      const source = "releaseId" in match ? { releaseId: match.releaseId } : { selectionCopyId: match.selectionCopyId };
+      const offer = crossSeedOffer(repo, { scope, ...source });
+      const rescan = "backfillId" in match ? match.backfillId : null;
+      return matchOffer(repo,repo.crossSeed.attemptsForOffer(scope,offer.key,advertisedIdentity(offer.infoHash)),
+        [scope.media,scope.targetId],offer.key,revision,match.origin,source.releaseId ?? offer.inboxId,rescan,
+        operationId=>queueCrossSeed(repo,{operationId,scope,...source},match.origin,revision));
+    });
+  });
 }

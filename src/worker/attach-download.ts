@@ -1,5 +1,5 @@
-import type { Stores } from "../runtime/capabilities";
-import type { Access } from "../runtime/store-ports";
+import type { ReleaseHealthRepo } from "../media/release-health";
+import type { TorrentSnapshot } from "../media/torrent-client";
 import { realpath } from "node:fs/promises";
 import type { TorrentRecord } from "@podible/lifecycle/registration";
 import { ReconciledRejection, RejectedRelease } from "@podible/engine/acquisition";
@@ -8,7 +8,11 @@ import { assignedGroup } from "./download-plan";
 import type { DownloadLocation } from "../media/torrent-client";
 
 type Saved = Pick<Download,"client"|"layout"|"acquisitionId"|"assertActive"> & {
-  records: Pick<Access<"movies">["movies"],"torrent"|"canInterruptDownload"|"observeDownload">;
+  records: {
+    torrent(clientId:string, hash:string): TorrentRecord | null;
+    canInterruptDownload(id:number, acquisitionId:number): boolean;
+    observeDownload(id:number, snapshot:TorrentSnapshot): void;
+  };
   linked(): TorrentRecord[];
   downloadId:number; location:DownloadLocation; infoHash:string; shared:boolean;
 };
@@ -19,7 +23,7 @@ type Attachment = (Omit<Download, "intent" | "blocked" | "recordPick"> |
   oversize?: boolean;
 };
 
-export function attachDownload<D extends Binding>(ctx: Stores<"releaseHealth">, input: Attachment,
+export function attachDownload<D extends Binding>(isBlocked:ReleaseHealthRepo["isOfferBlocked"], input: Attachment,
   bound:(binding:Binding, restored:boolean)=>D, refused?:(failure:RejectedRelease)=>void):Registration<Attachment,D|RejectedRelease,D> {
   const { attempt, records, client, metadata, layout, acquisitionId, assertActive } = input;
   assertActive();
@@ -27,7 +31,7 @@ export function attachDownload<D extends Binding>(ctx: Stores<"releaseHealth">, 
     location:input.pinned ?? {rootId:layout.rootId,relativePath:`acquisition-${acquisitionId}-${attempt}`},
     canonicalDownload:client.capabilities.canonicalDownloads,
   };
-  const blocked = () => input.oversize || ctx.repo.releaseHealth.isOfferBlocked({key:input.offerKey,infoHash:metadata.infoHash});
+  const blocked = () => input.oversize || isBlocked({key:input.offerKey,infoHash:metadata.infoHash});
   const reject = (reason: "blocked" | "oversize" | "reuse" | "capacity", proof?: "bound" | "absent", detail?: string) => {
     if (blocked()) { reason = input.oversize ? "oversize" : "blocked"; detail = undefined; }
     else if ("join" in input) reason = "reuse";

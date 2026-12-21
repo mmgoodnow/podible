@@ -1,8 +1,9 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 
-import type { BookRow, LibraryBook } from "../app-types";
-import type { Access } from "../runtime/store-ports";
+import type { BookRow } from "../app-types";
+
+type CoverBook = Pick<BookRow, "id" | "title" | "author">;
 
 function sanitizePathSegment(value: string): string {
   const trimmed = value.trim();
@@ -14,11 +15,13 @@ function sanitizePathSegment(value: string): string {
 }
 
 export async function downloadCover(
-  repo: Access<"getSettings">,
-  book: LibraryBook,
+  libraryRoot: string,
+  book: CoverBook,
   coverUrl: string,
-  filenamePrefix = "cover"
+  filenamePrefix = "cover",
+  active: () => void = () => {},
 ): Promise<string | null> {
+  active();
   try {
     const response = await fetch(coverUrl, { method: "GET" });
     if (!response.ok) return null;
@@ -34,21 +37,23 @@ export async function downloadCover(
       // keep default extension
     }
 
-    const bookDir = coverDirectoryForBook(repo, book);
+    active();
+    const bookDir = coverDirectoryForBook(libraryRoot, book);
     await mkdir(bookDir, { recursive: true });
 
     const coverPath = path.join(bookDir, `${filenamePrefix}${ext}`);
+    active();
     await writeFile(coverPath, bytes);
     return coverPath;
   } catch {
+    active();
     return null;
   }
 }
 
-export function coverDirectoryForBook(repo: Access<"getSettings">, book: Pick<BookRow | LibraryBook, "id" | "title" | "author">): string {
-  const settings = repo.getSettings();
+export function coverDirectoryForBook(libraryRoot: string, book: CoverBook): string {
   return path.join(
-    settings.libraryRoot,
+    libraryRoot,
     sanitizePathSegment(book.author || "Unknown"),
     sanitizePathSegment(book.title || `book-${book.id}`)
   );

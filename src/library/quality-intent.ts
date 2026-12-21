@@ -1,6 +1,13 @@
 import { z } from "zod";
 import { bookQualityAssessmentSchema } from "@podible/books/quality";
 
+import type { MediaType } from "../app-types";
+
+export const bookManualSelectionKey = (bookId: number, media: MediaType) => `book-quality-manual:${bookId}:${media}`;
+export function bookAutomaticUpgradeAllowed(repo: { getJsonState(key: string): unknown }, bookId: number, media: MediaType): boolean {
+  return repo.getJsonState(bookManualSelectionKey(bookId, media)) === null;
+}
+
 export const repairSchema = z.object({
   bookId: z.number().int().positive(), media: z.enum(["audio", "ebook"]),
   candidateId: z.number().int().positive(), parts: z.number().int().positive(),

@@ -8,6 +8,7 @@ import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { moviesRouter } from "../../src/rpc/movies-router";
 import { acquireMovie } from "../fixtures/acquisition-plans";
+import { tickJob } from "../fixtures/native-worker";
 import { movieRoots } from "../../src/movies/acquisition-input";
 import { movieViewEntries } from "../../src/movies/publication";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
@@ -30,7 +31,8 @@ test("independent 1080p and 4K movie targets publish together; compatible reques
   const ctx = () => rpcContext(repo, token, { movieServices: fixture.services });
   const request = (version?: { resolution?: 1080 | 2160; audioLanguage?: string }) =>
     ctx().execute(moviesRouter.routes.request, { tmdbId: fixtureMovie.tmdbId, ...(version ? { version } : {}) });
-  const work = async (jobId: number) => acquireMovie({ repo, getSettings: () => settings, onLog() {}, movieServices: fixture.services }, repo.getJob(jobId)!, fixture.services);
+  const host = { repo, getSettings: () => settings, onLog() {}, movieServices: fixture.services };
+  const work = async (jobId: number) => acquireMovie(host, repo.getJob(jobId)!, fixture.services);
   try {
     const hd = (await request({ resolution: 1080 })).request;
     const uhd = (await request({ resolution: 2160 })).request;
@@ -39,6 +41,13 @@ test("independent 1080p and 4K movie targets publish together; compatible reques
     expect((await request({ resolution: 2160 })).request.id).toBe(uhd.id);
     expect(hd.versionLabel).toBe("1080p");
     expect(uhd.versionLabel).toBe("4K");
+    // Admit both requests before delivering either transfer's completion.
+    for (const job of [hd.job!, uhd.job!]) {
+      await tickJob(host, job.id);
+      expect(repo.operations.get(repo.getJobExecution(job.id)!.run_id)).toMatchObject({
+        status: "waiting", stage: "observe-transfer",
+      });
+    }
     await work(hd.job!.id);
     const originalVersion = repo.movies.target(hd.targetId)!.active_version_id;
     await work(uhd.job!.id);

@@ -4,6 +4,7 @@ import { z } from "zod";
 
 export { fingerprint, rankingId };
 
+type Rankings = Pick<RankingStore, "read" | "save">;
 export type RankingMember = Omit<Choice,"cursor"|"baseline"> & {rankingId:string};
 
 // Worker evidence can contain private download URLs. Reference immutable
@@ -28,7 +29,7 @@ export function rankings<T, C>(attempt: z.ZodType<T>, context: z.ZodType<C>,
     return {plan,current,remaining:plan.attempts.slice(index+1),member};
   }
   type Plan = Omit<z.infer<typeof schema>,"v">;
-  function commit(store:RankingStore,input:Plan,previous?:string) {
+  function commit(store:Rankings,input:Plan,previous?:string) {
     const {plan,member} = decode({...input,v:1});
     // Legacy JSON can have a different property order. Verify the original
     // bytes before comparing schema-normalized evidence, never re-key a pin.
@@ -43,14 +44,14 @@ export function rankings<T, C>(attempt: z.ZodType<T>, context: z.ZodType<C>,
   }
   return {
     members,
-    reserve(store:RankingStore,acquisitionId:string,checkpoint:{baseline:string;receipt(row:RankingMember):Choice & {rankingId:string}}) {
+    reserve(store:Rankings,acquisitionId:string,checkpoint:{baseline:string;receipt(row:RankingMember):Choice & {rankingId:string}}) {
       return (position:number,attempts:T[],context:C,first=position,choiceId?:string) => {
         const {rankingId,member} = commit(store,{acquisitionId,baseline:checkpoint.baseline,position,first,attempts,context});
         return checkpoint.receipt({position,rankingId,key:member.key,transferId:member.id,
           choiceId,part:choiceId ? partOf(context) : undefined});
       };
     },
-    restore(store:RankingStore, acquisitionId:string, history:CandidateHistory, resume:(context:C)=>ReturnType<CandidateHistory["cursor"]>) {
+    restore(store:Pick<Rankings,"read">, acquisitionId:string, history:CandidateHistory, resume:(context:C)=>ReturnType<CandidateHistory["cursor"]>) {
       const last = history.checkpoint;
       if (!last?.rankingId) throw Error("Mismatched selection checkpoint");
       const page = this.read(store,last.rankingId,acquisitionId,{...last,member:last});
@@ -62,10 +63,10 @@ export function rankings<T, C>(attempt: z.ZodType<T>, context: z.ZodType<C>,
     rank(attempts:T[], first:number, history?:CandidateHistory) {
       return rankedGroups(attempts,members,first,history);
     },
-    save(store:RankingStore,input:Plan,previous?:string) {
+    save(store:Rankings,input:Plan,previous?:string) {
       return commit(store,input,previous).rankingId;
     },
-    read(store:RankingStore, id:string, acquisitionId:string,
+    read(store:Pick<Rankings,"read">, id:string, acquisitionId:string,
       expected?: {position?:number; offset?:number; baseline?:string; member?:{key:string; transferId?:string}}) {
       const raw = store.read(id);
       if (!raw || fingerprint(raw) !== id) throw new Error("Mismatched selection checkpoint");

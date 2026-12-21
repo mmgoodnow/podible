@@ -13,7 +13,7 @@ import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "@podible/application/settings";
 import { adoptBookContent } from "../../src/library/book-storage";
 import { assessBookQuality, type BookQualityAssessment } from "@podible/books/quality";
-import { assessBookUpgrade } from "../../src/library/quality-agent";
+import { assessBookUpgrade, reviewBookCandidate } from "../../src/library/quality-agent";
 import { currentBookQualityBaseline, stageBookUpgrade, stageBookRepair, finalizeBookUpgrade, bookManualSelectionKey } from "../../src/library/quality-state";
 import { PENDING_EDITION_SCORE } from "@podible/books/quality";
 import { finalizeAudioEdition, queueAudioEditionRequest, readAudioEditionStatus,
@@ -26,7 +26,8 @@ import { feedIdentity } from "../../src/media/release-inbox";
 import { processAcquireJob, processImportJob } from "../fixtures/acquisition-plans";
 import { queueBookSelection } from "../../src/media/book-selection";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
-import { machineHandlers, operationDispatcher } from "../../src/worker/operation-dispatcher";
+import { tickJob } from "../fixtures/native-worker";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import type { MediaType } from "../../src/app-types";
 import { libraryRouter } from "../../src/rpc/library-router";
 import * as service from "../../src/library/service";
@@ -119,8 +120,8 @@ test("restart preserves both upgrade and repair evidence", async () => {
     expect(expected).toHaveLength(2);
     f.reopen();
     expect(f.db.query(evidence).values()).toEqual(expected);
-    expect(await finalizeBookUpgrade(f.repo,f.settings,upgrade.id)).toBe("waiting");
-    expect(await finalizeBookUpgrade(f.repo,f.settings,repair.id)).toBe("waiting");
+    expect(await finalizeBookUpgrade(f.repo, (book, facts) => reviewBookCandidate(f.settings, undefined, book, facts), upgrade.id, () => {})).toBe("waiting");
+    expect(await finalizeBookUpgrade(f.repo, (book, facts) => reviewBookCandidate(f.settings, undefined, book, facts), repair.id, () => {})).toBe("waiting");
   } finally { await f.close(); }
 });
 
@@ -192,7 +193,7 @@ test("defective earlier part reported during review prevents upgrade", async () 
     const first = await f.add(candidate.id, "audio/mp4", 0, { multipart: true });
     await f.add(candidate.id, "audio/mp4", 1, { multipart: true });
     const review = model(() => { f.block(first.source_release_id!); return good; });
-    expect(await finalizeBookUpgrade(f.repo, f.settings, candidate.id, review.provider)).toBe("retained");
+    expect(await finalizeBookUpgrade(f.repo, (book, facts) => reviewBookCandidate(f.settings, review.provider, book, facts), candidate.id, () => {})).toBe("retained");
     expect(review.calls).toHaveLength(1);
     expect(f.repo.assets.reviews.get("book:" + candidate.id, "upgrade")).toMatchObject({ status: "retained" });
     expect(f.repo.assets.editions(f.book.id).audio?.manifestation.id).toBe(old.id);
@@ -217,7 +218,7 @@ test("defective multipart repair leaves the explicit selection intact", async ()
     const first = await f.add(candidate.id, "audio/mp4", 0, { multipart: true, repairReviewJobId: report.id });
     f.block(first.source_release_id!);
     await f.add(candidate.id, "audio/mp4", 1, { multipart: true, repairReviewJobId: report.id });
-    expect(await finalizeBookUpgrade(repo, f.settings, candidate.id)).toBe("retained");
+    expect(await finalizeBookUpgrade(repo, (book, facts) => reviewBookCandidate(f.settings, undefined, book, facts), candidate.id, () => {})).toBe("retained");
     expect(repo.assets.editions(book.id).audio?.manifestation.id).toBe(old.id);
     expect(repo.assets.reviews.get("book:" + candidate.id, "repair")).toMatchObject({
       reason: "Book contains a confirmed defective release",
@@ -285,7 +286,11 @@ test.each(["restart","failed","manual"])("an earlier first download waits for re
     expect(f.repo.assets.reviews.get("book:" + id, "upgrade")).toMatchObject({status:"staged",parts:1});
     expect(f.repo.assets.getManifestation(id)?.preferred_score).toBe(PENDING_EDITION_SCORE);
     if (mode === "failed") f.repo.retryJob(writer);
+    // Keep the earlier completion pending until the manual choice has registered.
+    const run = f.repo.getJobExecution(writer)!.run_id;
+    if (mode !== "manual") f.db.run("UPDATE operations SET due_ms=? WHERE id=?",[Date.now()+60_000,run]);
     const chosen = mode === "manual" ? writer : await register("preferred",false);
+    if (mode !== "manual") f.db.run("UPDATE operations SET due_ms=0 WHERE id=?",[run]);
     await processAcquireJob(context(),f.repo.getJob(writer)!);
     if (writer !== chosen) await processAcquireJob(context(),f.repo.getJob(chosen)!);
     expect(f.repo.listJobsByType("download")).toEqual([]);
@@ -335,7 +340,7 @@ test.each(["choice","producer","origin","crossed files","changed during review"]
         ["book:"+a.source_release_id,"book:"+b.source_release_id,version]).changes).toBe(2);
       f.reopen();
       const review = model(() => { loseChoice(); return good; });
-      expect(await finalizeBookUpgrade(f.repo, f.settings, candidate.id, review.provider)).toBe("retained");
+      expect(await finalizeBookUpgrade(f.repo, (book, facts) => reviewBookCandidate(f.settings, review.provider, book, facts), candidate.id, () => {})).toBe("retained");
       expect(review.calls).toHaveLength(fault === "changed during review" ? 1 : 0);
       expect(f.repo.assets.editions(f.book.id).audio?.manifestation.id).toBe(old.id);
     } finally { await f.close(); }
@@ -366,7 +371,7 @@ test.each(["valid","producer","destination","origin","file","hold","during revie
           [fault === "empty client" ? "" : "another client"]).changes).toBe(1);
         return good;
       });
-      expect(await finalizeBookUpgrade(f.repo, f.settings, candidate.id, review.provider)).toBe(fault === "valid" ? "active" : "retained");
+      expect(await finalizeBookUpgrade(f.repo, (book, facts) => reviewBookCandidate(f.settings, review.provider, book, facts), candidate.id, () => {})).toBe(fault === "valid" ? "active" : "retained");
       expect(review.calls).toHaveLength(fault === "valid" || fault === "during review" || fault.endsWith("client") ? 1 : 0);
       expect(f.chosen()).toBe(fault === "valid" ? candidate.id : old.id);
       expect(!!f.repo.assets.getManifestationWithContainers(candidate.id)).toBe(fault === "valid");
@@ -391,14 +396,14 @@ test("staged multipart audio is invisible until every verified part passes the a
     const candidate = await f.stage(2); await f.add(candidate.id, "audio/mp4", 0, { multipart: true });
     const review = model([good]);
     expect(f.chosen()).toBe(old.id);
-    expect(await finalizeBookUpgrade(f.repo, f.settings, candidate.id, review.provider)).toBe("waiting");
+    expect(await finalizeBookUpgrade(f.repo, (book, facts) => reviewBookCandidate(f.settings, review.provider, book, facts), candidate.id, () => {})).toBe("waiting");
     expect(review.calls).toHaveLength(0);
     await f.add(candidate.id, "audio/mp4", 1, { multipart: true });
     expect(f.chosen()).toBe(old.id);
-    expect(await finalizeBookUpgrade(f.repo, f.settings, candidate.id, review.provider)).toBe("active");
+    expect(await finalizeBookUpgrade(f.repo, (book, facts) => reviewBookCandidate(f.settings, review.provider, book, facts), candidate.id, () => {})).toBe("active");
     expect(f.chosen()).toBe(candidate.id);
     expect(f.repo.assets.listAssetsByManifestation(old.id)).toHaveLength(1);
-    expect(await finalizeBookUpgrade(f.repo, f.settings, candidate.id, review.provider)).toBe("active");
+    expect(await finalizeBookUpgrade(f.repo, (book, facts) => reviewBookCandidate(f.settings, review.provider, book, facts), candidate.id, () => {})).toBe("active");
     expect(review.calls).toHaveLength(1);
     expect(JSON.stringify(review.calls[0])).toContain("translation/translator");
     expect(JSON.stringify(review.calls[0])).toContain("transcoding alone does not improve sound quality");
@@ -412,7 +417,7 @@ test.each(["selection","writer","order","destination"])("multipart audio reuse n
     const old = f.manifestation(); await f.add(old.id,"audio/mpeg");
     const candidate = await f.stage(2);
     for (const index of [0,1]) await f.add(candidate.id,"audio/mp4",index,{multipart:true});
-    expect(await finalizeBookUpgrade(f.repo,f.settings,candidate.id,model([good]).provider)).toBe("active");
+    expect(await finalizeBookUpgrade(f.repo, (book, facts) => reviewBookCandidate(f.settings, model([good]).provider, book, facts), candidate.id, () => {})).toBe("active");
     const item = "audio:"+f.book.id;
     const files = () => f.repo.itemJobs.store.reuseFiles([item]).get(item);
     expect(files()).toHaveLength(2);
@@ -445,7 +450,7 @@ test("visual ebook PDF can beat EPUB, but only a verified compatible judgment pr
     const candidate = await f.stage(); await f.add(candidate.id, "application/pdf", 0, {});
     expect(f.chosen()).toBe(old.id);
     const review = model([{ ...good, requirements: { ...good.requirements, narration: "not-applicable" }, reason: "The visual cookbook PDF preserves the same edition's diagrams and layout." }]);
-    expect(await finalizeBookUpgrade(f.repo, f.settings, candidate.id, review.provider)).toBe("active");
+    expect(await finalizeBookUpgrade(f.repo, (book, facts) => reviewBookCandidate(f.settings, review.provider, book, facts), candidate.id, () => {})).toBe("active");
     expect(f.chosen()).toBe(candidate.id);
     expect(JSON.stringify(review.calls[0])).toContain("visual cookbook");
     expect(f.repo.assets.listAssetsByManifestation(old.id)).toHaveLength(1);
@@ -463,7 +468,7 @@ test("review interruption preserves the exact staged grant across reopen", async
     const staged = () => f.db.query("SELECT version_id FROM lifecycle_publication_intents").values();
     let expired = false;
     const review = model(()=>{ expired=true; return good; });
-    await expect(finalizeBookUpgrade(f.repo,f.settings,candidate.id,review.provider,()=>{
+    await expect(finalizeBookUpgrade(f.repo, (book, facts) => reviewBookCandidate(f.settings, review.provider, book, facts), candidate.id,()=>{
       if (expired) throw Error("lease expired");
     })).rejects.toThrow("lease expired");
     const grant = pins();
@@ -471,7 +476,7 @@ test("review interruption preserves the exact staged grant across reopen", async
     f.reopen();
     expect(staged()).toEqual([[version]]);
     expect(f.chosen()).toBe(old.id);
-    expect(await finalizeBookUpgrade(f.repo,f.settings,candidate.id,model([good]).provider)).toBe("active");
+    expect(await finalizeBookUpgrade(f.repo, (book, facts) => reviewBookCandidate(f.settings, model([good]).provider, book, facts), candidate.id, () => {})).toBe("active");
     expect(pins()).toEqual(grant);
     expect(staged()).toEqual([]);
     expect(f.chosen()).toBe(candidate.id);
@@ -484,7 +489,7 @@ test("manual choices and concurrent incumbent changes fence both staging and pro
     const old = f.manifestation(); await f.add(old.id, "audio/mpeg");
     const candidate = await f.stage(); await f.add(candidate.id, "audio/mp4", 0, {});
     const review = model(() => { f.repo.setJsonState(bookManualSelectionKey(f.book.id, "audio"), { manual: true }); return good; });
-    expect(await finalizeBookUpgrade(f.repo, f.settings, candidate.id, review.provider)).toBe("retained");
+    expect(await finalizeBookUpgrade(f.repo, (book, facts) => reviewBookCandidate(f.settings, review.provider, book, facts), candidate.id, () => {})).toBe("retained");
     expect(f.chosen()).toBe(old.id);
     expect(() => stageBookUpgrade(f.repo, { bookId: f.book.id, media: "audio", baseline: currentBookQualityBaseline(f.repo, f.book.id, "audio")!,
       candidateId: f.manifestation().id, parts: 1, preflight: good })).toThrow("manual choice");
@@ -494,7 +499,7 @@ test("manual choices and concurrent incumbent changes fence both staging and pro
     const old = g.manifestation(); await g.add(old.id, "audio/mpeg");
     const candidate = await g.stage(); await g.add(candidate.id, "audio/mp4", 0, {});
     const review = model(() => { g.repo.assets.setManifestationPreference(old.id, 5); return good; });
-    expect(await finalizeBookUpgrade(g.repo, g.settings, candidate.id, review.provider)).toBe("retained");
+    expect(await finalizeBookUpgrade(g.repo, (book, facts) => reviewBookCandidate(g.settings, review.provider, book, facts), candidate.id, () => {})).toBe("retained");
     expect(g.chosen()).toBe(old.id);
   } finally { await g.close(); }
 });
@@ -507,7 +512,7 @@ test("bad file sizes never invoke the reviewer or activate a candidate", async (
     const file = f.repo.assets.getAssetFiles(asset.id)[0]!;
     await fs.truncate(file.path, 1);
     const review = model([good]);
-    expect(await finalizeBookUpgrade(f.repo, f.settings, candidate.id, review.provider)).toBe("retained");
+    expect(await finalizeBookUpgrade(f.repo, (book, facts) => reviewBookCandidate(f.settings, review.provider, book, facts), candidate.id, () => {})).toBe("retained");
     expect(review.calls).toHaveLength(0); expect(f.chosen()).toBe(old.id);
   } finally { await f.close(); }
 });
@@ -519,7 +524,7 @@ test("relocation during the first physical proof cannot activate an unverified b
     const candidate = await f.stage();
     const asset = await f.add(candidate.id, "audio/mp4", 0, {});
     const file = f.repo.assets.getAssetFiles(asset.id)[0]!;
-    const pending = finalizeBookUpgrade(f.repo, f.settings, candidate.id, model([good]).provider);
+    const pending = finalizeBookUpgrade(f.repo, (book, facts) => reviewBookCandidate(f.settings, model([good]).provider, book, facts), candidate.id, () => {});
     // Leave the verified bytes intact; only the database binding changes.
     f.repo.assets.relocateAssetFile(file.id, file.path, file.path + ".missing");
     expect(await pending).toBe("retained");
@@ -542,10 +547,10 @@ test.each([
       await release.promise;
       return { ...good, improvement: late };
     });
-    const pending = finalizeBookUpgrade(f.repo, f.settings, candidate.id, slow.provider);
+    const pending = finalizeBookUpgrade(f.repo, (book, facts) => reviewBookCandidate(f.settings, slow.provider, book, facts), candidate.id, () => {});
     await entered.promise;
     const first = model([{ ...good, improvement: winner === "active" ? "better" : "equal", reason: "First decision" }]);
-    const result = await finalizeBookUpgrade(f.repo, f.settings, candidate.id, first.provider);
+    const result = await finalizeBookUpgrade(f.repo, (book, facts) => reviewBookCandidate(f.settings, first.provider, book, facts), candidate.id, () => {});
     const saved = f.repo.assets.reviews.get("book:" + candidate.id, "upgrade");
     const changes = f.db.query("SELECT total_changes()").values();
     release.resolve();
@@ -593,7 +598,7 @@ test.each(["managed","historical","lost registration","moved client","revoked",
     expect(f.repo.assets.getManifestationWithContainers(candidate.id)).toBeNull();
     if (mode === "lost registration")
       expect(f.db.run("DELETE FROM lifecycle_version_origins WHERE version_id=?",["book:"+candidate.id]).changes).toBe(1);
-    const finish = finalizeBookUpgrade(f.repo,f.settings,candidate.id);
+    const finish = finalizeBookUpgrade(f.repo, (book, facts) => reviewBookCandidate(f.settings, undefined, book, facts), candidate.id, () => {});
     const valid = historical || mode === "managed";
     if (mode === "revoked") {
       expect(f.db.run("UPDATE jobs SET payload_json='{}' WHERE id=?",[job.id]).changes).toBe(1);
@@ -650,7 +655,7 @@ test("a restarted repair cannot replace the edition selected after approval", as
     await f.add(newer.id,"audio/mp4");
     repo.assets.setManifestationPreference(newer.id,5);
     f.reopen();
-    expect(await finalizeBookUpgrade(f.repo,f.settings,candidate.id)).toBe("retained");
+    expect(await finalizeBookUpgrade(f.repo, (book, facts) => reviewBookCandidate(f.settings, undefined, book, facts), candidate.id, () => {})).toBe("retained");
     expect(f.chosen()).toBe(newer.id);
   } finally { await f.close(); }
 });
@@ -665,11 +670,11 @@ test("overlapping book repairs commit the verified preference only once", async 
     const candidate = f.manifestation();
     stageBookRepair(repo, { bookId: book.id, media: "audio", candidateId: candidate.id, parts: 1, reviewJobId: report.id });
     await f.add(candidate.id, "audio/mp4", 0, { repairReviewJobId: report.id });
-    const finalize = () => finalizeBookUpgrade(repo, f.settings, candidate.id);
+    const finalize = () => finalizeBookUpgrade(repo, (book, facts) => reviewBookCandidate(f.settings, undefined, book, facts), candidate.id, () => {});
     expect(await Promise.all([finalize(), finalize()])).toEqual(["active", "active"]);
     f.reopen();
     expect(f.repo.assets.getManifestation(candidate.id)?.preferred_score).toBe(1);
-    expect(await finalizeBookUpgrade(f.repo, f.settings, candidate.id)).toBe("active");
+    expect(await finalizeBookUpgrade(f.repo, (book, facts) => reviewBookCandidate(f.settings, undefined, book, facts), candidate.id, () => {})).toBe("active");
   } finally { await f.close(); }
 });
 
@@ -691,7 +696,7 @@ test.each(["kept","removed","redirected"])("a verified book upgrade pins its acq
           [handoff==="removed" ? null : "discovery:"+unrelated.id,version,"discovery:"+writer]).changes).toBe(1);
       return good;
     });
-    const status = await finalizeBookUpgrade(repo,f.settings,candidate.id,review.provider);
+    const status = await finalizeBookUpgrade(repo, (book, facts) => reviewBookCandidate(f.settings, review.provider, book, facts), candidate.id, () => {});
     expect(review.calls).toHaveLength(1);
     f.reopen();
     expect(status).toBe(handoff === "kept" ? "active" : "retained");
@@ -719,7 +724,7 @@ test("same-size canonical replacement during the awaited reviewer cannot activat
       renameSync(file.path + ".replacement", file.path);
       return good;
     });
-    expect(await finalizeBookUpgrade(f.repo, f.settings, candidate.id, review.provider)).toBe("retained");
+    expect(await finalizeBookUpgrade(f.repo, (book, facts) => reviewBookCandidate(f.settings, review.provider, book, facts), candidate.id, () => {})).toBe("retained");
     expect(review.calls).toHaveLength(1); expect(f.chosen()).toBe(old.id);
     expect(JSON.stringify(f.repo.assets.reviews.get("book:" + candidate.id, "upgrade"))).toContain("bytes changed");
   } finally { await f.close(); }
@@ -732,7 +737,7 @@ test("missing imported files retain the staged candidate rather than promoting o
     const candidate = await f.stage(); const asset = await f.add(candidate.id, "application/epub+zip", 0, {});
     await fs.unlink(f.repo.assets.getAssetFiles(asset.id)[0]!.path);
     const review = model([good]);
-    expect(await finalizeBookUpgrade(f.repo, f.settings, candidate.id, review.provider)).toBe("retained");
+    expect(await finalizeBookUpgrade(f.repo, (book, facts) => reviewBookCandidate(f.settings, review.provider, book, facts), candidate.id, () => {})).toBe("retained");
     expect(f.chosen()).toBe(old.id); expect(review.calls).toHaveLength(0);
   } finally { await f.close(); }
 });
@@ -749,7 +754,7 @@ test("an imported upgrade without a reviewer stays retained", async () => {
     const old = f.manifestation(); await f.add(old.id, "audio/mpeg");
     const candidate = await f.stage(); await f.add(candidate.id, "audio/mp4", 0, {});
     f.settings.agents.apiKey = "";
-    expect(await finalizeBookUpgrade(f.repo, f.settings, candidate.id)).toBe("retained");
+    expect(await finalizeBookUpgrade(f.repo, (book, facts) => reviewBookCandidate(f.settings, undefined, book, facts), candidate.id, () => {})).toBe("retained");
     expect(f.repo.assets.reviews.get("book:" + candidate.id, "upgrade")).toMatchObject({
       status: "retained", reason: "No quality reviewer available", assessment: null,
     });
@@ -1039,9 +1044,8 @@ test.each(["audio", "ebook", "mismatched audio", "lost both"] as const)("mixed b
       expect(f.repo.catalog.withdrawRequest(bookId,reader.id)).toBe(true);
       const settle = async (id=run) => {
         f.reopen();
-        const claim = f.repo.operations.claim("acquire",{id,concurrency:1,leaseMs:30_000})!;
-        expect(claim.stage).toBe("settle-add");
-        await machineHandlers(context()).acquire(claim);
+        expect(f.repo.operations.get(id)?.stage).toBe("settle-add");
+        await tickJob(context(),id===audioRun ? audioJob : parent);
       };
       await settle(audioRun);
       expect(f.repo.getJobStatus(audioJob)).toBe('cancelled');
@@ -1090,8 +1094,7 @@ test.each(["audio", "ebook", "mismatched audio", "lost both"] as const)("mixed b
     expect(f.repo.bookReservations(bookId, ["audio"])!.map(row => row.job)).toEqual([owner]);
     expect(f.repo.reservationWanted(parent, "audio:" + bookId)).toBe(false);
     expect(f.repo.reservationWanted(parent, "ebook:" + bookId)).toBe(true);
-    const claim = f.repo.operations.claim("acquire", { id: run, concurrency: 1, leaseMs: 30_000 });
-    await machineHandlers(context()).acquire(claim!);
+    await tickJob(context(),parent);
     expect(f.repo.getJobStatus(parent)).toBe("queued");
     expect(f.repo.getJobStatus(owner)).toBe("queued");
     sourceFor(f,parent,ebook.infoHash);
@@ -1993,7 +1996,8 @@ test("user-reported wrong-file repair can replace a held manual edition without 
       { selections: [{ parts: [0], manifestation: { label: "Correct edition", editionNote: null, language: "en" } }], confidence: 1, reason: "Actual requested book" },
       { selectedIndices: [0], confidence: 1, reason: "Complete correct PDF" }]);
     const ctx = { repo: f.repo, getSettings: () => f.settings, modelProvider: review.provider, bookTorrentClient: client, onLog() {} };
-    await processImportJob(ctx, f.repo.getJob(report.jobId)!);
+    await tickJob(ctx, report.jobId);
+    expect(f.repo.getJobStatus(report.jobId)).toBe("cancelled");
     const acquire = f.repo.listJobsByType("acquire")[0]!;
     expect(JSON.parse(acquire.payload_json!).repairReviewJobId).toBe(report.jobId);
     await processAcquireJob(ctx, acquire);

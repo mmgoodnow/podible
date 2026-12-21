@@ -5,11 +5,14 @@ import { watchTorrentCompletions } from "../runtime/completion-signals";
 import { log as workerLog } from "@podible/application/capabilities";
 import { operationDispatcher } from "./operation-dispatcher";
 import { observeRetentionDisk } from "../media/retention-filesystem";
+import type { OperationStore } from "../db/operations";
 
 // runWorker owns periodic enqueue, notification delivery and transfer samples.
 // This runtime owns only application jobs. It never opens a replay journal.
-export function createOperationRuntime(ctx: Parameters<typeof operationDispatcher>[0], directory?: string, plexEventFetcher?: typeof fetch,
-  options: Pick<NonNullable<Parameters<typeof operationDispatcher>[1]>, "leaseMs" | "stallMs" | "processJob" | "chapterDeps" | "backfill" | "observeDisk"> = {}) {
+export function createOperationRuntime(ctx: Parameters<typeof operationDispatcher>[0] & {
+  repo: { operations: Pick<OperationStore, "signalPublications" | "hasPendingPublications" | "signalTransfers"> };
+}, directory?: string, plexEventFetcher?: typeof fetch,
+  options: Omit<NonNullable<Parameters<typeof operationDispatcher>[1]>, "connectPublisher"> = {}) {
   let stopping = false;
   const plex = watchPlexCompletions(async (source, prefix) => {
     if (!stopping) ctx.repo.operations.signalPublications(source, prefix);
@@ -21,7 +24,7 @@ export function createOperationRuntime(ctx: Parameters<typeof operationDispatche
   // Reconnect parked readers even if no new publication starts this run.
   if (ctx.repo.operations.hasPendingPublications("plex:")) connectPublisher();
   ctx.activeLocks ??= new Set();
-  const tick = operationDispatcher({ ...ctx, connectPublisher }, { observeDisk: observeRetentionDisk, ...options });
+  const tick = operationDispatcher(ctx, { observeDisk: observeRetentionDisk, ...options, connectPublisher });
   const inFlight = new Set<Promise<void>>();
   const stopSignals = directory ? watchTorrentCompletions(directory, async (source, prefix) => {
     if (!stopping) ctx.repo.operations.signalTransfers(prefix ? undefined : source);

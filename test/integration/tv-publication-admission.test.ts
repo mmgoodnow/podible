@@ -9,9 +9,8 @@ import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { publishTvVersion, tvRoots } from "../../src/tv/publication";
-import { testWorker } from "../fixtures/native-worker";
+import { testWorker, tickJob } from "../fixtures/native-worker";
 import { jobAdmissionBlocked } from "../../src/worker/locks";
-import { reconcileTv } from "../../src/worker/video-maintenance";
 import { createFixtureMovieServices } from "../fixtures/movie-services";
 
 async function until(check: () => boolean | Promise<boolean>) {
@@ -53,14 +52,16 @@ test.each([false, true])(`reconciliation clears an abandoned publication; select
     expect(repo.tv.transaction(() => repo.tv.publicationRecovery(repo.tv.publications()[0]!))).toBe("wait");
     repo.markJobCancelled(owner.job_id!);
     if (selected) {
-      await reconcileTv({repo,getSettings:() => settings,tvServices:{
+      const retry = repo.createJob({type:"tv_reconcile"});
+      await tickJob({repo,getSettings:() => settings,tvServices:{
         ...fixture.services,search:async () => { throw new Error("Unexpected search"); },
         decider:() => { throw new Error("Unexpected agent"); },
         library:{scan:async () => {},verify:async () => {
           expect(repo.retryJob(owner.job_id!).status).toBe("queued");
           return true;
         }},
-      }});
+      }},retry.id);
+      expect(repo.getJobStatus(retry.id)).toBe("succeeded");
       expect(repo.tv.publicationAcquisitionId(request.targetId)).toBe(owner.id);
       expect(repo.getJobStatus(owner.job_id!)).toBe("queued");
       repo.markJobCancelled(owner.job_id!);

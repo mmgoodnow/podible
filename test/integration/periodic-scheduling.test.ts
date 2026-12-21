@@ -7,6 +7,9 @@ import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { testWorker } from "../fixtures/native-worker";
 import { queuePeriodicJob } from "../../src/worker/periodic";
+import { currentEffects } from "../../src/runtime/execution-effects";
+import { TorrentRecordsRepo } from "../../src/db/torrent-records";
+import { observeJobs } from "../fixtures/worker-observer";
 
 async function fixture() {
   const root = await mkdtemp(path.join(os.tmpdir(), "periodic-work-"));
@@ -39,13 +42,11 @@ test("existing unstarted periodic backlog completes as coalesced receipts while 
   const f = await fixture();
   const jobs = Array.from({ length: 45 }, (_, i) => f.repo.createJob({ type: "retention_cleanup", idempotencyKey: `retention-pressure:${i}` }));
   const manual = f.repo.createJob({ type: "retention_cleanup", idempotencyKey: "operator-cleanup" });
-  const ran: number[] = [];
-  const runtime = await testWorker(f.ctx, {
-    processJob: async (_, job) => { ran.push(job.id); return "done"; },
-  });
+  using ran = observeJobs();
+  const runtime = await testWorker(f.ctx);
   try {
     await runtime.reconcile(); await until(() => [...jobs, manual].every(j => f.repo.getJob(j.id)?.status === "succeeded"));
-    expect(ran.sort((a,b) => a-b)).toEqual([jobs.at(-1)!.id, manual.id]);
+    expect(ran.ids()).toEqual([jobs.at(-1)!.id, manual.id]);
   } finally { await runtime.stop(); f.db.close(); await rm(f.root, { recursive: true, force: true }); }
 });
 
@@ -53,16 +54,29 @@ test("a periodic execution with existing effects resumes its original receipts i
   const f = await fixture();
   const first = f.repo.createJob({ type: "torrent_metrics_collect", idempotencyKey: "torrent-metrics:1" });
   const effects: number[] = [], finished: number[] = [];
-  const runtime = await testWorker(f.ctx, {
-    processJob: async (ctx, job) => {
-      effects.push(job.id); await Bun.sleep(150); finished.push(job.id); return "done";
-    },
-  });
+  const clientId = "transmission:" + crypto.randomUUID(), nativeId = "a".repeat(40);
+  new TorrentRecordsRepo(f.db).reserve({ clientId, nativeId }, { rootId: "movies", relativePath: "sample" },
+    "sample", { ownership_tag: "Podible Movies" });
+  const release = Promise.withResolvers<void>();
+  const runtime = await testWorker({ ...f.ctx, transferMetricsAdapters: {
+    connection: { clientId, async get(ids) {
+      if (ids.length !== 1 || ids[0] !== nativeId) throw Error("Unexpected transfer");
+      const id = currentEffects()!.jobId;
+      effects.push(id);
+      await release.promise;
+      finished.push(id);
+      return { torrents: [] };
+    } },
+  } });
   try {
     await runtime.reconcile(); await until(() => effects.includes(first.id) && f.repo.getJob(first.id)?.status === "running");
     const newer = f.repo.createJob({ type: "torrent_metrics_collect", idempotencyKey: "torrent-metrics:2" });
-    await runtime.reconcile(); await until(() => [first, newer].every(j => f.repo.getJob(j.id)?.status === "succeeded"));
-    expect(effects.filter(id => id === first.id)).toHaveLength(1);
-    expect(finished.sort((a,b) => a-b)).toEqual([first.id, newer.id]);
-  } finally { await runtime.stop(); f.db.close(); await rm(f.root, { recursive: true, force: true }); }
+    await runtime.reconcile();
+    expect(effects).toEqual([first.id]);
+    expect(f.repo.getJobStatus(newer.id)).toBe("queued");
+    release.resolve();
+    await until(() => [first, newer].every(j => f.repo.getJob(j.id)?.status === "succeeded"));
+    expect(effects).toEqual([first.id, newer.id]);
+    expect(finished).toEqual([first.id, newer.id]);
+  } finally { release.resolve(); await runtime.stop(); f.db.close(); await rm(f.root, { recursive: true, force: true }); }
 });

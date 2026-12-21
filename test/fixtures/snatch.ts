@@ -1,13 +1,13 @@
 import { queueBookSelection } from "../../src/media/book-selection";
 import type { BooksRepo } from "../../src/repo";
-import type { WorkerContext } from "../../src/worker/context";
+import type { WorkerHost } from "./native-worker";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 
 type Selection = Parameters<typeof queueBookSelection>[1];
 type Part = Omit<Selection["parts"][number], "mediaType"> & { providerGuid?: string | null };
 type Group = Omit<Selection, "parts"> & { parts: readonly Part[] };
-type Client = Required<Pick<WorkerContext, "bookTorrentClient">>;
-type Settings = ReturnType<WorkerContext["getSettings"]>;
+type Client = Required<Pick<WorkerHost, "bookTorrentClient">>;
+type Settings = ReturnType<WorkerHost["getSettings"]>;
 
 export async function dispatchSelection(repo: BooksRepo, settings: Settings, request: Group, client: Client) {
   const { jobId, idempotent } = queueBookSelection(repo, {

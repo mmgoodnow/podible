@@ -4,7 +4,6 @@ import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { movieLibrary } from "../fixtures/movie-library";
 import { fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
 import { defaultVideoQualityPolicy, assessVideoUpgrade } from "@podible/video/quality";
-import { diagnoseScreenIssue } from "../../src/issues/diagnosis";
 import { queueScreenIssueDiagnosis } from "../../src/issues/diagnosis-job";
 import { reportConfirmedReleaseNuke } from "../../src/media/release-health";
 import { randomUUID } from "node:crypto";
@@ -14,7 +13,7 @@ test("diagnosis leaves the reported copy alone; only confirmation permits an equ
   try {
     const {repo,fixture,user,request:{targetId}}=s;
     const admin=repo.identity.upsertUser({provider:"local",providerUserId:"admin",username:"admin",isAdmin:true});
-    const tick=operationDispatcher(s.context);
+    const tick=operationDispatcher({...s.context,assessScreenIssue:async()=>({focus:"identity-unverified"})});
     const first=fixture.addOffer("original",1920);
     s.enqueue();
     await tick();
@@ -30,8 +29,9 @@ test("diagnosis leaves the reported copy alone; only confirmation permits an equ
     const file=()=>repo.screenIssues.create(user.id,{subject,copyKey:copy.key,category:"wrong-content",description:"Wrong ending"},
       id=>queueScreenIssueDiagnosis(repo,id));
     const report=file()!;
-    expect(await diagnoseScreenIssue(repo,report.id,async()=>({focus:"identity-unverified"}))).toMatchObject({status:"assessed"});
-    await tick();
+    expect(await tick()).toBe(true);
+    expect(repo.screenIssues.diagnosisInput(report.id)).toMatchObject({saved:{focus:"identity-unverified"}});
+    expect(repo.latestJobByType("screen_issue_diagnosis")?.status).toBe("succeeded");
     expect(selected()).toBe(original);
     expect(repo.releaseHealth.evidence(source.id)).toBeNull();
     expect(repo.listJobsByType("movie_acquire")).toHaveLength(1);

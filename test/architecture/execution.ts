@@ -3,7 +3,7 @@ import { admitBookFormats } from "../../src/library/service";
 // downstream traces; never report a plan interception as execution evidence.
 import { spyOn } from "bun:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { hashSessionToken } from "../../src/auth";
@@ -13,9 +13,12 @@ import { BooksRepo } from "../../src/repo";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { bookJobs, formatJobs } from "@podible/application/formats";
-import * as acquisition from "../../src/worker/acquisition-operation";
-import { claimJob } from "../../src/worker/operation-admission";
-import { machineHandlers } from "../../src/worker/operation-dispatcher";
+import * as acquisition from "@podible/engine/acquisition";
+import { ProviderFailure } from "@podible/application/providers";
+import { indexerGateway } from "../../src/media/indexer-gateway";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
+import { observeJobs } from "../fixtures/worker-observer";
+import { model } from "../fixtures/model";
 import { album, albumClients, itemIds } from "../fixtures/album";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 import { fixtureServices } from "../fixtures/tv-services";
@@ -28,7 +31,6 @@ const routes = [
   ["EX04", "TV enters the shared generator", formatJobs.tv.acquire],
 ] as const;
 type Kind = typeof routes[number][2];
-const advance = acquisition.advanceAcquisition;
 
 async function probe(kind: Kind, root: string) {
   using db = openDatabase(join(root, kind + ".sqlite"));
@@ -36,10 +38,21 @@ async function probe(kind: Kind, root: string) {
   const settings = repo.ensureSettings();
   const user = repo.identity.upsertUser({provider:"local",providerUserId:"probe",username:"probe",isAdmin:false});
   const { services, published } = albumClients(root);
-  const handlers = machineHandlers({
+  const cooldown = async (): Promise<never> => { throw new ProviderFailure("Fixture cooldown", 60_000, true); };
+  settings.libraryRoot = root;
+  settings.movies.managedRoot = root;
+  settings.movies.plexViewPath = "/data/views/plex/movies";
+  settings.tv.managedRoot = root;
+  settings.tv.plexViewPath = "/data/views/plex/tv";
+  settings.torznab = [{ name: "fixture", baseUrl: "https://fixture.invalid/api" }];
+  repo.updateSettings(settings);
+  using search = spyOn(indexerGateway, "search").mockImplementation(cooldown);
+  const tick = operationDispatcher({
     repo, getSettings: () => settings, itemServices: services,
-    movieServices: createFixtureMovieServices(root).services,
-    tvServices: fixtureServices(root).services,
+    movieServices: { ...createFixtureMovieServices(root).services, search: cooldown },
+    tvServices: { ...fixtureServices(root).services, search: cooldown },
+    modelProvider: model(() => ({primaryQuery: "Probe Fixture", alternateQuery: null})).provider,
+    onLog() {},
   });
   let requested: number | undefined;
   const bookJobsToCheck = new Set<number>();
@@ -68,68 +81,58 @@ async function probe(kind: Kind, root: string) {
   }
   assert(requested, "Missing queued job");
 
-  const stop = new Error("Stop before external effects");
   const programs = new Set<object>();
-  let calls = 0;
-  const spy = spyOn(acquisition, "advanceAcquisition").mockImplementation((ctx, claim, route, adapter) =>
-    advance(ctx, claim, route, {
-      ...adapter,
-      plan(scope, waits) {
-        assert.equal(route, kind);
-        if (route === bookJobs.acquire) assert(bookJobsToCheck.delete(scope.job.id),"Unexpected book writer");
-        else assert.equal(scope.job.id, requested);
-        const program = adapter.plan(scope, waits);
-        // Each async generator function owns a distinct prototype, even when
-        // the dispatcher wraps it in a different adapter on each invocation.
-        const prototype = Object.getPrototypeOf(program);
-        assert(prototype && Object.hasOwn(prototype, "constructor") === false &&
-          Object.getPrototypeOf(prototype) === Object.getPrototypeOf((async function* () {}).prototype),
-          "Expected an identifiable async generator program");
-        programs.add(prototype);
-        calls++;
-        if (kind !== "item_lifecycle") throw stop;
-        return program;
-      },
-    }));
-  try {
-    for (let i = 0; i < 30; i++) {
-      const claim = claimJob(repo, kind);
-      assert(claim, "Missing claim for " + kind);
-      try {
-        await handlers[kind](claim);
-      } catch (error) {
-        if (error !== stop) throw error;
-        if (bookJobsToCheck.size) continue;
-        break;
-      }
-      assert(kind === "item_lifecycle" && requested, "Program interception missed");
+  using jobs = observeJobs();
+  using drive = spyOn(acquisition, "drive");
+  const requestedJobs = kind === bookJobs.acquire ? new Set(bookJobsToCheck) : new Set([requested]);
+  for (let i = 0; i < 30; i++) {
+    assert(await tick(), "Missing admission for " + kind);
+    assert.equal(drive.mock.calls.length, i + 1, "Expected one program per admission");
+    assert.equal(jobs.started.length, i + 1, "Missing task invocation");
+    const job = jobs.started[i]!;
+    assert.equal(job.kind, kind);
+    assert(requestedJobs.has(job.id), "Unexpected job");
+    const [program] = drive.mock.calls[i]!;
+    // Async generator functions own distinct prototypes even if wrapped by a
+    // different dispatcher on each pass. Observe the actual program driven.
+    const prototype = Object.getPrototypeOf(program);
+    assert(prototype && !Object.hasOwn(prototype, "constructor") &&
+      Object.getPrototypeOf(prototype) === Object.getPrototypeOf((async function* () {}).prototype),
+      "Expected an identifiable async generator program");
+    programs.add(prototype);
+    const id = repo.getJobExecution(job.id)!.run_id;
+    if (kind !== "item_lifecycle") {
+      const state = repo.operations.get(id)!;
+      assert.equal(state.status, "waiting", "Expected provider cooldown");
+      assert.equal(state.stage, "wait-provider");
+      if (kind === bookJobs.acquire) assert(bookJobsToCheck.delete(job.id), "Repeated book writer");
+      if (!bookJobsToCheck.size) break;
+    } else {
       if (repo.getJobStatus(requested) === "succeeded") break;
-      db.query("UPDATE operations SET due_ms=0 WHERE id=?").run(claim.id);
+      db.query("UPDATE operations SET due_ms=0 WHERE id=?").run(id);
     }
-    if (kind === "item_lifecycle") {
-      assert(requested && repo.getJobStatus(requested) === "succeeded", "Album did not finish");
-      assert.deepEqual([...published.values()].flat().map(row => row.itemId).sort(), itemIds);
-    }
-    assert.equal(bookJobsToCheck.size,0,"Unobserved book writer");
-    assert.equal(programs.size, 1, "Expected one observed workflow");
-    return {program:[...programs][0]!, calls};
-  } finally {
-    spy.mockRestore();
   }
+  if (kind === "item_lifecycle") {
+    assert.equal(repo.getJobStatus(requested), "succeeded", "Album did not finish");
+    assert.deepEqual([...published.values()].flat().map(row => row.itemId).sort(), itemIds);
+  }
+  assert.equal(bookJobsToCheck.size, 0, "Unobserved book writer");
+  assert.equal(programs.size, 1, "Expected one observed workflow");
+  return {program:[...programs][0]!, calls: drive.mock.calls.length};
 }
 
 let reference: object | undefined;
 const results = [];
 for (const [id,label,kind] of routes) {
   try {
-    const root = mkdtempSync(join(tmpdir(),"execution-"));
+    const root = mkdtempSync(join(realpathSync(tmpdir()),"execution-"));
     try {
       const {program,calls} = await probe(kind,root);
       if (kind === "item_lifecycle") reference = program;
       assert(reference, "Missing successful album reference");
       const pass = reference === program;
       const evidence = kind === "item_lifecycle" ? "published both tracks"
-        : pass ? "same generator at entry; stops before execution" : "different program from album";
+        : pass ? "same generator at entry; parked at fixture provider" : "different program from album";
       results.push({id,label,pass,detail:kind + ": plan calls=" + calls + "; " + evidence});
     } finally {
       rmSync(root,{recursive:true,force:true});

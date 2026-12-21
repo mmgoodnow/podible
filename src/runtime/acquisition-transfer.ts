@@ -1,21 +1,25 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { distinctReadings } from "../application/progress";
-import type { Access } from "./store-ports";
+import type { JobStore } from "../db/job-store";
+import type { BookCatalog } from "../library/book-catalog";
+import type { MovieRepo } from "../movies/repo";
+import type { TvRepo } from "../tv/repo";
 import { bookDownloadClient, bookTransfer, type BookDownloadClient } from "../media/book-torrents";
 import type { TorrentClient } from "../media/torrent-client";
 import { adminTorrentKey, readAdminTorrents, type AdminTorrentSource, type AdminTransmissionReader } from "./admin-torrents";
 import { transferEvent, transferIntervalMs, type AcquisitionTransferScope as Scope, type AcquisitionTransferSample as Sample } from "./acquisition-transfer-contracts";
 
-type BookTransferReads = Access<"activeBookDownloads"> & Parameters<typeof bookTransfer>[0];
+type BookTransferReads = Pick<JobStore, "activeBookDownloads"> & Parameters<typeof bookTransfer>[0];
 type TransferAuthorization = {
-  readonly catalog: Pick<Access<"catalog">["catalog"], "getBookRow" | "claims">;
-  readonly movies: Pick<Access<"movies">["movies"], "requestById">;
-  readonly tv: Pick<Access<"tv">["tv"], "publishedEpisodeIds" | "showRequests">;
+  readonly catalog: Pick<BookCatalog, "getBookRow" | "claims">;
+  readonly movies: Pick<MovieRepo, "requestById">;
+  readonly tv: Pick<TvRepo, "publishedEpisodeIds" | "showRequests">;
 };
 type TransferReads = BookTransferReads & Parameters<typeof bookDownloadClient>[0]
-  & Access<"getJobStatus" | "getJobStatuses" | "readSettings"> & {
-    readonly movies: Pick<Access<"movies">["movies"], "requestById" | "latestAcquisition" | "latestTransferStage" | "downloads">;
-    readonly tv: Pick<Access<"tv">["tv"], "showDownloadingAcquisitions" | "downloadBindings">;
+  & Pick<JobStore, "getJobStatus" | "getJobStatuses"> & {
+    readSettings(): Parameters<typeof readAdminTorrents>[1] | null;
+    readonly movies: Pick<MovieRepo, "requestById" | "latestAcquisition" | "latestTransferStage" | "downloads">;
+    readonly tv: Pick<TvRepo, "showDownloadingAcquisitions" | "downloadBindings">;
   };
 
 export function canWatchTransfer(repo: TransferAuthorization, userId: number, scope: Scope) {

@@ -1,3 +1,4 @@
+import { pollIndexers, type FeedHost } from "../fixtures/feed-worker";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { initializeApplication } from "../../src/db";
@@ -6,8 +7,6 @@ import { feedIdentity, feedReleaseKey } from "../../src/media/release-inbox";
 import { IndexerError, indexerFailure } from "@podible/application/providers";
 import { readFeedGapDiagnostics } from "../../src/media/feed-gap";
 import type { SearchResult } from "../../src/media/indexer-gateway";
-import type { WorkerContext } from "../../src/worker/context";
-import { syncIndexerFeeds } from "../../src/worker/indexer-feeds";
 
 const source = { name: "Gap fixture", baseUrl: "https://fixture.invalid/api", apiKey: "private-key", supportsPagination: true };
 function result(key: string): SearchResult<"movie"> {
@@ -19,7 +18,7 @@ function setup() {
   const id = feedIdentity(source, "movie"), before = "2026-11-01T00:00:00.000Z";
   repo.releaseInbox.ensureFeed(id, source.name, "movie", before);
   repo.releaseInbox.succeed(id, feedReleaseKey(result("old")), null, before);
-  const ctx: WorkerContext = { repo, getSettings: () => repo.getSettings(), indexerFeedSources: async () => [source] };
+  const ctx: FeedHost = { repo, getSettings: () => repo.getSettings(), indexerFeedSources: async () => [source] };
   return { db, repo, ctx, id, before };
 }
 
@@ -34,7 +33,7 @@ for (const reason of ["history-exhausted", "pagination-unsupported", "repeated-p
         return { offset: offset!, total: short ? 2 : 2000, count: short ? 2 : 100,
           results: Array.from({ length: short ? 2 : 100 }, (_, n) => ({ ...result(String((repeated ? 0 : offset!) + n)), mediaType: _media })) };
       } };
-      await syncIndexerFeeds(f.ctx);
+      await pollIndexers(f.ctx);
       const feed = f.repo.releaseInbox.feed(f.id)!;
       const diagnostic = readFeedGapDiagnostics(feed.gap_diagnostics_json)!;
       expect(diagnostic).toMatchObject({ reason, previousSuccessAt: f.before, previousPollAt: f.before,
@@ -46,7 +45,7 @@ for (const reason of ["history-exhausted", "pagination-unsupported", "repeated-p
       expect(feed.gap_since).toBe(diagnostic.detectedAt);
       // Later successful overlap retains historical evidence, not a newly fabricated gap.
       f.ctx.indexerFeedGateway = { page: async (_source, media) => ({ offset: 0, total: 1, count: 1, results: [{ ...result("0"), mediaType: media }] }) };
-      await syncIndexerFeeds(f.ctx);
+      await pollIndexers(f.ctx);
       expect(f.repo.releaseInbox.feed(f.id)!.gap_diagnostics_json).toBe(feed.gap_diagnostics_json);
     } finally { f.db.close(); }
   });
@@ -56,13 +55,13 @@ test("a failed page preserves checkpoint and prior diagnostic; a later gap recor
   const f = setup();
   try {
     f.ctx.indexerFeedGateway = { page: async () => { throw new IndexerError(indexerFailure(source.name, 503, Date.now() - 1000)); } };
-    await syncIndexerFeeds(f.ctx);
+    await pollIndexers(f.ctx);
     const failed = f.repo.releaseInbox.feed(f.id)!;
     expect(failed.head_key).toBe(feedReleaseKey(result("old")));
     expect(failed.gap_diagnostics_json).toBeNull();
     expect(failed.gap_since).toBeNull();
     f.ctx.indexerFeedGateway = { page: async () => ({ offset: 0, total: 0, count: 0, results: [] }) };
-    await syncIndexerFeeds(f.ctx);
+    await pollIndexers(f.ctx);
     const diagnostic = readFeedGapDiagnostics(f.repo.releaseInbox.feed(f.id)!.gap_diagnostics_json)!;
     expect(diagnostic).toMatchObject({ previousPollAt: failed.last_polled_at, previousPollFailed: true,
       previousSuccessAt: f.before, reason: "history-exhausted" });

@@ -13,7 +13,8 @@ import { z } from "zod";
 import { TEXT_AGENT_MODEL } from "../ai-models";
 import { runBookAgent } from "./quality-agent";
 import type { ImportInspectionFile } from "./importer";
-import type { Access } from "../runtime/store-ports";
+import type { BookAssets } from "./book-assets";
+import type { BookReleases } from "./book-releases";
 import type { TorznabResult } from "../media/indexer-gateway";
 import { getOrFetchCachedTorrentBytes } from "../media/torrent-cache";
 import { normalizeInfoHash } from "../media/torrent";
@@ -96,11 +97,11 @@ type SearchAgentOutput = {
   reason: string;
 };
 
-type InspectionStores = Parameters<typeof getOrFetchCachedTorrentBytes>[0];
+type InspectionCache = Parameters<typeof getOrFetchCachedTorrentBytes>[0];
 
 type SearchSelectionRuntime = {
   subject?:Pick<ReturnType<typeof acquisitionSubject<typeof bookFamily>>,"rank">;
-  repo?: InspectionStores & Access<"assets" | "bookReleases">;
+  repo?: InspectionCache & {assets:Pick<BookAssets,"listManifestationsByBook">; bookReleases:Pick<BookReleases,"forBook">};
   /** Override the model provider (e.g. a fake for tests). */
   modelProvider?: ModelProvider;
   /** Preserve the worker's agent-first policy independently of an operator override. */
@@ -357,7 +358,7 @@ function searchOutput(count: number, edition?: AudioEdition): JsonSchemaDefiniti
 
 function createSearchAgent(
   ranked: ReturnType<typeof rankSearchResults<TorznabResult>>,
-  repo: InspectionStores | undefined,
+  repo: InspectionCache | undefined,
   audioEdition?: AudioEdition,
 ) {
   let inspections = 0;

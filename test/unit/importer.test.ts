@@ -1,3 +1,4 @@
+import { publication } from "../fixtures/book-publication";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { model } from "../fixtures/model";
 import JSZip from "jszip";
@@ -7,7 +8,7 @@ import path from "node:path";
 
 import { openDatabase } from "../../src/db";
 import { processImportJob } from "../fixtures/acquisition-plans";
-import { processReconcileJob } from "../../src/worker/maintenance";
+import { tickJob } from "../fixtures/native-worker";
 import { defaultSettings } from "@podible/application/settings";
 import { ImportSelectionError } from "@podible/books/files";
 import { importReleaseFromPath } from "../../src/library/importer";
@@ -46,7 +47,7 @@ describe("importer file selection", () => {
     const { id: bookId } = repo.catalog.createBook({ title: "Test", author: "Author" });
     const release = repo.bookReleases.create({ bookId, provider: "fixture", title: "Test", mediaType,
       infoHash: "a".repeat(40), url: "https://example.test", status: "downloaded" });
-    const run = (selectedPaths?: string[]) => importReleaseFromPath(repo, release, source, library, { selectedPaths });
+    const run = (selectedPaths?: string[]) => importReleaseFromPath(publication(repo,release,library), release, source, library, { selectedPaths });
     const duration = spyOn(probe, "getDurationSeconds").mockReturnValue(1);
     return { source, library, repo, release, run, [Symbol.dispose]() { duration.mockRestore(); db.close(); } };
   }
@@ -144,7 +145,7 @@ test("import status and file ownership commit together and replay without source
   expect(db.query("SELECT * FROM lifecycle_publications").all()).toEqual([]);
   db.exec("DROP TRIGGER stop_import");
   expect(repo.getJob(job.id)?.status).toBe("failed");
-  await processReconcileJob(context(repo), repo.createJob({ type: "reconcile" }));
+  await tickJob(context(repo), repo.createJob({ type: "reconcile" }).id);
   expect(repo.listJobsByType("import").map(row => row.id)).toEqual([job.id]);
   const resumedImport = repo.retryJob(job.id);
   repo.bookReleases.setStatus(release.id, "failed", "changed after retry");
@@ -163,10 +164,10 @@ test("import status and file ownership commit together and replay without source
   using restarted = openDatabase(file);
   const resumed = new BooksRepo(restarted);
   await processImportJob(context(resumed), resumed.getJob(job.id)!);
-  const replay = importReleaseFromPath(resumed, release, null, settings.libraryRoot, { importKey: `import:${job.id}` });
+  const replay = importReleaseFromPath(publication(resumed,release,settings.libraryRoot), release, null, settings.libraryRoot, { importKey: `import:${job.id}` });
   restarted.run("UPDATE assets SET sequence_in_manifestation=2 WHERE id=?", [asset.id]);
   await expect(replay).rejects.toThrow("Import changed during recovery");
-  await expect(importReleaseFromPath(resumed, release, null, settings.libraryRoot, {
+  await expect(importReleaseFromPath(publication(resumed,release,settings.libraryRoot), release, null, settings.libraryRoot, {
     importKey: `import:${job.id}`, sequenceInManifestation: 0,
   })).rejects.toThrow("Import replay belongs");
   restarted.run("UPDATE assets SET sequence_in_manifestation=0 WHERE id=?", [asset.id]);
@@ -246,8 +247,8 @@ describe("importer path collisions", () => {
       status: "downloaded",
     });
 
-    const import1 = await importReleaseFromPath(repo, release1, sourceA, libraryRoot);
-    const import2 = await importReleaseFromPath(repo, release2, sourceB, libraryRoot);
+    const import1 = await importReleaseFromPath(publication(repo,release1,libraryRoot), release1, sourceA, libraryRoot);
+    const import2 = await importReleaseFromPath(publication(repo,release2,libraryRoot), release2, sourceB, libraryRoot);
 
     expect(import1.linkedFiles).toHaveLength(1);
     expect(import2.linkedFiles).toHaveLength(1);
@@ -299,7 +300,7 @@ describe("importer path collisions", () => {
       status: "downloaded",
     });
 
-    await importReleaseFromPath(repo, release, source, libraryRoot, {
+    await importReleaseFromPath(publication(repo,release,libraryRoot), release, source, libraryRoot, {
       manifestationId: manifestation.id,
       sequenceInManifestation: 2,
       importNote: "Agent selected the EPUB file.",

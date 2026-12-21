@@ -5,18 +5,18 @@ import type { AppSettings } from "@podible/application/settings-schema";
 import { TEXT_AGENT_MODEL } from "../ai-models";
 import { meterAgentProvider } from "../agent-usage";
 import { feedEvidenceTable } from "../media/agent-tables";
-import type { IdentityAdapter } from "../media/feed-identity";
+import { filmIdentity, type MovieFeedMatcher } from "./feed";
+export { filmIdentity, type MovieFeedMatcher } from "./feed";
 import { inspectMetainfo, METAINFO_INSPECTION_FAILED } from "../media/metainfo";
 import { alternativeSchema, reviewedAlternatives, createCrossSeedabilityTool, matchingIndexesSchema, matchingSelectionOffers, releaseSelectionInstructions } from "../media/release-selection";
 import { videoFactsSchema } from "@podible/video/quality";
 import { assessMovieFile } from "@podible/movies/versions";
-import { filmFields, filmAttributes } from "@podible/movies/identity";
+import { filmAttributes } from "@podible/movies/identity";
 import { factsFromVideoProbe } from "@podible/video/facts";
 import { fetchReleaseMetainfo } from "../media/offers";
 import type { MovieDecider } from "./operations";
 import { movieImportPlan as importSchema } from "@podible/movies/import";
 import type { Movie } from "./types";
-import type { ReleaseOffer } from "../media/offers";
 import { modelEvidencePage, modelEvidenceText } from "../media/model-evidence";
 import { routeFeedWithDecisions, tryAcquisitionDecision, type DecisionsTransport } from "../media/decisions";
 import { movieDecisionIdentity, screenedVideoFile, screenedVideoOffers, videoFactsEvidence, videoPolicyEvidence, videoProbeEvidence } from "../media/video-decisions";
@@ -223,23 +223,6 @@ Identity must be supported by the release and file evidence. Do not claim certai
     },
   };
 }
-
-type MovieFeedTarget = { targetId: number; movie: Movie };
-type MovieFeedMatch = { targetId: number; releaseIndexes: number[]; reason: string };
-export type MovieFeedMatcher = (input: {
-  targets: MovieFeedTarget[];
-  offers: ReleaseOffer[];
-}) => Promise<MovieFeedMatch[]>;
-
-export const filmIdentity = {
-  reference: ({ targetId }) => ({ media: "movie", id: targetId }),
-  fields: ({ movie }) => filmFields({
-    ...movie,
-    title: modelEvidenceText(movie.title),
-    originalTitle: modelEvidenceText(movie.originalTitle),
-  }),
-  restore: ({ targetId }, releaseIndexes) => ({ targetId, releaseIndexes, reason: "Shared film identity" }),
-} satisfies IdentityAdapter<MovieFeedTarget, MovieFeedMatch>;
 
 const MAX_FEED_INPUT_BYTES = 32 * 1024;
 

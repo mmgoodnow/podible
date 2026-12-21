@@ -12,6 +12,7 @@ import {
   watermarkGeneratedCover,
   watermarkLegacyGeneratedCovers,
 } from "../../src/library/cover-generation";
+import { bindCoverQueue } from "../../src/library/hydration-source";
 import { BooksRepo } from "../../src/repo";
 
 function setupRepo(): { db: Database; repo: BooksRepo } {
@@ -51,7 +52,7 @@ describe("generated cover art", () => {
     try {
       const book = repo.catalog.createBook({ title: "Dune", author: "Frank Herbert" });
 
-      expect(queueMissingCoverGeneration(repo, book.id)).toBeNull();
+      expect(queueMissingCoverGeneration(bindCoverQueue(repo, book.id))).toBeNull();
 
       repo.updateSettings({
         ...repo.getSettings(),
@@ -61,14 +62,14 @@ describe("generated cover art", () => {
         },
       });
 
-      const first = queueMissingCoverGeneration(repo, book.id);
-      const second = queueMissingCoverGeneration(repo, book.id);
+      const first = queueMissingCoverGeneration(bindCoverQueue(repo, book.id));
+      const second = queueMissingCoverGeneration(bindCoverQueue(repo, book.id));
       expect(first?.type).toBe("cover_generation");
       expect(second?.id).toBe(first?.id);
       expect(repo.listJobsByType("cover_generation")).toHaveLength(1);
 
       repo.catalog.updateBookMetadata(book.id, { coverPath: "/tmp/cover.jpg" });
-      expect(queueMissingCoverGeneration(repo, book.id)).toBeNull();
+      expect(queueMissingCoverGeneration(bindCoverQueue(repo, book.id))).toBeNull();
     } finally {
       db.close();
     }

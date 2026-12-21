@@ -1,12 +1,12 @@
 import { assertActive, type Lease } from "@podible/application/capabilities";
-import { type Stores, type Settings } from "../runtime/capabilities";
+import type { StorageRoots } from "./managed-roots";
 import path from "node:path";
 import { constants, promises as fs } from "node:fs";
 import { z } from "zod";
 import { formatJobs } from "@podible/application/formats";
 import { managedRoots } from "./managed-roots";
 import { managedPaths } from "./managed-storage";
-import type { OptimisticRegistration } from "./cross-seed-state";
+import type { CrossSeedRepo, OptimisticRegistration } from "./cross-seed-state";
 import { captureReuseFile, captureReuseRoot, publishedReuseLayoutCapabilities } from "./reuse-layout";
 import { reuseDigest } from "@podible/application/reuse-digest";
 
@@ -36,7 +36,10 @@ export async function readLayoutReceipt(generation: string) {
 }
 
 /** Opens only ownership metadata and stats. Never hashes or reads media payloads. */
-export async function validateSeedLayout(ctx: Stores<"crossSeed"> & Settings & Lease, registration: OptimisticRegistration) {
+export async function validateSeedLayout(ctx: Lease & {
+  repo: { crossSeed: Pick<CrossSeedRepo, "receipt"> };
+  getSettings(): StorageRoots;
+}, registration: OptimisticRegistration) {
   const receipt = ctx.repo.crossSeed.receipt(registration.operationId)!;
   const settings = ctx.getSettings(), scope = receipt.command.scope;
   const expectedRoot = formatJobs[scope.media].rootId;

@@ -1,4 +1,5 @@
-import type { Access } from "../runtime/store-ports";
+import type { ReleaseHealthRepo } from "./release-health";
+import type { CrossSeedRepo } from "./cross-seed-state";
 import { constants, promises as fs } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
@@ -26,8 +27,8 @@ const safeRelative = (value: string) => !path.isAbsolute(value) && !/[\\\x00-\x1
 /** Only exact registered layouts are opened. No directory enumeration or legacy adoption. */
 export async function completedCanonicalReuseSources(input: {
   repo: {
-    crossSeed: Pick<Access<"crossSeed">["crossSeed"], "sourceDownloadPages" | "sourceProofs">;
-    releaseHealth: Pick<Access<"releaseHealth">["releaseHealth"], "isOfferBlocked" | "isContentFileBlocked">;
+    crossSeed: Pick<CrossSeedRepo, "sourceDownloadPages" | "sourceProofs">;
+    releaseHealth: Pick<ReleaseHealthRepo, "isOfferBlocked" | "isContentFileBlocked">;
   }; scope: CrossSeedScope; root: ReuseRootSnapshot; downloadRoot: string; sizes: number[];
 }): Promise<ReuseSourceFile[]> {
   const { repo, scope, root, downloadRoot } = input;

@@ -1,7 +1,7 @@
 import type { MiddlewareHandler } from "hono";
 
 import { browserSessionTokenFromRequest, buildSessionCookie, resolveSessionFromRequest } from "../auth";
-import type { Access } from "../runtime/store-ports";
+import type { IdentityStore } from "../db/identity-store";
 import type { SessionWithUserRow } from "../app-types";
 
 export type HttpEnv = {
@@ -31,17 +31,9 @@ function isWriteContention(error: unknown): boolean {
     typeof error.code === "string" && /^(?:SQLITE_BUSY|SQLITE_LOCKED)(?:_|$)/.test(error.code);
 }
 
-type SessionAccess = {
-  readonly identity: Pick<Access<"identity">["identity"], "getSessionByTokenHash" | "touchSessionWithoutWaiting">;
-};
-
-export function createRequestContextMiddleware(repo: SessionAccess): MiddlewareHandler<HttpEnv> {
+function sessionActivity(touch: IdentityStore["touchSessionWithoutWaiting"]) {
   const activityAttempts = new Map<number, number>();
-  return async (c, next) => {
-    const startedAt = Date.now();
-    c.set("logSuffix", "");
-
-    let session = resolveSessionFromRequest(c.req.raw, (tokenHash) => repo.identity.getSessionByTokenHash(tokenHash));
+  return (session: SessionWithUserRow | null) => {
     const now = Date.now();
     const lastSeen = session ? Date.parse(session.last_seen_at) : now;
     if (session && (!Number.isFinite(lastSeen) || now - lastSeen >= SESSION_ACTIVITY_INTERVAL_MS) &&
@@ -49,13 +41,26 @@ export function createRequestContextMiddleware(repo: SessionAccess): MiddlewareH
       // Expiry/revocation were checked above. Activity bookkeeping is best-effort,
       // not a reason to fail an otherwise authenticated read during worker writes.
       try {
-        session = repo.identity.touchSessionWithoutWaiting(session.id) ?? session;
+        session = touch(session.id) ?? session;
       } catch (error) {
         if (!isWriteContention(error)) throw error;
       }
       activityAttempts.set(session.id, now);
       if (activityAttempts.size > 1024) activityAttempts.delete(activityAttempts.keys().next().value!);
     }
+    return session;
+  };
+}
+
+export function createRequestContextMiddleware({ identity }: {
+  identity: Pick<IdentityStore, "getSessionByTokenHash" | "touchSessionWithoutWaiting">;
+}): MiddlewareHandler<HttpEnv> {
+  const record = sessionActivity(identity.touchSessionWithoutWaiting.bind(identity));
+  const find = identity.getSessionByTokenHash.bind(identity);
+  return async (c, next) => {
+    const startedAt = Date.now();
+    c.set("logSuffix", "");
+    const session = record(resolveSessionFromRequest(c.req.raw, find));
     c.set("session", session);
 
     await next();

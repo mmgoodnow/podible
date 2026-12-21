@@ -1,37 +1,41 @@
-import type { Access } from "../runtime/store-ports";
-import type { WorkerTask } from "./context";
-import type { AppSettings } from "@podible/application/settings-schema";
-import { movieRoots } from "../movies/acquisition-input";
-import { publishMovieVersion, reconcileMovieView } from "../movies/publication";
-import { configuredMovieServices } from "../movies/runtime";
-import { publishTvVersion, reconcileTvView, tvRoots } from "../tv/publication";
-import { configuredTvServices } from "../tv/runtime";
+import { publishMovieVersion, reconcileMovieView, type MovieLibrary } from "../movies/publication";
+import { publishTvVersion, reconcileTvView, type TvLibrary } from "../tv/publication";
 import { recoverPublications, withPublicationLock, type PublicationRequest, type ViewRoots } from "../media/publication";
-import { assertVideoStorage, prepareVideoStorage } from "../media/video-storage";
-import { assertActive as assertWorkerActive } from "@podible/application/capabilities";
+import type { PendingPublication } from "../db/lifecycle/publications";
+import type { SyncTransactionCallback } from "../db-transaction";
 
-type Catalog = Access<"movies" | "tv">;
-type Maintenance<K extends keyof Catalog> = WorkerTask<K | "getJsonState" | "setJsonState" | "transaction" | "registrationCache">;
+type Recovery = {
+  transaction<T>(action: SyncTransactionCallback<T>): T;
+  publications(): PendingPublication[];
+  publicationRecovery(row: PendingPublication): "abort" | "verify" | "wait" | "gone";
+  abortPublication(target: number, version: number): void;
+  clearPublication(target: number, version: number): void;
+};
+
+type RecoveryRequest = PublicationRequest & { recovery: NonNullable<PublicationRequest["recovery"]> };
+type Maintenance<R, L> = {
+  hasTargets(): boolean;
+  active(): void;
+  roots(): ViewRoots;
+  prepareStorage(): Promise<void>;
+  assertStorage(): Promise<void>;
+  catalog: R;
+  library: L;
+};
 
 // A retry reads today's intents, not an old list from before another publisher resumed.
-function maintenance<K extends "movies" | "tv", Library extends { scan(): Promise<void> }>(screen: {
-  key: K;
-  roots(root: string, view: string): ViewRoots;
-  library(ctx: Maintenance<K>, settings: AppSettings): Library;
-  publish(input: PublicationRequest & { repo: Catalog[K]; library: Library }): Promise<boolean>;
-  reconcile(repo: Catalog[K], roots: ViewRoots, active: () => void): Promise<unknown>;
-}) {
-  return async (ctx: Maintenance<K>): Promise<"done"> => {
-    const repo = ctx.repo[screen.key];
-    if (!repo.hasTargets()) return "done";
-    const settings = ctx.getSettings();
-    const { managedRoot, plexViewPath } = settings[screen.key];
-    const roots = screen.roots(managedRoot, plexViewPath);
-    const library = screen.library(ctx, settings);
-    const active = () => assertWorkerActive(ctx);
+function maintenance<R extends Recovery, L extends {scan(): Promise<void>}>(
+  publish: (input: RecoveryRequest & {repo: R; library: L}) => Promise<boolean>,
+  reconcile: (repo: R, roots: ViewRoots, active: () => void) => Promise<unknown>,
+) {
+  return async (task: Maintenance<R, L>): Promise<"done"> => {
+    if (!task.hasTargets()) return "done";
+    const {catalog:repo, library, active} = task;
+    const roots = task.roots();
     active();
-    await prepareVideoStorage(ctx.repo, roots.contentRoot);
-    await assertVideoStorage(ctx.repo, roots.contentRoot);
+    await task.prepareStorage();
+    await task.assertStorage();
+    active();
     await recoverPublications(repo.publications(), async row => {
       const {target_id:targetId,version_id:versionId} = row;
       const decision = () => {
@@ -44,7 +48,7 @@ function maintenance<K extends "movies" | "tv", Library extends { scan(): Promis
           if (decision() === "abort") repo.abortPublication(targetId,versionId);
         }));
       } else if (action === "verify") {
-        return () => screen.publish({repo,roots,library,targetId,versionId,assertActive:active,recovery:{
+        return () => publish({repo,roots,library,targetId,versionId,assertActive:active,recovery:{
           stage: stage => repo.transaction(() => decision() === "verify" ? stage() : false),
           finish: () => repo.transaction(() => {
             if (decision() !== "verify") return false;
@@ -55,8 +59,8 @@ function maintenance<K extends "movies" | "tv", Library extends { scan(): Promis
       }
     }, async () => {
       active();
-      await assertVideoStorage(ctx.repo, roots.contentRoot);
-      await screen.reconcile(repo, roots, active);
+      await task.assertStorage();
+      await reconcile(repo, roots, active);
       active();
       await library.scan();
     });
@@ -64,12 +68,8 @@ function maintenance<K extends "movies" | "tv", Library extends { scan(): Promis
   };
 }
 
-export const reconcileMovies = maintenance({
-  key: "movies", roots: movieRoots, publish: publishMovieVersion, reconcile: reconcileMovieView,
-  library: (ctx, settings) => (ctx.movieServices ?? configuredMovieServices(settings, ctx.modelProvider, ctx.repo)).library,
-});
+type MovieRecovery = Omit<Parameters<typeof publishMovieVersion>[0]["repo"], "selectVersion"> & Recovery;
+type TvRecovery = Omit<Parameters<typeof publishTvVersion>[0]["repo"], "promotePublication"> & Recovery;
 
-export const reconcileTv = maintenance({
-  key: "tv", roots: tvRoots, publish: publishTvVersion, reconcile: reconcileTvView,
-  library: (ctx, settings) => (ctx.tvServices ?? configuredTvServices(settings, ctx.modelProvider, ctx.repo)).library,
-});
+export const reconcileMovies = maintenance<MovieRecovery, MovieLibrary>(publishMovieVersion, reconcileMovieView);
+export const reconcileTv = maintenance<TvRecovery, TvLibrary>(publishTvVersion, reconcileTvView);

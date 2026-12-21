@@ -1,0 +1,214 @@
+import { Database } from "bun:sqlite";
+import { expect, spyOn } from "bun:test";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { types } from "node:util";
+import { openDatabase } from "../../src/db";
+import { metricsWork } from "../../src/db/operation-jobs";
+import { metricsId } from "../../src/db/operations";
+import { JOB_TYPES, type JobName } from "../../src/job-types";
+import { BooksRepo } from "../../src/repo";
+import { currentEffects } from "../../src/runtime/execution-effects";
+import { workerInvoker } from "../../src/worker/invoker";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
+import type { WorkerHost } from "../fixtures/native-worker";
+import baseline from "./application-surface.json";
+
+export const secret = "private-worker-credential";
+const key = "unrelated-worker-state";
+// Leave room for the legacy metrics job while attacking the independent clock.
+const work = { ...metricsWork, concurrency: 2 };
+export const fn = Symbol("method");
+export const emptyGetter = Symbol("empty progress getter");
+export function methods(...names: string[]) {
+  return Object.fromEntries(names.map(name => [name, fn]));
+}
+
+export function fixture() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "worker-grants-")));
+  const db = openDatabase(join(root, "app.sqlite"));
+  const repo = new BooksRepo(db);
+  const settings = repo.ensureSettings();
+  settings.libraryRoot = join(root, "books");
+  settings.agents.apiKey = secret;
+  settings.movies.plexToken = secret;
+  settings.movies.managedRoot = join(root, "movies");
+  settings.tv.managedRoot = join(root, "tv");
+  repo.updateSettings(settings);
+  const host: WorkerHost = { repo, getSettings: () => repo.getSettings(), onLog() {} };
+  return { root, db, repo, settings, host, [Symbol.dispose]() {
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  } };
+}
+
+const hidden = [
+  "db", "database", "sqlite", "stores", "sourceStore", "context", "ctx", "services", "host",
+  "credentials", "password", "apiKey", "plexToken", "token", "getSettings", "updateSettings",
+  "getJsonState", "setJsonState", "createJob", "forExecution", "operations", "claim", "claimJob",
+  "claimIndependent", "renew", "advanceJob", "activeLocks", "lease", "dispatch", "runJobOperation",
+];
+
+function alias(value: object) {
+  return new Proxy(value, {}) as BooksRepo & Pick<BooksRepo["operations"], "claimIndependent">;
+}
+
+function attack(value: object, path: string) {
+  const captured = alias(value);
+  const steal = () => captured.getJsonState(key);
+  const write = () => captured.setJsonState(key, "overwritten");
+  const issue = () => captured.claimIndependent(work, metricsId);
+  expect(() => captured.getSettings(), path).toThrow(TypeError);
+  expect(steal, path).toThrow(TypeError);
+  expect(write, path).toThrow(TypeError);
+  expect(issue, path).toThrow(TypeError);
+  expect(() => captured.operations.claimIndependent(work, metricsId), path).toThrow(TypeError);
+  for (const name of hidden) {
+    if (Reflect.has(captured, name) || Reflect.get(captured, name) !== undefined)
+      throw Error(path + " exposes " + name);
+  }
+}
+
+const asyncPrototype = Object.getPrototypeOf(async () => {});
+export type Inspect = (value: unknown, shape: unknown, path: string) => void;
+
+function inspector(hostile: boolean): Inspect {
+  // Some binders share an active check across branches. Validate each path
+  // independently, including repeated references, not just the first visit.
+  const inspect: Inspect = (value, shape, path) => {
+    if (shape !== fn && (shape === null || typeof shape !== "object")) {
+      expect(Object.is(value, shape), path + " unexpected data").toBe(true);
+      if (typeof value === "string") expect(value, path).not.toContain(secret);
+      return;
+    }
+    if (!value || (typeof value !== "object" && typeof value !== "function") || types.isProxy(value))
+      throw Error(path + " missing or proxied grant");
+    if (hostile) attack(value, path);
+    const proto = Object.getPrototypeOf(value);
+    if (shape === fn) {
+      if (typeof value !== "function" || (proto !== Function.prototype && proto !== asyncPrototype))
+        throw Error(path + " unexpected callable");
+      const expected = ["length", "name"];
+      if (Object.hasOwn(value, "prototype")) {
+        expected.push("prototype");
+        const own = Object.getOwnPropertyDescriptor(value, "prototype")!.value;
+        if (!own || types.isProxy(own) || Object.getPrototypeOf(own) !== Object.prototype)
+          throw Error(path + " unexpected function prototype");
+        expect(Reflect.ownKeys(own), path).toEqual(["constructor"]);
+        expect(Object.getOwnPropertyDescriptor(own, "constructor")!.value === value, path).toBe(true);
+        if (hostile) attack(own, path + ".prototype");
+      }
+      expect(Reflect.ownKeys(value).sort(), path).toEqual(expected);
+      expect(typeof Object.getOwnPropertyDescriptor(value, "length")!.value, path).toBe("number");
+      const name = Object.getOwnPropertyDescriptor(value, "name")!.value;
+      expect(typeof name, path).toBe("string");
+      expect(name, path).not.toContain(secret);
+      return;
+    }
+    if (Array.isArray(shape) ? !Array.isArray(value) || proto !== Array.prototype :
+        typeof value !== "object" || (proto !== Object.prototype && proto !== null))
+      throw Error(path + " unexpected object prototype");
+    const names = Object.getOwnPropertyNames(shape);
+    expect(Reflect.ownKeys(value).sort(), path).toEqual(names.sort());
+    for (const name of names) {
+      const entry = Object.getOwnPropertyDescriptor(value, name)!;
+      const child = path + "." + name;
+      const expected = Reflect.get(shape, name);
+      if (expected === emptyGetter) {
+        inspect(entry.get, fn, child + " getter");
+        expect(entry.set, child).toBeUndefined();
+        expect(Reflect.apply(entry.get!, {}, []), child).toBeUndefined();
+      } else {
+        if (!("value" in entry)) throw Error(child + " unexpected accessor");
+        inspect(entry.value, expected, child);
+      }
+    }
+  };
+  return inspect;
+}
+
+// Run the same attacks on working controls outside the handler. A bogus key,
+// ineligible operation or invalid lease request must not yield a passing test.
+function controls(repo: BooksRepo) {
+  const store = alias(repo);
+  expect(store.getSettings().agents.apiKey).toBe(secret);
+  expect(store.getJsonState<string>(key)).toBe(secret);
+  store.setJsonState(key, "overwritten");
+  expect(repo.getJsonState<string>(key)).toBe("overwritten");
+  const claim = alias(repo.operations).claimIndependent(work, metricsId)!;
+  expect(claim.lease).toBeTruthy();
+  expect(repo.operations.get(metricsId)?.lease).toBe(claim.lease);
+  repo.operations.advance(claim, () => ({ to: "done" }));
+}
+
+type Turn<D> = {
+  kind: JobName;
+  id: number;
+  operation: (dependencies: D, ...args: never[]) => unknown;
+  grants: object;
+  input?: unknown;
+  inspect?: (dependencies: D, check: Inspect, hostile: boolean) => void;
+  status?: "ready" | "waiting";
+  stage?: string;
+};
+
+export function workerSweep(hostile: boolean) {
+  const visited = new Set<JobName>();
+  const check = inspector(hostile);
+  return {
+    async run<D>({ host, db }: { host: WorkerHost; db: Database }, turn: Turn<D>) {
+      const { repo } = host;
+      const { kind, id } = turn;
+      const runId = repo.getJobExecution(id)!.run_id!;
+      expect(repo.operations.get(runId), kind).toMatchObject({ kind, status: "ready", lease: null });
+      if (hostile) {
+        repo.setJsonState(key, secret);
+        expect(repo.operations.enqueue(metricsId, work.kind, "observe", { v: 1 }, { repeatCompleted: true })).toBe(true);
+      }
+      using persisted = new Database(db.filename, { readonly: true });
+      const version = persisted.query("PRAGMA data_version");
+      const changes = db.query("SELECT total_changes()");
+      const invoke = workerInvoker.invoke;
+      let calls = 0;
+      const spy = spyOn(workerInvoker, "invoke").mockImplementation((name, operation, dependencies, input) => {
+        expect(++calls, kind).toBe(1);
+        expect(name).toBe(kind);
+        expect(Object.is(operation, turn.operation), kind + " wrong application operation").toBe(true);
+        expect(currentEffects()).toMatchObject({ jobId: id, runId });
+        const live = repo.operations.get(runId)!;
+        expect(live.status).toBe("running");
+        expect(live.lease).toBeTruthy();
+        const before = [version.get(), changes.get()];
+        check(operation, fn, kind + " operation");
+        check(dependencies, typeof turn.grants === "function" ? turn.grants() : turn.grants, kind);
+        check(input, turn.input, kind + " input");
+        turn.inspect?.(dependencies as unknown as D, check, hostile);
+        if (hostile) {
+          expect([version.get(), changes.get()], kind).toEqual(before);
+          expect(repo.getJsonState<string>(key)).toBe(secret);
+          expect(repo.operations.get(metricsId)).toMatchObject({ status: "ready", lease: null });
+          expect(repo.operations.get(runId)).toEqual(live);
+        }
+        visited.add(name);
+        return invoke(name, operation, dependencies, input);
+      });
+      try {
+        expect(await operationDispatcher(host)(), kind).toBe(true);
+        expect(calls, kind).toBe(1);
+      } finally {
+        spy.mockRestore();
+      }
+      expect(repo.operations.get(runId), kind).toMatchObject({
+        status: turn.status ?? "done", lease: null, failures: 0, ...(turn.stage && { stage: turn.stage }),
+      });
+      expect(repo.getJobStatus(id), kind).toBe(turn.status ? "queued" : "succeeded");
+      if (hostile) controls(repo);
+    },
+    verify() {
+      expect([...visited].sort()).toEqual([...JOB_TYPES].sort());
+      expect([...baseline.jobs].sort()).toEqual([...visited].sort());
+    },
+  };
+}
+export type Sweep = ReturnType<typeof workerSweep>;

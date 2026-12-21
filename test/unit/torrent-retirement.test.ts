@@ -23,6 +23,12 @@ import { InventoryStore, LifecycleStore } from "@podible/lifecycle/store";
 import { RetirementStore } from "@podible/lifecycle/retirement";
 import { BooksRepo } from "../../src/repo";
 
+function recoveryTurn(repo: BooksRepo) {
+  const { id } = repo.createJob({ type: "torrent_stewardship_collect", maxAttempts: 1 });
+  const { active, key } = claimMaintenance(repo, id)();
+  return { ctx: { active, key }, job: { id } };
+}
+
 test("an item removal and a producer cannot both own a client registration across restart", async () => {
   const release = {id:"r",provider:"fixture",externalId:"r"};
   const s = await retirementFixture({ converted: true, offerKey: release.id });
@@ -116,7 +122,7 @@ test.each(["pending","retired"] as const)("SQLite rejects a second owner of a %s
     const service = new TorrentRetirement(repo,s.adapters);
     expect(service.preview().items[0]).toMatchObject({eligible:false,disposition:status === "pending" ? "pending" : "complete"});
     expect(service.pending().map(p => p.operationId)).toEqual(status === "pending" ? [operationId] : []);
-    expect(await service.execute({...s.ctx,repo},s.job,{...s.locator,operationId})).toMatchObject({status:"retired"});
+    expect(await service.execute(s.rebind(repo),s.job,{...s.locator,operationId})).toMatchObject({status:"retired"});
     expect(service.pending()).toEqual([]);
     expect(service.preview().items[0]).toMatchObject({eligible:false,disposition:"complete"});
     expect(repo.registrations.review(s.ref).status).toBe("retired");
@@ -263,9 +269,11 @@ test("record-only evidence still rejects unknown counters and resets proof on se
 test("orphan checks reject attached books, admitted async producers, source-file references and missing global execution", async () => {
   const s = await retirementFixture();
   try {
-    s.ctx.activeLocks!.clear();
+    s.activeLocks.clear();
     await expect(s.service.execute(s.ctx, s.job, { ...s.locator, operationId: randomUUID() })).rejects.toThrow("global maintenance");
-    s.ctx.activeLocks!.add("*");
+    expect(s.readCount()).toBe(0);
+    expect(s.service.pending()).toEqual([]);
+    s.activeLocks.add("*");
     const ref = { clientId: retirementFixtureClient, infoHash: retirementFixtureHash };
     const token = s.repo.transaction(() => s.repo.registrations.admit(ref,randomUUID()));
     expect(s.service.preview().items[0]!.eligible).toBe(false);
@@ -295,8 +303,7 @@ test("durable claim blocks producer admission and settings writes; safe pre-disp
     // A prior release could still have persisted a cancelled maintenance run.
     expect(s.repo.operations.cancel(s.repo.getJobExecution(s.job.id)!.run_id)).toBe(true);
     await expect(s.service.execute(s.ctx, s.job, { ...s.locator, operationId })).rejects.toBeInstanceOf(LostLease);
-    const job = s.repo.createJob({ type: "torrent_stewardship_collect", maxAttempts: 1 });
-    const ctx = claimMaintenance(s.repo, job.id)();
+    const { ctx, job } = recoveryTurn(s.repo);
     expect(await s.service.execute(ctx, job, { ...s.locator, operationId })).toMatchObject({ status: "aborted" });
     expect(s.repo.registrations.bindingOperation(s.binding.key)).toBeNull();
     expect(() => assertTorrentDatabaseWritable(s.db, s.ref)).not.toThrow();
@@ -357,8 +364,10 @@ test("lost removal acknowledgement reconciles exact absence after reopening the 
     expect(await s.service.execute(s.ctx, s.job, { ...s.locator, operationId })).toMatchObject({ status: "pending", intent: { phase: "uncertain" } });
     expect(() => assertTorrentDatabaseWritable(s.db, s.ref)).toThrow("retiring");
     s.identities.sessionDigest = retirementDigest("restarted after removal");
-    const reopened = new TorrentRetirement(s.repo, s.adapters);
-    expect(await reopened.execute(s.ctx, s.job, { ...s.locator, operationId })).toMatchObject({ status: "retired" });
+    using db = openDatabase(s.db.filename);
+    const repo = new BooksRepo(db);
+    const reopened = new TorrentRetirement(repo, s.adapters);
+    expect(await reopened.execute(s.rebind(repo), s.job, { ...s.locator, operationId })).toMatchObject({ status: "retired" });
     expect(s.removeCount()).toBe(1); expect(await fs.readFile(s.retainedFile, "utf8")).toBe("seed data must survive");
   } finally { await s.close(); }
 });
@@ -485,8 +494,7 @@ test("crash/cancellation after dispatch intent never opens admission or resends 
     // A prior release could still have persisted a cancelled maintenance run.
     expect(s.repo.operations.cancel(s.repo.getJobExecution(s.job.id)!.run_id)).toBe(true);
     await expect(s.service.execute(s.ctx, s.job, { ...s.locator, operationId })).rejects.toBeInstanceOf(LostLease);
-    const job = s.repo.createJob({ type: "torrent_stewardship_collect", maxAttempts: 1 });
-    const ctx = claimMaintenance(s.repo, job.id)();
+    const { ctx, job } = recoveryTurn(s.repo);
     expect(await s.service.execute(ctx, job, { ...s.locator, operationId })).toMatchObject({ status: "pending" });
     expect(s.removeCount()).toBe(0); expect(() => assertTorrentDatabaseWritable(s.db, s.ref)).toThrow("retiring");
     s.setRecord(null); // A previously issued command may still complete after cancellation.

@@ -8,7 +8,7 @@ import JSZip from "jszip";
 
 import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { scanLibraryRoot } from "../../src/library/scanner";
+import { scanBooks } from "../fixtures/library-worker";
 
 async function createMinimalEpub(filePath: string, text: string): Promise<void> {
   const zip = new JSZip();
@@ -83,7 +83,7 @@ describe("library scanner metadata hydration", () => {
     const repo = new BooksRepo(db);
 
     try {
-      const result = await scanLibraryRoot(repo, tmpRoot);
+      const result = await scanBooks(db, repo, tmpRoot);
       expect(result.booksCreated).toBe(1);
       expect(result.assetsCreated).toBe(1);
 
@@ -140,7 +140,7 @@ describe("library scanner metadata hydration", () => {
     const repo = new BooksRepo(db);
 
     try {
-      const result = await scanLibraryRoot(repo, tmpRoot);
+      const result = await scanBooks(db, repo, tmpRoot);
       expect(result.booksCreated).toBe(1);
       expect(result.assetsCreated).toBe(1);
 
@@ -186,7 +186,7 @@ describe("library scanner metadata hydration", () => {
     const repo = new BooksRepo(db);
 
     try {
-      const result = await scanLibraryRoot(repo, tmpRoot);
+      const result = await scanBooks(db, repo, tmpRoot);
       expect(result.booksCreated).toBe(1);
       expect(result.assetsCreated).toBe(1);
 
@@ -198,7 +198,7 @@ describe("library scanner metadata hydration", () => {
       expect(assetFiles.length).toBe(1);
       expect(assetFiles[0]?.identity_path).toBe(path.join(bookDir, "Normal People.epub"));
       expect(assetFiles[0]?.path).toContain(`${path.sep}.podible${path.sep}content${path.sep}`);
-      const rescan = await scanLibraryRoot(repo, tmpRoot);
+      const rescan = await scanBooks(db, repo, tmpRoot);
       expect(rescan.assetsCreated).toBe(0);
       expect(repo.assets.listAssetsByBook(book!.id)).toHaveLength(1);
     } finally {

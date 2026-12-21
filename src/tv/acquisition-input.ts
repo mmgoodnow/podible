@@ -1,17 +1,16 @@
 import { createHash } from "node:crypto";
-import type { AppSettings } from "@podible/application/settings-schema";
-import type { Access } from "../runtime/store-ports";
+import type { TvRepo } from "./repo";
+import type { JobStore } from "../db/job-store";
+import type { TvCatalog } from "./catalog";
 import type { TvInspectionStore } from "./inspection";
-import type { TvServices } from "./runtime";
 import type { TvAcquisition, TvEpisode } from "./types";
 import { tvIntakeSchema } from "./decision";
-import { reusableTvSources } from "./source-reuse";
-import { configuredTvCatalog, TvCatalogError } from "./catalog";
-import { tvSeasonPackPromotionTargets } from "./season-promotion-pilot";
+import type { reusableTvSources } from "./source-reuse";
+import { TvCatalogError } from "./catalog";
 import { matchesTvSeasonRoster, readTvSeasonPromotion, readTvSeasonSelection, tvSeasonPromotionSchema, type TvSeasonSelection } from "./season-promotion";
 import { episodeBatches, tvSeasonPackHint } from "@podible/tv/episodes";
 
-type TvAdmission = Access<"tv" | "admit">;
+type TvAdmission = {tv: Pick<TvRepo, "acquisition">; admit: JobStore["admit"]};
 
 function tvJobs(repo:TvAdmission, requestId:number, reason:"initial"|"recovery"|"upgrade",
   episodes?:number[],seasons=false,decision?:object) {
@@ -38,22 +37,15 @@ export function recoveryProbes<T>(episodes: T[]) {
   return [...new Set([episodes[0], episodes.at(-1), episodes[Math.floor(episodes.length / 2)]].filter(ep => ep !== undefined))];
 }
 
-function registrationIdentity(repo: Access<"tv">["tv"], current: AppSettings, clientId: string, requestId: number,
+type Configuration = (promotion: {fingerprint: string} | null, phase?: "add") => string;
+function registrationIdentity(repo: Pick<TvRepo, "target">, configuration: Configuration, requestId: number,
   target: { id: number; entry_id: number }, promotion: { fingerprint: string } | null, phase?: "add") {
-  // The byte limit governs new sends, not the identity of an in-flight add.
-  // Keep the full fingerprint for selection, attached transfers and publication.
-  const tv = phase === "add" ? { ...current.tv, maximumReleaseBytes: null } : current.tv;
-  const configuration = createHash("sha256").update(JSON.stringify([
-    tv, current.movies.plexUrl, clientId,
-    ...(promotion ? [current.movies.plexToken, current.movies.tmdbAccessToken] : []),
-    ...(promotion ? [promotion.fingerprint] : []),
-  ])).digest("hex");
   return createHash("sha256").update(JSON.stringify([
-    configuration, requestId, target.entry_id, repo.target(target.id)?.policy_json,
+    configuration(promotion, phase), requestId, target.entry_id, repo.target(target.id)?.policy_json,
   ])).digest("hex");
 }
 
-export function assertTvRegistration(repo: Access<"tv">["tv"], settings: AppSettings, clientId: string,
+export function assertTvRegistration(repo: Pick<TvRepo, "target" | "acquisition">, configuration: Configuration,
   pin: NonNullable<TvInspectionStore["adding"]>) {
   const acquisition = repo.acquisition(pin.acquisitionId);
   const target = acquisition && repo.target(acquisition.target_id);
@@ -61,13 +53,13 @@ export function assertTvRegistration(repo: Access<"tv">["tv"], settings: AppSett
   const intake = tvIntakeSchema.parse(JSON.parse(acquisition.decision_json ?? "{}"));
   const promotion = intake.seasonPromotion === undefined ? null : tvSeasonPromotionSchema.parse(intake.seasonPromotion);
   // Existing checkpoints may still carry the full configuration.
-  if (pin.configuration !== registrationIdentity(repo, settings, clientId, acquisition.request_id, target, promotion, "add") &&
-      pin.configuration !== registrationIdentity(repo, settings, clientId, acquisition.request_id, target, promotion))
+  if (pin.configuration !== registrationIdentity(repo, configuration, acquisition.request_id, target, promotion, "add") &&
+      pin.configuration !== registrationIdentity(repo, configuration, acquisition.request_id, target, promotion))
     throw new Error("TV configuration changed during registration");
 }
 
-export function tvRequest(books: Access<"tv" | "retention">, acquisition: TvAcquisition, services: TvServices, settings: () => AppSettings) {
-  const repo = books.tv;
+export function tvRequest(repo: Pick<TvRepo, "target" | "entry" | "batchDemand" | "missingEpisodes" | "requestById">,
+  acquisition: TvAcquisition, configuration: Configuration, evicted: () => boolean) {
   if (!acquisition.request_id) throw Error("Unknown TV acquisition execution");
   const target = repo.target(acquisition.target_id)!;
   const entry = repo.entry(target.entry_id)!;
@@ -82,10 +74,9 @@ export function tvRequest(books: Access<"tv" | "retention">, acquisition: TvAcqu
       intake.feedOffers.some(offer => !offer.inboxId || tvSeasonPackHint(offer.title) !== promotion.season) ||
       JSON.stringify(intake.batchEpisodeIds) !== JSON.stringify(promotion.episodeIds)))
     throw new Error("Invalid feed season promotion intent");
-  const scope = (phase?: "add") => registrationIdentity(repo, settings(), services.client.id, requestId, target, promotion, phase);
+  const scope = (phase?: "add") => registrationIdentity(repo, configuration, requestId, target, promotion, phase);
   const assertDemand = () => {
-    const retention = books.retention.get({ namespace: "tv-target", id: String(target.id) });
-    if (retention?.desiredPresence === "evicted") throw new Error("TV target is intentionally evicted");
+    if (evicted()) throw new Error("TV target is intentionally evicted");
     const batch = repo.batchDemand(acquisition);
     if (batch ? ![...batch.values()].some(claims => claims.length) : repo.requestById(requestId)?.withdrawn_at !== null)
       throw new Error("TV request was withdrawn");
@@ -93,22 +84,25 @@ export function tvRequest(books: Access<"tv" | "retention">, acquisition: TvAcqu
   return { target, entry, requestId, missing, intake, promotion, scope, assertDemand };
 }
 
-export function tvPromotionChecks(books: Access<"tv" | "retention" | "getJsonState">, request: ReturnType<typeof tvRequest>,
-  expected: string, services: TvServices, settings: AppSettings) {
-  const {target, requestId, promotion, scope} = request;
-  const promotionAllowed = () => tvSeasonPackPromotionTargets(books).has(target.id);
+export function tvPromotionChecks(inputs: {
+  promotionAllowed(): boolean;
+  seasonScope(season: number): ReturnType<typeof readTvSeasonPromotion>;
+  resolve: TvCatalog["resolve"];
+}, repo: Pick<TvRepo,"version">, request: ReturnType<typeof tvRequest>, expected: string) {
+  const {target, promotion, scope} = request;
+  const {promotionAllowed} = inputs;
   const promotionScope = () => {
     if (!promotion || !promotionAllowed() || scope() !== expected) return null;
-    const current = readTvSeasonPromotion(books, target.id, requestId, promotion.season);
+    const current = inputs.seasonScope(promotion.season);
     return current?.intent.fingerprint === promotion.fingerprint ? current : null;
   };
   const promotionSelection = () => {
     const scope = promotionScope();
-    return scope ? readTvSeasonSelection(books, target.id, scope) : null;
+    return scope ? readTvSeasonSelection({tv:repo}, target.id, scope) : null;
   };
   const verifyRoster = async (selection: Pick<TvSeasonSelection, "entry" | "episodes" | "intent">) => {
     try {
-      return await matchesTvSeasonRoster(services.seasonCatalog ?? configuredTvCatalog(settings, { fresh: true }),
+      return await matchesTvSeasonRoster({resolve:inputs.resolve},
         selection.entry, selection.episodes, selection.intent.season);
     } catch (error) {
       if (error instanceof TvCatalogError && error.kind !== "unavailable") return false;
@@ -118,10 +112,11 @@ export function tvPromotionChecks(books: Access<"tv" | "retention" | "getJsonSta
   return { promotionAllowed, promotionScope, promotionSelection, verifyRoster };
 }
 
-export async function tvSnapshot(books: Parameters<typeof reusableTvSources>[0] & Access<"tv" | "transaction" | "contentLoss">, acquisition: TvAcquisition, request: ReturnType<typeof tvRequest>,
+export async function tvSnapshot(repo: Pick<TvRepo,"missingEpisodes" | "activeEpisodes" | "episode" | "decision" | "episodeRejections" | "transaction">,
+  inputs: { reusableSources(ids:number[]): ReturnType<typeof reusableTvSources>; retryHashes(): string[] },
+  acquisition: TvAcquisition, request: ReturnType<typeof tvRequest>,
   active: () => void, resumed: { episodeIds: number[] } | undefined, verifying: { items: number[] } | undefined,
   recordedVersion: number | undefined) {
-  const repo = books.tv;
   const {target, entry, requestId, missing, intake, promotion} = request;
   // Preserve the reservation while the publisher recomputes which files
   // are still wanted. Do not discover alternatives for a staged version.
@@ -129,7 +124,7 @@ export async function tvSnapshot(books: Parameters<typeof reusableTvSources>[0] 
     policy: JSON.parse(target.policy_json), batchAdoption:true, lossRecoveryHashes: [], reuseSources: [], consumedSources:0 };
   // Already accepted transfers must retain their exact inspection scope.
   // Filter demand at publication instead of changing registration evidence.
-  const episodeIds = promotion?.episodeIds ?? books.transaction(() => {
+  const episodeIds = promotion?.episodeIds ?? repo.transaction(() => {
     active();
     const candidates = resumed ? repo.missingEpisodes(requestId) : missing();
     if (resumed) {
@@ -150,11 +145,11 @@ export async function tvSnapshot(books: Parameters<typeof reusableTvSources>[0] 
     }
     return ids;
   });
-  const reuse = promotion ? { sources: [], consumed: 0 } : await reusableTvSources(books, target.id, acquisition.id, episodeIds);
-  const retry = promotion ? [] : books.contentLoss.retryDownloads({ namespace: "tv-target", id: String(target.id) });
-  const rejected = repo.episodeRejections(target.id, episodeIds).filter(row => !retry.some(d => d.native_id === row.native_id));
+  const reuse = promotion ? { sources: [], consumed: 0 } : await inputs.reusableSources(episodeIds);
+  const retry = promotion ? [] : inputs.retryHashes();
+  const rejected = repo.episodeRejections(target.id, episodeIds).filter(row => !retry.includes(row.native_id));
   return { episodeIds, priorKeys: rejected.map(row => row.offer_key), policy: JSON.parse(target.policy_json),
     priorHashes: rejected.map(row => row.native_id), batchAdoption: true,
-    lossRecoveryHashes: retry.map(d => d.native_id),
+    lossRecoveryHashes: retry,
     reuseSources: reuse.sources.filter(item => !rejected.some(row => row.native_id === item.source.ref.nativeId)), consumedSources: reuse.consumed };
 }

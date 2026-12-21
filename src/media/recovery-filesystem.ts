@@ -1,4 +1,4 @@
-import type { Access } from "../runtime/store-ports";
+import type { SettingsStore } from "../db/settings-store";
 import {
   adoptedFilePath, adoptedRecordName, adoptedRecordSchema, finalizationPath, finalizedSchema, matchesIdentity, objectPath,
 } from "./storage-paths";
@@ -60,12 +60,17 @@ export type RecoveryMount = {
   root: string; contentRoot: string; viewRoot: string; evidence: unknown;
 };
 /** The exact existing movie-content-mount pin is also used by owned TV storage. Never initializes it. */
-export function observeRecoveryMount(repo: Access<"getJsonState">, root: string, kind: "movies" | "tv" | "objects"): RecoveryMount {
+export type MountRead = Pick<SettingsStore, "getJsonState"> | { mountPin(root: string): string | null };
+export function readMountPin(repo: MountRead, contentRoot: string) {
+  if ("mountPin" in repo) return repo.mountPin(contentRoot);
+  return repo.getJsonState<string>(`movie-content-mount:${createHash("sha256").update(path.resolve(contentRoot)).digest("hex")}`);
+}
+export function observeRecoveryMount(repo: MountRead, root: string, kind: "movies" | "tv" | "objects"): RecoveryMount {
   const contentRoot = kind === "objects" ? root : path.join(root, "objects"), viewRoot = path.join(root, "views", "plex", kind);
   try {
     if (!recoveryDirectory(root) || !recoveryDirectory(contentRoot) || realpathSync(root) !== root)
       throw new Error("Missing root");
-    const pin = repo.getJsonState<string>(`movie-content-mount:${createHash("sha256").update(path.resolve(contentRoot)).digest("hex")}`);
+    const pin = readMountPin(repo, contentRoot);
     const marker = z.object({ id: z.string().uuid() }).parse(recoveryJson(path.join(contentRoot, ".podible-content.json")));
     if (kind !== "objects" && (!pin || marker.id !== pin)) throw new Error("Unpinned or replaced mount");
     return { state: "verified", contentId: marker.id, root, contentRoot, viewRoot,

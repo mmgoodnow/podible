@@ -3,6 +3,7 @@ import { HTTPException } from "hono/http-exception";
 
 import { BUILD_INFO, type BuildInfo } from "./build-info";
 
+import { bindAssetIndex, bindStream, bindChapters, bindTranscript, bindEbook } from "./http/asset-actions";
 import { createAdminRoutes } from "./http/admin-routes";
 import {
   createAssetsIndexRoutes,
@@ -17,7 +18,8 @@ import {
   createLoginRoutes,
   createLogoutRoutes,
 } from "./http/auth-routes";
-import { createFeedRoutes } from "./http/feed-routes";
+import { bindBrowserLogin, bindAppLogin, bindLogout } from "./http/support";
+import { bindFeed, createFeedRoutes } from "./http/feed-routes";
 import {
   createRequestContextMiddleware,
   type HttpEnv,
@@ -26,7 +28,7 @@ import { createRpcRoutes } from "./http/rpc-routes";
 import { createTrpcRoutes } from "./http/trpc-routes";
 import { createSpaRoutes } from "./http/spa-routes";
 import { createActivityRoutes } from "./http/activity-routes";
-import { createMetricsRoutes } from "./http/metrics-routes";
+import { bindMetrics, createMetricsRoutes } from "./http/metrics-routes";
 import { createAutobrrRoutes } from "./http/autobrr-routes";
 import { AUTOBRR_WEBHOOK_PATH, type AutobrrConfig } from "./media/autobrr";
 import { createRpcDispatcher, type RpcProviders } from "./runtime/rpc/dispatch";
@@ -36,21 +38,21 @@ import { linkedFamilies } from "./media/formats";
 import { bindCatalogs } from "./runtime/family-host";
 
 type HttpStores = Parameters<typeof createRequestContextMiddleware>[0]
-  & Parameters<typeof createLoginRoutes>[0]
-  & Parameters<typeof createLogoutRoutes>[0]
-  & Parameters<typeof createAppAuthRoutes>[0]
+  & Parameters<typeof bindBrowserLogin>[0]
+  & Parameters<typeof bindLogout>[0]
+  & Parameters<typeof bindAppLogin>[0]
   & Parameters<typeof createActivityRoutes>[0]
   & Parameters<typeof createAdminRoutes>[0]
   & Parameters<typeof createRpcDispatcher>[0]
-  & Parameters<typeof createMetricsRoutes>[0]
+  & Parameters<typeof bindMetrics>[0]
   & Parameters<typeof createAutobrrRoutes>[0]
-  & Parameters<typeof createAssetsIndexRoutes>[0]
-  & Parameters<typeof createStreamRoutes>[0]
-  & Parameters<typeof createChaptersRoutes>[0]
-  & Parameters<typeof createTranscriptsRoutes>[0]
+  & Parameters<typeof bindAssetIndex>[0]
+  & Parameters<typeof bindStream>[0]
+  & Parameters<typeof bindChapters>[0]
+  & Parameters<typeof bindTranscript>[0]
   & Parameters<typeof createCoverRoutes>[0]
-  & Parameters<typeof createEbookRoutes>[0]
-  & Parameters<typeof createFeedRoutes>[0];
+  & Parameters<typeof bindEbook>[0]
+  & Parameters<typeof bindFeed>[0];
 
 export function createPodibleFetchHandler(
   repo: HttpStores,
@@ -69,7 +71,7 @@ export function createPodibleFetchHandler(
       ...clients && {client:{id:clients.client.id},discover:clients.indexer.search.bind(clients.indexer)}}};
   }
 
-  app.use("*", createRequestContextMiddleware(repo));
+  app.use("*", createRequestContextMiddleware({ identity: repo.identity }));
   const { itemServices, movieServices, bookTorrentClient, acquisitionTransmission, rpcProviders } = dependencies;
   const forRequest = createRpcDispatcher(repo, {
     startTime, itemServices, movieServices, bookTorrentClient, acquisitionTransmission,
@@ -110,25 +112,25 @@ export function createPodibleFetchHandler(
     app.get(route, (c) => spa.fetch(c.req.raw));
     if (route !== "/") app.get(`${route}/`, (c) => spa.fetch(c.req.raw));
   }
-  app.route("/login", createLoginRoutes(repo));
-  app.route("/logout", createLogoutRoutes(repo));
-  app.route("/auth/app", createAppAuthRoutes(repo));
+  app.route("/login", createLoginRoutes(bindBrowserLogin(repo)));
+  app.route("/logout", createLogoutRoutes(bindLogout(repo)));
+  app.route("/auth/app", createAppAuthRoutes(bindAppLogin(repo)));
   app.route("/activity", createActivityRoutes(repo));
   app.route("/admin", createAdminRoutes(repo, startTime, buildInfo));
   app.route("/rpc", createRpcRoutes(forRequest));
   app.route("/api/trpc", createTrpcRoutes(forRequest));
-  app.route("/metrics", createMetricsRoutes(repo, dependencies.metricsTokenDigestPath));
+  app.route("/metrics", createMetricsRoutes(bindMetrics(repo), dependencies.metricsTokenDigestPath));
   if (dependencies.autobrr)
     app.route(AUTOBRR_WEBHOOK_PATH, createAutobrrRoutes(repo, dependencies.autobrr));
   app.route("/app", spa);
   app.route("/web-assets", spa);
-  app.route("/assets", createAssetsIndexRoutes(repo));
-  app.route("/stream", createStreamRoutes(repo));
-  app.route("/chapters", createChaptersRoutes(repo));
-  app.route("/transcripts", createTranscriptsRoutes(repo));
-  app.route("/covers", createCoverRoutes(repo));
-  app.route("/ebook", createEbookRoutes(repo));
-  app.route("/", createFeedRoutes(repo));
+  app.route("/assets", createAssetsIndexRoutes(bindAssetIndex(repo)));
+  app.route("/stream", createStreamRoutes(bindStream(repo)));
+  app.route("/chapters", createChaptersRoutes(bindChapters(repo)));
+  app.route("/transcripts", createTranscriptsRoutes(bindTranscript(repo)));
+  app.route("/covers", createCoverRoutes({ catalog: repo.catalog }));
+  app.route("/ebook", createEbookRoutes(bindEbook(repo)));
+  app.route("/", createFeedRoutes(bindFeed(repo)));
 
   app.onError((error, c) => {
     if (error instanceof HTTPException) {

@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import * as openLibrary from "../../src/library/openlibrary";
 import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -89,16 +90,15 @@ test("failure notifications cannot mutate authoritative execution status or atte
   initializeApplication(db);
   const repo = new BooksRepo(db);
   const job = repo.createJob({ type: "metadata_hydration", payload: {}, maxAttempts: 1 });
-  const ctx = { repo, getSettings: () => defaultSettings(), onLog: () => {} };
-  const runtime = await testWorker(ctx, {
-    processJob: async (ctx) => {
-      throw new Error("original failure");
-    }
-  });
+  repo.catalog.createBook({ title: "Notification", author: "Fixture" });
+  using lookup = spyOn(openLibrary, "fetchOpenLibraryMetadata").mockRejectedValue(new Error("original failure"));
+  const ctx = { book: () => null, send: async () => ({ delivered: false }), onLog() {} };
+  const runtime = await testWorker({ repo, getSettings: () => defaultSettings(), onLog() {} });
   try {
     await runtime.reconcile();
     const id = repo.getJobExecution(job.id)!.run_id;
     await runtime.stop();
+    expect(lookup).toHaveBeenCalledTimes(1);
     expect(repo.operations.get(id)?.status).toBe("failed");
     const original = repo.getJob(job.id);
     await notifyJobFailure(ctx, job, new Error("old failure"));

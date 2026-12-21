@@ -14,7 +14,6 @@ import { captureReuseFile, captureReuseRoot, materializeReuseLayout, prepareReus
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { fixtureMovie } from "../fixtures/movie-services";
 import { TorrentNotFoundError, type TorrentClient } from "../../src/media/torrent-client";
-import { processStewardshipCollection } from "../../src/media/torrent-stewardship-worker";
 import { testWorker } from "../fixtures/native-worker";
 
 export async function fixture(mode: "optimistic" | "verified" | "clone" = "optimistic") {
@@ -83,17 +82,17 @@ export async function fixture(mode: "optimistic" | "verified" | "clone" = "optim
   let runtime: Awaited<ReturnType<typeof testWorker>> | undefined;
   let inFlightJobId = 0;
   const collect = async () => {
-    runtime ??= await testWorker({ repo, getSettings: () => repo.getSettings(), onLog() {} }, {
-      processJob: async (ctx, input) => {
-        if (input.id === inFlightJobId) throw new Error("Future reuse job ran early");
-        return processStewardshipCollection(ctx, input, { connection: null, retirement: { daemon: null }, optimistic: { client: () => client } });
-      }
+    const pending = inFlightJobId && repo.getJobExecution(inFlightJobId)!.run_id;
+    const before = pending ? repo.operations.get(pending) : null;
+    runtime ??= await testWorker({ repo, getSettings: () => repo.getSettings(), onLog() {},
+      stewardshipAdapters: { connection: null, retirement: { daemon: null }, optimistic: { client: () => client } },
     });
     const next = repo.createJob({ type: "torrent_stewardship_collect", maxAttempts: 1 }); await runtime.reconcile();
     const end = Date.now() + 5000;
     while (!["succeeded", "failed"].includes(repo.getJobStatus(next.id) ?? "")) {
       if (Date.now() > end) throw new Error("Monitor runtime timed out"); await Bun.sleep(10);
     }
+    if (pending) expect(repo.operations.get(pending)).toEqual(before);
     expect(repo.getJob(next.id)?.error).toBeNull(); expect(repo.getJobStatus(next.id)).toBe("succeeded");
   };
   return { root, source, bytes, command, ref, location, plan, job, record, client, collect,
@@ -101,7 +100,7 @@ export async function fixture(mode: "optimistic" | "verified" | "clone" = "optim
     tracker: () => { tracker = true; }, loseAck: () => { lostAck = true; },
     inFlight: () => {
       inFlightJobId = job.id;
-      setJob(repo,job.id,{status:"queued",next_run_at:new Date(Date.now()+3600000).toISOString()});
+      setJob(repo,job.id,{status:"queued",attempt_count:0,next_run_at:new Date(Date.now()+3600000).toISOString()});
     },
     restart: async () => { await runtime?.stop(); runtime = undefined; db.close(); db = openDatabase(app); repo = new BooksRepo(db); },
     close: async () => { await runtime?.stop(); db.close(); await fs.rm(root, { recursive: true, force: true }); } };

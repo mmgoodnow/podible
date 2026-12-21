@@ -146,7 +146,7 @@ test("an eligible prefill rejoin restores its existing assignment without anothe
   await registerLibraryDownload(f.repo,f.input);
   const linked = () => f.repo.movies.downloads(f.request.targetId,acquisitionId);
   const [row] = linked();
-  const result = await registerGroup(f.repo,attachDownload(f,{
+  const result = await registerGroup(f.repo,attachDownload(offer=>f.repo.releaseHealth.isOfferBlocked(offer),{
     ...f.input,linked,attempt:0,
     records:{
       torrent:f.repo.movies.torrent.bind(f.repo.movies),
@@ -385,7 +385,7 @@ test.each(["reuse", "capacity"] as const)("a pinned %s refusal reconciles fresh 
     async ensureAdded(): Promise<never> { adds++; throw new Error("Interrupted add"); },
     async inspect(): Promise<never> { checks++; throw new TorrentNotFoundError(); },
   };
-  const attach = (retry: boolean) => registerGroup(f.repo,attachDownload({ repo: f.repo }, {
+  const attach = (retry: boolean) => registerGroup(f.repo,attachDownload(offer=>f.repo.releaseHealth.isOfferBlocked(offer), {
     ...f.input, records: f.repo.movies, client, attempt: 0,
     linked: () => f.repo.movies.downloads(f.request.targetId,acquisitionId),
     pinned: retry ? { rootId: f.input.layout.rootId, relativePath: `acquisition-${acquisitionId}-0` } : undefined,

@@ -10,7 +10,7 @@ import { TorrentRecordsRepo } from "../../src/db/torrent-records";
 import { managedRoots } from "../../src/media/formats";
 import { managedTransmission, managedTvTransmission, managedBookTransmission, prepareTransmission } from "../../src/media/managed-transmission";
 import { TransmissionRpc } from "../../src/media/transmission-client";
-import { collectTransferMetrics } from "../../src/media/transfer-metrics-collect";
+import { metricsId, observeTransfers } from "../../src/worker/metrics-operation";
 import { manualSnatch } from "../fixtures/snatch";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 
@@ -74,17 +74,22 @@ try {
     const result = await connection.get([movieRef.nativeId, tvRef.nativeId, bookRef.nativeId], ["status"]);
     return Array.isArray(result.torrents) && result.torrents.length === 3 && result.torrents.every(row => row.status === 6);
   });
-  await collectTransferMetrics(repo, { connection });
+  const sample = async (source: typeof connection | null) => {
+    db.run("UPDATE operations SET due_ms=0 WHERE id=? AND status='waiting'", [metricsId]);
+    assert.equal(await observeTransfers({ repo, transferMetricsAdapters: { connection: source } }), true);
+    assert.equal(repo.operations.get(metricsId)?.status, "waiting");
+  };
+  await sample(connection);
   let status = repo.transferMetrics.status();
   assert.equal(status.stale, false); assert.equal(status.summary!.seedingTorrents, 3); assert.equal(status.summary!.seedBytes, 3 * 65536);
   assert.ok(status.summary!.downloadedBytes! >= 3 * 65536);
   assert.equal(repo.transferMetrics.inventoryCount(), 3);
-  await movie.quiesce(movieRef); await Bun.sleep(20); await collectTransferMetrics(repo, { connection });
+  await movie.quiesce(movieRef); await Bun.sleep(20); await sample(connection);
   status = repo.transferMetrics.status(); assert.equal(status.summary!.seedingTorrents, 2);
   assert.equal(status.summary!.seedBytes, 2 * 65536);
   const traffic = status.summary!.downloadedBytes;
   daemon.kill("SIGTERM"); await daemon.exited; daemon = undefined;
-  await Bun.sleep(20); await collectTransferMetrics(repo, { connection: null });
+  await Bun.sleep(20); await sample(null);
   status = repo.transferMetrics.status(); assert.equal(status.stale, true); assert.equal(status.summary!.seedBytes, null);
   assert.equal(status.summary!.downloadedBytes, traffic);
   console.log(JSON.stringify({ verified: "real stable Transmission collector", media: ["movie", "tv", "ebook"],

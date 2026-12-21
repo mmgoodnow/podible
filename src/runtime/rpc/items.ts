@@ -4,7 +4,9 @@ import { discoverSeed } from "../../media/reuse-items";
 import { itemsRouter } from "../../rpc/items-router";
 import { bind, type RpcServices } from "./binding";
 
-type Sources = Parameters<typeof discoverSeed>[0];
+type Sources = Parameters<typeof discoverSeed>[0] & {
+  itemJobs: Pick<import("../../db/lifecycle/item-jobs").ItemJobs, "request" | "change">;
+};
 
 export function bindings(source: Sources, { itemServices }: RpcServices) {
   const { routes } = itemsRouter;

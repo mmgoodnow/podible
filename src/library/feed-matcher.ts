@@ -2,43 +2,13 @@ import { Agent, OpenAIProvider, Runner } from "@openai/agents";
 import type { ModelProvider } from "@openai/agents-core";
 import { z } from "zod";
 import type { AppSettings } from "@podible/application/settings-schema";
-import type { MediaType } from "../app-types";
 import { TEXT_AGENT_MODEL } from "../ai-models";
 import { meterAgentProvider } from "../agent-usage";
 import { feedEvidenceTable } from "../media/agent-tables";
-import type { IdentityAdapter } from "../media/feed-identity";
+import { bookIdentity, type BookFeedMatcher, type BookFeedMatch } from "./feed-identity";
+export { bookIdentity, type BookFeedMatcher, type BookFeedMatch, type BookFeedTarget } from "./feed-identity";
 import { modelEvidenceText } from "../media/model-evidence";
 import { routeFeedWithDecisions, type DecisionsTransport } from "../media/decisions";
-import type { TorznabResult } from "../media/indexer-gateway";
-
-export type BookFeedTarget = {
-  bookId: number;
-  media: MediaType;
-  title: string;
-  author: string;
-  language: string | null;
-};
-export type BookFeedMatch = {
-  bookId: number;
-  media: MediaType;
-  releaseIndexes: number[];
-  reason: string;
-};
-export type BookFeedMatcher = (input: {
-  targets: BookFeedTarget[];
-  releases: TorznabResult[];
-}) => Promise<BookFeedMatch[]>;
-
-export const bookIdentity = {
-  reference: ({ bookId, media }) => ({ media, id: bookId }),
-  fields: target => ({
-    title: modelEvidenceText(target.title),
-    author: modelEvidenceText(target.author),
-    language: target.language ? modelEvidenceText(target.language, 80) : null,
-    media: target.media,
-  }),
-  restore: ({ bookId, media }, releaseIndexes) => ({ bookId, media, releaseIndexes, reason: "Shared book identity" }),
-} satisfies IdentityAdapter<BookFeedTarget, BookFeedMatch>;
 
 const MAX_INPUT_BYTES = 32 * 1024;
 const outputSchema = z.object({

@@ -7,12 +7,15 @@ import os from "node:os";
 import { randomUUID } from "node:crypto";
 import { BooksRepo } from "../../src/repo";
 import { TorrentRecordsRepo } from "../../src/db/torrent-records";
-import { collectTransferMetrics } from "../../src/media/transfer-metrics-collect";
+import type { TransferMetricsAdapters } from "../../src/media/transfer-metrics-collect";
 import { crossSeedCommandHash, crossSeedCommandSchema } from "../../src/media/cross-seed-state";
 import { prepareReuseLayoutRoot } from "../../src/media/reuse-layout";
-import { testWorker } from "../fixtures/native-worker";
-import { processJob } from "../../src/worker/dispatcher";
 import { metricsId, observeTransfers } from "../../src/worker/metrics-operation";
+
+async function sample(f: Awaited<ReturnType<typeof fixture>>, transferMetricsAdapters: TransferMetricsAdapters = f.adapters) {
+  f.db.run("UPDATE operations SET due_ms=0 WHERE id=? AND status='waiting'", [metricsId]);
+  expect(await observeTransfers({ repo: f.repo, transferMetricsAdapters })).toBe(true);
+}
 
 async function fixture() {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "transfer-metrics-")));
@@ -85,7 +88,7 @@ test("collector persists all registered movie/book reuse telemetry, sanitizes tr
     const first = await f.add(1), second = await f.add(2, ["tracker.example", "other.example"], true), book = await f.add(3, ["book.example"], true, true);
     expect(f.repo.transferMetrics.inventoryCount()).toBe(3);
     expect(f.repo.transferMetrics.status().summary).toBeNull();
-    await collectTransferMetrics(f.repo, f.adapters);
+    await sample(f);
     const status = f.repo.transferMetrics.status({}, f.now());
     expect(status.stale).toBe(false);
     expect(status.summary).toMatchObject({ seedBytes: 300, seedingTorrents: 3, uploadedBytes: 3000,
@@ -101,11 +104,11 @@ test("collector persists all registered movie/book reuse telemetry, sanitizes tr
     f.repo.transferMetrics.inferTracker("tracker.example", "Friendly tracker", new Date(f.now()).toISOString());
     expect(f.repo.transferMetrics.status({}, f.now()).trackers.some(t => t.name === "Friendly tracker")).toBe(true);
     f.advance(); first.row.uploadedEver = 1200; second.row.uploadedEver = 50; book.row.uploadedEver = 1100;
-    await collectTransferMetrics(f.repo, f.adapters);
+    await sample(f);
     expect(f.repo.transferMetrics.status({}, f.now()).summary!.uploadedBytes).toBe(3350);
     const count = f.calls(); f.repo.transferMetrics.status(); expect(f.calls()).toBe(count);
     f.advance(); f.rows.splice(0, 1);
-    await collectTransferMetrics(f.repo, f.adapters);
+    await sample(f);
     const partial = f.repo.transferMetrics.status({}, f.now());
     expect(partial.stale).toBe(true); expect(partial.summary!.seedingTorrents).toBeNull();
     expect(partial.summary!.uploadBytesPerSecond).toBeNull(); expect(partial.summary!.uploadedBytes).toBe(3350);
@@ -120,14 +123,14 @@ test("only confirmed retirement of the exact daemon record stops live sampling w
   try {
     const old = await f.add(1), pack = await f.add(2);
     const metrics = f.repo.transferMetrics;
-    await collectTransferMetrics(f.repo, f.adapters);
+    await sample(f);
     f.rows.shift();
     f.advance();
     const operationId = randomUUID();
     const intent = { operationId, clientId: old.ref.clientId, infoHash: old.ref.nativeId, phase: "retired" };
     f.db.run("INSERT INTO lifecycle_removals(key,value_json) VALUES(?,?)",
       [operationId, JSON.stringify({ ...intent, phase: "dispatched" })]);
-    await collectTransferMetrics(f.repo, f.adapters);
+    await sample(f);
     expect(metrics.status({}, f.now()).stale).toBe(true);
     const update = f.db.query("UPDATE lifecycle_removals SET value_json=? WHERE key=?");
     expect(update.run(JSON.stringify({ ...intent, clientId: "other" }), operationId).changes).toBe(1);
@@ -135,7 +138,7 @@ test("only confirmed retirement of the exact daemon record stops live sampling w
     expect(update.run(JSON.stringify(intent), operationId).changes).toBe(1);
     expect(metrics.inventory().map(row => row.id)).toEqual([pack.record.id]);
     f.advance();
-    await collectTransferMetrics(f.repo, f.adapters);
+    await sample(f);
     const status = metrics.status({}, f.now());
     expect(status.stale).toBe(false);
     expect(status.summary).toMatchObject({ seedingTorrents: 1, seedBytes: 100, uploadedBytes: 2000 });
@@ -148,16 +151,16 @@ test("ownership mismatches and selected-zero byte telemetry never produce seedin
   try {
     const good = await f.add(1), bad = await f.add(2);
     bad.row.labels = ["Unmanaged"]; good.row.haveValid = 50;
-    await collectTransferMetrics(f.repo, f.adapters);
+    await sample(f);
     expect(f.repo.transferMetrics.record(bad.record.id)?.verified).toBe(false);
     expect(f.repo.transferMetrics.status({}, f.now()).summary!.seedBytes).toBeNull();
     bad.row.labels = ["Podible Movies"]; good.row.haveValid = 100; f.advance();
-    await collectTransferMetrics(f.repo, f.adapters);
+    await sample(f);
     expect(f.repo.transferMetrics.status({}, f.now()).summary!.seedBytes).toBe(200);
     f.advance(181);
     expect(f.repo.transferMetrics.status({}, f.now()).summary!.seedBytes).toBeNull();
     expect(f.repo.transferMetrics.status({}, f.now()).trackers[0]).toMatchObject({ seedBytes: null, seedingTorrents: null, uploadBytesPerSecond: null });
-    await collectTransferMetrics(f.repo, { ...f.adapters, connection: null });
+    await sample(f, { ...f.adapters, connection: null });
     expect(f.repo.transferMetrics.status({}, f.now()).unavailableReason).toContain("unavailable");
     expect(f.repo.transferMetrics.status({}, f.now()).summary!.uploadedBytes).toBe(2000);
   } finally { await f.close(); }
@@ -169,7 +172,7 @@ test("equal display names never make multi-announce transfer attribution unambig
     await f.add(1, ["alpha.example", "beta.example"]);
     f.repo.transferMetrics.inferTracker("alpha.example", "Shared name", new Date(f.now()).toISOString());
     f.repo.transferMetrics.inferTracker("beta.example", "Shared name", new Date(f.now()).toISOString());
-    await collectTransferMetrics(f.repo, f.adapters);
+    await sample(f);
     const status = f.repo.transferMetrics.status({}, f.now());
     expect(status.trackers).toHaveLength(1);
     expect(status.trackers[0]).toMatchObject({ seedBytes: 100, seedingTorrents: 1, uploadedBytes: null, downloadedBytes: null, uploadBytesPerSecond: null });
@@ -261,7 +264,8 @@ test("metrics collection executes durably without torrent controls and survives 
   try {
     await f.add(1);
     const job = f.repo.createJob({ type: "torrent_metrics_collect" });
-    const runtime = await testWorker({ repo: f.repo, getSettings: () => f.repo.getSettings(), transferMetricsAdapters: f.adapters }, { processJob });
+    const { testWorker } = await import("../fixtures/native-worker");
+    const runtime = await testWorker({ repo: f.repo, getSettings: () => f.repo.getSettings(), transferMetricsAdapters: f.adapters });
     try {
       await runtime.reconcile(); const end = Date.now() + 5000;
       while (!["succeeded", "failed"].includes(f.repo.getJob(job.id)!.status)) {
@@ -278,7 +282,7 @@ test("tracker changes lose traffic attribution, retirement preserves totals, and
   const f = await fixture();
   try {
     const torrent = await f.add(1);
-    await collectTransferMetrics(f.repo, f.adapters);
+    await sample(f);
     f.repo.transferMetrics.inferTracker("tracker.example", "Configured provider", new Date(f.now()).toISOString());
     expect(f.repo.transferMetrics.status({}, f.now()).mappings[0]).toMatchObject({ name: "Configured provider", source: "inferred" });
     // Legacy overrides cannot affect automatic tracker identity.
@@ -287,15 +291,15 @@ test("tracker changes lose traffic attribution, retirement preserves totals, and
     f.repo.transferMetrics.inferTracker("tracker.example", "Changed source", new Date(f.now()).toISOString());
     expect(f.repo.transferMetrics.status({}, f.now()).mappings[0]?.source).toBe("unknown");
     torrent.row.trackerStats = [{ ...torrent.row.trackerStats[0]!, announce: "https://different.example/private" }];
-    torrent.row.uploadedEver = 1100; f.advance(); await collectTransferMetrics(f.repo, f.adapters);
+    torrent.row.uploadedEver = 1100; f.advance(); await sample(f);
     expect(f.repo.transferMetrics.status({}, f.now()).trackers.find(t => t.host === "different.example")!.uploadedBytes).toBeNull();
     f.db.query("DELETE FROM lifecycle_transfers WHERE registration_id=?").run(torrent.record.id);
-    f.advance(); await collectTransferMetrics(f.repo, f.adapters);
+    f.advance(); await sample(f);
     const retired = f.repo.transferMetrics.status({}, f.now());
     expect(retired.summary!.seedingTorrents).toBe(0); expect(retired.summary!.uploadedBytes).toBe(1100);
     expect(retired.trackers.find(t => t.host === "different.example")!.seedingTorrents).toBe(0);
     const since = retired.trackingSince;
-    f.advance(91 * 24 * 3600); await collectTransferMetrics(f.repo, f.adapters);
+    f.advance(91 * 24 * 3600); await sample(f);
     expect(f.repo.transferMetrics.status({}, f.now()).trackingSince).toBe(since);
     expect(f.db.query("SELECT resolution,COUNT(*) AS n FROM transfer_metric_samples GROUP BY resolution ORDER BY resolution").all())
       .toEqual([{ resolution: "hourly", n: 1 }, { resolution: "raw", n: 1 }]);
@@ -306,22 +310,22 @@ test("paused copies do not inflate seeding coverage; seed time survives resets, 
   const f = await fixture();
   try {
     const book = await f.add(1, ["book.example"], true, true);
-    await collectTransferMetrics(f.repo, f.adapters);
+    await sample(f);
     expect(f.repo.transferMetrics.status({}, f.now()).summary!.averageCopies).toBe(1);
     book.row.status = 0; book.row.secondsSeeding = 250; f.advance();
-    await collectTransferMetrics(f.repo, f.adapters);
+    await sample(f);
     const paused = f.repo.transferMetrics.status({}, f.now());
     expect(paused.summary!.averageCopies).toBe(0); expect(paused.summary!.seedSeconds).toBe(250);
     expect(paused.history.at(-1)!.trackers[0]!.seedingTorrents).toBe(0);
     book.row.status = 6; book.row.secondsSeeding = 20; f.advance();
-    await collectTransferMetrics(f.repo, f.adapters);
+    await sample(f);
     expect(f.repo.transferMetrics.status({}, f.now()).summary!.seedSeconds).toBe(270);
-    f.advance(); await collectTransferMetrics(f.repo, { ...f.adapters, connection: null });
+    f.advance(); await sample(f, { ...f.adapters, connection: null });
     const missing = f.repo.transferMetrics.status({}, f.now());
     expect(missing.summary!.seedSeconds).toBe(270);
     expect(missing.history.at(-1)!.trackers).toEqual([]);
     f.db.query("DELETE FROM lifecycle_transfers WHERE registration_id=?").run(book.record.id);
-    f.advance(); await collectTransferMetrics(f.repo, f.adapters);
+    f.advance(); await sample(f);
     const retired = f.repo.transferMetrics.status({}, f.now());
     expect(retired.summary!.seedSeconds).toBe(270); expect(retired.summary!.seedingTorrents).toBe(0);
   } finally { await f.close(); }
@@ -334,7 +338,7 @@ test("old reuse receipts retain verified payload but cannot claim unknown sideca
     const receipt = f.repo.transferMetrics.receipts()[0]!;
     delete receipt.outcome!.accountingVersion; delete receipt.outcome!.sidecarDownloadBytes;
     f.repo.crossSeed.saveReceipt(receipt);
-    await collectTransferMetrics(f.repo, f.adapters);
+    await sample(f);
     const status = f.repo.transferMetrics.status({}, f.now());
     expect(status.reuse.verifiedReusedBytes).toBe(96);
     expect(status.reuse.sidecarDownloadBytes).toBeNull(); expect(status.reuse.contentRepairBytes).toBeNull();

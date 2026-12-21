@@ -1,3 +1,4 @@
+import { publication } from "../fixtures/book-publication";
 import { downloadObservation } from "../../src/media/download-observation";
 import { bookMember } from "../../src/media/book-torrents";
 import { expect, spyOn, test } from "bun:test";
@@ -279,7 +280,7 @@ test("new managed book torrents reserve canonical bytes before add and import wi
     expect(source.selectedPaths).toEqual([file]); expect(sealed).toBe(1);
     const manifestation = f.repo.assets.addManifestation({ bookId: f.book.id, kind: "audio" });
     const { importReleaseFromPath } = await import("../../src/library/importer");
-    const imported = await importReleaseFromPath(f.repo, release, source.basePath!, f.root, { selectedPaths: source.selectedPaths, manifestationId: manifestation.id });
+    const imported = await importReleaseFromPath(publication(f.repo,release,f.root), release, source.basePath!, f.root, { selectedPaths: source.selectedPaths, manifestationId: manifestation.id });
     expect(imported.linkedFiles).toEqual([canonical]);
     expect((await fs.stat(canonical)).ino).toBe(before.ino);
     expect((await fs.stat(canonical)).nlink).toBe(1);

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createPodibleFetchHandler } from "../../src/http";
-import { machineHandlers } from "../../src/worker/operation-dispatcher";
+import { tickJob } from "./native-worker";
 import { createBookSpaData } from "./book-spa-data";
 import { startMockTorznab } from "../mocks/torznab";
 import { FakeBookTorrentClient, bookTorrentMetainfo } from "../mocks/book-torrent";
@@ -113,9 +113,20 @@ if (requestedImport) {
   assert.ok(job.release_id && repo.bookReleases.get(job.release_id)?.provider === "manual");
   const execution = repo.getJobExecution(jobId);
   assert.ok(execution);
-  const claim = repo.operations.claim("import", { id: execution.run_id, leaseMs: 30_000, concurrency: 1 });
-  assert.ok(claim);
-  await machineHandlers({ repo, getSettings: () => repo.getSettings(), bookTorrentClient }).import(claim);
+  // Review and edition requests are also queued by this browser journey.
+  // Schedule them later for this one admission, leaving live leases alone.
+  const db = repo.operations["db"];
+  const deferred = Date.now() + 60_000;
+  const siblings = db.query<{id: string; due_ms: number}, [string, number]>(
+    "SELECT id,due_ms FROM operations WHERE id<>? AND status IN ('waiting','ready') AND due_ms<?",
+  ).all(execution.run_id, deferred);
+  try {
+    for (const row of siblings) db.run("UPDATE operations SET due_ms=? WHERE id=?", [deferred, row.id]);
+    await tickJob({ repo, getSettings: () => repo.getSettings(), bookTorrentClient }, jobId);
+  } finally {
+    for (const row of siblings)
+      db.run("UPDATE operations SET due_ms=? WHERE id=? AND due_ms=?", [row.due_ms, row.id, deferred]);
+  }
   assert.equal(repo.getJobStatus(jobId), "succeeded");
   assert.equal(repo.bookReleases.get(job.release_id)?.status, "imported");
 }

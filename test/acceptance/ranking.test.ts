@@ -1,7 +1,7 @@
 import { expect,test } from "bun:test";
 import { clientId,fixture,addEdition } from "../fixtures/pressure";
 import { fixture as addSeason } from "../fixtures/whole-season";
-import { collectTransferMetrics } from "../../src/media/transfer-metrics-collect";
+import { observeTransfers } from "../../src/worker/metrics-operation";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { stat } from "node:fs/promises";
 
@@ -12,10 +12,10 @@ test("one collector protects a scarce season and a book before an abundant movie
   season.adapters.observeDisk = f.adapters.observeDisk;
   const movie = await f.add(1);
   const now = Date.now();
-  await collectTransferMetrics(f.repo,{now:()=>now,connection:{clientId,async get(ids){
+  expect(await observeTransfers({repo:f.repo,transferMetricsAdapters:{now:()=>now,connection:{clientId,async get(ids){
     return {torrents:ids.map(id=>({...f.torrents.get(id),totalSize:5000,haveValid:5000,haveUnchecked:0,
       trackerStats:[{lastScrapeTime:Math.floor(now/1000),lastScrapeSucceeded:true,seederCount:40,leecherCount:1}]}))};
-  }}});
+  }}}})).toBe(true);
   const key = "movie:"+movie.requested.targetId;
   expect(f.repo.transferMetrics.pressureEvidence(now).copies.get(key)).toBe(39);
   expect(f.repo.transferMetrics.pressureEvidence(now+181000).copies.get(key)).toBe(0);
@@ -38,10 +38,10 @@ test("a waiting swarm favors a larger removal only if it can finish above reserv
     const bytes = (await stat(older.canonical)).blocks*512;
     f.setAvailable(f.settings.retention.minimumFreeBytes-1);
     const now = Date.now();
-    await collectTransferMetrics(f.repo,{connection:{clientId,async get(){
+    expect(await observeTransfers({repo:f.repo,transferMetricsAdapters:{connection:{clientId,async get(){
       return {torrents:[{...f.torrents.get(pending.hash),status:4,totalSize:bytes*2+(fit?-1:0),haveValid:0,haveUnchecked:0,
         trackerStats:[{lastScrapeTime:Math.floor(now/1000),lastScrapeSucceeded:true,seederCount:1,leecherCount:12}]}]};
-    }}});
+    }}}})).toBe(true);
     expect(f.repo.transferMetrics.pressureEvidence().downloads[0]?.waiting).toBe(11);
     const job = f.repo.createJob({type:"retention_cleanup",maxAttempts:1});
     await operationDispatcher({...f.context,retentionAdapters:f.adapters})();

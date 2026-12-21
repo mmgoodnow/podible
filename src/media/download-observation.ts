@@ -13,8 +13,11 @@ export type SealedSource = {
   contentRoot:string; sourceRoot:string; row:TorrentSnapshot;
   reservation:Awaited<ReturnType<typeof sealObservedDownload>>;
 };
+type ObservationClient = Pick<TorrentClient, "id" | "inspect" | "inspectGroup" | "resume" |
+  "resumeWhenStable" | "sealDownload">;
+type ControlClient = Pick<TorrentClient,"id" | "inspect" | "quiesce" | "recheck">;
 type Storage = Pick<SealedSource,"contentRoot"|"sourceRoot"> & {
-  client:TorrentClient;
+  client:ObservationClient;
   metadata?:Parameters<typeof inspectCanonicalDownload>[0]["metadata"];
 };
 
@@ -28,7 +31,7 @@ type Member = {
   metadata?():Promise<NonNullable<Storage["metadata"]>>;
   verifyDirectory?():Promise<void>;
   storage?():Promise<Storage>;
-  control?:{client:TorrentClient;claim:DownloadClaim;repair?:{
+  control?:{client:ControlClient;claim:DownloadClaim;repair?:{
     sourceRoot:string; metadata:Parameters<typeof recoverMissingTorrentSource>[0]["metadata"]; subscribe():RecoveryWait;
   }};
   prefill?:{size:number;verified:number;eligible():boolean};
@@ -37,7 +40,7 @@ type Member = {
 // Only private, partially reused downloads may ask for a piece check. This
 // is not a registration check for ordinary downloads or seed-only offers.
 export async function prepareLocalReuse(input:{
-  client:TorrentClient; claim:DownloadClaim; contentRoot:string; sourceRoot:string;
+  client:Pick<ControlClient,"id" | "inspect" | "recheck">; claim:DownloadClaim; contentRoot:string; sourceRoot:string;
   size:number; minimum:number; priorBytes?:number; deadline?:number;
   eligible():boolean; allowed():boolean; wait:ObservationWait;
   save(state:{prefillDeadline:number}|{localBytes:number}):void;
@@ -114,7 +117,7 @@ type Batch<S> = {ready:readonly S[]; park?:()=>never};
 export type WatchedMember = Member & {key:string};
 
 export function registeredMember<T extends Pick<Member,"ref"|"assertActive"|"metadata"|"record"|"control"|"prefill"|"passive"> & {
-  client:TorrentClient; location?:DownloadLocation;
+  client:ObservationClient; location?:DownloadLocation;
   storage:{downloadRoot:string; contentRoot:string};
   directory?():Promise<string>;
 }>(input:T) {
@@ -236,7 +239,7 @@ export function verifyCompletion(row:TorrentSnapshot, prior:TorrentSnapshot, pro
 
 // The same info hash can be removed and re-added while a worker is waiting.
 // Bind the stop, file selection and restart to the registration we observed.
-export function sealObservedDownload(contentRoot:string, sourceRoot:string, client:TorrentClient,
+export function sealObservedDownload(contentRoot:string, sourceRoot:string, client:ObservationClient,
   seen:TorrentSnapshot, active:()=>void = () => {}, metadata?:Parameters<typeof inspectCanonicalDownload>[0]["metadata"]) {
   const {ref,registrationDigest} = seen;
   const changed = "Canonical registration changed during sealing";

@@ -1,11 +1,17 @@
-import type { Access } from "../runtime/store-ports";
+import type { BookCatalog } from "./book-catalog";
+import type { JobStore } from "../db/job-store";
+import type { TestRequests } from "../media/test-requests";
+import { bindHydration, type HydrationSource } from "./hydration-source";
 
 import { hydrateBookFromOpenLibrary } from "./hydration";
 import { resolveOpenLibraryCandidate } from "./openlibrary";
 import { admitBookFormats } from "./service";
 
 export async function createOrReuseBookFromOpenLibrary(
-  repo: Parameters<typeof hydrateBookFromOpenLibrary>[0] & Access<"testRequests" | "admit">,
+  repo: HydrationSource & Pick<JobStore, "transaction" | "admit"> & {
+    testRequests: Pick<TestRequests, "mark" | "adopt">;
+    catalog: Pick<BookCatalog, "findBookByOpenLibraryKey" | "findBookByTitleAuthor" | "recordRequest" | "createBook" | "getBook">;
+  },
   openLibraryKey: string,
   options: { addedByUserId?: number | null; testOnly?: boolean } = {}
 ): Promise<{ bookId: number; acquisitionJobId: number; acquisitionJobIds:number[] }> {
@@ -48,7 +54,7 @@ export async function createOrReuseBookFromOpenLibrary(
   // Enrichment is optional. The stale metadata worker can retry it independently.
   const hydrated = repo.catalog.getBook(request.bookId);
   if (hydrated) {
-    await hydrateBookFromOpenLibrary(repo, hydrated).catch(() => false);
+    await hydrateBookFromOpenLibrary(bindHydration(repo, hydrated)).catch(() => false);
   }
   return request;
 }

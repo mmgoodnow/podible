@@ -13,6 +13,7 @@ import { initializeApplication } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
 import { BooksRepo } from "../../src/repo";
 import { testWorker } from "../fixtures/native-worker";
+import { observeJobs } from "../fixtures/worker-observer";
 
 test("job RPC reads operation failures and cancellation without a reconciliation pump", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "podible-job-api-authority-"));
@@ -33,13 +34,11 @@ test("job RPC reads operation failures and cancellation without a reconciliation
   db.run("UPDATE jobs SET max_attempts=1 WHERE id=?", [jobId]);
   const failed = repo.getJob(jobId)!;
   const cancelled = repo.createJob({ type: "cover_generation", bookId:book.id, maxAttempts: 1 });
-  let handledDownload = false;
-  const runtime = await testWorker({ repo, getSettings: () => settings, bookTorrentClient:client, downloadNetworkAvailable:async () => true, onLog() {} }, {
-    processJob: async (ctx, job) => {
-      if (job.id === failed.id) handledDownload = true;
-      ctx.deferProvider!(60_000);
-      return "done";
-    },
+  using worker = observeJobs();
+  const cover = Promise.withResolvers<Buffer>();
+  const runtime = await testWorker({
+    repo, getSettings: () => settings, bookTorrentClient:client, downloadNetworkAvailable:async () => true, onLog() {},
+    coverDeps: { generateImage: () => cover.promise },
   });
   const handler = createPodibleFetchHandler(repo, Date.now());
   const rpc = async (method: string, params: unknown) => {
@@ -68,7 +67,7 @@ test("job RPC reads operation failures and cancellation without a reconciliation
     expect(client.adds).toHaveLength(1);
     expect(failedResult.job.error).toBe("book-acquisition-failed");
     expect(client.failResumeOnce).toBe(false);
-    expect(handledDownload).toBe(false);
+    expect(worker.started.filter(row => row.id === failed.id)).toEqual([{ kind: "acquire", id: failed.id }]);
     expect(failedResult.job.error).toBe(repo.getJob(failed.id)!.error);
     expect(failedResult.job.attempt_count).toBe(1);
     const cancelledResult = await rpc("jobs.get", { jobId: cancelled.id });
@@ -83,6 +82,7 @@ test("job RPC reads operation failures and cancellation without a reconciliation
     expect(health.jobs).toEqual({ failed: 1, cancelled: 1 });
     expect(health.queueSize).toBe(0);
   } finally {
+    cover.resolve(Buffer.alloc(0));
     await runtime.stop();
     db.close();
     await rm(root, { recursive: true, force: true });

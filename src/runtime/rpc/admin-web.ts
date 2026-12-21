@@ -29,6 +29,7 @@ export type AdminWebDependencies = {
 };
 
 type Sources = ActivitySources & LibraryRefreshStore & Parameters<typeof bindAdvance>[0]
+  & Parameters<typeof retryStopped>[0]
   & Pick<SettingsStore, "readSettings" | "getJsonState" | "setJsonState"> & {
     settings: PlexSelectionStore;
     intake: Pick<LibraryIntake, "review" | "scan" | "confirm">;

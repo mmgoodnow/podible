@@ -1,5 +1,5 @@
-import type { Access } from "../runtime/store-ports";
-import type { WorkerTask } from "./context";
+import type { SyncTransactionCallback } from "../db-transaction";
+import type { RankingStore } from "@podible/lifecycle/rankings";
 import { candidatePolicy, inventory, replacementAvailable, type CandidateHistory, type SearchInput, type Member as SourceMember } from "@podible/engine/choices";
 import { providerRetryDelay } from "@podible/application/providers";
 import { discoverReleases, type Deadline, type Ranking } from "./provider-step";
@@ -7,15 +7,14 @@ import { fingerprint, rankingId, rankings, type RankingMember } from "../media/r
 import { rejectionReasons, type Admission, reviewedPage, RejectedRelease, type RecoveryAction } from "@podible/engine/acquisition";
 import { z } from "zod";
 import { resolveReleaseIndexes } from "@podible/engine/rules";
-import type { ItemJobs } from "../db/lifecycle/item-jobs";
-import { orderedChoice, releaseChoice, selection, type ItemCommand, type Selection, type ReleaseChoice } from "@podible/application/item-command";
+import { orderedChoice, releaseChoice, selection, type Selection, type ReleaseChoice } from "@podible/application/item-command";
 import { type ItemScope } from "@podible/engine/item";
-import { type ItemServices, type ItemFamily } from "../media/item-family";
+import type { ItemFamily } from "../media/item-family";
 
-import type { Scope } from "./acquisition-operation";
-import { feedOffers, saveItemCopies } from "../media/reuse-items";
-
-export function admission(repo: Access<"transaction" | "releaseHealth">): Admission {
+export function admission(repo: {
+  transaction<T>(action: SyncTransactionCallback<T>): T;
+  releaseHealth:{isOfferBlocked(offer:{key:string;infoHash:string|null}):boolean};
+}): Admission {
   return {transaction:write => repo.transaction(write),
     blocked:part => repo.releaseHealth.isOfferBlocked({key:part.key,infoHash:part.infoHash ?? null})};
 }
@@ -156,13 +155,15 @@ export function rankOffers(scope:ItemScope, family:Pick<ItemFamily,"rank"> & {so
   return itemRankings.rank(ranked,first,history);
 }
 
-export function restorePlan(repo: Access<"candidateHistory" | "rankings">, jobs: ItemJobs, command: ItemCommand, scope: ItemScope, claim: Checkpoint,
-  jobId:number, history = repo.candidateHistory(jobId,command.id)): Plan {
+type Group = ReturnType<typeof orderedChoice>;
+type Prefix = (parts:Selection[],through:number,ordered?:Group,pending?:boolean)=>number;
+export function restorePlan(rankings: Pick<RankingStore,"read">, assertPrefix:Prefix, acquisitionId:string,
+  claim: Checkpoint, jobId:number, history:CandidateHistory): Plan {
   const discovering = claim.stage === "discover";
   const ref = reference.safeParse(JSON.parse(claim.state_json ?? "null")).data;
   if (!ref) throw Error("Mismatched selection checkpoint");
   const {rankingId:id,part} = ref;
-  const {context,current,attempts,position,first,cursor} = itemRankings.restore(repo.rankings,command.id,history,
+  const {context,current,attempts,position,first,cursor} = itemRankings.restore(rankings,acquisitionId,history,
     row=>selectionCheckpoint(history,row.baseline).cursor());
   const last = cursor.choice;
   if (discovering !== (cursor.kind === "advance") || last.rankingId !== id)
@@ -181,46 +182,56 @@ export function restorePlan(repo: Access<"candidateHistory" | "rankings">, jobs:
   let confirmed;
   if (!discovering) {
     const registering = claim.stage === "register" || claim.stage === "settle-add";
-    confirmed = jobs.assertPartPrefix(command.id,parts,registering ? part ?? 0 : parts.length - 1,group,registering);
+    confirmed = assertPrefix(parts,registering ? part ?? 0 : parts.length - 1,group,registering);
   }
   return {history,baseline:context.baseline,attempts,first,position:cursor.position,rankingId:id,part,confirmed,ordered:group};
 }
 
-type CandidateTask = WorkerTask<"itemJobs" | "candidateHistory" | "rankings"> & {
-  repo: Parameters<typeof feedOffers>[0] & Parameters<typeof saveItemCopies>[0];
+export type Candidates = {
+  writer:number;
+  cursor:Checkpoint;
+  history():CandidateHistory;
+  rankings:Pick<RankingStore,"read"|"save">;
+  assertPrefix:Prefix;
+  reserve(parts:Selection[],index:number,group?:Group):void;
+  scope():ItemScope;
+  registration(value:{v:3;rankingId:string;part?:number}):void;
+  selection(value:{v:3;rankingId:string}):void;
+  deferProvider(delay:number):never;
+  source:{feed():Selection[]} | {
+    discover(scope:ItemScope):Promise<Selection[]>;
+    remember(scope:ItemScope,part:Selection,copies:Selection[]):void;
+  };
 };
-export function orderedCandidates(turn: Scope<CandidateTask>,command:ItemCommand,scope:ItemScope,family:ItemFamily,services:ItemServices,
+export function orderedCandidates(deps: Candidates,acquisitionId:string,scope:ItemScope,family:Parameters<typeof rankOffers>[1],
   active:()=>void, assess:(choice:ReleaseChoice)=>RejectedRelease|undefined) {
-  const {ctx,journal,job} = turn;
-  const {repo} = ctx;
-  const jobs = repo.itemJobs;
-  const {id:acquisitionId} = command;
-  const history = repo.candidateHistory(job.id,command.id);
+  const {writer,source,cursor:claim} = deps;
+  const history = deps.history();
   const copies = new Map<string,Selection[]>();
-  const search = (first:number,distinct?:Distinct) => searchRanked(ctx,{
+  const search = (first:number,distinct?:Distinct) => searchRanked({assertOperationActive:active,deferProvider:deps.deferProvider},{
     probe:!!distinct,
-    sources:command.feed ? [{kind:"feed-only",offers:feedOffers(repo,services,{workId:command.workId,...command.feed})}] : undefined,
+    sources:"feed" in source ? [{kind:"feed-only",offers:source.feed()}] : undefined,
     search:async () => {
-      const offers = await services.discover(scope);
+      if (!("discover" in source)) throw Error("Missing search permission");
+      const offers = await source.discover(scope);
       for (const {release,transfer,matchingCopies} of selection.array().parse(offers))
         if (matchingCopies?.length) copies.set(fingerprint([release,transfer]),matchingCopies);
       return {offers};
     },
     review:async offers => ({selections:rankOffers(scope,family,offers,history,first,distinct)}),
   });
-  const claim = journal.cursor;
   const plan:Plan = claim.stage !== "discover" || claim.state_json !== null || history.checkpoint || history.entries.length
-    ? restorePlan(repo,jobs,command,scope,claim,job.id,history)
+    ? restorePlan(deps.rankings,deps.assertPrefix,acquisitionId,claim,writer,history)
     : {history,baseline:incumbents(scope),attempts:[],first:0,position:0};
   const {baseline} = plan;
   const checkpoint = selectionCheckpoint(history,baseline);
   const current = () => plan.attempts[plan.position]!.parts;
   function guard() {
     active();
-    checkBaseline(jobs.scope(command,"acquire",family.position),baseline);
+    checkBaseline(deps.scope(),baseline);
   }
   guard();
-  const reserve = itemRankings.reserve(repo.rankings,acquisitionId,checkpoint);
+  const reserve = itemRankings.reserve(deps.rankings,acquisitionId,checkpoint);
   const page = reviewedPage<ReleaseChoice,number,ReleaseChoice>({
     initial:plan,discovery:{attempt:n=>n},position:n=>n,
     probe:probeReplacement,checkpoint,fixed:false,eligible:choice=>!assess(choice),members:itemRankings.members,
@@ -237,13 +248,13 @@ export function orderedCandidates(turn: Scope<CandidateTask>,command:ItemCommand
         release,parts:parts.map(({release,transfer})=>({key:release.id,infoHash:transfer.nativeId})),
         transferId:first.transfer.id,pin() {
           guard();
-          plan.ordered = parts.length > 1 ? orderedChoice(job.id,position) : undefined;
-          jobs.reservePart(acquisitionId,parts,0,plan.ordered);
+          plan.ordered = parts.length > 1 ? orderedChoice(writer,position) : undefined;
+          deps.reserve(parts,0,plan.ordered);
           plan.rankingId = reserve(position,plan.attempts,{baseline,choiceId:plan.ordered?.id},0).rankingId;
-          journal.registration({v:3,rankingId:plan.rankingId});
-          if (copies.size) for (const attempt of plan.attempts) for (const part of attempt.parts) {
+          deps.registration({v:3,rankingId:plan.rankingId});
+          if ("remember" in source && copies.size) for (const attempt of plan.attempts) for (const part of attempt.parts) {
             const group = copies.get(fingerprint([part.release,part.transfer]));
-            if (group) saveItemCopies(repo,scope,acquisitionId,part,group);
+            if (group) source.remember(scope,part,group);
           }
           return plan.rankingId;
         },
@@ -260,10 +271,10 @@ export function orderedCandidates(turn: Scope<CandidateTask>,command:ItemCommand
         const member = parts[part];
         if (!member || offer.hash !== undefined && offer.hash !== member.transfer.nativeId)
           throw Error("Mismatched candidate rejection");
-        if (ordered && through >= 0) jobs.assertPartPrefix(acquisitionId,parts,through,ordered);
-        const choiceId = orderedChoice(job.id,position).id;
+        if (ordered && through >= 0) deps.assertPrefix(parts,through,ordered);
+        const choiceId = orderedChoice(writer,position).id;
         const receipt = reserve(position,plan.attempts,{baseline,rejection:{choiceId,part,reason:offer.reason,action}},0,choiceId);
-        journal.selection({v:3,rankingId:receipt.rankingId});
+        deps.selection({v:3,rankingId:receipt.rankingId});
         delete plan.ordered;
         delete plan.confirmed;
         delete plan.part;

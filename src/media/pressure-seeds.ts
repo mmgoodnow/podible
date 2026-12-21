@@ -20,7 +20,11 @@ function identity(name:string) {
 
 // A sealed client usually reads through a symlink into content. Only a
 // separate, byte-identical regular file can survive removal of that object.
-export async function seedWitness(services:ItemServices, holding:Holding, files:readonly RetentionFilePlan[],
+type SeedEvidence = Pick<ItemServices, "storage" | "ownershipTag"> & {
+  client: Pick<ItemServices["client"], "id" | "files">;
+  retirement: Pick<ItemServices["retirement"], "read">;
+};
+export async function seedWitness(services:SeedEvidence, holding:Holding, files:readonly RetentionFilePlan[],
   proofs:ReadonlyMap<string,string>) {
   const {client,storage} = services;
   const witnesses = new Map<string,string>();

@@ -1,7 +1,6 @@
-import type { acquisitionProgress } from "./transfer-wait";
-import { addIntent, transferIntent, type MovieInspection } from "../movies/acquisition-state";
+import { addIntent, transferIntent } from "../movies/acquisition-state";
 import { randomUUID } from "node:crypto";
-import type { MovieRun, TvRun } from "./video-attempt";
+import type { MovieRun, MovieProgress, TvRun } from "./video-attempt";
 import type { TvRegistration } from "../tv/inspection";
 import { playableVideoMember } from "@podible/video/containers";
 import { assertDownloadObservation } from "../media/download-lifecycle";
@@ -13,11 +12,9 @@ import { completeTvSource, tvSourceFiles, tvSourceSchema, type TvSource } from "
 import { planSeasonPackPrefill, seasonPackReuseRatio } from "../tv/season-pack-reuse";
 import { tvMetainfoBlockers } from "../tv/metainfo";
 import type { Attempt, movieSelection, tvSelection } from "./video-selection";
-import { downloadDescriptor } from "../media/release-retrieval";
-import { assertVideoStorage } from "../media/video-storage";
+import type { downloadDescriptor } from "../media/release-retrieval";
 import { prepareLocalReuse, registeredMember, type Watch, type WatchedMember } from "../media/download-observation";
-import { assertActive as assertWorkerActive } from "@podible/application/capabilities";
-import { registrationReference, type ReleaseOffer } from "../media/offers";
+import type { ReleaseOffer } from "../media/offers";
 import { type Evidence, RejectedRelease } from "@podible/engine/acquisition";
 import { attachDownload, type restoreDownload } from "./attach-download";
 
@@ -26,8 +23,6 @@ type Metadata = Extract<Registration,{metainfo:Uint8Array}>["metadata"];
 
 type MovieChoices = ReturnType<typeof movieSelection>;
 type Packs = ReturnType<typeof tvSelection>;
-export type MovieProgress = ReturnType<typeof acquisitionProgress<
-  ReturnType<typeof addIntent.parse>, ReturnType<typeof transferIntent.parse>, MovieInspection>>;
 type MovieRelease = Evidence<MovieChoices["select"]>["release"] | (ReturnType<typeof addIntent.parse> & { prefix: string });
 type PackRelease = Evidence<Packs["select"]>["release"] | (TvRegistration & { kind: "new"; plan: Attempt });
 type Bound = Awaited<ReturnType<typeof restoreDownload>> & { metadata: Metadata };
@@ -51,7 +46,7 @@ type Observation<S> = Watch<WatchedMember,S> | Refusal;
 
 export function movieTransfer(run: MovieRun, canReplace: MovieChoices["canReplace"], progress:MovieProgress) {
   const {layout,register} = videoTransfer(run, {
-    media: "movie", settings: run.settings.movies, rootId: "movies", owner: "Podible Movies",
+    settings: run.settings, rootId: "movies", owner: "Podible Movies",
     rediscover: run.manual.manualOffer ? undefined : () => run.services.search(run.movie),
   });
   return {
@@ -68,8 +63,8 @@ export function movieTransfer(run: MovieRun, canReplace: MovieChoices["canReplac
 export function tvTransfer(run: TvRun, packs: Packs) {
   const { repo, target, inspections } = run;
   const {layout,transfer,register} = videoTransfer(run, {
-    media: "tv", settings: run.settings.tv, rootId: "tv", owner: "Podible TV",
-    rediscover: () => run.services.search(run.entry, undefined, run.episodes),
+    settings: run.settings, rootId: "tv", owner: "Podible TV",
+    rediscover: () => run.services.search(run.entry, run.episodes),
   });
   return {
     layout,
@@ -86,7 +81,7 @@ export function tvTransfer(run: TvRun, packs: Packs) {
       const common = {...transfer,intent:{location},metadata,offerKey,attempt:plan.attempt};
       if (release.kind === "sibling") {
         const {reason,evidence,jobs} = release;
-        return attachDownload<PackDownload>(run.ctx,{
+        return attachDownload<PackDownload>(run.ctx.repo.releaseHealth.isOfferBlocked,{
           ...common,join:{downloadId,ref},
           eligible:() => linked()?.id === downloadId && packs.livePacks().some(row =>
             row.id === downloadId && row.evidence === evidence && row.jobs.some(id => jobs.includes(id))),
@@ -97,13 +92,13 @@ export function tvTransfer(run: TvRun, packs: Packs) {
       }
       let verified:TvSource | undefined;
       let receipt:TorrentSnapshot | undefined;
-      return attachDownload<PackDownload>(run.ctx,{
+      return attachDownload<PackDownload>(run.ctx.repo.releaseHealth.isOfferBlocked,{
         ...common,eligible:() => linked()?.id === downloadId,
         join:{downloadId,ref,completed:{
           accepts:seen => completeTvSource(source,seen),
           async verifyFiles() {
             try {
-              verified = (await tvSourceFiles(source,run.services.client,run.settings.tv.managedRoot)).source;
+              verified = (await tvSourceFiles(source,run.services.client,run.settings.managedRoot)).source;
               return true;
             } catch (error) {
               if (error instanceof ChangedVideoSource || error instanceof TorrentNotFoundError) return false;
@@ -123,9 +118,9 @@ export function tvTransfer(run: TvRun, packs: Packs) {
 
 function videoTransfer(run: MovieRun | TvRun, input: {
   settings: { managedRoot: string; maximumReleaseBytes?: number | null };
-  rootId: string; owner: string; media: Descriptor[1]; rediscover?: Descriptor[4];
+  rootId: string; owner: string; rediscover?: Descriptor[4];
 }) {
-  const { settings, rootId, owner, media, rediscover } = input;
+  const { settings, rootId, owner, rediscover } = input;
   const { ctx, services, repo: records, acquisition, active, emit, roots: { contentRoot } } = run;
   const { client } = services;
   const acquisitionId = acquisition.id;
@@ -139,8 +134,7 @@ function videoTransfer(run: MovieRun | TvRun, input: {
     // A pinned add must reach reconciliation even if the release was since blocked.
     if (!("cache" in release) && ctx.repo.releaseHealth.isOfferBlocked(release.offer))
       return new RejectedRelease("blocked", key, release.offer.infoHash ?? undefined);
-    const { metainfo, metadata } = await downloadDescriptor(ctx, media, release,
-      current => services.fetchMetainfo(current), rediscover);
+    const { metainfo, metadata } = await services.descriptor(release,rediscover);
     active();
     const { infoHash } = metadata;
     if (!("cache" in release) && (run.history.excludes(key, infoHash) || ctx.repo.releaseHealth.isOfferBlocked({ key, infoHash }))) {
@@ -155,23 +149,23 @@ function videoTransfer(run: MovieRun | TvRun, input: {
     }
     const policy = await checkpoint(metadata);
     if (policy === "done" || policy instanceof RejectedRelease) return policy;
-    return attachDownload(ctx, {
+    return attachDownload(ctx.repo.releaseHealth.isOfferBlocked, {
       ...transfer, attempt, offerKey: key, metainfo, metadata,
       // A stricter limit stops a new send, not settlement of an earlier one.
       oversize,
       pinned: "cache" in release ? release.location : undefined, requireReuse: policy.requireReuse,
-      checkStorage: () => assertVideoStorage(ctx.repo, contentRoot),
-      currentMetainfo: () => ctx.repo.trackerAnnounces.currentMetainfo(provider, metainfo),
+      checkStorage: ctx.assertStorage,
+      currentMetainfo: () => ctx.currentMetainfo(provider, metainfo),
       beforeAdd(location) {
         active();
         if ("cache" in release) return;
-        const cache = registrationReference(ctx.repo, release.offer, metainfo, infoHash);
+        const cache = ctx.registrationReference(release.offer, metainfo, infoHash);
         if (!cache) throw new Error("Cannot pin registration metadata");
         policy.pin(location, cache);
       },
     }, (binding,restored) => {
       if (!restored) {
-        ctx.repo.releaseInbox.recordPick(inboxId, media, run.target.id, acquisition.reason);
+        ctx.recordPick(inboxId);
         policy.bind(binding.ref, binding.location, binding.control.downloadId, binding.shared);
       }
       return {...release,...binding,metadata};
@@ -195,8 +189,7 @@ async function videoWatch<S>(run:MovieRun | TvRun, source:Bound & {offer:Pick<Re
   const {recover,prefill,finishPackWait,...policy} = options;
   emit(`${attempt}:downloading`, "downloading", `Downloading ${offer.title}`);
   const {transferWait} = ctx;
-  if (!transferWait) throw Error("Transfer observation requires a worker claim");
-  const assertActive = () => { assertWorkerActive(ctx); claim.assertActive(); };
+  const assertActive = () => { ctx.assertOperationActive(); claim.assertActive(); };
   return {
     ...policy, assertActive, online:ctx.downloadNetworkAvailable,
     wait:transferWait.location(finishPackWait ? prefix+":shared-pack" : prefix,ref,location),
@@ -237,7 +230,7 @@ async function packWatch(run: TvRun, packs: Packs, source: PackDownload):
   });
   const prepare = async (pack: TvSource) => ({
     attempt, prefix, skipFileIndexes, releaseEvidence: offer, reusable: false,
-    source: (await tvSourceFiles(pack, client, run.settings.tv.managedRoot)).source,
+    source: (await tvSourceFiles(pack, client, run.settings.managedRoot)).source,
   });
   const { control, metadata, reason } = source;
   const resume = run.promotion ? await promotionResume(run, source) : undefined;
@@ -288,7 +281,7 @@ function packProof({ key: offerKey, title, provider }: PackOffer, ref: TorrentRe
 
 type Checkpoint = {
   requireReuse?: Registration["requireReuse"];
-  pin(location: DownloadLocation, cache: NonNullable<ReturnType<typeof registrationReference>>): void;
+  pin(location: DownloadLocation, cache: import("../db/registration-cache").RegistrationCacheRef): void;
   bind(ref: TorrentRef, location: DownloadLocation, id: number, shared: boolean): void;
 };
 
@@ -346,7 +339,7 @@ async function packRegistration(run: TvRun, release: Extract<PackRelease, { kind
       async plan() {
         const selection = promotionSelection();
         if (!selection) return null;
-        const files = await planSeasonPackPrefill({ repo: ctx.repo, contentRoot: roots.contentRoot,
+        const files = await planSeasonPackPrefill({ repo: {tv:repo, releaseHealth:{isContentFileBlocked:ctx.isContentFileBlocked}}, contentRoot: roots.contentRoot,
           selection, metadata, active: assertActive });
         return new Map(files);
       },
@@ -371,7 +364,6 @@ async function promotionResume(run: TvRun, source: PackDownload) {
   const { control, sourceRoot, ref, metadata: { infoHash, size }, plan: { prefix } } = source;
   const {downloadId} = control;
   const saved = pending?.downloadId === downloadId ? pending : undefined;
-  if (!run.ctx.transferWait) throw Error("Prefill requires a transfer subscription");
   const proof = await prepareLocalReuse({
     client:services.client,claim:control,sourceRoot,contentRoot:roots.contentRoot,
     size,minimum:Math.ceil(size * seasonPackReuseRatio),priorBytes:saved?.localBytes,deadline:saved?.prefillDeadline,

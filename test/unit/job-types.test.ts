@@ -1,6 +1,6 @@
 import { rpcContext, rpcToken } from "../fixtures/rpc";
 import { Database } from "bun:sqlite";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { admitBookFormats } from "../../src/library/service";
@@ -8,9 +8,9 @@ import { queueMovieAcquisition } from "../../src/movies/service";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { fixtureMovie } from "../fixtures/movie-services";
 import { fixtureTvEntry } from "../fixtures/tv-catalog";
-import { handlers } from "../../src/worker/dispatcher";
+import * as binding from "../../src/worker/binding";
 import { isMachineJob, JOB_TYPES, jobPolicy } from "../../src/job-types";
-import { machineHandlers } from "../../src/worker/operation-dispatcher";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { jobTypeSchema } from "../../src/rpc/schemas";
 import { jobsRouter } from "../../src/rpc/jobs-router";
 
@@ -49,18 +49,25 @@ test("every execution job type is accepted and visible through the admin jobs AP
   }
 });
 
-test("job definitions have handlers, real limits and unambiguous periodic keys", () => {
+test("job definitions have handlers, real limits and unambiguous periodic keys", async () => {
   using db = new Database(":memory:");
   initializeApplication(db);
   const repo = new BooksRepo(db);
-  const machines = machineHandlers({repo,getSettings:() => repo.ensureSettings()});
-  expect(Object.keys(machines).sort()).toEqual(JOB_TYPES.filter(isMachineJob).sort());
-  expect(Object.keys({...handlers,...machines}).sort()).toEqual([...JOB_TYPES].sort());
-  expect(Object.keys(machines).filter(kind => Object.hasOwn(handlers,kind))).toEqual([]);
+  using registrations = spyOn(binding, "bind");
+  const job = repo.createJob({ type: "metadata_hydration" });
+  expect(await operationDispatcher({ repo, getSettings: () => repo.ensureSettings() })()).toBe(true);
+  expect(repo.getJobStatus(job.id)).toBe("succeeded");
+  const entries = registrations.mock.calls;
+  const kinds = entries.map(([kind]) => kind);
+  expect(kinds.sort()).toEqual([...JOB_TYPES].sort());
+  expect(kinds.filter(isMachineJob)).toEqual(["acquire", "chapter_analysis", "import", "item_lifecycle",
+    "movie_acquire", "torrent_reuse", "torrent_reuse_backfill", "tv_acquire"]);
   const periodic = new Set<string>();
   for (const type of JOB_TYPES) {
     const policy = jobPolicy[type];
-    expect(typeof (isMachineJob(type) ? machines[type] : handlers[type])).toBe("function");
+    const entry = entries.find(([kind]) => kind === type)!;
+    expect(typeof entry[1]).toBe("function");
+    expect(typeof entry[2]).toBe("function");
     expect(policy.stage).toMatch(/^[a-z-]+$/);
     if (policy.expireRoutineSuccess) {
       expect(policy.periodic?.length).toBeGreaterThan(0);

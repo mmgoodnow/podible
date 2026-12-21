@@ -1,35 +1,18 @@
 import { z } from "zod";
-import { createHash } from "node:crypto";
-import type { JobRow } from "../app-types";
-import { seerrInstance } from "../media/seerr";
-import type { Stores, Settings } from "../runtime/capabilities";
-import { assertActive, log, type LogSink } from "@podible/application/capabilities";
-import { providerStep, type ProviderContext } from "@podible/application/providers";
-import { admitTvDemand, seerrScope } from "./admission";
-import { enrichAnimeEntry, type AnimeCatalogProjection } from "./anime";
-import { SonarrCatalog, MissingSonarrSeries } from "./sonarr";
-import { approvedSeerrTv, selectedSeerrTvSeasons, SeerrTvClient, TvUpstreamError, type SeerrTvRequest, type SeerrTvSource, type SeerrTvSeason } from "./upstream";
-import type { TvCatalogEntry } from "./types";
-import type { Access } from "../runtime/store-ports";
-import { configuredTvCatalog, canonicalTvSeasons, TvCatalogError, type TvCatalog } from "./catalog";
-import { nativeTvRequestScope, refreshNativeTvRequests } from "./service";
-import { EpisodeMappingError, episodeMappingDecisionSchema, mapRequestedEpisodes, type EpisodeMappingResearch } from "./episode-crosswalk";
-import { createEpisodeMappingResearch } from "./episode-mapping-agent";
-
-type ArtworkContext = Stores<"tv" | "getJsonState" | "setJsonState" | "transaction"> & Settings & LogSink & ProviderContext;
-type Context = ArtworkContext & Stores<"identity" | "tvRetention" | "retention" | "admit" | "getSettings"> & {
-  tvSyncServices?: TvSyncServices;
-  syncReceipts?: {
-    research(key: string): unknown;
-    recordResearch(key: string, value: z.infer<typeof episodeMappingDecisionSchema>[]): void;
-  };
-};
+import { seerrScope } from "./admission";
+import type { AnimeCatalogProjection } from "./anime";
+import { type SonarrCatalog, MissingSonarrSeries } from "./sonarr";
+import { approvedSeerrTv, selectedSeerrTvSeasons, TvUpstreamError, type SeerrTvRequest, type SeerrTvSource, type SeerrTvSeason } from "./upstream";
+import type { TvCatalogEntry, TvCatalogEpisode } from "./types";
+import { canonicalTvSeasons, TvCatalogError, type TvCatalog } from "./catalog";
+import { refreshNativeTvRequests, type NativeRefresh } from "./native";
+import { EpisodeMappingError, mapRequestedEpisodes, type EpisodeMappingResearch } from "./episode-crosswalk";
 
 export const tvSyncPayloadSchema = z.object({
   backfillRequestIds: z.array(z.number().int().positive()).min(1).max(5).optional(),
 }).strict();
-const feedSchema = z.object({ baselineId: z.number().int().nonnegative(), cursor: z.string().datetime() });
-const legacyOriginSourceSchema = z.object({ episodeLimit: z.number() });
+export const feedSchema = z.object({ baselineId: z.number().int().nonnegative(), cursor: z.string().datetime() });
+export const legacyOriginSourceSchema = z.object({ episodeLimit: z.number() });
 export function tvSeerrFeedKey(instance: string) { return `tv-seerr-feed:${instance}`; }
 export function tvSeerrMappingKey(instance: string) { return `tv-seerr-season-mapping:${instance}`; }
 export const tvSeerrMappingIssueSchema = z.object({
@@ -39,7 +22,7 @@ export const tvSeerrMappingIssueSchema = z.object({
   firstSeenAt: z.iso.datetime(), lastAttemptAt: z.iso.datetime(),
 });
 /** Server diagnostics plus retry intent, separate from a feed cursor or acquisition scope. */
-export function tvSeerrMappingIssues(repo: Access<"getJsonState">, instance: string) {
+export function tvSeerrMappingIssues(repo: { getJsonState(key: string): unknown }, instance: string) {
   return z.array(tvSeerrMappingIssueSchema).parse(repo.getJsonState(tvSeerrMappingKey(instance)) ?? []);
 }
 export type TvSyncServices = {
@@ -50,125 +33,128 @@ export type TvSyncServices = {
   researchEpisodes?: EpisodeMappingResearch;
 };
 
-/** Backfill old, unchanged works without loading episodes or doing HTTP on Library reads. */
-export async function hydrateMissingTvArtwork(ctx: ArtworkContext, supplied?: TvSyncServices["catalog"]) {
-  const settings = ctx.getSettings();
-  if (!settings.tv.sonarrUrl || !settings.tv.sonarrApiKey || (supplied && !supplied.poster)) return;
-  let catalog: TvSyncServices["catalog"];
-  try { catalog = supplied ?? new SonarrCatalog({ url: settings.tv.sonarrUrl, apiKey: settings.tv.sonarrApiKey }); }
-  catch { log(ctx, "[tv-artwork] Sonarr artwork configuration unavailable; existing artwork retained"); return; }
-  if (!catalog.poster || !catalog.instance) return;
-  const configuration = JSON.stringify([settings.tv.sonarrUrl, settings.tv.sonarrApiKey]);
-  const active = () => {
-    assertActive(ctx);
-    const current = ctx.getSettings();
-    if (JSON.stringify([current.tv.sonarrUrl, current.tv.sonarrApiKey]) !== configuration)
-      throw new Error("TV artwork connection changed during refresh");
+type MappingIssue = z.infer<typeof tvSeerrMappingIssueSchema>;
+type Feed = z.infer<typeof feedSchema>;
+type Artwork = {
+  missing(): { id: number; seriesId: number | null; tvdbId: number | null; tmdbId: number | null }[];
+  poster: SonarrCatalog["poster"];
+  commit(entryId: number, poster: string | null): void;
+  unavailable(entryId: number): void;
+};
+
+type Bridge = {
+  feed(): Feed | null;
+  latestId(): Promise<number>;
+  start(feed: Feed): Feed;
+  request: SeerrTvSource["request"];
+  incremental?: {
+    changes: SeerrTvSource["changes"];
+    imported(requestId: number): boolean;
+    legacyIds(): number[];
+    pending(): Pick<MappingIssue, "requestId" | "lastAttemptAt">[];
+    retry(requestId: number): Promise<SeerrTvRequest>;
+    attempted(requestId: number): void;
+    advance(through: string): void;
   };
-  const cursorKey = `tv-artwork-cursor:${catalog.instance}`;
-  const cursor = ctx.repo.getJsonState<number>(cursorKey) ?? 0;
-  const batch = ctx.repo.tv.missingArtwork(cursor, 3);
-  for (const entry of batch) {
-    active();
-    const refs = entry.refs.filter(ref => ref.provider === "sonarr" && ref.instance === catalog.instance && /^[1-9]\d*$/.test(ref.id));
+  clear(requestId: number): void;
+  defer(issue: Omit<MappingIssue, "firstSeenAt" | "lastAttemptAt">): void;
+  resolveSeerr: SonarrCatalog["resolveSeerr"];
+  fallback?: TvCatalog["resolve"];
+  mapping?: {
+    season: NonNullable<SeerrTvSource["season"]>;
+    previous(key: string, requestId: number): TvCatalogEpisode[];
+    research(requestId: number, input: Parameters<EpisodeMappingResearch>[0]): ReturnType<EpisodeMappingResearch>;
+  };
+  priorEpisodes(requestId: number): { key: string }[];
+  enrich(entry: TvCatalogEntry): Promise<AnimeCatalogProjection>;
+  admitApproved(request: SeerrTvRequest, projection: Pick<AnimeCatalogProjection, "entries" | "warnings">, wanted: Set<string>): void;
+};
+
+export type TvSync = {
+  artwork?: Artwork;
+  native?: NativeRefresh;
+  bridge?: Bridge;
+  log(message: string): void;
+};
+
+/** Backfill old, unchanged works without loading episodes or doing HTTP on Library reads. */
+export async function hydrateMissingTvArtwork(d: Artwork) {
+  for (const { id, seriesId, tvdbId, tmdbId } of d.missing()) {
     let poster = null;
-    if (refs.length === 1 && (entry.tvdbId || entry.tmdbId)) {
-      try { poster = await catalog.poster({ sonarrSeriesId: Number(refs[0]!.id), tvdbId: entry.tvdbId, tmdbId: entry.tmdbId }); }
-      catch { active(); log(ctx, `[tv-artwork] metadata unavailable for entry=${entry.id}; existing artwork retained`); }
+    if (seriesId && (tvdbId || tmdbId)) {
+      try { poster = await d.poster({ sonarrSeriesId: seriesId, tvdbId, tmdbId }); }
+      catch { d.unavailable(id); }
     }
-    ctx.repo.transaction(() => {
-      active();
-      if (poster) ctx.repo.tv.updateArtwork(entry, poster);
-      ctx.repo.setJsonState(cursorKey, entry.id);
-    });
+    d.commit(id, poster);
   }
 }
 
-export function configuredTvSyncServices(ctx: Settings): TvSyncServices {
-  const settings = ctx.getSettings();
-  return { source: new SeerrTvClient(settings.movies.seerr),
-    fallbackCatalog: settings.movies.tmdbAccessToken ? configuredTvCatalog(settings) : undefined,
-    catalog: new SonarrCatalog({ url: settings.tv.sonarrUrl, apiKey: settings.tv.sonarrApiKey }), enrich: enrichAnimeEntry,
-    researchEpisodes: createEpisodeMappingResearch(settings) };
-}
-export async function syncTvRequests(ctx: Context, job: JobRow,
-  services?: TvSyncServices, nativeCatalog?: TvCatalog): Promise<"done"> {
-  const input = tvSyncPayloadSchema.parse(JSON.parse(job.payload_json ?? "{}"));
-  const settings = ctx.getSettings();
-  if (!input.backfillRequestIds && settings.tv.sonarrUrl && settings.tv.sonarrApiKey)
-    await hydrateMissingTvArtwork(ctx, services?.catalog ?? ctx.tvSyncServices?.catalog);
-  if (!input.backfillRequestIds && ctx.repo.tv.requests().some((request) => !request.withdrawn_at && nativeTvRequestScope(request))) {
-    const nativeConfiguration = () => JSON.stringify([
-      ctx.getSettings().movies.tmdbAccessToken, ctx.getSettings().tv.sonarrUrl, ctx.getSettings().tv.sonarrApiKey,
-    ]);
-    const expected = nativeConfiguration();
-    const assertCurrent = () => {
-      assertActive(ctx);
-      if (nativeConfiguration() !== expected) throw new Error("Native TV metadata configuration changed; start a new sync");
-    };
-    const result = await refreshNativeTvRequests(ctx.repo, nativeCatalog ?? configuredTvCatalog(settings), { assertActive: assertCurrent });
-    assertCurrent();
-    for (const error of result.errors) log(ctx, `[tv-native] request=${error.requestId} metadata unavailable: ${error.message}`);
+async function resolveCatalog(request: SeerrTvRequest, resolve: Bridge["resolveSeerr"], fallback: Bridge["fallback"]) {
+  // Only a genuinely absent work may fall back, never ambiguity or an outage.
+  try { return await resolve(request); }
+  catch (error) {
+    if (!(error instanceof MissingSonarrSeries)) throw error;
   }
-  // Native season metadata is independent of the optional Seerr ingestion bridge.
-  const bridgeConfigured = services || ctx.tvSyncServices || (settings.tv.sonarrUrl && settings.tv.sonarrApiKey &&
-    settings.tv.managedRoot && settings.tv.plexSectionId && settings.tv.plexViewPath);
-  if (!settings.movies.seerr.url || !settings.movies.seerr.apiKey || !bridgeConfigured) {
+  const { tmdbId, tvdbId } = request.media;
+  if (!fallback || !tvdbId) return null;
+  try {
+    const entry = await fallback(tmdbId);
+    if (entry.tvdbId !== tvdbId || entry.tmdbId !== tmdbId) return null;
+    return canonicalTvSeasons(entry, tmdbId).entry;
+  } catch (error) {
+    if (!(error instanceof TvCatalogError)) throw error;
+    return null;
+  }
+}
+
+export async function syncTvRequests(d: TvSync, input: z.infer<typeof tvSyncPayloadSchema>): Promise<"done"> {
+  if (!input.backfillRequestIds) {
+    if (d.artwork) await hydrateMissingTvArtwork(d.artwork);
+    if (d.native) {
+      const result = await refreshNativeTvRequests(d.native);
+      for (const error of result.errors) d.log(`[tv-native] request=${error.requestId} metadata unavailable: ${error.message}`);
+    }
+  }
+  const bridge = d.bridge;
+  if (!bridge) {
     if (input.backfillRequestIds) throw new Error("Configure Seerr and the read-only TV bridge before requesting historical TV backfill");
     return "done";
   }
-  services ??= ctx.tvSyncServices ?? configuredTvSyncServices(ctx);
-  const instance = seerrInstance(settings.movies.seerr.url);
-  const configuration = createHash("sha256").update(JSON.stringify([settings.tv, settings.movies.seerr, settings.movies.qualityPolicy])).digest("hex");
-  const active = () => {
-    assertActive(ctx);
-    const now = ctx.getSettings();
-    if (createHash("sha256").update(JSON.stringify([now.tv, now.movies.seerr, now.movies.qualityPolicy])).digest("hex") !== configuration)
-      throw new Error("TV request configuration changed; start a new sync");
-  };
-  const savedFeed = ctx.repo.getJsonState(tvSeerrFeedKey(instance));
-  const latest = savedFeed ? null : await providerStep(ctx, () => services.source.latest());
-  active();
-  const existing = savedFeed ?? ctx.repo.getJsonState(tvSeerrFeedKey(instance));
-  const feed = existing ? feedSchema.parse(existing) : { baselineId: latest?.id ?? 0, cursor: new Date().toISOString() };
-  if (!existing) ctx.repo.setJsonState(tvSeerrFeedKey(instance), feed);
-  const changed = input.backfillRequestIds ? null : await providerStep(ctx, () => services.source.changes(feed.cursor));
+
+  const feed = bridge.feed() ?? bridge.start({ baselineId: await bridge.latestId(), cursor: new Date().toISOString() });
   const requests: SeerrTvRequest[] = [];
+  let through: string | undefined;
   if (input.backfillRequestIds) {
-    for (const id of [...new Set(input.backfillRequestIds)]) {
-      const request = await providerStep(ctx, () => services.source.request(id));
+    for (const id of new Set(input.backfillRequestIds)) {
+      const request = await bridge.request(id);
       if (request.id !== id || !approvedSeerrTv(request)) throw new Error(`Seerr request ${id} is not approved TV`);
       requests.push(request);
     }
   } else {
-    for (const request of changed!.requests)
-      if (request.id > feed.baselineId || ctx.repo.tv.origins(instance, request.id).length) requests.push(request);
-    // Re-read only known legacy origins outside the modified window, never unrelated request history.
-    // The old field identifies a one-time migration; its value never limits season membership.
-    const seen = new Set(requests.map((request) => request.id));
-    const legacyIds = [...new Set(ctx.repo.tv.origins(instance)
-      .filter((origin) => legacyOriginSourceSchema.safeParse(origin.source).success).map((origin) => origin.externalRequestId))].sort((a, b) => a - b);
-    for (const id of legacyIds) {
+    const incremental = bridge.incremental!;
+    const changed = await incremental.changes(feed.cursor);
+    through = changed.through;
+    for (const request of changed.requests)
+      if (request.id > feed.baselineId || incremental.imported(request.id)) requests.push(request);
+    // Upgrade only known legacy origins. Never scan unrelated request history.
+    const seen = new Set(requests.map(request => request.id));
+    for (const id of incremental.legacyIds()) {
       if (seen.has(id)) continue;
-      const request = await providerStep(ctx, () => services.source.request(id));
+      const request = await bridge.request(id);
       if (request.id !== id) throw new Error(`Seerr request ${id} returned a different identity`);
       requests.push(request);
+      seen.add(id);
     }
-  }
-  if (!input.backfillRequestIds) {
-    const seen = new Set(requests.map(request => request.id));
-    // Metadata-only retries. Advancing the feed must not forget a genuinely unresolved approval.
-    const pending = tvSeerrMappingIssues(ctx.repo, instance).filter(issue => !seen.has(issue.requestId))
+    // A deferred metadata retry must not stall healthy approvals in this window.
+    const pending = incremental.pending().filter(issue => !seen.has(issue.requestId))
       .sort((a, b) => a.lastAttemptAt.localeCompare(b.lastAttemptAt) || a.requestId - b.requestId).slice(0, 8);
     for (const issue of pending) {
       let request: SeerrTvRequest;
-      try { request = await services.source.request(issue.requestId); }
+      try { request = await incremental.retry(issue.requestId); }
       catch (error) {
         if (!(error instanceof TvUpstreamError)) throw error;
-        active();
-        ctx.repo.setJsonState(tvSeerrMappingKey(instance), tvSeerrMappingIssues(ctx.repo, instance).map(item =>
-          item.requestId === issue.requestId ? { ...item, lastAttemptAt: new Date().toISOString() } : item));
-        log(ctx, `[tv-seerr] request=${issue.requestId} metadata unavailable${error.status ? ` (HTTP ${error.status})` : ""}; approved season mapping remains pending`);
+        incremental.attempted(issue.requestId);
+        d.log(`[tv-seerr] request=${issue.requestId} metadata unavailable${error.status ? ` (HTTP ${error.status})` : ""}; approved season mapping remains pending`);
         continue;
       }
       if (request.id !== issue.requestId) throw new Error("Deferred Seerr request returned another identity");
@@ -176,41 +162,18 @@ export async function syncTvRequests(ctx: Context, job: JobRow,
     }
   }
   for (const request of requests) {
-    active();
     if (!approvedSeerrTv(request)) {
-      ctx.repo.setJsonState(tvSeerrMappingKey(instance), tvSeerrMappingIssues(ctx.repo, instance).filter(issue => issue.requestId !== request.id));
+      bridge.clear(request.id);
       continue;
     }
     const seasons = new Set(selectedSeerrTvSeasons(request));
-    const defer = (reason: string, title: string, tvdbId: number | null, catalogSeasons: number[]) =>
-      ctx.repo.transaction(() => {
-        active();
-        const previous = tvSeerrMappingIssues(ctx.repo, instance), now = new Date().toISOString();
-        const issue = tvSeerrMappingIssueSchema.parse({ requestId: request.id, title, tmdbId: request.media.tmdbId,
-          tvdbId, approvedSeasons: [...seasons], catalogSeasons,
-          firstSeenAt: previous.find(item => item.requestId === request.id)?.firstSeenAt ?? now, lastAttemptAt: now,
-          reason: `${reason} Approval retained; no partial request, ordinal remapping or download performed.` });
-        ctx.repo.setJsonState(tvSeerrMappingKey(instance), [...previous.filter(item => item.requestId !== request.id), issue]);
-        log(ctx, `[tv-seerr] request=${request.id} pending episode mapping`);
-      });
-    // An approved work need not exist in Sonarr. Never turn an ambiguous
-    // identity, authentication error or provider outage into an alternate match.
-    let catalog = await providerStep(ctx, async () => {
-      try { return await services.catalog.resolveSeerr(request); }
-      catch (error) {
-        if (!(error instanceof MissingSonarrSeries)) throw error;
-      }
-      const { tmdbId, tvdbId } = request.media;
-      if (!services.fallbackCatalog || !tvdbId) return null;
-      try {
-        const entry = await services.fallbackCatalog.resolve(tmdbId);
-        if (entry.tvdbId !== tvdbId || entry.tmdbId !== tmdbId) return null;
-        return canonicalTvSeasons(entry, tmdbId).entry;
-      } catch (error) {
-        if (!(error instanceof TvCatalogError)) throw error;
-        return null;
-      }
-    });
+    const defer = (reason: string, title: string, tvdbId: number | null, catalogSeasons: number[]) => {
+      bridge.defer({ requestId: request.id, title, tmdbId: request.media.tmdbId,
+        tvdbId, approvedSeasons: [...seasons], catalogSeasons,
+        reason: `${reason} Approval retained; no partial request, ordinal remapping or download performed.` });
+      d.log(`[tv-seerr] request=${request.id} pending episode mapping`);
+    };
+    let catalog = await resolveCatalog(request, bridge.resolveSeerr, bridge.fallback);
     if (!catalog) {
       defer("No verified series match in Sonarr or the TV catalog.", `TV request #${request.id}`, request.media.tvdbId ?? null, []);
       continue;
@@ -218,25 +181,15 @@ export async function syncTvRequests(ctx: Context, job: JobRow,
     const catalogSeasons = [...new Set(catalog.episodes.flatMap(episode => episode.numbering
       .filter(number => number.scheme === "tvdb:aired" && number.season !== null).map(number => number.season!)))].sort((a, b) => a - b);
     let selectedKeys: string[] | null = null, mappingProblem: string | null = null;
-    if (services.source.season) {
+    const mapping = bridge.mapping;
+    if (mapping) {
       try {
         const metadata: SeerrTvSeason[] = [];
-        for (const season of seasons) metadata.push(await providerStep(ctx, () => services.source.season!(request.media.tmdbId, season)));
-        const previous = [...new Map([...(ctx.repo.tv.entryByKey(catalog.key)?.episodes ?? []), ...ctx.repo.tv.origins(instance, request.id)
-          .flatMap(origin => ctx.repo.tv.entry(origin.entryId)?.episodes ?? [])].map(ep => [ep.key, ep])).values()];
+        for (const season of seasons) metadata.push(await mapping.season(request.media.tmdbId, season));
         const mapped = await mapRequestedEpisodes({
-          entry: catalog, tmdbId: request.media.tmdbId, seasons: [...seasons], metadata, previous,
-          research: async input => {
-            const fingerprint = createHash("sha256").update(JSON.stringify([configuration, instance, request.id, input])).digest("hex");
-            const saved = ctx.syncReceipts?.research(fingerprint);
-            if (saved !== undefined) return episodeMappingDecisionSchema.array().parse(saved);
-            active();
-            const decisions = await (services.researchEpisodes ?? createEpisodeMappingResearch(settings))(input);
-            log(ctx, `[tv-episode-mapping] request=${request.id} researched ${decisions.length} episodes; ${decisions.filter(d => d.targetKey === null).length} unresolved`);
-            active();
-            ctx.syncReceipts?.recordResearch(fingerprint, episodeMappingDecisionSchema.array().parse(decisions));
-            return decisions;
-          },
+          entry: catalog, tmdbId: request.media.tmdbId, seasons: [...seasons], metadata,
+          previous: mapping.previous(catalog.key, request.id),
+          research: input => mapping.research(request.id, input),
         });
         catalog = mapped.entry; selectedKeys = mapped.selectedKeys;
       } catch (error) {
@@ -254,19 +207,10 @@ export async function syncTvRequests(ctx: Context, job: JobRow,
       number.scheme === "tvdb:aired" && number.season !== null && seasons.has(number.season)));
     if (!selected.length) throw new Error(`Seerr request ${request.id} has no explicitly mapped episodes in its approved seasons`);
     const wanted = new Set(selected.map(episode => episode.key));
-    if (catalog.anime) seerrScope(ctx.repo.tv, instance, request.id, wanted);
-    const projection = catalog.anime ? await services.enrich(catalog) : { entries: [catalog], warnings: [] };
-    admitTvDemand({
-      source: "seerr", repo: ctx.repo, instance, request, projection, wanted,
-      backfill: !!input.backfillRequestIds, assertActive: active,
-      clearMappingIssue: () => ctx.repo.setJsonState(tvSeerrMappingKey(instance),
-        tvSeerrMappingIssues(ctx.repo, instance).filter(issue => issue.requestId !== request.id)),
-    });
+    if (catalog.anime) seerrScope(bridge.priorEpisodes(request.id), wanted);
+    const projection = catalog.anime ? await bridge.enrich(catalog) : { entries: [catalog], warnings: [] };
+    bridge.admitApproved(request, projection, wanted);
   }
-  if (changed) {
-    active(); const current = feedSchema.parse(ctx.repo.getJsonState(tvSeerrFeedKey(instance)));
-    ctx.repo.setJsonState(tvSeerrFeedKey(instance), { baselineId: current.baselineId,
-      cursor: current.cursor > changed.through ? current.cursor : changed.through });
-  }
+  if (through !== undefined) bridge.incremental!.advance(through);
   return "done";
 }

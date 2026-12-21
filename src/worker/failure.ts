@@ -1,7 +1,4 @@
-import type { Stores } from "../runtime/capabilities";
-import type { WorkerServices } from "./context";
 import { jobFailure } from "../job-outcome";
-import { sendPushoverNotification } from "../notify";
 import type { JobRow } from "../app-types";
 
 import { log as workerLog } from "@podible/application/capabilities";
@@ -13,11 +10,15 @@ const alert = z.object({
   failureContext: z.string().nullish(),
 });
 
-type FailureContext = Stores<"catalog"> & Pick<WorkerServices, "getSettings" | "onLog">;
+type FailureContext = {
+  book(): { title: string; author: string } | null;
+  send(title: string, message: string): Promise<{ delivered: boolean; reason?: string }>;
+  onLog?(message: string): void;
+};
 
-async function notifyBestEffort(ctx: Pick<FailureContext, "getSettings" | "onLog">, title: string, message: string): Promise<boolean> {
+async function notifyBestEffort(ctx: Pick<FailureContext, "send" | "onLog">, title: string, message: string): Promise<boolean> {
   try {
-    const result = await sendPushoverNotification(ctx.getSettings(), { title, message });
+    const result = await ctx.send(title, message);
     if (!result.delivered) {
       workerLog(ctx, `[notify] skipped reason=${result.reason ?? "disabled"} title=${JSON.stringify(title)}`);
       return false;
@@ -39,7 +40,7 @@ async function maybeNotifyAcquireFailure(ctx: FailureContext, job: JobRow, messa
   const payload = parsed.data;
 
   const media = payload.media && payload.media.length > 0 ? payload.media.join(",") : "audio,ebook";
-  const book = job.book_id ? ctx.repo.catalog.getBookRow(job.book_id) : null;
+  const book = ctx.book();
   const title = "Podible recovery failed";
   const body = [
     `Book: ${book ? `${book.title} by ${book.author}` : `book ${job.book_id ?? "unknown"}`}`,

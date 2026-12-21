@@ -4,6 +4,7 @@ import { videoQualityPolicySchema } from "@podible/video/quality";
 import * as operations from "../../application/movies";
 import type { JobStore } from "../../db/job-store";
 import { withdrawMediaRequest } from "../../media/request-lifecycle";
+import type { MovieRepo } from "../../movies/repo";
 import { movieCatalog, searchMovieReleases } from "../../movies/runtime";
 import { movieRequestView } from "../../movies/service";
 import { catalogMovieSchema, moviePageExtrasSchema } from "../../movies/types";
@@ -12,6 +13,8 @@ import { bind, type RpcServices } from "./binding";
 
 type Sources = Parameters<typeof movieRequestView>[0] & Parameters<typeof withdrawMediaRequest>[0]
   & Parameters<typeof searchMovieReleases>[0] & Pick<JobStore, "admit"> & {
+    movies: Pick<MovieRepo, "availableByTmdb" | "movie" | "movieByTmdb" | "request" | "requestById"
+      | "requests" | "requestsForMovie" | "saveReleaseSearch" | "searchedOffer" | "target">;
     getSettings(): AppSettings;
     readSettings(): AppSettings | null;
   };

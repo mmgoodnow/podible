@@ -1,60 +1,135 @@
-import type { Stores } from "../runtime/capabilities";
-import type { WorkerTask } from "./context";
-import { createHash } from "node:crypto";
 import { acquisitionSubject, continueItems, settlement } from "@podible/engine/acquisition";
+import type { CandidateHistory } from "@podible/engine/choices";
+import type { RankingStore } from "@podible/lifecycle/rankings";
+import type { VideoProbe } from "@podible/video/facts";
 import { videoQualityPolicySchema } from "@podible/video/quality";
-import type { JobRow } from "../app-types";
+import type { VideoAttempt } from "@podible/application/video-attempt";
 import { movieFamily, tvFamily } from "../media/formats";
-import type { ViewRoots } from "../media/publication";
-import { videoAcquisitionCommand, type VideoAttempt } from "@podible/application/video-attempt";
-import { assertVideoStorage, prepareVideoStorage } from "../media/video-storage";
-import { movieCandidates, movieConfigurationIdentity, movieRequest, movieRoots } from "../movies/acquisition-input";
-import type { MovieServices } from "../movies/operations";
-import { movieViewEntries } from "../movies/publication";
-import {
-  queueTvPackFallback, queueTvSeasons, recoveryProbes, tvPromotionChecks, tvRequest, tvSnapshot, type StalledPack,
-} from "../tv/acquisition-input";
+import type { PublicationGuard, PublicationRequest, ViewRoots } from "../media/publication";
+import type { ReleaseOffer, ReleaseSearch } from "../media/offers";
+import type { ReleaseHealthRepo } from "../media/release-health";
+import type { downloadDescriptor } from "../media/release-retrieval";
+import type { TorrentClient } from "../media/torrent-client";
+import type { Download } from "../media/transfer-manager";
+import type { RegistrationCacheRef } from "../db/registration-cache";
+import type { SyncTransactionCallback } from "../db-transaction";
+import type { MovieRepo } from "../movies/repo";
+import type { TvRepo } from "../tv/repo";
+import { movieCandidates, movieRequest } from "../movies/acquisition-input";
+import type { MovieDecider } from "../movies/operations";
+import type { Movie } from "../movies/types";
+import { recoveryProbes, tvPromotionChecks, tvRequest, tvSnapshot, type StalledPack } from "../tv/acquisition-input";
 import type { TvInspectionStore } from "../tv/inspection";
-import { tvRoots, tvViewEntries } from "../tv/publication";
-import type { TvServices } from "../tv/runtime";
-import { pendingProjection, recoverPublishedView } from "./media-completion";
+import type { TvEntry, TvEpisode } from "../tv/types";
+import type { TvDecider } from "../tv/agents";
+import type { acquisitionProgress, TransferWait } from "./transfer-wait";
+import type { PublicationWait } from "./publication-wait";
+import type { addIntent, transferIntent, MovieInspection } from "../movies/acquisition-state";
+import { pendingProjection } from "./media-completion";
 
-type View = Parameters<typeof recoverPublishedView<ViewRoots>>[1];
-type Media = "movie" | "tv";
+export type MovieProgress = ReturnType<typeof acquisitionProgress<
+  ReturnType<typeof addIntent.parse>, ReturnType<typeof transferIntent.parse>, MovieInspection>>;
+export type VideoJob = {id:number; acquisitionId:number};
 
-// A restart after promotion reconciles the published files. It must never
-// take a new snapshot or return to discovery, even if new demand arrived.
-async function openVideoAttempt<A extends VideoAttempt<Media>>(
-  ctx: Parameters<typeof recoverPublishedView>[0] & Parameters<typeof pendingProjection>[0], job: JobRow, media: Media, repo: {
-    acquisition(id: number): A | null;
-    publishedItems(attempt: A): ReturnType<View["selected"]>;
-    version(id: number): { files: ReturnType<View["files"]> } | null;
-  }, view: View["view"],
-) {
-  const settings = ctx.getSettings();
-  const roots = () => media === "movie"
-    ? movieRoots(settings.movies.managedRoot, settings.movies.plexViewPath)
-    : tvRoots(settings.tv.managedRoot, settings.tv.plexViewPath);
-  const { acquisitionId } = videoAcquisitionCommand.parse(JSON.parse(job.payload_json ?? "{}"));
-  const acquisition = repo.acquisition(acquisitionId);
-  if (!acquisition || acquisition.job_id !== job.id) throw Error("Invalid acquisition identity");
-  if (acquisition.finished_at) {
-    await recoverPublishedView(ctx, {
-      roots, view, selected: () => repo.publishedItems(acquisition), files: id => repo.version(id)?.files ?? [],
-    });
-    return null;
-  }
-  return { settings, acquisition, roots: roots(), ...pendingProjection(ctx, media, acquisition.target_id, acquisition.id) };
+type VideoProviders = {
+  client: Download["client"] & Pick<TorrentClient,
+    "files" | "resume" | "resumeWhenStable" | "quiesce" | "sealDownload" | "recheck">;
+  descriptor(release:Parameters<typeof downloadDescriptor>[2], rediscover?:()=>Promise<ReleaseSearch>):ReturnType<typeof downloadDescriptor>;
+  probe(file:string):Promise<VideoProbe>;
+  timing?: {stallMs?:number; plexAttempts?:number; plexRetryMs?:number};
+};
+
+export type Review = {
+  register:import("./download-plan").RegisterGroup;
+  settings: {managedRoot:string; maximumReleaseBytes?:number|null; plexSectionId:string};
+  roots: ViewRoots;
+  generation: number | null;
+  assertOperationActive():void;
+  prepareStorage(): Promise<void>;
+  assertStorage(): Promise<void>;
+  onAcquisitionChange?(): void;
+  downloadNetworkAvailable?(): Promise<boolean>;
+  deferProvider(ms:number):never;
+  transferWait:TransferWait;
+  publicationWait:PublicationWait;
+  publication():string | null | undefined;
+  stagedVersion():number|undefined;
+  publish(input:Required<Pick<PublicationRequest, "versionId" | "batch" | "assertActive" |
+    "verification" | "onWithdrawn" | "onReconcile">> & {
+    guard?:PublicationGuard;
+    wanted?():number[]|undefined;
+  }):Promise<boolean>;
+  listen(wake:()=>void): (()=>void)|undefined;
+  viewLatency(ms:number):void;
+  publicationLatency(input:{completeAt?:string|null; publishingEvent:string; publicationEvent:string}):void;
+  rememberCopies(offer:ReleaseOffer, copies:ReleaseOffer[]):void;
+  approveCopies(key:string, promotion?:{
+    rankingId():string|undefined;
+    readRanking(key:string,id:string):{offer:ReleaseOffer; review:{matchingOffers?:ReleaseOffer[]}};
+  }):void;
+  history():CandidateHistory;
+  recordPick(inboxId:number|undefined):void;
+  registrationReference(offer:ReleaseOffer, metainfo:Uint8Array, hash:string):RegistrationCacheRef|null;
+  refreshOffers(offers:ReleaseOffer[]):ReleaseOffer[];
+  currentMetainfo(provider:string, bytes:Uint8Array):Uint8Array;
+  repo: {
+    transaction<T>(write:SyncTransactionCallback<T>):T;
+    releaseHealth:Pick<ReleaseHealthRepo,"isOfferBlocked" | "assertEligible">;
+    rankings:Pick<RankingStore,"read" | "save">;
+  };
+};
+
+export interface MovieTask extends Review {
+  catalog: Pick<MovieRepo, "target" | "movie" | "demand" | "version" | "downloads" |
+    "acquisition" | "decision" | "event" | "finishAcquisition" | "recordVersion" | "importedVersion" |
+    "torrent" | "observeDownload" | "bindDownload" | "canInterruptDownload" | "versionDownloads" |
+    "publishedVersionsForMovie">;
+  providers: VideoProviders & {
+    search(movie:Movie):Promise<ReleaseSearch>;
+    decider:MovieDecider;
+  };
+  inspections:MovieProgress;
+  configuration():string;
+  candidates:Parameters<typeof movieCandidates>[1];
+  bindVersionSource(version:number, download:number, key:string):void;
 }
 
-function videoExecution<Stage extends string>(ctx: WorkerTask<"candidateHistory" | "getJsonState" | "setJsonState">, job: JobRow, media: Media,
-  attempt: { acquisition: VideoAttempt<Media>; roots: ViewRoots },
+type SearchPage = {fingerprint:string; capturedAt:number; value:ReleaseSearch};
+
+export interface TvTask extends Review {
+  catalog: Pick<TvRepo, "target" | "entry" | "episode" | "requestById" | "version" | "downloads" |
+    "missingEpisodes" | "activeEpisodes" | "batchDemand" | "requestedEpisodeIds" | "episodeRejections" |
+    "acquisition" | "decision" | "event" | "finishAcquisition" | "recordVersion" | "recordEpisodeRejection" |
+    "torrent" | "observeDownload" | "bindDownload" | "canInterruptDownload" | "versionDownloads" |
+    "acquisitionDownloads" | "recordPackEvidence" | "transaction">;
+  providers: VideoProviders & {
+    search(entry:TvEntry, episodes?:TvEpisode[]):Promise<ReleaseSearch>;
+    decider(entry:TvEntry, mode?:"feed-only"):TvDecider;
+  };
+  inspections:TvInspectionStore;
+  configuration:Parameters<typeof tvRequest>[2];
+  destination():string;
+  evicted():boolean;
+  promotion:Parameters<typeof tvPromotionChecks>[0];
+  sources:Parameters<typeof tvSnapshot>[1];
+  livePacks():{id:number; evidence:string; jobs:number[]}[];
+  searchCache: {
+    fingerprint(entry:Pick<TvEntry,"key"|"title">):string;
+    read(wave:string): SearchPage|null;
+    save(wave:string,page:SearchPage):void;
+  };
+  continueBatch(owner:number,ids:number[],excluded?:StalledPack[]):Array<() => void>;
+  saveProof(prefix:string,source:import("../tv/source-reuse").TvSource):void;
+  isContentFileBlocked(id:string):boolean;
+}
+
+function videoExecution<Stage extends string>(ctx: Review, media:"movie"|"tv",
+  acquisition: VideoAttempt<"movie"|"tv">,
   repo: { event(target: number, owner: number, key: string, stage: Stage, message: string): void },
   validate: () => void,
 ) {
-  const { acquisition, roots } = attempt;
   const active = () => {
-    ctx.assertOperationActive?.();
+    ctx.assertOperationActive();
     validate();
   };
   const emit = (key: string, stage: Stage, message: string) => {
@@ -65,10 +140,10 @@ function videoExecution<Stage extends string>(ctx: WorkerTask<"candidateHistory"
   };
   const startReview = async (prior: { priorKeys: string[]; priorHashes: string[] }, manualKey?: string) => {
     active();
-    await prepareVideoStorage(ctx.repo, roots.contentRoot);
-    await assertVideoStorage(ctx.repo, roots.contentRoot);
+    await ctx.prepareStorage();
+    await ctx.assertStorage();
     active();
-    const history = ctx.repo.candidateHistory(job.id, media + ":" + acquisition.id);
+    const history = ctx.history();
     history.exclude(prior.priorKeys.filter(key => key !== manualKey), manualKey ? [] : prior.priorHashes);
     return history;
   };
@@ -76,21 +151,15 @@ function videoExecution<Stage extends string>(ctx: WorkerTask<"candidateHistory"
   return { active, emit, startReview };
 }
 
-type VideoTask = Parameters<typeof openVideoAttempt>[0] & Parameters<typeof videoExecution>[0]
-  & Stores<"releaseHealth" | "registrationCache" | "registrations" | "rankings" | "jobExecutionGeneration"
-    | "releaseInbox" | "trackerAnnounces" | "retention" | "contentLoss" | "bookReleases" | "selections"
-    | "claimAcquisitionLatency" | "readAcquisitionEventTime">
-  & { repo: Parameters<typeof import("../media/reuse-dispatch").approvedCopies>[0] };
-
-export async function prepareMovie(ctx: VideoTask & Stores<"movies">, job: JobRow, services: MovieServices) {
-  const repo = ctx.repo.movies;
-  const attempt = await openVideoAttempt(ctx, job, "movie", repo, roots => movieViewEntries(repo, roots));
-  if (!attempt) return null;
-  const { settings, acquisition, roots, verifying, recordedVersion } = attempt;
+export async function prepareMovie(ctx:MovieTask, job:VideoJob) {
+  const {catalog:repo, providers:services, settings, roots} = ctx;
+  const acquisition = repo.acquisition(job.acquisitionId);
+  if (!acquisition || acquisition.job_id !== job.id || acquisition.finished_at) throw Error("Invalid acquisition identity");
+  const {verifying, recordedVersion} = pendingProjection("movie", acquisition.id, ctx.publication(), ctx.publicationWait.pending);
   const { target, movie, assertDemand } = movieRequest(repo, acquisition);
-  const identity = () => movieConfigurationIdentity(ctx.getSettings(), services.client.id);
+  const identity = ctx.configuration;
   const configuration = identity();
-  const { active, emit, startReview } = videoExecution(ctx, job, "movie", attempt, repo, () => {
+  const { active, emit, startReview } = videoExecution(ctx, "movie", acquisition, repo, () => {
     if (identity() !== configuration)
       throw new Error("Movie storage/client configuration changed; start a new acquisition");
     assertDemand();
@@ -98,7 +167,7 @@ export async function prepareMovie(ctx: VideoTask & Stores<"movies">, job: JobRo
   if (verifying && (verifying.configuration !== configuration ||
       verifying.items.length !== 1 || verifying.items[0] !== target.id))
     throw new Error("Pending movie publication changed identity");
-  const candidates = movieCandidates(ctx.repo, acquisition, target, job.id);
+  const candidates = movieCandidates(repo, ctx.candidates, acquisition, target, job.id);
   const { initial, manual, current, replacingNukedCurrent } = candidates;
   const assertChoice = () => {
     active();
@@ -118,12 +187,12 @@ export async function prepareMovie(ctx: VideoTask & Stores<"movies">, job: JobRo
 
 export type MovieRun = NonNullable<Awaited<ReturnType<typeof prepareMovie>>>;
 
-export async function prepareTv(ctx: VideoTask & Stores<"tv" | "getJobStatuses" | "crossSeed" | "admit" | "linkContinuation">, job: JobRow, services: TvServices, inspections: TvInspectionStore) {
-  const repo = ctx.repo.tv;
-  const attempt = await openVideoAttempt(ctx, job, "tv", repo, roots => tvViewEntries(repo, roots));
-  if (!attempt) return null;
-  const { settings, acquisition, roots, verifying, recordedVersion } = attempt;
-  const request = tvRequest(ctx.repo, acquisition, services, () => ctx.getSettings());
+export async function prepareTv(ctx:TvTask, job:VideoJob) {
+  const {catalog:repo, providers:services, settings, roots, inspections} = ctx;
+  const acquisition = repo.acquisition(job.acquisitionId);
+  if (!acquisition || acquisition.job_id !== job.id || acquisition.finished_at) throw Error("Invalid acquisition identity");
+  const {verifying, recordedVersion} = pendingProjection("tv", acquisition.id, ctx.publication(), ctx.publicationWait.pending);
+  const request = tvRequest(repo, acquisition, ctx.configuration, ctx.evicted);
   const { target, entry, requestId, intake, promotion, scope, missing } = request;
   const resumeInspection = inspections.resume;
   const pending = inspections.attachment;
@@ -135,29 +204,27 @@ export async function prepareTv(ctx: VideoTask & Stores<"tv" | "getJobStatuses" 
   const registration = scope("add");
   // A changed approval must reach the promotion guard to undo staged links,
   // but only on the original filesystem and server. Never pin credentials.
-  const destination = promotion ? createHash("sha256").update(JSON.stringify([
-    roots, settings.movies.plexUrl, settings.tv.plexSectionId, services.client.id, target.id, requestId,
-  ])).digest("hex") : expected;
+  const destination = promotion ? ctx.destination() : expected;
   if (verifying && (verifying.configuration !== destination || !!verifying.promotion !== !!promotion))
     throw new Error("Pending TV publication changed identity");
   if (resumed && (resumed.acquisitionId !== acquisition.id ||
       (resumed.configuration !== expected && (!adding || resumed.configuration !== registration)) ||
       (promotion && resumed.revision !== target.revision)))
     throw new Error("TV configuration or request changed while inspecting");
-  const { active, emit, startReview } = videoExecution(ctx, job, "tv", attempt, repo, () => {
+  const { active, emit, startReview } = videoExecution(ctx, "tv", acquisition, repo, () => {
     // Promotion checks intent separately. Scope changes must not prevent view rollback on the original roots.
     if (promotion) return;
     if (scope() !== expected) throw new Error("TV configuration changed during acquisition");
     request.assertDemand();
   });
   const { promotionAllowed, promotionScope, promotionSelection, verifyRoster } =
-    tvPromotionChecks(ctx.repo, request, expected, services, settings);
+    tvPromotionChecks(ctx.promotion, repo, request, expected);
   const retain = settlement({
     transaction:write=>ctx.repo.transaction(write),
     record:(_,reason)=>emit(promotion ? "promotion-retained" : "waiting","retained",reason!),
     close:()=>repo.finishAcquisition(acquisition.id),
   });
-  const snapshot = await tvSnapshot(ctx.repo, acquisition, request, active, resumed, verifying, recordedVersion);
+  const snapshot = await tvSnapshot(repo, ctx.sources, acquisition, request, active, resumed, verifying, recordedVersion);
   if (resumed && JSON.stringify(snapshot.episodeIds) !== JSON.stringify(resumed.episodeIds))
     throw new Error("TV episode scope changed during inspection");
   if (resumed && !intake.batchEpisodeIds) {
@@ -189,10 +256,8 @@ export async function prepareTv(ctx: VideoTask & Stores<"tv" | "getJobStatuses" 
     history.exclude([row.key],[row.hash]);
   const continuation = {
     request:requestId,owners:() => repo.batchDemand(acquisition),
-    enqueue:(owner:number,ids:number[],excluded?:StalledPack[]) => (excluded
-      ? [queueTvPackFallback(ctx.repo,owner,ids,excluded)] : queueTvSeasons(ctx.repo,owner,"recovery",ids))
-      .flatMap(({shared,acquisition})=>shared || acquisition.job_id === null ? [] : [acquisition.job_id]),
-    link:(child:number) => ctx.repo.linkContinuation(job.id,child),
+    enqueue:ctx.continueBatch,
+    link:(linkChild:()=>void) => linkChild(),
   };
   const recover = (ids:number[],excluded?:StalledPack[]) => continueItems(continuation,ids,excluded);
   let retained:string|undefined;

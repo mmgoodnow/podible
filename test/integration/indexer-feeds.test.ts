@@ -1,3 +1,4 @@
+import { pollIndexers, feedTask, type FeedHost } from "../fixtures/feed-worker";
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { promises as fs } from "node:fs";
@@ -17,10 +18,7 @@ import {
 } from "../../src/movies/service";
 import { BooksRepo } from "../../src/repo";
 import { runWorker } from "../../src/worker";
-import type { WorkerContext } from "../../src/worker/context";
-import { processJob } from "../../src/worker/dispatcher";
 import { testWorker } from "../fixtures/native-worker";
-import { syncIndexerFeeds } from "../../src/worker/indexer-feeds";
 import {
   createFixtureMovieServices,
   fixtureMovie,
@@ -101,7 +99,7 @@ async function setup() {
     username: "feeds",
     isAdmin: false,
   });
-  const context: WorkerContext & { repo: typeof repo } = {
+  const context: FeedHost = {
     repo,
     getSettings: () => repo.getSettings(),
     movieServices: fixture.services,
@@ -210,7 +208,7 @@ test("feed sync shares one paginated inbox, stops at the previous head, and repl
   const s = await setup();
   try {
     s.setRows([result("old-head")]);
-    await syncIndexerFeeds(s.context);
+    await pollIndexers(s.context);
     expect(s.count("release_inbox")).toBe(1);
     s.requests.length = 0;
     s.setRows([
@@ -218,7 +216,7 @@ test("feed sync shares one paginated inbox, stops at the previous head, and repl
       result("old-head"),
       result("older"),
     ]);
-    await syncIndexerFeeds(s.context);
+    await pollIndexers(s.context);
     expect(s.requests.map((url) => url.searchParams.get("offset"))).toEqual([
       "0",
       "100",
@@ -237,7 +235,7 @@ test("feed sync shares one paginated inbox, stops at the previous head, and repl
     ).toEqual([1, 2, 100]);
     const beforeCommands = s.count("job_executions");
     s.requests.length = 0;
-    await syncIndexerFeeds({ ...s.context, indexerFeedGateway: s.gateway() });
+    await pollIndexers({ ...s.context, indexerFeedGateway: s.gateway() });
     expect(s.requests.map((url) => url.searchParams.get("offset"))).toEqual([
       "0",
     ]);
@@ -254,7 +252,7 @@ test("feed catch-up follows provider-capped short pages when the reported total 
   const s = await setup();
   try {
     s.setRows([result("old-head")]);
-    await syncIndexerFeeds(s.context);
+    await pollIndexers(s.context);
     const rows = [
       result("new-0"),
       result("new-1"),
@@ -268,7 +266,7 @@ test("feed catch-up follows provider-capped short pages when the reported total 
         xml(rows.slice(offset, offset + 2), offset, rows.length),
       );
     });
-    await syncIndexerFeeds(s.context);
+    await pollIndexers(s.context);
     expect(s.requests.map((url) => url.searchParams.get("offset"))).toEqual([
       "0",
       "2",
@@ -290,12 +288,12 @@ for (const deleted of [1, 4]) {
     try {
       const prior = Array.from({ length: 8 }, (_, i) => result(`anchor-${i}`));
       s.setRows(prior);
-      await syncIndexerFeeds(s.context);
+      await pollIndexers(s.context);
       expect(JSON.parse(s.repo.releaseInbox.feed(feedId)!.boundary_json!)).toEqual(prior.slice(0, 5).map(feedReleaseKey));
       const fresh = Array.from({ length: 101 }, (_, i) => result(`new-${i}`));
       s.requests.length = 0;
       s.setRows([...fresh, ...prior.slice(deleted)]);
-      await syncIndexerFeeds(s.context);
+      await pollIndexers(s.context);
       expect(s.requests.map(url => url.searchParams.get("offset"))).toEqual(["0", "100"]);
       const feed = s.repo.releaseInbox.feed(feedId)!;
       expect(feed.gap_note).toBeNull();
@@ -304,7 +302,7 @@ for (const deleted of [1, 4]) {
       expect(JSON.parse(feed.boundary_json!)).toEqual(fresh.slice(0, 5).map(feedReleaseKey));
       expect(s.count("release_inbox")).toBe(109);
       const before = s.count("job_executions");
-      await syncIndexerFeeds({ ...s.context, indexerFeedGateway: s.gateway() });
+      await pollIndexers({ ...s.context, indexerFeedGateway: s.gateway() });
       expect(s.count("job_executions")).toBe(before);
       expect(s.searches()).toBe(0);
     } finally { await s.close(); }
@@ -316,12 +314,12 @@ test("missing every retained anchor signals bounded history uncertainty and late
   try {
     const prior = Array.from({ length: 8 }, (_, i) => result(`old-anchor-${i}`));
     s.setRows(prior);
-    await syncIndexerFeeds(s.context);
+    await pollIndexers(s.context);
     const fresh = Array.from({ length: 1100 }, (_, i) => result(`new-history-${i}`));
     // Older captured rows are not substitutes for the explicit five-key boundary.
     s.setRows([...fresh, ...prior.slice(5)]);
     s.requests.length = 0;
-    await syncIndexerFeeds(s.context);
+    await pollIndexers(s.context);
     expect(s.requests.map(url => Number(url.searchParams.get("offset")))).toEqual(
       Array.from({ length: 10 }, (_, i) => i * 100),
     );
@@ -331,7 +329,7 @@ test("missing every retained anchor signals bounded history uncertainty and late
     expect(s.count("release_inbox")).toBe(1008);
     expect(JSON.parse(gap.boundary_json!)).toEqual(fresh.slice(0, 5).map(feedReleaseKey));
     s.setRows([result("later-head"), ...fresh.slice(0, 10)]);
-    await syncIndexerFeeds(s.context);
+    await pollIndexers(s.context);
     const recovered = s.repo.releaseInbox.feed(feedId)!;
     expect(recovered.head_key).toBe(feedReleaseKey(result("later-head")));
     expect(recovered.gap_since).toBe(gap.gap_since);
@@ -345,12 +343,12 @@ test("legacy feeds reconstruct anchors only from the persisted head's prior capt
   try {
     const prior = Array.from({ length: 8 }, (_, i) => result(`legacy-anchor-${i}`));
     s.setRows(prior);
-    await syncIndexerFeeds(s.context);
+    await pollIndexers(s.context);
     s.db.query("UPDATE indexer_feeds SET boundary_json=NULL WHERE id=?").run(feedId);
     const legacy = s.repo.releaseInbox.feed(feedId)!;
     expect(s.repo.releaseInbox.boundaryKeys(legacy)).toEqual(prior.slice(0, 5).map(feedReleaseKey));
     s.setRows([result("legacy-new"), ...prior.slice(4)]);
-    await syncIndexerFeeds(s.context);
+    await pollIndexers(s.context);
     expect(s.repo.releaseInbox.feed(feedId)!.gap_note).toBeNull();
     expect(JSON.parse(s.repo.releaseInbox.feed(feedId)!.boundary_json!)).toEqual(
       [result("legacy-new"), ...prior.slice(4)].slice(0, 5).map(feedReleaseKey),
@@ -362,7 +360,7 @@ test("an uncommitted legacy capture and provider dates cannot prove boundary ove
   const s = await setup();
   try {
     s.setRows([result("legacy-head")]);
-    await syncIndexerFeeds(s.context);
+    await pollIndexers(s.context);
     const candidate = { ...result("unproven"), raw: { pubDate: "1999-01-01T00:00:00Z" } };
     // Captured after the recorded success, with no corresponding successful cursor commit.
     s.repo.releaseInbox.ingest(feedId, [candidate], "2099-01-01T00:00:00.000Z");
@@ -371,7 +369,7 @@ test("an uncommitted legacy capture and provider dates cannot prove boundary ove
     expect(s.repo.releaseInbox.boundaryKeys(legacy)).toEqual([legacy.head_key!]);
     s.context.indexerFeedGateway = { page: async (_source, media) =>
       ({ results: [{ ...candidate, mediaType: media }], count: 1, total: 1, offset: 0 }) };
-    await syncIndexerFeeds(s.context);
+    await pollIndexers(s.context);
     expect(s.repo.releaseInbox.feed(feedId)!.gap_note).toContain("previous feed boundary was not found");
     expect(s.searches()).toBe(0);
   } finally { await s.close(); }
@@ -382,7 +380,7 @@ test("a stale same-head success cannot replace newer anchors or invent a gap", a
   try {
     const prior = Array.from({ length: 5 }, (_, i) => result(`same-head-${i}`));
     s.setRows(prior);
-    await syncIndexerFeeds(s.context);
+    await pollIndexers(s.context);
     const before = s.repo.releaseInbox.feed(feedId)!;
     const nextKeys = [before.head_key!, feedReleaseKey(result("another-captured-release"))];
     const later = new Date(Date.parse(before.last_success_at!) + 1000).toISOString();
@@ -406,10 +404,10 @@ test("boundary normalization is bounded, distinct, and preserves a useful older 
   const s = await setup();
   try {
     s.setRows(Array.from({ length: 5 }, (_, i) => result(`empty-anchor-${i}`)));
-    await syncIndexerFeeds(s.context);
+    await pollIndexers(s.context);
     const before = s.repo.releaseInbox.feed(feedId)!;
     s.setRows([]);
-    await syncIndexerFeeds(s.context);
+    await pollIndexers(s.context);
     const after = s.repo.releaseInbox.feed(feedId)!;
     expect(after.head_key).toBe(before.head_key);
     expect(after.boundary_json).toBe(before.boundary_json);
@@ -424,7 +422,7 @@ test("committed anchors survive a later provider failure and restart without dup
   try {
     const prior = Array.from({ length: 5 }, (_, i) => result(`restart-anchor-${i}`));
     s.setRows(prior);
-    await syncIndexerFeeds(s.context);
+    await pollIndexers(s.context);
     const fresh = Array.from({ length: 101 }, (_, i) => result(`restart-new-${i}`));
     s.setRows([...fresh, prior[4]!]);
     const gateway = s.context.indexerFeedGateway!;
@@ -477,7 +475,7 @@ for (const failureAt of ["second-fanout", "cursor"]) {
       await s.start();
       await s.stop();
       s.setRows([result("old-head")]);
-      await syncIndexerFeeds(s.context);
+      await pollIndexers(s.context);
       const before = s.repo.releaseInbox.feed(feedId)!;
       const jobs = s.count("jobs"),
         commands = s.count("job_executions");
@@ -495,7 +493,7 @@ for (const failureAt of ["second-fanout", "cursor"]) {
            WHEN NEW.head_key != OLD.head_key
            BEGIN SELECT RAISE(ABORT,'injected feed commit failure'); END`,
       );
-      await expect(syncIndexerFeeds(s.context)).rejects.toThrow(
+      await expect(pollIndexers(s.context)).rejects.toThrow(
         "injected feed commit failure",
       );
       expect(s.count("release_inbox")).toBe(1);
@@ -503,7 +501,7 @@ for (const failureAt of ["second-fanout", "cursor"]) {
       expect(s.count("job_executions")).toBe(commands);
       expect(s.repo.releaseInbox.feed(feedId)).toEqual(before);
       s.db.exec("DROP TRIGGER reject_feed");
-      await syncIndexerFeeds(s.context);
+      await pollIndexers(s.context);
       expect(s.count("release_inbox")).toBe(201);
       expect(s.count("jobs")).toBe(jobs + 2);
       expect(s.count("job_executions")).toBe(commands + 2);
@@ -511,7 +509,7 @@ for (const failureAt of ["second-fanout", "cursor"]) {
       expect(s.repo.releaseInbox.feed(feedId)!.head_key).toBe(
         feedReleaseKey(result("new-0")),
       );
-      await syncIndexerFeeds(s.context);
+      await pollIndexers(s.context);
       expect(s.count("jobs")).toBe(jobs + 2);
       expect(s.count("release_inbox")).toBe(201);
     } finally {
@@ -525,7 +523,7 @@ test("a failed later page preserves the prior head/batch and durable cooldown su
   let reopened: Database | undefined;
   try {
     s.setRows(Array.from({ length: 5 }, (_, i) => result(`failure-anchor-${i}`)));
-    await syncIndexerFeeds(s.context);
+    await pollIndexers(s.context);
     const before = s.repo.releaseInbox.feed(feedId)!;
     const fresh = Array.from({ length: 100 }, (_, i) => result(`partial-${i}`));
     s.context.indexerFeedGateway = s.gateway((url) =>
@@ -536,7 +534,7 @@ test("a failed later page preserves the prior head/batch and durable cooldown su
             headers: { "Retry-After": "300" },
           }),
     );
-    await syncIndexerFeeds(s.context);
+    await pollIndexers(s.context);
     const failed = s.repo.releaseInbox.feed(feedId)!;
     expect(failed.head_key).toBe(before.head_key);
     expect(failed.boundary_json).toBe(before.boundary_json);
@@ -552,7 +550,7 @@ test("a failed later page preserves the prior head/batch and durable cooldown su
     reopened = new Database(path.join(s.root, "app.sqlite"));
     const repo = new BooksRepo(reopened);
     const requests = s.requests.length;
-    await syncIndexerFeeds({
+    await pollIndexers({
       ...s.context,
       repo,
       getSettings: () => repo.getSettings(),
@@ -567,7 +565,7 @@ test("a failed later page preserves the prior head/batch and durable cooldown su
       indexerFailure(source.name, 503, Date.now() - 1),
       new Date().toISOString(),
     );
-    await syncIndexerFeeds({
+    await pollIndexers({
       ...s.context,
       repo,
       getSettings: () => repo.getSettings(),
@@ -590,7 +588,7 @@ test("one failed provider does not prevent another provider from ingesting or in
   const s = await setup();
   try {
     s.setRows([result("prior")]);
-    await syncIndexerFeeds(s.context);
+    await pollIndexers(s.context);
     const before = s.repo.releaseInbox.feed(feedId)!;
     const healthy = {
       ...source,
@@ -603,7 +601,7 @@ test("one failed provider does not prevent another provider from ingesting or in
         ? new Response("private failure", { status: 503 })
         : new Response(xml([result("healthy-new")], 0, 1)),
     );
-    await syncIndexerFeeds(s.context);
+    await pollIndexers(s.context);
     expect(s.repo.releaseInbox.feed(feedId)).toMatchObject({
       head_key: before.head_key,
       last_success_at: before.last_success_at,
@@ -682,7 +680,7 @@ test("real SQLite replays a later-page failure after storage repair/restart, the
   try {
     const prior = Array.from({ length: 5 }, (_, i) => result(`prior-anchor-${i}`));
     s.setRows(prior);
-    await syncIndexerFeeds(s.context);
+    await pollIndexers(s.context);
     const before = s.repo.releaseInbox.feed(feedId)!;
     const healthy = { ...source, name: "Healthy", baseUrl: "https://feed.invalid/2/api" };
     s.context.indexerFeedSources = async () => [source, healthy];
@@ -810,12 +808,12 @@ test("bounded history records an observable gap without falling back to a movie 
   const s = await setup();
   try {
     s.setRows([result("unreachable-old-head")]);
-    await syncIndexerFeeds(s.context);
+    await pollIndexers(s.context);
     const unpaged = { ...source, supportsPagination: false };
     s.context.indexerFeedSources = async () => [unpaged];
     s.setRows(Array.from({ length: 200 }, (_, i) => result(`recent-${i}`)));
     s.requests.length = 0;
-    await syncIndexerFeeds(s.context);
+    await pollIndexers(s.context);
     expect(s.requests).toHaveLength(1);
     expect(s.count("release_inbox")).toBe(101);
     const feed = s.repo.releaseInbox.feed(feedId)!;
@@ -1051,14 +1049,14 @@ test("redelivery of a handled release does not wait for its own movie acquisitio
   try {
     const request = s.request();
     s.setRows([fromOffer(s.fixture.addOffer("redelivery", 1280))]);
-    await syncIndexerFeeds(s.context);
+    await pollIndexers(s.context);
     const [job] = s.repo.listJobsByType("movie_feed_match");
-    await processJob(s.context, job!);
+    await feedTask(s.context, job!);
     expect(s.repo.movies.currentAcquisition(request.targetId)).toBeTruthy();
     s.context.movieFeedMatcher = async () => { throw new Error("Already considered movie reached matcher"); };
-    await processJob(s.context, job!);
+    await feedTask(s.context, job!);
     const later = s.repo.createJob({ type: "movie_feed_match", payload: JSON.parse(job!.payload_json!) });
-    await processJob(s.context, later);
+    await feedTask(s.context, later);
     expect(s.repo.movies.acquisitions(request.targetId)).toHaveLength(1);
     expect(s.count("release_considerations")).toBe(1);
   } finally { await s.close(); }

@@ -1,7 +1,15 @@
 import type { admitFeed, FeedCoverage, FeedDemand, FeedMatch } from "@podible/engine/feed";
-import type { IdentityAdapter } from "./feed-identity";
-import type { ReleaseInboxRepo } from "./release-inbox";
-import type { ReleaseOffer } from "./release-offer";
+import type { FeedEntry, IdentityAdapter } from "./feed-identity";
+import type { LibraryFormat } from "@podible/application/formats";
+
+export type Listing = FeedEntry & {
+  result: { mediaType: LibraryFormat; sizeBytes: number | null; seeders: number | null; infoHash: string | null };
+};
+
+export type FeedOffer = {
+  inboxId: number; key: string; title: string; provider: string; sizeBytes: number | null;
+  seeders: number | null; attributes: Record<string, unknown>;
+};
 
 export type FeedRouting<R,T,M extends FeedMatch,S,B> = FeedCoverage<S,B> & {
   inventory: Iterable<R>;
@@ -14,8 +22,8 @@ export type FeedRouting<R,T,M extends FeedMatch,S,B> = FeedCoverage<S,B> & {
 
 export type VideoFeed = {
   jobId:number;
-  entries:ReturnType<ReleaseInboxRepo["entries"]>;
-  offers:(ReleaseOffer & {inboxId:number})[];
+  entries: (Listing & { feed_id: string; release_key: string; content_key: string; first_seen_at: string })[];
+  offers: FeedOffer[];
   shareIdentity?:1;
 };
 

@@ -1,9 +1,18 @@
-import type { Access } from "../runtime/store-ports";
 import { videoAcquisitionCommand } from "@podible/application/video-attempt";
+import type { JobStore } from "../db/job-store";
+import type { MovieRepo } from "../movies/repo";
+import type { TvRepo } from "../tv/repo";
+import type { RetentionRepo } from "./retention-repo";
+
+type Withdrawal = Pick<JobStore, "transaction" | "createJob" | "withdrawWork"> & {
+  retention: Pick<RetentionRepo, "get" | "withdraw">;
+  movies: Pick<MovieRepo, "requestById" | "withdrawRequest" | "openJobs">;
+  tv: Pick<TvRepo, "requestById" | "withdrawRequest" | "openJobs">;
+};
 
 /** Request, execution commands and attempt closure commit together. Never retire
  * downloads, versions or selections on the strength of a withdrawal. */
-export function withdrawMediaRequest(repo: Access<"transaction" | "createJob" | "withdrawWork" | "retention" | "movies" | "tv">, kind: "movies" | "tv", requestId: number) {
+export function withdrawMediaRequest(repo: Withdrawal, kind: "movies" | "tv", requestId: number) {
   return repo.transaction(() => {
     const media = repo[kind];
     const request = media.requestById(requestId);

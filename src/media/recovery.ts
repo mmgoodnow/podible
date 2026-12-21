@@ -1,15 +1,20 @@
-import type { Access } from "../runtime/store-ports";
 import path from "node:path";
+import type { RecoveryStore } from "@podible/lifecycle/recoveries";
+import type { JobStore } from "../db/job-store";
+import type { SyncTransactionCallback } from "../db-transaction";
+import type { SettingsStore } from "../db/settings-store";
 import { movieViewEntries } from "../movies/publication";
 import type { AdmissionCommand } from "../db/lifecycle/admission";
-import type { LossInventory } from "./content-loss";
+import type { ContentLossRepo, LossInventory } from "./content-loss";
+import type { RecoveryReadInput, readRecoveryInventory } from "./recovery-query";
+import type { RetentionRepo } from "./retention-repo";
 import { recoveryPerformance } from "../library/audio-editions";
-import { familyFor, type ItemServices } from "./item-family";
+import { familyFor } from "./item-family";
 import { tvRoots, tvViewEntries } from "../tv/publication";
 import { publicationRepair } from "@podible/engine/activation";
 import type { LibraryViewEntry } from "./library-view";
 import {
-  observeFinalizedFile, observeRecoveryMount, observeRecoveryView, recoveryDigest, recoveryViewFence, repairRecoveryView,
+  observeFinalizedFile, observeRecoveryMount, observeRecoveryView, readMountPin, recoveryDigest, recoveryViewFence, repairRecoveryView,
   type RecoveryMount, type RecoveryView,
 } from "./recovery-filesystem";
 import { observeVideoFile } from "./video-storage";
@@ -29,22 +34,61 @@ type Snapshot = {
 const keyString = (key: RecoveryTarget) => `${key.namespace}:${key.id}`;
 const reason = (code: string, message: string) => ({ code, message });
 
-/** Use the domain's actual declarative renderer, scoped to exactly one target. */
-function scoped<T extends object>(repo: T, overrides: Partial<T>): T {
-  return new Proxy(repo, { get(target, property) {
-    if (property in overrides) return Reflect.get(overrides, property);
-    const value = Reflect.get(target, property);
-    return typeof value === "function" ? value.bind(target) : value;
-  } });
+type VideoRoots = { managedRoot: string; plexViewPath: string };
+type RecoverySources = Parameters<typeof recoveryPerformance>[0]
+  & Pick<JobStore, "transaction" | "createJob" | "admit" | "getJobStatus">
+  & Pick<SettingsStore, "getJsonState"> & {
+    readSettings(): { libraryRoot: string; movies: VideoRoots; tv: VideoRoots } | null;
+    readRecoveryInventory(input: RecoveryReadInput): ReturnType<typeof readRecoveryInventory>;
+    recoveryCommands: Pick<RecoveryStore, "operation" | "bind" | "receipt" | "record">;
+    contentLoss: Pick<ContentLossRepo, "inventory" | "plan" | "invalidate">;
+    retention: Pick<RetentionRepo, "get">;
+    movies: Pick<Parameters<typeof movieViewEntries>[0], "target" | "movie" | "version">;
+    tv: Parameters<typeof tvViewEntries>[0];
+  };
+
+function bindRecovery(source: RecoverySources) {
+  const { movies, tv, contentLoss, recoveryCommands, retention } = source;
+  const roots = ({ managedRoot, plexViewPath }: VideoRoots) => ({ managedRoot, plexViewPath });
+  return {
+    readSettings() {
+      const settings = source.readSettings();
+      return settings && { libraryRoot: settings.libraryRoot, movies: roots(settings.movies), tv: roots(settings.tv) };
+    },
+    mountPin: (root: string) => readMountPin(source, root),
+    readRecoveryInventory: (input: RecoveryReadInput) => source.readRecoveryInventory(input),
+    getJobStatus: source.getJobStatus.bind(source),
+    intent: retention.get.bind(retention),
+    performance: (bookId: number, key: string) => recoveryPerformance({
+      latestDiscovery: source.latestDiscovery.bind(source), discoveryDecision: source.discoveryDecision.bind(source),
+    }, bookId, key),
+    movies: { target: movies.target.bind(movies), movie: movies.movie.bind(movies), version: movies.version.bind(movies) },
+    tv: { publicationViewRows: tv.publicationViewRows.bind(tv) },
+    contentLoss: {
+      inventory: contentLoss.inventory.bind(contentLoss), plan: contentLoss.plan.bind(contentLoss),
+      invalidate: contentLoss.invalidate.bind(contentLoss),
+    },
+    recoveryCommands: {
+      operation: recoveryCommands.operation.bind(recoveryCommands), bind: recoveryCommands.bind.bind(recoveryCommands),
+      receipt: recoveryCommands.receipt.bind(recoveryCommands), record: recoveryCommands.record.bind(recoveryCommands),
+    },
+    transaction: <T>(work: SyncTransactionCallback<T>) => source.transaction(work),
+    reconcile: (type: "movie_reconcile" | "tv_reconcile", idempotencyKey: string) =>
+      source.createJob({ type, idempotencyKey, maxAttempts: 3 }).id,
+    admit: (command: AdmissionCommand) => source.admit(command).all.map(row => row.acquisition.jobId),
+  };
 }
 
-type RecoveryAccess = Access<
-  "latestDiscovery" | "discoveryDecision" | "readRecoveryInventory" | "recoveryCommands" | "transaction" | "contentLoss" | "createJob" | "admit" |
-  "readSettings" | "getJsonState" | "retention" | "getJob" | "movies" | "tv"
->;
-
 export class RecoveryService {
-  constructor(private readonly repo: RecoveryAccess, private services?:Pick<ItemServices,"families"> & Partial<Pick<ItemServices,"storage">>) {}
+  private readonly repo;
+  private readonly families;
+  private readonly contentRoot;
+
+  constructor(source: RecoverySources, services?: { families: readonly { family: string }[]; storage?: { contentRoot: string } }) {
+    this.repo = bindRecovery(source);
+    this.families = services?.families.map(({ family }) => ({ family }));
+    this.contentRoot = services?.storage?.contentRoot ?? "";
+  }
 
   inventory(input: z.input<typeof recoveryInventoryParamsSchema>) {
     const params = recoveryInventoryParamsSchema.parse(input);
@@ -105,10 +149,10 @@ export class RecoveryService {
         const missingSelected = fresh.resource.canonical.files.filter(file => file.selected && file.presence === "missing").map(file => file.id);
         if (command.action === "queue-acquisition" && missingSelected.length) {
           this.repo.contentLoss.invalidate(command.key, fresh.resource.targetRevision, missingSelected, params.operationId);
-          if (command.key.namespace!=="item") jobIds.push(this.repo.createJob({
-            type: command.key.namespace === "movie-target" ? "movie_reconcile" : "tv_reconcile",
-            idempotencyKey: `recovery-view:${params.operationId}:${keyString(command.key)}`, maxAttempts: 3,
-          }).id);
+          if (command.key.namespace!=="item") jobIds.push(this.repo.reconcile(
+            command.key.namespace === "movie-target" ? "movie_reconcile" : "tv_reconcile",
+            `recovery-view:${params.operationId}:${keyString(command.key)}`,
+          ));
         }
         if (command.action === "repair-view") {
           repairRecoveryView(fresh.mount!,fresh.entries,fresh.view);
@@ -116,12 +160,12 @@ export class RecoveryService {
           if (!fresh.commands.length) throw Error("Missing recovery demand");
           for (const [index,input] of fresh.commands.entries()) {
             const queued = this.repo.admit({...input,commandId:"recovery:"+operationId+":"+recoveryDigest(command.key)+":"+index});
-            if (!queued.all.length) throw Error("Recovery admission produced no job");
-            jobIds.push(...queued.all.map(row=>row.acquisition.jobId));
+            if (!queued.length) throw Error("Recovery admission produced no job");
+            jobIds.push(...queued);
           }
         }
         const kind = command.key.namespace==="item" ? "objects" : command.key.namespace==="movie-target" ? "movies" : "tv";
-        const mount = observeRecoveryMount(this.repo,fresh.mount!.root,kind);
+        const mount = observeRecoveryMount({ mountPin: this.repo.mountPin },fresh.mount!.root,kind);
         if (mount.state!=="verified" || JSON.stringify(mount.evidence)!==JSON.stringify(fresh.mount!.evidence))
           throw Error("Recovery mount changed before acknowledgement");
         const result = {
@@ -142,25 +186,26 @@ export class RecoveryService {
     const inventory = this.repo.contentLoss.inventory(key);
     const database = key.namespace==="item" ? null :
       this.repo.readRecoveryInventory({namespace:key.namespace,targetId:Number(key.id),fence}).snapshot!;
-    const intent = key.namespace==="item" ? null : this.repo.retention.get(key);
+    const intent = key.namespace==="item" ? null : this.repo.intent(key);
     const jobs = (database?.acquisitions ?? []).map(a=>({
       id:Number(a.id),jobId:a.job_id ? Number(a.job_id) : null,
-      status:a.job_id ? this.repo.getJob(Number(a.job_id))?.status : undefined,
+      status:a.job_id ? this.repo.getJobStatus(Number(a.job_id)) ?? undefined : undefined,
     }));
     return {settings,inventory,database,intent,jobs};
   }
 
   private mount(key:RecoveryTarget,{inventory,settings}:ReturnType<RecoveryService["facts"]>) {
+    const pins = { mountPin: this.repo.mountPin };
     if (key.namespace!=="item") {
       const kind = key.namespace==="movie-target" ? "movies" : "tv";
-      return observeRecoveryMount(this.repo,settings?.[kind].managedRoot ?? "",kind);
+      return observeRecoveryMount(pins,settings?.[kind].managedRoot ?? "",kind);
     }
     const first = inventory.members[0];
     if (!first || inventory.members.some(m=>m.work!==first.work)) throw Error("Unknown recovery item");
     if (first.family==="books")
-      return observeRecoveryMount(this.repo,settings ? path.join(settings.libraryRoot,".podible","content") : "","objects");
-    familyFor(this.services?.families,first.family);
-    return observeRecoveryMount(this.repo,this.services?.storage?.contentRoot ?? "","objects");
+      return observeRecoveryMount(pins,settings ? path.join(settings.libraryRoot,".podible","content") : "","objects");
+    familyFor(this.families,first.family);
+    return observeRecoveryMount(pins,this.contentRoot,"objects");
   }
 
   // Encode only the approved missing items. Admission still owns deduplication,
@@ -188,7 +233,7 @@ export class RecoveryService {
       if (!Number.isSafeInteger(bookId) || first.work!=="book:"+bookId || (format!=="audio" && format!=="ebook") ||
           !members.some(m=>m.item===base) || members.length>2 ||
           (specific && (format!=="audio" || specific.item!==base+":"+specific.policy))) throw Error("Unknown book policy");
-      const performance = specific && recoveryPerformance(this.repo,bookId,specific.policy);
+      const performance = specific && this.repo.performance(bookId,specific.policy);
       return [{kind:"book",bookId,formats:[format],performance}];
     }
     const claim = claims.find(c=>c.item===key.id);
@@ -243,7 +288,7 @@ export class RecoveryService {
         if (movie) {
           const target = this.repo.movies.target(id)!;
           resource.title = this.repo.movies.movie(target.movie_id)!.title;
-          snapshot.entries = movieViewEntries(scoped(this.repo.movies,{targets:()=>[target],publications:()=>[]}),{
+          snapshot.entries = movieViewEntries({ ...this.repo.movies, targets: () => [target], publications: () => [] }, {
             contentRoot:mount.contentRoot,viewRoot:mount.viewRoot,serverViewRoot:settings?.movies.plexViewPath ?? "",
           });
         } else {

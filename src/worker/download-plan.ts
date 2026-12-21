@@ -36,12 +36,14 @@ export async function registerGroup<P,T,D>(repo:Parameters<typeof submitDownload
   }
 }
 
-export function transferSteps<R,D,S,P,T,M extends WatchedMember>(repo: Parameters<typeof submitDownloads>[0], transfer:Transfer<R,D,S,P,T,M>) {
+export type RegisterGroup = <P,T,D>(group: Registration<P,T,D>) => ReturnType<typeof registerGroup<P,T,D>>;
+
+export function transferSteps<R,D,S,P,T,M extends WatchedMember>(register:RegisterGroup, transfer:Transfer<R,D,S,P,T,M>) {
   return {
     async attach(release:R,settlement?:RegistrationProof) {
       const plan = await transfer.registration(release,settlement);
       if (plan === "done" || plan instanceof RejectedRelease) return plan;
-      return "retained" in plan ? plan.retained : registerGroup(repo,plan);
+      return "retained" in plan ? plan.retained : register(plan);
     },
     async download(attachment:D) {
       const plan = await transfer.observation(attachment);

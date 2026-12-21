@@ -1,9 +1,7 @@
 import { readMovieIntake } from "./acquisition-state";
 import path from "node:path";
-import { createHash } from "node:crypto";
-import type { AppSettings } from "@podible/application/settings-schema";
-import type { Access } from "../runtime/store-ports";
-import type { MovieAcquisition, MovieTarget } from "./repo";
+
+import type { MovieAcquisition, MovieTarget, MovieRepo } from "./repo";
 
 export function movieRoots(root: string, serverViewRoot: string) {
   if (!path.isAbsolute(root) || !path.isAbsolute(serverViewRoot))
@@ -15,21 +13,7 @@ export function movieRoots(root: string, serverViewRoot: string) {
   };
 }
 
-export function movieConfigurationIdentity(settings: AppSettings, clientId: string): string {
-  return createHash("sha256")
-    .update(
-      JSON.stringify([
-        settings.movies.managedRoot,
-        clientId,
-        settings.movies.plexUrl,
-        settings.movies.plexSectionId,
-        settings.movies.plexViewPath,
-      ]),
-    )
-    .digest("hex");
-}
-
-export function movieRequest(repo: Access<"movies">["movies"], acquisition: MovieAcquisition) {
+export function movieRequest(repo: Pick<MovieRepo, "target" | "movie" | "demand">, acquisition: MovieAcquisition) {
   const target = repo.target(acquisition.target_id);
   const movie = target && repo.movie(target.movie_id);
   if (!target || !movie) throw Error("Invalid movie acquisition identity");
@@ -43,17 +27,19 @@ export function movieRequest(repo: Access<"movies">["movies"], acquisition: Movi
   return { target, movie, assertDemand };
 }
 
-export function movieCandidates(books: Access<"movies" | "contentLoss" | "releaseHealth" | "retention">, acquisition: MovieAcquisition, target: MovieTarget, jobId: number) {
-  const repo = books.movies;
+export function movieCandidates(repo: Pick<MovieRepo, "target" | "acquisition" | "downloads" | "version">, inputs: {
+  retryKeys(): string[];
+  retiredDownloads(): Set<number>;
+  nukedVersion(): number | undefined;
+}, acquisition: MovieAcquisition, target: MovieTarget, jobId: number) {
   // Search inputs may be cached. A later committed effect always supersedes
   // the corresponding state in that initial snapshot.
   const { manualOffer, feedOffers } = readMovieIntake(acquisition.decision_json) ?? {};
   const manual = { manualOffer, feedOffers };
-  const repairs = books.contentLoss.retryDownloads({ namespace: "movie-target", id: String(target.id) });
-  const retry = new Set(repairs.map(d => d.offer_key));
+  const retry = new Set(inputs.retryKeys());
   // Eviction permits selection again, not missing-seed recovery.
   const retired = target.active_version_id === null
-    ? books.releaseHealth.importedMovieSources(target.id, books.retention.retiredFileIds(target.id))
+    ? inputs.retiredDownloads()
     : null;
   const prior = repo.downloads(target.id).filter(download => !retry.has(download.offer_key) && !retired?.has(download.id));
   const initial = {
@@ -80,7 +66,7 @@ export function movieCandidates(books: Access<"movies" | "contentLoss" | "releas
   };
   const current = initial.current;
   const replacingNukedCurrent = () => Boolean(current &&
-    books.releaseHealth.currentMovieNuke(target.id)?.versionId ===
+    inputs.nukedVersion() ===
       (initial.currentVersionId ?? target.active_version_id));
   return { initial, manual, current, replacingNukedCurrent, assertChoice };
 }

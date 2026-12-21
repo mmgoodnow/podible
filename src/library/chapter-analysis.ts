@@ -1,5 +1,6 @@
 import { assertActive, log, type LogSink } from "@podible/application/capabilities";
-import { type Stores, type Settings } from "../runtime/capabilities";
+import type { BookAssets } from "./book-assets";
+import type { ChapterStore } from "./chapter-store";
 import { checkChunk, chunkDigest, type EpubChapterEntry, type EpubTextKind, type EpubWord, type StoredTranscriptPayload,
   type StoredTranscriptUtterance, type TranscriptChunkPlan, type TranscriptSegment, type TranscriptWord,
   type PersistedTranscriptChunk, type TranscribedChunk } from "./chapter-evidence";
@@ -20,18 +21,28 @@ import { promises as fsPromises } from "node:fs";
 
 import { meterWhisperTranscription, WHISPER_TRANSCRIPTION_MODEL } from "../agent-usage";
 import { configDir, ensureConfigDirSync } from "../config";
-import type { AppSettings } from "@podible/application/settings-schema";
 import type { AssetFileRow, AssetRow, BookRow, JobRow, ManifestationRow } from "../app-types";
 import { readFfprobeChapters } from "../media/probe-cache";
-import type { Access } from "../runtime/store-ports";
 import { slugify } from "../utils/strings";
-import { runAgenticChapterCurationDetailed } from "./chapter-curation";
+import type { ChapterCurationContext, ChapterCurationDetailedResult } from "./chapter-curation";
 import { rethrowChapterExecutionError, type ChapterExecutionContext } from "./chapter-execution";
 import type { ChapterCurationTiming } from "./chapter-curation";
 
-type TranscriptReads = Access<"assets" | "chapters">;
-type TranscriptStatusReads = TranscriptReads & Access<"findQueuedOrRunningJobByManifestation">;
-type ChapterQueue = Access<"assets" | "findQueuedOrRunningJobByManifestation" | "createJob">;
+type TranscriptReads = {
+  assets: Pick<BookAssets, "getManifestationWithContainers">;
+  chapters: Pick<ChapterStore, "transcript">;
+};
+type Editions = { assets: Pick<BookAssets, "editions"> };
+type ChapterJobs = {
+  findQueuedOrRunningJobByManifestation(type: "chapter_analysis", id: number): JobRow | null;
+};
+type TranscriptStatusReads = Editions & ChapterJobs & {
+  assets: Pick<BookAssets, "getAssetFiles">;
+  chapters: Pick<ChapterStore, "analysis" | "transcript">;
+};
+type ChapterQueue = Editions & ChapterJobs & {
+  createJob(input: { type: "chapter_analysis"; bookId: number; payload: { manifestationId: number; text: "published" } }): JobRow;
+};
 
 const CHAPTER_ANALYSIS_SOURCE = "whisper_transcript";
 const CHAPTER_ANALYSIS_ALGORITHM_VERSION = "2026-04-22-atempo-2x-v1";
@@ -220,16 +231,30 @@ type GlossaryTermStats = {
   chapterHits: Set<number>;
 };
 
-type ChapterAnalysisContext = ChapterExecutionContext & Stores<"catalog" | "assets" | "chapters"> & Settings & LogSink & {
-  chapterStage?: { fingerprint: string; ebookAssetId: number | null; transcript: string | null; ready: (path: string) => void };
-};
+type ChapterBook = Pick<BookRow, "id" | "title" | "author" | "language">;
+type ChapterJob = Pick<JobRow, "id" | "attempt_count">;
 
-type ChapterAnalysisDeps = {
+export type ChapterAnalysisDeps = {
   loadEpubEntries: typeof loadEpubEntries;
   extractChunkClip: typeof extractChunkClip;
-  transcribeChunk: typeof transcribeChunk;
-  runAgenticCuration: typeof runAgenticChapterCurationDetailed;
+  transcribeChunk(language: string | null, clipPath: string, prompt: string): Promise<TranscribedChunk>;
+  runAgenticCuration(ctx: ChapterCurationContext): Promise<ChapterCurationDetailedResult>;
 };
+
+type Transcription = Pick<ChapterAnalysisDeps, "extractChunkClip" | "transcribeChunk" | "loadEpubEntries">;
+type Curation = Pick<ChapterAnalysisDeps, "runAgenticCuration" | "loadEpubEntries">;
+export type ChapterAnalysisContext = LogSink & {
+  assertOperationActive(): void;
+  inputs(): ReturnType<typeof chapterInputs>;
+  book(): ChapterBook | null;
+  transcript(): { status: string; fingerprint: string; transcript_path: string | null } | null;
+  analysisStatus(): string | null;
+  saveAnalysis(input: Omit<Parameters<ChapterStore["saveAnalysis"]>[0], "manifestationId">): void;
+} & (
+  | { stage: "transcribe"; transcription: Transcription | null;
+      saveTranscript(input: Omit<Parameters<ChapterStore["saveTranscript"]>[0], "manifestationId">): void }
+  | { stage: "curate"; curation: Curation | null; decisions: NonNullable<ChapterExecutionContext["decisions"]> }
+);
 
 type ExtractChunkArgs = {
   asset: AssetRow;
@@ -475,11 +500,11 @@ export async function computeEpubWordCount(epubPath: string): Promise<number | n
   return entries.reduce((sum, entry) => sum + entry.wordCount, 0);
 }
 
-function selectPreferredAudioAssetsForBook(repo: Access<"assets">, bookId: number): AssetRow[] {
+function selectPreferredAudioAssetsForBook(repo: Editions, bookId: number): AssetRow[] {
   return repo.assets.editions(bookId).audio?.containers ?? [];
 }
 
-function selectAudioAssetsForManifestation(repo: Access<"assets">, bookId: number, manifestationId: number): AssetRow[] {
+function selectAudioAssetsForManifestation(repo: Editions, bookId: number, manifestationId: number): AssetRow[] {
   return repo.assets.editions(bookId).options.find(entry =>
     entry.manifestation.id === manifestationId && entry.manifestation.kind === "audio")?.containers ?? [];
 }
@@ -845,17 +870,12 @@ export function promptForChunk(book: Pick<BookRow, "title" | "author" | "languag
 }
 
 export async function transcribeChunk(
-  settings: AppSettings,
-  clipPath: string,
-  prompt: string,
-  book: BookRow,
-  manifestation?: Pick<ManifestationRow, "language"> | null
+  apiKey: string, timeoutMs: number, transcriptionLanguage: string | null, clipPath: string, prompt: string,
 ): Promise<TranscribedChunk> {
-  const apiKey = settings.agents.apiKey.trim();
+  apiKey = apiKey.trim();
   if (!apiKey) throw new Error("OpenAI API key not configured");
-  const requestTimeoutMs = Math.max(TRANSCRIPTION_TIMEOUT_MS, Math.trunc(settings.agents.timeoutMs || 30_000));
+  const requestTimeoutMs = Math.max(TRANSCRIPTION_TIMEOUT_MS, Math.trunc(timeoutMs || 30_000));
   const client = new OpenAI({ apiKey, timeout: requestTimeoutMs });
-  const transcriptionLanguage = transcriptionLanguageForBook(book, manifestation);
   const response = await meterWhisperTranscription(() => client.audio.transcriptions.create(
     {
       file: createReadStream(clipPath),
@@ -1114,7 +1134,7 @@ async function persistTranscriptArtifact(manifestationId: number, fingerprint: s
   return filePath;
 }
 
-export function hasStoredManifestationTranscriptPayload(repo: Access<"chapters">, manifestationId: number): boolean {
+export function hasStoredManifestationTranscriptPayload(repo: Pick<TranscriptReads, "chapters">, manifestationId: number): boolean {
   const row = repo.chapters.transcript(manifestationId);
   return Boolean(row && row.status === "succeeded" && row.transcript_path);
 }
@@ -1136,6 +1156,10 @@ export async function loadStoredManifestationTranscriptPayload(
 ): Promise<StoredTranscriptPayload | null> {
   const current = await currentTranscriptPath(repo, manifestationId);
   if (!current) return null;
+  return readTranscriptPayload(current);
+}
+
+async function readTranscriptPayload(current: string): Promise<StoredTranscriptPayload | null> {
   const file = Bun.file(current);
   if (!(await file.exists())) return null;
   try {
@@ -1255,7 +1279,7 @@ async function computeManifestationFingerprint(containers: Array<{ asset: AssetR
     .digest("hex");
 }
 
-async function loadGlossary(ctx: LogSink, deps: ChapterAnalysisDeps, epubPath: string | null): Promise<string[]> {
+async function loadGlossary(ctx: LogSink, deps: Pick<Transcription, "loadEpubEntries">, epubPath: string | null): Promise<string[]> {
   if (!epubPath) return [];
   try {
     return extractGlossaryTerms(await deps.loadEpubEntries(epubPath));
@@ -1269,11 +1293,10 @@ async function transcribeAssetWithDeps(
   ctx: ChapterExecutionContext & LogSink,
   asset: AssetRow,
   files: AssetFileRow[],
-  book: BookRow,
+  book: ChapterBook,
   manifestation: ManifestationRow,
-  settings: AppSettings,
-  deps: ChapterAnalysisDeps,
-  job: JobRow,
+  deps: Transcription,
+  job: ChapterJob,
   glossary: string[]
 ): Promise<{
   transcriptWords: TranscriptWord[];
@@ -1333,7 +1356,7 @@ async function transcribeAssetWithDeps(
               ctx,
               `[chapter-analysis] job=${job.id} asset=${asset.id} chunk=${plan.index + 1}/${plans.length} stage=transcribe clip=${JSON.stringify(clipPath)}`
             );
-            return deps.transcribeChunk(settings, clipPath!, prompt, book, manifestation);
+            return deps.transcribeChunk(transcriptionLanguageForBook(book, manifestation), clipPath!, prompt);
           });
           assertActive(ctx);
           const persisted = await persistTranscriptChunk(chunkCacheDir, plan, transcribed);
@@ -1378,7 +1401,7 @@ export async function queueChapterAnalysisForManifestation(
   return queueChapterAnalysisForManifestationRow(repo, bookId, manifestationId);
 }
 
-async function queueChapterAnalysisForManifestationRow(repo: Access<"findQueuedOrRunningJobByManifestation" | "createJob">, bookId: number, manifestationId: number): Promise<JobRow | null> {
+async function queueChapterAnalysisForManifestationRow(repo: Pick<ChapterQueue, "findQueuedOrRunningJobByManifestation" | "createJob">, bookId: number, manifestationId: number): Promise<JobRow | null> {
   const existing = repo.findQueuedOrRunningJobByManifestation("chapter_analysis", manifestationId);
   if (existing) return existing;
   return repo.createJob({
@@ -1388,14 +1411,16 @@ async function queueChapterAnalysisForManifestationRow(repo: Access<"findQueuedO
   });
 }
 
-const chapterPayload = z.object({
+export const chapterPayload = z.object({
   manifestationId: z.number().int().positive(), text: z.literal("published").optional(),
   ebookAssetId: z.number().int().positive().nullish(),
 });
 
 // Requests pin the recording, including a reader's explicit alternate. The
 // companion text is resolved at execution, then fenced by the stage fingerprint.
-export function chapterInputs(repo: Access<"assets">, job: JobRow) {
+export function chapterInputs(repo: {
+  assets: Pick<BookAssets, "getManifestationWithContainers" | "getAssetWithFiles" | "editions">;
+}, job: Pick<JobRow, "book_id" | "payload_json">) {
   const input = chapterPayload.parse(JSON.parse(job.payload_json ?? "null"));
   const audio = repo.assets.getManifestationWithContainers(input.manifestationId);
   if (!audio?.containers.length || audio.manifestation.kind !== "audio") return null;
@@ -1407,6 +1432,7 @@ export function chapterInputs(repo: Access<"assets">, job: JobRow) {
   }
   const current = input.text || input.ebookAssetId ? repo.assets.editions(job.book_id).ebookAsset : null;
   const text = current?.mime === "application/epub+zip" ? repo.assets.getAssetWithFiles(current.id) : null;
+  if (text && text.asset.book_id !== job.book_id) throw new Error("Chapter input ownership changed");
   return { audio, text };
 }
 
@@ -1415,7 +1441,7 @@ export function chapterInputs(repo: Access<"assets">, job: JobRow) {
  * no chapters_json. Called once at server startup so existing books get curated
  * without manual intervention.
  */
-export async function queuePendingCurationJobs(repo: ChapterQueue & Access<"chapters">): Promise<number> {
+export async function queuePendingCurationJobs(repo: ChapterQueue & { chapters: Pick<ChapterStore, "booksNeedingCuration"> }): Promise<number> {
   const bookIds = repo.chapters.booksNeedingCuration();
   for (const bookId of bookIds) {
     await queueChapterAnalysisForBook(repo, bookId);
@@ -1593,38 +1619,24 @@ async function buildEmbeddedChaptersForContainers(
 }
 
 async function tryAgenticCuration(
-  ctx: ChapterExecutionContext & Stores<"assets" | "catalog">,
+  ctx: ChapterExecutionContext,
+  book: ChapterBook,
   manifestation: ManifestationRow,
   audioContainers: Array<{ asset: AssetRow; files: AssetFileRow[] }>,
-  payload: { manifestationId?: number; ebookAssetId?: number },
-  settings: AppSettings,
+  ebookPath: string,
   combinedFingerprint: string,
-  runCuration: typeof runAgenticChapterCurationDetailed,
-  loadEntries: typeof loadEpubEntries,
-  transcriptPath: string | null
+  deps: Curation,
+  transcriptPath: string
 ): Promise<AgenticCurationResult | null> {
-  if (!settings.agents.apiKey.trim()) return null;
-  if (!payload.ebookAssetId) return null;
-  if (audioContainers.length === 0) return null;
-
-  const ebookAsset = ctx.repo.assets.getAssetWithFiles(payload.ebookAssetId);
-  const ebookFile = ebookAsset?.files[0];
-  if (!ebookFile) return null;
-
-  const bookId = audioContainers[0]!.asset.book_id;
-  const book = ctx.repo.catalog.getBookRow(bookId);
-  if (!book) return null;
-
   let epubEntries: EpubChapterEntry[];
   try {
     assertActive(ctx);
-    epubEntries = await loadEntries(ebookFile.path);
+    epubEntries = await deps.loadEpubEntries(ebookPath);
   } catch (error) {
     rethrowChapterExecutionError(ctx, error);
     return null;
   }
 
-  if (!transcriptPath) return null;
   const transcript = publicStoredTranscriptPayload(JSON.parse(await Bun.file(transcriptPath).text()) as StoredTranscriptPayload);
 
   const embeddedChapters = await buildEmbeddedChaptersForContainers(audioContainers);
@@ -1637,11 +1649,11 @@ async function tryAgenticCuration(
   await mkdir(curationRunDir, { recursive: true });
 
   try {
-    const result = await runCuration({
+    assertActive(ctx);
+    const result = await deps.runAgenticCuration({
       book,
       manifestation,
       containers: audioContainers,
-      settings,
       durationMs: totalDurationMs,
       epubEntries,
       transcript,
@@ -1696,215 +1708,98 @@ async function tryAgenticCuration(
 
 export async function processChapterAnalysisJob(
   ctx: ChapterAnalysisContext,
-  job: JobRow,
-  deps: Partial<ChapterAnalysisDeps> = {}
-): Promise<"done"> {
-  const resolvedDeps: ChapterAnalysisDeps = {
-    loadEpubEntries,
-    extractChunkClip,
-    transcribeChunk,
-    runAgenticCuration: runAgenticChapterCurationDetailed,
-    ...deps,
-  };
-  const jobStartedAt = performance.now();
-  assertActive(ctx);
-  if (!job.payload_json) return "done";
-  const inputs = chapterInputs(ctx.repo, job);
-  if (!inputs) return "done";
-  const { audio: manifestationData, text: ebookAsset } = inputs;
-  const manifestationId = manifestationData.manifestation.id;
-  const payload = { manifestationId, ebookAssetId: ebookAsset?.asset.id };
-  if (ctx.chapterStage && ctx.chapterStage.ebookAssetId !== (payload.ebookAssetId ?? null))
-    throw new Error("Chapter inputs changed");
-  const audioContainers = manifestationData.containers;
+  job: ChapterJob & { fingerprint: string; ebookAssetId: number | null; transcript: string | null },
+): Promise<string | null> {
+  const startedAt = performance.now();
+  const { assertOperationActive: active, onLog } = ctx;
+  active();
+  const inputs = ctx.inputs();
+  if (!inputs) return null;
+  const { audio: { manifestation, containers }, text } = inputs;
+  if (job.ebookAssetId !== (text?.asset.id ?? null)) throw new Error("Chapter inputs changed");
+  const book = ctx.book();
+  if (!book) return null;
 
-  const bookId = audioContainers[0]!.asset.book_id;
-  const book = ctx.repo.catalog.getBookRow(bookId);
-  if (!book) {
-    return "done";
-  }
-
-  // Compute the combined manifestation fingerprint.
-  assertActive(ctx);
-  const combinedFingerprint = await computeManifestationFingerprint(audioContainers);
-  const row = ctx.repo.chapters.transcript(manifestationId);
-  const existingCachedPayload = row?.status === "succeeded" && row.fingerprint === combinedFingerprint && row.transcript_path
-    ? await loadStoredManifestationTranscriptPayload(ctx.repo, manifestationId) : null;
-  let transcriptPath = existingCachedPayload ? row!.transcript_path : null;
-  if (ctx.chapterStage && (ctx.chapterStage.fingerprint !== combinedFingerprint ||
-      (ctx.chapterStage.transcript && ctx.chapterStage.transcript !== transcriptPath)))
+  const fingerprint = await computeManifestationFingerprint(containers);
+  const row = ctx.transcript();
+  const cached = row?.status === "succeeded" && row.fingerprint === fingerprint && row.transcript_path
+    ? await readTranscriptPayload(row.transcript_path) : null;
+  const transcriptPath = cached ? row!.transcript_path : null;
+  if (job.fingerprint !== fingerprint || (ctx.stage === "curate" && (!transcriptPath || transcriptPath !== job.transcript)))
     throw new Error("Chapter inputs changed or the completed transcript is missing");
-  if (await computeManifestationFingerprint(audioContainers) !== combinedFingerprint)
+  if (await computeManifestationFingerprint(containers) !== fingerprint)
     throw new Error("Chapter audio changed during analysis; request a new analysis job");
-  assertActive(ctx);
-  const allCached = Boolean(existingCachedPayload);
+  active();
+  if (ctx.stage === "transcribe" && !cached && !ctx.transcription) return null;
 
-  const settings = ctx.getSettings();
-  if (!allCached && !settings.agents.apiKey.trim()) {
-    return "done";
-  }
+  const evidence = { source: CHAPTER_ANALYSIS_SOURCE, algorithmVersion: CHAPTER_ANALYSIS_ALGORITHM_VERSION, fingerprint };
+  if (!ctx.analysisStatus()) ctx.saveAnalysis({ ...evidence, status: "pending" });
 
-  const existingAnalysisRow = ctx.repo.chapters.analysis(manifestationId);
-  if (!existingAnalysisRow) {
-    ctx.repo.chapters.saveAnalysis({
-      manifestationId,
-      status: "pending",
-      source: CHAPTER_ANALYSIS_SOURCE,
-      algorithmVersion: CHAPTER_ANALYSIS_ALGORITHM_VERSION,
-      fingerprint: combinedFingerprint,
-      chaptersJson: null,
-      debugJson: null,
-      resolvedBoundaryCount: 0,
-      totalBoundaryCount: 0,
-      error: null,
-    });
-  }
-
-  // Load the epub once for glossary building.
-  const ebookFile = ebookAsset?.asset.mime === "application/epub+zip" ? ebookAsset.files[0] : null;
-  const glossary = allCached ? [] : await loadGlossary(ctx, resolvedDeps, ebookFile?.path ?? null);
-
-  let totalChunkCount = 0;
-  let totalWordCount = 0;
-  let transcriptSource: "new" | "cached" = allCached ? "cached" : "new";
-
+  const epubPath = text?.asset.mime === "application/epub+zip" ? text.files[0]?.path : null;
   try {
-    assertActive(ctx);
-    if (allCached && existingCachedPayload) {
-      // Reuse existing manifestation transcript — count words for logging.
-      totalWordCount = transcriptWordsFromStoredPayload(existingCachedPayload).length;
-    } else {
-      // Transcribe each container sequentially, collect per-asset payloads,
-      // then combine and persist a single manifestation-level transcript.
-      if (ctx.repo.chapters.transcript(manifestationId)?.status !== "succeeded") {
-        ctx.repo.chapters.saveTranscript({
-          manifestationId,
-          status: "pending",
-          source: CHAPTER_ANALYSIS_SOURCE,
-          algorithmVersion: CHAPTER_ANALYSIS_ALGORITHM_VERSION,
-          fingerprint: combinedFingerprint,
-          error: null,
-        });
-      }
+    if (ctx.stage === "transcribe") {
+      if (transcriptPath) return transcriptPath;
+      if (!ctx.transcription) return null;
+      const glossary = await loadGlossary({ onLog }, ctx.transcription, epubPath ?? null);
+      active();
+      if (ctx.transcript()?.status !== "succeeded") ctx.saveTranscript({ ...evidence, status: "pending" });
 
-      const perAssetPayloads: Array<{ payload: StoredTranscriptPayload; durationMs: number }> = [];
-      for (const container of audioContainers) {
+      const parts: Array<{ payload: StoredTranscriptPayload; durationMs: number }> = [];
+      for (const { asset, files } of containers) {
         const transcript = await transcribeAssetWithDeps(
-          ctx,
-          container.asset,
-          container.files,
-          book,
-          manifestationData.manifestation,
-          settings,
-          resolvedDeps,
-          job,
-          glossary
+          { assertOperationActive: active, onLog }, asset, files, book, manifestation, ctx.transcription,
+          { id: job.id, attempt_count: job.attempt_count }, glossary
         );
-        totalChunkCount += transcript.plans.length;
-        totalWordCount += transcript.transcriptWords.length;
-        transcriptSource = "new";
-        perAssetPayloads.push({
+        parts.push({
           payload: storedTranscriptPayload(transcript.transcriptWords, transcript.plans, transcript.transcriptSegments),
-          durationMs: assetDurationMs(container.asset, container.files),
+          durationMs: assetDurationMs(asset, files),
         });
       }
 
-      // Combine per-asset payloads with time offsets into one manifestation transcript.
-      const combinedPayload = combineStoredTranscriptPayloads(perAssetPayloads);
-      const transcriptJson = JSON.stringify(combinedPayload);
-      assertActive(ctx);
-      const newTranscriptPath = await persistTranscriptArtifact(manifestationId, combinedFingerprint, transcriptJson);
-      if (await computeManifestationFingerprint(audioContainers) !== combinedFingerprint)
+      active();
+      const contents = JSON.stringify(combineStoredTranscriptPayloads(parts));
+      const path = await persistTranscriptArtifact(manifestation.id, fingerprint, contents);
+      if (await computeManifestationFingerprint(containers) !== fingerprint)
         throw new Error("Audio changed before transcript publication");
-      assertActive(ctx);
-      ctx.repo.chapters.saveTranscript({
-        manifestationId,
-        status: "succeeded",
-        source: CHAPTER_ANALYSIS_SOURCE,
-        algorithmVersion: CHAPTER_ANALYSIS_ALGORITHM_VERSION,
-        fingerprint: combinedFingerprint,
-        transcriptPath: newTranscriptPath,
-        error: null,
-      });
-      transcriptPath = newTranscriptPath;
+      active();
+      ctx.saveTranscript({ ...evidence, status: "succeeded", transcriptPath: path });
+      return path;
     }
 
-    if (ctx.chapterStage && !ctx.chapterStage.transcript) {
-      if (!transcriptPath) throw new Error("Transcript was not published");
-      ctx.chapterStage.ready(transcriptPath);
-      return "done";
-    }
+    if (!cached || !transcriptPath) throw new Error("Transcript was not published");
+    const totalWordCount = transcriptWordsFromStoredPayload(cached).length;
+    const curation = ctx.curation && epubPath ? await tryAgenticCuration(
+      { assertOperationActive: active, decisions: ctx.decisions }, book, manifestation, containers,
+      epubPath, fingerprint, ctx.curation, transcriptPath
+    ) : null;
 
-    // Run agentic chapter curation once for the whole manifestation.
-    const curationResult = await tryAgenticCuration(
-      ctx,
-      manifestationData.manifestation,
-      audioContainers,
-      payload,
-      settings,
-      combinedFingerprint,
-      resolvedDeps.runAgenticCuration,
-      resolvedDeps.loadEpubEntries,
-      transcriptPath
-    );
-
-    assertActive(ctx);
-    ctx.repo.chapters.saveAnalysis({
-      manifestationId,
-      status: "succeeded",
-      source: CHAPTER_ANALYSIS_SOURCE,
-      algorithmVersion: CHAPTER_ANALYSIS_ALGORITHM_VERSION,
-      fingerprint: combinedFingerprint,
-      chaptersJson: curationResult?.chaptersJson ?? null,
+    active();
+    ctx.saveAnalysis({
+      ...evidence, status: "succeeded",
+      chaptersJson: curation?.chaptersJson ?? null,
       debugJson: JSON.stringify({
-        transcriptSource,
-        chunkCount: totalChunkCount,
-        transcriptWordCount: totalWordCount,
-        model: TIMESTAMP_TRANSCRIPTION_MODEL,
-        ...(curationResult?.debugInfo ?? {}),
+        transcriptSource: "cached", chunkCount: 0, transcriptWordCount: totalWordCount,
+        model: TIMESTAMP_TRANSCRIPTION_MODEL, ...(curation?.debugInfo ?? {}),
       }),
-      resolvedBoundaryCount: curationResult?.resolvedBoundaryCount ?? 0,
-      totalBoundaryCount: curationResult?.totalBoundaryCount ?? 0,
-      error: null,
+      resolvedBoundaryCount: curation?.resolvedBoundaryCount ?? 0,
+      totalBoundaryCount: curation?.totalBoundaryCount ?? 0,
     });
-    assertActive(ctx);
-    const totalJobMs = Math.round((performance.now() - jobStartedAt) * 100) / 100;
-    log(
-      ctx,
-      `[chapter-analysis] job=${job.id} manifestation=${manifestationId} containers=${audioContainers.length} chunks=${totalChunkCount} words=${totalWordCount} source=${transcriptSource} chapters=${curationResult?.chaptersJson ? "yes" : "no"} success=1 total_ms=${totalJobMs}`
-    );
-    return "done";
+    active();
+    const elapsed = Math.round((performance.now() - startedAt) * 100) / 100;
+    log({ onLog }, `[chapter-analysis] job=${job.id} manifestation=${manifestation.id} containers=${containers.length} chunks=0 words=${totalWordCount} source=cached chapters=${curation?.chaptersJson ? "yes" : "no"} success=1 total_ms=${elapsed}`);
+    return null;
   } catch (error) {
-    rethrowChapterExecutionError(ctx, error);
+    rethrowChapterExecutionError({ assertOperationActive: active }, error);
     const message = (error as Error).message;
-    // Mark the manifestation transcript as failed if it was in progress.
-    const currentTranscript = ctx.repo.chapters.transcript(manifestationId);
-    if (!currentTranscript || currentTranscript.status !== "succeeded") {
-      ctx.repo.chapters.saveTranscript({
-        manifestationId,
-        status: "failed",
-        source: CHAPTER_ANALYSIS_SOURCE,
-        algorithmVersion: CHAPTER_ANALYSIS_ALGORITHM_VERSION,
-        fingerprint: combinedFingerprint,
-        transcriptPath: currentTranscript?.transcript_path ?? null,
-        error: message,
+    if (ctx.stage === "transcribe") {
+      const current = ctx.transcript();
+      if (current?.status !== "succeeded") ctx.saveTranscript({
+        ...evidence, status: "failed", transcriptPath: current?.transcript_path ?? null, error: message,
       });
     }
-    const currentAnalysis = ctx.repo.chapters.analysis(manifestationId);
-    if (!currentAnalysis || currentAnalysis.status !== "succeeded") {
-      ctx.repo.chapters.saveAnalysis({
-        manifestationId,
-        status: "failed",
-        source: CHAPTER_ANALYSIS_SOURCE,
-        algorithmVersion: CHAPTER_ANALYSIS_ALGORITHM_VERSION,
-        fingerprint: combinedFingerprint,
-        chaptersJson: null,
-        debugJson: JSON.stringify({ error: message }),
-        resolvedBoundaryCount: 0,
-        totalBoundaryCount: 0,
-        error: message,
-      });
-    }
+    if (ctx.analysisStatus() !== "succeeded") ctx.saveAnalysis({
+      ...evidence, status: "failed", debugJson: JSON.stringify({ error: message }), error: message,
+    });
     throw error;
   }
 }

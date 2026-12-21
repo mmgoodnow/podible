@@ -92,13 +92,14 @@ function tvIngress(f: TvHost) {
   return { viewer, linked, feed, instance, reads, media, services, send, rpc };
 }
 
-// Observe real committed decisions at the operation boundary, not just two calls
-// that happened to hit the same uniqueness constraint.
-function traceAdmissions(f: TvHost) {
+// Trace each decision on its writer's connection. The other connection
+// cannot see the worker's changes until its outer guarded transaction ends.
+function traceAdmissions(f: TvHost, worker?: TvHost["repo"]) {
   const admit = admission.admitTvDemand;
   const trace: unknown[] = [];
-  const state = () => [f.repo.tv.requests().length, f.repo.listJobsByType("tv_acquire").length];
   const probe = spyOn(admission, "admitTvDemand").mockImplementation(input => {
+    const writer = input.source === "seerr" && worker ? worker : f.repo;
+    const state = () => [writer.tv.requests().length, writer.listJobsByType("tv_acquire").length];
     const before = state();
     const result = admit(input);
     trace.push([input.source, result.map(row => row.requestId), before, state()]);
@@ -146,7 +147,7 @@ test("A1.3 admit user and Seerr demand once through the same operation", async (
   const ingress = tvIngress(f);
   using workerDb = openDatabase(f.db.filename);
   const worker = new BooksRepo(workerDb);
-  using owner = traceAdmissions(f);
+  using owner = traceAdmissions(f, worker);
   const entered = Promise.withResolvers<void>(), resume = Promise.withResolvers<void>();
   using catalog = spyOn(configuredTvCatalog(f.settings), "resolve").mockImplementation(async () => {
     entered.resolve();
@@ -160,6 +161,8 @@ test("A1.3 admit user and Seerr demand once through the same operation", async (
     expect(f.db.inTransaction).toBe(false);
     expect(await operationDispatcher({ ...f.context, repo: worker, ...ingress.services })()).toBe(true);
     expect(worker.getJobStatus(syncId)).toBe("succeeded");
+    expect(f.repo.tv.requests()).toHaveLength(1);
+    expect(f.repo.listJobsByType("tv_acquire")).toMatchObject([{ status: "queued" }]);
   } finally { resume.resolve(); }
   const { request } = await pending;
   const { imported, jobId, attempt } = sharedClaims(f, ingress, request.requestId, request.targetId);

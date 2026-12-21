@@ -11,12 +11,11 @@ import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
-import { testWorker } from "../fixtures/native-worker";
+import { testWorker, type WorkerHost } from "../fixtures/native-worker";
 import { crossSeedCommandSchema } from "../../src/media/cross-seed-state";
 import { queueCrossSeed, type CrossSeedAdapters } from "../../src/media/cross-seed";
 import { inspectMetainfo } from "../../src/media/metainfo";
 import { TorrentNotFoundError, type TorrentClient, type DownloadLocation } from "../../src/media/torrent-client";
-import type { WorkerContext } from "../../src/worker/context";
 import { materializeReuseLayout } from "../../src/media/reuse-layout";
 
 export async function fixture(original = "abcdefgh", desired = "abcdefgh", sidecar = "", cancelAcquisitionJob = false, descriptor?: Uint8Array) {
@@ -63,7 +62,7 @@ export async function fixture(original = "abcdefgh", desired = "abcdefgh", sidec
   // Native clone correctness/unsupported behavior is covered by reuse-layout tests.
   const materialize = materializeReuseLayout;
   const adapters: CrossSeedAdapters = { client: () => client, fetchMetainfo: async () => metainfo, materialize, pollMs: 1, maxPolls: 20 };
-  const ctx: WorkerContext = { repo, getSettings: () => repo.getSettings(), crossSeedAdapters: adapters };
+  const ctx: WorkerHost = { repo, getSettings: () => repo.getSettings(), crossSeedAdapters: adapters };
   const command = crossSeedCommandSchema.parse({ operationId: randomUUID(), scope, releaseId,
     policy: { minimumReuseRatio: 0.4, maximumExtraBytes: 8 } });
   return { root, db, repo, ctx, command, canonical, metadata, version, adapters, metainfo,

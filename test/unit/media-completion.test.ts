@@ -9,7 +9,6 @@ import { observeOne } from "../fixtures/observe-one";
 import { watchDownloads } from "../../src/media/download-observation";
 import { plexSubscription } from "../../src/worker/media-completion";
 import { activateVerified } from "@podible/engine/activation";
-import type { WorkerContext } from "../../src/worker/context";
 import { Database } from "bun:sqlite";
 import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
@@ -110,7 +109,7 @@ function admittedTv(repo: BooksRepo) {
   return { acquisition, job: repo.getJob(acquisition.job_id!)!, episode: request.episodeIds[0]! };
 }
 
-async function observeTurns(ctx: Parameters<typeof observeOne>[0],
+async function observeTurns(ctx: Pick<Parameters<typeof observeOne>[0], "downloadNetworkAvailable">,
   watch: Parameters<typeof observeOne>[2], elapsed: (delay: number) => void, revokeOnProbe = false) {
   using db = new Database(":memory:");
   initializeApplication(db);
@@ -231,7 +230,7 @@ test("concurrent recovery checks share anonymous requests; either host respondin
   expect(await available()).toBe(false);
 });
 
-async function plexTurns(ctx: Pick<WorkerContext, "onPlexChange">, input: {
+async function plexTurns(ctx: Parameters<typeof plexSubscription>[0], input: {
   section:string; timing:{plexAttempts:number;plexRetryMs?:number}; failure:string;
   assertActive():void; isStaged():boolean; attempt(scan:boolean):Promise<boolean>;
 }, expectedDelay?: number) {

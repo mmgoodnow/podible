@@ -4,13 +4,14 @@ import { Database } from "bun:sqlite";
 import { initializeApplication } from "../../src/db";
 import { CURRENT_OPENLIBRARY_METADATA_VERSION, openLibraryMetadataStatus } from "../../src/library/hydration";
 import { BooksRepo } from "../../src/repo";
-import { defaultSettings } from "@podible/application/settings";
-import { processMetadataHydrationJob, queueStaleMetadataHydration } from "../../src/worker/metadata-hydration";
+import { queueStaleMetadataHydration } from "../../src/worker/metadata-hydration";
+import { tickJob } from "../fixtures/native-worker";
 
 describe("Open Library metadata hydration", () => {
   let db: Database;
   let repo: BooksRepo;
   let originalFetch: typeof fetch;
+  const hydrate = (jobId: number) => tickJob({ repo, getSettings: () => repo.getSettings(), onLog() {} }, jobId);
 
   beforeEach(() => {
     db = new Database(":memory:");
@@ -65,11 +66,9 @@ describe("Open Library metadata hydration", () => {
     }) as typeof fetch;
 
     const queued = queueStaleMetadataHydration(repo)!;
-    const running = repo.getJob(queued.id)!;
-    const ctx = { repo, getSettings: () => defaultSettings() };
     let failure: unknown;
     try {
-      await processMetadataHydrationJob(ctx, running);
+      await hydrate(queued.id);
     } catch (error) {
       failure = error;
     }
@@ -129,7 +128,7 @@ describe("Open Library metadata hydration", () => {
     }) as typeof fetch;
 
     const job = queueStaleMetadataHydration(repo)!;
-    await processMetadataHydrationJob({ repo, getSettings: () => defaultSettings() }, repo.getJob(job.id)!);
+    await hydrate(job.id);
 
     expect(repo.catalog.getBook(book.id)?.series).toEqual([]);
     expect(repo.catalog.getBookRow(book.id)?.language).toBe("eng");
@@ -173,7 +172,7 @@ describe("Open Library metadata hydration", () => {
     }) as typeof fetch;
 
     const job = queueStaleMetadataHydration(repo)!;
-    await processMetadataHydrationJob({ repo, getSettings: () => defaultSettings() }, repo.getJob(job.id)!);
+    await hydrate(job.id);
 
     expect(repo.catalog.getBook(book.id)?.series).toEqual([{ key: null, name: "Dungeon Crawler Carl", position: "4" }]);
   });
@@ -203,7 +202,7 @@ describe("Open Library metadata hydration", () => {
     }) as typeof fetch;
 
     const job = queueStaleMetadataHydration(repo)!;
-    await processMetadataHydrationJob({ repo, getSettings: () => defaultSettings() }, repo.getJob(job.id)!);
+    await hydrate(job.id);
 
     expect(repo.catalog.getBook(book.id)?.series).toEqual([{ key: null, name: "Example Series", position: null }]);
   });
@@ -242,7 +241,7 @@ describe("Open Library metadata hydration", () => {
     }) as typeof fetch;
 
     const job = queueStaleMetadataHydration(repo)!;
-    await processMetadataHydrationJob({ repo, getSettings: () => defaultSettings() }, repo.getJob(job.id)!);
+    await hydrate(job.id);
 
     expect(repo.catalog.getBookRow(book.id)?.language).toBe("eng");
     expect(repo.catalog.getBook(book.id)?.identifiers.openlibrary).toBe("/works/OL43426400W");

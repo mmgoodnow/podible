@@ -1,11 +1,14 @@
 import path from "node:path";
 import { promises as fs } from "node:fs";
-import type { Access } from "../runtime/store-ports";
-import { adoptBookContent, bookContentRoot, reconcileBookView } from "./book-storage";
+import { adoptBookContent, bookContentRoot, reconcileBookView, type BookStorageRepo } from "./book-storage";
+
+export type StorageAdoption = BookStorageRepo & {
+  assets: { relocateAssetFile(id: number, previousPath: string, canonicalPath: string): void };
+};
 
 /** Adoption is regular maintenance, not a deployment-specific filesystem migration. */
 export async function reconcileBookStorage(
-  repo: Access<"catalog" | "assets">,
+  repo: StorageAdoption,
   libraryRoot: string,
   assertActive: () => void = () => {},
   bookId?: number,

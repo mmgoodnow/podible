@@ -7,7 +7,6 @@ import path from "node:path";
 import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { runWorker } from "../../src/worker";
-import { processJob } from "../../src/worker/dispatcher";
 import { testWorker } from "../fixtures/native-worker";
 
 test("normal scheduler dispatches one durable observation per slot, including after restart", async () => {
@@ -27,14 +26,12 @@ test("normal scheduler dispatches one durable observation per slot, including af
     rootToken: "22222222-2222-4222-8222-222222222222" });
   let stopped = false;
   const ctx = { repo, getSettings: () => repo.getSettings(), shouldStop: () => stopped, onLog() {},
-    stewardshipAdapters: { connection: null } };
+    stewardshipAdapters: { connection: null, retirement: { daemon: null } }, transferMetricsAdapters: { connection: null } };
 
   try {
     for (offset of [0,0,1]) {
       stopped = false;
-      const runtime = await testWorker(ctx, {
-        processJob: (owned, job) => job.type === "torrent_stewardship_collect" ? processJob(owned, job) : Promise.resolve("done"),
-      });
+      const runtime = await testWorker(ctx);
       const worker = runWorker(ctx, { runtime });
       try {
         const deadline = Date.now() + 5000;

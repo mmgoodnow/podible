@@ -1,3 +1,4 @@
+import { expireCurrentLease, feedTask, type FeedHost } from "../fixtures/feed-worker";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
@@ -13,9 +14,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { discoverCrossSeeds } from "../../src/worker/feed-matching";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
-import type { WorkerContext } from "../../src/worker/context";
 import { fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
 
 const unavailable = () => new APIError(503, { message: "SECRET_PROVIDER_BODY" }, undefined, new Headers());
@@ -54,7 +53,7 @@ async function fixture(beforeMatch: () => void = () => {}, media: "movie" | "tv"
   const releaseIds = repo.releaseInbox.ingest("fixture", [{ title: book.title, provider: "Fixture", mediaType: media,
     guid: "candidate", url: "https://fixture.invalid/book", infoHash: null, sizeBytes: 8, seeders: 1, leechers: 0, raw: {} }], now);
   const job = repo.createJob({ type: "torrent_reuse_feed", payload: { releaseIds }, maxAttempts: 3 });
-  const ctx: WorkerContext = { repo, getSettings: () => repo.getSettings(), onLog() {}, bookFeedMatcher: async ({ targets }) => {
+  const ctx: FeedHost = { repo, getSettings: () => repo.getSettings(), onLog() {}, bookFeedMatcher: async ({ targets }) => {
     beforeMatch();
     return targets.map(target => ({ bookId: target.bookId, media: target.media, releaseIndexes: [0], reason: "Same work" }));
   }, movieFeedMatcher: async ({ targets }) => {
@@ -95,11 +94,20 @@ for (const media of ["movie", "tv", "ebook"] as const) test(media + ": backfill 
   const f = await fixture(() => { calls++; }, media);
   try {
     const ctx = { ...f.ctx, recentWorkMatches: new RecentWorkMatches() };
-    await discoverCrossSeeds(ctx, f.job);
+    await feedTask(ctx, f.job);
     const scope = f.repo.crossSeed.receipts()[0]!.command.scope;
     const [entry] = f.repo.releaseInbox.entries(f.releaseIds);
     const rotated = { ...entry!, result: { ...entry!.result, url: "https://fixture.invalid/new" } };
-    const check = (...entries: typeof rotated[]) => matchRetainedItem(ctx, scope, entries);
+    const check = (...entries: typeof rotated[]) => matchRetainedItem({
+      identify: ctx.recentWorkMatches.identify.bind(ctx.recentWorkMatches),
+      book: id => {
+        const {title, author, language} = f.repo.catalog.getBookRow(id)!;
+        return {title, author, language};
+      },
+      movie: id => f.repo.movies.movie(f.repo.movies.target(id)!.movie_id)!,
+      series: id => f.repo.tv.entry(f.repo.tv.target(id)!.entry_id)!,
+      matchBooks: ctx.bookFeedMatcher!, matchSeries: ctx.tvFeedMatcher!, matchMovies: ctx.movieFeedMatcher!,
+    }, scope, entries);
     expect(await check(rotated)).toEqual([0]);
     expect(calls).toBe(1);
     const other = { ...rotated, id: 600, result: { ...rotated.result, title: "Another release" } };
@@ -153,7 +161,7 @@ for (const change of ["url", "release", "catalog"] as const) test(`shared negati
       expect(f.repo.releaseInbox.ingest(entry.feed_id, [result], new Date().toISOString())).toEqual([]);
     }
     let rematches = 0;
-    await discoverCrossSeeds({ ...f.ctx, bookFeedMatcher: async ({ targets }) => {
+    await feedTask({ ...f.ctx, bookFeedMatcher: async ({ targets }) => {
       rematches++;
       return targets.map(target => ({ bookId: target.bookId, media: target.media, releaseIndexes: [0], reason: "Same work" }));
     } }, jobs[0]!);
@@ -166,9 +174,9 @@ test("repeated discovery uses the same registration receipt and job", async () =
   const f = await fixture();
   try {
     const ctx = f.ctx;
-    await discoverCrossSeeds(ctx, f.job);
+    await feedTask(ctx, f.job);
     const receipt = f.repo.crossSeed.receipts()[0]!;
-    await discoverCrossSeeds(ctx, f.job);
+    await feedTask(ctx, f.job);
     expect(f.repo.crossSeed.receipts()).toEqual([receipt]);
     expect(f.repo.listJobsByType("torrent_reuse")).toHaveLength(1);
   } finally { await f.close(); }
@@ -179,16 +187,27 @@ test("permanent failures, run controls, and lost ownership never become provider
     new LostLease("fixture"), new LostLease("fixture")]) {
     const f = await fixture(() => { throw error; });
     try {
-      await expect(discoverCrossSeeds(f.ctx, f.job)).rejects.toBe(error);
+      await expect(feedTask(f.ctx, f.job)).rejects.toBe(error);
       expect(f.repo.crossSeed.receipts()).toEqual([]);
     } finally { await f.close(); }
   }
   const f = await fixture(() => { throw new APIUserAbortError(); });
   try {
-    const lost = new LostLease("fixture");
-    await expect(discoverCrossSeeds({ ...f.ctx, assertOperationActive() { throw lost; } }, f.job)).rejects.toBe(lost);
+    await expect(feedTask({ ...f.ctx, bookFeedMatcher: async input => {
+      expireCurrentLease(f.repo);
+      return f.ctx.bookFeedMatcher!(input);
+    } }, f.job)).rejects.toBeInstanceOf(LostLease);
     expect(f.repo.crossSeed.receipts()).toEqual([]);
-    await expect(discoverCrossSeeds(f.ctx, f.job)).rejects.toBeInstanceOf(APIUserAbortError);
+    // The real handler turn translates a transient provider error into a suspension.
+    const match = f.ctx.bookFeedMatcher!;
+    let failure: unknown;
+    f.ctx.bookFeedMatcher = async input => {
+      try { return await match(input); }
+      catch (error) { failure = error; throw error; }
+    };
+    await expect(feedTask(f.ctx, f.job)).resolves.toBe("waiting");
+    expect(failure).toBeInstanceOf(APIUserAbortError);
+    expect(f.repo.crossSeed.receipts()).toEqual([]);
   } finally { await f.close(); }
 });
 

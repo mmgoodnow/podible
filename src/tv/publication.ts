@@ -68,8 +68,8 @@ export function reconcileTvView(repo:TvView,roots:TvRoots,active?:()=>void) {
 }
 
 export function publishTvVersion(input:PublicationRequest & {
-  repo:TvPublicationStore; library:TvLibrary; guard?:PublicationGuard; wanted?:()=>number[]|undefined;
-}) {
+  library:TvLibrary; guard?:PublicationGuard; wanted?:()=>number[]|undefined;
+} & ({repo:TvPublicationStore} | {repo:Omit<TvPublicationStore,"promotePublication">; recovery:NonNullable<PublicationRequest["recovery"]>})) {
   const {repo,roots,targetId,versionId,library,guard,wanted} = input;
   return publishToPlex({
     ...input,media:"tv",
@@ -103,9 +103,12 @@ export function publishTvVersion(input:PublicationRequest & {
     requestScan:()=>library.scan(),
     verify:({entry,files})=>library.verify(entry,files),
     failure:"Plex has not verified the exact TV episodes and paths; existing episodes remain selected",
-    promote:(revision,verified)=>repo.promotePublication(targetId,versionId,revision,{
-      plexVerified:true,verifiedSeasonPack:guard && true,verified,
-    }),
+    promote(revision,verified) {
+      if (!("promotePublication" in repo)) throw Error("Recovery cannot select a TV version");
+      repo.promotePublication(targetId,versionId,revision,{
+        plexVerified:true,verifiedSeasonPack:guard && true,verified,
+      });
+    },
     complete:()=>repo.event(targetId,null,`tv-published:${targetId}:${versionId}`,"available","Episode identity and file paths verified in Plex"),
   });
 }

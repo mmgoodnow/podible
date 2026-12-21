@@ -56,7 +56,16 @@ export async function bootBackgroundWorker(options: {
     const repo = new BooksRepo(db);
     bindProbeCache(repo);
     repo.ensureSettings();
-    const context = { repo, itemServices:bindItemServices(options.families ?? linkedFamilies), recentWorkMatches: new RecentWorkMatches(), getSettings: () => repo.getSettings(), shouldStop: () => stopping,
+    const context = {
+      repo,
+      itemServices: bindItemServices(options.families ?? linkedFamilies),
+      recentWorkMatches: new RecentWorkMatches(),
+      getSettings() {
+        const settings = repo.readSettings();
+        if (!settings) throw Error("Worker settings are unavailable");
+        return settings;
+      },
+      shouldStop: () => stopping,
       downloadNetworkAvailable: downloadNetworkProbe(),
       onAcquisitionChange: () => {
         acquisitionUpdate ??= setTimeout(() => {
@@ -64,7 +73,9 @@ export async function bootBackgroundWorker(options: {
           if (!stopping) post({ type: "acquisition-change" });
         }, 150);
       },
-      onLog: (message: string) => console.log(message), activeLocks: new Set<string>() };
+      onLog: (message: string) => console.log(message),
+      activeLocks: new Set<string>(),
+    };
     const directory = options.startupMaintenance === false ? undefined : transmissionCompletionDirectory();
     runtime = createOperationRuntime(context, directory, undefined, options.execution);
     if (stopping) return;

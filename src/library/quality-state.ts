@@ -4,26 +4,42 @@ import path from "node:path";
 import { activateSelection } from "@podible/engine/activation";
 import { physicalFileProof } from "../media/file-inventory";
 import type { z } from "zod";
-import { intentSchema, repairSchema, type selection, type BookUpgradeBaseline } from "./quality-intent";
+import { bookManualSelectionKey, bookAutomaticUpgradeAllowed, intentSchema, repairSchema, type selection, type BookUpgradeBaseline } from "./quality-intent";
 export type { BookUpgradeBaseline } from "./quality-intent";
-import type { Access } from "../runtime/store-ports";
-import type { AppSettings } from "@podible/application/settings-schema";
+import type { JobStore } from "../db/job-store";
+import type { BookCatalog } from "./book-catalog";
+import type { BookAssets } from "./book-assets";
+import type { BookTorrentsRepo } from "../media/book-torrents";
 import type { MediaType, ManifestationRow } from "../app-types";
-import type { ModelProvider } from "@openai/agents-core";
 import { PENDING_EDITION_SCORE, assessBookQuality, type BookQualityAssessment } from "@podible/books/quality";
-import { reviewBookCandidate } from "./quality-agent";
+import type { reviewBookCandidate } from "./quality-agent";
 import { bookPartWriters } from "./book-parts";
 
-type BookQualityStore = Access<"getJob" | "acquisitionParts" | "bookReleases" | "transaction" | "getJsonState"> & {
-  assets: Pick<Access<"assets">["assets"], "reviews" | "getManifestation" | "setManifestationPreference" | "stageSelection" | "settleSelection" | "listAssetsByManifestation" |
-    "producerForAsset" | "editionPublisher" | "getAssetFiles" | "editions" | "isManifestationBlocked">;
-  catalog: Pick<Access<"catalog">["catalog"], "getBookRow">;
-  bookTorrents: Pick<Access<"bookTorrents">["bookTorrents"],"get">;
+type QualityFacts = {
+  assets: Pick<BookAssets, "listAssetsByManifestation" | "getAssetFiles" | "editions">;
+  bookReleases: Parameters<typeof bookPartWriters>[0]["bookReleases"];
 };
+type Report = Pick<JobStore,"getJob"> & Pick<QualityFacts,"bookReleases">;
+type Torrent = {bookTorrents: Pick<BookTorrentsRepo,"get">};
+type Pending = {assets:{reviews:Pick<BookAssets["reviews"],"get">}};
+type Review = Pending & Pick<JobStore,"transaction"> & {
+  getJsonState<T>(key:string):T | null;
+  assets:Pick<BookAssets,"getManifestation" | "editions">;
+};
+type Stage = Review & {
+  assets:Pick<BookAssets,"setManifestationPreference"> & {reviews:Pick<BookAssets["reviews"],"stage">};
+};
+type Publication = Review & QualityFacts & Parameters<typeof bookPartWriters>[0] & {
+  assets: Pick<BookAssets,"stageSelection" | "settleSelection" | "isManifestationBlocked"> &
+    {reviews:Pick<BookAssets["reviews"],"finish">};
+  catalog:Pick<BookCatalog,"getBookRow">;
+};
+type Reviewer = (book:Parameters<typeof reviewBookCandidate>[2],
+  evidence:Extract<Parameters<typeof reviewBookCandidate>[3],{phase:"imported"}>) => ReturnType<typeof reviewBookCandidate>;
 
-export const bookManualSelectionKey = (bookId: number, media: MediaType) => `book-quality-manual:${bookId}:${media}`;
+export { bookManualSelectionKey, bookAutomaticUpgradeAllowed };
 /** A server-created user report, not priorFailure or an upgrade retry, grants repair authority. */
-export function validateBookRepair(repo: BookQualityStore, bookId: number, media: MediaType, reviewJobId: number) {
+export function validateBookRepair(repo: Report, bookId: number, media: MediaType, reviewJobId: number) {
   const job = repo.getJob(reviewJobId);
   const payload = job?.payload_json ? JSON.parse(job.payload_json) : null;
   const release = job?.release_id ? repo.bookReleases.get(job.release_id) : null;
@@ -33,11 +49,11 @@ export function validateBookRepair(repo: BookQualityStore, bookId: number, media
   return release;
 }
 
-function reportedSource(repo: BookQualityStore, release: ReturnType<typeof validateBookRepair>) {
+function reportedSource(repo: Torrent, release: ReturnType<typeof validateBookRepair>) {
   return {releaseId:release.id,nativeId:release.info_hash,clientId:repo.bookTorrents.get(release.info_hash)?.client_id ?? null};
 }
 
-export function stageBookRepair(repo: BookQualityStore, input: {
+export function stageBookRepair(repo: Stage & Report & Torrent, input: {
   bookId: number; media: MediaType; candidateId: number; parts: number; reviewJobId: number;
 }, inspected?:ReturnType<typeof reportedSource>) {
   repo.transaction(() => {
@@ -62,7 +78,7 @@ export function stageBookRepair(repo: BookQualityStore, input: {
   });
 }
 
-export function pendingBookReview(repo: Pick<BookQualityStore,"assets">, bookId: number, media: MediaType, id: number) {
+export function pendingBookReview(repo: Pending, bookId: number, media: MediaType, id: number) {
   const raw = repo.assets.reviews.get("book:" + id, "upgrade");
   if (!raw) return;
   const intent = intentSchema.parse(raw);
@@ -71,7 +87,7 @@ export function pendingBookReview(repo: Pick<BookQualityStore,"assets">, bookId:
   return intent.status === "staged" ? intent : undefined;
 }
 
-function assetsFor(repo: BookQualityStore, manifestation: ManifestationRow) {
+function assetsFor(repo: QualityFacts, manifestation: ManifestationRow) {
   return repo.assets.listAssetsByManifestation(manifestation.id).map(asset => ({
     ...asset, files: repo.assets.getAssetFiles(asset.id),
     release: asset.source_release_id === null ? null : repo.bookReleases.get(asset.source_release_id),
@@ -100,7 +116,7 @@ function fingerprint(manifestation: ManifestationRow, assets: Assets, facts: Ret
   })).digest("hex");
 }
 
-export function currentBookQualityBaseline(repo: BookQualityStore, bookId: number, media: MediaType): BookUpgradeBaseline | null {
+export function currentBookQualityBaseline(repo: QualityFacts, bookId: number, media: MediaType): BookUpgradeBaseline | null {
   const manifestation = repo.assets.editions(bookId)[media]?.manifestation;
   if (!manifestation) return null;
   const assets = assetsFor(repo, manifestation);
@@ -109,11 +125,7 @@ export function currentBookQualityBaseline(repo: BookQualityStore, bookId: numbe
   return { id: manifestation.id, fingerprint: fingerprint(manifestation, assets, facts), facts };
 }
 
-export function bookAutomaticUpgradeAllowed(repo: Pick<BookQualityStore, "getJsonState">, bookId: number, media: MediaType): boolean {
-  return repo.getJsonState(bookManualSelectionKey(bookId, media)) === null;
-}
-
-export function stageBookUpgrade(repo: BookQualityStore, input: {
+export function stageBookUpgrade(repo: Stage & QualityFacts, input: {
   bookId: number; media: MediaType; candidateId: number; parts: number;
 } & ({ baseline: BookUpgradeBaseline; preflight: BookQualityAssessment } |
   { baseline: null; preflight: null; manual?: true; selection?: z.infer<typeof selection> })) {
@@ -142,8 +154,8 @@ export function stageBookUpgrade(repo: BookQualityStore, input: {
 }
 
 /** Import success is not promotion: wait for every ordered part and recheck actual files. */
-export async function finalizeBookUpgrade(repo: BookQualityStore, settings: AppSettings, manifestationId: number,
-  modelProvider?: ModelProvider, assertActive = () => {}, assertWanted?: () => void) {
+export async function finalizeBookUpgrade(repo: Publication, reviewCandidate: Reviewer, manifestationId: number,
+  assertActive: () => void, assertWanted?: () => void) {
   const version = "book:" + manifestationId;
   const repair = repo.assets.reviews.get(version, "repair");
   const purpose = repair ? "repair" : "upgrade";
@@ -228,7 +240,7 @@ export async function finalizeBookUpgrade(repo: BookQualityStore, settings: AppS
         return "Existing or manual selection changed";
       const book = repo.catalog.getBookRow(bookId);
       if (!book) return "Book no longer exists";
-      const review = await reviewBookCandidate(settings, modelProvider, book,
+      const review = await reviewCandidate(book,
         { phase: "imported", media, current: baseline.facts, candidate: facts });
       assessment = review.assessment;
       if (!review.accepted) return assessment?.reason ?? "No quality reviewer available";

@@ -1,10 +1,20 @@
 import type { Database } from "bun:sqlite";
 import { dbSql, typedAll } from "@podible/database";
-import type { DownloadView } from "../app-types";
+import type { DownloadView, JobRow, JobStatus } from "../app-types";
 import { bookDownloads } from "../db/lifecycle/book-attempts";
-import type { Access } from "../runtime/store-ports";
 
-export function hasBookWork(db: Database, jobs: Access<"getJobStatuses">, bookId: number, downloadsOnly = false) {
+type WorkStatus = { getJobStatuses(ids: number[]): ReadonlyMap<number, JobStatus> };
+type DownloadJobs = { getJobs(ids: number[]): ReadonlyMap<number, Pick<JobRow, "status" | "error">> };
+type DownloadList = { listDownloads(jobId?: number, contributionId?: number): readonly DownloadView[] };
+type DownloadRetry = {
+  transaction(retry: () => JobRow | null): JobRow | null;
+  getDownload(jobId?: number, contributionId?: number): DownloadView | null;
+  getJob(jobId: number): JobRow | null;
+  acquisitionParts: { destination(job: JobRow, part: number): { contributionId: number } | null };
+  retryJob(jobId: number): JobRow;
+};
+
+export function hasBookWork(db: Database, jobs: WorkStatus, bookId: number, downloadsOnly = false) {
   const rows = typedAll(db, dbSql.selectFrom("jobs").select(["id", "type"]).where("book_id", "=", bookId));
   const statuses = jobs.getJobStatuses(rows.map(row => row.id));
   return rows.some(({ id, type }) => {
@@ -14,7 +24,7 @@ export function hasBookWork(db: Database, jobs: Access<"getJobStatuses">, bookId
   });
 }
 
-export function listDownloads(db: Database, store: Access<"getJobs">, jobId?: number, contributionId?: number): DownloadView[] {
+export function listDownloads(db: Database, store: DownloadJobs, jobId?: number, contributionId?: number): DownloadView[] {
   const rows = bookDownloads(db, jobId, contributionId);
   const jobs = store.getJobs(rows.map(row => row.job_id));
   return rows.map(row => {
@@ -23,13 +33,13 @@ export function listDownloads(db: Database, store: Access<"getJobs">, jobId?: nu
   });
 }
 
-export function getDownload(store: Access<"listDownloads">, jobId?: number, contributionId?: number) {
+export function getDownload(store: DownloadList, jobId?: number, contributionId?: number) {
   if (jobId === undefined && contributionId === undefined) return null;
   const rows = store.listDownloads(jobId, contributionId);
   return rows.length === 1 ? rows[0]! : null;
 }
 
-export function retryDownload(store: Access<"transaction" | "getDownload" | "getJob" | "acquisitionParts" | "retryJob">,
+export function retryDownload(store: DownloadRetry,
   jobId?: number, contributionId?: number) {
   return store.transaction(() => {
     const row = store.getDownload(jobId, contributionId);

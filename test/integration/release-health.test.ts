@@ -13,7 +13,7 @@ import type { JobRow } from "../../src/app-types";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "@podible/application/settings";
 import { acquireMovie } from "../fixtures/acquisition-plans";
-import { matchMovieFeed } from "../../src/worker/feed-matching";
+import { feedTask } from "../fixtures/feed-worker";
 import type { ReleaseOffer } from "../../src/media/offers";
 import { defaultVideoQualityPolicy, type VideoQualityPolicy } from "@podible/video/quality";
 import {
@@ -81,7 +81,7 @@ function ingestRepairOffer(s: Awaited<ReturnType<typeof setup>>, offer: ReleaseO
 
 async function routeRepairOffer(s: Awaited<ReturnType<typeof setup>>, releaseId: number, seen: number[][], matchTargetId?: number, replay?: JobRow) {
   const job = replay ?? s.repo.createJob({ type: "movie_feed_match", payload: { releaseIds: [releaseId] } });
-  await matchMovieFeed({ ...s.context, movieFeedMatcher: async ({ targets }) => {
+  await feedTask({ ...s.context, movieFeedMatcher: async ({ targets }) => {
     seen.push(targets.map((target) => target.targetId));
     return targets.filter(target => matchTargetId === undefined || target.targetId === matchTargetId)
       .map((target) => ({ targetId: target.targetId, releaseIndexes: [0], reason: "Fixture identity routing" }));
@@ -339,7 +339,11 @@ test("cached selection of a newly nuked hash alias is skipped on replay instead 
     const job = s.repo.getJob(acquisition.job_id!)!;
     await interruptAfterSelection(s, acquisition.id, job.id);
     expect(JSON.parse(s.repo.movies.acquisition(acquisition.id)!.decision_json!).selection.offerKey).toBe("new-provider-alias");
-    s.report(bad.id, "Stalled candidate now confirmed defective");
+    const repair = s.report(bad.id, "Stalled candidate now confirmed defective");
+    for (const sibling of repair.replacements) {
+      expect(sibling.jobId).not.toBe(job.id);
+      s.db.run("UPDATE operations SET due_ms=? WHERE id=?", [Date.now() + 60_000, s.repo.getJobExecution(sibling.jobId)!.run_id]);
+    }
     await s.run(job.id);
     const selected = s.repo.movies.version(s.repo.movies.target(s.request.targetId)!.active_version_id!)!;
     expect(await fs.readFile(path.join(s.root, "objects", selected.files[0].relativePath), "utf8")).toContain("healthy-upgrade");

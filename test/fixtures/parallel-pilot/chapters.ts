@@ -1,18 +1,9 @@
 import path from "node:path";
 import { writeFileSync } from "node:fs";
 import { z } from "zod";
-import {
-  CHAPTER_ANALYSIS_ALGORITHM_VERSION,
-  computeManifestationFingerprint,
-  persistTranscriptArtifact,
-  processChapterAnalysisJob,
-  storedTranscriptPayload,
-  transcribeAssetWithDeps,
-} from "../../../src/library/chapter-analysis";
+import type { ChapterAnalysisDeps } from "../../../src/library/chapter-analysis";
 import { chapterArtifactStep } from "../../../src/library/chapter-execution";
 import type { BooksRepo } from "../../../src/repo";
-import type { JobRow } from "../../../src/app-types";
-import type { WorkerContext } from "../../../src/worker/context";
 import type { Lab, Parts } from "./lab";
 
 export function createChapterJob(repo: BooksRepo, root: string) {
@@ -44,8 +35,7 @@ export function createChapterJob(repo: BooksRepo, root: string) {
 }
 
 const boundary = z.object({ title: z.string(), startTime: z.number() });
-type Deps = Required<NonNullable<Parameters<typeof processChapterAnalysisJob>[2]>>;
-export function chapterDeps(lab: Lab, parts?: Parts): Deps {
+export function chapterDeps(lab: Lab, parts?: Parts): ChapterAnalysisDeps {
   let started = 0;
   return {
     loadEpubEntries: async () => [],

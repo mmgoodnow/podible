@@ -10,6 +10,7 @@ import { recordRetirementEvidence, retirementDigest } from "../../src/media/torr
 import { daemonRemovalProof, type RetirementDaemon, type RetirementDaemonSnapshot } from "../../src/media/torrent-retirement-transmission";
 import { TorrentRetirement } from "../../src/media/torrent-retirement";
 import { claimMaintenance } from "./pressure";
+import { retirementSweep } from "./retirement-sweep";
 
 export const retirementFixtureSecret = "must-not-persist-private-tracker-passkey";
 export const retirementFixtureClient = "transmission:11111111-1111-4111-8111-111111111111";
@@ -65,14 +66,27 @@ export async function retirementFixture(options: { offerKey?: string; frozenSeed
   const adapters = { daemon, now: () => now, readIdentityDigest: () => identities.identityDigest };
   const service = new TorrentRetirement(repo, adapters);
   const job = repo.createJob({ type: "torrent_stewardship_collect", maxAttempts: 1 });
-  let ctx: ReturnType<ReturnType<typeof claimMaintenance>> | undefined;
+  // Isolated service fault tests need a real claim, but scheduler tests must
+  // leave the initial job unclaimed. Rebind that same claim after reopening.
+  let claim: ReturnType<typeof claimMaintenance> | undefined;
+  function bind(owner: BooksRepo) {
+    claim ??= claimMaintenance(repo, job.id, controller.signal);
+    const { activeLocks, active, key } = claim(owner);
+    return { activeLocks, ctx: { active, key } };
+  }
+  let unit: ReturnType<typeof bind> | undefined;
+  const domain = () => unit ??= bind(repo);
   const locator = { source: "books" as const, clientId: retirementFixtureClient, infoHash: retirementFixtureHash };
   const connection: StewardshipConnection = { clientId: retirementFixtureClient, async get(ids) {
     if (db.inTransaction) throw new Error("Collector read under SQLite writer");
     return { torrents: record && ids.includes(record.hashString) ? [structuredClone(record)] : [] };
   } };
-  return { root, db, repo, binding, retainedFile, daemon, connection, adapters, service, job, locator,
-    get ctx() { return ctx ??= claimMaintenance(repo, job.id, controller.signal)(); },
+  return { root, db, repo, binding, retainedFile, daemon, connection, adapters, service, job: { id: job.id }, locator,
+    get ctx() { return domain().ctx; },
+    get activeLocks() { return domain().activeLocks; },
+    rebind: (owner: BooksRepo) => bind(owner).ctx,
+    sweep: (source: "books" | "screen", owner = { db, repo }) =>
+      retirementSweep(owner, source, adapters, owner.repo.getJobStatus(job.id) === "queued" ? job.id : undefined),
     ref: { clientId: retirementFixtureClient, infoHash: retirementFixtureHash },
     readCount: () => reads, removeCount: () => removes, now: () => now, record: () => record,
     loseAck: () => { loseAck = true; }, rejectBeforeEffect: () => { rejectBeforeEffect = true; },

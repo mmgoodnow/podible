@@ -1,4 +1,6 @@
-import type { Access } from "../runtime/store-ports";
+import type { MovieRepo } from "../movies/repo";
+import type { RetentionRepo } from "./retention-repo";
+import type { JobStore } from "../db/job-store";
 import type { z } from "zod";
 import { createHash, randomUUID } from "node:crypto";
 import { underPressure, rankForRemoval, pastRequestGrace } from "@podible/engine/retention";
@@ -18,22 +20,25 @@ export type RetentionPreview = z.infer<typeof retentionPreviewSchema>;
 export type RetentionCandidate = RetentionPreview["candidates"][number];
 export const freshWatch = createPlexWatchHistoryReader({ cacheTtlMs: 0 });
 
-type MovieInspection = ConstructorParameters<typeof RetentionService>[0];
+type MovieInspection = ConstructorParameters<typeof RetentionService>[0] & {
+  movies: Pick<MovieRepo, "activeRequestCount">;
+  retention: Pick<RetentionRepo, "lastRequestAt">;
+};
 
-export function retentionConfiguration(repo: Access<"readSettings">) {
+export function retentionConfiguration(repo: Pick<MovieInspection, "readSettings">) {
   const settings = repo.readSettings();
   if (!settings) throw new Error("Retention requires existing server configuration");
   const movies = settings.movies;
   if (!movies || typeof movies.managedRoot !== "string" || !path.isAbsolute(movies.managedRoot) ||
       typeof movies.plexViewPath !== "string" || !path.isAbsolute(movies.plexViewPath)) throw new Error("Owned movie storage is not configured");
-  return { movies, hash: createHash("sha256").update(JSON.stringify(settings)).digest("hex"), policy: settings.retention };
+  return { movies, hash: "digest" in settings ? settings.digest : createHash("sha256").update(JSON.stringify(settings)).digest("hex"), policy: settings.retention };
 }
 
 export function retentionAdapters(adapters: RetentionAdapters): RetentionServiceAdapters {
   return { watchHistory: readPlexWatchHistory, reclaimableAllocation: ext4ReclaimableAllocation, ...adapters };
 }
 
-export async function inspectRetentionCandidate(repo: MovieInspection, targetId: number, adapters: RetentionAdapters = {}) {
+export async function inspectRetentionCandidate(repo: MovieInspection, targetId: number, adapters: RetentionAdapters = {}, fresh = false) {
   const target = repo.movies.target(targetId);
   if (!target) throw new Error("Unknown movie target");
   const key = { namespace: "movie-target", id: String(targetId) }, intent = repo.retention.get(key);
@@ -46,13 +51,13 @@ export async function inspectRetentionCandidate(repo: MovieInspection, targetId:
   const base: RetentionCandidate = { targetId, title, eligible: false, blockers, expectedRevision: intent?.revision ?? null,
     expectedTargetRevision: target.revision, reclaimableBytes: null, playCount: null, lastViewedAt: null };
   if (blockers.length) return { candidate: base, detail: null as RetentionResourceDetail | null };
-  const detail = await new RetentionService(repo, retentionAdapters(adapters)).audit(key, { wholeResource: true, now: adapters.now?.() });
+  const detail = await new RetentionService(repo, retentionAdapters(adapters)).audit(key, { wholeResource: true, fresh, now: adapters.now?.() });
   blockers.push(...detail.audit.blockers.map((blocker) => blocker.code));
   return { candidate: { ...base, blockers: [...new Set(blockers)], eligible: blockers.length === 0,
     reclaimableBytes: detail.verifiedReclaimableBytes, playCount: detail.watch.playCount, lastViewedAt: detail.watch.lastViewedAt }, detail };
 }
 
-export function movieRemoval(repo: Access<"movies">, device: string, row: RetentionCandidate) {
+export function movieRemoval(repo: { movies: Pick<MovieRepo, "activeRequestCount"> }, device: string, row: RetentionCandidate) {
   return { media: "movie" as const, key: "movie:" + row.targetId, device, targetId: row.targetId,
     eligible: row.eligible, requests: repo.movies.activeRequestCount(row.targetId),
     reclaimableBytes: row.reclaimableBytes, history: [row] as const };
@@ -81,7 +86,7 @@ export async function prepareMovieEviction(repo: MovieInspection, input: { targe
   adapters: RetentionAdapters = {}): Promise<RetentionEvictionPlan> {
   const configuration = retentionConfiguration(repo);
   const { candidate, detail } = await inspectRetentionCandidate(repo, input.targetId,
-    { ...adapters, watchHistory: adapters.watchHistory ?? freshWatch });
+    { ...adapters, watchHistory: adapters.watchHistory ?? freshWatch }, true);
   if (!candidate.eligible || !detail) throw new Error(`Movie eviction blocked: ${candidate.blockers.join(", ")}`);
   if (candidate.expectedRevision !== input.expectedRevision) throw new Error("Retention revision changed; refresh the preview");
   const root = path.join(configuration.movies.managedRoot, "objects");
@@ -98,7 +103,7 @@ export async function prepareMovieEviction(repo: MovieInspection, input: { targe
     contentId: marker.id, device: disk.device, files, createdAt: new Date(adapters.now?.() ?? Date.now()).toISOString() });
 }
 
-export async function queueMovieEviction(repo: MovieInspection & Access<"createJob">, input: { targetId: number; expectedRevision: number; reason: string },
+export async function queueMovieEviction(repo: MovieInspection & Pick<JobStore, "createJob"> & { retention: Pick<RetentionRepo, "queueEviction"> }, input: { targetId: number; expectedRevision: number; reason: string },
   adapters: RetentionAdapters = {}) {
   const plan = await prepareMovieEviction(repo, { ...input, mode: "operator" }, adapters);
   const eviction = repo.retention.queueEviction(plan, (evictionId) => repo.createJob({
@@ -107,7 +112,7 @@ export async function queueMovieEviction(repo: MovieInspection & Access<"createJ
   return { evictionId: eviction.id, jobId: eviction.jobId };
 }
 
-export function movieRetentionTargets(repo: Access<"movies">, input: { targetId?: number; afterTargetId?: number; limit?: number }) {
+export function movieRetentionTargets(repo: { movies: Pick<MovieRepo, "targets"> }, input: { targetId?: number; afterTargetId?: number; limit?: number }) {
   const limit = Math.max(1, Math.min(100, input.limit ?? 20));
   const all = repo.movies.targets().filter((target) => target.active_version_id !== null).sort((a, b) => a.id - b.id);
   const after = all.filter((target) => target.id > (input.afterTargetId ?? 0));

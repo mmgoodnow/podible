@@ -8,8 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import bencode from "bencode";
 import { RejectedRelease } from "@podible/engine/acquisition";
-import { selectionCheckpoint } from "../../src/worker/selection";
-import { prepareTv } from "../../src/worker/video-attempt";
+import * as selection from "../../src/worker/selection";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { adminWebRouter } from "../../src/rpc/admin-web-router";
 import { openDatabase } from "../../src/db";
@@ -18,16 +17,17 @@ import { LostLease } from "../../src/runtime/lease";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "@podible/application/settings";
 import { inspectMetainfo } from "../../src/media/metainfo";
+import * as torrentUse from "../../src/media/torrent-use";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { acquireTv } from "../fixtures/acquisition-plans";
 import { tvAcquisitionBatch, queueTvAcquisition, queueTvSeasons } from "../../src/tv/acquisition-input";
 import { withdrawTvRequest } from "../../src/tv/service";
+import type { TvFeedMatcher } from "../../src/tv/feed";
 import { PlexTvLibrary } from "../../src/tv/plex";
 import { tvRoots, tvViewEntries, type TvPublishedFile } from "../../src/tv/publication";
 import { TorrentNotFoundError, type DownloadLocation, type TorrentSnapshot } from "../../src/media/torrent-client";
 import { tvSourceSchema } from "../../src/tv/source-reuse";
-import type { WorkerContext } from "../../src/worker/context";
-import { testWorker } from "../fixtures/native-worker";
+import { testWorker, tickJob, type WorkerHost } from "../fixtures/native-worker";
 import { RecoveryService } from "../../src/media/recovery";
 import { randomUUID } from "node:crypto";
 import { crossSeedOffer } from "../../src/media/cross-seed";
@@ -73,7 +73,7 @@ async function setup(keys = ["tvdb:201", "tvdb:202", "tvdb:203", "tvdb:204"], in
   const request = nativeSeason === undefined ? repo.tv.request(user.id, input, defaultVideoQualityPolicy, keys) :
     repo.tv.requestSeasons(user.id, input, defaultVideoQualityPolicy, [nativeSeason]);
   const fixture = fixtureServices(root);
-  const context: WorkerContext & { repo: typeof repo } = { get repo() { return repo; }, getSettings: () => repo.getSettings(), onLog() {}, tvServices: fixture.services };
+  const context: WorkerHost = { get repo() { return repo; }, getSettings: () => repo.getSettings(), onLog() {}, tvServices: fixture.services };
   const enqueue = (reason: "initial" | "recovery" = "initial") => admittedJob(repo, queueTvAcquisition(repo, request.requestId, reason), { maxAttempts: 1 }).acquisition;
   return {
     continuation() {
@@ -309,7 +309,7 @@ test("a parked TV publication rechecks only wanted episodes after a stale wake a
     Object.assign(s.fixture.services.timing!, {plexAttempts: 4, plexRetryMs: 5000});
     const checked: number[][] = [];
     let subscribed = 0, ready = false;
-    s.context.onPlexChange = section => {
+    s.context.onPlexChange = (section:string) => {
       expect(section).toBe(settings.tv.plexSectionId);
       subscribed++;
       return () => { subscribed--; };
@@ -665,20 +665,26 @@ test("saved alternatives cannot widen a feed after an unsupported release", asyn
   try {
     const first = s.fixture.addRelease("incoming",["tvdb:201"]);
     const outside = s.fixture.addRelease("outside",["tvdb:201"]);
-    const a = queueTvSeasons(s.repo,s.request.requestId)[0]!.acquisition;
+    const a = admittedJob(s.repo,queueTvSeasons(s.repo,s.request.requestId)[0]!,{maxAttempts:2}).acquisition;
     const history = () => s.repo.candidateHistory(a.job_id!,"tv:"+a.id);
     const scope = {media:"tv" as const,targetId:s.request.targetId};
     s.repo.tv.decision(a.id,{feedOffers:[first]});
     const job = s.repo.getJob(a.job_id!)!;
-    const unexpected = () => { throw Error("Reading search inputs should not change the acquisition"); };
-    const run = (await prepareTv(s.context,job,s.fixture.services,{
-      beforeAdd:unexpected, clearRegistration:unexpected, bind:unexpected, prefill:unexpected, save:unexpected, clear:unexpected,
-    }))!;
-    const rules = [s.repo.jobExecutionGeneration(job.id),run.expected,run.snapshot.episodeIds,run.policy,undefined,[first.key]];
+    // Read the production baseline, stopping before any selection or registration.
+    using observed = spyOn(selection, "selectionCheckpoint");
+    await expect(tickJob({...s.context,tvServices:{
+      ...s.fixture.services, decider() { throw Error("Interrupted before selection"); },
+    }},job.id)).rejects.toThrow("Interrupted before selection");
+    expect(observed).toHaveBeenCalledTimes(1);
+    expect(s.repo.tv.acquisitionDownloads(a.id)).toEqual([]);
+    expect(history().checkpoint).toBeUndefined();
+    const rules = observed.mock.calls[0]![1];
+    expect(rules).toEqual([scope,a.id,[s.repo.jobExecutionGeneration(job.id),expect.any(String),
+      s.request.episodeIds,defaultVideoQualityPolicy,undefined,[first.key]]]);
     const review = {reason:"Review"};
     // Even a saved ranking is subordinate to the request's feed scope.
     const alternatives = [{offer:outside,review}];
-    const checkpoint = selectionCheckpoint(history(),[scope,a.id,rules]);
+    const checkpoint = selection.selectionCheckpoint(history(),rules);
     s.repo.transaction(() => {
       const plan = {v:1, acquisitionId:"tv:"+a.id, baseline:checkpoint.baseline, first:0, position:0,
         attempts:[{offer:first,review},...alternatives], context:null};
@@ -1295,7 +1301,7 @@ for (const variant of ["default-off", "malformed-pilot", "revoked-before-snatch"
       let matcherCalls = 0, versionReads = 0;
       const readVersion = s.repo.tv.version.bind(s.repo.tv);
       s.repo.tv.version = (id) => { versionReads++; return readVersion(id); };
-      s.context.tvFeedMatcher = async ({ targets, offers }) => {
+      s.context.tvFeedMatcher = async ({ targets, offers }:Parameters<TvFeedMatcher>[0]) => {
         matcherCalls++;
         expect(versionReads).toBe(0); // RSS must not hydrate each selected version.
         expect(targets.map(target => target.promotionSeasons)).toEqual([[2]]);
@@ -1632,8 +1638,15 @@ test("parallel batches wait for a shared large pack and reuse all remaining memb
 test("simultaneous TV batches with stale directory intents register one canonical pack layout", async () => {
   const entry = seasonCatalog(2);
   entry.episodes.forEach((ep, i) => { ep.numbering[0]!.season = i + 1; ep.numbering[0]!.episode = 1; });
-  const s = await setup(entry.episodes.map(ep => ep.key), entry);
+  const s = await setup([entry.episodes[0]!.key], entry);
   try {
+    // Separate policy targets can run concurrently but share the pack's registration lock.
+    const viewer = s.repo.identity.upsertUser({provider:"local",providerUserId:"second",username:"second"});
+    const second = s.repo.tv.request(viewer.id,entry,{...defaultVideoQualityPolicy,audioLanguages:["en"]},[entry.episodes[1]!.key]);
+    expect(second.targetId).not.toBe(s.request.targetId);
+    const queued = [s.request,second].flatMap(request => queueTvSeasons(s.repo,request.requestId));
+    expect(queued).toHaveLength(2);
+    expect(queued[0]!.acquisition.id).not.toBe(queued[1]!.acquisition.id);
     await prepareVideoStorage(s.repo, s.roots.contentRoot);
     s.fixture.services.client.capabilities.canonicalDownloads = true;
     const offer = s.fixture.addPack("shared-racing-pack", entry.episodes.map(ep => ep.key));
@@ -1646,20 +1659,26 @@ test("simultaneous TV batches with stale directory intents register one canonica
     });
     const locations: DownloadLocation[] = [];
     const add = s.fixture.services.client.ensureAdded;
+    using locks = spyOn(torrentUse,"withRegistrationLock");
     s.fixture.services.client.ensureAdded = async input => {
       locations.push(input.location);
-      await Bun.sleep(20); // Let the sibling save its different early directory intent.
+      // Both batches must already have proposed their own directory before the first binding.
+      const deadline = Date.now() + 2000;
+      while (locks.mock.calls.length < 2 && Date.now() < deadline) await Bun.sleep(1);
+      const identity = {clientId:s.fixture.services.client.id,infoHash:offer.infoHash};
+      expect(locks.mock.calls.map(([ref]) => ref)).toEqual([identity,identity]);
+      expect(s.repo.tv.torrent(identity.clientId,identity.infoHash!)).toBeNull();
       return add(input);
     };
     const inspect = s.fixture.services.client.inspect;
-    let observations = 0;
-    s.fixture.services.client.inspect = async ref => {
-      if (++observations === 2) return inspect(ref); // The follower checks the owned pack before polling.
+    let verified = 0;
+    s.fixture.services.client.inspect = async (ref,files) => {
+      if (files) { verified++; return inspect(ref,files); } // The follower verifies the pack before polling.
       throw new Error("Fixture stop after registration");
     };
-    const queued = queueTvSeasons(s.repo, s.request.requestId);
     const results = await Promise.allSettled(queued.map(q => acquireTv(s.context, s.repo.getJob(q.acquisition.job_id!)!, s.fixture.services)));
     expect(results.every(r => r.status === "rejected" && r.reason.message === "Fixture stop after registration")).toBe(true);
+    expect(verified).toBe(1);
     expect(locations).toHaveLength(1);
     expect(s.fixture.stats.snatches).toBe(1);
     const downloads = queued.map(q => s.repo.tv.acquisitionDownloads(q.acquisition.id));
@@ -2427,22 +2446,28 @@ test("a second acquisition joining a stalled pack after registration prevents th
     const acquisition = s.enqueue();
     const { client } = s.fixture.services;
     const inspect = client.inspect.bind(client);
-    let joined = false;
+    let siblingJob: number | undefined;
     client.inspect = async ref => {
       const snapshot = await inspect(ref);
-      if (!joined && ref.nativeId === stalled.infoHash && snapshot.state === "downloading") {
+      if (!siblingJob && ref.nativeId === stalled.infoHash && snapshot.state === "downloading") {
         const viewer = s.repo.identity.upsertUser({ provider: "local", providerUserId: "sibling", username: "sibling" });
         const request = s.repo.tv.request(viewer.id, catalog(), { ...defaultVideoQualityPolicy, audioLanguages: ["en"] },
           ["tvdb:201", "tvdb:202"]);
-        const sibling = queueTvAcquisition(s.repo, request.requestId, "initial", request.episodeIds).acquisition;
+        const sibling = admittedJob(s.repo,queueTvAcquisition(s.repo,request.requestId,"initial",request.episodeIds),{
+          next_run_at:new Date(Date.now()+60_000).toISOString(),
+        }).acquisition;
         expect(sibling.id).not.toBe(acquisition.id);
-        s.repo.tv.bindDownload(sibling.id, ref, snapshot.location, stalled.key);
-        joined = true;
+        const id = s.repo.tv.bindDownload(sibling.id, ref, snapshot.location, stalled.key);
+        expect(s.repo.tv.canInterruptDownload(id,acquisition.id)).toBe(false);
+        siblingJob = sibling.job_id!;
       }
       return snapshot;
     };
     await acquireTv(s.context, s.repo.getJob(acquisition.job_id!)!, s.fixture.services);
-    expect(joined).toBe(true);
+    expect(siblingJob).toBeDefined();
+    expect(s.repo.getJobStatus(siblingJob!)).toBe("queued");
+    expect(s.repo.getJobStatus(acquisition.job_id!)).toBe("succeeded");
+    expect(s.repo.candidateHistory(acquisition.job_id!,"tv:"+acquisition.id).find(stalled.key)?.reason).toBe("stalled");
     expect(s.fixture.stats.quiesces).toBe(0);
     expect(s.fixture.stats.removals).toBe(0);
   } finally { await s.close(); }

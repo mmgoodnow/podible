@@ -45,10 +45,8 @@ import {
   type NodeBoundaryDecision,
   type ResearchEpubBoundaryResult,
 } from "../../src/library/chapter-curation";
-import type { AppSettings } from "@podible/application/settings-schema";
 import type { AssetFileRow, AssetRow, BookRow, ManifestationRow } from "../../src/app-types";
 import type { EpubChapterEntry, StoredTranscriptPayload } from "../../src/library/chapter-analysis";
-import { defaultSettings } from "@podible/application/settings";
 
 function word(text: string) {
   return { text, token: text.toLowerCase() };
@@ -190,7 +188,6 @@ function ctx(overrides: Partial<ChapterCurationContext> = {}): ChapterCurationCo
     book: book(),
     manifestation: manifestation(),
     containers: [{ asset: audio, files: [file({ asset_id: audio.id })] }],
-    settings: defaultSettings() as AppSettings,
     durationMs: 120_000,
     epubEntries: [
       epubEntry({
@@ -237,14 +234,16 @@ describe("chapter curation tools", () => {
     const span = createRootCurationSpan(context);
     const targetBoundary = nodeBoundaryTargets(context)[0]!;
 
-    const adaptiveAgent = createNodeBoundaryCuratorAgent(context, span, targetBoundary);
+    const judge = async () => { throw Error("Agent construction must not judge a boundary"); };
+    const adaptiveAgent = createNodeBoundaryCuratorAgent(context, span, targetBoundary, judge);
     expect(adaptiveAgent.model).toBe(TEXT_AGENT_MODEL);
     expect(adaptiveAgent.modelSettings.reasoning?.effort).toBe("none");
 
     const fixedAgent = createNodeBoundaryCuratorAgent(
       ctx({ debugReasoningEffort: "medium" }),
       span,
-      targetBoundary
+      targetBoundary,
+      judge
     );
     expect(fixedAgent.modelSettings.reasoning?.effort).toBe("medium");
   });

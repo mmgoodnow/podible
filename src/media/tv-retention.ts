@@ -1,4 +1,8 @@
-import type { Access } from "../runtime/store-ports";
+import type { JobStore } from "../db/job-store";
+import type { MountRead } from "./recovery-filesystem";
+import type { TvRepo } from "../tv/repo";
+import type { RetentionRepo } from "./retention-repo";
+import type { AppSettings } from "@podible/application/settings-schema";
 import { lstat } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import type { z } from "zod";
@@ -29,7 +33,7 @@ export type TvRetentionAdapters = Omit<RetentionAdapters,"watchHistory"> & {
   catalog?: Pick<TvCatalog, "resolve"> | null;
   watchHistory?: (input: TvRetentionWatchInput) => Promise<TvRetentionWatch>;
   maxHashBytes?: number; timeoutMs?: number;
-  repository?: TvRetentionRepo;
+  repository?: SeasonJournal;
   onHashBytes?: (file: string, bytes: number) => void;
 };
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -58,16 +62,29 @@ export function exactSeason(membership: TvRetentionMembership, workKey:string, e
     new Set(membership.episodeKeys).size === episodes.length && episodes.every(episode => membership.episodeKeys.includes(episode.key));
 }
 
-const readPlex = createTvRetentionPlexReader();
+export const readSeasonPlayback = createTvRetentionPlexReader();
 const executionBlockers = [
   { code: "season-audit-incomplete", message: "Could not verify all requests for this season. No files will be removed." },
 ];
 
 /** Explicit, bounded read-only audit. Passing evidence is never represented as removal permission. */
-type SeasonAccess = Access<"tvRetention" | "readSettings" | "retention" | "tv" | "createJob" | "getJsonState">;
+type SeasonJournal = Pick<TvRetentionRepo, "inventory" | "selected" | "eviction" | "queue" |
+  "demandChanged" | "assert" | "withFence" | "restoreSelection">;
+export type SeasonSnapshot = {
+  digest: string;
+  tv: Pick<AppSettings["tv"], "managedRoot" | "plexViewPath" | "plexSectionId">;
+  resolve: TvCatalog["resolve"];
+  history(input: Pick<TvRetentionWatchInput, "episodes" | "tvdbId">): Promise<TvRetentionWatch>;
+};
+type SeasonAudit = MountRead & Partial<Pick<JobStore, "createJob">> & {
+  readSettings(): SeasonSnapshot | AppSettings | null;
+  tvRetention: SeasonJournal;
+  tv: Pick<TvRepo, "target" | "publicationViewRows">;
+  retention: Pick<RetentionRepo, "get">;
+};
 
 export class TvRetentionService {
-  constructor(private readonly repo: SeasonAccess, private readonly adapters: TvRetentionAdapters = {}) {}
+  constructor(private readonly repo: SeasonAudit, private readonly adapters: TvRetentionAdapters = {}) {}
 
   async preview(input: z.input<typeof tvRetentionPreviewParamsSchema>) {
     const params = tvRetentionPreviewParamsSchema.parse(input);
@@ -76,7 +93,7 @@ export class TvRetentionService {
     return { mode: "audit-only" as const, removalSupported: resources.some((resource) => resource.removalSupported), resources };
   }
 
-  repository(): TvRetentionRepo {
+  repository(): SeasonJournal {
     return this.adapters.repository ?? this.repo.tvRetention;
   }
 
@@ -88,7 +105,7 @@ export class TvRetentionService {
   async membership(work: NonNullable<TvRetentionInventory["work"]>, scope: TvRetentionSeason): Promise<TvRetentionMembership> {
     if (this.adapters.membership) return this.adapters.membership(work, scope);
     const settings = this.repo.readSettings();
-    const catalog = this.adapters.catalog === undefined && settings ? configuredTvCatalog(settings) : this.adapters.catalog;
+    const catalog = this.adapters.catalog === undefined && settings ? ("digest" in settings ? settings : configuredTvCatalog(settings)) : this.adapters.catalog;
     if (!catalog || !work.tmdbId) throw new Error("Authoritative season membership unavailable");
     const entry = await catalog.resolve(work.tmdbId);
     if (entry.episodes.length > 5000 || entry.key !== work.key || entry.tvdbId !== work.tvdbId || entry.tmdbId !== work.tmdbId)
@@ -102,12 +119,15 @@ export class TvRetentionService {
   }
 
   async watch(work: NonNullable<TvRetentionInventory["work"]>, episodes: TvRetentionInventory["episodes"],
-    settings: ReturnType<Access<"readSettings">["readSettings"]>, complete = true) {
-    const input = { tvdbId: work.tvdbId ?? 0, plexUrl: settings?.movies.plexUrl ?? "",
-      plexToken: settings?.movies.plexToken ?? "", plexSectionId: settings?.tv.plexSectionId ?? "",
+    settings: ReturnType<SeasonAudit["readSettings"]>, complete = true) {
+    const input = { tvdbId: work.tvdbId ?? 0,
       episodes: episodes.map(({id,key}) => ({ id, key, providerId: /^tvdb:([1-9]\d*)$/.exec(key)?.[1] ?? "" })) };
     if (!complete) return unknownTvRetentionWatch(input);
-    try { return await (this.adapters.watchHistory ?? readPlex)(input); }
+    try {
+      if (settings && "digest" in settings) return await settings.history(input);
+      return await (this.adapters.watchHistory ?? readSeasonPlayback)({ ...input, plexUrl: settings?.movies.plexUrl ?? "",
+        plexToken: settings?.movies.plexToken ?? "", plexSectionId: settings?.tv.plexSectionId ?? "" });
+    }
     catch { return unknownTvRetentionWatch(input); }
   }
 
@@ -201,7 +221,8 @@ export class TvRetentionService {
       if ([...members].some((id) => !covered.has(id))) block("partial-season-files", "The selected files do not cover every canonical season episode.");
       const noPriorBlockers = result.blockers.length === 0 && !retentionBlockers(inventory.claims).length;
       if (noPriorBlockers) result.seeding = await observeIndependentSeeds(seasonSeeds, { root: mount.root, objects: [...physical.values()], downloads: inventory.downloads,
-        transmission: this.adapters.transmission, onVerifiedMembers: (proofs) => { seedProofs = proofs; },
+        transmission: this.adapters.transmission, seedObservation: this.adapters.seedObservation,
+        onVerifiedMembers: (proofs) => { seedProofs = proofs; },
         budget: seasonBudget(this.adapters) });
       // Playback is always observed after expensive seed hashing.
       result.watch = await this.watch(inventory.work, episodes, settings, result.membership.state === "complete");
@@ -261,15 +282,19 @@ export class TvRetentionService {
       () => this.adapters.afterCheckpoint?.("queue-file-inspected"));
     if (stillNeeded && !await stillNeeded(device)) return stale();
     if (!unchanged()) return stale();
-    const plan = tvRetentionPlanSchema.parse({ id: params.operationId, commandHash, scope, seasonOnly: true, reason: params.reason, settingsHash: hash(settings),
+    const plan = tvRetentionPlanSchema.parse({ id: params.operationId, commandHash, scope, seasonOnly: true, reason: params.reason, settingsHash: "digest" in settings ? settings.digest : hash(settings),
       demandHash: tvRetentionDemandHash(inventory), expectedTargetRevision: audit.targetRevision, retiredRevision: audit.targetRevision + 1,
       expectedIntentRevision: intentRevision, intentRevision: intentRevision + 1, contentId: mount.contentId,
       device, createdAt: new Date(this.adapters.now?.() ?? Date.now()).toISOString(), work: inventory.work,
       episodes: inventory.episodes, selected, files, downloads: inventory.downloads, seedProofs,
       views: rendered.map((entry) => ({ relativePath: entry.relativePath, contentRelativePath: path.relative(mount.contentRoot, entry.contentPath) })),
     });
-    const queued = repository.queue(plan, (id) => pressureJob ?? this.repo.createJob({ type: "retention_cleanup",
-      payload: { evictionId: id }, idempotencyKey: `tv-retention:${id}`, maxAttempts: 5 }).id);
+    const queued = repository.queue(plan, id => {
+      if (pressureJob !== undefined) return pressureJob;
+      if (!this.repo.createJob) throw new Error("Missing cleanup scheduler");
+      return this.repo.createJob({ type: "retention_cleanup", payload: { evictionId: id },
+        idempotencyKey: `tv-retention:${id}`, maxAttempts: 5 }).id;
+    });
     return { status: "queued" as const, evictionId: queued.plan.id, jobId: queued.jobId, blockers: [] };
   }
 }

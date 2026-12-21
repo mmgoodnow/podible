@@ -7,15 +7,8 @@ import { meterAgentProvider } from "../agent-usage";
 import { evidenceRow, smallerAgentEvidence } from "../media/agent-tables";
 import { modelEvidenceText } from "../media/model-evidence";
 import { DECISION_MAX_CANDIDATES, routeFeedWithDecisions, type DecisionsTransport, type FeedDecisionsPolicy } from "../media/decisions";
-import type { IdentityAdapter } from "../media/feed-identity";
-import type { TvFeedMatcher, TvFeedMatch, TvFeedTarget } from "./feed";
-
-// Series identity survives changes to requested episodes. It is never a claim of coverage.
-export const seriesIdentity: IdentityAdapter<TvFeedTarget, TvFeedMatch> = {
-  reference: row => ({ media: "tv", id: row.targetId }),
-  fields: ({ entry: e }) => ["series-v1", e.key, e.title, e.year, e.aliases, e.refs, e.relations, e.tvdbId, e.tmdbId],
-  restore: ({ targetId }, releaseIndexes) => ({ targetId, releaseIndexes, reason: "Same TV work in this feed batch" }),
-};
+export { seriesIdentity } from "./feed";
+import type { TvFeedMatcher, TvFeedMatch } from "./feed";
 
 export type TvFeedRoutingPolicy = FeedDecisionsPolicy & { compact?: boolean; responsesOnly?: boolean; workOnlyGate?: boolean; tableResponses?: boolean };
 

@@ -1,4 +1,3 @@
-import type { IdentityStore } from "../db/identity-store";
 import { seerrBaseUrl, type AppSettings } from "@podible/application/settings-schema";
 import { z } from "zod";
 import { createHash } from "node:crypto";
@@ -21,20 +20,22 @@ export const seerrRequestSchema = z.object({
 });
 export type SeerrRequest = z.infer<typeof seerrRequestSchema>;
 
-export function seerrDemand(identity: Pick<IdentityStore, "listUsers" | "upsertUser">, instance: string,
+export function seerrDemand(identity: {
+  find(provider: "local" | "plex", principal: string): number | undefined;
+  registerLocal(principal: string, username: string): number;
+}, instance: string,
   request: Pick<SeerrRequest,"requestedBy"|"is4k">, base: AppSettings["movies"]["qualityPolicy"]) {
   const actor = request.requestedBy;
   const principal = `seerr:${instance}:${actor.id}`;
   // A Seerr identity never grants a login or a Plex session.
-  const user = (actor.plexId ? identity.listUsers("plex").find(u => u.provider_user_id === String(actor.plexId)) : null)
-    ?? identity.listUsers("local").find(u => u.provider_user_id === principal)
-    ?? identity.upsertUser({provider:"local",providerUserId:principal,
-      username:`Seerr: ${actor.displayName ?? actor.username ?? actor.id}`,isAdmin:false});
+  const userId = (actor.plexId ? identity.find("plex", String(actor.plexId)) : null)
+    ?? identity.find("local", principal)
+    ?? identity.registerLocal(principal, `Seerr: ${actor.displayName ?? actor.username ?? actor.id}`);
   const ultra = base.tiers.filter(tier => tier.resolution === 2160);
   const policy = request.is4k ? {...base,tiers:ultra.length ? ultra : base.tiers
     .filter((tier,index,tiers) => tiers.findIndex(t => t.source === tier.source) === index)
     .map(tier => ({...tier,resolution:2160 as const}))} : base;
-  return {user,policy};
+  return { userId, policy };
 }
 export function seerrInstance(url: string) {
   return createHash("sha256")

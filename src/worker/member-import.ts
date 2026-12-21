@@ -1,33 +1,33 @@
-import type { WorkerTask } from "./context";
 import type { SealedSource } from "../media/download-observation";
 import { downloadComplete } from "../media/download-lifecycle";
 import { adoptReservedMembers } from "../media/download-members";
-import { RejectedRelease } from "@podible/engine/acquisition";
+import { RejectedRelease, type acquisitionSubject } from "@podible/engine/acquisition";
 import { candidateRejection } from "@podible/engine/rules";
-import { familyFor } from "../media/item-family";
-import type { Scope } from "./acquisition-operation";
-import type { OrderedInput } from "./acquisition-input";
-import type { Coverage } from "@podible/engine/item";
+import type { Coverage, ItemScope } from "@podible/engine/item";
+import type { ItemFamily } from "../media/item-family";
+import type { admission } from "./selection";
 import type { ReleaseChoice, Selection } from "@podible/application/item-command";
-import type { ItemServices } from "../media/item-family";
+import type { TorrentClient } from "../media/torrent-client";
 import { downloadLocation, observedRegistration } from "../media/transfer-controls";
 import { downloadDirectory } from "../media/transfer-manager";
 
-export function authorize({ctx:{repo,itemServices:services},job,active:lease}: Scope<WorkerTask<"itemJobs">>) {
-  if (!services) throw new Error("Unconfigured item job");
-  const jobs = repo.itemJobs;
-  const {command,active} = jobs.authorize(job.id,job.payload_json,lease);
-  const family = familyFor(services.families,jobs.family(command.workId));
-  return {command,jobs,family,services,active};
-}
+export type Family = Pick<ItemFamily,"family"|"catalog"|"rank"|"assess"|"coverage"|"publication"> & {
+  sources:Pick<ItemFamily["sources"],"snapshot"|"listings"|"probe"|"inventory"|"destination">;
+};
+export type Assessment = {
+  releaseHealth:Parameters<typeof admission>[0]["releaseHealth"];
+  family:Family;
+  subject:ReturnType<typeof acquisitionSubject<Family>>;
+  scope:ItemScope;
+};
 
-export function blockedChoice({turn:{ctx:{repo}}}:OrderedInput,choice:ReleaseChoice) {
+export function blockedChoice({releaseHealth}:Pick<Assessment,"releaseHealth">,choice:ReleaseChoice) {
   const part = choice.parts.find(({release,transfer}) =>
-    repo.releaseHealth.isOfferBlocked({key:release.id,infoHash:transfer.nativeId}));
+    releaseHealth.isOfferBlocked({key:release.id,infoHash:transfer.nativeId}));
   if (part) return new RejectedRelease("blocked",part.release.id,part.transfer.nativeId);
 }
 
-export function assessChoice(input:OrderedInput,choice:ReleaseChoice,coverage?:Coverage) {
+export function assessChoice(input:Assessment,choice:ReleaseChoice,coverage?:Coverage) {
   const {scope,subject} = input;
   const failure = blockedChoice(input,choice);
   if (failure) return failure;
@@ -43,7 +43,7 @@ export function assessChoice(input:OrderedInput,choice:ReleaseChoice,coverage?:C
 }
 
 export async function inspectRegisteredMembers(
-  { client, storage }: Pick<ItemServices, "client" | "storage">,
+  { client, storage }: { client:Pick<TorrentClient,"id"|"files">; storage:{contentRoot:string;downloadRoot:string} },
   { transfer }: Selection, source: SealedSource, active: () => void,
 ) {
   active();

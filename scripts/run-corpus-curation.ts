@@ -9,7 +9,6 @@ import {
   runNodeParallelAgenticChapterCurationDetailed,
   type ChapterCurationTiming,
 } from "../src/library/chapter-curation";
-import { defaultSettings } from "@podible/application/settings";
 
 const slug = process.env.CORPUS_SLUG?.trim() || process.argv[2];
 if (!slug) throw new Error("Usage: CORPUS_SLUG=<slug> bun scripts/run-corpus-curation.ts");
@@ -130,12 +129,6 @@ async function main(): Promise<void> {
         duration_ms: durationMs,
       } as any,
       containers,
-      settings: defaultSettings({
-        agents: {
-          apiKey: process.env.OPENAI_API_KEY ?? "",
-          timeoutMs: 1_800_000,
-        },
-      }),
       durationMs,
       epubEntries,
       transcript,
@@ -144,7 +137,7 @@ async function main(): Promise<void> {
       debugTraceDir: traceDir,
       debugReasoningSummary: "detailed",
       debugReasoningEffort: reasoningEffort,
-    });
+    }, { apiKey: process.env.OPENAI_API_KEY ?? "", timeoutMs: 1_800_000 });
     const elapsedMs = Date.now() - startedAt;
     await writeFile(resultPath, `${JSON.stringify({ ...detailed, mode, elapsedMs, debugModels: { model: TEXT_AGENT_MODEL, reasoningEffort }, git }, null, 2)}\n`, "utf8");
     console.log(JSON.stringify({ ok: true, slug, mode, accepted: detailed.result?.accepted ?? false, chapters: detailed.result?.accepted ? detailed.result.chapters.length : 0, elapsedMs, resultPath, eventLogPath, traceDir, model: TEXT_AGENT_MODEL, reasoningEffort, git }, null, 2));

@@ -7,12 +7,12 @@ import { openDatabase } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
 import { seerrInstance } from "../../src/media/seerr";
 import { BooksRepo } from "../../src/repo";
-import { hydrateMissingTvArtwork, syncTvRequests, tvSeerrFeedKey, tvSeerrMappingIssues, tvSeerrMappingKey, tvSyncPayloadSchema, type TvSyncServices } from "../../src/tv/sync";
+import { tvSeerrFeedKey, tvSeerrMappingIssues, tvSeerrMappingKey, tvSyncPayloadSchema, type TvSyncServices } from "../../src/tv/sync";
 import { SonarrCatalog } from "../../src/tv/sonarr";
 import { sonarrInstance, TvUpstreamError } from "../../src/tv/upstream";
 import type { TvCatalogEntry } from "../../src/tv/types";
 import type { SeerrTvRequest } from "../../src/tv/upstream";
-import type { WorkerContext } from "../../src/worker/context";
+import { dispatchSync } from "../fixtures/sync-worker";
 import { testWorker } from "../fixtures/native-worker";
 
 function sourceRequest(id: number, overrides: Partial<SeerrTvRequest> = {}): SeerrTvRequest {
@@ -73,11 +73,11 @@ async function setup() {
       return { entries, warnings: [], unmappedEpisodeKeys: [] };
     },
   };
-  const context: WorkerContext = { get repo() { return repo; }, getSettings: () => repo.getSettings(), onLog() {}, tvSyncServices: services };
+  const context = { get repo() { return repo; }, getSettings: () => repo.getSettings(), onLog() {}, tvSyncServices: services };
   const instance = seerrInstance(settings.movies.seerr.url), feedKey = tvSeerrFeedKey(instance);
   const sync = async (payload: Record<string, unknown> = {}) => {
     const job = repo.createJob({ type: "tv_sync", payload, maxAttempts: 1 });
-    await syncTvRequests(context, job, services);
+    await dispatchSync(db, context, job.id);
     return job;
   };
   const nativeOutbox = () => db.query(`SELECT c.job_id FROM job_executions c JOIN jobs j ON j.id=c.job_id
@@ -467,19 +467,20 @@ test.each(["identity", "refs", "configuration", "cancelled"] as const)("artwork 
     const settings = s.repo.getSettings(), connection = { url: settings.tv.sonarrUrl, apiKey: settings.tv.sonarrApiKey };
     const instance = sonarrInstance(connection.url);
     const entry = s.repo.tv.upsertEntry({ ...catalog(), refs: [{ provider: "sonarr", id: "7", instance, source: "sonarr:series" }] });
-    let active = true;
-    s.context.assertOperationActive = () => { if (!active) throw new Error("Cancelled"); };
     const catalogReader = new SonarrCatalog(connection, async () => {
       if (change === "identity") s.db.query("UPDATE tv_entries SET metadata_json=json_set(metadata_json,'$.tmdbId',999) WHERE id=?").run(entry.id);
       if (change === "refs") s.db.query("UPDATE tv_entry_refs SET external_id='8' WHERE provider='sonarr'").run();
       if (change === "configuration") { settings.tv.sonarrApiKey = "rotated"; s.repo.updateSettings(settings); }
-      if (change === "cancelled") active = false;
+      if (change === "cancelled") s.repo.markJobCancelled(s.repo.listJobsByType("tv_sync")[0]!.id);
       return Response.json({ id: 7, tvdbId: entry.tvdbId, tmdbId: entry.tmdbId, title: "Known", seriesType: "standard",
         images: [{ coverType: "poster", remoteUrl: "https://artworks.thetvdb.com/banners/posters/p.jpg" }] });
     });
-    if (["configuration", "cancelled"].includes(change))
-      await expect(hydrateMissingTvArtwork(s.context, catalogReader)).rejects.toThrow();
-    else await hydrateMissingTvArtwork(s.context, catalogReader);
+    s.services.catalog = catalogReader;
+    if (["configuration", "cancelled"].includes(change)) {
+      await expect(s.sync()).rejects.toThrow();
+      if (change === "cancelled") expect(s.repo.listJobsByType("tv_sync")[0]?.status).toBe("cancelled");
+      expect(s.repo.getJsonState(`tv-artwork-cursor:${instance}`)).toBeNull();
+    } else await s.sync();
     expect(s.repo.tv.entry(entry.id)!.posterUrl).toBeNull();
     expect(s.nativeOutbox()).toEqual([]);
   } finally { await s.close(); }
@@ -498,11 +499,12 @@ test("artwork retry after rollback cannot bind old artwork to a changed referenc
       return Response.json({ id: 7, tvdbId: entry.tvdbId, tmdbId: entry.tmdbId, title: "Known", seriesType: "standard",
         images: [{ coverType: "poster", remoteUrl: "https://artworks.thetvdb.com/banners/posters/old.jpg" }] });
     });
-    await expect(hydrateMissingTvArtwork(s.context, reader)).rejects.toThrow("art rollback");
+    s.services.catalog = reader;
+    await expect(s.sync()).rejects.toThrow("art rollback");
     expect(s.repo.getJsonState(`tv-artwork-cursor:${instance}`) ?? null).toBeNull();
     s.db.exec("DROP TRIGGER reject_art");
     s.db.query("UPDATE tv_entry_refs SET external_id='8' WHERE provider='sonarr'").run();
-    await hydrateMissingTvArtwork(s.context, reader);
+    await s.sync();
     expect(calls).toBe(2);
     expect(s.repo.tv.entry(entry.id)!.posterUrl).toBeNull();
   } finally { await s.close(); }

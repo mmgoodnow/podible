@@ -9,7 +9,6 @@ import {
   runNodeParallelAgenticChapterCurationDetailed,
   type ChapterCurationTiming,
 } from "../src/library/chapter-curation";
-import { defaultSettings } from "@podible/application/settings";
 
 type Metadata = {
   book: BookRow;
@@ -115,12 +114,6 @@ async function main(): Promise<void> {
       book: metadata.book,
       manifestation,
       containers,
-      settings: defaultSettings({
-        agents: {
-          apiKey: process.env.OPENAI_API_KEY ?? "",
-          timeoutMs: 1_800_000,
-        },
-      }),
       durationMs: manifestation.duration_ms ?? transcriptOffset,
       epubEntries,
       transcript,
@@ -129,7 +122,7 @@ async function main(): Promise<void> {
       debugTraceDir: traceDir,
       debugReasoningSummary: "detailed",
       debugReasoningEffort: "medium",
-    });
+    }, { apiKey: process.env.OPENAI_API_KEY ?? "", timeoutMs: 1_800_000 });
     const elapsedMs = Date.now() - startedAt;
     const output = { ok: true, mode, resultPath, eventLogPath, traceDir, accepted: result.result?.accepted ?? false, chapters: result.result?.accepted ? result.result.chapters.length : 0, elapsedMs, model: TEXT_AGENT_MODEL };
     await writeFile(resultPath, `${JSON.stringify({ ...result, mode, elapsedMs, debugModels: { model: TEXT_AGENT_MODEL } }, null, 2)}\n`, "utf8");

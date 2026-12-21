@@ -3,13 +3,76 @@ import { executeRetirement, type RetirementEvidence, type RetirementReceipt } fr
 import { assertDownloadIdentity, matchesTorrent } from "./download-lifecycle";
 import { torrentLocation, type TorrentRecord } from "@podible/lifecycle/registration";
 import type { CrossSeedRepo, OptimisticRegistration } from "./cross-seed-state";
-import { TorrentNotFoundError, type DownloadLocation, type SeedClient, type TorrentClient, type TorrentRef, type TorrentSnapshot } from "./torrent-client";
+import { TorrentNotFoundError, type DownloadLocation, type SeedClient, type TorrentClient, type TorrentGuard, type TorrentRef, type TorrentSnapshot } from "./torrent-client";
 import { withRegistrationLock } from "./torrent-use";
 import type { FileRecord } from "@podible/engine/item";
 import type { Transfer } from "@podible/application/item-command";
 
 export function downloadLocation(ref:TorrentRef) {
   return {rootId:"items",relativePath:"transfer-"+ref.nativeId};
+}
+
+async function guarded<T>(active:()=>void, send:()=>Promise<T>) {
+  active();
+  try { return await send(); }
+  finally { active(); }
+}
+
+export function guardedDaemon<B extends DaemonBinding>(daemon:RetirementDaemon<B>, active:()=>void):RetirementDaemon<B> {
+  return {
+    clientId:daemon.clientId,
+    read:(binding,files)=>guarded(active,()=>daemon.read(binding,files)),
+    removeRecord:(binding,expected,obligation,authorize,verify)=>guarded(active,()=>
+      daemon.removeRecord(binding,expected,obligation,proof=>{ active(); authorize(proof); },verify)),
+  };
+}
+
+type ControlScope = {
+  active():void;
+  owned(ref:TorrentRef):DownloadLocation;
+};
+
+// The calling policy holds the registration lock across observation and
+// control. Recheck ownership at the provider's last read, not just at entry.
+function controlScope(client:Pick<TorrentClient,"id">, {active,owned}:ControlScope) {
+  const {id} = client;
+  return function control<T>({clientId,nativeId}:TorrentRef,
+    send:(ref:TorrentRef,location:DownloadLocation,check:(guard?:TorrentGuard)=>TorrentGuard)=>Promise<T>) {
+    return guarded(active,()=>{
+      const ref = {clientId,nativeId};
+      if (id !== clientId || client.id !== id) throw Error("Registration client changed");
+      const location = {...owned(ref)};
+      function check(guard?:TorrentGuard):TorrentGuard {
+        if (!guard) throw Error("Missing transfer control guard");
+        return row=>{
+          active();
+          if (!matchesTorrent(row,ref,location) || !matchesTorrent(row,ref,owned(ref)))
+            throw Error("Torrent control refused a changed identity or layout");
+          guard(row);
+        };
+      }
+      return send({...ref},location,check);
+    });
+  };
+}
+
+type DownloadControls = Pick<TorrentClient,"resume"|"resumeWhenStable"|"sealDownload">;
+export function scopedDownloadControls(client:DownloadControls & {id:string}, scope:ControlScope):DownloadControls {
+  const control = controlScope(client,scope);
+  return {
+    resume:ref=>control(ref,pin=>client.resume(pin)),
+    resumeWhenStable:client.resumeWhenStable && (ref=>control(ref,pin=>client.resumeWhenStable!(pin))),
+    sealDownload:client.sealDownload && ((ref,guard)=>control(ref,(pin,_,check)=>client.sealDownload!(pin,check(guard)))),
+  };
+}
+
+type InterruptControls = Pick<TorrentClient,"quiesce"|"recheck">;
+export function scopedInterruptControls(client:InterruptControls & {id:string}, scope:ControlScope):InterruptControls {
+  const control = controlScope(client,scope);
+  return {
+    quiesce:(ref,guard)=>control(ref,(pin,_,check)=>client.quiesce(pin,check(guard))),
+    recheck:ref=>control(ref,pin=>client.recheck(pin)),
+  };
 }
 
 export function observedRegistration(row:TorrentSnapshot, expected:TorrentRef, location = downloadLocation(expected)) {
@@ -168,7 +231,38 @@ export function recheckDownload(client: Pick<TorrentClient, "id" | "inspect" | "
 }
 
 /** Shared files must never take the writable download path, even during recovery. */
-export function seedControls(client: SeedClient, records: CrossSeedRepo, registration: OptimisticRegistration,
+type SeedControlClient = Pick<SeedClient, "id" | "inspect" | "quiesce" | "removeRecord" | "forgetSeedOnlyIntent" | "resumeSeedOnly"> & {
+  capabilities: Pick<SeedClient["capabilities"], "optimisticSeeding" | "readOnlySeeding">;
+};
+
+export function scopedSeedClient(client:SeedControlClient, registration:Pick<OptimisticRegistration,"ref"|"location">,
+  active:()=>void, mode:"monitor"|"acquire"):SeedControlClient {
+  const {id,capabilities:{optimisticSeeding,readOnlySeeding}} = client;
+  const ref = {...registration.ref}, location = {...registration.location};
+  const control = controlScope(client,{active,owned(value) {
+    if (value.clientId !== ref.clientId || value.nativeId !== ref.nativeId)
+      throw Error("Seed registration changed");
+    return location;
+  }});
+  return {
+    id,capabilities:{optimisticSeeding,readOnlySeeding},
+    inspect:(value,files)=>control(value,pin=>client.inspect(pin,files)),
+    quiesce:(value,guard)=>control(value,(pin,_,check)=>client.quiesce(pin,check(guard))),
+    removeRecord:(value,guard)=>control(value,(pin,_,check)=>client.removeRecord(pin,check(guard))),
+    forgetSeedOnlyIntent:client.forgetSeedOnlyIntent && ((value,expected)=>control(value,(pin,saved)=>{
+      if (saved.rootId !== expected.rootId || saved.relativePath !== expected.relativePath)
+        throw Error("Seed registration changed");
+      return client.forgetSeedOnlyIntent!(pin,saved);
+    })),
+    ...(mode === "acquire" && {
+      resumeSeedOnly:client.resumeSeedOnly && ((value,guard)=>control(value,(pin,_,check)=>client.resumeSeedOnly!(pin,check(guard)))),
+    }),
+  };
+}
+
+export function seedControls(client: SeedControlClient,
+  records: Pick<CrossSeedRepo, "ownsOptimisticRegistration" | "isIncompatible" | "completeOptimisticRemoval" | "markIncompatible">,
+  registration: OptimisticRegistration,
   assertActive: () => void, layout: () => Promise<unknown>, blocked: () => boolean,
   item?: {transfer:Transfer; files:FileRecord[]; checkCurrent?():void}) {
   const { location, operationId, planId, plan } = registration;

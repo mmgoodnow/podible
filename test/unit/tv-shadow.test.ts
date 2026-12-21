@@ -6,13 +6,12 @@ import path from "node:path";
 import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { observedFiles } from "../../src/media/observed-files";
-import { evaluateTvShadow, projectTvShadowObservation, queueTvShadowCase, syncTvShadow, type TVShadowServices } from "../../src/tv/shadow";
+import { projectTvShadowObservation, type TVShadowServices } from "../../src/tv/shadow";
 import { TvShadowRepo } from "../../src/tv/shadow-repo";
 import { TvRepo } from "../../src/tv/repo";
 import { tvShadowRouter } from "../../src/rpc/tv-shadow-router";
-import type { WorkerContext } from "../../src/worker/context";
+import { dispatchSync } from "../fixtures/sync-worker";
 import type { SonarrObservation } from "../../src/tv/sonarr";
-import type { TvDecider } from "../../src/tv/agents";
 import { testWorker } from "../fixtures/native-worker";
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -44,7 +43,7 @@ async function setup(names = ["episode.mkv"]) {
           { scheme: "anidb", season: 1, episode: id, absolute: null, source: "explicit-fixture-mapping" }] })),
     },
   };
-  const inspections: Parameters<TvDecider["inspect"]>[0][] = [], probes: string[] = [];
+  const inspections: Parameters<TVShadowServices["inspect"]>[0][] = [], probes: string[] = [];
   const services: TVShadowServices = {
     observe: async () => [observation],
     probe: async (file) => { probes.push(file); return probe; },
@@ -55,17 +54,21 @@ async function setup(names = ["episode.mkv"]) {
         reason: "Requested whole episodes independently established" };
     },
   };
-  const ctx = { repo, getSettings: () => settings, tvShadowServices: services, onLog() {} } satisfies WorkerContext & { tvShadowServices: TVShadowServices };
+  const ctx = { repo, getSettings: () => settings, tvShadowServices: services, onLog() {} };
   cleanups.push(async () => { db.close(); await fs.rm(root, { recursive: true, force: true }); });
   const latest = () => repo.tvShadow.list()[0]!;
-  const evaluate = async () => { const row = latest(); await evaluateTvShadow(ctx, repo.getJob(row.jobId!)!); return repo.tvShadow.get(row.id)!; };
-  return { root, db, repo, settings, observation, services, inspections, probes, ctx, latest, evaluate };
+  const sync = (id = repo.createJob({ type: "tv_shadow_sync", maxAttempts: 1 }).id) => dispatchSync(db, ctx, id);
+  const evaluate = async () => {
+    const row = latest();
+    await dispatchSync(db, ctx, row.jobId!);
+    return repo.tvShadow.get(row.id)!;
+  };
+  return { root, db, repo, settings, observation, services, inspections, probes, ctx, latest, sync, evaluate };
 }
 
 describe("TV immutable audit capture", () => {
   test("the operation dispatcher evaluates an atomic captured case without native acquisition", async () => {
     const f = await setup();
-    // Direct replay tests drive their own jobs; a second consumer races their checkpoints.
     const runtime = await testWorker(f.ctx);
     cleanups.push(() => runtime.stop());
     const sync = f.repo.createJob({ type: "tv_shadow_sync", idempotencyKey: "tv-shadow-runtime-test" });
@@ -84,8 +87,10 @@ describe("TV immutable audit capture", () => {
 
   test("captures stable episode IDs, atomically queues a job and independently maps files without mutating media", async () => {
     const f = await setup(["sample.mkv", "whole-episode.mkv"]);
-    await syncTvShadow(f.ctx);
-    const captured = f.latest(), row = await f.evaluate();
+    await f.sync();
+    const captured = f.latest();
+    expect(f.repo.getJob(captured.jobId!)?.status).toBe("queued");
+    const row = await f.evaluate();
     expect(captured.input.episodeIds).toEqual([2]);
     expect(captured.input.entry.episodes.find((e) => e.id === 2)?.key).toBe("tvdb:1002");
     expect(row.result?.decision).toBe("import");
@@ -107,23 +112,27 @@ describe("TV immutable audit capture", () => {
     expect(f.db.query("SELECT COUNT(*) AS n FROM lifecycle_acquisition_transfers").get()).toEqual({ n: 0 });
     expect(f.db.query("SELECT COUNT(*) AS n FROM lifecycle_transfers WHERE registration_id IS NOT NULL").get()).toEqual({ n: 0 });
     expect(f.db.query("SELECT COUNT(*) AS n FROM job_executions WHERE job_id=?").get(captured.jobId!)).toEqual({ n: 1 });
-    expect(f.repo.getJob(captured.jobId!)?.status).toBe("queued");
+    expect(f.repo.getJob(captured.jobId!)?.status).toBe("succeeded");
   });
 
   test("poll timestamps and upstream answer changes dedupe; changed source stats create a new immutable case", async () => {
     const f = await setup();
-    await syncTvShadow(f.ctx);
+    await f.sync();
     const original = f.latest();
     f.observation.observedAt = new Date(Date.now() + 1000).toISOString();
     f.observation.sonarr = { outcome: "imported", messages: ["new upstream answer"] };
     f.observation.libraryPath = "/irrelevant/upstream/location.mkv";
-    await syncTvShadow(f.ctx);
+    await f.sync();
     expect(f.repo.tvShadow.list(undefined, 25, true)).toHaveLength(1);
     expect(f.repo.tvShadow.get(original.id)?.input.observation.sonarr.outcome).toBe("blocked");
-    expect(queueTvShadowCase(f.repo, original.id).id).toBe(original.jobId!);
+    expect(f.latest().jobId).toBe(original.jobId!);
+    const same = f.repo.createJob({ type: "tv_shadow_evaluate", payload: { caseId: original.id },
+      idempotencyKey: `tv-shadow:${original.id}`, maxAttempts: 3 });
+    expect(same.id).toBe(original.jobId!);
+    f.repo.tvShadow.attachJob(original.id, same.id);
     expect(f.db.query("SELECT COUNT(*) AS n FROM jobs WHERE type='tv_shadow_evaluate'").get()).toEqual({ n: 1 });
     await fs.writeFile(path.join(f.root, "episode.mkv"), "new evidence bytes");
-    await syncTvShadow(f.ctx);
+    await f.sync();
     expect(f.repo.tvShadow.list(undefined, 25, true)).toHaveLength(2);
     expect(f.repo.tvShadow.list()).toHaveLength(1);
     expect(f.latest().input.episodeIds).toEqual(original.input.episodeIds);
@@ -137,20 +146,20 @@ describe("TV immutable audit capture", () => {
     f.services.observe = async () => observations;
     const upserts = spyOn(TvRepo.prototype, "upsertEntry");
     try {
-      await syncTvShadow(f.ctx);
+      await f.sync();
       expect(upserts).toHaveBeenCalledTimes(1);
       const first = f.repo.tvShadow.list(undefined, 50, true);
       expect(first).toHaveLength(4);
       expect(new Set(first.flatMap((row) => row.input.episodeIds))).toEqual(new Set([2]));
       upserts.mockClear();
       await fs.writeFile(path.join(f.root, "episode.mkv"), "fresh source evidence for every observation");
-      await syncTvShadow(f.ctx);
+      await f.sync();
       expect(upserts).toHaveBeenCalledTimes(1);
       expect(f.repo.tvShadow.list(undefined, 50, true)).toHaveLength(8);
       expect(f.repo.tvShadow.list()).toHaveLength(4);
       upserts.mockClear();
       observations[3]!.entry.episodes[1]!.numbering[0]!.episode = 99;
-      await syncTvShadow(f.ctx);
+      await f.sync();
       expect(upserts).toHaveBeenCalledTimes(2);
       expect(f.repo.tvShadow.list(undefined, 50, true)).toHaveLength(9);
       expect(f.repo.tvShadow.list()[0]!.input.entry.episodes[1]!.numbering.find((map) => map.scheme === "tvdb:aired")?.episode).toBe(99);
@@ -163,7 +172,7 @@ describe("TV immutable audit capture", () => {
     const queries = spyOn(f.db, "query");
     let lookups: string[];
     try {
-      await syncTvShadow(f.ctx);
+      await f.sync();
       lookups = queries.mock.calls.map(([sql]) => sql).filter(sql => {
         const normalized = sql.replaceAll('"', "").replace(/\s+/g, " ");
         return /\bas entryId\b/i.test(normalized) && /\bfrom tv_episode_numbering where entry_id\s*=\s*\?/i.test(normalized);
@@ -182,24 +191,38 @@ describe("TV immutable audit capture", () => {
     f.db.exec(stage === "jobs"
       ? "CREATE TRIGGER fail_tv_job BEFORE INSERT ON jobs WHEN NEW.type='tv_shadow_evaluate' BEGIN SELECT RAISE(ABORT,'injected job failure'); END"
       : "CREATE TRIGGER fail_tv_attach BEFORE UPDATE OF job_id ON tv_shadow_cases BEGIN SELECT RAISE(ABORT,'injected attachment failure'); END");
-    await expect(syncTvShadow(f.ctx)).rejects.toThrow("injected");
-    for (const table of ["tv_entries", "tv_episodes", "tv_shadow_cases", "jobs", "job_executions"])
+    const job = f.repo.createJob({ type: "tv_shadow_sync", maxAttempts: 1 });
+    await expect(f.sync(job.id)).rejects.toThrow("injected");
+    for (const table of ["tv_entries", "tv_episodes", "tv_shadow_cases"])
       expect(f.db.query(`SELECT COUNT(*) AS n FROM ${table}`).get()).toEqual({ n: 0 });
+    expect(f.db.query("SELECT id FROM jobs").values()).toEqual([[job.id]]);
+    expect(f.db.query("SELECT job_id FROM job_executions").values()).toEqual([[job.id]]);
+    expect(f.repo.getJobStatus(job.id)).toBe("failed");
   });
 
   test("beforeWrite fences every captured case and result, with no execution-state columns", async () => {
     const f = await setup();
     const guarded = f.repo.forExecution(() => { throw new Error("stale execution"); });
-    await expect(syncTvShadow({ ...f.ctx, repo: guarded })).rejects.toThrow("stale execution");
+    const job = f.repo.createJob({ type: "tv_shadow_sync" });
+    const observe = f.services.observe;
+    f.services.observe = async () => {
+      f.repo.markJobCancelled(job.id);
+      return observe();
+    };
+    await expect(f.sync(job.id)).rejects.toThrow();
+    expect(f.repo.getJobStatus(job.id)).toBe("cancelled");
     expect(f.repo.tvShadow.list()).toEqual([]);
-    await syncTvShadow(f.ctx);
+    f.services.observe = observe;
+    await f.sync();
+    expect(f.latest().status).toBe("queued");
     const row = await f.evaluate();
+    expect(() => guarded.tvShadow.capture(row.input)).toThrow("stale execution");
     expect(() => guarded.tvShadow.finish(row.id, row.jobId!, row.result!)).toThrow("stale execution");
     const columns = (f.db.query("PRAGMA table_info(tv_shadow_cases)").all() as { name: string }[]).map((column) => column.name);
     expect(columns).not.toContain("status");
     expect(columns).not.toContain("error");
     expect(columns).not.toContain("attempts");
-    expect(row.status).toBe("queued");
+    expect(row.status).toBe("succeeded");
     const authoritative = new TvShadowRepo(f.db, () => {}, (id) => ({ ...f.repo.getJob(id)!, status: "failed", error: "opaque-sonarr-private https://private.example" }));
     expect(authoritative.get(row.id)?.status).toBe("failed");
     expect(authoritative.get(row.id)?.error).not.toContain("opaque-sonarr-private");
@@ -212,7 +235,7 @@ describe("TV immutable audit capture", () => {
     f.observation.sonarr.messages = [`https://private.example?apiKey=${f.settings.tv.sonarrApiKey}`];
     const inspect = f.services.inspect;
     f.services.inspect = async (input) => ({ ...await inspect(input), reason: `apiKey=${f.settings.agents.apiKey}` });
-    await syncTvShadow(f.ctx);
+    await f.sync();
     const row = await f.evaluate(), json = JSON.stringify(row);
     expect(json).not.toContain(f.settings.tv.sonarrApiKey);
     expect(json).not.toContain(f.settings.agents.apiKey);
@@ -235,7 +258,7 @@ describe("exact anime observation projection", () => {
     expect(projected.map((o) => o.sourceKey)).toEqual([raw.key, raw.key]);
     expect(new Set(projected.map((o) => o.key)).size).toBe(2);
     f.services.observe = async () => projected;
-    await syncTvShadow(f.ctx);
+    await f.sync();
     expect(f.repo.tvShadow.list()).toHaveLength(2);
     expect(f.repo.tv.entries().map((e) => e.key).sort()).toEqual(["anidb:199", "anidb:200"]);
     expect(f.repo.tvShadow.list().flatMap((row) => row.input.observation.episodeKeys).sort()).toEqual(raw.episodeKeys);
@@ -269,7 +292,7 @@ describe("exact anime observation projection", () => {
 describe("TV missing and changed evidence", () => {
   test("a cached upstream snapshot cannot hide moved or rewritten filesystem evidence", async () => {
     const f = await setup();
-    await syncTvShadow(f.ctx);
+    await f.sync();
     const original = f.latest();
     await fs.writeFile(path.join(f.root, "episode.mkv"), "changed after capture");
     const row = await f.evaluate();
@@ -277,7 +300,7 @@ describe("TV missing and changed evidence", () => {
     expect(row.result?.reason).toContain("changed since capture");
     expect(f.probes).toEqual([]);
     expect(f.inspections).toEqual([]);
-    await syncTvShadow(f.ctx);
+    await f.sync();
     expect(f.latest().id).not.toBe(original.id);
     expect((await f.evaluate()).result?.decision).toBe("import");
   });
@@ -289,7 +312,7 @@ describe("TV missing and changed evidence", () => {
       await fs.writeFile(path.join(f.root, "episode.mkv"), "changed during inspection");
       return plan;
     };
-    await syncTvShadow(f.ctx);
+    await f.sync();
     const row = await f.evaluate();
     expect(row.result?.files).toHaveLength(1);
     expect(row.result?.decision).toBe("unobservable");
@@ -299,13 +322,13 @@ describe("TV missing and changed evidence", () => {
   test("retry after failed inspection checks the source before probing again", async () => {
     const f = await setup();
     f.services.inspect = async () => { throw new Error("opaque-agent-private"); };
-    await syncTvShadow(f.ctx);
+    await f.sync();
     const job = f.repo.getJob(f.latest().jobId!)!;
-    await expect(evaluateTvShadow(f.ctx, job)).rejects.toThrow("no decision was recorded");
+    await expect(dispatchSync(f.db, f.ctx, job.id)).rejects.toThrow("no decision was recorded");
     expect(f.probes).toHaveLength(1);
     expect(f.latest().result).toBeNull();
     await fs.rename(path.join(f.root, "episode.mkv"), path.join(f.root, "moved.mkv"));
-    await evaluateTvShadow(f.ctx, job);
+    await dispatchSync(f.db, f.ctx, job.id);
     expect(f.latest().result?.decision).toBe("unobservable");
     expect(f.probes).toHaveLength(1);
   });
@@ -322,7 +345,7 @@ describe("TV missing and changed evidence", () => {
     if (kind === "partial-map") f.observation.episodeKeys = ["tvdb:1001", "tvdb:1002"];
     if (kind === "partial-map") f.services.inspect = async (input) => ({ files: [{ fileIndex: 0, episodeIds: [input.episodes[0]!.id],
       facts: { identityVerified: true, cut: null, source: "web", proper: null }, reason: "Only one episode identified" }], reason: "Partial coverage" });
-    await syncTvShadow(f.ctx);
+    await f.sync();
     const row = await f.evaluate();
     expect(row.result?.decision).toBe("unobservable");
     expect(JSON.stringify(row.result)).not.toContain("opaque-");
@@ -333,13 +356,13 @@ describe("TV missing and changed evidence", () => {
     f.services.inspect = async (input) => {
       const plan = await inspect(input); plan.files[0]!.facts.source = "cam"; return plan;
     };
-    await syncTvShadow(f.ctx);
+    await f.sync();
     expect((await f.evaluate()).result?.decision).toBe("reject");
     await fs.writeFile(path.join(f.root, "episode.mkv"), "second policy snapshot");
     f.services.inspect = async (input) => {
       const plan = await inspect(input); plan.files[0]!.facts.source = null; return plan;
     };
-    await syncTvShadow(f.ctx);
+    await f.sync();
     expect((await f.evaluate()).result?.decision).toBe("needs-verification");
   });
 
@@ -347,7 +370,7 @@ describe("TV missing and changed evidence", () => {
     const f = await setup();
     f.services.inspect = async () => ({ files: [{ fileIndex: 100, episodeIds: [999],
       facts: { identityVerified: true, cut: null, source: "web", proper: null }, reason: "Invented mapping" }], reason: "Invalid response" });
-    await syncTvShadow(f.ctx);
+    await f.sync();
     await expect(f.evaluate()).rejects.toThrow("invalid episode mapping");
     expect(f.latest().result).toBeNull();
   });
@@ -364,7 +387,7 @@ describe("mapped source boundaries and admin read model", () => {
       "/downloads/outside.mkv", "/downloads/inside-link/episode.mkv"])
       expect((await observedFiles({ sourcePaths: [remote] }, f.settings.tv.pathMappings)).files).toEqual([]);
     f.observation.sourcePaths = ["/downloads/inside-link/episode.mkv"];
-    await syncTvShadow(f.ctx);
+    await f.sync();
     expect((await f.evaluate()).result?.decision).toBe("unobservable");
     expect(f.probes).toEqual([]);
   });
@@ -406,7 +429,7 @@ describe("mapped source boundaries and admin read model", () => {
     await expect(admin().execute(tvShadowRouter.routes.get, { caseId: 1, sourcePaths: ["/etc/passwd"] })).rejects.toMatchObject({ code: -32602 });
     const queued = await admin().execute(tvShadowRouter.routes.sync, {});
     expect(f.repo.getJob(queued.jobId)?.type).toBe("tv_shadow_sync");
-    await syncTvShadow(f.ctx);
+    await f.sync(queued.jobId);
     const result = await admin().execute(tvShadowRouter.routes.list, {});
     expect(result.items).toHaveLength(1);
     expect((await admin().execute(tvShadowRouter.routes.get, { caseId: result.items[0]!.id })).case.id).toBe(result.items[0]!.id);

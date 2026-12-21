@@ -12,7 +12,7 @@ import { OperationStore } from "../../src/db/operations";
 import { defaultVideoQualityPolicy as policy } from "@podible/video/quality";
 import { acquireMovie } from "../fixtures/acquisition-plans";
 import { movieRoots } from "../../src/movies/acquisition-input";
-import { prepareMovie } from "../../src/worker/video-attempt";
+import * as selection from "../../src/worker/selection";
 import { movieViewEntries } from "../../src/movies/publication";
 import { movieRequestView, queueMovieAcquisition } from "../../src/movies/service";
 import { withdrawMediaRequest } from "../../src/media/request-lifecycle";
@@ -30,15 +30,23 @@ import {
 test("the movie configuration pins the client that will actually register the transfer", async () => {
   const s = await setup();
   try {
-    const job = s.repo.getJob(s.enqueue().job_id!)!;
     const selected = s.fixture.services;
     const other = {...selected,client:{...selected.client,id:"different-client"}};
-    const original = await prepareMovie(s.context,job,selected);
-    const resolved = await prepareMovie({...s.context,movieServices:other},job,selected);
-    const changed = await prepareMovie(s.context,job,other);
-    expect(original?.configuration).toBeDefined();
-    expect(resolved?.configuration).toBe(original!.configuration);
-    expect(changed?.configuration).not.toBe(original!.configuration);
+    using checkpoints = spyOn(selection, "selectionCheckpoint");
+    async function configuration(context:typeof s.context, provider:typeof selected) {
+      const job = s.repo.getJob(s.enqueue().job_id!)!;
+      checkpoints.mockClear();
+      await acquireMovie(context,job,provider);
+      expect(checkpoints).toHaveBeenCalledTimes(1);
+      const [, , rules] = checkpoints.mock.calls[0]![1] as [unknown,number,unknown[]];
+      return rules[1];
+    }
+    const original = await configuration(s.context,selected);
+    const resolved = await configuration({...s.context,movieServices:other},selected);
+    const changed = await configuration(s.context,other);
+    expect(original).toMatch(/^[a-f0-9]{64}$/);
+    expect(resolved).toBe(original);
+    expect(changed).not.toBe(original);
   } finally { await s.close(); }
 });
 

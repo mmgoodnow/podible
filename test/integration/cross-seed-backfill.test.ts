@@ -6,14 +6,11 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { claimJob } from "../../src/worker/operation-admission";
-import { advanceBackfill } from "../../src/worker/backfill-operation";
 import { key, targetKey } from "../../src/media/backfill-progress";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import type { WorkerContext } from "../../src/worker/context";
-import { testWorker } from "../fixtures/native-worker";
+import { testWorker, type WorkerHost } from "../fixtures/native-worker";
 import { startCrossSeedBackfill, crossSeedBackfillStatus, latestCrossSeedBackfill, cancelCrossSeedBackfill,
   type CrossSeedBackfillAdapters } from "../../src/media/cross-seed-backfill";
 import type { IndexerGateway, IndexerMedia, SearchResult } from "../../src/media/indexer-gateway";
@@ -22,7 +19,7 @@ import { fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
 import { hashSessionToken } from "../../src/auth";
 import { createPodibleFetchHandler } from "../../src/http";
 import { queueCrossSeed, queueSelectedCrossSeeds } from "../../src/media/cross-seed";
-import { discoverCrossSeeds } from "../../src/worker/feed-matching";
+import { discoveryTick, feedTask } from "../fixtures/feed-worker";
 import { releaseOfferFromResult } from "../../src/media/release-offer";
 import { rememberSelectedCopies } from "../../src/media/selected-copies";
 import { feedIdentity } from "../../src/media/release-inbox";
@@ -67,16 +64,15 @@ async function fixture() {
     repo.tv.clearPublication(request.targetId, version); repo.tv.finishAcquisition(acquisition.id);
     return request.targetId;
   };
-  const ctx: WorkerContext = { repo, getSettings: () => repo.getSettings(), onLog() {},
+  const ctx: WorkerHost = { repo, getSettings: () => repo.getSettings(), onLog() {},
     bookFeedMatcher: async ({ targets, releases }) => targets.map(target => ({ bookId: target.bookId, media: target.media, releaseIndexes: releases.map((_, i) => i), reason: "Same work" })),
     movieFeedMatcher: async ({ targets, offers }) => targets.map(target => ({ targetId: target.targetId, releaseIndexes: offers.map((_, i) => i), reason: "Same work" })),
     tvFeedMatcher: async ({ targets, offers }) => targets.map(target => ({ targetId: target.targetId, releaseIndexes: offers.map((_, i) => i), reason: "Same work" })) };
   async function run(requestId: string, adapters: CrossSeedBackfillAdapters) {
     const { jobId } = startCrossSeedBackfill(repo, { requestId });
     for (;;) {
-      const claim = claimJob(repo, "torrent_reuse_backfill")!;
-      await advanceBackfill(ctx, claim, adapters);
-      const op = repo.operations.get(claim.id)!;
+      await discoveryTick(ctx, jobId, {backfill: adapters});
+      const op = repo.operations.get(repo.getJobExecution(jobId)!.run_id)!;
       expect(op.lease).toBeNull();
       if (op.status !== "ready") return repo.getJobStatus(jobId);
     }
@@ -151,7 +147,7 @@ for (const first of ["rss", "acquisition-search"] as const) {
       const copy = releaseOfferFromResult({ ...result(scope.media), seeders: 12 });
       rememberSelectedCopies(f.repo, scope, 1, primary, [copy]);
       const selected = () => queueSelectedCrossSeeds(new BooksRepo(f.db), scope, 1, primary.key);
-      const rss = () => discoverCrossSeeds({ ...f.ctx, repo: new BooksRepo(f.db) }, job);
+      const rss = () => feedTask({ ...f.ctx, repo: new BooksRepo(f.db) }, job);
       if (first === "rss") await rss();
       else selected();
       const [receipt] = f.repo.crossSeed.receipts();
@@ -383,7 +379,10 @@ test("SQLite restart preserves provider cooldown progress, isolates failures and
       brokenCalls++;
       return fixed ? { results: [], failures: [] } : { results: [], failures: [indexerFailure(broken.name, 401, null)] };
     }) };
-    const start = () => testWorker(f.ctx, { backfill: adapters });
+    const start = () => testWorker({ ...f.ctx, crossSeedAdapters: {
+      client() { throw Error("Backfill fixture has no torrent daemon"); },
+      async fetchMetainfo() { throw Error("Backfill fixture has no torrent tracker"); },
+    } }, { backfill: adapters });
     const until = async (check: () => boolean | Promise<boolean>) => {
       const deadline = Date.now() + 8000;
       while (!await check()) {
@@ -435,13 +434,13 @@ test.each(["success", "cancel", "cooldown", "lost lease"])("native provider hand
     const claim = () => ops.claim("torrent_reuse_backfill", { id, concurrency: 1, leaseMs: 30_000 })!;
     const calls: string[] = [];
     const deadline = Date.now() + 60_000;
-    const work = advanceBackfill(f.ctx, claim(), { sources, gateway: gateway(async (_, query, media) => {
+    const work = discoveryTick(f.ctx, jobId, { backfill: { sources, gateway: gateway(async (_, query, media) => {
       calls.push(media);
       if (scenario === "cancel") cancelCrossSeedBackfill(f.repo, requestId);
       if (scenario === "lost lease") ops.cancel(id);
       if (scenario === "cooldown") return { results: [], failures: [indexerFailure("offline", 429, deadline)] };
       return { results: [result(media, "new")], failures: [] };
-    }) });
+    }) } });
     if (scenario === "cancel" || scenario === "lost lease") await expect(work).rejects.toThrow("ownership");
     else await work;
     expect(calls).toEqual(["audio"]);

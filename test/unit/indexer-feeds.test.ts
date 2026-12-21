@@ -1,3 +1,5 @@
+import { expireCurrentLease, pollIndexers, type FeedHost } from "../fixtures/feed-worker";
+import { currentEffects } from "../../src/runtime/execution-effects";
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { LostLease } from "../../src/runtime/lease";
@@ -5,8 +7,6 @@ import { initializeApplication } from "../../src/db";
 import { IndexerError, indexerFailure } from "@podible/application/providers";
 import { feedIdentity } from "../../src/media/release-inbox";
 import { BooksRepo } from "../../src/repo";
-import type { WorkerContext } from "../../src/worker/context";
-import { syncIndexerFeeds } from "../../src/worker/indexer-feeds";
 
 const source = { name: "Fixture", baseUrl: "https://fixture.invalid/api", apiKey: "secret-key" };
 const emptyPage = { results: [], count: 0, total: 0, offset: 0 };
@@ -16,7 +16,7 @@ function setup() {
   initializeApplication(db);
   const repo = new BooksRepo(db);
   repo.ensureSettings();
-  const ctx: WorkerContext = {
+  const ctx: FeedHost = {
     repo, getSettings: () => repo.getSettings(),
     indexerFeedSources: async () => [source],
     indexerFeedGateway: { page: async () => emptyPage },
@@ -34,7 +34,7 @@ test("provider health persists only safe failure metadata", async () => {
       body: "private upstream response", message: "hidden sensitive error body",
     });
     ctx.indexerFeedGateway = { page: async () => { throw error; } };
-    expect(await syncIndexerFeeds(ctx)).toBe("done");
+    expect(await pollIndexers(ctx)).toBe("done");
     const feeds = repo.releaseInbox.feeds();
     expect(feeds[0]?.last_error).toBe(failure.message);
     const persisted = JSON.stringify(feeds);
@@ -49,7 +49,7 @@ for (const error of [new TypeError("invalid page implementation"), new LostLease
     const { db, repo, ctx } = setup();
     try {
       ctx.indexerFeedGateway = { page: async () => { throw error; } };
-      await expect(syncIndexerFeeds(ctx)).rejects.toBe(error);
+      await expect(pollIndexers(ctx)).rejects.toBe(error);
       expect(repo.releaseInbox.feed(feedIdentity(source, "movie"))).toMatchObject({
         last_error: null, retry_at: null, last_success_at: null,
       });
@@ -62,13 +62,10 @@ for (const response of ["success", "failure"] as const) {
     test(`${change} during a page ${response} prevents health/checkpoint writes`, async () => {
       const { db, repo, ctx } = setup();
       try {
-        let changed = false;
-        const control = change === "cancellation" ? new DOMException("Cancelled", "AbortError") : new LostLease("fixture");
-        ctx.assertOperationActive = () => {
-          if (changed && change !== "configuration") throw control;
-        };
+        const control = new DOMException("Cancelled", "AbortError");
         ctx.indexerFeedGateway = { page: async () => {
-          changed = true;
+          if (change === "ownership") expireCurrentLease(repo);
+          if (change === "cancellation") currentEffects()!.signal.throwIfAborted = () => { throw control; };
           if (change === "configuration") {
             const settings = repo.getSettings();
             settings.torznab = [source];
@@ -77,8 +74,9 @@ for (const response of ["success", "failure"] as const) {
           if (response === "failure") throw new IndexerError(indexerFailure(source.name, 429, Date.now() + 60_000));
           return emptyPage;
         } };
-        const pending = syncIndexerFeeds(ctx);
+        const pending = pollIndexers(ctx);
         if (change === "configuration") await expect(pending).rejects.toThrow("Indexer configuration changed");
+        else if (change === "ownership") await expect(pending).rejects.toBeInstanceOf(LostLease);
         else await expect(pending).rejects.toBe(control);
         expect(repo.releaseInbox.feed(feedIdentity(source, "movie"))).toMatchObject({
           last_error: null, retry_at: null, last_success_at: null,
@@ -91,7 +89,7 @@ for (const response of ["success", "failure"] as const) {
 test("a successful empty page records the poll", async () => {
   const { db, repo, ctx } = setup();
   try {
-    expect(await syncIndexerFeeds(ctx)).toBe("done");
+    expect(await pollIndexers(ctx)).toBe("done");
     expect(repo.releaseInbox.feed(feedIdentity(source, "movie"))!.last_success_at).not.toBeNull();
   } finally { db.close(); }
 });
@@ -107,13 +105,13 @@ test("typed TV injection owns empty media too; legacy injection remains movie-on
     };
     ctx.indexerFeedSources = async () => { throw new Error("Typed injection must own discovery"); };
     ctx.indexerFeedGateway = { page: async (_source, kind) => { pages.push(kind); return emptyPage; } };
-    await syncIndexerFeeds(ctx);
+    await pollIndexers(ctx);
     expect(media).toEqual(["movie", "tv", "audio", "ebook"]);
     expect(pages).toEqual(["tv"]);
     expect(repo.releaseInbox.feeds().map((feed) => feed.media_type)).toEqual(["tv"]);
     delete ctx.indexerFeedMediaSources;
     ctx.indexerFeedSources = async () => [source];
-    await syncIndexerFeeds(ctx);
+    await pollIndexers(ctx);
     expect(pages).toEqual(["tv", "movie"]);
   } finally { db.close(); }
 });

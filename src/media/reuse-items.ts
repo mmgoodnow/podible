@@ -1,9 +1,12 @@
-import type { Access } from "../runtime/store-ports";
+import type { ItemJobs } from "../db/lifecycle/item-jobs";
+import type { SyncTransactionCallback } from "../db-transaction";
+import type { SelectionStore } from "@podible/lifecycle/selections";
+import type { ReleaseInboxRepo } from "./release-inbox";
 import { resolveReleaseIndexes } from "@podible/engine/rules";
 import { enqueueSeed, matchOffer } from "./seed-queue";
-import type { SeedCommand } from "./cross-seed-state";
+import type { CrossSeedRepo, SeedCommand } from "./cross-seed-state";
 import { z } from "zod";
-import { familyFor, type ItemServices } from "./item-family";
+import { familyFor, type ItemFamily } from "./item-family";
 import { feedSource, itemOffer, type Selection } from "@podible/application/item-command";
 import { type ItemScope } from "@podible/engine/item";
 import { reuseDigest } from "@podible/application/reuse-digest";
@@ -16,33 +19,43 @@ const locator = itemOffer.superRefine(({release,transfer},ctx)=>{
 });
 const feedEntry = z.strictObject({workId:opaque,offer:locator});
 export const itemFeed = feedSource.extend({family:opaque,workId:opaque});
-const pendingFeed = itemFeed.extend({pending:z.string().min(1).array().min(1)});
-const source = z.union([itemFeed,itemCopies]);
-type Source = z.infer<typeof source>;
-type Copies = Access<"itemJobs" | "selections">;
-type Evidence = Copies & Access<"releaseInbox">;
-type FeedAdmission = Evidence & Access<"transaction" | "jobDedupeKey" | "crossSeed" | "createJob">;
-type SeedAdmission = Access<"crossSeed" | "getJobStatus" | "createJob">;
-
-type Admission = Evidence & SeedAdmission;
+export const pendingFeed = itemFeed.extend({pending:z.string().min(1).array().min(1)});
+type Source = z.infer<typeof itemCopies>;
+type Transaction = { transaction<T>(fn: SyncTransactionCallback<T>): T };
+type Work = { itemJobs: Pick<ItemJobs, "family"> };
+type Copies<K extends keyof SelectionStore> = Work & { selections: Pick<SelectionStore, K> };
+type Retained = Work & { releaseInbox: Pick<ReleaseInboxRepo, "itemOffer"> };
+type Evidence = Copies<"get">;
+type FeedOwner = { crossSeed: Pick<CrossSeedRepo, "reuseOwner"> };
+type Missing = Work & { itemJobs: Pick<ItemJobs, "feedRequests" | "admitFeed"> };
+type Intake = Transaction & Missing & FeedOwner & {
+  releaseInbox: Pick<ReleaseInboxRepo, "retainItemOffer">;
+  createJob(input: {type: "torrent_reuse_feed"; payload: z.infer<typeof itemFeed> | z.infer<typeof pendingFeed>; idempotencyKey: string}): {id: number};
+};
+type FeedClient = { families: readonly { family: string }[]; client: { id: string } };
+type SeedAdmission = Parameters<typeof enqueueSeed>[0] & Parameters<typeof matchOffer>[0] & {
+  crossSeed: Pick<CrossSeedRepo, "attemptsForOffer" | "seedReceipt">;
+};
+type Ownership = Work & { itemJobs: Pick<ItemJobs, "owned" | "seedScope"> };
+type Admission = Ownership & FeedOwner & SeedAdmission;
 const itemCopyScope = (family:string,workId:string)=>JSON.stringify([family,workId]);
 const retained = (offer:z.infer<typeof locator>) => ({
   key:offer.release.id,provider:offer.release.provider,infoHash:offer.transfer.nativeId,locator:offer,
 });
 
-export function saveItemCopies(repo: Copies, scope:ItemScope, id:string, selected:Selection, copies:Selection[]) {
+export function saveItemCopies(repo: Copies<"remember">, scope:ItemScope, id:string, selected:Selection, copies:Selection[]) {
   const workId = opaque.parse(scope.workId);
   const media = itemCopyScope(repo.itemJobs.family(workId),workId);
   repo.selections.remember({media,targetId:workId},id,retained(locator.parse(selected)),copies.map(copy=>retained(locator.parse(copy))));
 }
 
-export function approvedItemSource(repo: Copies,workId:string,acquisitionId:string,selectedKey:string) {
+export function approvedItemSource(repo: Copies<"get">,workId:string,acquisitionId:string,selectedKey:string) {
   const group = repo.selections.get(itemCopyScope(repo.itemJobs.family(workId),workId),acquisitionId,selectedKey);
   if (group?.copies.length) return {workId,acquisitionId,selectedKey,digest:reuseDigest(group)};
 }
 
 // Host ingress, never an RPC accepting user-provided download metadata.
-function retainFeed(repo: Access<"itemJobs" | "releaseInbox">, services:ItemServices, workId:string, offers:Selection[]) {
+function retainFeed(repo: Pick<Intake, "itemJobs" | "releaseInbox">, services:FeedClient, workId:string, offers:Selection[]) {
   const family = familyFor(services.families,repo.itemJobs.family(workId)).family;
   const releaseIds = offers.map(value=>{
     const entry = feedEntry.parse({workId,offer:value});
@@ -52,61 +65,52 @@ function retainFeed(repo: Access<"itemJobs" | "releaseInbox">, services:ItemServ
   return itemFeed.parse({family,workId,releaseIds:[...new Set(releaseIds)].sort((a,b)=>a-b)});
 }
 
-type Intake = {workId:string;offers:Selection[];expectedFamily?:string};
-type Wake = {jobId:number;batch:z.infer<typeof pendingFeed>};
-
-function dispatchRecent(repo: FeedAdmission,services:ItemServices,input:Intake|Wake) {
-  return repo.transaction(()=>{
-    const wake = "batch" in input ? input.batch : undefined;
-    if ("batch" in input && repo.jobDedupeKey(input.jobId)!=="pending-feed:"+reuseDigest(input.batch))
-      throw Error("Changed pending feed");
-    const workId = "batch" in input ? input.batch.workId : input.workId;
-    const missing = repo.itemJobs.feedRequests(workId,wake?.pending);
-    const owner = !wake && repo.crossSeed.reuseOwner(workId);
+export function ingestItemFeed(repo: Intake, services: FeedClient, workId: string, offers: Selection[], expectedFamily?: string) {
+  if (!offers.length) return;
+  return repo.transaction(() => {
+    const missing = repo.itemJobs.feedRequests(workId);
+    const owner = repo.crossSeed.reuseOwner(workId);
     if (!owner && !missing.length) return;
-    const payload = "batch" in input
-      ? {workId,family:input.batch.family,releaseIds:input.batch.releaseIds}
-      : retainFeed(repo,services,workId,input.offers);
-    const {family,releaseIds} = payload;
-    if ("offers" in input && input.expectedFamily!==undefined && family!==input.expectedFamily)
+    const payload = retainFeed(repo, services, workId, offers);
+    const {family, releaseIds} = payload;
+    if (expectedFamily !== undefined && family !== expectedFamily)
       throw Error("Feed returned another catalog's work");
-    if (wake) {
-      familyFor(services.families,family);
-      feedOffers(repo,services,payload);
-    }
-    const pending = repo.itemJobs.admitFeed(workId,missing,{family,releaseIds});
-    if (wake) return {busy:pending.length>0};
-    if (pending.length) repo.createJob({type:"torrent_reuse_feed",payload:{...payload,pending},
+    const pending = repo.itemJobs.admitFeed(workId, missing, {family, releaseIds});
+    if (pending.length) repo.createJob({type:"torrent_reuse_feed", payload:{...payload,pending},
       idempotencyKey:"pending-feed:"+reuseDigest({...payload,pending})});
-    if (owner) return {seed:repo.createJob({type:"torrent_reuse_feed",payload,idempotencyKey:"reuse-feed:"+reuseDigest(payload)})};
+    if (owner) return repo.createJob({type:"torrent_reuse_feed", payload, idempotencyKey:"reuse-feed:"+reuseDigest(payload)});
   });
 }
 
-export function ingestItemFeed(repo: FeedAdmission,services:ItemServices,workId:string,offers:Selection[],expectedFamily?:string) {
-  if (offers.length) return dispatchRecent(repo,services,{workId,offers,expectedFamily})?.seed;
+export function retryItemFeed(repo: Missing & Retained, services: FeedClient, dedupeKey: string | null, batch: z.infer<typeof pendingFeed>) {
+  if (dedupeKey !== "pending-feed:" + reuseDigest(batch)) throw Error("Changed pending feed");
+  const {workId, family, releaseIds} = batch;
+  const missing = repo.itemJobs.feedRequests(workId, batch.pending);
+  if (!missing.length) return false;
+  familyFor(services.families, family);
+  feedOffers(repo, services, {workId, family, releaseIds});
+  return repo.itemJobs.admitFeed(workId, missing, {family, releaseIds}).length > 0;
 }
 
-export function retryItemFeed(repo: FeedAdmission,services:ItemServices,jobId:number,raw:unknown) {
-  return dispatchRecent(repo,services,{jobId,batch:pendingFeed.parse(raw)})?.busy;
-}
-
-export function feedOffers(repo: Evidence,services:ItemServices,input:z.infer<typeof itemFeed>) {
-  return evidence(repo,itemFeed.parse(input)).map(({offer})=>{
+export function feedOffers(repo: Retained, services: Pick<FeedClient, "client">, input: z.infer<typeof itemFeed>) {
+  return retainedOffers(repo, itemFeed.parse(input)).map(({offer})=>{
     if (offer.transfer.clientId!==services.client.id) throw Error("Foreign feed client");
     return offer;
   });
 }
 
+function retainedOffers(repo: Retained, input: z.infer<typeof itemFeed>) {
+  const family = repo.itemJobs.family(input.workId);
+  if (family!==input.family) throw Error("Changed feed family");
+  return input.releaseIds.map(releaseId=>{
+    const entry = feedEntry.parse(repo.releaseInbox.itemOffer(releaseId,family));
+    if (entry.workId!==input.workId) throw Error("Foreign retained offer");
+    return {offer:entry.offer,source:{releaseId}};
+  });
+}
+
 function evidence(repo: Evidence, input:Source) {
   const family = repo.itemJobs.family(input.workId);
-  if ("releaseIds" in input) {
-    if (family!==input.family) throw Error("Changed feed family");
-    return input.releaseIds.map(releaseId=>{
-      const entry = feedEntry.parse(repo.releaseInbox.itemOffer(releaseId,family));
-      if (entry.workId!==input.workId) throw Error("Foreign retained offer");
-      return {offer:entry.offer,source:{releaseId}};
-    });
-  }
   const group = repo.selections.get(itemCopyScope(family,input.workId),input.acquisitionId,input.selectedKey);
   if (!group?.copies.length || reuseDigest(group)!==input.digest) throw Error("Missing or changed selected copies");
   return group.copies.map(copy=>{
@@ -119,10 +123,11 @@ function evidence(repo: Evidence, input:Source) {
   });
 }
 
-type Discovery = Pick<ItemServices,"families"> & {client?:{id:string};discover?:ItemServices["discover"]};
+type Ranking = Pick<ItemFamily, "family" | "rank" | "position"> & { sources: Pick<ItemFamily["sources"], "listings"> };
+type Discovery = {families: readonly Ranking[]; client?:{id:string}; discover?(scope: ItemScope): Promise<Selection[]>};
 type Grant = Extract<SeedCommand,{grant:unknown}>["grant"];
 
-export function inventory(repo: Access<"itemJobs">,services:Discovery,{requestId,userId}:Pick<Grant,"requestId"|"userId">) {
+export function inventory(repo: Ownership,services:Discovery,{requestId,userId}:Pick<Grant,"requestId"|"userId">) {
   const {workId} = repo.itemJobs.owned(requestId,userId);
   const family = familyFor(services.families,repo.itemJobs.family(workId));
   const scope = repo.itemJobs.seedScope(requestId,userId,family.position);
@@ -160,14 +165,19 @@ function admit(repo: SeedAdmission,services:Discovery,snapshot:ReturnType<typeof
   });
 }
 
-export function admitItemCopies(repo:Admission,input:Source,services?:ItemServices) {
+export function admitFeedCopies(repo: Admission & Retained, input: z.infer<typeof itemFeed>, services: Discovery) {
+  familyFor(services.families,input.family);
+  const owner = repo.crossSeed.reuseOwner(input.workId);
+  if (owner) admit(repo,services,inventory(repo,services,owner),retainedOffers(repo,input));
+}
+
+export function admitItemCopies(repo:Admission & Evidence,input:Source,services?:Discovery) {
   if (!services) throw Error("Missing registered family");
-  const owner = "releaseIds" in input ? repo.crossSeed.reuseOwner(input.workId)
-    : repo.crossSeed.reuseOwner(input.workId,"version:"+input.acquisitionId,input.selectedKey);
+  const owner = repo.crossSeed.reuseOwner(input.workId,"version:"+input.acquisitionId,input.selectedKey);
   if (owner) admit(repo,services,inventory(repo,services,owner),evidence(repo,input));
 }
 
-export async function discoverSeed(repo: SeedAdmission & Access<"itemJobs" | "transaction">,services:Discovery,requestId:string,userId:number) {
+export async function discoverSeed(repo: SeedAdmission & Ownership & Transaction,services:Discovery,requestId:string,userId:number) {
   const snapshot = inventory(repo,services,{requestId,userId});
   if (!services.discover) throw Error("Missing seed discovery");
   const offers = await services.discover(snapshot.scope);
@@ -179,10 +189,10 @@ export async function discoverSeed(repo: SeedAdmission & Access<"itemJobs" | "tr
   });
 }
 
-export function checkRetained(repo: Evidence,{source,grant,offer}:Extract<SeedCommand,{grant:unknown}>) {
+export function checkRetained(repo: Retained & Copies<"copy">,{source,grant,offer}:Extract<SeedCommand,{grant:unknown}>) {
   if (!source) return;
   const row = "releaseId" in source
-    ? evidence(repo,{workId:grant.workId,family:grant.family,releaseIds:[source.releaseId]})[0]?.offer
+    ? retainedOffers(repo,{workId:grant.workId,family:grant.family,releaseIds:[source.releaseId]})[0]?.offer
     : repo.selections.copy(source.selectionCopyId);
   if (row && "scope" in row) {
     if (!("selectionCopyId" in source) || row.id!==source.selectionCopyId || row.scope.media!==itemCopyScope(grant.family,grant.workId) ||

@@ -1,11 +1,11 @@
-import type { Access } from "../runtime/store-ports";
+import type { BookReleases } from "../library/book-releases";
+import type { MovieRepo } from "../movies/repo";
+import type { TvRepo } from "../tv/repo";
 import { isOperationJob, jobPolicy } from "../job-types";
 import { IncompletePublication } from "@podible/lifecycle/store";
 import { itemCommand } from "@podible/application/item-command";
 import { bookLockKey, seedAdmission, videoLockKey } from "../media/reuse-policy";
 import type { JobRow, MediaType } from "../app-types";
-
-import type { AcquirePayload } from "./acquire";
 
 const GLOBAL_LOCK_KEY = "*";
 export const metricsLane = "torrent-metrics";
@@ -28,7 +28,7 @@ function mediaLaneKey(bookId: number | null | undefined, mediaType: MediaType | 
   return bookLockKey(mediaType, bookId);
 }
 
-function releaseLockKeys(repo: Access<"bookReleases">, releaseId: number | null | undefined): string[] {
+function releaseLockKeys(repo: Pick<ResourceStores, "bookReleases">, releaseId: number | null | undefined): string[] {
   if (!releaseId) return [];
   const release = repo.bookReleases.get(releaseId);
   if (!release) return [`release:${releaseId}`];
@@ -37,7 +37,11 @@ function releaseLockKeys(repo: Access<"bookReleases">, releaseId: number | null 
 
 export { lockSetsConflict } from "@podible/operations/admission";
 
-type ResourceStores = Access<"bookReleases" | "movies" | "tv"> & Parameters<typeof seedAdmission>[0];
+type ResourceStores = {
+  bookReleases: Pick<BookReleases, "get">;
+  movies: Pick<MovieRepo, "acquisition" | "publicationAcquisitionId">;
+  tv: Pick<TvRepo, "acquisition" | "publicationAcquisitionId">;
+} & Parameters<typeof seedAdmission>[0];
 type Resources = { keys: string[]; blocked?: () => boolean };
 
 
@@ -73,7 +77,7 @@ export function jobResources(repo: ResourceStores, job: JobRow): Resources {
     };
   }
   if (resource === "book") {
-    const payload = parseJson<AcquirePayload>(job.payload_json) ?? {};
+    const payload = parseJson<{ bookId?: number; media?: MediaType[] }>(job.payload_json) ?? {};
     const bookId = payload.bookId ?? job.book_id ?? null;
     const mediaList: MediaType[] = payload.media && payload.media.length > 0 ? payload.media : ["audio", "ebook"];
     return { keys: unique(mediaList.map(media => mediaLaneKey(bookId, media))) };

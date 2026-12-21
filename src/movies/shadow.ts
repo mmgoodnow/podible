@@ -1,104 +1,63 @@
-import { observedFiles } from "../media/observed-files";
-import type { JobRow } from "../app-types";
-import type { AppSettings } from "@podible/application/settings-schema";
-import type { Access } from "../runtime/store-ports";
+import type { movieImportPlan } from "@podible/movies/import";
+import type { VideoProbe } from "@podible/video/facts";
+import type { z } from "zod";
 import { TEXT_AGENT_MODEL } from "../ai-models";
-import type { ModelProvider } from "@openai/agents-core";
-import type { Stores, Settings } from "../runtime/capabilities";
-import { assertActive, type Lease } from "@podible/application/capabilities";
-import { createMovieDecider } from "./agents";
-import type { MovieDecider } from "./operations";
-import { probeVideo } from "../media/probe-video";
+import { observedFiles, type ObservedPathMapping } from "../media/observed-files";
 import { factsFromVideoProbe } from "@podible/video/facts";
-import { evaluateVideoQuality, videoFactsSchema } from "@podible/video/quality";
-import { RadarrObserver } from "./shadow-radarr";
-import {
-  shadowInputSchema,
-  type ShadowInput,
-  type ShadowObservation,
-  type ShadowResult,
-} from "./shadow-types";
+import { evaluateVideoQuality, videoFactsSchema, type VideoFacts } from "@podible/video/quality";
+import type { ShadowInput, ShadowObservation, ShadowResult } from "./shadow-types";
+import type { Movie } from "./types";
+
+type Inspect = (input: {
+  movie: Movie;
+  policy: ShadowInput["policy"];
+  offer: { key: string; title: string };
+  files: { index: number; name: string; probe: VideoProbe; sizeBytes: number }[];
+  selection: { offerKey: string; facts: VideoFacts; reason: string };
+}) => Promise<z.infer<typeof movieImportPlan>>;
 
 export type MovieShadowServices = {
   observe(): Promise<ShadowObservation[]>;
-  inspect: MovieDecider["inspect"];
-  probe: typeof probeVideo;
+  inspect: Inspect;
+  probe(path: string): Promise<VideoProbe>;
 };
-type Configuration = Settings & { modelProvider?: ModelProvider };
-type Context = Configuration & Stores<"movieShadow"> & Lease & { movieShadowServices?: MovieShadowServices };
 
-export function configuredShadowServices(
-  ctx: Configuration,
-): MovieShadowServices {
-  const settings = ctx.getSettings();
-  const observer = new RadarrObserver(settings.movies.shadow);
-  return {
-    observe: () => observer.observe(),
-    inspect: createMovieDecider(settings, ctx.modelProvider).inspect,
-    probe: probeVideo,
-  };
-}
 export async function shadowInventory(
   observation: ShadowObservation,
-  settings: AppSettings["movies"],
+  policy: ShadowInput["policy"],
+  mappings: ObservedPathMapping[],
 ): Promise<ShadowInput> {
-  const inventory = await observedFiles(observation, settings.shadow.pathMappings);
+  const inventory = await observedFiles(observation, mappings);
   return {
-    observation,
-    policy: settings.qualityPolicy,
-    ...inventory,
+    observation, policy, ...inventory,
     // Preserve the existing movie fingerprint contract while TV uses richer stats.
     files: inventory.files.map(({ path, name, sizeBytes, mtimeMs }) => ({ path, name, sizeBytes, mtimeMs })),
   };
 }
-export function queueShadowCase(repo: Access<"movieShadow" | "createJob">, caseId: number) {
-  return repo.movieShadow.transaction(() => {
-    const job = repo.createJob({
-      type: "movie_shadow_evaluate",
-      payload: { caseId },
-      idempotencyKey: `movie-shadow:${caseId}`,
-      maxAttempts: 3,
-    });
-    repo.movieShadow.attachJob(caseId, job.id);
-    return job;
-  });
-}
-export async function syncMovieShadow(
-  ctx: Context & Stores<"createJob">,
-  services = ctx.movieShadowServices ?? configuredShadowServices(ctx),
-) {
-  const settings = ctx.getSettings();
-  if (!settings.movies.shadow.enabled)
-    throw new Error("Movie shadow mode is disabled");
-  const observations = await services.observe();
+
+export async function syncMovieShadow(d: {
+  observe(): Promise<ShadowObservation[]>;
+  inventory(observation: ShadowObservation): Promise<ShadowInput>;
+  capture(input: ShadowInput): boolean;
+}, { maxCases }: { maxCases: number }) {
   let created = 0;
-  for (const observation of observations) {
-    if (created >= settings.movies.shadow.maxCasesPerSync) break;
-    const input = await shadowInventory(observation, settings.movies);
-    assertActive(ctx);
-    ctx.repo.movieShadow.transaction(() => {
-      const captured = ctx.repo.movieShadow.capture(input);
-      if (captured.created) {
-        queueShadowCase(ctx.repo, captured.caseId);
-        created++;
-      }
-    });
+  for (const observation of await d.observe()) {
+    if (created >= maxCases) break;
+    if (d.capture(await d.inventory(observation))) created++;
   }
   return "done" as const;
 }
-export async function evaluateMovieShadow(
-  ctx: Context,
-  job: JobRow,
-  services = ctx.movieShadowServices ?? configuredShadowServices(ctx),
-) {
-  if (!ctx.getSettings().movies.shadow.enabled)
-    throw new Error("Movie shadow mode is disabled");
-  const caseId = JSON.parse(job.payload_json ?? "{}").caseId;
-  const row = ctx.repo.movieShadow.get(caseId);
-  if (!row || row.jobId !== job.id)
-    throw new Error("Unknown shadow case execution");
-  if (row.result) return "done" as const;
-  const input = shadowInputSchema.parse(row.input);
+
+export async function evaluateMovieShadow(d: {
+  unchanged(): Promise<boolean>;
+  probe(index: number): Promise<VideoProbe>;
+  inspect: Inspect;
+  finish(result: ShadowResult): void;
+}, input: {
+  movie: Movie; releaseTitle: string; policy: ShadowInput["policy"];
+  files: { name: string; sizeBytes: number }[];
+} | null) {
+  if (!input) return "done" as const;
   const result: ShadowResult = {
     decision: "unobservable",
     selectedFile: null,
@@ -111,21 +70,15 @@ export async function evaluateMovieShadow(
     model: TEXT_AGENT_MODEL,
     evaluatedAt: new Date().toISOString(),
   };
-  const current = await shadowInventory(
-    input.observation,
-    ctx.getSettings().movies,
-  );
-  if (JSON.stringify(current.files) !== JSON.stringify(input.files)) {
+  if (!await d.unchanged()) {
     result.reason =
       "Source files changed since capture; a later poll will create a new evidence snapshot";
   } else if (input.files.length) {
     for (const [index, file] of input.files.entries()) {
-      assertActive(ctx);
       try {
-        const probe = await services.probe(file.path);
+        const probe = await d.probe(index);
         result.probes.push({ index, name: file.name, probe });
       } catch {
-        assertActive(ctx);
         result.probeErrors.push({
           name: file.name,
           message: "File probe failed or timed out",
@@ -135,7 +88,7 @@ export async function evaluateMovieShadow(
     if (result.probes.length) {
       const offer = {
         key: "shadow-candidate",
-        title: input.observation.releaseTitle,
+        title: input.releaseTitle,
         provider: "Radarr shadow",
         url: "",
         infoHash: null,
@@ -154,9 +107,8 @@ export async function evaluateMovieShadow(
         audioLanguages: [],
         proper: null,
       });
-      assertActive(ctx);
-      const decision = await services.inspect({
-        movie: { id: caseId, ...input.observation.movie },
+      const decision = await d.inspect({
+        movie: input.movie,
         policy: input.policy,
         offer,
         files: result.probes.map((p) => ({
@@ -189,7 +141,6 @@ export async function evaluateMovieShadow(
     } else
       result.reason = "No candidate has readable audio/video probe evidence";
   }
-  assertActive(ctx);
-  ctx.repo.movieShadow.finish(caseId, result);
+  d.finish(result);
   return "done" as const;
 }

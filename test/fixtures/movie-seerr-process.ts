@@ -1,4 +1,4 @@
-import { processJob as dispatch } from "../../src/worker/dispatcher";
+import { workerInvoker } from "../../src/worker/invoker";
 import { appendFileSync } from "node:fs";
 import { Database } from "bun:sqlite";
 import { initializeApplication } from "../../src/db";
@@ -33,6 +33,21 @@ async function stopAfter(effect:string) {
   appendFileSync(root + "/events", effect + "\n");
   await new Promise(() => {});
 }
+// Observe the real invocation before the scheduler acknowledges completion.
+// Block this child process only after the sync has committed its imports.
+if (stopAt === "seerr:import:101") {
+  const invoke = workerInvoker.invoke;
+  workerInvoker.invoke = (kind, operation, dependencies, input) => {
+    const result = invoke(kind, operation, dependencies, input);
+    if (kind === "movie_dual_write_sync") {
+      void Promise.resolve(result).then(() => {
+        appendFileSync(root + "/events", stopAt + "\n");
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+      }, () => {});
+    }
+    return result;
+  };
+}
 const runtime = await testWorker({
     repo,
     getSettings: () => repo.getSettings(),
@@ -41,11 +56,6 @@ const runtime = await testWorker({
     onLog() {},
   }, {
     leaseMs: 250,
-    async processJob(ctx,job) {
-      const result = await dispatch(ctx,job);
-      if (job.type === "movie_dual_write_sync") await stopAfter("seerr:import:101");
-      return result;
-    },
   });
 while (repo.listExecutionJobs().some((job) => job.status !== "cancelled")) {
   if (!paused) await runtime.reconcile();

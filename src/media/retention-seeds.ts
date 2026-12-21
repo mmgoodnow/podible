@@ -9,6 +9,10 @@ import { transmissionState, type TransmissionRpc } from "./transmission-client";
 import { settledSeed } from "@podible/engine/observation";
 
 export type SeedReader = { clientId: string; rpc: Pick<TransmissionRpc, "call"> };
+export type SeedObservation = () => {
+  clientId: string;
+  observe(ids: string[], deadline?: number): ReturnType<typeof observeSeedRecords>;
+};
 
 const count = z.number().int().nonnegative().safe();
 const torrent = z.object({
@@ -68,7 +72,7 @@ export const movieSeeds: SeedPolicy = {
 
 export async function observeIndependentSeeds(policy: SeedPolicy, input: {
   root: string; objects: readonly PhysicalFile[]; downloads: Binding[];
-  budget?: RetentionHashBudget; transmission?: SeedReader | null;
+  budget?: RetentionHashBudget; transmission?: SeedReader | null; seedObservation?: SeedObservation;
   memberProofs?: MemberProof[];
   onVerifiedMembers?: (proofs: MemberProof[]) => void;
 }) {
@@ -79,7 +83,7 @@ export async function observeIndependentSeeds(policy: SeedPolicy, input: {
   const unknown = () => ({ state: "last-copy-or-unknown" as const,
     obligations: obligations.map(o => ({ ...o, remainingSeedableCopies: o.remainingSeedableCopies === 0 ? 0 : null })) });
   try {
-    const reader = seedReader(input.transmission);
+    const reader = input.seedObservation?.() ?? seedReader(input.transmission);
     if (!input.objects.length || input.objects.length > policy.maxObjects ||
         !input.downloads.length || input.downloads.length > policy.maxBindings) return unknown();
     const root = path.join(input.root, "downloads");
@@ -93,7 +97,9 @@ export async function observeIndependentSeeds(policy: SeedPolicy, input: {
       if (!/^[a-f0-9]{64}$/.test(proof)) return unknown();
       hashes.set(object.id, proof);
     }
-    const lookup = await observeSeedRecords(reader, input.downloads.map(d => d.nativeId), input.budget?.deadline);
+    const ids = input.downloads.map(d => d.nativeId);
+    const lookup = "observe" in reader ? await reader.observe(ids, input.budget?.deadline)
+      : await observeSeedRecords(reader, ids, input.budget?.deadline);
     const covered = new Set<string>(), verified: MemberProof[] = [];
     for (const [index, download] of input.downloads.entries()) {
       const location = z.object({ rootId: z.literal(policy.rootId), relativePath: z.string() }).strict().parse(JSON.parse(download.locationJson));

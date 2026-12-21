@@ -1,30 +1,26 @@
-import type { movieInputs, tvInputs } from "../../src/worker/video-plan";
-import { mediaOperations } from "../../src/worker/media-adapters";
+import { tickJob, type WorkerHost } from "./native-worker";
 import { spyOn } from "bun:test";
 import { OperationStore } from "../../src/db/operations";
-import type { WorkerContext } from "../../src/worker/context";
 import type { JobRow } from "../../src/app-types";
 
-export function acquireMovie(ctx: WorkerContext, job: JobRow, movieServices: Parameters<typeof movieInputs>[2]) {
+export function acquireMovie(ctx: WorkerHost, job: JobRow, movieServices: NonNullable<WorkerHost["movieServices"]>) {
   return runScreen({ ...ctx, movieServices }, job, "movie_acquire");
 }
-export function acquireTv(ctx: WorkerContext, job: JobRow, tvServices: Parameters<typeof tvInputs>[2]) {
+export function acquireTv(ctx: WorkerHost, job: JobRow, tvServices: NonNullable<WorkerHost["tvServices"]>) {
   return runScreen({ ...ctx, tvServices }, job, "tv_acquire");
 }
 
 // Simulate prompt daemon notifications, not an alternative worker implementation.
-async function runScreen(ctx: WorkerContext, job: JobRow, kind: "movie_acquire" | "tv_acquire") {
+async function runScreen(ctx: WorkerHost, job: JobRow, kind: "movie_acquire" | "tv_acquire") {
+  if (job.type !== kind) throw Error("Wrong screen job");
   const ops = ctx.repo.operations;
   const id = ctx.repo.getJobExecution(job.id)!.run_id;
-  const run = mediaOperations(ctx)[kind];
   for (let turn = 0; turn < 50; turn++) {
     const row = ops.get(id)!;
     if (row.status === "waiting") ops.wake(id);
     if (row.status === "ready" && row.due_ms > Date.now())
       ops["db"].run("UPDATE operations SET due_ms=0 WHERE id=? AND status='ready'", [id]);
-    const claim = ops.claim(kind,{id,concurrency:4,leaseMs:90_000});
-    if (!claim) throw Error("Cannot claim " + kind + ": " + row.status + " at " + row.stage);
-    await run(claim);
+    await tickJob(ctx, job.id);
     const state = ops.get(id)!;
     if (state.status === "done") return "done" as const;
     if (state.status === "waiting" && state.stage === "verify-publication")
@@ -33,30 +29,35 @@ async function runScreen(ctx: WorkerContext, job: JobRow, kind: "movie_acquire" 
   throw new Error("Acquisition never completed at " + ops.get(id)!.stage);
 }
 
-export async function processAcquireJob(ctx: WorkerContext, job: JobRow, interrupt?: "before-completion") {
+export async function processAcquireJob(ctx: WorkerHost, job: JobRow, interrupt?: "before-completion") {
   return runWriter(ctx,job,"acquire",interrupt);
 }
-export async function processImportJob(ctx: WorkerContext, job: JobRow, interrupt?: "before-completion") {
+export async function processImportJob(ctx: WorkerHost, job: JobRow, interrupt?: "before-completion") {
   await runWriter(ctx,job,"import",interrupt);
+  if (interrupt) return;
+  if (ctx.repo.getJobStatus(job.id) !== "succeeded") throw Error("Import did not complete");
   return "done" as const;
 }
-async function runWriter(ctx:WorkerContext, job:JobRow, kind:"acquire"|"import", interrupt?:"before-completion") {
+async function runWriter(ctx:WorkerHost, job:JobRow, kind:"acquire"|"import", interrupt?:"before-completion") {
   const id = ctx.repo.getJobExecution(job.id)?.run_id;
-  const claim = id && ctx.repo.operations.claim(kind,{id,leaseMs:90_000,concurrency:1});
-  if (!claim) throw new Error("Expected a runnable acquisition");
-  const run = mediaOperations(ctx)[kind];
-  if (!interrupt) return run(claim);
+  if (!id || job.type !== kind) throw new Error("Expected a runnable acquisition");
+  if (!interrupt) return tickJob(ctx, job.id);
+  // Inject a lost acknowledgement inside the real fenced advance. Changing
+  // status in SQL afterwards is too late: transitionWriter would already
+  // have released the reservation that the redelivered writer needs.
+  const db = ctx.repo.operations["db"];
   const advance = OperationStore.prototype.advance;
-  // Model lease loss after the last checkpoint, before the terminal write.
-  using last = spyOn(OperationStore.prototype,"advance").mockImplementation(function(this:OperationStore,owner,apply) {
-    if (owner.id !== id) return advance.call(this,owner,apply);
-    const saved = this.get(owner.id)!;
-    return advance.call(this,owner,() => {
+  let interrupted = false;
+  using fault = spyOn(OperationStore.prototype, "advance").mockImplementation(function(this: OperationStore, owner, apply) {
+    if (this["db"] !== db || owner.id !== id) return advance.call(this, owner, apply);
+    return advance.call(this, owner, () => {
+      const saved = this.get(owner.id)!;
       const step = apply();
-      if (step.to !== "done") throw new Error("Expected a successful handoff");
-      return {to:"ready",stage:saved.stage,state:saved.state_json === null ? undefined : JSON.parse(saved.state_json)};
+      if (step.to !== "done" || interrupted) throw Error("Expected a single successful handoff");
+      interrupted = true;
+      return { to: "ready", stage: saved.stage, state: saved.state_json === null ? undefined : JSON.parse(saved.state_json) };
     });
   });
-  await run(claim);
-  if (!last.mock.calls.some(([owner]) => owner.id === id)) throw new Error("Worker did not reach completion");
+  await tickJob(ctx, job.id);
+  if (!interrupted || ctx.repo.operations.get(id)?.status !== "ready") throw Error("Missing redelivery");
 }

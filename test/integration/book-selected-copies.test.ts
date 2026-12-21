@@ -1,3 +1,4 @@
+import { publication } from "../fixtures/book-publication";
 import { queueBookSelection } from "../../src/media/book-selection";
 import { runCopyDispatch } from "../../src/media/reuse-dispatch";
 import { expect, spyOn, test } from "bun:test";
@@ -109,7 +110,11 @@ test("a failed reuse enqueue cannot invalidate a canonical book import or its re
     const release = f.repo.bookReleases.forBook(f.book.id)[0]!;
     const source = path.join(f.root, "source.pdf"); await fs.writeFile(source, "%PDF-test!");
     f.db.exec("CREATE TRIGGER fail_reuse BEFORE INSERT ON jobs WHEN NEW.type='torrent_reuse' BEGIN SELECT RAISE(ABORT,'reuse queue failed'); END");
-    const publish = () => importReleaseFromPath(f.repo, release, source, f.settings.libraryRoot, { importKey: "book-copy-import" });
+    const publish = async () => {
+      const result = await importReleaseFromPath(publication(f.repo,release,f.settings.libraryRoot), release, source, f.settings.libraryRoot, { importKey: "book-copy-import" });
+      runCopyDispatch(f.repo);
+      return result;
+    };
     const first = await publish();
     expect(await publish()).toEqual(first);
     expect(f.repo.listJobsByType("torrent_reuse")).toHaveLength(0);
@@ -135,8 +140,8 @@ test.each(["part","media"])("mismatched %s evidence is rejected before torrent a
   const f = await fixture();
   try {
     const plan = service.planSnatchGroup;
-    using corrupt = spyOn(service,"planSnatchGroup").mockImplementation((repo,settings,request,runtime) =>
-      plan(repo,settings,request,{...runtime,selectedCopiesByPart:[{
+    using corrupt = spyOn(service,"planSnatchGroup").mockImplementation((repo,downloads,request,runtime) =>
+      plan(repo,downloads,request,{...runtime,selectedCopiesByPart:[{
         selected: mismatch === "part" ? f.result("wrong-part") : f.primary,
         alternatives: mismatch === "media" ? [{ ...f.copy, mediaType: "audio" }] : [f.copy],
       }]}));

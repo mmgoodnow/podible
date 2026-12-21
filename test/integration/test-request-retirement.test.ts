@@ -2,24 +2,27 @@ import { queueTvAcquisition } from "../../src/tv/acquisition-input";
 import { admittedJob } from "../fixtures/jobs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "../fixtures/movie-publication";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { BooksRepo } from "../../src/repo";
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { MINIMUM_SEED_SECONDS as minimum } from "../../src/media/torrent-stewardship-types";
-import { processTorrentRetirements } from "../../src/media/torrent-retirement-worker";
 import { retirementFixture } from "../fixtures/torrent-retirement";
+import { reconcileWithdrawal } from "../fixtures/retirement-sweep";
 import { requestSharedItem } from "../fixtures/shared-version";
 import { daemonRemovalProof } from "../../src/media/torrent-retirement-transmission";
 import { fixtureFacts, fixtureMovie } from "../fixtures/movie-services";
 import { DemandStore, InventoryStore, VersionStore } from "@podible/lifecycle/store";
 import { fixtureTvEntry, fixtureTvCatalog } from "../fixtures/tv-catalog";
-import { refreshNativeTvRequests, requestTvSelection } from "../../src/tv/service";
+import { requestTvSelection } from "../../src/tv/service";
+import { configuredTvCatalog } from "../../src/tv/catalog";
+import * as native from "../../src/tv/native";
+import { dispatchSync } from "../fixtures/sync-worker";
 
 async function review(f:Awaited<ReturnType<typeof retirementFixture>>) {
   f.db.run("UPDATE lifecycle_test_demands SET created_at=?",[new Date(f.now()-minimum*1000).toISOString()]);
-  await processTorrentRetirements(f.ctx,f.job,{source:"screen",offset:0},f.adapters);
+  await f.sweep("screen");
 }
 
 test("TV metadata refresh preserves the marker; an explicit re-request adopts the season", async () => {
@@ -29,7 +32,14 @@ test("TV metadata refresh preserves the marker; an explicit re-request adopts th
     const admin = repo.identity.upsertUser({ provider: "local", providerUserId: "tester", username: "Tester", isAdmin: true });
     const selection = { tmdbId: 70, seasonNumbers: [1] };
     const request = await requestTvSelection(repo, catalog, admin.id, selection, { testOnly: true });
-    expect((await refreshNativeTvRequests(repo, catalog)).refreshed).toBe(1);
+    using resolved = spyOn(configuredTvCatalog(repo.getSettings()), "resolve").mockImplementation(id => catalog.resolve(id));
+    using refresh = spyOn(native, "refreshNativeTvRequests");
+    const sync = repo.createJob({ type: "tv_sync", maxAttempts: 1 });
+    await dispatchSync(f.db, { repo, getSettings: () => repo.getSettings() }, sync.id);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    const result = refresh.mock.results[0]!;
+    if (result.type !== "return") throw Error("Native TV refresh did not return");
+    expect((await result.value).refreshed).toBe(1);
     expect(repo.testRequests.pending()[0]?.requestId).toBe(request.requestId);
     await expect(requestTvSelection(repo, catalog, admin.id, selection, { testOnly: true })).rejects.toThrow("existing show");
     await requestTvSelection(repo, catalog, admin.id, selection);
@@ -37,13 +47,12 @@ test("TV metadata refresh preserves the marker; an explicit re-request adopts th
   } finally { await f.close(); }
 });
 
-test.each([false,true])("test book waits for actual seeding and reconciles a lost acknowledgement without removing twice (converted: %s)", async converted => {
-  const f = await retirementFixture({ testBook: true, frozenSeedSeconds: minimum - 1, converted });
+test.each(["fresh","converted"])("test book waits for actual seeding and reconciles a lost acknowledgement without removing twice (%s)", async layout => {
+  const f = await retirementFixture({ testBook: true, frozenSeedSeconds: minimum - 1, converted: layout === "converted" });
   try {
     const now = Date.now() + 50 * 86400_000;
     f.setNow(now);
-    const tick = () => processTorrentRetirements(f.ctx, f.job, { source: "books", offset: 0 },
-      f.adapters);
+    const tick = () => f.sweep("books");
     const book = f.repo.testRequests.pending()[0]!;
     await tick();
     expect(f.repo.catalog.getBookRow(book.itemId)).not.toBeNull();
@@ -64,7 +73,10 @@ test.each([false,true])("test book waits for actual seeding and reconciles a los
     f.loseAck();
     await tick();
     expect(f.service.pending()[0]?.phase).toBe("uncertain");
-    await tick();
+    using db = new Database(f.db.filename);
+    const repo = new BooksRepo(db);
+    await f.sweep("books", { db, repo });
+    expect(repo.registrations.review(f.ref).status).toBe("retired");
     expect(f.repo.testRequests.pending()).toEqual([]);
     expect(f.removeCount()).toBe(1);
     expect(await fs.readFile(f.retainedFile, "utf8")).toBe("seed data must survive");
@@ -80,9 +92,8 @@ test("withdrawn requests finish after restart without a secondary index for the 
     Object.assign((f.record()!.trackerStats as object[])[0]!, {
       lastAnnounceTime: Math.floor(now / 1000), lastAnnounceSucceeded: true, lastAnnounceResult: "Success",
     });
-    const batch = { source: "books" as const, offset: 0 };
-    await processTorrentRetirements(f.ctx, f.job, batch, f.adapters);
-    await processTorrentRetirements(f.ctx, f.job, batch, f.adapters);
+    await f.sweep("books");
+    await f.sweep("books");
     expect(f.repo.testRequests.pending()[0]?.phase).toBe("withdrawn");
     expect(f.repo.registrations.review(f.ref).status).toBe("retired");
     expect(f.db.query(`SELECT key FROM app_state WHERE key GLOB 'torrent-retirement:*'
@@ -94,7 +105,7 @@ test("withdrawn requests finish after restart without a secondary index for the 
     expect(removal).not.toBeNull();
     expect(repo.registrations.bindingOperation(f.binding.key)).toBe(removal!.key);
     const reads = f.readCount();
-    await processTorrentRetirements({ ...f.ctx, repo }, f.job, batch, f.adapters);
+    await f.sweep("books", { db, repo });
     expect(repo.testRequests.pending()).toEqual([]);
     expect(f.readCount()).toBe(reads);
     expect(f.removeCount()).toBe(1);
@@ -153,8 +164,8 @@ test("test cleanup and direct book deletion both preserve a shared publication w
   } finally { await f.close(); }
 });
 
-test.each([true,false])("ordinary book adoption during client read cancels test cleanup (converted: %s)", async converted => {
-  const f = await retirementFixture({ testBook: true,converted });
+test.each(["converted","fresh"])("ordinary book adoption during client read cancels test cleanup (%s)", async layout => {
+  const f = await retirementFixture({ testBook: true, converted: layout === "converted" });
   try {
     const book = f.repo.testRequests.pending()[0]!;
     f.setReadHook(() => f.repo.catalog.recordRequest(book.itemId,book.userId));
@@ -177,6 +188,7 @@ for (const kind of ["movie", "tv"] as const) {
       const settings = repo.getSettings();
       const media = kind === "movie" ? "movies" : "tv";
       settings[media].managedRoot = path.join(f.root, media);
+      settings[media].plexViewPath = "/fixture/" + media;
       repo.updateSettings(settings);
       const user = repo.identity.upsertUser({ provider: "local", providerUserId: "tester", username: "Tester", isAdmin: true });
       const policy = settings.movies.qualityPolicy;
@@ -252,6 +264,7 @@ for (const kind of ["movie", "tv"] as const) {
       await step();
       expect(repo[media].requestById(requestId)?.withdrawn_at).toBeTruthy();
       expect(repo.testRequests.get(kind,targetId)?.phase).toBe("withdrawn");
+      await reconcileWithdrawal(repo, media, f.daemon.clientId);
       await step();
       await step();
       await step();

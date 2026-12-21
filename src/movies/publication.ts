@@ -54,8 +54,8 @@ export function reconcileMovieView(repo:MovieView,roots:ViewRoots,active?:()=>vo
 }
 
 export function publishMovieVersion(input:PublicationRequest & {
-  repo:MoviePublication; library:MovieLibrary; publisherId?:number;
-}) {
+  library:MovieLibrary; publisherId?:number;
+} & ({repo:MoviePublication} | {repo:Omit<MoviePublication,"selectVersion">; recovery:NonNullable<PublicationRequest["recovery"]>})) {
   const {repo,roots,library,targetId,versionId} = input;
   return publishToPlex({
     ...input,media:"movie",
@@ -71,7 +71,10 @@ export function publishMovieVersion(input:PublicationRequest & {
     requestScan:({paths})=>library.scan(paths),
     verify:({movie,paths})=>library.verify(movie,paths),
     failure: "Plex has not verified the expected movie and content paths; previous version remains active",
-    promote:(revision,verified)=>repo.selectVersion(targetId,versionId,revision,{plexVerified:true,verified}),
+    promote(revision,verified) {
+      if (!("selectVersion" in repo)) throw Error("Recovery cannot select a movie version");
+      repo.selectVersion(targetId,versionId,revision,{plexVerified:true,verified});
+    },
     complete:()=>repo.event(targetId,null,`published:${targetId}:${versionId}`,"available","Verified in Plex and ready to watch"),
   });
 }

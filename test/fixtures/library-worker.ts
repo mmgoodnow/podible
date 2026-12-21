@@ -1,0 +1,58 @@
+import { expect, spyOn } from "bun:test";
+import type { Database } from "bun:sqlite";
+import type { JobRow } from "../../src/app-types";
+import type { ChapterAnalysisDeps } from "../../src/library/chapter-analysis";
+import type { CoverGenerationDeps } from "../../src/library/cover-generation";
+import * as scanner from "../../src/library/scanner";
+import type { BooksRepo } from "../../src/repo";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
+
+// Make only the requested retry due. In particular a reconcile handoff
+// must remain queued: these tests never run the downloader or import jobs.
+export async function libraryTask(db: Database, repo: BooksRepo, job: JobRow,
+  options: { chapterDeps?: Partial<ChapterAnalysisDeps>; coverDeps?: Partial<CoverGenerationDeps> } = {},
+  onLog: (message: string) => void = () => {}) {
+  const run = repo.getJobExecution(job.id)!.run_id;
+  const other = db.query<{ id: string; due_ms: number }, [string]>(
+    "SELECT id, due_ms FROM operations WHERE status = 'ready' AND id <> ?",
+  ).all(run);
+  const due = db.query("UPDATE operations SET due_ms = ? WHERE id = ? AND status = 'ready'");
+  for (const row of other) due.run(Number.MAX_SAFE_INTEGER, row.id);
+  due.run(0, run);
+  try {
+    const tick = operationDispatcher({ repo, getSettings: () => repo.getSettings(), onLog, ...options });
+    expect(await tick()).toBe(true);
+  } finally {
+    for (const row of other) due.run(row.due_ms, row.id);
+  }
+}
+
+// Lose the acknowledgement, not the task writes. Production retry policy
+// must put the exact same operation back on the queue.
+export async function loseLibraryReply(db: Database, repo: BooksRepo, job: JobRow) {
+  db.exec(`CREATE TRIGGER lose_reply BEFORE UPDATE ON operations
+    WHEN NEW.status = 'done' BEGIN SELECT RAISE(ABORT, 'lost library reply'); END`);
+  try {
+    await expect(libraryTask(db, repo, job)).rejects.toThrow("lost library reply");
+    expect(repo.getJob(job.id)?.status).toBe("queued");
+  } finally {
+    db.exec("DROP TRIGGER lose_reply");
+  }
+}
+
+export async function scanBooks(db: Database, repo: BooksRepo, root: string, afterScan?: () => void) {
+  repo.updateSettings({ ...repo.getSettings(), libraryRoot: root });
+  const job = repo.listJobsByType("full_library_refresh").find(job => job.status === "queued" || job.status === "running")
+    ?? repo.createJob({ type: "full_library_refresh" });
+  let result: Awaited<ReturnType<typeof scanner.scanLibraryRoot>> | undefined;
+  const scan = scanner.scanLibraryRoot;
+  using observation = spyOn(scanner, "scanLibraryRoot").mockImplementation(async scope => {
+    result = await scan(scope);
+    afterScan?.();
+    return result;
+  });
+  await libraryTask(db, repo, job);
+  expect(repo.getJob(job.id)?.status).toBe("succeeded");
+  if (!result) throw new Error("Refresh did not scan the library");
+  return result;
+}

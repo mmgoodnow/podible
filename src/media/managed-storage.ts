@@ -1,7 +1,6 @@
 import path from "node:path";
 import { realpath } from "node:fs/promises";
-import type { AppSettings } from "@podible/application/settings-schema";
-import { managedRoots, type RootId } from "./managed-roots";
+import { managedRoots, type RootId, type StorageRoots } from "./managed-roots";
 
 export function managedPaths(id: RootId, root: string) {
   const library = managedRoots[id].layout === "library";
@@ -11,7 +10,7 @@ export function managedPaths(id: RootId, root: string) {
 
 // Books historically allow a symlink to the library. Object stores must keep
 // the configured path so the caller can reject a symlink during validation.
-export async function storagePaths(settings: AppSettings, id: RootId) {
+export async function storagePaths(settings: StorageRoots, id: RootId) {
   const profile = managedRoots[id];
   const root = profile.storageRoot(settings);
   return managedPaths(id, profile.layout === "library" ? await realpath(root) : root);

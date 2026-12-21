@@ -7,7 +7,6 @@ import { rgPath } from "@vscode/ripgrep";
 import uFuzzy from "@leeoniya/ufuzzy";
 import { z } from "zod";
 
-import type { AppSettings } from "@podible/application/settings-schema";
 import type { AssetFileRow, AssetRow, BookRow, ManifestationRow } from "../app-types";
 import type { ChapterExecutionContext } from "./chapter-execution";
 import type { EpubChapterEntry, StoredTranscriptPayload, StoredTranscriptUtterance } from "./chapter-evidence";
@@ -32,10 +31,9 @@ export type AudioOnlyInterval = {
 };
 
 export type ChapterCurationContext = ChapterExecutionContext & {
-  book: BookRow;
+  book: Pick<BookRow, "id" | "title" | "author">;
   manifestation: ManifestationRow;
   containers: ChapterCurationContainer[];
-  settings: AppSettings;
   durationMs: number;
   epubEntries: EpubChapterEntry[];
   transcript: StoredTranscriptPayload;

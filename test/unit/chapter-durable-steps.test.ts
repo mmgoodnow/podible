@@ -5,14 +5,13 @@ import os from "node:os";
 import path from "node:path";
 
 import { initializeApplication } from "../../src/db";
-import { loadStoredManifestationTranscriptPayload } from "../../src/library/chapter-analysis";
+import { loadStoredManifestationTranscriptPayload, type ChapterAnalysisDeps } from "../../src/library/chapter-analysis";
 import { chapterArtifactStep } from "../../src/library/chapter-execution";
 import type { ChapterCurationContext } from "../../src/library/chapter-curation-tools";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "@podible/application/settings";
 import { z } from "zod";
-import { advanceChapters } from "../../src/worker/chapter-operation";
-import { claimJob } from "../../src/worker/operation-admission";
+import { tickJob } from "../fixtures/native-worker";
 
 function expire(db: Database) {
   db.exec("UPDATE operations SET due_ms=0 WHERE kind='chapter_analysis'");
@@ -42,9 +41,10 @@ async function fixture() {
   const job = repo.createJob({ type: "chapter_analysis", bookId: book.id,
     payload: { manifestationId: manifestation.id, ebookAssetId: ebook.id } });
   const ctx = { repo, getSettings: () => defaultSettings({ agents: { apiKey: "fake", timeoutMs: 1000 } }), onLog() {} };
-  await advanceChapters(ctx, claimJob(repo, "chapter_analysis")!);
-  const advance = (deps: Parameters<typeof advanceChapters>[2], current = repo) =>
-    advanceChapters({ ...ctx, repo: current }, claimJob(current, "chapter_analysis")!, deps);
+  await tickJob(ctx, job.id);
+  expect(repo.operations.get(repo.getJobExecution(job.id)!.run_id)?.stage).toBe("transcribe");
+  const advance = (chapterDeps: Partial<ChapterAnalysisDeps>, current = repo) =>
+    tickJob({ ...ctx, repo: current, chapterDeps }, job.id);
   return { root, db, dbPath, repo, manifestation, job, advance };
 }
 
@@ -79,11 +79,11 @@ describe("durable chapter pipeline", () => {
       try {
         const repo = new BooksRepo(reopened);
         if (interruption === "chunk") await f.advance(deps, repo);
-        const claim = claimJob(repo, "chapter_analysis")!;
-        expect(claim.stage).toBe("curate");
-        expect(JSON.parse(claim.state_json!).transcript).toBe(repo.chapters.transcript(f.manifestation.id)?.transcript_path);
-        expect(claim.state_json).not.toContain('"words":');
-        await advanceChapters({ repo, getSettings: () => defaultSettings({ agents: { apiKey: "fake", timeoutMs: 1000 } }), onLog() {} }, claim, deps);
+        const pending = repo.operations.get(repo.getJobExecution(f.job.id)!.run_id)!;
+        expect(pending.stage).toBe("curate");
+        expect(JSON.parse(pending.state_json!).transcript).toBe(repo.chapters.transcript(f.manifestation.id)?.transcript_path);
+        expect(pending.state_json).not.toContain('"words":');
+        await f.advance(deps, repo);
         expect(repo.getJob(f.job.id)?.status).toBe("succeeded");
         expect(paid).toBe(2);
         expect(curated).toBe(1);

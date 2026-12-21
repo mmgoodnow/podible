@@ -1,5 +1,23 @@
 import { createOperationRuntime } from "../../src/worker/operation-runtime";
-import type { WorkerContext } from "../../src/worker/context";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
+import type { BooksRepo } from "../../src/repo";
+
+export type WorkerHost = Parameters<typeof operationDispatcher>[0] & { repo: BooksRepo };
+
+// Single-turn fixtures must not mistake another job's successful tick for
+// their own. Admission claims synchronously, before yielding to the operation.
+export async function tickJob(host: WorkerHost, jobId: number, options?: Parameters<typeof operationDispatcher>[1]) {
+  const { repo } = host;
+  const id = repo.getJobExecution(jobId)?.run_id;
+  if (!id) throw Error("Missing execution for job " + jobId);
+  const before = repo.operations.get(id)!;
+  const pending = operationDispatcher(host, options)();
+  const admitted = repo.operations.get(id)!;
+  const ran = await pending;
+  if (!ran || !admitted.lease || admitted.lease === before.lease)
+    throw Error("Expected scheduler to admit " + id + " (" + before.status + " at " + before.stage + ")");
+  return ran;
+}
 
 type Options = NonNullable<Parameters<typeof createOperationRuntime>[3]> & {
   torrentCompletionDirectory?: string;
@@ -7,7 +25,7 @@ type Options = NonNullable<Parameters<typeof createOperationRuntime>[3]> & {
   plexEventFetcher?: typeof fetch;
 };
 
-export async function testWorker(context: WorkerContext, options: Options = {}) {
+export async function testWorker(context: WorkerHost, options: Options = {}) {
   const runtime = createOperationRuntime(context, options.torrentCompletionDirectory, options.plexEventFetcher, {
     // The host's free space isn't the test library's storage budget.
     observeDisk: async () => ({

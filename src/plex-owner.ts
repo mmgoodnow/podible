@@ -1,32 +1,35 @@
 import type { AppSettings } from "@podible/application/settings-schema";
 import { decodePlexTokenExpiry, refreshPlexDeviceToken, type PlexClientIdentity } from "./plex";
-import type { Access } from "./runtime/store-ports";
-import { PLEX_OWNER_DEVICE_STATE } from "./db/settings-store";
+import { PLEX_OWNER_DEVICE_STATE, type SettingsStore } from "./db/settings-store";
 
 type OwnerDevice = { clientIdentifier: string; kid: string; privateKeyPkcs8: string };
 const refreshLeadMs = 24 * 60 * 60_000;
 
-type OwnerWrite = Access<"updateSettings" | "setJsonState">;
-type OwnerCapture = OwnerWrite & Access<"transaction" | "getSettings">;
+type OwnerCapture = Pick<SettingsStore, "transaction" | "updateSettings"> & {
+  getSettings(): AppSettings;
+  setJsonState(key: typeof PLEX_OWNER_DEVICE_STATE, device: OwnerDevice): void;
+};
+type OwnerRenewal = OwnerCapture & {
+  getJsonState(key: typeof PLEX_OWNER_DEVICE_STATE): OwnerDevice | null;
+};
 
-function writeOwnerCredential(repo: OwnerWrite, settings: AppSettings, token: string, device: OwnerDevice): AppSettings {
-  const updated = repo.updateSettings({ ...settings, auth: { ...settings.auth, plex: {
+function writeOwnerCredential(repo: OwnerCapture, settings: AppSettings, token: string, device: OwnerDevice) {
+  repo.updateSettings({ ...settings, auth: { ...settings.auth, plex: {
     ...settings.auth.plex, ownerToken: token, ownerClientIdentifier: device.clientIdentifier,
   } } });
   repo.setJsonState(PLEX_OWNER_DEVICE_STATE, device);
-  return updated;
 }
 
-export function capturePlexOwnerCredential(repo: OwnerCapture, token: string, identity: PlexClientIdentity): AppSettings {
+export function capturePlexOwnerCredential(repo: OwnerCapture, token: string, identity: PlexClientIdentity): void {
   const { clientIdentifier, privateKeyPkcs8, publicJwk: { kid } } = identity;
   return repo.transaction(() => writeOwnerCredential(repo, repo.getSettings(), token, { clientIdentifier, kid, privateKeyPkcs8 }));
 }
 
-export async function renewPlexOwnerToken(repo: OwnerCapture & Access<"getJsonState">, signal: AbortSignal): Promise<"not-due" | "relink-needed" | "superseded" | "renewed"> {
+export async function renewPlexOwnerToken(repo: OwnerRenewal, signal: AbortSignal): Promise<"not-due" | "relink-needed" | "superseded" | "renewed"> {
   const { productName, ownerToken, ownerClientIdentifier } = repo.getSettings().auth.plex;
   const expiry = decodePlexTokenExpiry(ownerToken);
   if (expiry.expiresInMs === null || expiry.expiresInMs > refreshLeadMs) return "not-due";
-  const device = repo.getJsonState<OwnerDevice>(PLEX_OWNER_DEVICE_STATE);
+  const device = repo.getJsonState(PLEX_OWNER_DEVICE_STATE);
   if (!device || device.clientIdentifier !== ownerClientIdentifier) return "relink-needed";
 
   const token = await refreshPlexDeviceToken({ productName, ...device }, signal);

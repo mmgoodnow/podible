@@ -15,7 +15,7 @@ import { TorrentRecordsRepo } from "../../src/db/torrent-records";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "@podible/application/settings";
 import * as registration from "../../src/worker/book-registration";
-import { machineHandlers } from "../../src/worker/operation-dispatcher";
+import { tickJob } from "../fixtures/native-worker";
 import { MockBookTorrentClient } from "../mocks/book-torrents";
 
 test.each(["present", "absent", "disappears"])(
@@ -75,11 +75,8 @@ async function interruptedAdd(outcome: string) {
       const run = (job: number) => repo.getJobExecution(job)!.run_id;
       let onLog = (_message:string) => {};
       async function turn(job: number) {
-        const kind = "acquire";
-        const claim = repo.operations.claim(kind, { id: run(job), concurrency: 2, leaseMs: 30_000 });
-        expect(claim).not.toBeNull();
-        await machineHandlers({ repo, getSettings: () => settings, modelProvider, bookTorrentClient: client,
-          downloadNetworkAvailable: async () => true, onLog })[kind](claim!);
+        expect(await tickJob({repo,getSettings:()=>settings,modelProvider,bookTorrentClient:client,
+          downloadNetworkAvailable:async()=>true,onLog},job)).toBe(true);
       }
       const first = offers[0]!.infoHash, second = offers[1]!.infoHash, backup = offers[3]!.infoHash;
       const users = () => repo.registrations.state({ clientId: client.id, infoHash: second }).users;

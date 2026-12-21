@@ -1,3 +1,4 @@
+import { pollIndexers, feedTask, type FeedHost } from "../fixtures/feed-worker";
 import { Database } from "bun:sqlite";
 import { expect, spyOn, test } from "bun:test";
 import { Usage, type ModelProvider } from "@openai/agents-core";
@@ -5,7 +6,7 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import bencode from "bencode";
-import { machineHandlers, operationDispatcher } from "../../src/worker/operation-dispatcher";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { initializeApplication } from "../../src/db";
 import type { MediaType } from "../../src/app-types";
 import { BooksRepo } from "../../src/repo";
@@ -21,19 +22,11 @@ import {
   type TorrentClient,
   TorrentNotFoundError,
 } from "../../src/media/torrent-client";
-import {
-  syncIndexerFeeds,
-  type IndexerFeedContext,
-} from "../../src/worker/indexer-feeds";
-import {
-  bookFeedRevision,
-  hasWantedBookMedia,
-  matchBookFeed,
-  type BookFeedContext,
-} from "../../src/worker/book-feeds";
+import { bookFeedRevision, hasWantedBookMedia } from "../../src/worker/book-feeds";
+import { bookDemand } from "../../src/worker/book-demand";
+import { bookFeedScope } from "@podible/books/feed";
 import { processAcquireJob } from "../fixtures/acquisition-plans";
-import { bookImportStages } from "../../src/worker/imports";
-import { RejectedRelease } from "@podible/engine/acquisition";
+import { publishFirstPart } from "../fixtures/partial-book-feed";
 import { testWorker } from "../fixtures/native-worker";
 import { ProwlarrDiscovery } from "../../src/media/prowlarr";
 
@@ -59,12 +52,22 @@ function release(
     raw: {},
   };
 }
+function review({ repo }: FeedHost): Parameters<typeof bookFeedRevision>[0] {
+  return {
+    books: () => repo.catalog.listAllBooks(),
+    book: id => repo.catalog.getBook(id),
+    demand: (book, media) => bookDemand(repo, book, media, !!repo.getSettings().agents.apiKey.trim()),
+    facts: (book, media) => bookFeedScope(book, media, repo.getSettings().agents.editionPreference,
+      repo.bookReleases.forBook(book.id).filter(row => row.media_type === media), repo.assets.listManifestationsByBook(book.id)),
+  };
+}
+
 function setup() {
   const db = new Database(":memory:");
   initializeApplication(db);
   const repo = new BooksRepo(db);
   repo.ensureSettings();
-  const ctx: BookFeedContext & IndexerFeedContext & { repo: typeof repo } = {
+  const ctx: FeedHost = {
     repo,
     getSettings: () => repo.getSettings(),
     onLog() {},
@@ -153,7 +156,7 @@ test("shared intake polls audio and ebook category feeds without title searches,
         `<rss><channel><item><title>Foundation ${category}</title><guid>${category}</guid><enclosure url="https://rss.invalid/${category}" length="100"/></item></channel></rss>`,
       );
     });
-    await syncIndexerFeeds(f.ctx);
+    await pollIndexers(f.ctx);
     expect(calls.map((url) => url.searchParams.get("cat"))).toEqual([
       "3030",
       "7020",
@@ -166,11 +169,11 @@ test("shared intake polls audio and ebook category feeds without title searches,
     ).toEqual(["audio", "ebook"]);
     expect(f.repo.listJobsByType("book_feed_match")).toHaveLength(2);
     expect(f.repo.listJobsByType("movie_feed_match")).toHaveLength(0);
-    await syncIndexerFeeds(f.ctx);
+    await pollIndexers(f.ctx);
     expect(f.repo.listJobsByType("book_feed_match")).toHaveLength(2);
     delete f.ctx.indexerFeedMediaSources;
     f.ctx.indexerFeedSources = async () => [];
-    await syncIndexerFeeds(f.ctx);
+    await pollIndexers(f.ctx);
     expect(calls).toHaveLength(2); // Shared gateway coalesces/reuses the unchanged pages.
   } finally {
     f.close();
@@ -228,7 +231,7 @@ test("category-aware RSS discovery retains audiobook/ebook sources, not search-o
       requested.push([url.pathname, url.searchParams.get("cat")]);
       return new Response("<rss><channel/></rss>");
     });
-    await syncIndexerFeeds(f.ctx);
+    await pollIndexers(f.ctx);
     expect(requested).toEqual([
       ["/1/api", "3030"],
       ["/2/api", "7020"],
@@ -247,7 +250,7 @@ test("book RSS without a quality reviewer only dispatches missing media and pres
     f.ready(b.id, "ebook");
     const audio = f.ingest([release("audio")]),
       ebook = f.ingest([release("ebook", "ebook")]);
-    await matchBookFeed(f.ctx, f.job([...audio, ...ebook]));
+    await feedTask(f.ctx, f.job([...audio, ...ebook]));
     const jobs = f.repo.listJobsByType("acquire");
     expect(jobs).toHaveLength(2);
     expect(
@@ -265,10 +268,10 @@ test("book RSS without a quality reviewer only dispatches missing media and pres
       "Existing edition",
     );
     expect(f.repo.assets.listAssetsByBook(a.id)).toEqual([{ ...existing.asset, manifestation_preferred_score: 0 }]);
-    expect(hasWantedBookMedia(f.repo)).toBe(true);
+    expect(hasWantedBookMedia(review(f.ctx))).toBe(true);
     f.ready(a.id, "ebook");
     f.ready(b.id, "audio");
-    expect(hasWantedBookMedia(f.repo)).toBe(false);
+    expect(hasWantedBookMedia(review(f.ctx))).toBe(false);
   } finally {
     f.close();
   }
@@ -284,7 +287,7 @@ test("a matcher cannot change the catalog scope that validates its answer", asyn
       item.bookId += 100;
       return [{ bookId: item.bookId, media: item.media, releaseIndexes: [0], reason: "Wrong work" }];
     };
-    await expect(matchBookFeed(f.ctx, job)).rejects.toThrow("unknown scope");
+    await expect(feedTask(f.ctx, job)).rejects.toThrow("unknown scope");
     expect(f.repo.listJobsByType("acquire")).toHaveLength(0);
   } finally { f.db.close(); }
 });
@@ -298,10 +301,10 @@ test("dispatch and consideration receipts roll back together, and lost checkpoin
     f.db.exec(
       "CREATE TRIGGER reject_consideration BEFORE INSERT ON release_considerations BEGIN SELECT RAISE(ABORT,'receipt failure'); END",
     );
-    await expect(matchBookFeed(f.ctx, job)).rejects.toThrow("receipt failure");
+    await expect(feedTask(f.ctx, job)).rejects.toThrow("receipt failure");
     expect(f.repo.listJobsByType("acquire")).toHaveLength(0);
     f.db.exec("DROP TRIGGER reject_consideration");
-    await matchBookFeed(f.ctx, job);
+    await feedTask(f.ctx, job);
     const acquire = f.repo.listJobsByType("acquire")[0];
     expect(JSON.parse(acquire.payload_json!)).toMatchObject({
       feedCandidateIds: ids,
@@ -311,7 +314,7 @@ test("dispatch and consideration receipts roll back together, and lost checkpoin
     const settings = f.repo.getSettings();
     settings.agents.editionPreference = "A changed preference";
     f.repo.updateSettings(settings);
-    await matchBookFeed(f.ctx, job);
+    await feedTask(f.ctx, job);
     expect(f.repo.listJobsByType("acquire")).toHaveLength(1);
     expect(
       f.db
@@ -325,7 +328,7 @@ test("dispatch and consideration receipts roll back together, and lost checkpoin
       decision_note: "Title and author are plausible",
     });
     f.ready(book.id, "audio");
-    await matchBookFeed(f.ctx, job);
+    await feedTask(f.ctx, job);
     expect(f.repo.listJobsByType("acquire")).toHaveLength(1);
   } finally {
     f.close();
@@ -344,13 +347,13 @@ test("modern book RSS dispatch atomically rolls back its command outbox with the
     f.db.exec(
       "CREATE TRIGGER reject_book_receipt BEFORE INSERT ON release_considerations BEGIN SELECT RAISE(ABORT,'atomic receipt failure'); END",
     );
-    await expect(matchBookFeed(f.ctx, matching)).rejects.toThrow(
+    await expect(feedTask(f.ctx, matching)).rejects.toThrow(
       "atomic receipt failure",
     );
     expect(f.repo.listJobsByType("acquire")).toHaveLength(0);
     expect(f.repo.pendingJobs()).toHaveLength(before);
     f.db.exec("DROP TRIGGER reject_book_receipt");
-    await matchBookFeed(f.ctx, matching);
+    await feedTask(f.ctx, matching);
     const acquire = f.repo.listJobsByType("acquire")[0];
     expect(
       f.repo
@@ -375,16 +378,16 @@ test("same-revision receipts deduplicate a new matching job, while a new prefere
   try {
     const book = f.book(),
       ids = f.ingest([release("one")]);
-    const before = bookFeedRevision(f.ctx, book.id, "audio");
-    await matchBookFeed(f.ctx, f.job(ids));
+    const before = bookFeedRevision(review(f.ctx), book.id, "audio");
+    await feedTask(f.ctx, f.job(ids));
     f.finish(f.repo.listJobsByType("acquire")[0].id);
-    await matchBookFeed(f.ctx, f.job(ids));
+    await feedTask(f.ctx, f.job(ids));
     expect(f.repo.listJobsByType("acquire")).toHaveLength(1);
     const settings = f.repo.getSettings();
     settings.agents.editionPreference = "Prefer dramatization";
     f.repo.updateSettings(settings);
-    expect(bookFeedRevision(f.ctx, book.id, "audio")).not.toBe(before);
-    await matchBookFeed(f.ctx, f.job(ids));
+    expect(bookFeedRevision(review(f.ctx), book.id, "audio")).not.toBe(before);
+    await feedTask(f.ctx, f.job(ids));
     expect(f.repo.listJobsByType("acquire")).toHaveLength(2);
   } finally {
     f.close();
@@ -404,7 +407,7 @@ test("book demand changes during matching replace the stale route before dispatc
       f.repo.updateSettings(settings);
       return matcher(input);
     };
-    await matchBookFeed(f.ctx, f.job(f.ingest([release("one")])));
+    await feedTask(f.ctx, f.job(f.ingest([release("one")])));
     expect(calls).toBe(2);
     expect(f.repo.listJobsByType("acquire")).toHaveLength(0);
     expect(f.db.query("SELECT * FROM release_considerations").all()).toEqual([]);
@@ -491,7 +494,7 @@ test("a queued ebook-only acquisition does not block RSS audio for the same book
         failureContext: "Ebook provider unavailable",
       },
     });
-    await matchBookFeed(f.ctx, f.job(ids));
+    await feedTask(f.ctx, f.job(ids));
     expect(f.repo.getJob(ebookOutage.id)?.status).toBe("queued");
     const acquisitions = f.repo.listJobsByType("acquire");
     expect(acquisitions).toHaveLength(2);
@@ -640,7 +643,7 @@ test("book routing rejects invented targets, category crossover and missing evid
       },
     ]) {
       f.ctx.bookFeedMatcher = async () => [match];
-      await expect(matchBookFeed(f.ctx, f.job(ids))).rejects.toThrow();
+      await expect(feedTask(f.ctx, f.job(ids))).rejects.toThrow();
     }
     expect(f.repo.listJobsByType("acquire")).toHaveLength(0);
   } finally {
@@ -772,14 +775,14 @@ test("later RSS parts reuse earlier incomplete candidates and preserve agent par
               "The two releases jointly contain the full requested book, ordered part 1 then part 2",
           },
     );
-    await matchBookFeed(f.ctx, f.job(firstIds));
+    await feedTask(f.ctx, f.job(firstIds));
     const incomplete = f.repo.listJobsByType("acquire")[0];
     await processAcquireJob(f.ctx, incomplete);
     expect(f.repo.getJobStatus(incomplete.id)).toBe("succeeded");
     expect(added).toHaveLength(0);
     expect(f.repo.releaseInbox.releaseFeedPage({ pickedOnly: true, limit: 10 }).items).toEqual([]);
     const secondIds = f.ingest([offer(2)]);
-    await matchBookFeed(f.ctx, f.job(secondIds));
+    await feedTask(f.ctx, f.job(secondIds));
     const acquisition = f.repo.listJobsByType("acquire")[0];
     expect(
       JSON.parse(acquisition.payload_json!).feedCandidateIds.sort(),
@@ -961,13 +964,11 @@ test("multipart RSS replay completes remaining parts after its first part has al
       };
     });
     const feed = f.job(ids);
-    await matchBookFeed(f.ctx, feed);
-    f.finish(feed.id);
+    await feedTask(f.ctx, feed);
+    expect(f.repo.getJobStatus(feed.id)).toBe("succeeded");
     const acquire = f.repo.listJobsByType("acquire")[0];
     const id = f.repo.getJobExecution(acquire.id)!.run_id;
-    const run = () => machineHandlers({ ...f.ctx, repo: new BooksRepo(f.db) }).acquire(
-      f.repo.operations.claim("acquire", { id, concurrency: 1, leaseMs: 30_000 })!,
-    );
+    const run = () => processAcquireJob(f.ctx, acquire);
     await expect(run()).rejects.toThrow(
       "Second-part transport interrupted",
     );
@@ -975,12 +976,7 @@ test("multipart RSS replay completes remaining parts after its first part has al
     const firstPayload = f.repo.acquisitionParts.source(acquire,firstRelease.id)!;
     if (firstPayload.manifestationId == null) throw new Error("Expected a multipart selection");
     const edition = firstPayload.manifestationId;
-    const stages = bookImportStages(f.ctx, acquire);
-    const inspected = await stages.inspect({ release: firstRelease, payload: firstPayload });
-    if (inspected instanceof RejectedRelease) throw inspected;
-    const version = await stages.claim(inspected);
-    if (version === "done" || version instanceof RejectedRelease) throw Error("Missing first part");
-    await stages.publish(version);
+    await publishFirstPart(f.repo, client, acquire, firstRelease);
     const firstAsset = f.repo.assets.findAssetByProducer(acquire.id,firstPayload.part)!;
     expect(firstAsset).toMatchObject({manifestation_id:edition,sequence_in_manifestation:0});
     expect(f.repo.bookReleases.get(firstRelease.id)?.status).toBe("imported");
@@ -1033,7 +1029,7 @@ test("feed evidence rejects unrelated releases without a per-title search, and a
       confidence: 0.9,
       reason: "This is another book, not Foundation",
     }));
-    await matchBookFeed(f.ctx, f.job(ids));
+    await feedTask(f.ctx, f.job(ids));
     const acquire = f.repo.listJobsByType("acquire")[0];
     await processAcquireJob(f.ctx, acquire,"before-completion");
     expect(f.repo.bookReleases.forBook(book.id)).toHaveLength(0);
@@ -1209,7 +1205,7 @@ test("RSS ebook proceeds through selection, private-client snatch and import wit
         reason: "The sole PDF is the requested book",
       };
     });
-    await matchBookFeed(f.ctx, f.job(ids));
+    await feedTask(f.ctx, f.job(ids));
     const acquire = f.repo.listJobsByType("acquire")[0];
     await processAcquireJob(f.ctx, acquire,"before-completion");
     expect(f.repo.listJobsByType("download")).toEqual([]);

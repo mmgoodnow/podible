@@ -5,10 +5,11 @@ import { setStewardshipBindingProof, torrentRecords } from "../db/lifecycle/tran
 import { bookContext } from "./stewardship-attention-query";
 import { parseSettings } from "@podible/application/settings";
 import type { AppSettings } from "@podible/application/settings-schema";
+import type { StorageRoots } from "./managed-roots";
 import { stewardshipObservationSchema, type StewardshipSource } from "./torrent-stewardship-types";
 import { stewardshipBindingFromSettings, stewardshipIndexContext, stewardshipIndexKey, type Binding } from "./stewardship-binding";
 
-export function stewardshipStatusIndex(settings: AppSettings, source: StewardshipSource, row: Record<string, unknown>, binding: Binding, latest: unknown) {
+export function stewardshipStatusIndex(settings: StorageRoots, source: StewardshipSource, row: Record<string, unknown>, binding: Binding, latest: unknown) {
   const parsed = stewardshipObservationSchema.safeParse(latest);
   if (!parsed.success || parsed.data.bindingDigest !== binding.bindingDigest) return null;
   return { key: stewardshipIndexKey(source, binding.clientId, binding.hash), value: {

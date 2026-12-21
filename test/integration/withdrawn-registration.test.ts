@@ -10,7 +10,7 @@ import { TorrentNotFoundError, type DownloadLocation, type TorrentClient } from 
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { BooksRepo } from "../../src/repo";
 import { LostLease } from "../../src/runtime/lease";
-import { machineHandlers } from "../../src/worker/operation-dispatcher";
+import { tickJob } from "../fixtures/native-worker";
 import { createFixtureMovieServices, fixtureMovie } from "../fixtures/movie-services";
 import { createPackJob, packServices } from "../fixtures/parallel-pilot/pack";
 
@@ -113,11 +113,10 @@ async function exercise(root: string, media: Media, storage: "fresh" | "converte
       async resume() { resumes++; },
     };
     async function advance() {
-      const claim = repo.operations.claim(operation().kind, { id: runId, leaseMs: 30_000, concurrency: 1 });
-      expect(claim).not.toBeNull();
       const ctx = { repo, getSettings: () => repo.getSettings() };
-      if (media === "movies") await machineHandlers({...ctx,movieServices:{...movie.services,client}}).movie_acquire(claim!);
-      else await machineHandlers({...ctx,tvServices:{...tv,client}}).tv_acquire(claim!);
+      const provider = media === "movies" ? { movieServices: { ...movie.services, client } } : { tvServices: { ...tv, client } };
+      expect(repo.getJobExecution(jobId)?.run_id).toBe(runId);
+      await tickJob({ ...ctx, ...provider }, jobId, { leaseMs: 30_000 });
     }
     function pending() {
       expect(repo.getJobExecution(jobId)?.run_id).toBe(runId);

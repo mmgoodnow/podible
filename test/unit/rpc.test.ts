@@ -12,7 +12,8 @@ import os from "node:os";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
+import * as openLibrary from "../../src/library/openlibrary";
 import { Database } from "bun:sqlite";
 import bencode from "bencode";
 import JSZip from "jszip";
@@ -547,13 +548,10 @@ describe("json-rpc handler", () => {
     repo.ensureSettings();
 
     const failed = repo.createJob({ type: "metadata_hydration", maxAttempts: 1 });
-    let attempts = 0;
-    const runtime = await testWorker({ repo, getSettings: () => repo.getSettings(), onLog() {} }, {
-      processJob: async () => {
-        if (++attempts === 1) throw new Error("temporary failure");
-        return "done";
-      },
-    });
+    repo.catalog.createBook({ title: "Retry", author: "Fixture" });
+    using lookup = spyOn(openLibrary, "fetchOpenLibraryMetadata")
+      .mockRejectedValueOnce(new Error("temporary failure")).mockResolvedValue({});
+    const runtime = await testWorker({ repo, getSettings: () => repo.getSettings(), onLog() {} });
     const until = async (status: string) => {
       const deadline = Date.now() + 4_000;
       while (repo.getJob(failed.id)?.status !== status) {
@@ -573,7 +571,7 @@ describe("json-rpc handler", () => {
       expect(retried.result.job.id).toBe(failed.id);
       expect(repo.pendingJobs()).toMatchObject([{ id: failed.id }]);
       await until("succeeded");
-      expect(attempts).toBe(2);
+      expect(lookup).toHaveBeenCalledTimes(2);
 
       const queued = repo.createJob({ type: "acquire", status: "queued" });
       const notRetryable = await callRpc(repo, {

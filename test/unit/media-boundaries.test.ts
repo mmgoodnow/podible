@@ -84,10 +84,12 @@ test("only the shared feed dispatcher commits acquisition receipts", async () =>
   const callers = [], writers = [];
   for await (const file of new Bun.Glob("**/*.ts").scan(src)) {
     const source = await Bun.file(path.join(src, file)).text();
-    if (/\breleaseInbox\.consider\s*\(/.test(source)) callers.push(file);
+    for (const _ of source.matchAll(/\.consider\s*\(/g)) callers.push(file);
     if ([...source.matchAll(insert)].some(match => match[1] === "release_considerations")) writers.push(file);
   }
-  expect(callers).toEqual(["worker/feed-matching.ts"]);
+  expect(callers.sort()).toEqual(["worker/bindings/discovery.ts", "worker/feed-matching.ts"]);
+  const binder = await Bun.file(path.join(src, "worker/bindings/discovery.ts")).text();
+  expect(binder).toMatch(/turn\.transaction\(\(\) => inbox\.consider\([^)]*, jobId\)\)/);
   expect(writers).toEqual(["media/release-inbox.ts"]);
   for (const file of ["movies/feed.ts", "tv/feed.ts", "worker/book-feeds.ts"])
     expect(await Bun.file(path.join(src, file)).text()).toContain("return matchFeedItems");
@@ -112,13 +114,16 @@ test("media workflows share the attempt loop and screen registration checkpoints
   expect(selection.match(/\bsearchRanked\s*\(/g)).toHaveLength(1);
   const discoveryOwners: string[] = [];
   const retirementOwners: string[] = [];
+  const engineCalls: string[] = [];
   for await (const file of new Bun.Glob("**/*.ts").scan(src)) {
     const source = await Bun.file(path.join(src, file)).text();
     if (/\bdiscoverReleases\b/.test(source)) discoveryOwners.push(file);
+    for (const [, name] of source.matchAll(/\b(drive|fulfill)\s*\(/g)) engineCalls.push(file + ":" + name);
     for (const _ of source.matchAll(/\bbeginRetirementPass\s*\(/g)) retirementOwners.push(file);
   }
   expect(discoveryOwners.sort()).toEqual(["worker/provider-step.ts", "worker/selection.ts"]);
   expect(retirementOwners).toEqual(["media/torrent-retirement-worker.ts"]);
+  expect(engineCalls.sort()).toEqual(["worker/acquisition-operation.ts:drive", "worker/acquisition-operation.ts:fulfill"]);
   const shared = await Bun.file(path.join(src, "worker/selection.ts")).text();
   expect(shared.match(/\bdiscoverReleases\s*\(/g)).toHaveLength(1);
   expect(shared).toMatch(/export async function searchRanked\b[^]*?await discoverReleases\s*\(ctx,/);
@@ -131,14 +136,11 @@ test("media workflows share the attempt loop and screen registration checkpoints
   expect(downloads).not.toContain("createJob(");
   const imports = await Bun.file(path.join(src, "worker/imports.ts")).text();
   expect(imports).not.toMatch(/\b(?:processImportJob|resume|drive|advance|fulfill)\s*\(/);
-  expect(downloads).toMatch(/return resume\(\{release,payload\},\{[^]*?\.\.\.bookImportStages\(ctx,job\)/);
+  expect(downloads).toMatch(/return resume\(\{release,payload\},\{[^]*?\.\.\.bookImportStages\(ctx\.files,\{id,type:"import"\}\)/);
   const engine = await Bun.file(path.join(src,"../packages/engine/acquisition.ts")).text();
   expect(engine).toMatch(/export function resume<[^]*?\):Inspection\s*\{\s*return \{intent:"inspect",source,/);
   expect(await Bun.file(path.join(src,"worker/item-operation.ts")).exists()).toBe(false);
-  for (const adapter of ["worker/book-operation", "media/torrent-retirement-worker", "worker/media-adapters"]) {
-    const source = await Bun.file(path.join(src,adapter+".ts")).text();
-    expect(source).not.toMatch(/\b(?:drive|fulfill)\s*\(/);
-  }
+  expect(await Bun.file(path.join(src,"worker/media-adapters.ts")).exists()).toBe(false);
 });
 
 test("eviction policies cannot stage, remove or restore canonical media on their own", async () => {

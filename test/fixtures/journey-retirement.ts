@@ -1,12 +1,12 @@
 import { expect } from "bun:test";
 import { join } from "node:path";
-import { processTorrentRetirements } from "../../src/media/torrent-retirement-worker";
 import { transmissionRetirementDaemon } from "../../src/media/torrent-retirement-transmission";
 import { retirementDigest } from "../../src/media/torrent-retirement-evidence";
 import { MINIMUM_SEED_SECONDS } from "../../src/media/torrent-stewardship-types";
 import { storagePaths } from "../../src/media/managed-storage";
 import type { TorrentClient } from "../../src/media/torrent-client";
-import { claimMaintenance, type fixture } from "./pressure";
+import type { fixture } from "./pressure";
+import { retirementSweep } from "./retirement-sweep";
 
 // Expose the acquired registration to maintenance through Transmission's RPC
 // transport. Only test time and the daemon's seed counter advance independently.
@@ -15,9 +15,6 @@ export async function maintenanceJourney(f:Awaited<ReturnType<typeof fixture>>, 
   const ref = {clientId:client.id,nativeId};
   const {downloadRoot} = await storagePaths(f.settings,media);
   const label = {books:"Podible Books",movies:"Podible Movies",tv:"Podible TV"}[media];
-  const {repo} = f;
-  const job = repo.createJob({type:"torrent_stewardship_collect",maxAttempts:1});
-  const ctx = claimMaintenance(repo,job.id)();
   const now = Date.now() + (MINIMUM_SEED_SECONDS+1)*1000;
   const identity = {username:"fixture",password:"fixture"};
   const session = crypto.randomUUID();
@@ -57,7 +54,7 @@ export async function maintenanceJourney(f:Awaited<ReturnType<typeof fixture>>, 
     }]});
   }) as typeof fetch;
   const daemon = transmissionRetirementDaemon(client.id,{readIdentity:()=>identity,fetcher,now:()=>now});
-  const pass = () => processTorrentRetirements(ctx,job,{source:media==="books"?"books":"screen",offset:0},
+  const pass = () => retirementSweep(f,media==="books"?"books":"screen",
     {daemon,now:()=>now,readIdentityDigest:()=>retirementDigest(identity)});
   return {state,pass,daemon};
 }

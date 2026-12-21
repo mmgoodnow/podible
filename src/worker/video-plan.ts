@@ -1,17 +1,16 @@
 import { movieSelection, tvSelection, type Attempt } from "./video-selection";
-import { movieTransfer, tvTransfer, type MovieProgress, type TvDownload } from "./video-transfer";
+import { movieTransfer, tvTransfer, type TvDownload } from "./video-transfer";
 import { movieImport, tvImport } from "./video-import";
-import { moviePublication, tvPublication } from "./publish-versions";
+import { moviePublication, tvPublication } from "./video-publication";
 import { prepared, RejectedRelease } from "@podible/engine/acquisition";
 import { restoreDownload } from "./attach-download";
 import { transferSteps } from "./download-plan";
 import { acquisitionInput } from "./acquisition-input";
-import type { JobRow } from "../app-types";
+
 import { fingerprint } from "../media/ranking";
-import { prepareMovie, prepareTv } from "./video-attempt";
-import type { MovieServices } from "../movies/operations";
-import type { TvInspectionStore } from "../tv/inspection";
-import { type TvServices } from "../tv/runtime";
+import { prepareMovie, prepareTv, type MovieTask, type TvTask, type VideoJob } from "./video-attempt";
+import { withdrawnRegistration, type WithdrawnVideo } from "./video-settlement";
+import { recoverPublishedView, type CompletedVideo } from "./media-completion";
 import { completeTvSource } from "../tv/source-reuse";
 
 
@@ -26,9 +25,11 @@ function releaseSource(progress:{clear(stage:string):void;clearRegistration(stag
 }
 
 
-export async function movieInputs(ctx: Parameters<typeof prepareMovie>[0], job:JobRow, services:MovieServices, inspections:MovieProgress) {
-  const run = await prepareMovie(ctx,job,services);
-  if (!run) return null;
+export async function movieInputs(ctx:MovieTask | WithdrawnVideo | CompletedVideo, job:VideoJob) {
+  if ("pin" in ctx) return withdrawnRegistration(ctx,job.acquisitionId);
+  if ("selected" in ctx) { await recoverPublishedView(ctx); return null; }
+  const {providers:services, inspections} = ctx;
+  const run = await prepareMovie(ctx,job);
   const {repo,acquisition,target,configuration} = run;
   const choices = movieSelection(run);
   const {layout,registration,observation} = movieTransfer(run,choices.canReplace,inspections);
@@ -50,7 +51,7 @@ export async function movieInputs(ctx: Parameters<typeof prepareMovie>[0], job:J
   };
   return prepared(acquisitionInput(ctx.repo,run.history,{
     items:run.subject.items,assertActive:run.subject.assertActive,...choices,
-    ...transferSteps(ctx.repo,{registration,observation}),
+    ...transferSteps(ctx.register,{registration,observation}),
     ...movieImport(run,inspections),...moviePublication(run),
     checkpoints:{
       registration:adding && {
@@ -72,9 +73,11 @@ export async function movieInputs(ctx: Parameters<typeof prepareMovie>[0], job:J
   }));
 }
 
-export async function tvInputs(ctx: Parameters<typeof prepareTv>[0], job: JobRow, services: TvServices,
-  inspections: TvInspectionStore) {
-  const run = await prepareTv(ctx, job, services, inspections);
+export async function tvInputs(ctx:TvTask | WithdrawnVideo | CompletedVideo, job:VideoJob) {
+  if ("pin" in ctx) return withdrawnRegistration(ctx,job.acquisitionId);
+  if ("selected" in ctx) { await recoverPublishedView(ctx); return null; }
+  const {providers:services, inspections} = ctx;
+  const run = await prepareTv(ctx,job);
   if (!run) return null;
   if (run.snapshot.consumedSources) run.emit("sources-consumed", "retained", `Skipped ${run.snapshot.consumedSources} verified source(s): no unused playable members for missing requested episodes`);
   const { acquisition, repo, resumeInspection, pending, adding, active,subject,policy,promotion,episodeKey } = run;
@@ -103,7 +106,7 @@ export async function tvInputs(ctx: Parameters<typeof prepareTv>[0], job: JobRow
   }
   return prepared(acquisitionInput(ctx.repo,run.history,{
     items:run.subject.items,assertActive:run.subject.assertActive,...choices,
-    ...transferSteps(ctx.repo,{registration,observation}),
+    ...transferSteps(ctx.register,{registration,observation}),
     inspect:inspectSource,claim,...tvPublication(run,choices.readRanking),
     checkpoints:{
       registration:adding && {

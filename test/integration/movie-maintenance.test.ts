@@ -1,28 +1,35 @@
 import { historicalWriter, setJob } from "../fixtures/jobs";
 import { queueTvAcquisition } from "../../src/tv/acquisition-input";
-import { operationDispatcher, machineHandlers } from "../../src/worker/operation-dispatcher";
-import type { WorkerContext } from "../../src/worker/context";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
+import { tickJob, type WorkerHost } from "../fixtures/native-worker";
 import { currentEffects } from "../../src/runtime/execution-effects";
-import { claimJob } from "../../src/worker/operation-admission";
-import { expect, setSystemTime, test } from "bun:test";
+import { createAdmission } from "../../src/worker/operation-admission";
+import { expect, setSystemTime, spyOn, test } from "bun:test";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { initializeApplication, openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { fixtureTvEntry } from "../fixtures/tv-catalog";
+import type { Movie } from "../../src/movies/types";
 import {
   queueMovieAcquisition,
   movieRequestView,
 } from "../../src/movies/service";
 import { acquireMovie } from "../fixtures/acquisition-plans";
-import { reconcileMovies } from "../../src/worker/video-maintenance";
+import { workerInvoker } from "../../src/worker/invoker";
 import { jobAdmissionBlocked } from "../../src/worker/locks";
 import { readConsumerCount } from "../../src/media/torrent-retirement-query";
 import {
   createFixtureMovieServices,
   fixtureMovie,
 } from "../fixtures/movie-services";
+
+async function runReconciliation(ctx: WorkerHost) {
+  const job = ctx.repo.createJob({ type: "movie_reconcile", maxAttempts: 1 });
+  await tickJob(ctx, job.id);
+  expect(ctx.repo.getJobStatus(job.id)).toBe("succeeded");
+}
 
 test("a reused movie belongs to its publisher, not the original downloader or a queued replacement on restart", async () => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),"movie-publisher-")));
@@ -67,21 +74,21 @@ test("a reused movie belongs to its publisher, not the original downloader or a 
     initializeApplication(db);
     expect(() => repo.movies.publicationAcquisitionId(targetId)).toThrow("Incomplete staged publication");
     expect(jobAdmissionBlocked(repo,job)).toBe(true);
-    await expect(reconcileMovies(ctx)).rejects.toThrow("Incomplete staged publications");
+    await expect(runReconciliation(ctx)).rejects.toThrow("Incomplete staged publications");
     expect(repo.movies.publications()).toHaveLength(1);
     db.run("UPDATE lifecycle_publication_intents SET publisher_id=? WHERE scope=?", ["movie:" + publisher.id, "movie:" + targetId]);
     expect(jobAdmissionBlocked(repo,job)).toBe(false);
-    await reconcileMovies(ctx);
+    await runReconciliation(ctx);
     expect(repo.movies.publications()).toHaveLength(1);
     repo.markJobCancelled(job.id);
     const next = queueMovieAcquisition(repo,targetId,"recovery").acquisition;
     const contender = repo.getJob(next.job_id!)!;
     expect(jobAdmissionBlocked(repo,contender)).toBe(true);
     db.run("UPDATE jobs SET acquisition_id=NULL WHERE id=?",[job.id]);
-    await expect(reconcileMovies(ctx)).rejects.toThrow("Incomplete staged publications");
+    await expect(runReconciliation(ctx)).rejects.toThrow("Incomplete staged publications");
     expect(jobAdmissionBlocked(repo,contender)).toBe(true);
     db.run("UPDATE jobs SET acquisition_id=? WHERE id=?",["movie:" + publisher.id,job.id]);
-    await reconcileMovies(ctx);
+    await runReconciliation(ctx);
     expect(jobAdmissionBlocked(repo,contender)).toBe(false);
     expect(repo.movies.publications()).toEqual([]);
     expect(repo.movies.target(first.targetId)?.active_version_id).toBe(version);
@@ -118,7 +125,7 @@ test("staged movie reuse resumes the original publisher and version after a sibl
     let stagedPaths: string[] = [];
     await expect(acquireMovie(ctx, repo.getJob(publisher.job_id!)!, {
       ...fixture.services,
-      library: { ...fixture.services.library, verify: async (_movie, paths) => {
+      library: { ...fixture.services.library, verify: async (_movie:Movie, paths:string[]) => {
         stagedPaths = paths;
         throw new Error("Plex interrupted");
       } },
@@ -195,7 +202,7 @@ test("a damaged sibling policy holds the original torrent without stopping other
     expect(readConsumerCount(db,binding).activePublications).toBe(2);
     db.run("DELETE FROM lifecycle_publications WHERE scope=?",["movie:" + damaged!.target_id]);
     const before = fixture.stats.scans;
-    await expect(reconcileMovies(ctx)).rejects.toThrow("Incomplete staged publications");
+    await expect(runReconciliation(ctx)).rejects.toThrow("Incomplete staged publications");
     expect(fixture.stats.scans).toBeGreaterThan(before);
     expect(repo.movies.publications()).toEqual([damaged!]);
     expect(readConsumerCount(db,binding)).toMatchObject({complete:true,activePublications:1});
@@ -525,11 +532,18 @@ test("two SQLite workers serialize the same item and share writer slots across a
     const first = request(101);
     const kind = "movie_acquire";
     const id = (jobId: number) => a.getJobExecution(jobId)!.run_id;
-    const running = claimJob(a, kind)!;
+    // Keep the SQLite leases live across workers, not a process-local reservation.
+    function claim(repo: BooksRepo) {
+      const admitted = createAdmission(repo,new Set())();
+      if (!admitted) return null;
+      admitted.release();
+      return admitted.claim;
+    }
+    const running = claim(a)!;
     expect(running.id).toBe(id(first.job_id!));
     // An independently queued job references the same acquisition.
     const conflict = second.transaction(() => historicalWriter(second, { type: kind, acquisitionId: first.id }))();
-    expect(claimJob(b, kind)).toBeNull();
+    expect(claim(b)).toBeNull();
     const book = a.catalog.createBook({ title: "Book", author: "Author" });
     a.createJob({ type: "acquire", bookId: book.id, payload: { bookId: book.id } });
     const tv = a.tv.requestSeasons(user.id, fixtureTvEntry(), settings.movies.qualityPolicy, [1]);
@@ -547,19 +561,20 @@ test("two SQLite workers serialize the same item and share writer slots across a
     store.activate("version:album", [itemId]);
     setJob(b, initial.jobId!, { status: "succeeded" });
     const item = b.itemJobs.change(initial.requestId, user.id, "upgrade");
-    expect(claimJob(a, "acquire")).not.toBeNull();
-    expect(claimJob(b, "tv_acquire")).not.toBeNull();
-    const album = claimJob(a, "item_lifecycle")!;
+    const album = claim(a)!;
+    expect(album.kind).toBe("item_lifecycle");
+    expect(claim(b)?.kind).toBe("tv_acquire");
+    expect(claim(a)?.kind).toBe("acquire");
     expect(album).not.toBeNull();
     expect(album.id).toBe(id(item.jobId!));
     const other = request(102);
-    expect(claimJob(b, kind)).toBeNull();
+    expect(claim(b)).toBeNull();
     a.operations.advance(album, () => ({ to: "waiting", stage: "discover", deadline: Date.now() + 60_000 }));
-    expect(claimJob(b, kind)?.id).toBe(id(other.job_id!));
+    expect(claim(b)?.id).toBe(id(other.job_id!));
     request(103);
-    expect(claimJob(a, kind)).toBeNull();
+    expect(claim(a)).toBeNull();
     a.operations.advance(running, () => ({ to: "waiting", stage: "acquire", deadline: Date.now() + 60_000 }));
-    expect(claimJob(b, kind)?.id).toBe(id(conflict));
+    expect(claim(b)?.id).toBe(id(conflict));
     expect(a.listExecutionJobs().every(job => a.getJobExecution(job.id) !== null)).toBe(true);
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 });
@@ -615,7 +630,7 @@ test("reconciliation does not search; explicit recovery and upgrades preserve cu
     db.query(
       "UPDATE lifecycle_acquisitions SET created_at='2020-01-01T00:00:00.000Z'",
     ).run();
-    await reconcileMovies(ctx);
+    await runReconciliation(ctx);
     expect(repo.movies.acquisitions(requested.targetId)).toHaveLength(2);
     expect(fixture.stats.searches).toBe(2);
     const upgrade = queueMovieAcquisition(repo, requested.targetId, "upgrade").acquisition;
@@ -625,10 +640,10 @@ test("reconciliation does not search; explicit recovery and upgrades preserve cu
     expect(repo.movies.target(requested.targetId)!.active_version_id).not.toBe(
       old,
     );
-    await reconcileMovies(ctx);
+    await runReconciliation(ctx);
     expect(repo.movies.acquisitions(requested.targetId)).toHaveLength(3);
     repo.movies.withdrawRequest(requested.requestId);
-    await reconcileMovies(ctx);
+    await runReconciliation(ctx);
     expect(fixture.stats.quiesces).toBe(0);
     expect(fixture.stats.removals).toBe(0);
   } finally {
@@ -650,9 +665,8 @@ test("SQLite owns a movie through registration, a database reopen, a torrent wak
       return ensureAdded(input);
     };
     const section = "7";
-    const limits = { leaseMs: 30_000, concurrency: 1 };
+    const limits = { leaseMs: 30_000 };
     let id: string, jobId: number, targetId: number;
-    const kind = "movie_acquire";
     {
       using db = openDatabase(filename);
       const repo = new BooksRepo(db);
@@ -665,9 +679,7 @@ test("SQLite owns a movie through registration, a database reopen, a torrent wak
       expect(queueMovieAcquisition(repo, targetId, "initial").shared).toBe(true);
       expect(repo.listExecutionJobs().every(job => repo.getJobExecution(job.id) !== null)).toBe(true);
       id = repo.getJobExecution(jobId)!.run_id;
-      const handlers = machineHandlers({repo,getSettings:() => repo.getSettings(),movieServices:fixture.services});
-      const advance = () => handlers.movie_acquire(repo.operations.claim(kind,limits)!);
-      await advance();
+      await tickJob({repo,getSettings:() => repo.getSettings(),movieServices:fixture.services},jobId,limits);
       expect(repo.operations.get(id)).toMatchObject({ stage: "observe-transfer", status: "waiting" });
     }
     fixture.clearOffers();
@@ -681,9 +693,9 @@ test("SQLite owns a movie through registration, a database reopen, a torrent wak
       if (checks.length === 1) { notify!(); return false; }
       return true;
     };
-    function context(repo: BooksRepo): WorkerContext {
+    function context(repo: BooksRepo): WorkerHost {
       return { repo, movieServices: fixture.services, getSettings: () => repo.getSettings(),
-        onPlexChange(subscribed, wake) {
+        onPlexChange(subscribed:string, wake:()=>void) {
           expect(subscribed).toBe(section);
           expect(notify).toBeUndefined();
           notify = wake;
@@ -700,12 +712,15 @@ test("SQLite owns a movie through registration, a database reopen, a torrent wak
       const repo = new BooksRepo(db);
       expect(repo.getJob(jobId)?.next_run_at).not.toBeNull();
       expect(repo.operations.signalTransfers("torrent:" + offer.infoHash)).toBe(1);
-      const next = repo.operations.claim(kind, limits)!;
-      const resume = () => machineHandlers(context(repo)).movie_acquire(next);
-      db.exec("UPDATE job_executions SET owner_token='other'");
+      const resume = () => tickJob(context(repo),jobId,limits);
+      // Simulate another owner appearing between admission and invocation.
+      db.exec(`CREATE TRIGGER takeover AFTER UPDATE OF status ON operations WHEN NEW.status='running'
+        BEGIN UPDATE job_executions SET owner_token='other' WHERE run_id=NEW.id; END`);
       await expect(resume()).rejects.toThrow("exclusive ownership");
       expect(() => repo.markJobCancelled(jobId)).toThrow("another execution owner");
+      db.exec("DROP TRIGGER takeover");
       db.exec("UPDATE job_executions SET owner_token=NULL");
+      db.run("UPDATE operations SET due_ms=0 WHERE id=?", [id]);
       await resume();
       expect(notify).toBeUndefined();
       expect(checks).toHaveLength(1);
@@ -753,9 +768,9 @@ test("a Plex wait frees the movie slot and only the matching section resumes ver
       checks.push({ section: subscribed!, tmdbId: movie.tmdbId, paths });
       return visible;
     };
-    const ctx: WorkerContext = {
+    const ctx: WorkerHost = {
       repo, getSettings: () => repo.getSettings(), movieServices: fixture.services,
-      onPlexChange(section) {
+      onPlexChange(section:string) {
         expect(subscribed).toBeUndefined();
         subscribed = section;
         return () => { subscribed = undefined; };
@@ -770,9 +785,8 @@ test("a Plex wait frees the movie slot and only the matching section resumes ver
       const { targetId } = repo.movies.request(user.id, movie, settings.movies.qualityPolicy);
       const acquisition = queueMovieAcquisition(repo, targetId, "initial").acquisition;
       const id = repo.getJobExecution(acquisition.job_id!)!.run_id;
-      const claim = repo.operations.claim("movie_acquire", { leaseMs: 30_000, concurrency: 1 });
-      expect(claim?.id).toBe(id);
-      await machineHandlers(ctx).movie_acquire(claim!);
+      await tickJob(ctx,acquisition.job_id!,{leaseMs:30_000});
+      expect(repo.operations.get(id)?.stage).toBe("observe-transfer");
       expect(repo.operations.signalTransfers("torrent:" + offer.infoHash)).toBe(1);
       const before = Date.now();
       expect(await tick()).toBe(true);
@@ -904,29 +918,35 @@ test("an indexer wait frees its slot; cancellation fences the old claim and retr
     const user = repo.identity.upsertUser({ provider: "local", providerUserId: "defer", username: "test", isAdmin: false });
     const target = repo.movies.request(user.id, fixtureMovie, settings.movies.qualityPolicy).targetId;
     const jobId = queueMovieAcquisition(repo, target, "initial").acquisition.job_id!;
-    const limits = { leaseMs: 30_000, concurrency: 1 };
-    const claim = () => repo.operations.claim("movie_acquire", limits);
-    const first = claim()!;
+    const limits = { leaseMs: 30_000 };
+    const claim = () => createAdmission(repo,new Set(),limits.leaseMs)();
+    const first = repo.getJobExecution(jobId)!.run_id;
+    using invoked = spyOn(workerInvoker,"invoke");
     const services = createFixtureMovieServices(root).services;
     const retryAt = new Date(Date.now() + 180_000).toISOString();
-    await machineHandlers({...ctx,movieServices:{ ...services, search: async () => ({
+    await tickJob({...ctx,movieServices:{ ...services, search: async () => ({
       offers: [], warnings: [], deferred: [{ provider: "fixture", retryAt }],
-    }) }}).movie_acquire(first);
-    expect(repo.operations.get(first.id)).toMatchObject({ status: "waiting", stage: "wait-provider", lease: null });
+    }) }},jobId,limits);
+    expect(repo.operations.get(first)).toMatchObject({ status: "waiting", stage: "wait-provider", lease: null });
     expect(repo.operations.signalTransfers()).toBe(0);
     expect(claim()).toBeNull();
     expect(repo.markJobCancelled(jobId).status).toBe("cancelled");
     expect(repo.retryJob(jobId).status).toBe("queued");
-    const next = claim()!;
-    expect(next.id).not.toBe(first.id);
-    await expect(machineHandlers({...ctx,movieServices:services}).movie_acquire(first)).rejects.toThrow("exclusive ownership");
+    const next = repo.getJobExecution(jobId)!.run_id;
+    expect(next).not.toBe(first);
+    const prior = invoked.mock.calls[0]![2];
+    if (!("assertOperationActive" in prior) || typeof prior.assertOperationActive !== "function")
+      throw Error("Missing acquisition guard");
+    expect(prior.assertOperationActive).toThrow("exclusive ownership");
     db.exec("UPDATE jobs SET max_attempts=1");
-    await expect(machineHandlers({...ctx,movieServices:{ ...services, search: async () => {
+    await expect(tickJob({...ctx,movieServices:{ ...services, search: async () => {
       throw new Error("offline");
-    } }}).movie_acquire(next)).rejects.toThrow("offline");
+    } }},jobId,limits)).rejects.toThrow("offline");
     expect(repo.getJobStatus(jobId)).toBe("failed");
     expect(repo.retryJob(jobId).status).toBe("queued");
-    expect(claim()?.id).toBe(next.id);
+    const retry = claim();
+    expect(retry?.claim.id).toBe(next);
+    retry?.release();
     expect(repo.listExecutionJobs().every(job => repo.getJobExecution(job.id) !== null)).toBe(true);
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 });

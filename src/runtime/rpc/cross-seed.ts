@@ -7,14 +7,14 @@ import { crossSeedPlan } from "../../media/cross-seed";
 import {
   cancelCrossSeedBackfill, crossSeedBackfillStatus, latestCrossSeedBackfill, startCrossSeedBackfill,
 } from "../../media/cross-seed-backfill";
-import type { CrossSeedReceipt } from "../../media/cross-seed-state";
+import type { CrossSeedReceipt, CrossSeedRepo } from "../../media/cross-seed-state";
 import { cachedReleaseMetainfo } from "../../media/offers";
 import { reportConfirmedReleaseNuke } from "../../media/release-health";
 import { crossSeedOffer, queueCrossSeed } from "../../media/seed-queue";
 import { crossSeedRouter } from "../../rpc/cross-seed-router";
 import { bind, bindPrivate, type RpcServices } from "./binding";
 
-type Sources = { getSettings(): AppSettings }
+type Sources = { getSettings(): AppSettings; crossSeed: Pick<CrossSeedRepo, "receipt" | "receipts"> }
   & Parameters<typeof startCrossSeedBackfill>[0]
   & Parameters<typeof cancelCrossSeedBackfill>[0]
   & Parameters<typeof reportConfirmedReleaseNuke>[0]

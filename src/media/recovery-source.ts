@@ -13,7 +13,7 @@ export type RecoveryWait = {
 
 /** Recheck only an explicitly retried successful source with genuinely absent bytes, never every existing torrent. */
 export async function recoverMissingTorrentSource(input: {
-  watch: RecoveryWait; client: TorrentClient; claim: DownloadClaim; sourceRoot: string;
+  watch: RecoveryWait; client: Pick<TorrentClient, "id" | "inspect" | "recheck">; claim: DownloadClaim; sourceRoot: string;
   metadata: ReturnType<typeof inspectMetainfo>;
 }) {
   const { watch, client, claim, metadata, sourceRoot } = input;

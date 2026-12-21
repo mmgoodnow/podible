@@ -29,7 +29,7 @@ export type CatalogClients = {
   publisher:Pick<ItemServices,"publish"|"submitted"|"verify"|"retract">;
 };
 
-export function familyFor(families: readonly ItemFamily[] | undefined, key: string) {
+export function familyFor<T extends { family: string } = ItemFamily>(families: readonly T[] | undefined, key: string) {
   const matches = families?.filter(entry => entry.family === key);
   if (matches?.length !== 1) throw new Error("Unsupported or ambiguous media family");
   return matches[0]!;

@@ -89,9 +89,12 @@ export type AcquisitionWaits = {
 
 // Only this journal maps evidence to operation stages. An observation
 // envelope authenticates the members; it isn't itself a selection receipt.
-export function acquisitionJournal(ops:OperationStore, claim:Claim, initial:string, waits:AcquisitionWaits) {
+export function acquisitionJournal(ops:Pick<OperationStore, "get" | "checkpoint">, claim:Claim, initial:string, waits:AcquisitionWaits) {
   const observing = claim.stage === stage;
-  const cursor = observing ? {...claim,state_json:JSON.stringify(transferAttachment(claim))} : claim;
+  const cursor = {
+    stage: claim.stage,
+    state_json: observing ? JSON.stringify(transferAttachment(claim)) : claim.state_json,
+  };
   const phase = observing || claim.stage === "attached" ? "transfer" :
     claim.stage === "register" ? "registration" : claim.stage === "inspect" ? "inspection" :
     claim.stage === "verify" || claim.stage === verificationStage ? "publication" : undefined;

@@ -1,0 +1,643 @@
+import { acquisitionSubject } from "@podible/engine/acquisition";
+import type { AppSettings } from "@podible/application/settings-schema";
+import type { ItemCommand, Selection } from "@podible/application/item-command";
+import type { RegistrationJournal } from "@podible/lifecycle/registration";
+import type { RankingStore } from "@podible/lifecycle/rankings";
+import type { LifecycleStore } from "@podible/lifecycle/store";
+import type { JobStore } from "../../db/job-store";
+import type { ItemJobs } from "../../db/lifecycle/item-jobs";
+import type { AcquisitionParts } from "../../db/lifecycle/parts";
+import type { RegistrationCache } from "../../db/registration-cache";
+import type { NotificationOutbox } from "../../notifications/outbox";
+import type { ReleaseHealthRepo } from "../../media/release-health";
+import type { RetentionRepo } from "../../media/retention-repo";
+import type { DownloadDescriptor } from "../../media/transfer-manager";
+import path from "node:path";
+import { formatJobs } from "@podible/application/formats";
+import { reuseDigest } from "@podible/application/reuse-digest";
+import type { Transfer } from "@podible/application/item-command";
+import { inspectIfPresent, type TorrentClient, type TorrentRef, type DownloadLocation } from "../../media/torrent-client";
+import { type CrossSeedRepo, type CrossSeedScope, isBookCrossSeedScope } from "../../media/cross-seed-state";
+import { configuration, configuredClient, storageRoots, qualifySeed, type CrossSeedAdapters } from "../../media/cross-seed";
+import { storageRoots as managedRoots } from "../../media/managed-roots";
+import type { TrackerAnnounceState } from "../../media/tracker-announce-state";
+import { assertVideoStorage } from "../../media/video-storage";
+import { seedAdmission, seedBlocked } from "../../media/reuse-policy";
+import { assertCrossSeedDemand, crossSeedOffer } from "../../media/seed-queue";
+import { validateSeedLayout, verifySeedLayout } from "../../media/seed-layout-evidence";
+import { recordIndexerTraffic } from "../../media/indexer-traffic";
+import { commitRegistration, observePinnedTransfer, scopedDownloadClient } from "../../media/transfer-manager";
+import { settleRegistration } from "../../media/torrent-use";
+import { cachedReleaseMetainfo, type MetainfoFetcher } from "../../media/offers";
+import { captureReuseRoot, reuseCandidate, stageSeedLayout } from "../../media/reuse-layout";
+import { ReuseStepFailure } from "../../media/reuse-failure";
+import { executeSeed, type SeedExecution } from "../../media/seed-execution";
+import { familyFor, type ItemFamily, type ItemServices } from "../../media/item-family";
+import { downloadLocation, scopedDownloadControls, scopedSeedClient, seedControls } from "../../media/transfer-controls";
+import { approvedCopies } from "../../media/reuse-dispatch";
+import { approvedItemSource, approvedOffers, checkRetained, feedOffers, inventory, saveItemCopies } from "../../media/reuse-items";
+import { orderedInputs, type Acquisition } from "../acquisition-input";
+import { registerGroup } from "../download-plan";
+import { orderedTransfer, type Downloads, type Settlement } from "../ordered-transfer";
+import { publicationSnapshot, type Publication } from "../publish-versions";
+import { restorePlan, type Candidates } from "../selection";
+import { bind, methods, provider, type Turn } from "../binding";
+import { bindItemRetirement } from "./maintenance";
+
+type VideoProvider = {client:TorrentClient;fetchMetainfo:MetainfoFetcher};
+type Providers = {
+  getSettings():AppSettings;
+  itemServices?:ItemServices;
+  downloadNetworkAvailable?():Promise<boolean>;
+  crossSeedAdapters?:CrossSeedAdapters;
+  movieServices?:VideoProvider;
+  tvServices?:VideoProvider;
+};
+
+type ItemSource = Parameters<typeof bindItemRetirement>[0] & Parameters<typeof registerGroup>[0]
+  & Pick<Parameters<typeof approvedCopies>[0],"operations"> & Parameters<typeof approvedItemSource>[0]
+  & Parameters<typeof saveItemCopies>[0] & Parameters<typeof feedOffers>[0] & Pick<JobStore,"candidateHistory"> & {
+    itemJobs:Pick<ItemJobs,"authorize"|"scope"|"versionFiles"|"registerDownload"|"withdrawnDownload"|
+      "assertDownload"|"assertPartPrefix"|"confirmPart"|"reservePart"|"registration"> & {
+      store:Pick<LifecycleStore,"versionSources"|"activate"|"cancelStaged"|"assertStaged"|"status"|"stage"|"exhausted">;
+    };
+    acquisitionParts:Pick<AcquisitionParts,"proof"|"linkVersion">;
+    notifications:{delivery:Pick<NotificationOutbox,"fulfilled">};
+    registrations:Pick<RegistrationJournal,"state">;
+    registrationCache:Pick<RegistrationCache<DownloadDescriptor["metadata"]>,"registration"|"pinned">;
+    releaseHealth:Pick<ReleaseHealthRepo,"isOfferBlocked"|"assertEligible">;
+    retention:Pick<RetentionRepo,"pendingItemRemoval"|"finishRestoredItems">;
+    rankings:Pick<RankingStore,"read"|"save">;
+  };
+
+type ItemTurn = Turn<"item_lifecycle">;
+type Owner = {
+  command:ItemCommand;
+  active():void;
+  family:ItemFamily;
+  services:ItemServices;
+};
+
+function publication(source:ItemSource, turn:ItemTurn, owner:Owner):Publication {
+  const {active,services,command,family} = owner;
+  const {id,workId} = command;
+  const version = "version:"+id;
+  const jobs = source.itemJobs, {store} = jobs;
+  const evidence = {
+    itemJobs:{...methods(jobs,"versionFiles"),store:methods(store,"versionSources")},
+    acquisitionParts:methods(source.acquisitionParts,"proof"),
+  };
+  let committing = false;
+  function writing() {
+    active();
+    if (!committing) throw Error("Publication must commit with its acknowledgement");
+  }
+  return {
+    active, scope:()=>jobs.scope(command,"reconcile",family.position),
+    check:expected=>store.assertStaged(id,expected),
+    snapshot:items=>publicationSnapshot(evidence,turn.job.id,id,version,items),
+    assertEligible:(key,hash)=>source.releaseHealth.assertEligible(key,hash),
+    verifyWindow(receipt,failure,attempt) {
+      if (receipt.versionId !== version) throw Error("Publication changed identity");
+      return turn.waits.publicationWait.verify({
+        source:"publication:"+version,identity:receipt,seal:receipt.seal,assertActive:active,failure,
+      },attempt);
+    },
+    submitted:provider(owner,items=>services.submitted(version,items)),
+    retract:provider(owner,ids=>services.retract(version,ids)),
+    publish:provider(owner,coverage=>services.publish(version,coverage)),
+    verify:provider(owner,coverage=>services.verify(version,coverage)),
+    commit(write) {
+      turn.commit(()=>turn.transaction(()=>{
+        active();
+        committing = true;
+        try { write(); } finally { committing = false; }
+      }));
+    },
+    cancel() { writing(); store.cancelStaged(id,version); },
+    activate(ids,baseline) { writing(); return store.activate(version,ids,baseline); },
+    approveCopies() {
+      writing();
+      for (const {source:release} of store.versionSources(version,id)) {
+        const approval = approvedItemSource({
+          itemJobs:methods(jobs,"family"), selections:methods(source.selections,"get"),
+        },workId,id,release.key);
+        if (approval) turn.copyReady(approvedCopies({operations:methods(source.operations,"enqueue")},approval).id);
+      }
+    },
+    notify(first) {
+      writing();
+      source.notifications.delivery.fulfilled("items:"+version,
+        {title:"Available in Podible",message:workId},first.map(item=>({item,title:item})),"Podible");
+    },
+  };
+}
+
+function cached(source:ItemSource, {release,transfer}:Selection, bytes?:Uint8Array) {
+  const {registrationCache:cache} = source;
+  const {provider,externalId} = release;
+  const pin = cache.registration(provider,transfer.nativeId,bytes && {torrentBytes:bytes,providerGuid:externalId,url:""});
+  return pin && cache.pinned(pin,provider);
+}
+
+function admitted(source:ItemSource, id:string, part:Selection) {
+  const {clientId,nativeId:infoHash} = part.transfer;
+  return source.registrations.state({clientId,infoHash}).users.some(user=>
+    !user.removing && (user.operationId === id || source.itemJobs.withdrawnDownload(user.operationId,part)));
+}
+
+function readRanking(source:ItemSource, acquisitionId:string) {
+  return (id:string) => {
+    const value = source.rankings.read(id);
+    if (value && (typeof value !== "object" || !("acquisitionId" in value) || value.acquisitionId !== acquisitionId))
+      throw Error("Ranking belongs to a different acquisition");
+    return value;
+  };
+}
+
+function settlement(source:ItemSource, turn:ItemTurn, owner:Owner):Settlement {
+  const {active,command,family,services:{client,storage}} = owner;
+  const {id} = command, jobs = source.itemJobs, writer = turn.job.id;
+  function current() {
+    active();
+    jobs.scope(command,"settle-add",family.position);
+    const plan = restorePlan({read:readRanking(source,id)},(...args)=>jobs.assertPartPrefix(id,...args),
+      id,turn.journal.cursor,writer,source.candidateHistory(writer,id));
+    const index = plan.part ?? 0;
+    const part = plan.attempts[plan.position]!.parts[index]!;
+    if (part.transfer.clientId !== client.id) throw Error("Registration client changed");
+    return {part,index,ordered:plan.ordered};
+  }
+  return {
+    read:()=>current().part,
+    pinned() {
+      const {part} = current();
+      const {transfer,release} = part;
+      const location = downloadLocation(transfer);
+      return {
+        client:{id:client.id,inspect:provider(owner,(_ref,files)=>client.inspect(transfer,files))},
+        metadata:{infoHash:transfer.nativeId},location,
+        layout:{contentRoot:storage.contentRoot,downloadRoot:storage.downloadRoot,rootId:location.rootId,
+          owner:id,assigned:{transferId:transfer.id,offerKey:release.id}},
+        records:{torrent:()=>source.reuseTorrent(transfer)},
+        selection:{operationId:id,metadata:()=>cached(source,part)?.metadata,admitted:()=>admitted(source,id,part)},
+      };
+    },
+    bind() {
+      turn.transaction(()=>{
+        const {part,index,ordered} = current();
+        jobs.registerDownload(part,downloadLocation(part.transfer));
+        jobs.confirmPart(id,part,index,ordered,"settle-add");
+      });
+    },
+  };
+}
+
+function downloads(source:ItemSource, turn:ItemTurn, owner:Owner, network?:()=>Promise<boolean>) {
+  const {services,command:{id},active} = owner;
+  const {client,storage} = services;
+  const jobs = source.itemJobs;
+  const observed = new Map<string,Selection>();
+  function owned(ref:TorrentRef) {
+    const part = observed.get(ref.nativeId);
+    if (!part || part.transfer.clientId !== ref.clientId) throw Error("Unknown transfer");
+    const location = downloadLocation(part.transfer);
+    jobs.assertDownload(id,part,location);
+    return location;
+  }
+  const journal = {
+    transaction:turn.transaction,
+    registrations:methods(source.registrations,"admit","release","assertWritable","settleAdd"),
+  };
+  const writer = turn.job.id;
+  const projected:Downloads["client"] = Object.freeze({
+    ...scopedDownloadClient(client,{
+      active,
+      approve({ref,location,operationId,token}) {
+        const expected = downloadLocation(ref);
+        const identity = {clientId:ref.clientId,infoHash:ref.nativeId};
+        if (operationId !== id || location.rootId !== expected.rootId || location.relativePath !== expected.relativePath ||
+            !source.registrations.assertWritable(identity,token).users.some(user=>user.token === token && user.operationId === id))
+          throw Error("Missing item registration admission");
+      },
+    }),
+    inspectGroup:client.inspectGroup && provider(owner,(refs:readonly TorrentRef[])=>client.inspectGroup!(refs)),
+    ...scopedDownloadControls(client,{active,owned}),
+  });
+  const transfer:Downloads = {
+    storage:{contentRoot:storage.contentRoot,downloadRoot:storage.downloadRoot},
+    client:projected,
+    cached:part=>cached(source,part),
+    descriptor:provider(owner,async (part,guard)=>{
+      const known = cached(source,part);
+      if (known) return known;
+      const bytes = await services.metainfo(part);
+      return turn.transaction(()=>{
+        guard();
+        const saved = cached(source,part,bytes);
+        if (!saved) throw Error("Cannot pin registration metadata");
+        return saved;
+      });
+    }),
+    admitted:part=>admitted(source,id,part),
+    torrent:(clientId,nativeId)=>source.reuseTorrent({clientId,nativeId}),
+    bind:part=>turn.transaction(()=>jobs.registerDownload(part,downloadLocation(part.transfer))),
+    confirm:(part,index,ordered)=>turn.transaction(()=>jobs.confirmPart(id,part,index,ordered)),
+    registration(parts,group,count) {
+      if (group.writer !== writer) throw Error("Mismatched registration writer");
+      return jobs.registration(parts,group,count);
+    },
+    register:group=>registerGroup(journal,{
+      ...group,
+      async prepare(...args) {
+        const step = await group.prepare(...args);
+        active();
+        if ("history" in step || step.client !== projected || step.acquisitionId !== writer || step.layout.owner !== id ||
+            step.selection?.operationId !== id || step.layout.rootId !== "items")
+          throw Error("Registration does not belong to this acquisition");
+        return step;
+      },
+    }),
+    assertDownload(part) {
+      jobs.assertDownload(id,part,downloadLocation(part.transfer));
+      observed.set(part.transfer.nativeId,part);
+    },
+    wait:(transfers,receipt)=>turn.waits.group(transfers,receipt),
+    online:network && provider(owner,network),
+  };
+  return {transfer,inspection:{
+    storage:transfer.storage,
+    client:{id:client.id,files:provider(owner,(ref:TorrentRef)=>{ owned(ref); return client.files(ref); })},
+  }};
+}
+
+function candidates(source:ItemSource, turn:ItemTurn, owner:Owner):Candidates {
+  const {command,family,services} = owner;
+  const {id,workId,feed} = command;
+  const jobs = source.itemJobs, writer = turn.job.id;
+  const {cursor} = turn.journal;
+  const itemJobs = methods(jobs,"family");
+  return {
+    writer,cursor:{stage:cursor.stage,state_json:cursor.state_json},
+    history:()=>source.candidateHistory(writer,id),
+    rankings:{
+      read:readRanking(source,id),
+      save(plan) {
+        if (plan.acquisitionId !== id) throw Error("Ranking belongs to a different acquisition");
+        return source.rankings.save(plan);
+      },
+    },
+    assertPrefix:(...args)=>jobs.assertPartPrefix(id,...args),
+    reserve:(parts,index,group)=>turn.transaction(()=>{
+      if (group && group.writer !== writer) throw Error("Mismatched registration writer");
+      jobs.reservePart(id,parts,index,group);
+    }),
+    scope:()=>jobs.scope(command,"acquire",family.position),
+    registration:value=>turn.journal.registration(value),
+    selection:value=>turn.journal.selection(value),
+    deferProvider:delay=>turn.waits.deferProvider(delay),
+    source:feed ? {
+      feed:()=>feedOffers({itemJobs,releaseInbox:methods(source.releaseInbox,"itemOffer")},
+        {client:{id:services.client.id}},{workId,...feed}),
+    } : {
+      discover:provider(owner,scope=>services.discover(scope)),
+      remember:(scope,part,copies)=>turn.transaction(()=>{
+        if (scope.workId !== workId) throw Error("Changed copy target");
+        saveItemCopies({itemJobs,selections:methods(source.selections,"remember")},scope,id,part,copies);
+      }),
+    },
+  };
+}
+
+function retirement(source:ItemSource, {command:{workId,id},services,active,family}:Owner):ReturnType<typeof bindItemRetirement> {
+  const {workFamily,reviews,available,busy,sealed} = bindItemRetirement(source,services,active);
+  function check(work:string) {
+    active();
+    if (work !== workId) throw Error("Retirement work changed");
+  }
+  return {
+    active,busy,available,
+    workFamily(work) { check(work); return workFamily(workId); },
+    reviews(work) { check(work); return reviews(workId); },
+    sealed:sealed && {
+      registered:key=>key===family.family && sealed.registered(key),
+      unfinished:()=>sealed.unfinished().filter(row=>row.workId===workId),
+      retire(work,transfer,operationId) {
+        check(work);
+        // An older dispatch with a lost reply must keep its original
+        // journal identity, but it cannot authorize a different transfer.
+        if (operationId !== id && !sealed.unfinished().some(row=>row.workId === workId &&
+            row.operationId === operationId && row.transfer.id === transfer.id))
+          throw Error("Unknown retirement command");
+        return sealed.retire(workId,transfer,operationId);
+      },
+    },
+  };
+}
+
+function item(source:ItemSource, providers:Providers, turn:ItemTurn):{
+  dependencies:Parameters<typeof orderedInputs>[0]; input:Parameters<typeof orderedInputs>[1];
+} {
+  const services = providers.itemServices;
+  if (!services) throw Error("Unconfigured item job");
+  const jobs = source.itemJobs;
+  const {command,active} = jobs.authorize(turn.job.id,turn.job.payload_json,turn.active);
+  const {id,workId} = command, input = {id,workId};
+  const family = familyFor(services.families,jobs.family(workId));
+  const owner = {command,active,services,family};
+  if (turn.stage === "settle-add") return {input,dependencies:{settle:settlement(source,turn,owner)}};
+  if (command.action === "retire")
+    return {input,dependencies:{retire:retirement(source,owner)}};
+  const {phase,cursor,initial} = turn.journal;
+  const publisher = publication(source,turn,owner);
+  if (phase === "publication") {
+    const demand = publisher.scope();
+    const {items} = acquisitionSubject(family,workId,family.sources.snapshot(demand),demand,active);
+    const receipt = turn.waits.publicationWait.pending ?? JSON.parse(cursor.state_json ?? "null");
+    return {input,dependencies:{resume:publisher,items,receipt}};
+  }
+  if (phase !== "registration" && phase !== "transfer" && (phase !== undefined || cursor.stage !== initial))
+    throw Error("Unexpected item job stage");
+  const selection = candidates(source,turn,owner);
+  const {writer,reserve,registration} = selection;
+  const {transfer,inspection} = downloads(source,turn,owner,providers.downloadNetworkAvailable && (()=>providers.downloadNetworkAvailable!()));
+  const releaseHealth = methods(source.releaseHealth,"isOfferBlocked");
+  const assertOpen = () => {
+    active();
+    if (jobs.store.status(id) !== "open") throw Error("Acquisition closed");
+  };
+  const dependencies:Acquisition = {
+    phase,transaction:turn.transaction,releaseHealth,assertOpen,
+    family:{
+      family:family.family,...methods(family,"catalog","rank","assess","coverage","publication"),
+      sources:methods(family.sources,"snapshot","listings","probe","inventory","destination"),
+    },
+    candidates:selection,inspection,assertDownload:transfer.assertDownload,
+    transfer:offers=>orderedTransfer({
+      downloads:transfer,acquisitionId:id,assertActive:assertOpen,releaseHealth,
+      candidates:{writer,reserve,registration},resumed:!!phase,
+    },offers),
+    staging:{
+      stage:(evidence,choice)=>turn.transaction(()=>{
+        jobs.store.stage({...evidence,acquisitionId:id,versionId:"version:"+id});
+        if (choice) source.acquisitionParts.linkVersion(choice,turn.job.id,"version:"+id);
+      }),
+      staged:receipt=>turn.journal.staged(receipt),
+    },
+    publication:publisher,
+    ...(cursor.stage === "observe-transfer" && {
+      validateSubscription:parts=>turn.journal.validateSubscription(()=>parts.map(part=>part.transfer)),
+    }),
+    exhausted:()=>turn.commit(()=>jobs.store.exhausted(id)),
+    ...(!phase && command.action === "initial" && {restore:{
+      pending:()=>source.retention.pendingItemRemoval(id),
+      verify:provider(owner,(version,ids)=>services.verify(version,jobs.versionFiles(version,ids))),
+      finish:items=>turn.commit(()=>source.retention.finishRestoredItems(id,items)),
+    }}),
+  };
+  return {input,dependencies};
+}
+
+type Catalog = Extract<Parameters<typeof qualifySeed>[0],{scope:CrossSeedScope}>["repo"];
+type SeedSource = Catalog & Parameters<typeof seedAdmission>[0] & Parameters<typeof crossSeedOffer>[0]
+  & Parameters<typeof checkRetained>[0] & Parameters<typeof inventory>[0] & Parameters<typeof cachedReleaseMetainfo>[0]
+  & Parameters<typeof commitRegistration>[0] & Parameters<typeof seedBlocked>[0] & {
+    trackerAnnounces:Pick<TrackerAnnounceState,"currentMetainfo">;
+    crossSeed:Pick<CrossSeedRepo,"receipt"|"pendingAdd"|"recordOptimistic"|"prepareAdd"|"clearAdd"|"owns"|
+      "registrationOwner"|"optimisticRegistration"|"recordOutcome"> & Parameters<typeof seedControls>[1];
+    registrations:Pick<RegistrationJournal,"state">;
+    releaseHealth:Pick<ReleaseHealthRepo,"assertEligible">;
+    reuseTorrent:ItemSource["reuseTorrent"];
+    reserveReuseTorrent(ref:TorrentRef,location:DownloadLocation,key:string,scope:CrossSeedScope|{transfer:Transfer},id:string):void;
+  };
+
+type SeedTurn = Turn<"torrent_reuse">;
+type Live = NonNullable<SeedExecution["live"]>;
+type Pending = NonNullable<SeedExecution["pending"]>;
+
+function seed(source:SeedSource, providers:Providers, turn:SeedTurn):{
+  dependencies:Parameters<typeof executeSeed>[0]; input:Parameters<typeof executeSeed>[1];
+} {
+  const admission = seedAdmission(source,turn.job);
+  if (!admission) throw Error("Unknown reuse execution: Seed selection changed");
+  const {receipt} = admission, {stage} = turn;
+  if (receipt.outcome && receipt.outcome.kind !== "incompatible")
+    return {dependencies:{finished:true},input:{stage}};
+  const {operationId,policy} = receipt.command;
+  const command = "scope" in receipt.command ? receipt.command : undefined;
+  const pin = "offer" in receipt.command ? receipt.command : undefined;
+  const {itemServices:services,crossSeedAdapters:adapters} = providers;
+  if (pin && (!services || services.client.id !== pin.offer.transfer.clientId)) throw Error("Foreign seed client");
+  const scope = command?.scope;
+  const video = scope?.media === "movie" ? providers.movieServices : scope?.media === "tv" ? providers.tvServices : undefined;
+  const seedStore = source.crossSeed;
+  const roots = scope && managedRoots(providers.getSettings());
+  const storage = () => scope ? storageRoots(roots!,scope) : services!.storage;
+  const configurationId = () => scope ? configuration(providers.getSettings(),scope) : reuseDigest(services!.storage);
+  const expected = configurationId();
+  const owned = () => {
+    turn.active();
+    if (expected !== configurationId()) throw Error("Reuse configuration changed");
+  };
+  const offers = {selections:methods(source.selections,"copy"),releaseInbox:methods(source.releaseInbox,"entries")};
+  const {key,infoHash:hash} = receipt.offerKey ? {key:receipt.offerKey,infoHash:receipt.advertisedHash} :
+    crossSeedOffer(offers,command!);
+  const input = {stage,state:JSON.parse(turn.journal.cursor.state_json ?? "null"),key,hash,
+    commandHash:receipt.commandHash,transfer:pin?.offer.transfer};
+  function retained() {
+    const offer = crossSeedOffer(offers,command!);
+    if (offer.key !== key) throw Error("Release changed identity");
+    return offer;
+  }
+
+  let client:TorrentClient;
+  const journal = {
+    transaction:turn.transaction,
+    registrations:methods(source.registrations,"admit","release","assertWritable","settleAdd"),
+  };
+  function bindSeed(intent:Pending["intent"]) {
+    if (!source.reuseTorrent(intent.ref))
+      source.reserveReuseTorrent(intent.ref,intent.location,key,scope ?? pin!.offer,operationId);
+    seedStore.recordOptimistic(operationId,intent);
+  }
+  const pending = seedStore.pendingAdd(operationId);
+  const dependencies:SeedExecution = {
+    active:turn.active,configuration:configurationId,
+    clientId:provider(turn,async ()=>{
+      client ??= scope ? adapters?.client?.(scope) ?? video?.client ?? await configuredClient(roots!,scope) : services!.client;
+      return client.id;
+    }),
+  };
+  if (pending) {
+    const {ref,location,plan} = pending;
+    dependencies.pending = {
+      intent:pending,
+      observe:()=>observePinnedTransfer({id:client.id,inspect:provider(turn,(_,files)=>client.inspect(ref,files))},
+        ref,location,owned,plan.candidate.files),
+      ...(stage === "settle-add" && {verify:provider(turn,async ()=>{
+        await verifySeedLayout({assertOperationActive:owned},pending,scope ? formatJobs[scope.media].rootId : "items",
+          (await storage()).downloadRoot);
+      })}),
+      settle(seen) {
+        settleRegistration(journal,{clientId:ref.clientId,infoHash:ref.nativeId},seen,{
+          operationId,requirePriorHold:true,
+          bind:()=>bindSeed(pending),
+          acknowledge() {
+            if (seen) return;
+            if (source.reuseTorrent(ref)) throw Error("Reserved torrent missing from client");
+            seedStore.clearAdd(operationId);
+          },
+        });
+      },
+    };
+  }
+  if (stage === "settle-add") return {dependencies,input};
+
+  const demand = {
+    catalog:methods(source.catalog,"getBookRow"),movies:methods(source.movies,"target"),
+    tv:methods(source.tv,"target"),retention:methods(source.retention,"get"),
+  };
+  const health = methods(source.releaseHealth,"isOfferBlocked","isContentFileBlocked","isLibraryFileBlocked");
+  const blocked:Live["blocked"] = plan=>seedBlocked({releaseHealth:health},!!scope,key,plan);
+  function snapshot() {
+    const family = familyFor(services!.families,pin!.grant.family);
+    const data = inventory({itemJobs:methods(source.itemJobs,"family","owned","seedScope")},{
+      families:[{family:family.family,position:family.position && (id=>family.position!(id)),
+        ...methods(family,"rank"),sources:methods(family.sources,"listings")}],
+    },pin!.grant);
+    if (!Bun.deepEquals(data.grant,pin!.grant,true)) throw Error("Changed seed inventory");
+    return data;
+  }
+  function current() {
+    owned();
+    if (scope) { assertCrossSeedDemand(demand,scope); return; }
+    return [...new Map(snapshot().scope.items.flatMap(row=>row.files).map(file=>[file.id,file])).values()];
+  }
+  const saved = ()=>seedStore.optimisticRegistration(operationId);
+  const requireSaved = () => {
+    const row = saved();
+    if (!row || row.operationId !== operationId || row.ref.clientId !== client.id)
+      throw Error("Seed registration changed");
+    return row;
+  };
+  const layout = provider(turn,async ()=>{
+    const row = requireSaved();
+    if (pin) await verifySeedLayout({assertOperationActive:turn.active},row,"items",services!.storage.downloadRoot);
+    else await validateSeedLayout({
+      assertOperationActive:turn.active,getSettings:()=>managedRoots(providers.getSettings()),
+      repo:{crossSeed:{receipt:()=>seedStore.receipt(operationId)}},
+    },row);
+  });
+  const live:Live = {
+    current,saved,blocked,layout,
+    outcome:()=>seedStore.seedReceipt(operationId)?.outcome,
+    incompatible:(hash,id)=>seedStore.isIncompatible(hash,id),
+    torrent(ref) {
+      const row = source.reuseTorrent(ref);
+      return row && seedStore.registrationOwner(ref) === operationId ? {id:row.id,transferId:row.transfer_id} : null;
+    },
+    controls() {
+      const row = requireSaved();
+      const {ref} = row;
+      const files = current();
+      return seedControls(scopedSeedClient(client,row,turn.active,"acquire"),{
+        ownsOptimisticRegistration:()=>seedStore.ownsOptimisticRegistration(operationId),
+        isIncompatible:()=>seedStore.isIncompatible(ref.nativeId,row.planId),
+        completeOptimisticRemoval:()=>turn.transaction(()=>seedStore.completeOptimisticRemoval(operationId)),
+        markIncompatible:(_hash,_id,reason,_owner,digest)=>turn.transaction(()=>
+          seedStore.markIncompatible(ref.nativeId,row.planId,reason,operationId,digest)),
+      },row,current,layout,()=>blocked(row.plan),pin && {transfer:pin.offer.transfer,files:files!,checkCurrent:current});
+    },
+    observe(transfer,state) {
+      const group = [transfer];
+      if (stage === "observe-transfer") turn.waits.resumeGroup(group);
+      return turn.waits.group(group,state);
+    },
+    record:(outcome,sources)=>turn.transaction(()=>{
+      current();
+      if (outcome.kind === "seeding") source.releaseHealth.assertEligible(key,outcome.infoHash!);
+      seedStore.recordOutcome(receipt,outcome,sources);
+    }),
+    pollMs:adapters?.pollMs,maxPolls:adapters?.maxPolls,
+  };
+  dependencies.live = live;
+  if (stage === "observe-transfer" || saved()) return {input,dependencies};
+
+  // Keep credentials and tracker-bearing metainfo on the provider side.
+  // Only the candidate manifest and exact layout return to the machine.
+  let bytes:Uint8Array;
+  const traffic = {transaction:turn.transaction,...methods(source,"getJsonState","setJsonState")};
+  const cache = source.registrationCache;
+  live.planning = {
+    supported() {
+      const {pausedAdd,derivedLayouts,metainfoVersions} = client.capabilities;
+      return pausedAdd && derivedLayouts && metainfoVersions.includes(1);
+    },
+    optimistic:()=>!!(client.capabilities.optimisticSeeding && client.capabilities.readOnlySeeding && client.resumeSeedOnly),
+    prefiltered:()=>recordIndexerTraffic(traffic,"reuse","metainfo_prefiltered"),
+    ...(pin && {
+      approved() {
+        checkRetained({
+          itemJobs:methods(source.itemJobs,"family"),selections:offers.selections,
+          releaseInbox:methods(source.releaseInbox,"itemOffer"),
+        },pin);
+        return !!approvedOffers(snapshot(),[pin.offer]).length;
+      },
+      inUse:provider(turn,async ()=>!!await inspectIfPresent({id:client.id,inspect:()=>client.inspect(pin.offer.transfer)},pin.offer.transfer)),
+    }),
+    ...(scope && {owns:(ref:TorrentRef)=>seedStore.owns(scope,client.id,ref.nativeId)}),
+    excluded:hash=>health.isOfferBlocked({key,infoHash:hash ?? null}),
+    claimed:ref=>source.registrations.state({clientId:ref.clientId,infoHash:ref.nativeId}).users.some(user=>user.operationId!==operationId) ||
+      (!!source.reuseTorrent(ref) && seedStore.registrationOwner(ref)!==operationId),
+    fetch:provider(turn,async ()=>{
+      if (pin) bytes = await services!.metainfo(pin.offer);
+      else {
+        const offer = retained();
+        bytes = await (adapters?.fetchMetainfo?.(offer) ?? video?.fetchMetainfo(offer,"reuse") ??
+          cachedReleaseMetainfo({...traffic,registrationCache:{namespace:cache.namespace,
+            ...methods(cache,"get","put","blockedUntil","defer")}},offer,"reuse"));
+      }
+    }),
+    candidate:expected=>reuseCandidate(bytes,expected),
+    qualify:provider(turn,(candidate,files)=>qualifySeed(scope ? {
+      scope,settings:roots!,repo:{
+        ...demand,...methods(source,"getJsonState"),releaseHealth:methods(source.releaseHealth,"isOfferBlocked","isContentFileBlocked"),
+        crossSeed:methods(seedStore,"filePages","sourceDownloadPages","sourceProofs"),
+      },
+    } : {contentRoot:services!.storage.contentRoot,files:files!,checkCurrent:current,blocked:health.isLibraryFileBlocked},
+    candidate,policy,error=>ReuseStepFailure.fail("inventory",error))),
+    stage:provider(turn,async plan=>{
+      const {downloadRoot,contentRoot} = await storage();
+      current();
+      if (scope && !isBookCrossSeedScope(scope)) await assertVideoStorage(methods(source,"getJsonState"),contentRoot);
+      else await captureReuseRoot({rootPath:contentRoot,markerName:".podible-content.json"});
+      current();
+      const staged = await stageSeedLayout(plan,downloadRoot,client.id,current,adapters?.materialize &&
+        provider(turn,input=>adapters.materialize!(input)));
+      if (staged.kind !== "ready") return staged;
+      const rootId = scope ? formatJobs[scope.media].rootId : "items";
+      return {kind:"ready" as const,location:{rootId,relativePath:path.relative(downloadRoot,staged.dataPath)},wait:staged.wait};
+    }),
+    register:provider(turn,async intent=>{
+      if (source.reuseTorrent(intent.ref)) throw Error("Missing seed registration");
+      await commitRegistration(journal,{
+        identity:intent.ref,operationId,prior:"fresh",assertActive:turn.active,mode:"seed-only",location:intent.location,
+        client,
+        pin:()=>seedStore.prepareAdd(operationId,intent),
+        metainfo:()=>pin ? bytes : source.trackerAnnounces.currentMetainfo(retained().provider,bytes),
+        bind:()=>bindSeed(intent),
+      });
+    }),
+    deferProvider:(delay,state)=>turn.waits.deferProvider(delay,state),
+    deferRegistration:(delay,state)=>turn.waits.deferRegistration(delay,state),
+    registration:state=>turn.journal.registration(state),
+  };
+  return {dependencies,input};
+}
+
+export function bindings(source:ItemSource & SeedSource, providers:Providers) {
+  return [
+    bind("item_lifecycle",orderedInputs,turn=>item(source,providers,turn)),
+    bind("torrent_reuse",executeSeed,turn=>seed(source,providers,turn)),
+  ] as const;
+}

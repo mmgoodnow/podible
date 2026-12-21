@@ -7,12 +7,12 @@ import { hashSessionToken } from "../../src/auth";
 import { openDatabase } from "../../src/db";
 import { createPodibleFetchHandler } from "../../src/http";
 import { MAX_SCREEN_ISSUE_DESCRIPTION, screenIssueInboxPageSchema, screenIssuePageSchema, screenIssueSchema } from "../../src/issues/contracts";
-import { diagnoseScreenIssue } from "../../src/issues/diagnosis";
+import type { Assess } from "../../src/issues/diagnosis";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "@podible/application/settings";
 import type { TvCatalogEntry, TvRequestResult } from "../../src/tv/types";
-import { testWorker } from "../fixtures/native-worker";
+import { testWorker, tickJob } from "../fixtures/native-worker";
 import { fixtureMovie } from "../fixtures/movie-services";
 
 const movie = { media: "movie", tmdbId: fixtureMovie.tmdbId } as const;
@@ -292,16 +292,30 @@ test("untrusted agent output and provider errors leave the movie report intact a
   try {
     s.repo.movies.request(s.one, fixtureMovie, defaultVideoQualityPolicy);
     const saved = screenIssueSchema.parse((await s.rpc("create", report())).result);
+    const jobId = diagnosisJobs(s.repo)[0]!.id;
+    const run = (assessScreenIssue: Assess) => tickJob({ repo: s.repo, getSettings: () => s.repo.getSettings(), assessScreenIssue }, jobId);
+    const fail = async (assess: Assess) => {
+      let calls = 0;
+      await expect(run(evidence => { calls++; return assess(evidence); })).rejects.toThrow("Screen issue diagnosis failed");
+      expect(calls).toBe(1);
+      expect(s.repo.getJob(jobId)).toMatchObject({ status: "failed", error: "screen_issue_diagnosis-failed" });
+      expect((await s.rpc("inbox", {}, "admin")).result).toEqual({ reports: [{ ...saved, assessment: null }], nextBeforeId: null });
+      s.repo.retryJob(jobId);
+    };
     for (const candidate of [{ focus: "delete-files" }, { focus: "playback-unverified" },
       { focus: "publication-gap", command: "recovery.recover" }]) {
-      expect(await diagnoseScreenIssue(s.repo, saved.id, async () => candidate)).toEqual({ status: "failed" });
+      await fail(async () => candidate);
     }
-    expect(await diagnoseScreenIssue(s.repo, saved.id, async () => { throw new Error("provider returned a secret"); })).toEqual({ status: "failed" });
-    expect((await s.rpc("inbox", {}, "admin")).result).toEqual({ reports: [{ ...saved, assessment: null }], nextBeforeId: null });
-    expect(await diagnoseScreenIssue(s.repo, saved.id, async evidence => {
-      expect(evidence).toEqual({ scope: "movie", category: "playback", filedFinding: "no-publication-recorded", currentFinding: "no-publication-recorded" });
+    await fail(async () => { throw new Error("provider returned a secret"); });
+    const inputs: Parameters<Assess>[0][] = [];
+    await run(async evidence => {
+      inputs.push(evidence);
       return { focus: "publication-gap" };
-    })).toMatchObject({ status: "assessed", assessment: { focus: "publication-gap", suggestedCheck: "preview-recovery" } });
+    });
+    expect(inputs).toEqual([{ scope: "movie", category: "playback", filedFinding: "no-publication-recorded", currentFinding: "no-publication-recorded" }]);
+    expect(s.repo.getJob(jobId)?.status).toBe("succeeded");
+    expect((await s.rpc("diagnose", { reportId: saved.id }, "admin")).result)
+      .toMatchObject({ status: "assessed", assessment: { focus: "publication-gap", suggestedCheck: "preview-recovery" } });
   } finally { await s.close(); }
 });
 

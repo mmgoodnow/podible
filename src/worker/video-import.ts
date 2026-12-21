@@ -12,12 +12,11 @@ import { RejectedRelease, type Evidence } from "@podible/engine/acquisition";
 import type { TorrentRef } from "../media/torrent-client";
 import { fingerprint } from "../media/ranking";
 import { publicationIntent, type MovieInspection } from "../movies/acquisition-state";
-import type { MovieRun, TvRun } from "./video-attempt";
+import type { MovieRun, MovieProgress, TvRun } from "./video-attempt";
 import type { TvInspection } from "../tv/inspection";
 import { completeTvSource, tvSourceFiles } from "../tv/source-reuse";
 import { assertDownloadBinding } from "./attach-download";
-import type { MovieDownload, MovieProgress, TvDownload } from "./video-transfer";
-import { assertVideoStorage } from "../media/video-storage";
+import type { MovieDownload, TvDownload } from "./video-transfer";
 import { inspectDownloadMembers, batchSize, memberBatch, inspectAndAdoptMembers } from "../media/download-members";
 
 type Members = Parameters<typeof inspectDownloadMembers>[0];
@@ -126,7 +125,7 @@ async function claimVideo<M, F, C>(run: MovieRun | TvRun, inspection: { source: 
 
 export function movieImport(run: MovieRun, inspections: MovieProgress) {
   const { ctx, services, job, acquisition, repo, target, configuration, manual, emit, movie, policy } = run;
-  const managedRoot = run.settings.movies.managedRoot;
+  const managedRoot = run.settings.managedRoot;
   const binding = () => inspections.resume?.transfer ?? inspections.attachment;
   async function inspect({ attempt, prefix, offer, metadata, ref, control, sourceRoot, selection }: MovieDownload) {
     emit(`${attempt}:verify`, "verifying", "Probing completed media and checking the selected movie");
@@ -171,7 +170,7 @@ export function movieImport(run: MovieRun, inspections: MovieProgress) {
           targetId:target.id, versionId, downloadId, offerKey, configuration, attempt, revision:target.revision });
         const decision = repo.acquisition(acquisition.id)!.decision_json;
         repo.decision(acquisition.id, { ...JSON.parse(decision ?? "{}"), transfer:undefined, publication });
-        ctx.repo.releaseHealth.bindMovieVersionSource(versionId, downloadId, offerKey);
+        ctx.bindVersionSource(versionId, downloadId, offerKey);
         inspections.clear("acquire");
       },
     });
@@ -180,8 +179,8 @@ export function movieImport(run: MovieRun, inspections: MovieProgress) {
 }
 
 export function tvImport(run: TvRun) {
-  const { ctx, job, acquisition, repo, services, inspections, snapshot, emit, active, episodes, entry, policy, promotion } = run;
-  const managedRoot = run.settings.tv.managedRoot;
+  const { ctx, acquisition, repo, services, inspections, snapshot, emit, active, episodes, entry, policy, promotion } = run;
+  const managedRoot = run.settings.managedRoot;
   function checkBinding(state: TvInspection) {
     active();
     if (state.source.ref.clientId !== services.client.id) throw new Error("TV client changed");
@@ -192,7 +191,7 @@ export function tvImport(run: TvRun) {
   async function inspect(download: TvDownload, prior?: TvInspection) {
     const { attempt, prefix, source, reusable, skipFileIndexes, releaseEvidence: offer } = download;
     active();
-    ctx.repo.crossSeed.saveTvProof(acquisition.id, job.id, prefix, source);
+    ctx.saveProof(prefix, source);
     const { ref, offerKey } = source;
     if (ctx.repo.releaseHealth.isOfferBlocked({ key: offerKey, infoHash: ref.nativeId }))
       return new RejectedRelease("blocked", offerKey, ref.nativeId);
@@ -281,7 +280,7 @@ async function adoptVideoMembers({ ctx, active, roots, services }: MovieRun | Tv
   const stored = await inspectAndAdoptMembers({
     ...input, active, contentRoot, downloads: path.resolve(input.managedRoot, "downloads"),
     files: () => services.client.files(input.ref),
-    assertStorage: () => assertVideoStorage(ctx.repo, contentRoot),
+    assertStorage: ctx.assertStorage,
   }, selected, fileIds, batch);
   return stored.map((file, i) => ({ ...file, probe: selected[i]!.probe }));
 }

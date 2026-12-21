@@ -1,208 +1,177 @@
 import { createSessionToken, hashSessionToken } from "../auth";
+import { logout } from "../application/auth";
+import type { IdentityStore } from "../db/identity-store";
 import {
-  checkPlexUserAccess,
-  exchangePlexPinForToken,
-  fetchPlexUser,
+  buildPlexAuthUrl, checkPlexUserAccess, createEphemeralPlexIdentity, createPlexPin,
+  exchangePlexPinForToken, fetchPlexUser,
 } from "../plex";
-
-import type { Access } from "../runtime/store-ports";
-import type { AppSettings } from "@podible/application/settings-schema";
 import type { PlexJwk } from "../app-types";
 import { capturePlexOwnerCredential } from "../plex-owner";
 
-import {
-  addApiKey,
-  sanitizeRedirectPath,
-} from "./common";
-
-type PlexLogin = Parameters<typeof capturePlexOwnerCredential>[0] & {
-  readonly identity: Pick<Access<"identity">["identity"], "getPlexLoginAttempt" | "deletePlexLoginAttempt"
-    | "listUsers" | "upsertUser" | "createSession">;
+type BrowserLogin = Parameters<typeof capturePlexOwnerCredential>[0] & {
+  identity: Pick<IdentityStore, "deleteExpiredPlexLoginAttempts" | "createPlexLoginAttempt"
+    | "getPlexLoginAttempt" | "deletePlexLoginAttempt" | "listUsers" | "upsertUser" | "createSession">;
 };
 
-async function waitForPlexLoginResult(
-  repo: PlexLogin,
-  settings: AppSettings,
-  pinId: number,
-  apiKey: string | null,
-  redirectTo: string | null
-): Promise<
-  | { kind: "error"; settings: AppSettings; error: string; redirectTo: string }
-  | { kind: "success"; settings: AppSettings; redirectTo: string; sessionToken: string }
-> {
-  let currentSettings = settings;
-  for (let attempt = 0; attempt < 20; attempt += 1) {
-    const result = await resolvePlexLoginStatus(repo, currentSettings, pinId, apiKey, redirectTo);
-    currentSettings = result.settings;
-    if (result.kind === "success" || result.kind === "error") {
-      return result;
-    }
-    await Bun.sleep(3000);
-  }
+const pinLifetime = 15 * 60_000;
+type LoginResult = { kind: "error"; error: string } | { kind: "success"; sessionToken: string };
+
+export function bindBrowserLogin(source: BrowserLogin) {
+  const { identity } = source;
   return {
-    kind: "error",
-    settings: currentSettings,
-    error: "Timed out waiting for Plex sign-in.",
-    redirectTo: "/login",
+    async start(forward: (pinId: number) => string) {
+      const { auth } = source.getSettings();
+      if (auth.mode !== "plex") return null;
+      identity.deleteExpiredPlexLoginAttempts(new Date(Date.now() - pinLifetime).toISOString());
+      const device = createEphemeralPlexIdentity(auth.plex.productName);
+      const pin = await createPlexPin(device);
+      identity.createPlexLoginAttempt({
+        pinId: pin.id,
+        clientIdentifier: device.clientIdentifier,
+        publicJwkJson: JSON.stringify(device.publicJwk),
+        privateKeyPkcs8: device.privateKeyPkcs8,
+      });
+      console.log(`[plex] created pin id=${pin.id} clientId=${device.clientIdentifier}`);
+      return { pinId: pin.id, authUrl: buildPlexAuthUrl(device, pin.code, forward(pin.id)) };
+    },
+    async complete(pinId: number | null): Promise<LoginResult> {
+      const settings = source.getSettings();
+      if (settings.auth.mode !== "plex") return { kind: "error", error: "Plex sign-in is not enabled." };
+      if (pinId === null) return { kind: "error", error: "Missing or invalid Plex PIN id." };
+      const { productName, ownerToken, machineId } = settings.auth.plex;
+      // The device and token stay with this PIN, not in a route or a polling result.
+      return waitForPlexLoginResult({
+        discard: () => identity.deletePlexLoginAttempt(pinId),
+        attempt() {
+          const row = identity.getPlexLoginAttempt(pinId);
+          if (!row) return null;
+          return {
+            createdAt: row.created_at,
+            async exchange() {
+              const device = {
+                productName, clientIdentifier: row.client_identifier,
+                publicJwk: JSON.parse(row.public_jwk_json) as PlexJwk,
+                privateKeyPkcs8: row.private_key_pkcs8,
+              };
+              const token = await exchangePlexPinForToken(device, pinId);
+              return async () => {
+                const user = await fetchPlexUser(settings, token, device.clientIdentifier);
+                const existing = identity.listUsers("plex");
+                const known = existing.find(u => u.provider_user_id === user.id);
+                const admin = existing.find(u => u.is_admin === 1);
+                return {
+                  bootstrap: !existing.length, known: !!known, hasAdmin: !!admin,
+                  owner: user.id === (admin?.provider_user_id ?? ""), admin: known?.is_admin === 1,
+                  checkAccess: ownerToken && machineId ? () => checkPlexUserAccess(settings, user.id) : null,
+                  signIn(isAdmin: boolean) {
+                    return source.transaction(() => {
+                      if (isAdmin) capturePlexOwnerCredential(source, token, device);
+                      const local = identity.upsertUser({
+                        provider: "plex", providerUserId: user.id, username: user.username,
+                        displayName: user.displayName, thumbUrl: user.thumbUrl, isAdmin,
+                      });
+                      const sessionToken = createSessionToken();
+                      identity.createSession(local.id, hashSessionToken(sessionToken));
+                      identity.deletePlexLoginAttempt(pinId);
+                      return sessionToken;
+                    });
+                  },
+                };
+              };
+            },
+          };
+        },
+      });
+    },
   };
 }
 
-async function resolvePlexLoginStatus(
-  repo: PlexLogin,
-  settings: AppSettings,
-  pinId: number,
-  apiKey: string | null = null,
-  redirectTo: string | null = null
-): Promise<
-  | { kind: "pending"; settings: AppSettings; message: string }
-  | { kind: "error"; settings: AppSettings; error: string; redirectTo: string }
-  | { kind: "success"; settings: AppSettings; redirectTo: string; sessionToken: string }
-> {
-  const attempt = repo.identity.getPlexLoginAttempt(pinId);
-  if (!attempt) {
-    return {
-      kind: "error",
-      settings,
-      error: "This Plex login attempt is missing or has expired.",
-      redirectTo: "/login",
-    };
-  }
-  const ageMs = Date.now() - Date.parse(attempt.created_at);
-  if (!Number.isFinite(ageMs) || ageMs > 15 * 60_000) {
-    repo.identity.deletePlexLoginAttempt(pinId);
-    return {
-      kind: "error",
-      settings,
-      error: "This Plex login attempt has expired. Please try again.",
-      redirectTo: "/login",
-    };
-  }
-  const identity = {
-    productName: settings.auth.plex.productName,
-    clientIdentifier: attempt.client_identifier,
-    publicJwk: JSON.parse(attempt.public_jwk_json) as PlexJwk,
-    privateKeyPkcs8: attempt.private_key_pkcs8,
-  };
+type PlexLogin = {
+  discard(): void;
+  attempt(): {
+    createdAt: string;
+    exchange(): Promise<() => Promise<{
+      bootstrap: boolean; known: boolean; hasAdmin: boolean; owner: boolean; admin: boolean;
+      checkAccess: (() => Promise<boolean>) | null;
+      signIn(isAdmin: boolean): string;
+    }>>;
+  } | null;
+};
 
-  console.log(
-    `[plex] checking login status pinId=${pinId} ownerToken=${settings.auth.plex.ownerToken ? "present" : "missing"} machineId=${settings.auth.plex.machineId || "missing"} clientId=${attempt.client_identifier}`
-  );
-
-  let plexToken: string;
-  try {
-    plexToken = await exchangePlexPinForToken(identity, pinId);
-  } catch (error) {
-    const message = (error as Error).message || "";
-    if (message.includes("has not been claimed yet")) {
-      return {
-        kind: "pending",
-        settings,
-        message: "Waiting for Plex to finish sign-in…",
-      };
+async function waitForPlexLoginResult(login: PlexLogin): Promise<LoginResult> {
+  const fail = (error: string): LoginResult => ({ kind: "error", error });
+  for (let count = 0; count < 20; count++) {
+    const attempt = login.attempt();
+    if (!attempt) return fail("This Plex login attempt is missing or has expired.");
+    const age = Date.now() - Date.parse(attempt.createdAt);
+    if (!Number.isFinite(age) || age > pinLifetime) {
+      login.discard();
+      return fail("This Plex login attempt has expired. Please try again.");
     }
-    if (message.includes("rate limited")) {
-      return {
-        kind: "pending",
-        settings,
-        message: "Plex is asking Podible to slow down. Retrying…",
-      };
+
+    let identify;
+    try {
+      identify = await attempt.exchange();
+    } catch (error) {
+      const message = (error as Error).message || "";
+      if (!message.includes("has not been claimed yet") && !message.includes("rate limited"))
+        return fail(message || "Plex sign-in failed.");
+      await Bun.sleep(3000);
+      continue;
     }
-    console.log(`[plex] login failed pinId=${pinId} error=${message || "unknown"}`);
-    return {
-      kind: "error",
-      settings,
-      error: message || "Plex sign-in failed.",
-      redirectTo: "/login",
-    };
-  }
 
-  console.log(`[plex] pin claimed pinId=${pinId}`);
-
-  try {
-    const plexUser = await fetchPlexUser(settings, plexToken, attempt.client_identifier);
-    console.log(`[plex] fetched user id=${plexUser.id} username=${plexUser.username}`);
-    const existingPlexUsers = repo.identity.listUsers("plex");
-    const existingPlexUser = existingPlexUsers.find((user) => user.provider_user_id === plexUser.id) ?? null;
-    const isBootstrap = existingPlexUsers.length === 0;
-    let allowed = false;
-    let denialReason = "This Plex user is not allowed on this Podible instance.";
-
-    if (isBootstrap) {
-      allowed = true;
-    } else if (!settings.auth.plex.ownerToken || !settings.auth.plex.machineId) {
-      allowed = Boolean(existingPlexUser);
-      if (!allowed) {
-        denialReason = "An admin needs to choose which Plex server controls Podible access first.";
-      }
-    } else {
-      const isAdmin =
-        plexUser.id === (existingPlexUsers.find((user) => user.is_admin === 1)?.provider_user_id ?? "");
-      if (isAdmin) {
-        allowed = true;
-      } else {
-        try {
-          allowed = await checkPlexUserAccess(settings, plexUser.id);
-        } catch (err) {
-          // Owner token has expired or was rejected — fall back to the
-          // "no owner token" behaviour: allow already-known users and block
-          // unknown ones with a helpful re-link prompt.
-          console.log(`[plex] checkPlexUserAccess failed (${(err as Error).message}), falling back to existing-user check`);
-          allowed = Boolean(existingPlexUser);
-          if (!allowed) {
-            denialReason = "The Plex owner token has expired. An admin needs to re-link Plex before new users can sign in.";
+    try {
+      const user = await identify();
+      let allowed = user.bootstrap;
+      let denial = "This Plex user is not allowed on this Podible instance.";
+      if (!user.bootstrap) {
+        if (!user.checkAccess) {
+          allowed = user.known;
+          denial = "An admin needs to choose which Plex server controls Podible access first.";
+        } else if (user.owner) {
+          allowed = true;
+        } else {
+          try {
+            allowed = await user.checkAccess();
+          } catch {
+            allowed = user.known;
+            denial = "The Plex owner token has expired. An admin needs to re-link Plex before new users can sign in.";
           }
         }
       }
+      if (!allowed) {
+        login.discard();
+        return fail(denial);
+      }
+      return { kind: "success", sessionToken: user.signIn(user.known ? user.admin : !user.hasAdmin) };
+    } catch (error) {
+      login.discard();
+      return fail((error as Error).message || "Plex sign-in failed.");
     }
-
-    if (!allowed) {
-      repo.identity.deletePlexLoginAttempt(pinId);
-      return {
-        kind: "error",
-        settings,
-        error: denialReason,
-        redirectTo: "/login",
-      };
-    }
-
-    const isAdmin = existingPlexUser ? existingPlexUser.is_admin === 1 : !existingPlexUsers.some((user) => user.is_admin === 1);
-    // Keep the device identity alongside the token so this sign-in can be renewed.
-    if (isAdmin) {
-      const hadOwnerToken = Boolean(settings.auth.plex.ownerToken);
-      settings = capturePlexOwnerCredential(repo, plexToken, identity);
-      console.log(`[plex] ${hadOwnerToken ? "refreshed" : "captured"} owner token from user id=${plexUser.id} clientId=${attempt.client_identifier}`);
-    }
-
-    const user = repo.identity.upsertUser({
-      provider: "plex",
-      providerUserId: plexUser.id,
-      username: plexUser.username,
-      displayName: plexUser.displayName,
-      thumbUrl: plexUser.thumbUrl,
-      isAdmin,
-    });
-    const sessionToken = createSessionToken();
-    repo.identity.createSession(user.id, hashSessionToken(sessionToken));
-    repo.identity.deletePlexLoginAttempt(pinId);
-    return {
-      kind: "success",
-      settings,
-      redirectTo: addApiKey(sanitizeRedirectPath(redirectTo) ?? "/", apiKey),
-      sessionToken,
-    };
-  } catch (error) {
-    const message = (error as Error).message || "Plex sign-in failed.";
-    console.log(`[plex] login failed pinId=${pinId} error=${message || "unknown"}`);
-    repo.identity.deletePlexLoginAttempt(pinId);
-    return {
-      kind: "error",
-      settings,
-      error: message,
-      redirectTo: "/login",
-    };
   }
+  return fail("Timed out waiting for Plex sign-in.");
 }
 
-export {
-  waitForPlexLoginResult,
+type AppLogin = {
+  identity: Pick<IdentityStore, "deleteExpiredAppLoginAttempts" | "getAppLoginAttempt" | "createAuthCode">;
 };
+
+export function bindAppLogin({ identity }: AppLogin) {
+  return (id: string | undefined, userId: number | undefined, complete: boolean) => {
+    identity.deleteExpiredAppLoginAttempts(new Date().toISOString());
+    const attempt = id && identity.getAppLoginAttempt(id);
+    if (!attempt) return null;
+    if (userId === undefined) return { kind: "login", id: attempt.id } as const;
+    if (!complete) return { kind: "continue", id: attempt.id } as const;
+    const code = createSessionToken();
+    identity.createAuthCode({
+      codeHash: hashSessionToken(code), userId, attemptId: attempt.id,
+      expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+    });
+    return { kind: "callback", redirect: attempt.redirect_uri, state: attempt.state, code } as const;
+  };
+}
+
+export function bindLogout({ identity }: { identity: Pick<IdentityStore, "deleteSession"> }) {
+  return (sessionId: number) => logout({ revokeCurrent: () => identity.deleteSession(sessionId) });
+}

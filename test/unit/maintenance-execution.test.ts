@@ -5,15 +5,9 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 
 import { initializeApplication } from "../../src/db";
-import { processCoverGenerationJob } from "../../src/library/cover-generation";
+import { LostLease } from "../../src/runtime/lease";
+import { libraryTask, loseLibraryReply } from "../fixtures/library-worker";
 import { BooksRepo } from "../../src/repo";
-import type { WorkerContext } from "../../src/worker/context";
-import { processMetadataHydrationJob } from "../../src/worker/metadata-hydration";
-import { processReconcileJob } from "../../src/worker/maintenance";
-
-function context(repo: BooksRepo): WorkerContext {
-  return { repo, getSettings: () => repo.getSettings(), onLog() {} };
-}
 
 test("cover resumes from generated artifact without another paid request", async () => {
   const root = await mkdtemp(path.join(tmpdir(), "podible-cover-execution-"));
@@ -29,14 +23,15 @@ test("cover resumes from generated artifact without another paid request", async
     watermark: async (bytes: Uint8Array) => Buffer.from(bytes),
   };
   try {
-    await expect(processCoverGenerationJob(context(repo), job, { ...deps,
+    await expect(libraryTask(db, repo, job, { coverDeps: { ...deps,
       async watermark() { throw new Error("interruption"); },
-    })).rejects.toThrow("interruption");
+    } })).rejects.toThrow("interruption");
     expect(repo.catalog.getBookRow(book.id)?.cover_path).toBeNull();
-    await processCoverGenerationJob(context(repo), job, deps);
+    expect(repo.getJob(job.id)?.status).toBe("queued");
+    await libraryTask(db, repo, job, { coverDeps: deps });
     expect(requests).toBe(1);
     expect(await readFile(repo.catalog.getBookRow(book.id)!.cover_path!, "utf8")).toBe("image");
-    expect(repo.getJob(job.id)?.status).toBe("queued");
+    expect(repo.getJob(job.id)?.status).toBe("succeeded");
   } finally {
     db.close();
     await rm(root, { recursive: true, force: true });
@@ -51,25 +46,25 @@ test("cover publication preserves a user-selected cover and fences cancelled exe
   repo.updateSettings({ ...repo.getSettings(), libraryRoot: root });
   const book = repo.catalog.createBook({ title: "Book", author: "Author" });
   const job = repo.createJob({ type: "cover_generation", bookId: book.id });
-  const ctx = context(repo);
   try {
-    await processCoverGenerationJob(ctx, job, {
+    await libraryTask(db, repo, job, { coverDeps: {
       generateImage: async () => {
         repo.catalog.updateBookMetadata(book.id, { coverPath: "/user/cover.jpg" });
         return Buffer.from("image");
       },
       watermark: async (bytes) => Buffer.from(bytes),
-    });
+    } });
     expect(repo.catalog.getBookRow(book.id)?.cover_path).toBe("/user/cover.jpg");
     const cancelledBook = repo.catalog.createBook({ title: "Cancelled", author: "Author" });
     const cancelledJob = repo.createJob({ type: "cover_generation", bookId: cancelledBook.id });
-    const controller = new AbortController();
-    ctx.assertOperationActive = () => controller.signal.throwIfAborted();
-    controller.abort(new Error("cancelled"));
-    await expect(processCoverGenerationJob(ctx, cancelledJob, {
-      generateImage: async () => Buffer.from("image"),
+    await expect(libraryTask(db, repo, cancelledJob, { coverDeps: {
+      generateImage: async () => {
+        repo.markJobCancelled(cancelledJob.id);
+        return Buffer.from("image");
+      },
       watermark: async (bytes) => Buffer.from(bytes),
-    })).rejects.toThrow("cancelled");
+    } })).rejects.toThrow(LostLease);
+    expect(repo.getJob(cancelledJob.id)?.status).toBe("cancelled");
     expect(repo.catalog.getBookRow(cancelledBook.id)?.cover_path).toBeNull();
   } finally {
     db.close();
@@ -94,10 +89,10 @@ test("metadata retry skips books already hydrated in SQLite", async () => {
     return Response.json({ description: "Saved description." });
   }) as typeof fetch;
   try {
-    await processMetadataHydrationJob(context(repo), job);
+    await loseLibraryReply(db, repo, job);
     const firstRequests = requests;
     expect(firstRequests).toBeGreaterThan(0);
-    await processMetadataHydrationJob(context(repo), job);
+    await libraryTask(db, repo, job);
     expect(requests).toBe(firstRequests);
     expect(repo.catalog.getBookRow(book.id)?.description).toBe("Saved description.");
   } finally {
@@ -117,15 +112,15 @@ test("reconciliation retry after handoff does not duplicate its import handoff",
   });
   const job = repo.createJob({ type: "reconcile" });
   try {
-    await processReconcileJob(context(repo), job);
+    await loseLibraryReply(db, repo, job);
     expect(repo.listJobsByType("import")).toHaveLength(1);
-    await processReconcileJob(context(repo), job);
+    await loseLibraryReply(db, repo, job);
     const imports = repo.listJobsByType("import");
     expect(imports).toHaveLength(1);
     expect(imports[0]?.release_id).toBe(release.id);
     repo.markJobCancelled(imports[0]!.id);
     repo.bookReleases.setStatus(release.id, "imported");
-    await processReconcileJob(context(repo), job);
+    await libraryTask(db, repo, job);
     expect(repo.listJobsByType("import")).toHaveLength(1);
   } finally {
     db.close();
@@ -151,7 +146,7 @@ test("one missing metadata result does not prevent later books from hydrating", 
     return Response.json({ description: "Found metadata." });
   }) as typeof fetch;
   try {
-    await expect(processMetadataHydrationJob(context(repo), job)).rejects.toThrow(String(missing.id));
+    await expect(libraryTask(db, repo, job)).rejects.toThrow(String(missing.id));
     expect(repo.catalog.getBookRow(found.id)?.description).toBe("Found metadata.");
     expect(repo.catalog.getBookRow(missing.id)?.openlibrary_hydrated_at).toBeNull();
   } finally {

@@ -2,7 +2,10 @@ import path from "node:path";
 import { completeTransmissionSeed } from "./transmission-client";
 import { retirementDigest } from "./torrent-retirement-evidence";
 import type { Lease } from "@podible/application/capabilities";
-import type { Stores } from "../runtime/capabilities";
+import type { CrossSeedRepo } from "./cross-seed-state";
+import type { ItemJobs } from "../db/lifecycle/item-jobs";
+import type { RetirementStore } from "@podible/lifecycle/retirement";
+import type { TorrentRecordsRepo } from "../db/torrent-records";
 import { assertSeedMembers, verifySeedLayout } from "./seed-layout-evidence";
 import { downloadDirectory } from "./transfer-manager";
 import { readCanonicalDownload, finalizedCanonicalObject } from "./canonical-download";
@@ -14,7 +17,13 @@ import type { Transfer } from "@podible/application/item-command";
 
 // Sealed downloads and optimistic registrations use different vault layouts.
 // Neither a file list nor a catalog match proves ownership of that layout.
-export function sealedRegistration(ctx:Stores<"itemJobs" | "crossSeed" | "reuseTorrent"> & Lease, services:ItemServices, workId:string, transfer:Transfer, operationId:string) {
+type SealedInventory = {
+  itemJobs: Pick<ItemJobs, "registrationFiles"> & { retirement: Pick<RetirementStore, "seedOnly" | "removal"> };
+  crossSeed: Pick<CrossSeedRepo, "registrationOwner" | "optimisticRegistration" | "ownsOptimisticRegistration">;
+  reuseTorrent(ref: { clientId: string; nativeId: string }): ReturnType<TorrentRecordsRepo["get"]>;
+};
+export function sealedRegistration(ctx: { repo: SealedInventory } & Lease,
+  services: Pick<ItemServices, "storage" | "ownershipTag"> & { client: {id: string} }, workId:string, transfer:Transfer, operationId:string) {
   const {clientId,nativeId} = transfer, {repo} = ctx;
   if (clientId!==services.client.id) throw Error("Registration client changed");
   const jobs = repo.itemJobs, store = jobs.retirement;

@@ -1,5 +1,7 @@
-import { assertActive, type Lease } from "@podible/application/capabilities";
-import { type Maintenance, type Stores } from "../runtime/capabilities";
+import type { TvRepo } from "../tv/repo";
+import type { MovieRepo } from "../movies/repo";
+import type { RetentionRepo } from "./retention-repo";
+import type { TvRetentionRepo } from "./tv-retention-repo";
 import { auditPressurePage, type PressureSource } from "@podible/engine/retention";
 import { requesterCount } from "@podible/engine/demand";
 import path from "node:path";
@@ -14,9 +16,25 @@ function cursor(value: unknown) {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
 }
 
-type PressureCursor = Stores<"getJsonState" | "setJsonState" | "testRequests">;
-type SeasonPressure = PressureCursor & Maintenance<"id"> & { readonly repo: ConstructorParameters<typeof TvRetentionService>[0] };
-type FilmPressure = PressureCursor & Lease & { readonly repo: Parameters<typeof prepareMovieEviction>[0] };
+type PressureCursor<T> = {
+  active(): void;
+  testing(id: number): boolean;
+  cursor(): T | null;
+  advanceCursor(next: T | null): void;
+};
+type SeasonPressure = PressureCursor<{ targetId: number; seasonNumber: number }> & {
+  pressureId(): string;
+  repo: ConstructorParameters<typeof TvRetentionService>[0] & {
+    tv: Pick<TvRepo, "hasTargets" | "episodeClaims">;
+    tvRetention: Pick<TvRetentionRepo, "pressureCandidates">;
+  };
+};
+type FilmPressure = PressureCursor<number> & {
+  reserveFilm(plan: Parameters<RetentionRepo["queueEviction"]>[0]): void;
+  repo: Parameters<typeof prepareMovieEviction>[0] & {
+    movies: Pick<MovieRepo, "hasTargets">;
+  };
+};
 
 export function seasons(ctx: SeasonPressure, job: number, adapters: TvRetentionAdapters = {}): PressureSource {
   const { repo } = ctx;
@@ -29,11 +47,10 @@ export function seasons(ctx: SeasonPressure, job: number, adapters: TvRetentionA
       return (adapters.observeDisk ?? observeRetentionDisk)(path.join(tv.managedRoot,"objects"));
     },
     async audit(device) {
-      const key = "tv-retention-pressure-cursor";
-      const after = repo.getJsonState<{ targetId: number; seasonNumber: number }>(key);
+      const after = ctx.cursor();
       const page = repo.tvRetention.pressureCandidates(cursor(after?.targetId), cursor(after?.seasonNumber));
-      return auditPressurePage(page.scopes, () => assertActive(ctx), async scope => {
-        if (repo.testRequests.get("tv", scope.targetId)) return;
+      return auditPressurePage(page.scopes, () => ctx.active(), async scope => {
+        if (ctx.testing(scope.targetId)) return;
         const audit = await service.audit(scope);
         return {
           key: `tv:${scope.targetId}:${scope.seasonNumber}`, eligible: audit.eligible,
@@ -41,18 +58,18 @@ export function seasons(ctx: SeasonPressure, job: number, adapters: TvRetentionA
           requests: requesterCount(repo.tv.episodeClaims(scope.targetId, audit.membership.episodeIds)),
           reclaimableBytes: audit.planReclaimableBytes, history: audit.watch.episodes,
           async commit(stillNeeded) {
-            const operationId = ctx.maintenance!.id("pressure");
+            const operationId = ctx.pressureId();
             if (!await stillNeeded(device)) return;
             await service.evict({ ...scope, expectedRevision: audit.revision, operationId,
               reason: "Free disk space by removing a watched season" }, stillNeeded,job);
           },
         };
-      }, () => repo.setJsonState(key, page.hasMore ? page.scopes.at(-1)! : null));
+      }, () => ctx.advanceCursor(page.hasMore ? page.scopes.at(-1)! : null));
     },
   };
 }
 
-export function films(ctx: FilmPressure, job: number, adapters: RetentionAdapters): PressureSource {
+export function films(ctx: FilmPressure, adapters: RetentionAdapters): PressureSource {
   const { repo } = ctx;
   return {
     async observe() {
@@ -62,10 +79,9 @@ export function films(ctx: FilmPressure, job: number, adapters: RetentionAdapter
       return (adapters.observeDisk ?? observeRetentionDisk)(path.join(managedRoot,"objects"));
     },
     async audit(device) {
-      const key = "retention-pressure-cursor";
-      const page = movieRetentionTargets(repo, { afterTargetId: cursor(repo.getJsonState(key)) });
-      return auditPressurePage(page, () => assertActive(ctx), async target => {
-        if (repo.testRequests.get("movie", target.id)) return;
+      const page = movieRetentionTargets(repo, { afterTargetId: cursor(ctx.cursor()) });
+      return auditPressurePage(page, () => ctx.active(), async target => {
+        if (ctx.testing(target.id)) return;
         const {candidate:row} = await inspectRetentionCandidate(repo,target.id,adapters);
         const revision = row.expectedRevision;
         if (revision === null) return;
@@ -74,11 +90,11 @@ export function films(ctx: FilmPressure, job: number, adapters: RetentionAdapter
             const plan = await prepareMovieEviction(repo, { targetId: row.targetId, expectedRevision: revision,
               reason: "Free disk space by removing a watched movie", mode: "pressure" }, adapters);
             if (!await stillNeeded(plan.device)) return;
-            assertActive(ctx);
-            repo.retention.queueEviction(plan, () => job);
+            ctx.active();
+            ctx.reserveFilm(plan);
           },
         };
-      }, () => { if (page.length) repo.setJsonState(key, page.at(-1)!.id); });
+      }, () => { if (page.length) ctx.advanceCursor(page.at(-1)!.id); });
     },
   };
 }

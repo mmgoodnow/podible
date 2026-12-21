@@ -1,12 +1,13 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { drive, fulfill, prepared, RejectedRelease } from "@podible/engine/acquisition";
+import { drive, fulfill, prepared } from "@podible/engine/acquisition";
 import { openDatabase } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
 import { defaultSettings } from "@podible/application/settings";
-import { bookImportStages } from "../../src/worker/imports";
+import * as importer from "../../src/library/importer";
+import { tickJob } from "../fixtures/native-worker";
 
 for (const mismatch of ["key","infoHash",null] as const) {
   test("registration recovery checks the exact pending member before continuing: "+mismatch, async () => {
@@ -48,15 +49,21 @@ test("a private book claim cannot publish a vanished object", async () => {
     const basePath = join(root,"edition.pdf");
     await writeFile(basePath,"%PDF-1.4\n%");
     const job = repo.createJob({type:"import",bookId:book.id,releaseId:release.id,payload:{basePath}});
-    const stages = bookImportStages({repo,getSettings:()=>settings,onLog(){}},job);
-    const inspection = await stages.inspect({release,payload:{basePath}});
-    if (inspection instanceof RejectedRelease) throw inspection;
-    const claim = await stages.claim(inspection);
-    if (claim === "done" || claim instanceof RejectedRelease || !claim.prepared) throw Error("Expected private inventory");
-    expect(repo.assets.listAssetsByBook(book.id)).toEqual([]);
-    expect(repo.bookReleases.get(release.id)?.status).toBe("downloaded");
-    await unlink(claim.prepared.linkedFiles[0]!);
-    await expect(stages.publish(claim)).rejects.toThrow();
+    const publish = importer.importReleaseFromPath;
+    let removed: string | undefined;
+    using interrupt = spyOn(importer,"importReleaseFromPath").mockImplementation(async (...args) => {
+      const inventory = args[2];
+      if (!inventory || typeof inventory === "string") throw Error("Expected private inventory");
+      expect(repo.assets.listAssetsByBook(book.id)).toEqual([]);
+      expect(repo.bookReleases.get(release.id)?.status).toBe("downloaded");
+      const file = inventory.linkedFiles[0]!;
+      await unlink(file);
+      removed = file;
+      return publish(...args);
+    });
+    await expect(tickJob({repo,getSettings:()=>settings},job.id)).rejects.toThrow("Book files changed before import");
+    expect(interrupt).toHaveBeenCalledTimes(1);
+    expect(removed).toBeDefined();
     expect(repo.assets.listAssetsByBook(book.id)).toEqual([]);
     expect(repo.bookReleases.get(release.id)?.status).toBe("downloaded");
   } finally {

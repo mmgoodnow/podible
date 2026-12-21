@@ -11,6 +11,7 @@ import { tvRouter } from "../../rpc/tv-router";
 import { configuredTvCatalog, TvCatalogError, tvSearchResultSchema, tvSeriesDetailsSchema,
   tvSpecialSchema, type TvCatalog } from "../../tv/catalog";
 import { tvRequestProgress } from "../../tv/request-progress";
+import type { TvRepo } from "../../tv/repo";
 import { nativeTvRequestScope, nativeTvRequestSeasonNumbers, requestTvSelection, withdrawTvRequest } from "../../tv/service";
 import { tvSeerrFeedKey } from "../../tv/sync";
 import { tvCatalogEntrySchema, type TvRequest } from "../../tv/types";
@@ -18,7 +19,13 @@ import { bind, bindPrivate, type RpcServices } from "./binding";
 
 type Sources = Parameters<typeof requestTvSelection>[0] & Parameters<typeof withdrawTvRequest>[0]
   & Pick<JobStore, "getJobs" | "getJobStatuses" | "latestJobByType">
-  & Pick<SettingsStore, "getJsonState" | "readSettings">;
+  & Pick<SettingsStore, "getJsonState" | "readSettings">
+  & {
+    tv: Pick<TvRepo, "acquisitions" | "activeEpisodes" | "entry" | "events" | "origins" | "publishedEpisodeKeys"
+      | "publishingEpisodeIds" | "requestById" | "requestCards" | "requestDownloadObservations"
+      | "requestHistory" | "requestedEpisodeIds" | "requestedEpisodeKeys" | "requests"
+      | "target" | "visibleShowId" | "wantedEpisodeIds">;
+  };
 
 async function catalogResult<T>(read: () => Promise<T>) {
   try { return { value: await read() } as const; }

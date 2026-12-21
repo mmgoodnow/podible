@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { Claim, OperationStore } from "../db/operations";
 import { retentionDiskSchema } from "../media/retention-policy-types";
-import type { MaintenanceReceipts } from "../runtime/capabilities";
 
 const proof = z.object({ sha256: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
 const receipts = z.object({
@@ -14,7 +13,7 @@ const receipts = z.object({
 
 // Save only original observations that become impossible after moving files.
 // Mount, demand, client ownership and playback must be read fresh on each try.
-export function maintenanceReceipts(store: Pick<OperationStore, "checkpoint">, claim: Claim, active: () => void): MaintenanceReceipts {
+export function maintenanceReceipts(store: Pick<OperationStore, "checkpoint">, claim: Claim, active: () => void) {
   const state = receipts.parse(claim.state_json ? JSON.parse(claim.state_json) : { v: 1, ids: {}, disks: {}, proofs: {} });
   function id(name: string) {
     if (!Object.hasOwn(state.ids, name)) {
@@ -37,8 +36,8 @@ export function maintenanceReceipts(store: Pick<OperationStore, "checkpoint">, c
   }
   return {
     key: claim.id,
-    id(name) { active(); return id(name); },
-    reserve(name, limit) {
+    id(name: string) { active(); return id(name); },
+    reserve(name: string, limit: number) {
       active();
       const key = "retire:" + name;
       if (!state.ids[key]) {

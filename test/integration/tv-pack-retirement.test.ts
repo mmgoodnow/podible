@@ -7,7 +7,6 @@ import { BooksRepo } from "../../src/repo";
 import { assertTorrentDatabaseWritable } from "../../src/db/torrent-records";
 import { TorrentRetirement } from "../../src/media/torrent-retirement";
 import { MINIMUM_SEED_SECONDS } from "../../src/media/torrent-stewardship-types";
-import { processJob } from "../../src/worker/dispatcher";
 import { testWorker } from "../fixtures/native-worker";
 import { publishSharedVersion } from "../fixtures/shared-version";
 import { setJob } from "../fixtures/jobs";
@@ -162,10 +161,10 @@ test("dispatcher discovers an eligible later candidate on a books observation pa
   try {
     s.old[0]!.record.secondsSeeding = 0;
     const context = { repo: s.repo, getSettings: () => s.repo.getSettings(), onLog() {},
-      stewardshipAdapters: { connection: null, retirement: s.adapters, optimistic: { client: null } } };
+      stewardshipAdapters: { connection: null, retirement: s.adapters } };
     for (const index of [0, 1]) {
       const job = index === 0 ? s.job : s.repo.createJob({ type: "torrent_stewardship_collect", maxAttempts: 1 });
-      const runtime = await testWorker(context, { processJob });
+      const runtime = await testWorker(context);
       try {
         const until = Date.now() + 6000;
         while (s.repo.getJob(job.id)?.status !== "succeeded") {

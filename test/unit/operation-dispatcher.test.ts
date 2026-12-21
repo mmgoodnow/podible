@@ -1,15 +1,19 @@
 import { bookOutcome, failureMessage, jobOutcome } from "../../src/job-outcome";
 import { currentEffects } from "../../src/runtime/execution-effects";
-import { runJobOperation } from "../../src/worker/job-operation";
+import * as openLibrary from "../../src/library/openlibrary";
+import { observeJobs } from "../fixtures/worker-observer";
+import { mkdtempDisposableSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { agentUsagePrometheus, recordAgentUsage } from "../../src/agent-usage";
 import { scheduleBookCopies } from "../../src/media/reuse-dispatch";
 import { Database } from "bun:sqlite";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { machineHandlers, operationDispatcher } from "../../src/worker/operation-dispatcher";
+import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { createOperationRuntime } from "../../src/worker/operation-runtime";
-import { claimJob } from "../../src/worker/operation-admission";
+import { createAdmission } from "../../src/worker/operation-admission";
 import { startOperationWorker } from "../../src/worker/operations";
 import { metricsId } from "../../src/db/operations";
 
@@ -68,30 +72,39 @@ test.each(["foreign", "owner", "command", "orphan", "generation", "input", "exte
 test("a cancelled handler still occupies its slot until I/O settles, even after dispatcher replacement", async () => {
   using db = new Database(":memory:");
   const { repo, ctx } = setup(db);
-  const worker = { ...ctx, activeLocks: new Set<string>() };
+  const settings = repo.getSettings();
+  Object.assign(settings.movies.seerr, { url: "https://fixture.invalid", apiKey: "fixture" });
+  const io = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const worker = { ...ctx, getSettings: () => settings, activeLocks: new Set<string>(), tvSyncServices: {
+    source: {
+      async latest() { entered.resolve(); await io.promise; return null; },
+      async changes(through: string) { return { requests: [], through }; },
+      async request() { throw Error("Unexpected backfill"); },
+    },
+    catalog: { async resolveSeerr() { throw Error("Unexpected catalog request"); } },
+    async enrich() { throw Error("Unexpected enrichment"); },
+  } };
   const first = repo.createJob({ type: "tv_sync" });
   const next = repo.createJob({ type: "tv_sync" });
-  const io = Promise.withResolvers<void>();
-  const started: number[] = [];
-  const dispatcher = () => operationDispatcher(worker, { async processJob(_, job) {
-    started.push(job.id);
-    if (job.id === first.id) await io.promise;
-    return "done";
-  } });
+  using jobs = observeJobs();
+  const dispatcher = () => operationDispatcher(worker);
   const running = dispatcher()();
   const tick = dispatcher();
   try {
+    await Promise.race([entered.promise, running.then(() => { throw Error("Missed TV provider"); })]);
     repo.markJobCancelled(first.id);
     expect(await tick()).toBe(false);
-    repo.createJob({ type: "metadata_hydration" });
+    const other = repo.createJob({ type: "metadata_hydration" });
     expect(await tick()).toBe(true);
-    expect(started).not.toContain(next.id);
+    expect(jobs.ids()).toEqual([first.id, other.id]);
   } finally {
     io.resolve();
-    await expect(running).rejects.toThrow("lease");
+    await expect(running).rejects.toThrow("exclusive ownership");
   }
   expect(await tick()).toBe(true);
-  expect(started.at(-1)).toBe(next.id);
+  expect(jobs.ids().at(-1)).toBe(next.id);
+  expect(repo.getJobStatus(next.id)).toBe("succeeded");
   expect(worker.activeLocks.size).toBe(0);
 });
 
@@ -121,31 +134,39 @@ test("independent books can use all four writer slots without double-counting th
   expect(jobs.every(job => repo.operations.get(repo.getJobExecution(job.id)!.run_id)?.status === "waiting")).toBe(true);
 });
 
-test("maintenance waits for jobs without named resources too", () => {
+test("maintenance waits for jobs without named resources too", async () => {
   using db = new Database(":memory:");
-  const { repo } = setup(db);
+  const { repo, ctx } = setup(db);
   const job = repo.createJob({ type: "metadata_hydration" });
-  expect(claimJob(repo, "metadata_hydration")).not.toBeNull();
-  repo.createJob({ type: "tv_reconcile" });
-  expect(claimJob(repo, "tv_reconcile")).toBeNull();
+  // Another worker has admitted the job but hasn't started it yet.
+  const held = createAdmission(repo, new Set())()!;
+  expect(held.jobId).toBe(job.id);
+  const maintenance = repo.createJob({ type: "tv_reconcile" });
+  const tick = operationDispatcher(ctx);
+  expect(await tick()).toBe(false);
   repo.markJobCancelled(job.id);
-  expect(claimJob(repo, "tv_reconcile")).not.toBeNull();
+  held.release();
+  expect(await tick()).toBe(true);
+  expect(repo.getJobStatus(maintenance.id)).toBe("succeeded");
 });
 
 test.each(["tv_reconcile", "full_library_refresh", "torrent_stewardship_collect", "torrent_reuse"] as const)(
   "%s drains sustained arrivals without bypassing cancelled but running I/O", async type => {
     using db = new Database(":memory:");
     const { repo, ctx } = setup(db);
-    const worker = { ...ctx, activeLocks: new Set<string>(), transferMetricsAdapters: { connection: null } };
+    using root = mkdtempDisposableSync(join(tmpdir(), "dispatcher-"));
+    repo.updateSettings({ ...repo.getSettings(), libraryRoot: root.path });
+    const worker = { ...ctx, activeLocks: new Set<string>(), transferMetricsAdapters: { connection: null },
+      stewardshipAdapters: { connection: null, retirement: { daemon: null } } };
+    repo.catalog.createBook({ title: "Drain", author: "Fixture" });
     const first = repo.createJob({ type: "metadata_hydration" });
-    const started: number[] = [];
-    let release!: () => void;
-    const io = new Promise<void>(resolve => { release = resolve; });
-    const tick = operationDispatcher(worker, { async processJob(_, job) {
-      started.push(job.id);
-      if (job.id === first.id) await io;
-      return "done";
-    } });
+    using jobs = observeJobs();
+    const io = Promise.withResolvers<void>();
+    using lookup = spyOn(openLibrary, "fetchOpenLibraryMetadata").mockImplementation(async () => {
+      await io.promise;
+      return {};
+    });
+    const tick = operationDispatcher(worker);
     const running = tick();
     // A missing reuse receipt is also an exclusive fallback, not a static job flag.
     const exclusive = repo.createJob(type === "torrent_reuse"
@@ -158,10 +179,11 @@ test.each(["tv_reconcile", "full_library_refresh", "torrent_stewardship_collect"
       }
       repo.markJobCancelled(first.id);
       expect(await tick()).toBe(false);
-      expect(started).toEqual([first.id]);
+      expect(lookup).toHaveBeenCalledTimes(1);
+      expect(jobs.ids()).toEqual([first.id]);
     } finally {
-      release();
-      await expect(running).rejects.toThrow("lease");
+      io.resolve();
+      await expect(running).rejects.toThrow("exclusive ownership");
     }
     expect(worker.activeLocks.size).toBe(0);
     // The independent timer must not steal the gap before the next poll.
@@ -172,42 +194,46 @@ test.each(["tv_reconcile", "full_library_refresh", "torrent_stewardship_collect"
       // The seed machine must take its turn, then fail closed on the absent receipt.
       await expect(tick()).rejects.toThrow("Unknown reuse execution");
       expect(repo.getJobStatus(exclusive.id)).toBe("failed");
-      expect(started).toEqual([first.id]);
+      expect(jobs.ids()).toEqual([first.id]); // Missing receipt fails selection, before invocation.
     } else {
       expect(await tick()).toBe(true);
-      expect(started).toEqual([first.id, exclusive.id]);
+      expect(repo.getJobStatus(exclusive.id)).toBe("succeeded");
+      expect(jobs.ids()).toEqual([first.id, exclusive.id]);
     }
-    const before = started.length;
+    const before = jobs.started.length;
     expect(await tick()).toBe(true);
-    expect(started).toHaveLength(before + 1);
+    expect(jobs.started).toHaveLength(before + 1);
+    expect(jobs.started[before]!.kind).toBe("metadata_hydration");
   });
 
 test("a cancelled exclusive turn releases the queue without waiting for unrelated work", async () => {
   using db = new Database(":memory:");
   const { repo, ctx } = setup(db);
   const active = repo.createJob({ type: "metadata_hydration" });
-  expect(claimJob(repo, active.type)).not.toBeNull();
+  const held = createAdmission(repo, new Set())()!;
+  expect(held.jobId).toBe(active.id);
   const turn = repo.createJob({ type: "movie_reconcile" });
   repo.createJob({ type: "tv_reconcile", nextRunAt: new Date(Date.now() + 60_000).toISOString() });
   const next = repo.createJob({ type: "metadata_hydration" });
-  const tick = operationDispatcher(ctx, { async processJob() { return "done"; } });
+  const tick = operationDispatcher(ctx);
   expect(await tick()).toBe(false);
   repo.markJobCancelled(turn.id);
   expect(await tick()).toBe(true);
   expect(repo.getJobStatus(next.id)).toBe("succeeded");
   expect(repo.getJobStatus(active.id)).toBe("running");
+  held.release();
 });
 
 test("the saturated runtime drains every slot before maintenance, then resumes the backlog", async () => {
   using db = new Database(":memory:");
   const { repo, ctx } = setup(db);
   const release: Array<() => void> = [];
-  const runtime = createOperationRuntime(ctx, undefined, undefined, {
-    async processJob(_, job) {
-      if (job.type === "metadata_hydration") await new Promise<void>(resolve => release.push(resolve));
-      return "done";
-    },
+  repo.catalog.createBook({ title: "Saturation", author: "Fixture" });
+  using lookup = spyOn(openLibrary, "fetchOpenLibraryMetadata").mockImplementation(async () => {
+    await new Promise<void>(resolve => release.push(resolve));
+    return {};
   });
+  const runtime = createOperationRuntime(ctx);
   try {
     for (let i = 0; i < 16; i++) {
       repo.createJob({ type: "metadata_hydration" });
@@ -223,7 +249,9 @@ test("the saturated runtime drains every slot before maintenance, then resumes t
       expect(runtime.diagnostics().reservations).toBe(remaining);
       expect(repo.getJobStatus(maintenance.id)).toBe(remaining ? "queued" : "succeeded");
     }
+    repo.catalog.createBook({ title: "Backlog", author: "Fixture" });
     await runtime.reconcile();
+    await Bun.sleep(0);
     expect(release).toHaveLength(1);
   } finally {
     for (const finish of release) finish();
@@ -241,10 +269,13 @@ test("dispatch honors exclusive view repairs, rejects unsupported jobs and stops
   const movie = repo.createJob({ type: "movie_reconcile" });
   const tv = repo.createJob({ type: "tv_reconcile" });
   const metadata = repo.createJob({ type: "metadata_hydration" });
-  const first = claimJob(repo, "movie_reconcile")!;
+  const held = createAdmission(repo, new Set())()!;
+  const first = held.claim;
+  expect(held.jobId).toBe(movie.id);
   expect(await tick()).toBe(false);
   expect(repo.markJobCancelled(movie.id).status).toBe("cancelled");
   expect(repo.operations.renew(first, 5000)).toBe(false);
+  held.release();
   expect(repo.retryJob(movie.id).status).toBe("queued");
   stopping = true;
   expect(await tick()).toBe(false);
@@ -277,7 +308,7 @@ test("paid calls still count after cancellation and do not leak into unrelated w
     record();
   } });
   const job = repo.createJob({ type: "metadata_hydration" });
-  await expect(tick()).rejects.toThrow("lease");
+  await expect(tick()).rejects.toThrow("Operation lease expired or revoked");
   record();
   expect(repo.getJobStatus(job.id)).toBe("cancelled");
   expect(agentUsagePrometheus(new BooksRepo(db))).toContain(
@@ -285,14 +316,21 @@ test("paid calls still count after cancellation and do not leak into unrelated w
 });
 
 test("acquisition adapters cannot consume another route's lease", async () => {
-  using db = new Database(":memory:");
-  const {ctx,repo} = setup(db);
-  const handlers = machineHandlers(ctx);
-  repo.createJob({type:"metadata_hydration"});
-  const claim = claimJob(repo,"metadata_hydration")!;
   for (const kind of ["acquire","item_lifecycle","movie_acquire","tv_acquire"] as const) {
-    await expect(handlers[kind](claim)).rejects.toThrow("does not match its handler");
-    expect(repo.operations.get(claim.id)).toEqual(claim);
+    using db = new Database(":memory:");
+    const {ctx,repo} = setup(db);
+    const job = repo.createJob({type:"metadata_hydration"});
+    const id = repo.getJobExecution(job.id)!.run_id;
+    // Switch the job route just as SQLite grants the original lease.
+    db.exec(`CREATE TRIGGER misroute AFTER UPDATE OF status ON operations
+      WHEN NEW.status='running' BEGIN UPDATE jobs SET type='${kind}' WHERE id=${job.id}; END`);
+    using jobs = observeJobs();
+    await expect(operationDispatcher(ctx)()).rejects.toThrow("Missing execution " + id);
+    expect(jobs.ids()).toEqual([]);
+    expect(repo.operations.get(id)).toMatchObject({
+      kind: "metadata_hydration", status: "running", failures: 0, stage: "hydrate", state_json: null,
+    });
+    expect(repo.operations.get(id)!.lease).not.toBeNull();
   }
 });
 
@@ -374,13 +412,13 @@ test.each(["unknown", "renamed", "wrong-input", "wrong-stage"])(
 
 test("a real operation persists only the safe cause and reports the same outcome across surfaces", async () => {
   using db = new Database(":memory:");
-  const { repo } = setup(db);
+  const { repo, ctx } = setup(db);
   const job = repo.createJob({ type: "metadata_hydration", maxAttempts: 2 });
+  const tick = operationDispatcher({ ...ctx, onLog() {
+    throw new Error("HTTP 429 https://fixture.invalid/?key=private");
+  } });
   for (const terminal of [false, true]) {
-    const claim = claimJob(repo, "metadata_hydration")!;
-    await expect(runJobOperation(repo, claim, "metadata_hydration-failed", async () => {
-      throw new Error("HTTP 429 https://fixture.invalid/?key=private");
-    })).rejects.toThrow("HTTP 429");
+    await expect(tick()).rejects.toThrow("HTTP 429");
     const row = repo.getJob(job.id)!;
     expect(row.error).toBe("provider-cooldown");
     const activity = jobOutcome(row);
@@ -408,31 +446,34 @@ test("a job cannot save a resume step belonging to another machine", () => {
   using db = new Database(":memory:");
   const { repo } = setup(db);
   repo.createJob({ type: "metadata_hydration" });
-  const claim = claimJob(repo, "metadata_hydration")!;
+  const admission = createAdmission(repo, new Set())()!;
+  const { claim } = admission;
   const ops = repo.operations;
   expect(() => ops.checkpoint(claim, {}, "inspect")).toThrow("stage");
   expect(() => ops.advance(claim, () => ({ to: "ready", stage: "inspect" }))).toThrow("stage");
   expect(ops.get(claim.id)).toEqual(claim);
+  admission.release();
 });
 
 test("ownership loss aborts cooperative I/O without retrying a cancelled job", async () => {
   using db = new Database(":memory:");
-  const { repo } = setup(db);
+  const { repo, ctx } = setup(db);
+  repo.catalog.createBook({ title: "Cancellation", author: "Fixture" });
   const job = repo.createJob({ type: "metadata_hydration" });
-  const claim = claimJob(repo, "metadata_hydration", 300)!;
+  const id = repo.getJobExecution(job.id)!.run_id;
   let aborted = false;
-  const result = runJobOperation(repo, claim, "unexpected", async () => {
+  using provider = spyOn(openLibrary, "fetchOpenLibraryMetadata").mockImplementation(async () => {
     const signal = currentEffects()!.signal;
     repo.markJobCancelled(job.id);
     await Promise.race([new Promise<void>(resolve => signal.addEventListener("abort", () => {
       aborted = true;
       resolve();
     }, { once: true })), Bun.sleep(1000)]);
-    return { to: "done" };
+    return {};
   });
-  await expect(result).rejects.toThrow("exclusive ownership");
+  await expect(operationDispatcher(ctx, { leaseMs: 300 })()).rejects.toThrow("exclusive ownership");
   expect(aborted).toBe(true);
-  expect(repo.operations.get(claim.id)).toMatchObject({ status: "cancelled", failures: 0 });
+  expect(repo.operations.get(id)).toMatchObject({ status: "cancelled", failures: 0 });
 });
 
 test("a scheduled start survives reopen, duplicate enqueue and unrelated wakes", async () => {

@@ -1,40 +1,65 @@
-import type { Access } from "../runtime/store-ports";
-import { z } from "zod";
-import { log, type LogSink } from "@podible/application/capabilities";
-import { ownsMaintenance, type Maintenance, type Stores } from "../runtime/capabilities";
 import { beginRetirementPass, type RetirementGroup } from "@podible/engine/retirement";
-import type { JobRow } from "../app-types";
-import { observedSeedFloor, findBinding, stewardshipBindingPage, verifyStewardshipDirectory } from "./torrent-stewardship";
-import { daemonRemovalProof, privateRetirementDaemon, type RetirementDaemon } from "./torrent-retirement-transmission";
-import { TorrentRetirement, type TorrentRetirementAdapters } from "./torrent-retirement";
-import { withRegistrationLock } from "./torrent-use";
-import { retireDaemonRecord } from "./transfer-controls";
-import { sealedRegistration } from "./torrent-retirement-sealed";
-import type { ItemServices } from "./item-family";
+import type { RetirementStore } from "@podible/lifecycle/retirement";
+import type { RegistrationRef } from "@podible/lifecycle/registration";
 import type { Transfer } from "@podible/application/item-command";
-import type { TestRequest } from "./test-requests";
-import { nextPackRetirementCandidate } from "../tv/pack-retirement-discovery";
+import type { Binding } from "./torrent-stewardship";
+import type { TorrentRetirement, RetirementLocator } from "./torrent-retirement";
+import type { TestRequests, TestRequest } from "./test-requests";
+import type { daemonRemovalProof } from "./torrent-retirement-transmission";
+import type { nextPackRetirementCandidate } from "../tv/pack-retirement-discovery";
+import { withRegistrationLock } from "./torrent-use";
 
 type Operation = Parameters<TorrentRetirement["execute"]>[2];
 type Nomination = Omit<Operation,"operationId"> | {workId:string;transfer:Transfer;due?:number};
-type RetirementStores = Stores<"itemJobs" | "setJsonState" | "jobDedupeKey"> & {
-  readonly repo: ConstructorParameters<typeof TorrentRetirement>[0] &
-    Parameters<typeof nextPackRetirementCandidate>[0] & Parameters<Access<"testRequests">["testRequests"]["withdraw"]>[0];
+type Wake = {workId:string;id:string};
+type Batch = {source:"books"|"screen";offset:number};
+export type ItemRetirement = Pick<RetirementStore, "workFamily" | "reviews"> & {
+  active(): void;
+  busy(ref: RegistrationRef): boolean;
+  available(): boolean;
+  sealed?: {
+    registered(family: string): boolean;
+    unfinished: RetirementStore["unfinished"];
+    retire(workId: string, transfer: Transfer, operationId: string): ReturnType<Parameters<typeof beginRetirementPass>[0][number]["run"]>;
+  };
 };
 
-type Context = RetirementStores & LogSink & Maintenance<"key"|"reserve"> & {itemServices?:Partial<ItemServices>};
-type Wake = {workId:string;id:string};
+type Managed = {
+  clientId: string;
+  find(locator: RetirementLocator): Binding | null;
+  eligible(binding: Binding, now: number): boolean;
+  retire(operation: Operation): ReturnType<TorrentRetirement["execute"]>;
+};
+type Sweep = {
+  log(message: string): void;
+  page(): ReturnType<RetirementStore["page"]>;
+  saveCursor(workId: string): void;
+  tests: Pick<TestRequests, "pending" | "inventory" | "release" | "finish"> & {
+    withdraw(test: TestRequest, registrations: TestRequest["registrations"]): void;
+    transaction(effect: () => void): void;
+  };
+  candidates?: {
+    pending: TorrentRetirement["pending"];
+    retired(ref: RegistrationRef): boolean;
+    seedFloor(binding: Binding): number;
+    observe(binding: Binding): Promise<ReturnType<typeof daemonRemovalProof>>;
+    pack(): ReturnType<typeof nextPackRetirementCandidate>;
+    bindings(batch: Batch): Binding[];
+  };
+};
+export type RetirementPass = ItemRetirement & {
+  now(): number;
+  reserve(key: string): string | null;
+  managed?: Managed;
+};
 
-function inventory(ctx:Context, active:()=>void, wake?:Wake, sweep?:{
-  service:TorrentRetirement; daemon:RetirementDaemon; job:JobRow;
-  batch?:{source:"books"|"screen";offset:number}; now:()=>number;
-}) {
-  const {repo,maintenance} = ctx, limit = 2;
-  const services = ctx.itemServices?.retirement ? ctx.itemServices as ItemServices : undefined;
-  const store = repo.itemJobs?.retirement;
+function inventory(ctx:ItemRetirement, pass?:RetirementPass, wake?:Wake, sweep?:Sweep, batch?:Batch) {
+  const { active, sealed } = ctx;
+  const managed = pass?.managed;
+  const candidates = sweep?.candidates;
   const deferred = (message:string) => () => {
     active();
-    log(ctx, "[stewardship] "+message);
+    sweep?.log("[stewardship] "+message);
   };
   function review(operation:Nomination,key:string,prior?:string) {
     const {clientId,nativeId} = "transfer" in operation ? operation.transfer :
@@ -42,63 +67,59 @@ function inventory(ctx:Context, active:()=>void, wake?:Wake, sweep?:{
     const ref = {clientId,infoHash:nativeId};
     return {
       clientId,nativeId,due:"transfer" in operation ? operation.due : undefined,
-      busy:() => repo.registrations.review(ref).status!=="idle",
+      busy:() => ctx.busy(ref),
       deferred:wake ? undefined : deferred("Record retirement deferred; existing claims remain protected."),
       run:() => withRegistrationLock(ref,async () => {
         active();
-        const operationId = prior ?? ("transfer" in operation && wake ? wake.id : maintenance?.reserve(key,limit));
+        const operationId = prior ?? ("transfer" in operation && wake ? wake.id : pass?.reserve(key));
         if (!operationId) return {status:"blocked" as const};
         if ("transfer" in operation) {
-          if (!services) throw Error("Missing registration client");
-          const {binding,...evidence} = sealedRegistration(ctx,services,operation.workId,operation.transfer,operationId);
-          return retireDaemonRecord(services.retirement,binding,{...evidence,active});
+          if (!sealed) throw Error("Missing registration client");
+          return sealed.retire(operation.workId,operation.transfer,operationId);
         }
-        if (!sweep) throw Error("Missing maintenance ownership");
-        return sweep.service.execute(ctx,sweep.job,{...operation,operationId});
+        if (!managed) throw Error("Missing maintenance ownership");
+        return managed.retire({...operation,operationId});
       }),
     };
   }
   const pending = [];
-  if (sweep && !wake) for (const {operationId,source,clientId,infoHash,testItem,packNomination} of sweep.service.pending())
+  if (candidates) for (const {operationId,source,clientId,infoHash,testItem,packNomination} of candidates.pending())
     pending.push(review({source,clientId,infoHash,testItem,packNomination},"",operationId));
-  if (services) for (const row of store.unfinished())
+  if (sealed) for (const row of sealed.unfinished())
     if (!wake || wake.workId===row.workId)
       pending.push(review(row,"",row.operationId));
 
   function* holdings() {
-    if (!store) return;
-    const cursor = "retirement-work-cursor";
     active();
-    const works = wake ? [wake] : store.page(repo.getJsonState<string>(cursor) ?? "");
+    const works = wake ? [wake] : sweep!.page();
     for (const {workId} of works) {
       active();
-      const family = store.workFamily(workId);
+      const family = ctx.workFamily(workId);
       if (!family) continue;
-      const registered = services?.families.filter(f=>f.family===family);
-      if (registered?.length===1) {
-        for (const row of store.reviews(workId))
+      if (sealed?.registered(family)) {
+        for (const row of ctx.reviews(workId))
           yield review({workId,...row},"transfer:"+row.transfer.id);
-      } else if (wake && sweep) {
+      } else if (wake && managed) {
         // A withdrawal nominates a registration, never an exception to
         // the managed library's remaining file and consumer checks.
-        for (const {transfer:{clientId,nativeId:infoHash},due} of store.reviews(workId)) {
-          if (clientId!==sweep.daemon.clientId) continue;
+        for (const {transfer:{clientId,nativeId:infoHash},due} of ctx.reviews(workId)) {
+          if (clientId!==managed.clientId) continue;
           for (const source of ["books","screen"] as const) {
             const locator = {source,clientId,infoHash};
-            const binding = findBinding(repo,locator);
-            if (binding && sweep.service.reviewOrphan(binding,sweep.now()).eligible)
+            const binding = managed.find(locator);
+            if (binding && managed.eligible(binding,pass!.now()))
               yield {...review(locator,"binding:"+binding.key),due};
           }
         }
       } else if (wake) throw Error("Retirement storage unavailable");
     }
     active();
-    if (!wake) repo.setJsonState(cursor,works.length===20 ? works.at(-1)!.workId : "");
+    if (!wake) sweep!.saveCursor(works.length===20 ? works.at(-1)!.workId : "");
   }
-  if (wake || !sweep) return {pending,inventories:[holdings]};
-  const {service,daemon,batch,now} = sweep;
+  if (!sweep || !managed || !candidates) return {pending,inventories:[holdings]};
+  const { tests } = sweep;
   return {pending,inventories:[
-    () => (ctx.repo.testRequests?.pending() ?? []).map((test: TestRequest): RetirementGroup => {
+    () => tests.pending().map((test: TestRequest): RetirementGroup => {
       const {kind, itemId, createdAt} = test;
       const source = kind === "book" ? "books" : "screen";
       const failed = deferred(`Test retirement deferred for ${kind} #${itemId}.`);
@@ -106,37 +127,33 @@ function inventory(ctx:Context, active:()=>void, wake?:Wake, sweep?:{
         createdAt, withdrawn:test.phase === "withdrawn", deferred:failed,
         inventory() {
           active();
-          const registrations = ctx.repo.testRequests.inventory(test);
+          const registrations = tests.inventory(test);
           if (!registrations) return null;
           const members = registrations.map(({clientId, hash}) => {
             const locator = { source, clientId, infoHash:hash } as const;
-            const binding = findBinding(ctx.repo,locator);
-            if (!binding || clientId !== daemon.clientId || binding.media !== ({book:"books",movie:"movies",tv:"tv"})[kind])
+            const binding = managed.find(locator);
+            if (!binding || clientId !== managed.clientId || binding.media !== ({book:"books",movie:"movies",tv:"tv"})[kind])
               throw Error("Test registration ownership changed");
             return {
               ...review({...locator,testItem:{kind,itemId}},"test:" + binding.key), deferred:failed,
-              retired:() => ctx.repo.registrations.review(locator).status === "retired",
-              seedFloor:() => observedSeedFloor(ctx.repo,binding),
-              async observe() {
-                await verifyStewardshipDirectory(ctx.repo,binding);
-                active();
-                return daemonRemovalProof(binding,await daemon.read(binding),now());
-              },
+              retired:() => candidates.retired(locator),
+              seedFloor:() => candidates.seedFloor(binding),
+              observe: () => candidates.observe(binding),
             };
           });
           return {
             members,
-            transaction(effect) { active(); ctx.repo.transaction(effect); },
-            withdraw: () => ctx.repo.testRequests.withdraw(ctx.repo,test,registrations),
-            finish: () => ctx.repo.testRequests.finish(test),
+            transaction(effect) { active(); tests.transaction(effect); },
+            withdraw: () => tests.withdraw(test,registrations),
+            finish: () => tests.finish(test),
           };
         },
       };
     }),
     () => {
-      const pending = service.pending();
+      const pending = candidates.pending();
       if (pending.length >= 5 || pending.filter(intent => intent.packNomination).length >= 2) return [];
-      const candidate = nextPackRetirementCandidate(ctx.repo,daemon.clientId);
+      const candidate = candidates.pack();
       if (!candidate) return [];
       return [{
         ...review(candidate,"pack:" + candidate.infoHash),
@@ -145,9 +162,8 @@ function inventory(ctx:Context, active:()=>void, wake?:Wake, sweep?:{
     },
     function* bindings() {
       if (!batch) return;
-      const current = stewardshipBindingPage(ctx.repo, batch.source, batch.offset, 50, daemon.clientId);
-      for (const binding of current.bindings) {
-        if (service.reviewOrphan(binding, now()).eligible)
+      for (const binding of candidates.bindings(batch)) {
+        if (managed.eligible(binding, pass!.now()))
           yield review({source:batch.source,clientId:binding.clientId,infoHash:binding.hash},"binding:" + binding.key);
       }
     },
@@ -155,54 +171,32 @@ function inventory(ctx:Context, active:()=>void, wake?:Wake, sweep?:{
   ]};
 }
 
-// Drain already-issued work commands with their original journal identity.
-export function resumeRetirement(ctx:Context, command:Wake, active:()=>void) {
-  active();
-  return run(ctx,active,Date.now,command).then(deadline=>transition(deadline,"retire"));
-}
-
 function transition(deadline:number|null, stage:string) {
   return deadline===null ? {to:"done" as const} : {to:"waiting" as const,stage,deadline};
 }
 
-// A withdrawal is a deadline for a scoped review, not a request to poll
-// unrelated providers, rotate trackers, or inspect every optimistic seed.
-export function retirementWake(ctx:Context & {stewardshipAdapters?:{retirement?:TorrentRetirementAdapters}},job:JobRow,stage:string) {
-  if (job.type!=="torrent_stewardship_collect") return;
-  const key = ctx.repo.jobDedupeKey(job.id);
-  if (!key?.startsWith("retirement:")) return;
-  if (!ownsMaintenance(ctx)) throw Error("Retirement requires exclusive maintenance");
-  const {operationId:id} = z.strictObject({operationId:z.string().uuid()}).parse(JSON.parse(job.payload_json ?? "{}"));
-  const prefix = "retirement:"+id+":";
-  const workId = key.slice(prefix.length);
-  if (!key.startsWith(prefix) || !workId) throw Error("Invalid retirement wake");
-  return pass(ctx,job,ctx.stewardshipAdapters?.retirement ?? {},undefined,{workId,id})
-    .then(deadline=>transition(deadline,stage));
-}
-
-export async function processTorrentRetirements(ctx:Context, job:JobRow,
-  batch:{source:"books"|"screen";offset:number}, adapters:TorrentRetirementAdapters = {}) {
-  if (ownsMaintenance(ctx)) await pass(ctx,job,adapters,batch);
-}
-
-async function pass(ctx:Context,job:JobRow,adapters:TorrentRetirementAdapters,
-  batch?:{source:"books"|"screen";offset:number},wake?:Wake) {
-  if (!ownsMaintenance(ctx)) throw Error("Missing retirement lease");
-  const active = ctx.assertOperationActive;
-  if (!wake) for (const test of ctx.repo.testRequests?.pending() ?? []) {
-    if (test.phase !== "testing") continue;
-    active();
-    ctx.repo.testRequests.release(test);
-  }
-  let daemon = adapters.daemon;
-  if (daemon===undefined) try { daemon=privateRetirementDaemon(); } catch { /* Other storage may be available. */ }
-  const now = adapters.now ?? Date.now;
-  const service = new TorrentRetirement(ctx.repo,{...adapters,daemon});
-  return run(ctx,active,now,wake,daemon ? {service,daemon,batch,job,now} : undefined);
-}
-
-async function run(ctx:Context,active:()=>void,now:()=>number,wake?:Wake,sweep?:Parameters<typeof inventory>[3]) {
-  const {pending,inventories} = inventory(ctx,active,wake,sweep);
-  const budget = {limit:wake ? Infinity : 2,available:()=>ctx.repo.registrations.pending().length<5};
+async function run(ctx: ItemRetirement, now: () => number, pass?: RetirementPass, wake?: Wake, sweep?: Sweep, batch?: Batch) {
+  ctx.active();
+  const {pending,inventories} = inventory(ctx,pass,wake,sweep,batch);
+  const budget = {limit:wake ? Infinity : 2, available: ctx.available};
   return (await beginRetirementPass(pending,now,inventories,budget)).deadline;
+}
+
+// Already-issued item commands carry their original journal identity.
+export function resumeRetirement(ctx:ItemRetirement, command:Wake) {
+  return run(ctx,Date.now,undefined,command).then(deadline=>transition(deadline,"retire"));
+}
+
+// A withdrawal must not rotate trackers, collect telemetry or inspect other seeds.
+export function retirementWake(ctx:RetirementPass, command:Wake, stage:string) {
+  return run(ctx,ctx.now,ctx,command).then(deadline=>transition(deadline,stage));
+}
+
+export async function processTorrentRetirements(ctx:RetirementPass, sweep:Sweep, batch:Batch) {
+  for (const test of sweep.tests.pending()) {
+    if (test.phase !== "testing") continue;
+    ctx.active();
+    sweep.tests.release(test);
+  }
+  await run(ctx,ctx.now,ctx,undefined,sweep,batch);
 }

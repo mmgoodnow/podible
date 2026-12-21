@@ -11,7 +11,7 @@ import { queueBookSelection } from "../../src/media/book-selection";
 import { torrentCacheKeyFor } from "../../src/media/torrent-cache";
 import { queueTvSeasons } from "../../src/tv/acquisition-input";
 import type { DownloadLocation, TorrentSnapshot } from "../../src/media/torrent-client";
-import type { WorkerContext } from "../../src/worker/context";
+import type { WorkerHost } from "../fixtures/native-worker";
 import { addEdition, fixture } from "../fixtures/pressure";
 import { fixture as wholeSeason } from "../fixtures/whole-season";
 import { journeyClient } from "../fixtures/journeys";
@@ -25,7 +25,7 @@ import { model } from "../fixtures/model";
 import { dispatchUntil as until, prepareUpgrade, type Family } from "./upgrade";
 
 type Host = Awaited<ReturnType<typeof fixture>>;
-type Ports = Partial<WorkerContext>;
+type Ports = Partial<WorkerHost>;
 const families = ["book","movie","TV pack","synthetic album"] as const;
 
 function caller(f: Host, user: number, options: RpcOptions = {}) {

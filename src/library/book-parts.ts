@@ -1,9 +1,13 @@
 import type { AssetRow, JobRow } from "../app-types";
-import type { Access } from "../runtime/store-ports";
+import type { AcquisitionParts } from "../db/lifecycle/parts";
+import type { BookAssets } from "./book-assets";
+import type { BookReleases } from "./book-releases";
 
-type Reader = Access<"acquisitionParts"|"getJob"> & {
-  assets:Pick<Access<"assets">["assets"],"getAssetFiles"|"producerForAsset"|"editionPublisher">;
-  bookReleases:Pick<Access<"bookReleases">["bookReleases"],"get">;
+type Reader = {
+  getJob(id:number): JobRow | null;
+  acquisitionParts: Pick<AcquisitionParts,"destination" | "source" | "localOutput" | "proof">;
+  assets:Pick<BookAssets,"getAssetFiles"|"producerForAsset"|"editionPublisher">;
+  bookReleases:Pick<BookReleases,"get">;
 };
 
 type Publication = {
@@ -62,7 +66,7 @@ export function bookPartWriters(repo:Reader, intent:Publication,
 
 // A request returning after file commit must follow the actual writers.
 // Their status decides whether to resume inspection or only publication.
-export function importedBookWriters(repo:Reader & Access<"assets">, intent:Publication) {
+export function importedBookWriters(repo:Reader & {assets:Pick<BookAssets,"listAssetsByManifestation">}, intent:Publication) {
   const assets = repo.assets.listAssetsByManifestation(intent.candidateId);
   if (assets.length !== intent.parts) return;
   const parts = bookPartWriters(repo,intent,assets);

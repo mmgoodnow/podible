@@ -1,4 +1,7 @@
-import type { Access } from "../runtime/store-ports";
+import type { JobStore } from "../db/job-store";
+import type { RegistrationJournal } from "@podible/lifecycle/registration";
+import type { TestRequests } from "./test-requests";
+import type { readConsumerCount } from "./torrent-retirement-query";
 import type { RegistrationRef } from "@podible/lifecycle/registration";
 import { managedRegistration } from "../db/torrent-records";
 import { readTransmissionIdentity } from "./managed-transmission";
@@ -7,18 +10,20 @@ import { findBinding } from "./torrent-stewardship";
 import { retirementDigest } from "./torrent-retirement-evidence";
 import type { RetirementBinding, RetirementConsumerSnapshot, TorrentRetirementFence } from "./torrent-retirement-types";
 
-type OrphanFenceAccess = Parameters<typeof findBinding>[0] & Access<
-  "registrations" | "testRequests" | "readTorrentRetirementConsumers" | "getJob" | "transaction"
->;
+type OrphanFence = Parameters<typeof findBinding>[0] & Pick<JobStore, "getJobStatus" | "transaction"> & {
+  registrations: Pick<RegistrationJournal, "state" | "claim" | "finish">;
+  testRequests: Pick<TestRequests, "historicalLinks">;
+  readTorrentRetirementConsumers(binding: RetirementBinding, history?: Parameters<typeof readConsumerCount>[2]): ReturnType<typeof readConsumerCount>;
+};
 
-type AdmissionRepo = Access<"registrations">;
+type AdmissionRepo = { registrations: Pick<RegistrationJournal, "review"> };
 export function idleTorrentUseRevision(repo: AdmissionRepo, ref: RegistrationRef): number | null {
   const review = repo.registrations.review(managedRegistration.parse(ref));
   return review.status === "idle" ? review.revision : null;
 }
 
 /** Default durable claim implementation; global '*' excludes worker callbacks, admission tokens exclude async HTTP producers. */
-export function createOrphanRetirementFence(repo: OrphanFenceAccess, options: {
+export function createOrphanRetirementFence(repo: OrphanFence, options: {
   globalMaintenanceHeld: () => boolean;
   readIdentityDigest?: () => string;
   testItem?: import("./torrent-retirement-types").TestItem;
@@ -35,9 +40,9 @@ export function createOrphanRetirementFence(repo: OrphanFenceAccess, options: {
     let complete = domains.complete, activeAcquisitions = 0;
     for (const id of domains.jobIds) {
       try {
-        const job = repo.getJob(id);
-        if (!job) complete = false;
-        else if (["queued", "running"].includes(job.status)) activeAcquisitions++;
+        const status = repo.getJobStatus(id);
+        if (!status) complete = false;
+        else if (["queued", "running"].includes(status)) activeAcquisitions++;
       } catch { complete = false; }
     }
     let identityDigest: string | null = null;

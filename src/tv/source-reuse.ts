@@ -93,7 +93,7 @@ export function completeTvSource(source: TvSource, observation: TorrentSnapshot)
 }
 
 /** Capture all metainfo members, including unadopted pack files, before trusting saved probe receipts. */
-export async function tvSourceFiles(source: TvSource, client: TorrentClient, managedRoot: string) {
+export async function tvSourceFiles(source: TvSource, client: Pick<TorrentClient,"id"|"files">, managedRoot: string) {
   if (source.ref.clientId !== client.id) throw new Error("TV source belongs to another client");
   const root = path.resolve(managedRoot, "downloads"), sourceRoot = path.resolve(root, source.location.relativePath);
   const files = await client.files(source.ref);

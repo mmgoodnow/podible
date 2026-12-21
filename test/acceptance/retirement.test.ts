@@ -1,7 +1,8 @@
 import { expect,test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
-import type { WorkerContext } from "../../src/worker/context";
+import type { WorkerHost } from "../fixtures/native-worker";
+import type { BooksRepo } from "../../src/repo";
 import { readRetirementEvidence } from "../../src/media/torrent-retirement-evidence";
 import { retirementFixture } from "../fixtures/torrent-retirement";
 import { packFixture } from "../fixtures/pack-retirement";
@@ -10,8 +11,8 @@ import { fixture } from "../fixtures/pressure";
 import { fixtureMovie,createFixtureMovieServices } from "../fixtures/movie-services";
 import { queueMovieAcquisition } from "../../src/movies/service";
 
-function maintenance(repo:WorkerContext["repo"],adapters:WorkerContext["stewardshipAdapters"]) {
-  return async (job=repo.createJob({type:"torrent_stewardship_collect",maxAttempts:1}))=>{
+function maintenance(repo:BooksRepo,adapters:WorkerHost["stewardshipAdapters"]) {
+  return async (job: { id: number } = repo.createJob({type:"torrent_stewardship_collect",maxAttempts:1}))=>{
     const tick=operationDispatcher({repo,getSettings:()=>repo.getSettings(),stewardshipAdapters:adapters});
     for(let i=0;i<5 && repo.getJobStatus(job.id)==="queued";i++) await tick();
     expect(repo.getJob(job.id)?.status).toBe("succeeded");

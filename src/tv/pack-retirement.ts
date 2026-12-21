@@ -1,7 +1,14 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import type { Access } from "../runtime/store-ports";
+import type { StorageRoots } from "../media/managed-roots";
+import type { JobStore } from "../db/job-store";
+import type { TvRepo } from "./repo";
+import type { RetentionRepo } from "../media/retention-repo";
+import type { CrossSeedRepo } from "../media/cross-seed-state";
+import type { TorrentRecordsRepo } from "../db/torrent-records";
+import type { MountRead } from "../media/recovery-filesystem";
+import type { AppSettings } from "@podible/application/settings-schema";
 import { finalizedCanonicalObject, readCanonicalDownload, resolveDownloadMembers } from "../media/canonical-download";
 import { idleTorrentUseRevision } from "../media/torrent-retirement-admission";
 import { retirementDigest } from "../media/torrent-retirement-evidence";
@@ -23,9 +30,32 @@ export type PackRetirementLibrary = Pick<TvLibrary, "verify">;
 const same = (a: unknown, b: unknown) => retirementDigest(a) === retirementDigest(b);
 const ids = (values: readonly number[]) => [...values].sort((a, b) => a - b);
 
+type Plex = { url: string; token: string; sectionId: string };
+export function packPlayback(plex: Plex) {
+  return {
+    digest: (before: unknown[], after: unknown[]) => retirementDigest([...before, plex, ...after]),
+    verify(entry: Parameters<TvLibrary["verify"]>[0], files: Parameters<TvLibrary["verify"]>[1]) {
+      const deadline = AbortSignal.any([AbortSignal.timeout(8_000), ...(currentEffects() ? [currentEffects()!.signal] : [])]);
+      const library = new PlexTvLibrary(plex, Object.assign((input: Parameters<typeof fetch>[0], init?: RequestInit) =>
+        boundedStewardshipFetch(input, { ...init, signal: AbortSignal.any([deadline, ...(init?.signal ? [init.signal] : [])]) }),
+        { preconnect: fetch.preconnect }));
+      return library.verify(entry, files);
+    },
+  };
+}
+export type PackStorage = StorageRoots & { tv: { plexViewPath: string }; playback: ReturnType<typeof packPlayback> };
+type PackInventory = Parameters<typeof idleTorrentUseRevision>[0] & Pick<JobStore, "getJobStatus"> & {
+  tv: Pick<TvRepo, "packRetirementNomination" | "target" | "publicationAcquisitionId" | "requestById" |
+    "wantedEpisodeIds" | "entry" | "activeEpisodes" | "version" | "acquisition" | "downloadBindings" | "versionDownloads">;
+  retention: Pick<RetentionRepo, "get">;
+  crossSeed: Pick<CrossSeedRepo, "registrationOwner">;
+  readSettings(): PackStorage | AppSettings | null;
+  reuseTorrent(ref: { clientId: string; nativeId: string }): ReturnType<TorrentRecordsRepo["get"]>;
+};
+
 /** Synchronous domain proof, also re-run by the writer fence at the dispatch boundary. */
 export function inspectTvPackRetirement(
-  repo: Access<"tv" | "readSettings" | "retention" | "reuseTorrent" | "crossSeed" | "getJob" | "registrations">,
+  repo: PackInventory,
   locator: PackRetirementLocator, binding: RetirementBinding,
 ) {
   const tv = repo.tv, { targetId, packVersionId } = locator;
@@ -71,16 +101,18 @@ export function inspectTvPackRetirement(
   }
   const replacement = source(pack), displaced = source(candidate);
   const acquisition = tv.acquisition(pack.acquisitionId)!;
-  const job = acquisition.job_id === null ? null : repo.getJob(acquisition.job_id);
+  const job = acquisition.job_id === null ? null : repo.getJobStatus(acquisition.job_id);
   const decision = z.object({ seasonPromotion: tvSeasonPromotionSchema }).parse(JSON.parse(acquisition.decision_json ?? "null")).seasonPromotion;
   const anchorUse = idleTorrentUseRevision(repo, { clientId: pack.clientId, infoHash: pack.infoHash });
   if (acquisition.reason !== "upgrade" || acquisition.request_id !== requestId || decision.season !== season ||
       decision.revision + 1 !== nomination.publishedRevision || decision.fingerprint !== nomination.promotionFingerprint ||
-      !same(ids(decision.episodeIds), ids(episodeIds)) || (acquisition.job_id !== null && (!job || ["queued", "running"].includes(job.status))) ||
+      !same(ids(decision.episodeIds), ids(episodeIds)) || (acquisition.job_id !== null && (!job || ["queued", "running"].includes(job))) ||
       anchorUse === null || displaced.binding.bindingDigest !== binding.bindingDigest)
     throw new Error("Pack provenance, admission or binding changed");
   const roots = tvRoots(settings.tv.managedRoot, settings.tv.plexViewPath);
-  const plex = { url: settings.movies.plexUrl, token: settings.movies.plexToken, sectionId: settings.tv.plexSectionId };
+  const plex = "playback" in settings ? settings.playback : packPlayback({
+    url: settings.movies.plexUrl, token: settings.movies.plexToken, sectionId: settings.tv.plexSectionId,
+  });
   const files = replacement.version.files.map(file => {
     const episodes = file.episodeIds.map(id => roster.find(episode => episode.id === id)!);
     const numbers = episodes.map(tvdbAiredNumber).sort((a, b) => a.episode - b.episode);
@@ -89,7 +121,7 @@ export function inspectTvPackRetirement(
   });
   return { replacement, displaced, roots, plex, files, entry,
     history: { candidateVersionId: candidate.versionId, candidateAcquisitionId: candidate.acquisitionId, packVersionId },
-    digest: retirementDigest([nomination, target.revision, request, targetIntent, seasonIntent, plex, roots, anchorUse,
+    digest: plex.digest([nomination, target.revision, request, targetIntent, seasonIntent], [roots, anchorUse,
       replacement.binding.bindingDigest, replacement.version.files, displaced.version.files, files]) };
 }
 
@@ -111,7 +143,7 @@ export function verifyPackCandidate(pack: Pack, snapshot: RetirementDaemonSnapsh
   return exactDaemonSource(pack.displaced, snapshot);
 }
 
-async function verifyLayout(repo: Access<"readSettings">, source: Source, contentRoot: string) {
+async function verifyLayout(repo: Pick<PackInventory, "readSettings">, source: Source, contentRoot: string) {
   const { binding, proof, version } = source, expected = source.source.manifest.files;
   await verifyStewardshipDirectory(repo, binding);
   const plan = await readCanonicalDownload(contentRoot, binding.directory);
@@ -138,12 +170,9 @@ async function verifyLayout(repo: Access<"readSettings">, source: Source, conten
 }
 
 /** Only read-only layout, daemon and Plex verification. Never stages publication, scans Plex, or modifies a file. */
-export async function verifyTvPackRetirement(repo: Access<"readSettings" | "getJsonState">, pack: Pack, candidate: RetirementDaemonSnapshot,
+export async function verifyTvPackRetirement(repo: Pick<PackInventory, "readSettings"> & MountRead, pack: Pack, candidate: RetirementDaemonSnapshot,
   daemon: RetirementDaemon, active: () => void, library?: PackRetirementLibrary) {
-  const deadline = AbortSignal.any([AbortSignal.timeout(8_000), ...(currentEffects() ? [currentEffects()!.signal] : [])]);
-  const plex = library ?? new PlexTvLibrary(pack.plex, Object.assign((input: Parameters<typeof fetch>[0], init?: RequestInit) =>
-    boundedStewardshipFetch(input, { ...init, signal: AbortSignal.any([deadline, ...(init?.signal ? [init.signal] : [])]) }),
-    { preconnect: fetch.preconnect }));
+  const plex = library ?? pack.plex;
   active();
   if (!await plex.verify(pack.entry, pack.files)) throw new Error("Plex no longer verifies every exact selected episode and path");
   active();

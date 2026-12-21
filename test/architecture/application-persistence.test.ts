@@ -1,14 +1,16 @@
 import type { Database } from "bun:sqlite";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { openDatabase } from "../../src/db";
 import { JobStore } from "../../src/db/job-store";
 import { OperationStore } from "../../src/db/operations";
 import { observeRetentionDisk } from "../../src/media/retention-filesystem";
 import { seerrInstance } from "../../src/movies/seerr";
 import { LostLease } from "../../src/runtime/lease";
-import { processJob } from "../../src/worker/dispatcher";
+import { workerInvoker } from "../../src/worker/invoker";
+import { syncSeerrRequests } from "../../src/movies/dual-write";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 import { movieLibrary } from "../fixtures/movie-library";
+import { fixtureMovie } from "../fixtures/movie-services";
 import { createFixtureSeerrSource, seerrRequest } from "../fixtures/seerr";
 
 test("A3.1 commit admission transfer and promotion atomically and roll back interrupted writes", async () => {
@@ -25,6 +27,22 @@ const url = "https://seerr.invalid";
 const instance = seerrInstance(url);
 const baseline = seerrRequest(1);
 const through = seerrRequest(2).updatedAt;
+
+function observeSync() {
+  const invocation = spyOn(workerInvoker, "invoke");
+  return {
+    [Symbol.dispose]() { invocation.mockRestore(); },
+    commands() {
+      expect(invocation.mock.calls).toHaveLength(1);
+      const [kind, operation, dependencies] = invocation.mock.calls[0]!;
+      expect(kind).toBe("movie_dual_write_sync");
+      expect(Object.is(operation, syncSeerrRequests)).toBe(true);
+      const sync = dependencies as Parameters<typeof syncSeerrRequests>[0];
+      if (!("advance" in sync)) throw Error("Expected an incremental sync");
+      return sync;
+    },
+  };
+}
 
 // Keep savepoints in their parent transaction, but never credit a check in
 // a transaction that ended before the write (including an autocommit write).
@@ -106,7 +124,8 @@ test("A3.2 let another writer commit while the worker waits outside its transact
     const sync = repo.createJob({ type: "movie_dual_write_sync" });
     const { source, calls } = createFixtureSeerrSource([baseline]);
     db.exec("PRAGMA busy_timeout=0");
-    let read!: () => void;
+    using invocation = observeSync();
+    using scope = spyOn(repo, "forExecution");
     expect(await whileWaiting(pause => operationDispatcher({ ...f.context, seerrSource: {
       ...source, async changes(since) {
         expect(db.inTransaction).toBe(false);
@@ -114,18 +133,15 @@ test("A3.2 let another writer commit while the worker waits outside its transact
         await pause();
         return { ...page, through };
       },
-    } }, {
-      processJob(ctx, row) {
-        read = () => {
-          expect(ctx.repo.identity.getUserById(f.user.id)?.id).toBe(f.user.id);
-          expect(ctx.repo.jobExecutionGeneration(row.id)).toBe(0);
-          expect(ctx.repo.movieSeerr.feed(instance)?.cursor).toBe(baseline.createdAt);
-        };
-        return processJob(ctx, row);
-      },
-    })(), () => {
+    } })(), () => {
       compete(sync.id, "provider");
-      peer.transaction(read).immediate();
+      const reader = repo.forExecution(scope.mock.calls[0]![0]);
+      const commands = invocation.commands();
+      peer.transaction(() => {
+        expect(reader.identity.getUserById(f.user.id)?.id).toBe(f.user.id);
+        expect(reader.jobExecutionGeneration(sync.id)).toBe(0);
+        expect(commands.feed()?.cursor).toBe(baseline.createdAt);
+      }).immediate();
     })).toBe(true);
     expect(calls.changes).toEqual([baseline.createdAt]);
     expect(writer.getJobStatus(sync.id)).toBe("succeeded");
@@ -157,31 +173,32 @@ test("A3.2 fence stale write handles after takeover or cancellation during IO", 
       const job = repo.createJob({ type: "movie_dual_write_sync" });
       const id = repo.getJobExecution(job.id)!.run_id;
       const { source, calls } = createFixtureSeerrSource([baseline]);
-      let saved!: (action: () => void) => void;
-      const handles: Array<() => void> = [];
+      using invocation = observeSync();
+      using scope = spyOn(repo, "forExecution");
       const run = whileWaiting(pause => operationDispatcher({ ...f.context, seerrSource: {
         ...source, async changes(since) {
           const page = await source.changes(since);
           await pause();
           return { ...page, through };
         },
-      } }, {
-        processJob(ctx, row) {
-          const feed = ctx.repo.movieSeerr;
-          const identity = ctx.repo.identity;
-          const items = ctx.repo.itemJobs.store;
-          handles.push(
-            feed.advance.bind(feed, instance, through),
-            identity.upsertUser.bind(identity, { provider: "local", providerUserId: "stale", username: "stale" }),
-            ctx.repo.admit.bind(ctx.repo, { kind: "movie", targetId: f.request.targetId, reason: "initial" }),
-            items.request.bind(items, { id: "stale", userId: f.user.id, family: "example", workId: "example:stale",
-              items: [{ id: "stale:item", format: "track", policyKey: "default" }] }),
-          );
-          saved = ctx.repo.transaction.bind(ctx.repo);
-          return processJob(ctx, row);
-        },
-      })(), () => {
+      } })(), () => {
         expect(db.inTransaction).toBe(false);
+        const sync = invocation.commands();
+        // Identity and item writers do not belong to sync. Scope independent
+        // handles with the very same live lease and generation check.
+        expect(scope.mock.calls).toHaveLength(1);
+        const scoped = repo.forExecution(scope.mock.calls[0]![0]);
+        const saved = scoped.transaction.bind(scoped);
+        const { identity } = scoped;
+        const items = scoped.itemJobs.store;
+        const approved = seerrRequest(2);
+        const handles = [
+          sync.advance.bind(sync, through),
+          identity.upsertUser.bind(identity, { provider: "local", providerUserId: `seerr:${instance}:${approved.requestedBy.id}`, username: "stale" }),
+          sync.admitApproved.bind(sync, approved, fixtureMovie),
+          items.request.bind(items, { id: "stale", userId: f.user.id, family: "example", workId: "example:stale",
+            items: [{ id: "stale:item", format: "track", policyKey: "default" }] }),
+        ];
         const current = operations.get(id)!;
         if (!current.lease) throw Error("Expected a running lease");
         const claim = { ...current, lease: current.lease };
@@ -192,6 +209,7 @@ test("A3.2 fence stale write handles after takeover or cancellation during IO", 
         expect(() => saved(() => {
           for (const write of handles) write();
           expect(repo.movieSeerr.feed(instance)?.cursor).toBe(through);
+          expect(sync.imported(approved.id)).toBe(true);
           expect(repo.listJobsByType("movie_acquire")).toHaveLength(1);
           expect(repo.itemJobs.store.item("stale:item").claims).toBe(1);
           expect(repo.identity.listUsers()).toHaveLength(2);
@@ -237,6 +255,7 @@ test("A3.2 fence stale write handles after takeover or cancellation during IO", 
       expect(calls.changes).toEqual([baseline.createdAt]);
       expect(repo.identity.listUsers().map(user => user.id)).toEqual([f.user.id]);
       expect(writer.listJobsByType("movie_acquire")).toHaveLength(0);
+      expect(repo.movieSeerr.origin(instance, 2)).toBeNull();
       expect(peer.query("SELECT id FROM lifecycle_works WHERE id='example:stale'").get()).toBeNull();
       expect(operations.get(id)).toMatchObject({
         status: fault === "cancel" ? "cancelled" : "running", failures: 0,

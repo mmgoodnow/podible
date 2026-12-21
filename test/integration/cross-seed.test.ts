@@ -9,28 +9,27 @@ import path from "node:path";
 import os from "node:os";
 import bencode from "bencode";
 import { createHash, randomUUID } from "node:crypto";
-import { InventoryStore } from "@podible/lifecycle/store";
-import { claimJob } from "../../src/worker/operation-admission";
-import { runJobOperation } from "../../src/worker/job-operation";
+import { InventoryStore, VersionStore } from "@podible/lifecycle/store";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
+import { OperationStore } from "../../src/db/operations";
 import { BooksRepo } from "../../src/repo";
 import { MetainfoHttpError } from "../../src/media/offers";
 import { createFixtureMovieServices, fixtureMovie, fixtureFacts } from "../fixtures/movie-services";
-import { testWorker } from "../fixtures/native-worker";
+import { testWorker, type WorkerHost } from "../fixtures/native-worker";
 import { crossSeedCommandSchema, crossSeedCommandHash } from "../../src/media/cross-seed-state";
 import { queueCrossSeed, crossSeedPlan, crossSeedOffer, queueSelectedCrossSeeds, reuseCandidate } from "../../src/media/cross-seed";
 import { indexerTrafficPrometheus } from "../../src/media/indexer-traffic";
 import { rememberSelectedCopies, selectedCopyOffer } from "../../src/media/selected-copies";
-import { discoverCrossSeeds } from "../../src/worker/feed-matching";
+import { discoveryTick, feedTask } from "../fixtures/feed-worker";
 import { canReuse } from "../../src/media/reuse-policy";
 import { assertCrossSeedDemand } from "../../src/media/cross-seed";
 import { hashSessionToken } from "../../src/auth";
 import { createPodibleFetchHandler } from "../../src/http";
 import { jobLockKeys, lockSetsConflict } from "../../src/worker/locks";
 import { type TorrentRef, type DownloadLocation } from "../../src/media/torrent-client";
-import type { WorkerContext } from "../../src/worker/context";
 import { materializeReuseLayout } from "../../src/media/reuse-layout";
-import { publishTvVersion, tvRoots, tvViewEntries } from "../../src/tv/publication";
+import { fixtureServices } from "../fixtures/tv-services";
+import { tvRoots, tvViewEntries } from "../../src/tv/publication";
 import { fixture, execute } from "../fixtures/cross-seed";
 
 test.each(["http", "network", "inventory"])("detached Activity explains a failed reuse step and clears it on retry: %s", async scenario => {
@@ -700,29 +699,34 @@ test("TV publication advances selection while same-target reuse proofs remain se
       if (!firstHeld) { firstHeld = true; await hold; }
       return materializeReuseLayout(input);
     };
-    runtime = await testWorker(f.ctx);
+    const tv = fixtureServices(f.root);
+    tv.addRelease("replacement", ["tvdb:70101"]);
+    let verified = false;
+    tv.services.library.verify = async (_entry, files) => {
+      verified = files.length === 1 && files[0]!.episodes[0]!.refs.some(ref => ref.provider === "tvdb" && ref.id === "70101");
+      return verified;
+    };
+    runtime = await testWorker({...f.ctx, tvServices: tv.services});
     const until = async (check: () => boolean) => {
       const end = Date.now() + 4000;
       while (!check()) { if (Date.now() > end) throw new Error("Concurrent TV publication timed out"); await Bun.sleep(10); }
     };
     await runtime.reconcile(); await until(() => firstHeld);
     const second = queueCrossSeed(f.repo, { ...command, operationId: randomUUID() });
-    const id = randomUUID(), relativePath = `files/${id.slice(0, 2)}/${id}.mkv`, replacement = "replacement episode";
-    await fs.mkdir(path.dirname(path.join(f.root, "objects", relativePath)), { recursive: true });
-    await fs.writeFile(path.join(f.root, "objects", relativePath), replacement, { mode: 0o444 });
-    const publication = queueTvAcquisition(f.repo, request.requestId, "recovery").acquisition;
-    const nextVersion = f.repo.tv.recordVersion(publication.id, { identityVerified: true }, [{ id, relativePath,
-      sizeBytes: replacement.length, probe: {}, episodeIds: request.episodeIds }]);
-    const claim = claimJob(f.repo, "tv_acquire")!;
-    await runJobOperation(f.repo, claim, "publish-failed", async (repo, job, assertActive) => {
-      expect(job.id).toBe(publication.job_id!);
-      await publishTvVersion({ repo: repo.tv, assertActive,
-        roots: tvRoots(f.root, "/server/tv"), targetId: request.targetId, versionId: nextVersion,
-        library: { scan: async () => {}, verify: async (_entry, files) => files.length === 1 &&
-          files[0]!.episodes[0]!.refs.some(ref => ref.provider === "tvdb" && ref.id === "70101") } });
-      return { to: "done" };
+    // Unpublish the episode, not its intact source. Only a missing episode
+    // is eligible for a real recovery acquisition.
+    f.repo.transaction(() => {
+      const scope = "tv:" + request.targetId;
+      expect(new VersionStore(f.db).deselect(scope, f.repo.tv.target(request.targetId)!.revision,
+        scope + ":" + request.episodeIds[0]).changes).toBe(1);
     });
+    const publication = queueTvAcquisition(f.repo, request.requestId, "recovery").acquisition;
     await runtime.reconcile();
+    await until(() => ["succeeded", "failed"].includes(f.repo.getJobStatus(publication.job_id!)!));
+    expect(verified).toBe(true);
+    const nextVersion = f.repo.tv.activeEpisodes(request.targetId)[0]!.version_id;
+    expect(nextVersion).not.toBe(oldVersion);
+    const {relativePath} = f.repo.tv.version(nextVersion)!.files[0]!;
     expect(f.repo.getJobStatus(publication.job_id!)).toBe("succeeded");
     expect(f.repo.getJobStatus(second.jobId)).toBe("queued");
     expect(f.repo.tv.activeEpisodes(request.targetId)).toEqual([{ episode_id: request.episodeIds[0]!, version_id: nextVersion }]);
@@ -817,7 +821,7 @@ test("completed targets are considered by RSS without per-title searches or wait
   try {
     const job = f.repo.createJob({ type: "torrent_reuse_feed", payload: { releaseIds: [f.command.releaseId] } });
     const ctx = { ...f.ctx, movieFeedMatcher: async () => [{ targetId: f.command.scope.targetId, releaseIndexes: [0], reason: "Same movie, another tracker" }] };
-    await discoverCrossSeeds(ctx, job); await discoverCrossSeeds(ctx, job);
+    await feedTask(ctx, job); await feedTask(ctx, job);
     const operations = f.repo.crossSeed.receipts();
     expect(operations).toHaveLength(1); expect(operations[0]!.command.scope).toEqual(f.command.scope);
     expect(f.counts().adds).toBe(0);
@@ -862,7 +866,7 @@ test("RSS reuse queues every routed release rather than silently dropping the fi
       ...entry.result, guid: `extra-${i}`, infoHash: null,
     })), now);
     const job = f.repo.createJob({ type: "torrent_reuse_feed", payload: { releaseIds: ids } });
-    await discoverCrossSeeds({ ...f.ctx, movieFeedMatcher: async () => [{ targetId: f.command.scope.targetId,
+    await feedTask({ ...f.ctx, movieFeedMatcher: async () => [{ targetId: f.command.scope.targetId,
       releaseIndexes: ids.map((_, i) => i), reason: "Same work" }] }, job);
     expect(f.repo.crossSeed.receipts()).toHaveLength(6);
   } finally { await f.cleanup(); }
@@ -969,33 +973,27 @@ test("feed retry rematches the reduced scope after live eviction", async () => {
     f.repo.movies.finishAcquisition(acquisition.id);
     setJob(f.repo, acquisition.job_id!, { status: "succeeded" });
     const job = f.repo.createJob({ type: "torrent_reuse_feed", payload: { releaseIds: [f.command.releaseId] }, maxAttempts: 1 });
-    let interrupted = false, matches = 0;
-    const context: WorkerContext = { ...f.ctx, movieFeedMatcher: async ({ targets }) => {
+    let matches = 0;
+    const context: WorkerHost = { ...f.ctx, movieFeedMatcher: async ({ targets }) => {
       matches++; return targets.map(target => ({ targetId: target.targetId, releaseIndexes: [0], reason: "Fixture routing" }));
     } };
-    const run = async () => {
-      const runtime = await testWorker(context, {
-         processJob: async (ctx, current) => {
-          if (current.id !== job.id) return "done";
-          const result = await discoverCrossSeeds(ctx, current);
-          if (!interrupted) {
-            interrupted = true;
-            expect(f.repo.crossSeed.receipts().length).toBeGreaterThan(0);
-            const key = { namespace: "movie-target" as const, id: String(f.command.scope.targetId) };
-            f.repo.retention.evict(key, { expectedRevision: f.repo.retention.get(key)!.revision, reason: "Fixture eviction" });
-            throw new Error("Lost completion after target eviction");
-          }
-          return result;
-        },
-      });
-      try {
-        await runtime.reconcile(); const deadline = Date.now() + 10_000;
-        while (!["failed", "succeeded"].includes(f.repo.getJob(job.id)?.status ?? "")) {
-          if (Date.now() > deadline) throw new Error("Feed replay timed out"); await Bun.sleep(10);
-        }
-      } finally { await runtime.stop(); }
-    };
-    await run(); expect(f.repo.getJob(job.id)?.status).toBe("failed");
+    const run = () => discoveryTick(context, job.id);
+    // Fail only the acknowledgement after dispatch. The retry itself uses
+    // ordinary admission and the committed feed decisions.
+    const runId = f.repo.getJobExecution(job.id)!.run_id;
+    const advance = OperationStore.prototype.advance;
+    let interrupted = false;
+    const fault = spyOn(OperationStore.prototype, "advance").mockImplementation(function(this: OperationStore, claim, apply) {
+      if (claim.id !== runId || interrupted) return advance.call(this, claim, apply);
+      interrupted = true;
+      expect(f.repo.crossSeed.receipts().length).toBeGreaterThan(0);
+      const key = { namespace: "movie-target" as const, id: String(f.command.scope.targetId) };
+      f.repo.retention.evict(key, { expectedRevision: f.repo.retention.get(key)!.revision, reason: "Fixture eviction" });
+      throw new Error("Lost completion after target eviction");
+    });
+    try { await expect(run()).rejects.toThrow("Lost completion after target eviction"); }
+    finally { fault.mockRestore(); }
+    expect(f.repo.getJob(job.id)?.status).toBe("failed");
     f.repo.retryJob(job.id); await run();
     expect(f.repo.getJob(job.id)?.status).toBe("succeeded");
     expect(matches).toBe(2);

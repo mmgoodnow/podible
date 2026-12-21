@@ -1,6 +1,6 @@
-import type { Access } from "../runtime/store-ports";
+import type { SettingsStore } from "../db/settings-store";
 import { isVideoExtension } from "@podible/video/containers";
-import { recoveryContained, recoveryDirectory, recoveryIdentity, recoveryStat, type RecoveryMount } from "./recovery-filesystem";
+import { readMountPin, recoveryContained, recoveryDirectory, recoveryIdentity, recoveryStat, type MountRead, type RecoveryMount } from "./recovery-filesystem";
 import { objectPath } from "./storage-paths";
 import { promises as fs } from "node:fs";
 import path from "node:path";
@@ -12,8 +12,8 @@ import { initializeManagedContent } from "./library-view";
 function key(root: string) {
   return `movie-content-mount:${createHash("sha256").update(path.resolve(root)).digest("hex")}`;
 }
-export async function assertVideoStorage(repo: Access<"getJsonState">, contentRoot: string) {
-  const expected = repo.getJsonState<string>(key(contentRoot));
+export async function assertVideoStorage(repo: MountRead, contentRoot: string) {
+  const expected = readMountPin(repo, contentRoot);
   if (!expected)
     throw new Error("Video content storage has not been initialized");
   const marker = path.join(contentRoot, ".podible-content.json");
@@ -33,7 +33,7 @@ export async function assertVideoStorage(repo: Access<"getJsonState">, contentRo
     );
 }
 export async function prepareVideoStorage(
-  repo: Access<"getJsonState" | "setJsonState">,
+  repo: Pick<SettingsStore, "getJsonState" | "setJsonState">,
   contentRoot: string,
 ) {
   if (!repo.getJsonState<string>(key(contentRoot))) {

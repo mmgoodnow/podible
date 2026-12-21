@@ -35,7 +35,9 @@ export function allTrackerRetirementEvidence(value: unknown, now: number) {
 export function knownTrackerSet(value: unknown, now: number) {
   return trackerSet(value,now,false);
 }
-export function readRetirementEvidence(repo: Pick<SettingsStore, "getJsonState">, bindingKey: string): RetirementEvidence | null {
+export type EvidenceRead = Pick<SettingsStore, "getJsonState"> | { evidence(key: string): RetirementEvidence | null };
+export function readRetirementEvidence(repo: EvidenceRead, bindingKey: string): RetirementEvidence | null {
+  if ("evidence" in repo) return repo.evidence(bindingKey);
   const parsed = retirementEvidenceSchema.safeParse(repo.getJsonState(prefix + bindingKey));
   return parsed.success ? parsed.data : null;
 }

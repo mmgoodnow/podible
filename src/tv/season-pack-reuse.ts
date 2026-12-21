@@ -1,6 +1,6 @@
 import { playableVideoMember } from "@podible/video/containers";
 import path from "node:path";
-import type { Access } from "../runtime/store-ports";
+import type { TvVersion } from "./types";
 import { captureReuseFile, captureReuseRoot } from "../media/reuse-layout";
 import { planContentReuse, type ReuseSourceFile } from "../media/reuse-plan";
 import { type TvSeasonSelection } from "./season-promotion";
@@ -8,7 +8,10 @@ import { type TvSeasonSelection } from "./season-promotion";
 export const seasonPackReuseRatio = 0.5;
 
 export async function planSeasonPackPrefill(input: {
-  repo: Access<"tv" | "releaseHealth">; contentRoot: string; selection: TvSeasonSelection;
+  repo: {
+    tv: { version(id:number): TvVersion | null };
+    releaseHealth: { isContentFileBlocked(id:string): boolean };
+  }; contentRoot: string; selection: TvSeasonSelection;
   metadata: { infoHash: string; files: { path: string; size: number }[] }; active: () => void;
 }): Promise<Array<[string, ReuseSourceFile]>> {
   const { repo, contentRoot, selection, metadata, active } = input;

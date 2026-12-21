@@ -1,5 +1,4 @@
-import { assertActive, log, type Lease, type LogSink } from "@podible/application/capabilities";
-import { type Stores, type Settings } from "../runtime/capabilities";
+import { log, type LogSink } from "@podible/application/capabilities";
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -9,7 +8,6 @@ import { runEffectId } from "../runtime/execution-effects";
 import { createHash } from "node:crypto";
 
 import type { BookRow, JobRow } from "../app-types";
-import type { Access } from "../runtime/store-ports";
 import { htmlToPlainText } from "../utils/strings";
 
 import { coverDirectoryForBook } from "./covers";
@@ -50,18 +48,17 @@ export function buildGeneratedCoverPrompt(book: BookRow, settingsTitle: string):
   ].join("\n");
 }
 
-type CoverGenerationDeps = {
-  generateImage?: (book: BookRow, apiKey: string, repo: Access<"getSettings">) => Promise<Buffer>;
-  watermark?: (bytes: Uint8Array) => Promise<Buffer>;
+export type CoverGenerationDeps = {
+  generateImage(): Promise<Buffer>;
+  watermark(bytes: Uint8Array): Promise<Buffer>;
 };
 
-async function generateImage(book: BookRow, apiKey: string, repo: Access<"getSettings">): Promise<Buffer> {
+export async function generateImage(prompt: string, apiKey: string, timeout: number): Promise<Buffer> {
   if (!apiKey.trim()) throw new Error("OpenAI API key not configured");
-  const settings = repo.getSettings();
-  const client = new OpenAI({ apiKey, timeout: settings.agents.timeoutMs });
+  const client = new OpenAI({ apiKey, timeout });
   const response = await client.images.generate({
     model: COVER_IMAGE_MODEL,
-    prompt: buildGeneratedCoverPrompt(book, settings.feed.title),
+    prompt,
     size: "1024x1024",
     quality: "low",
     output_format: "jpeg",
@@ -75,28 +72,32 @@ async function generateImage(book: BookRow, apiKey: string, repo: Access<"getSet
   return generatedBytes;
 }
 
-export async function generateCoverForBook(
-  repo: Access<"catalog" | "transaction" | "getSettings">,
-  bookId: number,
-  apiKey: string,
-  options?: { ctx: Lease; deps?: CoverGenerationDeps }
-): Promise<string> {
-  const book = repo.catalog.getBookRow(bookId);
-  if (!book) throw new Error(`Book ${bookId} not found`);
-  if (book.cover_path) return book.cover_path;
-  assertActive(options?.ctx);
-
-  const coverDir = coverDirectoryForBook(repo, book);
-  await mkdir(coverDir, { recursive: true });
+export function coverArtifacts(libraryRoot: string, book: BookRow) {
+  const bookId = book.id;
+  const coverDir = coverDirectoryForBook(libraryRoot, book);
   const identity = createHash("sha256").update(runEffectId(["cover", bookId]) ?? `book:${bookId}`).digest("hex").slice(0, 24);
   const rawPath = path.join(coverDir, `.cover-${identity}.raw.jpg`);
   const markedPath = path.join(coverDir, `.cover-${identity}.marked.jpg`);
+  const publicationDirectory = path.join(coverDir, ".generated-covers", identity);
+  const coverPath = path.join(publicationDirectory, GENERATED_COVER_FILENAME);
+  return { bookId, coverDir, rawPath, markedPath, publicationDirectory, coverPath };
+}
+
+type CoverTarget = ReturnType<typeof coverArtifacts> & CoverGenerationDeps & {
+  currentCover(): string | null;
+  publishIfMissing(): string;
+};
+
+async function generateCoverForBook(target: CoverTarget, active: () => void): Promise<string> {
+  const { coverDir, rawPath, markedPath, publicationDirectory, coverPath } = target;
+  active();
+  await mkdir(coverDir, { recursive: true });
   const writeArtifact = async (target: string, bytes: Uint8Array) => {
+    active();
     const temporary = `${target}.tmp`;
     await writeFile(temporary, bytes);
-    assertActive(options?.ctx);
+    active();
     await rename(temporary, target);
-    return target;
   };
   const hasArtifact = async (target: string): Promise<boolean> => {
     try {
@@ -106,34 +107,31 @@ export async function generateCoverForBook(
       throw error;
     }
   };
-  assertActive(options?.ctx);
+  active();
   if (!(await hasArtifact(rawPath))) {
-    const bytes = await (options?.deps?.generateImage ?? generateImage)(book, apiKey, repo);
+    active();
+    const bytes = await target.generateImage();
     await writeArtifact(rawPath, bytes);
   }
-  assertActive(options?.ctx);
+  active();
   if (!(await hasArtifact(markedPath))) {
-    const bytes = await (options?.deps?.watermark ?? watermarkGeneratedCover)(await readFile(rawPath));
+    const raw = await readFile(rawPath);
+    active();
+    const bytes = await target.watermark(raw);
     await writeArtifact(markedPath, bytes);
   }
-  const publicationDirectory = path.join(coverDir, ".generated-covers", identity);
-  const coverPath = path.join(publicationDirectory, GENERATED_COVER_FILENAME);
-  assertActive(options?.ctx);
-  const current = repo.catalog.getBookRow(bookId);
-  if (!current) throw new Error(`Book ${bookId} no longer exists`);
-  if (current.cover_path) return current.cover_path;
+  active();
+  const current = target.currentCover();
+  if (current) return current;
   const bytes = await readFile(markedPath);
   // Publication never overwrites an image another execution has already selected.
-  assertActive(options?.ctx);
-  const latest = repo.catalog.getBookRow(bookId);
-  if (latest?.cover_path) return latest.cover_path;
+  active();
+  const latest = target.currentCover();
+  if (latest) return latest;
   await mkdir(publicationDirectory, { recursive: true });
   await writeArtifact(coverPath, bytes);
-  repo.transaction(() => {
-    assertActive(options?.ctx);
-    if (!repo.catalog.getBookRow(bookId)?.cover_path) repo.catalog.updateBookMetadata(bookId, { coverPath });
-  });
-  return repo.catalog.getBookRow(bookId)?.cover_path ?? coverPath;
+  active();
+  return target.publishIfMissing();
 }
 
 export async function watermarkGeneratedCover(bytes: Uint8Array): Promise<Buffer> {
@@ -171,7 +169,11 @@ export async function watermarkGeneratedCover(bytes: Uint8Array): Promise<Buffer
 }
 
 export async function watermarkLegacyGeneratedCovers(
-  repo: Access<"catalog">,
+  repo: { catalog: {
+    listAllBooks(): readonly { id: number }[];
+    getBookRow(id: number): Pick<BookRow, "id" | "cover_path"> | null;
+    updateBookMetadata(id: number, patch: { coverPath: string }): void;
+  } },
   onLog: (message: string) => void = console.log
 ): Promise<{ updated: number; failed: number }> {
   let updated = 0;
@@ -267,35 +269,23 @@ async function runFfmpeg(args: string[]): Promise<void> {
   }
 }
 
-export function queueMissingCoverGeneration(repo: Access<"catalog" | "getSettings" | "listJobsByType" | "createJob">, bookId: number): JobRow | null {
-  const book = repo.catalog.getBookRow(bookId);
-  if (!book || book.cover_path) return null;
-  if (!repo.getSettings().agents.apiKey.trim()) return null;
-  const existing = repo.listJobsByType("cover_generation").find((job) => {
-    if (job.book_id !== bookId || (job.status !== "queued" && job.status !== "running")) return false;
-    return true;
-  });
-  if (existing) return existing;
-  return repo.createJob({
-    type: "cover_generation",
-    bookId,
-    maxAttempts: 2,
-    payload: { reason: "missing_cover" },
-  });
+export function queueMissingCoverGeneration(queue: {
+  missing(): boolean;
+  configured(): boolean;
+  pending(): JobRow | undefined;
+  enqueue(): JobRow;
+}): JobRow | null {
+  if (!queue.missing() || !queue.configured()) return null;
+  return queue.pending() ?? queue.enqueue();
 }
 
-export async function processCoverGenerationJob(ctx: Stores<"catalog" | "transaction" | "getSettings"> & Settings<"agents"> & Lease & LogSink, job: JobRow, deps?: CoverGenerationDeps): Promise<"done"> {
-  assertActive(ctx);
-  if (!job.book_id) {
-    return "done";
-  }
-  const settings = ctx.getSettings();
-  const book = ctx.repo.catalog.getBookRow(job.book_id);
-  if (!book || book.cover_path) {
-    return "done";
-  }
-  const coverPath = await generateCoverForBook(ctx.repo, book.id, settings.agents.apiKey, { ctx, deps });
-  log(ctx, `[cover-generation] job=${job.id} book=${book.id} cover=${coverPath}`);
+export async function processCoverGenerationJob(
+  ctx: LogSink & { active(): void; target: CoverTarget | null }, jobId: number
+): Promise<"done"> {
+  ctx.active();
+  if (!ctx.target) return "done";
+  const coverPath = await generateCoverForBook(ctx.target, ctx.active);
+  log(ctx, `[cover-generation] job=${jobId} book=${ctx.target.bookId} cover=${coverPath}`);
   return "done";
 }
 

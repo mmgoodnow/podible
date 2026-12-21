@@ -1,13 +1,13 @@
-import type { Access } from "../runtime/store-ports";
+import type { StorageRoots } from "./managed-roots";
 import path from "node:path";
 import { promises as fs } from "node:fs";
 import { z } from "zod";
-import { stewardshipConnection, type StewardshipConnection } from "./torrent-stewardship";
+import type { StewardshipConnection } from "./torrent-stewardship";
 import { verifyStewardshipDirectory, stewardshipBinding } from "./torrent-stewardship";
 import { captureReuseRoot } from "./reuse-layout";
-import { managedRoots, rootIds } from "./formats";
+import { managedRoots, rootIds } from "./managed-roots";
 import { storagePaths } from "./managed-storage";
-import { advanceTransferCounter, metricDigest, normalizeTrackerHost, type MetricInventory, type MetricRecord } from "./transfer-metrics";
+import { advanceTransferCounter, metricDigest, normalizeTrackerHost, type MetricInventory, type MetricRecord, type TransferMetricsRepo } from "./transfer-metrics";
 
 const count = z.number().int().nonnegative().safe();
 const nullableCount = count.nullish().transform(value => value ?? null);
@@ -58,7 +58,41 @@ async function directory(value: string) {
   if (!stat.isDirectory() || stat.isSymbolicLink() || await fs.realpath(value) !== value) throw new Error("Unverified torrent directory");
   return String(stat.dev);
 }
-async function ownedDirectory(repo: Access<"readSettings" | "crossSeed">, record: MetricInventory, clientId: string, actual: z.infer<typeof rowSchema>) {
+export function metricReader(connection: StewardshipConnection | null, now: number, active: () => void) {
+  if (!connection) return null;
+  return {
+    clientId: connection.clientId,
+    async sample(ids: string[]) {
+      active();
+      const response = await connection.get(ids, [...fields]);
+      active();
+      if (!Array.isArray(response.torrents) || response.torrents.length > 100) throw new Error("Invalid telemetry batch");
+      return response.torrents.flatMap(value => {
+        const parsed = rowSchema.safeParse(value);
+        if (!parsed.success) return [];
+        const { trackerStats, ...row } = parsed.data;
+        const complete = row.totalSize !== null && row.haveValid === row.totalSize && row.haveUnchecked === 0 && row.error !== 3;
+        return [{ ...row, complete, trackers: sanitizedMetricTrackers(trackerStats, now),
+          swarm: row.error === 0 ? swarm(trackerStats, now, complete) : undefined }];
+      });
+    },
+  };
+}
+
+export type TransferSamples = Pick<TransferMetricsRepo, "record"> & {
+  now: number;
+  active(): void;
+  reader: ReturnType<typeof metricReader>;
+  readSettings(): StorageRoots | null;
+  bookReuse(clientId: string, nativeId: string): boolean;
+  learn(at: string): void;
+  page(after: number): MetricInventory[];
+  attribution(record: MetricInventory): Pick<MetricRecord, "crossSeed" | "contents">;
+  save(record: MetricInventory, metric: MetricRecord): void;
+  finish(at: string, reason: string | null): void;
+};
+
+async function ownedDirectory(repo: Pick<TransferSamples, "readSettings" | "bookReuse">, record: MetricInventory, clientId: string, actual: z.infer<typeof rowSchema>) {
   if (record.client_id !== clientId || actual.hashString.toLowerCase() !== record.native_id || !/^[a-f0-9]{40}$/.test(record.native_id))
     throw new Error("Torrent identity mismatch");
   const location = z.object({ rootId: z.enum(rootIds), relativePath: z.string().min(1) }).strict().parse(JSON.parse(record.location_json));
@@ -78,9 +112,7 @@ async function ownedDirectory(repo: Access<"readSettings" | "crossSeed">, record
     if (!binding) throw new Error("Book binding mismatch");
     await verifyStewardshipDirectory(repo, binding);
   } else if (location.rootId === "books") {
-    const owner = repo.crossSeed.registrationOwner({ clientId, nativeId: record.native_id });
-    const receipt = owner ? repo.crossSeed.receipt(owner) : null;
-    if (!receipt || !["audio", "ebook"].includes(receipt.command.scope.media)) throw new Error("Unknown book reuse owner");
+    if (!repo.bookReuse(clientId, record.native_id)) throw new Error("Unknown book reuse owner");
     const ownedRoot = await captureReuseRoot({ rootPath: path.join(managed, "reuse"), markerName: ".podible-reuse-root.json", ownerId: clientId });
     if (!expected.startsWith(ownedRoot.path + path.sep)) throw new Error("Book reuse escaped its root");
   }
@@ -88,50 +120,41 @@ async function ownedDirectory(repo: Access<"readSettings" | "crossSeed">, record
 }
 
 /** Bounded batches of every registered identity, independent of domain acquisition tables. No controls. */
-export async function collectTransferMetrics(repo: Access<"transferMetrics" | "transaction" | "crossSeed" | "readSettings">, adapters: TransferMetricsAdapters = {},
-    finish?: (at: string, reason: string | null) => void) {
-  const now = (adapters.now ?? Date.now)(), at = new Date(now).toISOString(), metrics = repo.transferMetrics;
-  adapters.assertActive?.();
-  repo.transaction(() => metrics.learnCachedTrackers(at));
-  const connection = stewardshipConnection({ connection: adapters.connection });
-  const receipts = metrics.receipts(), byOwner = new Map(receipts.map(receipt => [receipt.command.operationId, receipt]));
+export async function collectTransferMetrics(metrics: TransferSamples) {
+  const { now, reader: connection, active } = metrics;
+  const at = new Date(now).toISOString();
+  active();
+  metrics.learn(at);
   let after = 0, scanned = 0, unavailableReason: string | null = connection ? null : "Private Transmission telemetry is unavailable.";
   for (;;) {
-    adapters.assertActive?.();
-    const records = metrics.inventory(after, 100);
+    active();
+    const records = metrics.page(after);
     if (!records.length) break;
     if (scanned >= 10000) { unavailableReason = "The collection bound was reached; remaining records are not reported as zero."; break; }
-    let rows: z.infer<typeof rowSchema>[] = [];
+    let rows: Awaited<ReturnType<NonNullable<typeof connection>["sample"]>> = [];
     if (connection) {
       try {
         const own = records.filter(record => record.client_id === connection.clientId);
-        if (own.length) {
-          const response = await connection.get(own.map(record => record.native_id), fields);
-          if (!Array.isArray(response.torrents) || response.torrents.length > 100) throw new Error("Invalid telemetry batch");
-          rows = response.torrents.flatMap(value => { const parsed = rowSchema.safeParse(value); return parsed.success ? [parsed.data] : []; });
-        }
+        if (own.length) rows = await connection.sample(own.map(record => record.native_id));
       } catch { unavailableReason = "Some private Transmission telemetry could not be collected."; }
     }
-    adapters.assertActive?.();
+    active();
     for (const record of records) {
       const previous = metrics.record(record.id);
-      const owner = repo.crossSeed.registrationOwner({ clientId: record.client_id, nativeId: record.native_id });
-      const receipt = owner ? byOwner.get(owner) : undefined;
       let metric: MetricRecord = { id: record.id, observedAt: at, verified: false, state: "unknown", complete: false,
         sizeBytes: null, bytesDone: null, uploadedEver: previous?.uploadedEver ?? null, downloadedEver: previous?.downloadedEver ?? null,
         uploadedBytes: previous?.uploadedBytes ?? null, downloadedBytes: previous?.downloadedBytes ?? null,
         uploadBytesPerSecond: null, downloadBytesPerSecond: null, seedSeconds: previous?.seedSeconds ?? null,
         seedSecondsRaw: previous?.seedSecondsRaw ?? null, resets: previous?.resets ?? 0,
-        crossSeed: !!receipt, contents: metrics.contents(record, receipt), trackers: previous?.trackers ?? [], attributionStable: previous?.attributionStable ?? true };
+        ...metrics.attribution(record), trackers: previous?.trackers ?? [], attributionStable: previous?.attributionStable ?? true };
       try {
         const matches = rows.filter(row => row.hashString.toLowerCase() === record.native_id);
         if (!connection || matches.length !== 1) throw new Error("Missing exact owned telemetry");
         const row = matches[0]!;
-        const device = await ownedDirectory(repo, record, connection.clientId, row);
-        const complete = row.totalSize !== null && row.haveValid === row.totalSize && row.haveUnchecked === 0 && row.error !== 3;
-        const trackers = sanitizedMetricTrackers(row.trackerStats, now);
+        const device = await ownedDirectory(metrics, record, connection.clientId, row);
+        const { complete, trackers } = row;
         metric = { ...metric, verified: true, state: ["paused", "checking", "checking", "download-queued", "downloading", "seed-queued", "seeding"][row.status]!,
-          device, swarm: row.error === 0 ? swarm(row.trackerStats,now,complete) : undefined,
+          device, swarm: row.swarm,
           complete, sizeBytes: row.totalSize, bytesDone: row.haveValid, uploadBytesPerSecond: row.rateUpload, downloadBytesPerSecond: row.rateDownload,
           uploadedBytes: advanceTransferCounter(previous?.uploadedEver ?? null, previous?.uploadedBytes ?? null, row.uploadedEver),
           downloadedBytes: advanceTransferCounter(previous?.downloadedEver ?? null, previous?.downloadedBytes ?? null, row.downloadedEver),
@@ -143,18 +166,12 @@ export async function collectTransferMetrics(repo: Access<"transferMetrics" | "t
           resets: metric.resets + Number(row.uploadedEver !== null && previous?.uploadedEver != null && row.uploadedEver < previous.uploadedEver ||
             row.downloadedEver !== null && previous?.downloadedEver != null && row.downloadedEver < previous.downloadedEver) };
       } catch { /* Unverified observations retain historical counters, never current rates/seed size. */ }
-      adapters.assertActive?.();
-      repo.transaction(() => {
-        metrics.writeRecord(record, metric);
-        if (metric.verified) {
-          for (const tracker of metric.trackers) metrics.inferTracker(tracker.host, null, at);
-        }
-      });
+      active();
+      metrics.save(record, metric);
     }
     scanned += records.length; after = records.at(-1)!.id;
   }
-  adapters.assertActive?.();
-  if (finish) finish(at, unavailableReason);
-  else repo.transaction(() => metrics.finishCollection(at, unavailableReason));
-  return { observedAt: at, scanned, unavailableReason };
+  active();
+  metrics.finish(at, unavailableReason);
+  return "done" as const;
 }

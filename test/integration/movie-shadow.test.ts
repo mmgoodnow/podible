@@ -5,12 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import {
-  evaluateMovieShadow,
-  shadowInventory,
-  syncMovieShadow,
-  type MovieShadowServices,
-} from "../../src/movies/shadow";
+import { shadowInventory, type MovieShadowServices } from "../../src/movies/shadow";
+import { dispatchSync } from "../fixtures/sync-worker";
 import { RadarrObserver } from "../../src/movies/shadow-radarr";
 import type { ShadowObservation } from "../../src/movies/shadow-types";
 import { fixtureMovie } from "../fixtures/movie-services";
@@ -78,43 +74,50 @@ test("shadow observes independently, deduplicates immutable inputs, and never mo
     getSettings: () => settings,
     movieShadowServices: services,
   };
+  const sync = () => dispatchSync(db, ctx, repo.createJob({ type: "movie_shadow_sync" }).id);
   try {
     expect(settings.movies).not.toHaveProperty("enabled");
-    await syncMovieShadow(ctx);
+    await sync();
     const first = repo.movieShadow.list()[0]!;
-    await evaluateMovieShadow(ctx, repo.getJob(first.jobId!)!);
-    await syncMovieShadow(ctx);
-    await evaluateMovieShadow(ctx, repo.getJob(first.jobId!)!);
+    // Lose the completion acknowledgement after the case result commits.
+    db.exec(`CREATE TEMP TRIGGER lose_movie_ack BEFORE UPDATE ON operations
+      WHEN NEW.kind='movie_shadow_evaluate' AND NEW.status='done'
+      BEGIN SELECT RAISE(ABORT,'lost evaluation acknowledgement'); END`);
+    await expect(dispatchSync(db, ctx, first.jobId!)).rejects.toThrow("lost evaluation acknowledgement");
+    expect(repo.movieShadow.get(first.id)?.result?.decision).toBe("import");
+    db.exec("DROP TRIGGER lose_movie_ack");
+    await sync();
+    await dispatchSync(db, ctx, first.jobId!);
     expect(calls).toBe(1);
     expect(repo.movieShadow.list()).toHaveLength(1);
     observation.libraryPath = "/library/a-different-path.mkv";
-    await syncMovieShadow(ctx);
+    await sync();
     expect(repo.movieShadow.list()).toHaveLength(1);
     expect(repo.movieShadow.get(first.id)!.result?.decision).toBe("import");
     expect(await fs.readFile(path.join(root, "feature.mkv"), "utf8")).toBe(
       "unaltered fixture bytes",
     );
     await fs.writeFile(path.join(root, "feature.mkv"), "different evidence");
-    await syncMovieShadow(ctx);
+    await sync();
     expect(repo.movieShadow.list(undefined, 50, true)).toHaveLength(2);
     expect(repo.movieShadow.list()).toHaveLength(1);
     observation.sourcePaths = ["/downloads/missing.mkv"];
-    await syncMovieShadow(ctx);
+    await sync();
     const missing = repo.movieShadow.list()[0]!;
-    await evaluateMovieShadow(ctx, repo.getJob(missing.jobId!)!);
+    await dispatchSync(db, ctx, missing.jobId!);
     expect(repo.movieShadow.get(missing.id)!.result?.decision).toBe(
       "unobservable",
     );
     expect(calls).toBe(1);
     await fs.symlink("/etc/passwd", path.join(root, "escape.mkv"));
     observation.sourcePaths = ["/downloads/escape.mkv"];
-    expect((await shadowInventory(observation, settings.movies)).files).toEqual(
+    expect((await shadowInventory(observation, settings.movies.qualityPolicy, settings.movies.shadow.pathMappings)).files).toEqual(
       [],
     );
     expect(repo.movies.targets()).toEqual([]);
     observation.sourcePaths = ["/downloads/feature.mkv"];
     observation.libraryPath = "/downloads/feature.mkv";
-    expect((await shadowInventory(observation, settings.movies)).source).toBe("library-fallback");
+    expect((await shadowInventory(observation, settings.movies.qualityPolicy, settings.movies.shadow.pathMappings)).source).toBe("library-fallback");
   } finally {
     db.close();
     await fs.rm(root, { recursive: true, force: true });

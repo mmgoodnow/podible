@@ -858,15 +858,20 @@ function chapterBoundaryJudgePrompt(ctx: ChapterCurationContext, span: ChapterCu
   ].join("\n");
 }
 
+type CurationProvider = { apiKey: string; timeoutMs: number };
+type Judge = (ctx: ChapterCurationContext, span: ChapterCurationSpan, proposal: ChapterBoundaryJudgeProposal) =>
+  Promise<SubmitFulcrumJudgmentResult | null>;
+
 export async function judgeChapterBoundary(
+  credentials: CurationProvider,
   ctx: ChapterCurationContext,
   span: ChapterCurationSpan,
   proposal: ChapterBoundaryJudgeProposal
 ): Promise<SubmitFulcrumJudgmentResult | null> {
-  const apiKey = ctx.settings.agents.apiKey.trim();
+  const apiKey = credentials.apiKey.trim();
   if (!apiKey) return null;
   ensureTracingInitialized(apiKey);
-  const timeoutMs = Math.min(Math.max(5_000, ctx.settings.agents.timeoutMs), 90_000);
+  const timeoutMs = Math.min(Math.max(5_000, credentials.timeoutMs), 90_000);
   const signal = AbortSignal.timeout(timeoutMs);
   const provider = new OpenAIProvider({ apiKey, useResponses: true });
   try {
@@ -875,11 +880,13 @@ export async function judgeChapterBoundary(
       tracingDisabled: true,
       traceIncludeSensitiveData: false,
     });
+    ctx.assertOperationActive?.();
     const result = await runner.run(createChapterBoundaryJudgeAgent(ctx, span), chapterBoundaryJudgePrompt(ctx, span, proposal), {
       maxTurns: 6,
       signal,
       toolExecution: { maxFunctionToolConcurrency: 1 },
     });
+    ctx.assertOperationActive?.();
     logAgentUsageEvent(ctx, {
       role: "judge",
       model: TEXT_AGENT_MODEL,
@@ -935,11 +942,12 @@ export async function judgeChapterBoundary(
 }
 
 export async function judgeFulcrumSplit(
+  credentials: CurationProvider,
   ctx: ChapterCurationContext,
   span: ChapterCurationSpan,
   split: Extract<SubmitFulcrumSplitResult, { accepted: true }>
 ): Promise<SubmitFulcrumJudgmentResult | null> {
-  return judgeChapterBoundary(ctx, span, {
+  return judgeChapterBoundary(credentials, ctx, span, {
     kind: "fulcrum",
     spanPath: split.spanPath,
     epubNodeId: split.epubNodeId,
@@ -1056,10 +1064,12 @@ function audibleEpubNodeSelectionPrompt(ctx: ChapterCurationContext): string {
 
 export async function classifyAudibleEpubNodes(ctx: ChapterCurationContext, runner: Runner): Promise<AudibleEpubNodeSelection | null> {
   try {
+    ctx.assertOperationActive?.();
     const result = await runner.run(createAudibleEpubNodeSelectionAgent(ctx), audibleEpubNodeSelectionPrompt(ctx), {
       maxTurns: 4,
       toolExecution: { maxFunctionToolConcurrency: 1 },
     });
+    ctx.assertOperationActive?.();
     logAgentUsageEvent(ctx, {
       role: "audible-node-selection",
       model: TEXT_AGENT_MODEL,
@@ -1150,7 +1160,8 @@ const assignedSubmitNodeBoundarySchema = z.object({
 export function createNodeBoundaryCuratorAgent(
   ctx: ChapterCurationContext,
   span: ChapterCurationSpan,
-  targetBoundary: ChapterCurationTargetBoundary
+  targetBoundary: ChapterCurationTargetBoundary,
+  judge: Judge,
 ): Agent {
   let rejectedBoundaryRequiresEvidence = false;
   let evidenceCallsSinceRejectedBoundary = 0;
@@ -1385,7 +1396,7 @@ export function createNodeBoundaryCuratorAgent(
               recordRejectedBoundary(result.errors[0] ?? "validation rejected boundary");
               return result;
             }
-            const judgment = await judgeChapterBoundary(ctx, span, {
+            const judgment = await judge(ctx, span, {
               kind: "node_boundary",
               spanPath: result.spanPath,
               epubNodeId: result.epubNodeId,
@@ -1885,7 +1896,8 @@ export function findEmbeddedNodeBoundaryCandidate(
 async function tryDeterministicNodeBoundary(
   ctx: ChapterCurationContext,
   span: ChapterCurationSpan,
-  targetBoundary: ChapterCurationTargetBoundary
+  targetBoundary: ChapterCurationTargetBoundary,
+  judge: Judge,
 ): Promise<NodeBoundaryDecision | null> {
   const embeddedAssessment = assessEmbeddedAudioChaptersForCuration(ctx);
   const embeddedCandidate =
@@ -1912,7 +1924,7 @@ async function tryDeterministicNodeBoundary(
       { span, targetBoundary }
     );
     if (validated.accepted) {
-      const judgment = await judgeChapterBoundary(ctx, span, {
+      const judgment = await judge(ctx, span, {
         kind: "node_boundary",
         spanPath: validated.spanPath,
         epubNodeId: validated.epubNodeId,
@@ -1990,7 +2002,7 @@ async function tryDeterministicNodeBoundary(
       { span, targetBoundary }
     );
       if (validated.accepted) {
-      const judgment = await judgeChapterBoundary(ctx, span, {
+      const judgment = await judge(ctx, span, {
         kind: "node_boundary",
         spanPath: validated.spanPath,
         epubNodeId: validated.epubNodeId,
@@ -2035,7 +2047,7 @@ async function tryDeterministicNodeBoundary(
   }
 
   if (headingCandidate) {
-    const acceptedHeading = await validateDeterministicNodeBoundaryCandidate(ctx, span, targetBoundary, headingCandidate, {
+    const acceptedHeading = await validateDeterministicNodeBoundaryCandidate(judge, ctx, span, targetBoundary, headingCandidate, {
       eventSuffix: "heading=1",
     });
     if (acceptedHeading) return acceptedHeading;
@@ -2077,12 +2089,13 @@ async function tryDeterministicNodeBoundary(
   });
   if (!candidate) return null;
 
-  return validateDeterministicNodeBoundaryCandidate(ctx, span, targetBoundary, candidate, {
+  return validateDeterministicNodeBoundaryCandidate(judge, ctx, span, targetBoundary, candidate, {
     eventSuffix: null,
   });
 }
 
 async function validateDeterministicNodeBoundaryCandidate(
+  judge: Judge,
   ctx: ChapterCurationContext,
   span: ChapterCurationSpan,
   targetBoundary: ChapterCurationTargetBoundary,
@@ -2147,7 +2160,7 @@ async function validateDeterministicNodeBoundaryCandidate(
     return null;
   }
 
-  const judgment = await judgeChapterBoundary(ctx, span, {
+  const judgment = await judge(ctx, span, {
     kind: "node_boundary",
     spanPath: validated.spanPath,
     epubNodeId: validated.epubNodeId,
@@ -2189,12 +2202,13 @@ async function validateDeterministicNodeBoundaryCandidate(
   return accepted;
 }
 
-export async function runAgenticChapterCuration(ctx: ChapterCurationContext): Promise<SubmitChapterPlanResult | null> {
-  const detailed = await runAgenticChapterCurationDetailed(ctx);
+export async function runAgenticChapterCuration(ctx: ChapterCurationContext, credentials: CurationProvider): Promise<SubmitChapterPlanResult | null> {
+  const detailed = await runAgenticChapterCurationDetailed(ctx, credentials);
   return detailed.result;
 }
 
-export async function runNodeParallelAgenticChapterCurationDetailed(ctx: ChapterCurationContext): Promise<ChapterCurationDetailedResult> {
+export async function runNodeParallelAgenticChapterCurationDetailed(ctx: ChapterCurationContext, credentials: CurationProvider): Promise<ChapterCurationDetailedResult> {
+  const judge: Judge = (scope, span, proposal) => judgeChapterBoundary(credentials, scope, span, proposal);
   const runStartedAt = Date.now();
   const emptyBudget = {
     maxAgentNodeTasks: 0,
@@ -2204,7 +2218,7 @@ export async function runNodeParallelAgenticChapterCurationDetailed(ctx: Chapter
     agentCallsStarted: 0,
     exhaustedReason: null as string | null,
   };
-  const apiKey = ctx.settings.agents.apiKey.trim();
+  const apiKey = credentials.apiKey.trim();
   if (!apiKey) {
     logChapterCurationEvent(ctx, {
       type: "node-parallel-run-skipped",
@@ -2363,7 +2377,7 @@ export async function runNodeParallelAgenticChapterCurationDetailed(ctx: Chapter
           span: rootSpan,
           targetBoundary,
         });
-        const deterministicDecision = await tryDeterministicNodeBoundary(curationCtx, rootSpan, targetBoundary);
+        const deterministicDecision = await tryDeterministicNodeBoundary(curationCtx, rootSpan, targetBoundary, judge);
         if (deterministicDecision) {
           const elapsedMs = Date.now() - startedAt;
           logChapterCurationEvent(curationCtx, {
@@ -2423,14 +2437,16 @@ export async function runNodeParallelAgenticChapterCurationDetailed(ctx: Chapter
           }
           agentCallsStarted++;
           try {
+            ctx.assertOperationActive?.();
             const result = await runner.run(
-              createNodeBoundaryCuratorAgent(curationCtx, rootSpan, targetBoundary),
+              createNodeBoundaryCuratorAgent(curationCtx, rootSpan, targetBoundary, judge),
               nodeBoundaryPrompt(curationCtx, rootSpan, targetBoundary),
               {
                 maxTurns: nodeBoundaryMaxTurns,
                 toolExecution: { maxFunctionToolConcurrency: 1 },
               }
             );
+            ctx.assertOperationActive?.();
             logAgentUsageEvent(curationCtx, {
               role: "node-boundary-curator",
               model: attemptConfig.model,
@@ -2665,6 +2681,6 @@ export async function runNodeParallelAgenticChapterCurationDetailed(ctx: Chapter
   }
 }
 
-export async function runAgenticChapterCurationDetailed(ctx: ChapterCurationContext): Promise<ChapterCurationDetailedResult> {
-  return runNodeParallelAgenticChapterCurationDetailed(ctx);
+export async function runAgenticChapterCurationDetailed(ctx: ChapterCurationContext, credentials: CurationProvider): Promise<ChapterCurationDetailedResult> {
+  return runNodeParallelAgenticChapterCurationDetailed(ctx, credentials);
 }

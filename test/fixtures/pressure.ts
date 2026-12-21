@@ -1,6 +1,5 @@
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "./movie-publication";
-import { maintenanceReceipts } from "../../src/worker/maintenance-operation";
 import { LostLease } from "../../src/runtime/lease";
 import { jobPolicy } from "../../src/job-types";
 import { expect } from "bun:test";
@@ -16,7 +15,7 @@ import { BooksRepo } from "../../src/repo";
 import { prepareVideoStorage } from "../../src/media/video-storage";
 import { reconcileMovieView } from "../../src/movies/publication";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
-import type { WorkerContext } from "../../src/worker/context";
+import type { WorkerHost } from "./native-worker";
 import { type RetentionAdapters } from "../../src/media/retention-policy";
 import { observeRetentionDisk } from "../../src/media/retention-filesystem";
 
@@ -54,7 +53,7 @@ export async function fixture() {
       return { torrents: (args!.ids as string[]).map((hash) => torrents.get(hash)).filter(Boolean) };
     } } },
   };
-  const context: WorkerContext = { get repo() { return repo; }, getSettings: () => repo.getSettings(), onLog() {} };
+  const context: WorkerHost = { get repo() { return repo; }, getSettings: () => repo.getSettings(), onLog() {} };
   const add = async (number: number, playCount = 1, viewedDaysAgo = 180, parts = 1) => {
     const movie = { tmdbId: number, title: `Owned movie ${number}`, originalTitle: `Owned movie ${number}`, year: 2020,
       overview: "Fixture", originalLanguage: "en", posterUrl: null, imdbId: null };
@@ -122,21 +121,23 @@ export async function addEdition(f:Awaited<ReturnType<typeof fixture>>, volume=f
   return {book,item,version,file,link};
 }
 
+// Domain-level retirement fault injection only. Job tests use the real dispatcher.
 export function claimMaintenance(repo: BooksRepo, jobId: number, signal?: AbortSignal) {
   const job = repo.getJob(jobId)!;
   const id = repo.getJobExecution(jobId)!.run_id;
   if (job.type === "download" || jobPolicy[job.type].mode !== "maintenance") throw new Error("Not a maintenance job");
   const claim = repo.operations.claim(job.type, { id, leaseMs: 60000, concurrency: 1 });
   if (!claim || claim.stage !== jobPolicy[job.type].stage) throw new Error("Maintenance claim unavailable");
-  return (owner = repo): WorkerContext => {
-    const assertOperationActive = () => {
+  return (owner = repo) => {
+    const activeLocks = new Set(["*"]);
+    const active = (expected: number) => {
+      if (expected !== jobId || !activeLocks.has("*")) throw Error("Missing global maintenance ownership");
       signal?.throwIfAborted();
       const row = owner.operations.get(id);
       if (!row || row.lease !== claim.lease || row.due_ms <= Date.now() || owner.getJobExecution(jobId)?.run_id !== id)
         throw new LostLease();
     };
-    assertOperationActive();
-    return { repo: owner, getSettings: () => owner.getSettings(), onLog() {}, activeLocks: new Set(["*"]),
-      assertOperationActive, maintenance: maintenanceReceipts(owner.operations, claim, assertOperationActive) };
+    active(jobId);
+    return { activeLocks, active, key: id };
   };
 }

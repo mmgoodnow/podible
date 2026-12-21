@@ -1,80 +1,64 @@
-import type { Stores } from "../runtime/capabilities";
-import type { Access } from "../runtime/store-ports";
-import type { WorkerTask } from "./context";
-import { bookCandidates, bookFeedScope, bookFeedTarget } from "@podible/books/feed";
-import { bookFormats, bookJobs } from "@podible/application/formats";
+import { type bookFeedScope, bookFeedTarget } from "@podible/books/feed";
+import { bookFormats } from "@podible/application/formats";
 import { createHash } from "node:crypto";
-import { matchFeedItems, readFeed } from "./feed-matching";
-import type { JobRow, LibraryBook, MediaType } from "../app-types";
-import {
-  bookIdentity,
-  createBookFeedMatcher,
-  type BookFeedMatcher,
-  type BookFeedTarget,
-} from "../library/feed-matcher";
-import type { TorznabResult } from "../media/indexer-gateway";
-import { bookDemand } from "./book-demand";
+import { matchFeedItems, type FeedDispatch } from "./feed-matching";
+import type { LibraryBook, MediaType } from "../app-types";
+import { bookIdentity, type BookFeedMatcher, type BookFeedTarget } from "../library/feed-identity";
+import type { Listing } from "../media/feed-routing";
 
-type BookReview = WorkerTask<"catalog" | "assets" | "bookReleases" | "retention" | "getJsonState">;
-export type BookFeedContext = BookReview & Parameters<typeof matchFeedItems>[0] & Stores<"bookReservations"> & {
-  bookFeedMatcher?: BookFeedMatcher;
+type Book = Pick<LibraryBook, "id" | "title" | "author" | "language" | "identifiers" | "addedAt" | "audioStatus" | "ebookStatus">;
+type Review = {
+  books(): Book[];
+  book(bookId: number): Book | null;
+  demand(book: Book, media: MediaType): { purpose: string } | null;
+  facts(book: Book, media: MediaType): ReturnType<typeof bookFeedScope>;
 };
 
-/** Missing slots plus compatible RSS upgrades; no recurring per-title searches. */
-export function hasWantedBookMedia(repo: Access<"getSettings" | "catalog"> & Parameters<typeof bookDemand>[0]): boolean {
-  const canReview = !!repo.getSettings().agents.apiKey.trim();
-  return repo.catalog.listAllBooks().some(book =>
-    bookFormats.some(media => bookDemand(repo, book, media, canReview)));
+export function hasWantedBookMedia(review: Pick<Review, "books" | "demand">): boolean {
+  return review.books().some(book => bookFormats.some(media => review.demand(book, media)));
 }
 
-function bookScope(ctx: BookReview, book: LibraryBook, media: MediaType) {
+function bookScope(review: Review, book: Book, media: MediaType) {
   const bookId = book.id;
-  const agents = ctx.getSettings().agents;
-  const demand = bookDemand(ctx.repo, book, media, !!ctx.modelProvider || !!agents.apiKey.trim());
+  const demand = review.demand(book, media);
   if (!demand) return null;
-  const releases = ctx.repo.bookReleases.forBook(bookId).filter(row => row.media_type === media);
-  const facts = bookFeedScope(book, media, agents.editionPreference, releases, ctx.repo.assets.listManifestationsByBook(bookId));
+  const facts = review.facts(book, media);
   const revision = createHash("sha256").update(JSON.stringify(facts)).digest("hex");
-  return { bookId, media, book, revision, releases, upgrade: demand.purpose === "replacement" };
+  return { bookId, media, book, revision, upgrade: demand.purpose === "replacement" };
 }
 
-export function bookFeedRevision(ctx: BookReview, bookId: number, media: MediaType): string | null {
-  const book = ctx.repo.catalog.getBook(bookId);
-  return book ? bookScope(ctx, book, media)?.revision ?? null : null;
+export function bookFeedRevision(review: Review, bookId: number, media: MediaType): string | null {
+  const book = review.book(bookId);
+  return book ? bookScope(review, book, media)?.revision ?? null : null;
 }
 
-export async function matchBookFeed(ctx: BookFeedContext, job: JobRow): Promise<"done"> {
-  const feed = readFeed(ctx, job, bookFormats, "book");
-  const releases = feed.entries.map(entry => entry.result as TorznabResult);
+export function matchBookFeed(ctx: FeedDispatch & {
+  review: Review;
+  match: BookFeedMatcher;
+  busy(bookId: number, media: MediaType): boolean;
+  acquire(bookId: number, media: MediaType, ids: number[], note: string, upgrade: boolean): number;
+}, entries: Listing[]) {
+  const { review } = ctx;
+  const releases = entries.map(({ result }) => {
+    const mediaType = result.mediaType;
+    if (mediaType !== "audio" && mediaType !== "ebook") throw new Error("Not a book feed batch");
+    return { ...result, mediaType };
+  });
   const formats = [...new Set(releases.map(release => release.mediaType))];
-  const kind = (item: Pick<BookFeedTarget, "media">) => "book:" + item.media;
   return matchFeedItems(ctx, {
-    ...feed, decisionScope: "book-rss:match:", adapter: bookIdentity, kind,
-    inventory: ctx.repo.catalog.listAllBooks().flatMap(book => formats.map(media => ({ book, media }))),
+    entries, decisionScope: "book-rss:match:", adapter: bookIdentity,
+    kind: (item: Pick<BookFeedTarget, "media">) => "book:" + item.media,
+    inventory: review.books().flatMap(book => formats.map(media => ({ book, media }))),
     lookup({ bookId, media }) {
-      const book = ctx.repo.catalog.getBook(bookId);
+      const book = review.book(bookId);
       return book && { book, media };
     },
-    evaluate: ({ book, media }) => bookScope(ctx, book, media),
+    evaluate: ({ book, media }) => bookScope(review, book, media),
     project: bookFeedTarget,
-    match: batch => (ctx.bookFeedMatcher ?? createBookFeedMatcher(ctx.getSettings(), ctx.modelProvider))({
-      targets: batch, releases: structuredClone(releases),
-    }),
+    match: targets => ctx.match({ targets, releases: structuredClone(releases) }),
     batches: current => [current],
-    busy: ({ bookId, media }) => ctx.repo.bookReservations(bookId, [media]).length > 0,
-    job(target, ids, reasons) {
-      const { bookId, media } = target;
-      const prior = ctx.repo.releaseInbox.consideredEntries(kind(target), bookId);
-      return {
-        type: bookJobs.acquire, bookId,
-        payload: {
-          bookId, media: [media], ...bookCandidates(ids, prior, target.releases),
-          feedRoutingNote: reasons.join("\n").slice(0, 4000),
-          considerUpgrade: target.upgrade,
-          forceAgent: true,
-        },
-        idempotencyKey: `rss-book-acquire:${job.id}:${bookId}:${media}`,
-      };
-    },
+    busy: ({ bookId, media }) => ctx.busy(bookId, media),
+    acquire: ({ bookId, media, upgrade }, ids, reasons) =>
+      ctx.acquire(bookId, media, ids, reasons.join("\n").slice(0, 4000), upgrade),
   });
 }

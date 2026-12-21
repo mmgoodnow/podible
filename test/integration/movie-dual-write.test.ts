@@ -5,13 +5,12 @@ import os from "node:os";
 import path from "node:path";
 import { initializeApplication } from "../../src/db";
 import { BooksRepo } from "../../src/repo";
-import { syncSeerrRequests } from "../../src/movies/dual-write";
+import { setJob } from "../fixtures/jobs";
 import { seerrInstance } from "../../src/media/seerr";
 import { defaultVideoQualityPolicy } from "@podible/video/quality";
-import { testWorker } from "../fixtures/native-worker";
+import { testWorker, tickJob, type WorkerHost } from "../fixtures/native-worker";
 import { createPodibleFetchHandler } from "../../src/http";
 import { hashSessionToken } from "../../src/auth";
-import type { WorkerContext } from "../../src/worker/context";
 import { createFixtureMovieServices } from "../fixtures/movie-services";
 import { createFixtureSeerrSource, seerrRequest } from "../fixtures/seerr";
 
@@ -34,7 +33,7 @@ async function setup() {
   repo.updateSettings(settings);
   const fixture = createFixtureMovieServices(root);
   const feed = createFixtureSeerrSource([seerrRequest(100)]);
-  const ctx: WorkerContext = {
+  const ctx: WorkerHost = {
     repo,
     getSettings: () => repo.getSettings(),
     movieServices: fixture.services,
@@ -42,9 +41,17 @@ async function setup() {
     onLog() {},
   };
   const instance = seerrInstance(settings.movies.seerr.url);
+  async function poll(jobId: number, context = ctx) {
+    // These tests observe fanout, not the separately scheduled acquisitions.
+    for (const job of repo.listJobsByType("movie_acquire")) {
+      if (job.status === "queued") setJob(repo, job.id, { next_run_at: new Date(Date.now() + 60_000).toISOString() });
+    }
+    await tickJob(context, jobId);
+    expect(repo.getJobStatus(jobId)).toBe("succeeded");
+  }
   const sync = async (payload = {}, context = ctx) => {
     const job = repo.createJob({ type: "movie_dual_write_sync", payload });
-    await syncSeerrRequests(context, job);
+    await poll(job.id, context);
     return job;
   };
   const count = (table: string) =>
@@ -57,7 +64,7 @@ async function setup() {
     feed,
     ctx,
     instance,
-    sync,
+    sync, poll,
     count,
     close: async () => {
       db.close();
@@ -237,16 +244,16 @@ test("crash after atomic fanout but before cursor advancement retries without du
 test("Seerr baseline survives failed polling and in-flight connection changes block writes", async () => {
   const s = await setup();
   try {
-    const context = s.ctx;
     const { changes } = s.feed.source;
     s.feed.source.changes = async () => { throw new Error("poll failed"); };
-    const job = s.repo.createJob({ type: "movie_dual_write_sync" });
-    await expect(syncSeerrRequests(context, job)).rejects.toThrow(
+    const job = s.repo.createJob({ type: "movie_dual_write_sync", maxAttempts: 2 });
+    await expect(s.poll(job.id)).rejects.toThrow(
       "poll failed",
     );
     s.feed.source.changes = changes;
     s.feed.records.set(101, seerrRequest(101));
-    await syncSeerrRequests(context, job);
+    setJob(s.repo, job.id, { next_run_at: new Date(0).toISOString() });
+    await s.poll(job.id);
     expect(s.repo.movieSeerr.feed(s.instance)?.baselineId).toBe(100);
     expect(s.feed.calls.latest).toBe(1);
     expect(s.count("movie_request_origins")).toBe(1);
@@ -256,7 +263,7 @@ test("Seerr baseline survives failed polling and in-flight connection changes bl
       s.repo.updateSettings(settings);
       return changes(cursor);
     };
-    await expect(syncSeerrRequests(context, job)).rejects.toThrow(
+    await expect(s.sync()).rejects.toThrow(
       "connection changed",
     );
   } finally {
