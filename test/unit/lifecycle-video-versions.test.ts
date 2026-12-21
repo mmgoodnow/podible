@@ -127,10 +127,28 @@ test("recording evidence is required for publication and reuse, not ownership by
 test("single-show availability seeks the entry's policies and then only their episodes", () => {
   using db = fixture();
   const { tv } = start(db);
-  using get = spyOn(database, "typedGet");
-  using all = spyOn(database, "typedAll");
+  db.exec(`
+    INSERT INTO tv_entries(id,catalog_key,metadata_json,updated_at) VALUES(9,'other','{}','then');
+    INSERT INTO tv_episodes(id,episode_key,metadata_json,updated_at) VALUES(13,'other-one','{}','then');
+    INSERT INTO tv_entry_episodes VALUES(9,13);
+  `);
+  videoTarget(db,"tv",9,10,"hd");
+  videoAttempt(db,"tv",10,7);
+  function publish(target: number, attempt: number, episode: number) {
+    const version = tv.recordVersion(attempt,facts,[{...file("episode-" + episode),episodeIds:[episode]}]);
+    tv.stagePublication(target,version);
+    tv.promotePublication(target,version,0,{verified:[`tv:${target}:${episode}`]});
+    tv.clearPublication(target,version);
+  }
+  publish(10,7,13);
+  expect(tv.publishedEpisodeIds(9)).toEqual([13]);
   expect(tv.availableEpisodeCount(7)).toBe(0);
   expect(tv.publishedEpisodeIds(7)).toEqual([]);
+  publish(8,5,11);
+  using get = spyOn(database, "typedGet");
+  using all = spyOn(database, "typedAll");
+  expect(tv.availableEpisodeCount(7)).toBe(1);
+  expect(tv.publishedEpisodeIds(7)).toEqual([11]);
   const plans = [...get.mock.calls, ...all.mock.calls].flatMap(([connection, query]) => {
     if (connection !== db || !("isRawBuilder" in query) || !query.compile(database.dbSql).sql.includes("lifecycle_tv_items")) return [];
     const plan = database.typedAll(db, database.sql<{ detail: string }>`EXPLAIN QUERY PLAN ${query}`);
@@ -138,8 +156,13 @@ test("single-show availability seeks the entry's policies and then only their ep
   });
   expect(plans).toHaveLength(2);
   for (const plan of plans) {
-    expect(plan).toContain("(entry_id=?)");
-    expect(plan).toContain("(target_id=?)");
+    // Only the bound format list may scan. SQLite reports table aliases, not necessarily table names.
+    expect(plan).not.toMatch(/^SCAN (?!json_each VIRTUAL TABLE\b)/m);
+    expect(plan).toMatch(/^SEARCH k USING .* \(entry_id=\?\)/m);
+    // Seek the target's episodes directly, or follow the entry's work and its items to each episode.
+    if (!/^SEARCH t USING .* \(target_id=\?\)/m.test(plan)) {
+      expect(plan).toMatch(/^SEARCH w USING .* \(id=\?\)[\s\S]*^SEARCH i USING .* \(work_id=\?\)[\s\S]*^SEARCH t USING .* \(item_id=\?\)/m);
+    }
   }
 });
 
