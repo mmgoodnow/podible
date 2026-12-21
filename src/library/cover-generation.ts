@@ -14,7 +14,6 @@ import { coverDirectoryForBook } from "./covers";
 
 const COVER_IMAGE_MODEL = "gpt-image-1-mini";
 const GENERATED_COVER_FILENAME = "cover.generated.ai.jpg";
-const LEGACY_GENERATED_COVER_FILENAME = "cover.generated.jpg";
 const AI_BADGE_WIDTH = 128;
 const AI_BADGE_HEIGHT = 64;
 const AI_BADGE_MARGIN = 24;
@@ -168,39 +167,6 @@ export async function watermarkGeneratedCover(bytes: Uint8Array): Promise<Buffer
   }
 }
 
-export async function watermarkLegacyGeneratedCovers(
-  repo: { catalog: {
-    listAllBooks(): readonly { id: number }[];
-    getBookRow(id: number): Pick<BookRow, "id" | "cover_path"> | null;
-    updateBookMetadata(id: number, patch: { coverPath: string }): void;
-  } },
-  onLog: (message: string) => void = console.log
-): Promise<{ updated: number; failed: number }> {
-  let updated = 0;
-  let failed = 0;
-
-  for (const book of repo.catalog.listAllBooks()) {
-    const row = repo.catalog.getBookRow(book.id);
-    if (!row?.cover_path || path.basename(row.cover_path) !== LEGACY_GENERATED_COVER_FILENAME) continue;
-
-    try {
-      const targetPath = path.join(path.dirname(row.cover_path), GENERATED_COVER_FILENAME);
-      const temporaryTargetPath = path.join(path.dirname(row.cover_path), ".cover.generated.ai.tmp.jpg");
-      const watermarked = await watermarkGeneratedCover(await readFile(row.cover_path));
-      await writeFile(temporaryTargetPath, watermarked);
-      await rename(temporaryTargetPath, targetPath);
-      repo.catalog.updateBookMetadata(row.id, { coverPath: targetPath });
-      await rm(row.cover_path, { force: true });
-      updated += 1;
-    } catch (error) {
-      failed += 1;
-      onLog(`[cover-generation] legacy watermark failed book=${row.id} error=${errorMessage(error)}`);
-    }
-  }
-
-  return { updated, failed };
-}
-
 export function createAiBadgePam(): Buffer {
   const pixels = Buffer.alloc(AI_BADGE_WIDTH * AI_BADGE_HEIGHT * 4);
   const radius = 14;
@@ -296,8 +262,4 @@ function safeJsonRecord(value: string): Record<string, unknown> {
   } catch {
     return {};
   }
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }

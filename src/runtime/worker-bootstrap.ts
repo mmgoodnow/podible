@@ -12,7 +12,6 @@ import { assets, catalog, chapters } from "./persistence/books";
 import { runWorker } from "../worker";
 import { downloadNetworkProbe } from "../worker/download-network";
 import { queueStaleMetadataHydration } from "../worker/metadata-hydration";
-import { watermarkLegacyGeneratedCovers } from "../library/cover-generation";
 import { queuePendingCurationJobs } from "../library/chapter-analysis";
 import type { BackgroundWorkerInput, BackgroundWorkerMessage } from "./background-protocol";
 import { transmissionCompletionDirectory } from "../media/managed-transmission";
@@ -22,13 +21,6 @@ import { bindWorkerFamilies } from "./family-host";
 async function startupMaintenance(db: Database, stopping: () => boolean) {
   const jobs = workerJobs(db);
   const books = catalog(db, jobs);
-  const watermarks = await watermarkLegacyGeneratedCovers({ catalog: {
-    listAllBooks: books.listAllBooks.bind(books),
-    getBookRow: books.getBookRow.bind(books),
-    updateBookMetadata: books.updateBookMetadata.bind(books),
-  } });
-  if (watermarks.updated || watermarks.failed)
-    console.log(`[cover-generation] legacy watermarks updated=${watermarks.updated} failed=${watermarks.failed}`);
   if (stopping()) return;
   const hydration = queueStaleMetadataHydration({
     catalog: { listBooksWithStaleOpenLibraryMetadata: books.listBooksWithStaleOpenLibraryMetadata.bind(books) },

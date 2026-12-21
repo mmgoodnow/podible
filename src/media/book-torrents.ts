@@ -15,7 +15,7 @@ import { initializeManagedContent } from "./library-view";
 import { scopedDownloadClient, type DownloadDescriptor, type DownloadStep, type PinnedDownload } from "./transfer-manager";
 import { scopedDownloadControls } from "./transfer-controls";
 import type { MediaType } from "../app-types";
-import { inspectMetainfo } from "./metainfo";
+import type { inspectMetainfo } from "./metainfo";
 import { adoptReservedMembers, inspectDownloadMembers } from "./download-members";
 import { managedBookTransmission } from "./managed-transmission";
 import { bookContentRoot, prepareBookStorage } from "../library/book-storage";
@@ -79,7 +79,7 @@ export class BookTorrentsRepo {
     rootPath: string;
     rootToken: string;
     offerKey?: string;
-    layout?: "canonical" | ReturnType<typeof inspectMetainfo>["files"];
+    layout: "canonical" | ReturnType<typeof inspectMetainfo>["files"];
   }): BookTorrentBinding {
     return this.db.transaction(() => {
     this.beforeWrite();
@@ -90,6 +90,7 @@ export class BookTorrentsRepo {
       !Number.isSafeInteger(input.bookId) ||
       input.bookId <= 0 ||
       !input.clientId ||
+      !input.layout ||
       !path.isAbsolute(input.rootPath) ||
       !/^[a-f0-9-]{36}$/.test(input.rootToken)
     )
@@ -101,28 +102,28 @@ export class BookTorrentsRepo {
       );
     if (existing && existing.client_id !== input.clientId)
       throw new Error("Book torrent belongs to another client instance");
+    if (existing && !isDeepStrictEqual(this.layout(existing), input.layout))
+      throw new Error("Transfer layout changed");
     const record = new TorrentRecordsRepo(this.db, this.beforeWrite).reserve({ clientId: input.clientId, nativeId: hash },
       { rootId: "books", relativePath: hash }, input.offerKey ?? "", { backend: "transmission", root_path: input.rootPath,
         root_token: input.rootToken, ownership_tag: "Podible Books" });
     const inventory = new InventoryStore(this.db);
     inventory.claimCustody(record.transfer_id, "book:" + input.bookId);
-    if (!existing && input.layout) inventory.pinLayout(record.transfer_id, input.layout);
+    if (!existing) inventory.pinLayout(record.transfer_id, input.layout);
     return this.get(hash)!;
     }).immediate();
   }
 
   layout(binding: BookTorrentBinding) {
-    return InventoryStore.layout(this.db, binding.client_id, binding.info_hash);
+    const layout = InventoryStore.layout(this.db, binding.client_id, binding.info_hash);
+    if (!layout) throw new Error("Missing approved file list for managed book torrent");
+    return layout;
   }
 
   members(binding: BookTorrentBinding) {
     const files = this.layout(binding);
     if (files === "canonical") throw Error("Missing canonical download manifest");
-    if (files) return files;
-    const hash = binding.info_hash;
-    const cached = typedGet(this.db, dbSql.selectFrom("torrent_cache").select("torrent_bytes").where("info_hash", "=", hash).where("torrent_bytes", "is not", null).limit(1));
-    if (!cached) throw new Error("Missing approved file list for managed book torrent");
-    return inspectMetainfo(cached.torrent_bytes,hash).files;
+    return files;
   }
 
   attach(infoHash: string, releaseId: number) {

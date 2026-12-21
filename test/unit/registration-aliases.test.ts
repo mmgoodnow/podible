@@ -18,7 +18,8 @@ test("book storage, custody and release binding follow the registered transfer, 
   expect(records.byId(registration.id)?.transfer_id).toBe("opaque");
   expect(hasOtherOwner(db, registration.id, "seed")).toBe(false);
 
-  const binding = books.reserve({bookId:7, infoHash, clientId, rootPath:"/books", rootToken:crypto.randomUUID()});
+  const binding = books.reserve({bookId:7, infoHash, clientId, rootPath:"/books", rootToken:crypto.randomUUID(),
+    layout:[{path:"book.mp3",size:42}]});
   expect(binding.transferId).toBe("opaque");
   expect(records.byId(registration.id)?.root_path).toBe("/books");
   expect(hasOtherOwner(db, registration.id, "seed")).toBe(true);

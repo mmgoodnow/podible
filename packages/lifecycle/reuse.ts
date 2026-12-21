@@ -27,10 +27,6 @@ CREATE TABLE IF NOT EXISTS lifecycle_reuse_pending(
   operation_id TEXT PRIMARY KEY REFERENCES lifecycle_reuse_operations,
   value_json TEXT NOT NULL CHECK(json_valid(value_json))
 ) STRICT;
-CREATE TABLE IF NOT EXISTS lifecycle_reuse_layouts(
-  operation_id TEXT PRIMARY KEY REFERENCES lifecycle_reuse_operations,
-  value_json TEXT NOT NULL CHECK(json_valid(value_json))
-) STRICT;
 CREATE TABLE IF NOT EXISTS lifecycle_reuse_owners(
   registration_digest TEXT PRIMARY KEY,
   operation_id TEXT NOT NULL REFERENCES lifecycle_reuse_operations
@@ -68,12 +64,6 @@ export class ReuseStore {
   clear(operation:string) {
     this.beforeWrite();
     typedRun(this.db, dbSql.deleteFrom("lifecycle_reuse_pending").where("operation_id", "=", operation));
-  }
-  layout(operation:string,value:unknown) {
-    this.beforeWrite();
-    typedRun(this.db, dbSql.insertInto("lifecycle_reuse_layouts")
-      .values({ operation_id: operation, value_json: JSON.stringify(value) })
-      .onConflict(oc => oc.column("operation_id").doUpdateSet(eb => ({ value_json: eb.ref("excluded.value_json") }))));
   }
   bind(digest:string,operation:string) {
     this.beforeWrite();

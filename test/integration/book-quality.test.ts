@@ -13,7 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import bencode from "bencode";
 import { openDatabase } from "../../src/db";
-import { bridge } from "../fixtures/application";
+import { application, bridge } from "../fixtures/application";
 import { testStores } from "../fixtures/stores";
 import { defaultSettings } from "@podible/application/settings";
 import { adoptBookContent } from "../../src/library/book-storage";
@@ -42,10 +42,10 @@ const good: BookQualityAssessment = {
   requirements: { work: "compatible", language: "compatible", translation: "compatible", narration: "compatible", abridgement: "compatible", edition: "compatible" },
   improvement: "better", reason: "Same complete English edition and performance, better useful presentation.",
 };
-async function fixture(media: MediaType = "audio", fileBacked = false) {
+async function fixture(media: MediaType = "audio", fileBacked: boolean | "converted" = false) {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "book-quality-")));
   const file = path.join(root, "app.sqlite");
-  let db = openDatabase(fileBacked ? file : ":memory:");
+  let db = fileBacked === "converted" ? application(file, "converted") : openDatabase(fileBacked ? file : ":memory:");
   let repo = testStores(db);
   const settings = defaultSettings({ libraryRoot: root });
   function reopen(convert = false) {
@@ -79,7 +79,8 @@ async function fixture(media: MediaType = "audio", fileBacked = false) {
         repo.jobs.createJob({type:"acquire",bookId:book.id,payload:{bookId:book.id,media:[media],oneShot:true}}).id);
       const offer = offers[sequence]!;
       if (multipart && !sequence) choices.start({id:version,version,owner:writer,offers});
-      repo.bookTorrents.reserve({infoHash:release.info_hash,bookId:book.id,clientId:"fixture",rootPath:root,rootToken:randomUUID(),offerKey:offer});
+      repo.bookTorrents.reserve({infoHash:release.info_hash,bookId:book.id,clientId:"fixture",rootPath:root,rootToken:randomUUID(),
+        offerKey:offer,layout:[{path:path.basename(source),size}]});
       repo.bookTorrents.attach(release.info_hash,release.id);
       const {transfer} = choices.transferReceipt("book:"+release.id,release.info_hash);
       choices.assignSource({id:version,position:sequence,writer,offer,transfer,releaseId:release.id},
@@ -633,7 +634,8 @@ test("a local report cannot switch to a newly attached client during file select
     for (const name of ["first","second"]) await fs.writeFile(path.join(dir,name+".pdf"),"PDF "+name);
     const job = repo.jobs.createJob({type:"import",bookId,releaseId:release.id,payload:{userReportedIssue:true,basePath:dir}});
     const review = model(() => {
-      repo.bookTorrents.reserve({infoHash:release.info_hash,bookId,clientId:"fixture",rootPath:f.root,rootToken:randomUUID()});
+      repo.bookTorrents.reserve({infoHash:release.info_hash,bookId,clientId:"fixture",rootPath:f.root,rootToken:randomUUID(),
+        layout:["first","second"].map(name=>({path:name+".pdf",size:Buffer.byteLength("PDF "+name)}))});
       repo.bookTorrents.attach(release.info_hash,release.id);
       return {selectedIndices:[0],confidence:1,reason:"Alternate file"};
     });
@@ -1355,7 +1357,7 @@ test.each(["same","changed","changed-later","lost-add","absent-add","old partial
   "live request","repeated withdrawal","interrupted import","missing producer","failed observer",
   "wrong writer","missing release","reordered hold",
   "manual join","single part","changed manual","reversed manual","different offer"])("multipart ownership survives restart: %s", async scenario => {
-  const f = await fixture("ebook", true);
+  const f = await fixture("ebook", scenario === "old partial selection" ? "converted" : true);
   const search = spyOn(service, "runSearchBatch");
   const upstream = spyOn(globalThis, "fetch");
   try {

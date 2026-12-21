@@ -175,6 +175,31 @@ async function acquire(f: Awaited<ReturnType<typeof fixture>>, mode: "manual" | 
   } finally { search.mockRestore(); }
 }
 
+test.each(["cache", "manifest"])("regular book import after deleting the %s", async missing => {
+  const f = await fixture();
+  try {
+    const { release, record, step, wake } = await acquire(f, "ordinary");
+    const hash = release.info_hash;
+    const binding = f.repo.bookTorrents.get(hash)!;
+    expect(f.repo.bookTorrents.members(binding)).toEqual([{path:"book.mp3", size:10}]);
+    await fs.writeFile(record.files[0]!.path, "0123456789");
+    Object.assign(record.snapshot, { complete:true, state:"seeding", bytesDone:10 });
+    if (missing === "cache") {
+      expect(f.db.run("DELETE FROM torrent_cache WHERE info_hash=?", [hash]).changes).toBeGreaterThan(0);
+      wake();
+      expect(await step()).toBe(true);
+      expect(f.repo.bookReleases.get(release.id)?.status).toBe("imported");
+      expect(f.repo.assets.listAssetsByBook(f.book.id)).toHaveLength(1);
+    } else {
+      expect(f.db.query("SELECT 1 FROM torrent_cache WHERE info_hash=? AND torrent_bytes=?").get(hash, metainfo())).not.toBeNull();
+      expect(f.db.run("UPDATE lifecycle_transfers SET layout_json=NULL WHERE id=?", [binding.transferId]).changes).toBe(1);
+      wake();
+      await expect(step()).rejects.toThrow("Missing approved file list");
+      expect(f.repo.assets.listAssetsByBook(f.book.id)).toHaveLength(0);
+    }
+  } finally { await f.close(); }
+});
+
 test.each(["ordinary", "explicit", "manual"] as const)("application-owned book transfer survives a stall: %s", async mode => {
   const f = await fixture();
   try {

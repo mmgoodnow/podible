@@ -26,6 +26,7 @@ function memberSql(kind: Kind, content = false) {
   const tv = kind === "tv";
   return `(SELECT k.id AS version_id,m.id AS file_id,f.sequence,
       ${tv ? "k.entry_id,i.episode_id" : "NULL AS episode_id"}
+      ${tv && content ? ",k.target_id,f.file_id AS inventory_id" : ""}
       ${content ? ",inventory.path AS relative_path,inventory.size_bytes,m.probe_json,m.created_at" : ""}
     FROM ${tv ? "tv" : "movie"}_version_keys k
     JOIN lifecycle_version_files f ON f.version_id=k.version_id

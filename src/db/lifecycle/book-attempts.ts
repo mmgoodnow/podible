@@ -81,7 +81,8 @@ class BookAttempts {
   private readonly store: AttemptStore;
   constructor(private readonly db: Database) { this.store = new AttemptStore(db); }
 
-  create({ provider, provider_guid, ...offer }: Omit<BookOffer, "id">, phase: ReleaseStatus, createdAt: string, reason = "snatch", writer?:number) {
+  create({ provider, provider_guid, ...offer }: Omit<BookOffer, "id">, phase: ReleaseStatus, createdAt: string,
+    reason: Parameters<AttemptStore["recordSource"]>[2] = "initial", writer?:number) {
     const row = typedGet(this.db, dbSql.insertInto("book_offers").values(offer).returning("id"));
     if (!row) throw new Error("Failed to record book offer");
     const id = "book:" + row.id;

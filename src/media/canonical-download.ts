@@ -254,26 +254,15 @@ async function seal(contentRoot: string, sourceRoot: string, client: Pick<Torren
 }
 
 type FinalizedObject = Pick<z.infer<typeof finalizedSchema>, "id" | "relativePath" | "sizeBytes" | "sha256">;
-export async function finalizedCanonicalObject(contentRoot: string, canonical: string, currentSourceRoot?: string): Promise<FinalizedObject | null> {
+export async function finalizedCanonicalObject(contentRoot: string, canonical: string): Promise<FinalizedObject | null> {
   if (!canonical.startsWith(contentRoot + "/files/") || !await stat(finalizationPath(canonical))) return null;
   await directory(contentRoot, path.relative(contentRoot, path.dirname(canonical)));
   const proof = finalizedSchema.parse(await readJson(finalizationPath(canonical)));
   if (path.join(contentRoot, proof.relativePath) !== canonical || proof.relativePath !==
       objectPath(proof.id, path.extname(canonical).toLowerCase()))
     throw new Error("Canonical finalization proof differs from its object identity");
-  if ("version" in proof) {
-    // A finalized object outlives its original torrent view and absolute storage path.
-    if (proof.contentOwner !== await owner(contentRoot)) throw new Error("Canonical finalization owner changed");
-  } else {
-    // Legacy receipts used absolute paths. Only an explicitly supplied, validated
-    // current reservation may replace a missing pre-move source; never guess paths.
-    const plan = await readCanonicalDownload(contentRoot, proof.sourceRoot) ??
-      (currentSourceRoot ? await readCanonicalDownload(contentRoot, currentSourceRoot) : null);
-    const file = plan?.files.find(file => file.id === proof.id);
-    if (!plan?.ready || !plan.sealed || !file?.relativePath || proof.relativePath !== file.relativePath ||
-        proof.sizeBytes !== file.size || file.device !== proof.device || file.inode !== proof.inode)
-      throw new Error("Canonical finalization proof differs from its reservation");
-  }
+  // A finalized object outlives its original torrent view and absolute storage path.
+  if (proof.contentOwner !== await owner(contentRoot)) throw new Error("Canonical finalization owner changed");
   const current = await fs.lstat(canonical, { bigint: true });
   if (!current.isFile() || current.isSymbolicLink() || String(current.dev) !== proof.device || String(current.ino) !== proof.inode ||
     String(current.mtimeNs) !== proof.mtimeNs || String(current.ctimeNs) !== proof.ctimeNs || current.size !== BigInt(proof.sizeBytes))
@@ -288,7 +277,7 @@ export async function finalizeCanonicalDownloadFile(contentRoot: string, sourceR
   const resolved = await resolveDownloadFile(contentRoot, sourceRoot, sourcePath, expectedSize);
   if (!resolved.file) return null;
   if (!resolved.plan?.sealed) throw new Error("Canonical download still has an active writer");
-  const previous = await finalizedCanonicalObject(contentRoot, resolved.path, sourceRoot);
+  const previous = await finalizedCanonicalObject(contentRoot, resolved.path);
   active();
   if (previous) return previous;
   effectPhase("canonical-revalidate");

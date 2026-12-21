@@ -57,12 +57,11 @@ export const retainedVersionFiles = (itemsJson: string) => sql`
   JOIN lifecycle_version_files m ON m.version_id=v.id
   JOIN lifecycle_files f ON f.id=m.file_id WHERE m.item_id IN wanted`;
 
-// Older installations may lack a seal. Never turn their surviving links
-// into proof, and never accept a known mismatch as a smaller version.
+// Surviving links alone cannot prove that the recorded set is complete.
 export function assertVersionMembership(db: Database, version: string) {
-  if (typedGet(db, dbSql.selectFrom("lifecycle_versions as v").select("id")
-    .where("id", "=", version).where("file_manifest", "is not", null)
-    .where("file_manifest", "<>", sql.raw<string>(fileManifest)))) throw new Error("Incomplete version membership");
+  if (!typedGet(db, dbSql.selectFrom("lifecycle_versions as v").select("id")
+    .where("id", "=", version).where("file_manifest", "=", sql.raw<string>(fileManifest))))
+    throw new Error("Incomplete version membership");
 }
 
 export const lostVersionFiles = `(SELECT m.version_id,m.item_id FROM lifecycle_version_files m
@@ -220,9 +219,7 @@ export class VersionStore {
     equalCoverage(wanted,verified);
     if (!input.partial) equalCoverage(ids,verified);
     else if (verified.some(id=>!ids.includes(id))) throw Error("Incomplete or ambiguous item coverage");
-    if (!typedGet(this.db, dbSql.selectFrom("lifecycle_versions as v").select("id")
-      .where("id", "=", version).where("file_manifest", "=", sql.raw<string>(fileManifest))))
-      throw Error("Incomplete version membership");
+    assertVersionMembership(this.db,version);
     if (expected) {
       equalCoverage(ids,expected.map(row=>row.id));
       if (expected.some(row=>members.find(m=>m.id===row.id)?.active!==row.active)) return null;
@@ -316,8 +313,7 @@ export class VersionStore {
   // A second policy on the same work can select an existing version.
   share(version: string, from: string, to: string) {
     this.requireFiles(from,version);
-    const verified = typedGet(this.db, dbSql.selectFrom("lifecycle_versions as v").select("id")
-      .where("id", "=", version).where("file_manifest", "=", sql.raw<string>(fileManifest)));
+    assertVersionMembership(this.db,version);
     if (!typedGet(this.db, dbSql.selectFrom("lifecycle_items as a")
       .innerJoin("lifecycle_items as b", join => join
         .onRef("b.work_id", "=", "a.work_id").onRef("b.format", "=", "a.format"))
@@ -334,7 +330,7 @@ export class VersionStore {
       .expression(dbSql.selectFrom("lifecycle_file_sources")
         .select(eb => ["version_id", eb.val(to).as("item_id"), "file_id", "acquisition_id", "part"])
         .where("version_id", "=", version).where("item_id", "=", from)));
-    if (verified) this.seal(version);
+    this.seal(version);
   }
 
   coverPolicy(version:string, from:string, to:string, publisher:string) {

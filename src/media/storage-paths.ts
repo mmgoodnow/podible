@@ -10,12 +10,12 @@ export function objectPath(id: string, extension: string) {
 }
 
 export const finalizationPath = (canonical: string) => canonical + ".podible-finalized.json";
-const finalizedFields = { relativePath: storageRelativePath, id: z.string().uuid(), sizeBytes: storageSize,
-  sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(), device: z.string(), inode: z.string(), mtimeNs: z.string(), ctimeNs: z.string() };
-export const finalizedSchema = z.union([
-  z.object({ ...finalizedFields, version: z.literal(2), contentOwner: z.string().uuid() }),
-  z.object({ ...finalizedFields, sourceRoot: z.string() }),
-]);
+export const finalizedSchema = z.object({
+  version: z.literal(2), contentOwner: z.string().uuid(),
+  relativePath: storageRelativePath, id: z.string().uuid(), sizeBytes: storageSize,
+  sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  device: z.string(), inode: z.string(), mtimeNs: z.string(), ctimeNs: z.string(),
+});
 
 export const adoptedFilePath = /^files\/([a-f0-9]{2})\/\1[a-f0-9]{62}\/content(?:\.[a-z0-9]{1,16})?$/;
 export const adoptedRecordName = ".podible-file.json";

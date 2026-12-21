@@ -96,10 +96,9 @@ export function inventory(db: Database, items: readonly string[], version?: stri
 
 export function persistedScope(db: Database, id: string, expected: NonNullable<Parameters<AttemptStore["scope"]>[1]>): ItemScope {
   const members = new AttemptStore(db).scope(id, expected);
-  const { workId, reason } = members[0]!;
+  const { workId, reason: action } = members[0]!;
   const files = inventory(db, members.filter(item => item.active).map(item => item.id));
   if ([...files.values()].some(group => !group.length)) throw Error("Incomplete active version files");
-  const action = expected.importing && (reason === "manual" || reason === "snatch") ? "initial" : reason;
   if (action !== "initial" && action !== "upgrade" && action !== "recovery") throw Error("Invalid acquisition reason");
   return { workId, action, items: members.map(({ id, format, policyKey, wanted, active }) =>
     ({ id, format, policyKey, wanted: !!wanted, active, files: files.get(id) ?? [] })) };

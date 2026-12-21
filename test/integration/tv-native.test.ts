@@ -25,9 +25,6 @@ import { dispatchSync } from "../fixtures/sync-worker";
 import { runWorker } from "../../src/worker";
 import { fixtureTvCatalog } from "../fixtures/tv-catalog";
 import { seedTvCrossSeed } from "../fixtures/tv-cross-seed";
-import { readTvCrossSeedLayoutCoverage } from "../../src/media/cross-seed-monitor";
-import { captureReuseRoot, prepareReuseLayoutRoot } from "../../src/media/reuse-layout";
-import { reuseDigest } from "@podible/application/reuse-digest";
 
 async function setup() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "native-tv-"));
@@ -257,40 +254,12 @@ test("one show exposes exact Plex coverage and safe cross-seeds, not another vie
     await expect(s.call("request", { tmdbId: 70, seasonNumbers: [2] }, "two")).rejects.toThrow("already in Plex");
     expect(s.count("lifecycle_requests")).toBe(before);
 
-    const { infoHash } = seedTvCrossSeed(s.repo, request.targetId, "Fixture S02", files.map(f => f.id));
-    const managed = await fs.realpath(s.root);
-    const planId = "a".repeat(64), generation = `reuse/.podible-reuse-${planId}-${randomUUID()}`;
-    const downloads = path.join(managed, "downloads");
-    const reuseRoot = path.join(downloads, "reuse"), clientId = "transmission:fixture";
-    await fs.mkdir(downloads);
-    await prepareReuseLayoutRoot({ rootPath: reuseRoot, ownerId: clientId });
-    const root = await captureReuseRoot({ rootPath: reuseRoot, markerName: ".podible-reuse-root.json", ownerId: clientId });
-    const data = path.join(downloads, generation, "data");
-    await fs.mkdir(data, { recursive: true });
-    const canonical = path.join(managed, "objects", files[1]!.relativePath);
-    await fs.mkdir(path.dirname(canonical), { recursive: true });
-    await fs.writeFile(canonical, "video bytes");
-    await fs.symlink(canonical, path.join(data, "episode.mkv"));
-    await fs.symlink(managed, path.join(data, "not-content.mkv"));
-    const capabilities = { cow: "unavailable", symlinkMode: "verified-read-only" };
-    const stat = await fs.lstat(path.dirname(data), { bigint: true });
-    await fs.writeFile(path.join(path.dirname(data), ".podible-reuse-layout.json"), JSON.stringify({
-      version: 1, planId, definitionDigest: reuseDigest({ id: planId, root, capabilities }), capabilities,
-      generation: { device: String(stat.dev), inode: String(stat.ino) },
-      files: ["episode.mkv", "not-content.mkv"].map(path => ({ path, kind: "symlink" })),
-    }));
-    seedTvCrossSeed(s.repo, request.targetId, "Legacy Fixture S02", [], generation + "/data");
+    const modern = seedTvCrossSeed(s.repo, request.targetId, "Fixture S02", files.map(f => f.id));
+    const legacy = seedTvCrossSeed(s.repo, request.targetId, "Legacy Fixture S02", [files[1]!.id], { legacy: true });
+    expect(s.repo.crossSeed.optimisticRegistration(legacy.operationId)).toBeNull();
     const removed = seedTvCrossSeed(s.repo, request.targetId, "Removed Fixture S02", [files[0]!.id]);
-    s.db.run("DELETE FROM lifecycle_seed_files WHERE transfer_id=?", ["torrent:" + removed.torrentId]);
+    s.db.run("DELETE FROM lifecycle_seed_files WHERE transfer_id=?", [removed.transferId]);
     s.db.query("DELETE FROM lifecycle_transfers WHERE registration_id=?").run(removed.torrentId);
-    expect((await show()).crossSeeds.find(seed => seed.title === "Legacy Fixture S02")?.episodeIds).toEqual([]);
-    const [candidate, ...rest] = s.repo.crossSeed.tvLayoutCoverageCandidates("", 10);
-    expect(rest).toEqual([]);
-    const paths = await readTvCrossSeedLayoutCoverage(managed, clientId, candidate!.locationJson, () => {});
-    expect(paths).toEqual([files[1]!.relativePath]);
-    await expect(readTvCrossSeedLayoutCoverage(managed, "foreign-client", candidate!.locationJson, () => {})).rejects.toThrow("ownership");
-    s.repo.crossSeed.recordTvLayoutCoverage(candidate!, paths);
-    expect(s.repo.crossSeed.tvLayoutCoverageCandidates("", 10)).toEqual([]);
     const visible = await show();
     expect(visible.availableEpisodes).toBe(2);
     expect(visible.requests).toEqual([]);
@@ -299,8 +268,26 @@ test("one show exposes exact Plex coverage and safe cross-seeds, not another vie
       { title: "Fixture S02", provider: "Fixture Indexer", status: "registered", reusedBytes: 42, episodeIds: published.map(ep => ep.id) },
       { title: "Legacy Fixture S02", provider: "Fixture Indexer", status: "registered", reusedBytes: 42, episodeIds: [published[1]!.id] },
     ]);
-    for (const secret of [infoHash, "private-path", "private-token", "private.invalid", "private diagnostic", ...files.map(f => f.id)])
+    for (const secret of [modern.infoHash, legacy.infoHash, "private-path", "private-token", "private.invalid", "private diagnostic", ...files.map(f => f.id)])
       expect(JSON.stringify(visible)).not.toContain(secret);
+
+    // Even an exact source key in a monitoring plan cannot substitute for a linked file.
+    s.db.run("UPDATE lifecycle_seed_files SET pending_file=file_id,file_id=NULL WHERE operation_id=? AND source_key=?",
+      [modern.operationId, files[0]!.id]);
+    expect((await show()).crossSeeds.find(seed => seed.title === "Fixture S02")?.episodeIds).toEqual([published[1]!.id]);
+    for (const change of ["seeded_at=NULL", "operation_id='different'", "transfer_id=NULL",
+      "registration_no=99999", "source_key='different'", "file_id=NULL,pending_file=file_id"]) {
+      s.db.exec("SAVEPOINT mismatch");
+      try {
+        s.db.run(`UPDATE lifecycle_seed_files SET ${change} WHERE operation_id=?`, [legacy.operationId]);
+        expect((await show()).crossSeeds.find(seed => seed.title === "Legacy Fixture S02")?.episodeIds).toEqual([]);
+      } finally {
+        s.db.exec("ROLLBACK TO mismatch; RELEASE mismatch");
+      }
+    }
+    s.db.run("UPDATE lifecycle_reuse_owners SET registration_digest='different' WHERE operation_id=?", [legacy.operationId]);
+    s.db.run("UPDATE lifecycle_reuse_plans SET value_json=json_set(value_json,'$.status','removing') WHERE operation_id=?", [modern.operationId]);
+    expect((await show()).crossSeeds).toEqual([]);
     const { request: partial } = await s.call("request", { tmdbId: 70, seasonNumbers: [1] }, "two") as any;
     const cards = await s.call("requestCards", {}, "two") as any;
     expect(cards.requests).toMatchObject([{ requestId: partial.requestId, entryId: request.entryId, requestedEpisodes: 3, availableEpisodes: 1 }]);

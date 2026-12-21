@@ -455,7 +455,8 @@ test("a confirmed hash on another client blocks movie bytes without granting rep
     const old = await s.initial();
     const file = s.repo.movies.version(old.versionId)!.files[0]!;
     const alias = s.repo.bookTorrents.reserve({ bookId: s.repo.catalog.createBook({ title: "Other", author: "Fixture" }).id,
-      clientId: "another-client", infoHash: old.source.native_id, rootPath: s.root, rootToken: randomUUID() });
+      clientId: "another-client", infoHash: old.source.native_id, rootPath: s.root, rootToken: randomUUID(),
+      layout: [{ path: old.offer.key + ".mkv", size: file.sizeBytes }] });
     const source = s.repo.reuse.reuseTorrent({ clientId: alias.client_id, nativeId: alias.info_hash })!;
     expect(s.report(source.id).replacements).toEqual([]);
     expect(s.repo.releaseHealth.isContentFileBlocked(file.id)).toBe(true);
@@ -485,7 +486,8 @@ test("a held source outside the acquisition can block publication but cannot aut
     const old = await s.initial();
     const version = "movie:" + old.versionId;
     const held = s.repo.bookTorrents.reserve({ bookId: s.repo.catalog.createBook({ title: "Other", author: "Fixture" }).id,
-      clientId: "other-client", infoHash: "f".repeat(40), rootPath: s.root, rootToken: randomUUID() });
+      clientId: "other-client", infoHash: "f".repeat(40), rootPath: s.root, rootToken: randomUUID(),
+      layout: [{ path: "other.m4b", size: 42 }] });
     const source = s.repo.reuse.reuseTorrent({ clientId: held.client_id, nativeId: held.info_hash })!;
     expect(s.db.run("DELETE FROM lifecycle_version_origins WHERE version_id=?", [version]).changes).toBe(1);
     s.db.run("INSERT INTO lifecycle_origin_holds(version_id,client_id,native_id) VALUES(?,?,?)",

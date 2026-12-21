@@ -8,6 +8,7 @@ import { operations } from "../runtime/persistence/jobs";
 import { registrations } from "../runtime/persistence/lifecycle";
 import { workerJobs } from "./job-connection";
 import type { FamilyRegistration } from "../media/formats";
+import type { TransferMetricsAdapters } from "../media/transfer-metrics-collect";
 import { workerRegistrations } from "../runtime/family-host";
 import type { observeRetentionDisk } from "../media/retention-filesystem";
 import { sendPushoverNotification } from "../notify";
@@ -34,6 +35,7 @@ import { bindings as sync } from "./bindings/sync";
 export type WorkerStartup = Parameters<typeof familyBindings>[2] & Parameters<typeof maintenance>[1] &
   Parameters<typeof diagnosis>[1] & Parameters<typeof library>[1] & Parameters<typeof sync>[1] & {
   db: Database;
+  transferMetricsAdapters?: TransferMetricsAdapters;
   activeLocks?: Set<string>;
   shouldStop?(): boolean;
   registrations?: readonly FamilyRegistration[];
@@ -66,7 +68,7 @@ function jobBindings(host: WorkerStartup, options: Options, registrations: reado
     }),
     ...media.bindings,
     ...maintenance(db, {
-      getSettings, onLog, itemServices, transferMetricsAdapters: host.transferMetricsAdapters,
+      getSettings, onLog, itemServices,
       stewardshipAdapters: host.stewardshipAdapters, retentionAdapters: host.retentionAdapters,
       tvRetentionAdapters: host.tvRetentionAdapters,
     }),

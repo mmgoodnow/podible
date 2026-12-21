@@ -12,10 +12,10 @@ import { LostLease } from "../runtime/lease";
 import { collectTransferMetrics, metricReader, type TransferMetricsAdapters, type TransferSamples } from "../media/transfer-metrics-collect";
 import { TRANSFER_METRICS_INTERVAL_MS } from "../media/transfer-metrics-types";
 import { metricsWork } from "../db/operation-jobs";
-import { lockSetsConflict, metricsLane } from "./locks";
+import { lockSetsConflict } from "./locks";
 
-const kind = "torrent_metrics_collect";
-const { leaseMs } = metricsWork;
+const metricsLane = "torrent-metrics";
+const { kind, leaseMs } = metricsWork;
 export { metricsId };
 type Context = {
   db: Database;
@@ -24,10 +24,8 @@ type Context = {
   shouldStop?: () => boolean;
 };
 
-// Both schedules use the same attribution snapshot and fixed telemetry fields.
-// Only the independent clock commits its next deadline alongside the summary.
-export function transferSamples(db: Database, jobs: JobStore, active: () => void,
-  adapters?: TransferMetricsAdapters, complete?: (finish: () => void) => void): TransferSamples {
+function transferSamples(db: Database, jobs: JobStore, active: () => void,
+  adapters: TransferMetricsAdapters | undefined, complete: (finish: () => void) => void): TransferSamples {
   const guard = jobs.writeFence(db);
   const config = settings(db, guard), metrics = transferMetrics(db, jobs), seeds = crossSeed(db, guard);
   const now = adapters?.now?.() ?? Date.now();
@@ -61,16 +59,11 @@ export function transferSamples(db: Database, jobs: JobStore, active: () => void
         if (metric.verified) for (const tracker of metric.trackers) metrics.inferTracker(tracker.host, null, metric.observedAt);
       });
     },
-    finish(at, reason) {
-      const finish = () => metrics.finishCollection(at, reason);
-      if (complete) complete(finish);
-      else jobs.transaction(finish);
-    },
+    finish: (at, reason) => complete(() => metrics.finishCollection(at, reason)),
   };
 }
 
-/** One durable clock, not a job per missed minute. Legacy calls still take the
- * same lane while they drain. No external mutation needs to be replayed. */
+/** One durable clock, not a job per missed minute. */
 export async function observeTransfers(ctx: Context) {
   const { db } = ctx;
   const locks = ctx.activeLocks ??= new Set();
@@ -78,11 +71,8 @@ export async function observeTransfers(ctx: Context) {
   const jobs = workerJobs(db);
   const ops = operations(db);
   const prior = ops.get(metricsId);
-  if (!prior) {
-    const legacy = jobs.latestJobByType(kind);
-    if (legacy && ["queued", "running"].includes(legacy.status)) return false;
-    ops.enqueue(metricsId, kind, "observe", { v: 1 });
-  } else if (prior.due_ms > Date.now()) return false;
+  if (!prior) ops.enqueue(metricsId, kind, "observe", { v: 1 });
+  else if (prior.due_ms > Date.now()) return false;
   const claim = ops.claimIndependent(metricsWork, metricsId);
   if (!claim) return false;
   locks.add(metricsLane);
@@ -90,19 +80,19 @@ export async function observeTransfers(ctx: Context) {
   let lost = false;
   function assertActive() {
     const current = ops.get(metricsId);
-    if (lost || current?.status !== "running" || current.kind !== kind || current.input_json !== claim!.input_json ||
+    if (lost || current?.status !== "running" || !metricsWork.accepts(current) ||
         current.lease !== claim!.lease || current.due_ms <= Date.now())
       throw new LostLease("Transfer observation expired");
   }
   const timer = setInterval(() => {
-    try { if (!ops.renew(claim, leaseMs)) lost = true; }
+    try { assertActive(); if (!ops.renew(claim, leaseMs)) lost = true; }
     catch { lost = true; }
   }, leaseMs / 3);
   try {
     const scoped = jobs.guarded(assertActive);
     await collectTransferMetrics(transferSamples(db, scoped, assertActive, ctx.transferMetricsAdapters, finish => {
-      if (lost) throw new LostLease("Transfer observation expired");
       ops.advance(claim, () => {
+        assertActive();
         finish();
         return { to: "waiting", stage: "observe", deadline: started + TRANSFER_METRICS_INTERVAL_MS };
       });
@@ -112,10 +102,13 @@ export async function observeTransfers(ctx: Context) {
     if (!lost && !(error instanceof LostLease)) {
       // Following a second failure, resume at normal cadence; observations
       // describe the latest counters rather than a backlog of obligations.
-      ops.advance(claim, () => claim.failures === 0
-        ? { to: "retry", at: Date.now() + 5000, limit: 2, reason: "observation-failed" }
-        : { to: "waiting", stage: "observe", deadline: Date.now() + TRANSFER_METRICS_INTERVAL_MS,
-            state: { v: 1, error: "observation-failed" } });
+      ops.advance(claim, () => {
+        assertActive();
+        return claim.failures === 0
+          ? { to: "retry", at: Date.now() + 5000, limit: 2, reason: "observation-failed" }
+          : { to: "waiting", stage: "observe", deadline: Date.now() + TRANSFER_METRICS_INTERVAL_MS,
+              state: { v: 1, error: "observation-failed" } };
+      });
     }
     throw error;
   } finally {

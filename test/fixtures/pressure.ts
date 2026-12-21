@@ -2,7 +2,7 @@ import { forBookViewEntries, forMovieAdmission, forStateWrite } from "./inputs";
 import { queueMovieAcquisition } from "../../src/movies/service";
 import { publishFixtureMovie } from "./movie-publication";
 import { LostLease } from "../../src/runtime/lease";
-import { jobPolicy } from "../../src/job-types";
+import { isOperationJob, jobPolicy } from "../../src/job-types";
 import { expect } from "bun:test";
 import { LifecycleStore } from "@podible/lifecycle/store";
 import { adoptBookContent, bookViewEntries, reconcileBookView } from "../../src/library/book-storage";
@@ -126,7 +126,7 @@ export async function addEdition(f:Awaited<ReturnType<typeof fixture>>, volume=f
 export function claimMaintenance(repo: TestStores, jobId: number, signal?: AbortSignal) {
   const job = repo.jobs.getJob(jobId)!;
   const id = repo.jobs.getJobExecution(jobId)!.run_id;
-  if (job.type === "download" || jobPolicy[job.type].mode !== "maintenance") throw new Error("Not a maintenance job");
+  if (!isOperationJob(job.type) || jobPolicy[job.type].mode !== "maintenance") throw new Error("Not a maintenance job");
   const claim = repo.operations.claim(job.type, { id, leaseMs: 60000, concurrency: 1 });
   if (!claim || claim.stage !== jobPolicy[job.type].stage) throw new Error("Maintenance claim unavailable");
   return (owner = repo) => {

@@ -1,5 +1,5 @@
-import type { JobStatus, JobType } from "../app-types";
-import { JOB_TYPES } from "../job-types";
+import type { JobStatus } from "../app-types";
+import { READABLE_JOB_TYPES, type ReadableJobType } from "../job-types";
 import { ApplicationError } from "./error";
 
 type Job = { id: number; title: (() => string | null) | null };
@@ -9,8 +9,8 @@ function enrichJob({ id, title }: Job) {
   return title ? { id, book_title: title() } : { id };
 }
 
-export function listJobs(d: { byType(type: JobType): Job[] }, { type, limit }: { type?: JobType; limit?: number }) {
-  const jobs = type ? d.byType(type) : JOB_TYPES.flatMap(kind => d.byType(kind));
+export function listJobs(d: { byType(type: ReadableJobType): Job[] }, { type, limit }: { type?: ReadableJobType; limit?: number }) {
+  const jobs = type ? d.byType(type) : READABLE_JOB_TYPES.flatMap(kind => d.byType(kind));
   return jobs.sort((a, b) => b.id - a.id).slice(0, limit ?? 50).map(enrichJob);
 }
 

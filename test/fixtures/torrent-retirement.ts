@@ -29,7 +29,9 @@ export async function retirementFixture(options: { offerKey?: string; frozenSeed
   await fs.writeFile(path.join(downloadRoot, ".podible-content.json"), JSON.stringify({ id: token }));
   await fs.writeFile(path.join(directory, ".podible-book-torrent.json"), JSON.stringify({ rootToken: token, clientId: retirementFixtureClient, infoHash: retirementFixtureHash }));
   const retainedFile = path.join(directory, "keep.m4b"); await fs.writeFile(retainedFile, "seed data must survive");
-  repo.bookTorrents.reserve({ offerKey: options.offerKey, infoHash: retirementFixtureHash, bookId: book.id, clientId: retirementFixtureClient, rootPath: downloadRoot, rootToken: token });
+  repo.bookTorrents.reserve({ offerKey: options.offerKey, infoHash: retirementFixtureHash, bookId: book.id,
+    clientId: retirementFixtureClient, rootPath: downloadRoot, rootToken: token,
+    layout: [{ path: path.basename(retainedFile), size: (await fs.stat(retainedFile)).size }] });
   if (!admin) db.query("DELETE FROM books WHERE id=?").run(book.id);
   const binding = stewardshipBinding(forSettingsRead(repo), "books", { ...repo.bookTorrents.get(retirementFixtureHash)! }, retirementFixtureClient)!;
   let now = Date.parse("2026-11-04T12:00:00Z");

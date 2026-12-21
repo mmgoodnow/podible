@@ -11,6 +11,9 @@ import type { TransferMetricsAdapters } from "../../src/media/transfer-metrics-c
 import { crossSeedCommandHash, crossSeedCommandSchema } from "../../src/media/cross-seed-state";
 import { prepareReuseLayoutRoot } from "../../src/media/reuse-layout";
 import { metricsId, observeTransfers } from "../../src/worker/metrics-operation";
+import { startOperationWorker } from "../../src/worker/operations";
+import { createAdmission } from "../../src/worker/operation-admission";
+import { TRANSFER_METRICS_INTERVAL_MS } from "../../src/media/transfer-metrics-types";
 
 async function sample(f: Awaited<ReturnType<typeof fixture>>, transferMetricsAdapters: TransferMetricsAdapters = f.adapters) {
   f.db.run("UPDATE operations SET due_ms=0 WHERE id=? AND status='waiting'", [metricsId]);
@@ -180,17 +183,21 @@ test("equal display names never make multi-announce transfer attribution unambig
   } finally { await f.close(); }
 });
 
-test("one durable clock drains old work, honors exclusive maintenance and coalesces missed observations", async () => {
+test("one durable clock honors shutdown and exclusive maintenance and coalesces missed observations", async () => {
   const f = await fixture();
   try {
     await f.add(1);
     const ctx = { db: f.repo.db, transferMetricsAdapters: f.adapters, activeLocks: new Set(["*"]) };
     expect(await observeTransfers(ctx)).toBe(false);
     ctx.activeLocks.clear();
+    expect(await observeTransfers({ ...ctx, shouldStop: () => true })).toBe(false);
+    expect(f.repo.operations.get(metricsId)).toBeNull();
+    const started = Date.now();
     expect(await observeTransfers(ctx)).toBe(true);
     expect(await observeTransfers(ctx)).toBe(false);
     expect(f.calls()).toBe(1);
     expect(f.repo.operations.get(metricsId)).toMatchObject({ status: "waiting", lease: null });
+    expect(f.repo.operations.get(metricsId)!.due_ms).toBeGreaterThanOrEqual(started + TRANSFER_METRICS_INTERVAL_MS);
     expect(f.repo.transferMetrics.status({}, f.now()).summary!.seedingTorrents).toBe(1);
     f.db.query("UPDATE operations SET status='running', lease='dead', due_ms=0 WHERE id=?").run(metricsId);
     expect(await observeTransfers({ ...ctx, db: f.db })).toBe(true);
@@ -199,32 +206,86 @@ test("one durable clock drains old work, honors exclusive maintenance and coales
   } finally { await f.close(); }
 });
 
-test("native cancellation immediately releases the periodic transfer clock", async () => {
+test("a cancelled historical job stays readable and cannot restart or block the clock", async () => {
   const f = await fixture();
   try {
     const ctx = { db: f.repo.db, transferMetricsAdapters: f.adapters };
-    const old = f.repo.jobs.createJob({ type: "torrent_metrics_collect" });
-    f.repo.jobs.markJobCancelled(old.id);
-    expect(f.repo.jobs.getJobStatus(old.id)).toBe("cancelled");
+    f.db.exec(`INSERT INTO jobs(id,type,created_at) VALUES(1,'torrent_metrics_collect','now');
+      INSERT INTO job_executions(job_id,run_id) VALUES(1,'job:torrent_metrics_collect:1:0');
+      INSERT INTO operations(id,kind,stage,input_json,status,due_ms,updated_ms)
+      VALUES('job:torrent_metrics_collect:1:0','torrent_metrics_collect','sample',
+        '{"v":1,"jobId":1,"generation":0}','cancelled',0,0)`);
+    const { jobs } = testStores(f.db);
+    expect(jobs.getJobStatus(1)).toBe("cancelled");
+    expect(() => jobs.retryJob(1)).toThrow("Historical job cannot be retried");
     expect(await observeTransfers(ctx)).toBe(true);
-    expect(f.repo.operations.get(metricsId)).not.toBeNull();
+    expect(f.repo.operations.get(metricsId)?.status).toBe("waiting");
+    expect(jobs.getJobStatus(1)).toBe("cancelled");
   } finally { await f.close(); }
 });
 
-test("revoking a lease during client I/O prevents stale counter writes", async () => {
+test.each(["id", "kind", "stage", "input"])("startup rejects a transfer clock with the wrong %s", fault => {
+  using db = new Database(":memory:");
+  initializeApplication(db);
+  const { operations } = testStores(db);
+  const id = fault === "id" ? "periodic:other" : metricsId;
+  operations.enqueue(id, fault === "kind" ? "other" : "torrent_metrics_collect",
+    fault === "stage" ? "sample" : "observe", fault === "input" ? { v: 1, jobId: 2 } : { v: 1 });
+  expect(() => testStores(db)).toThrow("Unconverted");
+  expect(operations.get(id)).toMatchObject({ status: "ready", lease: null });
+});
+
+test("an active clock fences duplicate sampling and exclusive jobs across SQLite connections", async () => {
+  const f = await fixture();
+  const release = Promise.withResolvers<void>();
+  try {
+    await f.add(1);
+    using other = openDatabase(f.db.filename);
+    const locks = new Set<string>();
+    const admit = createAdmission(other, new Set());
+    const { connection } = f.adapters;
+    const pending = observeTransfers({ db: f.db, activeLocks: locks, transferMetricsAdapters: {
+      ...f.adapters, connection: { ...connection, async get(...args) {
+        await release.promise;
+        return connection.get(...args);
+      } },
+    } });
+    const exclusive = f.repo.jobs.createJob({ type: "retention_cleanup" });
+    try {
+      expect(f.repo.operations.get(metricsId)).toMatchObject({ status: "running", lease: expect.any(String) });
+      expect(locks.size).toBe(1);
+      expect(await observeTransfers({ db: other, transferMetricsAdapters: f.adapters })).toBe(false);
+      expect(admit()).toBeNull();
+    } finally {
+      release.resolve();
+      await pending;
+    }
+    expect(f.calls()).toBe(1);
+    expect(locks.size).toBe(0);
+    const admission = admit()!;
+    expect(admission.jobId).toBe(exclusive.id);
+    admission.release();
+  } finally { await f.close(); }
+});
+
+test.each(["revoked lease", "changed stage"])("%s during clock I/O prevents stale counter and summary writes", async fault => {
   const f = await fixture();
   try {
     const { record } = await f.add(1);
     const { connection } = f.adapters;
     const ctx = { db: f.repo.db, transferMetricsAdapters: { ...f.adapters, connection: {
       ...connection, get: async (...args: Parameters<typeof connection.get>) => {
-        f.repo.operations.cancel(metricsId);
+        if (fault === "revoked lease") f.repo.operations.cancel(metricsId);
+        else f.db.run("UPDATE operations SET stage='sample' WHERE id=?", [metricsId]);
         return connection.get(...args);
       },
     } } };
     await expect(observeTransfers(ctx)).rejects.toThrow("expired");
     expect(f.repo.transferMetrics.record(record.id)).toBeNull();
-    expect(f.repo.operations.get(metricsId)?.status).toBe("cancelled");
+    expect(f.repo.transferMetrics.status({}, f.now()).summary).toBeNull();
+    expect(f.repo.operations.get(metricsId)).toMatchObject(fault === "revoked lease"
+      ? { status: "cancelled", lease: null }
+      : { status: "running", stage: "sample", failures: 0 });
   } finally { await f.close(); }
 });
 
@@ -259,22 +320,23 @@ test("historical transfer samples and collection time survive application restar
   expect(status.history).toMatchObject([{ at, seedingTorrents: 1, uploadedBytes: 1000, reusedBytes: 96 }]);
 });
 
-test("metrics collection executes durably without torrent controls and survives reopening", async () => {
+test("the independent worker persists samples and reuses the waiting clock across restart without jobs", async () => {
   const f = await fixture();
   try {
     await f.add(1);
-    const job = f.repo.jobs.createJob({ type: "torrent_metrics_collect" });
-    const { testWorker } = await import("../fixtures/native-worker");
-    const runtime = await testWorker({ db: f.repo.db, getSettings: () => f.repo.settings.ensureSettings(), transferMetricsAdapters: f.adapters });
-    try {
-      await runtime.reconcile(); const end = Date.now() + 5000;
-      while (!["succeeded", "failed"].includes(f.repo.jobs.getJob(job.id)!.status)) {
-        if (Date.now() > end) throw new Error("Metrics execution timed out"); await Bun.sleep(10);
-      }
-      expect(f.repo.jobs.getJob(job.id)).toMatchObject({ status: "succeeded", error: null });
-    } finally { await runtime.stop(); }
+    const logs: string[] = [];
+    const tick = (db: Database) => startOperationWorker({ db, transferMetricsAdapters: f.adapters }, line => logs.push(line))();
+    await tick(f.db);
+    const clock = f.repo.operations.get(metricsId);
+    expect(clock).toMatchObject({ status: "waiting", stage: "observe", failures: 0, lease: null });
     using reopened = openDatabase(f.db.filename);
-    expect(testStores(reopened).transferMetrics.status({}, f.now()).summary!.seedingTorrents).toBe(1);
+    await tick(reopened);
+    const repo = testStores(reopened);
+    expect(repo.operations.get(metricsId)).toEqual(clock);
+    expect(repo.transferMetrics.status({}, f.now()).summary!.seedingTorrents).toBe(1);
+    expect(f.calls()).toBe(1);
+    expect(logs).toEqual([]);
+    expect(reopened.query("SELECT id FROM jobs").all()).toEqual([]);
   } finally { await f.close(); }
 });
 

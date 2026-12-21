@@ -77,9 +77,7 @@ export function boundedFeedBoundary(keys: Iterable<string | null>): string[] {
   return [...distinct];
 }
 type FeedBoundarySnapshot = {
-  id: string;
   head_key: string | null;
-  last_success_at: string | null;
   boundary_json: string | null;
 };
 
@@ -136,31 +134,18 @@ export class ReleaseInboxRepo {
         .orderBy("media_type"),
     );
   }
-  /** Only retained release IDs establish overlap; provider publication dates never do. */
+  /** Only the committed cursor proves overlap, never inbox order or capture times. */
   boundaryKeys(feed: FeedBoundarySnapshot): string[] {
     if (feed.boundary_json && feed.boundary_json.length <= 2048) {
       try {
         const keys: unknown = JSON.parse(feed.boundary_json);
-        if (Array.isArray(keys) && keys.length > 0 && keys.length <= MAX_FEED_BOUNDARY_KEYS &&
-            keys.every(key => typeof key === "string" && key.length > 0 && key.length <= 256))
-          return boundedFeedBoundary([feed.head_key, ...keys]);
-      } catch { /* Legacy/corrupt snapshots retain the known head, never an invented boundary. */ }
+        if (Array.isArray(keys) && keys[0] === feed.head_key && keys.length <= MAX_FEED_BOUNDARY_KEYS) {
+          const boundary = boundedFeedBoundary(keys);
+          if (boundary.length === keys.length) return boundary;
+        }
+      } catch { /* Ignore the entire malformed snapshot. */ }
     }
-    const head = feed.head_key;
-    if (!head || !feed.last_success_at) return boundedFeedBoundary([head]);
-    const captured = typedGet(this.db, dbSql.selectFrom("release_inbox")
-      .select(["id", "first_seen_at"]).where("feed_id", "=", feed.id)
-      .where("release_key", "=", head).where("first_seen_at", "<=", feed.last_success_at)
-      .orderBy("id", "desc").limit(1));
-    if (!captured) return [head];
-    // Legacy ingest wrote newest-first rows and the cursor in the same commit/capture time.
-    // Same-feed IDs following that captured head prove prior capture, unlike pubDate alone.
-    const older = typedAll(this.db, dbSql.selectFrom("release_inbox")
-      .select("release_key").select(eb => eb.fn.min<number>("id").as("capture_order"))
-      .where("feed_id", "=", feed.id).where("first_seen_at", "=", captured.first_seen_at)
-      .where("id", ">=", captured.id).groupBy("release_key").orderBy("capture_order")
-      .limit(MAX_FEED_BOUNDARY_KEYS));
-    return boundedFeedBoundary([head, ...older.map(row => row.release_key)]);
+    return boundedFeedBoundary([feed.head_key]);
   }
   entries(ids: number[]) {
     if (!ids.length) return [];

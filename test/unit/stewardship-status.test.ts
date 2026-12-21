@@ -28,7 +28,8 @@ test("combined raw pagination crosses producers once without duplicate or skippe
   const f = fixture(); const book = f.repo.catalog.createBook({ title: "Actual book title", author: "Author" });
   try {
     for (let n = 1; n <= 27; n++) f.repo.bookTorrents.reserve({ infoHash: n.toString(16).padStart(40, "0"), bookId: book.id,
-      clientId, rootPath: "/fixture/books/.podible/downloads", rootToken: "11111111-1111-4111-8111-111111111111" });
+      clientId, rootPath: "/fixture/books/.podible/downloads", rootToken: "11111111-1111-4111-8111-111111111111",
+      layout: [{ path: "book.m4b", size: 123 }] });
     const records = new TorrentRecordsRepo(f.db);
     for (let n = 100; n < 131; n++) records.reserve({ clientId, nativeId: n.toString(16).padStart(40, "0") },
       { rootId: "movies", relativePath: String(n) }, "fixture");
@@ -81,7 +82,7 @@ test("adding a consumer invalidates observation identity without duplicating the
     const book = repo.catalog.createBook({title:"Bundle",author:"Writer"});
     const infoHash = "a".repeat(40);
     repo.bookTorrents.reserve({infoHash, bookId:book.id, clientId, rootPath:"/fixture/books/.podible/downloads",
-      rootToken:"11111111-1111-4111-8111-111111111111"});
+      rootToken:"11111111-1111-4111-8111-111111111111", layout:[{path:"book.m4b",size:123},{path:"book.epub",size:42}]});
     const attach = (mediaType:"audio"|"ebook") => {
       const item = repo.bookReleases.create({bookId:book.id,mediaType,infoHash,title:"Bundle",provider:"fixture",url:"fixture"});
       repo.bookTorrents.attach(infoHash,item.id);

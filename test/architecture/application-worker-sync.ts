@@ -32,8 +32,8 @@ export async function requestSync(sweep: Sweep) {
     kind: "tv_sync", id: repo.jobs.createJob({ type: "tv_sync", payload: {} }).id, operation: syncTvRequests, input: {},
     grants: {
       log: fn, artwork: undefined, native: methods("requests", "cursor", "resolve", "assertCurrent", "extend", "advance"),
-      bridge: { ...methods("feed", "latestId", "start", "request", "clear", "defer", "resolveSeerr", "priorEpisodes", "enrich", "admitApproved"),
-        incremental: methods("changes", "imported", "legacyIds", "pending", "retry", "attempted", "advance"),
+      bridge: { ...methods("feed", "latestId", "start", "clear", "defer", "resolveSeerr", "priorEpisodes", "enrich", "admitApproved"),
+        request: undefined, incremental: methods("changes", "imported", "pending", "retry", "attempted", "advance"),
         mapping: undefined, fallback: undefined },
     },
     inspect(d, check) {

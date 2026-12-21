@@ -392,11 +392,6 @@ export interface DB {
     "observed_at": string;
   };
 
-  "lifecycle_reuse_layouts": {
-    "operation_id": string;
-    "value_json": string;
-  };
-
   "lifecycle_reuse_operations": {
     "operation_id": string;
     "value_json": string;

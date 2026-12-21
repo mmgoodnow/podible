@@ -184,7 +184,7 @@ test("seal rejects an invalid member before contacting the daemon and rechecks f
   } finally { await f.close(); }
 });
 
-test("old receipts remain reusable, but a same-size edit invalidates the recorded identity", async () => {
+test("owner-bound receipts preserve optional hashes, but a same-size edit invalidates the recorded identity", async () => {
   const f = await fixture();
   try {
     const file = f.plan.files[0]!, view = path.join(f.sourceRoot, file.path);
@@ -193,9 +193,8 @@ test("old receipts remain reusable, but a same-size edit invalidates the recorde
     await sealCanonicalDownload(f.contentRoot, f.sourceRoot, f.client, f.ref);
     const fresh = (await finalizeCanonicalDownloadFile(f.contentRoot, f.sourceRoot, view, file.size))!;
     const sha256 = createHash("sha256").update(f.members[0]!.text).digest("hex");
-    const { version: _version, contentOwner: _owner, ...identity } = JSON.parse(await fs.readFile(proof, "utf8"));
-    const legacy = { ...identity, sourceRoot: f.sourceRoot, sha256 };
-    await fs.writeFile(proof, JSON.stringify(legacy));
+    const receipt = JSON.parse(await fs.readFile(proof, "utf8"));
+    await fs.writeFile(proof, JSON.stringify({ ...receipt, sha256 }));
     expect(await finalizedCanonicalObject(f.contentRoot, canonical)).toEqual({ ...fresh, sha256 });
 
     await fs.chmod(canonical, 0o600);
@@ -226,7 +225,7 @@ test("finalized objects survive storage relocation and removal of their original
   } finally { await f.close(); await fs.rm(movedRoot, { recursive: true, force: true }); }
 });
 
-test("legacy pre-move receipts require a matching sealed current reservation", async () => {
+test("a matching sealed reservation cannot authorize a legacy receipt or replace it on replay", async () => {
   const f = await fixture();
   try {
     await f.fill(); await sealCanonicalDownload(f.contentRoot, f.sourceRoot, f.client, f.ref);
@@ -234,20 +233,12 @@ test("legacy pre-move receipts require a matching sealed current reservation", a
     const canonical = path.join(f.contentRoot, file.relativePath!), proofPath = canonical + ".podible-finalized.json";
     const result = await finalizeCanonicalDownloadFile(f.contentRoot, f.sourceRoot, view, file.size);
     const { version: _version, contentOwner: _owner, ...identity } = JSON.parse(await fs.readFile(proofPath, "utf8"));
-    const legacy = { ...identity, sourceRoot: path.join(f.root, "old-storage", "downloads") };
-    await fs.writeFile(proofPath, JSON.stringify(legacy));
-    await expect(finalizedCanonicalObject(f.contentRoot, canonical)).rejects.toThrow("differs from its reservation");
-    expect(await finalizedCanonicalObject(f.contentRoot, canonical, f.sourceRoot)).toEqual(result);
-    expect(await finalizeCanonicalDownloadFile(f.contentRoot, f.sourceRoot, view, file.size)).toEqual(result);
-    const manifest = path.join(f.contentRoot, ".podible-downloads", createHash("sha256").update(f.sourceRoot).digest("hex") + ".json");
-    const plan = JSON.parse(await fs.readFile(manifest, "utf8"));
-    await fs.writeFile(manifest, JSON.stringify({ ...plan, sealed: false }));
-    await expect(finalizedCanonicalObject(f.contentRoot, canonical, f.sourceRoot)).rejects.toThrow("differs from its reservation");
-    await fs.writeFile(manifest, JSON.stringify(plan));
-    await fs.writeFile(proofPath, JSON.stringify({ ...legacy, sizeBytes: legacy.sizeBytes + 1 }));
-    await expect(finalizedCanonicalObject(f.contentRoot, canonical, f.sourceRoot)).rejects.toThrow("differs from its reservation");
-    await fs.writeFile(proofPath, JSON.stringify({ ...legacy, inode: "0" }));
-    await expect(finalizedCanonicalObject(f.contentRoot, canonical, f.sourceRoot)).rejects.toThrow("differs from its reservation");
+    expect(await finalizedCanonicalObject(f.contentRoot, canonical)).toEqual(result);
+    const legacy = JSON.stringify({ ...identity, sourceRoot: f.sourceRoot });
+    await fs.writeFile(proofPath, legacy);
+    await expect(finalizedCanonicalObject(f.contentRoot, canonical)).rejects.toThrow("contentOwner");
+    await expect(finalizeCanonicalDownloadFile(f.contentRoot, f.sourceRoot, view, file.size)).rejects.toThrow("contentOwner");
+    expect(await fs.readFile(proofPath, "utf8")).toBe(legacy);
   } finally { await f.close(); }
 });
 
@@ -265,6 +256,14 @@ test("portable finalization still rejects foreign ownership and mismatched objec
     await expect(finalizedCanonicalObject(f.contentRoot, canonical)).rejects.toThrow("object identity");
     await fs.writeFile(proofPath, JSON.stringify({ ...proof, relativePath: f.plan.files[1]!.relativePath }));
     await expect(finalizedCanonicalObject(f.contentRoot, canonical)).rejects.toThrow("object identity");
+    for (const change of [{ sizeBytes: file.size + 1 }, { inode: "0" }]) {
+      await fs.writeFile(proofPath, JSON.stringify({ ...proof, ...change }));
+      await expect(finalizedCanonicalObject(f.contentRoot, canonical)).rejects.toThrow("Finalized canonical object changed");
+    }
+    await fs.writeFile(proofPath, JSON.stringify({ ...proof, version: 1, sourceRoot: f.sourceRoot }));
+    await expect(finalizedCanonicalObject(f.contentRoot, canonical)).rejects.toThrow("version");
+    await fs.writeFile(proofPath, JSON.stringify({ ...proof, contentOwner: "invalid", sourceRoot: f.sourceRoot }));
+    await expect(finalizedCanonicalObject(f.contentRoot, canonical)).rejects.toThrow("contentOwner");
   } finally { await f.close(); }
 });
 

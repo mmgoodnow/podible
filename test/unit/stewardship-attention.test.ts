@@ -24,7 +24,8 @@ function fixture() {
   const service = new TorrentStewardship(forTorrentStewardship(repo), { now: () => now, connection: { clientId, async get() { throw new Error("Read-only status must never contact daemon"); } } });
   function book(n: number, override: Partial<StewardshipObservation> = {}) {
     const book = repo.catalog.createBook({ title: `Real book ${n}`, author: "Author" }), hash = n.toString(16).padStart(40, "0");
-    const row = repo.bookTorrents.reserve({ infoHash: hash, bookId: book.id, clientId, rootPath: "/fixture/books/.podible/downloads", rootToken: token });
+    const row = repo.bookTorrents.reserve({ infoHash: hash, bookId: book.id, clientId, rootPath: "/fixture/books/.podible/downloads",
+      rootToken: token, layout: [{ path: "book.m4b", size: 123 }] });
     const binding = stewardshipBinding(forSettingsRead(repo), "books", { ...row }, clientId)!;
     const observation = sample(binding.bindingDigest, override);
     const key = `torrent-stewardship:v1:observation:${binding.key}`;

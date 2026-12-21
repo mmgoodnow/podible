@@ -1,10 +1,10 @@
 import { z } from "zod";
 import { bookFormats } from "@podible/application/formats";
-import { JOB_TYPES } from "./job-types";
+import { READABLE_JOB_TYPES } from "./job-types";
 
 export const positiveIntSchema = z.coerce.number().int().positive();
 export const mediaSchema = z.enum(bookFormats);
-export const jobTypeSchema = z.enum(JOB_TYPES);
+export const jobTypeSchema = z.enum(READABLE_JOB_TYPES);
 export const stringRecordSchema = z.record(z.string(), z.string());
 
 const availability = ["wanted", "snatched", "downloading", "downloaded", "imported", "error"] as const;

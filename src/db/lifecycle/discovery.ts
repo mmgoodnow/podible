@@ -15,7 +15,6 @@ export function bookScope(payload: string|null) {
   const input = bookDiscovery.parse(JSON.parse(payload ?? "{}"));
   const attached = input.audioEditionRequestId !== undefined || input.repairReviewJobId !== undefined || input.audioEdition !== undefined;
   return {
-    bookId: input.bookId,
     media: input.media?.length ? [...new Set(input.media)] : bookFormats,
     action: input.repairReviewJobId !== undefined || input.priorFailure ? "recovery" as const
       : input.considerUpgrade ? "upgrade" as const : "initial" as const,
@@ -31,33 +30,9 @@ export function reservation(job: Search) {
   if (job.book_id === null) throw Error("Missing book search identity");
   return {
     id: "discovery:" + job.id,
-    scope,
     authority: scope.independent ? "independent" as const : "request" as const,
     itemIds: scope.media.map(format => format + ":" + job.book_id),
   };
-}
-
-export function backfillDiscoveries(db: Database) {
-  const jobs = sql<Search & {authority:string; items:string}>`
-    SELECT j.id,j.book_id,j.payload_json,a.authority,json_group_array(m.item_id ORDER BY m.item_id) AS items
-    FROM lifecycle_acquisitions a JOIN jobs j ON j.acquisition_id=a.id
-    JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id
-    WHERE a.reason IN ('discovery','specific-discovery') AND a.id='discovery:'||j.id
-      AND j.type='acquire' AND j.id>0 AND j.book_id>0 AND j.release_id IS NULL
-      AND a.reservation_manifest=${sql.raw(reservationManifest)}
-      AND NOT EXISTS (SELECT 1 FROM jobs x WHERE x.acquisition_id=a.id AND x.type='acquire' AND x.id<>j.id)
-    GROUP BY a.id`;
-  if (!typedGet(db,jobs)) return;
-  db.transaction(() => {
-    const attempts = new AttemptStore(db);
-    for (const job of typedAll(db,jobs)) {
-      let grant;
-      try { grant = reservation(job); } catch { continue; }
-      if (grant.scope.bookId !== undefined && grant.scope.bookId !== job.book_id) continue;
-      if (grant.authority === job.authority && JSON.stringify(grant.itemIds.sort()) === job.items)
-        attempts.backfillReason(grant.id,grant.scope.specific ? "specific-discovery" : "discovery",grant.scope.action);
-    }
-  }).immediate();
 }
 
 export function assertDiscovery(db: Database, job: Search, settling = false) {

@@ -24,7 +24,8 @@ function fixture() {
   const book = repo.catalog.createBook({ title: "Consolidation", author: "Fixture" });
   const release = repo.bookReleases.create({ bookId: book.id, provider: "fixture", title: "Consolidation", mediaType: "audio",
     infoHash: hash, url: "https://fixture.invalid", status: "downloading" });
-  const reserve = { infoHash: hash, bookId: book.id, clientId, rootPath: "/library/.podible/downloads", rootToken };
+  const reserve = { infoHash: hash, bookId: book.id, clientId, rootPath: "/library/.podible/downloads", rootToken,
+    layout: [{path:"book.mp3", size:4}] };
   return { db, repo, book, release, reserve, records: new TorrentRecordsRepo(db) };
 }
 
@@ -85,6 +86,9 @@ test("book facade writes only the common identity and association, preserving pi
     expect(record).toMatchObject({ backend: "transmission", root_path: f.reserve.rootPath, root_token: rootToken,
       ownership_tag: "Podible Books", location_json: JSON.stringify({ rootId: "books", relativePath: hash }) });
     expect(f.repo.bookTorrents.reserve(f.reserve)).toEqual({ ...binding, releaseIds: [f.release.id] });
+    expect(() => f.repo.bookTorrents.reserve({ ...f.reserve, layout: "canonical" })).toThrow("Transfer layout changed");
+    expect(() => f.repo.bookTorrents.reserve({ ...f.reserve, layout: [{path:"book.mp3", size:5}] })).toThrow("Transfer layout changed");
+    expect(f.repo.bookTorrents.members(binding)).toEqual(f.reserve.layout);
     expect(() => f.repo.bookTorrents.reserve({ ...f.reserve, rootPath: "/replacement" })).toThrow("root_path");
     expect(() => f.repo.bookTorrents.reserve({ ...f.reserve, rootToken: randomUUID() })).toThrow("root_token");
     expect(f.db.query("SELECT COUNT(*) AS n FROM lifecycle_transfers WHERE registration_id IS NOT NULL").get()).toEqual({ n: 1 });
@@ -94,6 +98,20 @@ test("book facade writes only the common identity and association, preserving pi
     const next = f.repo.catalog.createBook({ title: "Reclaimed", author: "Fixture" });
     expect(f.repo.bookTorrents.reclaimOrphan(f.repo.bookTorrents.get(hash)!,next.id).book_id).toBe(next.id);
     expect(f.records.get(clientId,hash)).toEqual(record);
+  } finally { f.db.close(); }
+});
+
+test("book reservations cannot omit a layout or refill a missing one on retry", () => {
+  const f = fixture();
+  try {
+    const {layout, ...missing} = f.reserve;
+    // @ts-expect-error Also reject untyped callers before committing ownership.
+    expect(() => f.repo.bookTorrents.reserve(missing)).toThrow("Invalid book torrent intent");
+    expect(f.repo.bookTorrents.get(hash)).toBeNull();
+    const binding = f.repo.bookTorrents.reserve(f.reserve);
+    expect(f.db.run("UPDATE lifecycle_transfers SET layout_json=NULL WHERE id=?", [binding.transferId]).changes).toBe(1);
+    expect(() => f.repo.bookTorrents.reserve(f.reserve)).toThrow("Missing approved file list");
+    expect(() => f.repo.bookTorrents.members(binding)).toThrow("Missing approved file list");
   } finally { f.db.close(); }
 });
 

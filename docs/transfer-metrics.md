@@ -2,15 +2,17 @@
 
 Activity (`/ops`, administrators only) shows sharing totals, transfer speed,
 historical charts, tracker totals, reuse outcomes and current downloads. Books,
-movies and TV all come from the same `media_torrents` registry and collector.
+movies and TV all come from the same `lifecycle_transfers` registry and collector.
 Opening the page or scraping metrics never queries or controls the daemon.
 The separate library inventory read stats registered canonical files, with eight
 concurrent inspections, never a recursive directory walk.
 
 ## Collection and retention
 
-- A durable `torrent_metrics_collect` job samples the private Transmission client
+- One recurring operation (`periodic:transfer-metrics`) samples Transmission
   every minute, in batches of 100, bounded at 10,000 registrations per collection.
+  A restart resumes that schedule, not a queue of missed samples. Older
+  collection jobs remain visible in history but cannot run again.
 - Exact client identity, hash, ownership label and download directory are checked
   before counting telemetry. Book-specific ownership markers are checked too.
 - Missing, stale, foreign or incomplete observations are unknown, not zero. A

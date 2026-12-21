@@ -82,7 +82,8 @@ for (const media of ["audio", "ebook"] as const) test(`${media} cross-seed exclu
     const release = f.repo.bookReleases.forBook(f.book.id)[0]!;
     const rootPath = path.join(f.settings.libraryRoot, ".podible", "downloads");
     await fs.mkdir(rootPath, { recursive: true });
-    f.repo.bookTorrents.reserve({ bookId: f.book.id, infoHash: release.info_hash, clientId: f.client.id, rootPath, rootToken: randomUUID() });
+    f.repo.bookTorrents.reserve({ bookId: f.book.id, infoHash: release.info_hash, clientId: f.client.id, rootPath, rootToken: randomUUID(),
+      layout: [{ path: path.basename(f.source), size: f.asset.total_size }] });
     f.repo.bookTorrents.attach(release.info_hash, release.id);
     const torrent = f.repo.reuse.reuseTorrent({ clientId: f.client.id, nativeId: release.info_hash })!;
     const admin = f.repo.identity.upsertUser({ provider: "local", providerUserId: "admin", username: "admin", isAdmin: true });
@@ -225,7 +226,8 @@ test("book scopes enforce retained media, release association, deletion fencing,
     f.repo.assets.relocateAssetFile(file.id, file.path, file.path + ".changed");
     expect(f.repo.crossSeed.contentRevision(f.scope)).not.toBe(revision);
     f.repo.bookTorrents.reserve({ bookId: f.book.id, infoHash: release.info_hash, clientId: f.client.id,
-      rootPath: path.join(f.settings.libraryRoot, ".podible", "downloads"), rootToken: randomUUID() });
+      rootPath: path.join(f.settings.libraryRoot, ".podible", "downloads"), rootToken: randomUUID(),
+      layout: [{ path: path.basename(f.source), size: file.size }] });
     f.repo.bookTorrents.attach(release.info_hash, release.id);
     expect(f.repo.crossSeed.owns(f.scope, f.client.id, release.info_hash)).toBe(true);
     expect(f.repo.crossSeed.owns({ ...f.scope, media: "audio" }, f.client.id, release.info_hash)).toBe(false);

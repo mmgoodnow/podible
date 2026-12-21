@@ -39,7 +39,8 @@ for (const [index, title] of bookTitles.entries()) {
   const book = repo.catalog.createBook({ title, author: "Fixture Author" }), hash = (index + 1).toString(16).padStart(40, "0");
   const directory = path.join(bookRoot, hash); await fs.mkdir(directory);
   await fs.writeFile(path.join(directory, ".podible-book-torrent.json"), JSON.stringify({ rootToken: token, clientId, infoHash: hash }));
-  repo.bookTorrents.reserve({ infoHash: hash, bookId: book.id, clientId, rootPath: bookRoot, rootToken: token });
+  repo.bookTorrents.reserve({ infoHash: hash, bookId: book.id, clientId, rootPath: bookRoot, rootToken: token,
+    layout: [{ path: title + ".m4b", size: 123 }] });
   rows.push(daemonRow(hash, directory, "Books", title === "The Fifth Season" ? { status: 0, leftUntilDone: 123 } : title === "The Unseen Archive" ? { trackerStats: [], secondsSeeding: null } : {}));
 }
 const movie = repo.movies.request(member.id, { ...fixtureMovie, title: "Coast at Dusk" }, settings.movies.qualityPolicy);

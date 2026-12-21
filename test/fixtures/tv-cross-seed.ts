@@ -5,7 +5,7 @@ import { planContentReuse } from "../../src/media/reuse-plan";
 import { rememberSelectedCopies } from "../../src/media/selected-copies";
 import type { TestStores } from "./stores";
 
-export function seedTvCrossSeed(repo: TestStores, targetId: number, title: string, fileIds: string[] = [], relativePath = "private-path") {
+export function seedTvCrossSeed(repo: TestStores, targetId: number, title: string, fileIds: string[], options?: { legacy: boolean }) {
   const operationId = randomUUID();
   const infoHash = createHash("sha1").update(operationId).digest("hex");
   const scope = { media: "tv", targetId } as const;
@@ -18,14 +18,12 @@ export function seedTvCrossSeed(repo: TestStores, targetId: number, title: strin
   const command = crossSeedCommandSchema.parse({ operationId, selectionCopyId, scope });
   const job = repo.jobs.createJob({ type: "torrent_reuse" });
   const ref = { clientId: "transmission:fixture", nativeId: infoHash };
-  const location = { rootId: "tv", relativePath };
+  const location = { rootId: "tv", relativePath: "private-path" };
   const receipt = { command, commandHash: crossSeedCommandHash(command), jobId: job.id, createdAt: job.created_at };
   repo.crossSeed.saveReceipt(receipt);
   const record = repo.reuse.reserveReuseTorrent(ref, location, "selected-copy", scope, operationId);
-  repo.crossSeed.saveReceipt({ ...receipt, outcome: {
-    kind: "seeding", at: job.created_at, torrentId: record.id, reusedBytes: 42, infoHash, reason: "private diagnostic",
-  } });
-  if (fileIds.length) {
+  let planId: string | undefined;
+  if (!options?.legacy) {
     const plan = planContentReuse({
       candidate: { identity: { v1: infoHash }, files: fileIds.map((_, i) => ({ path: `episode-${i}.mkv`, size: 10 })) },
       sources: fileIds.map((id, i) => ({
@@ -37,6 +35,10 @@ export function seedTvCrossSeed(repo: TestStores, targetId: number, title: strin
       policy: { version: 1, minReuseRatio: 1, maxExtraDownloadBytes: 0 },
     });
     repo.crossSeed.recordOptimistic(operationId, { planId: plan.id, ref, location, plan });
+    planId = plan.id;
   }
-  return { infoHash, torrentId: record.id };
+  repo.crossSeed.recordOutcome(receipt, {
+    kind: "seeding", at: job.created_at, torrentId: record.id, reusedBytes: 42, infoHash, planId, reason: "private diagnostic",
+  }, fileIds);
+  return { operationId, infoHash, torrentId: record.id, transferId: record.transfer_id };
 }

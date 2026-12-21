@@ -944,16 +944,6 @@ export function forTvRetentionService({ settings, jobs, tvRetention, tv, retenti
   };
 }
 
-export function forWatermarkLegacyGeneratedCovers({ catalog }: TestStores) {
-  return {
-    catalog: {
-      listAllBooks: catalog.listAllBooks.bind(catalog),
-      getBookRow: catalog.getBookRow.bind(catalog),
-      updateBookMetadata: catalog.updateBookMetadata.bind(catalog),
-    },
-  };
-}
-
 export function forWithdraw({ jobs, catalog, retention, movies, tv }: TestStores) {
   return {
     transaction: jobs.transaction.bind(jobs),

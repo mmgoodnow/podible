@@ -10,6 +10,7 @@ import { initializeApplication, openDatabase } from "../../src/db";
 import { revision } from "../../src/db/lifecycle/installation";
 import { testStores } from "../fixtures/stores";
 import { admitBookFormats } from "../../src/library/service";
+import { bookCheckpoint } from "../../src/worker/book-progress";
 import { application, bridge, previousBook } from "../fixtures/application";
 import { fingerprint } from "@podible/lifecycle/rankings";
 import { releaseOfferFromResult } from "../../src/media/release-offer";
@@ -51,7 +52,8 @@ test("first boot and offline conversion install identical application objects an
   using fresh = openDatabase(f.file);
   expect(fresh.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[revision]]);
   expect(fresh.query("SELECT name FROM sqlite_schema WHERE name IN ('movie_versions','tv_versions','media_torrents')").all()).toEqual([]);
-  expect(schema(fresh)).toEqual(schema(converted));
+  // Older installations may retain the unused TV layout cache at this revision.
+  expect(schema(fresh)).toEqual(schema(converted).filter(row => row.name !== "lifecycle_reuse_layouts"));
   expect(converted.query("SELECT revision FROM lifecycle_installation").values()).toEqual([[revision]]);
   expect(fresh.query("PRAGMA foreign_keys").values()).toEqual([[1]]);
   expect(fresh.query("PRAGMA integrity_check").values()).toEqual([["ok"]]);
@@ -68,7 +70,7 @@ test.each(["fresh","51"])("opaque transfer registrations survive restart: %s", p
   using f = fixture();
   const id = "part:opaque", client = "fixture", native = "a".repeat(40);
   {
-    using db = openDatabase(f.file);
+    using db = application(f.file, prior === "51" ? "converted" : "fresh");
     if (prior === "51") {
       db.exec(`DROP INDEX lifecycle_registration;
         ALTER TABLE lifecycle_transfers DROP COLUMN registration_id;
@@ -162,23 +164,41 @@ function readers(db: Database) {
   return { repo, id:book.id, second:reader("second").id };
 }
 
-test("book backfill leaves unreadable, unrelated and already classified acquisitions alone", () => {
-  using db = openDatabase(":memory:");
+test.each(["discovery","specific-discovery"])("restart never infers acquisition intent from a %s job", reason => {
+  using f = fixture();
+  using db = openDatabase(f.file);
+  const {repo, id} = readers(db);
+  const audio = admitBookFormats(forBookAdmission(repo),id,["audio"],{priorFailure:reason==="specific-discovery"}).jobId;
+  const ebook = repo.jobs.admit({kind:"book",bookId:id,formats:["ebook"],reason:"recovery"}).primary!.acquisition.jobId;
+  db.run("UPDATE lifecycle_acquisitions SET reason=? WHERE id=?", [reason,"discovery:"+audio]);
+  db.run("INSERT INTO lifecycle_acquisitions(id,reason,status,created_at) VALUES ('unrelated:1','discovery','open','then')");
+  const saved = (db:Database) => db.query("SELECT * FROM lifecycle_acquisitions ORDER BY id").all();
+  const before = saved(db);
+  using worker = openDatabase(f.file);
+  const {jobs} = testStores(worker);
+  const job = jobs.getJob(audio)!;
+  expect(() => jobs.assertBookReservation(job)).toThrow("Book search no longer matches its reservation");
+  expect(() => jobs.acquisitionScope(job)).toThrow("Invalid acquisition reason");
+  expect(jobs.acquisitionScope(jobs.getJob(ebook)!).action).toBe("recovery");
+  expect(saved(worker)).toEqual(before);
+});
+
+test("restart does not repair unreadable book jobs or redirect their checkpoints", () => {
+  using f = fixture();
+  using db = openDatabase(f.file);
   const {repo, id} = readers(db);
   const audio = admitBookFormats(forBookAdmission(repo),id,["audio"]).jobId;
   const ebook = admitBookFormats(forBookAdmission(repo),id,["ebook"]).jobId;
   db.run("UPDATE jobs SET payload_json='not JSON' WHERE id=?", [audio]);
-  db.run("UPDATE lifecycle_acquisitions SET reason='discovery' WHERE id=?", ["discovery:"+audio]);
-  db.run("UPDATE lifecycle_acquisitions SET reason='recovery' WHERE id=?", ["discovery:"+ebook]);
-  db.run("INSERT INTO lifecycle_acquisitions(id,reason,status,created_at) VALUES ('unrelated:1','discovery','open','then')");
-  const saved = () => db.query("SELECT id, reason FROM lifecycle_acquisitions ORDER BY id").values();
-  const before = saved();
-  initializeApplication(db);
-  expect(saved()).toEqual(before);
-  db.run("UPDATE jobs SET payload_json=? WHERE id=?", [JSON.stringify({bookId:id+1,media:["audio"]}),audio]);
-  initializeApplication(db);
-  expect(saved()).toEqual(before);
-  expect(() => repo.jobs.assertBookReservation(repo.jobs.getJob(audio)!)).toThrow("Book search no longer matches its reservation");
+  db.run("UPDATE jobs SET payload_json=? WHERE id=?", [JSON.stringify({bookId:id+1,media:["ebook"]}),ebook]);
+  const before = db.query("SELECT * FROM jobs ORDER BY id").all();
+  using worker = openDatabase(f.file);
+  const {jobs} = testStores(worker);
+  const unreadable = jobs.getJob(audio)!;
+  expect(() => jobs.assertBookReservation(unreadable)).toThrow(SyntaxError);
+  expect(() => jobs.acquisitionScope(unreadable)).toThrow(SyntaxError);
+  expect(() => bookCheckpoint(jobs.getJob(ebook)!,null)).toThrow("Book request changed");
+  expect(worker.query("SELECT * FROM jobs ORDER BY id").all()).toEqual(before);
 });
 
 test("another reader joins the active format after restart and only searches for missing formats", () => {

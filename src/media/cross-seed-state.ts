@@ -112,8 +112,6 @@ function readScoped(row: {value_json:string}): CrossSeedReceipt {
   return receipt;
 }
 
-export type TvLayoutCoverageCandidate = { operationId: string; torrentId: number; clientId: string; nativeId: string; locationJson: string };
-
 const seedRef = (ref: TorrentRef) => ({clientId:ref.clientId,infoHash:ref.nativeId});
 const sourceFiles = (plan: ReusePlan) =>
   new Set(plan.files.flatMap(file => file.role === "content" && file.source ? [file.source.id] : []));
@@ -329,83 +327,61 @@ export class CrossSeedRepo {
     return typedAll(this.db, dbSql.selectFrom("lifecycle_reuse_operations").select("value_json")
       .where("media", "is not", null).orderBy("updated_at desc").orderBy("operation_id").limit(limit)).map(readScoped);
   }
-  tvLayoutCoverageCandidates(after: string, limit: number) {
-    return typedAll(this.db, sql<TvLayoutCoverageCandidate>`
-      SELECT json_extract(op.value_json,'$.command.operationId') AS operationId,t.registration_id AS torrentId,
-        t.client_id AS clientId,t.native_id AS nativeId,t.location_json AS locationJson
-      FROM lifecycle_reuse_operations op
-      JOIN lifecycle_transfers t ON t.registration_id=json_extract(op.value_json,'$.outcome.torrentId') AND t.ownership_tag='Podible TV'
-      LEFT JOIN lifecycle_reuse_plans p ON p.operation_id=op.operation_id
-      LEFT JOIN lifecycle_reuse_layouts c ON c.operation_id=op.operation_id
-        AND json_extract(c.value_json,'$.torrentId')=t.registration_id AND json_extract(c.value_json,'$.locationJson')=t.location_json
-      WHERE op.operation_id>${after}
-        AND op.media='tv'
-        AND op.outcome_kind='seeding' AND p.operation_id IS NULL AND c.operation_id IS NULL
-      ORDER BY op.operation_id LIMIT ${limit}`);
-  }
-  recordTvLayoutCoverage(candidate: TvLayoutCoverageCandidate, relativePaths: string[]) {
-    const { operationId, torrentId, clientId, nativeId, locationJson } = candidate;
-    immediateTransaction(this.db, this.beforeWrite, () => {
-      const receipt = this.receipt(operationId);
-      const record = new TorrentRecordsRepo(this.db).byId(torrentId);
-      if (receipt?.command.scope.media !== "tv" || receipt.outcome?.kind !== "seeding" ||
-        receipt.outcome.torrentId !== torrentId || record?.ownership_tag !== "Podible TV" ||
-        record.client_id !== clientId || record.native_id !== nativeId || record.location_json !== locationJson ||
-        this.registrationOwner({ clientId, nativeId }) !== operationId) return;
-      this.writes.layout(operationId, { torrentId, locationJson, relativePaths });
-    });
-  }
   showRegistrations(entryId: number) {
     const members = videoMembership(this.db);
     const { tvPolicies } = publicationSql();
+    // A plan can veto a stale registration, but only confirmed inventory links
+    // establish episode coverage, including for registrations predating plans.
     const rows = typedAll(this.db, sql<{
       title: string | null; provider: string | null; jobId: number; registered: 0 | 1;
       reusedBytes: number | null; episodeIds: string | null;
+      clientId: string | null; nativeId: string | null; owner: string | null;
     }>`
       WITH operations AS MATERIALIZED (
-        SELECT op.*,t.registration_id AS torrent_id,t.location_json,
+        SELECT op.*,t.registration_id AS torrent_id,t.id AS transfer_id,t.client_id,t.native_id,
           row_number() OVER (PARTITION BY t.registration_id IS NOT NULL ORDER BY op.updated_at DESC,op.operation_id) AS position
         FROM lifecycle_reuse_operations op
-        LEFT JOIN lifecycle_transfers t ON t.registration_id=json_extract(op.value_json,'$.outcome.torrentId')
-          AND t.ownership_tag='Podible TV'
+        LEFT JOIN lifecycle_reuse_plans p ON p.operation_id=op.operation_id
+        LEFT JOIN lifecycle_transfers t ON op.outcome_kind='seeding' AND t.registration_id=op.value_json->>'$.outcome.torrentId'
+          AND t.ownership_tag='Podible TV' AND t.backend='transmission'
+          AND t.location_json->>'$.rootId'='tv'
+          AND (op.value_json->>'$.outcome.infoHash' IS NULL OR op.value_json->>'$.outcome.infoHash'=t.native_id)
+          AND (p.operation_id IS NULL OR (
+            p.value_json->>'$.status'='monitoring' AND p.value_json->>'$.torrentId'=t.registration_id
+            AND p.value_json->>'$.ref.clientId'=t.client_id AND p.value_json->>'$.ref.nativeId'=t.native_id
+            AND p.value_json->>'$.location.rootId'='tv'
+            AND p.value_json->>'$.location.relativePath'=t.location_json->>'$.relativePath'
+            AND (op.value_json->>'$.outcome.planId' IS NULL OR p.value_json->>'$.planId'=op.value_json->>'$.outcome.planId')
+          ))
         WHERE op.media='tv'
           AND op.scope_id IN (SELECT id FROM ${sql.raw(tvPolicies)} WHERE entry_id=${entryId})
-          AND (op.outcome_kind IS NULL
-            OR (op.outcome_kind='seeding' AND t.registration_id IS NOT NULL))
-      ), show_files AS MATERIALIZED (
-        SELECT DISTINCT m.file_id,m.episode_id,m.relative_path
-        FROM ${sql.raw(members.files("tv"))} m WHERE m.entry_id=${entryId}
-      ), members AS (
-        SELECT op.operation_id,m.episode_id
-        FROM operations op
-        JOIN lifecycle_reuse_plans plan ON plan.operation_id=op.operation_id
-          AND json_extract(plan.value_json,'$.torrentId')=op.torrent_id
-          AND json_extract(plan.value_json,'$.status')='monitoring'
-        CROSS JOIN json_each(plan.value_json,'$.plan.files') file
-        CROSS JOIN show_files m ON m.file_id=json_extract(file.value,'$.source.id')
-        WHERE op.torrent_id IS NOT NULL AND json_extract(file.value,'$.role')='content'
-        UNION ALL
-        SELECT op.operation_id,m.episode_id
-        FROM operations op
-        JOIN lifecycle_reuse_layouts c ON c.operation_id=op.operation_id
-          AND json_extract(c.value_json,'$.torrentId')=op.torrent_id
-          AND json_extract(c.value_json,'$.locationJson')=op.location_json
-        CROSS JOIN json_each(c.value_json,'$.relativePaths') member
-        CROSS JOIN show_files m ON m.relative_path=member.value
+          AND (op.outcome_kind IS NULL OR t.registration_id IS NOT NULL)
       ), coverage AS (
-        SELECT operation_id,json_group_array(DISTINCT episode_id ORDER BY episode_id) AS episode_ids FROM members GROUP BY operation_id
+        SELECT op.operation_id,json_group_array(DISTINCT m.episode_id ORDER BY m.episode_id) AS episode_ids
+        FROM operations op
+        JOIN lifecycle_seed_files s ON s.operation_id=op.operation_id AND s.transfer_id=op.transfer_id
+          AND s.registration_no=op.torrent_id AND s.seeded_at IS NOT NULL AND s.pending_file IS NULL
+          AND s.acquisition_id IS NULL
+        JOIN ${sql.raw(members.files("tv"))} m ON m.inventory_id=s.file_id AND m.file_id=s.source_key
+          AND m.target_id=op.scope_id AND m.entry_id=${entryId}
+        GROUP BY op.operation_id
       )
       SELECT COALESCE(json_extract(copy.copy_json,'$.offer.title'),json_extract(release.payload_json,'$.title')) AS title,
         COALESCE(json_extract(copy.copy_json,'$.offer.provider'),json_extract(release.payload_json,'$.provider')) AS provider,
         json_extract(op.value_json,'$.jobId') AS jobId,op.torrent_id IS NOT NULL AS registered,
+        op.client_id AS clientId,op.native_id AS nativeId,owner.registration_digest AS owner,
         json_extract(op.value_json,'$.outcome.reusedBytes') AS reusedBytes,coverage.episode_ids AS episodeIds
       FROM operations op
+      LEFT JOIN lifecycle_reuse_owners owner ON op.torrent_id IS NOT NULL AND owner.operation_id=op.operation_id
       LEFT JOIN coverage ON coverage.operation_id=op.operation_id
       LEFT JOIN release_inbox release ON release.id=json_extract(op.value_json,'$.command.releaseId')
       LEFT JOIN lifecycle_selected_copies copy ON copy.id=json_extract(op.value_json,'$.command.selectionCopyId')
       WHERE op.torrent_id IS NOT NULL OR op.position <= 50
       ORDER BY op.updated_at DESC,op.operation_id`);
-    return rows.map(row => ({ ...row, episodeIds: row.episodeIds ? JSON.parse(row.episodeIds) as number[] : [] }));
+    return rows.flatMap(({ clientId, nativeId, owner, ...row }) => {
+      if (row.registered && (!clientId || !nativeId || owner !== digest({ clientId, nativeId }))) return [];
+      return [{ ...row, episodeIds: row.episodeIds ? JSON.parse(row.episodeIds) as number[] : [] }];
+    });
   }
   owns(scope: CrossSeedScope, clientId: string, nativeId: string): boolean {
     crossSeedScopeSchema.parse(scope);

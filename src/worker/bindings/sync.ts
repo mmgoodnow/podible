@@ -27,7 +27,7 @@ import { evaluateTvShadow, projectTvShadowObservation, syncTvShadow, tvShadowInp
   type TvShadowObservation, type TVShadowServices } from "../../tv/shadow";
 import { tvShadowResultSchema, type TvShadowInput } from "../../tv/shadow-types";
 import { SonarrCatalog, SonarrObserver } from "../../tv/sonarr";
-import { feedSchema, legacyOriginSourceSchema, syncTvRequests, tvSeerrFeedKey, tvSeerrMappingIssues, tvSeerrMappingIssueSchema,
+import { feedSchema, syncTvRequests, tvSeerrFeedKey, tvSeerrMappingIssues, tvSeerrMappingIssueSchema,
   tvSeerrMappingKey, tvSyncPayloadSchema, type TvSync, type TvSyncServices } from "../../tv/sync";
 import { approvedSeerrTv, SeerrTvClient } from "../../tv/upstream";
 import { bind, methods, provider } from "../binding";
@@ -229,15 +229,13 @@ function tvBridge(source: TvSyncCommands, providers: Providers, turn: Turn<"tv_s
       source.setJsonState(feedKey, initial);
       return initial;
     }),
-    request: id => step(() => {
-      if (allowed && !allowed.has(id)) throw new Error("Outside requested TV backfill");
+    request: allowed ? id => step(() => {
+      if (!allowed.has(id)) throw new Error("Outside requested TV backfill");
       return client.request(id);
-    }),
+    }) : undefined,
     incremental: allowed ? undefined : {
       changes: since => step(() => client.changes(since)),
       imported: id => tv.origins(instance, id).length > 0,
-      legacyIds: () => [...new Set(tv.origins(instance).filter(origin => legacyOriginSourceSchema.safeParse(origin.source).success)
-        .map(origin => origin.externalRequestId))].sort((a, b) => a - b),
       pending: () => issues().map(({ requestId, lastAttemptAt }) => ({ requestId, lastAttemptAt })),
       retry: provider({ active }, id => client.request(id)),
       attempted: id => commit(() => {

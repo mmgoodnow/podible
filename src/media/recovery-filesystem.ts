@@ -106,7 +106,7 @@ export function observeFinalizedFile(mount:RecoveryMount, file:{id:string;relati
       return {presence:found ? "present" as const : "missing" as const,evidence:[proof,recoveryIdentity(found)]};
     }
     const proof = finalizedSchema.parse(recoveryJson(finalizationPath(full)));
-    if (!("version" in proof) || proof.contentOwner !== mount.contentId || proof.sizeBytes !== file.sizeBytes ||
+    if (proof.contentOwner !== mount.contentId || proof.sizeBytes !== file.sizeBytes ||
         proof.relativePath !== file.relativePath || (!file.id.startsWith("asset:") && proof.id !== file.id) ||
         proof.relativePath !== objectPath(proof.id, path.extname(full).toLowerCase())) throw Error();
     if (found && (!found.isFile() || String(found.dev)!==proof.device || String(found.ino)!==proof.inode ||

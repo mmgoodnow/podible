@@ -1,7 +1,7 @@
 import { dbSql, typedGet, typedAll, sql } from "@podible/database";
 import { dispatch as copyWork } from "@podible/application/reuse-command";
 import { reuseFailure } from "@podible/application/reuse-failure";
-import { isJobStage, isOperationJob, JOB_TYPES, jobPolicy } from "../job-types";
+import { isJobStage, isOperationJob, JOB_TYPES, jobPolicy, metricsKind } from "../job-types";
 import { terminalHistoryReader } from "./terminal-history";
 import { validExecutionLink } from "./execution-link";
 import { z } from "zod";
@@ -28,11 +28,9 @@ export function operationId(kind: string, jobId: number, generation: number) {
   return `job:${kind}:${jobId}:${generation}`;
 }
 
-// Called inside the same application transaction as the request or retry.
-// Unsupported job types must fail, not silently fall through to a second scheduler.
 export const metricsWork: IndependentWork = {
-  kind: "torrent_metrics_collect", leaseMs: 90_000, concurrency: jobPolicy.torrent_metrics_collect.concurrency,
-  accepts: row => row.id === metricsId && row.stage === "observe" && row.input_json === '{"v":1}',
+  kind: metricsKind, leaseMs: 90_000, concurrency: 1,
+  accepts: row => row.kind === metricsKind && row.id === metricsId && row.stage === "observe" && row.input_json === '{"v":1}',
 };
 
 type JobOperations = Pick<Operations, "get" | "enqueue" | "cancel" | "retryFailed" | "redirect">;

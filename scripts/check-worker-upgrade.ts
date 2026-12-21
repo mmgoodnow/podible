@@ -5,7 +5,7 @@ import { copyFile } from "node:fs/promises";
 import { strict as assert } from "node:assert";
 import { openDatabase } from "../src/db";
 import { archivedWorker, bridge } from "../test/fixtures/application";
-import { assets, bookReleases } from "../src/runtime/persistence/books";
+import { assets, bookReleases, bookTorrents } from "../src/runtime/persistence/books";
 import { operations, startJobs } from "../src/runtime/persistence/jobs";
 import { activityReads } from "../src/runtime/persistence/queries";
 import { movies, tv } from "../src/runtime/persistence/video";
@@ -124,8 +124,8 @@ async function checkMixedLibrary() {
       }
       const search = repo.listJobsByType("acquire")[0];
       assert.equal(search.status,"failed");
-      assert.deepEqual(db.query("SELECT a.status,m.item_id,m.reserved FROM lifecycle_acquisitions a JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id WHERE a.id=? ORDER BY m.item_id")
-        .values("discovery:"+search.id),[["finished","audio:1",1],["finished","ebook:1",0]]);
+      assert.deepEqual(db.query("SELECT a.reason,a.status,m.item_id,m.reserved FROM lifecycle_acquisitions a JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id WHERE a.id=? ORDER BY m.item_id")
+        .values("discovery:"+search.id),[["discovery","finished","audio:1",1],["discovery","finished","ebook:1",0]]);
       assert.deepEqual(JSON.parse(repo.operations.get(repo.getJobExecution(search.id).run_id).state_json),{v:1,book:1,ebook:"queued"});
       assert.equal(repo.getJob(writer.id).status,"succeeded");
       assert.equal(repo.bookReleases.get(2).status,"imported");
@@ -167,9 +167,13 @@ async function checkMixedLibrary() {
   {
     using original = new Database(backup,{readonly:true});
     using db = openDatabase(candidate);
-    const searchRun = original.query<{ id: string }, []>("SELECT id FROM operations WHERE kind='acquire' AND status='failed'").get()?.id;
-    assert.ok(searchRun);
-    const columns = original.query<[string],[]>("SELECT name FROM pragma_table_info('operations') ORDER BY cid").values().flat();
+    const searches = original.query<{job:number; run:string; attempt:string}, []>(`
+      SELECT j.id AS job,o.id AS run,j.acquisition_id AS attempt FROM jobs j
+      JOIN job_executions e ON e.job_id=j.id JOIN operations o ON o.id=e.run_id
+      WHERE j.type='acquire' AND j.book_id=1 AND j.acquisition_id='discovery:'||j.id
+        AND o.kind='acquire' AND o.status='failed'`).all();
+    assert.equal(searches.length,1);
+    const {job:searchJob,run:searchRun,attempt:searchAttempt} = searches[0]!;
     // This backup predates managed layouts. Never authorize creating one on upgrade.
     const projections = new Map([
       ["lifecycle_choice_parts","SELECT choice_id,position,offer,writer_job_id,release_id,transfer_id FROM lifecycle_choice_parts"],
@@ -210,13 +214,19 @@ async function checkMixedLibrary() {
     for (const { name: table } of original.query<{ name: string }, []>(`SELECT name FROM sqlite_schema WHERE type='table'
         AND name NOT GLOB 'sqlite_*' AND name<>'lifecycle_installation'`).all()) {
       const sql = 'SELECT * FROM "' + table.replaceAll('"','""') + '"';
-      const rows = (source:Database,query:string) => source.query(query).values().map(row => {
-        if (source === original && table === "operations" && row[columns.indexOf("id")] === searchRun)
+      const snapshot = original.query(projections.get(table) ?? sql);
+      const columns = snapshot.columnNames;
+      const expected = snapshot.values().map(row => {
+        if (table === "operations" && row[columns.indexOf("id")] === searchRun)
           row[columns.indexOf("state_json")] = JSON.stringify({v:1,book:1});
+        if (table === "lifecycle_acquisitions" && row[columns.indexOf("id")] === searchAttempt) {
+          assert.equal(row[columns.indexOf("reason")],"discovery");
+          row[columns.indexOf("reason")] = "initial";
+        }
         return JSON.stringify(row);
       });
-      const expected = rows(original,projections.get(table) ?? sql);
-      assert.deepEqual(rows(db,destinations.get(table) ?? sql).sort(),expected.sort(),table);
+      const actual = db.query(destinations.get(table) ?? sql).values().map(row => JSON.stringify(row));
+      assert.deepEqual(actual.sort(),expected.sort(),table);
     }
     assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[56]]);
     assert.deepEqual(db.query("SELECT version_id,item_id,purpose,status FROM lifecycle_publication_reviews").values(),
@@ -243,6 +253,10 @@ async function checkMixedLibrary() {
     const films = movies(db);
     const shows = tv(db);
     const releases = bookReleases(db);
+    const torrents = bookTorrents(db);
+    const unpinned = torrents.get("e".repeat(40));
+    assert.ok(unpinned);
+    assert.throws(() => torrents.members(unpinned), /Missing approved file list/);
     const files = assets(db, jobs);
     assert.deepEqual(activity.decisionCounts(Date.now()),[]);
     assert.equal(activity.decisions([films.acquisition(1)!.job_id!]).size,0);
@@ -285,10 +299,14 @@ async function checkMixedLibrary() {
     assert.equal(shows.target(1)?.revision,1);
     assert.equal(shows.activeEpisodes(1).length,2);
     const search = jobs.listJobsByType("acquire")[0]!;
+    assert.equal(search.id,searchJob);
     jobs.retryJob(search.id);
-    jobs.assertBookReservation(jobs.getJob(search.id)!);
+    const resumed = jobs.getJob(search.id)!;
+    assert.equal(jobs.assertBookReservation(resumed),"audio");
+    assert.equal(jobs.acquisitionScope(resumed).action,"initial");
+    assert.equal(jobs.getJobExecution(search.id)!.run_id,searchRun);
     assert.deepEqual(db.query("SELECT item_id FROM lifecycle_acquisition_items WHERE acquisition_id=? AND reserved=1")
-      .values("discovery:"+search.id),[["audio:1"]]);
+      .values(searchAttempt),[["audio:1"]]);
     assert.equal(runs.get(searchRun)?.stage,"select");
     assert.deepEqual(db.query("PRAGMA foreign_key_check").all(),[]);
     assert.deepEqual(db.query("PRAGMA integrity_check").values(),[["ok"]]);

@@ -68,6 +68,34 @@ function fixture(split = false) {
   return db;
 }
 
+test("a missing manifest blocks publication and partial edits but not explicit clearing", () => {
+  using db = fixture();
+  const item = "audio:1", version = "book:1";
+  const publish = db.transaction((id:string|null) => new VersionStore(db).publish(item,id));
+  const remove = db.transaction((files:string[]) => new VersionStore(db).spliceFiles(version,item,0,files,[]));
+  const files = db.query("SELECT file_id FROM lifecycle_version_files WHERE version_id=? ORDER BY sequence");
+  expect(db.run("UPDATE lifecycle_versions SET file_manifest=NULL WHERE id=? AND file_manifest IS NOT NULL", [version]).changes).toBe(1);
+
+  publish(null);
+  expect(() => publish(version)).toThrow("Incomplete version membership");
+  expect(db.query("SELECT version_id FROM lifecycle_publications WHERE item_id=?").get(item)).toBeNull();
+  expect(() => remove(["asset:3"])).toThrow("Incomplete version membership");
+  expect(files.values(version)).toEqual([["asset:3"],["asset:2"],["asset:1"]]);
+  remove(["asset:3","asset:2","asset:1"]);
+  expect(files.values(version)).toEqual([]);
+  expect(db.query("SELECT file_manifest FROM lifecycle_versions WHERE id=?").get(version)).toEqual({file_manifest:expect.any(String)});
+});
+
+test("an unsealed staged version can be cleared but not shared with another policy", () => {
+  using db = fixture();
+  db.run("UPDATE lifecycle_versions SET file_manifest=NULL WHERE id='movie:2'");
+  db.transaction(() => new VersionStore(db).clear("movie:4","movie:2"))();
+  expect(VersionStore.batch(db,"movie:4")).toBeNull();
+  expect(() => db.transaction(() => new VersionStore(db).share("movie:2","movie:4","movie:5"))())
+    .toThrow("Incomplete version membership");
+  expect(db.query("SELECT item_id FROM lifecycle_version_items WHERE version_id='movie:2'").values()).toEqual([["movie:4"]]);
+});
+
 test("use belongs to the served edition and counts days rather than range requests", () => {
   using db = fixture();
   let at = "2026-12-14T23:59:00.000Z";

@@ -26,7 +26,7 @@ export function requireCurrentInstallation(db: Database) {
   if (versions.length !== 1 || versions[0]?.revision !== revision)
     throw new Error("Unsupported lifecycle installation. Prepare a copy before upgrading.");
   const required = ["lifecycle_release_sources","lifecycle_publication_reviews","lifecycle_removals","lifecycle_admissions","lifecycle_test_demands","lifecycle_rankings","lifecycle_recovery_operations","lifecycle_recovery_targets","lifecycle_selected_copies","lifecycle_selections",
-    "lifecycle_reuse_operations","lifecycle_reuse_pending","lifecycle_reuse_layouts","lifecycle_reuse_plans","lifecycle_reuse_owners","lifecycle_reuse_defects",
+    "lifecycle_reuse_operations","lifecycle_reuse_pending","lifecycle_reuse_plans","lifecycle_reuse_owners","lifecycle_reuse_defects",
     "lifecycle_transfer_custody","lifecycle_evictions","lifecycle_imports","operation_cutover","lifecycle_requests","lifecycle_job_handoffs",
     "lifecycle_choices","lifecycle_choice_parts","lifecycle_contributions","lifecycle_source_pairs"];
   const origins = ["lifecycle_version_origins","lifecycle_file_sources"];

@@ -36,7 +36,8 @@ async function setup() {
   await fs.mkdir(path.join(bookRoot, hashes.books), { recursive: true });
   await fs.writeFile(path.join(bookRoot, ".podible-content.json"), JSON.stringify({ id: token }));
   await fs.writeFile(path.join(bookRoot, hashes.books, ".podible-book-torrent.json"), JSON.stringify({ rootToken: token, clientId: privateId, infoHash: hashes.books }));
-  repo.bookTorrents.reserve({ infoHash: hashes.books, bookId: book.id, clientId: privateId, rootPath: bookRoot, rootToken: token });
+  repo.bookTorrents.reserve({ infoHash: hashes.books, bookId: book.id, clientId: privateId, rootPath: bookRoot, rootToken: token,
+    layout: [{ path: "book.m4b", size: 123 }] });
   for (const media of ["movies", "tv"] as const) {
     const directory = path.join(settings[media === "movies" ? "movies" : "tv"].managedRoot, "downloads", hashes[media]);
     await fs.mkdir(directory, { recursive: true });
@@ -284,7 +285,8 @@ test("pagination and collection rotate past fifty rows, and malformed cursors se
   try {
     for (let index = 1; index <= 55; index++) {
       const hash = index.toString(16).padStart(40, "0");
-      s.repo.bookTorrents.reserve({ infoHash: hash, bookId: 1, clientId: foreignId, rootPath: s.bookRoot, rootToken: s.token });
+      s.repo.bookTorrents.reserve({ infoHash: hash, bookId: 1, clientId: foreignId, rootPath: s.bookRoot, rootToken: s.token,
+        layout: [{ path: "book.m4b", size: 123 }] });
     }
     expect(s.service.status({ source: "books", limit: 25 })).toMatchObject({ scannedCount: 25, nextOffset: 25, sourceRows: 56 });
     expect(await s.collect()).toMatchObject({ source: "books", offset: 0 });

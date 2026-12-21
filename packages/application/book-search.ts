@@ -25,10 +25,9 @@ export const bookSearchOptions = z.object({
 
 export type AutoAcquireOptions = z.infer<typeof bookSearchOptions>;
 
-// Reservation and startup read intent only. Execution also validates the selected edition and feed entries.
+// Reservation reads intent only. Execution also validates the book, selected edition and feed entries.
 export const bookDiscovery = bookSearchOptions.extend({
   ...bookTransferIntent.pick({audioEditionRequestId:true, repairReviewJobId:true}).shape,
-  bookId: z.unknown().optional(),
   media: z.array(z.enum(bookFormats)).optional(),
   fixedSelection: z.string().min(1).optional(),
   audioEdition: z.unknown().optional(),

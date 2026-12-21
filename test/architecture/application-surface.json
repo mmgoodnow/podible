@@ -80,11 +80,12 @@
     ],
     "subscription": ["acquisition.changes", "acquisition.transfer"]
   },
+  "metricsClock": { "id": "periodic:transfer-metrics", "kind": "torrent_metrics_collect", "stage": "observe" },
   "jobs": [
     "acquire", "book_feed_match", "chapter_analysis", "cover_generation", "full_library_refresh", "import",
     "indexer_feed_sync", "item_lifecycle", "metadata_hydration", "movie_acquire", "movie_dual_write_sync",
     "movie_feed_match", "movie_reconcile", "movie_shadow_evaluate", "movie_shadow_sync", "reconcile",
-    "retention_cleanup", "screen_issue_diagnosis", "torrent_metrics_collect", "torrent_reuse",
+    "retention_cleanup", "screen_issue_diagnosis", "torrent_reuse",
     "torrent_reuse_backfill", "torrent_reuse_feed", "torrent_stewardship_collect", "tv_acquire",
     "tv_feed_match", "tv_reconcile", "tv_shadow_evaluate", "tv_shadow_sync", "tv_sync"
   ]

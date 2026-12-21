@@ -1,5 +1,5 @@
 import { forStateRead } from "../fixtures/inputs";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -10,6 +10,7 @@ import { seerrInstance } from "../../src/media/seerr";
 import { testStores } from "../fixtures/stores";
 import { tvSeerrFeedKey, tvSeerrMappingIssues, tvSeerrMappingKey, tvSyncPayloadSchema, type TvSyncServices } from "../../src/tv/sync";
 import { SonarrCatalog } from "../../src/tv/sonarr";
+import { TvRepo } from "../../src/tv/repo";
 import { sonarrInstance, TvUpstreamError } from "../../src/tv/upstream";
 import type { TvCatalogEntry } from "../../src/tv/types";
 import type { SeerrTvRequest } from "../../src/tv/upstream";
@@ -34,6 +35,12 @@ function catalog(futureOnly = false): TvCatalogEntry {
         source: "tvdb:307375:aired" }],
     })),
   };
+}
+
+function beforeSecondEpisode(futureOnly = false) {
+  const entry = catalog(futureOnly);
+  entry.episodes = entry.episodes.filter(ep => ep.key !== "tvdb:102");
+  return entry;
 }
 
 async function setup() {
@@ -84,18 +91,8 @@ async function setup() {
   const nativeOutbox = () => db.query(`SELECT c.job_id FROM job_executions c JOIN jobs j ON j.id=c.job_id
     WHERE j.type='tv_acquire' ORDER BY c.job_id`).all();
   const count = (table: string) => (db.query(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
-  const restoreLegacyCanary = (externalRequestId: number, legacyCount = 1) => {
-    const origin = repo.tv.origins(instance, externalRequestId)[0]!;
-    const targetId = repo.tv.requestById(origin.requestId)!.target_id;
-    const episodeIds = repo.tv.requestedEpisodeIds(origin.requestId);
-    for (const episodeId of episodeIds.slice(legacyCount))
-      db.run("DELETE FROM lifecycle_request_items WHERE id=? AND item_id=?", ["tv:" + origin.requestId, `tv:${targetId}:${episodeId}`]);
-    db.query("UPDATE tv_request_origins SET source_json=? WHERE instance=? AND external_request_id=? AND entry_id=?")
-      .run(JSON.stringify({ ...origin.source as object, episodeLimit: legacyCount }), instance, externalRequestId, origin.entryId);
-    return repo.tv.origins(instance, externalRequestId)[0]!;
-  };
   return {
-    root, records, calls, services, context, instance, feedKey, sync, count, nativeOutbox, restoreLegacyCanary,
+    root, records, calls, services, context, instance, feedKey, sync, count, nativeOutbox,
     setCatalog: (next: TvCatalogEntry) => { rawCatalog = structuredClone(next); },
     get repo() { return repo; }, get db() { return db; },
     reopen: () => { db.close(); db = openDatabase(appPath); repo = testStores(db); },
@@ -367,6 +364,13 @@ test("deferred mapping read failures retain approval without blocking another he
     expect(tvSeerrMappingIssues(forStateRead(s.repo), s.instance)[0]).toMatchObject({ requestId: 101, firstSeenAt: before.firstSeenAt, approvedSeasons: [1940] });
     expect(s.calls.requests).toEqual([101]);
     expect(s.repo.settings.getJsonState<{ cursor: string }>(s.feedKey)!.cursor).toBe(s.records.get(102)!.updatedAt);
+    const corrected = sourceRequest(101);
+    s.services.source.changes = async since => ({ requests: [corrected], through: since });
+    await s.sync();
+    expect(s.calls.requests).toEqual([101]);
+    expect(s.calls.catalogs).toEqual([101, 102, 101]);
+    expect(s.repo.tv.origins(s.instance, 101)).toHaveLength(1);
+    expect(tvSeerrMappingIssues(forStateRead(s.repo), s.instance)).toEqual([]);
   } finally { await s.close(); }
 });
 
@@ -662,11 +666,12 @@ test("SQLite retries a failed durable TV cursor after crosswalk/fanout without r
   } finally { await runtime?.stop(); await s.close(); }
 }, 15_000);
 
-test("overlap expands legacy capped origins to complete approved seasons with stable identities and no unapproved fanout", async () => {
+test("a changed historical approval expands existing and newly approved seasons with stable identities and no unapproved fanout", async () => {
   const s = await setup();
   try {
+    s.setCatalog(beforeSecondEpisode());
     await s.sync({ backfillRequestIds: [100] });
-    const origin = s.restoreLegacyCanary(100);
+    const origin = s.repo.tv.origins(s.instance, 100)[0]!;
     const targetId = s.repo.tv.requestById(origin.requestId)!.target_id;
     const selectedIds = s.repo.tv.requestedEpisodeIds(origin.requestId);
     expect(selectedIds).toHaveLength(1);
@@ -695,6 +700,7 @@ test("overlap expands legacy capped origins to complete approved seasons with st
     await s.sync();
     expect(s.repo.tv.origins(s.instance, 100)).toEqual(expanded);
     expect(expanded.map((item) => s.repo.tv.requestedEpisodeIds(item.requestId))).toEqual(expandedIds);
+    expect(s.calls.requests).toEqual([100]);
     expect(s.repo.jobs.listJobsByType("tv_acquire")).toHaveLength(3);
     expect(s.nativeOutbox()).toHaveLength(3);
     expect(s.repo.settings.getJsonState<{ baselineId: number; cursor: string }>(s.feedKey))
@@ -702,7 +708,7 @@ test("overlap expands legacy capped origins to complete approved seasons with st
   } finally { await s.close(); }
 });
 
-test("normal sync expands known historical canaries to 13/25/10 approved-season episodes even outside the overlap window", async () => {
+test("empty sync skips historical origins; targeted backfill expands only changed approved seasons and deduplicates IDs", async () => {
   const s = await setup();
   try {
     s.records.clear();
@@ -721,20 +727,43 @@ test("normal sync expands known historical canaries to 13/25/10 approved-season 
       s.records.set(id, sourceRequest(id, { media: { tvdbId: entry.tvdbId, tmdbId: entry.tmdbId },
         seasons: [{ seasonNumber: season, status: 2 }, { seasonNumber: 3, status: 1 }] }));
     }
-    s.services.catalog.resolveSeerr = async (request) => { s.calls.catalogs.push(request.id); return structuredClone(catalogs.get(request.id)!); };
-    await s.sync({ backfillRequestIds: [721, 713, 726] });
-    const old = [s.restoreLegacyCanary(721), s.restoreLegacyCanary(713), s.restoreLegacyCanary(726, 10)];
+    let expanded = false;
+    s.services.catalog.resolveSeerr = async (request) => {
+      s.calls.catalogs.push(request.id);
+      const entry = structuredClone(catalogs.get(request.id)!);
+      if (!expanded && request.id !== 726) entry.episodes = entry.episodes.filter(ep => ep.numbering[0]!.episode === 1);
+      return entry;
+    };
+    const ids = [721, 713, 726];
+    await s.sync({ backfillRequestIds: ids });
+    const old = ids.map(id => s.repo.tv.origins(s.instance, id)[0]!);
+    const targets = old.map(origin => s.repo.tv.requestById(origin.requestId)!.target_id);
     const firstIds = old.map((origin) => s.repo.tv.requestedEpisodeIds(origin.requestId)[0]!);
     expect(old.map((origin) => s.repo.tv.requestedEpisodeIds(origin.requestId).length)).toEqual([1, 1, 10]);
-    for (const origin of old)
-      for (const acquisition of s.repo.tv.acquisitions(s.repo.tv.requestById(origin.requestId)!.target_id)) s.repo.tv.finishAcquisition(acquisition.id);
-    s.calls.requests.length = 0;
+    for (const target of targets)
+      for (const acquisition of s.repo.tv.acquisitions(target)) s.repo.tv.finishAcquisition(acquisition.id);
+    expect(s.calls.requests).toEqual(ids);
+    expect(s.nativeOutbox()).toHaveLength(3);
+    expanded = true;
+    s.reopen();
+    s.calls.requests.length = s.calls.catalogs.length = 0;
     s.records.set(700, sourceRequest(700));
     s.services.source.changes = async (since) => ({ requests: [], through: new Date(Date.parse(since) + 60_000).toISOString() });
     const before = s.repo.settings.getJsonState<{ baselineId: number; cursor: string }>(s.feedKey)!;
-    await s.sync();
+    {
+      using origins = spyOn(TvRepo.prototype, "origins");
+      await s.sync();
+      expect(origins).not.toHaveBeenCalled();
+    }
+    expect(s.calls.requests).toEqual([]);
+    expect(s.calls.catalogs).toEqual([]);
+    expect(old.map(origin => s.repo.tv.requestedEpisodeIds(origin.requestId).length)).toEqual([1, 1, 10]);
+    expect(s.nativeOutbox()).toHaveLength(3);
+    await s.sync({ backfillRequestIds: [713, 721, 713, 726] });
     expect(old.map((origin) => s.repo.tv.requestedEpisodeIds(origin.requestId).length)).toEqual([13, 25, 10]);
+    expect(targets.map(target => s.repo.tv.acquisitions(target).length)).toEqual([2, 2, 1]);
     expect(s.calls.requests).toEqual([713, 721, 726]);
+    expect(s.calls.catalogs).toEqual([713, 721, 726]);
     for (const [index, origin] of old.entries()) {
       expect(s.repo.tv.origins(s.instance, origin.externalRequestId)[0]!).toMatchObject({ requestId: origin.requestId, entryId: origin.entryId });
       expect(s.repo.tv.origins(s.instance, origin.externalRequestId)[0]!.source).not.toHaveProperty("episodeLimit");
@@ -752,18 +781,17 @@ test("normal sync expands known historical canaries to 13/25/10 approved-season 
   } finally { await s.close(); }
 });
 
-test("a malformed historical-origin detail read leaves cursor, legacy intent and acquisition outbox unchanged", async () => {
+test("a malformed targeted backfill leaves cursor, approved intent and acquisition outbox unchanged", async () => {
   const s = await setup();
   try {
     s.setCatalog(catalog(true));
     await s.sync({ backfillRequestIds: [100] });
-    const origin = s.restoreLegacyCanary(100);
+    const origin = s.repo.tv.origins(s.instance, 100)[0]!;
     const before = s.repo.settings.getJsonState<{ baselineId: number; cursor: string }>(s.feedKey)!;
     const selectedIds = s.repo.tv.requestedEpisodeIds(origin.requestId);
-    s.services.source.changes = async (since) => ({ requests: [], through: new Date(Date.parse(since) + 60_000).toISOString() });
     for (const invalid of [sourceRequest(999), { ...sourceRequest(100), seasons: undefined } as unknown as SeerrTvRequest]) {
       s.services.source.request = async () => structuredClone(invalid);
-      await expect(s.sync()).rejects.toThrow();
+      await expect(s.sync({ backfillRequestIds: [100] })).rejects.toThrow();
       expect(s.repo.settings.getJsonState<{ baselineId: number; cursor: string }>(s.feedKey)).toEqual(before);
       expect(s.repo.tv.origins(s.instance, 100)).toEqual([origin]);
       expect(s.repo.tv.requestedEpisodeIds(origin.requestId)).toEqual(selectedIds);
@@ -773,16 +801,16 @@ test("a malformed historical-origin detail read leaves cursor, legacy intent and
   } finally { await s.close(); }
 });
 
-test("future-only membership loss retains legacy/full-season intent and cursor; recovery restores the whole approved season without acquisition", async () => {
-  for (const legacy of [true, false]) for (const failure of ["missing-provider-episode", "unapproved-season"] as const) {
+test("future-only membership loss retains intent and cursor; recovery restores the whole approved season without acquisition", async () => {
+  for (const growing of [true, false]) for (const failure of ["missing-provider-episode", "unapproved-season"] as const) {
     const s = await setup();
     try {
-      s.setCatalog(catalog(true));
+      s.setCatalog(growing ? beforeSecondEpisode(true) : catalog(true));
       await s.sync({ backfillRequestIds: [100] });
-      const origin = legacy ? s.restoreLegacyCanary(100) : s.repo.tv.origins(s.instance, 100)[0]!;
+      const origin = s.repo.tv.origins(s.instance, 100)[0]!;
       const selectedIds = s.repo.tv.requestedEpisodeIds(origin.requestId);
       const before = s.repo.settings.getJsonState<{ baselineId: number; cursor: string }>(s.feedKey)!;
-      expect(s.repo.tv.requestedEpisodes(origin.requestId).map((ep) => ep.key)).toEqual(legacy ? ["tvdb:101"] : ["tvdb:101", "tvdb:102"]);
+      expect(s.repo.tv.requestedEpisodes(origin.requestId).map((ep) => ep.key)).toEqual(growing ? ["tvdb:101"] : ["tvdb:101", "tvdb:102"]);
       if (failure === "missing-provider-episode") {
         const missing = catalog(true);
         missing.episodes = missing.episodes.filter((ep) => ep.key !== "tvdb:101");
@@ -864,12 +892,10 @@ test("intentionally evicted origins accept new approved membership without resto
   const s = await setup();
   try {
     await s.sync();
-    const first = catalog();
-    first.episodes = first.episodes.filter((ep) => ep.key !== "tvdb:102");
-    s.setCatalog(first);
+    s.setCatalog(beforeSecondEpisode());
     s.records.set(101, sourceRequest(101));
     await s.sync();
-    const origin = s.restoreLegacyCanary(101);
+    const origin = s.repo.tv.origins(s.instance, 101)[0]!;
     const targetId = s.repo.tv.requestById(origin.requestId)!.target_id;
     for (const acquisition of s.repo.tv.acquisitions(targetId)) s.repo.tv.finishAcquisition(acquisition.id);
     const key = { namespace: "tv-target", id: String(targetId) };

@@ -7,23 +7,24 @@ import { openDatabase } from "../../src/db";
 const pins = {
   38:"f005bc1ccb597a6c803dd890af297bed6008501f",
   56:"618077a0b1dcb3d599fe988fef89eddb3fad279f",
+  bookIntent:"3d57d72609c2b3edc315b1e34ed1714c169ddf24",
 };
 let pristine: Buffer;
-const archives = new Map<number,string>();
+const archives = new Map<keyof typeof pins,string>();
 
 // One isolated install per worker per suite. Only closed disposable databases
 // cross the process boundary, never application code or workspace dependencies.
-export function archivedWorker(revision: keyof typeof pins) {
-  const cached = archives.get(revision);
+export function archivedWorker(build: keyof typeof pins) {
+  const cached = archives.get(build);
   if (cached) return cached;
-  const cwd = mkdtempSync(path.join(os.tmpdir(),"podible-worker-"+revision+"-"));
+  const cwd = mkdtempSync(path.join(os.tmpdir(),"podible-worker-"+build+"-"));
   process.once("exit",()=>rmSync(cwd,{recursive:true,force:true}));
-  const input = execFileSync("git",["archive",pins[revision],"src","packages","test/fixtures",
+  const input = execFileSync("git",["archive",pins[build],"src","packages","test/fixtures",
     "test/integration/lifecycle-provenance.test.ts","package.json","bun.lock","tsconfig.json"],
     {cwd:path.resolve(import.meta.dir,"../.."),maxBuffer:32<<20});
   execFileSync("tar",["-x"],{cwd,input});
   execFileSync(process.execPath,["install","--frozen-lockfile","--ignore-scripts",...(process.env.BUN_CONFIG_OFFLINE ? ["--offline"] : [])],{cwd});
-  archives.set(revision,cwd);
+  archives.set(build,cwd);
   return cwd;
 }
 
@@ -36,8 +37,11 @@ export function bridge(file:string) {
     assert.deepEqual(db.query("SELECT revision FROM lifecycle_installation").values(),[[56]]);
     assert.deepEqual(db.query("PRAGMA foreign_key_check").all(),[]);
   `;
-  execFileSync(process.execPath,["-e",script],{cwd:archivedWorker(56),
-    env:{...process.env,FIXTURE:path.resolve(file)},stdio:"pipe"});
+  // The later revision-56 build converted book intent without changing the schema.
+  for (const build of [56,"bookIntent"] as const) {
+    execFileSync(process.execPath,["-e",script],{cwd:archivedWorker(build),
+      env:{...process.env,FIXTURE:path.resolve(file)},stdio:"pipe"});
+  }
 }
 
 export function historicalDatabase(file:string) {

@@ -76,7 +76,7 @@ export function sealedRegistration(ctx: { repo: SealedInventory } & Lease,
             ? [{id:f.id,path:path.join(contentRoot,f.relativePath),sizeBytes:f.size}] : []);
           if (!sameFiles(originals,files)) throw Error("Registration inventory changed");
           for (const file of files) {
-            const proof = await finalizedCanonicalObject(contentRoot,file.path,directory);
+            const proof = await finalizedCanonicalObject(contentRoot,file.path);
             if (proof?.id!==file.id || proof.sizeBytes!==file.sizeBytes) throw Error("Registration file changed");
           }
         },

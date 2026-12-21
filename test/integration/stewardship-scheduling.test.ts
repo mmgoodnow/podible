@@ -23,7 +23,7 @@ test("normal scheduler dispatches one durable observation per slot, including af
   const book = repo.catalog.createBook({ title: "Owned library", author: "Fixture" });
   repo.bookTorrents.reserve({ infoHash: "a".repeat(40), bookId: book.id,
     clientId: "transmission:11111111-1111-4111-8111-111111111111", rootPath: root,
-    rootToken: "22222222-2222-4222-8222-222222222222" });
+    rootToken: "22222222-2222-4222-8222-222222222222", layout: [{ path: "book.m4b", size: 123 }] });
   let stopped = false;
   const ctx = { db: repo.db, getSettings: () => repo.settings.ensureSettings(), shouldStop: () => stopped, onLog() {},
     stewardshipAdapters: { connection: null, retirement: { daemon: null } }, transferMetricsAdapters: { connection: null } };

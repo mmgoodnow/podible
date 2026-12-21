@@ -5,8 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { types } from "node:util";
 import { openDatabase } from "../../src/db";
-import { metricsWork } from "../../src/db/operation-jobs";
-import { metricsId } from "../../src/db/operations";
+import { metricsWork as work } from "../../src/db/operation-jobs";
+import { metricsId, observeTransfers } from "../../src/worker/metrics-operation";
+import * as collector from "../../src/media/transfer-metrics-collect";
 import { JOB_TYPES, type JobName } from "../../src/job-types";
 import { testStores, type TestStores } from "../fixtures/stores";
 import { currentEffects } from "../../src/runtime/execution-effects";
@@ -17,8 +18,6 @@ import baseline from "./application-surface.json";
 
 export const secret = "private-worker-credential";
 const key = "unrelated-worker-state";
-// Leave room for the legacy metrics job while attacking the independent clock.
-const work = { ...metricsWork, concurrency: 2 };
 export const fn = Symbol("method");
 export const emptyGetter = Symbol("empty progress getter");
 export function methods(...names: string[]) {
@@ -176,7 +175,54 @@ type Turn<D> = {
 export function workerSweep(hostile: boolean) {
   const visited = new Set<JobName>();
   const check = inspector(hostile);
+  let observed = false;
   return {
+    async clock() {
+      using f = fixture();
+      const { db, repo, settings: { libraryRoot, movies, tv } } = f;
+      const now = Date.now();
+      const clientId = "transmission:" + crypto.randomUUID();
+      const connection = { clientId, apiKey: secret, async get() { return { torrents: [] }; } };
+      if (hostile) repo.settings.setJsonState(key, secret);
+      using persisted = new Database(db.filename, { readonly: true });
+      const version = persisted.query("PRAGMA data_version");
+      const changes = db.query("SELECT total_changes()");
+      const collect = collector.collectTransferMetrics;
+      using probe = spyOn(collector, "collectTransferMetrics").mockImplementation(samples => {
+        const live = repo.operations.get(metricsId)!;
+        expect(live).toMatchObject({ ...baseline.metricsClock, status: "running", lease: expect.any(String) });
+        expect(currentEffects()).toBeUndefined();
+        const before = [version.get(), changes.get()];
+        check(collect, fn, "metrics operation");
+        check(samples, { now, reader: { clientId, sample: fn },
+          ...methods("active", "readSettings", "learn", "page", "record", "attribution", "bookReuse", "save", "finish") },
+          "metrics clock");
+        check(samples.readSettings(), { libraryRoot, movies: { managedRoot: movies.managedRoot },
+          tv: { managedRoot: tv.managedRoot } }, "metric roots");
+        if (hostile) {
+          expect([version.get(), changes.get()]).toEqual(before);
+          expect(repo.settings.getJsonState<string>(key)).toBe(secret);
+          expect(repo.operations.get(metricsId)).toEqual(live);
+        }
+        return collect(samples);
+      });
+      expect(await observeTransfers({ db, transferMetricsAdapters: { now: () => now, connection } })).toBe(true);
+      expect(probe).toHaveBeenCalledTimes(1);
+      expect(repo.operations.get(metricsId)).toMatchObject({ ...baseline.metricsClock, status: "waiting", lease: null, failures: 0 });
+      expect(db.query("SELECT id FROM jobs").all()).toEqual([]);
+      const at = new Date(now).toISOString();
+      expect(db.query("SELECT resolution FROM transfer_metric_samples WHERE observed_at=? ORDER BY 1").values(at))
+        .toEqual([["hourly"], ["raw"]]);
+      if (hostile) {
+        const [samples] = probe.mock.calls[0]!;
+        expect(samples.active).toThrow("expired");
+        expect(() => samples.learn(at)).toThrow("expired");
+        expect(() => samples.finish(at, null)).toThrow();
+        expect(repo.operations.wake(metricsId)).toBe(true);
+        controls(repo);
+      }
+      observed = true;
+    },
     async run<D>({ host, db, repo }: { host: WorkerHost; db: Database; repo: TestStores }, turn: Turn<D>) {
       const { kind, id } = turn;
       const runId = repo.jobs.getJobExecution(id)!.run_id!;
@@ -225,6 +271,7 @@ export function workerSweep(hostile: boolean) {
       if (hostile) controls(repo);
     },
     verify() {
+      expect(observed, "Independent metrics clock was not exercised").toBe(true);
       expect([...visited].sort()).toEqual([...JOB_TYPES].sort());
       expect([...baseline.jobs].sort()).toEqual([...visited].sort());
     },

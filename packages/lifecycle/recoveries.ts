@@ -59,7 +59,8 @@ export class RecoveryStore {
     const rows = typedAll(this.db, dbSql.selectFrom("lifecycle_recovery_targets").selectAll()
       .where("operation_id", "=", operationId).orderBy("position").limit(batchLimit + 1));
     if (rows.length > batchLimit) throw new Error("Oversized stored recovery batch");
-    if (!rows.some(row => row.action !== null)) return {status:"legacy", operationId} as const;
+    if (!rows.length || rows.some((row, position) => row.position !== position))
+      throw new Error("Invalid stored recovery targets");
     const batch = targets.parse(rows.map(row => ({
       key:{namespace:row.namespace,id:row.resource_id}, expectedRevision:row.revision, action:row.action,
     })));
@@ -74,24 +75,13 @@ export class RecoveryStore {
     const hash = descriptor(batch);
     const prior = this.operation(id);
     if (prior.status === "recorded") return descriptor(prior.command.targets) === hash;
-    if (prior.status === "legacy") {
-      if (!typedGet(this.db, dbSql.selectFrom("lifecycle_recovery_operations").select("operation_id")
-        .where("operation_id", "=", id).where("descriptor", "=", hash)))
-        return false;
-    } else {
-      typedRun(this.db, dbSql.insertInto("lifecycle_recovery_operations").values({ operation_id: id, descriptor: hash }));
-    }
-    // Digest-only commands may already have receipts. Attach them only at the original revision.
+    typedRun(this.db, dbSql.insertInto("lifecycle_recovery_operations").values({ operation_id: id, descriptor: hash }));
     batch.forEach(({key,expectedRevision,action},position) => {
       if (!typedRun(this.db, dbSql.insertInto("lifecycle_recovery_targets").values({
         operation_id: id, namespace: key.namespace, resource_id: key.id, revision: expectedRevision, position, action,
-      }).onConflict(oc => oc.columns(["operation_id", "namespace", "resource_id"])
-        .doUpdateSet(eb => ({ position: eb.ref("excluded.position"), action: eb.ref("excluded.action") }))
-        .where("lifecycle_recovery_targets.position", "is", null)
-        .whereRef("lifecycle_recovery_targets.revision", "=", "excluded.revision"))).changes)
-        throw new Error("Recovery receipt does not match its stored command");
+      })).changes)
+        throw new Error("Failed to bind recovery target");
     });
-    if (prior.status === "legacy") this.operation(id);
     return true;
   }
 

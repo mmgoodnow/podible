@@ -17,7 +17,40 @@ test("reimports link to the original book acquisition", () => {
   expect(db.query("SELECT id,acquisition_id FROM jobs ORDER BY id").values()).toEqual([
     [imported.id,"book:" + release.id],
   ]);
+  expect(release.status).toBe("snatched");
+  expect(repo.jobs.acquisitionScope(imported).action).toBe("initial");
   expect(db.query("PRAGMA foreign_key_check").all()).toEqual([]);
+});
+
+test.each([
+  ["initial", "initial", "initial", "unknown"],
+  ["manual", "initial", "manual", "independent"],
+  ["upgrade", "upgrade", "upgrade", "unknown"],
+  ["recovery", "recovery", "recovery", "unknown"],
+] as const)("standalone book import keeps intent separate from source provenance (%s)", (reason, action, source, authority) => {
+  using db = new Database(":memory:");
+  initializeApplication(db);
+  const repo = testStores(db);
+  const bookId = repo.catalog.createBook({title:"Atlas",author:"Author"}).id;
+  const release = repo.bookReleases.create({...offer, bookId, reason, status:"downloaded"});
+  const job = repo.jobs.createJob({type:"import", bookId, releaseId:release.id});
+  expect(db.query(`SELECT a.reason, a.authority, s.reason AS source, s.authority AS sourceAuthority
+    FROM lifecycle_acquisitions a JOIN lifecycle_release_sources s ON s.acquisition_id=a.id
+    WHERE s.release_id=?`).get("book:"+release.id)).toEqual({
+    reason:action, authority:"unknown", source, sourceAuthority:authority,
+  });
+  expect(repo.jobs.acquisitionScope(job).action).toBe(action);
+});
+
+test.each(["snatch", "manual", "invalid"])("book imports reject stored acquisition reason %s", reason => {
+  using db = new Database(":memory:");
+  initializeApplication(db);
+  const repo = testStores(db);
+  const bookId = repo.catalog.createBook({title:"Atlas",author:"Author"}).id;
+  const release = repo.bookReleases.create({...offer, bookId, status:"imported"});
+  const job = repo.jobs.createJob({type:"import", bookId, releaseId:release.id});
+  expect(db.run("UPDATE lifecycle_acquisitions SET reason=? WHERE id=?", [reason, "book:"+release.id]).changes).toBe(1);
+  expect(() => repo.jobs.acquisitionScope(job)).toThrow("Invalid acquisition reason");
 });
 
 test("failed releases project shared progress and preserve the offer key", () => {
@@ -69,7 +102,7 @@ test("offer, shared attempt and progress use one guarded transaction", () => {
   expect(db.query("SELECT * FROM lifecycle_acquisition_items").get())
     .toEqual({ acquisition_id: "book:" + row.id, item_id: "ebook:" + book.id, reserved: 1 });
   expect(db.query("SELECT * FROM lifecycle_acquisitions").get()).toMatchObject({
-    id: "book:" + row.id, reason: "snatch", phase: "imported", status: "finished",
+    id: "book:" + row.id, reason: "initial", phase: "imported", status: "finished",
     created_at: row.snatched_at, updated_at: row.updated_at, finished_at: row.updated_at, error: null,
   });
   expect(() => db.transaction(() => {

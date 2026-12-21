@@ -2,7 +2,6 @@ import { expect } from "bun:test";
 import { recoveryDigest } from "../../src/media/recovery-filesystem";
 import { runRetentionCleanup } from "../../src/media/retention-execution";
 import { processStewardshipCollection } from "../../src/media/torrent-stewardship-worker";
-import { collectTransferMetrics } from "../../src/media/transfer-metrics-collect";
 import { albumClients } from "../fixtures/album";
 import { fixture, fn, methods, secret, type Sweep } from "./application-worker-probe";
 
@@ -47,7 +46,7 @@ export async function maintenance(sweep: Sweep) {
   const transmission = { clientId, password: secret, rpc: { async call(): Promise<never> { throw Error("Unexpected daemon request"); } } };
   host.retentionAdapters = { transmission };
   host.tvRetentionAdapters = { transmission };
-  const { movies, tv, libraryRoot, retention: { minimumFreeBytes } } = f.settings;
+  const { movies, tv, retention: { minimumFreeBytes } } = f.settings;
   const id = repo.jobs.createJob({ type: "retention_cleanup" }).id;
   await sweep.run(f, {
     kind: "retention_cleanup", id, operation: runRetentionCleanup, input: { id },
@@ -91,21 +90,8 @@ export async function maintenance(sweep: Sweep) {
   });
   expect(repo.retention.removals.forJob(id)).toEqual([]);
 
-  const now = Date.now();
+  await sweep.clock();
   const connection = { clientId, apiKey: secret, async get() { return { torrents: [] }; } };
-  host.transferMetricsAdapters = { now: () => now, connection };
-  await sweep.run(f, {
-    kind: "torrent_metrics_collect", id: repo.jobs.createJob({ type: "torrent_metrics_collect" }).id, operation: collectTransferMetrics,
-    grants: { now, reader: { clientId, sample: fn },
-      ...methods("active", "readSettings", "learn", "page", "record", "attribution", "bookReuse", "save", "finish") },
-    inspect(d, check) {
-      check(d.readSettings(), { libraryRoot, movies: { managedRoot: movies.managedRoot }, tv: { managedRoot: tv.managedRoot } }, "metric roots");
-    },
-  });
-  const at = new Date(now).toISOString();
-  expect(f.db.query("SELECT resolution FROM transfer_metric_samples WHERE observed_at=? ORDER BY 1").values(at))
-    .toEqual([["hourly"], ["raw"]]);
-
   host.stewardshipAdapters = { connection, retirement: { daemon: null } };
   await sweep.run(f, {
     kind: "torrent_stewardship_collect", id: repo.jobs.createJob({ type: "torrent_stewardship_collect" }).id,
@@ -118,8 +104,6 @@ export async function maintenance(sweep: Sweep) {
         sweep: { log: fn, page: fn, saveCursor: fn, candidates: undefined,
           tests: methods("pending", "inventory", "release", "finish", "transaction", "withdraw") },
         monitor: methods("active", "cursor", "saveCursor", "batch"),
-        coverage: { ...methods("active", "tvRoot", "cursor", "saveCursor"),
-          crossSeed: methods("tvLayoutCoverageCandidates", "registrationOwner", "recordTvLayoutCoverage") },
       },
     },
     inspect(d, check) {

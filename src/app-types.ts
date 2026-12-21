@@ -87,7 +87,7 @@ export type AssetFileRow = {
 };
 
 // Historical download rows are readable, but not accepted by the RPC job codec.
-export type JobRow = Omit<z.output<typeof jobRowSchema>, "type"> & { type: JobType | "download" };
+export type JobRow = Omit<z.output<typeof jobRowSchema>, "type"> & { type: import("./job-types").ReadableJobType | "download" };
 
 type AnalysisColumns = "manifestation_id" | "status" | "source" | "algorithm_version" | "fingerprint" | "error" | "updated_at";
 

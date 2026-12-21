@@ -8,7 +8,6 @@ import { bookLockKey, seedAdmission, videoLockKey } from "../media/reuse-policy"
 import type { JobRow, MediaType } from "../app-types";
 
 const GLOBAL_LOCK_KEY = "*";
-export const metricsLane = "torrent-metrics";
 
 function parseJson<T>(value: string | null): T | null {
   if (!value) return null;
@@ -49,7 +48,6 @@ export function jobResources(repo: ResourceStores, job: JobRow): Resources {
   if (!isOperationJob(job.type)) throw Error("Retired operation");
   const { resource, exclusive } = jobPolicy[job.type];
   if (exclusive || resource === "exclusive" || resource === "stewardship") return { keys: [GLOBAL_LOCK_KEY] };
-  if (resource === "metrics") return { keys: [metricsLane] };
   if (resource === "reuse") return { keys: [seedAdmission(repo,job)?.key ?? GLOBAL_LOCK_KEY] };
   if (resource === "work") {
     const parsed = itemCommand.safeParse(parseJson(job.payload_json));

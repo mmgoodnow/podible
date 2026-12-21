@@ -339,39 +339,50 @@ test("missing every retained anchor signals bounded history uncertainty and late
   } finally { await s.close(); }
 });
 
-test("legacy feeds reconstruct anchors only from the persisted head's prior capture", async () => {
+test("a missing feed boundary keeps paging past same-capture rows until the known head", async () => {
   const s = await setup();
   try {
-    const prior = Array.from({ length: 8 }, (_, i) => result(`legacy-anchor-${i}`));
-    s.setRows(prior);
+    const head = result("head"), neighbor = result("neighbor");
+    s.setRows([head, neighbor]);
     await pollIndexers(s.context);
+    expect(JSON.parse(s.repo.releaseInbox.feed(feedId)!.boundary_json!)).toEqual([head, neighbor].map(feedReleaseKey));
     s.db.query("UPDATE indexer_feeds SET boundary_json=NULL WHERE id=?").run(feedId);
-    const legacy = s.repo.releaseInbox.feed(feedId)!;
-    expect(s.repo.releaseInbox.boundaryKeys(legacy)).toEqual(prior.slice(0, 5).map(feedReleaseKey));
-    s.setRows([result("legacy-new"), ...prior.slice(4)]);
+    const fresh = Array.from({ length: 100 }, (_, i) => result(`fresh-${i}`));
+    s.requests.length = 0;
+    s.setRows([neighbor, ...fresh, head]);
     await pollIndexers(s.context);
-    expect(s.repo.releaseInbox.feed(feedId)!.gap_note).toBeNull();
-    expect(JSON.parse(s.repo.releaseInbox.feed(feedId)!.boundary_json!)).toEqual(
-      [result("legacy-new"), ...prior.slice(4)].slice(0, 5).map(feedReleaseKey),
-    );
+    expect(s.requests.map(url => url.searchParams.get("offset"))).toEqual(["0", "100"]);
+    expect(s.count("release_inbox")).toBe(102);
+    const feed = s.repo.releaseInbox.feed(feedId)!;
+    expect(feed.gap_note).toBeNull();
+    expect(JSON.parse(feed.boundary_json!)).toEqual([neighbor, ...fresh.slice(0, 4)].map(feedReleaseKey));
   } finally { await s.close(); }
 });
 
-test("an uncommitted legacy capture and provider dates cannot prove boundary overlap", async () => {
+test.each([
+  ["missing", null],
+  ["invalid JSON", "{"],
+  ["invalid member", JSON.stringify([feedReleaseKey(result("head")), feedReleaseKey(result("neighbor")), null])],
+  ["mismatched head", JSON.stringify([feedReleaseKey(result("neighbor"))])],
+] as const)("feed boundary (%s) cannot use inbox rows or provider dates to hide a gap", async (_, boundary) => {
   const s = await setup();
   try {
-    s.setRows([result("legacy-head")]);
+    const head = result("head"), neighbor = result("neighbor"), unseen = result("not-reobserved");
+    s.setRows([head, neighbor, unseen]);
     await pollIndexers(s.context);
     const candidate = { ...result("unproven"), raw: { pubDate: "1999-01-01T00:00:00Z" } };
     // Captured after the recorded success, with no corresponding successful cursor commit.
     s.repo.releaseInbox.ingest(feedId, [candidate], "2099-01-01T00:00:00.000Z");
-    s.db.query("UPDATE indexer_feeds SET boundary_json=NULL WHERE id=?").run(feedId);
-    const legacy = s.repo.releaseInbox.feed(feedId)!;
-    expect(s.repo.releaseInbox.boundaryKeys(legacy)).toEqual([legacy.head_key!]);
+    s.db.query("UPDATE indexer_feeds SET boundary_json=? WHERE id=?").run(boundary, feedId);
+    expect(s.repo.releaseInbox.boundaryKeys(s.repo.releaseInbox.feed(feedId)!)).toEqual([feedReleaseKey(head)]);
     s.context.indexerFeedGateway = { page: async (_source, media) =>
-      ({ results: [{ ...candidate, mediaType: media }], count: 1, total: 1, offset: 0 }) };
+      ({ results: [candidate, neighbor].map(row => ({ ...row, mediaType: media })), count: 2, total: 2, offset: 0 }) };
     await pollIndexers(s.context);
-    expect(s.repo.releaseInbox.feed(feedId)!.gap_note).toContain("previous feed boundary was not found");
+    const feed = s.repo.releaseInbox.feed(feedId)!;
+    expect(feed.gap_note).toContain("previous feed boundary was not found");
+    expect(JSON.parse(feed.gap_diagnostics_json!)).toMatchObject({reason:"history-exhausted", anchorsExpected:1});
+    expect(feed.head_key).toBe(feedReleaseKey(candidate));
+    expect(JSON.parse(feed.boundary_json!)).toEqual([candidate, neighbor, head].map(feedReleaseKey));
     expect(s.searches()).toBe(0);
   } finally { await s.close(); }
 });

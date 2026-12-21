@@ -56,7 +56,6 @@ test("S1 persisted scopes drive acquisition across families", async () => {
     const resumed = repo.jobs.acquisitionScope(job);
     expect(resumed.action).toBe("initial");
     expect(resumed.items[0]!.files.length).toBeGreaterThan(0);
-    db.run("UPDATE lifecycle_acquisitions SET reason='discovery' WHERE id=?", [id]);
     await app.f.reopen();
     expect(app.f.db.query("SELECT reason FROM lifecycle_acquisitions WHERE id=?").values(id)).toEqual([["initial"]]);
     expect(app.f.repo.jobs.acquisitionScope(job)).toEqual(resumed);
@@ -77,7 +76,7 @@ test("S1 persisted scopes drive acquisition across families", async () => {
 }, 30_000);
 
 for (const mediaType of ["audio", "ebook"] as const) {
-  test.each(["initial", "discovery"])("wrong-file review rejects the acquired " + mediaType + " release after restart (%s)", async reason => {
+  test.each(["live", "restarted"])("wrong-file review rejects the acquired " + mediaType + " release and queues recovery (%s)", async mode => {
     await withLibrary(async app => {
       const { book } = await app.request();
       await app.drain();
@@ -89,45 +88,52 @@ for (const mediaType of ["audio", "ebook"] as const) {
       const { acquisition_id: owner } = f.db.query<{ acquisition_id: string }, [string]>(
         "SELECT acquisition_id FROM lifecycle_release_sources WHERE release_id=?").get(release)!;
       expect(owner).toStartWith("discovery:");
-      if (reason === "discovery") f.db.run("UPDATE lifecycle_acquisitions SET reason='discovery' WHERE id=?", [owner]);
-      await f.reopen();
+      if (mode === "restarted") await f.reopen();
       const report = await app.serve()<{jobId:number; action:string}>("library.reportImportIssue", {
         bookId: book.id, mediaType, releaseId, manifestationId: asset.manifestation_id,
       });
       expect(report.action).toBe("wrong_file_review_queued");
-      await f.reopen();
+      if (mode === "restarted") await f.reopen();
       expect(await app.worker()()).toBe(true);
+      expect(f.repo.jobs.getJobStatus(report.jobId)).toBe("cancelled");
+      const rejectedRelease = f.repo.bookReleases.get(releaseId)!;
+      expect(rejectedRelease.status).toBe("failed");
       const decisions = new AttemptStore(f.db).decisions(owner, mediaType + ":" + book.id);
       const rejected = decisions.filter(d => d.event === "candidate-rejected").map(d => JSON.parse(d.reference));
       expect(rejected).toEqual([expect.objectContaining({
         jobId: report.jobId, acquisitionId: owner, releaseId: release, reason: "wrong-file",
       })]);
-      const replacements = () => f.db.query<{id:string;reason:string;item_id:string}, [number]>(`
-        SELECT a.id,a.reason,m.item_id FROM jobs j
+      const replacements = () => f.db.query<{job:number;id:string;reason:string;item_id:string}, [number]>(`
+        SELECT j.id AS job,a.id,a.reason,m.item_id FROM jobs j
         JOIN lifecycle_acquisitions a ON a.id=j.acquisition_id
         JOIN lifecycle_acquisition_items m ON m.acquisition_id=a.id
         WHERE j.type='acquire' AND j.payload_json ->> '$.repairReviewJobId'=?`).all(report.jobId);
       const queued = replacements();
-      expect(queued).toEqual([{id:expect.any(String),reason:"recovery",item_id:mediaType + ":" + book.id}]);
-      if (reason === "discovery")
-        f.db.run("UPDATE lifecycle_acquisitions SET reason='specific-discovery' WHERE id=?", [queued[0]!.id]);
+      expect(queued).toHaveLength(1);
+      const {job} = queued[0]!;
+      expect(queued[0]).toEqual({job,id:"discovery:"+job,reason:"recovery",item_id:mediaType + ":" + book.id});
       await f.reopen();
       expect(replacements()).toEqual(queued);
+      const repair = f.repo.jobs.getJob(job)!;
+      expect(repair.status).toBe("queued");
+      expect(JSON.parse(repair.payload_json!).rejectedInfoHashes).toContain(rejectedRelease.info_hash);
+      expect(f.repo.jobs.assertBookReservation(repair)).toBe(mediaType);
+      expect(f.repo.jobs.acquisitionScope(repair).action).toBe("recovery");
     });
   }, 15_000);
 }
 
-test("backfill preserves initial and upgrade intent for book feed jobs", async () => {
+test("restart preserves initial and upgrade intent for book feed jobs", async () => {
   await using f = await fixture();
   const {services, job} = await prepareUpgrade(f,"book",false);
   const attempts = () => f.db.query("SELECT * FROM lifecycle_acquisitions ORDER BY id").all();
   const original = attempts();
   expect(original).toMatchObject([{reason:"initial"}, {reason:"upgrade"}]);
-  f.db.run("UPDATE lifecycle_acquisitions SET reason='specific-discovery'");
   await f.reopen();
   expect(attempts()).toEqual(original);
   await f.reopen();
   expect(attempts()).toEqual(original);
+  expect(f.repo.jobs.acquisitionScope(f.repo.jobs.getJob(job)!).action).toBe("upgrade");
   await dispatchUntil(f, services, () => f.repo.jobs.getJobStatus(job) === "succeeded");
 }, 15_000);
 

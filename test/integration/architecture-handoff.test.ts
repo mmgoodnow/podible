@@ -1,7 +1,10 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { initializeApplication } from "../../src/db";
+import { hashSessionToken } from "../../src/auth";
+import { createPodibleFetchHandler } from "../../src/http";
 import { terminalHistoryReader } from "../../src/db/terminal-history";
+import { metricsId, observeTransfers } from "../../src/worker/metrics-operation";
 import { testStores } from "../fixtures/stores";
 import { operationDispatcher } from "../../src/worker/operation-dispatcher";
 
@@ -51,4 +54,53 @@ test("detached history preserves Activity failure classification and legacy retr
   const reader = terminalHistoryReader(db);
   expect(reader.read(["failed"]).get("failed")).toMatchObject({ status: "failed", attempt_count: 7, error: "unavailable" });
   expect(reader.activityReuseFailure!("failed")).toEqual({ stage: "metainfo", httpStatus: 429 });
+});
+
+test("archived transfer jobs remain readable via RPC without becoming executable alongside the clock", async () => {
+  using db = fixture();
+  db.exec(`UPDATE jobs SET type='torrent_metrics_collect';
+    UPDATE terminal_history SET type='torrent_metrics_collect';
+    INSERT INTO operations(id,kind,stage,input_json,status,due_ms,updated_ms)
+    VALUES('periodic:transfer-metrics','torrent_metrics_collect','observe','{"v":1}','waiting',0,0)`);
+  const history = db.query("SELECT * FROM terminal_history ORDER BY job_id");
+  const before = history.all();
+  const repo = testStores(db);
+  repo.settings.ensureSettings();
+  const user = repo.identity.upsertUser({ provider: "local", providerUserId: "archive", username: "archive", isAdmin: true });
+  repo.identity.createSession(user.id, hashSessionToken("archive"), null, "browser");
+  const handler = createPodibleFetchHandler(db, Date.now());
+  async function rpc(method: string, params: object) {
+    const response = await handler(new Request("http://localhost/rpc", {
+      method: "POST", headers: { "Content-Type": "application/json", cookie: "podible_session=archive" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+    }));
+    expect(response.status).toBe(200);
+    return response.json();
+  }
+  const type = "torrent_metrics_collect";
+  const success = { id: 1, type, status: "succeeded", attempt_count: 1 };
+  const failed = { id: 2, type, status: "failed", attempt_count: 7, error: "unavailable" };
+  expect(await rpc("jobs.get", { jobId: 1 })).toMatchObject({ result: { job: success } });
+  for (const filter of [{ type }, {}])
+    expect(await rpc("jobs.list", filter)).toMatchObject({ result: { jobs: [failed, success] } });
+  // @ts-expect-error An old result is not an executable input, even from an untyped caller.
+  expect(() => repo.jobs.createJob({ type })).toThrow("Unknown executable job type");
+  expect(() => repo.jobs.retryJob(2)).toThrow("Historical job cannot be retried");
+  expect(await operationDispatcher({ db, getSettings: () => repo.settings.ensureSettings() })()).toBe(false);
+  expect(await observeTransfers({ db, transferMetricsAdapters: { connection: null } })).toBe(true);
+  expect(db.query("SELECT id,status FROM operations").all()).toEqual([{ id: metricsId, status: "waiting" }]);
+  expect(history.all()).toEqual(before);
+  expect(testStores(db).jobs.listJobsByType(type)).toMatchObject([failed, success]);
+});
+
+test.each(["ready", "waiting", "running", "failed"])("a leftover %s metrics job blocks startup instead of being abandoned", status => {
+  using db = fixture();
+  const run = "job:torrent_metrics_collect:3:0";
+  db.run("INSERT INTO jobs(id,type,created_at) VALUES(3,'torrent_metrics_collect','now')");
+  db.run("INSERT INTO job_executions(job_id,run_id) VALUES(3,?)", [run]);
+  db.run(`INSERT INTO operations(id,kind,stage,input_json,status,due_ms,updated_ms,lease)
+    VALUES(?,'torrent_metrics_collect','sample','{"v":1,"jobId":3,"generation":0}',?,0,0,?)`,
+    [run, status, status === "running" ? "expired" : null]);
+  expect(() => testStores(db)).toThrow("Unconverted");
+  expect(db.query("SELECT status FROM operations WHERE id=?").get(run)).toEqual({ status });
 });

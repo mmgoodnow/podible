@@ -9,7 +9,6 @@ import { testStores } from "../fixtures/stores";
 import { testWorker } from "../fixtures/native-worker";
 import { queuePeriodicJob } from "../../src/worker/periodic";
 import { currentEffects } from "../../src/runtime/execution-effects";
-import { TorrentRecordsRepo } from "../../src/db/torrent-records";
 import { observeJobs } from "../fixtures/worker-observer";
 
 async function fixture() {
@@ -53,25 +52,21 @@ test("existing unstarted periodic backlog completes as coalesced receipts while 
 
 test("a periodic execution with existing effects resumes its original receipts instead of being coalesced away", async () => {
   const f = await fixture();
-  const first = f.repo.jobs.createJob({ type: "torrent_metrics_collect", idempotencyKey: "torrent-metrics:1" });
+  const first = f.repo.jobs.createJob({ type: "indexer_feed_sync", idempotencyKey: "indexer-feeds:1" });
   const effects: number[] = [], finished: number[] = [];
-  const clientId = "transmission:" + crypto.randomUUID(), nativeId = "a".repeat(40);
-  new TorrentRecordsRepo(f.db).reserve({ clientId, nativeId }, { rootId: "movies", relativePath: "sample" },
-    "sample", { ownership_tag: "Podible Movies" });
   const release = Promise.withResolvers<void>();
-  const runtime = await testWorker({ ...f.ctx, transferMetricsAdapters: {
-    connection: { clientId, async get(ids) {
-      if (ids.length !== 1 || ids[0] !== nativeId) throw Error("Unexpected transfer");
+  const runtime = await testWorker({ ...f.ctx,
+    async indexerFeedSources() {
       const id = currentEffects()!.jobId;
       effects.push(id);
       await release.promise;
       finished.push(id);
-      return { torrents: [] };
-    } },
-  } });
+      return [];
+    },
+  });
   try {
     await runtime.reconcile(); await until(() => effects.includes(first.id) && f.repo.jobs.getJob(first.id)?.status === "running");
-    const newer = f.repo.jobs.createJob({ type: "torrent_metrics_collect", idempotencyKey: "torrent-metrics:2" });
+    const newer = f.repo.jobs.createJob({ type: "indexer_feed_sync", idempotencyKey: "indexer-feeds:2" });
     await runtime.reconcile();
     expect(effects).toEqual([first.id]);
     expect(f.repo.jobs.getJobStatus(newer.id)).toBe("queued");

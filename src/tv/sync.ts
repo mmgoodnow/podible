@@ -12,7 +12,6 @@ export const tvSyncPayloadSchema = z.object({
   backfillRequestIds: z.array(z.number().int().positive()).min(1).max(5).optional(),
 }).strict();
 export const feedSchema = z.object({ baselineId: z.number().int().nonnegative(), cursor: z.string().datetime() });
-export const legacyOriginSourceSchema = z.object({ episodeLimit: z.number() });
 export function tvSeerrFeedKey(instance: string) { return `tv-seerr-feed:${instance}`; }
 export function tvSeerrMappingKey(instance: string) { return `tv-seerr-season-mapping:${instance}`; }
 export const tvSeerrMappingIssueSchema = z.object({
@@ -46,11 +45,10 @@ type Bridge = {
   feed(): Feed | null;
   latestId(): Promise<number>;
   start(feed: Feed): Feed;
-  request: SeerrTvSource["request"];
+  request?: SeerrTvSource["request"];
   incremental?: {
     changes: SeerrTvSource["changes"];
     imported(requestId: number): boolean;
-    legacyIds(): number[];
     pending(): Pick<MappingIssue, "requestId" | "lastAttemptAt">[];
     retry(requestId: number): Promise<SeerrTvRequest>;
     attempted(requestId: number): void;
@@ -126,7 +124,7 @@ export async function syncTvRequests(d: TvSync, input: z.infer<typeof tvSyncPayl
   let through: string | undefined;
   if (input.backfillRequestIds) {
     for (const id of new Set(input.backfillRequestIds)) {
-      const request = await bridge.request(id);
+      const request = await bridge.request!(id);
       if (request.id !== id || !approvedSeerrTv(request)) throw new Error(`Seerr request ${id} is not approved TV`);
       requests.push(request);
     }
@@ -136,16 +134,8 @@ export async function syncTvRequests(d: TvSync, input: z.infer<typeof tvSyncPayl
     through = changed.through;
     for (const request of changed.requests)
       if (request.id > feed.baselineId || incremental.imported(request.id)) requests.push(request);
-    // Upgrade only known legacy origins. Never scan unrelated request history.
-    const seen = new Set(requests.map(request => request.id));
-    for (const id of incremental.legacyIds()) {
-      if (seen.has(id)) continue;
-      const request = await bridge.request(id);
-      if (request.id !== id) throw new Error(`Seerr request ${id} returned a different identity`);
-      requests.push(request);
-      seen.add(id);
-    }
     // A deferred metadata retry must not stall healthy approvals in this window.
+    const seen = new Set(requests.map(request => request.id));
     const pending = incremental.pending().filter(issue => !seen.has(issue.requestId))
       .sort((a, b) => a.lastAttemptAt.localeCompare(b.lastAttemptAt) || a.requestId - b.requestId).slice(0, 8);
     for (const issue of pending) {

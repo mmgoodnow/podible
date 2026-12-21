@@ -65,12 +65,6 @@ export const attemptDemand = `
 export class AttemptStore {
   constructor(private readonly db: Database) {}
 
-  backfillReason(id:string, previous:"discovery"|"specific-discovery", reason:"initial"|"upgrade"|"recovery") {
-    if (!this.db.inTransaction) throw Error("Expected acquisition repair transaction");
-    typedRun(this.db, dbSql.updateTable("lifecycle_acquisitions").set({ reason })
-      .where("id", "=", id).where("reason", "=", previous));
-  }
-
   saveDecision(id: string, json: string, batch?: readonly string[]) {
     if (!this.db.inTransaction) throw new Error("Expected acquisition decision transaction");
     // Freeze coverage before writing the receipt. A rejected batch must
@@ -298,11 +292,12 @@ export class AttemptStore {
     }).immediate();
   }
 
-  recordSource(release:Parameters<ReleaseStore["register"]>[0], item:string, reason:string,
-    phase:string, at:string, writer?:number) {
+  recordSource(release:Parameters<ReleaseStore["register"]>[0], item:string,
+    sourceReason:"initial"|"upgrade"|"recovery"|"manual", phase:string, at:string, writer?:number) {
     const releases = new ReleaseStore(this.db);
     let owner = release.id;
     if (writer === undefined) {
+      const reason = sourceReason === "manual" ? "initial" : sourceReason;
       this.start({id:owner,reason,createdAt:at,authority:"unknown",itemIds:[item]});
     } else {
       const row = typedGet(this.db, dbSql.selectFrom("jobs as j")
@@ -316,7 +311,7 @@ export class AttemptStore {
     }
     releases.register(release);
     releases.attach(owner,release.id);
-    new SourceStore(this.db).add(owner,release.id,reason,phase,at);
+    new SourceStore(this.db).add(owner,release.id,sourceReason,phase,at);
     if (writer === undefined) this.settleSource(owner,phase,null,at);
   }
 

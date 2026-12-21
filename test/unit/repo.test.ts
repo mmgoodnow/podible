@@ -555,7 +555,8 @@ describe("books repo", () => {
       sequenceInManifestation: 0,
       files: [{ path: "/tmp/pending-part.mp3", size: 1000, start: 0, end: 999, durationMs: 30 * 60_000 }]
     });
-    repo.bookTorrents.reserve({infoHash:release.info_hash,bookId:book.id,clientId:"fixture",rootPath:"/tmp",rootToken:crypto.randomUUID()});
+    repo.bookTorrents.reserve({infoHash:release.info_hash,bookId:book.id,clientId:"fixture",rootPath:"/tmp",rootToken:crypto.randomUUID(),
+      layout:[{path:"pending-part.mp3",size:1000}]});
     repo.bookTorrents.attach(release.info_hash,release.id);
     repo.jobs.createJob({
       type: "import",

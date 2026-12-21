@@ -38,6 +38,11 @@ An item can outlive all its requests. An upgrade changes its version, not its
 identity. A version can require several files. A single file may serve several
 torrents. Cross-seeding is another use of those files, not a separate library.
 
+The episode badges and cleanup checks both use `lifecycle_seed_files`.
+A torrent can already use a file that isn't in the catalog yet. Podible
+records that file's ID, but doesn't claim it covers an episode until an
+import connects that exact file to the episode. A matching name isn't enough.
+
 ## Ownership map
 
 | Identity | Authority | Constraint |
@@ -226,17 +231,17 @@ limits don't apply to the media download itself.
 What if the torrent client accepts a movie just as Podible restarts? The
 worker must find the existing download instead of starting a second one.
 [The upgrade test](../scripts/check-worker-upgrade.ts) starts the pinned
-pre-change worker with the current dependency install. It kills the process
+pre-change worker with its own locked dependencies. It kills the process
 after the client accepts the add but before the receipt, after the saved
 download step, and during publication. The new worker resumes the same
 database each time. This is a movie upgrade with local test services, not
 a replay of every historical job or a production crash test.
 
-Only [the journal adapter](../src/worker/job-journal.ts) knows the names of
-Reflow's internal tables. The [retry tests](../test/unit/media-completion.test.ts)
-also cover a subtle failure: recording “Plex isn't ready yet” as the last
-completed check made a retry repeat that answer forever. A final failure now
-leaves a check to rerun, even for old movie jobs with that saved answer.
+The mixed-library test also retries a failed book request. Its disposable
+database goes through the [archived one-time conversions](../test/fixtures/application.ts)
+before the current worker opens it. Those conversions do not run on startup.
+When restoring a backup, use the matching build: the schema version alone
+doesn't tell you whether the book request reasons and file records were converted.
 
 ### 4. Share acquisition and publication · Implemented in the working paths
 

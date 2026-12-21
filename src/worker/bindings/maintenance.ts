@@ -42,8 +42,6 @@ import { observeSeedRecords, seedReader } from "../../media/retention-seeds";
 import { readPlexWatchHistory } from "../../media/plex-watch-history";
 import { readSeasonPlayback, type SeasonSnapshot, type TvRetentionAdapters } from "../../media/tv-retention";
 import { configuredTvCatalog } from "../../tv/catalog";
-import { collectTransferMetrics, type TransferMetricsAdapters } from "../../media/transfer-metrics-collect";
-import { transferSamples } from "../metrics-operation";
 import { bind, methods, provider, write, writes } from "../binding";
 import type { Turn } from "../turn";
 
@@ -55,7 +53,6 @@ type Providers = {
   itemServices?: ItemServices;
   retentionAdapters?: RetentionAdapters;
   tvRetentionAdapters?: TvRetentionAdapters;
-  transferMetricsAdapters?: TransferMetricsAdapters;
   stewardshipAdapters?: StewardshipAdapters & { optimistic?: CrossSeedMonitorAdapters };
 };
 
@@ -462,15 +459,6 @@ function collection(db: Database, jobs: JobStore, services: Providers, turn: Ste
       connection: connection && { clientId: connection.clientId, get: provider(turn, (ids, fields) => connection.get(ids, fields)) },
     }, { operationId: operationId ?? turn.maintenance.id("collect") }),
     sweep, monitor,
-    coverage: {
-      active,
-      tvRoot: () => services.getSettings().tv.managedRoot,
-      ...position("cross-seed:tv-layout-coverage-cursor"),
-      crossSeed: {
-        ...methods(records, "tvLayoutCoverageCandidates", "registrationOwner"),
-        ...writes(turn, records, "recordTvLayoutCoverage"),
-      },
-    },
   };
 }
 
@@ -509,9 +497,6 @@ export function bindings(db: Database, providers: Providers) {
     bind("retention_cleanup", runRetentionCleanup, (turn, jobs) => ({
       dependencies: cleanup(db, jobs, providers, turn),
       input: { id: turn.job.id, ...z.strictObject({ evictionId: z.string().uuid().optional() }).parse(JSON.parse(turn.job.payload_json ?? "{}")) },
-    })),
-    bind("torrent_metrics_collect", collectTransferMetrics, (turn, jobs) => ({
-      dependencies: transferSamples(db, jobs, turn.active, providers.transferMetricsAdapters), input: undefined,
     })),
   ] as const;
 }

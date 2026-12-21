@@ -331,21 +331,21 @@ test("a mixed confirmed-loss batch can be read back and resumed after a partial 
   } finally { read.mockRestore(); }
 });
 
-test("legacy digest-only bindings are hydrated only by the original exact command", async () => {
+test("digest-only recovery bindings fail closed even for the original exact command", async () => {
   await using f = await fixture();
   expect(f.service.operation({})).toEqual({ status: "not-found", operationId: null });
   const command = f.command(f.keys[0]!, "queue-acquisition"), key = `recovery-operation:${command.operationId}`;
   const previous = f.command(f.keys[1]!, "queue-acquisition");
-  const result = { operationId: command.operationId, results: [{
+  const receipt = {
     key: f.keys[0]!, revision: command.targets[0]!.expectedRevision, status: "queued" as const, jobIds: [42], reasons: [],
-  }] };
+  };
   const file = historicalFixture();
   const old = new Database(file);
   const seed = (key:string, value:unknown) => old.run(
     "INSERT INTO app_state(key,value_json,updated_at) VALUES(?,?,'fixture')", [key,JSON.stringify(value)]);
   seed("recovery-operation-index", [previous.operationId, command.operationId]);
   seed(key, { descriptor: recoveryDigest(command.targets) });
-  seed(`${key}:movie-target:${f.keys[0]!.id}`, result.results[0]);
+  seed(`${key}:movie-target:${f.keys[0]!.id}`, receipt);
   seed(`recovery-operation:${previous.operationId}`, {descriptor:recoveryDigest(previous.targets), targets:previous.targets});
   const previousKey = `recovery-operation:${previous.operationId}:tv-target:${f.keys[1]!.id}`;
   const previousReceipt = {key:f.keys[1]!, revision:previous.targets[0]!.expectedRevision, status:"queued" as const, jobIds:[41], reasons:[]};
@@ -363,13 +363,31 @@ test("legacy digest-only bindings are hydrated only by the original exact comman
   expect(db.query("SELECT key FROM app_state WHERE key GLOB 'recovery-operation*'").all()).toEqual([]);
   expect(service.operation({operationId:previous.operationId})).toEqual({status:"recorded",command:previous,receipts:[previousReceipt]});
   expect(service.recover(previous).results).toEqual([previousReceipt]);
-  expect(service.operation({})).toEqual({ status: "legacy", operationId: command.operationId });
   const wrong = { ...command, targets: [{ ...command.targets[0]!, expectedRevision: "f".repeat(64) }] };
-  expect(codes(service.recover(wrong).results[0]!)).toContain("operation-conflict");
-  expect(service.operation({})).toEqual({ status: "legacy", operationId: command.operationId });
-  expect(service.recover(command)).toEqual(result);
-  expect(service.operation({})).toEqual({ status: "recorded", command, receipts: result.results });
+  const before = db.query("SELECT total_changes() AS n").get();
+  expect(() => service.operation({})).toThrow("Invalid stored recovery targets");
+  expect(() => service.operation({operationId:command.operationId})).toThrow("Invalid stored recovery targets");
+  expect(() => service.recover(wrong)).toThrow("Invalid stored recovery targets");
+  expect(() => service.recover(command)).toThrow("Invalid stored recovery targets");
+  expect(() => repo.jobs.transaction(() => repo.recoveryCommands.bind(command))).toThrow("Invalid stored recovery targets");
+  expect(db.query("SELECT total_changes() AS n").get()).toEqual(before);
   expect(repo.jobs.pendingJobs()).toHaveLength(0);
+});
+
+test.each([
+  ["missing", "DELETE FROM lifecycle_recovery_targets", "Invalid stored recovery targets"],
+  ["misnumbered", "UPDATE lifecycle_recovery_targets SET position=1", "Invalid stored recovery targets"],
+  ["changed", "UPDATE lifecycle_recovery_targets SET action='repair-view'", "Recovery command does not match its stored binding"],
+] as const)("a %s recovery target cannot be restored by replay", async (_, damage, error) => {
+  await using f = await fixture();
+  const command = f.command(f.keys[0]!, "queue-acquisition");
+  expect(f.inputs.transaction(() => f.inputs.recoveryCommands.bind(command))).toBe(true);
+  expect(f.db.run(damage).changes).toBe(1);
+  const before = f.db.query("SELECT total_changes() AS n").get();
+  expect(() => f.service.operation({operationId:command.operationId})).toThrow(error);
+  expect(() => f.service.recover(command)).toThrow(error);
+  expect(f.db.query("SELECT total_changes() AS n").get()).toEqual(before);
+  expect(f.repo.jobs.pendingJobs()).toHaveLength(0);
 });
 
 test("outbox failure rolls back acquisition, job, and success receipt; exact operation retry remains usable", async () => {

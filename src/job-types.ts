@@ -1,4 +1,4 @@
-type Resource = "none" | "exclusive" | "stewardship" | "metrics" | "reuse" | "tv" | "movie" | "book" | "release" | "chapters" | "work";
+type Resource = "none" | "exclusive" | "stewardship" | "reuse" | "tv" | "movie" | "book" | "release" | "chapters" | "work";
 type Options = {
   resume?: readonly string[];
   registration?: boolean;
@@ -45,7 +45,6 @@ export const jobPolicy = {
   full_library_refresh: job("handler", "scan", 16, "exclusive"),
   cover_generation: job("handler", "generate", 16, "none"),
   screen_issue_diagnosis: job("handler", "diagnose", 1, "none"),
-  torrent_metrics_collect: job("handler", "sample", 1, "metrics", { periodic: ["torrent-metrics:"] }),
   tv_sync: job("handler", "sync", 1, "none", { expireRoutineSuccess: true, periodic: ["tv-seerr:", "tv-native:"] }),
   movie_dual_write_sync: job("handler", "sync", 1, "none", { expireRoutineSuccess: true, periodic: ["movie-seerr:"] }),
   tv_shadow_sync: job("handler", "sync", 1, "none", { expireRoutineSuccess: true, periodic: ["tv-shadow:"] }),
@@ -64,6 +63,11 @@ export const jobPolicy = {
 
 export type JobName = keyof typeof jobPolicy;
 export const JOB_TYPES = Object.freeze(Object.keys(jobPolicy) as JobName[]);
+
+// The independent clock keeps its persisted kind. Past jobs remain queryable, never dispatchable.
+export const metricsKind = "torrent_metrics_collect";
+export const READABLE_JOB_TYPES = Object.freeze([...JOB_TYPES, metricsKind] as const);
+export type ReadableJobType = typeof READABLE_JOB_TYPES[number];
 
 export type MachineJob = {
   [K in JobName]: typeof jobPolicy[K]["mode"] extends "machine" ? K : never
