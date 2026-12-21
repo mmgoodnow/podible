@@ -178,6 +178,34 @@ test("a historical handoff carries only the decisions about that item made befor
   expect(repo.activityReads.recentStopIds(Date.now()+86_400_000)).toEqual([]);
 });
 
+test("wrong-file rejection names the exact release on a finished discovery", () => {
+  using db = openDatabase(":memory:");
+  const repo = testStores(db);
+  const bookId = repo.catalog.createBook({title:"Fixture",author:"Fixture"}).id;
+  const search = repo.jobs.createJob({type:"acquire",bookId,payload:{media:["audio"]}});
+  const acquisitionId = "discovery:"+search.id;
+  const item = "audio:"+bookId;
+  const part = (hash:string) => repo.bookReleases.create({writer:search.id,bookId,mediaType:"audio",
+    title:"Fixture",provider:"fixture",infoHash:hash.repeat(40),url:hash,status:"imported"});
+  const first = part("a");
+  const second = part("b");
+  const attempts = new AttemptStore(db);
+  attempts.finish(acquisitionId,new Date().toISOString());
+  const review = repo.jobs.createJob({type:"import",bookId,releaseId:second.id});
+  const reject = (job:typeof review) => repo.jobs.transaction(() =>
+    repo.jobs.recordTransferRejection(job,item,"wrong-file","next"));
+  reject(review);
+  expect(() => reject({...review,release_id:first.id})).toThrow("Missing acquisition authorization for job");
+  const history = attempts.decisions(acquisitionId,item);
+  expect(history).toHaveLength(1);
+  expect(JSON.parse(history[0]!.reference)).toMatchObject({
+    acquisitionId,releaseId:"book:"+second.id,jobId:review.id,reason:"wrong-file",action:"next",
+  });
+  const activity = repo.activityReads.decisions([review.id,search.id]);
+  expect(activity.get(review.id)?.map(row => row.reason)).toEqual(["wrong-file"]);
+  expect(activity.has(search.id)).toBe(false);
+});
+
 test("wrong-file review follows the asset producer across jobs on the same acquisition", () => {
   using db = openDatabase(":memory:");
   const repo = testStores(db);

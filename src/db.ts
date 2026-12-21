@@ -5,6 +5,7 @@ import { Database } from "bun:sqlite";
 import { indexDecisions, installLifecycle } from "@podible/lifecycle/schema";
 import { InventoryStore } from "@podible/lifecycle/store";
 import { installEvictions } from "@podible/lifecycle/evictions";
+import { backfillDiscoveries } from "./db/lifecycle/discovery";
 import { markInstalled, requireCurrentInstallation } from "./db/lifecycle/installation";
 
 export function nowIso(): string {
@@ -46,6 +47,6 @@ export function initializeApplication(db: Database) {
       markInstalled(db);
     }).immediate();
     requireCurrentInstallation(db);
-  }
+  } else backfillDiscoveries(db);
   indexDecisions(db);
 }

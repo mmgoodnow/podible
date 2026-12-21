@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { bookFormats } from "./formats";
 
 export const bookTransferIntent = z.object({
   fixedSelection: z.boolean().optional(),
@@ -23,6 +24,17 @@ export const bookSearchOptions = z.object({
 });
 
 export type AutoAcquireOptions = z.infer<typeof bookSearchOptions>;
+
+// Reservation and startup read intent only. Execution also validates the selected edition and feed entries.
+export const bookDiscovery = bookSearchOptions.extend({
+  ...bookTransferIntent.pick({audioEditionRequestId:true, repairReviewJobId:true}).shape,
+  bookId: z.unknown().optional(),
+  media: z.array(z.enum(bookFormats)).optional(),
+  fixedSelection: z.string().min(1).optional(),
+  audioEdition: z.unknown().optional(),
+  feedCandidateIds: z.unknown().optional(),
+  considerUpgrade: z.boolean().optional(),
+});
 
 // Operator overrides and recovery searches have different success criteria.
 export function directedSearch(options: AutoAcquireOptions) {

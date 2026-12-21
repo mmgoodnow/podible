@@ -103,7 +103,7 @@ export class JobStore {
     const id = this.boundAcquisition(job);
     const attempts = new AttemptStore(this.db);
     attempts.authority(id);
-    attempts.rejectAttached(id,{releaseId:id,jobId:job.id,reason,action},nowIso(),itemId);
+    attempts.rejectAttached(id,{releaseId:"book:"+job.release_id,jobId:job.id,reason,action},nowIso(),itemId);
   }
 
   pendingJobs() {
@@ -265,8 +265,7 @@ export class JobStore {
   }
 
   assertBookReservation(job: JobRow, settling = false) {
-    if (job.book_id === null) throw new Error("Missing book search identity");
-    return assertDiscovery(this.db, { ...job, book_id:job.book_id },settling);
+    return assertDiscovery(this.db, job, settling);
   }
 
   findQueuedOrRunningJobByManifestation(type: JobType, manifestationId: number): JobRow | null {
@@ -384,10 +383,8 @@ export class JobStore {
       const { adapter } = this.acquisitionFamily(job);
       const id = this.boundAcquisition(job);
       if (adapter !== "book") return persistedScope(this.db, id, {});
-      // Standalone sources and pre-action discoveries predate the canonical reason.
       if (job.type === bookJobs.import) return persistedScope(this.db, id, { importing:true });
-      const { authority, legacy } = reservation({ ...job, book_id: job.book_id! });
-      return persistedScope(this.db, id, { authority, legacy });
+      return persistedScope(this.db, id, reservation(job));
     })();
   }
   requiresRequest(job:JobRow) {

@@ -9,7 +9,6 @@ import { bookImportStages } from "./imports";
 import type { readBookSelection } from "../media/book-selection";
 import { feedInventory } from "../media/feed-offers";
 import type { PolicyFor } from "./family-policy";
-import { bookFormats } from "@podible/application/formats";
 import { bookRankings, editionIdentity, bookCandidate } from "../media/book-ranking";
 import { acquisitionSubject, reviewedPage, RejectedRelease, type Evidence, type ReviewOrigin, type RegistrationProof, type Terminal } from "@podible/engine/acquisition";
 import type { BookProgress } from "./book-progress";
@@ -24,30 +23,26 @@ import { importedBookWriters } from "../library/book-parts";
 import type { assessBookUpgrade } from "../library/quality-agent";
 import type { BookQualityAssessment } from "@podible/books/quality";
 import type { MediaType } from "../app-types";
-import { directedSearch, type AutoAcquireOptions } from "@podible/application/book-search";
+import { bookDiscovery, directedSearch } from "@podible/application/book-search";
 import { isExecutionInterruption } from "../runtime/execution-control";
 import { selectWithIndexerRecovery } from "./indexer-search";
 import { z } from "zod";
-import { audioEditionLabels, audioEditionSchema, matchesPerformance, type requireAudioEditionRequest, type AudioEdition } from "../library/audio-editions";
+import { audioEditionLabels, audioEditionSchema, matchesPerformance, type requireAudioEditionRequest } from "../library/audio-editions";
 import { normalizeInfoHash } from "../media/torrent";
 import { releaseOfferFromResult } from "../media/release-offer";
 
-export type AcquirePayload = AutoAcquireOptions & {
-  fixedSelection?: string;
-  publicationOnly?: {edition:number;release:number};
-  bookId?: number;
-  media?: MediaType[];
+export const acquisition = bookDiscovery.extend({
+  publicationOnly:z.strictObject({edition:z.int().positive(),release:z.int().positive()}).optional(),
+  bookId:z.int().positive(),
   /** Server-owned durable inbox references; never accepted from search/snatch RPC payloads. */
-  feedCandidateIds?: number[];
-  feedRoutingNote?: string;
-  /** New RSS dispatch deliberately considers an already imported slot; old jobs retain missing-only semantics. */
-  considerUpgrade?: boolean;
-  repairReviewJobId?: number;
+  feedCandidateIds:z.array(z.int().positive()).min(1).max(1000).optional(),
+  feedRoutingNote:z.string().optional(),
+  repairReviewJobId:z.int().positive().optional(),
   /** Set only by the dedicated audio edition request service. */
-  audioEdition?: AudioEdition;
-};
+  audioEdition:audioEditionSchema.optional(),
+});
+export type AcquirePayload = z.infer<typeof acquisition>;
 
-const feedCandidateSchema = z.array(z.number().int().positive()).min(1).max(1000);
 class DemandEnded extends Error {}
 
 // Import closes each transfer reservation before the edition review. If the
@@ -92,8 +87,8 @@ export type PublicationTask = {
 
 export function publishSelected(ctx:PublicationTask, job:Request) {
   const {payload,media} = job;
-  const chosen = z.strictObject({edition:z.int().positive(),release:z.int().positive()}).parse(payload.publicationOnly);
-  if (!payload.oneShot || payload.media?.length !== 1 || payload.bookId !== job.book_id ||
+  const chosen = payload.publicationOnly;
+  if (!chosen || !payload.oneShot || payload.media?.length !== 1 || payload.bookId !== job.book_id ||
       payload.fixedSelection !== undefined || payload.audioEdition || payload.feedCandidateIds)
     throw new Error("Invalid book publication request");
   const {items,assertActive} = acquisitionSubject(ctx.family,job.book_id,[media],ctx.scope(),ctx.active);
@@ -150,21 +145,15 @@ export function bookInputs(ctx: AcquireTask, job: Request, progress: BookProgres
       !payload.bookId || payload.bookId !== job.book_id || payload.media?.length !== 1 ||
       payload.audioEdition || payload.feedCandidateIds || payload.repairReviewJobId || payload.publicationOnly))
     throw new Error("Invalid fixed book request");
-  const fixed = payload.fixedSelection === undefined ? undefined :
-    ctx.fixed!();
-  const audioEdition = payload.audioEdition === undefined ? undefined : audioEditionSchema.parse(payload.audioEdition);
-  if (audioEdition) {
-    if (!payload.bookId || job.book_id !== payload.bookId || payload.media?.length !== 1 || payload.media[0] !== "audio" ||
-        payload.feedCandidateIds !== undefined || payload.considerUpgrade || payload.repairReviewJobId !== undefined)
-      throw new Error("Invalid targeted audiobook acquisition");
-  }
+  const fixed = payload.fixedSelection === undefined ? undefined : ctx.fixed!();
+  const {audioEdition, rejectedUrls, rejectedGuids, rejectedInfoHashes} = payload;
+  if (audioEdition && (job.book_id !== payload.bookId || payload.media?.length !== 1 || payload.media[0] !== "audio" ||
+      payload.feedCandidateIds !== undefined || payload.considerUpgrade || payload.repairReviewJobId !== undefined))
+    throw new Error("Invalid targeted audiobook acquisition");
   const spec = audioEdition ? ctx.audioRequest!() : undefined;
-  if (payload.feedCandidateIds !== undefined) {
-    feedCandidateSchema.parse(payload.feedCandidateIds);
-    if (payload.media?.length !== 1 || !bookFormats.includes(payload.media[0]))
-      throw new Error("Book RSS acquisition requires exactly one media type");
-  }
-  const book = payload.bookId && ctx.book();
+  if (payload.feedCandidateIds && payload.media?.length !== 1)
+    throw new Error("Book RSS acquisition requires exactly one media type");
+  const book = ctx.book();
   if (!book) return null;
   const {media} = progress;
   const scope = ctx.scope();
@@ -179,11 +168,6 @@ export function bookInputs(ctx: AcquireTask, job: Request, progress: BookProgres
   };
   const demand = () => { if (!wanted()) throw new DemandEnded(); };
   const query = `${book.title} ${book.author}`.trim();
-  const exclusions = {
-    rejectedUrls: Array.isArray(payload.rejectedUrls) ? payload.rejectedUrls : [],
-    rejectedGuids: Array.isArray(payload.rejectedGuids) ? payload.rejectedGuids : [],
-    rejectedInfoHashes: Array.isArray(payload.rejectedInfoHashes) ? payload.rejectedInfoHashes : [],
-  };
   const ordinary = !audioEdition && !payload.considerUpgrade && !payload.forceAgent && !payload.priorFailure && !ctx.customModel;
   const rejected = ctx.history();
   const admission = {transaction:ctx.transaction,releaseHealth:ctx.releaseHealth};
@@ -202,7 +186,8 @@ export function bookInputs(ctx: AcquireTask, job: Request, progress: BookProgres
             return !owned!(hash,offer.url);
           },
         }, ({offers},allowDecisions) => ctx.search!.select( {
-          query, media, results:offers.map(row => row.result), audioEdition, performance: spec, ...exclusions,
+          query, media, results:offers.map(row => row.result), audioEdition, performance: spec,
+          rejectedUrls, rejectedGuids, rejectedInfoHashes,
           editionPreference: media === "audio" && !audioEdition ? ctx.editionPreference : undefined,
           forceAgent: payload.forceAgent === true, priorFailure: payload.priorFailure === true,
           book: { id: book.id, title: book.title, author: book.author },

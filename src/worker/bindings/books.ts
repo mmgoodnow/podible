@@ -9,11 +9,11 @@ import { PENDING_EDITION_SCORE } from "@podible/books/quality";
 import { z } from "zod";
 import type { ModelProvider } from "@openai/agents-core";
 import type { AppSettings } from "@podible/application/settings-schema";
-import { bookSearchOptions, directedSearch } from "@podible/application/book-search";
+import { directedSearch } from "@podible/application/book-search";
 import type { MediaType, ReleaseRow } from "../../app-types";
 import type { JobStore } from "../../db/job-store";
 import { selectSearchCandidates, selectManualImportPaths } from "../../library/agents";
-import { audioEditionSchema, audioEditionPart, finalizeAudioEdition, markAudioEditionNoMatch, requireAudioEditionRequest } from "../../library/audio-editions";
+import { audioEditionPart, finalizeAudioEdition, markAudioEditionNoMatch, requireAudioEditionRequest } from "../../library/audio-editions";
 import { reconcileBookView } from "../../library/book-storage";
 import { inspectImportPath, prepareBookImport, importReleaseFromPath } from "../../library/importer";
 import { assessBookUpgrade, reviewBookCandidate } from "../../library/quality-agent";
@@ -29,7 +29,7 @@ import { managedBookTransmission } from "../../media/managed-transmission";
 import { approvedCopies } from "../../media/reuse-dispatch";
 import { getOrFetchCachedTorrentBytes } from "../../media/torrent-cache";
 import type { TorrentClient } from "../../media/torrent-client";
-import { pendingEditions, type bookInputs, type AcquirePayload } from "../acquire";
+import { acquisition, pendingEditions, type bookInputs, type AcquirePayload } from "../acquire";
 import { bookDemand, requestedForJob } from "../book-demand";
 import { bookFacts, bookImport } from "../book-operation";
 import { bookCheckpoint, observeBook, restoreBookPlan, type ProgressTask } from "../book-progress";
@@ -543,15 +543,6 @@ function progress(source:BookCommands,turn:Turn<"acquire">,providers:Providers,s
   return {...grant, progress:task, settle};
 }
 
-const acquisition = bookSearchOptions.extend({
-  fixedSelection:z.string().optional(),
-  publicationOnly:z.strictObject({edition:z.int().positive(),release:z.int().positive()}).optional(),
-  bookId:z.int().positive(),media:z.array(z.enum(["audio","ebook"])).optional(),
-  feedCandidateIds:z.array(z.int().positive()).optional(),feedRoutingNote:z.string().optional(),
-  considerUpgrade:z.boolean().optional(),repairReviewJobId:z.int().positive().optional(),
-  audioEdition:audioEditionSchema.optional(),
-});
-
 function acquire(source:BookCommands,providers:Providers,turn:Turn<"acquire">,family:PolicyFor<"book">):
   {dependencies:Parameters<typeof bookFacts>[0];input:Parameters<typeof bookFacts>[1]} {
   const {job,journal,active} = turn;
@@ -576,7 +567,7 @@ function acquire(source:BookCommands,providers:Providers,turn:Turn<"acquire">,fa
   const slot = {bookId,media};
   const payload = acquisition.parse(raw);
   const input = {id:job.id,book_id:bookId,media,payload};
-  const selected = payload.publicationOnly;
+  const {publicationOnly:selected, fixedSelection:fixed, audioEdition:request, repairReviewJobId:repair} = payload;
   if (selected) {
     if (state.selection || state.attached) throw Error("Cannot replace a pending acquisition");
     return {input,dependencies:{
@@ -585,9 +576,6 @@ function acquire(source:BookCommands,providers:Providers,turn:Turn<"acquire">,fa
       pending:()=>!!pendingBookReview({assets:{reviews:{ get: source.assets.reviews.get }}},bookId,media,selected.edition),
     }};
   }
-  const fixed = payload.fixedSelection;
-  const request = payload.audioEdition;
-  const repair = payload.repairReviewJobId;
   const requiresDemand = source.requiresRequest(job);
   const settings = providers.getSettings();
   const automatic = fixed===undefined && !request && !repair;

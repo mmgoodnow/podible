@@ -162,6 +162,25 @@ function readers(db: Database) {
   return { repo, id:book.id, second:reader("second").id };
 }
 
+test("book backfill leaves unreadable, unrelated and already classified acquisitions alone", () => {
+  using db = openDatabase(":memory:");
+  const {repo, id} = readers(db);
+  const audio = admitBookFormats(forBookAdmission(repo),id,["audio"]).jobId;
+  const ebook = admitBookFormats(forBookAdmission(repo),id,["ebook"]).jobId;
+  db.run("UPDATE jobs SET payload_json='not JSON' WHERE id=?", [audio]);
+  db.run("UPDATE lifecycle_acquisitions SET reason='discovery' WHERE id=?", ["discovery:"+audio]);
+  db.run("UPDATE lifecycle_acquisitions SET reason='recovery' WHERE id=?", ["discovery:"+ebook]);
+  db.run("INSERT INTO lifecycle_acquisitions(id,reason,status,created_at) VALUES ('unrelated:1','discovery','open','then')");
+  const saved = () => db.query("SELECT id, reason FROM lifecycle_acquisitions ORDER BY id").values();
+  const before = saved();
+  initializeApplication(db);
+  expect(saved()).toEqual(before);
+  db.run("UPDATE jobs SET payload_json=? WHERE id=?", [JSON.stringify({bookId:id+1,media:["audio"]}),audio]);
+  initializeApplication(db);
+  expect(saved()).toEqual(before);
+  expect(() => repo.jobs.assertBookReservation(repo.jobs.getJob(audio)!)).toThrow("Book search no longer matches its reservation");
+});
+
 test("another reader joins the active format after restart and only searches for missing formats", () => {
   using f = fixture();
   using db = openDatabase(f.file);

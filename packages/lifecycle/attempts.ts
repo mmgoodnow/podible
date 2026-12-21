@@ -65,6 +65,12 @@ export const attemptDemand = `
 export class AttemptStore {
   constructor(private readonly db: Database) {}
 
+  backfillReason(id:string, previous:"discovery"|"specific-discovery", reason:"initial"|"upgrade"|"recovery") {
+    if (!this.db.inTransaction) throw Error("Expected acquisition repair transaction");
+    typedRun(this.db, dbSql.updateTable("lifecycle_acquisitions").set({ reason })
+      .where("id", "=", id).where("reason", "=", previous));
+  }
+
   saveDecision(id: string, json: string, batch?: readonly string[]) {
     if (!this.db.inTransaction) throw new Error("Expected acquisition decision transaction");
     // Freeze coverage before writing the receipt. A rejected batch must
